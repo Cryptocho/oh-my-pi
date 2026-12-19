@@ -7,6 +7,7 @@
 - Source startup on Bun 1.5 no longer fails with `Export named 'streamSimple' not found` because legacy Pi import shims are scoped to extension graphs ([#23416](https://github.com/can1357/oh-my-pi/issues/23416)).
 - `omp update` now refuses to install official releases over a local source checkout while `omp update --plugins` keeps working.
 - Importing `@oh-my-pi/pi-coding-agent` no longer overwrites `Buffer.prototype.toBase64`, so programs that embed it build with Bun 1.5's `bun compile` ([#23507](https://github.com/can1357/oh-my-pi/issues/23507))
+- Programs that import `@oh-my-pi/pi-coding-agent` no longer fail Bun 1.5's `bun compile` type-check with TS2345 in `session-move-notice.ts` ([#23512](https://github.com/can1357/oh-my-pi/issues/23512))
 - `omp browser-relay chill` now always restarts the browser: one that does not quit within 15s is force-quit and its tabs restored, instead of failing with "did not quit within 20s".
 - In Tern, links in the `ask` card's option labels and descriptions are clickable: bare `http(s)://` and `tern://` URLs as well as Markdown links.
 - In Tern, commenting on a plan under review no longer resets its scroll position when the Contents sidebar hides to make room for comments.
