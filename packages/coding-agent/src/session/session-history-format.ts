@@ -28,8 +28,8 @@ import { portableCompactionSymbols } from "./compaction/portable-symbols";
 import { truncateMiddle } from "../tools/streaming-output";
 
 export interface HistoryFormatOptions {
-	/** Human histories show portable action labels and display-only maintenance events; advisor input defaults to model text. */
-	audience?: "human" | "model";
+	/** Human histories show portable action labels and display-only maintenance events; advisor input gets coordination detail. */
+	audience?: "human" | "model" | "advisor";
 	/** Optional H1 prepended to the transcript. */
 	title?: string;
 	/** Render assistant thinking blocks (default: elided). */
@@ -89,6 +89,8 @@ export interface HistoryFormatOptions {
 	 */
 	watchedRoleState?: { lastLabel: string | undefined };
 }
+
+type HistoryAudience = NonNullable<HistoryFormatOptions["audience"]>;
 
 /** Max length of the primary-arg summary inside `→ tool(...)` lines. */
 const PRIMARY_ARG_MAX = 120;
@@ -331,6 +333,25 @@ function expandedAskDetails(
 function expandedToolResultText(text: string | undefined): string | undefined {
 	return text?.trim() ? text : undefined;
 }
+
+function boundedAdvisorBody(label: string, text: string, transform?: ToolIOTransform): string {
+	const bounded = boundedFencedToolContext(transform?.(text) ?? text, "text");
+	return `${label}${bounded.truncated ? " (truncated here)" : ""}:\n${bounded.content}`;
+}
+
+function advisorTaskAssignment(args: Record<string, unknown>, transform?: ToolIOTransform): string | undefined {
+	try {
+		const json = JSON.stringify(
+			args,
+			(_key, value) => (typeof value === "string" ? (transform?.(value) ?? value) : value),
+			2,
+		);
+		return json === undefined ? undefined : json;
+	} catch {
+		return undefined;
+	}
+}
+
 function toolCallLine(
 	name: string,
 	args: Record<string, unknown> | undefined,
@@ -339,8 +360,13 @@ function toolCallLine(
 	expandEditDiffs?: boolean,
 	expandToolIO?: boolean,
 	transformExpandedToolIO?: ToolIOTransform,
+	audience: HistoryAudience = "model",
 ): string {
-	const head = `→ ${name}(${formatToolCallPrimaryArg(name, args, transformExpandedToolIO)})`;
+	const primaryArg =
+		audience === "advisor" && name === "task"
+			? "assignment"
+			: formatToolCallPrimaryArg(name, args, transformExpandedToolIO);
+	const head = `→ ${name}(${primaryArg})`;
 	const rawResultText = result ? contentToText(result.content) : undefined;
 	const visibleResultText =
 		rawResultText === undefined ? undefined : (transformExpandedToolIO?.(rawResultText) ?? rawResultText);
@@ -367,6 +393,30 @@ function toolCallLine(
 
 	if (expandToolIO) {
 		const sections: string[] = [];
+		if (audience === "advisor" && name === "task" && args) {
+			const assignment = advisorTaskAssignment(args, transformExpandedToolIO);
+			if (assignment !== undefined) {
+				const bounded = boundedFencedToolContext(assignment, "json");
+				sections.push(`Agent task assignment${bounded.truncated ? " (truncated here)" : ""}:\n${bounded.content}`);
+			}
+		}
+		if (
+			audience === "advisor" &&
+			name === "write" &&
+			typeof args?.path === "string" &&
+			args.path.startsWith("agent://")
+		) {
+			const content = args.content;
+			if (typeof content === "string") {
+				sections.push(
+					boundedAdvisorBody(
+						`Agent message to ${previewLine(args.path, transformExpandedToolIO)}`,
+						content,
+						transformExpandedToolIO,
+					),
+				);
+			}
+		}
 		if (name === "ask") {
 			const html = args?.html;
 			if (typeof html === "string") {
@@ -464,14 +514,30 @@ const LEGACY_IMAGE_ATTACHMENT_INDEX = /`(?:\[Image #(\d+)\]|\$\$IMG(\d+)\$\$)`/;
 const LEGACY_IMAGE_ATTACHMENT_PATH = /^Source path: `(.+)`$/m;
 
 /** One-liner for custom/hook messages: `[irc] A → B: body…`. */
-function customOneLiner(msg: CustomMessage | HookMessage, transform?: ToolIOTransform): string {
+function customOneLiner(
+	msg: CustomMessage | HookMessage,
+	transform?: ToolIOTransform,
+	audience: HistoryAudience = "model",
+): string {
 	const details = (msg.details ?? {}) as Record<string, unknown>;
 	const str = (key: string): string => (typeof details[key] === "string" ? (details[key] as string) : "");
 	switch (msg.customType) {
-		case "irc:incoming":
+		case "irc:incoming": {
+			if (audience === "advisor") {
+				return boundedAdvisorBody(`[agent IRC] ${str("from") || "?"} → primary`, str("message"), transform);
+			}
 			return `[irc] ${str("from") || "?"} → me: ${previewLine(str("message"), transform)}`;
-		case "irc:relay":
+		}
+		case "irc:relay": {
+			if (audience === "advisor") {
+				return boundedAdvisorBody(
+					`[agent IRC relay] ${str("from") || "?"} → ${str("to") || "?"}`,
+					str("body"),
+					transform,
+				);
+			}
 			return `[irc] ${str("from") || "?"} → ${str("to") || "?"}: ${previewLine(str("body"), transform)}`;
+		}
 		case "irc:workpool":
 			return `[pool] ${str("pool")} → ${str("to") || "?"}: ${previewLine(str("body"), transform)}`;
 		case "async-result": {
@@ -482,6 +548,13 @@ function customOneLiner(msg: CustomMessage | HookMessage, transform?: ToolIOTran
 					return typeof j.label === "string" && j.label ? j.label : typeof j.jobId === "string" ? j.jobId : "job";
 				})
 				.join(", ");
+			if (audience === "advisor") {
+				return boundedAdvisorBody(
+					`[agent async-result delivery] ${previewLine(labels, transform)}`,
+					contentToText(msg.content),
+					transform,
+				);
+			}
 			return `[async-result] ${previewLine(labels, transform)}`;
 		}
 		case "image-attachment": {
@@ -520,7 +593,7 @@ function customOneLiner(msg: CustomMessage | HookMessage, transform?: ToolIOTran
 export function formatHistoryEventLine(
 	msg: AgentMessage,
 	transform?: ToolIOTransform,
-	audience: "human" | "model" = "human",
+	audience: HistoryAudience = "human",
 ): string | undefined {
 	switch (msg.role) {
 		case "bashExecution": {
@@ -536,6 +609,11 @@ export function formatHistoryEventLine(
 		case "custom":
 		case "hookMessage": {
 			const custom = msg as CustomMessage | HookMessage;
+			const advisorCoordinationMessage =
+				audience === "advisor" &&
+				(custom.customType === "irc:incoming" ||
+					custom.customType === "irc:relay" ||
+					custom.customType === "async-result");
 			if (audience === "human" && custom.display && custom.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE) {
 				return compactionMarkerLabel(custom.details, portableCompactionSymbols);
 			}
@@ -543,14 +621,15 @@ export function formatHistoryEventLine(
 			if (
 				custom.display === false &&
 				!PRIMARY_CONTEXT_CUSTOM_TYPES.has(custom.customType) &&
-				CONTEXTUAL_NON_PRIMARY_HIDDEN_CUSTOM_TYPES[custom.customType] !== true
+				CONTEXTUAL_NON_PRIMARY_HIDDEN_CUSTOM_TYPES[custom.customType] !== true &&
+				!advisorCoordinationMessage
 			) {
 				return undefined;
 			}
 			if (audience === "human" && custom.customType === "handoff") {
 				return `[${compactionLabel("handoff", "done", portableCompactionSymbols)}] ${previewLine(contentToText(custom.content), transform)}`;
 			}
-			return customOneLiner(custom, transform);
+			return customOneLiner(custom, transform, audience);
 		}
 		case "branchSummary": {
 			const branchMsg = msg as BranchSummaryMessage;
@@ -558,7 +637,7 @@ export function formatHistoryEventLine(
 		}
 		case "compactionSummary": {
 			const summary = msg as CompactionSummaryMessage;
-			const label = audience === "model" ? "compaction" : compactionSummaryLabel(summary, portableCompactionSymbols);
+			const label = audience === "human" ? compactionSummaryLabel(summary, portableCompactionSymbols) : "compaction";
 			return `[${label}] ${previewLine(summary.summary, transform)}`;
 		}
 		case "fileMention": {
@@ -656,6 +735,7 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 								opts?.expandEditDiffs,
 								opts?.expandToolIO,
 								opts?.transformExpandedToolIO,
+								audience,
 							),
 						);
 					} else if (opts?.includeThinking && block.type === "thinking" && block.thinking.trim()) {
@@ -689,6 +769,7 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 						opts?.expandEditDiffs,
 						opts?.expandToolIO,
 						opts?.transformExpandedToolIO,
+						audience,
 					),
 					"",
 				);

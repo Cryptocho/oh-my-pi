@@ -18,6 +18,7 @@ export interface IrcBridgeHost {
 	planModeEnabled(): boolean;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	wakeForIrc(records: AgentMessage[]): void;
+	observeRelay?(record: CustomMessage): void;
 }
 
 /** Every queued IRC record, by queue: what a session transition clears and a rollback restores. */
@@ -338,6 +339,7 @@ export class IrcBridge {
 	/** Emits an IRC relay observation for rendering without persisting it. */
 	emitRelayObservation(record: CustomMessage): void {
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
+		if (record.customType === "irc:relay") this.#host.observeRelay?.(record);
 	}
 
 	/** Persists queued IRC records that missed their step-boundary injection, idle wakes included. */

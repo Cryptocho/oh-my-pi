@@ -2,7 +2,11 @@
 // single-block render, mark only its last chunk in progress, and redact what it actually renders.
 import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { type AdvisorObfuscator, renderAdvisorDeltaChunks } from "../../src/advisor/delta-split";
+import {
+	ADVISOR_RENDER_OPTIONS,
+	type AdvisorObfuscator,
+	renderAdvisorDeltaChunks,
+} from "../../src/advisor/delta-split";
 import { formatSessionHistoryMarkdown } from "../../src/session/session-history-format";
 import { assistant, custom, toolCall, toolResult, user } from "../helpers/tcodingagen25";
 
@@ -40,6 +44,74 @@ describe("renderAdvisorDeltaChunks", () => {
 			includeThinking: true,
 		});
 		expect(chunkTexts(render(messages)).join("\n")).toBe(`### Session update\n\n${single}`);
+	});
+
+	it("keeps assignments, agent messages, IRC directions, and result bodies in both render paths", () => {
+		const messages: AgentMessage[] = [
+			toolCall("task-1", "task", {
+				context: "Shared context:\nAvoid changing the public API.",
+				wake: "all",
+				tasks: [
+					{
+						name: "api-review",
+						agent: "reviewer",
+						task: "Inspect the API.\nReport compatibility risks.",
+						solutionSpace: "Do not edit files.",
+						effort: "med",
+						tools: ["read"],
+						isolated: true,
+						wake: "each",
+					},
+				],
+			}),
+			toolResult("task-1", "task", "<task-result>completed\nAPI is stable.\nSECRETVALUE123</task-result>"),
+			toolCall("write-1", "write", {
+				path: "agent://Reviewer",
+				content: "Please verify the edge case.\nSECRETVALUE123",
+			}),
+			custom("irc:incoming", "model prompt wrapper", {
+				display: false,
+				attribution: "agent",
+				details: { from: "Reviewer", message: "I found the edge case.\nSECRETVALUE123" },
+			}),
+			custom("irc:relay", "display card", {
+				display: true,
+				attribution: "agent",
+				details: { from: "Reviewer", to: "Scout", body: "Please check this path.\nSECRETVALUE123" },
+			}),
+			custom("async-result", "<system-notice>Job completed.\nResult:\nSECRETVALUE123</system-notice>", {
+				display: true,
+				attribution: "agent",
+				details: { jobs: [{ jobId: "job-7", label: "background review" }] },
+			}),
+		];
+		const secrets = new Set<string>();
+		const single = formatSessionHistoryMarkdown(messages, {
+			...ADVISOR_RENDER_OPTIONS,
+			transformExpandedToolIO: text => redactSecret.obfuscate(text, secrets),
+		});
+		const chunks = render(messages, { obfuscator: redactSecret });
+		const split = chunkTexts(chunks).join("\n");
+		expect(split).toBe(`### Session update\n\n${single}`);
+		for (const text of [
+			'"context": "Shared context:\\nAvoid changing the public API."',
+			'"solutionSpace": "Do not edit files."',
+			'"isolated": true',
+			"Tool result:",
+			"API is stable.",
+			"Agent message to agent://Reviewer",
+			"Please verify the edge case.",
+			"[agent IRC] Reviewer → primary",
+			"I found the edge case.",
+			"[agent IRC relay] Reviewer → Scout",
+			"Please check this path.",
+			"[agent async-result delivery] background review",
+			"Job completed.",
+		]) {
+			expect(split).toContain(text);
+		}
+		expect(split).not.toContain("SECRETVALUE123");
+		expect(split).not.toContain("model prompt wrapper");
 	});
 
 	it("splits multi-message history and marks only the last chunk in progress", () => {

@@ -36,6 +36,7 @@ export interface AdvisorObfuscator {
 
 /** Render options shared by the advisor single-block and multi-message paths. */
 export const ADVISOR_RENDER_OPTIONS = {
+	audience: "advisor",
 	includeToolIntent: true,
 	watchedRoles: true,
 	expandPrimaryContext: true,

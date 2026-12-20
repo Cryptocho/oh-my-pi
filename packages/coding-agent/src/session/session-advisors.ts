@@ -439,6 +439,7 @@ interface AdvisorRuntimeDescriptor {
 /** What a rebuilt advisor inherits from the runtime it replaces (keyed by slug). */
 interface AdvisorCarry {
 	held: AdvisorHeldUpdates | undefined;
+	observedMessages: AgentMessage[];
 	eligibleUpdates: number;
 	reviewOwed: boolean;
 }
@@ -840,6 +841,15 @@ export class SessionAdvisors {
 			// `advisor.continueSeverity` may still request a continuation.
 			if (!terminalBoundary) this.#terminalUnwindActive = false;
 		}
+	}
+
+	/**
+	 * Capture a display-only IRC relay for the next scheduled advisor update.
+	 * Relays never create a review or enter the primary agent's transcript.
+	 */
+	observeIrcRelay(record: CustomMessage): void {
+		if (!this.#advisorEnabled || this.#host.isDisposed()) return;
+		for (const advisor of this.#advisors) advisor.runtime.observeMessage(record);
 	}
 
 	/** Rebuilds live advisors when role assignments alter their resolved runtime inputs. */
@@ -1389,6 +1399,7 @@ export class SessionAdvisors {
 		for (const advisor of this.#advisors) {
 			carried.set(advisor.slug, {
 				held: advisor.runtime.releaseHeld(),
+				observedMessages: advisor.runtime.releaseObservedMessages(),
 				eligibleUpdates: advisor.eligibleUpdates,
 				reviewOwed: advisor.reviewOwed,
 			});
@@ -1893,6 +1904,7 @@ export class SessionAdvisors {
 			const held = carried?.get(slug)?.held;
 			if (held) runtime.adoptHeld(held);
 			else if (seedToCurrent) runtime.seedTo(this.#host.agent.state.messages.length);
+			runtime.adoptObservedMessages(carried?.get(slug)?.observedMessages ?? []);
 			this.#advisorStatuses.set(slug, { name: advisorName, status: "running" });
 			this.#advisors.push(advisorRef);
 		}

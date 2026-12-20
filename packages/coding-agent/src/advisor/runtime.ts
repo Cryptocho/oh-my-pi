@@ -367,6 +367,8 @@ export class AdvisorRuntime {
 	 *  immediately: the primary agent NEVER parks on a failing advisor. */
 	#failing = false;
 	#latestMessages?: AgentMessage[];
+	/** Observer-only messages waiting for the next ordinary advisor update. */
+	#observedMessages: AgentMessage[] = [];
 	#waiters: CatchupWaiter[] = [];
 	/** Bumped by every external {@link reset}/{@link dispose}. A drain iteration
 	 *  captures it before its awaits; a mismatch on resume means a reset aborted
@@ -449,6 +451,8 @@ export class AdvisorRuntime {
 		const all = messages ?? this.host.snapshotMessages();
 		this.#latestMessages = all;
 		const wip = opts?.willContinue ?? false;
+		const observedMessages = this.#observedMessages;
+		this.#observedMessages = [];
 		let rendered: Omit<PendingDelta, "turns" | "overflowRecovery"> | null = null;
 		// #renderDelta advances the cursor/prefix/dedup state before formatting
 		// can throw; snapshot them so a formatter bug loses NOTHING — the next
@@ -461,7 +465,10 @@ export class AdvisorRuntime {
 		const prefixLengthBefore = prefixBefore.length;
 		const seenBefore = this.#seenContext;
 		try {
-			rendered = this.#renderDelta(all, wip);
+			rendered = this.#renderDelta(all, wip, observedMessages);
+			if (observedMessages.length > 0 && !rendered) {
+				this.#observedMessages = [...observedMessages, ...this.#observedMessages];
+			}
 		} catch (err) {
 			// A render bug must never propagate into the primary agent's
 			// turn-end callback: the advisor skips this delta and stops gating
@@ -470,6 +477,7 @@ export class AdvisorRuntime {
 			prefixBefore.length = prefixLengthBefore;
 			this.#deliveredPrefix = prefixBefore;
 			this.#seenContext = seenBefore;
+			this.#observedMessages = [...observedMessages, ...this.#observedMessages];
 			this.#failing = true;
 			this.#releaseFailureWaiters();
 			logger.warn("advisor delta render failed", { err: String(err) });
@@ -484,6 +492,25 @@ export class AdvisorRuntime {
 			return;
 		}
 		this.#dispatch(rendered ? { ...rendered, turns: 1 } : undefined);
+	}
+
+	/** Queue an observer-only message for the next ordinary review; it never moves the primary cursor. */
+	observeMessage(message: AgentMessage): void {
+		if (this.disposed || this.#quotaExhausted || this.#halted) return;
+		this.#observedMessages.push(message);
+	}
+
+	/** Detach observer messages waiting for a boundary so a replacement runtime can inherit them. */
+	releaseObservedMessages(): AgentMessage[] {
+		const messages = this.#observedMessages;
+		this.#observedMessages = [];
+		return messages;
+	}
+
+	/** Restore observer messages detached from a predecessor during runtime rebuild. */
+	adoptObservedMessages(messages: readonly AgentMessage[]): void {
+		if (this.disposed || this.#quotaExhausted || this.#halted || messages.length === 0) return;
+		this.#observedMessages = [...messages, ...this.#observedMessages];
 	}
 
 	/**
@@ -655,6 +682,7 @@ export class AdvisorRuntime {
 		this.#clearQuotaRecoveryWatcher();
 		this.#pending = [];
 		this.#held = [];
+		this.#observedMessages = [];
 		this.#backlog = 0;
 		this.#consecutiveFailures = 0;
 		this.#failureNotified = false;
@@ -697,6 +725,7 @@ export class AdvisorRuntime {
 		this.#deliveredPrefix = [];
 		this.#pending = [];
 		this.#held = [];
+		this.#observedMessages = [];
 		this.#consecutiveFailures = 0;
 		this.#clearAdvisorContextAtCurrentCursor();
 		if (clearBacklog) {
@@ -1064,7 +1093,11 @@ export class AdvisorRuntime {
 		return `${mdHead}\n\n---\n\n[in progress — more steps follow]`;
 	}
 
-	#renderDelta(messages?: AgentMessage[], wip = false): Omit<PendingDelta, "turns" | "overflowRecovery"> | null {
+	#renderDelta(
+		messages?: AgentMessage[],
+		wip = false,
+		observedMessages: readonly AgentMessage[] = [],
+	): Omit<PendingDelta, "turns" | "overflowRecovery"> | null {
 		const all = messages ?? this.#latestMessages ?? this.host.snapshotMessages();
 		let prefixChanged = all.length < this.#lastCount;
 		for (let i = 0; !prefixChanged && i < this.#lastCount; i++) {
@@ -1104,7 +1137,7 @@ export class AdvisorRuntime {
 			logger.debug("advisor context reset", { reason: "delivered-prefix-changed", lastCount: this.#lastCount });
 			this.#resetAdvisorContext(true, true);
 		}
-		const rawMessages = all.slice(this.#lastCount);
+		const rawMessages = [...all.slice(this.#lastCount), ...observedMessages];
 		for (let i = this.#lastCount; i < all.length; i++) {
 			const message = all[i];
 			if (message === undefined) continue;

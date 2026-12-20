@@ -111,6 +111,244 @@ describe("formatSessionHistoryMarkdown", () => {
 		expect(output).not.toContain("Available Tools");
 	});
 
+	it("shows agent coordination bodies only in advisor transcripts", () => {
+		const assignment = {
+			context: "Shared context:\nUse the existing parser.",
+			wake: "all",
+			tasks: [
+				{
+					name: "inspect-parser",
+					agent: "scout",
+					task: "Read parser.ts and report the edge cases.",
+					solutionSpace: "Do not edit files.",
+					effort: "med",
+					outputSchema: { type: "object", properties: { findings: { type: "string" } } },
+					schemaMode: "strict",
+					tools: ["read", "grep"],
+					model: "test-model",
+					isolated: true,
+					wake: "each",
+				},
+				{ name: "follow-up", agent: "task", steps: ["Check the tests.", "Report failures."] },
+			],
+		};
+		const taskMessages = [
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "task-1", name: "task", arguments: assignment }],
+				timestamp: 1,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "task-1",
+				toolName: "task",
+				content: [
+					{ type: "text", text: "<task-result>completed\nAgent output:\nParser handles CRLF.</task-result>" },
+				],
+				isError: false,
+				details: { meta: { truncation: true } },
+				timestamp: 2,
+			},
+		];
+		const writeMessages = [
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "write-1",
+						name: "write",
+						arguments: {
+							path: "agent://Reviewer",
+							content: "Please review the parser.\nCheck the error boundary.",
+						},
+					},
+				],
+				timestamp: 3,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "write-1",
+				toolName: "write",
+				content: [{ type: "text", text: "Message delivered." }],
+				timestamp: 4,
+			},
+		];
+		const ordinaryWriteMessages = [
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "write-2",
+						name: "write",
+						arguments: { path: "src/ordinary.txt", content: "ordinary file body remains summarized" },
+					},
+				],
+				timestamp: 4,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "write-2",
+				toolName: "write",
+				content: [{ type: "text", text: "File written." }],
+				timestamp: 5,
+			},
+		];
+		const coordinationMessages = [
+			{
+				role: "custom",
+				customType: "irc:incoming",
+				content: "prompt wrapper must not be treated as message body",
+				display: false,
+				details: { from: "Reviewer", message: "I found a parser issue.\nThe quoted input is malformed." },
+				attribution: "agent",
+				timestamp: 5,
+			},
+			{
+				role: "custom",
+				customType: "irc:relay",
+				content: "[IRC relay card]",
+				details: { from: "Reviewer", to: "Scout", body: "Please check line 42.\nThe parser state resets there." },
+				attribution: "agent",
+				timestamp: 6,
+			},
+			{
+				role: "custom",
+				customType: "async-result",
+				content: "<system-notice>Background job completed.\nResult:\nFound two edge cases.</system-notice>",
+				details: { jobs: [{ jobId: "job-7", label: "parser audit" }] },
+				attribution: "agent",
+				timestamp: 7,
+			},
+		];
+
+		const advisor = formatSessionHistoryMarkdown(
+			[...taskMessages, ...writeMessages, ...ordinaryWriteMessages, ...coordinationMessages],
+			{
+				audience: "advisor",
+				expandToolIO: true,
+				watchedRoles: true,
+			},
+		);
+		for (const text of [
+			'"context": "Shared context:\\nUse the existing parser."',
+			'"solutionSpace": "Do not edit files."',
+			'"outputSchema":',
+			'"schemaMode": "strict"',
+			'"tools": [',
+			'"isolated": true',
+			'"steps": [',
+			"Tool result (the tool itself truncated its output):",
+			"Parser handles CRLF.",
+			"Agent message to agent://Reviewer",
+			"Please review the parser.",
+			"Check the error boundary.",
+			"[agent IRC] Reviewer → primary",
+			"I found a parser issue.",
+			"The quoted input is malformed.",
+			"[agent IRC relay] Reviewer → Scout",
+			"Please check line 42.",
+			"The parser state resets there.",
+			"[agent async-result delivery] parser audit",
+			"Found two edge cases.",
+		]) {
+			expect(advisor).toContain(text);
+		}
+		expect(advisor).toContain("→ write(src/ordinary.txt) ⇒ ok · 1 line");
+		expect(advisor).not.toContain("ordinary file body remains summarized");
+		expect(advisor).not.toContain("prompt wrapper must not be treated as message body");
+
+		const humanHistory = formatSessionHistoryMarkdown(
+			[...writeMessages, ...ordinaryWriteMessages, ...coordinationMessages],
+			{ audience: "human" },
+		);
+		expect(humanHistory).not.toContain("[irc] Reviewer → me");
+		expect(humanHistory).not.toContain("Check the error boundary.");
+		expect(humanHistory).not.toContain("[agent IRC relay]");
+		expect(humanHistory).not.toContain("Found two edge cases.");
+		expect(humanHistory).not.toContain("Agent message to agent://Reviewer");
+	});
+
+	it("redacts task string values before JSON escaping and keeps their preview out of the tool head", () => {
+		const secret = 'PRIVATE\n"quoted" task text';
+		const output = formatSessionHistoryMarkdown(
+			[
+				{
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							id: "task-redact",
+							name: "task",
+							arguments: {
+								context: `Review this request: ${secret}`,
+								tasks: [{ agent: "reviewer", task: `Investigate ${secret}` }],
+							},
+						},
+					],
+				},
+			],
+			{
+				audience: "advisor",
+				expandToolIO: true,
+				transformExpandedToolIO: text => text.replaceAll(secret, "[REDACTED]"),
+			},
+		);
+		expect(output).toContain("→ task(assignment) ⇒ pending");
+		expect(output).toContain("[REDACTED]");
+		expect(output).not.toContain(secret);
+		expect(output).not.toContain('PRIVATE\\n\\"quoted\\"');
+	});
+
+	it("keeps async-result labels redacted and within the existing one-line cap", () => {
+		const secret = "ASYNC_PRIVATE_LABEL";
+		const label = `${secret} ${"label ".repeat(40)}`;
+		const output = formatSessionHistoryMarkdown(
+			[
+				{
+					role: "custom",
+					customType: "async-result",
+					content: "<system-notice>Job completed.\nOutput captured.</system-notice>",
+					display: true,
+					details: { jobs: [{ jobId: "job-8", label }] },
+					attribution: "agent",
+				},
+			],
+			{
+				audience: "advisor",
+				transformExpandedToolIO: text => text.replaceAll(secret, "[REDACTED]"),
+			},
+		);
+		expect(output).not.toContain(secret);
+		expect(output).toContain("[agent async-result delivery] [REDACTED]");
+		expect(output).toContain("Job completed.");
+		expect(output.split("\n", 1)[0]?.length).toBeLessThan(160);
+	});
+
+	it("redacts advisor coordination bodies before applying the existing output cap", () => {
+		const secret = "PRIVATE_AGENT_MESSAGE_123";
+		const body = `${"safe\n".repeat(1_900)}${secret}${"tail\n".repeat(200)}`;
+		const output = formatSessionHistoryMarkdown(
+			[
+				{
+					role: "custom",
+					customType: "irc:relay",
+					content: "untrusted display content",
+					details: { from: "Reviewer", to: "Scout", body },
+					attribution: "agent",
+				},
+			],
+			{
+				audience: "advisor",
+				transformExpandedToolIO: text => text.replaceAll(secret, "[REDACTED]"),
+			},
+		);
+		expect(output).not.toContain(secret);
+		expect(output).toContain("truncated here");
+		expect(output).toContain("[…");
+	});
+
 	it("prefixes an H1 title and renders watched roles as bold labels instead of headers", () => {
 		expect(formatSessionHistoryMarkdown(messages, { title: "Spawnling (idle)" })).toStartWith("# Spawnling (idle)\n");
 		const watched = formatSessionHistoryMarkdown(messages, { watchedRoles: true });
