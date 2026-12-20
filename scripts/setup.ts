@@ -1,12 +1,17 @@
 #!/usr/bin/env bun
 /**
- * `bun setup` entrypoint. Chains the four setup steps (install → native
- * addon build → coding-agent link → omp link). The native host build uses
- * the local Cargo/N-API backend by default; set
- * `OMP_NATIVE_BUILD_BACKEND=bazel` to opt into bazel. Flags after `--` are
- * appended to the native build invocation.
+ * `bun setup` entrypoint. Chains the setup steps (install → native addon
+ * build → omp link). The native host build uses the local Cargo/N-API
+ * backend by default; set `OMP_NATIVE_BUILD_BACKEND=bazel` to opt into bazel.
+ * Flags after `--` are appended to the native build invocation.
  *
- * On Windows the final `link omp` step runs natively in this file instead of
+ * `omp` is linked straight to the source wrapper (`scripts/link-omp.sh`); we
+ * intentionally skip `bun --cwd=packages/coding-agent link`, which both leaves
+ * a second global package and fails with EEXIST once the wrapper owns
+ * `$BUN_INSTALL/bin/omp`. The wrapper runs this checkout directly, so no
+ * global package is needed and repeated setup stays idempotent.
+ *
+ * On Windows the `link omp` step runs natively in this file instead of
  * spawning `sh` (issue #12483): same target check, same global-bin lookup
  * order, symlink with copy fallback.
  */
@@ -83,7 +88,6 @@ function linkOmpWindows(repoRoot: string): number {
 const steps: Step[] = [
 	{ label: "bun install", cmd: ["bun", "install"] },
 	{ label: "build:native", cmd: ["bun", "run", "build:native", ...passthrough] },
-	{ label: "coding-agent link", cmd: ["bun", "--cwd=packages/coding-agent", "link"] },
 	{ label: "link omp", cmd: ["sh", "scripts/link-omp.sh"] },
 ];
 

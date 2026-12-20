@@ -27,5 +27,9 @@ if [ -z "$global_bin" ]; then
 fi
 
 mkdir -p "$global_bin"
-ln -sfn "$target" "$global_bin/omp"
+# Remove any existing launcher first: `ln -sfn` is not portable across every
+# existing destination type, and replacing a previous wrapper/global shim must
+# stay idempotent on repeated setup runs.
+rm -f "$global_bin/omp"
+ln -s "$target" "$global_bin/omp"
 echo "link-omp: linked $global_bin/omp -> $target"
