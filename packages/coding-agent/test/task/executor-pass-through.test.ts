@@ -255,7 +255,7 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		expect((await resolve(sonnet(), "", { thinkingLevel: ThinkingLevel.Low }))[0]).toBe(ThinkingLevel.Low);
 	});
 
-	it("keeps an explicit task-role effort independent of the parent's medium default", async () => {
+	it("keeps an explicit task-role effort above the default role's medium suffix", async () => {
 		const parent = bundledModel("openai-codex", "gpt-6.3-astra");
 		const child = bundledModel("openai-codex", "gpt-6-luna");
 		const settings = Settings.isolated({

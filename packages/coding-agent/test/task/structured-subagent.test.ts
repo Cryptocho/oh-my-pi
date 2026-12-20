@@ -1010,4 +1010,54 @@ describe("session upstream routing inheritance", () => {
 			await parentSession.dispose();
 		}
 	});
+
+	it("keeps an explicit task-role effort independent of a medium parent session", async () => {
+		using dir = TempDir.createSync("omp-subagent-effort-");
+		const authStorage = await AuthStorage.create(dir.join("auth.db"));
+		authStorage.keys.setRuntime("openai-codex", "test-key");
+		const parentModel = getBundledModel("openai-codex", "gpt-6.3-astra")!;
+		const settings = Settings.isolated({
+			defaultThinkingLevel: "auto",
+			"task.enableEffort": false,
+			"task.isolation.enabled": false,
+			modelRoles: {
+				default: "openai-codex/gpt-6.3-astra:medium",
+				task: "openai-codex/gpt-6-luna:xhigh",
+			},
+		});
+		const { session: parentSession } = await sdkModule.createAgentSession({
+			cwd: dir.path(),
+			authStorage,
+			settings,
+			sessionManager: SessionManager.inMemory(dir.path()),
+			model: parentModel,
+			thinkingLevel: Effort.Medium,
+			enableMCP: false,
+			enableLsp: false,
+			hasUI: false,
+		});
+
+		try {
+			expect(parentSession.thinkingLevel).toBe(Effort.Medium);
+			const dispatched = captureDispatch({ agent: "task" });
+			const taskResult = await parentSession.getToolByName("task")!.execute("call-1", {
+				i: "run worker",
+				context: "test",
+				tasks: [{ name: "Worker", solutionSpace: "single", steps: ["do work"] }],
+			});
+			expect(taskResult.isError).toBeFalsy();
+			const manager = parentSession.asyncJobManager;
+			const job = manager?.getJob("Worker");
+			if (!manager || !job) throw new Error("Worker was not scheduled");
+			manager.acknowledgeDeliveries([job.id]);
+			await job.promise;
+			expect(job.status, job.errorText).toBe("completed");
+			expect(dispatched).toHaveLength(1);
+			expect(dispatched[0]?.modelOverride).toEqual(["openai-codex/gpt-6-luna:xhigh"]);
+			expect(dispatched[0]).not.toHaveProperty("parentThinkingLevel");
+			expect(dispatched[0]?.thinkingLevelCeiling).toBeUndefined();
+		} finally {
+			await parentSession.dispose();
+		}
+	});
 });
