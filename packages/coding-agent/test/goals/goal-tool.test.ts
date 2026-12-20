@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
 import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { GoalTool, type GoalToolInput } from "@oh-my-pi/pi-coding-agent/goals/tools/goal-tool";
@@ -38,7 +39,11 @@ function createToolHarness(initialState?: GoalModeState) {
 		sendHiddenMessage: async () => {},
 		now: () => 0,
 	});
-	const tool = new GoalTool({ getGoalRuntime: () => runtime, getGoalModeState: getState } as ToolSession);
+	const tool = new GoalTool({
+		settings: Settings.isolated(),
+		getGoalRuntime: () => runtime,
+		getGoalModeState: getState,
+	} as ToolSession);
 	return { tool, runtime, getState };
 }
 
@@ -54,6 +59,68 @@ describe("GoalTool", () => {
 			completionBudgetReport: null,
 		});
 		expect(h.getState()).toMatchObject({ enabled: true, goal: { objective: "Create route" } });
+	});
+
+	it("updates an active goal in place while preserving identity and accumulated usage", async () => {
+		const h = createToolHarness(
+			goalState({ objective: "Old objective", tokenBudget: 100, tokensUsed: 20, timeUsedSeconds: 5, createdAt: 10 }),
+		);
+		const updated = await h.tool.execute("call", { op: "update", objective: "  New objective  " });
+
+		expect(updated.details).toMatchObject({
+			op: "update",
+			goal: {
+				id: "goal-1",
+				objective: "New objective",
+				status: "active",
+				tokenBudget: 100,
+				tokensUsed: 20,
+				timeUsedSeconds: 5,
+				createdAt: 10,
+			},
+		});
+		expect(h.getState()?.enabled).toBe(true);
+	});
+
+	it("updates a paused goal without resuming it or clearing its budget", async () => {
+		const h = createToolHarness(
+			goalState(
+				{ objective: "Old objective", status: "paused", tokenBudget: 100, tokensUsed: 20, timeUsedSeconds: 5 },
+				false,
+			),
+		);
+		const updated = await h.tool.execute("call", { op: "update", objective: "New objective", token_budget: 200 });
+
+		expect(updated.details).toMatchObject({
+			op: "update",
+			goal: {
+				id: "goal-1",
+				objective: "New objective",
+				status: "paused",
+				tokenBudget: 200,
+				tokensUsed: 20,
+				timeUsedSeconds: 5,
+			},
+		});
+		expect(h.getState()).toMatchObject({ enabled: false, goal: { status: "paused" } });
+		expect(h.runtime.buildContinuationPrompt()).toBeUndefined();
+	});
+
+	it.each(["plan", "vibe", "precise"] as const)("refuses to create a goal while %s mode is active", async mode => {
+		const h = createToolHarness();
+		const tool = new GoalTool({
+			settings: Settings.isolated(),
+			getGoalRuntime: () => h.runtime,
+			getGoalModeState: h.getState,
+			getPlanModeState: () => (mode === "plan" ? { enabled: true, planFilePath: "PLAN.md" } : undefined),
+			getVibeModeState: () => (mode === "vibe" ? { enabled: true } : undefined),
+			getPreciseModeState: () => (mode === "precise" ? { enabled: true } : undefined),
+		} as ToolSession);
+
+		await expect(tool.execute("call", { op: "create", objective: "Conflicting goal" })).rejects.toThrow(
+			`Exit ${mode} mode before changing a goal.`,
+		);
+		expect(h.getState()).toBeUndefined();
 	});
 
 	it("completes with the budget report and flips state to exiting with enabled cleared (fix #1)", async () => {
@@ -84,6 +151,12 @@ describe("GoalTool", () => {
 			goalState({ objective: "Existing" }),
 			{ op: "create", objective: "New goal", token_budget: 10 },
 			"cannot create a new goal because this session already has a goal",
+		],
+		[
+			"update after a goal completed",
+			{ ...goalState({ status: "complete" }, false), mode: "exiting", reason: "completed" },
+			{ op: "update", objective: "New goal" },
+			"cannot update goal because no active or paused goal exists",
 		],
 		["complete with no goal", undefined, { op: "complete" }, "cannot complete goal because no goal is active"],
 		[
@@ -151,7 +224,7 @@ describe("GoalTool", () => {
 
 	it("auto-approves every op in write mode; always-ask prompts only for goal changes (#14368)", () => {
 		const tool = new GoalTool({} as ToolSession);
-		for (const op of ["get", "create", "complete", "pause", "resume", "drop"]) {
+		for (const op of ["get", "create", "update", "complete", "pause", "resume", "drop"]) {
 			expect(resolveApproval(tool, { op }, "write").policy).toBe("allow");
 			expect(resolveApproval(tool, { op }, "always-ask").policy).toBe(op === "get" ? "allow" : "prompt");
 		}

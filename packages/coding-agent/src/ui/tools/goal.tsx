@@ -39,7 +39,7 @@ export interface GoalDetails {
 export type GoalTerm = {
 	readonly look: "goal";
 	readonly result?: boolean;
-	/** `set`, `check`, `complete`. */
+	/** `set`, `update`, `check`, `complete`. */
 	readonly op: string;
 	readonly objective?: string;
 	/** `budget 50K`. */
@@ -55,6 +55,7 @@ export type GoalTerm = {
 
 const OP_LABELS: Readonly<Record<string, string>> = {
 	create: "set",
+	update: "update",
 	get: "check",
 };
 const STATUS_STYLE: Readonly<Record<string, string>> = {

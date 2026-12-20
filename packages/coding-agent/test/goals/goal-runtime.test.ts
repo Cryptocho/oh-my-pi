@@ -238,7 +238,32 @@ describe("goal runtime", () => {
 		});
 	});
 
-	it("replaces an active goal with a fresh active goal", async () => {
+	it("updates an active goal in place after accounting the current turn", async () => {
+		const h = createHarness(
+			goalState({ objective: "Existing", tokenBudget: 100, tokensUsed: 2, timeUsedSeconds: 3, createdAt: 4 }),
+		);
+		h.runtime.onTurnStart("turn-1", usage());
+		h.advance(1_000);
+		h.setUsage({ input: 12 });
+
+		const next = await h.runtime.updateGoal({ objective: "Second", tokenBudget: 25 });
+
+		expect(next).toMatchObject({
+			enabled: true,
+			goal: {
+				id: "goal-1",
+				objective: "Second",
+				status: "active",
+				tokenBudget: 25,
+				tokensUsed: 14,
+				timeUsedSeconds: 4,
+				createdAt: 4,
+			},
+		});
+		expect(h.persists.at(-1)?.state?.goal.objective).toBe("Second");
+	});
+
+	it("keeps /goal set replacement behavior separate from Main tool updates", async () => {
 		const h = createHarness(goalState({ objective: "Existing", tokenBudget: 100 }));
 		h.runtime.onTurnStart("turn-1", usage());
 		h.advance(1_000);
@@ -251,6 +276,47 @@ describe("goal runtime", () => {
 			goal: { objective: "Second", status: "active", tokenBudget: 25, tokensUsed: 0, timeUsedSeconds: 0 },
 		});
 		expect(next.goal.id).not.toBe("goal-1");
-		expect(h.persists.at(-1)?.state?.goal.objective).toBe("Second");
+	});
+
+	it("updates a paused goal in place without changing its paused status or accounting", async () => {
+		const h = createHarness(
+			goalState(
+				{
+					objective: "Existing",
+					status: "paused",
+					tokenBudget: 100,
+					tokensUsed: 20,
+					timeUsedSeconds: 5,
+					createdAt: 4,
+				},
+				false,
+			),
+		);
+
+		const next = await h.runtime.updateGoal({ objective: "Second", tokenBudget: 25 });
+
+		expect(next).toMatchObject({
+			enabled: false,
+			goal: {
+				id: "goal-1",
+				objective: "Second",
+				status: "paused",
+				tokenBudget: 25,
+				tokensUsed: 20,
+				timeUsedSeconds: 5,
+				createdAt: 4,
+			},
+		});
+		expect(h.runtime.buildContinuationPrompt()).toBeUndefined();
+		expect(h.persists.at(-1)?.mode).toBe("goal_paused");
+	});
+
+	it("marks an edited active goal budget-limited when its preserved usage exceeds the new budget", async () => {
+		const h = createHarness(goalState({ tokenBudget: 100, tokensUsed: 30 }));
+
+		const next = await h.runtime.updateGoal({ objective: "Second", tokenBudget: 20 });
+
+		expect(next.goal).toMatchObject({ status: "budget-limited", tokenBudget: 20, tokensUsed: 30 });
+		expect(h.hiddenMessages.map(message => message.customType)).toEqual(["goal-budget-limit"]);
 	});
 });

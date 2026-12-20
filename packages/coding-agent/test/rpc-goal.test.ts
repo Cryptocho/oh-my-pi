@@ -139,10 +139,12 @@ describe("RPC goal command", () => {
 		expect((await rpc.branch(entry.entryId)).cancelled).toBe(false);
 	}
 
-	test("get is a read without a model call; create activates the goal tool without prompting", async () => {
+	test("get is a read; the goal tool is present before create and create does not prompt", async () => {
 		const rpc = await start({ continuation: false });
 		expect(await rpc.goal("get")).toEqual({ goal: null, state: null });
-		expect((await rpc.getState()).goal).toBeNull();
+		const before = await rpc.getState();
+		expect(before.goal).toBeNull();
+		expect(toolsOf(before)).toContain("goal");
 
 		const created = await rpc.goal("create", { objective: "  ship it  ", tokenBudget: 5000 });
 		expect(created.goal).toMatchObject({ objective: "ship it", status: "active", tokenBudget: 5000 });
@@ -191,7 +193,7 @@ describe("RPC goal command", () => {
 		expect(await rejectionOf(rpc.goal("resume"))).toMatchObject(refused);
 
 		const toolsBefore = toolsOf(await rpc.getState());
-		expect(toolsBefore).not.toContain("goal");
+		expect(toolsBefore).toContain("goal");
 		await rpc.goal("create", { objective: "first" });
 		expect(await rejectionOf(rpc.goal("create", { objective: "second" }))).toMatchObject(refused);
 
@@ -222,7 +224,7 @@ describe("RPC goal command", () => {
 		const state = await rpc.getState();
 		expect(state.goal).toBeNull();
 		expect(state.isSettled).toBe(true);
-		expect(toolsOf(state)).not.toContain("goal");
+		expect(toolsOf(state)).toContain("goal");
 		// One continuation after create, and a second after that turn yielded unfinished.
 		expect(await continuationCount(rpc)).toBe(2);
 		// The goal tool, not a text prompt, completed it.
@@ -389,7 +391,7 @@ describe("RPC goal command", () => {
 		await rpc.promptAndWait("/goaltest-new-session");
 		const fresh = await rpc.getState();
 		expect(fresh.goal).toBeNull();
-		expect(toolsOf(fresh)).not.toContain("goal");
+		expect(toolsOf(fresh)).toContain("goal");
 	}, 30_000);
 
 	test("branching within the process keeps an active goal active", async () => {

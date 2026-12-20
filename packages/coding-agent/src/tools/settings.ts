@@ -7,6 +7,7 @@ import { cfgEditMode } from "../edit/settings";
 import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
 import { cfgEvalJs, cfgEvalPy } from "../eval/settings";
 import { cfgLspEnabled } from "../lsp/settings";
+import { cfgGoalEnabled } from "../goals/settings";
 import toolInterceptorQuestionsFile from "../prompts/judge/tool-interceptor.json" with { type: "json" };
 import { cfgTaskMaxRecursionDepth } from "../task/settings";
 
@@ -1580,6 +1581,7 @@ export const cfgBuiltinToolGates = combine({
 /** Settings that add or remove the built-in tools they gate (`AgentSession.reconcileBuiltinTools`). */
 export const cfgSessionToolGates = combine({
 	builtins: cfgBuiltinToolGates,
+	goal: cfgGoalEnabled,
 	generateImage: cfgGenerateImageEnabled,
 	speechgen: cfgSpeechgenEnabled,
 	toolCommands: cfgToolsCommands,

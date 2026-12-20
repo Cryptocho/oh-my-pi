@@ -60,6 +60,7 @@ describe("goal tool activation while the prompt cache is warm", () => {
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			sessionManager: SessionManager.inMemory(),
 			disableExtensionDiscovery: true,
+			toolNames: ["read"],
 			skills: [],
 			contextFiles: [],
 		}));

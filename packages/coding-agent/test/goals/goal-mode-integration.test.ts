@@ -122,6 +122,50 @@ describe("InteractiveMode goal mode integration", () => {
 		return mode.handleGoalModeCommand("Ship the release");
 	}
 
+	it("restores a persisted goal with accounting intact and leaves the tool available for edits", async () => {
+		session.sessionManager.appendModeChange("goal", {
+			goal: {
+				id: "restored-goal",
+				objective: "Resume the release",
+				status: "active",
+				tokenBudget: 50,
+				tokensUsed: 12,
+				timeUsedSeconds: 3,
+				createdAt: 1,
+				updatedAt: 2,
+			},
+		});
+		await initMode();
+
+		expect(session.getGoalModeState()).toMatchObject({
+			enabled: false,
+			goal: { id: "restored-goal", status: "paused", tokensUsed: 12, timeUsedSeconds: 3 },
+		});
+		expect(session.getEnabledToolNames()).toContain("goal");
+
+		const goalTool = (await createTools(toolSession, session.getActiveToolNames())).find(
+			tool => tool.name === "goal",
+		);
+		if (!goalTool) throw new Error("Restored goal tool should remain active");
+		const updated = await goalTool.execute("restored-goal-update", {
+			op: "update",
+			objective: "Continue the release",
+		});
+
+		expect(updated.details).toMatchObject({
+			goal: {
+				id: "restored-goal",
+				objective: "Continue the release",
+				status: "paused",
+				tokenBudget: 50,
+				tokensUsed: 12,
+				timeUsedSeconds: 3,
+				createdAt: 1,
+			},
+		});
+		expect(session.getEnabledToolNames()).toContain("goal");
+	});
+
 	/** Pause via the bare /goal menu; returns the selector spy for chaining further choices. */
 	async function pauseGoal() {
 		const selector = vi.spyOn(mode, "showHookSelector").mockResolvedValueOnce("Pause");
@@ -669,9 +713,9 @@ describe("InteractiveMode goal mode integration", () => {
 
 		expect(result.details?.completionBudgetReport).toBe(report);
 		expect(JSON.stringify(result.content)).toContain(report);
-		// Fix #1: completion clears `enabled` so mid-turn createTools refreshes stop advertising `goal`.
+		// Completion keeps the tool through the current turn so the next goal can be created immediately.
 		expect(session.getGoalModeState()).toMatchObject({ mode: "exiting", enabled: false });
-		expect(await toolNames()).not.toContain("goal");
+		expect(await toolNames()).toContain("goal");
 
 		// getUserInput finishes the pending goal exit before arming onInputCallback.
 		const nextTurn = mode.getUserInput();
@@ -793,9 +837,9 @@ describe("InteractiveMode goal mode integration", () => {
 		}
 
 		it("kicks off the interview as a hidden developer prompt and exposes the goal tool", async () => {
-			// Explicitly activatable without an active goal, but never in the default set.
+			// Guided mode can add goal for a user-requested interview without widening the base explicit list.
 			expect((await createTools(toolSession, ["read", "goal"])).map(tool => tool.name)).toContain("goal");
-			expect((await createTools(toolSession)).map(tool => tool.name)).not.toContain("goal");
+			expect((await createTools(toolSession, ["read"])).map(tool => tool.name)).not.toContain("goal");
 			const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
 			const images = [image()];
 

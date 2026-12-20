@@ -249,7 +249,7 @@ interface SessionToolsOptions {
 	presentationPinnedToolNames?: ReadonlySet<string>;
 	/** MCP tool names whose current registry entries came from the manager snapshot. */
 	mcpManagerToolNames?: Iterable<string>;
-	/** Registers the hidden `goal` tool when goal mode is enabled at runtime. */
+	/** Registers the goal tool when a live root-session tool selection needs it. */
 	ensureGoalRegistered?: () => Promise<boolean>;
 	/**
 	 * Re-resolves settings-gated tools against live settings, mutating the shared

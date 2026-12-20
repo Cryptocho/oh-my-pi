@@ -16,10 +16,11 @@ import type { ToolSession } from "../../tools";
 import { ToolError } from "../../tools/tool-errors";
 
 import { completionBudgetReport, remainingTokens } from "../runtime";
+import { cfgGoalEnabled } from "../settings";
 import type { Goal, GoalToolDetails } from "../../tools/details/goal";
 
 const goalSchema = type({
-	op: type("'create' | 'get' | 'complete' | 'pause' | 'resume' | 'drop'").describe("goal operation"),
+	op: type("'create' | 'update' | 'get' | 'complete' | 'pause' | 'resume' | 'drop'").describe("goal operation"),
 	"objective?": type("string").describe("goal objective"),
 	"token_budget?": type("number.integer").describe("token budget"),
 });
@@ -47,10 +48,13 @@ export function buildGoalToolResponse(
 	};
 }
 
-function validateCreateParams(params: GoalToolInput): { objective: string; tokenBudget?: number } {
+function validateObjectiveParams(
+	params: GoalToolInput,
+	op: "create" | "update",
+): { objective: string; tokenBudget?: number } {
 	const objective = params.objective?.trim();
 	if (!objective) {
-		throw new ToolError("objective is required when op=create");
+		throw new ToolError(`objective is required when op=${op}`);
 	}
 	const tokenBudget = params.token_budget;
 	if (tokenBudget !== undefined && (!Number.isInteger(tokenBudget) || tokenBudget <= 0)) {
@@ -84,13 +88,26 @@ export class GoalTool implements AgentTool<typeof goalSchema, GoalToolDetails> {
 	): Promise<AgentToolResult<GoalToolDetails>> {
 		const runtime = this.#session.getGoalRuntime?.();
 		if (!runtime) {
-			throw new ToolError("Goal mode is not active.");
+			throw new ToolError("Goal runtime is unavailable for this session.");
+		}
+		if (!cfgGoalEnabled.get(this.#session.settings)) {
+			throw new ToolError("Goal mode is disabled (goal.enabled).");
+		}
+		if (params.op !== "get") {
+			let conflictingMode: string | undefined;
+			if (this.#session.getPlanModeState?.()?.enabled) conflictingMode = "plan";
+			else if (this.#session.getVibeModeState?.()?.enabled) conflictingMode = "vibe";
+			else if (this.#session.getPreciseModeState?.()?.enabled) conflictingMode = "precise";
+			if (conflictingMode) throw new ToolError(`Exit ${conflictingMode} mode before changing a goal.`);
 		}
 
 		let response: GoalToolResponse;
 		if (params.op === "create") {
-			const created = await runtime.createGoal(validateCreateParams(params));
+			const created = await runtime.createGoal(validateObjectiveParams(params, "create"));
 			response = buildGoalToolResponse(created.goal);
+		} else if (params.op === "update") {
+			const updated = await runtime.updateGoal(validateObjectiveParams(params, "update"));
+			response = buildGoalToolResponse(updated.goal);
 		} else if (params.op === "get") {
 			const state = this.#session.getGoalModeState?.();
 			response = buildGoalToolResponse(state?.goal ?? null);

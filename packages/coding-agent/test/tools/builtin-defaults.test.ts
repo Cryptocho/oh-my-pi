@@ -12,3 +12,23 @@ test("matches the tools a top-level session allows under default settings", asyn
 	const declared = Object.fromEntries(settled.map(name => [name, BUILTIN_TOOL_HELP[name].defaultState]));
 	expect(actual).toEqual(declared);
 });
+
+test("makes the goal tool available to the top-level default without widening explicit or child lists", async () => {
+	const defaults = await resolveBuiltinToolPlan(toolSession({ hasUI: true }));
+	expect(defaults.names).toContain("goal");
+
+	const explicit = await resolveBuiltinToolPlan(toolSession({ hasUI: true }), ["read"]);
+	expect(explicit.names).not.toContain("goal");
+
+	const child = await resolveBuiltinToolPlan(toolSession({ hasUI: true, restrictToolNames: true }), ["read", "goal"]);
+	expect(child.names).not.toContain("goal");
+
+	const unrestrictedChild = await resolveBuiltinToolPlan(toolSession({ hasUI: true, taskDepth: 1 }), ["read", "goal"]);
+	expect(unrestrictedChild.names).not.toContain("goal");
+
+	const prefixOnlyChild = await resolveBuiltinToolPlan(toolSession({ hasUI: true, isSubagentSession: true }), [
+		"read",
+		"goal",
+	]);
+	expect(prefixOnlyChild.names).not.toContain("goal");
+});

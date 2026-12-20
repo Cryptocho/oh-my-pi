@@ -408,6 +408,40 @@ export class GoalRuntime {
 		});
 	}
 
+	async updateGoal(input: { objective: string; tokenBudget?: number }): Promise<GoalModeState> {
+		const objective = input.objective.trim();
+		if (!objective) throw new Error("objective is required when op=update");
+		validateTokenBudget(input.tokenBudget);
+		return await this.#withAccounting(async () => {
+			await this.#flushUsageLocked("suppressed");
+			const state = this.#getStateClone();
+			if (!state?.goal || (!isAccountingStatus(state.goal) && state.goal.status !== "paused")) {
+				throw new Error("cannot update goal because no active or paused goal exists");
+			}
+			const wasPaused = state.goal.status === "paused";
+			const previousStatus = state.goal.status;
+			state.goal.objective = objective;
+			if (input.tokenBudget !== undefined) state.goal.tokenBudget = input.tokenBudget;
+			state.goal.updatedAt = this.#now();
+			let shouldSteer = false;
+			if (!wasPaused) {
+				if (isBudgetExhausted(state.goal)) {
+					shouldSteer = true;
+					state.goal.status = "budget-limited";
+				} else if (previousStatus === "budget-limited") {
+					state.goal.status = "active";
+					state.enabled = true;
+				}
+			}
+			this.#budgetReportedFor = undefined;
+			if (state.enabled && isAccountingStatus(state.goal)) this.#markActiveAccounting(state.goal);
+			else this.#clearActiveAccounting();
+			await this.#commitState(state, { persist: state.enabled ? "goal" : "goal_paused" });
+			if (shouldSteer) await this.#sendBudgetLimitSteer(state.goal);
+			return state;
+		});
+	}
+
 	async replaceGoal(input: { objective: string; tokenBudget?: number }): Promise<GoalModeState> {
 		const objective = input.objective.trim();
 		if (!objective) throw new Error("objective is required when op=replace");
