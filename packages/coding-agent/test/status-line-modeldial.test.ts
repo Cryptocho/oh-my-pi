@@ -6,12 +6,13 @@ import {
 	getModelDialCurrentWindowRates,
 	modelDialCurrentWindowRate,
 	modelDialProductForSubscription,
+	MODELDIAL_RATE_MAX_AGE_MS,
 	MODELDIAL_REFRESH_MS,
 } from "@oh-my-pi/pi-coding-agent/modes/interactive/status-modeldial";
 import type { StatusLineSettings } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/types";
 import type { StatusFacts } from "@oh-my-pi/pi-coding-agent/ui/status/facts";
 import { effectiveStatusSettings, segmentView } from "@oh-my-pi/pi-coding-agent/ui/status/segments";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentCacheDir, getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { FG_DEFAULT, fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -20,6 +21,7 @@ import { asGlobalFetch } from "./helpers/fetch-mock";
 import {
 	disposeStatusLines,
 	flushStatus,
+	lineText,
 	statusFacts,
 	statusLine,
 	statusRows,
@@ -90,6 +92,26 @@ function summary(rate: number, status = "normal", stale = false): object {
 			},
 		},
 	};
+}
+
+function product(rate: number, status = "normal") {
+	return {
+		currentWindow: {
+			status,
+			insufficientReason: status === "insufficient" ? "not enough samples" : null,
+			rate,
+		},
+	};
+}
+
+function summaryFor(products: Record<string, unknown>, stale = false): object {
+	return { fingerprintSignal: { stale, products } };
+}
+
+async function writeSharedCache(value: object): Promise<void> {
+	const filePath = path.join(getAgentCacheDir(), "modeldial-status.json");
+	await fs.mkdir(path.dirname(filePath), { recursive: true });
+	await fs.writeFile(filePath, `${JSON.stringify(value)}\n`);
 }
 
 describe("ModelDial usage status", () => {
@@ -253,6 +275,199 @@ describe("ModelDial usage status", () => {
 		expect(calls).toBe(1);
 		expect(first?.rates).toEqual({});
 		expect(second?.rates).toEqual({});
+	});
+
+	it("retains valid product samples through failed and stale refreshes without extending their age", async () => {
+		await isolateCache();
+		let calls = 0;
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async () => {
+				calls++;
+				if (calls === 1) return Response.json(summary(0.125));
+				if (calls === 2) throw new Error("network unavailable");
+				return Response.json(summary(0.9, "normal", true));
+			}),
+		);
+
+		const initial = await getModelDialCurrentWindowRates();
+		const initialSampleAt = initial?.rateFetchedAt.claude_code;
+		setSystemTime(Date.now() + MODELDIAL_REFRESH_MS);
+		const failed = await getModelDialCurrentWindowRates();
+		expect(failed?.rates).toEqual({ codex: 0.125, claude_code: 0.125, gemini: 0.125 });
+		expect(failed?.rateFetchedAt.claude_code).toBe(initialSampleAt);
+		expect(failed?.fetchedAt).toBeGreaterThan(initial?.fetchedAt ?? 0);
+		expect(await getModelDialCurrentWindowRates()).toEqual(failed);
+
+		setSystemTime(Date.now() + MODELDIAL_REFRESH_MS);
+		const stale = await getModelDialCurrentWindowRates();
+		expect(calls).toBe(3);
+		expect(stale?.rates).toEqual(failed?.rates);
+		expect(stale?.rateFetchedAt).toEqual(failed?.rateFetchedAt);
+	});
+
+	it("updates products independently and expires a retained sample despite other-product updates", async () => {
+		await isolateCache();
+		let calls = 0;
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async () => {
+				calls++;
+				switch (calls) {
+					case 1:
+						return Response.json(summary(0.1));
+					case 2:
+						return Response.json(summaryFor({ codex: product(0.2) }));
+					case 3:
+						return Response.json(summaryFor({ gemini: product(0.3) }));
+					case 4:
+						return Response.json(summaryFor({ claude_code: product(0.8, "insufficient") }));
+					default:
+						return Response.json(summaryFor({ gemini: product(0.4) }));
+				}
+			}),
+		);
+
+		const initial = await getModelDialCurrentWindowRates();
+		const initialSampleAt = initial?.rateFetchedAt.claude_code;
+		setSystemTime(Date.now() + MODELDIAL_REFRESH_MS);
+		const codexUpdated = await getModelDialCurrentWindowRates();
+		expect(codexUpdated?.rates).toEqual({ codex: 0.2, claude_code: 0.1, gemini: 0.1 });
+		expect(codexUpdated?.rateFetchedAt.claude_code).toBe(initialSampleAt);
+		expect(codexUpdated?.rateFetchedAt.codex).toBeGreaterThanOrEqual(codexUpdated?.fetchedAt ?? 0);
+
+		setSystemTime(Date.now() + MODELDIAL_REFRESH_MS);
+		const geminiUpdated = await getModelDialCurrentWindowRates();
+		expect(geminiUpdated?.rates).toEqual({ codex: 0.2, claude_code: 0.1, gemini: 0.3 });
+		expect(geminiUpdated?.rateFetchedAt.claude_code).toBe(initialSampleAt);
+		expect(geminiUpdated?.rateFetchedAt.codex).toBe(codexUpdated?.rateFetchedAt.codex);
+
+		setSystemTime(Date.now() + MODELDIAL_REFRESH_MS);
+		const insufficient = await getModelDialCurrentWindowRates();
+		expect(insufficient?.rates).toEqual(geminiUpdated?.rates);
+		expect(insufficient?.rateFetchedAt.claude_code).toBe(initialSampleAt);
+
+		setSystemTime(Date.now() + MODELDIAL_REFRESH_MS - 60_000);
+		const beforeExpiry = await getModelDialCurrentWindowRates();
+		expect(beforeExpiry?.rates.claude_code).toBe(0.1);
+		expect(Date.now() - initialSampleAt!).toBeLessThan(MODELDIAL_RATE_MAX_AGE_MS);
+
+		setSystemTime(Date.now() + 61_000);
+		const expired = await getModelDialCurrentWindowRates();
+		expect(calls).toBe(5);
+		expect(expired?.rates.claude_code).toBeUndefined();
+		expect(expired?.rates.codex).toBe(0.2);
+		expect(expired?.rates.gemini).toBe(0.4);
+		expect(expired?.rateFetchedAt.claude_code).toBeUndefined();
+		expect(Date.now() - initialSampleAt!).toBeGreaterThan(MODELDIAL_RATE_MAX_AGE_MS);
+	});
+
+	it("throttles failed refreshes for 15 minutes from the failed attempt", async () => {
+		await isolateCache();
+		let calls = 0;
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async () => {
+				calls++;
+				throw new Error("network unavailable");
+			}),
+		);
+
+		const first = await getModelDialCurrentWindowRates();
+		expect(first?.fetchedAt).toBeGreaterThan(0);
+		expect((await getModelDialCurrentWindowRates())?.fetchedAt).toBe(first?.fetchedAt);
+		setSystemTime(Date.now() + MODELDIAL_REFRESH_MS - 60_000);
+		expect((await getModelDialCurrentWindowRates())?.fetchedAt).toBe(first?.fetchedAt);
+		expect(calls).toBe(1);
+		setSystemTime(Date.now() + 60_000);
+		const second = await getModelDialCurrentWindowRates();
+		expect(calls).toBe(2);
+		expect(second?.fetchedAt).toBeGreaterThan(first?.fetchedAt ?? 0);
+	});
+
+	it("keeps the last valid rate visible while a refresh is pending", async () => {
+		await isolateCache();
+		const now = Date.now();
+		const requestStarted = Promise.withResolvers<void>();
+		const response = Promise.withResolvers<Response>();
+		const reports = [
+			{ provider: "anthropic", limits: [{ scope: { windowId: "5h" }, amount: { usedFraction: 0.42 } }] },
+		];
+		await writeSharedCache({
+			fetchedAt: now - MODELDIAL_REFRESH_MS + 3_000,
+			rates: { codex: 0.125, claude_code: 0.125, gemini: 0.125 },
+		});
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async () => {
+				requestStarted.resolve();
+				return response.promise;
+			}),
+		);
+		const model = { id: "claude-model", provider: "anthropic", contextWindow: 200_000, input: ["text"] };
+		const line = statusLine(
+			statusSession({
+				model,
+				state: { messages: [], model },
+				modelRegistry: { isUsingSubscription: () => true },
+				fetchUsageReports: async () => reports,
+			}),
+			USAGE_ONLY,
+		);
+		line.refresh();
+		line.facts();
+		await Bun.sleep(1_600);
+		await flushStatus();
+		expect(effectiveStatusSettings(line.settings()).leftSegments).toContain("usage");
+		expect(line.facts().fingerprintSignalRate).toBe(0.125);
+		expect(lineText(line)).toContain("87.5%");
+
+		await requestStarted.promise;
+		expect(lineText(line)).toContain("87.5%");
+		response.resolve(new Response(null, { status: 503 }));
+		await Bun.sleep(20);
+		await flushStatus();
+		expect(lineText(line)).toContain("87.5%");
+	});
+
+	it("hides an expired cached rate while an otherwise idle session waits between polls", async () => {
+		await isolateCache();
+		const now = Date.now();
+		const reports = [
+			{ provider: "anthropic", limits: [{ scope: { windowId: "5h" }, amount: { usedFraction: 0.42 } }] },
+		];
+		await writeSharedCache({
+			fetchedAt: now,
+			rates: { codex: 0.125, claude_code: 0.125, gemini: 0.125 },
+			rateFetchedAt: {
+				codex: now - MODELDIAL_RATE_MAX_AGE_MS + 4_000,
+				claude_code: now - MODELDIAL_RATE_MAX_AGE_MS + 4_000,
+				gemini: now - MODELDIAL_RATE_MAX_AGE_MS + 4_000,
+			},
+		});
+		let calls = 0;
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async () => {
+				calls++;
+				return new Response(null, { status: 503 });
+			}),
+		);
+		const model = { id: "claude-model", provider: "anthropic", contextWindow: 200_000, input: ["text"] };
+		const line = statusLine(
+			statusSession({
+				model,
+				state: { messages: [], model },
+				modelRegistry: { isUsingSubscription: () => true },
+				fetchUsageReports: async () => reports,
+			}),
+			USAGE_ONLY,
+		);
+		line.refresh();
+		line.facts();
+		await Bun.sleep(1_700);
+		await flushStatus();
+		expect(line.facts().fingerprintSignalRate).toBe(0.125);
+		expect(lineText(line)).toContain("87.5%");
+		await Bun.sleep(2_700);
+		await flushStatus();
+		expect(lineText(line)).not.toContain("87.5%");
+		expect(calls).toBe(0);
 	});
 
 	it("does not request ModelDial until the usage segment is enabled", async () => {

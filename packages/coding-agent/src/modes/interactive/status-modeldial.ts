@@ -8,10 +8,13 @@ export type ModelDialProduct = "codex" | "claude_code" | "gemini";
 export interface ModelDialCurrentWindows {
 	readonly fetchedAt: number;
 	readonly rates: Partial<Record<ModelDialProduct, number>>;
+	readonly rateFetchedAt: Partial<Record<ModelDialProduct, number>>;
 }
 
 /** ModelDial's public summary cache window. */
 export const MODELDIAL_REFRESH_MS = 15 * 60_000;
+/** Keep each product's last valid sample visible for at most an hour. */
+export const MODELDIAL_RATE_MAX_AGE_MS = 60 * 60_000;
 
 const MODELDIAL_TIMEOUT_MS = 2_000;
 const MODELDIAL_SUMMARY_URL = "https://modeldial.com/api/status/summary";
@@ -55,22 +58,29 @@ export function modelDialCurrentWindowRate(payload: unknown, product: ModelDialP
 	return typeof rate === "number" && Number.isFinite(rate) && rate >= 0 && rate <= 1 ? rate : undefined;
 }
 
-function parseModelDialCache(value: unknown): ModelDialCurrentWindows | undefined {
+function parseModelDialCache(value: unknown, now: number): ModelDialCurrentWindows | undefined {
 	if (!isRecord(value) || !isRecord(value.rates)) return undefined;
 	const fetchedAt = value.fetchedAt;
 	if (typeof fetchedAt !== "number" || !Number.isFinite(fetchedAt) || fetchedAt <= 0) return undefined;
 	const rates: Partial<Record<ModelDialProduct, number>> = {};
+	const rateFetchedAt: Partial<Record<ModelDialProduct, number>> = {};
 	for (const product of MODELDIAL_PRODUCTS) {
 		const rate = value.rates[product];
-		if (typeof rate === "number" && Number.isFinite(rate) && rate >= 0 && rate <= 1) rates[product] = rate;
+		if (typeof rate !== "number" || !Number.isFinite(rate) || rate < 0 || rate > 1) continue;
+		const storedAt = isRecord(value.rateFetchedAt) ? value.rateFetchedAt[product] : undefined;
+		const sampledAt =
+			typeof storedAt === "number" && Number.isFinite(storedAt) && storedAt > 0 ? storedAt : fetchedAt;
+		if (now - sampledAt > MODELDIAL_RATE_MAX_AGE_MS) continue;
+		rates[product] = rate;
+		rateFetchedAt[product] = sampledAt;
 	}
-	return { fetchedAt, rates };
+	return { fetchedAt, rates, rateFetchedAt };
 }
 
-async function readModelDialCache(filePath: string): Promise<ModelDialCurrentWindows | undefined> {
+async function readModelDialCache(filePath: string, now: number): Promise<ModelDialCurrentWindows | undefined> {
 	try {
 		const value: unknown = await Bun.file(filePath).json();
-		return parseModelDialCache(value);
+		return parseModelDialCache(value, now);
 	} catch {
 		return undefined;
 	}
@@ -84,13 +94,14 @@ export async function getModelDialCurrentWindowRates(): Promise<ModelDialCurrent
 		return await withFileLock(
 			filePath,
 			async () => {
-				const cached = await readModelDialCache(filePath);
 				const now = Date.now();
+				const cached = await readModelDialCache(filePath, now);
 				if (cached && now - cached.fetchedAt < MODELDIAL_REFRESH_MS) return cached;
 
-				const pending: ModelDialCurrentWindows = { fetchedAt: now, rates: {} };
+				const rates = { ...cached?.rates };
+				const rateFetchedAt = { ...cached?.rateFetchedAt };
+				const pending: ModelDialCurrentWindows = { fetchedAt: now, rates, rateFetchedAt };
 				await writeFileAtomically(filePath, `${JSON.stringify(pending)}\n`);
-				const rates: Partial<Record<ModelDialProduct, number>> = {};
 				try {
 					const response = await fetch(MODELDIAL_SUMMARY_URL, {
 						method: "GET",
@@ -98,15 +109,19 @@ export async function getModelDialCurrentWindowRates(): Promise<ModelDialCurrent
 					});
 					if (response.ok) {
 						const payload: unknown = await response.json();
+						const sampledAt = Date.now();
 						for (const product of MODELDIAL_PRODUCTS) {
 							const rate = modelDialCurrentWindowRate(payload, product);
-							if (rate !== undefined) rates[product] = rate;
+							if (rate !== undefined) {
+								rates[product] = rate;
+								rateFetchedAt[product] = sampledAt;
+							}
 						}
 					}
 				} catch {
-					// Network, timeout, and response failures leave an empty cached result.
+					// Retain prior product samples until their individual one-hour expiry.
 				}
-				const refreshed: ModelDialCurrentWindows = { fetchedAt: now, rates };
+				const refreshed = parseModelDialCache({ fetchedAt: now, rates, rateFetchedAt }, Date.now())!;
 				await writeFileAtomically(filePath, `${JSON.stringify(refreshed)}\n`);
 				return refreshed;
 			},

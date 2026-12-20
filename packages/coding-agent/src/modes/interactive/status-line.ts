@@ -50,8 +50,10 @@ import {
 import { codexResetSnapshot, quotaFromReports } from "./status-quota";
 import {
 	getModelDialCurrentWindowRates,
+	MODELDIAL_RATE_MAX_AGE_MS,
 	MODELDIAL_REFRESH_MS,
 	modelDialProductForSubscription,
+	type ModelDialProduct,
 	type ModelDialCurrentWindows,
 } from "./status-modeldial";
 
@@ -212,6 +214,7 @@ export class SessionStatusLine implements StatusLineModel {
 	#modelDialInFlight = false;
 	#modelDialEnabled = false;
 	#modelDialTimer: NodeJS.Timeout | undefined;
+	#modelDialExpiryTimer: NodeJS.Timeout | undefined;
 	#onResetExpiryNotice: ((notice: string) => void) | undefined;
 	/** The last Codex weekly/saved-reset snapshot per account (provider + identity, not model). */
 	readonly #codexResetSnapshots = new Map<string, CodexResetUsageSnapshot>();
@@ -296,7 +299,12 @@ export class SessionStatusLine implements StatusLineModel {
 		const slowModeLabel = this.#accountLabel();
 		const product = modelDialProductForSubscription(sessionFacts.model?.provider, sessionFacts.usingSubscription);
 		this.#syncModelDial(this.#live() && this.#segments().includes("usage") && product !== undefined);
-		const fingerprintSignalRate = product ? this.#modelDialSnapshot()?.rates[product] : undefined;
+		const modelDialSnapshot = this.#modelDialSnapshot();
+		const sampledAt = product ? modelDialSnapshot?.rateFetchedAt[product] : undefined;
+		const fingerprintSignalRate =
+			product && sampledAt !== undefined && Date.now() - sampledAt <= MODELDIAL_RATE_MAX_AGE_MS
+				? modelDialSnapshot?.rates[product]
+				: undefined;
 		const promptCache = this.#segments().includes("cache")
 			? this.#session.getPromptCacheStatus?.(sessionFacts.now, context.tokens)
 			: undefined;
@@ -579,6 +587,7 @@ export class SessionStatusLine implements StatusLineModel {
 		clearTimeout(this.#usageTimer);
 		clearTimeout(this.#usagePollTimer);
 		clearTimeout(this.#modelDialTimer);
+		clearTimeout(this.#modelDialExpiryTimer);
 		clearTimeout(this.#pricingTimer);
 		clearTimeout(this.#cacheExpiryTimer);
 		clearTimeout(this.#brandFade);
@@ -1006,13 +1015,52 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#modelDialEnabled = enabled;
 		if (!enabled) {
 			clearTimeout(this.#modelDialTimer);
+			clearTimeout(this.#modelDialExpiryTimer);
 			this.#modelDialTimer = undefined;
+			this.#modelDialExpiryTimer = undefined;
 			return;
 		}
+		this.#scheduleModelDialExpiry();
 		if (this.#modelDialTimer || this.#modelDialInFlight) return;
 		const fetchedAt = this.#modelDialSnapshot.peek()?.fetchedAt;
 		const delay = fetchedAt ? Math.max(0, fetchedAt + MODELDIAL_REFRESH_MS - Date.now()) : USAGE_START_DELAY_MS;
 		this.#scheduleModelDial(delay);
+	}
+
+	/** Repaint at each retained product sample's one-hour expiry, even if the session is otherwise idle. */
+	#scheduleModelDialExpiry(): void {
+		if (this.#disposed || !this.#modelDialEnabled || this.#modelDialExpiryTimer) return;
+		const snapshot = this.#modelDialSnapshot.peek();
+		if (!snapshot) return;
+		let expiresAt = Number.POSITIVE_INFINITY;
+		for (const product of Object.keys(snapshot.rates) as ModelDialProduct[]) {
+			const sampledAt = snapshot.rateFetchedAt[product];
+			if (sampledAt !== undefined) {
+				expiresAt = Math.min(expiresAt, sampledAt + MODELDIAL_RATE_MAX_AGE_MS + 1);
+			}
+		}
+		if (!Number.isFinite(expiresAt)) return;
+		this.#modelDialExpiryTimer = setTimeout(
+			() => {
+				this.#modelDialExpiryTimer = undefined;
+				const current = this.#modelDialSnapshot.peek();
+				if (!current || this.#disposed || !this.#modelDialEnabled) return;
+				const now = Date.now();
+				const rates = { ...current.rates };
+				const rateFetchedAt = { ...current.rateFetchedAt };
+				for (const product of Object.keys(rates) as ModelDialProduct[]) {
+					const sampledAt = rateFetchedAt[product];
+					if (sampledAt === undefined || now - sampledAt > MODELDIAL_RATE_MAX_AGE_MS) {
+						delete rates[product];
+						delete rateFetchedAt[product];
+					}
+				}
+				this.#modelDialSnapshot.set({ ...current, rates, rateFetchedAt });
+				this.#scheduleModelDialExpiry();
+			},
+			Math.max(0, expiresAt - Date.now()),
+		);
+		this.#modelDialExpiryTimer.unref?.();
 	}
 
 	#scheduleModelDial(delay: number): void {
@@ -1027,7 +1075,6 @@ export class SessionStatusLine implements StatusLineModel {
 	async #fetchModelDial(): Promise<void> {
 		if (this.#disposed || !this.#modelDialEnabled || this.#modelDialInFlight) return;
 		this.#modelDialInFlight = true;
-		this.#modelDialSnapshot.set(undefined);
 		let snapshot: ModelDialCurrentWindows | undefined;
 		try {
 			snapshot = await getModelDialCurrentWindowRates();
@@ -1037,7 +1084,12 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#modelDialInFlight = false;
 		}
 		if (this.#disposed) return;
-		this.#modelDialSnapshot.set(snapshot);
+		if (snapshot) {
+			this.#modelDialSnapshot.set(snapshot);
+			clearTimeout(this.#modelDialExpiryTimer);
+			this.#modelDialExpiryTimer = undefined;
+		}
+		this.#scheduleModelDialExpiry();
 		const delay = snapshot
 			? Math.max(0, snapshot.fetchedAt + MODELDIAL_REFRESH_MS - Date.now())
 			: MODELDIAL_REFRESH_MS;
