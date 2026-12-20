@@ -90,6 +90,23 @@ install an official release over a source checkout and points to git +
 `bun setup`; `omp update --plugins` still upgrades plugins normally. Model
 catalog updates, provider features, and plugin management are untouched.
 
+### Selected upstream fixes backported from v19.8.5/v19.8.6
+
+Only targeted fixes were taken onto the v19.8.4 base; upstream `main` was not
+merged:
+
+- Retry/stream fixes: `7f5e4b9229`, `df3128f087`, `21e3e5a033`.
+- Restore, wait and goal-tool fixes: `be816475a0`, `d440074365`.
+- Bun 1.5 compile/type and formatting fixes: `7ab44ae5d2`, `413c7acb95`.
+- Context meter, browser target, LSP, streaming output and SQLite read fixes:
+  `e9cc83b83b`, `398bb1ad9a`, `fb570961ff`, `63506a4795`, `7739966d35`,
+  `a0268dd592`.
+- Image-budget/prompt-cache stability fixes: `9b0636757f` (with regenerated
+  catalog rules), `ffcfb95ef4`, `fa42b655ce`.
+
+The upstream `parentEffortCeiling` commits (`2a37f428c5`, `3c235b7c4d`) remain
+intentionally excluded.
+
 ## Verification
 
 Commands used to validate this environment:
@@ -129,7 +146,8 @@ RPC `get_state` reports the configured default model and thinking level.
 - Official OMP app self-updates are intentionally unavailable for this source
   checkout; update through git instead.
 - Upstream's parent-effort cap is intentionally not backported (see above).
-- `bun check` reports pre-existing TypeScript errors in untouched v19.8.4 files
-  (for example `eval/touch-hook/stage.ts` unused `@ts-expect-error` directives
-  and `session-move-notice.ts` template context). `bun run check:tools` and the
-  affected test suites pass.
+- `bun check` still reports pre-existing unused `@ts-expect-error` directives in
+  untouched files (such as `eval/touch-hook/stage.ts`, `archive/prelude-definition.ts`
+  and `mcp/eval-namespaces.ts`). The `session-move-notice.ts` template error was
+  fixed by the `413c7acb95` backport. `bun run check:tools` and the affected
+  test suites pass.
