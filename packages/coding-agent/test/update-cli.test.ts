@@ -126,6 +126,7 @@ describe("update command plugin dispatch", () => {
 		const config: CliConfig = { bin: "omp", version: "0.0.0-test", commands: new Map() };
 		const pluginSpy = spyOn(pluginCli, "runPluginCommand").mockResolvedValue(undefined);
 		const updateSpy = spyOn(updateCli, "runUpdateCommand").mockResolvedValue({ kind: "current" });
+		spyOn(updateCli, "isSourceCheckout").mockReturnValue(false);
 
 		await new Update(["-l"], config).run();
 		expect(pluginSpy).toHaveBeenCalledWith({ action: "upgrade", args: [], flags: {} });
@@ -135,6 +136,25 @@ describe("update command plugin dispatch", () => {
 		await new Update(["--check", "--force"], config).run();
 		expect(updateSpy).toHaveBeenCalledWith({ force: true, check: true, channel: undefined });
 		expect(pluginSpy).not.toHaveBeenCalled();
+	});
+
+	it("refuses official app updates from a source checkout while keeping plugin updates working", async () => {
+		const config: CliConfig = { bin: "omp", version: "0.0.0-test", commands: new Map() };
+		const logs: string[] = [];
+		spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+			logs.push(args.join(" "));
+		});
+		const pluginSpy = spyOn(pluginCli, "runPluginCommand").mockResolvedValue(undefined);
+		const updateSpy = spyOn(updateCli, "runUpdateCommand").mockResolvedValue({ kind: "current" });
+		spyOn(updateCli, "isSourceCheckout").mockReturnValue(true);
+
+		await new Update([], config).run();
+		expect(updateSpy).not.toHaveBeenCalled();
+		expect(logs.some(line => line.includes("Source checkout"))).toBe(true);
+
+		await new Update(["--plugins"], config).run();
+		expect(pluginSpy).toHaveBeenCalledWith({ action: "upgrade", args: [], flags: {} });
+		expect(updateSpy).not.toHaveBeenCalled();
 	});
 });
 

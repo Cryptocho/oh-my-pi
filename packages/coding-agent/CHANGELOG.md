@@ -5,6 +5,7 @@
 ### Fixed
 
 - Source startup on Bun 1.5 no longer fails with `Export named 'streamSimple' not found` because legacy Pi import shims are scoped to extension graphs ([#23416](https://github.com/can1357/oh-my-pi/issues/23416)).
+- `omp update` now refuses to install official releases over a local source checkout while `omp update --plugins` keeps working.
 
 ## [19.8.4] - 2026-12-19
 

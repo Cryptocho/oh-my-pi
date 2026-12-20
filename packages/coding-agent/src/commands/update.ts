@@ -28,6 +28,12 @@ export default class Update extends Command {
 		if (flags.canary && flags.stable) throw new CliUsageError("--canary and --stable are mutually exclusive");
 		if (flags.plugins) {
 			await pluginCli.runPluginCommand({ action: "upgrade", args: [], flags: flags.check ? { dryRun: true } : {} });
+		} else if (updateCli.isSourceCheckout()) {
+			console.log(
+				chalk.yellow(
+					"Source checkout: update through git and re-run `bun setup`; official releases are not installed over a local checkout.",
+				),
+			);
 		} else {
 			try {
 				await updateCli.runUpdateCommand({
