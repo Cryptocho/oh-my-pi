@@ -265,7 +265,7 @@ For the bash tool specifically:
 
 ## Commands
 
-- NEVER commit unless asked.
+- Unless the user explicitly says otherwise, verify each development milestone, commit only the changes for that task, push to the current branch's upstream, and confirm the remote branch points to the new commit. Do not wait for a separate request to commit or push.
 - Never use `tsc`/`npx tsc` — always `bun check`.
 - **Sync `node_modules` before blaming `main` for `bun check` failures.** Run `bun install --frozen-lockfile` (plain `bun install` only when editing `package.json` dependencies) in any fresh worktree, after pulling/rebasing `package.json`/`bun.lock`, and **before dismissing `oxfmt --check`, `oxlint`, or `check:types` failures on untouched files as pre-existing on `main`**. Copy-on-write worktrees (`/wt`, `omp worktree add`) clone the source checkout's `node_modules/` as-is, so stale `oxfmt`, `oxlint`, or `@types/bun` execute without `command not found` and fail on clean files; plain `git worktree add` omits `node_modules/` and `prepare` outputs altogether.
   - AVOID `--ignore-scripts`, **including `ignore-scripts=true` in `~/.npmrc` or project `.npmrc`, which Bun obeys** (or follow it with `bun run prepare`): root `prepare` generates gitignored `packages/coding-agent/src/export/html/viewer.generated.json` (statically imported, so missing it fails `check:types` with `TS2307`) and `packages/coding-agent/src/tools/browser/relay/extension.generated.json` (loaded by `browser-relay` in source checkouts).
