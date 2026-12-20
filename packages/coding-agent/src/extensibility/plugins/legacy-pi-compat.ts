@@ -28,8 +28,8 @@ const USE_BUNDLED_PI_MODULES = isCompiledBinary() || Boolean(process.env.PI_BUND
 // Bun 1.3.14 stopped exposing `--compile` extras through any filesystem-style
 // API: `fs.existsSync`, `Bun.file().exists()`, `Bun.resolveSync`, and even
 // `import("/$bunfs/...")` / `import("file:///$bunfs/...")` all fail for the
-// embedded entries. Bun.plugin `onResolve` also no longer fires for transitive
-// imports inside runtime-loaded extensions.
+// embedded entries. Runtime `onResolve` has not consistently covered transitive
+// imports; the extension graph also rewrites its own import specifiers.
 //
 // Compiled binaries and npm bundles retain lazy loaders for host packages and
 // serve requested surfaces through `omp-legacy-pi-bundled:<key>` synthetic modules.
