@@ -255,6 +255,27 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		expect((await resolve(sonnet(), "", { thinkingLevel: ThinkingLevel.Low }))[0]).toBe(ThinkingLevel.Low);
 	});
 
+	it("keeps an explicit task-role effort independent of the parent's medium default", async () => {
+		const parent = bundledModel("openai-codex", "gpt-6.3-astra");
+		const child = bundledModel("openai-codex", "gpt-6-luna");
+		const settings = Settings.isolated({
+			defaultThinkingLevel: "auto",
+			"task.enableEffort": false,
+			modelRoles: {
+				default: `${selectorOf(parent)}:medium`,
+				task: `${selectorOf(child)}:xhigh`,
+			},
+		});
+		const { forwarded } = await spawnWith({
+			agent: { ...taskAgent, model: ["@task"], thinkingLevel: "auto" },
+			settings,
+			modelRegistry: fakeModelRegistry([parent, child]),
+		});
+
+		expect(forwarded?.thinkingLevel).toBe(ThinkingLevel.XHigh);
+		expect(forwarded?.thinkingLevelCeiling).toBeUndefined();
+	});
+
 	it("task.maxEffortByModel lowers the effort ceiling only for matching models", async () => {
 		const spawn = async (model: Model, config: Record<string, unknown>) => {
 			const settings = Settings.isolated(config);
