@@ -77,7 +77,12 @@ export function disposeStatusLines(): void {
 }
 
 /** The bar for `facts` under `settings`, painted at `width`, escapes kept. */
-export function statusRows(settings: StatusLineSettings, facts: StatusFacts, width = 160): string[] {
+export function statusRows(
+	settings: StatusLineSettings,
+	facts: StatusFacts,
+	width = 160,
+	hyperlinks = false,
+): string[] {
 	return printRows(
 		() =>
 			StatusLine({
@@ -86,6 +91,7 @@ export function statusRows(settings: StatusLineSettings, facts: StatusFacts, wid
 				placement: signal({ bar: "full", gap: false, autocomplete: false }),
 			}),
 		width,
+		{ hyperlinks },
 	);
 }
 

@@ -20,7 +20,7 @@ import { truncate, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/wid
 import { FG_DEFAULT, fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 
 /** `from` → `to` at `t` (0…1), as `rrggbb`. */
-function blendHex(from: string, to: string, t: number): string {
+export function blendHex(from: string, to: string, t: number): string {
 	const channel = (hex: string, at: number) => Number.parseInt(hex.replace("#", "").slice(at, at + 2), 16);
 	let out = "";
 	for (const at of [0, 2, 4]) {

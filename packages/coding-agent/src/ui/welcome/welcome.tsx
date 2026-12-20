@@ -11,6 +11,7 @@
  */
 import { type Accessor, computed, type JSXNode, Show, type Signal, signal } from "@oh-my-pi/pi-tui";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
+import { welcomeVersion } from "../../config/display-version";
 import type { VersionUpdate } from "../../modes/view-model/prompt/welcome";
 import "../styles/welcome";
 import { INTRO_MS } from "./logo";
@@ -92,7 +93,7 @@ export function Welcome(props: WelcomeProps): JSXNode {
 						role="omp.welcome.version"
 						spans={() => {
 							const update = props.update();
-							const version: TspSpan = { t: `v${props.version()}`, s: "dim mono" };
+							const version: TspSpan = { t: welcomeVersion(props.version()), s: "dim mono" };
 							return update ? [version, ...updateSpans(update)] : [version];
 						}}
 						wrap="none"

@@ -103,6 +103,7 @@ import { offerForeignConfigMigration, pendingForeignConfigMigration } from "./mo
 import { formatSessionContinuationNotice } from "./modes/persistence-failure";
 import { claimRpcInput } from "./modes/rpc/rpc-input";
 import type { NoticeEvent } from "./modes/rpc/wire/rpc-wire.generated";
+import { DISPLAY_VERSION } from "./config/display-version";
 import { CURRENT_SETUP_VERSION } from "./config/setup-version";
 import type * as SetupWizardModule from "./modes/setup";
 import { invokeSkillCommandFromText, isKnownSkillCommand, submitCliPrompt } from "./modes/skill-command";
@@ -1822,7 +1823,7 @@ export async function runRootCommand(
 		const notifs: (InteractiveModeNotify | null)[] = [];
 
 		if (parsedArgs.version) {
-			writeStartupNotice(parsedArgs, `${VERSION}\n`);
+			writeStartupNotice(parsedArgs, `${DISPLAY_VERSION}\n`);
 			process.exit(0);
 		}
 

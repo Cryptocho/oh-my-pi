@@ -40,6 +40,7 @@ import {
 } from "@oh-my-pi/pi-utils/worker-host";
 import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
 import { commands, resolveCliArgv } from "./cli-commands";
+import { DISPLAY_VERSION } from "./config/display-version";
 import type * as LaunchArgs from "./cli/args";
 import { isNativeShell, runNativeShell } from "./cli/native-shell";
 import { isSessionPathArg } from "./cli/flag-tables";
@@ -660,18 +661,17 @@ export async function runCli(argv: string[]): Promise<void> {
 		process.stdout.write(formatLicenseOutput());
 		return;
 	}
-	const helpOrVersion =
-		resolvedArgv[0] === "--help" ||
-		resolvedArgv[0] === "-h" ||
-		resolvedArgv[0] === "--version" ||
-		resolvedArgv[0] === "-v" ||
-		resolvedArgv[0] === "help";
+	if (resolvedArgv[0] === "--version" || resolvedArgv[0] === "-v") {
+		process.stdout.write(`${DISPLAY_VERSION}\n`);
+		return;
+	}
+	const isHelp = resolvedArgv[0] === "--help" || resolvedArgv[0] === "-h" || resolvedArgv[0] === "help";
 	// Before any store opens (the prepaint composer's cache included): SQLite's POSIX
 	// locks would be released by any other close of the same file in this process
 	// (issue #15586); OFD locks are not. Help and version open no store and load no addon.
 	// A failed install is reported once the launch has a warning sink (`main.ts`,
 	// `ensureSqliteLockShim`); this module stays free of pi-utils' env snapshot.
-	if (isProcessEntry && !helpOrVersion) installSqliteLockShim();
+	if (isProcessEntry && !isHelp) installSqliteLockShim();
 	let stopStartupComposer: (() => void) | undefined;
 	if (
 		!process.env.PI_TIMING &&
@@ -685,7 +685,7 @@ export async function runCli(argv: string[]): Promise<void> {
 	// The speculative composer owns stdin before either loader yields, so input
 	// typed during initialization stays buffered. Neither graph is needed to
 	// produce that frame.
-	await Promise.all([setFullProcessName(), helpOrVersion ? Promise.resolve() : installNetworkBootstrap()]);
+	await Promise.all([setFullProcessName(), isHelp ? Promise.resolve() : installNetworkBootstrap()]);
 
 	if (resolvedArgv[0] === "--smoke-test") {
 		await runSmokeTest();
@@ -694,7 +694,7 @@ export async function runCli(argv: string[]): Promise<void> {
 
 	try {
 		const { run } = await import("@oh-my-pi/pi-utils/cli");
-		// --help and --version are handled by run() directly; --license returned above.
+		// --help is handled by run() directly; --license and --version returned above.
 		// Everything else that isn't a known subcommand routes to "launch".
 		const resolved = resolveCliArgv(resolvedArgv);
 		if ("error" in resolved) {

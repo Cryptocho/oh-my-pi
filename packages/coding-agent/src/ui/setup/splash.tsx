@@ -6,6 +6,7 @@
  * animated backdrop (`../styles/setup/splash.ts`).
  */
 import { type Accessor, effect, type JSXNode, type KeyEvent, untrack } from "@oh-my-pi/pi-tui";
+import { welcomeVersion } from "../../config/display-version";
 import "../styles/setup";
 import type { SplashTerm } from "../styles/setup/splash";
 
@@ -54,7 +55,7 @@ export function SplashView(props: {
 						key="omp.welcome.version"
 						role="omp.welcome.version"
 						wrap="none"
-						spans={[{ s: "dim mono", t: `v${props.version}` }]}
+						spans={[{ s: "dim mono", t: welcomeVersion(props.version) }]}
 					/>
 				</col>
 			</row>

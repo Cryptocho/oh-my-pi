@@ -48,6 +48,12 @@ import {
 	detectCodexResetFireworks,
 } from "../view-model/overlays/codex-reset-fireworks";
 import { codexResetSnapshot, quotaFromReports } from "./status-quota";
+import {
+	getModelDialCurrentWindowRates,
+	MODELDIAL_REFRESH_MS,
+	modelDialProductForSubscription,
+	type ModelDialCurrentWindows,
+} from "./status-modeldial";
 
 /** Least time between the starts of two git/jj reads asked for by run starts, turn ends and user commands. */
 const VCS_READ_INTERVAL_MS = 5_000;
@@ -146,6 +152,7 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #autoCompact = signal(true);
 	readonly #vcs = signal<VcsSnapshot | undefined>(undefined);
 	readonly #quota = signal<StatusFacts["quota"]>(undefined);
+	readonly #modelDialSnapshot = signal<ModelDialCurrentWindows | undefined>(undefined);
 
 	#session: StatusSession;
 	#focusedAgentId: string | undefined;
@@ -202,6 +209,9 @@ export class SessionStatusLine implements StatusLineModel {
 	#usageSequence = 0;
 	/** The newest fetch whose answer applied: an older fetch's late answer is dropped. */
 	#usageApplied = 0;
+	#modelDialInFlight = false;
+	#modelDialEnabled = false;
+	#modelDialTimer: NodeJS.Timeout | undefined;
 	#onResetExpiryNotice: ((notice: string) => void) | undefined;
 	/** The last Codex weekly/saved-reset snapshot per account (provider + identity, not model). */
 	readonly #codexResetSnapshots = new Map<string, CodexResetUsageSnapshot>();
@@ -284,6 +294,9 @@ export class SessionStatusLine implements StatusLineModel {
 		const context = this.#context();
 		const boundaries = this.#boundaries();
 		const slowModeLabel = this.#accountLabel();
+		const product = modelDialProductForSubscription(sessionFacts.model?.provider, sessionFacts.usingSubscription);
+		this.#syncModelDial(this.#live() && this.#segments().includes("usage") && product !== undefined);
+		const fingerprintSignalRate = product ? this.#modelDialSnapshot()?.rates[product] : undefined;
 		const promptCache = this.#segments().includes("cache")
 			? this.#session.getPromptCacheStatus?.(sessionFacts.now, context.tokens)
 			: undefined;
@@ -296,6 +309,7 @@ export class SessionStatusLine implements StatusLineModel {
 			...(slowModeLabel ? { slowModeLabel } : {}),
 			speculation: this.#speculation(),
 			tokensPerSecond: this.#rate(),
+			...(fingerprintSignalRate !== undefined ? { fingerprintSignalRate } : {}),
 			...(this.#segments().includes("cache") ? { promptCache } : {}),
 		};
 	});
@@ -564,6 +578,7 @@ export class SessionStatusLine implements StatusLineModel {
 		clearInterval(this.#clockTimer);
 		clearTimeout(this.#usageTimer);
 		clearTimeout(this.#usagePollTimer);
+		clearTimeout(this.#modelDialTimer);
 		clearTimeout(this.#pricingTimer);
 		clearTimeout(this.#cacheExpiryTimer);
 		clearTimeout(this.#brandFade);
@@ -984,6 +999,49 @@ export class SessionStatusLine implements StatusLineModel {
 		} catch {
 			return null;
 		}
+	}
+
+	/** Keep the shared public signal current only while a supported subscription's usage segment is visible. */
+	#syncModelDial(enabled: boolean): void {
+		this.#modelDialEnabled = enabled;
+		if (!enabled) {
+			clearTimeout(this.#modelDialTimer);
+			this.#modelDialTimer = undefined;
+			return;
+		}
+		if (this.#modelDialTimer || this.#modelDialInFlight) return;
+		const fetchedAt = this.#modelDialSnapshot.peek()?.fetchedAt;
+		const delay = fetchedAt ? Math.max(0, fetchedAt + MODELDIAL_REFRESH_MS - Date.now()) : USAGE_START_DELAY_MS;
+		this.#scheduleModelDial(delay);
+	}
+
+	#scheduleModelDial(delay: number): void {
+		if (this.#disposed || !this.#modelDialEnabled || this.#modelDialTimer) return;
+		this.#modelDialTimer = setTimeout(() => {
+			this.#modelDialTimer = undefined;
+			void this.#fetchModelDial();
+		}, delay);
+		this.#modelDialTimer.unref?.();
+	}
+
+	async #fetchModelDial(): Promise<void> {
+		if (this.#disposed || !this.#modelDialEnabled || this.#modelDialInFlight) return;
+		this.#modelDialInFlight = true;
+		this.#modelDialSnapshot.set(undefined);
+		let snapshot: ModelDialCurrentWindows | undefined;
+		try {
+			snapshot = await getModelDialCurrentWindowRates();
+		} catch {
+			// A cache or lock failure is no more important than an unavailable public endpoint.
+		} finally {
+			this.#modelDialInFlight = false;
+		}
+		if (this.#disposed) return;
+		this.#modelDialSnapshot.set(snapshot);
+		const delay = snapshot
+			? Math.max(0, snapshot.fetchedAt + MODELDIAL_REFRESH_MS - Date.now())
+			: MODELDIAL_REFRESH_MS;
+		this.#scheduleModelDial(delay);
 	}
 
 	// ─── Usage quota ────────────────────────────────────────────────────────

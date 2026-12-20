@@ -16,6 +16,7 @@ import { STATUS_LINE_PRESETS } from "../../modes/view-model/status-line/presets"
 import type { StatusLineSegmentOptions, StatusLineSettings } from "../../modes/view-model/status-line/types";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import { truncateToWidth } from "../../utils/text-width";
+import { blendHex } from "../styles/status/status-line";
 import type { SessionSpend } from "../../session/session-entries";
 import { sessionSpend, spendSinceFork } from "../../session/session-spend";
 import type { ComposerDraftMode } from "../composer/composer";
@@ -83,7 +84,12 @@ interface SegInput {
 
 const glyph = (input: SegInput, key: string): string => input.symbols.symbol(key);
 
-const span = (t: string, s?: string): TspSpan => (s ? { t, s } : { t });
+const span = (t: string, s?: string, href?: string, fg?: string): TspSpan => ({
+	t,
+	...(s ? { s } : {}),
+	...(href ? { href } : {}),
+	...(fg ? { fg } : {}),
+});
 
 function view(input: SegInput, spans: TspSpan[], pieces: LookPiece[], icon?: string, tone?: TspTone): SegView {
 	const look: SegLook = input.accent ? { pieces, title: input.accent } : { pieces };
@@ -601,6 +607,7 @@ function usageSeg(input: SegInput): SegView | null {
 	const quota = input.facts.quota;
 	const resets = input.options.usage?.showResetCredits === false ? undefined : quota?.resetCredits;
 	const limited = quota?.limitedAccounts;
+	const modelDialRate = input.facts.fingerprintSignalRate;
 	if (!quota || (!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !limited && !resets)) {
 		return null;
 	}
@@ -652,6 +659,28 @@ function usageSeg(input: SegInput): SegView | null {
 				: "warning";
 		groups.push([span(text, color)]);
 	}
+	if (
+		typeof modelDialRate === "number" &&
+		Number.isFinite(modelDialRate) &&
+		modelDialRate >= 0 &&
+		modelDialRate <= 1
+	) {
+		const health = (1 - modelDialRate) * 100;
+		const shown = Math.round(health * 10) / 10;
+		const color = shown <= 64 ? "error" : shown <= 82 ? "warning" : "success";
+		const theme = currentTheme();
+		const error = theme.hex("error");
+		const warning = theme.hex("warning");
+		const success = theme.hex("success");
+		const fg =
+			health <= 64
+				? error
+				: health <= 82
+					? `#${blendHex(error, warning, (health - 64) / 18)}`
+					: `#${blendHex(warning, success, (health - 82) / 18)}`;
+		const href = "https://modeldial.com/status";
+		groups.push([span(`\u{F09D1} ${shown}%`, color, href, fg)]);
+	}
 	const spans: TspSpan[] = [];
 	const pieces: LookPiece[] = [{ icon: "time" }];
 	for (const group of groups) {
@@ -661,7 +690,11 @@ function usageSeg(input: SegInput): SegView | null {
 		}
 		spans.push(...group);
 		for (const part of group)
-			pieces.push({ t: part.t, s: part.s === "accent" ? lookAccent(input, "accent") : part.s });
+			pieces.push({
+				t: part.t,
+				s: part.fg ?? (part.s === "accent" ? lookAccent(input, "accent") : part.s),
+				...("href" in part && part.href ? { href: part.href } : {}),
+			});
 	}
 	return view(input, spans, pieces, "time");
 }

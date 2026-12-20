@@ -212,6 +212,8 @@ export interface StatusFacts {
 	readonly awaitingAnswer?: boolean;
 	readonly treePosition?: SessionTreePosition;
 	readonly quota?: StatusQuota;
+	/** Fresh ModelDial current-window anomaly rate for an identifiable active subscription. */
+	readonly fingerprintSignalRate?: number;
 	readonly promptCache?: PromptCacheStatus;
 	/** Extension statuses, ordered by key. */
 	readonly hooks: readonly string[];
