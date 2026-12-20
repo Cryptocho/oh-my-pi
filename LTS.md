@@ -52,10 +52,13 @@ task:
 ```
 
 `task.maxEffort`, `task.maxEffortByModel`, model capability clamps, effort hints,
-fallback, revive, and `auto` behavior remain in place. A regression test in
-`packages/coding-agent/test/task/executor-pass-through.test.ts` pins the
-explicit `task` role effort. Do not merge the upstream parent-cap commits
-without reworking them for this fork.
+fallback, revive, and `auto` behavior remain in place. Regression coverage pairs
+`packages/coding-agent/test/task/executor-pass-through.test.ts` (explicit role
+suffix precedence) with
+`packages/coding-agent/test/task/structured-subagent.test.ts`, which spawns from
+a real medium parent session through the task tool and asserts no parent-effort
+cap reaches the executor. Do not merge the upstream parent-cap commits without
+reworking them for this fork.
 
 ### Local source setup and `bun link`
 
@@ -100,6 +103,7 @@ omp update --check        # must refuse official app update
 bun test packages/coding-agent/test/extensibility/legacy-pi-canonical-require.test.ts \
   packages/coding-agent/test/extensibility/legacy-pi-inplace-load.test.ts \
   packages/coding-agent/test/task/executor-pass-through.test.ts \
+  packages/coding-agent/test/task/structured-subagent.test.ts \
   packages/coding-agent/test/update-cli.test.ts
 ```
 
