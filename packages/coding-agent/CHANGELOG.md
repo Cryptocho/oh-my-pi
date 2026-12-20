@@ -4,6 +4,28 @@
 
 ### Fixed
 
+- Images dropped to fit a provider's image count or size limit stay dropped for the rest of the session while that model's prompt cache stays warm, so pruning a result or removing an attachment no longer brings an old image back and rewrites the whole cached prompt.
+- Snapcompact no longer switches an already-sent tool result between frames and text when an earlier image is pruned or a new one arrives, so the provider prompt cache stays warm until the session rewrites its prefix anyway
+
+## [19.8.5] - 2026-12-20
+
+### Added
+
+- With `task.promptCacheFanout` on (off by default), subagents started together on OpenAI GPT-5.6+ write their shared system prompt to the prompt cache once and read it from there, instead of each paying to write it.
+- `/live` calls now end after 10 minutes without speech or agent work, so a forgotten or muted call stops billing by the minute. Set `live.idleStopMinutes` to change the wait, or `0` to keep calls open ([#23409](https://github.com/can1357/oh-my-pi/pull/23409) by [@camjac251](https://github.com/camjac251)).
+- `/live` calls end after 10 minutes without speech or agent work, so a forgotten or muted call stops billing by the minute; set `live.idleStopMinutes` to change the wait or `0` to keep calls open ([#23409](https://github.com/can1357/oh-my-pi/pull/23409) by [@camjac251](https://github.com/camjac251))
+- `OMP_OTEL_JUDGMENT_ATTRIBUTES=1` makes exported traces readable by Judgment Labs: model calls carry cached and non-cached input separately plus omp's cost when it knows one, and every span carries the root session and user, so a run with subagents stays one Judgment session ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
+- `OMP_OTEL_USER_ID` stamps exported spans with who they belong to (`user.id`), so several people can share one tracing project ([#23053](https://github.com/can1357/oh-my-pi/pull/23053) by [@arg3t](https://github.com/arg3t))
+- `modelOverrides` keys accept `*` wildcards (e.g. `codex/gpt-6*`), so one entry can cover a family of models; matching entries layer in file order under the model's exact key, merging nested settings field by field
+
+### Changed
+
+- The line that explains a stalled reply's request (waiting for a response, retrying, no data) now waits a minute instead of twenty seconds before it shows. Set `display.requestStatusDelaySeconds` to change the wait.
+- The subagent tray and the Tape now list running and queued agents newest first. Rows still never move as agents work.
+- Subagents never think harder than the agent that spawned them. The parent's current thinking level (its resolved level under `auto`) caps the child's `auto` turns, agent-definition and `:level` selections, `effort` hints and later effort changes, including after a revive. A parent thinking `off` spawns subagents with thinking off. A subagent model whose lowest effort is above the parent's runs at that lowest effort. A model you tag with a level (`^model:level`) keeps that level.
+
+### Fixed
+
 - Source startup on Bun 1.5 no longer fails with `Export named 'streamSimple' not found` because legacy Pi import shims are scoped to extension graphs ([#23416](https://github.com/can1357/oh-my-pi/issues/23416)).
 - `omp update` now refuses to install official releases over a local source checkout while `omp update --plugins` keeps working.
 - After switching to a model with another tokenizer (e.g. GPT to Claude), the context meter shows the history as the new model counts it, instead of the previous model's count until the next reply; a switch that pushes the session past its compaction point no longer looks half-full right before compacting.
