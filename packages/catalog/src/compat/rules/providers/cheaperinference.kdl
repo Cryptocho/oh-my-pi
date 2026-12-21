@@ -1,0 +1,6 @@
+provider "cheaperinference" {
+	default-model "deepseek-v4.1-flash-1214"
+	env "CHEAPER_INFERENCE_API_KEY"
+	dynamic-models-authoritative #true
+	discovery label="CheaperInference"
+}

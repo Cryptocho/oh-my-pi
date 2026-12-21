@@ -1,0 +1,10 @@
+auth "cheaperinference" {
+	name "CheaperInference"
+	env "CHEAPER_INFERENCE_API_KEY"
+	login "api-key" {
+		auth-url "https://www.cheaperinference.com/dashboard/keys"
+		instructions "Create an API key in the CheaperInference dashboard"
+		prompt "Paste your CheaperInference API key" placeholder="ci_live_..."
+		validate "models-endpoint" label="CheaperInference" url="https://api.cheaperinference.com/v1/models"
+	}
+}

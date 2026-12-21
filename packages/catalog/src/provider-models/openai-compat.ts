@@ -1048,6 +1048,72 @@ export function cerebrasModelManagerOptions(config?: ProviderConfig): ModelManag
 	});
 }
 
+type CheaperInferenceApi = "anthropic-messages" | "openai-completions" | "openai-responses";
+
+/** Use the advertised preferred endpoint when supported; otherwise prefer Responses, Messages, then Chat Completions. */
+function cheaperInferenceApi(entry: OpenAICompatibleModelRecord): CheaperInferenceApi | undefined {
+	const apiForEndpoint = (endpoint: unknown): CheaperInferenceApi | undefined => {
+		if (endpoint === "/v1/responses" || endpoint === "/responses") return "openai-responses";
+		if (endpoint === "/v1/messages" || endpoint === "/messages") return "anthropic-messages";
+		if (endpoint === "/v1/chat/completions" || endpoint === "/chat/completions") return "openai-completions";
+		return undefined;
+	};
+	if (Array.isArray(entry.supported_endpoints)) {
+		const endpoints = entry.supported_endpoints.filter(
+			(endpoint): endpoint is string => typeof endpoint === "string",
+		);
+		const preferred = apiForEndpoint(entry.endpoint);
+		if (preferred && typeof entry.endpoint === "string" && endpoints.includes(entry.endpoint)) return preferred;
+		if (endpoints.some(endpoint => apiForEndpoint(endpoint) === "openai-responses")) return "openai-responses";
+		if (endpoints.some(endpoint => apiForEndpoint(endpoint) === "anthropic-messages")) return "anthropic-messages";
+		if (endpoints.some(endpoint => apiForEndpoint(endpoint) === "openai-completions")) return "openai-completions";
+		return undefined;
+	}
+	return apiForEndpoint(entry.endpoint) ?? "openai-completions";
+}
+
+/** CheaperInference's authenticated catalog reports OpenAI endpoint support and USD-per-million rates. */
+export function cheaperInferenceModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<CheaperInferenceApi> {
+	return createOpenAICompatibleModelManagerOptions<CheaperInferenceApi>({
+		api: "openai-completions",
+		providerId: "cheaperinference",
+		defaultBaseUrl: "https://api.cheaperinference.com/v1",
+		config,
+		requireApiKey: true,
+		skipPublishedEffortLadders: true,
+		dynamicModelsAuthoritative: true,
+		mapModel: (entry, defaults, reference) => {
+			if (entry.type !== undefined && entry.type !== "text") return null;
+			const capabilities = isRecord(entry.capabilities) ? entry.capabilities : {};
+			if (toBoolean(capabilities.streaming) === false) return null;
+			const api = cheaperInferenceApi(entry);
+			if (!api) return null;
+			const model = mapWithBundledReference(entry, { ...defaults, api }, reference);
+			const pricing = isRecord(entry.pricing) ? entry.pricing : {};
+			const cost = (value: unknown, fallback: number): number => {
+				const rate = toNumber(value);
+				return rate !== undefined && rate >= 0 ? rate : fallback;
+			};
+			const vision = toBoolean(capabilities.vision);
+			return {
+				...model,
+				...(api === "anthropic-messages" && { baseUrl: withoutV1Suffix(model.baseUrl) }),
+				input: vision === true ? ["text", "image"] : vision === false ? ["text"] : model.input,
+				reasoning: toBoolean(capabilities.reasoning) ?? model.reasoning,
+				contextWindow: toPositiveNumber(entry.context_length, model.contextWindow),
+				maxTokens: toPositiveNumber(entry.max_output_tokens, model.maxTokens),
+				cost: {
+					input: cost(pricing.input_per_million, model.cost.input),
+					output: cost(pricing.output_per_million, model.cost.output),
+					cacheRead: cost(pricing.cache_read_input_per_million, model.cost.cacheRead),
+					cacheWrite: cost(pricing.cache_write_input_per_million, model.cost.cacheWrite),
+				},
+				...(Array.isArray(entry.features) && { supportsTools: entry.features.includes("tool-use") }),
+			};
+		},
+	});
+}
+
 /** A SambaNova per-token USD rate as per-million; `absent` for a missing field, `undefined` when unreadable. */
 function sambanovaRate(value: unknown, absent: number | undefined): number | undefined {
 	if (value === undefined || value === null) return absent;
