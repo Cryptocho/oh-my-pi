@@ -2958,8 +2958,7 @@ describe("ACP agent", () => {
 			blocked.resolve();
 			await release.promise;
 			return {
-				url: "http://localhost",
-				get message() {
+				get url() {
 					resumed.resolve();
 					return "late dashboard result";
 				},
@@ -2975,7 +2974,6 @@ describe("ACP agent", () => {
 			};
 			const first = promptText(harness, sessionId, "/stats");
 			await blocked.promise;
-			expect(chunkTexts(harness, sessionId)).toContain("Syncing session files...");
 			const cancel = harness.agent.cancel({ sessionId });
 			const next = promptText(harness, sessionId, "next turn");
 			await cancel;
@@ -2999,7 +2997,6 @@ describe("ACP agent", () => {
 		const release = Promise.withResolvers<void>();
 		const launch = spyOn(statsDashboard, "launchStatsDashboard").mockResolvedValue({
 			url: "http://localhost",
-			message: "dashboard",
 		});
 		try {
 			const { harness, sessionId } = await openSession({
@@ -3007,7 +3004,7 @@ describe("ACP agent", () => {
 					if (
 						update.sessionUpdate === "agent_message_chunk" &&
 						update.content.type === "text" &&
-						update.content.text === "Syncing session files..."
+						update.content.text === "http://localhost"
 					) {
 						blocked.resolve();
 						await release.promise;
@@ -3021,7 +3018,7 @@ describe("ACP agent", () => {
 			release.resolve();
 			await cancel;
 			expect((await first).stopReason).toBe("cancelled");
-			expect(chunkTexts(harness, sessionId)).toContain("Syncing session files...");
+			expect(chunkTexts(harness, sessionId)).toContain("http://localhost");
 		} finally {
 			release.resolve();
 			launch.mockRestore();

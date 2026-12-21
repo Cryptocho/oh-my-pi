@@ -48,7 +48,6 @@ import "./panels/report-panel";
 import "./panels/session-info";
 import "./panels/snapcompact-shape-preview";
 import "./panels/spotlight-sheet";
-import "./panels/stats-notice";
 import "./panels/usage-dashboard";
 import "./panels/usage-row";
 import "./pickers/agent-hub";

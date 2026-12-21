@@ -1,7 +1,8 @@
 import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { getDaemonDir, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { $, type Server } from "bun";
 import {
 	getCostDashboardStats,
@@ -31,6 +32,7 @@ import {
 import { getGainDashboardStats } from "./gain-aggregator";
 import { statsLive } from "./live";
 import {
+	hasCurrentStatsDashboard,
 	prepareStatsPort,
 	recoverStatsPort,
 	STATS_DASHBOARD_HEADER,
@@ -124,7 +126,19 @@ async function getLatestMtime(dir: string): Promise<number> {
 	return latest;
 }
 
-const ensureClientBuild = async () => {
+let clientBuildPromise: Promise<void> | null = null;
+
+const ensureClientBuild = (): Promise<void> => {
+	if (USE_EMBEDDED_CLIENT) return Promise.resolve();
+	if (clientBuildPromise) return clientBuildPromise;
+	clientBuildPromise = buildClient().catch(error => {
+		clientBuildPromise = null;
+		throw error;
+	});
+	return clientBuildPromise;
+};
+
+const buildClient = async () => {
 	if (USE_EMBEDDED_CLIENT) return;
 	const indexPath = path.join(STATIC_DIR, "index.html");
 	const cssPath = path.join(STATIC_DIR, "index.css");
@@ -414,6 +428,9 @@ export async function handleApi(req: Request): Promise<Response> {
  * Handle static file requests.
  */
 async function handleStatic(requestPath: string): Promise<Response> {
+	// Only the bound owner serves these assets; defer development builds until
+	// a page loads so concurrent starters never race through the dist cleanup.
+	await ensureClientBuild();
 	if (USE_EMBEDDED_CLIENT) {
 		const files = await getEmbeddedClientFiles();
 		const file = files.get(requestPath.slice(1)) ?? files.get("index.html");
@@ -623,31 +640,38 @@ function liveEventStream(headers: Record<string, string>, signal: AbortSignal): 
 /** A dashboard this process started or found; `reused` distinguishes another process's server from one we own. */
 export interface StatsServerHandle {
 	hostname: string;
-	port: number;
-	/** True when the dashboard belongs to another process and this process has no server to keep alive. */
+	readonly port: number;
+	/** True when another process owned the listener when this handle was created. */
 	reused: boolean;
 	stop: () => void;
 }
 
-// Dashboards this process already bound, keyed by requested and bound
-// `hostname:port`. A second in-process start (e.g. `/trace` twice in one
-// session, or a caller passing back a fallback port) must return the live
-// handle: probing our own port can time out under load and would then start
-// yet another dashboard on a fallback port.
+// Dashboards this process already owns, or has an active takeover watch for,
+// keyed by requested and bound `hostname:port`.
 const activeServers = new Map<string, StatsServerHandle>();
+const startingServers = new Map<string, Promise<StatsServerHandle>>();
 /** Dashboards bound by this process (any port); background ingest stops when the last one does. */
 let liveServers = 0;
+const TAKEOVER_CHECK_MS = 1_000;
+const DEFAULT_STATS_PORT = 3847;
+const STATS_ENDPOINT_FILE = "stats-dashboard.json";
+
+interface StatsEndpointRecord {
+	hostname: string;
+	port: number;
+}
 
 export interface StartServerOptions {
 	/** Host judge for the Frustration dashboard's judge runs; replaces any previously registered one. */
 	judge?: StatsJudgeProvider;
+	/** Keep an existing listener's URL available by taking over if its owner exits. */
+	takeover?: boolean;
 }
 
 /**
  * Start the dashboard on `port`, or reuse the current dashboard already serving it.
- * An older dashboard there is stopped and replaced; any other holder (a foreign
- * program, or a dashboard too busy to answer the identity probe) is left running
- * and the dashboard binds an ephemeral port instead.
+ * Concurrent starts in this process are coalesced; concurrent processes recognize
+ * the winner by its identity headers. Existing listeners are never terminated.
  */
 export async function startServer(
 	port = 3847,
@@ -655,12 +679,102 @@ export async function startServer(
 	options: StartServerOptions = {},
 ): Promise<StatsServerHandle> {
 	if (options.judge) setStatsJudgeProvider(options.judge);
-	const requestedKey = `${hostname}:${port}`;
-	if (port !== 0) {
-		const active = activeServers.get(requestedKey);
-		if (active) return active;
+	if (port === 0) {
+		return startServerInternal(port, hostname, options);
 	}
-	await ensureClientBuild();
+
+	const key = `${hostname}:${port}`;
+	const active = activeServers.get(key);
+	if (active) return active;
+	const starting = startingServers.get(key);
+	if (starting) return starting;
+
+	const promise =
+		port === DEFAULT_STATS_PORT && hostname === STATS_DASHBOARD_HOSTNAME
+			? startSharedDefaultServer(options)
+			: startServerInternal(port, hostname, options);
+	startingServers.set(key, promise);
+	try {
+		return await promise;
+	} finally {
+		if (startingServers.get(key) === promise) startingServers.delete(key);
+	}
+}
+
+async function startSharedDefaultServer(options: StartServerOptions): Promise<StatsServerHandle> {
+	const endpointFile = path.join(getDaemonDir(), STATS_ENDPOINT_FILE);
+	await fs.mkdir(path.dirname(endpointFile), { recursive: true });
+
+	return withFileLock(endpointFile, async () => {
+		const existing = await readStatsEndpoint(endpointFile);
+		const liveEndpoint =
+			existing && (await hasCurrentStatsDashboard(existing.port, STATS_DASHBOARD_HOSTNAME)) ? existing : null;
+		const requestedPort = liveEndpoint?.port ?? DEFAULT_STATS_PORT;
+		const server = await startServerInternal(requestedPort, STATS_DASHBOARD_HOSTNAME, options, endpointFile);
+
+		const aliased = aliasServerHandle(server, `${STATS_DASHBOARD_HOSTNAME}:${DEFAULT_STATS_PORT}`);
+		try {
+			if (!liveEndpoint || server.port !== liveEndpoint.port) {
+				await writeStatsEndpoint(endpointFile, server.port);
+			}
+			return aliased;
+		} catch (error) {
+			aliased.stop();
+			throw error;
+		}
+	});
+}
+
+async function readStatsEndpoint(file: string): Promise<StatsEndpointRecord | null> {
+	try {
+		const value: unknown = await Bun.file(file).json();
+		if (typeof value !== "object" || value === null) return null;
+		const record = value as Record<string, unknown>;
+		if (
+			record.hostname !== STATS_DASHBOARD_HOSTNAME ||
+			typeof record.port !== "number" ||
+			!Number.isInteger(record.port) ||
+			record.port < 1 ||
+			record.port > 65_535
+		) {
+			return null;
+		}
+		return { hostname: record.hostname, port: record.port };
+	} catch {
+		return null;
+	}
+}
+
+async function writeStatsEndpoint(file: string, port: number): Promise<void> {
+	await Bun.write(
+		file,
+		`${JSON.stringify({ hostname: STATS_DASHBOARD_HOSTNAME, port } satisfies StatsEndpointRecord)}\n`,
+	);
+}
+
+function aliasServerHandle(server: StatsServerHandle, key: string): StatsServerHandle {
+	const handle: StatsServerHandle = {
+		hostname: server.hostname,
+		get port() {
+			return server.port;
+		},
+		reused: server.reused,
+		stop: () => {
+			if (activeServers.get(key) === handle) activeServers.delete(key);
+			server.stop();
+		},
+	};
+	activeServers.set(key, handle);
+	return handle;
+}
+
+async function startServerInternal(
+	port: number,
+	hostname: string,
+	options: StartServerOptions,
+	endpointFile?: string,
+): Promise<StatsServerHandle> {
+	const requestedKey = `${hostname}:${port}`;
 	const register = (server: Server<undefined>): StatsServerHandle => {
 		liveServers++;
 		let stopped = false;
@@ -671,10 +785,12 @@ export async function startServer(
 			port: boundPort,
 			reused: false,
 			stop: () => {
-				for (const key of keys) activeServers.delete(key);
-				server.stop(true);
 				if (stopped) return;
 				stopped = true;
+				for (const key of keys) {
+					if (activeServers.get(key) === handle) activeServers.delete(key);
+				}
+				server.stop(true);
 				// The last dashboard in this process takes background ingest and Spotlight builds down with it.
 				if (--liveServers === 0) {
 					statsLive().stop();
@@ -693,7 +809,106 @@ export async function startServer(
 		if (server) return register(server);
 		claim = await recoverStatsPort(port, hostname);
 	}
-	if (claim === "reuse") return { hostname, port, reused: true, stop: () => {} };
+	if (claim === "reuse") {
+		let stopped = false;
+		let owned: StatsServerHandle | undefined;
+		let checking = false;
+		let watchedPort = port;
+		let stopTakeover = () => {};
+		const keys = new Set([requestedKey]);
+		const handle: StatsServerHandle = {
+			hostname,
+			get port() {
+				return watchedPort;
+			},
+			reused: true,
+			stop: () => {
+				if (stopped) return;
+				stopped = true;
+				stopTakeover();
+				for (const key of keys) {
+					if (activeServers.get(key) === handle) activeServers.delete(key);
+				}
+				owned?.stop();
+			},
+		};
+		const updateWatchedPort = (nextPort: number): void => {
+			if (nextPort === watchedPort) return;
+			const previousKey = `${hostname}:${watchedPort}`;
+			if (previousKey !== requestedKey && activeServers.get(previousKey) === handle) {
+				activeServers.delete(previousKey);
+			}
+			watchedPort = nextPort;
+			keys.add(`${hostname}:${nextPort}`);
+			activeServers.set(requestedKey, handle);
+			activeServers.set(`${hostname}:${nextPort}`, handle);
+		};
+		if (options.takeover) {
+			const timer = setInterval(() => {
+				if (stopped || owned || checking) return;
+				checking = true;
+				void (async () => {
+					try {
+						if (endpointFile) {
+							if (await hasCurrentStatsDashboard(watchedPort, hostname)) return;
+							if (stopped) return;
+							const result = await withFileLock(endpointFile, async () => {
+								if (stopped) return { port: watchedPort };
+								const entry = await readStatsEndpoint(endpointFile);
+								const targetPort = entry?.hostname === hostname ? entry.port : watchedPort;
+								if (await hasCurrentStatsDashboard(targetPort, hostname)) return { port: targetPort };
+								if (stopped) return { port: targetPort };
+								const replacement = bindDashboardServer(targetPort, hostname);
+								if (!replacement) return { port: targetPort };
+								if (stopped) {
+									replacement.stop(true);
+									return { port: targetPort };
+								}
+								const owner = register(replacement);
+								if (!entry) {
+									await writeStatsEndpoint(endpointFile, owner.port);
+									if (stopped) {
+										owner.stop();
+										return { port: owner.port };
+									}
+								}
+								return { port: owner.port, owner };
+							});
+							if (stopped) {
+								result.owner?.stop();
+								return;
+							}
+							updateWatchedPort(result.port);
+							if (result.owner) {
+								owned = result.owner;
+								stopTakeover();
+							}
+							return;
+						}
+
+						if (await hasCurrentStatsDashboard(watchedPort, hostname)) return;
+						if (stopped) return;
+						const replacement = bindDashboardServer(watchedPort, hostname);
+						if (!replacement) return;
+						if (stopped) {
+							replacement.stop(true);
+							return;
+						}
+						owned = register(replacement);
+						stopTakeover();
+					} catch (error) {
+						logger.debug("Stats dashboard takeover check failed", { hostname, port, error: String(error) });
+					} finally {
+						checking = false;
+					}
+				})();
+			}, TAKEOVER_CHECK_MS);
+			stopTakeover = () => clearInterval(timer);
+			activeServers.set(requestedKey, handle);
+			activeServers.set(`${hostname}:${watchedPort}`, handle);
+		}
+		return handle;
+	}
 	if (claim === "bind") {
 		const server = bindDashboardServer(port, hostname);
 		if (server) return register(server);

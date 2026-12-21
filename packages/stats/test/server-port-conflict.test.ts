@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
 import { networkInterfaces } from "node:os";
+import * as os from "node:os";
+import * as path from "node:path";
 import { connect, type Subprocess } from "bun";
 import {
 	STATS_DASHBOARD_HEADER,
@@ -78,6 +81,41 @@ async function startBunHolder(responseExpr: string, options?: { hostname?: strin
 	throw new Error(`Holder failed to listen on port ${port}: ${stderr}`);
 }
 
+function startDashboardContender(port: number, directory: string, id: "first" | "second") {
+	const moduleUrl = new URL("../src/server.ts", import.meta.url).href;
+	const source = `
+		import { startServer } from ${JSON.stringify(moduleUrl)};
+		const directory = process.env.STATS_RACE_DIR!;
+		const id = process.env.STATS_RACE_ID!;
+		await Bun.write(\`\${directory}/\${id}.ready\`, "ready");
+		while (!(await Bun.file(\`\${directory}/release\`).exists())) await Bun.sleep(5);
+		const server = await startServer(${port}, "${STATS_DASHBOARD_HOSTNAME}", { takeover: true });
+		process.stdout.write(JSON.stringify({ port: server.port, reused: server.reused }) + "\\n");
+		await new Promise(() => {});
+	`;
+	const child = Bun.spawn([process.execPath, "-e", source], {
+		env: { ...process.env, STATS_RACE_DIR: directory, STATS_RACE_ID: id },
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	holderProcesses.push(child);
+	const reader = child.stdout.getReader();
+	let buffered = "";
+	const readLine = async (): Promise<string> => {
+		while (!buffered.includes("\n")) {
+			const { done, value } = await reader.read();
+			if (done) throw new Error(`Dashboard contender ${id} exited before reporting: ${child.exitCode}`);
+			buffered += new TextDecoder().decode(value);
+		}
+		const end = buffered.indexOf("\n");
+		const line = buffered.slice(0, end);
+		buffered = buffered.slice(end + 1);
+		return line;
+	};
+	return { child, readLine };
+}
+
 /** Assert that a current, same-origin-only dashboard answers on `port`, bound to `boundHostname` when given. */
 async function expectCurrentDashboard(port: number, boundHostname?: string): Promise<void> {
 	const response = await fetch(`http://${STATS_DASHBOARD_HOSTNAME}:${port}/api/stats/models`);
@@ -90,7 +128,7 @@ async function expectCurrentDashboard(port: number, boundHostname?: string): Pro
 
 afterEach(async () => {
 	for (const child of holderProcesses) {
-		child.kill();
+		if (child.exitCode === null) child.kill();
 		await child.exited;
 	}
 	holderProcesses.length = 0;
@@ -147,14 +185,14 @@ describe("startServer port conflicts", () => {
 			port: 0,
 			hostname: STATS_DASHBOARD_HOSTNAME,
 			fetch: request =>
-				new URL(request.url).pathname === "/api/stats/models"
-					? Response.json([], {
+				request.method === "OPTIONS"
+					? new Response(null, {
 							headers: {
 								[STATS_DASHBOARD_HEADER]: STATS_DASHBOARD_SECURITY_VERSION,
 								[STATS_DASHBOARD_HOSTNAME_HEADER]: STATS_DASHBOARD_HOSTNAME,
 							},
 						})
-					: new Response("dashboard"),
+					: new Response("The identity probe must not query the stats API", { status: 500 }),
 		});
 
 		try {
@@ -163,7 +201,7 @@ describe("startServer port conflicts", () => {
 			server.stop();
 
 			// The existing dashboard is untouched: it still answers on the port.
-			const response = await fetch(`http://${STATS_DASHBOARD_HOSTNAME}:${existing.port}/api/stats/models`);
+			const response = await fetch(`http://${STATS_DASHBOARD_HOSTNAME}:${existing.port}/`, { method: "OPTIONS" });
 			expect(response.status).toBe(200);
 			expect(response.headers.get(STATS_DASHBOARD_HEADER)).toBe(STATS_DASHBOARD_SECURITY_VERSION);
 			await response.body?.cancel();
@@ -172,13 +210,86 @@ describe("startServer port conflicts", () => {
 		}
 	});
 
+	it("coalesces a real process race and takes over when the first owner exits", async () => {
+		const port = reservePort();
+		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-stats-race-"));
+		const first = startDashboardContender(port, directory, "first");
+		const second = startDashboardContender(port, directory, "second");
+		try {
+			const markers = ["first.ready", "second.ready"].map(name => path.join(directory, name));
+			const markerDeadline = Date.now() + 5_000;
+			while (Date.now() < markerDeadline) {
+				const ready = await Promise.all(
+					markers.map(file =>
+						fs.stat(file).then(
+							() => true,
+							() => false,
+						),
+					),
+				);
+				if (ready.every(Boolean)) break;
+				await Bun.sleep(10);
+			}
+			expect(
+				await Promise.all(
+					markers.map(file =>
+						fs.stat(file).then(
+							() => true,
+							() => false,
+						),
+					),
+				),
+			).toEqual([true, true]);
+			await Bun.write(path.join(directory, "release"), "go");
+
+			const results = await Promise.all(
+				[first, second].map(async contender => {
+					const line = await Promise.race([
+						contender.readLine(),
+						Bun.sleep(10_000).then(() => {
+							throw new Error("Dashboard process race did not settle");
+						}),
+					]);
+					return { contender, ...(JSON.parse(line) as { port: number; reused: boolean }) };
+				}),
+			);
+			expect(results.map(result => result.port)).toEqual([port, port]);
+			expect(results.map(result => result.reused).sort()).toEqual([false, true]);
+
+			const owner = results.find(result => !result.reused)!.contender;
+			const survivor = results.find(result => result.reused)!.contender;
+			owner.child.kill();
+			await owner.child.exited;
+
+			let currentDashboard = false;
+			const takeoverDeadline = Date.now() + 8_000;
+			while (!currentDashboard && Date.now() < takeoverDeadline) {
+				try {
+					const response = await fetch(`http://${STATS_DASHBOARD_HOSTNAME}:${port}/`, { method: "OPTIONS" });
+					currentDashboard =
+						response.headers.get(STATS_DASHBOARD_HEADER) === STATS_DASHBOARD_SECURITY_VERSION &&
+						response.headers.get(STATS_DASHBOARD_HOSTNAME_HEADER) === STATS_DASHBOARD_HOSTNAME;
+					await response.body?.cancel();
+				} catch {}
+				if (!currentDashboard) await Bun.sleep(50);
+			}
+
+			expect(currentDashboard).toBe(true);
+			expect(survivor.child.exitCode).toBeNull();
+		} finally {
+			for (const child of [first.child, second.child]) {
+				if (child.exitCode === null) child.kill();
+				await child.exited;
+			}
+			await fs.rm(directory, { recursive: true, force: true });
+		}
+	}, 20_000);
+
 	it("reuses a live dashboard that answers slowly while it ingests", async () => {
-		// Regression: a dashboard stalled by ingest missed the probe deadline and
-		// `/stats` failed with "not identifiable as an omp stats dashboard". The
-		// holder is a separate process probed over real sockets, so its stall has
-		// to be a real delay; fake timers here cannot slow another process down.
+		// The identity probe is OPTIONS, so page-independent ownership checks do
+		// not need a database request even while the dashboard is busy.
 		const headers = `{ "${STATS_DASHBOARD_HEADER}": "${STATS_DASHBOARD_SECURITY_VERSION}", "${STATS_DASHBOARD_HOSTNAME_HEADER}": "${STATS_DASHBOARD_HOSTNAME}" }`;
-		const holder = await startBunHolder(`Bun.sleep(1_000).then(() => Response.json([], { headers: ${headers} }))`);
+		const holder = await startBunHolder(`Bun.sleep(1_000).then(() => new Response(null, { headers: ${headers} }))`);
 
 		const server = await startServer(holder.port);
 		expect(server.port).toBe(holder.port);
@@ -199,12 +310,12 @@ describe("startServer port conflicts", () => {
 			hostname: undefined,
 			statsOwned: true,
 		},
-	])("reclaims $name", async ({ response, hostname, statsOwned }) => {
+	])("leaves $name alone and serves on an ephemeral port", async ({ response, hostname, statsOwned }) => {
 		const holder = await startBunHolder(response, { hostname, statsOwned });
 		const server = await startServer(holder.port);
 		try {
-			expect(server.port).toBe(holder.port);
-			expect(await holder.child.exited).not.toBe(0);
+			expect(server.port).not.toBe(holder.port);
+			expect(holder.child.exitCode).toBeNull();
 			await expectCurrentDashboard(server.port);
 		} finally {
 			server.stop();

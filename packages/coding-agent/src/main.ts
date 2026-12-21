@@ -105,6 +105,7 @@ import type { NoticeEvent } from "./modes/rpc/wire/rpc-wire.generated";
 import { DISPLAY_VERSION } from "./config/display-version";
 import { CURRENT_SETUP_VERSION } from "./config/setup-version";
 import type * as SetupWizardModule from "./modes/setup";
+import type * as StatsDashboard from "./slash-commands/helpers/stats-dashboard";
 import { invokeSkillCommandFromText, isKnownSkillCommand, submitCliPrompt } from "./modes/skill-command";
 import {
 	applyStartupComposerPreferences,
@@ -2582,6 +2583,25 @@ export async function runRootCommand(
 			});
 		} else if (isInteractive) {
 			const versionCheckPromise = checkForNewVersion(VERSION).catch(() => undefined);
+			if (process.stdin.isTTY === true && process.stdout.isTTY === true) {
+				const { DEFAULT_STATS_DASHBOARD_PORT, sessionStatsJudgeProvider, startStatsDashboard } =
+					require("./slash-commands/helpers/stats-dashboard") as typeof StatsDashboard;
+				const dashboard = startStatsDashboard(
+					{ port: DEFAULT_STATS_DASHBOARD_PORT, host: "127.0.0.1" },
+					sessionStatsJudgeProvider(session),
+					true,
+				);
+				postmortem.register(
+					"interactive-stats-dashboard",
+					async () => {
+						(await dashboard.catch(() => undefined))?.stop();
+					},
+					{ exitOnly: true },
+				);
+				void dashboard.catch(error =>
+					logger.warn("Interactive stats dashboard failed to start", { error: String(error) }),
+				);
+			}
 			// Routed through the TUI: the startup capture owns the terminal, and the first paint would wipe stdout.
 			notifs.push(
 				buildModelScopeNotification(

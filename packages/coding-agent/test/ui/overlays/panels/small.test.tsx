@@ -1,6 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { afterEach, expect, test } from "bun:test";
 import { resolveChildren } from "@oh-my-pi/pi-tui";
+import type { UiNode } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
@@ -30,6 +31,19 @@ test("the pinned error headline uses the ASCII status mark", () => {
 	const theme = loadThemeSync("dark", { symbolPreset: "ascii" });
 	const [banner] = resolveChildren(<ErrorBanner message="Request timed out" />)();
 	expect(paintNode(staticEnvironment(theme), banner!, 48).rows.map(stripEscapes)).toContain(" [-] Request timed out");
+});
+
+test("the stats notice renders only a clickable dashboard URL", () => {
+	const url = "http://127.0.0.1:3847";
+	const [notice] = resolveChildren(<StatsNotice url={url} />)();
+	const rows = paintNode(staticEnvironment(loadThemeSync("dark")), notice!, 48)
+		.rows.map(stripEscapes)
+		.map(row => row.trim())
+		.filter(Boolean);
+	const hasLink = (node: UiNode): boolean => node.props().href === url || node.children().some(hasLink);
+
+	expect(rows).toEqual([url]);
+	expect(hasLink(notice!)).toBe(true);
 });
 
 const ERROR_MESSAGES: Record<string, string> = {
@@ -64,13 +78,9 @@ const STATS_LONG =
 panelSuite({
 	dir: "overlays/stats-notice",
 	mount(caseName) {
-		const [message, url] =
-			caseName === "stats"
-				? ["Stats at http://localhost:1", "http://localhost:1"]
-				: caseName === "stats-long"
-					? [STATS_LONG, "http://localhost:3847"]
-					: ["", ""];
-		return { view: () => <StatsNotice message={message} url={url} /> };
+		const url =
+			caseName === "stats" ? "http://localhost:1" : caseName === "stats-long" ? "http://localhost:3847" : "";
+		return { view: () => <StatsNotice url={url} /> };
 	},
 });
 

@@ -107,23 +107,25 @@ export async function runStatsCommand(cmd: StatsCommandArgs): Promise<void> {
 	// it (its Close, Esc, Ctrl+C, or Tern's Close block), which stops the
 	// dashboard; elsewhere the system browser shows it.
 	const cwd = process.cwd();
-	const { hostname, port, reused } = await startServer(cmd.port, cmd.host, {
-		judge: async () => (await openStandaloneJudge(cwd, "stats_frustration")).judge,
-	});
-	const url = formatStatsDashboardUrl(hostname, port);
-	console.log(chalk.green(`Dashboard available at: ${url}`));
-
-	// Another process owns a reused dashboard: show it, never stop it.
-	if (reused) {
-		const page = await openTernPage(url, "over");
-		if (!page) {
-			openPath(url);
-			return;
-		}
-		console.log("Showing it in place of this block: close it to return\n");
-		await page.closed();
+	let hostname: string;
+	let port: number;
+	let reused: boolean;
+	try {
+		({ hostname, port, reused } = await startServer(cmd.port, cmd.host, {
+			judge: async () => (await openStandaloneJudge(cwd, "stats_frustration")).judge,
+		}));
+	} catch (error) {
+		const reason = error instanceof Error ? error.message : String(error);
+		process.stderr.write(`Stats dashboard unavailable: ${reason}\n`);
+		process.exitCode = 1;
 		return;
 	}
+	const url = formatStatsDashboardUrl(hostname, port);
+	if (reused) {
+		console.log(url);
+		return;
+	}
+	console.log(chalk.green(`Dashboard available at: ${url}`));
 
 	// Close is on before the page first loads, and off again for the system
 	// browser, where closing would leave a dead tab.

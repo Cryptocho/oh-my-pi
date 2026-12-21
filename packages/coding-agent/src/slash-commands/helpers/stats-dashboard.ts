@@ -1,6 +1,6 @@
 import * as stats from "@oh-my-pi/omp-stats";
-import { openTernPage } from "../../tools/browser/tern/user-page";
-import * as openUtils from "../../utils/open";
+import { journalJudgmentUsage, resolveJudge, sharedJudgmentCache, type ChainJudge } from "../../judgment";
+import type { AgentSession } from "../../session/agent-session";
 
 export const DEFAULT_STATS_DASHBOARD_PORT = 3847;
 
@@ -17,10 +17,7 @@ export interface StatsDashboardArgs {
 
 export interface StatsDashboardLaunchResult {
 	url: string;
-	message: string;
 }
-
-let activeStatsServer: StatsDashboardServer | undefined;
 
 const STATS_DASHBOARD_USAGE = "Usage: /stats [--port <port>] [--host <host>]";
 
@@ -69,36 +66,41 @@ export function parseStatsDashboardArgs(args: string): StatsDashboardArgs | { er
 	return { port, host };
 }
 
-/**
- * Start (or reuse) the dashboard and open it (in a Tern pane, in a browser
- * block beside omp's; elsewhere in the system browser), without waiting for
- * ingest: the server syncs sessions in the background and streams progress to the page.
- * `judge` powers the Frustration page's judge runs; a later launch replaces
- * the registered one, so the dashboard always judges through the most recent
- * session.
- */
+/** The same session-backed judge used by `/stats` and the automatic Main dashboard. */
+export function sessionStatsJudgeProvider(session: AgentSession): stats.StatsJudgeProvider {
+	let judge: ChainJudge | undefined;
+	return async () => {
+		if (!judge) {
+			judge = resolveJudge({
+				settings: session.settings,
+				registry: session.modelRegistry,
+				sessionModel: session.model,
+				sessionId: session.sessionId,
+				purpose: "stats_frustration",
+				onUsage: journalJudgmentUsage(session.sessionManager),
+				telemetry: session.agent.telemetry,
+				cache: sharedJudgmentCache(),
+			});
+		}
+		return judge;
+	};
+}
+
+/** Start or reuse the local dashboard without waiting for session ingest. */
+export async function startStatsDashboard(
+	args: StatsDashboardArgs,
+	judge?: stats.StatsJudgeProvider,
+	takeover = false,
+): Promise<StatsDashboardServer> {
+	return stats.startServer(args.port, args.host, { judge, takeover });
+}
+
+/** Start or reuse the dashboard and return only its shareable address. */
 export async function launchStatsDashboard(
 	args: StatsDashboardArgs,
 	judge?: stats.StatsJudgeProvider,
 ): Promise<StatsDashboardLaunchResult> {
-	let requestedAddressIgnored = false;
-
-	if (!activeStatsServer) {
-		activeStatsServer = await stats.startServer(args.port, args.host, { judge });
-	} else {
-		requestedAddressIgnored = args.port !== activeStatsServer.port || args.host !== activeStatsServer.hostname;
-		// Resolves to the live in-process server; only re-registers the judge.
-		if (judge) await stats.startServer(activeStatsServer.port, activeStatsServer.hostname, { judge });
-	}
-
-	const url = stats.formatStatsDashboardUrl(activeStatsServer.hostname, activeStatsServer.port);
-	const page = await openTernPage(url, "beside");
-	if (page) page.disconnect();
-	else openUtils.openPath(url);
-
-	const serverLine = requestedAddressIgnored
-		? `Dashboard already running at: ${url} (requested ${args.host}:${args.port} ignored)`
-		: `Dashboard available at: ${url}`;
-
-	return { url, message: `${serverLine} (sessions sync in the background)` };
+	const server = await startStatsDashboard(args, judge);
+	const url = stats.formatStatsDashboardUrl(server.hostname, server.port);
+	return { url };
 }

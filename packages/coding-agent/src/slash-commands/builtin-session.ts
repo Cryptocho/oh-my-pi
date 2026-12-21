@@ -23,7 +23,6 @@ import {
 	resolveScheduleWhen,
 } from "../session/scheduled-prompts";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
-import { journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import type { AgentSession } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../session/agent-session-types";
@@ -49,10 +48,10 @@ import {
 } from "./helpers/reset-usage";
 import { matchSessionPinAccounts, toSessionPinAccounts } from "./helpers/session-pin";
 import { clearThen, inlineChoice, subcommands, thenClear } from "./helpers/spec-handlers";
-import { launchStatsDashboard, parseStatsDashboardArgs, type StatsDashboardArgs } from "./helpers/stats-dashboard";
+import { launchStatsDashboard, parseStatsDashboardArgs, sessionStatsJudgeProvider } from "./helpers/stats-dashboard";
 import { handleTodoAcp } from "./helpers/todo";
 import { buildUsageReportText } from "./helpers/usage-report";
-import type { ParsedSlashCommand, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
+import type { ParsedSlashCommand, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { StatsNotice } from "../ui/overlays/panels/stats-notice";
 
@@ -229,28 +228,6 @@ async function sessionUnpinReply(session: AgentSession): Promise<string> {
 	return pinned
 		? `Unpinned ${pinned.label}; ${providerName} account selection is automatic again.`
 		: `Unpinned the ${providerName} account; selection is automatic again.`;
-}
-
-/**
- * Start (or reuse) the stats dashboard for this session. The Frustration page
- * judges through this session's settings and registry; its cost lands on this
- * session's ledger.
- */
-function launchSessionStatsDashboard(
-	args: StatsDashboardArgs,
-	owner: Pick<SlashCommandRuntime, "settings" | "session" | "sessionManager">,
-) {
-	const judge = resolveJudge({
-		settings: owner.settings,
-		registry: owner.session.modelRegistry,
-		sessionModel: owner.session.model,
-		sessionId: owner.session.sessionId,
-		purpose: "stats_frustration",
-		onUsage: journalJudgmentUsage(owner.sessionManager),
-		telemetry: owner.session.agent.telemetry,
-		cache: sharedJudgmentCache(),
-	});
-	return launchStatsDashboard(args, async () => judge);
 }
 
 /** `/jobs [full]` as plain text: one fenced block keeps the tree rails aligned. */
@@ -612,9 +589,9 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handle: async (command, runtime) => {
 			const parsed = parseStatsDashboardArgs(command.args);
 			if ("error" in parsed) return usage(parsed.error, runtime);
-			await runtime.output("Syncing session files...");
 			try {
-				await runtime.output((await launchSessionStatsDashboard(parsed, runtime)).message);
+				const result = await launchStatsDashboard(parsed, sessionStatsJudgeProvider(runtime.session));
+				await runtime.output(result.url);
 			} catch (error) {
 				await runtime.output(`Stats dashboard failed: ${errorMessage(error)}`);
 				// Mark the failure like `usage()` does, for hosts that report a
@@ -633,12 +610,8 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const session = ctx.commandSession();
 			if (!session) return;
 			try {
-				const result = await launchSessionStatsDashboard(parsed, {
-					session,
-					settings: session.settings,
-					sessionManager: session.sessionManager,
-				});
-				ctx.presentCommandOutput(() => StatsNotice({ message: result.message, url: result.url }));
+				const result = await launchStatsDashboard(parsed, sessionStatsJudgeProvider(session));
+				ctx.presentCommandOutput(() => StatsNotice({ url: result.url }));
 			} catch (error) {
 				ctx.showError(`Stats dashboard failed: ${errorMessage(error)}`);
 			}
