@@ -66,6 +66,19 @@ describe("InteractiveMode live working label", () => {
 		expect(Bun.stringWidth(rows[0] ?? "")).toBeLessThanOrEqual(40);
 	});
 
+	it("temporarily replaces the live working label with the double-Esc hint, then restores it", async () => {
+		h.mode.ensureWorkingRow();
+		h.mode.setWorkingMessage("Waiting for background jobs");
+		h.mode.showWorkingInterruptHint("Press esc again to interrupt", 20);
+		expect(statusRows()).toEqual([expect.stringContaining("Press esc again to interrupt")]);
+		h.mode.setWorkingMessage("Waiting for updated background jobs");
+		expect(statusRows()).toEqual([expect.stringContaining("Press esc again to interrupt")]);
+
+		await Bun.sleep(30);
+		expect(statusRows()).toEqual([expect.stringContaining("Waiting for updated background jobs")]);
+		h.mode.clearWorking("turn");
+	});
+
 	it("keeps naming the wait after its submission returns, an error, and a maintenance step", async () => {
 		const jobId = await runOnJob(true);
 		const waiting = [expect.stringContaining(`Waiting for background job ${jobId}`)];

@@ -6,7 +6,7 @@
  */
 import { adjustHsv } from "@oh-my-pi/pi-utils";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import type { StatusHudModel, WorkingAccent, WorkingSpec } from "../../ui/dock";
+import type { StatusHudModel, StatusRow, WorkingAccent, WorkingSpec } from "../../ui/dock";
 import { sessionAccentHex } from "../../ui/status/accent";
 import type { WorkingKind } from "../types";
 
@@ -38,6 +38,9 @@ export class WorkingRows {
 	#message: string | (() => string) = DEFAULT_WORKING_MESSAGE;
 	/** A message set before the turn row exists; applied when it shows. */
 	#pending: string | (() => string) | undefined;
+	#interruptHint:
+		| { readonly previous: StatusRow; readonly row: StatusRow; readonly timer: NodeJS.Timeout }
+		| undefined;
 
 	constructor(host: WorkingHost) {
 		this.#host = host;
@@ -50,6 +53,7 @@ export class WorkingRows {
 
 	/** Put `spec` in the status row as `kind`, filling the app's defaults. */
 	show(kind: WorkingKind, spec: WorkingSpec): void {
+		this.clearInterruptHint();
 		this.#kind = kind;
 		const accent = spec.accent ?? (() => this.#accent());
 		const shimmer = spec.shimmer ?? this.#host.shimmer();
@@ -68,6 +72,7 @@ export class WorkingRows {
 	/** Take the row down (only when `kind` holds it, when given); the idle retry hint may take its place. */
 	clear(kind?: WorkingKind): boolean {
 		if (this.#kind === undefined || (kind !== undefined && this.#kind !== kind)) return false;
+		this.clearInterruptHint();
 		const wasTurn = this.#kind === "turn";
 		this.#kind = undefined;
 		this.#host.status.row.set(undefined);
@@ -97,6 +102,36 @@ export class WorkingRows {
 		}
 		if (this.#kind === "turn") this.#message = message;
 		else this.#pending = message;
+	}
+
+	/** Temporarily replace the live turn label in place with a colored key hint. */
+	showInterruptHint(message: string, durationMs: number): void {
+		this.clearInterruptHint();
+		if (this.#kind !== "turn") return;
+		const previous = this.#host.status.row.peek();
+		if (previous?.kind !== "working" || previous.spec.variant) return;
+		const row: StatusRow = {
+			kind: "working",
+			spec: {
+				...previous.spec,
+				label: message,
+				labelTone: "warning",
+				shimmer: "disabled",
+			},
+		};
+		const timer = setTimeout(() => this.clearInterruptHint(), durationMs);
+		timer.unref?.();
+		this.#interruptHint = { previous, row, timer };
+		this.#host.status.row.set(row);
+	}
+
+	/** Restore the live label if the hint still owns the row. */
+	clearInterruptHint(): void {
+		const hint = this.#interruptHint;
+		if (!hint) return;
+		clearTimeout(hint.timer);
+		this.#interruptHint = undefined;
+		if (this.#host.status.row.peek() === hint.row) this.#host.status.row.set(hint.previous);
 	}
 
 	/** Apply a message set before the turn row showed. */

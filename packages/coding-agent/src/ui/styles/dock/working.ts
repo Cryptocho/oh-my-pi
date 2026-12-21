@@ -25,6 +25,8 @@ export type WorkingTerm = {
 	readonly look: "working" | "maintenance";
 	/** The interrupt key: the working row's glyph. */
 	readonly key: string | undefined;
+	/** Semantic color for a brief label override. */
+	readonly labelTone?: "warning";
 	/** The maintenance spinner's color. */
 	readonly tone: "accent" | "warning";
 	/** The line at wall time `now`, keys formatted by `keyLabel`. */
@@ -146,7 +148,11 @@ function paintWorking(node: UiNode, cx: PaintContext): Block {
 	} else {
 		lead = workingLead(theme, term.key, term.accent?.dim);
 		const looks = tiers(theme, term.accent);
-		text = term.shimmer && !cx.reduceMotion ? shimmerText(message, now, term.shimmer, looks) : looks.mid(message);
+		text = term.labelTone
+			? theme.fg(term.labelTone, message)
+			: term.shimmer && !cx.reduceMotion
+				? shimmerText(message, now, term.shimmer, looks)
+				: looks.mid(message);
 	}
 	const pad = " ".repeat(terminalPaddingX());
 	const row = cut(`${cx.width}\0${pad}\0${lead}\0${message}`, `${pad}${lead} ${text}`, cx.width);

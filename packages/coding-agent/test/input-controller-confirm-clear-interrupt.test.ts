@@ -62,39 +62,56 @@ describe("InputController confirmClear", () => {
 });
 
 describe("InputController confirmInterrupt", () => {
-	it("off (default): Esc aborts a streaming turn at once", () => {
+	it("off (default): a second Esc aborts a streaming turn without an extra confirmation", () => {
 		const t = createInputContext({ ctx: { settings: Settings.instance }, session: { isStreaming: true } });
-		new InputController(t.ctx).handleInterrupt();
+		const controller = new InputController(t.ctx);
+		controller.handleInterrupt();
+		expect(t.session.abort).not.toHaveBeenCalled();
+		controller.handleInterrupt();
 		expect(t.session.abort).toHaveBeenCalledTimes(1);
 	});
 
-	it.each([true, false])("on: Esc aborts a streaming turn only on yes (answer %p)", async answer => {
-		cfgConfirmInterrupt.set(Settings.instance, true);
-		const confirm = vi.fn(() => Promise.resolve(answer));
-		const t = createInputContext({
-			ctx: { settings: Settings.instance, showHookConfirm: confirm },
-			session: { isStreaming: true },
-		});
-		new InputController(t.ctx).handleInterrupt();
-		expect(t.session.abort).not.toHaveBeenCalled();
-		expect(confirm).toHaveBeenCalledTimes(1);
-		await confirm.mock.results[0]?.value;
-		expect(t.session.abort).toHaveBeenCalledTimes(answer ? 1 : 0);
-	});
+	it.each([true, false])(
+		"on: two Esc presses open one confirmation; abort happens only on yes (answer %p)",
+		async answer => {
+			cfgConfirmInterrupt.set(Settings.instance, true);
+			const confirm = vi.fn(() => Promise.resolve(answer));
+			const t = createInputContext({
+				ctx: { settings: Settings.instance, showHookConfirm: confirm },
+				session: { isStreaming: true },
+			});
+			const controller = new InputController(t.ctx);
+			controller.handleInterrupt();
+			expect(t.session.abort).not.toHaveBeenCalled();
+			expect(confirm).not.toHaveBeenCalled();
+			controller.handleInterrupt();
+			expect(t.session.abort).not.toHaveBeenCalled();
+			expect(confirm).toHaveBeenCalledTimes(1);
+			await confirm.mock.results[0]?.value;
+			expect(t.session.abort).toHaveBeenCalledTimes(answer ? 1 : 0);
+		},
+	);
 
-	it.each([true, false])("on: Esc cancels a retry whose request is running only on yes (answer %p)", async answer => {
-		cfgConfirmInterrupt.set(Settings.instance, true);
-		const confirm = vi.fn(() => Promise.resolve(answer));
-		const t = createInputContext({
-			ctx: { settings: Settings.instance, showHookConfirm: confirm },
-			session: { isStreaming: true, isRetrying: true, isRetryRequestInFlight: true },
-		});
-		new InputController(t.ctx).handleInterrupt();
-		expect(t.session.abortRetry).not.toHaveBeenCalled();
-		expect(confirm).toHaveBeenCalledTimes(1);
-		await confirm.mock.results[0]?.value;
-		expect(t.session.abortRetry).toHaveBeenCalledTimes(answer ? 1 : 0);
-	});
+	it.each([true, false])(
+		"on: two Esc presses on an in-flight retry ask once; only yes stops it (answer %p)",
+		async answer => {
+			cfgConfirmInterrupt.set(Settings.instance, true);
+			const confirm = vi.fn(() => Promise.resolve(answer));
+			const t = createInputContext({
+				ctx: { settings: Settings.instance, showHookConfirm: confirm },
+				session: { isStreaming: true, isRetrying: true, isRetryRequestInFlight: true },
+			});
+			const controller = new InputController(t.ctx);
+			controller.handleInterrupt();
+			expect(t.session.abortRetry).not.toHaveBeenCalled();
+			expect(confirm).not.toHaveBeenCalled();
+			controller.handleInterrupt();
+			expect(t.session.abortRetry).not.toHaveBeenCalled();
+			expect(confirm).toHaveBeenCalledTimes(1);
+			await confirm.mock.results[0]?.value;
+			expect(t.session.abortRetry).toHaveBeenCalledTimes(answer ? 1 : 0);
+		},
+	);
 
 	it("on: Esc cancels a retry still waiting to send without asking", () => {
 		cfgConfirmInterrupt.set(Settings.instance, true);
@@ -120,7 +137,9 @@ describe("InputController confirmInterrupt", () => {
 			ctx: { settings: Settings.instance, showHookConfirm: confirm },
 			session: { isStreaming: true },
 		});
-		new InputController(t.ctx).handleInterrupt();
+		const controller = new InputController(t.ctx);
+		controller.handleInterrupt();
+		controller.handleInterrupt();
 		// The turn that opened the dialog ends; loop mode starts another one, still streaming.
 		for (const [listener] of t.session.subscribe.mock.calls) listener({ type: "agent_end" });
 		expect(dialogSignal?.aborted).toBe(true);
@@ -135,6 +154,8 @@ describe("InputController confirmInterrupt", () => {
 		const confirm = vi.fn(() => Promise.resolve(false));
 		const t = createInputContext({ ctx: { settings: Settings.instance, showHookConfirm: confirm, working: "turn" } });
 		const controller = new InputController(t.ctx);
+		controller.handleInterrupt();
+		expect(confirm).not.toHaveBeenCalled();
 		controller.handleInterrupt();
 		expect(confirm).toHaveBeenCalledTimes(1);
 		await confirm.mock.results[0]?.value;

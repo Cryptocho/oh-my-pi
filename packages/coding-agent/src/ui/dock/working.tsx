@@ -61,6 +61,8 @@ export type WorkingShimmer = "classic" | "kitt" | "disabled";
 export interface WorkingSpec {
 	/** The intent (`Working…`), or a live label re-read per frame; compaction's label (`Compacting context…`). Ignored for a retry, which names its attempt. */
 	readonly label: string | (() => string);
+	/** Semantic color for a brief label override; bypasses the usual shimmer. */
+	readonly labelTone?: "warning";
 	/** Epoch ms the work started: the elapsed origin and the retry countdown's start. */
 	readonly startedAt: number;
 	readonly variant?: WorkingVariant;
@@ -156,8 +158,14 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 		return Math.round((remaining / variant.delayMs) * 100) / 100;
 	});
 	const accent = computed(() => read(spec.accent));
-	const palette = computed(() => (accent() ? ACCENT_PALETTE : DEFAULT_PALETTE));
-	const spans = (): TspSpan[] => (label() === "" ? [] : [{ t: label(), s: palette().mid }]);
+	const palette = computed(() =>
+		spec.labelTone
+			? { low: spec.labelTone, mid: spec.labelTone, high: spec.labelTone }
+			: accent()
+				? ACCENT_PALETTE
+				: DEFAULT_PALETTE,
+	);
+	const spans = (): TspSpan[] => (label() === "" ? [] : [{ t: label(), s: spec.labelTone ?? palette().mid }]);
 	const verb = variant?.kind === "retry" ? "Cancel" : "Stop";
 	const term = (): WorkingTerm => ({
 		look: variant ? "maintenance" : "working",
@@ -165,6 +173,7 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 		tone: variant?.kind === "retry" ? "warning" : "accent",
 		message: (time, keyLabel) => workingMessage(spec, time, keyLabel),
 		live,
+		...(spec.labelTone ? { labelTone: spec.labelTone } : {}),
 		...(variant?.kind === "retry" ? { countdown: true } : {}),
 		...(variant || shimmer === "disabled" ? {} : { shimmer }),
 		...(accent() ? { accent: accent() } : {}),
@@ -188,7 +197,7 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 			)}
 			<elapsed key="elapsed" age={age} format="short" />
 			<text key="sep" text="·" role="omp.working.sep" />
-			{shimmer === "disabled" ? (
+			{shimmer === "disabled" || spec.labelTone ? (
 				<text key="label" spans={spans} role="omp.working.label" />
 			) : (
 				<shimmer key="label" spans={spans} mode={shimmer} palette={palette} role="omp.working.label" />

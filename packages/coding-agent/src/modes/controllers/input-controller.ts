@@ -311,6 +311,7 @@ function safeAbort(label: string, fn: () => void): void {
 const LEFT_DOUBLE_TAP_MIN_GAP_MS = 40;
 const LEFT_DOUBLE_TAP_MAX_GAP_MS = 500;
 const ESCAPE_GESTURE_MS = 500;
+const WORKING_INTERRUPT_HINT = "Press esc again to interrupt";
 
 /** Whether `node` is `root` or lies below it. */
 function containsNode(root: UiNode, node: UiNode): boolean {
@@ -385,6 +386,15 @@ export class InputController {
 	#lastExitTapTime = 0;
 	/** Arms the `input.confirmClear: double` gate on a non-empty draft; same window as the exit double-press. */
 	#lastClearTapTime = 0;
+	/** The Escape arm is bound to a live session view and cleared on each main-turn boundary. */
+	#workingEscapeArm:
+		| {
+				readonly at: number;
+				readonly session: InteractiveModeContext["session"];
+				readonly viewSession: InteractiveModeContext["viewSession"];
+				readonly focusedAgentId: string | undefined;
+		  }
+		| undefined;
 	// Sequential index for `local://paste-N.md` references created by the large-paste
 	// flow. Seeded from 0 and bumped past existing paste files.
 	#pasteCounter = 0;
@@ -444,6 +454,36 @@ export class InputController {
 
 	#abortStreamingTurn(): void {
 		void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
+	}
+
+	/** Clear an armed double-Esc and its temporary working-row label. */
+	#clearWorkingEscapeArm(): void {
+		this.#workingEscapeArm = undefined;
+		this.ctx.clearWorkingInterruptHint?.();
+	}
+
+	/** First Esc only shows the working-row hint; a timely second Esc confirms the interrupt. */
+	#confirmWorkingEscape(): boolean {
+		const now = Date.now();
+		const arm = this.#workingEscapeArm;
+		if (
+			arm &&
+			now - arm.at < ESCAPE_GESTURE_MS &&
+			arm.session === this.ctx.session &&
+			arm.viewSession === this.ctx.viewSession &&
+			arm.focusedAgentId === this.ctx.focusedAgentId
+		) {
+			this.#clearWorkingEscapeArm();
+			return true;
+		}
+		this.#workingEscapeArm = {
+			at: now,
+			session: this.ctx.session,
+			viewSession: this.ctx.viewSession,
+			focusedAgentId: this.ctx.focusedAgentId,
+		};
+		this.ctx.showWorkingInterruptHint?.(WORKING_INTERRUPT_HINT, ESCAPE_GESTURE_MS);
+		return false;
 	}
 
 	/**
@@ -699,6 +739,9 @@ export class InputController {
 		const composer = this.ctx.composer;
 		this.#draftText ??= composer.text();
 		this.#keyHooks.push(
+			this.ctx.session.subscribe(event => {
+				if (event.type === "agent_start" || event.type === "agent_end") this.#clearWorkingEscapeArm();
+			}),
 			composer.addKeyHandler(key => this.#onComposerKey(key)),
 			composer.addPasteHandler(paste => this.#onComposerPaste(paste)),
 			this.ctx.addGlobalKeyHandler(key => this.#onGlobalKey(key)),
@@ -762,7 +805,9 @@ export class InputController {
 	 * matters where a user binds one chord to several actions: the first match below wins.
 	 */
 	#onComposerKey(key: KeyEvent): boolean {
+		if (key.id === "escape" && key.kind === "repeat") return true;
 		if (key.kind === "release") return false;
+		if (key.id !== "escape") this.#clearWorkingEscapeArm();
 		const km = this.ctx.keybindings;
 		const empty = this.ctx.composer.text().trim() === "";
 		// Left-arrow on an empty editor: the agent-hub double-tap gesture (in a focused subagent
@@ -828,7 +873,7 @@ export class InputController {
 		// Visual mode; only then is Esc the interrupt.
 		if (km.matches(key, "app.interrupt") && !this.ctx.composer.completing() && !this.#vimHoldsEscape()) {
 			// A draft addressed to an agent drops its address first; the next Esc interrupts.
-			if (!this.ctx.composer.clearAddress()) this.handleInterrupt();
+			if (!this.ctx.composer.clearAddress()) this.handleInterrupt({ escape: key.id === "escape" });
 			return true;
 		}
 		if (km.matches(key, "app.clear")) {
@@ -936,6 +981,7 @@ export class InputController {
 	 */
 	#onGlobalKey(key: KeyEvent): boolean {
 		if (key.kind === "release") return false;
+		if (key.id !== "escape") this.#clearWorkingEscapeArm();
 		const km = this.ctx.keybindings;
 		if (key.id === "ctrl+shift+d") {
 			void this.ctx.showDebugSelector();
@@ -1028,6 +1074,7 @@ export class InputController {
 	 * composer's own paste: typed, or collapsed into a text chip.
 	 */
 	#onComposerPaste(paste: PasteEvent): boolean {
+		this.#clearWorkingEscapeArm();
 		const content = paste.text;
 		if (this.#handleComposerTextPaste(content, true)) return true;
 		if (!content) {
@@ -1170,9 +1217,12 @@ export class InputController {
 		}
 	}
 
-	/** The interrupt (Esc in the composer, the working row's stop control): cancels side panels, maintenance, the loop, the turn; twice on an empty draft, the rewind. */
-	handleInterrupt(options?: { readonly confirmed?: boolean }): void {
+	/** Escape cancels one-shot owners immediately, but needs a double-press to stop an active turn; the working-row stop control stays explicit. */
+	handleInterrupt(options?: { readonly confirmed?: boolean; readonly escape?: boolean }): void {
 		const confirmed = options?.confirmed === true;
+		const escape = options?.escape ?? !confirmed;
+		const requiresDoubleEscape = escape && !confirmed;
+		if (!requiresDoubleEscape) this.#clearWorkingEscapeArm();
 		// `/mcp test` advertises Esc until each owner's post-settlement grace expires.
 		// Cancel every overlapping test before any main-turn or side-channel action.
 		if (this.ctx.mcpTestEscapeHandlers.size > 0) {
@@ -1230,8 +1280,10 @@ export class InputController {
 			if (viewSession.isRetrying) {
 				const cancelRetry = (): void => safeAbort("retry", () => viewSession.abortRetry());
 				// A retry whose request already runs is the turn: cancelling it stops the turn, so it asks first.
-				if (viewSession.isRetryRequestInFlight) this.#confirmTurnStop(confirmed, cancelRetry);
-				else cancelRetry();
+				if (viewSession.isRetryRequestInFlight) {
+					if (requiresDoubleEscape && !this.#confirmWorkingEscape()) return;
+					this.#confirmTurnStop(confirmed, cancelRetry);
+				} else cancelRetry();
 				aborted = true;
 			}
 			if (aborted) return;
@@ -1259,6 +1311,13 @@ export class InputController {
 				// A setup cancelled before its turn starts emits no `agent_end`: hand the queue back here.
 				this.#restoreYieldCompactionOnStop();
 			};
+			if (
+				(this.ctx.session.isStreaming || this.ctx.working === "turn") &&
+				requiresDoubleEscape &&
+				!this.#confirmWorkingEscape()
+			) {
+				return;
+			}
 			if (this.ctx.session.isStreaming) this.#confirmTurnStop(confirmed, pause);
 			else pause();
 			return;
@@ -1274,14 +1333,20 @@ export class InputController {
 			}
 			return; // double-escape backtrack (/tree, /branch) stays main-only
 		}
-		if (this.ctx.working === "turn" && this.ctx.cancelPendingSubmission()) {
-			this.#restoreYieldCompactionOnStop();
-			return;
-		}
 		// The run is paused and only outside work (background jobs, child agents,
 		// peer messages) can resume it; its row stays mounted, so this is checked
 		// before the loader's abort.
 		const awaitingAsyncWork = this.ctx.eventController.isAwaitingAsyncWork();
+		// A new submission can be optimistically painted before the session starts
+		// streaming, including while the previous run waits for background jobs.
+		const hasTurnToStop = this.ctx.working === "turn" && (!awaitingAsyncWork || this.ctx.hasPendingSubmission());
+		if (hasTurnToStop) {
+			if (requiresDoubleEscape && !this.#confirmWorkingEscape()) return;
+			if (this.ctx.cancelPendingSubmission()) {
+				this.#restoreYieldCompactionOnStop();
+				return;
+			}
+		}
 		if (this.ctx.working === "turn" && !awaitingAsyncWork) {
 			this.#confirmTurnStop(confirmed, () => {
 				if (this.ctx.working !== "turn") return;
@@ -1309,10 +1374,12 @@ export class InputController {
 			this.ctx.isBtwMode = false;
 			this.ctx.updateEditorBorderColor();
 		} else if (awaitingAsyncWork) {
+			if (!hasTurnToStop && requiresDoubleEscape && !this.#confirmWorkingEscape()) return;
 			// End the wait: the run ends now. The jobs keep running; their results
 			// land in context for the next prompt instead of starting a turn.
 			void this.ctx.eventController.stopAwaitingAsyncWork();
 		} else if (this.ctx.session.isStreaming) {
+			if (requiresDoubleEscape && !this.#confirmWorkingEscape()) return;
 			this.#confirmTurnStop(confirmed, () => {
 				if (this.ctx.session.isStreaming) this.#abortStreamingTurn();
 			});

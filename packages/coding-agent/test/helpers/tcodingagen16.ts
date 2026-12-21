@@ -200,6 +200,7 @@ export function createInputContext<C extends object = object, S extends object =
 		ensureWorkingRow: vi.fn(() => {
 			fn.working = "turn";
 		}),
+		hasPendingSubmission: vi.fn(() => false),
 		cancelPendingSubmission: vi.fn(() => false),
 		restoreUnstartedTurn: vi.fn(() => false),
 		finishPendingSubmission: vi.fn(),
@@ -224,6 +225,8 @@ export function createInputContext<C extends object = object, S extends object =
 		clearEditor: vi.fn(),
 		shutdown: vi.fn(async () => {}),
 		showStatus: vi.fn((_message: string) => {}),
+		showWorkingInterruptHint: vi.fn((_message: string, _durationMs: number) => {}),
+		clearWorkingInterruptHint: vi.fn(),
 		showCommandReport: vi.fn((_options: { title: string; body: () => unknown }) => {}),
 		showError: vi.fn((_message: string) => {}),
 		showWarning: vi.fn((_message: string) => {}),

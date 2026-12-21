@@ -878,6 +878,10 @@ export interface InteractiveModeContext {
 	/** No argument restores the default; a function label is re-read on every frame. */
 	setWorkingMessage(message?: string | (() => string)): void;
 	applyPendingWorkingMessage(): void;
+	/** Temporarily replace the turn's working label with a warning-colored input hint. */
+	showWorkingInterruptHint?(message: string, durationMs: number): void;
+	/** Clear a temporary in-row interrupt hint and restore the live working label. */
+	clearWorkingInterruptHint?(): void;
 	/** Show the turn's working row (default label, interrupt key, accent, tok/s trailer) unless one holds the row. */
 	ensureWorkingRow(): void;
 	/**

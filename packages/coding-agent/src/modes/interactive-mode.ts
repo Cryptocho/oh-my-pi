@@ -7020,6 +7020,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#working.setMessage(message);
 	}
 
+	showWorkingInterruptHint(message: string, durationMs: number): void {
+		this.#working.showInterruptHint(message, durationMs);
+	}
+
+	clearWorkingInterruptHint(): void {
+		this.#working.clearInterruptHint();
+	}
+
 	applyPendingWorkingMessage(): void {
 		this.#working.applyPending();
 	}
