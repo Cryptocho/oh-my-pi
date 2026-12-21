@@ -59,7 +59,6 @@ export type SlashCommandIconName =
 	| "model"
 	| "plan"
 	| "goal"
-	| "precise"
 	| "pause"
 	| "loop"
 	| "session"

@@ -1,5 +1,5 @@
 /**
- * Precise-mode corner-cut classifier: cross-examines the finished assistant turn
+ * Precise-completion corner-cut classifier: cross-examines the finished assistant turn
  * against a predicted next user message using atomic Jev questions, gating
  * auto-continuation to high-precision defect/gap catches with zero side effects.
  */
@@ -19,7 +19,7 @@ import questionFile from "../prompts/judge/precise-stop.json" with { type: "json
 import { operatorTitleText } from "./messages";
 
 /**
- * Maximum automatic precise-mode corrections per operator turn. Empirically
+ * Maximum automatic precise corrections per operator turn. Empirically
  * calibrated against 429 local sessions (100% of strict corner-cutting streaks
  * finish in <=2 turns; 98.5% of fix/approve chains finish in <=3) and aligned
  * with `INCOMPLETE_RECOVERY_MAX_RETRIES`.
@@ -114,7 +114,7 @@ function sliceHeadTail(text: string, maxChars: number, headFraction: number): st
 	return `${trimmed.slice(0, headLen)}${marker}${trimmed.slice(trimmed.length - tailLen)}`;
 }
 
-/** Build the compact, tail-biased `JudgmentState` fed to Jev for precise-mode stop gating. */
+/** Build the compact, tail-biased `JudgmentState` fed to Jev for precise completion gating. */
 export function buildPreciseStopState(input: PreciseStopInput): JudgmentState {
 	return {
 		user_request: sliceHeadTail(input.userRequest, USER_REQUEST_CHARS, 0.5),
@@ -172,7 +172,8 @@ export function extractPreciseTurnFacts(
 	let userIndex = -1;
 	let userRequest: string | undefined;
 	for (let i = endIndex - 1; i >= 0; i--) {
-		const candidate = operatorTitleText(messages[i]!);
+		const message = messages[i]!;
+		const candidate = message.role === "user" && message.synthetic ? undefined : operatorTitleText(message);
 		if (candidate !== undefined) {
 			userIndex = i;
 			userRequest = candidate.trim();

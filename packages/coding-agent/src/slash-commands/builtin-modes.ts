@@ -349,7 +349,6 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				const planFile = runtime.ctx.planModePlanFilePath;
 				return `Plan: on${planFile ? ` (${path.basename(planFile)})` : ""}`;
 			}
-			if (runtime.ctx.preciseModeEnabled) return "Plan: blocked by precise mode";
 			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Plan: blocked by goal mode";
 			return "Plan: off";
 		},
@@ -391,20 +390,6 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: thenClear(ctx => ctx.openPlanReview()),
 	},
 	{
-		name: "precise",
-		icon: "precise",
-		description: "Toggle precise mode (auto-continues when Jev detects cut corners)",
-		inlineHint: "[prompt]",
-		allowArgs: true,
-		getTuiAutocompleteDescription: runtime => {
-			if (runtime.ctx.preciseModeEnabled) return "Precise: on";
-			if (runtime.ctx.planModeEnabled) return "Precise: blocked by plan mode";
-			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Precise: blocked by goal mode";
-			return "Precise: off";
-		},
-		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handlePreciseModeCommand(prompt, input)),
-	},
-	{
 		name: "goal",
 		icon: "goal",
 		description: "Toggle goal mode (persistent autonomous objective for this session)",
@@ -421,7 +406,6 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgGoalEnabled.get(runtime.ctx.settings)) return "Goal: disabled in settings";
 			if (runtime.ctx.planModeEnabled) return "Goal: blocked by plan mode";
-			if (runtime.ctx.preciseModeEnabled) return "Goal: blocked by precise mode";
 			const state = runtime.ctx.session.getGoalModeState();
 			return state ? `Goal: ${state.goal.status} (${shortDetail(state.goal.objective)})` : "Goal: off";
 		},

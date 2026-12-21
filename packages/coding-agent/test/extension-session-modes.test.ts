@@ -70,6 +70,8 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 			model: getBundledModel("openai", "gpt-4o-mini"),
 			sessionManager: SessionManager.create(dir.path(), dir.path()),
 			settings: Settings.isolated({
+				"features.precise": false,
+				"display.assistantReactions": false,
 				"plan.enabled": true,
 				"goal.enabled": true,
 				"goal.continuationModes": [],
@@ -194,7 +196,6 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		const tools = session.getEnabledToolNames();
 		expect(changed(await modes.set({ mode: "plan", action: "enter" }))).toBe(true);
 		expect(changed(await modes.set({ mode: "plan", action: "enter" }))).toBe(false);
-		expect(refusal(await modes.set({ mode: "precise", action: "enter" }))).toBe("conflict");
 		expect(refusal(await modes.set({ mode: "goal", action: "enter", objective: "ship" }))).toBe("conflict");
 		expect(events).toHaveLength(1);
 		expect(changed(await modes.set({ mode: "plan", action: "exit" }))).toBe(true);
@@ -204,56 +205,29 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		expect(events).toHaveLength(2);
 	});
 
-	it("toggles precise mode exclusively against plan and goal, and restores on session resume", async () => {
-		const seen: Array<[string, string]> = [];
-		const exited = Promise.withResolvers<void>();
-		const { session, modes } = await tui(pi => {
-			pi.on("mode_changed", event => {
-				seen.push([event.previous.precise.status, event.state.precise.status]);
-				if (event.previous.precise.status === "active" && event.state.precise.status === "inactive") {
-					exited.resolve();
-				}
-			});
-		});
-
-		expect(changed(await modes.set({ mode: "precise", action: "enter" }))).toBe(true);
-		expect(session.getPreciseModeState()).toEqual({ enabled: true });
-		expect(changed(await modes.set({ mode: "precise", action: "enter" }))).toBe(false);
-		expect(refusal(await modes.set({ mode: "plan", action: "enter" }))).toBe("conflict");
-		expect(refusal(await modes.set({ mode: "goal", action: "enter", objective: "ship" }))).toBe("conflict");
-
-		expect(changed(await modes.set({ mode: "precise", action: "exit" }))).toBe(true);
-		expect(session.getPreciseModeState()).toBeUndefined();
-		expect(changed(await modes.set({ mode: "precise", action: "exit" }))).toBe(false);
-		await exited.promise;
-		expect(seen).toEqual([
-			["inactive", "active"],
-			["active", "inactive"],
-		]);
-
-		// Session with journaled precise mode restores it at InteractiveMode.init()
+	it("reads a legacy precise mode journal entry as inactive and replaces it", async () => {
 		const restored = await tui(undefined, undefined, s => {
 			s.sessionManager.appendModeChange("precise");
 		});
-		expect(restored.modes.getState().precise).toEqual({ status: "active" });
-		expect(restored.session.getPreciseModeState()).toEqual({ enabled: true });
+		expect(restored.modes.getState()).toEqual({
+			plan: { status: "inactive" },
+			goal: { status: "inactive" },
+			loop: { status: "inactive" },
+		});
+		expect(restored.session.sessionManager.buildSessionContext().mode).toBe("none");
 	});
 
-	it.each(["precise", "goal"] as const)("unblocks /%s after a single /plan exit", async target => {
+	it("unblocks /goal after a single /plan exit", async () => {
 		const { mode, modes } = await tui();
-		// Use the slash path so the test covers both the mode transition and the slash command's guard.
-		const enter = () =>
-			target === "precise" ? mode.handlePreciseModeCommand() : mode.handleGoalModeCommand("set Ship the release");
+		await mode.handlePlanModeCommand();
+		await mode.handleGoalModeCommand("set Ship the release");
+		expect(modes.getState().goal.status).toBe("inactive");
 
 		await mode.handlePlanModeCommand();
-		await enter();
-		expect(modes.getState()[target].status).toBe("inactive");
-
-		await mode.handlePlanModeCommand();
-		await enter();
+		await mode.handleGoalModeCommand("set Ship the release");
 
 		expect(modes.getState().plan.status).toBe("inactive");
-		expect(modes.getState()[target].status).toBe("active");
+		expect(modes.getState().goal.status).toBe("active");
 	});
 
 	it("refuses a transition during a turn without touching it, then applies once idle", async () => {
@@ -316,13 +290,13 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		expect(modes.getState().goal).toMatchObject({ status: "active", objective: "Retry" });
 	});
 
-	it("reports native /goal transitions only after the goal tool has been toggled", async () => {
+	it("reports paused Goal after retaining the built-in goal tool", async () => {
 		const { mode, seen } = await observeGoal();
 		await mode.handleGoalModeCommand("set Ship gamma");
 		await mode.handleGoalModeCommand("pause");
 		expect(seen).toEqual([
 			["active", true],
-			["paused", false],
+			["paused", true],
 		]);
 	});
 
@@ -362,7 +336,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		expect(changed(await modes.set({ mode: "plan", action: "enter" }))).toBe(true);
 	});
 
-	it("reports automatic goal completion only once the goal tool is gone", async () => {
+	it("reports completed Goal while retaining the built-in goal tool", async () => {
 		const completed = Promise.withResolvers<void>();
 		const { session, provider, modes, seen } = await observeGoal(completed.resolve);
 		let calls = 0;
@@ -377,7 +351,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		expect(modes.getState().goal).toEqual({ status: "inactive" });
 		expect(seen).toEqual([
 			["active", true],
-			["inactive", false],
+			["inactive", true],
 		]);
 	});
 
@@ -445,7 +419,6 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		}
 		expect(modes.getState()).toEqual({
 			plan: { status: "inactive" },
-			precise: { status: "inactive" },
 			goal: { status: "inactive" },
 			loop: { status: "inactive" },
 		});

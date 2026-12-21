@@ -417,6 +417,7 @@ export class TranscriptPresenter {
 					view.model.spoken === options?.spoken &&
 					view.model.proseOnlyThinking === display.proseOnlyThinking.peek() &&
 					!!(candidate as EntryTagged)[kAssistantReaction] === !!reactionTarget &&
+					view.judgedReaction.peek() === options?.judgedReaction &&
 					Bun.deepEquals(view.message.peek(), message, true) &&
 					Bun.deepEquals(view.linkTargets.peek(), linkTargets)
 				);
@@ -459,6 +460,7 @@ export class TranscriptPresenter {
 			cacheInvalidation: signal<CacheInvalidation | undefined>(undefined, { equals: Bun.deepEquals }),
 			servedModelMismatch: signal<ServedModelMismatch | undefined>(undefined, { equals: Bun.deepEquals }),
 			turnUsage: signal<TurnUsageSummary | undefined>(undefined, { equals: Bun.deepEquals }),
+			judgedReaction: signal<string | null | undefined>(options?.judgedReaction),
 			rewound: signal(false),
 			errorPinned: signal(false),
 			errorExpanded: signal(false),
@@ -491,6 +493,7 @@ export class TranscriptPresenter {
 			cacheInvalidation: signals.cacheInvalidation,
 			servedModelMismatch: signals.servedModelMismatch,
 			turnUsage: signals.turnUsage,
+			judgedReaction: () => signals.judgedReaction() ?? undefined,
 			usageItems: display.usageItems,
 			rewound: signals.rewound,
 			request: signals.request,
@@ -528,6 +531,7 @@ export class TranscriptPresenter {
 		let sawFinal = message !== undefined;
 		let finalRecovery = message?.retryRecovery;
 		const factory = () => {
+			holdSettle(() => signals.judgedReaction() === null);
 			// The reply settles once nothing streams into it any more.
 			effect(() => {
 				if (!signals.finalized()) return;

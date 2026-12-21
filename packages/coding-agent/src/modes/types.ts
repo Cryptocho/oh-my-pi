@@ -99,6 +99,7 @@ import type { TrackSegment } from "./view-model/chrome/segment-track";
 import type { TurnUsageSummary } from "./view-model/overlays/usage-row";
 import type { LoopConditionConfig, LoopLimitRuntime } from "./view-model/status-line/loop";
 import type { ContextUsage } from "./view-model/status-line/types";
+import type { OperatorFrustration } from "./interactive/operator-frustration";
 
 export type CompactionQueuedMessage = {
 	text: string;
@@ -202,6 +203,10 @@ export interface StatusLineView {
  * draw, recomputed from the viewed session, settings, git and quota reads.
  */
 export interface StatusLineModel extends StatusLineView {
+	/** Whether the active preset/custom layout includes the independent frustration segment. */
+	isFrustrationEnabled(): boolean;
+	/** Set the latest operator-message classification; unknown clears the segment. */
+	setFrustrationStatus(value: OperatorFrustration): void;
 	/** Re-read session-derived facts now (usage, model, context, modes). Replaces `statusLine.invalidate()`. */
 	refresh(): void;
 	/** Re-read the git/jj facts too: a user `!`/`$` command may have moved HEAD or edited the tree. */
@@ -278,6 +283,8 @@ export interface AssistantView {
 	readonly errorPinned: Signal<boolean>;
 	/** Show the whole turn-ending error. */
 	readonly errorExpanded: Signal<boolean>;
+	/** The persisted emoji; `null` holds scrollback while judgment is pending. */
+	readonly judgedReaction: Signal<string | null | undefined>;
 	/** The provider request the reply streams from, while the connection line follows it. */
 	readonly request: Signal<RequestTrace | undefined>;
 }
@@ -303,6 +310,8 @@ export interface PresentAssistantOptions {
 	readonly before?: TranscriptBlock;
 	/** The voice model's spoken words, rather than a written reply. */
 	readonly spoken?: boolean;
+	/** A completed emoji judgment restored during replay. */
+	readonly judgedReaction?: string;
 }
 
 /** A tool call about to get its transcript block. */
@@ -654,7 +663,6 @@ export interface InteractiveModeContext {
 	toolActivity: ToolActivityMode;
 	todoExpanded: boolean;
 	planModeEnabled: boolean;
-	preciseModeEnabled: boolean;
 	goalModeEnabled: boolean;
 	goalModePaused: boolean;
 	loopModeEnabled: boolean;
@@ -1206,10 +1214,6 @@ export interface InteractiveModeContext {
 	setToolsExpanded(expanded: boolean): void;
 	toggleThinkingBlockVisibility(): void;
 	handlePlanModeCommand(
-		initialPrompt?: string,
-		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
-	): Promise<boolean>;
-	handlePreciseModeCommand(
 		initialPrompt?: string,
 		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
 	): Promise<boolean>;

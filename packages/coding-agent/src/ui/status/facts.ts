@@ -7,6 +7,7 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { FastServiceTier } from "../../config/service-tier";
 import type { StatusLineSettings } from "../../modes/view-model/status-line/types";
+import type { OperatorFrustration } from "../../modes/interactive/operator-frustration";
 import type { JobWidgetView } from "../../tools/details/job-widget";
 import type { LoopConditionConfig, LoopLimitRuntime } from "../../modes/view-model/status-line/loop";
 import type { PromptCacheStatus, SessionTreePosition } from "../../modes/view-model/status-line/host";
@@ -134,6 +135,8 @@ export interface StatusFacts {
 	/** Active named profile (`work` → `π-work`). */
 	readonly profile?: string;
 	readonly usage: StatusUsage;
+	/** Latest classified operator message; unknown results are omitted. */
+	readonly frustration?: OperatorFrustration;
 	readonly usingSubscription: boolean;
 	/** Spend of the whole subagent tree (Agent Hub). */
 	readonly subagentTreeCost?: number;
@@ -180,7 +183,6 @@ export interface StatusFacts {
 		/** `statusLine.goalStatusInFooter`: show the token budget. */
 		readonly showBudget?: boolean;
 	};
-	readonly precise?: boolean;
 	readonly loop?: {
 		readonly state: "waiting" | "running" | "paused";
 		readonly limit?: LoopLimitRuntime;

@@ -29,6 +29,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
 import type { AgentViewSession } from "../../session/agent-session-handle";
+import type { OperatorFrustration } from "./operator-frustration";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
 import {
@@ -114,7 +115,6 @@ interface ActiveMeter {
 export interface StatusModes {
 	plan?: boolean;
 	goal?: { enabled: boolean; paused: boolean };
-	precise?: boolean;
 	loop?: { state: "waiting" | "running" | "paused"; limit?: LoopLimitRuntime; condition?: LoopConditionConfig };
 	vim?: StatusFacts["vim"];
 	stream?: { viewers: number };
@@ -151,6 +151,7 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #autoCompact = signal(true);
 	readonly #vcs = signal<VcsSnapshot | undefined>(undefined);
 	readonly #quota = signal<StatusFacts["quota"]>(undefined);
+	readonly #frustration = signal<OperatorFrustration | undefined>(undefined);
 	readonly #modelDialSnapshot = signal<ModelDialCurrentWindows | undefined>(undefined);
 
 	#session: StatusSession;
@@ -520,12 +521,24 @@ export class SessionStatusLine implements StatusLineModel {
 	previewSettings(settings: Partial<StatusLineSettings> | undefined): void {
 		this.#preview.set(settings);
 		if (settings === undefined) this.#saved.set(statusLineHost.getSettings());
+		if (!this.isFrustrationEnabled()) this.#frustration.set(undefined);
 		this.#syncClock();
+	}
+
+	/** Whether the active preset/custom layout includes the independent frustration segment. */
+	isFrustrationEnabled(): boolean {
+		return this.#segments().includes("frustration");
+	}
+
+	/** Set the latest operator-message classification; unknown results clear the segment. */
+	setFrustrationStatus(value: OperatorFrustration): void {
+		this.#frustration.set(value.target === "unknown" || !this.isFrustrationEnabled() ? undefined : value);
 	}
 
 	/** Re-read the saved `statusLine.*` settings (after a settings change). */
 	reloadSettings(): void {
 		this.#saved.set(statusLineHost.getSettings());
+		if (!this.isFrustrationEnabled()) this.#frustration.set(undefined);
 		this.#syncClock();
 	}
 
@@ -721,6 +734,7 @@ export class SessionStatusLine implements StatusLineModel {
 		const now = this.#clock();
 		const session = this.#session;
 		const modes = this.#modes();
+		const frustration = this.#frustration();
 		const model = session.state.model ?? session.model;
 		const segments = this.#segments();
 		const stats = session.sessionManager.getUsageStatistics();
@@ -790,6 +804,7 @@ export class SessionStatusLine implements StatusLineModel {
 				subagentCost: stats.subagentCost,
 				...(aiu ? { aiu } : {}),
 			},
+			...(frustration ? { frustration } : {}),
 			usingSubscription: model ? session.modelRegistry.isUsingSubscription(model) : false,
 			...(this.#focusedAgentId === undefined && modes.subagentTreeCost
 				? { subagentTreeCost: modes.subagentTreeCost }
@@ -816,7 +831,6 @@ export class SessionStatusLine implements StatusLineModel {
 						},
 					}
 				: {}),
-			...(modes.precise ? { precise: true } : {}),
 			...(modes.loop ? { loop: modes.loop } : {}),
 			...(modes.vim ? { vim: modes.vim } : {}),
 			...(modes.stream ? { stream: modes.stream } : {}),

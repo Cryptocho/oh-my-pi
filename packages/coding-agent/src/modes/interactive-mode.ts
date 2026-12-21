@@ -316,6 +316,7 @@ import {
 	cfgComposerProviderIcon,
 	cfgComposerBar,
 	cfgDisplayAdvisorCollapsedLines,
+	cfgDisplayAssistantReactions,
 	cfgDisplayCacheMissMarker,
 	cfgDisplayCollapseCompacted,
 	cfgDisplayPinnedAgents,
@@ -558,6 +559,7 @@ const cfgLiveUiSettings = combine({
 	proseOnlyThinking: cfgProseOnlyThinking,
 	expandThinkingBlocks: cfgExpandThinkingBlocks,
 	"display.advisorCollapsedLines": cfgDisplayAdvisorCollapsedLines,
+	"display.assistantReactions": cfgDisplayAssistantReactions,
 	"display.cacheMissMarker": cfgDisplayCacheMissMarker,
 	"display.collapseCompacted": cfgDisplayCollapseCompacted,
 	"display.stepSummaries": cfgDisplayStepSummaries,
@@ -852,7 +854,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	planModeEnabled = false;
 	goalModeEnabled = false;
 	goalModePaused = false;
-	preciseModeEnabled = false;
 	planModePlanFilePath: string | undefined = undefined;
 	loopModeEnabled = false;
 	loopModePaused = false;
@@ -862,7 +863,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Last state reported through `mode_changed`; starts inactive so a restored session's modes are reported too. */
 	#reportedModeState: SessionModeState = {
 		plan: { status: "inactive" },
-		precise: { status: "inactive" },
 		goal: { status: "inactive" },
 		loop: { status: "inactive" },
 	};
@@ -3243,7 +3243,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			plan: this.planModeEnabled
 				? { status: "active", planFilePath: this.session.getPlanModeState()?.planFilePath }
 				: { status: "inactive" },
-			precise: { status: this.preciseModeEnabled ? "active" : "inactive" },
 			goal:
 				goalActive || this.goalModePaused
 					? {
@@ -3344,15 +3343,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					return { code: "disabled", message: "Plan mode is disabled in settings (plan.enabled)." };
 				}
 				if (goalBlocks) return conflict("goal");
-				if (this.preciseModeEnabled) return conflict("precise");
 				return () => this.#enterPlanMode();
-			case "precise":
-				if (request.action === "exit") return this.preciseModeEnabled ? () => this.#exitPreciseMode() : undefined;
-				if (request.action !== "enter") break;
-				if (this.preciseModeEnabled) return undefined;
-				if (this.planModeEnabled) return conflict("plan");
-				if (goalBlocks) return conflict("goal");
-				return () => this.#enterPreciseMode();
 			case "goal":
 				switch (request.action) {
 					case "enter": {
@@ -3370,7 +3361,6 @@ export class InteractiveMode implements InteractiveModeContext {
 						if (this.goalModePaused) return invalid("Resume or drop the paused goal first.");
 						if (!cfgGoalEnabled.get(this.session.settings)) return goalDisabled;
 						if (this.planModeEnabled) return conflict("plan");
-						if (this.preciseModeEnabled) return conflict("precise");
 						return () => this.#enterGoalMode({ objective, tokenBudget: budget });
 					}
 					case "pause":
@@ -3381,7 +3371,6 @@ export class InteractiveMode implements InteractiveModeContext {
 						if (!this.#getPausedGoalState()) return invalid("There is no paused goal to resume.");
 						if (!cfgGoalEnabled.get(this.session.settings)) return goalDisabled;
 						if (this.planModeEnabled) return conflict("plan");
-						if (this.preciseModeEnabled) return conflict("precise");
 						return () => this.#enterGoalMode({ resume: true });
 					case "drop":
 						if (!goalBlocks) return undefined;
@@ -3827,6 +3816,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (
 			any(
 				"display.advisorCollapsedLines",
+				"display.assistantReactions",
 				"display.shellVisualization",
 				"display.cacheMissMarker",
 				"display.collapseCompacted",
@@ -4420,11 +4410,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#notifyModeChanged();
 	}
 
-	#updatePreciseModeStatus(): void {
-		this.statusLine.setModes({ precise: this.preciseModeEnabled });
-		this.#notifyModeChanged();
-	}
-
 	/** Anchored HUD of in-flight subagents, driven by observer-registry change events. */
 	#renderSubagentList(): void {
 		const hud = this.hud.subagents;
@@ -4588,12 +4573,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.session.setGoalModeState(undefined);
 			this.#resetGoalMode(false);
 		}
-
-		if (this.preciseModeEnabled) {
-			this.session.setPreciseModeState(undefined);
-			this.preciseModeEnabled = false;
-			this.#updatePreciseModeStatus();
-		}
 	}
 
 	/** Reconcile mode state from session entries on resume/switch. */
@@ -4638,7 +4617,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		this.session.goalRuntime.clearAccounting();
 		if (sessionContext.mode === "precise") {
-			await this.#enterPreciseMode({ persistModeChange: false });
+			// Legacy mode journal entries remain readable, but precise is no longer a session mode.
+			this.sessionManager.appendModeChange("none");
 			return;
 		}
 		if (!cfgPlanEnabled.get(this.session.settings)) {
@@ -4683,7 +4663,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	}): Promise<void> {
 		if (this.planModeEnabled) return;
 		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
-		if (this.preciseModeEnabled) return this.showWarning("Exit precise mode first.");
 		// Plan mode ends by `propose`, which a --no-tools session does not register.
 		if (this.session.restrictToolNames) {
 			return this.showWarning("Plan mode is unavailable in a --no-tools session.");
@@ -4840,7 +4819,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		using _hold = this.#holdModeChanges();
 		if (this.goalModeEnabled) return;
 		if (this.planModeEnabled) return this.showWarning("Exit plan mode first.");
-		if (this.preciseModeEnabled) return this.showWarning("Exit precise mode first.");
 		// Goal mode runs through the `goal` tool, which a --no-tools session does not register.
 		if (this.session.restrictToolNames) {
 			return this.showWarning("Goal mode is unavailable in a --no-tools session.");
@@ -5493,10 +5471,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showWarning("Exit goal mode first.");
 			return false;
 		}
-		if (this.preciseModeEnabled) {
-			this.showWarning("Exit precise mode first.");
-			return false;
-		}
 		if (this.planModeEnabled) {
 			const planFilePath = this.planModePlanFilePath ?? (await this.#getPlanFilePath());
 			if (await this.#hasPlanModeDraftContent(planFilePath)) {
@@ -5556,58 +5530,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 	}
 
-	/**
-	 * `/precise` toggle. Auto-continues turns when Jev detects an obvious
-	 * corner-cut from the predicted user follow-up, up to `PRECISE_MAX_CORRECTIONS`
-	 * corrections before marking the session done.
-	 */
-	async handlePreciseModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
-		if (this.preciseModeEnabled) {
-			await this.#exitPreciseMode();
-			return false;
-		}
-		if (this.planModeEnabled) {
-			this.showWarning("Exit plan mode first.");
-			return false;
-		}
-		if (this.goalModeEnabled || this.goalModePaused) {
-			this.showWarning("Exit goal mode first.");
-			return false;
-		}
-		await this.#enterPreciseMode();
-		if (!initialPrompt && !input?.richText?.length) return false;
-		const text = initialPrompt ?? "";
-		if (isKnownSkillCommand(this, text)) {
-			await invokeSkillCommandFromText(this, text, "steer", {
-				images: input?.images,
-				richText: input?.richText,
-				propagateErrors: true,
-			});
-			return true;
-		}
-		return this.#dispatchModePrompt(text, input);
-	}
-
-	async #enterPreciseMode(options?: { persistModeChange?: boolean }): Promise<void> {
-		if (this.preciseModeEnabled) return;
-		if (this.planModeEnabled) return this.showWarning("Exit plan mode first.");
-		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
-		this.preciseModeEnabled = true;
-		this.session.setPreciseModeState({ enabled: true });
-		this.#updatePreciseModeStatus();
-		if (options?.persistModeChange !== false) this.sessionManager.appendModeChange("precise");
-		this.showStatus("Precise mode enabled.", feedback.state);
-	}
-
-	async #exitPreciseMode(options?: { persistModeChange?: boolean }): Promise<void> {
-		if (!this.preciseModeEnabled) return;
-		this.session.setPreciseModeState(undefined);
-		this.preciseModeEnabled = false;
-		this.#updatePreciseModeStatus();
-		if (options?.persistModeChange !== false) this.sessionManager.appendModeChange("none");
-		this.showStatus("Precise mode disabled.", feedback.state);
-	}
-
 	async #handleGoalBudgetCommand(rawBudget: string): Promise<void> {
 		const state = this.session.getGoalModeState();
 		if (!this.goalModeEnabled || !state?.enabled) {
@@ -5634,10 +5556,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.showStatus(nextBudget === undefined ? "Goal budget cleared." : `Goal budget set to ${nextBudget}.`);
 	}
 
-	/** Plan or precise mode, or the setting, refuses `/goal` commands (warned). */
+	/** Plan mode or the setting refuses `/goal` commands (warned). */
 	#goalCommandBlocked(): boolean {
 		if (this.planModeEnabled) this.showWarning("Exit plan mode first.");
-		else if (this.preciseModeEnabled) this.showWarning("Exit precise mode first.");
 		else if (!cfgGoalEnabled.get(this.session.settings)) {
 			this.showWarning("Goal mode is disabled. Enable it in settings (goal.enabled).");
 		} else return false;

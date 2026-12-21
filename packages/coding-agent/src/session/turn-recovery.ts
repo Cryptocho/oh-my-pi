@@ -35,6 +35,7 @@ import {
 	minimumSupportedEffort,
 } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
+import type { GoalModeState } from "../goals/state";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
@@ -44,7 +45,7 @@ import type { RetryErrorUpdate } from "../extensibility/shared-events";
 import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
 import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-function-call-retry.md" with { type: "text" };
-import preciseModeContinueTemplate from "../prompts/system/precise-mode-continue.md" with { type: "text" };
+import preciseCompletionContinueTemplate from "../prompts/system/precise-completion-continue.md" with { type: "text" };
 import streamStallContinueTemplate from "../prompts/system/stream-stall-continue.md" with { type: "text" };
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
 import {
@@ -69,6 +70,7 @@ import {
 	composerPredictionCapFits,
 	parseComposerPrediction,
 	renderComposerPredictionPrompt,
+	resolveComposerPredictionModel,
 } from "./composer-prediction";
 import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "./model-usage-journal";
 import {
@@ -118,6 +120,7 @@ import { journalJudgmentUsage } from "../judgment";
 import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-stop-classifier";
 
 import {
+	cfgFeaturesPrecise,
 	cfgFeaturesUnexpectedStopDetection,
 	cfgRetry,
 	cfgRetryEnabled,
@@ -416,7 +419,8 @@ export interface TurnRecoveryHost {
 	shakeForRequestBodyReadTimeout(generation: number): Promise<boolean>;
 	/** Run a persisted leaf move, carrying the bash state and the live model preset to where the branch continues. */
 	withBranchTransition<T>(operation: () => T): T;
-	preciseModeEnabled?(): boolean;
+	isPlanDecisionPending?(): boolean;
+	getGoalModeState?(): GoalModeState | undefined;
 	agentKind?(): "main" | "sub";
 	hasQueuedMessages?(): boolean;
 	runEphemeralTurn?(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
@@ -746,7 +750,7 @@ export class TurnRecovery {
 		this.#activeFallbackCreditRedemption = undefined;
 	}
 
-	/** Resets precise-mode auto-correction tracking (on abort or mode exit). */
+	/** Resets precise auto-correction tracking after abort or a settled request. */
 	resetPreciseCorrectionCount(): void {
 		this.#preciseCorrectionCount = 0;
 		this.#lastPrecisePrediction = undefined;
@@ -883,12 +887,11 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * In `/precise` mode, predict the likely user follow-up and ask Jev whether
-	 * the turn cut corners; schedules bounded auto-continuation before the run
-	 * settles and marks the session done.
+	 * Predict the likely user follow-up and ask Jev whether the turn cut corners;
+	 * schedules bounded auto-continuation before the run settles.
 	 */
-	handlePreciseModeStop(message: AssistantMessage): Promise<boolean> {
-		return this.#handlePreciseModeStop(message);
+	handlePreciseCompletionStop(message: AssistantMessage): Promise<boolean> {
+		return this.#handlePreciseCompletionStop(message);
 	}
 
 	/**
@@ -1586,16 +1589,27 @@ export class TurnRecovery {
 		});
 	}
 
-	async #handlePreciseModeStop(assistantMessage: AssistantMessage): Promise<boolean> {
-		if (!this.#host.preciseModeEnabled?.()) return false;
-		if (this.#host.agentKind?.() === "sub") return false;
+	#isPreciseCompletionEligible(): boolean {
+		if (!cfgFeaturesPrecise.get(this.#host.settings)) return false;
+		if (this.#host.agentKind?.() === "sub" || this.#host.isPlanDecisionPending?.()) return false;
+		const goal = this.#host.getGoalModeState?.()?.goal;
+		if (!goal) return true;
+		return (
+			goal.status !== "paused" &&
+			goal.status !== "budget-limited" &&
+			!(goal.status === "active" && goal.tokenBudget !== undefined && goal.tokensUsed >= goal.tokenBudget)
+		);
+	}
+
+	async #handlePreciseCompletionStop(assistantMessage: AssistantMessage): Promise<boolean> {
+		if (!this.#isPreciseCompletionEligible()) return false;
 		if (assistantMessage.stopReason !== "stop") return false;
 		if (assistantMessage.content.some(block => block.type === "toolCall")) return false;
 		if (this.#host.hasQueuedMessages?.() || this.#host.abortInProgress() || this.#host.isDisposed()) {
 			return false;
 		}
 		if (this.#preciseCorrectionCount >= PRECISE_MAX_CORRECTIONS) {
-			logger.info("Precise mode reached correction cap; letting turn settle", {
+			logger.info("Precise completion reached correction cap; letting turn settle", {
 				corrections: this.#preciseCorrectionCount,
 				maxCorrections: PRECISE_MAX_CORRECTIONS,
 			});
@@ -1619,7 +1633,7 @@ export class TurnRecovery {
 			this.#host.abortInProgress() ||
 			this.#host.isDisposed() ||
 			this.#host.promptGeneration() !== generation ||
-			!this.#host.preciseModeEnabled?.() ||
+			!this.#isPreciseCompletionEligible() ||
 			this.#host.hasQueuedMessages?.() === true;
 
 		const leafId = this.#host.sessionManager.getLeafId();
@@ -1631,15 +1645,24 @@ export class TurnRecovery {
 
 		let prediction: string | undefined;
 		try {
-			const capFits = composerPredictionCapFits({
-				model,
-				thinkingLevel: this.#host.thinkingLevel(),
-				ephemeralMaxTokensPreservesRequest: () => this.#host.ephemeralMaxTokensPreservesRequest?.() === true,
-			});
+			const selection = resolveComposerPredictionModel(this.#host.settings, this.#host.modelRegistry, model);
+			if (!selection) return false;
+			const { model: predictionModel, roleConfigured, reasoning, disableReasoning } = selection;
+			const capFits =
+				!roleConfigured &&
+				composerPredictionCapFits({
+					model: predictionModel,
+					thinkingLevel: this.#host.thinkingLevel(),
+					ephemeralMaxTokensPreservesRequest: () => this.#host.ephemeralMaxTokensPreservesRequest?.() === true,
+				});
 			const { replyText } = await runEphemeralTurn({
 				promptText: renderComposerPredictionPrompt(false),
-				maxTokens: capFits ? COMPOSER_PREDICTION_MAX_TOKENS : undefined,
-				minimizeEffort: true,
+				...(roleConfigured
+					? { model: predictionModel, reasoning, disableReasoning }
+					: {
+							maxTokens: capFits ? COMPOSER_PREDICTION_MAX_TOKENS : undefined,
+							minimizeEffort: true,
+						}),
 				signal: predictionController.signal,
 				onUsage: usageMessage => {
 					try {
@@ -1667,14 +1690,14 @@ export class TurnRecovery {
 							{ sessionId, parentId: leafId },
 						);
 					} catch (error) {
-						logger.debug("precise-mode: failed to persist prediction usage", { error: String(error) });
+						logger.debug("precise-completion: failed to persist prediction usage", { error: String(error) });
 					}
 				},
 			});
 			prediction = parseComposerPrediction(replyText);
 		} catch (error) {
 			if (!predictionController.signal.aborted) {
-				logger.debug("precise-mode: prediction turn failed", {
+				logger.debug("precise-completion: prediction turn failed", {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			}
@@ -1694,7 +1717,7 @@ export class TurnRecovery {
 		}
 		const normalizedPrediction = prediction.toLowerCase();
 		if (normalizedPrediction === this.#lastPrecisePrediction) {
-			logger.debug("precise-mode: identical prediction repeated; stopping to avoid loop", { prediction });
+			logger.debug("precise-completion: identical prediction repeated; stopping to avoid loop", { prediction });
 			this.resetPreciseCorrectionCount();
 			return false;
 		}
@@ -1736,7 +1759,7 @@ export class TurnRecovery {
 
 		this.#preciseCorrectionCount++;
 		this.#lastPrecisePrediction = normalizedPrediction;
-		const reminder = prompt.render(preciseModeContinueTemplate, {
+		const reminder = prompt.render(preciseCompletionContinueTemplate, {
 			prediction,
 			attempt: this.#preciseCorrectionCount,
 			maxAttempts: PRECISE_MAX_CORRECTIONS,
@@ -1749,11 +1772,11 @@ export class TurnRecovery {
 		});
 		this.#host.emitNotice?.(
 			"info",
-			`Precise mode (${this.#preciseCorrectionCount}/${PRECISE_MAX_CORRECTIONS}): ${prediction}`,
-			"precise",
+			`Precise completion (${this.#preciseCorrectionCount}/${PRECISE_MAX_CORRECTIONS}): ${prediction}`,
+			"precise-completion",
 		);
 		this.#host.scheduleAgentContinue({
-			source: "precise-mode",
+			source: "precise-completion",
 			generation,
 		});
 		return true;

@@ -16,6 +16,8 @@ import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-
 import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod, getCompactionPresentation } from "../../session/compaction/presentation";
 import { journalCompletion } from "../../session/model-usage-journal";
+import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
+import { journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../../judgment";
 import type { RequestTrace } from "../../session/request-trace";
 import type { WakeSources } from "../../session/agent-session-events";
 import {
@@ -54,6 +56,13 @@ import {
 	normalizeToolArgs,
 	splitAssistantMessageToolTimeline,
 } from "../../session/transcript/transcript-render-helpers";
+import {
+	appendAssistantReplyReactionResult,
+	assistantReplyReactionKey,
+	assistantReplyReactionResult,
+	type AssistantReplyReaction,
+} from "../../session/transcript/assistant-reaction";
+import { sameMessageContent, sessionMessagePersistenceKey } from "../../session/turn-persistence";
 import type { NotificationRule } from "../../session/transcript/ttsr-notification";
 import {
 	buildStepDigest,
@@ -74,6 +83,7 @@ import { type RunFlowStatus, setRunStatus } from "../../utils/run-status";
 import { reportProgramResume } from "../../utils/program-resume";
 import {
 	cfgCompletionNotify,
+	cfgDisplayAssistantReactions,
 	cfgDisplayCacheMissMarker,
 	cfgDisplayStepSummaries,
 	cfgDisplaySmoothStreaming,
@@ -83,6 +93,8 @@ import {
 	usageItems,
 } from "../settings";
 import type { AssistantView, InteractiveModeContext, PendingTool } from "../types";
+import { judgeAssistantReplyReaction } from "../assistant-reaction";
+import { classifyOperatorMessage, type OperatorFrustration } from "../interactive/operator-frustration";
 import { feedback, noticeFeedback } from "../view-model/chrome/status-notice";
 import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "../utils/displaceable";
 import { requestUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
@@ -208,6 +220,16 @@ function nativeTaskJobToast(message: { role: string; customType?: string; detail
 	const name = sanitizeText(job.label ?? job.jobId ?? "task").trim() || "task";
 	const took = typeof job.durationMs === "number" ? ` · ${formatDuration(job.durationMs)}` : "";
 	return `Background task ${name} completed${took}`;
+}
+
+/** User-visible prose the reply judge sees; tool calls and hidden reasoning are never included. */
+function assistantReplyText(message: AssistantMessage): string | undefined {
+	if (message.content.some(block => block.type === "toolCall")) return undefined;
+	const text = message.content
+		.flatMap(block => (block.type === "text" ? [canonicalizeMessage(block.text).trim()] : []))
+		.filter(Boolean)
+		.join("\n\n");
+	return text || undefined;
 }
 
 function exposesRawPartialJson(toolName: string, rawInput: boolean, tool: unknown): boolean {
@@ -557,6 +579,20 @@ export class EventController {
 	 * where the row is presented and taken at `turn_end`.
 	 */
 	#stepCaption: { timestamp: number; summary: Signal<string | undefined> } | undefined;
+	/** The latest real Main operator prompt, held for the final reply's independent emoji judgment. */
+	#lastOperatorMessage:
+		| {
+				readonly session: AgentViewSession;
+				readonly sessionId: string;
+				readonly branchRevision: number;
+				readonly text: string;
+		  }
+		| undefined;
+	readonly #pendingAssistantReactions = new WeakSet<object>();
+	/** Newer prompts and view changes invalidate slower status-line classifications. */
+	#operatorFrustrationGeneration = 0;
+	/** Live events can be delivered twice at a focus boundary; keep a bounded idempotency window. */
+	#operatorFrustrationKeys = new Set<string>();
 	static readonly #MESSAGE_UPDATE_COALESCE_MS = 33;
 
 	constructor(private ctx: InteractiveModeContext) {
@@ -1392,6 +1428,8 @@ export class EventController {
 	 * that is no longer shown stops counting: with main idle, the status goes idle.
 	 */
 	retargetView(target: AgentViewSession, running: boolean): void {
+		this.#operatorFrustrationGeneration++;
+		this.ctx.statusLine.setFrustrationStatus({ target: "unknown" });
 		const other = target !== this.ctx.session;
 		const viewRunning = other && running;
 		if (this.#viewRunning && !viewRunning && !this.#mainRunning) {
@@ -2388,6 +2426,168 @@ export class EventController {
 		this.#resetReadGroup();
 	}
 
+	#recordOperatorMessage(message: Extract<AgentMessage, { role: "user" }>): void {
+		const session = this.ctx.session;
+		if (this.ctx.viewSession !== session || message.attribution !== "user" || message.synthetic) return;
+		const manager = session.sessionManager;
+		const sessionId = manager.getSessionId();
+		const branchRevision = manager.branchNavigationRevision;
+		const text = textContent(message.content);
+
+		const messageKey = sessionMessagePersistenceKey(message);
+		const dedupeKey = `${sessionId}:${messageKey ?? message.timestamp}`;
+		if (this.#operatorFrustrationKeys.has(dedupeKey)) return;
+		this.#lastOperatorMessage = { session, sessionId, branchRevision, text };
+		this.#operatorFrustrationKeys.add(dedupeKey);
+		if (this.#operatorFrustrationKeys.size > 128) {
+			const oldest = this.#operatorFrustrationKeys.values().next().value;
+			if (oldest !== undefined) this.#operatorFrustrationKeys.delete(oldest);
+		}
+
+		const generation = ++this.#operatorFrustrationGeneration;
+		this.ctx.statusLine.setFrustrationStatus({ target: "unknown" });
+		if (this.ctx.statusLine.isFrustrationEnabled()) {
+			void this.#classifyOperatorMessage(session, sessionId, branchRevision, generation, text);
+		}
+	}
+
+	async #classifyOperatorMessage(
+		session: InteractiveModeContext["session"],
+		sessionId: string,
+		branchRevision: number,
+		generation: number,
+		text: string,
+	): Promise<void> {
+		let result: OperatorFrustration = { target: "unknown" };
+		try {
+			const judge = resolveJudge({
+				settings: session.settings,
+				registry: session.modelRegistry,
+				sessionModel: session.model,
+				sessionId,
+				metadataResolver: provider => session.agent.metadataForProvider(provider),
+				purpose: "stats_frustration",
+				onUsage: journalJudgmentUsage(session.sessionManager),
+				telemetry: session.agent.telemetry,
+				cache: sharedJudgmentCache(),
+			});
+			result = await classifyOperatorMessage(text, judge);
+		} catch {
+			// The status line is a best-effort hint; no unavailable judge changes the turn.
+		}
+		if (
+			generation !== this.#operatorFrustrationGeneration ||
+			this.ctx.viewSession !== session ||
+			this.ctx.session !== session ||
+			session.sessionManager.getSessionId() !== sessionId ||
+			session.sessionManager.branchNavigationRevision !== branchRevision ||
+			!this.ctx.statusLine.isFrustrationEnabled()
+		) {
+			return;
+		}
+		this.ctx.statusLine.setFrustrationStatus(result);
+	}
+
+	#startAssistantReplyReaction(message: AssistantMessage, view: AssistantView): void {
+		try {
+			const session = this.ctx.session;
+			const manager = session.sessionManager;
+			if (
+				!cfgDisplayAssistantReactions.get(this.ctx.settings) ||
+				this.ctx.viewSession !== session ||
+				message.stopReason === "aborted" ||
+				message.stopReason === "error" ||
+				message.stopReason === "toolUse"
+			)
+				return;
+			const reply = assistantReplyText(message);
+			const prompt = this.#lastOperatorMessage;
+			const key = assistantReplyReactionKey(message);
+			if (
+				!reply ||
+				!prompt ||
+				prompt.session !== session ||
+				prompt.sessionId !== manager.getSessionId() ||
+				prompt.branchRevision !== manager.branchNavigationRevision ||
+				!key
+			)
+				return;
+
+			// Persistence runs before notification: the reply is normally at the tail,
+			// with only a few newer entries if the UI has fallen behind the agent.
+			const entry = manager
+				.getBranchView()
+				.findLast(
+					entry =>
+						entry.type === "message" &&
+						entry.message.role === "assistant" &&
+						(entry.message === message ||
+							(assistantReplyReactionKey(entry.message) === key && sameMessageContent(entry.message, message))),
+				);
+			if (!entry || this.#pendingAssistantReactions.has(entry)) return;
+			const existing = assistantReplyReactionResult(manager, entry.id);
+			if (existing !== undefined) {
+				view.judgedReaction.set(existing ?? undefined);
+				return;
+			}
+
+			this.#pendingAssistantReactions.add(entry);
+			view.judgedReaction.set(null);
+			const owner = { sessionId: prompt.sessionId, parentId: entry.id };
+			void this.#completeAssistantReplyReaction(session, owner, key, prompt.text, reply, view)
+				.catch(error => logger.warn("Assistant reply reaction could not be persisted", { error: String(error) }))
+				.finally(() => {
+					this.#pendingAssistantReactions.delete(entry);
+					if (view.judgedReaction.peek() === null) view.judgedReaction.set(undefined);
+				});
+		} catch (error) {
+			// Optional judgment must not interfere with the completed assistant turn.
+			logger.warn("Assistant reply reaction could not start", { error: String(error) });
+		}
+	}
+
+	async #completeAssistantReplyReaction(
+		session: InteractiveModeContext["session"],
+		owner: { sessionId: string; parentId: string },
+		key: string,
+		userMessage: string,
+		assistantReply: string,
+		view: AssistantView,
+	): Promise<void> {
+		const manager = session.sessionManager;
+		let emoji: AssistantReplyReaction | null = null;
+		try {
+			const judge = resolveJudge({
+				settings: session.settings,
+				registry: session.modelRegistry,
+				sessionModel: session.model,
+				sessionId: owner.sessionId,
+				metadataResolver: provider => session.agent.metadataForProvider(provider),
+				purpose: "assistant-reaction",
+				onUsage: journalJudgmentUsage(manager),
+				telemetry: session.agent.telemetry,
+				cache: sharedJudgmentCache(),
+			});
+			emoji = await judgeAssistantReplyReaction(
+				userMessage,
+				assistantReply,
+				judge,
+				AbortSignal.timeout(cfgJudgmentAttemptTimeoutMs.get(session.settings)),
+			);
+		} catch {
+			// No configured judge or a failed request settles to the persisted no-reaction result.
+		}
+
+		if (
+			appendAssistantReplyReactionResult(manager, owner, key, emoji) &&
+			this.ctx.session === session &&
+			cfgDisplayAssistantReactions.get(this.ctx.settings) &&
+			!view.block.node.disposed
+		) {
+			view.judgedReaction.set(emoji ?? undefined);
+		}
+	}
+
 	async #handleMessageUpdate(event: Extract<AgentSessionEvent, { type: "message_update" }>): Promise<void> {
 		const generation = this.#dispatchGeneration;
 		this.#ensureWorkingLoaderWhileStreaming();
@@ -2593,6 +2793,7 @@ export class EventController {
 			}
 		}
 		if (event.message.role === "user") {
+			this.#recordOperatorMessage(event.message);
 			// Live steering stays listed until the agent appends it, which follows
 			// message_start: drop its Steering chip now.
 			this.ctx.updatePendingMessagesDisplay();
@@ -2707,6 +2908,7 @@ export class EventController {
 				}
 				this.ctx.lastAssistantUsage = usage;
 			}
+			this.#startAssistantReplyReaction(event.message, streaming);
 			streaming.servedModelMismatch.set(this.ctx.servedModelTracker.check(event.message));
 			streaming.finalized.set(true);
 			let lastPostToolAssistantComponent: AssistantView | undefined;

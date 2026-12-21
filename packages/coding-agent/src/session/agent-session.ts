@@ -376,7 +376,6 @@ import {
 } from "../utils/title-card";
 import { generateSessionTitle, nerdGlyphsActive } from "../utils/title-generator";
 import { buildNamedToolChoice, isToolChoiceActive } from "../utils/tool-choice";
-import type { PreciseModeState } from "../precise/state";
 import type { AgentSessionEvent, AgentSessionEventListener, WakeSources } from "./agent-session-events";
 import {
 	type AgentModelChange,
@@ -1449,7 +1448,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** A single model-only notebook reminder queued for the current prompt generation. */
 	#experimentalContextNotesReminder: { prompt: string; generation: number } | undefined;
 	#planModeState: PlanModeState | undefined;
-	#preciseModeState: PreciseModeState | undefined;
 	#goalModeState: GoalModeState | undefined;
 	#goalRuntime: GoalRuntime;
 	readonly #advisors: SessionAdvisors;
@@ -2974,10 +2972,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recordModelPreset();
 				return result;
 			},
-			preciseModeEnabled: () => this.#preciseModeState?.enabled === true,
+			isPlanDecisionPending: () => this.#planDecisionAwaitsUser,
+			getGoalModeState: () => this.#goalModeState,
 			agentKind: () => this.#agentKind,
 			hasQueuedMessages: () => this.agent.hasQueuedMessages() || this.#pendingNextTurnMessages.length > 0,
-			runEphemeralTurn: args => this.runEphemeralTurn(args),
+			// Automatic recovery must not bypass an embedding's chosen transport.
+			// The SDK supplies its configured side stream; the generic fallback is for explicit side requests.
+			runEphemeralTurn: config.sideStreamFn ? args => this.runEphemeralTurn(args) : undefined,
 			ephemeralMaxTokensPreservesRequest: () => this.ephemeralMaxTokensPreservesRequest(),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 		};
@@ -6703,9 +6704,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (
 				msg.stopReason === "stop" &&
 				emptyOutputRecovery !== "terminal" &&
-				(await this.#recovery.handlePreciseModeStop(msg))
+				(await this.#recovery.handlePreciseCompletionStop(msg))
 			) {
-				maintenanceRoute("precise-mode-handled");
+				maintenanceRoute("precise-completion-handled");
 				endLoop({ continuing: true });
 				return;
 			}
@@ -10329,17 +10330,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	setGoalModeState(state: GoalModeState | undefined): void {
 		this.#goalModeState = state;
-	}
-
-	/** Current `/precise` mode state for this session, when enabled. */
-	getPreciseModeState(): PreciseModeState | undefined {
-		return this.#preciseModeState;
-	}
-
-	/** Enable or disable `/precise` mode on this session, resetting any in-flight correction count on exit. */
-	setPreciseModeState(state: PreciseModeState | undefined): void {
-		this.#preciseModeState = state;
-		if (!state?.enabled) this.#recovery.resetPreciseCorrectionCount();
 	}
 
 	/**

@@ -1010,6 +1010,18 @@ export const cfgDisplaySmoothStreaming = register({
 	},
 });
 
+export const cfgDisplayAssistantReactions = register({
+	id: "display.assistantReactions",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Assistant Emoji Reactions",
+		description: "Judge each finished Main reply for a small emoji that reflects the assistant's expressed emotion",
+	},
+});
+
 /** How the transcript shows model-initiated tool calls, in `app.tools.toggleVisibility` cycle order. */
 export const TOOL_ACTIVITY_MODES = ["detailed", "concise", "hidden"] as const;
 

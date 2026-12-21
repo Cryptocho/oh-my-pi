@@ -59,7 +59,8 @@ export class LeanSessionKit {
 			authStorage: this.authStorage,
 			modelRegistry: this.modelRegistry,
 			sessionManager: SessionManager.inMemory(options.cwd ?? this.dir.path()),
-			settings: Settings.isolated({}),
+			// Unrelated SDK tests must not add the always-on precise side request to the scripted stream.
+			settings: Settings.isolated({ "features.precise": false }),
 			model: getBundledModel("openai", "gpt-4o-mini"),
 			...LEAN_STARTUP,
 			...options,

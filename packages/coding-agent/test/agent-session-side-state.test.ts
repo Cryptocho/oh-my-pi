@@ -159,7 +159,11 @@ it.each([ThinkingLevel.Persistent, ThinkingLevel.Max] as const)(
 		const session = await kit.start({
 			model: { ...getBundledModel("openai-codex", "gpt-6.3-astra"), baseUrl: server.href },
 			// Nothing is kept verbatim, so two short turns are enough to hand off.
-			settings: Settings.isolated({ "providers.openaiWebsockets": "off", "compaction.keepRecentTokens": 1 }),
+			settings: Settings.isolated({
+				"providers.openaiWebsockets": "off",
+				"compaction.keepRecentTokens": 1,
+				"features.precise": false,
+			}),
 			thinkingLevel,
 			cacheWarming: "off",
 		});

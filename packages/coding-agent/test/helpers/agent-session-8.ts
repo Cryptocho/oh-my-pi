@@ -120,7 +120,7 @@ export interface TestSessionOptions {
 	/** Script for the main stream (or a ready mock). Defaults to a mock with no responses. */
 	mock?: MockModelOptions | MockModel;
 	model?: Model;
-	/** Merged over `{ "compaction.enabled": false, "retry.enabled": false }`. */
+	/** Merged over `{ "compaction.enabled": false, "retry.enabled": false, "features.precise": false }`. */
 	settings?: Record<string, unknown>;
 	messages?: AgentMessage[];
 	/** Agent tools, also registered as the session's tool registry (override via `config.toolRegistry`). */
@@ -158,6 +158,7 @@ export class SessionHarness {
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
 			"retry.enabled": false,
+			"features.precise": false,
 			...options.settings,
 		});
 		const tools = options.tools ?? [];

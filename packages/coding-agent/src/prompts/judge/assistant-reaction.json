@@ -1,0 +1,27 @@
+{
+  "reaction": {
+    "instructions": "Judge only emotion the assistant itself clearly expresses in its reply. The user message is context for understanding the exchange, not a reason to react to the user: do not choose an emoji for approval, completion, praise, or how the user may feel. Be conservative and choose none for neutral, routine, or ambiguous prose. If the assistant's own words clearly carry one of the listed emotions, choose the closest face.",
+    "criteria": {
+      "none": "No clearly expressed emotion in the assistant's reply.",
+      "happy": "😊 — the assistant clearly sounds glad or warmly pleased.",
+      "laughing": "😆 — the assistant clearly expresses strong amusement or laughter.",
+      "excited": "🤩 — the assistant clearly expresses wonder, excitement, or being impressed.",
+      "cool": "😎 — the assistant explicitly expresses confident, relaxed coolness.",
+      "smirking": "😏 — the assistant clearly sounds playfully sly or smug.",
+      "thinking": "🤔 — the assistant clearly signals consideration or uncertainty.",
+      "curious": "🧐 — the assistant clearly signals close curiosity or scrutiny.",
+      "surprised": "😮 — the assistant clearly expresses surprise.",
+      "embarrassed": "😳 — the assistant clearly sounds embarrassed or bashful.",
+      "nervous_laugh": "😅 — the assistant clearly expresses awkward or relieved nervous laughter.",
+      "silly": "🙃 — the assistant clearly expresses playful silliness or irony.",
+      "overwhelmed": "🫠 — the assistant clearly expresses being overwhelmed or melting down.",
+      "pleading": "🥺 — the assistant clearly sounds pleading or earnestly hopeful.",
+      "sad": "😭 — the assistant clearly expresses intense sadness or distress.",
+      "frustrated": "😤 — the assistant clearly expresses frustration or determination through frustration.",
+      "loving": "🥰 — the assistant clearly expresses affection or adoration.",
+      "touched": "🥹 — the assistant clearly expresses being moved or touched.",
+      "playful": "😋 — the assistant clearly sounds cheeky or delighted in a playful way.",
+      "shy": "🤭 — the assistant clearly expresses shy amusement or a held-back reaction."
+    }
+  }
+}

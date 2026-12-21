@@ -752,6 +752,9 @@ export class SessionEntryIndex {
 			cache.branch.push(entry);
 			cache.leaf = entry.id;
 			cache.generation = this.#generation;
+		} else if (isNew && nextLeaf === previousLeaf && cache?.generation === this.#generation - 1) {
+			// An off-branch annotation leaves both the model and display paths unchanged.
+			cache.generation = this.#generation;
 		} else {
 			this.#branchCache = undefined;
 		}
@@ -4876,6 +4879,20 @@ export class SessionManager {
 		const entry: CustomEntry = { type: "custom", customType, data, ...this.#freshEntryFields() };
 		this.#recordEntry(entry);
 		return entry.id;
+	}
+
+	/** Attach display-only metadata to an existing entry without changing the active branch, including on reload. */
+	appendCustomAnnotation(customType: string, data: unknown, owner: { sessionId: string; parentId: string }): boolean {
+		if (this.#sessionId !== owner.sessionId || !this.#index.has(owner.parentId)) return false;
+		this.#recordEntry({
+			type: "custom",
+			...this.#freshEntryFields(),
+			parentId: owner.parentId,
+			activeLeafId: this.#index.leafId(),
+			customType,
+			data,
+		});
+		return true;
 	}
 
 	/**

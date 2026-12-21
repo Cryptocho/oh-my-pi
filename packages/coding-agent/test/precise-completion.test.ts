@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -61,6 +62,27 @@ function makeVerdict(shouldContinue: boolean): PreciseStopVerdict {
 	};
 }
 
+function setGoalState(
+	session: AgentSession,
+	status: "active" | "paused" | "budget-limited" | "complete",
+	exhausted = status === "budget-limited",
+): void {
+	session.setGoalModeState({
+		enabled: status === "active" || exhausted,
+		mode: status === "complete" ? "exiting" : "active",
+		goal: {
+			id: "goal-test",
+			objective: "Rewritten goal objective",
+			status,
+			...(exhausted ? { tokenBudget: 10 } : {}),
+			tokensUsed: exhausted ? 10 : 0,
+			timeUsedSeconds: 0,
+			createdAt: 1,
+			updatedAt: 1,
+		},
+	});
+}
+
 function makeAssistantMsg(text: string, overrides?: Partial<AssistantMessage>): AssistantMessage {
 	return {
 		role: "assistant",
@@ -99,16 +121,20 @@ function createHarness(
 	options?: {
 		unexpectedStopDetection?: "none" | "mechanical" | "smart";
 		todoReminders?: boolean;
-		preciseEnabled?: boolean;
+		featuresPrecise?: boolean;
+		predictionRole?: boolean;
+		withoutSideTransport?: boolean;
 		agentKind?: "main" | "sub";
 		extensions?: ExtensionFactory[];
 	},
 ) {
-	const tempDir = TempDir.createSync("pi-precise-mode-");
+	const tempDir = TempDir.createSync("pi-precise-completion-");
 	const mock = createMockModel({ responses });
-	const modelRegistry = new ModelRegistry(sharedAuthStorage, "/nonexistent/precise-mode-models.yml");
+	const modelRegistry = new ModelRegistry(sharedAuthStorage, "/nonexistent/precise-completion-models.yml");
 	const getAvailable = modelRegistry.getAvailable.bind(modelRegistry);
-	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => (kind === "all" ? [mock] : getAvailable(kind)));
+	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind =>
+		kind === "all" || (kind === "chat" && options?.predictionRole) ? [mock] : getAvailable(kind),
+	);
 	const modelSelector = `${mock.provider}/${mock.id}`;
 	const settings = Settings.isolated({
 		"compaction.enabled": false,
@@ -117,7 +143,12 @@ function createHarness(
 		"todo.eager": "default",
 		"todo.reminders": options?.todoReminders === true,
 		"features.unexpectedStopDetection": options?.unexpectedStopDetection ?? "smart",
-		modelRoles: { default: modelSelector, judge: modelSelector },
+		...(options?.featuresPrecise !== undefined ? { "features.precise": options.featuresPrecise } : {}),
+		modelRoles: {
+			default: modelSelector,
+			judge: modelSelector,
+			...(options?.predictionRole ? { prediction: modelSelector } : {}),
+		},
 		"retry.fallbackChains": { judge: [] },
 	});
 	const recordTool: AgentTool = {
@@ -152,11 +183,9 @@ function createHarness(
 		settings,
 		modelRegistry,
 		toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
+		sideStreamFn: options?.withoutSideTransport ? undefined : mock.stream,
 		agentKind: options?.agentKind,
 	});
-	if (options?.preciseEnabled !== false) {
-		session.setPreciseModeState({ enabled: true });
-	}
 	const events: AgentSessionEvent[] = [];
 	const unsub = session.subscribe(event => {
 		events.push(event);
@@ -265,9 +294,153 @@ describe("precise-stop-classifier pure contracts", () => {
 		];
 		expect(extractPreciseTurnFacts(relayMessages, finalMsg)).toBeUndefined();
 	});
+
+	it("uses the real request across synthetic Goal continuation and edited objectives", () => {
+		const finalMsg = makeAssistantMsg("The updated goal is done.", { timestamp: 50_000 });
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "Finish the migration and verify it.", attribution: "user", timestamp: 10_000 },
+			{
+				role: "custom",
+				customType: "goal-continuation",
+				content: "Continue until the objective is met.",
+				display: false,
+				attribution: "agent",
+				timestamp: 20_000,
+			},
+			{
+				role: "user",
+				content: "Rewrite the task as deploy it now.",
+				attribution: "user",
+				synthetic: true,
+				timestamp: 30_000,
+			},
+			makeAssistantMsg("", {
+				timestamp: 40_000,
+				content: [
+					{
+						type: "toolCall",
+						id: "goal-update",
+						name: "goal",
+						arguments: { op: "update", objective: "Deploy it now" },
+					},
+				],
+			}),
+			finalMsg,
+		];
+
+		expect(extractPreciseTurnFacts(messages, finalMsg)).toMatchObject({
+			userRequest: "Finish the migration and verify it.",
+		});
+	});
 });
 
-describe("AgentSession /precise mode stop handling", () => {
+describe("AgentSession precise completion stop handling", () => {
+	it("does not use a network fallback when the embedding only supplies a main stream", async () => {
+		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
+		const { session, mock } = createHarness([{ content: ["The request is complete."], stopReason: "stop" }], {
+			withoutSideTransport: true,
+		});
+		const prediction = mockEphemeralPrediction(session, ["try the fallback"]);
+
+		await session.prompt("Finish the migration.");
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(1);
+		expect(prediction).not.toHaveBeenCalled();
+	});
+
+	it.each(["active", "complete"] as const)(
+		"checks an %s Goal against the operator's original request, not its edited objective",
+		async status => {
+			vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
+			const { session } = createHarness([{ content: ["The migration is complete."], stopReason: "stop" }]);
+			setGoalState(session, status);
+			mockEphemeralPrediction(session, ["finish the migration"]);
+			const judgeSpy = vi.spyOn(preciseStopClassifier, "classifyPreciseStop").mockResolvedValue(makeVerdict(false));
+
+			await session.prompt("Finish the migration and verify it.");
+			await session.waitForIdle();
+
+			expect(judgeSpy.mock.calls[0]?.[0].userRequest).toBe("Finish the migration and verify it.");
+		},
+	);
+
+	it.each([
+		["paused", "paused", false],
+		["budget-limited", "budget-limited", false],
+		["active but exhausted", "active", true],
+	] as const)("skips a %s Goal without requiring a Goal message marker", async (_label, status, exhausted) => {
+		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
+		const { session } = createHarness([{ content: ["The request is complete."], stopReason: "stop" }]);
+		setGoalState(session, status, exhausted);
+		const predSpy = mockEphemeralPrediction(session, ["continue"]);
+
+		await session.prompt("Finish the migration.");
+		await session.waitForIdle();
+
+		expect(predSpy).not.toHaveBeenCalled();
+	});
+
+	it("skips while Plan approval is awaiting the operator", async () => {
+		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
+		const { session, mock } = createHarness([]);
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		mock.fallback = async () => {
+			started.resolve();
+			await release.promise;
+			return { content: ["Plan is ready."], stopReason: "stop" };
+		};
+		const predSpy = mockEphemeralPrediction(session, ["approve the plan"]);
+
+		const turn = session.prompt("Plan a migration.");
+		await started.promise;
+		session.awaitUserBeforePlanDecision();
+		release.resolve();
+		await turn;
+		await session.waitForIdle();
+
+		expect(predSpy).not.toHaveBeenCalled();
+	});
+
+	it("does not continue after the operator interrupts the turn", async () => {
+		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
+		const { session, mock } = createHarness([]);
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		mock.fallback = async () => {
+			started.resolve();
+			await release.promise;
+			return { content: ["Partial work."], stopReason: "stop" };
+		};
+		const predSpy = mockEphemeralPrediction(session, ["continue"]);
+
+		const turn = session.prompt("Finish the migration.");
+		await started.promise;
+		const abort = session.abort();
+		release.resolve();
+		await abort;
+		await turn;
+		await session.waitForIdle();
+
+		expect(predSpy).not.toHaveBeenCalled();
+	});
+
+	it("uses the configured prediction role and leaves the full session history intact", async () => {
+		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
+		const { session, mock } = createHarness([{ content: ["The request is complete."], stopReason: "stop" }], {
+			predictionRole: true,
+		});
+		const predSpy = mockEphemeralPrediction(session, ["verify it"]);
+		vi.spyOn(preciseStopClassifier, "classifyPreciseStop").mockResolvedValue(makeVerdict(false));
+
+		await session.prompt("Finish the migration.");
+		await session.waitForIdle();
+
+		expect(predSpy.mock.calls[0]?.[0].model).toMatchObject({ provider: mock.provider, id: mock.id });
+		expect(predSpy.mock.calls[0]?.[0].history).toBeUndefined();
+	});
+
 	it("suppresses agent_end until max corrections (3) are exhausted, then marks done without a 4th check", async () => {
 		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
 		const { session, mock, events } = createHarness([
@@ -302,7 +475,7 @@ describe("AgentSession /precise mode stop handling", () => {
 		}
 
 		// Notice emitted for each correction
-		const preciseNotices = events.filter(event => event.type === "notice" && event.source === "precise");
+		const preciseNotices = events.filter(event => event.type === "notice" && event.source === "precise-completion");
 		expect(preciseNotices).toHaveLength(PRECISE_MAX_CORRECTIONS);
 	});
 
@@ -368,8 +541,11 @@ describe("AgentSession /precise mode stop handling", () => {
 		expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
 	});
 
-	it("defers extension session_stop hooks until /precise finishes correcting", async () => {
+	it("defers extension session_stop hooks until precise completion finishes correcting", async () => {
 		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
+		const mockSource = "test-precise-completion-sdk";
+		registerMockApi(mockSource);
+		cleanups.push(() => unregisterCustomApis(mockSource));
 		const dir = TempDir.createSync("pi-precise-stop-hook-");
 		const stopHookCalls: string[] = [];
 		const ext: ExtensionFactory = pi => {
@@ -389,7 +565,9 @@ describe("AgentSession /precise mode stop handling", () => {
 		const mock = createMockModel({
 			responses: [
 				{ content: ["Diagnosed bug, didn't edit."], stopReason: "stop" },
+				{ content: ["fix it"], stopReason: "stop" },
 				{ content: ["Applied fix and verified."], stopReason: "stop" },
+				{ content: ["NO_PREDICTION"], stopReason: "stop" },
 			],
 		});
 		const modelRegistry = new ModelRegistry(sharedAuthStorage, "/nonexistent/precise-hook-models.yml");
@@ -422,12 +600,7 @@ describe("AgentSession /precise mode stop handling", () => {
 			await session.dispose();
 			dir.removeSync();
 		});
-		session.agent.streamFn = mock.stream;
-		session.setPreciseModeState({ enabled: true });
-		mockEphemeralPrediction(session, ["fix it", "commit it"]);
-		vi.spyOn(preciseStopClassifier, "classifyPreciseStop")
-			.mockResolvedValueOnce(makeVerdict(true))
-			.mockResolvedValueOnce(makeVerdict(false));
+		vi.spyOn(preciseStopClassifier, "classifyPreciseStop").mockResolvedValueOnce(makeVerdict(true));
 
 		const events: AgentSessionEvent[] = [];
 		const unsub = session.subscribe(event => events.push(event));
@@ -439,12 +612,13 @@ describe("AgentSession /precise mode stop handling", () => {
 		// session_stop only ran once, on the final fixed turn — never on the intermediate corner-cut turn
 		expect(stopHookCalls).toEqual(["Applied fix and verified."]);
 		expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
+		expect(mock.calls).toHaveLength(4);
 	});
 
-	it("skips /precise when disabled, in subagents, or on non-stop/queued turns, and resets cap on a new prompt", async () => {
+	it("skips when disabled or in subagents, and resets the correction cap on a new prompt", async () => {
 		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
 		// Disabled -> never runs
-		const off = createHarness([{ content: ["Diagnosed only."], stopReason: "stop" }], { preciseEnabled: false });
+		const off = createHarness([{ content: ["Diagnosed only."], stopReason: "stop" }], { featuresPrecise: false });
 		const offPred = mockEphemeralPrediction(off.session, ["fix it"]);
 		await off.session.prompt("why?");
 		await off.session.waitForIdle();
@@ -452,7 +626,6 @@ describe("AgentSession /precise mode stop handling", () => {
 
 		// Subagent -> never runs
 		const sub = createHarness([{ content: ["Diagnosed only."], stopReason: "stop" }], {
-			preciseEnabled: true,
 			agentKind: "sub",
 		});
 		const subPred = mockEphemeralPrediction(sub.session, ["fix it"]);
@@ -486,15 +659,5 @@ describe("AgentSession /precise mode stop handling", () => {
 		await reset.session.waitForIdle();
 		expect(judgeSpy).toHaveBeenCalledTimes(5);
 		expect(reset.events.filter(event => event.type === "agent_end")).toHaveLength(2);
-	});
-
-	it("persists precise mode in session mode_change entries and restores cleanly via buildSessionContext", () => {
-		const tempDir = TempDir.createSync("pi-precise-persist-");
-		cleanups.push(() => tempDir.removeSync());
-		const sm = SessionManager.inMemory(tempDir.path());
-		sm.appendModeChange("precise");
-		expect(sm.buildSessionContext().mode).toBe("precise");
-		sm.appendModeChange("none");
-		expect(sm.buildSessionContext().mode).toBe("none");
 	});
 });

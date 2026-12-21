@@ -20,6 +20,7 @@ import type { SessionEntry } from "../../session/session-entries";
 import { listSessionRecaps } from "../../session/session-index";
 import { extractSessionInit } from "../../session/session-manager";
 import { detectCacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
+import { assistantReplyReactionKey, assistantReplyReactionResults } from "../../session/transcript/assistant-reaction";
 import {
 	assistantMessageLinkTargets,
 	getAssistantMessageLinkTargets,
@@ -67,6 +68,7 @@ import { extractVisibleAssistantText } from "../rpc/rpc-live";
 import {
 	cfgComposerRecallClearedDrafts,
 	cfgDisplayCacheMissMarker,
+	cfgDisplayAssistantReactions,
 	cfgDisplayCollapseCompacted,
 	cfgDisplayStepSummaries,
 	cfgTerminalShowImages,
@@ -239,6 +241,7 @@ interface ViewKey {
 	readonly streaming: boolean;
 	readonly runStartedAt: number | undefined;
 	readonly collapsed: boolean;
+	readonly assistantReactions: boolean;
 }
 
 function viewKey(session: AgentSession): ViewKey {
@@ -252,6 +255,7 @@ function viewKey(session: AgentSession): ViewKey {
 		streaming: session.isStreaming,
 		runStartedAt: session.runStartedAt,
 		collapsed: cfgDisplayCollapseCompacted.get(settings),
+		assistantReactions: cfgDisplayAssistantReactions.get(session.settings),
 	};
 }
 
@@ -262,6 +266,7 @@ function canExtendView(a: ViewKey, b: ViewKey): boolean {
 		a.navigation === b.navigation &&
 		a.revision === b.revision &&
 		a.collapsed === b.collapsed &&
+		a.assistantReactions === b.assistantReactions &&
 		(a.entries < b.entries || (a.entries === b.entries && a.leaf === b.leaf))
 	);
 }
@@ -275,7 +280,8 @@ function sameViewKey(a: ViewKey, b: ViewKey): boolean {
 		a.navigation === b.navigation &&
 		a.streaming === b.streaming &&
 		a.runStartedAt === b.runStartedAt &&
-		a.collapsed === b.collapsed
+		a.collapsed === b.collapsed &&
+		a.assistantReactions === b.assistantReactions
 	);
 }
 
@@ -583,6 +589,9 @@ export class UiHelpers {
 		const linkTargets = getAssistantMessageLinkTargets(ctx);
 		// When each replayed call began running: with its result's time it dates the card's run, as live.
 		const entries = resume?.addedEntries ?? ctx.viewSession.sessionManager.getEntries();
+		const assistantReactions = cfgDisplayAssistantReactions.get(ctx.settings)
+			? assistantReplyReactionResults(entries)
+			: undefined;
 		// A subagent's view opens with its spawn's shared context; a replica shows history only.
 		const sharedContext = replica || resume ? undefined : extractSessionInit(entries)?.context;
 		if (sharedContext) {
@@ -752,8 +761,11 @@ export class UiHelpers {
 			if (message.role !== "toolResult") flushPendingUsage();
 			if (message.role === "assistant") {
 				const timeline = splitAssistantMessageToolTimeline(message);
+				const reactionKey = assistantReactions?.size ? assistantReplyReactionKey(message) : undefined;
+				const judgedReaction = reactionKey ? assistantReactions?.get(reactionKey) : undefined;
 				const assistant = ctx.presentAssistant(timeline.beforeTools, {
 					linkTargets: assistantMessageLinkTargets(message, linkTargets),
+					...(judgedReaction ? { judgedReaction } : {}),
 				});
 				ctx.transcriptBlocks.set(message, assistant.block);
 				const usage = message.usage;

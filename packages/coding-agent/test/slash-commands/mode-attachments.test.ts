@@ -3,6 +3,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext, SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { BUILTIN_MODE_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-modes";
 import { draftComposer } from "../helpers/input-harness";
 import { draftParts, submitDraft } from "../helpers/tcodingagen16";
 
@@ -15,7 +16,6 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 	const handler = () => vi.fn(async (_prompt?: string, _input?: Attachments) => true);
 	const handlers = {
 		handlePlanModeCommand: handler(),
-		handlePreciseModeCommand: handler(),
 		handleGoalModeCommand: handler(),
 		handleGuidedGoalCommand: handler(),
 	};
@@ -27,7 +27,6 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 		settings: Settings.isolated(),
 		isGuidedGoalInterviewActive: () => false,
 		planModeEnabled: false,
-		preciseModeEnabled: false,
 		goalModeEnabled: false,
 		goalModePaused: false,
 		skillCommands: new Map(),
@@ -90,16 +89,6 @@ describe("mode command attachments", () => {
 		expect(h.attachments()).toEqual([[], []]);
 	});
 
-	it("preserves source links when an extension leaves attachments unchanged", async () => {
-		const h = createHarness({});
-		await h.submit("/precise inspect this [Image #1]");
-		expect(h.handlePreciseModeCommand).toHaveBeenCalledWith(
-			"inspect this [Image #1]",
-			expect.objectContaining({ imageLinks: ["file:///old.png"] }),
-		);
-		expect(h.attachments()).toEqual([[], []]);
-	});
-
 	it("restores attachments when a mode command does not submit", async () => {
 		const h = createHarness({});
 		h.handleGoalModeCommand.mockResolvedValueOnce(false);
@@ -140,7 +129,6 @@ describe("mode command attachments", () => {
 
 	it.each([
 		["/plan", "handlePlanModeCommand"],
-		["/precise", "handlePreciseModeCommand"],
 		["/goal", "handleGoalModeCommand"],
 		["/guided-goal", "handleGuidedGoalCommand"],
 	] as const)("restores a failed %s beside a later draft, remapping its image markers", async (command, handler) => {
@@ -157,5 +145,9 @@ describe("mode command attachments", () => {
 		expect(h.editor.pendingImages[0]).toBe(laterImage);
 		expect(h.editor.pendingImageLinks).toEqual(["file:///later.png", "file:///old.png"]);
 		expect(h.showError).toHaveBeenCalledWith("setup failed");
+	});
+
+	it("does not expose precise as a built-in mode command", () => {
+		expect(BUILTIN_MODE_SLASH_COMMANDS.some(command => command.name === "precise")).toBe(false);
 	});
 });

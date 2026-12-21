@@ -1,9 +1,18 @@
-import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { Model } from "@oh-my-pi/pi-ai";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { Effort, Model } from "@oh-my-pi/pi-ai";
 import { prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+import type { ModelRegistry } from "../config/model-registry";
+import type { Settings } from "../config/settings";
 import composerPredictionPrompt from "../prompts/system/composer-prediction-user.md" with { type: "text" };
 import { PLACEHOLDER_RE } from "../secrets/placeholder";
-import { shouldDisableReasoning, takesPerMessageEffort } from "../thinking/levels";
+import {
+	concreteThinkingLevel,
+	resolveThinkingLevelForModel,
+	shouldDisableReasoning,
+	takesPerMessageEffort,
+	toReasoningEffort,
+} from "../thinking/levels";
+import { resolveRoleModelFull } from "./role-models";
 
 /** Reply the prediction prompt asks for when the model has no confident guess. */
 export const COMPOSER_PREDICTION_SKIP_REPLY = "NO_PREDICTION";
@@ -32,6 +41,47 @@ export interface ComposerPredictionCapSession {
 	readonly model: Model | undefined;
 	readonly thinkingLevel: ThinkingLevel | undefined;
 	ephemeralMaxTokensPreservesRequest(): boolean;
+}
+
+/** Request-model settings shared by the composer ghost and terminal completion check. */
+export interface ComposerPredictionModelSelection {
+	model: Model;
+	roleConfigured: boolean;
+	reasoning: Effort | undefined;
+	disableReasoning: boolean | undefined;
+}
+
+/**
+ * Resolve the explicit prediction role without silently falling back when it is configured but unavailable.
+ * An unset role uses the active session model and leaves its reasoning controls to the caller.
+ */
+export function resolveComposerPredictionModel(
+	settings: Settings,
+	registry: ModelRegistry,
+	sessionModel: Model | undefined,
+): ComposerPredictionModelSelection | undefined {
+	if (!sessionModel) return undefined;
+	if (settings.getModelRole("prediction") === undefined) {
+		return { model: sessionModel, roleConfigured: false, reasoning: undefined, disableReasoning: undefined };
+	}
+	const resolved = resolveRoleModelFull(settings, "prediction", registry.getAvailable("chat"), sessionModel);
+	if (!resolved.model) return undefined;
+	const requestedLevel = concreteThinkingLevel(resolved.thinkingLevel);
+	const selectedLevel = resolveThinkingLevelForModel(resolved.model, requestedLevel);
+	if (
+		resolved.explicitThinkingLevel &&
+		requestedLevel !== undefined &&
+		requestedLevel !== ThinkingLevel.Inherit &&
+		selectedLevel === undefined
+	) {
+		return undefined;
+	}
+	return {
+		model: resolved.model,
+		roleConfigured: true,
+		reasoning: toReasoningEffort(selectedLevel),
+		disableReasoning: shouldDisableReasoning(selectedLevel),
+	};
 }
 
 /** Render the static composer-prediction side-turn prompt. */

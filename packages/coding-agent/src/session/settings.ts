@@ -1166,6 +1166,19 @@ export const cfgFeaturesUnexpectedStopDetection = register({
 	},
 });
 
+export const cfgFeaturesPrecise = register({
+	id: "features.precise",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "interaction",
+		group: "Agent",
+		label: "Precise Completion",
+		description:
+			"Check completed turns for narrowly scoped unfinished work and continue when a safe correction is clear.",
+	},
+});
+
 export const cfgProvidersKimiApiFormat = register({
 	id: "providers.kimiApiFormat",
 	type: "enum",

@@ -1,5 +1,5 @@
 <system-injection>
-Precise mode detected an unfinished corner-cut before yielding. Likely user follow-up:
+The final check found a concrete unfinished gap before yielding. Likely user follow-up:
 > {{prediction}}
 
 Address this concrete defect, omission, or unverified gap directly now.

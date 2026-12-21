@@ -16,12 +16,13 @@
  * using the judge the omp host registered through `startServer`. Standalone
  * `omp-stats` has none and only shows the regex fallback.
  */
-import { type Judge, judgeQuestions, type Model } from "@oh-my-pi/pi-ai";
+import { type Judge, type Model } from "@oh-my-pi/pi-ai";
 import { compareRevision, parseRevision } from "@oh-my-pi/pi-catalog/compat/revision";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { errorMessage, logger } from "@oh-my-pi/pi-utils";
 import { getTimeRangeConfig } from "./aggregator";
+import { FRUSTRATION_QUESTIONS } from "./frustration-rubric";
 import {
 	type FrustrationModelRow,
 	type FrustrationVerdict,
@@ -33,7 +34,6 @@ import {
 	type PendingProse,
 	upsertFrustrationVerdicts,
 } from "./db";
-import questionFile from "./prompts/judge/frustration.json" with { type: "json" };
 import type {
 	FrustrationDashboardStats,
 	FrustrationEstimate,
@@ -49,13 +49,7 @@ export interface StatsJudge extends Judge {
 /** Lazily resolves the host judge on first estimate/run so `omp stats` startup stays fast. */
 export type StatsJudgeProvider = () => Promise<StatsJudge>;
 
-/**
- * The two questions asked about every prose text, in ONE judge request:
- * `annoyed` (four levels) and `target` (`assistant`, `other`, or `none`).
- * The cost constants below were measured with exactly these strings; changing
- * them invalidates both the estimate and every cached verdict's meaning.
- */
-export const FRUSTRATION_QUESTIONS = judgeQuestions(questionFile);
+export { FRUSTRATION_QUESTIONS };
 
 /** Per-request input-token overhead of {@link FRUSTRATION_QUESTIONS}, measured on jev-1.13. */
 const REQUEST_OVERHEAD_TOKENS = 561;

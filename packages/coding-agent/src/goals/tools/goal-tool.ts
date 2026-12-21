@@ -94,10 +94,9 @@ export class GoalTool implements AgentTool<typeof goalSchema, GoalToolDetails> {
 			throw new ToolError("Goal mode is disabled (goal.enabled).");
 		}
 		if (params.op !== "get") {
-			let conflictingMode: string | undefined;
-			if (this.#session.getPlanModeState?.()?.enabled) conflictingMode = "plan";
-			else if (this.#session.getPreciseModeState?.()?.enabled) conflictingMode = "precise";
-			if (conflictingMode) throw new ToolError(`Exit ${conflictingMode} mode before changing a goal.`);
+			if (this.#session.getPlanModeState?.()?.enabled) {
+				throw new ToolError("Exit plan mode before changing a goal.");
+			}
 		}
 
 		let response: GoalToolResponse;

@@ -160,6 +160,8 @@ export interface AssistantMessageModel {
 	readonly rewound?: Reactive<boolean>;
 	/** Whether a host handles transcript actions (controls are only shown when one does). */
 	readonly actions?: Reactive<boolean>;
+	/** A persisted optional judgment reaction, separate from reply Markdown and context. */
+	readonly judgedReaction?: Reactive<string | undefined>;
 	/** Live thinking speed (tok/s); shown from 0.05 up. */
 	readonly thinkingRate?: Reactive<number>;
 	/** Clock for thinking durations (ms; default `performance.now`). */
@@ -814,6 +816,16 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 						]}
 						{line && <text key="text" text={line.text} />}
 					</row>
+				);
+			}}
+			{() => {
+				const emoji = read(model.judgedReaction);
+				return (
+					emoji && (
+						<row key="judged-reaction" justify="end" role="omp.assistant.reaction">
+							<badge text={emoji} role="omp.reaction" />
+						</row>
+					)
 				);
 			}}
 		</col>

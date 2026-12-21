@@ -1,4 +1,4 @@
-import { type AgentMessage, isExcludedFromContext, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, isExcludedFromContext } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Effort, Model } from "@oh-my-pi/pi-ai";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { MeterProvider } from "@opentelemetry/api";
@@ -10,17 +10,11 @@ import {
 	COMPOSER_PREDICTION_USAGE_PURPOSE,
 	composerPredictionCapFits,
 	parseComposerPredictionReply,
+	resolveComposerPredictionModel,
 	renderComposerPredictionPrompt,
 } from "../../session/composer-prediction";
 import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "../../session/model-usage-journal";
 import { isAdvisorCard } from "../../session/queued-messages";
-import { resolveRoleModelFull } from "../../session/role-models";
-import {
-	concreteThinkingLevel,
-	resolveThinkingLevelForModel,
-	shouldDisableReasoning,
-	toReasoningEffort,
-} from "../../thinking/levels";
 import { cfgComposerPredictionAlternatives, cfgComposerPredictionTimeoutMs, cfgComposerPredictions } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import {
@@ -190,34 +184,9 @@ export class ComposerPredictionController {
 		// billed request either way.
 		const sessionModel = session.model;
 		if (!sessionModel || session.isStreaming || session.isCompacting || this.#ctx.composer.text()) return;
-		const roleConfigured = this.#ctx.settings.getModelRole("prediction") !== undefined;
-		let model = sessionModel;
-		let reasoning: Effort | undefined;
-		let disableReasoning: boolean | undefined;
-		if (roleConfigured) {
-			const resolved = resolveRoleModelFull(
-				this.#ctx.settings,
-				"prediction",
-				session.modelRegistry.getAvailable("chat"),
-				sessionModel,
-			);
-			// An explicitly configured but unavailable role is a skip, not permission
-			// to send the conversation to the main model under a different label.
-			if (!resolved.model) return;
-			model = resolved.model;
-			const requestedLevel = concreteThinkingLevel(resolved.thinkingLevel);
-			const selectedLevel = resolveThinkingLevelForModel(model, requestedLevel);
-			reasoning = toReasoningEffort(selectedLevel);
-			disableReasoning = shouldDisableReasoning(selectedLevel);
-			if (
-				resolved.explicitThinkingLevel &&
-				requestedLevel !== undefined &&
-				requestedLevel !== ThinkingLevel.Inherit &&
-				selectedLevel === undefined
-			) {
-				return;
-			}
-		}
+		const prediction = resolveComposerPredictionModel(this.#ctx.settings, session.modelRegistry, sessionModel);
+		if (!prediction) return;
+		const { model, roleConfigured, reasoning, disableReasoning } = prediction;
 		const abort = new AbortController();
 		this.#abort = abort;
 		const source: PredictionSource = {

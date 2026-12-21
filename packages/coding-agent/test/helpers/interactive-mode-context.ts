@@ -285,6 +285,8 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 				context: { tokens: 0, window: 0, percent: null },
 			}) as unknown as StatusFacts,
 		settings: () => ({}) as StatusLineSettings,
+		isFrustrationEnabled: () => false,
+		setFrustrationStatus: vi.fn(),
 		refresh: vi.fn(),
 		refreshVcs: vi.fn(),
 		resetActiveTime: vi.fn(),

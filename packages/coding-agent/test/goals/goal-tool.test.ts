@@ -106,18 +106,17 @@ describe("GoalTool", () => {
 		expect(h.runtime.buildContinuationPrompt()).toBeUndefined();
 	});
 
-	it.each(["plan", "precise"] as const)("refuses to create a goal while %s mode is active", async mode => {
+	it("refuses to create a goal while plan mode is active", async () => {
 		const h = createToolHarness();
 		const tool = new GoalTool({
 			settings: Settings.isolated(),
 			getGoalRuntime: () => h.runtime,
 			getGoalModeState: h.getState,
-			getPlanModeState: () => (mode === "plan" ? { enabled: true, planFilePath: "PLAN.md" } : undefined),
-			getPreciseModeState: () => (mode === "precise" ? { enabled: true } : undefined),
+			getPlanModeState: () => ({ enabled: true, planFilePath: "PLAN.md" }),
 		} as ToolSession);
 
 		await expect(tool.execute("call", { op: "create", objective: "Conflicting goal" })).rejects.toThrow(
-			`Exit ${mode} mode before changing a goal.`,
+			"Exit plan mode before changing a goal.",
 		);
 		expect(h.getState()).toBeUndefined();
 	});

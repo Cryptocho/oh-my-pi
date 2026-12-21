@@ -345,6 +345,9 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 						cx.width,
 					),
 				);
+		} else if (role === "omp.assistant.reaction") {
+			if (rows.length > 0) rows.push("");
+			rows.push(...cx.paint(child, cx.width).rows);
 		} else if (role.startsWith("omp.marker.")) {
 			pulse();
 			rows.push(...cx.paint(child, cx.width).rows);
