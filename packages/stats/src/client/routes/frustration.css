@@ -82,7 +82,7 @@
 }
 
 .frustration-key-swatch[data-variant="angry"] {
-	background: color-mix(in srgb, var(--ink-2) 55%, black);
+	background: color-mix(in srgb, var(--ink-2) 55%, var(--chart-shade));
 }
 
 .frustration-key-swatch[data-variant="other"] {

@@ -5,7 +5,7 @@ export type ThemePreference = "system" | "light" | "dark";
 
 /** Theme preference store: one writer (the toggle) and any number of readers. */
 export interface ThemeStore {
-	/** Reader for the active resolved theme. Reflects system default and overrides. */
+	/** Reader for the active theme, including changes while following the OS. */
 	useSystemTheme(): SystemTheme;
 	/** Reader + writer for the theme preference (powers the toggle). */
 	useThemePreference(): {
@@ -27,18 +27,16 @@ function getSystemTheme(): SystemTheme {
 function readStoredPreference(storageKey: string): ThemePreference {
 	try {
 		const stored = globalThis.localStorage.getItem(storageKey);
-		return stored === "light" || stored === "dark" || stored === "system" ? stored : "system";
+		return stored === "light" || stored === "system" ? stored : "dark";
 	} catch {
-		// Missing, private-mode or blocked storage: fall back to following the system.
-		return "system";
+		// Missing or blocked storage: keep the default Mocha theme.
+		return "dark";
 	}
 }
 
 /**
- * Creates a module-level theme store persisted under `storageKey` so an explicit
- * override and the system default resolve through one source. Applies the
- * resolved theme to the document immediately and tracks OS theme changes;
- * create exactly one per app.
+ * Applies the persisted theme immediately. Only an explicit "system" preference
+ * follows OS theme changes; without a preference the dashboard opens in Mocha.
  */
 export function createThemeStore(storageKey: string): ThemeStore {
 	let preference = readStoredPreference(storageKey);
@@ -95,7 +93,7 @@ export function createThemeStore(storageKey: string): ThemeStore {
 			const pref = useSyncExternalStore(
 				subscribe,
 				() => preference,
-				(): ThemePreference => "system",
+				(): ThemePreference => "dark",
 			);
 			const res = useSyncExternalStore(subscribe, getResolved, getServerResolved);
 			return { preference: pref, resolved: res, setPreference: setThemePreference };

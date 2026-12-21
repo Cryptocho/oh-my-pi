@@ -763,8 +763,10 @@ function drawScene(
 			if (span.kind === "model" && typeof span.ttft === "number" && span.ttft > 0 && w > 20) {
 				const ttftX = toX(scale.toU(span.start + span.ttft));
 				if (ttftX > x + 1 && ttftX < x + w - 1) {
-					ctx.fillStyle = "rgba(0,0,0,0.5)";
+					ctx.fillStyle = colors.spanText;
+					ctx.globalAlpha = alpha * 0.5;
 					ctx.fillRect(ttftX, y + 3, 1, LANE_H - 6);
+					ctx.globalAlpha = alpha;
 				}
 			}
 			if (span.unterminated) {
@@ -782,7 +784,7 @@ function drawScene(
 				ctx.beginPath();
 				ctx.rect(x + 3, y, w - 6, LANE_H);
 				ctx.clip();
-				ctx.fillStyle = isTurnLane ? colors.tick : colors.spanText;
+				ctx.fillStyle = isTurnLane ? colors.marker : colors.spanText;
 				ctx.fillText(span.label, x + 5, y + LANE_H - 5);
 				ctx.restore();
 			}

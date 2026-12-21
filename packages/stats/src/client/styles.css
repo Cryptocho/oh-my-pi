@@ -1,6 +1,6 @@
 /* ==========================================================================
    omp stats — design system
-   Pure-black chassis, one inset panel, hairline edges, one accent gradient.
+   Catppuccin Mocha by default, with an optional light theme.
    Page-specific styles live next to their route (`routes/*.css`).
    ========================================================================== */
 
@@ -8,56 +8,67 @@
 [data-theme="dark"] {
 	color-scheme: dark;
 
-	/* Surface ramp: each step rises one notch off the page. */
-	--bg: #000;
-	--panel: #09090a;
-	--card: #0e0e10;
-	--raised: #17171a;
-	--overlay: rgba(14, 14, 16, 0.78);
-	--hover: rgba(255, 255, 255, 0.035);
-	--press: rgba(255, 255, 255, 0.06);
-	--selected: rgba(255, 255, 255, 0.075);
+	/* Crust → Mantle → Base → Surface 0. */
+	--bg: #11111b;
+	--panel: #181825;
+	--card: #1e1e2e;
+	--raised: #313244;
+	--overlay: rgba(30, 30, 46, 0.94);
+	--scrim: rgba(17, 17, 27, 0.65);
+	--hover: rgba(205, 214, 244, 0.06);
+	--press: rgba(205, 214, 244, 0.1);
+	--selected: rgba(203, 166, 247, 0.16);
 
 	/* Hairlines are alpha so one value reads on every surface step. */
-	--line-1: rgba(255, 255, 255, 0.06);
-	--line-2: rgba(255, 255, 255, 0.09);
-	--line-3: rgba(255, 255, 255, 0.14);
-	--line-4: rgba(255, 255, 255, 0.22);
+	--line-1: rgba(205, 214, 244, 0.1);
+	--line-2: rgba(205, 214, 244, 0.16);
+	--line-3: rgba(205, 214, 244, 0.24);
+	--line-4: rgba(205, 214, 244, 0.36);
 
-	--ink-1: #ededef;
-	--ink-2: #a0a0a8;
-	--ink-3: #6c6c74;
-	--ink-4: #46464c;
-	--ink-inverse: #0a0a0b;
+	--ink-1: #cdd6f4;
+	--ink-2: #bac2de;
+	--ink-3: #a6adc8;
+	--ink-4: #9399b2;
+	--ink-inverse: var(--bg);
 
-	/* Accent: omp cyan → pink. Solid `--accent` for text/strokes, gradient for hero marks. */
-	--accent-a: #5ad8e6;
-	--accent-b: #ed4abf;
-	--accent: #f068c8;
-	--accent-soft: rgba(237, 74, 191, 0.14);
-	--accent-line: rgba(237, 74, 191, 0.35);
+	/* Sky → Pink, with Mauve for interactive accents. */
+	--accent-a: #89dceb;
+	--accent-b: #f5c2e7;
+	--accent: #cba6f7;
+	--accent-soft: rgba(203, 166, 247, 0.14);
+	--accent-line: rgba(203, 166, 247, 0.45);
 	--accent-gradient: linear-gradient(100deg, var(--accent-a), var(--accent-b));
-	--focus: #5ad8e6;
+	--focus: #b4befe;
 
 	/* Status. Live (real-time presence) is reserved for the live indicator. */
-	--ok: #3ecf8e;
-	--ok-soft: rgba(62, 207, 142, 0.13);
-	--warn: #f5a524;
-	--warn-soft: rgba(245, 165, 36, 0.13);
-	--bad: #ff6166;
-	--bad-soft: rgba(255, 97, 102, 0.13);
-	--live: #3ecf8e;
+	--ok: #a6e3a1;
+	--ok-soft: rgba(166, 227, 161, 0.13);
+	--warn: #fab387;
+	--warn-soft: rgba(250, 179, 135, 0.13);
+	--bad: #f38ba8;
+	--bad-soft: rgba(243, 139, 168, 0.13);
+	--live: var(--ok);
 
 	/* Charts. */
-	--chart-grid: rgba(255, 255, 255, 0.055);
-	--chart-axis: #5c5c64;
-	--chart-cursor: rgba(255, 255, 255, 0.05);
-	--chart-primary: #5ad8e6;
-	--chart-secondary: #ed4abf;
+	--chart-grid: var(--line-1);
+	--chart-axis: var(--ink-4);
+	--chart-cursor: var(--press);
+	--chart-primary: var(--accent-a);
+	--chart-secondary: var(--accent-b);
+	--chart-mauve: var(--accent);
+	--chart-yellow: #f9e2af;
+	--chart-green: var(--ok);
+	--chart-blue: #89b4fa;
+	--chart-peach: var(--warn);
+	--chart-teal: #94e2d5;
+	--chart-lavender: var(--focus);
+	--chart-red: var(--bad);
+	--chart-other: var(--ink-4);
+	--chart-shade: var(--bg);
 
-	--shadow-1: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 1px 2px rgba(0, 0, 0, 0.5);
-	--shadow-2: 0 8px 24px rgba(0, 0, 0, 0.55), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
-	--shadow-3: 0 24px 64px rgba(0, 0, 0, 0.7), 0 1px 0 rgba(255, 255, 255, 0.06) inset;
+	--shadow-1: 0 1px 0 rgba(205, 214, 244, 0.03) inset, 0 1px 2px rgba(17, 17, 27, 0.5);
+	--shadow-2: 0 8px 24px rgba(17, 17, 27, 0.55), 0 1px 0 rgba(205, 214, 244, 0.05) inset;
+	--shadow-3: 0 24px 64px rgba(17, 17, 27, 0.7), 0 1px 0 rgba(205, 214, 244, 0.06) inset;
 }
 
 [data-theme="light"] {
@@ -68,6 +79,7 @@
 	--card: #ffffff;
 	--raised: #f6f6f7;
 	--overlay: rgba(255, 255, 255, 0.8);
+	--scrim: rgba(0, 0, 0, 0.55);
 	--hover: rgba(0, 0, 0, 0.03);
 	--press: rgba(0, 0, 0, 0.05);
 	--selected: rgba(0, 0, 0, 0.06);
@@ -103,6 +115,16 @@
 	--chart-cursor: rgba(0, 0, 0, 0.04);
 	--chart-primary: #1fa9bb;
 	--chart-secondary: #d42ea3;
+	--chart-mauve: #9d7bff;
+	--chart-yellow: #f5b54a;
+	--chart-green: #4ade80;
+	--chart-blue: #5b8cff;
+	--chart-peach: #ff7a59;
+	--chart-teal: #2dd4bf;
+	--chart-lavender: #7287fd;
+	--chart-red: #fb7185;
+	--chart-other: #6c6c74;
+	--chart-shade: black;
 
 	--shadow-1: 0 1px 2px rgba(0, 0, 0, 0.04);
 	--shadow-2: 0 8px 24px rgba(0, 0, 0, 0.1);
@@ -621,7 +643,7 @@ kbd {
 .drawer-scrim {
 	position: fixed;
 	inset: 0;
-	background: rgba(0, 0, 0, 0.5);
+	background: var(--scrim);
 	z-index: 60;
 	animation: fade var(--dur-2) var(--ease) both;
 }
@@ -964,10 +986,11 @@ kbd {
 	background: color-mix(in srgb, var(--ink-1) 88%, transparent);
 }
 
-.btn[data-variant="accent"] {
+.btn[data-variant="accent"],
+.btn[data-variant="accent"]:hover:not(:disabled) {
 	background: var(--accent-gradient);
 	background-origin: border-box;
-	color: #fff;
+	color: var(--ink-inverse);
 	border-color: transparent;
 }
 
@@ -1050,7 +1073,7 @@ kbd {
 select.input {
 	appearance: none;
 	padding-right: 28px;
-	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23888' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239399b2' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 	background-repeat: no-repeat;
 	background-position: right 9px center;
 	cursor: pointer;
@@ -1088,9 +1111,9 @@ select.input {
 	top: 2px;
 	bottom: 2px;
 	border-radius: 6px;
-	background: var(--raised);
-	border: 1px solid var(--line-3);
-	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+	background: var(--accent-soft);
+	border: 1px solid var(--accent-line);
+	box-shadow: var(--shadow-1);
 	transition:
 		left var(--dur-2) var(--ease-out),
 		width var(--dur-2) var(--ease-out);
@@ -1116,7 +1139,7 @@ select.input {
 }
 
 .segmented-option[data-active="true"] {
-	color: var(--ink-1);
+	color: var(--accent);
 }
 
 .segmented[data-size="sm"] .segmented-option {

@@ -5,13 +5,53 @@ import {
 	buildCostSummary,
 	buildDecisionModelShare,
 	buildModelPerformanceLookup,
+	buildRollingModelTokenAverages,
 	buildUsageTokenShare,
 } from "../src/client/data/view-models";
-import type { AgentTypeStats, CostTimeSeriesPoint, ModelPerformancePoint, SideChannelStats } from "../src/shared-types";
+import type {
+	AgentTypeStats,
+	CostTimeSeriesPoint,
+	ModelPerformancePoint,
+	ModelStats,
+	SideChannelStats,
+} from "../src/shared-types";
 
 const DAY = 24 * 60 * 60 * 1000;
 
 describe("client view models", () => {
+	it("uses fixed trailing 7-day token averages keyed by model and provider", () => {
+		const averages = buildRollingModelTokenAverages([
+			modelStats("shared-model", "provider-a", {
+				input: 700,
+				cacheRead: 350,
+				cacheWrite: 70,
+				output: 1400,
+			}),
+			modelStats("shared-model", "provider-b", {
+				input: 7,
+				cacheRead: 14,
+				cacheWrite: 21,
+				output: 28,
+			}),
+		]);
+
+		expect(averages.get("shared-model::provider-a")).toEqual({
+			uncachedInput: 100,
+			cacheRead: 50,
+			cacheWrite: 10,
+			output: 200,
+			total: 360,
+		});
+		expect(averages.get("shared-model::provider-b")).toEqual({
+			uncachedInput: 1,
+			cacheRead: 2,
+			cacheWrite: 3,
+			output: 4,
+			total: 10,
+		});
+		expect(averages.has("shared-model::provider-c")).toBe(false);
+	});
+
 	it("keeps sparse model performance buckets in time order instead of dropping old points", () => {
 		const point = (
 			timestamp: number,
@@ -123,6 +163,36 @@ describe("buildUsageTokenShare", () => {
 		expect(buildUsageTokenShare([], [])).toMatchObject({ totalTokens: 0, segments: [] });
 	});
 });
+
+function modelStats(
+	model: string,
+	provider: string,
+	tokens: { input: number; cacheRead: number; cacheWrite: number; output: number },
+): ModelStats {
+	return {
+		model,
+		provider,
+		totalRequests: 1,
+		successfulRequests: 1,
+		failedRequests: 0,
+		errorRate: 0,
+		totalInputTokens: tokens.input,
+		totalOutputTokens: tokens.output,
+		totalCacheReadTokens: tokens.cacheRead,
+		totalCacheWriteTokens: tokens.cacheWrite,
+		cacheRate: 0,
+		cacheSavings: 0,
+		totalCost: 0,
+		unpricedRequests: 0,
+		totalPremiumRequests: 0,
+		totalAiuNano: null,
+		avgDuration: null,
+		avgTtft: null,
+		avgTokensPerSecond: null,
+		firstTimestamp: 0,
+		lastTimestamp: 0,
+	};
+}
 
 function sideChannelStats(category: string, decision: boolean, tokens: number): SideChannelStats {
 	return {

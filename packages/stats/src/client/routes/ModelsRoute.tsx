@@ -20,6 +20,8 @@ import { bucketAxis, rangeMeta } from "../data/range";
 import { densify, pivotSeries } from "../data/series";
 import {
 	buildModelPerformanceLookup,
+	buildRollingModelTokenAverages,
+	type ModelTokenAveragePerDay,
 	type ModelPerformanceDataPoint,
 	sumConversationTokens,
 } from "../data/view-models";
@@ -60,8 +62,26 @@ const SHARE_OPTIONS = [
 /** Models plotted individually in the share chart; the rest fold into "Other". */
 const SHARE_LIMIT = 6;
 
+const ZERO_TOKEN_AVERAGE: ModelTokenAveragePerDay = {
+	uncachedInput: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	output: 0,
+	total: 0,
+};
+
+interface RollingTokenState {
+	averages: ReadonlyMap<string, ModelTokenAveragePerDay>;
+	ready: boolean;
+	loading: boolean;
+	error: Error | null;
+}
+
 export function ModelsRoute({ active, range }: ModelsRouteProps) {
 	const query = useQuery(["models", range], ({ signal }) => getModelDashboardStats(range, signal), {
+		enabled: active,
+	});
+	const rollingQuery = useQuery(["models", "7d"], ({ signal }) => getModelDashboardStats("7d", signal), {
 		enabled: active,
 	});
 	const meta = rangeMeta(range);
@@ -69,11 +89,20 @@ export function ModelsRoute({ active, range }: ModelsRouteProps) {
 	const [hidden, toggleSeries] = useHiddenSeries();
 	const [expandedKey, setExpandedKey] = useState<string | null>(null);
 	const view = useMemo(() => (query.data ? buildModelsView(query.data, range) : null), [query.data, range]);
+	const rollingTokens = useMemo(
+		() => ({
+			averages: buildRollingModelTokenAverages(rollingQuery.data?.byModel ?? []),
+			ready: rollingQuery.data !== null,
+			loading: rollingQuery.loading,
+			error: rollingQuery.error,
+		}),
+		[rollingQuery.data, rollingQuery.loading, rollingQuery.error],
+	);
 	const bucketWord = bucketName(meta.bucketMs);
 	// Stable columns: a fresh array would make Table re-sort on every render.
 	const columns = useMemo(
-		() => (view ? buildModelColumns(view, expandedKey, bucketWord) : []),
-		[view, expandedKey, bucketWord],
+		() => (view ? buildModelColumns(view, expandedKey, bucketWord, rollingTokens) : []),
+		[view, expandedKey, bucketWord, rollingTokens],
 	);
 	const isEmpty = (data: ModelDashboardStats) => data.byModel.length === 0;
 	const empty = <EmptyState title="No model usage in this range" hint="Pick a wider range in the top bar." />;
@@ -183,7 +212,7 @@ export function ModelsRoute({ active, range }: ModelsRouteProps) {
 			<Card
 				index={2}
 				title="All models"
-				description="Click a row for latency and throughput over time"
+				description="Click a row for latency, throughput, and token totals. Tokens/day is the trailing 7-day rolling average."
 				stale={query.stale}
 				flush
 			>
@@ -210,6 +239,7 @@ export function ModelsRoute({ active, range }: ModelsRouteProps) {
 											points={view.performance.get(key) ?? []}
 											bucketMs={meta.bucketMs}
 											bucketWord={bucketWord}
+											rollingTokens={rollingTokens}
 										/>
 									) : null;
 								}}
@@ -317,7 +347,12 @@ function modelLabels(models: readonly ModelStats[]): Map<string, string> {
 	);
 }
 
-function buildModelColumns(view: ModelsView, expandedKey: string | null, bucketWord: string): Column<ModelStats>[] {
+function buildModelColumns(
+	view: ModelsView,
+	expandedKey: string | null,
+	bucketWord: string,
+	rollingTokens: RollingTokenState,
+): Column<ModelStats>[] {
 	return [
 		{
 			key: "expand",
@@ -374,6 +409,33 @@ function buildModelColumns(view: ModelsView, expandedKey: string | null, bucketW
 				return (
 					<span className="num" title={formatInteger(tokens)}>
 						{formatCompact(tokens)}
+					</span>
+				);
+			},
+		},
+		{
+			key: "tokens-per-day",
+			header: (
+				<span>
+					Tokens/day <span className="dim">7d</span>
+				</span>
+			),
+			title: "Trailing 7-day rolling average (÷ 7, including idle days); independent of the selected range.",
+			align: "right",
+			width: 80,
+			sort: row => rollingTokens.averages.get(modelKey(row.model, row.provider))?.total ?? 0,
+			render: row => {
+				const key = modelKey(row.model, row.provider);
+				const average = rollingTokens.averages.get(key);
+				const tokensPerDay = rollingTokens.ready ? (average?.total ?? 0) : undefined;
+				const title = rollingTokens.ready
+					? `${formatInteger(Math.round(tokensPerDay ?? 0))} tokens/day · trailing 7-day rolling average${rollingTokens.error ? " (last loaded data; refresh failed)" : ""}`
+					: rollingTokens.error
+						? "The 7-day rolling average could not be loaded."
+						: "Loading the 7-day rolling average.";
+				return (
+					<span className="num" title={title}>
+						{tokensPerDay === undefined ? (rollingTokens.loading ? "…" : "–") : formatCompact(tokensPerDay)}
 					</span>
 				);
 			},
@@ -447,14 +509,20 @@ function ModelDetail({
 	points,
 	bucketMs,
 	bucketWord,
+	rollingTokens,
 }: {
 	model: ModelStats;
 	color: string;
 	points: readonly ModelPerformanceDataPoint[];
 	bucketMs: number;
 	bucketWord: string;
+	rollingTokens: RollingTokenState;
 }) {
 	const [hidden, toggle] = useHiddenSeries();
+	const rollingAverage = rollingTokens.ready
+		? (rollingTokens.averages.get(modelKey(model.model, model.provider)) ?? ZERO_TOKEN_AVERAGE)
+		: undefined;
+	const tokenValue = (total: number, perDay: number | undefined) => tokenDetailValue(total, perDay, rollingTokens);
 	const series: ChartSeries[] = [
 		{
 			key: "tps",
@@ -521,13 +589,39 @@ function ModelDetail({
 					/>
 				</div>
 				<div>
-					<div className="section-label">Tokens</div>
+					<div
+						className="section-label"
+						title="Totals are for the selected range. Per-day values are a trailing 7-day rolling average including idle days."
+					>
+						Tokens <span className="dim">(range total · 7d avg/day)</span>
+					</div>
 					<KeyValues
 						items={[
-							{ key: "in", label: "Uncached input", value: formatCompact(model.totalInputTokens) },
-							{ key: "cr", label: "Cache read", value: formatCompact(model.totalCacheReadTokens) },
-							{ key: "cw", label: "Cache write", value: formatCompact(model.totalCacheWriteTokens) },
-							{ key: "out", label: "Output", value: formatCompact(model.totalOutputTokens) },
+							{
+								key: "in",
+								label: "Uncached input",
+								value: tokenValue(model.totalInputTokens, rollingAverage?.uncachedInput),
+							},
+							{
+								key: "cr",
+								label: "Cache read",
+								value: tokenValue(model.totalCacheReadTokens, rollingAverage?.cacheRead),
+							},
+							{
+								key: "cw",
+								label: "Cache write",
+								value: tokenValue(model.totalCacheWriteTokens, rollingAverage?.cacheWrite),
+							},
+							{
+								key: "out",
+								label: "Output",
+								value: tokenValue(model.totalOutputTokens, rollingAverage?.output),
+							},
+							{
+								key: "total",
+								label: "Total",
+								value: tokenValue(sumConversationTokens(model), rollingAverage?.total),
+							},
 						]}
 					/>
 				</div>
@@ -570,6 +664,20 @@ function ModelDetail({
 				)}
 			</div>
 		</div>
+	);
+}
+
+function tokenDetailValue(total: number, tokensPerDay: number | undefined, rolling: RollingTokenState) {
+	const daily =
+		tokensPerDay === undefined
+			? rolling.loading && !rolling.error
+				? "…"
+				: "–"
+			: `${formatCompact(tokensPerDay)}/day`;
+	return (
+		<span title={`${formatInteger(total)} selected-range tokens · ${daily} trailing 7-day average`}>
+			{formatCompact(total)} <span className="dim">· {daily}</span>
+		</span>
 	);
 }
 

@@ -31,8 +31,8 @@ const indexHtml = `<!DOCTYPE html>
       (function () {
         try {
           var stored = localStorage.getItem("omp-stats-theme");
-          var system = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-          var theme = stored === "light" || stored === "dark" ? stored : system;
+          var light = stored === "light" || (stored === "system" && !matchMedia("(prefers-color-scheme: dark)").matches);
+          var theme = light ? "light" : "dark";
           document.documentElement.dataset.theme = theme;
           document.documentElement.style.colorScheme = theme;
         } catch (e) {}

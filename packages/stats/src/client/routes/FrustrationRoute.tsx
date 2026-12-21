@@ -520,7 +520,7 @@ function assignFamilyColors(models: readonly FrustrationModelStats[]): Map<strin
  * the faint layer see-through on both themes.
  */
 function layerColor(hue: string, layer: Layer): string {
-	if (layer === "angry") return `color-mix(in srgb, ${hue} 55%, black)`;
+	if (layer === "angry") return `color-mix(in srgb, ${hue} 55%, var(--chart-shade))`;
 	if (layer === "other") return `color-mix(in srgb, ${hue} 32%, transparent)`;
 	return hue;
 }

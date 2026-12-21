@@ -5,6 +5,7 @@ import type {
 	FolderStats,
 	MessageStats,
 	ModelPerformancePoint,
+	ModelStats,
 	SideChannelStats,
 	ToolUsageStats,
 	UsageAttributionTotals,
@@ -22,6 +23,38 @@ export interface ConversationTokenStats {
 	totalOutputTokens: number;
 	totalCacheReadTokens: number;
 	totalCacheWriteTokens: number;
+}
+
+export interface ModelTokenAveragePerDay {
+	uncachedInput: number;
+	cacheRead: number;
+	cacheWrite: number;
+	output: number;
+	total: number;
+}
+
+const ROLLING_TOKEN_AVERAGE_DAYS = 7;
+
+/** Build model+provider keyed trailing-7-day averages; the 7-day denominator includes idle days. */
+export function buildRollingModelTokenAverages(models: readonly ModelStats[]): Map<string, ModelTokenAveragePerDay> {
+	return new Map(
+		models.map(model => {
+			const uncachedInput = model.totalInputTokens / ROLLING_TOKEN_AVERAGE_DAYS;
+			const cacheRead = model.totalCacheReadTokens / ROLLING_TOKEN_AVERAGE_DAYS;
+			const cacheWrite = model.totalCacheWriteTokens / ROLLING_TOKEN_AVERAGE_DAYS;
+			const output = model.totalOutputTokens / ROLLING_TOKEN_AVERAGE_DAYS;
+			return [
+				modelKey(model.model, model.provider),
+				{
+					uncachedInput,
+					cacheRead,
+					cacheWrite,
+					output,
+					total: uncachedInput + cacheRead + cacheWrite + output,
+				},
+			] as const;
+		}),
+	);
 }
 
 /** Sum every conversation-token bucket shown by the overview. */

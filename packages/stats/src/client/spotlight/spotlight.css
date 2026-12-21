@@ -9,27 +9,27 @@
 	--spot-net: var(--accent);
 	--spot-net-fill: var(--accent-gradient);
 	--spot-ghost: var(--accent);
-	--spot-clawback: #f5a524;
-	--spot-artifact: #f5b54a;
-	--spot-reread: #ff8a4c;
-	--spot-rerun: #fb7185;
-	--spot-turns: #c084fc;
-	--spot-cost: #8e8e98;
+	--spot-clawback: var(--warn);
+	--spot-artifact: var(--chart-yellow);
+	--spot-reread: #eba0ac;
+	--spot-rerun: var(--bad);
+	--spot-turns: var(--chart-mauve);
+	--spot-cost: var(--ink-4);
 	/* Fetch-backs held-out results show happen anyway: added back, so neutral rather than a loss hue. */
 	--spot-anyway: var(--ink-3);
 	/* Tool output the experiment does not shape: untouched, so a neutral grey. */
-	--spot-unshaped: #a0a0a8;
+	--spot-unshaped: var(--ink-2);
 
 	--spot-shaped: var(--accent-a);
-	--spot-outside: #7c8cff;
+	--spot-outside: var(--chart-blue);
 
 	/* Fetch-back groups: the cut is vivid, its baselines neutral (held out, the counterfactual, the stronger). */
 	--spot-applied: var(--chart-primary);
-	--spot-score-free: #8b9cff;
+	--spot-score-free: var(--chart-lavender);
 	--spot-holdout: var(--ink-1);
 	--spot-reference: var(--ink-3);
 	/* Reads pi's former edit gate kept whole: shown whole like the holdout, in a hue of their own. */
-	--spot-gated: #46c08a;
+	--spot-gated: var(--ok);
 }
 
 [data-theme="light"] {

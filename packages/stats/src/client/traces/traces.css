@@ -130,7 +130,7 @@
 }
 
 .traces-canvas-hover {
-	background: rgba(255, 255, 255, 0.16);
+	background: color-mix(in srgb, var(--ink-1) 16%, transparent);
 }
 
 .traces-canvas-selection {
