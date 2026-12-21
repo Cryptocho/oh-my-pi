@@ -44,7 +44,7 @@ import { renderError, ToolAbortError } from "./tool-errors";
 
 /**
  * Discoverable built-ins that stay top-level even when tool commands are
- * active: `todo` feeds the todo prelude/prewalk machinery, `ask` is the
+ * active: `todo` feeds the todo prelude, `ask` is the
  * model's user-interaction affordance, `grep` is the redirect target of the
  * bash interceptor rules, and `web_search` is invoked directly by most models,
  * so hiding it behind a shell command makes it unreachable in practice
@@ -108,16 +108,9 @@ export interface ToolCommandDispatch {
 	/**
 	 * Approval tier of the wrapped tool for {@link args} (`read` = no workspace
 	 * mutation). Absent for `help` dispatches and calls whose tier could not be
-	 * resolved. Consumed by the prewalk coordinator to skip read-only tool
-	 * commands when deciding the model hand-off (issue #7312).
+	 * resolved. Used to report the command's effect on workspace access.
 	 */
 	tier?: ToolTier;
-	/**
-	 * The wrapped MCP tool declared itself read-only (`annotations.readOnlyHint`).
-	 * Captured at dispatch so the prewalk coordinator classifies the tool that ran,
-	 * not whatever a later MCP tool refresh put under its name.
-	 */
-	readOnlyHint?: true;
 	/** Details object returned by the wrapped tool. */
 	inner?: unknown;
 }
@@ -506,10 +499,8 @@ export async function dispatchToolCommand(
 		}
 
 		const validated = validateToolCommandArgs(canonical, args, toolCallId);
-		// Record the wrapped tool's approval tier so the prewalk coordinator can
-		// tell a read-only command (e.g. `lsp` navigation) from a real workspace
-		// mutation. Best-effort: a throwing approval leaves the tier absent
-		// (prewalk then declines to switch).
+		// Record the wrapped tool's approval tier for bash access reporting.
+		// Best-effort: a throwing approval leaves the tier absent.
 		let tier: ToolTier | undefined;
 		try {
 			tier = resolveToolTier(canonical, validated);
@@ -521,7 +512,6 @@ export async function dispatchToolCommand(
 		const isGithubPrWrite = name === "github" && (validated.op === "pr_create" || validated.op === "pr_update");
 		const renderArgs = isGithubPrWrite ? { ...validated, body: undefined } : validated;
 		dispatch = { ...dispatch, args: renderArgs, tier };
-		if ("mcpReadOnlyHint" in canonical && canonical.mcpReadOnlyHint === true) dispatch.readOnlyHint = true;
 		const innerOnUpdate: AgentToolUpdateCallback | undefined = onUpdate
 			? partial =>
 					onUpdate({

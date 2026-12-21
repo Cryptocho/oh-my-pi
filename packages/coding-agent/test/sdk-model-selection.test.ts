@@ -476,98 +476,6 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(dispatched[0]?.modelOverride).toEqual([RUNTIME]);
 	});
 
-	async function startPrewalk(
-		prewalkInto: string | undefined,
-		{
-			model = RUNTIME,
-			roles = {},
-			extension = providerExtension,
-			keyed = [],
-			...extra
-		}: {
-			model?: string;
-			roles?: Readonly<Record<string, string | undefined>>;
-			extension?: ExtensionFactory;
-			keyed?: readonly string[];
-			hasUI?: boolean;
-			onPrewalkWarning?: (warning: string) => void;
-		} = {},
-	) {
-		const env = authed(keyed);
-		const settings = withRoles(roles);
-		const prewalk = prewalkInto ? ["--prewalk-into", prewalkInto] : ["--prewalk"];
-		const cli = await cliOptions(["--model", model, ...prewalk], env.modelRegistry, settings);
-		const { session } = await start({ ...env, settings, hasUI: false, extensions: [extension], ...extra }, cli);
-		return session;
-	}
-
-	test.each([
-		{ name: "an extension-registered target", into: `${RUNTIME_FALLBACK}:low`, model: RUNTIME, thinking: Effort.Low },
-		{
-			name: "the default smol role from an extension",
-			roles: { smol: `${RUNTIME_FALLBACK}:low` },
-			thinking: Effort.Low,
-		},
-		{
-			name: "an earlier extension role target over a later bundled fallback",
-			into: "@default",
-			roles: { default: `${RUNTIME_FALLBACK}:low,${SONNET}` },
-			keyed: ["anthropic"],
-			thinking: Effort.Low,
-		},
-		{
-			name: "a bundled fallback when the earlier extension target is absent",
-			into: "@default",
-			startup: "anthropic/claude-opus-4-5",
-			roles: { default: `runtime-provider/missing,${SONNET}` },
-			keyed: ["anthropic"],
-			noExtension: true,
-			model: "anthropic/claude-opus-4-5",
-			target: SONNET,
-		},
-	])(
-		"resolves the prewalk target to $name",
-		async ({ into, startup, roles, keyed, noExtension, model, target, thinking }) => {
-			const session = await startPrewalk(into, {
-				model: startup,
-				roles,
-				keyed,
-				extension: noExtension ? () => {} : undefined,
-			});
-			if (model) expect(modelKey(session.model)).toBe(model);
-			expect(modelKey(session.getPrewalkState()?.target)).toBe(target ?? RUNTIME_FALLBACK);
-			if (thinking) expect(session.getPrewalkState()?.thinkingLevel).toBe(thinking);
-		},
-	);
-
-	test("fetches a mixed-case cold extension provider without probing unrelated providers", async () => {
-		const unrelatedFetch = vi.fn(async () => []);
-		const session = await startPrewalk("Runtime-Provider/cached-runtime-model", {
-			model: SONNET,
-			keyed: ["anthropic"],
-			hasUI: true,
-			extension: pi => {
-				pi.registerProvider("runtime-provider", dynamicOnlyProviderConfig);
-				pi.registerProvider("unrelated-provider", {
-					...dynamicOnlyProviderConfig,
-					fetchDynamicModels: unrelatedFetch,
-				});
-			},
-		});
-		expect(session.getPrewalkState()?.target.id).toBe("cached-runtime-model");
-		expect(unrelatedFetch).not.toHaveBeenCalled();
-	});
-
-	test("warns and continues when an extension prewalk target never registers", async () => {
-		const writes = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-		const warnings: string[] = [];
-		const session = await startPrewalk(MISSING, { onPrewalkWarning: warning => warnings.push(warning) });
-		expect(session.getPrewalkState()).toBeUndefined();
-		expect(warnings).toHaveLength(1);
-		expect(warnings[0]).toContain(MISSING);
-		expect(writes).not.toHaveBeenCalled();
-	});
-
 	test("resolves explicit dynamic-only modelPattern from fresh runtime cache", async () => {
 		const authStorage = auth();
 		const primer = new ModelRegistry(authStorage, modelsPath());
@@ -1372,14 +1280,6 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		await session.setModel(settingsDefault);
 		await expect(session.switchSession(target)).resolves.toBe(true);
 		expect(session.model?.id).toBe("claude-sonnet-4-6");
-	});
-
-	test("keeps the current model for a replica switch that mirrors another host's model", async () => {
-		const { session } = await start(switchOptions());
-		const target = await unavailableTarget();
-		await expect(session.switchSession(target, { keepModel: true })).resolves.toBe(true);
-		expect(session.sessionFile).toBe(target);
-		expect(session.model?.id).toBe("claude-sonnet-4-5");
 	});
 
 	test("restores a discovery-backed session model instead of falling back to the default role", async () => {

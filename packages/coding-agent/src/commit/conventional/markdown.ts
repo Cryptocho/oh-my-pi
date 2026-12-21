@@ -5,8 +5,6 @@ import { codePointLength, sliceCodePoints } from "./text";
 
 const PREFIX_RE = /^\s*(?:#+\s*)?(?<type>[a-z][a-z0-9-]*)(?:\((?<scope>[^)]+)\))?!?\s*:\s*(?<summary>.+?)\s*$/i;
 const ISSUE_RE = /#\d+(?:\s*-\s*#?\d+)?/g;
-const CATEGORY_RE =
-	/^\s*(?:\[(?<bracket>[^\]]+)\]|(?<prefix>Added|Changed|Fixed|Deprecated|Removed|Security|Breaking Changes)\s*:)\s*(?<text>.*)$/i;
 
 const SUMMARY_VERB_BY_TYPE: Partial<Record<CommitType, string>> = {
 	feat: "added",
@@ -237,21 +235,9 @@ export function parseFileObservationsMarkdown(text: string): Array<{ path: strin
 }
 
 function coerceDetail(item: unknown): ConventionalDetail | null {
-	let text = detailText(item);
+	const text = detailText(item);
 	if (!text) return null;
-	let category: ConventionalDetail["changelogCategory"];
-	let userVisible = false;
-	if (isRecord(item)) {
-		const rawCategory = item.changelog_category ?? item.category;
-		if (typeof rawCategory === "string") category = changelogCategory(rawCategory);
-		userVisible = typeof item.user_visible === "boolean" ? item.user_visible : category !== undefined;
-	} else {
-		const stripped = stripCategoryPrefix(text);
-		text = stripped.text;
-		category = stripped.category;
-		userVisible = category !== undefined;
-	}
-	return { text: ensureSentence(text), changelogCategory: category, userVisible };
+	return { text: ensureSentence(text) };
 }
 
 function detailText(item: unknown): string {
@@ -374,27 +360,6 @@ function stripBullet(line: string): string | null {
 		if (stripped.startsWith(glyph)) return stripped.slice(glyph.length).trim() || null;
 	}
 	return stripped.match(/^\s*\d+[.)]\s+(?<text>.+)$/)?.groups?.text?.trim() ?? null;
-}
-
-function stripCategoryPrefix(text: string): { text: string; category?: ConventionalDetail["changelogCategory"] } {
-	const match = text.match(CATEGORY_RE);
-	if (!match?.groups) return { text: text.trim() };
-	return {
-		text: (match.groups.text ?? "").trim(),
-		category: changelogCategory(match.groups.bracket ?? match.groups.prefix ?? ""),
-	};
-}
-
-function changelogCategory(raw: string): ConventionalDetail["changelogCategory"] {
-	const normalized = raw.trim().toLowerCase();
-	if (normalized === "breaking" || normalized === "breaking changes") return "Breaking Changes";
-	if (normalized === "added") return "Added";
-	if (normalized === "changed") return "Changed";
-	if (normalized === "fixed") return "Fixed";
-	if (normalized === "deprecated") return "Deprecated";
-	if (normalized === "removed") return "Removed";
-	if (normalized === "security") return "Security";
-	throw new Error(`Unknown changelog category: ${raw}`);
 }
 
 function stripWrappingQuotes(text: string): string {

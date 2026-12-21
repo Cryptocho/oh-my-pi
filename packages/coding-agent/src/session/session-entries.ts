@@ -54,22 +54,15 @@ export interface SessionTitleSlotEntry {
 
 export const EPHEMERAL_MODEL_CHANGE_ROLE = "fallback";
 
-/** A prewalk or plan-yolo handoff: restored on resume, passed over when looking up the assigned role. */
-export const PREWALK_MODEL_CHANGE_ROLE = "prewalk";
-
 /** A model picked for this session only (the model selector, `/model`), not through a configured role. */
 export const TEMPORARY_MODEL_CHANGE_ROLE = "temporary";
 
 /**
  * The configured model role a `model_change` entry's `role` assigned; undefined for the markers of
- * switches no role made (retry fallback, prewalk handoff, temporary pick). The Agent Hub labels rows with it.
+ * switches no role made (retry fallback, temporary pick). The Agent Hub labels rows with it.
  */
 export function modelRoleOf(role: string | undefined): string | undefined {
-	return role === EPHEMERAL_MODEL_CHANGE_ROLE ||
-		role === PREWALK_MODEL_CHANGE_ROLE ||
-		role === TEMPORARY_MODEL_CHANGE_ROLE
-		? undefined
-		: role;
+	return role === EPHEMERAL_MODEL_CHANGE_ROLE || role === TEMPORARY_MODEL_CHANGE_ROLE ? undefined : role;
 }
 
 /** Client other than the terminal that started a session: `chrome` is the omp extension's side panel. */
@@ -152,24 +145,12 @@ export interface SessionSpend {
  * - `btw`: a `/btw` answer taken into the conversation
  * - `tan`: a `/tan` background agent's copy of the conversation
  * - `transfer`: an arriving session transfer that diverged from the local copy
- * - `collab`: a collab guest's replica of the host's session
  * - `task`: a Task subagent's session
  * - `linked`: a fresh session naming a parent without copying it (an extension, RPC, or ACP `newSession`)
  */
 export type SessionForkTrigger = (typeof SESSION_FORK_TRIGGERS)[number];
 
-const SESSION_FORK_TRIGGERS = [
-	"rewind",
-	"edit",
-	"retry",
-	"fork",
-	"btw",
-	"tan",
-	"transfer",
-	"collab",
-	"task",
-	"linked",
-] as const;
+const SESSION_FORK_TRIGGERS = ["rewind", "edit", "retry", "fork", "btw", "tan", "transfer", "task", "linked"] as const;
 
 /** Forks made by going back in a conversation (rewind, edit, retry), as opposed to deliberate ones. */
 export function isAutomaticForkTrigger(trigger: SessionForkTrigger | undefined): boolean {
@@ -211,7 +192,7 @@ export interface SessionEntryBase {
 	timestamp: string;
 	/**
 	 * omp build that wrote this entry, set on every entry this session's process authors. Copies
-	 * (forks, branches, collab replicas) keep the original writer. Absent on older entries.
+	 * (forks and branches) keep the original writer. Absent on older entries.
 	 */
 	runtime?: RuntimeIdentity;
 	/**

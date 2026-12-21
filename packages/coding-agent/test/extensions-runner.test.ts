@@ -1120,16 +1120,16 @@ describe("ExtensionRunner", () => {
 			await expect(exec(throwingTool, runner, {})).rejects.toThrow("original explosion");
 		});
 
-		it("keeps a flagged empty poll's noop and useless flags when a handler replaces its content", async () => {
+		it("keeps a generic no-op result's flags when a handler replaces its content", async () => {
 			const runner = await runnerFor(`
 				pi.on("tool_result", () => ({
 					content: [{ type: "text", text: "patched" }],
 				}));
 			`);
 			const emptyPoll: AgentTool = {
-				name: "vibe_wait",
-				label: "Vibe Wait",
-				description: "empty poll",
+				name: "inspect_queue",
+				label: "Inspect Queue",
+				description: "inspect pending work",
 				parameters: {} as never,
 				approval: "read",
 				execute: async () => ({
@@ -3093,7 +3093,7 @@ describe("ExtensionRunner", () => {
 				pi.on("context", async event => ({
 					messages: [...event.messages.map(message => ({ ...message })), {
 						role: "custom",
-						customType: "collab-prompt",
+						customType: "test-custom-prompt",
 						content: "<probe-" + name + ">",
 						display: false,
 						attribution: "user",

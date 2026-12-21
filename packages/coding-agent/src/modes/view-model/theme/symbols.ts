@@ -58,7 +58,6 @@ export type SlashCommandIconName =
 	// Shared icon.* symbols
 	| "model"
 	| "plan"
-	| "prewalk"
 	| "goal"
 	| "precise"
 	| "pause"

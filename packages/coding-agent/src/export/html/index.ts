@@ -37,7 +37,7 @@ export function getTemplate(): string {
 		} catch (err) {
 			if (isEnoent(err)) {
 				throw new Error(
-					`Development export viewer not found: ${viewerPath}. Run bun gen:export-viewer (packages/collab-web/scripts/build-export-viewer.ts).`,
+					`Development export viewer not found: ${viewerPath}. Run bun run gen:export-viewer (packages/export-viewer/scripts/build-export-viewer.ts).`,
 				);
 			}
 			throw err;

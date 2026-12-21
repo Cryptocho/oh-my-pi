@@ -43,7 +43,7 @@ import { SecurityStore, writeSecurityBundleToDirectory } from "./store";
 
 import { cfgRetryFallbackChains, cfgRetryModelFallback, cfgRetryUsageAwareFallback } from "../session/settings";
 import { cfgSecurityEnabled } from "../tools/settings";
-import { cfgTaskAgentModelOverrides, cfgTaskAgentPrewalk } from "../task/settings";
+import { cfgTaskAgentModelOverrides } from "../task/settings";
 
 const SECURITY_SESSION_TOOLS = ["read", "grep", "glob", "lsp", "ast_grep", "task", "security_publish"];
 const SECURITY_WORKFLOW_FINGERPRINT = createSecurityWorkflowFingerprint([
@@ -245,10 +245,6 @@ async function createDefaultSecuritySession(input: SecurityScanSessionFactoryInp
 	cfgTaskAgentModelOverrides.override(scanSettings, {
 		...cfgTaskAgentModelOverrides.get(scanSettings),
 		"security-reviewer": modelSelector,
-	});
-	cfgTaskAgentPrewalk.override(scanSettings, {
-		...cfgTaskAgentPrewalk.get(scanSettings),
-		"security-reviewer": "off",
 	});
 	const providerSessionId = `security:${input.scanId}`;
 	const { createAgentSession } = await import("../sdk");

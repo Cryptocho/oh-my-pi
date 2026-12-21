@@ -742,7 +742,7 @@ export function setSessionTerminalTitle(sessionName: string | undefined, cwd?: s
 	// It does NOT release the teardown latch. Every caller here is a routine
 	// session update, and several arrive from async transitions that can resume
 	// AFTER teardown restored the shell's title (an extension `newSession()`
-	// continuing past its `await`, a collab host frame) — work `stop()` cannot
+	// continuing past its `await`, a host update) — work `stop()` cannot
 	// cancel. Releasing here would let the emit below, and a re-armed spinner,
 	// write into the parent shell's tab. Only `initTerminalTitleState()`, the
 	// explicit terminal-ownership path, releases the latch.
@@ -1151,7 +1151,7 @@ export function setTerminalTitleSpinnerInterval(intervalMs: number): void {
  * Take ownership of the terminal title: the counterpart to
  * {@link disposeTerminalTitleState}, called once when the UI claims the terminal.
  * This is the ONLY release of the teardown latch. Routine updates — session
- * rename, cwd change, focus swap, collab host state — must not release it: they
+ * rename, cwd change, focus swap, host-driven state — must not release it: they
  * can arrive from an async transition that resumes after teardown already handed
  * the tab back to the shell.
  */

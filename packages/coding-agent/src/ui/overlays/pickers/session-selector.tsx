@@ -176,7 +176,6 @@ const FORK_BADGES: Readonly<Record<SessionForkTrigger, string>> = {
 	btw: "/btw",
 	tan: "Tan",
 	transfer: "Transfer",
-	collab: "Collab",
 	task: "Task",
 	linked: "Linked",
 };

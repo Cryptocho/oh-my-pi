@@ -15,7 +15,6 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 	const handler = () => vi.fn(async (_prompt?: string, _input?: Attachments) => true);
 	const handlers = {
 		handlePlanModeCommand: handler(),
-		handleVibeModeCommand: handler(),
 		handlePreciseModeCommand: handler(),
 		handleGoalModeCommand: handler(),
 		handleGuidedGoalCommand: handler(),
@@ -28,7 +27,6 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 		settings: Settings.isolated(),
 		isGuidedGoalInterviewActive: () => false,
 		planModeEnabled: false,
-		vibeModeEnabled: false,
 		preciseModeEnabled: false,
 		goalModeEnabled: false,
 		goalModePaused: false,
@@ -48,7 +46,6 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 		},
 		sessionManager: { putBlob: vi.fn(async () => ({ displayPath: "file:///replacement.png" })) },
 		focusedAgentId: undefined,
-		collabGuest: undefined,
 		compactionQueuedMessages: [],
 		updatePendingMessagesDisplay: vi.fn(),
 		showStatus: vi.fn(),
@@ -95,8 +92,8 @@ describe("mode command attachments", () => {
 
 	it("preserves source links when an extension leaves attachments unchanged", async () => {
 		const h = createHarness({});
-		await h.submit("/vibe inspect this [Image #1]");
-		expect(h.handleVibeModeCommand).toHaveBeenCalledWith(
+		await h.submit("/precise inspect this [Image #1]");
+		expect(h.handlePreciseModeCommand).toHaveBeenCalledWith(
 			"inspect this [Image #1]",
 			expect.objectContaining({ imageLinks: ["file:///old.png"] }),
 		);
@@ -143,7 +140,6 @@ describe("mode command attachments", () => {
 
 	it.each([
 		["/plan", "handlePlanModeCommand"],
-		["/vibe", "handleVibeModeCommand"],
 		["/precise", "handlePreciseModeCommand"],
 		["/goal", "handleGoalModeCommand"],
 		["/guided-goal", "handleGuidedGoalCommand"],

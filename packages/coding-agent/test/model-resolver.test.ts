@@ -18,7 +18,6 @@ import {
 	resolveAgentAdvisorSelection,
 	resolveAgentModelPatterns,
 	resolveAgentModelSelection,
-	resolveAgentPrewalkPattern,
 	resolveAllowedModels,
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
@@ -480,25 +479,7 @@ describe("resolveModelRoleValue", () => {
 	});
 });
 
-describe("agent prewalk and advisor selection", () => {
-	// Settings override wins; "on" keeps the agent's custom target; a blank override falls through.
-	test.each<[string | undefined, boolean | string | undefined, string | undefined]>([
-		[undefined, true, "@smol"],
-		[undefined, "@very-smol", "@very-smol"],
-		[undefined, false, undefined],
-		[undefined, undefined, undefined],
-		["off", true, undefined],
-		["off", "@very-smol", undefined],
-		["on", false, "@smol"],
-		["openai/gpt-4o", false, "openai/gpt-4o"],
-		["on", "@very-smol", "@very-smol"],
-		["on", undefined, "@smol"],
-		["  ", true, "@smol"],
-		["", false, undefined],
-	])("prewalk: override %p, agent %p → %p", (settingsOverride, agentPrewalk, expected) => {
-		expect(resolveAgentPrewalkPattern({ settingsOverride, agentPrewalk })).toBe(expected);
-	});
-
+describe("agent advisor selection", () => {
 	test.each<[string | undefined, boolean | string | undefined, { model?: string } | undefined]>([
 		[undefined, true, {}],
 		[undefined, "moonshot/k3", { model: "moonshot/k3" }],

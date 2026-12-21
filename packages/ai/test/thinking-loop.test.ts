@@ -78,7 +78,7 @@ const DISTINCT_REASONING = [
 	"The tokenizer counts code points, which matters for the wide-emoji case in the truncation helper above here.",
 	"Compaction journals are per-request, so they never persist into the on-disk session transcript at all ever.",
 	"The mock provider emits one delta per block, so streaming nuances need a direct detector unit test instead.",
-	"Finally I will run the focused package suite and the type checker before touching the changelog entries now.",
+	"Finally I will run the focused package suite and the type checker before wrapping up this work.",
 	"Telemetry spans wrap each provider call, so failing one must still close its span in the catch branch too.",
 	"A device default of CPU keeps the tiny model worker from crashing Bun on teardown across every platform now.",
 ].join("\n\n\n");

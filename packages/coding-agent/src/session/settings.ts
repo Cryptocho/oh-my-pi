@@ -40,7 +40,7 @@ import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, getThinkingLevelMeta
 const EMPTY_NUMBER_RECORD: Record<string, number> = {};
 const EMPTY_STRING_ARRAYS_RECORD: Record<string, string[]> = {};
 const EMPTY_STRING_RECORD: Record<string, string> = {};
-const DEFAULT_TOOL_CALL_LOOP_EXEMPT_TOOLS: string[] = ["wait", "vibe_wait"];
+const DEFAULT_TOOL_CALL_LOOP_EXEMPT_TOOLS: string[] = ["wait"];
 
 /** Scope of the resume picker's current-folder list. */
 export const cfgSessionWorktreeScope = register({
@@ -98,116 +98,6 @@ export const cfgPowerSleepPrevention = register({
 		],
 	},
 });
-
-export const cfgPrewalkEnabled = register({
-	id: "prewalk.enabled",
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "model",
-		group: "Prewalk",
-		label: "Enable Prewalk",
-		description:
-			"Start on the active model, then switch to a fast/cheap model (default the 'smol' role) at the first edit/write after the plan nudge's todo list exists — the strong model plans, commits the todos, and starts the implementation before handing off. Overridable per session with --prewalk / --no-prewalk.",
-	},
-});
-
-export const cfgPrewalkFrom = register({
-	id: "prewalk.from",
-	type: "string",
-	default: "@default",
-	ui: {
-		tab: "model",
-		group: "Prewalk",
-		label: "Prewalk planning model",
-		description:
-			"Model or role (default '@default') to plan on: /prewalk restart returns to it, and Auto Prewalk's Escalate mode moves a front-loaded task to it before planning.",
-	},
-});
-
-export const cfgPrewalkInto = register({
-	id: "prewalk.into",
-	type: "string",
-	default: "@smol",
-	ui: {
-		tab: "model",
-		group: "Prewalk",
-		label: "Prewalk target",
-		description:
-			"Model or role (default '@smol') that prewalk hands off to at the first edit/write: /prewalk, /prewalk restart, Enable Prewalk, and --prewalk. Auto-prewalk uses its own target.",
-	},
-});
-
-export const cfgPrewalkAuto = register({
-	id: "prewalk.auto",
-	type: "enum",
-	values: ["off", "suggest", "on", "escalate"] as const,
-	default: "off",
-	ui: {
-		tab: "model",
-		group: "Prewalk",
-		label: "Auto Prewalk",
-		description:
-			"Ask the native judge resolved through the 'judge' role whether each new top-level user task front-loads its hard reasoning. Needs a native judge; without one nothing is classified. Independent of Enable Prewalk.",
-		options: [
-			{ value: "off", label: "Off", description: "Never classify prompts for prewalk" },
-			{
-				value: "suggest",
-				label: "Suggest",
-				description:
-					"Classify each task and report the decision, and whether Escalate would plan on another model, without arming prewalk",
-			},
-			{
-				value: "on",
-				label: "On",
-				description:
-					"For confidently front-loaded tasks, arm a handoff from the active model to the auto target; the next task starts back on the planning model",
-			},
-			{
-				value: "escalate",
-				label: "Escalate",
-				description:
-					"Like On, but plan on the Prewalk planning model (prewalk.from) first: a confidently front-loaded task moves there before setup and hands off from it; the next task starts back where this one started. When the planning model is already active, this is On, except that '@initial' then has nothing to hand back to",
-			},
-		],
-	},
-});
-
-export const cfgPrewalkAutoTarget = register({
-	id: "prewalk.autoTarget",
-	type: "string",
-	default: "@smol",
-	ui: {
-		tab: "model",
-		group: "Prewalk",
-		label: "Auto-prewalk target",
-		description:
-			"Model or role (default '@smol') auto-prewalk hands off to at the first edit/write. '@initial' (Escalate only) hands back to the model and thinking level the task started on.",
-	},
-});
-
-/** `escalate` judge budget: every routed task waits for the judge before setup (measured p50 194 ms, p95 240 ms). */
-export const cfgPrewalkEscalateTimeoutMs = register({
-	id: "prewalk.escalateTimeoutMs",
-	type: "number",
-	default: 1_000,
-	validate: raw => {
-		if (raw === undefined || raw === null) return;
-		if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw <= 0) {
-			throw new Error("prewalk.escalateTimeoutMs must be a positive safe integer");
-		}
-	},
-	ui: {
-		tab: "model",
-		group: "Prewalk",
-		label: "Escalate judge timeout",
-		description:
-			"Milliseconds (default 1000) Auto Prewalk's Escalate mode waits for the judge before setup; a slower answer leaves the task on the active model. Raise it for a judge that routinely answers in more than a second.",
-	},
-});
-
-/** `prewalk.autoTarget` value that hands an `escalate` task back to the model and effort it started on. */
-export const PREWALK_INITIAL_TARGET = "@initial";
 
 function isPositiveLimit(limit: unknown): limit is number {
 	return typeof limit === "number" && Number.isFinite(limit) && limit > 0;

@@ -11,8 +11,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { VIBE_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { getTestModel } from "./helpers/model-fixtures";
 
@@ -297,16 +297,17 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 			expect(opened.close).not.toHaveBeenCalled();
 		});
 
-		it("keeps a switch's retired sessions open when a later reset closes provider sessions mid-run", async () => {
+		it("keeps a switch's retired sessions open when plan-mode exit closes provider sessions mid-run", async () => {
 			const session = await start(tmp(), SessionManager.inMemory());
 			const retired = seedState(session, OPENAI_KEY);
-			// Exiting vibe mode rewrites history, which closes the current Codex session at once.
+			session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
 			session.agent.replaceMessages([
 				{
 					role: "custom",
-					customType: VIBE_MODE_CONTEXT_MESSAGE_TYPE,
-					content: "Vibe mode directive",
+					customType: PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+					content: "Plan mode active.",
 					display: false,
+					attribution: "agent",
 					timestamp: Date.now(),
 				},
 			]);
@@ -317,7 +318,7 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 				await gate.started;
 				await session.setModel(codexModel);
 				const codexClose = seedState(session, CODEX_KEY);
-				session.setVibeModeState(undefined);
+				session.setPlanModeState(undefined);
 				expect(codexClose).toHaveBeenCalledTimes(1);
 				// The first response still streams over the session the switch retired.
 				expect(retired).not.toHaveBeenCalled();

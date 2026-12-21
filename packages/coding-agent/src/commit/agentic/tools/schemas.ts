@@ -6,6 +6,4 @@ export const commitTypeSchema = type(
 
 export const detailSchema = type({
 	text: "string",
-	"changelog_category?": "'Added' | 'Changed' | 'Fixed' | 'Deprecated' | 'Removed' | 'Security' | 'Breaking Changes'",
-	"user_visible?": "boolean",
 });

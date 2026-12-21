@@ -14,9 +14,6 @@ thinking-level: {{ thinkingLevel | tojson }}
 {% if blocking %}
 blocking: true
 {% endif %}
-{% if prewalk %}
-prewalk: {{ prewalk | tojson }}
-{% endif %}
 {% if advisor %}
 advisor: {{ advisor | tojson }}
 {% endif %}

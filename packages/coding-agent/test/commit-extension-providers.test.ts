@@ -81,7 +81,7 @@ afterEach(async () => {
 });
 
 describe.serial("commit extension provider resolution", () => {
-	const options = { push: false, dryRun: true, noChangelog: true };
+	const options = { push: false, dryRun: true };
 
 	test("agentic commit resolves the explicit extension model before checking for staged changes", async () => {
 		const writes = vi.spyOn(process.stdout, "write");

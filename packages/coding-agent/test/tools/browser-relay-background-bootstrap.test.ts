@@ -107,31 +107,23 @@ it("forwards a driven tab's download with the tab that reported it, and never ho
 	expect(filenameSuggested).toEqual([]);
 });
 
-it("forwards panel calls to the relay, answers them by id with the tab's page target, and fails them when the relay unlinks", () => {
+it("answers the panel's tab-context request with its page target and reports relay status", () => {
 	const { sent, panelReceived, linkRequests } = runProbe({ scenario: "panel" });
-	const calls = sent.filter(frame => frame.t === "call");
-	expect(calls.map(frame => frame.call)).toEqual([{ op: "collabHosts" }, { op: "collabLink", instanceId: "host-1" }]);
+	expect(sent.filter(frame => frame.t === "call")).toEqual([]);
 	const responses = panelReceived!.filter(frame => frame.kind === "response");
 	expect(responses.find(frame => frame.id === 1)).toEqual({
 		kind: "response",
 		id: 1,
 		ok: true,
-		result: [{ instanceId: "host-1", cwd: "/work" }],
+		result: expect.objectContaining({ tabId: 5, url: "https://example.com/a" }),
 	});
-	expect(responses.find(frame => frame.id === 2)).toEqual({
-		kind: "response",
-		id: 2,
-		ok: false,
-		error: "omp relay went away",
-	});
-	// Each request is answered once; the stray callResult answered nothing.
-	expect(responses.map(frame => frame.id).sort()).toEqual([1, 2, 3]);
+	expect(responses.map(frame => frame.id)).toEqual([1]);
 	// The panel hears the relay drop.
 	expect(relayStatuses(panelReceived!).at(-1)).toEqual({ connected: false, extensionVersion: undefined });
 	// The host relinks by itself; the worker keeps its port.
 	expect(linkRequests).toHaveLength(1);
 	// The panel gets the relay's own page target id and the tab's CSS viewport.
-	const response = panelReceived!.find(frame => frame.kind === "response" && frame.id === 3);
+	const response = panelReceived!.find(frame => frame.kind === "response" && frame.id === 1);
 	expect(response).toMatchObject({
 		ok: true,
 		result: {

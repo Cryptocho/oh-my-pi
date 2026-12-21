@@ -1,5 +1,5 @@
 <context>
-Senior release engineer; precise, changelog-ready commit classifications. Respond in markdown for easier parsing.
+Senior engineer; precise conventional commit classifications. Respond in markdown for easier parsing.
 </context>
 
 <instructions>
@@ -41,16 +41,7 @@ Highest-signal 0-6 only. Each:
 
 3+ similar changes → one detail. Exclude: import changes, whitespace, formatting, trivial renames, debug prints, comment-only changes, file moves without meaningful modification.
 
-## 4. Changelog Metadata (user-visible only)
-
-- New public API, feature, capability → Added
-- Modified existing behavior → Changed
-- Bug fix, correction → Fixed
-- Feature marked for removal → Deprecated
-- Feature/API removed → Removed
-- Security fix or improvement → Security
-
-## 5. Verify
+## 4. Verify
 
 - `type`: dominant change; allowed commit type
 - `scope`: valid short scope or omitted

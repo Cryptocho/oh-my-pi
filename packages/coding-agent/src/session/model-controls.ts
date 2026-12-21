@@ -63,7 +63,7 @@ import type { AgentSessionEvent } from "./agent-session-events";
 import type { AgentKindModelChange } from "./agent-session-handle";
 import type { ModelCycleResult, ResolvedRoleModel, RoleModelCycle, RoleModelCycleResult } from "./agent-session-types";
 import { formatRoleModelValue, resolveRoleModelFull } from "./role-models";
-import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE, TEMPORARY_MODEL_CHANGE_ROLE } from "./session-entries";
+import { EPHEMERAL_MODEL_CHANGE_ROLE, TEMPORARY_MODEL_CHANGE_ROLE } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
 import { cfgDefaultThinkingLevel, cfgProvidersFireworksTier, cfgTiers } from "./settings";
@@ -324,7 +324,7 @@ export class ModelControls {
 	async setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean; prewalk?: boolean; metadataResolved?: boolean },
+		options?: { ephemeral?: boolean; metadataResolved?: boolean },
 		selection: "explicit" | "automatic" = "explicit",
 		isCurrent?: () => boolean,
 	): Promise<boolean> {
@@ -332,7 +332,7 @@ export class ModelControls {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
 
-		// A caller that loaded the metadata ahead of time (auto-prewalk, while its judge ran) skips the second probe.
+		// A caller that loaded the metadata ahead of time skips the second probe.
 		const targetModel = options?.metadataResolved
 			? model
 			: await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
@@ -347,11 +347,7 @@ export class ModelControls {
 		if (landed) {
 			this.#host.sessionManager.appendModelChange(
 				formatModelStringWithRouting(targetModel),
-				options?.prewalk
-					? PREWALK_MODEL_CHANGE_ROLE
-					: options?.ephemeral
-						? EPHEMERAL_MODEL_CHANGE_ROLE
-						: TEMPORARY_MODEL_CHANGE_ROLE,
+				options?.ephemeral ? EPHEMERAL_MODEL_CHANGE_ROLE : TEMPORARY_MODEL_CHANGE_ROLE,
 			);
 			this.#host.settings.getStorage()?.recordModelUsage(`${targetModel.provider}/${targetModel.id}`);
 		}

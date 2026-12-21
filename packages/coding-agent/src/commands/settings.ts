@@ -11,7 +11,7 @@ export const cfgShareServerUrl = register({
 	default: DEFAULT_SHARE_URL,
 	ui: {
 		tab: "interaction",
-		group: "Collab",
+		group: "Sharing",
 		label: "Share Server",
 		description:
 			"Share viewer/upload base used by /share (encrypted blob upload + viewer; links are <base>/<id>#<key>)",
@@ -25,7 +25,7 @@ export const cfgShareStore = register({
 	default: "blob",
 	ui: {
 		tab: "interaction",
-		group: "Collab",
+		group: "Sharing",
 		label: "Share Store",
 		description: "Where /share uploads the encrypted session blob",
 		options: [
@@ -49,7 +49,7 @@ export const cfgShareRedactSecrets = register({
 	default: true,
 	ui: {
 		tab: "interaction",
-		group: "Collab",
+		group: "Sharing",
 		label: "Share Secret Redaction",
 		description: "Run the secret obfuscator over /share snapshots before upload (uses the secrets.* config)",
 	},

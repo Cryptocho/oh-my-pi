@@ -925,7 +925,7 @@
       // ============================================================
       //
       // Tool calls use the hosted viewer's <omp-tool-view> web component,
-      // shared with collab-web.
+      // shared with packages/export-viewer.
       // Payloads are handed over via a global store keyed by data-key, which
       // survives innerHTML serialization and cloneNode round trips.
 

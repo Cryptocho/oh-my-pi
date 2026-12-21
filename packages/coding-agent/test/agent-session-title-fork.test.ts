@@ -7,7 +7,6 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
-import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import {
 	assistantMessage,
 	nextTitle,
@@ -71,21 +70,7 @@ async function promptTitled(target: AgentSession, text = FIRST_MESSAGE): Promise
 describe("AgentSession auto-titling", () => {
 	it.each<[string, (target: AgentSession) => Promise<unknown>]>([
 		["a typed first message", target => target.prompt(FIRST_MESSAGE)],
-		[
-			"a collab peer's first instruction, as the web Inbox sends it",
-			// As `CollabHost` submits a writable peer's prompt.
-			target =>
-				target.promptCustomMessage(
-					{
-						customType: COLLAB_PROMPT_MESSAGE_TYPE,
-						content: FIRST_MESSAGE,
-						display: true,
-						details: { from: "web" },
-						attribution: "user",
-					},
-					{ streamingBehavior: "steer", queueChipText: FIRST_MESSAGE },
-				),
-		],
+		["a user message", target => target.sendUserMessage(FIRST_MESSAGE)],
 	])("titles the session from a fork of the reply to %s, sharing the main request", async (_case, send) => {
 		const { target, main, side } = createSession();
 		const titleModel = vi.spyOn(ai, "completeSimple");

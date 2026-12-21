@@ -355,50 +355,6 @@ describe("Agent hub Enter activation", () => {
 			vi.useRealTimers();
 		}
 	});
-
-	it("does not generically revive active or tombstoned Vibe children copied by a post-exit fork", async () => {
-		using tempDir = TempDir.createSync("omp-agent-hub-vibe-fork-");
-		const manager = SessionManager.create(tempDir.path(), tempDir.path());
-		manager.appendModeChange("vibe");
-		const lifecycle = { version: 1, ownerId: "Main", parentSessionId: manager.getSessionId() };
-		for (const id of ["ActiveVibe", "KilledVibe"]) {
-			manager.appendCustomEntry("vibe-session-lifecycle", {
-				...lifecycle,
-				action: "spawn",
-				id,
-				cli: "fast",
-				agent: "sonic",
-				childSessionFile: `${id}.jsonl`,
-				createdAt: Date.now(),
-			});
-		}
-		manager.appendCustomEntry("vibe-session-lifecycle", {
-			...lifecycle,
-			action: "tombstone",
-			id: "KilledVibe",
-			reason: "mode-exit",
-		});
-		manager.appendModeChange("none");
-		await manager.ensureOnDisk();
-		await manager.flush();
-		const sourceArtifacts = manager.getSessionFile()!.slice(0, -6);
-		await fs.mkdir(sourceArtifacts, { recursive: true });
-		for (const id of ["ActiveVibe", "KilledVibe"])
-			await fs.writeFile(path.join(sourceArtifacts, `${id}.jsonl`), "persisted child");
-		await fs.writeFile(path.join(sourceArtifacts, "OrdinaryTask.jsonl"), childJsonl("OrdinaryTask"));
-		const fork = (await manager.fork())!;
-		await fs.cp(sourceArtifacts, fork.newSessionFile.slice(0, -6), { recursive: true });
-		await manager.close();
-
-		const agents = new AgentRegistry();
-		const hub = mount(agents, { sessionFile: fork.newSessionFile });
-		await hub.handle.persistedReady;
-
-		expect(agents.get("ActiveVibe")).toBeUndefined();
-		expect(agents.get("KilledVibe")).toBeUndefined();
-		expect(agents.get("OrdinaryTask")?.status).toBe("parked");
-		hub.dispose();
-	});
 });
 
 describe("Agent hub data refresh coalescing", () => {

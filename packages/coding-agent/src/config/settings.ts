@@ -21,7 +21,6 @@ import {
 	expandTilde,
 	getAgentDbPath,
 	getAgentDir,
-	getLastChangelogVersionPath,
 	getProjectDir,
 	getProjectAgentDir,
 	isEnoent,
@@ -922,9 +921,6 @@ export class Settings {
 	#sessionModelPreset: SessionModelPreset | undefined;
 	/** Observers of session preset edits a masked config write made ({@link onSessionModelPresetEdit}). */
 	#sessionPresetEditListeners = new Set<() => void>();
-
-	/** Legacy `lastChangelogVersion` captured from config.yml during migration (now a marker file). */
-	#legacyLastChangelogVersion?: string;
 
 	/** Pending save (debounced) */
 	#saveTimer?: NodeJS.Timeout;
@@ -1882,7 +1878,7 @@ export class Settings {
 			const [globalResult, projectResult, overlayResult] = await Promise.allSettled([
 				this.#readExistingMainYaml(false),
 				this.#readProjectSettings(false, { rejectNewWarnings: keepLastGood }),
-				this.#readConfigOverlays(false),
+				this.#readConfigOverlays(),
 			]);
 			if (mutationGeneration !== this.#persistedMutationGeneration) continue;
 			for (const result of [globalResult, projectResult, overlayResult]) {
@@ -2716,7 +2712,6 @@ export class Settings {
 			await this.#migrateFromLegacy();
 			this.#global = await this.#loadYaml(this.#configPath!);
 		}
-		await this.#seedLastChangelogVersionMarker();
 		this.#loadedGlobalSettings = true;
 	}
 
@@ -2792,7 +2787,7 @@ export class Settings {
 		return loaded ?? {};
 	}
 
-	async #loadYamlIfPresent(filePath: string, captureLegacyChangelogVersion = true): Promise<YamlLoadResult> {
+	async #loadYamlIfPresent(filePath: string): Promise<YamlLoadResult> {
 		let content: string;
 		let generation: YamlContentGeneration;
 		try {
@@ -2829,7 +2824,7 @@ export class Settings {
 		}
 		return {
 			kind: "loaded",
-			settings: this.#migrateRawSettings(parsed as RawSettings, captureLegacyChangelogVersion),
+			settings: this.#migrateRawSettings(parsed as RawSettings),
 			generation,
 		};
 	}
@@ -3090,7 +3085,7 @@ export class Settings {
 			const configPath = path.join(this.#agentDir, filename);
 			const loaded = quarantineInvalid
 				? await this.#loadYamlIfPresentForStartup(configPath)
-				: this.#unwrapYamlLoadResult(configPath, await this.#loadYamlIfPresent(configPath, false));
+				: this.#unwrapYamlLoadResult(configPath, await this.#loadYamlIfPresent(configPath));
 			if (loaded) return { settings: loaded, configPath };
 		}
 		return {
@@ -3167,7 +3162,7 @@ export class Settings {
 		// keep its last good contents, as `#saveProjectNow` does.
 		const nativeProject = quarantineInvalid
 			? await this.#loadYaml(projectConfigPath)
-			: (this.#unwrapYamlLoadResult(projectConfigPath, await this.#loadYamlIfPresent(projectConfigPath, false)) ??
+			: (this.#unwrapYamlLoadResult(projectConfigPath, await this.#loadYamlIfPresent(projectConfigPath)) ??
 				(this.#quarantinedYamlTargets.has(projectConfigPath) ? structuredClone(this.#projectFileSettings) : {}));
 		return {
 			cwd,
@@ -3211,7 +3206,7 @@ export class Settings {
 			project = filtered;
 		}
 		return {
-			settings: this.#migrateRawSettings(project.settings, read.quarantineInvalid),
+			settings: this.#migrateRawSettings(project.settings),
 			fileSettings: read.fileSettings,
 			shellPathSource: project.shellPathSource,
 			sourcePaths: [
@@ -3267,10 +3262,10 @@ export class Settings {
 		this.#projectSettingsWarningsSeen = result.warningsSeen;
 	}
 
-	async #readConfigOverlays(captureLegacyChangelogVersion = true): Promise<ConfigOverlaySource[]> {
+	async #readConfigOverlays(): Promise<ConfigOverlaySource[]> {
 		const sources: ConfigOverlaySource[] = [];
 		for (const filePath of this.#configFiles) {
-			const settings = this.#migrateRawSettings(await readConfigOverlay(filePath), captureLegacyChangelogVersion);
+			const settings = this.#migrateRawSettings(await readConfigOverlay(filePath));
 			sources.push({ path: filePath, settings });
 		}
 		return sources;
@@ -3386,7 +3381,7 @@ export class Settings {
 	}
 
 	/** Apply schema migrations to raw settings */
-	#migrateRawSettings(raw: RawSettings, captureLegacyChangelogVersion = true): RawSettings {
+	#migrateRawSettings(raw: RawSettings): RawSettings {
 		// queueMode -> steeringMode
 		if ("queueMode" in raw && !("steeringMode" in raw)) {
 			raw.steeringMode = raw.queueMode;
@@ -3398,41 +3393,6 @@ export class Settings {
 		if (raw.doubleEscapeAction === "branch") {
 			raw.doubleEscapeAction = "rewind";
 		}
-
-		// lastChangelogVersion moved out of config.yml into the
-		// <agentDir>/last-changelog-version marker file so version bumps no
-		// longer dirty user-tracked configs. Capture for marker seeding (see
-		// #seedLastChangelogVersionMarker), then strip the key — the next
-		// config save drops it from disk.
-		if (captureLegacyChangelogVersion && typeof raw.lastChangelogVersion === "string") {
-			this.#legacyLastChangelogVersion ??= raw.lastChangelogVersion;
-		}
-		delete raw.lastChangelogVersion;
-
-		// collapseChangelog (boolean) -> startup.changelogMode (enum). Preserve
-		// every explicit legacy choice while giving new installs the schema's
-		// "summary" default: true -> summary, false -> expanded. A separately
-		// configured new mode always wins.
-		const startupObj = isRecord(raw.startup) ? (raw.startup as Record<string, unknown>) : undefined;
-		const legacyCollapseChangelog = typeof raw.collapseChangelog === "boolean" ? raw.collapseChangelog : undefined;
-		const flatChangelogMode = raw["startup.changelogMode"];
-		const normalizedFlatChangelogMode =
-			flatChangelogMode === "summary" || flatChangelogMode === "expanded" || flatChangelogMode === "hidden"
-				? flatChangelogMode
-				: undefined;
-		if (legacyCollapseChangelog !== undefined || normalizedFlatChangelogMode !== undefined) {
-			if (!startupObj) {
-				raw.startup = {};
-			}
-			const target = raw.startup as Record<string, unknown>;
-			if (target.changelogMode === undefined) {
-				target.changelogMode =
-					normalizedFlatChangelogMode ??
-					(legacyCollapseChangelog !== undefined ? (legacyCollapseChangelog ? "summary" : "expanded") : undefined);
-			}
-		}
-		delete raw.collapseChangelog;
-		delete raw["startup.changelogMode"];
 
 		// encourageEdits was retired: the system prompt always forbids python edits.
 		delete raw.encourageEdits;
@@ -4081,9 +4041,8 @@ export class Settings {
 		{
 			const taskObj = isRecord(raw.task) ? raw.task : undefined;
 			if (taskObj) {
-				for (const key of ["agentPrewalk", "agentAdvisor", "agentPrewalkAuto"]) {
-					const overrides = isRecord(taskObj[key]) ? taskObj[key] : undefined;
-					if (!overrides) continue;
+				const overrides = isRecord(taskObj.agentAdvisor) ? taskObj.agentAdvisor : undefined;
+				if (overrides) {
 					for (const agentName in overrides) {
 						const value = overrides[agentName];
 						if (typeof value === "boolean") overrides[agentName] = value ? "on" : "off";
@@ -4447,27 +4406,6 @@ export class Settings {
 		delete raw["hindsight.mentalModelRefreshIntervalMs"];
 
 		return raw;
-	}
-
-	/**
-	 * One-time migration: seed the last-changelog-version marker file from the
-	 * legacy config.yml key. An existing marker always wins — it is the newer
-	 * source of truth.
-	 */
-	async #seedLastChangelogVersionMarker(): Promise<void> {
-		const legacy = this.#legacyLastChangelogVersion;
-		if (!legacy) return;
-		const markerPath = getLastChangelogVersionPath(this.#agentDir);
-		try {
-			if ((await Bun.file(markerPath).text()).trim()) return;
-		} catch (error) {
-			if (!isEnoent(error)) return;
-		}
-		try {
-			await Bun.write(markerPath, legacy);
-		} catch (error) {
-			logger.warn("Settings: failed to seed last-changelog-version marker", { error: String(error) });
-		}
 	}
 
 	// ─────────────────────────────────────────────────────────────────────────

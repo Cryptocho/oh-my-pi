@@ -17,7 +17,7 @@
 			"path": "./packages/coding-agent"
 		},
 		{
-			"path": "./packages/collab-web"
+			"path": "./packages/export-viewer"
 		},
 		{
 			"path": "./packages/metaharness"

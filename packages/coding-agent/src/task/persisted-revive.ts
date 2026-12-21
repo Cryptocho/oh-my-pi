@@ -78,8 +78,8 @@ export interface PersistedSubagentReviveContext {
 	/** LSP policy of the top-level session; revived subagents inherit it rather than defaulting on. */
 	enableLsp: boolean;
 	/**
-	 * Shared event bus feeding RPC/collab subagent subscriptions. Passed through
-	 * to the wake-turn monitor so an IRC send to a cold-revived subagent emits
+	 * Shared event bus feeding RPC subagent subscriptions. Passed through to
+	 * the wake-turn monitor so an IRC send to a cold-revived subagent emits
 	 * the same lifecycle/progress frames a live run does.
 	 */
 	eventBus?: EventBus;
@@ -166,7 +166,7 @@ export function persistedAgentDefinition(displayName: string, init: PersistedSes
 
 /**
  * Build the factory the {@link AgentLifecycleManager} uses to cold-revive a
- * `parked` subagent ref restored from disk (Agent Hub scan, collab mirror, or a
+ * `parked` subagent ref restored from disk (Agent Hub scan or a
  * resumed process). Such a ref carries a sessionFile but no in-memory adoption —
  * the executor's live reviver closure died with the process/turn that spawned
  * it — so `ensureLive` (IRC sends, hub focus) would otherwise refuse it.
@@ -438,8 +438,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		init.modelRole && init.modelRole !== "default"
 			? [formatModelRoleAlias(init.modelRole), ...(init.resolvedModel ? [init.resolvedModel] : [])]
 			: init.resolvedModel;
-	// A session-local switch since spawn (a prewalk handoff) is the model the agent
-	// was working on; the spawn selection only backs it up when it is unavailable.
+	// A session-local switch since spawn is the model the agent was working on;
+	// the spawn selection only backs it up when it is unavailable.
 	const sessionLocalModel = reopened.getSessionLocalModelChange()?.model;
 	// A per-call worker revives only onto its exact saved model: no role alias, no auth fallback.
 	const persistedModelPattern = init.perCallModel
@@ -483,7 +483,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			costGate: spec.costGate,
 			authStorage: spec.authStorage,
 			// Revived agents join the root session tree, so their observability
-			// frames ride the same bus the RPC/collab surfaces subscribed to.
+			// frames ride the same bus the RPC surfaces subscribed to.
 			subagentEventBus: spec.subagentEventBus,
 			modelRegistry: spec.modelRegistry,
 			...(perCallModel ? { model: perCallModel, thinkingLevel: init.perCallThinkingLevel ?? undefined } : {}),

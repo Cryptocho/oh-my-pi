@@ -137,7 +137,7 @@ Bundled into the stats dashboard (dist/client in @oh-my-pi/omp-stats, embedded i
 - react-dom 19.3.1 — MIT
 - scheduler 0.28.0 — MIT
 
-Bundled in the shared HTML export viewer (build.stencil.so/web/omp, generated from packages/collab-web):
+Bundled in the shared HTML export viewer (build.stencil.so/web/omp, generated from packages/export-viewer):
 
 - katex 0.19.1 — MIT
 - react 19.3.1 — MIT

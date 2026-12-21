@@ -15,8 +15,7 @@
 // for), on the binaries this run built. Requests the job's GitHub OIDC token
 // for audience `build.stencil.so` (needs `permissions: id-token: write`); the service
 // accepts it because release tag <tag> points at the run's commit. Declares
-// the build (version, channel, every file's target/size/sha256, and the version's
-// packages/coding-agent/CHANGELOG.md section as notes when it fits 16 KiB),
+// the build (version, channel, and every file's target/size/sha256),
 // PUTs each file to its presigned R2 URL, then publishes the build. Any non-2xx
 // answer fails the run.
 //
@@ -46,17 +45,13 @@ import {
 	STENCIL_RELEASE_KEYS,
 	verifyBuildManifest,
 } from "../packages/coding-agent/src/cli/build-manifest";
-import { enumerateChangelogVersions } from "./ci-release-notes";
 import { stencilSigner } from "./codesign";
 
 const PRODUCT = "omp";
 const AUDIENCE = "build.stencil.so";
 const SERVICE_URL = (process.env.BUILD_URL ?? "https://build.stencil.so").replace(/\/+$/, "");
 const CODING_AGENT = path.join(import.meta.dir, "..", "packages", "coding-agent");
-const CHANGELOG = path.join(CODING_AGENT, "CHANGELOG.md");
 const VIEWER_MANIFEST = path.join(CODING_AGENT, "src", "export", "html", "viewer.generated.json");
-/** The service rejects notes longer than this many bytes. */
-const MAX_NOTES_BYTES = 16 << 10;
 /** Attempts per upload/publish request on network errors and transient statuses. */
 const ATTEMPTS = 3;
 
@@ -96,28 +91,6 @@ export function releaseVersion(tag: string): string {
 	const version = RELEASE_TAG.exec(tag)?.[1];
 	if (!version) throw new Error(`${tag} is not a v<semver> release tag`);
 	return version;
-}
-
-/**
- * The body of `changelog`'s `## [version]` section (heading excluded,
- * trimmed), or undefined when the section is missing, empty, or longer than
- * the service accepts.
- */
-export function releaseNotes(changelog: string, version: string): string | undefined {
-	const span = enumerateChangelogVersions(changelog).find(s => s.version === version);
-	if (!span) return undefined;
-	const notes = changelog
-		.split("\n")
-		.slice(span.start + 1, span.end)
-		.join("\n")
-		.trim();
-	if (notes === "") return undefined;
-	const bytes = Buffer.byteLength(notes);
-	if (bytes > MAX_NOTES_BYTES) {
-		console.warn(`CHANGELOG section for ${version} is ${bytes} bytes (limit ${MAX_NOTES_BYTES}); sending no notes.`);
-		return undefined;
-	}
-	return notes;
 }
 
 async function fingerprint(file: string): Promise<{ size: number; sha256: string }> {
@@ -274,8 +247,6 @@ async function main(): Promise<void> {
 		files.push(signed.file);
 		console.log(`${signed.entry.name}\tweb-wasm32\t${signed.entry.size}\t${signed.entry.sha256}`);
 	}
-	const notes = releaseNotes(await Bun.file(CHANGELOG).text(), version);
-
 	const token = await oidcToken();
 	const auth = { Authorization: `Bearer ${token}` };
 	const builds = `${SERVICE_URL}/api/products/${PRODUCT}/builds`;
@@ -283,7 +254,7 @@ async function main(): Promise<void> {
 		await request("create build", builds, {
 			method: "POST",
 			headers: { ...auth, "Content-Type": "application/json" },
-			body: JSON.stringify({ version, channel, ...(notes ? { notes } : {}), files: described }),
+			body: JSON.stringify({ version, channel, files: described }),
 		})
 	).json()) as CreateResponse;
 	const id = created.build.id;

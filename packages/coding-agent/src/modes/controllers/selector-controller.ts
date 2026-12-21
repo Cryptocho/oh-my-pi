@@ -2066,7 +2066,7 @@ export class SelectorController {
 	 * every other target keeps the target as the new leaf. Returns undefined
 	 * when the navigation is not a pure rewind or the boundary entry cannot
 	 * anchor an in-place truncation (non-message boundary; custom messages
-	 * render unkeyed components, so a skill/collab target takes the replay).
+	 * render unkeyed components, so a skill target takes the replay).
 	 */
 	#treeRewindBoundary(
 		targetId: string,
@@ -2927,12 +2927,9 @@ export class SelectorController {
 			...this.ctx.keybindings.keysFor("app.agents.hub"),
 			...this.ctx.keybindings.keysFor("app.session.observe"),
 		];
-		const remote = this.ctx.collabGuest?.hubRemote;
 		const sessionFile = this.ctx.sessionManager.getSessionFile() ?? null;
 		const runtime = createAgentHubRuntime({
 			settings: this.ctx.settings,
-			registry: this.ctx.collabGuest?.agentRegistry,
-			remote,
 			sessionFile,
 			sessionId: this.ctx.sessionManager.getSessionId(),
 		});
@@ -2954,7 +2951,6 @@ export class SelectorController {
 					agentId,
 					transcript: runtime.transcript,
 					registry: runtime.registry,
-					remote,
 					observers,
 					lifecycle: () => AgentLifecycleManager.global(),
 					terminalRows: () => size().rows,
@@ -2966,12 +2962,10 @@ export class SelectorController {
 					actions: transcriptActions,
 					hour12: this.ctx.shell.hour12,
 					inspectShell: source => presentShellInspector(this.ctx.shell, source),
-					obfuscator: remote
-						? undefined
-						: () => {
-								const session = AgentRegistry.global().get(agentId)?.session;
-								return session && isLocalAgentSession(session) ? session.obfuscator : undefined;
-							},
+					obfuscator: () => {
+						const session = AgentRegistry.global().get(agentId)?.session;
+						return session && isLocalAgentSession(session) ? session.obfuscator : undefined;
+					},
 					settings: this.ctx.settings,
 				});
 				viewer = this.#showScreen(() => fullscreenMenuView("agent-transcript", AgentTranscriptViewer({ model })), {
@@ -2994,7 +2988,6 @@ export class SelectorController {
 						rows: () => size().rows,
 						focusAgent: id => this.ctx.focusAgentSession(id),
 						openTranscript,
-						remote,
 						sessionFile,
 						onDone: done,
 						ref: hub => {

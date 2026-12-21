@@ -29,12 +29,12 @@ type Change =
 	| { path: string; kind: "indices"; indices: number[] }
 	| { path: string; kind: "lines"; start: number; end: number };
 
-async function propose(groups: Change[][], changelogTargets: string[] = []) {
+async function propose(groups: Change[][]) {
 	vi.spyOn(vcs, "requireGit").mockReturnValue({ diffText: async () => STAGED_DIFF } as unknown as VcsGitRepo);
 	const state: CommitAgentState = {
 		overview: { files: ["src/a.ts", "src/b.ts"], stat: "", numstat: [], scopeCandidates: "", isWideScope: false },
 	};
-	const { details } = await createSplitCommitTool("/repo", state, changelogTargets).execute(
+	const { details } = await createSplitCommitTool("/repo", state).execute(
 		"split-commit",
 		{
 			commits: groups.map(changes => ({
@@ -62,13 +62,5 @@ describe("split_commit hunk selector validation", () => {
 		expect(details.valid).toBe(false);
 		expect(details.errors).toContain("Commit 1: No hunks selected for src/a.ts");
 		expect(proposal).toBeUndefined();
-	});
-
-	it("allows deferred changelog targets that are not in the staged diff yet", async () => {
-		const changelog = "packages/coding-agent/CHANGELOG.md";
-		const changes = ["src/a.ts", "src/b.ts", changelog].map(path => ({ path, kind: "all" as const }));
-		const { details, proposal } = await propose([changes], [changelog]);
-		expect(details.valid).toBe(true);
-		expect(proposal?.commits[0]?.changes.map(change => change.path)).toContain(changelog);
 	});
 });

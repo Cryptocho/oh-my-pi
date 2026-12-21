@@ -10,7 +10,7 @@ omp never commits on its own. When you want a commit, pick the tool that fits:
 | You want | Use |
 |---|---|
 | A commit of omp's own changes, leaving your other edits alone | `/commit` in the session |
-| Conventional commits for everything staged, split by topic, with changelog entries | `omp commit` in your shell |
+| Conventional commits for everything staged, split by topic | `omp commit` in your shell |
 | To read diffs, stage hunks, discard changes, and commit by hand | `/git` in the session, or `omp git` in your shell |
 | To keep a session's work out of your main checkout | `/wt` |
 
@@ -49,7 +49,7 @@ Add instructions after the command to steer it:
 
 ## Commit staged work with `omp commit`
 
-`omp commit` is a shell command. It looks at your staged changes, writes Conventional Commit messages, splits unrelated changes into separate commits in dependency order, and adds entries to nearby changelogs. It does not know which lines omp wrote; it works on whatever is staged.
+`omp commit` is a shell command. It looks at your staged changes, writes Conventional Commit messages, and splits unrelated changes into separate commits in dependency order. It does not know which lines omp wrote; it works on whatever is staged.
 
 Preview first:
 
@@ -67,9 +67,8 @@ omp commit --push
 
 | Option | Default | What it does |
 |---|---|---|
-| `--dry-run` | off | Prints the message or the split plan. Creates no commits, writes no changelog, pushes nothing. |
+| `--dry-run` | off | Prints the message or the split plan. Creates no commits or pushes. |
 | `--push` | off | Pushes after all commits succeed. With nothing to commit, it pushes existing commits. |
-| `--no-changelog` | off | Skips changelog detection and updates. |
 | `--context <text>`, `-c` | none | Adds intent the diff cannot show, such as an issue number. |
 | `--model <selector>`, `-m` | the `commit` role, then `smol` | Picks the model for this run. See [Models & roles](/docs/roles). |
 | `--legacy` | off | Uses the older pipeline: one commit, no split. |
@@ -78,7 +77,6 @@ What to expect:
 
 - **Scope.** If anything is staged, only staged changes are considered. If nothing is staged, omp stages everything first, as `git add -A` would, and prints **No staged changes detected, staging all changes...**. This also happens with `--dry-run`, so stage what you mean before previewing.
 - **Split plans.** A single commit is created without a prompt. A split asks **Split commit plan has N commits. Proceed? (y/N):** in a terminal. Anything but `y` or `yes` aborts. In a non-interactive shell the plan proceeds.
-- **Changelogs.** For each changed file, omp looks upward for the nearest `CHANGELOG.md` and adds entries to its unreleased section.
 - **Hooks.** Your commit hooks run for every commit. If a hook refuses, `omp commit` prints its output and exits non-zero.
 - **Partial splits.** If a split fails midway, the commits already made stay, and the rest of your changes remain in place. omp reports how many commits were created and that **No changes were lost.** Check `git status` and `git log` before running it again.
 - **Fallback.** If the model fails, omp may create one plain fallback commit and still exit non-zero. A non-zero exit does not always mean nothing was committed.

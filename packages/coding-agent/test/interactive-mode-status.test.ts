@@ -1,6 +1,4 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
-import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
-import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
@@ -11,8 +9,6 @@ import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TranscriptBlock } from "../src/ui/shell";
 import { initTheme } from "../src/ui/theme/service";
-import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/in-memory-relay";
-import { instrumentRelay, waitFor } from "./collab/helpers/throttled-host";
 import {
 	type ContextOverrides,
 	createInteractiveModeContext,
@@ -143,79 +139,6 @@ describe("InteractiveMode.showStatus", () => {
 		expect(blocks(ctx)).toHaveLength(5);
 		expect(lastText(ctx)).toContain("Reconnecting…");
 		expect(blockText(blocks(ctx)[0])).toContain("Connected");
-	});
-
-	test("a collab host replaces its reconnecting notice when the relay recovers", async () => {
-		const { ctx } = createHarness();
-		const host = new CollabHost(ctx);
-		const relay = installInMemoryRelay();
-		try {
-			const probe = instrumentRelay(relay, { throttle: false });
-			await host.start("ws://localhost:8788");
-			expect(transcript(ctx)).not.toContain("Collab relay reconnected");
-
-			probe.hostSocket().close();
-			await waitFor(() => !host.relayConnected, "host did not see the relay disconnect");
-			expect(transcript(ctx)).toContain("reconnecting…");
-			ctx.showStatus("Unrelated status", { collapse: false });
-
-			await waitFor(() => host.relayConnected, "host did not reconnect to the relay");
-			const recovered = transcript(ctx);
-			expect(recovered).not.toContain("reconnecting…");
-			expect(recovered).toContain("Collab relay reconnected");
-			expect(recovered).toContain("Unrelated status");
-		} finally {
-			try {
-				await host.stop("test done");
-			} finally {
-				uninstallInMemoryRelay();
-			}
-		}
-	});
-
-	test("a collab guest clears its reconnecting notice once the host snapshot is restored", async () => {
-		const { ctx: hostCtx } = createHarness({ session: { emitNotice: () => {} } });
-		const { ctx: guestCtx } = createHarness({
-			session: {
-				switchSession: async () => true,
-				newSession: async () => true,
-				agent: { setThinkingLevel: () => {}, setDisableReasoning: () => {} },
-			},
-			eventController: {
-				resetTranscriptAnchors: () => {},
-				takeDisplaceableComponents: () => [],
-				inheritTurnUsage: () => {},
-				dispatchMainEvent: async () => {},
-				reconcileMainRun: () => {},
-				reconcileHostViewActivity: async () => {},
-				resetMainRun: () => {},
-			},
-			resetObserverRegistry: () => {},
-			syncRunningSubagentBadge: () => {},
-		});
-		guestCtx.setCollabGuest = guest => {
-			Object.assign(guestCtx, { collabGuest: guest });
-		};
-		const host = new CollabHost(hostCtx);
-		const guest = new CollabGuestLink(guestCtx);
-		const relay = installInMemoryRelay();
-		const connect = spyOn(relay, "connect");
-		try {
-			await host.start("ws://localhost:8788");
-			await guest.join(host.link);
-			const guestSocket = connect.mock.calls.find(([socket]) => socket.role === "guest")?.[0];
-			if (!guestSocket) throw new Error("relay did not see a guest connection");
-			guestSocket.close();
-			await waitFor(() => lastText(guestCtx).includes("reconnecting…"), "guest did not show a retry notice");
-			await waitFor(() => lastText(guestCtx).includes("Reconnected to collab session"), "guest did not recover");
-			expect(transcript(guestCtx)).not.toContain("reconnecting…");
-		} finally {
-			try {
-				await guest.leave("test done").finally(() => host.stop("test done"));
-			} finally {
-				uninstallInMemoryRelay();
-			}
-		}
 	});
 
 	test("rebuilding the transcript keeps startup notifications and the optimistic user signature (#783)", async () => {

@@ -58,10 +58,13 @@ async function runConfigSet(tempDir: TempDir, settingsInit: SettingsInitMode): P
 		);
 		preloadArgs.push("--preload", preloadPath);
 	}
-	const proc = Bun.spawn(
-		[process.execPath, ...preloadArgs, cliEntry, "config", "set", "collab.autoStart", "control"],
-		{ cwd: tempDir.path(), env: isolatedCliEnv(home), stdin: "ignore", stdout: "pipe", stderr: "pipe" },
-	);
+	const proc = Bun.spawn([process.execPath, ...preloadArgs, cliEntry, "config", "set", "symbolPreset", "ascii"], {
+		cwd: tempDir.path(),
+		env: isolatedCliEnv(home),
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
 	const [exitCode, stdout, stderr] = await Promise.all([
 		proc.exited,
 		new Response(proc.stdout).text(),
@@ -78,11 +81,9 @@ describe("one-shot CLI command settlement", () => {
 			using tempDir = TempDir.createSync("omp-cli-settled-");
 			const run = await runConfigSet(tempDir, mode);
 			expect(run.exitCode, run.stderr).toBe(0);
-			expect(run.stdout).toContain("Set collab.autoStart = control");
+			expect(run.stdout).toContain("Set symbolPreset = ascii");
 			expect(run.stderr).not.toContain(DIAGNOSTIC);
-			expect(Bun.YAML.parse(await Bun.file(run.configPath).text())).toMatchObject({
-				collab: { autoStart: "control" },
-			});
+			expect(Bun.YAML.parse(await Bun.file(run.configPath).text())).toMatchObject({ symbolPreset: "ascii" });
 		},
 		30_000,
 	);
@@ -92,7 +93,7 @@ describe("one-shot CLI command settlement", () => {
 		const run = await runConfigSet(tempDir, "stall");
 		expect(run.exitCode, run.stderr).toBe(1);
 		expect(run.stderr).toContain(`\`omp config\` ${DIAGNOSTIC}`);
-		expect(run.stderr).not.toContain("collab.autoStart");
+		expect(run.stderr).not.toContain("symbolPreset");
 		expect(run.stdout).toBe("");
 		expect(fs.existsSync(run.configPath)).toBe(false);
 	}, 30_000);

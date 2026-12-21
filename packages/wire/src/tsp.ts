@@ -310,7 +310,7 @@ export interface TspColProps {
 	status?: TspTrayStatus;
 	/**
 	 * On an agent's `omp.tray.card` while `running`: the call it is in only waits on its own agents or
-	 * jobs (`wait`, `vibe_wait`), so it does no work of its own until that call returns.
+	 * jobs (`wait`), so it does no work of its own until that call returns.
 	 */
 	waiting?: boolean;
 	/** On an agent's `omp.tray.card`: epoch ms of its last operation (its latest tool call start, or when it settled). */
@@ -369,7 +369,7 @@ export interface TspFleetTarget {
 /**
  * The main agent on `omp.tray`: `idle` once it has yielded (no turn runs, or the run waits only on
  * outside work); `waiting` while every call it executes only blocks on its agents or jobs (a `wait`,
- * a `vibe_wait`, a `task` call running an agent inline), or its last calls were such and it has
+ * a `task` call running an agent inline), or its last calls were such and it has
  * started nothing else since; `working` otherwise.
  */
 export type TspTrayMain = "idle" | "working" | "waiting";

@@ -18,7 +18,6 @@ import {
 import { isSubSessionTranscriptName } from "../session/sub-sessions";
 import { loadBundledAgents } from "../task/agents";
 import { isReadOnlyAgent } from "../task/read-only-policy";
-import { persistedVibeChildIds } from "../vibe/lifecycle";
 import {
 	agentTranscriptStorage,
 	type AgentHistorySummary,
@@ -494,28 +493,6 @@ async function readPersistedAgentMetadata(
 	};
 }
 
-async function readPersistedVibeChildIds(
-	sessionFile: string,
-	shouldContinue: () => boolean,
-	storage?: SessionStorage,
-): Promise<Set<string>> {
-	const ids = new Set<string>();
-	try {
-		await visitPersistedRecords(
-			sessionFile,
-			entry => {
-				for (const id of persistedVibeChildIds([entry])) ids.add(id);
-			},
-			{ shouldContinue },
-			storage,
-		);
-		return ids;
-	} catch (error) {
-		if (isFilesystemError(error)) throw error;
-		return new Set();
-	}
-}
-
 export async function scanPersistedSubagents(
 	registry: AgentRegistryApi,
 	sessionFile: string,
@@ -525,9 +502,6 @@ export async function scanPersistedSubagents(
 	const hydrateHistory = options.hydrateHistory ?? true;
 	const storage = customSessionStorage(options.storage);
 	if (!shouldContinue()) return;
-	// The main transcript can be large: read it once, and only for a transcript the registry does not hold yet.
-	let vibeOwnedIds: Promise<Set<string>> | undefined;
-	const vibeOwned = () => (vibeOwnedIds ??= readPersistedVibeChildIds(sessionFile, shouldContinue, storage));
 	const root = sessionFile.slice(0, -6);
 	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
 	let rootSessionId: Promise<string | undefined> | undefined;
@@ -537,7 +511,6 @@ export async function scanPersistedSubagents(
 		registry,
 		root,
 		undefined,
-		vibeOwned,
 		readRootSessionId,
 		transcripts,
 		shouldContinue,
@@ -573,7 +546,6 @@ async function registerPersistedSubagentsFromDir(
 	registry: AgentRegistryApi,
 	dir: string,
 	parentId: string | undefined,
-	vibeOwned: () => Promise<ReadonlySet<string>>,
 	rootSessionId: () => Promise<string | undefined>,
 	transcripts: PersistedTranscript[],
 	shouldContinue: () => boolean,
@@ -668,7 +640,6 @@ async function registerPersistedSubagentsFromDir(
 		const id = name.slice(0, -6);
 		const existing = registry.get(id);
 		const sameStorage = !!existing && agentTranscriptStorage(existing) === storage;
-		if ((!sameStorage || existing?.sessionFile !== sessionFile) && (await vibeOwned()).has(id)) continue;
 		let tombstoned = false;
 		try {
 			if (storage) tombstoned = await storage.exists(getAgentTombstonePath(sessionFile));
@@ -784,7 +755,6 @@ async function registerPersistedSubagentsFromDir(
 				registry,
 				sessionFile.slice(0, -6),
 				id,
-				vibeOwned,
 				rootSessionId,
 				transcripts,
 				shouldContinue,

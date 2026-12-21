@@ -745,7 +745,7 @@ export interface ExtensionAgentSpec {
 	model?: string;
 	/**
 	 * Take a message sent while a turn runs: from another agent (`agent://<id>` writes, peer messaging, a main-agent
-	 * broadcast) or the operator (Agent Hub chat, the tray, collab chat, RPC `steer_subagent`). Throwing fails that send
+	 * broadcast) or the operator (Agent Hub chat, the tray, RPC `steer_subagent`). Throwing fails that send
 	 * and the sender sees the error. Without it the agent refuses direct messages mid-turn; a broadcast it cannot take
 	 * is dropped, never refused. Peer messages are not recorded in the transcript; `append` them if the remote side
 	 * does not echo them.
@@ -759,7 +759,7 @@ export interface ExtensionAgentSpec {
 	 */
 	onFollowUp?(message: ExtensionAgentIncomingMessage, turn: ExtensionAgentRunContext): Promise<string>;
 	/**
-	 * Record what the operator types to it (Agent Hub, tray, collab, RPC `steer_subagent`) as user messages in its
+	 * Record what the operator types to it (Agent Hub, tray, RPC `steer_subagent`) as user messages in its
 	 * transcript, as a local agent's would be (default `true`). Set `false` when the remote side echoes them into what
 	 * `run` appends.
 	 */
@@ -771,7 +771,7 @@ export interface ExtensionAgentIncomingMessage {
 	/** Sending agent's id, or `"user"` for the operator. */
 	from: string;
 	text: string;
-	/** Typed by the operator (Agent Hub chat, collab chat, RPC `steer_subagent`). */
+	/** Typed by the operator (Agent Hub chat, RPC `steer_subagent`). */
 	operator?: true;
 	/** A broadcast to every agent, not a direct message. */
 	broadcast?: true;
@@ -1096,7 +1096,7 @@ export interface ExtensionContext {
 	 */
 	openPlanReview(): Promise<boolean>;
 	/**
-	 * Query and control the built-in plan, vibe, goal, and loop modes. Interactive (TUI) sessions
+	 * Query and control the built-in plan, precise, goal, and loop modes. Interactive (TUI) sessions
 	 * only: `undefined` in print, JSON, RPC, and ACP modes and in subagents.
 	 */
 	sessionModes?: ExtensionSessionModes;
@@ -1824,7 +1824,7 @@ export interface PlanReviewResolvedEvent {
  * loop it replaces that text, and on a paused loop `enter` resumes it.
  */
 export type SessionModeRequest =
-	| { mode: "plan" | "vibe" | "precise"; action: "enter" | "exit" }
+	| { mode: "plan" | "precise"; action: "enter" | "exit" }
 	| { mode: "goal"; action: "enter"; objective: string; tokenBudget?: number }
 	| { mode: "goal"; action: "pause" | "resume" | "drop" }
 	| { mode: "loop"; action: "enter"; prompt?: string; limit?: LoopLimitConfig; condition?: LoopConditionConfig }
@@ -1833,7 +1833,6 @@ export type SessionModeRequest =
 /** Detached snapshot of the built-in session modes. */
 export interface SessionModeState {
 	plan: { status: "inactive" | "active"; planFilePath?: string };
-	vibe: { status: "inactive" | "active" };
 	precise: { status: "inactive" | "active" };
 	goal: { status: "inactive" | "active" | "paused"; objective?: string; tokenBudget?: number };
 	loop: { status: "inactive" | "active" | "paused" };
@@ -2455,7 +2454,7 @@ export interface ExtensionAPI {
 	 * from the block and the extension's own state only, keyed by block id rather than by run. A
 	 * block the user expanded is always drawn in full, and `display.toolActivity: hidden` still hides
 	 * tool activity; a tool call no presenter answers for draws as `display.toolActivity` says (one
-	 * activity row under `concise`). A focused subagent, a collab guest and the transcript overlays draw stock
+	 * activity row under `concise`). A focused subagent and the transcript overlays draw stock
 	 * cards. Display only: the session, exports and model context are unchanged. Returns a
 	 * disposer that removes the presenter. Presenters run synchronously while the transcript draws,
 	 * so keep them cheap. Interactive mode only, and only while the

@@ -28,8 +28,8 @@ import { usageRefreshIntervalMs } from "../config/model-settings";
 
 /**
  * Session capabilities the host consults beyond the display subset. Every
- * field is optional so display-only sessions (collab guest replicas, test
- * fixtures) still render; a live `AgentSession` satisfies it structurally.
+ * field is optional so display-only sessions and test fixtures still render;
+ * a live `AgentSession` satisfies it structurally.
  */
 export type StatusLineHostSession = StatusLineSession &
 	Partial<Pick<AgentSession, "settings" | "modelRegistry" | "sessionId" | "fetchUsageReports">>;

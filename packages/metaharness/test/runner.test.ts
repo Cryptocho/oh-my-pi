@@ -37,8 +37,8 @@ const parse = (...args: string[]) => parseArgs(["--model", "anthropic/claude-opu
 
 describe("generic agent-arg / env passthrough", () => {
 	it("forwards repeated --agent-arg as a JSON array, omitting the env var when none were passed", () => {
-		const cfg = parse("--agent-arg", "--prewalk", "--agent-arg", "--prewalk-into", "--agent-arg", "google/x");
-		expect(cfg.agentArgs).toEqual(["--prewalk", "--prewalk-into", "google/x"]);
+		const cfg = parse("--agent-arg", "--custom-flag", "--agent-arg", "--custom-value", "--agent-arg", "value");
+		expect(cfg.agentArgs).toEqual(["--custom-flag", "--custom-value", "value"]);
 		const env = buildHarborEnv(cfg, "/tmp/models.yml", null, "test");
 		expect(JSON.parse(env.OMP_BENCH_AGENT_ARGS ?? "[]")).toEqual(cfg.agentArgs);
 		expect(buildHarborEnv(parse(), "/tmp/models.yml", null, "test").OMP_BENCH_AGENT_ARGS).toBeUndefined();

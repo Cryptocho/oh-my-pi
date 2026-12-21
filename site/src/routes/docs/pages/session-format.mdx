@@ -228,7 +228,7 @@ Assistant messages and tool results carry more fields than these, and providers 
 
 | `type` | Fields | Meaning |
 | --- | --- | --- |
-| `model_change` | `model` as `provider/id`, `role?` | The model changed. A missing `role` means `default`. The roles `fallback`, `prewalk`, and `temporary` mark switches that no configured role made. |
+| `model_change` | `model` as `provider/id`, `role?` | The model changed. A missing `role` means `default`. The roles `fallback` and `temporary` mark switches that no configured role made. |
 | `thinking_level_change` | `thinkingLevel?`, `configured?` | The thinking level changed. |
 | `service_tier_change` | `serviceTier` | Fast or slow mode changed. An object keyed by model family, or `null`. |
 | `mode_change` | `mode`, `data?` | A mode such as plan mode started. `none` means it ended. |

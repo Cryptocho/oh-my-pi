@@ -274,9 +274,9 @@ const ADVISOR_BOUNDARY_GUIDANCE_TURNS = 50;
  * injections (steers, asides, internal notices) never count, so an advisor
  * continuation stays attributed to the advisor until fresh user input arrives.
  * Besides plain `user` messages, user-attributed custom turn initiators count
- * too — a directly invoked `/skill:` prompt or a writable collab peer's prompt
- * starts a genuine user turn without the `user` role. Compared by object
- * identity: transcript snapshots share message instances across callbacks,
+ * too: a directly invoked `/skill:` prompt starts a genuine user turn without
+ * the `user` role. Object identity distinguishes it: transcript snapshots share
+ * message instances across callbacks,
  * while a new prompt or a rewind+resubmit always introduces a new object —
  * even within the same millisecond.
  */

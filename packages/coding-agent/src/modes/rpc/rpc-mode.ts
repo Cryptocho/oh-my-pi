@@ -823,7 +823,7 @@ export type RpcSubagentResetRegistry = Pick<RpcSubagentRegistry, "clear">;
 
 /**
  * Handle RPC `cancel_subagent`: hard-kill one of this session's running
- * subagents through the same path as the Agent Hub / collab `kill` command.
+ * subagents through the same path as the Agent Hub `kill` command.
  * Aborting the live turn and releasing the registry ref as an `aborted`
  * tombstone settles the owning `task` call (foreground or background) with an
  * aborted result, and disposing the session cancels its nested children.
@@ -2594,8 +2594,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					// Branch and fork switch files in-process without detaching a run (fork requires idle). A change that
 					// throws detached the run if it ended the run that was open when it began (a switch that fails after
 					// it cancelled the session's jobs closes that run without an agent_end, even when a session_switch
-					// hook has started another turn since), or if no turn streams any more. A refusal (vibe mode, for
-					// example) throws before the change stops the turn, so the turn's agent_end still comes.
+					// hook has started another turn since), or if no turn streams any more. A refusal throws
+					// before the change stops the turn, so the turn's agent_end still comes.
 					const detaches = command.type !== "branch" && command.type !== "fork";
 					await goalController.endSessionChange({
 						detachedRun: detaches && (result ? !result.data.cancelled : runEnd.ended || !session.isStreaming),

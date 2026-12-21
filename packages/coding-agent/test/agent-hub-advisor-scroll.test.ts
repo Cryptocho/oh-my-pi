@@ -1,7 +1,7 @@
 /**
  * Regression: the fullscreen transcript viewer must align header, body, and footer on one gutter.
  * Transcript components carry their own 1-column pad, so the viewer must not add a second one
- * (the reported "title shift"). Also covers scrolling, local tailing, and remote polling.
+ * (the reported "title shift"). Also covers scrolling and local tailing.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -9,10 +9,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { agentTranscriptSource } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
-import type {
-	AgentHubRemote,
-	AgentHubRemoteTranscript,
-} from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-hub";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
@@ -22,8 +18,6 @@ import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
 const TS = new Date().toISOString();
 const HEADER = `${JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: "adv", timestamp: TS, cwd: "/tmp" })}\n`;
-const OVERSIZED = "transcript entry exceeds transcript fetch cap (4194304 bytes)";
-
 function entry(id: string, message: Record<string, unknown>): string {
 	return `${JSON.stringify({ type: "message", id, parentId: null, timestamp: TS, message })}\n`;
 }
@@ -60,16 +54,7 @@ function localFile(content: string): string {
 	return file;
 }
 
-function remoteOf(readTranscript: (fromByte: number) => Promise<AgentHubRemoteTranscript>): AgentHubRemote {
-	return {
-		chat: () => {},
-		kill: () => {},
-		revive: () => {},
-		readTranscript: (_id, fromByte) => readTranscript(fromByte),
-	};
-}
-
-function openViewer(source: string | AgentHubRemote): LayerTerminal {
+function openViewer(source: string): LayerTerminal {
 	const agents = new AgentRegistry();
 	agents.register({
 		id: "Main/advisor",
@@ -77,14 +62,13 @@ function openViewer(source: string | AgentHubRemote): LayerTerminal {
 		kind: "advisor",
 		parentId: "Main",
 		session: null,
-		sessionFile: typeof source === "string" ? source : undefined,
+		sessionFile: source,
 		status: "parked",
 	});
 	const model = new AgentTranscriptViewerModel({
 		transcript: agentTranscriptSource,
 		agentId: "Main/advisor",
 		registry: agents,
-		remote: typeof source === "string" ? undefined : source,
 		terminalRows: () => 24,
 		expandKeys: ["ctrl+o"],
 		hubKeys: ["ctrl+s"],
@@ -113,7 +97,7 @@ function scrollTop(viewer: LayerTerminal): void {
 	viewer.handleInput("g");
 }
 
-async function settleRemoteRefresh(): Promise<void> {
+async function settleRefresh(): Promise<void> {
 	await Promise.resolve();
 	await Promise.resolve();
 }
@@ -244,7 +228,7 @@ describe("AgentTranscriptViewer", () => {
 		vi.advanceTimersByTime(250 * 5);
 		expect(readFile).toHaveBeenCalledTimes(1);
 		await readFile.mock.results[0]!.value;
-		await settleRemoteRefresh();
+		await settleRefresh();
 		expect(text(viewer)).toContain("NEWMARKER");
 	});
 
@@ -275,71 +259,5 @@ describe("AgentTranscriptViewer", () => {
 			throw error;
 		}) as typeof fs.openSync);
 		expect(() => vi.advanceTimersByTime(250)).not.toThrow();
-	});
-
-	it("clears the remote loading placeholder after a header-only first fetch", async () => {
-		const viewer = openViewer(remoteOf(async () => ({ text: HEADER, newSize: Buffer.byteLength(HEADER) })));
-		await settleRemoteRefresh();
-		expect(text(viewer)).toContain("No messages yet.");
-	});
-
-	it("stops polling after the host reports an oversized remote JSONL entry on the first fetch", async () => {
-		const calls: number[] = [];
-		const viewer = openViewer(
-			remoteOf(async fromByte => {
-				calls.push(fromByte);
-				return { text: "", newSize: fromByte, error: OVERSIZED };
-			}),
-		);
-		await settleRemoteRefresh();
-		vi.advanceTimersByTime(650);
-		await settleRemoteRefresh();
-		expect(calls.filter(offset => offset === 0).length).toBe(1);
-		expect(text(viewer)).toContain("entry exceeds transcript fetch cap");
-	});
-
-	it("surfaces an oversized remote transcript error after existing rows", async () => {
-		const before = `${HEADER}${userLine("a0", "BEFORE_OVERSIZED")}`;
-		const beforeSize = Buffer.byteLength(before);
-		const calls: number[] = [];
-		const viewer = openViewer(
-			remoteOf(async fromByte => {
-				calls.push(fromByte);
-				return fromByte === 0
-					? { text: before, newSize: beforeSize }
-					: { text: "", newSize: fromByte, error: OVERSIZED };
-			}),
-		);
-		await settleRemoteRefresh();
-		vi.advanceTimersByTime(250);
-		await settleRemoteRefresh();
-		vi.advanceTimersByTime(400);
-		const body = text(viewer);
-		expect(body).toContain("BEFORE_OVERSIZED");
-		expect(body).toContain(OVERSIZED);
-		expect(calls.filter(offset => offset === beforeSize).length).toBe(1);
-	});
-
-	it("drops stale rendered rows when the host transcript rotates", async () => {
-		const before = `${HEADER}${userLine("a0", "BEFORE_ROTATE")}`;
-		const after = `${HEADER}${userLine("a1", "AFTER_ROTATE")}`;
-		const responses: AgentHubRemoteTranscript[] = [
-			{ text: before, newSize: Buffer.byteLength(before) },
-			// Rotated: newSize is smaller than the byte cursor we sent.
-			{ text: "", newSize: 0 },
-		];
-		const viewer = openViewer(
-			remoteOf(async fromByte => {
-				const next = responses.shift();
-				if (next) return next;
-				expect(fromByte).toBe(0);
-				return { text: after, newSize: Buffer.byteLength(after) };
-			}),
-		);
-		await settleRemoteRefresh();
-		vi.advanceTimersByTime(250);
-		await settleRemoteRefresh();
-		expect(text(viewer)).toContain("AFTER_ROTATE");
-		expect(text(viewer)).not.toContain("BEFORE_ROTATE");
 	});
 });

@@ -26,8 +26,6 @@ export {
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
 	TAN_RESULT_MESSAGE_TYPE,
-	PREWALK_PLAN_MESSAGE_TYPE,
-	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	DEFAULT_CUSTOM_MESSAGE_TYPE,
 	LIVE_DELEGATION_MESSAGE_TYPE,
@@ -81,7 +79,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { copyPerCallContextMessage, copySideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
-import { COLLAB_PROMPT_MESSAGE_TYPE, type RichText } from "@oh-my-pi/pi-wire";
+import type { RichText } from "@oh-my-pi/pi-wire";
 import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import { richTextToLlmText } from "../atoms/format";
 import type { SecretObfuscator } from "../secrets/obfuscator";
@@ -221,18 +219,14 @@ export function buildReplanTitleContext(messages: AgentMessage[]): string {
 }
 
 /**
- * Title text of a message the operator wrote: a typed prompt, a writable-collab
- * peer's prompt (a web client's first instruction included), or a `/skill:`
+ * Title text of a message the operator wrote: a typed prompt or a `/skill:`
  * invocation as its chip (never the expanded skill body). Images never count.
  * `undefined` for agent-attributed, text-less, and non-user messages, which
  * automatic titles never name.
  */
 export function operatorTitleText(message: AgentMessage): string | undefined {
-	if (message.role === "custom") {
-		if (message.customType !== COLLAB_PROMPT_MESSAGE_TYPE) return titleTextFromSkillPrompt(message);
-	} else if (message.role !== "user") {
-		return undefined;
-	}
+	if (message.role === "custom") return titleTextFromSkillPrompt(message);
+	if (message.role !== "user") return undefined;
 	if (message.attribution !== "user") return undefined;
 	return textFromContent(message.content) || undefined;
 }
@@ -757,16 +751,14 @@ export function stripInternalDetailsFields<T>(details: T | undefined): T | undef
 type SteeringUserMessage =
 	| (UserMessage & { steering: true })
 	| (CustomMessage & {
-			customType: typeof COLLAB_PROMPT_MESSAGE_TYPE | typeof BTW_INJECT_MESSAGE_TYPE;
+			customType: typeof BTW_INJECT_MESSAGE_TYPE;
 			attribution: "user";
 	  });
 
 function isSteeringUserMessage(message: AgentMessage | undefined): message is SteeringUserMessage {
 	if (message?.role === "user") return message.steering === true;
 	return (
-		message?.role === "custom" &&
-		(message.customType === COLLAB_PROMPT_MESSAGE_TYPE || message.customType === BTW_INJECT_MESSAGE_TYPE) &&
-		message.attribution === "user"
+		message?.role === "custom" && message.customType === BTW_INJECT_MESSAGE_TYPE && message.attribution === "user"
 	);
 }
 
@@ -1416,7 +1408,7 @@ interface VoiceScope {
 	open: boolean;
 }
 
-/** A prompt the user wrote: typed, a `/skill:` invocation, or a collab peer's prompt; never agent-sent or synthetic. */
+/** A prompt the user wrote: typed or a `/skill:` invocation; never agent-sent or synthetic. */
 export function isUserWrittenPrompt(m: AgentMessage): boolean {
 	if (m.role === "user") return m.attribution !== "agent" && m.synthetic !== true;
 	return m.role === "custom" && !m.excludeFromContext && isUserTurnInitiator(m);
@@ -1641,7 +1633,7 @@ function convertOneCached(
 	return fragment;
 }
 
-/** A turn the user wrote: a user message, or a user-initiated custom prompt (`/skill:`, collab). */
+/** A turn the user wrote: a user message or a user-initiated custom prompt (`/skill:`, `btw`). */
 export function isUserAuthoredMessage(message: AgentMessage): boolean {
 	return message.role === "user" || (message.role === "custom" && isUserTurnInitiator(message));
 }

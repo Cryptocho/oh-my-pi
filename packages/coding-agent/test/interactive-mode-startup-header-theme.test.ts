@@ -40,45 +40,21 @@ describe("InteractiveMode startup header after the terminal reports a light back
 		return line;
 	}
 
-	it.each([
-		{
-			label: "the What's New heading",
-			color: "accent",
-			text: "What's New",
-			show: () =>
-				h.mode.showStartupChangelog({
-					markdown: "## [9.9.9]\n\n### Fixed\n\n- Something",
-					persistCurrentVersion: true,
-					truncated: false,
-					selectedEntries: 1,
-					totalUnseenEntries: 1,
-					latestVersion: "9.9.9",
-					groups: [{ name: "Fixed", items: ["- Something"] }],
-				}),
-		},
-		{
-			label: "a config warning",
-			color: "warning",
-			text: "Warning: theme.dark names a missing theme",
-			before: () => h.session.configWarnings.push("theme.dark names a missing theme"),
-		},
-	] as const)(
-		"recolors $label",
-		async (row: { color: "accent" | "warning"; text: string; before?: () => void; show?: () => void }) => {
-			row.before?.();
-			await h.mode.init();
-			row.show?.();
-			const dark = currentTheme().fgSgr(row.color);
-			expect(renderedLine(row.text)).toContain(dark);
+	it("recolors a config warning", async () => {
+		const color = "warning";
+		const text = "Warning: theme.dark names a missing theme";
+		h.session.configWarnings.push("theme.dark names a missing theme");
+		await h.mode.init();
+		const dark = currentTheme().fgSgr(color);
+		expect(renderedLine(text)).toContain(dark);
 
-			expect(await themeService.setTerminalAppearance("light")).toBe(true);
-			expect(themeService.getCurrentThemeName()).toBe("light");
-			const light = currentTheme().fgSgr(row.color);
-			expect(light).not.toBe(dark);
+		expect(await themeService.setTerminalAppearance("light")).toBe(true);
+		expect(themeService.getCurrentThemeName()).toBe("light");
+		const light = currentTheme().fgSgr(color);
+		expect(light).not.toBe(dark);
 
-			const repainted = renderedLine(row.text);
-			expect(repainted).toContain(light);
-			expect(repainted).not.toContain(dark);
-		},
-	);
+		const repainted = renderedLine(text);
+		expect(repainted).toContain(light);
+		expect(repainted).not.toContain(dark);
+	});
 });

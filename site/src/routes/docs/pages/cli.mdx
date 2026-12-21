@@ -93,19 +93,16 @@ See [Sessions](/docs/sessions) for what each of these does to your history.
 
 See [Models & roles](/docs/roles) for roles, presets, and thinking levels.
 
-### Plan, goal, and prewalk
+### Plan and goal
 
 | Flag | What it does |
 |---|---|
 | `--goal <objective>` | Start a fresh interactive session in goal mode and begin work on the objective. Cannot be combined with a prompt or a resume flag. |
 | `--plan-yolo` | Start in read-only plan mode, approve the plan automatically, then switch models to implement it. |
 | `--plan-yolo-into <name>` | Model that implements a `--plan-yolo` plan. Defaults to the `smol` role. |
-| `--prewalk` | Plan on the active model, then switch to a faster model at the first edit. |
-| `--prewalk-into <name>` | Model that prewalk switches to. Defaults to the `smol` role. |
-| `--no-prewalk` | Turn prewalk off for this run, even if it is enabled in settings. |
 | `--advisor` | Turn on the advisor, a second model that reviews each turn. |
 
-See [Plan mode](/docs/plan), [Goals & loops](/docs/goal), [Prewalk](/docs/prewalk), and [Advisor](/docs/advisor).
+See [Plan mode](/docs/plan), [Goals & loops](/docs/goal), and [Advisor](/docs/advisor).
 
 ### Tools and approvals
 
@@ -263,7 +260,7 @@ See [Plugins & marketplaces](/docs/plugins), [Skills](/docs/skills), [Settings](
 | Command | What it does |
 |---|---|
 | `omp git [revision] [-C <dir>]` | Open the fullscreen git view: diffs, staging, and a commit box. |
-| `omp commit` | Generate a commit message, update changelogs, and commit. `--dry-run` previews, `--push` pushes, `--no-changelog` skips changelogs, `-c <text>` adds context. |
+| `omp commit` | Generate a commit message and commit. `--dry-run` previews, `--push` pushes, `-c <text>` adds context. |
 | `omp worktree [list]` | List managed worktrees. |
 | `omp worktree add <path> [commit]` | Add a linked git worktree. `-b <branch>` creates a branch, `-d` detaches. |
 | `omp worktree clear` | Remove managed worktrees. `-n` previews, `--all` includes live ones. |
@@ -272,16 +269,13 @@ See [Plugins & marketplaces](/docs/plugins), [Skills](/docs/skills), [Settings](
 
 See [Commits & git](/docs/commit).
 
-### Collaboration and streaming
+### Stream and recordings
 
 | Command | What it does |
 |---|---|
-| `omp join <link>` | Join a shared session. Same as `/join`. |
-| `omp collab list` | List sessions on this machine that are being shared. |
-| `omp collab link <id>` | Print the link for one of them. `--view` prints a view-only link. |
 | `omp stream [--title <text>]` | Broadcast your local sessions to your public live channel. |
 
-See [Collab & streaming](/docs/collab).
+See [Stream & recordings](/docs/stream).
 
 ### Background processes, shells, and remote hosts
 

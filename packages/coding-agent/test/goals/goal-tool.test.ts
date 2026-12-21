@@ -106,14 +106,13 @@ describe("GoalTool", () => {
 		expect(h.runtime.buildContinuationPrompt()).toBeUndefined();
 	});
 
-	it.each(["plan", "vibe", "precise"] as const)("refuses to create a goal while %s mode is active", async mode => {
+	it.each(["plan", "precise"] as const)("refuses to create a goal while %s mode is active", async mode => {
 		const h = createToolHarness();
 		const tool = new GoalTool({
 			settings: Settings.isolated(),
 			getGoalRuntime: () => h.runtime,
 			getGoalModeState: h.getState,
 			getPlanModeState: () => (mode === "plan" ? { enabled: true, planFilePath: "PLAN.md" } : undefined),
-			getVibeModeState: () => (mode === "vibe" ? { enabled: true } : undefined),
 			getPreciseModeState: () => (mode === "precise" ? { enabled: true } : undefined),
 		} as ToolSession);
 

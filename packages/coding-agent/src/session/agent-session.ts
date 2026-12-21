@@ -174,18 +174,14 @@ import {
 	type NotifyBatch,
 } from "../async";
 import { planParallel } from "../auto-parallel/planner";
-import { classifyAutoPrewalk } from "../auto-prewalk/classifier";
 import { reset as resetCapabilities } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { SessionAccountPoolScope } from "../config/account-pools";
-import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	disabledProviderIds,
 	formatModelStringWithRouting,
-	getModelMatchPreferences,
 	type ResolvedModelRoleValue,
-	resolveCliModel,
 	resolveSessionModelSelector,
 	sessionModelDiscoveryProviders,
 	withUpstreamPinOf,
@@ -296,7 +292,6 @@ import sideChannelReadToolsReminder from "../prompts/system/side-channel-read-to
 import titleCardPrompt from "../prompts/system/title-card.md" with { type: "text" };
 import titleForkPrompt from "../prompts/system/title-fork.md" with { type: "text" };
 import skillfulNoticePrompt from "../prompts/system/skillful-notice.md" with { type: "text" };
-import vibeModeActivePrompt from "../prompts/system/vibe-mode-active.md" with { type: "text" };
 import { obfuscateProviderContext, obfuscateToolArguments } from "../secrets/message-transform";
 import { obfuscateProviderError, obfuscateProviderStream, obfuscateRawSseEvent } from "../secrets/provider-stream";
 import type { SecretObfuscator } from "../secrets/obfuscator";
@@ -382,7 +377,6 @@ import {
 import { generateSessionTitle, nerdGlyphsActive } from "../utils/title-generator";
 import { buildNamedToolChoice, isToolChoiceActive } from "../utils/tool-choice";
 import type { PreciseModeState } from "../precise/state";
-import type { VibeModeState } from "../vibe/state";
 import type { AgentSessionEvent, AgentSessionEventListener, WakeSources } from "./agent-session-events";
 import {
 	type AgentModelChange,
@@ -414,7 +408,6 @@ import type {
 	FreshSessionResult,
 	HandedOffJob,
 	ModelCycleResult,
-	Prewalk,
 	PromptFollowUp,
 	PromptOptions,
 	QueueSnapshot,
@@ -554,15 +547,9 @@ import {
 	SKILL_PROMPT_MESSAGE_TYPE,
 	sanitizeAssistantForReparentedHistory,
 	USER_INTERRUPT_LABEL,
-	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
 import { ModelControls, type ModelControlsHost } from "./model-controls";
-import {
-	isPrewalkPlanNudge,
-	PrewalkCoordinator,
-	type PrewalkCoordinatorHost,
-	type PrewalkRestartResult,
-} from "./prewalk";
+import { PlanYoloCoordinator, type PlanYoloCoordinatorHost } from "./plan-yolo";
 import {
 	formatRefusalReport,
 	PROVIDER_REFUSAL_CUSTOM_TYPE,
@@ -708,7 +695,7 @@ import { StallGuard, stalledWaiters } from "./stalled-waiters";
 import { LoopGuards, type StreamGuardsHost, StreamingEditGuard } from "./stream-guards";
 import { AutoParallelCoordinator } from "./auto-parallel";
 import { LeftoverProcessTracker } from "./leftover-processes";
-import { EAGER_TODO_PRELUDE_MESSAGE_TYPE, TodoTracker, type TodoTrackerHost } from "./todo-tracker";
+import { TodoTracker, type TodoTrackerHost } from "./todo-tracker";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "./ttsr-coordinator";
 
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "../advisor/settings";
@@ -720,10 +707,6 @@ import {
 	cfgDefaultThinkingLevel,
 	cfgExternalThinking,
 	cfgPowerSleepPrevention,
-	cfgPrewalkAutoTarget,
-	cfgPrewalkEnabled,
-	cfgPrewalkFrom,
-	cfgPrewalkInto,
 	cfgProvidersCacheWarming,
 	cfgProvidersCacheRetention,
 	cfgRetryModelFallback,
@@ -885,17 +868,6 @@ export class SessionBusyError extends Error {
 	constructor(action: string) {
 		super(`Cannot ${action} while session maintenance or user work is still running`);
 		this.name = "SessionBusyError";
-	}
-}
-
-/**
- * A local turn was refused because the session is a collab guest's replica
- * ({@link AgentSession.setCollabReplica}): the host runs every turn of it.
- */
-export class CollabReplicaTurnError extends Error {
-	constructor() {
-		super("This session mirrors a collab host: its turns run on the host, not here.");
-		this.name = "CollabReplicaTurnError";
 	}
 }
 
@@ -1358,7 +1330,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #models: ModelControls;
 	readonly #tools: SessionTools;
 	readonly #sessionToolsHost: SessionToolsHost;
-	readonly #prewalk: PrewalkCoordinator;
+	readonly #planYolo: PlanYoloCoordinator;
 
 	readonly #providerBoundary: SessionProviderBoundary;
 	#promptTemplates: PromptTemplate[];
@@ -1477,7 +1449,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** A single model-only notebook reminder queued for the current prompt generation. */
 	#experimentalContextNotesReminder: { prompt: string; generation: number } | undefined;
 	#planModeState: PlanModeState | undefined;
-	#vibeModeState: VibeModeState | undefined;
 	#preciseModeState: PreciseModeState | undefined;
 	#goalModeState: GoalModeState | undefined;
 	#goalRuntime: GoalRuntime;
@@ -1515,8 +1486,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#planDecisionAwaitsUser = false;
 	readonly #todo: TodoTracker;
 	readonly #scheduledPrompts: PromptScheduler;
-	/** Set while a collab guest mirrors this session ({@link setCollabReplica}). */
-	#collabReplica = false;
 	readonly #leftoverProcesses: LeftoverProcessTracker;
 	readonly #autoParallel: AutoParallelCoordinator;
 	readonly #modelMentions: ModelMentionRegistry;
@@ -2697,37 +2666,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#settleInFlight();
 	}
 
-	/**
-	 * Arm prewalk outside the normal startup path so an explicit slash command starts immediately.
-	 */
-	armPrewalk(target: Model, thinkingLevel?: ConfiguredThinkingLevel): boolean {
-		return this.#prewalk.arm(target, thinkingLevel);
-	}
-
-	/** Whether prewalk claims `todo` regardless of `todo.enabled`; read by the tool registry (`ToolSession.prewalkOwnsTodo`). */
-	get prewalkOwnsTodo(): boolean {
-		return this.#prewalk.ownsTodo;
-	}
-
-	/**
-	 * Cancel only this session's pending prewalk without changing the active model or settings, and keep
-	 * `prewalk.auto` from arming again until `/new`.
-	 */
-	disarmPrewalk(): void {
-		this.#prewalk.disarm();
-		this.#prewalk.suppressAuto();
-	}
-
-	/** Restore a planning model and re-arm prewalk without partially applying a rejected restart. */
-	restartPrewalk(
-		source: Model,
-		sourceThinkingLevel: ConfiguredThinkingLevel | undefined,
-		target: Model,
-		targetThinkingLevel: ConfiguredThinkingLevel | undefined,
-	): Promise<PrewalkRestartResult> {
-		return this.#prewalk.restart(source, sourceThinkingLevel, target, targetThinkingLevel);
-	}
-
 	/** Validate the active plan artifact and shape a `propose` result for review-mode hosts. */
 	async preparePlanForReview(title: string): Promise<AgentToolResult<PlanApprovalDetails>> {
 		const state = this.getPlanModeState();
@@ -2853,69 +2791,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 		};
 		this.#irc = new IrcBridge(ircHost);
-		const prewalkHost: PrewalkCoordinatorHost = {
+		const planYoloHost: PlanYoloCoordinatorHost = {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			model: () => this.model,
-			configuredThinkingLevel: () => this.configuredThinkingLevel(),
-			restoreThinkingLevel: level => this.#models.restoreThinkingLevel(level),
-			resolveDefaultPrewalk: () => this.#resolveDefaultPrewalk(),
-			resolveAutoPrewalkTarget: selector => this.#resolveAutoPrewalkTarget(selector),
-			resolveAutoPrewalkPlanner: () => {
-				const selector = cfgPrewalkFrom.get(this.settings);
-				const resolved = this.#resolvePrewalkTarget(selector);
-				return typeof resolved === "string" ? `planning model "${selector}": ${resolved}` : resolved;
-			},
-			prepareAutoPrewalkPlanner: async model => {
-				const name = `${model.provider}/${model.id}`;
-				try {
-					const prepared = await this.#modelRegistry.refreshSelectedModelMetadata(model);
-					if (await this.#modelRegistry.getApiKey(prepared, this.sessionId)) return prepared;
-					return `no credential for planning model ${name}`;
-				} catch (error) {
-					return `planning model ${name}: ${error instanceof Error ? error.message : String(error)}`;
-				}
-			},
-			classifyAutoPrewalk: (request, signal, timeoutMs) =>
-				classifyAutoPrewalk(
-					{ request, history: this.agent.state.messages },
-					{
-						settings: this.settings,
-						registry: this.#modelRegistry,
-						sessionModel: this.model,
-						sessionId: this.sessionId,
-						signal,
-						onUsage: journalJudgmentUsage(this.sessionManager),
-						telemetry: this.agent.telemetry,
-					},
-					timeoutMs,
-				),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
-			setModelTemporary: (model, thinkingLevel, isCurrent, metadataResolved) =>
-				this.#models.setModelTemporary(
-					model,
-					thinkingLevel,
-					{ prewalk: true, metadataResolved },
-					"automatic",
-					isCurrent,
-				),
-			setThinkingLevel: level => this.#models.setThinkingLevel(level),
+			setModelTemporary: (model, thinkingLevel) =>
+				this.#models.setModelTemporary(model, thinkingLevel, undefined, "automatic"),
 			setActiveToolsByName: names => this.setActiveToolsByName(names),
-			// Like a gating setting change, best-effort; an exact host-provided tool list stays as built.
-			reconcileBuiltinTools: async () => {
-				if (this.restrictToolNames) return;
-				try {
-					await this.reconcileBuiltinTools();
-				} catch (error) {
-					this.emitNotice("error", `Prewalk: failed to update the todo tool: ${error}`, "prewalk");
-				}
-			},
 			restoreNonMCPToolPresentation: (nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames, options) =>
 				this.restoreNonMCPToolPresentation(nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames, options),
 			proposeHeadRefresh: () => this.proposeHeadRefresh(),
 			getAllToolNames: () => this.getAllToolNames(),
-			getActiveToolNames: () => this.getActiveToolNames(),
 			getEnabledToolNames: () => this.getEnabledToolNames(),
 			getMountedToolCommandNames: () => this.getMountedToolCommandNames(),
 			hasBuiltInTool: name => this.hasBuiltInTool(name),
@@ -2923,13 +2811,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setPlanModeState: state => this.setPlanModeState(state),
 			getPlanReferencePath: () => this.getPlanReferencePath(),
 			setPlanProposalHandler: handler => this.setPlanProposalHandler(handler),
-			waitForSessionMessagePersistence: message => this.#waitForSessionMessagePersistence(message),
 			localProtocolOptions: () => this.#localProtocolOptions(),
 		};
-		this.#prewalk = new PrewalkCoordinator(prewalkHost, {
-			prewalk: config.prewalk,
+		this.#planYolo = new PlanYoloCoordinator(planYoloHost, {
 			planYolo: config.planYolo,
-			suppressAutoPrewalk: config.suppressAutoPrewalk,
 		});
 		const todoHost: TodoTrackerHost = {
 			agent: this.agent,
@@ -2947,7 +2832,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			planModeEnabled: () => this.#planModeState?.enabled === true,
 			goalBudgetLimited: () =>
 				this.#goalModeState?.enabled === true && this.#goalModeState.goal.status === "budget-limited",
-			prewalkWillHandoff: () => this.#prewalk.willHandoff,
 			consumeLastServedToolChoiceLabel: () => this.#toolChoiceQueue.consumeLastServedLabel(),
 			phasesChanged: () => this.#mirrorTodoPhases(),
 		};
@@ -3011,10 +2895,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptGeneration: () => this.#promptGeneration,
 			reconcileHead: () => this.#tools.reconcileHead(),
 			setModelWithProviderSessionReset: async (model, selection = "explicit") => {
-				// An explicit selection, including same-model reselection, takes ownership when it publishes. The reset
-				// publishes before its first await, so releasing first lets an in-flight prewalk switch see the newer
-				// selection without a window where the new model is live but the handoff still owns the session.
-				if (selection === "explicit") this.#prewalk.releaseHandoff();
 				await this.#setModelWithProviderSessionReset(model);
 				if (selection === "explicit") this.#recovery.notePickedModel();
 			},
@@ -3224,7 +3104,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#applyRewind(rewindReport, messages, context);
 			}
 			this.#loopGuards.recordTurn(messages, context);
-			await this.#prewalk.advanceAtTurnEnd(messages, context);
 			// A tool loop reaches neither a new prompt nor a scheduled continuation, where a fallback's
 			// primary is otherwise restored once its cooldown ends. So check where a tool batch leads into
 			// a new turn: mid-run maintenance below then fits the history to the restored window before
@@ -3423,7 +3302,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#tools = new SessionTools(sessionToolsHost, {
 			autoApprove: config.autoApprove,
 			toolRegistry: config.toolRegistry,
-			createVibeTools: config.createVibeTools,
 			createThinkTool: config.createThinkTool,
 			createVideoReadTool: config.createVideoReadTool,
 			builtInToolNames: config.builtInToolNames,
@@ -4076,58 +3954,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * `disabledProviders`: reads filter at use time; the catalog rebuild re-seeds
 	 * re-enabled providers (implicit local servers, cached discoveries).
-	 * `prewalk.enabled` (top-level sessions): arms the default hand-off or drops a
-	 * pending one, effective from the next turn.
 	 */
 	#watchModelAvailabilitySettings(): void {
 		cfgDisabledProviders.listen(this, () => this.#modelRegistry.reapplyModelPolicies());
-		if (this.#agentKind !== "main") return;
-		cfgPrewalkEnabled.listen(this, enabled => {
-			if (!enabled) {
-				this.#prewalk.disarm();
-				return;
-			}
-			if (this.#prewalk.state) return;
-			const prewalk = this.#resolveDefaultPrewalk();
-			if (prewalk) this.#prewalk.arm(prewalk.target, prewalk.thinkingLevel);
-		});
-	}
-
-	/** Resolves a prewalk target selector like `--prewalk-into`: role aliases, scoped models, match preferences. */
-	#resolvePrewalkTarget(selector: string): Prewalk | string {
-		const scoped = this.scopedModels.map(entry => entry.model);
-		const resolved = resolveCliModel({
-			cliModel: selector,
-			modelRegistry: this.#modelRegistry,
-			availableModels: scoped.length > 0 ? scoped : undefined,
-			settings: this.settings,
-			preferences: getModelMatchPreferences(this.settings),
-		});
-		const target = resolved.model;
-		if (!target) return resolved.error ?? `model "${selector}" not found`;
-		if (cfgOffline.get(this.settings) && target.provider !== this.model?.provider) {
-			return "offline mode restricts automatic prewalk to the active provider";
-		}
-		if (cfgDisabledProviders.get(this.settings).includes(target.provider)) {
-			return `provider "${target.provider}" is disabled`;
-		}
-		if (!this.#modelRegistry.hasConfiguredAuth(target)) return `no API key for ${target.provider}/${target.id}`;
-		return { target, thinkingLevel: resolved.thinkingLevel };
-	}
-
-	/** Resolve the configured startup/new-session handoff using the settings-change selection path. */
-	#resolveDefaultPrewalk(): Prewalk | undefined {
-		const resolved = this.#resolvePrewalkTarget(cfgPrewalkInto.get(this.settings));
-		if (typeof resolved !== "string") return resolved;
-		this.emitNotice("warning", `Prewalk not armed: ${resolved}.`, "prewalk");
-		return undefined;
-	}
-
-	#resolveAutoPrewalkTarget(selector = cfgPrewalkAutoTarget.get(this.settings)): Prewalk | undefined {
-		const resolved = this.#resolvePrewalkTarget(selector);
-		if (typeof resolved !== "string") return resolved;
-		this.emitNotice("warning", `Auto-prewalk not armed: target "${selector}": ${resolved}.`, "prewalk");
-		return undefined;
 	}
 
 	/**
@@ -4380,14 +4209,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Re-anchor mode state to the session a branch or `/new` just minted. Both
-	 * mint a new session id/file, so without this the interactive-mode reconciler
-	 * keeps the previous session's transient mode: a stale vibe owner scope trips
-	 * the guard in `VibeRuntime.#persistModeExit` after a branch (issue #10468),
-	 * and plan/goal mode keeps running in a new session that records no mode
-	 * (issue #14653). Mirrors the reconcile step `switchSession` runs for the same
-	 * reason. Best-effort: a reconcile failure must not roll back an
-	 * otherwise-successful transition.
+	 * Re-anchor interactive mode state to the session a branch or `/new` just
+	 * minted. Both mint a new session id/file, so without this plan/goal mode
+	 * could keep running in a session that records no mode (issue #14653). Mirrors
+	 * the reconcile step `switchSession` runs for the same reason. Best-effort: a
+	 * reconcile failure must not roll back an otherwise-successful transition.
 	 */
 	async #reconcileModeAfterTransition(): Promise<void> {
 		try {
@@ -5262,29 +5088,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#scheduledPrompts;
 	}
 
-	/** Whether a collab guest mirrors this session, so the host runs its turns. */
-	get isCollabReplica(): boolean {
-		return this.#collabReplica;
-	}
-
 	/**
-	 * Mark this session as a collab guest's replica, or release it. While marked, no local
-	 * request is sent: a prompt, side turn, side request, compaction or branch summary throws
-	 * {@link CollabReplicaTurnError}, idle compaction skips, and scheduled prompts wait. Any
-	 * other main-loop request (continue, retry, queued input) is refused in the session's
-	 * stream. The host owns the conversation; a local turn would run the
-	 * host's transcript on this process's credentials and break the host's prompt cache.
-	 */
-	setCollabReplica(replica: boolean): void {
-		this.#collabReplica = replica;
-	}
-
-	/**
-	 * Send a due scheduled prompt as the user's turn, queued behind a running one. A prompt the
-	 * session refuses before taking it goes back to the host like any dropped prompt.
+	 * Send a due scheduled prompt as the user's turn, queued behind a running one. Prompts not
+	 * admitted remain scheduled for a later attempt.
 	 */
 	async #deliverScheduledPrompt(scheduled: ScheduledPrompt): Promise<ScheduledPromptDelivery> {
-		if (this.#isDisposed || this.#collabReplica) return "busy";
+		if (this.#isDisposed) return "busy";
 		if (this.isCompacting) return "busy";
 		const admitted = Promise.withResolvers<void>();
 		let taken = false;
@@ -5887,13 +5696,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		if (message.role === "hookMessage" || message.role === "custom") {
-			// One-run instructions must not return from persisted history: prewalk
-			// nudges are consumed once; plan and Vibe context are rebuilt only while active.
-			if (
-				!isPrewalkPlanNudge(message) &&
-				message.customType !== VIBE_MODE_CONTEXT_MESSAGE_TYPE &&
-				message.customType !== PLAN_MODE_CONTEXT_MESSAGE_TYPE
-			) {
+			// Plan context is rebuilt only while the mode is active.
+			if (message.customType !== PLAN_MODE_CONTEXT_MESSAGE_TYPE) {
 				this.sessionManager.appendCustomMessageEntry(
 					message.customType,
 					message.content,
@@ -7575,8 +7379,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		void this.#emitSessionEvent(end.event).catch(error =>
 			logger.warn("agent_end session event emission failed", { error: String(error) }),
 		);
-		// A subscriber may queue input from `agent_end` itself (a collab guest's steer racing
-		// the settle): nothing polls the queue any more, so it starts the next run.
+		// A subscriber may queue input from `agent_end` itself: nothing polls the queue any
+		// more, so it starts the next run.
 		this.#drainStrandedQueuedMessages();
 		void this.#notifyExtensionsLoopEnd(end.activeMessages);
 	}
@@ -8245,7 +8049,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * A forced head-fold event: every model's head may fold at its next use, and the current one
 	 * re-renders now, even while the cache is warm. For {@link foldHead}, memory clear, mental-model reload,
-	 * compaction, account failover and `security.enabled`; plan/vibe mode changes and mode-switch tool
+	 * compaction, account failover and `security.enabled`; plan mode changes and mode-switch tool
 	 * activations (`setActiveToolsByName`) bump the sequence directly and fold at the next reconcile.
 	 */
 	async forceHeadFold(): Promise<void> {
@@ -9722,21 +9526,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.getAllToolInfos();
 	}
 
-	/** Installs and activates the ephemeral vibe tool set. */
-	activateVibeTools(baseToolNames: string[]): Promise<void> {
-		return this.#tools.activateVibeTools(baseToolNames);
-	}
-
-	/** Uninstalls vibe tools and activates the replacement set. */
-	deactivateVibeTools(nextToolNames: string[]): Promise<void> {
-		return this.#tools.deactivateVibeTools(nextToolNames);
-	}
-
-	/** Removes vibe tools without restoring a source-session snapshot. */
-	removeVibeToolsPreservingActive(): Promise<void> {
-		return this.#tools.removeVibeToolsPreservingActive();
-	}
-
 	#resolveActiveEditMode(): EditModeSetting {
 		return this.#tools.resolveActiveEditMode();
 	}
@@ -9802,7 +9591,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Selects enabled tools, ignoring names absent from the registry. `modeSwitch` marks a mode change
 	 * (goal mode, the `/guided-goal` interview) whose tools the next request must declare: like entering
-	 * plan or vibe mode it is a forced event, so the head folds even while the prompt cache is warm.
+	 * plan mode it is a forced event, so the head folds even while the prompt cache is warm.
 	 */
 	setActiveToolsByName(toolNames: string[], options?: { modeSwitch?: boolean }): Promise<void> {
 		if (options?.modeSwitch) this.#forceHeadEvent();
@@ -10061,7 +9850,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Compact the active session history. */
 	compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
-		if (this.#collabReplica) return Promise.reject(new CollabReplicaTurnError());
 		if (this.#projectMoveInput)
 			return this.#projectMoveInput.promise.then(() => this.compact(customInstructions, options));
 		return this.#inLogContext(() => this.#maintenance.compact(customInstructions, options));
@@ -10118,7 +9906,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// pass like the todo reminder and session_stop hook — defer it until nothing can
 		// resume the session, so the resumed turn keeps its context (the threshold path
 		// compacts if still needed).
-		if (this.#projectMoveInput || this.#runActive || this.#wakeSources() || this.#collabReplica) return;
+		if (this.#projectMoveInput || this.#runActive || this.#wakeSources()) return;
 		// The compaction request reads the warm prefix itself and then rewrites
 		// history; a warm replay racing a slow summary would be paid for nothing.
 		// A streaming session owns a live run whose warming must survive.
@@ -10502,14 +10290,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#planModeState;
 	}
 
-	/** Prewalk state, if armed and active */
-	getPrewalkState(): Prewalk | undefined {
-		return this.#prewalk.state;
-	}
-
 	/** Whether the session was started with `--plan-yolo`, which plans and approves on its own. */
 	get planYoloConfigured(): boolean {
-		return this.#prewalk.planYoloConfigured;
+		return this.#planYolo.planYoloConfigured;
 	}
 
 	/** Lets a plan-mode turn end without `ask` or `propose` until the user's next turn, e.g. after a refused plan. */
@@ -10546,17 +10329,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	setGoalModeState(state: GoalModeState | undefined): void {
 		this.#goalModeState = state;
-	}
-
-	getVibeModeState(): VibeModeState | undefined {
-		return this.#vibeModeState;
-	}
-
-	setVibeModeState(state: VibeModeState | undefined): void {
-		if ((state?.enabled === true) !== (this.#vibeModeState?.enabled === true)) this.#forceHeadEvent();
-		this.#vibeModeState = state;
-		if (state?.enabled) return;
-		this.#dropModeContext(VIBE_MODE_CONTEXT_MESSAGE_TYPE, "vibe-mode-exit");
 	}
 
 	/** Current `/precise` mode state for this session, when enabled. */
@@ -10596,12 +10368,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!historyChanged) return;
 		this.#advisors.resetAllRuntimes(reason);
 		this.#closeCodexProviderSessionsForHistoryRewrite();
-	}
-
-	#assertVibeSessionTransitionAllowed(action: string): void {
-		if (this.#vibeModeState?.enabled) {
-			throw new Error(`Cannot ${action} while vibe mode is active. Exit vibe mode first.`);
-		}
 	}
 
 	/**
@@ -10763,10 +10529,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#sendModeContextMessage(this.#buildGoalModeMessage(), options);
 	}
 
-	async sendVibeModeContext(options?: { deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" }): Promise<void> {
-		await this.#sendModeContextMessage(this.#buildVibeModeMessage(), options);
-	}
-
 	/** Send a mode's context message with its attribution; nothing when the mode has none to send. */
 	async #sendModeContextMessage(
 		message: CustomMessage | null,
@@ -10919,20 +10681,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			role: "custom",
 			customType: "goal-mode-context",
 			content: document.render(),
-			display: false,
-			attribution: "agent",
-			timestamp: Date.now(),
-		};
-	}
-
-	#buildVibeModeMessage(): CustomMessage | null {
-		if (!this.#vibeModeState?.enabled) return null;
-		return {
-			role: "custom",
-			customType: VIBE_MODE_CONTEXT_MESSAGE_TYPE,
-			content: prompt.render(vibeModeActivePrompt, {
-				todoAvailable: this.getActiveToolNames().includes("todo"),
-			}),
 			display: false,
 			attribution: "agent",
 			timestamp: Date.now(),
@@ -11122,7 +10870,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * rejection.
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
-		if (this.#collabReplica) throw new CollabReplicaTurnError();
 		return this.#admitSubmission(() => this.#prompt(text, options));
 	}
 
@@ -11749,8 +11496,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
 			if (followUps) await this.#preparePromptFollowUps(followUps);
-			// Same barrier/claim protocol as prompt(): skill invocations, collab peer
-			// prompts and the CLI initial message must not start during a blocking compaction.
+			// Same barrier/claim protocol as prompt(): skill invocations and the CLI initial
+			// message must not start during a blocking compaction.
 			const release = await this.#maintenance.waitForMaintenanceCleanup();
 			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
 			if (!release) return await this.#dispatchCustomPrompt(message, options, outcome, followUps);
@@ -12007,10 +11754,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * A queued follow-up starts a new task: leave the previous task's auto handoff, judge this one (auto-prewalk,
-	 * and auto-parallel for a typed prompt) alongside its preparation, and apply both in the synchronous commit so
-	 * their nudges are delivered with the task they belong to. `escalate` settles first, so the preparation runs on
-	 * the planner; a retried preparation of the same message keeps that planner and its decision.
+	 * A queued follow-up starts a new task: prepare it alongside auto-parallel for a typed prompt, then apply the
+	 * result in the synchronous commit so its hint is delivered with the task.
 	 */
 	async #prepareQueuedUserTask(
 		message: AgentMessage,
@@ -12020,25 +11765,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<QueuedMessagePreparation> {
 		const generation = this.#promptGeneration;
 		const laps = new Laps();
-		await this.#prewalk.beginAutoTask(message);
-		laps.lap("beginTaskMs");
-		// Past the cap, the before-model-call gate refuses this task's first request and reports it; judging it, or
-		// moving it to an `escalate` planner, would only spend and switch for a request that is never sent.
+		// Past the cap, the before-model-call gate refuses this task's first request and reports it; splitting it
+		// would only spend for work that is never sent.
 		const capped = this.#costGate.check() !== undefined;
 		const autoParallel = !capped && message.role === "user" ? this.#autoParallel.start(prompt, signal) : undefined;
-		const autoPrewalk = capped
-			? undefined
-			: await this.#prewalk.classifyAuto(
-					prompt,
-					signal,
-					message,
-					() => !signal.aborted && this.#promptGeneration === generation,
-				);
-		laps.lap("prewalkRouteMs");
 		const preparation = await this.#prepareAgentStart(message, prompt, images, generation, signal, "queued");
 		laps.lap("agentStartMs");
-		const decision = await autoPrewalk?.decision;
-		laps.lap("prewalkJudgeMs");
 		const plan = await autoParallel;
 		laps.lap("autoParallelMs");
 		logger.debug("Queued task prepared", laps.record());
@@ -12047,7 +11779,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const additional = preparation.commit();
 				if (additional === undefined) return undefined;
 				const hint = this.#autoParallel.apply(plan);
-				this.#prewalk.applyAuto(decision);
 				return hint ? [...additional, hint] : additional;
 			},
 		};
@@ -12218,26 +11949,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			options?.onPromptAdmitted?.();
 			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
-			// Auto-prewalk: return from the previous task's handoff before the usage preflight checks the model,
-			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
-			// When `escalate` can move the task to its planner, that settles first, so setup runs on the planner.
 			const userTask = this.#isUserTask(message);
-			if (userTask) await this.#prewalk.beginAutoTask(message);
-			// A capped session hands the prompt back rather than start a run whose first request it refuses; refusing
-			// before the judges spares their calls and keeps `escalate` from moving a task that will not run.
+			// A capped session hands the prompt back rather than starting a run whose first request it refuses.
 			const refusal = this.#refuseOverCostCap();
 			if (refusal) return refusal;
 			// Auto-parallel splits typed prompts only; a skill prompt's body is instructions, not a list of tasks.
 			const autoParallel =
 				userTask && message.role === "user" ? this.#autoParallel.start(expandedText, setupAbort.signal) : undefined;
-			const autoPrewalk = userTask
-				? await this.#prewalk.classifyAuto(
-						expandedText,
-						setupAbort.signal,
-						message,
-						() => this.#promptGeneration === generation,
-					)
-				: undefined;
 			if (!(await logger.time("prompt:usagePreflight", () => this.#runUsageAwarePreflightForNextModelCall())))
 				return false;
 			// Flush any pending bash messages before the new prompt
@@ -12285,7 +12003,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#maintenance.checkCompaction(lastAssistant, false, false);
 			}
 
-			await this.#prewalk.armPlanYoloIfNeeded();
+			await this.#planYolo.armIfNeeded();
 
 			// Build messages array (session context, eager todo prelude, then active prompt message)
 			const messages: AgentMessage[] = [];
@@ -12300,10 +12018,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const goalModeMessage = this.#buildGoalModeMessage();
 			if (goalModeMessage) {
 				messages.push(goalModeMessage);
-			}
-			const vibeModeMessage = this.#buildVibeModeMessage();
-			if (vibeModeMessage) {
-				messages.push(vibeModeMessage);
 			}
 			// Pending tool-roster and tool command deltas accompany the next user-authored
 			// prompt (or the run's next step boundary, see `takeStepNotices`), never an
@@ -12417,22 +12131,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				const hint = this.#autoParallel.apply(plan);
 				if (hint) messages.push(hint);
-			}
-			if (autoPrewalk) {
-				const decision = await autoPrewalk.decision;
-				if (this.#promptGeneration !== generation) {
-					return false;
-				}
-				// Synchronous from here to dispatch, so the arm travels with this task.
-				if (this.#prewalk.applyAuto(decision)) {
-					// The first-turn eager todo reminder was built before this task armed. Like a configured
-					// prewalk (#10510), the plan nudge owns todo creation, so the reminder would contradict it.
-					this.#toolChoiceQueue.removeByLabel("eager-todo");
-					const eager = messages.findIndex(
-						candidate => candidate.role === "custom" && candidate.customType === EAGER_TODO_PRELUDE_MESSAGE_TYPE,
-					);
-					if (eager >= 0) messages.splice(eager, 1);
-				}
 			}
 			// Consume the mount notice only when its previewed revision still holds.
 			// A mount delta or catalog rebuild during the await invalidates it: any
@@ -13069,7 +12767,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? this.#takeQueuedSessionAgentNotice(input.model, mode)
 				: undefined;
 		const prependMessages = options?.prependMessages ?? (notice ? [notice] : []);
-		// A queued user message (RPC/SDK/collab steer or follow-up, or a typed message
+		// A queued user message (RPC/SDK steer or follow-up, or a typed message
 		// while streaming) is a deliberate resume; re-enable advisor auto-resume that
 		// a user interrupt suppressed. An aside is non-interrupting by design — it must
 		// not re-enable auto-resume a user interrupt deliberately suppressed, so it stays
@@ -14271,9 +13969,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const promoted = followUp.slice(this.#queuedUserGroupStart(followUp, index), index + 1);
 		const message = promoted[promoted.length - 1];
-		// Plain user turns opt into model-side emphasis. Collab prompts are already
-		// recognized by customType in wrapSteeringForModel; other custom types keep
-		// their existing rendering semantics. Queue membership controls interruption.
+		// Plain user turns opt into model-side emphasis. Other custom types keep their
+		// existing rendering semantics. Queue membership controls interruption.
 		if (message.role === "user") message.steering = true;
 		// One agent-core mutation edits the follow-up queue and appends to steering, so a
 		// live steering claim is left alone, queue listeners (and `queue_update`) see a
@@ -15350,7 +15047,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.newSession(options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
-		this.#assertVibeSessionTransitionAllowed("start a new session");
 		if (options?.sessionId !== undefined) {
 			await this.sessionManager.assertSessionIdAvailable(options.sessionId, options.sessionDir);
 		}
@@ -15423,7 +15119,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#freshProviderSessionId = undefined;
 			this.#releaseInheritedProviderPromptCacheKey();
 			this.#syncAgentSessionId();
-			await this.#prewalk.resetForNewSession(this.#agentKind === "main" && cfgPrewalkEnabled.get(this.settings));
 			// Re-apply the configured selector so the new session does not inherit
 			// the previous session's auto-classified effort: auto stays auto but
 			// restarts at the provisional level; a pinned level re-resolves to itself.
@@ -15431,8 +15126,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The new transcript has no head of its own yet: its first request folds one.
 			this.#restartHeads();
 			this.#memory.rekeyForCurrentSessionId();
-			// Best-effort, as the prewalk reset above: the new session is committed, so a memory backend whose
-			// prompt rebuild fails must not stop the rest of its setup. The rebuild below renders the prompt again.
+			// The new session is committed, so a memory backend whose prompt rebuild fails must not stop the rest
+			// of its setup. The rebuild below renders the prompt again.
 			try {
 				await this.#memory.resetContextForNewTranscript();
 			} catch (error) {
@@ -15536,7 +15231,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.fork(entryId, options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
-		this.#assertVibeSessionTransitionAllowed("fork the session");
 		const requireIdleFor = entryId !== undefined || options?.requireIdle ? "fork the session" : undefined;
 		if (entryId !== undefined) {
 			const target = this.sessionManager.getEntry(entryId);
@@ -15840,9 +15534,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#scheduleRunCheck();
 	}
 
-	/** Move the active session and artifacts after enforcing mode transition invariants. */
+	/** Move the active session and artifacts. */
 	async moveSession(newCwd: string, targetSessionDir?: string): Promise<void> {
-		this.#assertVibeSessionTransitionAllowed("move the session");
 		await this.sessionManager.moveTo(newCwd, targetSessionDir);
 	}
 
@@ -15934,17 +15627,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Selects the session thinking level and optionally persists it as the default. */
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): void {
-		this.#prewalk.releaseHandoff();
 		this.#models.setThinkingLevel(level, persist);
 	}
 
 	/** Advances through the thinking selectors supported by the active model. */
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined {
-		// Ownership transfers only when a level is selected; the level is applied synchronously, before any
-		// in-flight prewalk switch can resume and read the epoch.
-		const level = this.#models.cycleThinkingLevel();
-		if (level !== undefined) this.#prewalk.releaseHandoff();
-		return level;
+		return this.#models.cycleThinkingLevel();
 	}
 
 	/** Lists all selectable effort selectors for the active model. */
@@ -16594,8 +16282,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		this.agent.setModel(model);
-		// Model mutations driven through ModelControls (explicit /model, prewalk
-		// hand-offs, retry-fallback, model cycling) funnel through this method,
+		// Model mutations driven through ModelControls (explicit /model,
+		// retry-fallback, model cycling) funnel through this method,
 		// so this is the single point that notifies subscribers (ACP config
 		// sync, RPC, TUI status line) — callers that bypass ModelControls never
 		// need to remember to notify separately. `switchSession`'s rollback
@@ -16930,7 +16618,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Execute Python code in the shared kernel.
-	 * Uses the same kernel session as eval's Python backend, allowing collaborative editing.
+	 * Uses the same kernel session as eval's Python backend, so variables persist across Python cells.
 	 * @param code The Python code to execute
 	 * @param onChunk Optional streaming callback for output
 	 * @param options.excludeFromContext If true, execution won't be sent to LLM ($$ prefix)
@@ -17198,7 +16886,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * {@link prepareConversationRequest}; release the side session with {@link releaseSideSession}.
 	 */
 	sideRequestOptions(model: Model, sessionId: string, request?: SimpleStreamOptions): SimpleStreamOptions {
-		if (this.#collabReplica) throw new CollabReplicaTurnError();
 		const parentSessionId = this.sessionId;
 		return this.prepareSimpleStreamOptions(
 			{
@@ -17290,7 +16977,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
-		if (this.#collabReplica) throw new CollabReplicaTurnError();
 		using _writer = this.#independentMoveWriter.enter();
 		const model = this.model;
 		if (!model) {
@@ -17688,15 +17374,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		sessionPath: string,
 		options?: {
 			onCwdChange?: (newCwd: string, previousCwd: string) => Promise<boolean>;
-			/** Collab snapshot adoption keeps the guest's process cwd and marks the replica runtime-only. */
-			preserveLocalCwd?: boolean;
 			/**
 			 * Use this model instead of the target's saved one, like an explicit
 			 * `--model` at startup, and record it in the session when it differs.
 			 */
 			model?: Model;
-			/** Keep the current model without restoring the target's (collab replicas mirror the host's model). */
-			keepModel?: boolean;
 			/**
 			 * Receives the model fallback warning after the switch commits, instead of a
 			 * `notice` event; for hosts that re-render the transcript after switching.
@@ -17827,21 +17509,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;
-			if (options?.preserveLocalCwd) {
-				this.sessionManager.setCwdWithoutRelocation(previousSessionState.cwd);
-			} else {
-				// Compared through the filesystem: a symlink spelling of the same directory is no move (#23311).
-				const previousCwd = normalizePathForComparison(previousSessionState.cwd);
-				if (!options?.onCwdChange && normalizePathForComparison(recordedCwd) !== previousCwd) {
+			// Compared through the filesystem: a symlink spelling of the same directory is no move (#23311).
+			const previousCwd = normalizePathForComparison(previousSessionState.cwd);
+			if (!options?.onCwdChange && normalizePathForComparison(recordedCwd) !== previousCwd) {
+				throw SESSION_CWD_CHANGE_REJECTED;
+			}
+			if (options?.onCwdChange && normalizePathForComparison(newCwd) !== previousCwd) {
+				cwdChangeTarget = newCwd;
+				if (!(await options.onCwdChange(newCwd, previousSessionState.cwd))) {
 					throw SESSION_CWD_CHANGE_REJECTED;
-				}
-				if (options?.onCwdChange) {
-					if (normalizePathForComparison(newCwd) !== previousCwd) {
-						cwdChangeTarget = newCwd;
-						if (!(await options.onCwdChange(newCwd, previousSessionState.cwd))) {
-							throw SESSION_CWD_CHANGE_REJECTED;
-						}
-					}
 				}
 			}
 			if (switchingToDifferentSession) {
@@ -17868,7 +17544,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 			let targetModel = explicitModel;
 			let modelFallbackWarning: string | undefined;
-			if (!targetModel && !options?.keepModel && targetModelStrings.length > 0) {
+			if (!targetModel && targetModelStrings.length > 0) {
 				targetModel = await this.#resolveSessionModel(targetModelStrings);
 				if (!targetModel && switchingToDifferentSession) {
 					// Like startup resume: never hand the transcript to a model the
@@ -18200,7 +17876,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Move the live session onto a new session file holding the conversation before a user
-	 * request (a prompt, or a user-invoked skill/collab prompt); the current file stays on disk
+	 * request (a prompt, or a user-invoked skill prompt); the current file stays on disk
 	 * unchanged. Emits before_branch/branch session events to hooks. The new file carries the
 	 * artifact spills too, since kept tool results may cite `local://N.log`.
 	 *
@@ -18530,7 +18206,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * stays in the file as a branch. The one move behind every interactive rewind: Esc Esc,
 	 * `/branch` (`/rewind`), `/tree`, and a turn's Edit and Retry.
 	 *
-	 * A user request (prompt, user-invoked skill/collab prompt) rewinds past itself: the leaf
+	 * A user request (prompt, user-invoked skill prompt) rewinds past itself: the leaf
 	 * moves to its parent and its draft comes back as `editorText`/`editorImages`. Any other
 	 * entry is kept, extended through its tool-call batch's recorded results
 	 * ({@link #resolveCutLeaf}).
@@ -18578,8 +18254,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			requireIdle?: boolean;
 		} = {},
 	): Promise<NavigateTreeResult> {
-		// A branch summary is a request on the host's transcript; moving the replica's leaf alone sends none.
-		if (options.summarize && this.#collabReplica) throw new CollabReplicaTurnError();
 		const queued = this.#enterSessionTransition(() => this.navigateTree(targetId, options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
@@ -18785,7 +18459,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let isAskReanswerCompletion = false;
 
 		if (draft) {
-			// User request (plain prompt, or a user-invoked skill/collab prompt): leaf = parent
+			// User request (plain prompt, or a user-invoked skill prompt): leaf = parent
 			// before its first prelude (null if root), draft goes back to the editor with its images.
 			newLeafId = draft.parentId;
 			editorText = draft.text;

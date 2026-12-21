@@ -80,7 +80,6 @@ import {
 	type CustomEntry,
 	type CustomMessageEntry,
 	EPHEMERAL_MODEL_CHANGE_ROLE,
-	PREWALK_MODEL_CHANGE_ROLE,
 	TEMPORARY_MODEL_CHANGE_ROLE,
 	type FileEntry,
 	type LabelEntry,
@@ -641,8 +640,7 @@ function sameTreePosition(a: SessionTreePosition | undefined, b: SessionTreePosi
 
 /**
  * The most recent model role on `branch`, or undefined when no model change
- * was recorded. `skipEphemeral` passes over temporary switches (retry fallback
- * hops, prewalk, context promotion), returning the role last assigned.
+ * was recorded. `skipEphemeral` passes over retry fallback hops.
  */
 export function lastModelChangeRole(
 	branch: readonly SessionEntry[],
@@ -652,9 +650,7 @@ export function lastModelChangeRole(
 		const entry = branch[index];
 		if (entry.type !== "model_change") continue;
 		const role = entry.role ?? "default";
-		if (options?.skipEphemeral && (role === EPHEMERAL_MODEL_CHANGE_ROLE || role === PREWALK_MODEL_CHANGE_ROLE)) {
-			continue;
-		}
+		if (options?.skipEphemeral && role === EPHEMERAL_MODEL_CHANGE_ROLE) continue;
 		return role;
 	}
 	return undefined;
@@ -1117,7 +1113,7 @@ interface AtomicEntryBatch {
 	appendOnly: boolean;
 	collecting: boolean;
 	entryIds: Set<string>;
-	deferredNotifications: SessionEntry[];
+	entries: SessionEntry[];
 	preBatchLeafId: string | null;
 	externalLeafChanged: boolean;
 	externalLeafId: string | null;
@@ -1367,12 +1363,6 @@ export class SessionManager {
 	 */
 	#draftOnlySessionCleanupArmed = false;
 
-	/**
-	 * Collab replication tap: invoked for every appended entry with the
-	 * in-memory (pre-blob-externalization) entry, so inline images survive.
-	 */
-	onEntryAppended?: (entry: SessionEntry) => void;
-
 	#turnBudgetTotal: number | null = null;
 	#turnBudgetHard = false;
 	#turnOutputBaseline = 0;
@@ -1399,8 +1389,6 @@ export class SessionManager {
 	#diskFailureLogged = false;
 	/** FIFO reservation for atomic batches and authoritative recovery. */
 	#atomicPersistenceTail: Promise<void> = Promise.resolve();
-	/** Observer notifications withheld until their entries are proven durable. */
-	#pendingDurabilityNotifications: SessionEntry[] = [];
 	/** Bumped on every sync rewrite / chain reset so stale queued tasks become no-ops. */
 	#diskEpoch = 0;
 	/**
@@ -1949,17 +1937,6 @@ export class SessionManager {
 			this.#notifyPersistenceErrorObservers(error);
 		}
 		return error;
-	}
-
-	#notifyDurableEntries(entries: readonly SessionEntry[] = []): void {
-		const notifications = [...this.#pendingDurabilityNotifications, ...entries];
-		this.#pendingDurabilityNotifications = [];
-		const seen = new Set<string>();
-		for (const entry of notifications) {
-			if (seen.has(entry.id)) continue;
-			seen.add(entry.id);
-			this.#notifyEntryAppended(entry);
-		}
 	}
 
 	async #authoritativelyRewriteCurrentStateLocked(operationError: Error): Promise<void> {
@@ -2699,17 +2676,6 @@ export class SessionManager {
 		);
 	}
 
-	#notifyEntryAppended(entry: SessionEntry): void {
-		const callback = this.onEntryAppended;
-		if (callback) {
-			try {
-				callback(entry);
-			} catch (err) {
-				logger.warn("collab entry hook failed", { error: String(err) });
-			}
-		}
-	}
-
 	/** `origin`: where an automatic fork that kept nothing branches off (see {@link resolveBranchOrigin}). */
 	#resetToNewSession(
 		options?: NewSessionOptions,
@@ -2835,8 +2801,7 @@ export class SessionManager {
 			batch.externalLeafId = sessionEntryLeafId(entry);
 		}
 		this.#appendToSessionFile(entry);
-		if (batch) batch.deferredNotifications.push(entry);
-		else this.#notifyEntryAppended(entry);
+		if (batch) batch.entries.push(entry);
 	}
 
 	#rollbackAtomicEntryBatch(batch: AtomicEntryBatch): void {
@@ -3828,7 +3793,6 @@ export class SessionManager {
 		} catch (error) {
 			const operationError = toError(error);
 			await this.#authoritativelyRewriteCurrentStateLocked(operationError);
-			this.#notifyDurableEntries();
 			throw error;
 		}
 
@@ -3839,7 +3803,7 @@ export class SessionManager {
 			appendOnly: options?.appendOnly === true,
 			collecting: true,
 			entryIds: new Set(),
-			deferredNotifications: [],
+			entries: [],
 			preBatchLeafId: this.#index.leafId(),
 			externalLeafChanged: false,
 			externalLeafId: null,
@@ -3858,14 +3822,13 @@ export class SessionManager {
 				throw new Error("Atomic session batch was superseded before commit.");
 			}
 			this.#atomicEntryBatch = undefined;
-			this.#notifyDurableEntries(batch.deferredNotifications);
 			return result;
 		} catch (error) {
 			batch.collecting = false;
 			const operationError = toError(error);
 			const uncertain = batch.appendOnly && file === this.#sessionFile && appendStart !== null;
 			batch.appendOnly = false;
-			const submitted = uncertain ? batch.deferredNotifications.slice() : undefined;
+			const submitted = uncertain ? batch.entries.slice() : undefined;
 			this.#rollbackAtomicEntryBatch(batch);
 			try {
 				// An append can land before its acknowledgement fails. If the extra bytes belong
@@ -3884,17 +3847,13 @@ export class SessionManager {
 				}
 				await this.#authoritativelyRewriteCurrentStateLocked(operationError);
 			} catch (repairError) {
-				const retainedNotifications = batch.deferredNotifications.filter(entry => !batch.entryIds.has(entry.id));
-				this.#pendingDurabilityNotifications.push(...retainedNotifications);
 				this.#atomicEntryBatch = undefined;
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
 				if (repairError instanceof SessionPersistenceIndeterminateError) throw repairError;
 				throw this.#latchIndeterminate(operationError, [toError(repairError)]);
 			}
-			const retainedNotifications = batch.deferredNotifications.filter(entry => !batch.entryIds.has(entry.id));
 			this.#atomicEntryBatch = undefined;
-			this.#notifyDurableEntries(retainedNotifications);
 			throw error;
 		}
 	}
@@ -3911,7 +3870,6 @@ export class SessionManager {
 			const operationError =
 				this.#diskFailure ?? new Error("Authoritative session persistence recovery was requested.");
 			await this.#authoritativelyRewriteCurrentStateLocked(operationError);
-			this.#notifyDurableEntries();
 		});
 	}
 
@@ -4580,7 +4538,6 @@ export class SessionManager {
 		if (trigger) entry.trigger = trigger;
 		this.#entries.push(entry);
 		this.#index.insert(entry);
-		this.#notifyEntryAppended(entry);
 		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });
 		// Keep the recent-sessions title index current so welcome-screen lookups
 		// never have to content-scan this session's file. Another client's session
@@ -4683,22 +4640,9 @@ export class SessionManager {
 		recordPredictionAcceptance(offerId);
 	}
 
-	/**
-	 * Append a foreign (host-authored) entry verbatim, preserving its
-	 * `id`/`parentId`. Used by collab guests to mirror the host session.
-	 */
+	/** Append a foreign entry verbatim, preserving its `id`/`parentId`. */
 	ingestReplicatedEntry(entry: SessionEntry): void {
 		this.#recordEntry(entry);
-	}
-
-	/**
-	 * The live header and entries, for collab replication. Nothing is copied:
-	 * the host mutates entries in place on rewrite paths, so callers must not
-	 * mutate what this returns and must serialize it synchronously, before any
-	 * such rewrite can run.
-	 */
-	snapshotForReplication(): { header: SessionHeader; entries: readonly SessionEntry[] } {
-		return { header: this.#header, entries: this.#entries };
 	}
 
 	/**
@@ -5115,7 +5059,7 @@ export class SessionManager {
 	/**
 	 * The most recent model role on the current branch, or undefined when no
 	 * model change has been recorded. `skipEphemeral` passes over temporary
-	 * switches (retry fallback hops, prewalk, context promotion), returning the
+	 * switches (retry fallback hops, context promotion), returning the
 	 * role the session was last assigned.
 	 */
 	getLastModelChangeRole(options?: { skipEphemeral?: boolean }): string | undefined {
@@ -5124,7 +5068,7 @@ export class SessionManager {
 
 	/**
 	 * The newest model change on the current branch when it selected a model for
-	 * this session only (`temporary`, or a prewalk handoff); undefined when the
+	 * this session only (`temporary`); undefined when the
 	 * newest change assigned a role, was a retry fallback hop, or none was recorded.
 	 */
 	getSessionLocalModelChange(): ModelChangeEntry | undefined {
@@ -5132,9 +5076,7 @@ export class SessionManager {
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index];
 			if (entry.type !== "model_change") continue;
-			return entry.role === TEMPORARY_MODEL_CHANGE_ROLE || entry.role === PREWALK_MODEL_CHANGE_ROLE
-				? entry
-				: undefined;
+			return entry.role === TEMPORARY_MODEL_CHANGE_ROLE ? entry : undefined;
 		}
 		return undefined;
 	}
@@ -5366,8 +5308,7 @@ export class SessionManager {
 			this.#index.rebuild(this.#entries);
 			if (entry.type === "message" && entry.message.role === "assistant") {
 				const { api, provider, model, usage, stopReason, errorMessage } = entry.message;
-				// Off-branch like late usage: totals count every entry, and the kept
-				// chain stays made of entries collab guests replicate.
+				// Off-branch like late usage: totals count every entry.
 				this.#recordEntry({
 					type: "model_usage",
 					id: generateId(this.#index),

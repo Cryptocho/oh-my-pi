@@ -14,7 +14,6 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import {
 	EPHEMERAL_MODEL_CHANGE_ROLE,
-	PREWALK_MODEL_CHANGE_ROLE,
 	TEMPORARY_MODEL_CHANGE_ROLE,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -363,7 +362,6 @@ describe("AgentSession model persistence", () => {
 		const [cerebras, sambanova] = [`${GLM}@cerebras`, `${GLM}@sambanova`];
 		it.each([
 			[TEMPORARY_MODEL_CHANGE_ROLE, cerebras, sambanova, sambanova],
-			[PREWALK_MODEL_CHANGE_ROLE, cerebras, sambanova, sambanova],
 			// An ephemeral (fallback) model is never restored; the session's default is.
 			[EPHEMERAL_MODEL_CHANGE_ROLE, cerebras, sambanova, cerebras],
 			[TEMPORARY_MODEL_CHANGE_ROLE, GLM, GLM, GLM],

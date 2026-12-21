@@ -33,9 +33,7 @@ import {
 	isUserWrittenPrompt,
 	liveVoiceScopeChange,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
-	PREWALK_PLAN_MESSAGE_TYPE,
 	REWIND_REPORT_MESSAGE_TYPE,
-	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
 import { projectShakeBranch, SHAKE_DELTA_TYPE } from "./shake-delta";
@@ -78,7 +76,7 @@ function isRolloverInterjection(entry: SessionEntry): boolean {
 		return entry.message.steering === true && entry.message.attribution !== "agent";
 	}
 	// A user-invoked skill can also be queued as a steer. Unmarked custom
-	// requests (including idle parent IRC and collab) still open a turn.
+	// requests (including idle parent IRC) still open a turn.
 	const message = entry.type === "message" ? entry.message : entry.type === "custom_message" ? entry : undefined;
 	return (
 		message !== undefined && "details" in message && isRecord(message.details) && message.details.steering === true
@@ -675,12 +673,7 @@ export function buildBranchContext(
 			}
 			pushMessage(entry.message);
 		} else if (entry.type === "custom_message") {
-			if (
-				!options?.transcript &&
-				(entry.customType === PREWALK_PLAN_MESSAGE_TYPE ||
-					entry.customType === VIBE_MODE_CONTEXT_MESSAGE_TYPE ||
-					entry.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE)
-			) {
+			if (!options?.transcript && entry.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE) {
 				return;
 			}
 			if (entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE && isIdleCompactionMarkerInfo(entry.details)) {

@@ -2,7 +2,7 @@
  * Session sharing.
  *
  * The session JSON is gzipped and sealed with a fresh AES-256-GCM key
- * (`[12B IV][ciphertext+tag]`, same layout as collab frames), then pushed to
+ * (`[12B IV][ciphertext+tag]`), then pushed to
  * one of two stores, chosen by `share.store`:
  *
  *   1. The share server (default — `POST <serverUrl>` → `{"id":"…"}`), capped

@@ -1,5 +1,5 @@
 /**
- * Pieces the agent-tool looks share (propose, resolve, vibe, todo, yield,
+ * Pieces the agent-tool looks share (propose, resolve, todo, yield,
  * wait, task…): plain text of spans, the inline status mark, the tinted
  * status box and the rows of a body's `text` nodes.
  */

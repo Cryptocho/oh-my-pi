@@ -30,19 +30,13 @@ import type { ProcReadDetails, ProcWriteDetails } from "../tools/details/proc-re
 import type { CfgReadDetails, CfgWriteDetails } from "../tools/details/cfg-render";
 import type { SchemeWriteScope } from "./url-scheme";
 
-/** Render state and prewalk facts a handler write attaches to the `write` tool result. */
+/** Render state a handler write attaches to the `write` tool result. */
 export interface InternalWriteDetails {
 	message?: CoordinationDetails;
 	proc?: ProcWriteDetails;
 	cfg?: CfgWriteDetails;
 	/** Absolute file the write landed in, for the transcript card's file link (conflict://). */
 	resolvedPath?: string;
-	/**
-	 * The write changed no files (process stdin, service mode), so the prewalk gate must not read
-	 * it as implementation work. Unlike {@link SchemeWritePolicy.cancels}, the plan-mode
-	 * gate still applies.
-	 */
-	touchesNoFiles?: true;
 }
 
 /**

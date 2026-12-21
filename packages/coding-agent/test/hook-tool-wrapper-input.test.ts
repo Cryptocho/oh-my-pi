@@ -122,11 +122,11 @@ describe("HookToolWrapper", () => {
 		},
 	);
 
-	it("keeps a flagged empty poll's noop and useless flags when a hook rewrites its content", async () => {
+	it("keeps a generic no-op result's flags when a hook rewrites its content", async () => {
 		const emptyPoll = {
-			name: "vibe_wait",
-			label: "Vibe Wait",
-			description: "Test vibe wait tool",
+			name: "inspect_queue",
+			label: "Inspect Queue",
+			description: "Test queue inspection tool",
 			parameters: Type.Object({}),
 			strict: true,
 			async execute() {

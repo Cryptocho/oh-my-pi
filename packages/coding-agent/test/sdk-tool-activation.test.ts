@@ -37,7 +37,6 @@ import {
 	cfgSpeechgenEnabled,
 	cfgToolsCommands,
 } from "@oh-my-pi/pi-coding-agent/tools/settings";
-import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { resetYieldTurnState } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { logger, removeSyncWithRetries, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
@@ -1012,52 +1011,15 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(session.getActiveToolNames()).not.toContain("write");
 	});
 
-	it("registers vibe tools only during explicit vibe activation and exposes parent Todo bookkeeping", async () => {
-		const session = await open();
-		const previousActive = session.getActiveToolNames();
-		const expectVibeTools = (present: boolean) => {
-			for (const name of VIBE_TOOL_NAMES) expect(session.getToolByName(name) !== undefined).toBe(present);
-		};
-		expectVibeTools(false);
-
-		await session.activateVibeTools(["read", "todo"]);
-		expectVibeTools(true);
-		expect(session.getActiveToolNames()).toEqual(expect.arrayContaining(["todo", ...VIBE_TOOL_NAMES]));
-		const todo = session.getToolByName("todo")!;
-		await todo.execute("vibe-todo-init", { op: "init", list: [{ phase: "Work", items: ["Worker change"] }] });
-		await todo.execute("vibe-todo-done", { op: "done", task: "Worker change" });
-		expect(session.getTodoPhases()).toMatchObject([
-			{ name: "Work", tasks: [{ content: "Worker change", status: "completed" }] },
-		]);
-
-		await session.deactivateVibeTools(previousActive);
-		expectVibeTools(false);
-		expect(session.getActiveToolNames()).toEqual(previousActive);
-	});
-
-	it("keeps MCP refreshes out of the vibe director toolset and applies them on exit", async () => {
-		const session = await open();
-		const previousEnabled = session.getEnabledToolNames();
-		const mcpTool = mcpDef("mcp__vibe_refresh_lookup", "vibe_refresh", "lookup");
-		await session.activateVibeTools(["read"]);
-		const directorTools = session.getEnabledToolNames();
-		await session.refreshMCPTools([mcpTool]);
-		expect(session.getToolByName(mcpTool.name)).toBeDefined();
-		expect(session.getEnabledToolNames()).toEqual(directorTools);
-
-		await session.deactivateVibeTools(previousEnabled);
-		expect(session.getEnabledToolNames()).toEqual(expect.arrayContaining([...previousEnabled, mcpTool.name]));
-	});
-
-	it("rehydrates completed parent Todo work from persisted session history", async () => {
+	it("rehydrates completed Todo work from persisted session history", async () => {
 		const tempDir = makeTempDir();
 		const sessionManager = SessionManager.create(tempDir, tempDir);
 		const session = await open({ sessionManager }, tempDir);
-		await session.activateVibeTools(["read", "todo"]);
-		const todo = session.getToolByName("todo")!;
+		const todo = session.getToolByName("todo");
+		if (!todo) throw new Error("Todo tool was not registered");
 		const calls = [
-			["vibe-todo-init", { op: "init", list: [{ phase: "Worker flow", items: ["Reconcile worker result"] }] }],
-			["vibe-todo-done", { op: "done", task: "Reconcile worker result" }],
+			["todo-init", { op: "init", list: [{ phase: "Worker flow", items: ["Reconcile worker result"] }] }],
+			["todo-done", { op: "done", task: "Reconcile worker result" }],
 		] as const;
 		for (const [toolCallId, args] of calls) {
 			const result = await todo.execute(toolCallId, args);
@@ -1086,30 +1048,6 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const enabled = await open({ settings: Settings.isolated({ "speechgen.enabled": true }) });
 		expect(mountedNames(enabled)).toContain("tts");
 		expect(enabled.getActiveToolNames()).not.toContain("tts");
-	});
-
-	it("adds todo for a prewalk's plan nudge while todo.enabled is off, and /new drops it", async () => {
-		grantAuth("openai");
-		const session = await open({ settings: Settings.isolated({ "todo.enabled": false }) });
-		expect(session.getAllToolNames()).not.toContain("todo");
-		const mock = createMockModel({
-			responses: [{ content: ["looked around"] }, { content: ["planned"] }, { content: ["continuing"] }],
-		});
-		const requestTools: string[][] = [];
-		session.agent.streamFn = (model, context, options) => {
-			requestTools.push((context.tools ?? []).map(tool => tool.name));
-			return mock.stream(model, context, options);
-		};
-		expect(session.armPrewalk(getBundledModel("openai", "gpt-5"))).toBe(true);
-
-		await session.prompt("trace the sync engine, then fix the stale cursor");
-
-		// The task's own request goes out as configured; the plan nudge's request offers the todo list it asks for.
-		expect(requestTools).toHaveLength(3);
-		expect(requestTools[0]).not.toContain("todo");
-		expect(requestTools[1]).toContain("todo");
-		expect(await session.newSession()).toBe(true);
-		expect(session.getAllToolNames()).not.toContain("todo");
 	});
 
 	it("keeps restricted host tool lists isolated from configured custom capabilities", async () => {

@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -19,7 +19,6 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { __resetDirsFromEnvForTests, setAgentDir, setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
-import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
@@ -349,74 +348,4 @@ export async function runTanJob(parent: AgentSession, assignment: string) {
 	await new TanCommandController(interactiveContext(parent)).start(assignment);
 	if (!runJob) throw new Error("Tan did not register its job");
 	await runJob();
-}
-
-export const prewalkPlanner = "mock-model";
-export const prewalkTarget = "mock-handoff";
-export const prewalkThinking = { mode: "effort", efforts: [Effort.Medium, Effort.High] } as const;
-
-function callTool(name: string, arguments_: Record<string, unknown>): MockResponse {
-	return { content: [{ type: "toolCall", name, arguments: arguments_ }] };
-}
-
-export function mockPrewalkModels(registry: ModelRegistry, cwd: string, routeOnly: boolean, mode: "auto" | "explicit") {
-	const requests: Model[] = [];
-	const row = getBundledModel("openrouter", "z-ai/glm-4.7");
-	const planner = Object.assign(
-		createMockModel({
-			id: prewalkPlanner,
-			reasoning: true,
-			handler: context => {
-				const hasTool = (name: string) => context.tools?.some(tool => tool.name === name);
-				if (!hasTool("yield")) return { content: ["label"] };
-				if (!routeOnly) requests.push(planner);
-				const used = (name: string) =>
-					context.messages.some(message => message.role === "toolResult" && message.toolName === name);
-				if (used("write"))
-					return callTool("yield", { type: "result", data: mode === "explicit" ? "not handed off" : "done" });
-				if ((mode === "explicit" || hasTool("todo")) && !used("todo")) {
-					return callTool("todo", { op: "init", list: [{ phase: "Work", items: ["Write the file"] }] });
-				}
-				return callTool("write", { path: path.join(cwd, "out.txt"), content: "done\n" });
-			},
-		}),
-		{ thinking: prewalkThinking },
-	);
-	const target = Object.assign(
-		createMockModel({
-			id: prewalkTarget,
-			reasoning: true,
-			handler: context => {
-				if (!context.tools?.some(tool => tool.name === "yield")) return { content: ["label"] };
-				if (!routeOnly) requests.push(target);
-				return callTool("yield", { type: "result", data: "done" });
-			},
-		}),
-		{ thinking: prewalkThinking },
-	);
-	const available = registry.getAvailable.bind(registry);
-	vi.spyOn(registry, "getAvailable").mockImplementation(kind =>
-		routeOnly
-			? [row, ...available(kind).filter(model => model.provider !== row.provider || model.id !== row.id)]
-			: [planner, target, ...available(kind)],
-	);
-	if (routeOnly) {
-		const create = sdk.createAgentSession;
-		vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
-			const result = await create(options);
-			result.session.agent.streamFn = (model, context, streamOptions) => {
-				if (context.tools?.some(tool => tool.name === "yield")) requests.push(model);
-				const routed = model.compat as { openRouterRouting?: { only?: string[] } } | undefined;
-				const mock = routed?.openRouterRouting?.only?.[0] === "sambanova" ? target : planner;
-				return mock.stream(mock, context, streamOptions);
-			};
-			return result;
-		});
-	}
-	return {
-		requests,
-		targetModel: routeOnly ? row.id : target.id,
-		sourceSelector: routeOnly ? "openrouter/z-ai/glm-4.7@cerebras" : `mock/${planner.id}`,
-		targetSelector: routeOnly ? "openrouter/z-ai/glm-4.7@sambanova" : `mock/${target.id}`,
-	};
 }

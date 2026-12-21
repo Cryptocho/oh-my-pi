@@ -7,7 +7,7 @@ const IV_LENGTH = 12;
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 
-/** Encrypts `text` under `key` with a fresh random IV; shared by the collab host and web client so both seal frames alike. */
+/** Encrypts `text` under `key` with a fresh random IV. */
 export async function sealText(key: CryptoKey, text: string): Promise<Uint8Array> {
 	const iv = new Uint8Array(IV_LENGTH);
 	crypto.getRandomValues(iv);

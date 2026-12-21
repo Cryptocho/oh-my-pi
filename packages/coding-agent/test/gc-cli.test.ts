@@ -24,7 +24,6 @@ import {
 	getHistoryDbPath,
 	getSessionsDir,
 	getTerminalSessionsDir,
-	hashPath,
 	setAgentDir,
 	setProjectDir,
 } from "@oh-my-pi/pi-utils";
@@ -1349,11 +1348,10 @@ describe("runGcCommand stale state", () => {
 		for (const kept of [liveMarker, lazyMarker, liveCrumb, freshCrumb]) expect(await exists(kept)).toBe(true);
 	});
 
-	test("--apply expires reports and collab replicas beyond both the newest-count and age limits", async () => {
+	test("--apply expires reports beyond both the newest-count and age limits", async () => {
 		// A custom agent dir named `agent` owns its parent as config root.
 		const agentDir = path.join(root, "agent");
 		const reportsDir = path.join(root, "reports");
-		const collabDir = path.join(root, "collab");
 		const newestReport = await writeAged(reportsDir, "omp-report-newest.tar.gz", "r", 10);
 		const youngReport = await writeAged(reportsDir, "omp-report-young.tar.gz", "r", 20);
 		const oldReports = [
@@ -1361,43 +1359,12 @@ describe("runGcCommand stale state", () => {
 			await writeAged(reportsDir, "omp-report-older.tar.gz", "r", 50),
 		];
 		const unrelated = await writeAged(reportsDir, "notes.txt", "keep", 100);
-		const liveReplica = await writeAged(collabDir, "room-live.jsonl", "{}\n", 1);
-		const oldReplica = await writeAged(collabDir, "room-old.jsonl", "{}\n", 60);
-		const oldReplicaArtifact = await writeAged(path.join(collabDir, "room-old"), "1.bash.log", "out");
-		const oldReplicaMarker = await writeAged(getCustomSessionFilesDir(agentDir), hashPath(oldReplica), oldReplica);
 
 		const result = await gc({ agentDir, stale: true, staleRetainNewest: 1, staleRetainDays: 30, apply: true });
 
-		expect(result.stale).toMatchObject({ expiredReports: 2, expiredReplicas: 1, deleted: 3, errors: [] });
-		for (const removed of [...oldReports, oldReplica, oldReplicaArtifact, oldReplicaMarker]) {
-			expect(await exists(removed)).toBe(false);
-		}
-		for (const kept of [newestReport, youngReport, unrelated, liveReplica]) expect(await exists(kept)).toBe(true);
-	});
-
-	test("--apply keeps old collab replicas a terminal resumes or a running guest holds open", async () => {
-		const agentDir = path.join(root, "agent");
-		const collabDir = path.join(root, "collab");
-		const resumed = await writeAged(collabDir, "room-resumed.jsonl", "{}\n", 60);
-		// Unique per run: the lease is machine-wide, so a fixed id would contend
-		// with the same test running concurrently elsewhere.
-		const heldId = Bun.randomUUIDv7();
-		const heldHeader = { type: "session", id: heldId, timestamp: new Date().toISOString(), cwd: root };
-		const held = await writeAged(collabDir, "room-held.jsonl", jsonl([heldHeader]), 60);
-		const idle = await writeAged(collabDir, "room-idle.jsonl", "{}\n", 60);
-		// `--continue` in this terminal reopens the replica it last switched to.
-		await writeAged(getTerminalSessionsDir(agentDir), "tty-guest", `${root}\n${resumed}\n`);
-		// A live guest writing its replica holds the session's ownership lease.
-		const result = await withLease(
-			heldId,
-			held,
-			() => gc({ agentDir, stale: true, staleRetainNewest: 0, staleRetainDays: 30, apply: true }),
-			agentDir,
-		);
-
-		expect(result.stale).toMatchObject({ expiredReplicas: 1, deleted: 1, errors: [] });
-		expect(await exists(idle)).toBe(false);
-		for (const kept of [resumed, held]) expect(await exists(kept)).toBe(true);
+		expect(result.stale).toMatchObject({ expiredReports: 2, deleted: 2, errors: [] });
+		for (const removed of oldReports) expect(await exists(removed)).toBe(false);
+		for (const kept of [newestReport, youngReport, unrelated]) expect(await exists(kept)).toBe(true);
 	});
 
 	test("an unqualified run leaves stale state alone unless gc.stale is enabled", async () => {

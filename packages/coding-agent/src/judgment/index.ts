@@ -565,7 +565,7 @@ export interface NativeJudgmentDeps {
 
 /**
  * Answers `request` on the native backend the `judge` role resolves to, for per-turn classifiers
- * (auto-prewalk, auto-parallel) whose thresholds assume calibrated probabilities. Answers are shared
+ * whose thresholds assume calibrated probabilities. Answers are shared
  * across the session tree through {@link sharedJudgmentCache}; usage is labelled `purpose`.
  * @throws when the cached role chain does not lead with a native backend (it can lag {@link hasNativeJudge}
  * after a credential or discovery change), after `timeoutMs`, on abort, or when the provider fails.

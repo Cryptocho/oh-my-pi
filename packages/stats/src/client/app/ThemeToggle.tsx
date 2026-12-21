@@ -29,7 +29,7 @@ export interface ThemeToggleProps extends Omit<
 	iconSize: number;
 }
 
-/** Cycles `store`'s preference system → light → dark; shared by the stats and collab shells. */
+/** Cycles `store`'s preference through system → light → dark. */
 export function ThemeToggle({ store, iconSize, ...buttonProps }: ThemeToggleProps) {
 	const { preference, setPreference } = store.useThemePreference();
 	const Icon = PREFERENCE_ICON[preference];

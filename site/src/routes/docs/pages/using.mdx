@@ -38,7 +38,7 @@ The interactive screen has three regions:
 - **Composer**: The editor where you type your next prompt. Autocomplete menus, attachment chips, queued-message strips, and pickers appear around it.
 - **Status line**: Shows the active model and thinking level, work mode, directory, Git state, context usage, cost, and session name. Narrow terminals shorten or omit segments.
 
-Check the status line first whenever omp behaves unexpectedly—for example, if **Plan**, **Goal**, **Vibe**, or **Loop** is active.
+Check the status line first whenever omp behaves unexpectedly—for example, if **Plan**, **Goal**, or **Loop** is active.
 
 By default (`tui.screen: inline`), settled output scrolls into your terminal's normal scrollback. Switch `tui.screen` to `fullscreen` to pin the composer to the bottom and scroll inside omp with `PageUp`/`PageDown`, `Alt+PageUp`/`Alt+PageDown` (previous/next prompt), `Alt+/` (search), and `Ctrl+Home`/`Ctrl+End`. If you run inside [Tern](/docs/tern), Tern provides its own native scrollback, cards, and panes.
 

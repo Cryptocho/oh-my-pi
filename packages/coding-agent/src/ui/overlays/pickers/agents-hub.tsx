@@ -5,7 +5,7 @@
  *
  * Natively the hub is a `picker` (source scopes, override columns, the
  * agent's prompt as preview; Enter opens a chip strip: enable/disable and the
- * model/prewalk/advisor knobs, each opening its value chips). The pattern
+ * model/advisor knobs, each opening its value chips). The pattern
  * input, the model browser ("pick model…") and the create flow need a body
  * the picker has no slot for: then the hub is a card (`omp.hub.agents`):
  * the scope sidebar beside the body, a rule and the footer.
@@ -61,19 +61,16 @@ export interface HubAgent {
 	source: AgentSource;
 	filePath?: string;
 	model?: string[];
-	prewalk?: boolean | string;
 	advisor?: boolean | string;
 	disabled: boolean;
 	/** `task.agentModelOverrides[name]` as a comma-joined pattern list. */
 	overrideModel?: string;
-	/** `task.agentPrewalk[name]`: "on", "off", or a model pattern. */
-	prewalkOverride?: string;
 	/** `task.agentAdvisor[name]`: "on", "off", or a model pattern. */
 	advisorOverride?: string;
 }
 
 /** The per-agent knob a strip or the model browser edits. */
-export type PropertyKind = "model" | "prewalk" | "advisor";
+export type PropertyKind = "model" | "advisor";
 
 export interface GeneratedAgentSpec {
 	identifier: string;
@@ -88,7 +85,6 @@ export interface AgentsHubDeps {
 	getAvailableModels: () => Model[];
 	effectiveModelPatterns: (agent: HubAgent) => string[];
 	resolvePatterns: (patterns: string[]) => string | undefined;
-	effectivePrewalkPattern: (agent: HubAgent) => string | undefined;
 	effectiveAdvisorPattern: (agent: HubAgent) => string | undefined;
 	/** Persist one agent's enabled state. */
 	setAgentDisabled: (name: string, options: { disabled: boolean }) => void;
@@ -124,7 +120,6 @@ const SOURCES: readonly AgentSource[] = ["project", "user", "bundled"];
 const SOURCE_ICON: Record<AgentSource, string> = { project: "folder", user: "user", bundled: "box" };
 const AGENT_COLUMNS: readonly TspPickerColumn[] = [
 	{ id: "model", head: "Model", format: "text", priority: 4, min: 8 },
-	{ id: "prewalk", head: "Prewalk", format: "text", priority: 2 },
 	{ id: "advisor", head: "Advisor", format: "text", priority: 3 },
 ];
 const SOURCE_COLUMN: TspPickerColumn = { id: "source", head: "Source", format: "dim", priority: 1 };
@@ -376,11 +371,7 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 	// ─── Settings ───────────────────────────────────────────────────────────
 
 	const overrideFor = (agent: HubAgent, property: PropertyKind): string | undefined =>
-		property === "model"
-			? agent.overrideModel
-			: property === "prewalk"
-				? agent.prewalkOverride
-				: agent.advisorOverride;
+		property === "model" ? agent.overrideModel : agent.advisorOverride;
 
 	/** One line on what `property` resolves to now (notices). */
 	const describeProperty = (agent: HubAgent, property: PropertyKind): string => {
@@ -389,17 +380,14 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 			const base = agent.overrideModel ?? (patterns || "session model");
 			return `${agent.name} model: ${base}${resolved ? ` → ${resolved}` : ""}`;
 		}
-		const pattern =
-			property === "prewalk" ? deps.effectivePrewalkPattern(agent) : deps.effectiveAdvisorPattern(agent);
+		const pattern = deps.effectiveAdvisorPattern(agent);
 		return `${agent.name} ${property}: ${pattern ? `on (${pattern})` : "off"}`;
 	};
 
 	/** A property chip's short value. */
 	const propertySummary = (agent: HubAgent, property: PropertyKind): string => {
 		if (property === "model") return agent.overrideModel ?? "auto";
-		return (
-			(property === "prewalk" ? deps.effectivePrewalkPattern(agent) : deps.effectiveAdvisorPattern(agent)) ?? "off"
-		);
+		return deps.effectiveAdvisorPattern(agent) ?? "off";
 	};
 
 	const toggleAgent = (agent: HubAgent): void => {
@@ -411,7 +399,6 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 	const setOverride = (agent: HubAgent, property: PropertyKind, value: string | undefined): void => {
 		const trimmed = value?.trim() || undefined;
 		if (property === "model") agent.overrideModel = trimmed;
-		else if (property === "prewalk") agent.prewalkOverride = trimmed;
 		else agent.advisorOverride = trimmed;
 		deps.setAgentOverride(property, agent.name, trimmed);
 		notice = describeProperty(agent, property);
@@ -426,7 +413,7 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 			agent,
 			chips: [
 				{ label: agent.disabled ? "enable" : "disable", action: { kind: "toggle" } },
-				...(["model", "prewalk", "advisor"] as const).map((property): StripChip => ({
+				...(["model", "advisor"] as const).map((property): StripChip => ({
 					label: property,
 					action: { kind: "property", property },
 				})),
@@ -873,7 +860,6 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 	const pickerItem = (row: ListRow): TspPickerItem => {
 		if (row.kind === "new") return { id: NEW_ROW, label: "New agent…", icon: "plus", tone: "muted" };
 		const agent = row.agent;
-		const prewalk = deps.effectivePrewalkPattern(agent);
 		const advisor = deps.effectiveAdvisorPattern(agent);
 		return {
 			id: rowId(row),
@@ -884,7 +870,6 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 			disabled: agent.disabled ? "Disabled · space to enable" : undefined,
 			facts: {
 				model: agent.overrideModel ? agent.overrideModel : [span("auto", "dim")],
-				prewalk: prewalk ?? [span("off", "dim")],
 				advisor: advisor ?? [span("off", "dim")],
 				source: SOURCE_LABEL[agent.source],
 			},
@@ -978,11 +963,9 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 		const { patterns, resolved } = modelFor(agent);
 		const model = [patterns ? span(patterns, "mono") : span("session model", "dim")];
 		if (resolved) model.push(span(" → ", "dim"), span(resolved, "mono success"));
-		const prewalk = deps.effectivePrewalkPattern(agent);
 		const advisor = deps.effectiveAdvisorPattern(agent);
 		const facts: TspKvProps["items"][number][] = [
 			{ k: "Model", v: model },
-			{ k: "Prewalk", v: [prewalk ? span(prewalk, "mono") : span("off", "dim")] },
 			{ k: "Advisor", v: [advisor ? span(advisor, "mono") : span("off", "dim")] },
 			{ k: "Status", v: [agent.disabled ? span("Disabled", "warning") : span("Enabled", "success")] },
 			{ k: "Source", v: SOURCE_LABEL[agent.source] },
@@ -1024,8 +1007,6 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 			value.push(span(t, s));
 		};
 		if (agent.overrideModel) badge(agent.overrideModel, "warning");
-		const prewalk = deps.effectivePrewalkPattern(agent);
-		if (prewalk) badge(`pre:${prewalk}`, "dim");
 		const advisor = deps.effectiveAdvisorPattern(agent);
 		if (advisor) badge(`adv:${advisor}`, "dim");
 		return (
@@ -1056,7 +1037,6 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 		const { patterns, resolved } = modelFor(agent);
 		const model = [patterns ? span(patterns) : span("(session model)", "dim")];
 		if (resolved) model.push(span(" → ", "dim"), span(resolved, "success"));
-		const prewalk = deps.effectivePrewalkPattern(agent);
 		const advisor = deps.effectiveAdvisorPattern(agent);
 		return (
 			<section key="detail" head={[span(agent.name, "accent strong")]}>
@@ -1064,7 +1044,6 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 				<kv
 					items={[
 						{ k: [span("model", "muted")], v: model },
-						{ k: [span("prewalk", "muted")], v: [prewalk ? span(prewalk, "success") : span("off", "dim")] },
 						{ k: [span("advisor", "muted")], v: [advisor ? span(advisor, "success") : span("off", "dim")] },
 					]}
 					layout="inline"
@@ -1340,7 +1319,6 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 			disabled: agent.disabled,
 			source: SOURCE_LABEL[agent.source].toLowerCase(),
 			override: agent.overrideModel,
-			prewalk: deps.effectivePrewalkPattern(agent),
 			advisor: deps.effectiveAdvisorPattern(agent),
 		};
 	};
@@ -1365,7 +1343,6 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 				description: agent.description,
 				patterns,
 				resolved,
-				prewalk: deps.effectivePrewalkPattern(agent),
 				advisor: deps.effectiveAdvisorPattern(agent),
 				path: agent.filePath ? shortenPath(agent.filePath) : undefined,
 			};

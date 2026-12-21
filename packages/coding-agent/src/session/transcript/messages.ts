@@ -8,7 +8,7 @@ import type {
 	VideoReferenceContent,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { COLLAB_PROMPT_MESSAGE_TYPE, type RichTextPart } from "@oh-my-pi/pi-wire";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import type { BranchSummaryMessage, CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type { OutputMeta } from "../../tools/output-meta-format";
 
@@ -39,11 +39,6 @@ export const BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE = "background-tan-dispatch";
 
 /** `customType` of both rows a finished `/tan` leaves in its owner's session; see {@link TanResultDetails}. */
 export const TAN_RESULT_MESSAGE_TYPE = "tan-result";
-
-export const PREWALK_PLAN_MESSAGE_TYPE = "prewalk-plan";
-
-/** Custom message type for the transient Vibe mode directive. */
-export const VIBE_MODE_CONTEXT_MESSAGE_TYPE = "vibe-mode-context";
 
 /**
  * Custom message type for the transient plan mode rules (read-only working
@@ -401,14 +396,13 @@ export function isUserInvokedSkillPrompt(message: CustomMessage): boolean {
 
 /**
  * True for a custom message that initiates a user-attributed turn: a directly
- * invoked `/skill:` prompt or a writable-collab peer's prompt. Agent redirects,
+ * invoked `/skill:` prompt or a `/btw` injection. Agent redirects,
  * reminders, and auto-continues are not turn starts.
  */
 export function isUserTurnInitiator(message: CustomMessage): boolean {
 	return (
 		isUserInvokedSkillPrompt(message) ||
-		((message.customType === COLLAB_PROMPT_MESSAGE_TYPE || message.customType === BTW_INJECT_MESSAGE_TYPE) &&
-			message.attribution === "user")
+		(message.customType === BTW_INJECT_MESSAGE_TYPE && message.attribution === "user")
 	);
 }
 

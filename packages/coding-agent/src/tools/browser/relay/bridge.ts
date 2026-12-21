@@ -23,7 +23,6 @@
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
-import { type CollabHostSnapshot, listCollabHosts, resolveCollabHostLink } from "../../../collab/registry";
 import { BROWSER_PAGE_PROTOCOL_TIMEOUT_MS } from "../launch";
 import { redactUrlForLog } from "../../../utils/redact-url";
 import { DOWNLOAD_ARM_GRACE_MS, DownloadAttributor, type DownloadOwner } from "./download-attribution";
@@ -35,7 +34,6 @@ import type {
 	OverlayAction,
 	OverlayInput,
 	PanelCall,
-	PanelCollabHost,
 	PanelInstall,
 	PanelPastSession,
 	RelayDownloadItem,
@@ -144,16 +142,8 @@ class CdpConnection {
 	}
 }
 
-/**
- * Local state a side panel's calls read: the collab registry (live omp sessions it can attach to, and their control
- * links), the extension install registry, and the panel's past chats. The bridge reads this machine's unless a test
- * substitutes its own.
- */
+/** Local state a side panel's calls read. The bridge reads this machine's unless a test substitutes its own. */
 export interface RelayBridgePanelSources {
-	/** Live local collab hosts, as {@link listCollabHosts} lists them. */
-	listHosts(): Promise<CollabHostSnapshot[]>;
-	/** A full-control browser link to the collab host with `instanceId`; throws when none can be had. */
-	controlLink(instanceId: string): Promise<string>;
 	/** Registered extension install folders, as {@link readRelayInstalls} reports them. */
 	installs(): Promise<PanelInstall[]>;
 	/** The panel's past chats started in any of `cwds`, as {@link listPanelPastSessions} lists them. */
@@ -162,8 +152,6 @@ export interface RelayBridgePanelSources {
 
 /** This machine's registries. */
 const LOCAL_PANEL_SOURCES: RelayBridgePanelSources = {
-	listHosts: () => listCollabHosts(),
-	controlLink: async instanceId => (await resolveCollabHostLink(instanceId, "control")).url,
 	installs: () => readRelayInstalls(),
 	pastSessions: cwds => listPanelPastSessions(cwds),
 };
@@ -501,23 +489,6 @@ function downloadElsewhereReason(owner: DownloadOwner, tabKey: string): string {
 /** Whether a `Page.frameNavigated` event's `frame` is a child frame: it names a parent. */
 function isChildFrame(frame: unknown): boolean {
 	return typeof frame === "object" && frame !== null && "parentId" in frame && typeof frame.parentId === "string";
-}
-
-/** The side panel's view of a registry host: everything but the relay connection and participant count. */
-function panelCollabHost(host: CollabHostSnapshot): PanelCollabHost {
-	return {
-		instanceId: host.instanceId,
-		generation: host.generation,
-		pid: host.pid,
-		sessionId: host.sessionId,
-		sessionName: host.sessionName,
-		cwd: host.cwd,
-		model: host.model,
-		startedAt: host.startedAt,
-		busy: host.busy,
-		inputRequired: host.inputRequired,
-		access: host.access,
-	};
 }
 
 /** Resolve once `promise` settles or `ms` pass, whichever is first. */
@@ -912,13 +883,8 @@ export class RelayBridge {
 		socket.send(JSON.stringify(reply));
 	}
 
-	async #runCall(call: PanelCall): Promise<PanelCollabHost[] | { url: string } | PanelInstall[] | PanelPastSession[]> {
+	async #runCall(call: PanelCall): Promise<PanelInstall[] | PanelPastSession[]> {
 		switch (call?.op) {
-			case "collabHosts":
-				return (await this.#panelSources.listHosts()).map(panelCollabHost);
-			case "collabLink":
-				if (typeof call.instanceId !== "string") throw new Error("collabLink requires the host's instanceId");
-				return { url: await this.#panelSources.controlLink(call.instanceId) };
 			case "installs":
 				return await this.#panelSources.installs();
 			case "pastSessions":

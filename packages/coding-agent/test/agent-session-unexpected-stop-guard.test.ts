@@ -11,7 +11,6 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as unexpectedStopClassifier from "@oh-my-pi/pi-coding-agent/session/unexpected-stop-classifier";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
-import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 type Mode = "none" | "mechanical" | "smart";
@@ -217,15 +216,8 @@ describe("AgentSession unexpected stop guard", () => {
 
 	it.each<[string, (session: AgentSession) => Promise<unknown>, string, string]>([
 		[
-			"a collab peer's prompt, the operator's latest request",
-			session =>
-				session.promptCustomMessage({
-					customType: COLLAB_PROMPT_MESSAGE_TYPE,
-					content: "Rename the flag to strictMode.",
-					display: true,
-					details: { from: "web" },
-					attribution: "user",
-				}),
+			"a user prompt, the operator's latest request",
+			session => session.prompt("Rename the flag to strictMode."),
 			"Rename the flag to strictMode.",
 			"Compare the two options.",
 		],

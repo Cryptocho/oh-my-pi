@@ -154,7 +154,7 @@ describe("relayExtensionNotice", () => {
 			"open",
 			() => {
 				socket.send(JSON.stringify(hello));
-				socket.send(JSON.stringify({ t: "call", id: 1, call: { op: "collabHosts" } }));
+				socket.send(JSON.stringify({ t: "call", id: 1, call: { op: "installs" } }));
 			},
 			{ once: true },
 		);

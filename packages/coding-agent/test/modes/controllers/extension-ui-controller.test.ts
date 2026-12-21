@@ -658,7 +658,7 @@ describe("ExtensionUiController tool approval", () => {
 	function approving(extra: object = {}, settings?: Settings) {
 		const h = makeHarness(settings);
 		h.steerOnSubmit();
-		const pending = h.controller.showCollabAwareApproval({ ...prompt, ...extra });
+		const pending = h.controller.showApproval({ ...prompt, ...extra });
 		now = 2_000;
 		return { h, pending };
 	}
@@ -766,7 +766,7 @@ describe("ExtensionUiController tool approval", () => {
 		h.composer.insertTextAttachment("discard this attachment");
 		// Composer-slot shortcuts must not intercept edits while a dialog owns that slot.
 		h.composer.addKeyHandler(key => key.id === "backspace");
-		const pending = h.controller.showCollabAwareApproval(prompt);
+		const pending = h.controller.showApproval(prompt);
 		now = 2_000;
 		h.press("left", "backspace"); // Before the space after the chip.
 		expect(h.composer.chips()).toHaveLength(0);
@@ -792,7 +792,7 @@ describe("ExtensionUiController tool approval", () => {
 			isTerminalLocal: () => true,
 		}).setupKeyHandlers();
 		h.steerOnSubmit();
-		const pending = h.controller.showCollabAwareApproval(prompt);
+		const pending = h.controller.showApproval(prompt);
 		now = 2_000;
 		h.term.paste("");
 		h.press("enter");
@@ -807,7 +807,7 @@ describe("ExtensionUiController tool approval", () => {
 		// A steer queued before the prompt appeared does not answer it.
 		h.queueSteer("earlier message");
 		h.steerOnSubmit();
-		const pending = h.controller.showCollabAwareApproval(prompt);
+		const pending = h.controller.showApproval(prompt);
 		expect(h.ctx.composerOwner?.node).toBe(h.ctx.shell.focused()!);
 		expect(h.ctx.composerOwner?.owns()).toBe(true);
 		expect(h.ctx.approvalOwnsComposer).toBe(true);
@@ -828,23 +828,23 @@ describe("ExtensionUiController tool approval", () => {
 	it("one steer denies every approval of its batch, queued or requested later, until it is delivered", async () => {
 		const h = makeHarness();
 		h.steerOnSubmit();
-		const first = h.controller.showCollabAwareApproval(prompt);
-		const second = h.controller.showCollabAwareApproval({ ...prompt, full: "Allow tool: write" });
+		const first = h.controller.showApproval(prompt);
+		const second = h.controller.showApproval({ ...prompt, full: "Allow tool: write" });
 		h.term.type("stop");
 		h.press("enter");
 		expect(await first).toBe("deny");
 		expect(await second).toBe("deny");
 		expect(h.approvalSlot()).toBe(false);
-		expect(await h.controller.showCollabAwareApproval(prompt)).toBe("deny");
+		expect(await h.controller.showApproval(prompt)).toBe("deny");
 		h.agent.clearSteeringQueue();
-		void h.controller.showCollabAwareApproval(prompt);
+		void h.controller.showApproval(prompt);
 		expect(h.approvalSlot()).toBe(true);
 	});
 
 	it("denies when the countdown runs out", async () => {
 		const h = makeHarness();
 		const onTimeout = vi.fn();
-		expect(await h.controller.showCollabAwareApproval(prompt, { timeout: 10, onTimeout })).toBe("deny");
+		expect(await h.controller.showApproval(prompt, { timeout: 10, onTimeout })).toBe("deny");
 		expect(onTimeout).toHaveBeenCalledTimes(1);
 		expect(h.approvalSlot()).toBe(false);
 	});
@@ -1026,7 +1026,7 @@ describe("ExtensionUiController OSC 7501 run status", () => {
 	it("reports a selector that asks for a permission (a cfg:// change) as blocked on permission", async () => {
 		const h = makeHarness();
 		await h.init();
-		const answer = h.controller.showCollabAwareSelector(
+		const answer = h.controller.showHookSelector(
 			"Your agent wants to change tui.theme",
 			["Approve", "Deny"],
 			undefined,

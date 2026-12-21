@@ -1,5 +1,5 @@
 /**
- * The operator typing to an agent (Agent Hub chat, collab chat, RPC `steer_subagent`): one route for every kind of
+ * The operator typing to an agent (Agent Hub chat, RPC `steer_subagent`): one route for every kind of
  * agent. An agent with a bus receiver (one an extension runs elsewhere) gets the text through it; any other agent is
  * revived if parked and prompted as a steer on its own session.
  */

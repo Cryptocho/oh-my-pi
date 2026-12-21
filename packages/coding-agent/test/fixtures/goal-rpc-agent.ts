@@ -85,17 +85,10 @@ const { session } = await createAgentSession({
 	},
 	// Extension commands that change the session (/goaltest-new-session), navigate within it (/goaltest-navigate-here),
 	// end the "slow" script's stalled turn (/goaltest-release) or wait for it (/goaltest-await-stall), hold a run open
-	// on a background job (/goaltest-hold-job, /goaltest-release-job), enter vibe mode, in which a new session is
-	// refused before anything is torn down (/goaltest-vibe), start a turn nobody prompted (/goaltest-wake), or have the
+	// on a background job (/goaltest-hold-job, /goaltest-release-job), start a turn nobody prompted (/goaltest-wake), or have the
 	// next session_switch hook start one (/goaltest-hook-turn, /goaltest-release-hook).
 	extensions: [
 		pi => {
-			pi.registerCommand("goaltest-vibe", {
-				description: "enter vibe mode",
-				handler: async () => {
-					session.setVibeModeState({ enabled: true });
-				},
-			});
 			pi.registerCommand("goaltest-await-stall", {
 				description: "answer once the slow script's first model call is stalled",
 				handler: async () => {

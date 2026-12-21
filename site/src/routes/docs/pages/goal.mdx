@@ -16,7 +16,7 @@ Most tasks fit in one turn or a short back-and-forth. When work requires many it
 | Build an eval for an LLM flow and improve it on held-out test cases | `/ratchet` | The gate reports plateau or done, or you stop it |
 | Optimize code against a repeatable `./autoresearch.sh` benchmark metric | `/autoresearch` | Segment iteration cap (`max_iterations`), `/autoresearch off`, or a turn that logs no new run |
 
-If you only want to send a single prompt later (for example, after a rate-limit reset), use `/schedule` on [Sessions](/docs/sessions). If you want to direct a team of parallel persistent workers, see [Vibe mode](/docs/vibe).
+If you only want to send a single prompt later (for example, after a rate-limit reset), use `/schedule` on [Sessions](/docs/sessions). For independent pieces of work, see [Subagents](/docs/subagents).
 
 ## Goal mode (`/goal` and `/guided-goal`)
 
@@ -70,7 +70,7 @@ When omp verifies every deliverable and finishes, you see **Goal mode completed*
 | `goal.statusInFooter` | `true` | Displays goal token usage next to the goal indicator in the status line. |
 | `goal.continuationModes` | `["interactive"]` | Run modes allowed to auto-continue between turns (`interactive`, `rpc`). |
 
-Goal mode cannot run at the same time as [Plan mode](/docs/plan) or [Vibe mode](/docs/vibe).
+Goal mode cannot run at the same time as [Plan mode](/docs/plan).
 
 ## Repeat prompts with `/loop`
 
@@ -112,7 +112,7 @@ Condition commands run in an isolated shell session so `cd` inside a check canno
 | `loop.mode` | `prompt` | Between iterations: `prompt` continues in the same conversation, `compact` compacts first, `reset` starts a fresh session. |
 | `loop.conditionTimeoutMs` | `30000` | Max milliseconds to wait for `--until`/`--while` before failing the condition (`0` waits indefinitely). |
 
-`/loop` takes precedence over Goal mode auto-continuation if both are active. `loop.mode: reset` cannot be used inside Vibe mode.
+`/loop` takes precedence over Goal mode auto-continuation if both are active.
 
 ## Hill-climb LLM flows with `/ratchet`
 
@@ -167,7 +167,7 @@ Sending any prompt pauses the loop for that turn without turning autoresearch of
 | Goal shows **paused** after `Escape` or reopening omp | Review partial changes, then run `/goal resume`. |
 | Goal shows **budget-limited** | Run `/goal show`, then raise the total cap with `/goal budget <N>` or run `/goal budget off`. |
 | Active goal stopped auto-continuing | Clear any unsent draft or image in the composer, or send a normal message to resume. |
-| Loop is still repeating but its status badge disappeared | Plan, Prewalk, Goal, and Vibe take display priority in the mode segment. Type `/loop` in autocomplete to inspect its state, or run `/loop` to stop it. |
+| Loop is still repeating but its status badge disappeared | Plan and Goal take display priority in the mode segment. Type `/loop` in autocomplete to inspect its state, or run `/loop` to stop it. |
 | `/loop --until` stopped immediately with an error | Exit codes other than `0` and `1` (or timeouts) halt the loop as a broken check. Test the command in your shell first, or raise `loop.conditionTimeoutMs`. |
 | `/ratchet` says required tools are missing | Enable the `eval` and `task` tools for the session, then run `/ratchet` again. |
 | `/autoresearch` refuses to start | Commit or stash uncommitted changes first; autoresearch requires a clean Git worktree to create its `autoresearch/*` branch. |
@@ -176,5 +176,4 @@ Sending any prompt pauses the loop for that turn without turning autoresearch of
 
 - [Plan mode](/docs/plan): review and approve an approach before autonomous implementation.
 - [Using omp](/docs/using): steering, queueing, and interrupting active turns.
-- [Vibe mode](/docs/vibe): direct a team of parallel persistent worker sessions.
 - [Tool approvals](/docs/approvals): control what omp can run on its own while looping.

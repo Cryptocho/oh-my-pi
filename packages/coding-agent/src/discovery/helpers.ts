@@ -271,8 +271,6 @@ export interface ParsedAgentFields {
 	blocking?: boolean;
 	/** `true` = keep the output schema (and with it `yield`) when `task.structured` is off. */
 	structured?: boolean;
-	/** `true` = prewalk into the default target; string = prewalk into that model pattern. */
-	prewalk?: boolean | string;
 	/** `true` = advise with the default advisor-role model; string = advise with that model pattern. */
 	advisor?: boolean | string;
 }
@@ -345,12 +343,6 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 	const structured = parseBoolean(frontmatter.structured);
 	const readSummarize = parseBoolean(frontmatter.readSummarize);
 	const memory = parseBoolean(frontmatter.memory);
-	// prewalk: true → hand off to the default prewalk target; "<pattern>" → custom target.
-	let prewalk: boolean | string | undefined = parseBoolean(frontmatter.prewalk);
-	if (prewalk === undefined && typeof frontmatter.prewalk === "string") {
-		const trimmed = frontmatter.prewalk.trim();
-		if (trimmed) prewalk = trimmed;
-	}
 	// advisor: true → advise with the default advisor-role model; "<pattern>" → custom advisor model.
 	let advisor: boolean | string | undefined = parseBoolean(frontmatter.advisor);
 	if (advisor === undefined && typeof frontmatter.advisor === "string") {
@@ -384,7 +376,6 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		skills,
 		readSummarize,
 		memory,
-		prewalk,
 		advisor,
 	};
 }

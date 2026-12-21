@@ -63,7 +63,7 @@ describe("InteractiveMode command reports", () => {
 		expect(mode.shell.transcript.blocks()).toEqual([streamedReply]);
 	});
 
-	it("natively opens reports as focused sheets like /usage whose long bodies scroll; Esc closes them", async () => {
+	it("natively replaces one report sheet with another scrollable report; Esc closes it", async () => {
 		const { mode, term } = h;
 		goNative();
 		const sheet = () => mode.shell.overlays.top();
@@ -80,7 +80,10 @@ describe("InteractiveMode command reports", () => {
 
 		// A second report replaces the first sheet instead of stacking.
 		const first = sheet();
-		await mode.handleChangelogCommand("full");
+		mode.showCommandReport({
+			title: "Long Report",
+			body: () => jsx("md", { text: Array.from({ length: 80 }, (_, index) => `Row ${index + 1}`).join("\n") }),
+		});
 		expect(first?.closed).toBe(true);
 		expect(mode.shell.overlays.nodes()).toHaveLength(1);
 		// The sheet body is the terminal's scroller; Page Down reaches it as a scroll request.

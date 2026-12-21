@@ -2,7 +2,7 @@ import { expect, it } from "bun:test";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { fromWireEvent, toWireEvent, type WireSessionEvent } from "@oh-my-pi/pi-coding-agent/session/loop-end-wire";
 
-// RPC, JSON print and collab clients parse one flagged `agent_end` per stopped model loop.
+// RPC and JSON print clients parse one flagged `agent_end` per stopped model loop.
 it.each<[AgentSessionEvent, WireSessionEvent]>([
 	[
 		{ type: "agent_pause", messages: [], yielded: true, awaiting: true },

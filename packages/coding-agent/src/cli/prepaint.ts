@@ -34,7 +34,6 @@ const PREPAINT_SAFE_FLAGS: Record<string, true> = {
 	"--offline": true,
 	"--no-lsp": true,
 	"--no-title": true,
-	"--no-prewalk": true,
 	"--no-pty": true,
 };
 

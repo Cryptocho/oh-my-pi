@@ -49,7 +49,6 @@ import type {
 	AgentSessionDisposeOptions,
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
-	Prewalk,
 	PromptOptions,
 	QueueSnapshot,
 	ResolvedRoleModel,
@@ -376,7 +375,6 @@ export interface SessionViewState {
 	serviceTierByFamily: ServiceTierByFamily;
 	fastModeActive: boolean;
 	anthropicSlowModeLabel: string | undefined;
-	prewalk: Prewalk | undefined;
 	goalMode: GoalModeState | undefined;
 	advisorCost: number;
 	advisorUsingSubscription: boolean;

@@ -2655,22 +2655,7 @@ describe("RelayBridge page overlay", () => {
 		expect(ext.messages.filter(msg => msg.t === "input" || (msg.t === "rpc" && msg.op === "overlay"))).toEqual([]);
 	});
 
-	it("answers the side panel's calls on the socket that made them", async () => {
-		const host = {
-			instanceId: "host-1",
-			generation: 2,
-			pid: 4242,
-			sessionId: "session-1",
-			sessionName: "Fix the build",
-			cwd: "/work/pi",
-			model: { provider: "anthropic", id: "claude" },
-			startedAt: 1_700_000_000_000,
-			participants: 3,
-			relayConnected: true,
-			inputRequired: false,
-			busy: true,
-			access: "control" as const,
-		};
+	it("answers independent side-panel install and history calls on the socket that made them", async () => {
 		const installs = [{ dir: "/Users/me/omp-extension", version: "15.0.0", missing: false }];
 		const past = {
 			path: "/s/chat.jsonl",
@@ -2682,36 +2667,19 @@ describe("RelayBridge page overlay", () => {
 		};
 		const bridge = new RelayBridge({
 			panelSources: {
-				listHosts: async () => [host],
-				controlLink: async instanceId => {
-					if (instanceId !== "host-1") throw new Error(`no active Collab host matches ${instanceId}`);
-					return "https://my.omp.sh/#room=abc&token=def";
-				},
 				installs: async () => installs,
 				pastSessions: async cwds => (cwds.includes("~/tmp") ? [past] : []),
 			},
 		});
 		const ext = extension(bridge, [tab({ tabId: 1 })], OVERLAY);
-		const calls = [
-			{ op: "collabHosts" },
-			{ op: "collabLink", instanceId: "host-1" },
-			{ op: "collabLink", instanceId: "gone" },
-			{ op: "installs" },
-			{ op: "pastSessions", cwds: ["~", "~/tmp"] },
-			{ op: "pastSessions" },
-		];
+		const calls = [{ op: "installs" }, { op: "pastSessions", cwds: ["~", "~/tmp"] }, { op: "pastSessions" }];
 		calls.forEach((call, i) => fromExt(bridge, ext, { t: "call", id: i + 1, call }));
 		await flush();
 		const results = ext.messages.flatMap(msg => (msg.t === "callResult" ? [msg] : [])).sort((a, b) => a.id - b.id);
-		// The panel sees neither the participant count nor the relay link.
-		const { participants: _participants, relayConnected: _relayConnected, ...panelHost } = host;
 		expect(results).toEqual([
-			{ t: "callResult", id: 1, ok: true, result: [panelHost] },
-			{ t: "callResult", id: 2, ok: true, result: { url: "https://my.omp.sh/#room=abc&token=def" } },
-			{ t: "callResult", id: 3, ok: false, error: "no active Collab host matches gone" },
-			{ t: "callResult", id: 4, ok: true, result: installs },
-			{ t: "callResult", id: 5, ok: true, result: [past] },
-			{ t: "callResult", id: 6, ok: false, error: "pastSessions requires the cwds to list" },
+			{ t: "callResult", id: 1, ok: true, result: installs },
+			{ t: "callResult", id: 2, ok: true, result: [past] },
+			{ t: "callResult", id: 3, ok: false, error: "pastSessions requires the cwds to list" },
 		]);
 	});
 });

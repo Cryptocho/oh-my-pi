@@ -72,7 +72,6 @@ Only `name` and `description` are required. Keys can be written in kebab-case or
 | `output` | none | A schema for a structured result. Needs `structured: true` or the `task.structured` setting. |
 | `structured` | `false` | `true` makes the agent return a result checked against `output`. |
 | `read-summarize` | inherited | `false` makes the `read` tool return files verbatim instead of structural summaries. |
-| `prewalk` | off | `true` starts on the agent's model and hands off to a cheaper one at the first edit. A string picks the target. See [Prewalk](/docs/prewalk). |
 | `advisor` | off | `true` pairs the agent with the model in the `advisor` role. A string picks the model. See [Advisor](/docs/advisor). |
 
 ## Write the instructions
@@ -131,7 +130,7 @@ modelRoles:
 
 `model` also accepts a concrete model such as `openai/gpt-5-mini`, or a list. omp tries the entries in order and uses the first one that is available.
 
-You can override an agent's model without editing its file. In `/agents`, select the agent and set its model, prewalk, or advisor. These choices are stored in `task.agentModelOverrides`, `task.agentPrewalk`, and `task.agentAdvisor`, and they win over the frontmatter.
+You can override an agent's model without editing its file. In `/agents`, select the agent and set its model or advisor. These choices are stored in `task.agentModelOverrides` and `task.agentAdvisor`, and they win over the frontmatter.
 
 ## Let an agent delegate
 

@@ -26,35 +26,12 @@ export type CommitType =
 	| "hack"
 	| "wip";
 
-/** Keep a Changelog category attached to a generated detail. */
-export type ChangelogCategory =
-	| "Breaking Changes"
-	| "Added"
-	| "Changed"
-	| "Deprecated"
-	| "Removed"
-	| "Fixed"
-	| "Security";
-
-/** Changelog categories in canonical render order. */
-export const CHANGELOG_CATEGORIES: ChangelogCategory[] = [
-	"Breaking Changes",
-	"Added",
-	"Changed",
-	"Deprecated",
-	"Removed",
-	"Fixed",
-	"Security",
-];
-
 /** Arguments accepted by the `omp commit` command. */
 export interface CommitCommandArgs {
 	/** Push after commit */
 	push: boolean;
 	/** Preview without committing */
 	dryRun: boolean;
-	/** Skip changelog updates */
-	noChangelog: boolean;
 	/** Use legacy deterministic pipeline */
 	legacy?: boolean;
 	/** Additional user context for the model */
@@ -73,8 +50,6 @@ export interface NumstatEntry {
 /** One material change identified during commit analysis. */
 export interface ConventionalDetail {
 	text: string;
-	changelogCategory?: ChangelogCategory;
-	userVisible: boolean;
 }
 
 /** Structured classification produced before commit-message formatting. */
@@ -120,22 +95,4 @@ export interface FileHunks {
 	filename: string;
 	isBinary: boolean;
 	hunks: DiffHunk[];
-}
-
-/** Changelog file and the changed files governed by it. */
-export interface ChangelogBoundary {
-	changelogPath: string;
-	files: string[];
-}
-
-/** Parsed line range and entries for an Unreleased changelog section. */
-export interface UnreleasedSection {
-	startLine: number;
-	endLine: number;
-	entries: Record<string, string[]>;
-}
-
-/** Generated changelog entries grouped by category. */
-export interface ChangelogGenerationResult {
-	entries: Record<string, string[]>;
 }

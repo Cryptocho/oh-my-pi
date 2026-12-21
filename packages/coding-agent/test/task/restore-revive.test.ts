@@ -27,7 +27,7 @@ const workspace = useMockWorkspace("omp-restore-revive-", MOCK_API_SOURCE, { job
 const SPAWN_MODEL = "mock-model";
 const BACKGROUND_RESULT = "background job finished";
 const OPERATOR_PROMPT = "operator asks for a status";
-const HANDOFF_MODEL = "mock-handoff";
+const TARGET_MODEL = "mock-temporary";
 
 /** The mock carries no effort ladder; without one every configured effort clamps away. */
 const thinking = { mode: "effort", efforts: [Effort.Medium, Effort.High] } as const;
@@ -37,8 +37,8 @@ const thinking = { mode: "effort", efforts: [Effort.Medium, Effort.High] } as co
  * exit record), restores the session, and returns the answer the parent received with
  * the `read` results and efforts each model saw when the cut-off call ran again, and
  * the id of every job the parent received once all settled.
- * `handoff` records a prewalk handoff to `high` effort before the cut-off call;
- * `fallback` follows that handoff with a retry fallback hop back to the spawn model.
+ * `temporary` records a temporary model change to `high` effort before the cut-off call;
+ * `fallback` follows that change with a retry fallback hop back to the spawn model.
  * `yields` gives the subagent the `yield` tool, which it answers with.
  * `pause` makes the revived subagent start a background job and end its turn, pausing
  * its run until the job's result arrives: `async-result` lets the result wake it,
@@ -51,7 +51,7 @@ const thinking = { mode: "effort", efforts: [Effort.Medium, Effort.High] } as co
  */
 async function restoreInterruptedChild(
 	options: {
-		transcript?: "handoff" | "fallback";
+		transcript?: "temporary" | "fallback";
 		yields?: boolean;
 		pause?: "async-result" | "user-prompt";
 		backgroundKind?: "eval" | "bash";
@@ -99,11 +99,11 @@ async function restoreInterruptedChild(
 	});
 	child.appendMessage({ role: "user", content: "report what notes.txt says", timestamp: Date.now() });
 	if (options.transcript) {
-		child.appendModelChange(`mock/${HANDOFF_MODEL}`, "prewalk");
+		child.appendModelChange(`mock/${TARGET_MODEL}`, "temporary");
 		child.appendThinkingLevelChange(Effort.High, Effort.High);
 	}
 	if (options.transcript === "fallback") child.appendModelChange(`mock/${SPAWN_MODEL}`, "fallback");
-	const servingModel = options.transcript === "handoff" ? HANDOFF_MODEL : SPAWN_MODEL;
+	const servingModel = options.transcript === "temporary" ? TARGET_MODEL : SPAWN_MODEL;
 	child.appendMessage({
 		role: "assistant",
 		content: [{ type: "toolCall", id: "call_read", name: "read", arguments: { path: notes } }],
@@ -130,9 +130,9 @@ async function restoreInterruptedChild(
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
 	const modelRegistry = new ModelRegistry(authStorage);
-	const readResults: Record<string, string[]> = { [SPAWN_MODEL]: [], [HANDOFF_MODEL]: [] };
-	const readEfforts: Record<string, (string | undefined)[]> = { [SPAWN_MODEL]: [], [HANDOFF_MODEL]: [] };
-	const mocks = [SPAWN_MODEL, HANDOFF_MODEL].map(id =>
+	const readResults: Record<string, string[]> = { [SPAWN_MODEL]: [], [TARGET_MODEL]: [] };
+	const readEfforts: Record<string, (string | undefined)[]> = { [SPAWN_MODEL]: [], [TARGET_MODEL]: [] };
+	const mocks = [SPAWN_MODEL, TARGET_MODEL].map(id =>
 		Object.assign(
 			createMockModel({
 				id,
@@ -239,21 +239,21 @@ it("revives a subagent a crash cut off mid tool call, runs the call again, and d
 	expect(readResults[SPAWN_MODEL]![0]).toContain("the answer is 42");
 }, 20_000);
 
-it("revives a subagent on the model and effort a prewalk handoff switched it to, not its spawn model", async () => {
-	const { delivered, readResults, readEfforts } = await restoreInterruptedChild({ transcript: "handoff" });
+it("revives a subagent on the model and effort a temporary model switch selected, not its spawn model", async () => {
+	const { delivered, readResults, readEfforts } = await restoreInterruptedChild({ transcript: "temporary" });
 
-	expect(delivered).toContain(`restored: 42 (${HANDOFF_MODEL})`);
-	expect(readResults[HANDOFF_MODEL]).toHaveLength(1);
+	expect(delivered).toContain(`restored: 42 (${TARGET_MODEL})`);
+	expect(readResults[TARGET_MODEL]).toHaveLength(1);
 	expect(readResults[SPAWN_MODEL]).toEqual([]);
-	expect(readEfforts[HANDOFF_MODEL]).toEqual([Effort.High]);
+	expect(readEfforts[TARGET_MODEL]).toEqual([Effort.High]);
 }, 20_000);
 
-it("revives a subagent whose handoff target failed over on the spawn model, not the failed target", async () => {
+it("revives a subagent whose temporary model target failed over on the spawn model", async () => {
 	const { delivered, readResults } = await restoreInterruptedChild({ transcript: "fallback" });
 
 	expect(delivered).toContain(`restored: 42 (${SPAWN_MODEL})`);
 	expect(readResults[SPAWN_MODEL]).toHaveLength(1);
-	expect(readResults[HANDOFF_MODEL]).toEqual([]);
+	expect(readResults[TARGET_MODEL]).toEqual([]);
 }, 20_000);
 
 it("delivers a revived subagent's yielded answer to the parent once, as its restore job", async () => {

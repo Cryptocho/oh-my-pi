@@ -17,7 +17,6 @@ function runRow(overrides: Partial<RunRow>): RunRow {
 		agent: "omp",
 		models: "anthropic/claude-opus-4-8",
 		label: "",
-		prewalk: null,
 		config: {},
 		role: "",
 		note: "",
@@ -103,15 +102,6 @@ describe("summarizeArm", () => {
 		);
 		expect(finished.projected).toBeNull();
 		expect(finished.costPerTask).toBeCloseTo(1, 5);
-	});
-
-	it.each([
-		[{ into: "google/gemini-3.5-flash" }, "at first action"],
-		// legacy reasoning-slide rows
-		[{ model: "google/gemini-3.5-flash", onAction: true, plan: true }, "on first edit/write +plan"],
-	])("describes the prewalk config %p in the arm line", (prewalk, suffix) => {
-		const arm = summarizeArm(runRow({ jobName: "sb2-nact", prewalk: JSON.stringify(prewalk) }), []);
-		expect(arm.config).toBe(`harbor · anthropic/claude-opus-4-8 → google/gemini-3.5-flash ${suffix}`);
 	});
 });
 

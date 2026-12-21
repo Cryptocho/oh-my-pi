@@ -18,21 +18,14 @@ export const cfgCommitCacheEnabled = register({ id: "commit.cacheEnabled", type:
 
 export const cfgCommitCacheTtlDays = register({ id: "commit.cacheTtlDays", type: "number", default: 14 });
 
-export const cfgCommitChangelogMaxDiffChars = register({
-	id: "commit.changelogMaxDiffChars",
-	type: "number",
-	default: 120000,
-});
-
-/** Conventional commit generation and changelog limits (`commit.*`). */
+/** Conventional commit generation settings (`commit.*`). */
 export const cfgCommit = combine({
 	mapReduceEnabled: cfgCommitMapReduceEnabled,
 	mapReduceThreshold: cfgCommitMapReduceThreshold,
 	mapBatchTokenBudget: cfgCommitMapBatchTokenBudget,
 	cacheEnabled: cfgCommitCacheEnabled,
 	cacheTtlDays: cfgCommitCacheTtlDays,
-	changelogMaxDiffChars: cfgCommitChangelogMaxDiffChars,
 });
 
-/** Conventional commit generation and changelog limits ({@link cfgCommit}). */
+/** Conventional commit generation settings ({@link cfgCommit}). */
 export type CommitSettings = SettingValueOf<typeof cfgCommit>;

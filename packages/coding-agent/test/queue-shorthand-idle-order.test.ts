@@ -117,7 +117,6 @@ describe("queue shorthand on an idle session with a transcript (#10802)", () => 
 			composer: editor,
 			session: live,
 			sessionManager: live.sessionManager,
-			collabGuest: undefined,
 			yieldCompaction: undefined,
 			compactionQueuedMessages: [],
 			showStatus: vi.fn(),

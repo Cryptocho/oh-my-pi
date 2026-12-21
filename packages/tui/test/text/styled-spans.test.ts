@@ -36,8 +36,6 @@ describe("styled text as spans", () => {
 
 	it("gives the visible characters alone as plain text", () => {
 		const theme = currentTheme();
-		expect(unstyledText(`${theme.fg("dim", "Use")} ${bold("/changelog full")}\x1b]0;title\x07`)).toBe(
-			"Use /changelog full",
-		);
+		expect(unstyledText(`${theme.fg("dim", "Use")} ${bold("/model")}\x1b]0;title\x07`)).toBe("Use /model");
 	});
 });

@@ -1,14 +1,14 @@
 /** The 44px header: mark, session switcher, New chat and the More menu. */
-import { OmpMark } from "@oh-my-pi/collab-web/src/components/shell/OmpMark";
+import { OmpMark } from "@oh-my-pi/export-viewer/src/components/shell/OmpMark";
 import { formatCompactAge } from "@oh-my-pi/pi-utils/format";
 import { Check, ChevronDown, Ellipsis, FolderPlus, Plus } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import type { PanelCollabHost, PanelPastSession, RpcSessionInfo } from "../messages";
+import type { PanelPastSession, RpcSessionInfo } from "../messages";
 import { pastTitle } from "./tab-context";
 import { IconButton, Menu, type MenuEntry, useEscape, useOutsidePress } from "./ui";
 
 /** Which session the panel is showing, in the switcher's terms. */
-export type Attached = { kind: "collab"; instanceId: string } | { kind: "rpc"; sessionKey: string };
+export type Attached = { sessionKey: string };
 
 /** The switcher's Previous chats, as the relay last listed them. */
 export type PastSessions = { ok: true; sessions: readonly PanelPastSession[] } | { ok: false; error: string };
@@ -26,26 +26,18 @@ function age(at: number): string {
 	return new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
-/** Display name of a running omp: its session name, else the folder it runs in. */
-export function hostTitle(host: PanelCollabHost): string {
-	return host.sessionName ?? basename(host.cwd);
-}
-
 type SwitcherRow =
-	| { kind: "host"; id: string; host: PanelCollabHost }
 	| { kind: "rpc"; id: string; info: RpcSessionInfo }
 	| { kind: "past"; id: string; past: PanelPastSession }
 	| { kind: "new"; id: string }
 	| { kind: "dir"; id: string; cwd: string };
 
 function SessionSwitcher(props: {
-	hosts: readonly PanelCollabHost[];
 	rpcSessions: readonly RpcSessionInfo[];
 	attached: Attached | null;
 	recentDirs: readonly string[];
 	defaultCwd: string;
 	pastSessions: PastSessions | null;
-	onAttach(host: PanelCollabHost): void;
 	onOpenRpc(info: RpcSessionInfo): void;
 	onNewIn(cwd: string): void;
 	onResume(past: PanelPastSession): void;
@@ -58,7 +50,6 @@ function SessionSwitcher(props: {
 	useOutsidePress(rootRef, true, props.onClose);
 
 	const rows = useMemo((): SwitcherRow[] => {
-		const hosts = [...props.hosts].sort((a, b) => b.startedAt - a.startedAt);
 		const sessions = props.rpcSessions
 			.filter(info => info.exited === undefined)
 			.sort((a, b) => b.startedAt - a.startedAt);
@@ -66,7 +57,6 @@ function SessionSwitcher(props: {
 		const running = new Set(sessions.flatMap(info => (info.sessionId === undefined ? [] : [info.sessionId])));
 		const past = props.pastSessions?.ok ? props.pastSessions.sessions.filter(entry => !running.has(entry.id)) : [];
 		return [
-			...hosts.map(host => ({ kind: "host" as const, id: `host-${host.instanceId}`, host })),
 			...sessions.map(info => ({ kind: "rpc" as const, id: `rpc-${info.sessionKey}`, info })),
 			{ kind: "new" as const, id: "new" },
 			...props.recentDirs
@@ -75,11 +65,10 @@ function SessionSwitcher(props: {
 				.map(dir => ({ kind: "dir" as const, id: `dir-${dir}`, cwd: dir })),
 			...past.map(entry => ({ kind: "past" as const, id: `past-${entry.path}`, past: entry })),
 		];
-	}, [props.hosts, props.rpcSessions, props.recentDirs, props.pastSessions, cwd]);
+	}, [props.rpcSessions, props.recentDirs, props.pastSessions, cwd]);
 
 	const isCurrent = (row: SwitcherRow): boolean =>
-		(row.kind === "host" && props.attached?.kind === "collab" && props.attached.instanceId === row.host.instanceId) ||
-		(row.kind === "rpc" && props.attached?.kind === "rpc" && props.attached.sessionKey === row.info.sessionKey);
+		row.kind === "rpc" && props.attached?.sessionKey === row.info.sessionKey;
 	const [activeId, setActiveId] = useState<string>(() => rows.find(isCurrent)?.id ?? rows[0]?.id ?? "new");
 	const activeIndex = Math.max(
 		0,
@@ -92,9 +81,6 @@ function SessionSwitcher(props: {
 
 	const pick = (row: SwitcherRow): void => {
 		switch (row.kind) {
-			case "host":
-				props.onAttach(row.host);
-				break;
 			case "rpc":
 				props.onOpenRpc(row.info);
 				break;
@@ -116,7 +102,6 @@ function SessionSwitcher(props: {
 		props.onClose();
 	};
 
-	const hosts = rows.filter(row => row.kind === "host");
 	const sessions = rows.filter(row => row.kind === "rpc");
 	const dirs = rows.filter(row => row.kind === "dir");
 	const past = rows.filter(row => row.kind === "past");
@@ -147,38 +132,20 @@ function SessionSwitcher(props: {
 				}
 			}}
 		>
-			<div className="pn-switcher-caption">Running omp</div>
-			{hosts.length === 0 && (
+			<div className="pn-switcher-caption">Running panel sessions</div>
+			{sessions.length === 0 && (
 				<div className="pn-switcher-empty">
-					No omp is sharing a session. Run <code>/collab</code> in a terminal session to attach to it here.
+					No panel sessions are running.
 				</div>
 			)}
-			{hosts.map(row => (
+			{sessions.map(row => (
 				<div key={row.id} className="pn-switcher-row" {...rowProps(row)} onClick={() => pick(row)}>
-					<span
-						className={`pn-session-dot${row.host.inputRequired ? " pn-session-dot--input" : row.host.busy ? " pn-session-dot--busy" : ""}`}
-						title={row.host.inputRequired ? "needs input" : row.host.busy ? "working" : "idle"}
-					/>
-					<span className="pn-switcher-name">{hostTitle(row.host)}</span>
-					<span className="pn-switcher-meta">{basename(row.host.cwd)}</span>
-					{row.host.model !== null && <span className="pn-switcher-model">{row.host.model.id}</span>}
+					<span className="pn-session-dot" />
+					<span className="pn-switcher-name">{row.info.title}</span>
+					<span className="pn-switcher-meta">{basename(row.info.cwd)}</span>
 					{isCurrent(row) && <Check size={14} className="pn-switcher-check" />}
 				</div>
 			))}
-			{sessions.length > 0 && (
-				<>
-					<div className="pn-menu-sep" />
-					<div className="pn-switcher-caption">Panel sessions</div>
-					{sessions.map(row => (
-						<div key={row.id} className="pn-switcher-row" {...rowProps(row)} onClick={() => pick(row)}>
-							<span className="pn-session-dot" />
-							<span className="pn-switcher-name">{row.info.title}</span>
-							<span className="pn-switcher-meta">{basename(row.info.cwd)}</span>
-							{isCurrent(row) && <Check size={14} className="pn-switcher-check" />}
-						</div>
-					))}
-				</>
-			)}
 			<div className="pn-menu-sep" />
 			<div className="pn-switcher-caption">New session in…</div>
 			<div
@@ -243,14 +210,12 @@ function SessionSwitcher(props: {
 export interface HeaderProps {
 	title: string;
 	working: boolean;
-	hosts: readonly PanelCollabHost[];
 	rpcSessions: readonly RpcSessionInfo[];
 	attached: Attached | null;
 	recentDirs: readonly string[];
 	defaultCwd: string;
 	switcherOpen: boolean;
 	onSwitcher(open: boolean): void;
-	onAttach(host: PanelCollabHost): void;
 	onOpenRpc(info: RpcSessionInfo): void;
 	onNewIn(cwd: string): void;
 	onNewChat(): void;
@@ -281,13 +246,11 @@ export function Header(props: HeaderProps): ReactNode {
 				</button>
 				{props.switcherOpen && (
 					<SessionSwitcher
-						hosts={props.hosts}
 						rpcSessions={props.rpcSessions}
 						attached={props.attached}
 						recentDirs={props.recentDirs}
 						defaultCwd={props.defaultCwd}
 						pastSessions={props.pastSessions}
-						onAttach={props.onAttach}
 						onOpenRpc={props.onOpenRpc}
 						onNewIn={props.onNewIn}
 						onResume={props.onResume}

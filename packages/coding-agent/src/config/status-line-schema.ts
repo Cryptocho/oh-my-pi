@@ -25,7 +25,6 @@ export const STATUS_LINE_SEGMENT_IDS = [
 	"cache",
 	"session_name",
 	"usage",
-	"collab",
 	"stream",
 	"vim",
 	"tree",
@@ -66,7 +65,6 @@ export const COMPOSER_BAR_ITEMS = [
 	"time_spent",
 	"time",
 	"status",
-	"collab",
 	"stream",
 	"hostname",
 	"session",
@@ -76,15 +74,7 @@ export const COMPOSER_BAR_ITEMS = [
 export type ComposerBarItem = (typeof COMPOSER_BAR_ITEMS)[number];
 
 /** What the native composer bar shows unless `composer.bar` says otherwise, in order. */
-export const DEFAULT_COMPOSER_BAR: readonly ComposerBarItem[] = [
-	"mode",
-	"path",
-	"git",
-	"pr",
-	"collab",
-	"stream",
-	"cost",
-];
+export const DEFAULT_COMPOSER_BAR: readonly ComposerBarItem[] = ["mode", "path", "git", "pr", "stream", "cost"];
 
 export const CONTEXT_LINE_MODE_VALUES = ["off", "percentage", "annotated", "embedded"] as const;
 

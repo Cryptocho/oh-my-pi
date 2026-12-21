@@ -171,7 +171,6 @@ export interface StatusFacts {
 	/** Wall clock (ms since epoch) for the `time` segment. */
 	readonly now: number;
 	readonly plan?: boolean;
-	readonly prewalk?: boolean;
 	readonly goal?: {
 		readonly enabled: boolean;
 		readonly paused: boolean;
@@ -181,7 +180,6 @@ export interface StatusFacts {
 		/** `statusLine.goalStatusInFooter`: show the token budget. */
 		readonly showBudget?: boolean;
 	};
-	readonly vibe?: boolean;
 	readonly precise?: boolean;
 	readonly loop?: {
 		readonly state: "waiting" | "running" | "paused";
@@ -194,7 +192,6 @@ export interface StatusFacts {
 		readonly selectedLines: number;
 		readonly display: "text" | "icon" | "none";
 	};
-	readonly collab?: { readonly role: "host" | "guest"; readonly participantCount: number };
 	readonly stream?: { readonly viewers: number };
 	readonly recording?: boolean;
 	/** Running subagents. */

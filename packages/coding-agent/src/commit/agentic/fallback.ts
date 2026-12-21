@@ -50,7 +50,6 @@ export function generateFallbackAnalysis(numstat: NumstatEntry[]): ConventionalA
 	const type = inferTypeFromFiles(numstat);
 	const details = numstat.slice(0, 3).map(e => ({
 		text: `Updated ${path.basename(e.path)}`,
-		userVisible: false,
 	}));
 
 	return {

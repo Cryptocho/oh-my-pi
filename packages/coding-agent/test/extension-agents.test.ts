@@ -398,7 +398,7 @@ describe("ExtensionContext.startAgent", () => {
 	it("refuses to focus an agent run elsewhere into the main view, pointing at its transcript", async () => {
 		await start();
 		const { id } = await ctx.startAgent!({ name: "Unfocusable" }, gated().run);
-		const focus = new SessionFocusController({ collabGuest: undefined } as never, AgentRegistry.global());
+		const focus = new SessionFocusController({} as never, AgentRegistry.global());
 
 		await expect(focus.focusAgent(id)).rejects.toThrow("runs outside this session");
 	});

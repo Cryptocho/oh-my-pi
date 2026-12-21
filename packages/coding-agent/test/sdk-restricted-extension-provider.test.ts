@@ -318,8 +318,6 @@ describe("restricted sessions sharing extension providers", () => {
 				modelRegistry,
 				authStorage,
 				sessionManager: SessionManager.inMemory(),
-				changelogTargets: [],
-				requireChangelog: false,
 			});
 			expect(providerRequests).toBe(2);
 			expect(state.proposal?.summary).toBe("fix(commit): retained extension provider");

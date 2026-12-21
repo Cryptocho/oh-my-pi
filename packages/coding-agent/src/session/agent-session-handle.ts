@@ -38,7 +38,6 @@ import type {
 	DequeuedMessage,
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
-	Prewalk,
 	PromptOptions,
 	QueueSnapshot,
 	ResolvedRoleModel,
@@ -385,8 +384,6 @@ export interface AgentViewSession extends AgentSessionHandle {
 	isFastModeActive(): boolean;
 	/** Anthropic usage-limit label, when one applies. */
 	getAnthropicSlowModeLabel(): string | undefined;
-	/** Active prewalk state. */
-	getPrewalkState(): Prewalk | undefined;
 	/** Goal-mode state. */
 	getGoalModeState(): GoalModeState | undefined;
 	/** Total advisor cost. */

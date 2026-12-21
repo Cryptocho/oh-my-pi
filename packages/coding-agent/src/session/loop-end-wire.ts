@@ -1,12 +1,11 @@
 /**
- * Model-loop ends as the RPC, JSON print and collab wires carry them.
+ * Model-loop ends as the RPC and JSON print wires carry them.
  *
  * The session reports `agent_pause` for a loop that stops inside a run and a
  * single `agent_end` when the run ends. The wires (and the extension
  * `agent_end`) predate that split and keep their contract: every stopped loop
  * is an `agent_end`, flagged `isTerminal: false` while the run goes on.
- * {@link toWireEvent} encodes at each boundary; {@link fromWireEvent} turns a
- * collab host's stream back into session events on the guest.
+ * {@link toWireEvent} encodes at each boundary.
  */
 import type { AgentEvent } from "@oh-my-pi/pi-agent-core";
 import type { AgentSessionEvent } from "./agent-session-events";

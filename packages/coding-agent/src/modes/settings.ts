@@ -225,7 +225,6 @@ export const cfgComposerBar = register({
 			{ value: "time_spent", label: "Time spent", description: "How long the agent worked" },
 			{ value: "time", label: "Clock" },
 			{ value: "status", label: "Extension status", description: "What extensions report, as one item" },
-			{ value: "collab", label: "Collab", description: "Who shares the session" },
 			{ value: "stream", label: "Stream", description: "Viewers of a streamed session" },
 			{ value: "hostname", label: "Host" },
 			{ value: "session", label: "Session ID" },
@@ -1843,36 +1842,6 @@ export const cfgMarketplaceAutoUpdate = register({
 			{ value: "off", label: "Off", description: "Don't check for plugin updates" },
 			{ value: "notify", label: "Notify", description: "Check on startup and notify when updates are available" },
 			{ value: "auto", label: "Auto", description: "Check on startup and auto-install updates" },
-		],
-	},
-});
-
-export const cfgStartupChangelogMode = register({
-	id: "startup.changelogMode",
-	type: "enum",
-	values: ["summary", "expanded", "hidden"] as const,
-	default: "summary",
-	ui: {
-		tab: "interaction",
-		group: "Startup & Updates",
-		label: "Startup Changelog",
-		description: "Choose whether update notes start as a summary, full details, or stay hidden",
-		options: [
-			{
-				value: "summary",
-				label: "Summary",
-				description: "Show release and change counts with a /changelog hint",
-			},
-			{
-				value: "expanded",
-				label: "Expanded",
-				description: "Show the recent release notes in full",
-			},
-			{
-				value: "hidden",
-				label: "Hidden",
-				description: "Do not show release notes on startup",
-			},
 		],
 	},
 });

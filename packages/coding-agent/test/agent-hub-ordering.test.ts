@@ -397,7 +397,7 @@ describe("Agent hub row ordering", () => {
 	});
 
 	it.each([
-		// Observer-only (collab guest) rows have no live session: the badge comes from executor progress.
+		// Observer-only rows have no live session: the badge comes from executor progress.
 		{ name: "observer-only row", session: null, progressModel: "openai/gpt-4o", expected: "openai/gpt-4o" },
 		// A served fallback reads off the session attribution even when nothing has served yet.
 		{

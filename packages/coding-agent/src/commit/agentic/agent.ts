@@ -27,16 +27,8 @@ export interface CommitAgentInput {
 	sessionManager?: SessionManager;
 	userContext?: string;
 	contextFiles?: Array<{ path: string; content: string }>;
-	changelogTargets: string[];
-	requireChangelog: boolean;
 	diffText?: string;
-	existingChangelogEntries?: ExistingChangelogEntries[];
 	onComplete?: (state: CommitAgentState) => Promise<void> | void;
-}
-
-export interface ExistingChangelogEntries {
-	path: string;
-	sections: Array<{ name: string; items: string[] }>;
 }
 
 export async function runCommitAgentSession(input: CommitAgentInput): Promise<CommitAgentState> {
@@ -53,7 +45,6 @@ export async function runCommitAgentSession(input: CommitAgentInput): Promise<Co
 		settings: input.settings,
 		spawns,
 		state,
-		changelogTargets: input.changelogTargets,
 		enableAnalyzeFiles: true,
 	});
 
@@ -161,20 +152,16 @@ export async function runCommitAgentSession(input: CommitAgentInput): Promise<Co
 	try {
 		const agentUserMessage = prompt.render(agentUserPrompt, {
 			user_context: input.userContext,
-			changelog_targets: input.changelogTargets.length > 0 ? input.changelogTargets.join("\n") : undefined,
-			existing_changelog_entries: input.existingChangelogEntries,
 		});
 		const MAX_RETRIES = 3;
 		let retryCount = 0;
-		const needsChangelog = input.requireChangelog && input.changelogTargets.length > 0;
-
 		await session.prompt(agentUserMessage, {
 			attribution: "agent",
 			expandPromptTemplates: false,
 		});
-		while (retryCount < MAX_RETRIES && !isProposalComplete(state, needsChangelog)) {
+		while (retryCount < MAX_RETRIES && !isProposalComplete(state)) {
 			retryCount += 1;
-			const reminder = buildReminderMessage(state, needsChangelog, retryCount, MAX_RETRIES);
+			const reminder = buildReminderMessage(state, retryCount, MAX_RETRIES);
 			await session.prompt(reminder, {
 				attribution: "agent",
 				expandPromptTemplates: false,
@@ -292,24 +279,14 @@ function formatToolArgsBlock(lines: string[]): string {
 		.join("\n");
 }
 
-function isProposalComplete(state: CommitAgentState, requireChangelog: boolean): boolean {
-	const hasCommit = Boolean(state.proposal ?? state.splitProposal);
-	const hasChangelog = !requireChangelog || Boolean(state.changelogProposal);
-	return hasCommit && hasChangelog;
+function isProposalComplete(state: CommitAgentState): boolean {
+	return Boolean(state.proposal ?? state.splitProposal);
 }
 
-function buildReminderMessage(
-	state: CommitAgentState,
-	requireChangelog: boolean,
-	retryCount: number,
-	maxRetries: number,
-): string {
+function buildReminderMessage(state: CommitAgentState, retryCount: number, maxRetries: number): string {
 	const missing: string[] = [];
 	if (!state.proposal && !state.splitProposal) {
 		missing.push("commit proposal (propose_commit or split_commit)");
-	}
-	if (requireChangelog && !state.changelogProposal) {
-		missing.push("changelog entries (propose_changelog)");
 	}
 	return `<system-reminder>
 CRITICAL: You must call the required tools before finishing.

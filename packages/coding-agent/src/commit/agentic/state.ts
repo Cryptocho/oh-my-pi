@@ -35,19 +35,10 @@ export interface SplitCommitPlan {
 	warnings: string[];
 }
 
-export interface ChangelogProposal {
-	entries: Array<{
-		path: string;
-		entries: Record<string, string[]>;
-		deletions?: Record<string, string[]>;
-	}>;
-}
-
 export interface CommitAgentState {
 	overview?: GitOverviewSnapshot;
 	proposal?: CommitProposal;
 	splitProposal?: SplitCommitPlan;
-	changelogProposal?: ChangelogProposal;
 	diffCache?: Map<string, string>;
 	diffText?: string;
 }

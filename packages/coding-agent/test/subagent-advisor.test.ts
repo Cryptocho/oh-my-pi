@@ -7,11 +7,7 @@ import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/sessi
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
-import {
-	cfgTaskAgentAdvisor,
-	cfgTaskAgentPrewalk,
-	cfgTaskAgentPrewalkAuto,
-} from "@oh-my-pi/pi-coding-agent/task/settings";
+import { cfgTaskAgentAdvisor } from "@oh-my-pi/pi-coding-agent/task/settings";
 
 describe("per-agent settings migrations", () => {
 	async function load(config: string): Promise<Settings> {
@@ -34,12 +30,8 @@ describe("per-agent settings migrations", () => {
 		expect(cfgTaskAgentAdvisor.get(await load(config))).toEqual({ task });
 	});
 
-	it("normalizes boolean per-agent prewalk, prewalk-auto and advisor overrides", async () => {
-		const settings = await load(
-			"task:\n  agentPrewalk:\n    reviewer: true\n    task: false\n  agentPrewalkAuto:\n    reviewer: true\n    task: false\n  agentAdvisor:\n    reviewer: false\n    task: true\n",
-		);
-		expect(cfgTaskAgentPrewalk.get(settings)).toEqual({ reviewer: "on", task: "off" });
-		expect(cfgTaskAgentPrewalkAuto.get(settings)).toEqual({ reviewer: "on", task: "off" });
+	it("normalizes boolean per-agent advisor overrides", async () => {
+		const settings = await load("task:\n  agentAdvisor:\n    reviewer: false\n    task: true\n");
 		expect(cfgTaskAgentAdvisor.get(settings)).toEqual({ reviewer: "off", task: "on" });
 	});
 });

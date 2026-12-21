@@ -232,7 +232,7 @@ export interface AgentProgress extends WireAgentProgress {
 	resolvedModelIdentity?: string;
 	/** Explicit thinking metadata; never inferred from the model identity. */
 	resolvedThinkingLevel?: ConfiguredThinkingLevel;
-	/** True when {@link resolvedModel} is the target of an active retry fallback (not the originally configured model). Lets observer-only UIs (collab guests, Agent Hub rows with no live session) flag the fallback and keep the provider. */
+	/** True when {@link resolvedModel} is the target of an active retry fallback (not the originally configured model). Lets observer-only UIs and Agent Hub rows with no live session flag the fallback and keep the provider. */
 	resolvedModelIsFallback?: boolean;
 	/** Extension routing note (e.g. model-pools) explaining why {@link resolvedModel} was chosen. */
 	resolvedModelRoute?: string;
@@ -288,8 +288,8 @@ export interface AgentProgress extends WireAgentProgress {
 	inflightTaskDetails?: TaskToolDetails;
 }
 
-/** Calls that only block on the caller's own agents or jobs: `wait` (jobs, services, a peer's reply) and `vibe_wait` (vibe workers). */
-const WAITING_TOOLS: Readonly<Record<string, true>> = { wait: true, vibe_wait: true };
+/** Calls that only block on the caller's own agents or jobs. */
+const WAITING_TOOLS: Readonly<Record<string, true>> = { wait: true };
 
 /**
  * Whether the agent runs, but inside a call that only waits on its own agents

@@ -183,7 +183,7 @@ Delegation preferred. Once design settles, SHOULD fan substantial work to `{{too
 {% if delegationTier == "restrained" %}
 Inline first. Fan out only when 2+ independent slices each cost more than a handful of your own calls, or the read set would flood context; decide after your own first {% if "find" in tools %}`{{toolRefs.find}}`/{% endif %}`grep`/`read`, never before it.
 - NEVER open with a scout. Scope with {% if "find" in tools %}`{{toolRefs.find}}`/{% endif %}`grep`/`read`/`glob` yourself; a scout is for a genuinely unmapped subsystem after inline scoping stalls.
-- NEVER delegate one slice. One subagent for one job, a slice you already have open, cleanup (comment trims, changelog lines, formatting, sub-30-line edits), or a direct question: do it yourself.
+- NEVER delegate one slice. One subagent for one job, a slice you already have open, cleanup (comment trims, formatting, sub-30-line edits), or a direct question: do it yourself.
 - NEVER babysit. Spawn → keep working → read the auto-delivered result{% if "wait" in tools %}; use `wait` only when completely blocked{% endif %}.
 {% else %}
 {% if delegationTier == "balanced" %}
@@ -248,7 +248,7 @@ Work statically: investigate, plan, apply. Run nothing while edits are still com
 - Tests your change breaks: delete ones that pin mutable contracts, update where behavior is new, NEVER re-pin.
 
 # 3. Cleanup
-{% if subagent %}Permanent{% else %}After smoke proof: permanent{% endif %} fix/feature: delete throwaway scripts. Docs/changelog only when documented or user-visible behavior changed: user terms, repo's own conventions; NEVER implementation details, work logs, session narratives.
+{% if subagent %}Permanent{% else %}After smoke proof: permanent{% endif %} fix/feature: delete throwaway scripts. Docs only when documented or user-visible behavior changed: user terms, repo's own conventions; NEVER implementation details, work logs, session narratives.
 
 ⁂ Delivery
 - NEVER fabricate output; unobserved claims = `[INFERENCE]`; report only verification you ran.

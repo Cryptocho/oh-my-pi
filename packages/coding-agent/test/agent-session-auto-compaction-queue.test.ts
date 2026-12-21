@@ -422,28 +422,28 @@ describe("AgentSession auto-compaction queue resume", () => {
 	it.each([false, true])(
 		"parks a custom prompt submitted during the compaction (real turn claims the session: %p)",
 		async realTurn => {
-			// Skill invocations and collab peer prompts wait on the cleanup barrier like prompt(). Once dispatched they
-			// take the session from the resume; refused busy by a real turn, that refusal must still record the claim.
+			// Custom prompts wait on the cleanup barrier like user prompts. Once dispatched they take the
+			// session from the resume; refused busy by a real turn, that refusal must still record the claim.
 			const prompted = setupManualCompaction();
 			const finish = await parkManualCompaction();
-			const peerPrompt = session.promptCustomMessage({
-				customType: "collab-prompt",
-				content: "peer redirect",
+			const prompt = session.promptCustomMessage({
+				customType: "test-custom-message",
+				content: "extension redirect",
 				display: true,
-				attribution: "user",
+				attribution: "agent",
 			});
 			await Promise.resolve();
 			expect(prompted).toEqual([]);
 			if (realTurn) session.agent.state.isStreaming = true;
 			await finish();
 			if (realTurn) {
-				await expect(peerPrompt).rejects.toThrow(AgentBusyError);
+				await expect(prompt).rejects.toThrow(AgentBusyError);
 				session.agent.state.isStreaming = false;
 			} else {
-				expect(await peerPrompt).toBe(true);
+				expect(await prompt).toBe(true);
 			}
 			await session.waitForIdle();
-			expect(turnKinds(prompted)).toEqual(realTurn ? [] : ["collab-prompt"]);
+			expect(turnKinds(prompted)).toEqual(realTurn ? [] : ["test-custom-message"]);
 		},
 	);
 

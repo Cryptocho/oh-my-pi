@@ -5,7 +5,7 @@
  * model and thinking controls (`/model`, `/effort`, their keys) and `/retry` act on
  * it. Session reports (`/tools`, `/dump`, `/context`, `/session info`, `/stats`,
  * `/trace`, `/share`, `/dirs`, `/todo`, `/advisor status`, `/memory view`,
- * `/rename`, `/changelog`) run the same TUI handler as the main session, against
+ * `/rename`) run the same TUI handler as the main session, against
  * the viewed session.
  * Host-only, workspace-relocation, main-mode and mutating forms (`/compact`,
  * `/usage reset`, `/jobs kill`, `/session delete`) still require returning to main.
@@ -47,7 +47,6 @@ function createFocused<V extends object = object, S extends object = object>(
 		ctx: {
 			viewSession,
 			focusedAgentId: "Worker",
-			collabGuest: false,
 			withLocalSubmission: vi.fn(async <T>(_text: string, run: () => Promise<T>) => run()),
 			...handlers,
 			...ctx,
@@ -321,16 +320,6 @@ describe("focused subagent view slash commands", () => {
 		await t.controller.runInlineBuiltin("advisor", "configure");
 		expect(t.ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("return first"), expect.anything());
 		expect(showAdvisorConfigure).not.toHaveBeenCalled();
-		expect(t.editor.text()).toBe("pending draft");
-	});
-
-	it("does not bypass guest restrictions through a focused inline action", async () => {
-		const view = { setUltrafastMode: vi.fn(() => true) };
-		const t = createFocused(view, { collabGuest: { readOnly: true } });
-		t.editor.setText("pending draft");
-		await t.controller.runInlineBuiltin("ultrafast", "on");
-		expect(t.ctx.showStatus).toHaveBeenCalledWith("/ultrafast is host-only during a collab session");
-		expect(view.setUltrafastMode).not.toHaveBeenCalled();
 		expect(t.editor.text()).toBe("pending draft");
 	});
 

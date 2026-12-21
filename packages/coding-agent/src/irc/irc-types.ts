@@ -45,7 +45,7 @@ export interface IrcDeliveryReceipt {
 }
 
 /**
- * Sender of a message the operator typed to an agent (Agent Hub chat, collab chat, RPC `steer_subagent`). Agent ids
+ * Sender of a message the operator typed to an agent (Agent Hub chat, RPC `steer_subagent`). Agent ids
  * are `A-Za-z0-9_-` (and `.`-joined), so this never names an agent.
  */
 export const OPERATOR_SENDER_ID = "@user";

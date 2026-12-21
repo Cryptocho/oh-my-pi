@@ -111,7 +111,6 @@ function makeHarness(
 		updateEditorBorderColor() {},
 		syncIdleMaintenanceView() {},
 		showStatus() {},
-		collabGuest: undefined,
 	} as unknown as InteractiveModeContext;
 
 	const registry = new AgentRegistry();

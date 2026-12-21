@@ -1,7 +1,7 @@
 /**
  * List-continuation grammar of `@oh-my-pi/pi-utils/marked`, for streaming
- * renderers that freeze a lexed prefix at blank-line boundaries (TUI and
- * collab web).
+ * renderers that freeze a lexed prefix at blank-line boundaries (TUI and the
+ * offline HTML export viewer).
  *
  * marked's list tokenizer (Tokenizer.list, marked v18) continues a list across
  * blank lines only when the remaining source matches

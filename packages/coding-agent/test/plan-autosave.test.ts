@@ -9,7 +9,7 @@ import { createSettingsHost } from "@oh-my-pi/pi-coding-agent/config/settings-ui
 import { autosaveApprovedPlan, resolvePlanAutosaveDir } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-autosave";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import type { PlanYolo } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
-import { PrewalkCoordinator, type PrewalkCoordinatorHost } from "@oh-my-pi/pi-coding-agent/session/prewalk";
+import { PlanYoloCoordinator, type PlanYoloCoordinatorHost } from "@oh-my-pi/pi-coding-agent/session/plan-yolo";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -103,8 +103,8 @@ describe("plan-yolo approval autosave", () => {
 		let planModeState: PlanModeState | undefined;
 		const localOptions = { getArtifactsDir: () => artifactsDir, getSessionId: () => "test-session" };
 		// Members the plan-yolo path does not exercise fall back to no-ops.
-		const members: Partial<PrewalkCoordinatorHost> = {
-			agent: { steer: () => {} } as unknown as PrewalkCoordinatorHost["agent"],
+		const members: Partial<PlanYoloCoordinatorHost> = {
+			agent: { steer: () => {} } as unknown as PlanYoloCoordinatorHost["agent"],
 			sessionManager: { getCwd: () => cwd } as unknown as SessionManager,
 			settings,
 			emitNotice: (level, message, source) => {
@@ -116,7 +116,6 @@ describe("plan-yolo approval autosave", () => {
 			},
 			setActiveToolsByName: async () => {},
 			getAllToolNames: () => [],
-			getActiveToolNames: () => [],
 			getEnabledToolNames: () => [],
 			getMountedToolCommandNames: () => [],
 			getPlanModeState: () => planModeState,
@@ -127,13 +126,12 @@ describe("plan-yolo approval autosave", () => {
 			setPlanProposalHandler: handler => {
 				capturedHandler = handler ?? undefined;
 			},
-			waitForSessionMessagePersistence: async () => {},
 			proposeHeadRefresh: async () => {},
 			localProtocolOptions: () => localOptions,
 		};
 		const host = new Proxy(members, {
-			get: (target, key) => (key in target ? target[key as keyof PrewalkCoordinatorHost] : () => undefined),
-		}) as PrewalkCoordinatorHost;
+			get: (target, key) => (key in target ? target[key as keyof PlanYoloCoordinatorHost] : () => undefined),
+		}) as PlanYoloCoordinatorHost;
 		return { host, notices, modelTemporaryCalls, localOptions, getHandler: () => capturedHandler };
 	}
 
@@ -146,8 +144,8 @@ describe("plan-yolo approval autosave", () => {
 			...(blocked ? { "plan.autosaveDir": path.join(blocker, "sub") } : {}),
 		});
 		const t = setupPlanYolo(cwd, path.join(cwd, "artifacts"), settings);
-		const coordinator = new PrewalkCoordinator(t.host, { planYolo: { target } });
-		await coordinator.armPlanYoloIfNeeded();
+		const coordinator = new PlanYoloCoordinator(t.host, { planYolo: { target } });
+		await coordinator.armIfNeeded();
 		const plan = "# Plan\n\nYolo.\n";
 		await Bun.write(resolveLocalUrlToPath("local://auth-plan.md", t.localOptions), plan);
 		const handler = t.getHandler();
@@ -173,9 +171,9 @@ describe("plan-yolo approval autosave", () => {
 		t.host.setActiveToolsByName = async names => {
 			applied.push(names);
 		};
-		const coordinator = new PrewalkCoordinator(t.host, { planYolo: { target } satisfies PlanYolo });
+		const coordinator = new PlanYoloCoordinator(t.host, { planYolo: { target } satisfies PlanYolo });
 
-		await coordinator.armPlanYoloIfNeeded();
+		await coordinator.armIfNeeded();
 
 		expect(applied).toEqual([["read"]]);
 	});

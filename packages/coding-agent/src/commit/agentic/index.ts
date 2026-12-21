@@ -1,11 +1,7 @@
-import * as path from "node:path";
 import { createInterface } from "node:readline/promises";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { $env, getProjectDir, isEnoent, prompt } from "@oh-my-pi/pi-utils";
-import { applyChangelogProposals } from "../../commit/changelog";
-import { detectChangelogBoundaries } from "../../commit/changelog/detect";
-import { parseUnreleasedSection } from "../../commit/changelog/parse";
+import { $env, getProjectDir, prompt } from "@oh-my-pi/pi-utils";
 import { formatCommitMessage } from "../../commit/message";
 import { resolvePrimaryModel } from "../../commit/model-selection";
 import type { CommitCommandArgs, ConventionalAnalysis, NumstatEntry } from "../../commit/types";
@@ -14,7 +10,7 @@ import { Settings } from "../../config/settings";
 import { discoverAuthStorage, discoverContextFiles, loadCliExtensionProviders } from "../../sdk";
 import type { AuthStorage } from "../../session/auth-storage";
 import { abortOnGitFailure, pushOrAbort } from "../execute";
-import { type ExistingChangelogEntries, runCommitAgentSession } from "./agent";
+import { runCommitAgentSession } from "./agent";
 import { generateFallbackProposal } from "./fallback";
 import { assignLockFilesToPlan } from "./lock-files";
 import splitConfirmPrompt from "./prompts/split-confirm.md" with { type: "text" };
@@ -78,11 +74,7 @@ async function runAgenticCommitWithAuth(
 		return { usedFallback: false };
 	}
 
-	if (!args.noChangelog) {
-		process.stdout.write("● Detecting changelog targets...\n");
-	}
-	const [changelogBoundaries, contextFiles, numstat, diff] = await Promise.all([
-		args.noChangelog ? [] : detectChangelogBoundaries(cwd, stagedFiles),
+	const [contextFiles, numstat, diff] = await Promise.all([
 		discoverContextFiles(cwd),
 		repo
 			.numstat({ cached: true })
@@ -91,16 +83,6 @@ async function runAgenticCommitWithAuth(
 			),
 		repo.diffText({ cached: true }),
 	]);
-	const changelogTargets = changelogBoundaries.map(boundary => boundary.changelogPath);
-	if (!args.noChangelog) {
-		if (changelogTargets.length > 0) {
-			for (const path of changelogTargets) {
-				process.stdout.write(`  └─ ${path}\n`);
-			}
-		} else {
-			process.stdout.write("  └─ (none found)\n");
-		}
-	}
 
 	process.stdout.write("● Discovering context files...\n");
 
@@ -139,14 +121,6 @@ async function runAgenticCommitWithAuth(
 		return { usedFallback: false };
 	}
 
-	let existingChangelogEntries: ExistingChangelogEntries[] | undefined;
-	if (!args.noChangelog && changelogTargets.length > 0) {
-		existingChangelogEntries = await loadExistingChangelogEntries(changelogTargets);
-		if (existingChangelogEntries.length === 0) {
-			existingChangelogEntries = undefined;
-		}
-	}
-
 	process.stdout.write("● Starting commit agent...\n");
 	let agentSessionCompleted = false;
 	let usedFallback = false;
@@ -161,18 +135,13 @@ async function runAgenticCommitWithAuth(
 			authStorage,
 			userContext: args.context,
 			contextFiles,
-			changelogTargets,
-			requireChangelog: !args.noChangelog && changelogTargets.length > 0,
 			diffText: diff,
-			existingChangelogEntries,
 			onComplete: async commitState => {
 				agentSessionCompleted = true;
 				usedFallback = await completeAgentCommitState(commitState, {
 					cwd,
 					dryRun: args.dryRun,
 					push: args.push,
-					noChangelog: args.noChangelog,
-					changelogTargets,
 					numstat,
 				});
 			},
@@ -196,11 +165,7 @@ async function runAgenticCommitWithAuth(
 
 async function completeAgentCommitState(
 	commitState: CommitAgentState,
-	ctx: CommitExecutionContext & {
-		noChangelog: boolean;
-		changelogTargets: string[];
-		numstat: NumstatEntry[];
-	},
+	ctx: CommitExecutionContext & { numstat: NumstatEntry[] },
 ): Promise<boolean> {
 	let usedFallback = false;
 	if (!commitState.proposal && !commitState.splitProposal) {
@@ -211,42 +176,13 @@ async function completeAgentCommitState(
 		}
 	}
 
-	let updatedChangelogFiles: string[] = [];
-	if (!ctx.noChangelog && ctx.changelogTargets.length > 0 && !usedFallback) {
-		if (!commitState.changelogProposal) {
-			throw new Error("Commit agent did not provide changelog entries.");
-		}
-		process.stdout.write("● Applying changelog entries...\n");
-		const updated = await applyChangelogProposals({
-			cwd: ctx.cwd,
-			proposals: commitState.changelogProposal.entries,
-			dryRun: ctx.dryRun,
-			onProgress: message => {
-				process.stdout.write(`  ├─ ${message}\n`);
-			},
-		});
-		updatedChangelogFiles = updated.map(filePath => path.relative(ctx.cwd, filePath).split(path.sep).join("/"));
-		if (updated.length > 0) {
-			for (const filePath of updated) {
-				process.stdout.write(`  └─ ${filePath}\n`);
-			}
-		} else {
-			process.stdout.write("  └─ (no changes)\n");
-		}
-	}
-
 	if (commitState.proposal) {
 		await runSingleCommit(commitState.proposal, ctx);
 		return usedFallback;
 	}
 
 	if (commitState.splitProposal) {
-		await runSplitCommit(commitState.splitProposal, {
-			cwd: ctx.cwd,
-			dryRun: ctx.dryRun,
-			push: ctx.push,
-			additionalFiles: updatedChangelogFiles,
-		});
+		await runSplitCommit(commitState.splitProposal, ctx);
 		return usedFallback;
 	}
 
@@ -275,16 +211,10 @@ async function runSingleCommit(proposal: CommitProposal, ctx: CommitExecutionCon
 	if (ctx.push) await pushOrAbort(ctx.cwd);
 }
 
-async function runSplitCommit(
-	plan: SplitCommitPlan,
-	ctx: CommitExecutionContext & { additionalFiles?: string[] },
-): Promise<void> {
+async function runSplitCommit(plan: SplitCommitPlan, ctx: CommitExecutionContext): Promise<void> {
 	const repo = vcs.requireGit(ctx.cwd);
 	if (plan.warnings.length > 0) {
 		process.stdout.write(formatWarnings(plan.warnings));
-	}
-	if (ctx.additionalFiles && ctx.additionalFiles.length > 0) {
-		appendFilesToLastCommit(plan, ctx.additionalFiles);
 	}
 	const stagedFiles = await repo.changedFiles({ cached: true });
 	assignLockFilesToPlan(plan, stagedFiles);
@@ -353,17 +283,6 @@ async function runSplitCommit(
 	if (ctx.push) await pushOrAbort(ctx.cwd);
 }
 
-function appendFilesToLastCommit(plan: SplitCommitPlan, files: string[]): void {
-	if (plan.commits.length === 0) return;
-	const planned = new Set(plan.commits.flatMap(commit => commit.changes.map(change => change.path)));
-	const targetCommit = plan.commits[plan.commits.length - 1];
-	for (const file of files) {
-		if (planned.has(file)) continue;
-		targetCommit.changes.push({ path: file, kind: "all" });
-		planned.add(file);
-	}
-}
-
 async function confirmSplitCommitPlan(plan: SplitCommitPlan): Promise<boolean> {
 	if (!process.stdin.isTTY || !process.stdout.isTTY) {
 		return true;
@@ -390,31 +309,4 @@ function formatFileChangeSummary(path: string, change: FileChange): string {
 		return `${path} (hunks ${change.indices?.join(", ")})`;
 	}
 	return `${path} (lines ${change.start}-${change.end})`;
-}
-
-async function loadExistingChangelogEntries(paths: string[]): Promise<ExistingChangelogEntries[]> {
-	const entries = await Promise.all(
-		paths.map(async path => {
-			let content: string;
-			try {
-				content = await Bun.file(path).text();
-			} catch (err) {
-				if (isEnoent(err)) return null;
-				throw err;
-			}
-			try {
-				const unreleased = parseUnreleasedSection(content);
-				const sections = Object.entries(unreleased.entries)
-					.filter(([, items]) => items.length > 0)
-					.map(([name, items]) => ({ name, items }));
-				if (sections.length > 0) {
-					return { path, sections };
-				}
-			} catch {
-				return null;
-			}
-			return null;
-		}),
-	);
-	return entries.filter((entry): entry is ExistingChangelogEntries => entry !== null);
 }

@@ -386,7 +386,7 @@ describe("native host relay link", () => {
 
 		const second = await linkedHost(port, "second", secondId);
 		// The follower's calls reach the leader's bridge and its answers come back over the follower's port.
-		second.send({ t: "relay", line: JSON.stringify({ t: "call", id: 7, call: { op: "collabHosts" } }) });
+		second.send({ t: "relay", line: JSON.stringify({ t: "call", id: 7, call: { op: "installs" } }) });
 		await second.waitFor(
 			"relay",
 			0,

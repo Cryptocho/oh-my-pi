@@ -28,13 +28,6 @@ import type { AgentSession } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../session/agent-session-types";
 import type { ResetUsageAccount } from "../modes/view-model/overlays/reset-usage-selector";
-import {
-	getChangelogPath,
-	parseChangelog,
-	parseChangelogView,
-	renderChangelogEntries,
-	selectChangelogEntries,
-} from "../utils/changelog";
 import { jobDisplayLabel } from "../async/job-label";
 import { buildContextReportText } from "./helpers/context-report";
 import { formatCoarseDuration } from "../modes/view-model/chrome/format";
@@ -684,28 +677,6 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		}),
 	},
 	{
-		name: "changelog",
-		inline: true,
-		icon: "news",
-		description: "Show changelog entries",
-		acpDescription: "Show changelog",
-		acpInputHint: "[full|last [N]]",
-		subcommands: subcommands({
-			full: inlineChoice("Show complete changelog"),
-			last: inlineChoice("Show the last N releases (default 1)", "[N]"),
-		}),
-		allowArgs: true,
-		handle: async (command, runtime) => {
-			const view = parseChangelogView(command.args);
-			if ("error" in view) return usage(view.error, runtime);
-			const entries = selectChangelogEntries(await parseChangelog(getChangelogPath()), view);
-			await runtime.output(
-				entries.length === 0 ? "No changelog entries found." : renderChangelogEntries(entries).markdown,
-			);
-		},
-		handleTui: thenClear((ctx, command) => ctx.handleChangelogCommand(command.args)),
-	},
-	{
 		name: "hotkeys",
 		inline: true,
 		icon: "keyboard",
@@ -764,7 +735,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "agents",
 		icon: "agents",
-		description: "Open the agents hub (per-agent model, prewalk, and advisor)",
+		description: "Open the agents hub (per-agent model and advisor)",
 		handleTui: thenClear(ctx => ctx.showAgentsDashboard()),
 	},
 	{

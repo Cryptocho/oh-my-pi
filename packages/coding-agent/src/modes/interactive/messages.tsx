@@ -2,8 +2,8 @@
 /**
  * Transcript faces of the session's non-assistant messages: prompts, summaries,
  * file mentions, and the custom messages extensions and omp itself persist
- * (background job events, IRC traffic, advisor notes, skill prompts, collab
- * prompts, handoffs). Assistant replies and `!`/`$` runs have their own
+ * (background job events, IRC traffic, advisor notes, skill prompts, handoffs).
+ * Assistant replies and `!`/`$` runs have their own
  * presenters.
  */
 import type { GlowingKeyword } from "../../ui/composer/magic-keywords";
@@ -13,7 +13,6 @@ import { type Accessor, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-t
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { AdvisorMessageDetails } from "../../advisor";
 import { legacyTextToRichText, richTextToPlainCopy } from "../../atoms";
-import { COLLAB_PROMPT_MESSAGE_TYPE } from "../../collab/protocol";
 import type { MessageRenderer } from "../../extensibility/extensions/render-types";
 import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "../../session/launch-completion";
 import {
@@ -34,7 +33,6 @@ import {
 } from "../../session/transcript/messages";
 import { imageContent, textContent } from "../../session/transcript/transcript-entry";
 import { extensionTheme, isCompactOutput, renderExtension } from "../../ui/extensions/render-output";
-import { CollabPrompt } from "../../ui/transcript/figures/collab";
 import { BtwToMain, shownInAsideCard } from "../../ui/transcript/btw-aside";
 import { AdvisorMessage } from "../../ui/transcript/messages/advisor-message";
 import {
@@ -201,10 +199,6 @@ function customFace(
 	if (customType === ASYNC_NOTIFY_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<AsyncNotifyDetails>).details;
 		return { face: () => <AsyncNotify details={details} visible={env.activityVisible} />, presented: message };
-	}
-	if (customType === COLLAB_PROMPT_MESSAGE_TYPE) {
-		const prompt = message as CustomMessage<{ from?: string }>;
-		return { face: () => <CollabPrompt message={prompt} /> };
 	}
 	if (customType === BTW_INJECT_MESSAGE_TYPE) {
 		// Its aside card already shows it while on screen; once a rebuild dropped the card, it draws here.

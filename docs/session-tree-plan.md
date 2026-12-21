@@ -76,7 +76,7 @@ Flow:
 3. Emit `session_before_tree` with `TreePreparation`.
 4. Optionally summarize abandoned entries (hook-provided summary or built-in summarizer).
 5. Compute the new leaf target:
-   - selecting a **user** message or user-invoked skill/collaboration custom prompt: leaf moves to its parent; the original draft and image attachments are returned for editor restoration
+   - selecting a **user** message or user-invoked skill prompt: leaf moves to its parent; the original draft and image attachments are returned for editor restoration
    - selecting any other entry (assistant/tool messages, notices and other custom messages, an agent/autoload skill-prompt injection): leaf = selected entry, extended through the recorded tool results of the tool-call batch it sits in
 6. Apply leaf move:
    - with summary: `branchWithSummary(newLeafId, ...)`
@@ -98,7 +98,7 @@ The two user-facing commands differ only in their picker:
 
 The `AgentSession.branch(entryId)` API, also used by extension/hook command contexts, creates a new file (or an in-memory replacement):
 
-- Source must be a **user request** (a plain user message or a user-invoked skill/collaboration prompt).
+- Source must be a **user request** (a plain user message or a user-invoked skill prompt).
 - Returns selected user text and image attachments for draft restoration.
 - A root prompt starts `newSession({ parentSession: previousSessionFile })`, carrying the prior title and title source.
 - Otherwise it calls `createBranchedSession(selectedEntry.parentId)` to copy history up to the prompt boundary.
@@ -142,7 +142,7 @@ Tree selector behavior (`tree-selector.ts`):
 - Flattens tree for navigation and keeps active-path highlighting; at each fork the side branches nest above the line that goes on (the active branch, else the largest), which stays at the fork's depth.
 - Supports filter modes: `default`, `no-tools`, `user-only`, `labeled-only`, `all`.
    - `default` suppresses settings/bookkeeping entries: `label`, `custom`, model/thinking/service-tier/title changes, `model_usage`, credential pins, session initialization, TTSR injections, mode changes, and reset boundaries.
-   - `user-only` includes ordinary user messages and user-invoked skill/collaboration custom prompts.
+   - `user-only` includes ordinary user messages and user-invoked skill prompts.
 - Supports free-text search over rendered semantic content.
 - `Shift+L` opens inline label editing and writes via `appendLabelChange`.
 

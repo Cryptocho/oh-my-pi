@@ -1448,23 +1448,6 @@ describe("Settings", () => {
 			expect(cfgTodoReminders.get(reloaded)).toBe(true);
 		});
 
-		it("moves legacy lastChangelogVersion into the marker file without clobbering an existing marker", async () => {
-			const markerPath = path.join(agentDir, "last-changelog-version");
-			await writeSettings({ lastChangelogVersion: "0.40.0" });
-
-			const onDisk = await saveTouched(await init());
-
-			expect(fs.readFileSync(markerPath, "utf8")).toBe("0.40.0");
-			expect("lastChangelogVersion" in onDisk).toBe(false);
-			expect((onDisk.display as Record<string, unknown>).cacheMissMarker).toBe(true);
-
-			fs.writeFileSync(markerPath, "0.41.0");
-			await writeSettings({ lastChangelogVersion: "0.40.0" });
-			resetSettingsForTest();
-			await init();
-			expect(fs.readFileSync(markerPath, "utf8")).toBe("0.41.0");
-		});
-
 		it("migrates settings.json with comments and does not resurrect it after config.yml is removed", async () => {
 			const jsonPath = path.join(agentDir, "settings.json");
 			await Bun.write(jsonPath, `{\n// comment\n"symbolPreset": "ascii", /* multiline */ "queueMode": "all"\n}`);

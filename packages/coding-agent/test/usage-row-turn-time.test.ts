@@ -50,14 +50,14 @@ const developer = (synthetic: boolean, userInitiated?: boolean): AgentMessage =>
 	userInitiated,
 	timestamp: userInitiated ? PROMPT_AT : RESPONSE_CREATED_AT + 5_000,
 });
-const userPrompt = (customType: "skill-prompt" | "collab-prompt"): AgentMessage => ({
+const skillPrompt: AgentMessage = {
 	role: "custom",
-	customType,
+	customType: "skill-prompt",
 	attribution: "user",
 	content: "build it",
-	display: customType === "collab-prompt",
+	display: true,
 	timestamp: PROMPT_AT,
-});
+};
 const elapsedRows = (text: string): string[] => text.match(/Δ [^\s]+/g) ?? [];
 
 const transcriptText = (ctx: InteractiveModeContext): string => renderTranscript(ctx).join("\n");
@@ -121,8 +121,7 @@ describe("transcript replay turn elapsed", () => {
 		["automatic synthetic run clears anchor", [user, reply, developer(true), reply], true, 1],
 		["same-turn reminder keeps anchor", [user, reply, developer(false), reply], true, 2],
 		["operator continue supplies an anchor", [developer(true, true), reply], true, 1],
-		["user-invoked skill supplies an anchor", [userPrompt("skill-prompt"), reply], true, 1],
-		["peer prompt supplies an anchor", [userPrompt("collab-prompt"), reply], true, 1],
+		["user-invoked skill supplies an anchor", [skillPrompt, reply], true, 1],
 		[
 			"agent redirect keeps anchor",
 			[
@@ -221,7 +220,7 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 	it("seeds the delta from a user-invoked skill prompt in the live path", async () => {
 		const { ctx, controller } = createFixture();
 		controller.resetTranscriptAnchors();
-		await driveAssistantTurn(controller, userPrompt("skill-prompt"));
+		await driveAssistantTurn(controller, skillPrompt);
 		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
 	});
 });
@@ -286,16 +285,15 @@ describe("AgentSession synthetic follow-up marking", () => {
 			await session.dispose();
 		}
 	});
-	it("persists a user-attributed custom prompt with its original submission timestamp", async () => {
+	it("persists a custom message with its original submission timestamp", async () => {
 		// Separate the submission instant from the post-provider emission.
 		const { session, sessionManager } = createSession(150);
 		const submittedAt = Date.now();
 		try {
 			await session.promptCustomMessage({
-				customType: "collab-prompt",
-				content: "hello from the peer",
+				customType: "test-custom-message",
+				content: "hello from a custom prompt",
 				display: true,
-				attribution: "user",
 			});
 			await session.waitForIdle();
 			const entry = sessionManager.getEntries().find(entry => entry.type === "custom_message");

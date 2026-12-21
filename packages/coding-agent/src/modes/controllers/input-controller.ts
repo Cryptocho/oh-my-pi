@@ -225,7 +225,6 @@ const OMP_STATUS_LINE_RE = /^\s*in:\s+\d+\s+out:\s+\d+(?:\s+cache\s+\S+)?\s+t:\s
 /** Commands whose handler owns the submitted draft, images included: Enter takes it out of the editor first. */
 const DETACHED_DRAFT_COMMANDS = new Set([
 	"plan",
-	"vibe",
 	"precise",
 	"goal",
 	"guided-goal",
@@ -1285,15 +1284,6 @@ export class InputController {
 			}
 			return; // double-escape backtrack (/tree, /branch) stays main-only
 		}
-		if (this.ctx.collabGuest) {
-			// Guest Esc: ask the host to interrupt its agent; the local replica
-			// session is never streaming, so the native abort path below would
-			// no-op.
-			if (this.ctx.collabGuest.state?.isStreaming || this.ctx.working === "turn") {
-				this.ctx.collabGuest.sendAbort();
-			}
-			return;
-		}
 		if (this.ctx.working === "turn" && this.ctx.cancelPendingSubmission()) {
 			this.#restoreYieldCompactionOnStop();
 			return;
@@ -1823,7 +1813,7 @@ export class InputController {
 				try {
 					slashResult = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached });
 				} catch (error) {
-					// Detached mode commands (plan/vibe/goal/guided-goal) rethrow so
+					// Detached mode commands (plan/goal/guided-goal) rethrow so
 					// this caller — the one that took the draft's images out of the
 					// editor before dispatch — restores the submission and reports
 					// the error, mirroring `handleFollowUp`'s Ctrl+Enter path.
@@ -1842,33 +1832,6 @@ export class InputController {
 						: undefined;
 					text = remaining;
 				}
-			}
-
-			// Collab guest: prompts execute on the host; local slash/skill/bash/
-			// python execution is host-only (builtins are gated inside
-			// executeBuiltinSlashCommand, which already consumed allowed ones).
-			if (this.ctx.collabGuest) {
-				if (text.startsWith("/")) {
-					this.ctx.showStatus(`${text.split(/\s+/, 1)[0]} is host-only during a collab session`);
-					this.ctx.composer.setText("");
-					return;
-				}
-				if (isCommandDraft(text, richText)) {
-					this.ctx.showStatus("Local execution is host-only during a collab session");
-					this.ctx.composer.setText("");
-					return;
-				}
-				if (this.ctx.collabGuest.readOnly) {
-					// Keep the typed text: the prompt was not consumed.
-					this.ctx.showStatus("This collab link is read-only — prompting is disabled");
-					return;
-				}
-				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				this.#clearDraft(text, richText);
-				// No local render: the prompt comes back from the host as a
-				// collab-prompt event/entry and renders with the author badge.
-				this.ctx.collabGuest.sendPrompt(text, images);
-				return;
 			}
 
 			// `side: true` file commands answer as a /btw side question: off the
@@ -2097,7 +2060,6 @@ export class InputController {
 	 *   conversation exists the word may be a genuine reply, so the first Enter
 	 *   returns `confirm` and only a repeat of the same word (`armed`) runs it.
 	 *
-	 * Collab-guest gating applies unchanged in the slash dispatch that follows.
 	 */
 	#resolveBareSlashCommand(
 		text: string,
@@ -2639,10 +2601,6 @@ export class InputController {
 	}
 
 	async handleRetry(): Promise<void> {
-		if (this.ctx.collabGuest) {
-			this.ctx.showStatus("/retry is host-only during a collab session");
-			return;
-		}
 		// Mid-request there is no failed turn yet: F5 abandons the request in flight instead.
 		if (this.ctx.viewSession.requests.live) {
 			this.restartRequest();
@@ -2661,10 +2619,6 @@ export class InputController {
 	 * line's Abort & retry).
 	 */
 	restartRequest(): void {
-		if (this.ctx.collabGuest) {
-			this.ctx.showStatus("Restarting a request is host-only during a collab session");
-			return;
-		}
 		const live = this.ctx.viewSession.requests?.live;
 		if (!live) this.ctx.showStatus("No request in flight");
 		else if (!live.restart()) this.ctx.showStatus("The request is already being aborted");
@@ -2706,11 +2660,6 @@ export class InputController {
 	): Promise<void> {
 		const composer = this.ctx.composer;
 		const original = options.original ?? { text: options.historyText ?? text, richText: options.richText };
-		if (this.ctx.collabGuest) {
-			this.ctx.showStatus("/queue is host-only during a collab session");
-			restoreDetachedDraft(composer, original.richText ?? original.text, options.images, options.imageLinks);
-			return;
-		}
 
 		const messages: { text: string; richText?: readonly RichTextPart[]; images?: ImageContent[] }[] = [];
 		const hasAtoms = options.richText?.some(part => typeof part !== "string");
@@ -4324,7 +4273,7 @@ export class InputController {
 		}
 	}
 
-	/** Alt+G: the `/local` picker. `openLocalFileInEditor` refuses collab guests itself. */
+	/** Alt+G: the `/local` picker. */
 	openLocalFilePicker(): Promise<void> {
 		return openLocalFileInEditor(this.ctx);
 	}

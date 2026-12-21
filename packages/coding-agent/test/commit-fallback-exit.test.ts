@@ -72,7 +72,7 @@ describe("runAgenticCommit fallback signalling (issue #7835)", () => {
 				});
 			}
 
-			const result = await runAgenticCommit({ noChangelog: true, push: false, dryRun: false });
+			const result = await runAgenticCommit({ push: false, dryRun: false });
 			expect(create).toHaveBeenCalledTimes(1);
 			expect(result).toEqual({ usedFallback: scenario !== "valid proposal" });
 		},

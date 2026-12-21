@@ -20,6 +20,7 @@ import {
 	sonnet,
 	type TestSession,
 } from "./helpers/t-agent-session-7";
+import { until } from "./helpers/until";
 
 const REASONING_TEXT = "I have partly reasoned through the implementation and should preserve this.";
 // Mechanism tests default to a non-anthropic model: Claude's classifier
@@ -68,15 +69,7 @@ describe("AgentSession interrupted thinking persistence", () => {
 
 	/** Resolve once an entry matching `waitFor` is appended to the session branch. */
 	function entryAppended(sessionManager: SessionManager, waitFor: (entry: SessionEntry) => boolean): Promise<void> {
-		const appended = Promise.withResolvers<void>();
-		const previous = sessionManager.onEntryAppended;
-		sessionManager.onEntryAppended = entry => {
-			previous?.(entry);
-			if (!waitFor(entry)) return;
-			sessionManager.onEntryAppended = previous;
-			appended.resolve();
-		};
-		return appended.promise;
+		return until(() => sessionManager.getEntries().some(waitFor), "session entry was not appended");
 	}
 
 	function emit({ session }: TestSession, message: AssistantMessage): void {

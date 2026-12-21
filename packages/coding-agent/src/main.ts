@@ -64,7 +64,6 @@ import {
 	getModelMatchPreferences,
 	modelSelectorProviderHint,
 	resolveCliModel,
-	resolveConfiguredModelPatterns,
 	resolveModelRoleValue,
 	resolveModelScope,
 	type ScopedModel,
@@ -126,7 +125,6 @@ import {
 import type { AuthStorage } from "./session/auth-storage";
 import { describePendingToolCalls, recordSessionActivation } from "./session/exit-diagnostics";
 import { SessionModelRestoreError } from "./session/model-restore-error";
-import { resolvePrewalkTarget } from "./session/prewalk-target";
 import type * as ForeignSessionImport from "./session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./session/foreign-session-store";
 import {
@@ -153,9 +151,7 @@ import { cfgTelemetryOtlpExportEnabled } from "./telemetry-settings";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
 import { automaticThinkingLevel, concreteThinkingLevel, parseConfiguredThinkingLevel } from "./thinking/levels";
 import type { LspStartupServerInfo } from "./tools";
-import { getChangelogPath, readLastChangelogVersion, resolveStartupChangelogForDisplay } from "./utils/changelog";
 import { EventBus } from "./utils/event-bus";
-import { resolveFirstLaunchPythonEvalWarning } from "./eval/startup-warning";
 import {
 	OUTPUT_SCHEMA_MODE_REQUIRES_SCHEMA,
 	OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE,
@@ -180,7 +176,6 @@ import {
 	cfgMarketplaceAutoUpdate,
 	cfgMotionResolved,
 	cfgSetupVersion,
-	cfgStartupChangelogMode,
 	cfgStartupCheckUpdate,
 	cfgStartupModelScopeNotice,
 	cfgStartupQuiet,
@@ -204,8 +199,6 @@ import {
 	cfgExternalThinking,
 	cfgHideThinkingBlock,
 	cfgOmitThinking,
-	cfgPrewalkEnabled,
-	cfgPrewalkInto,
 	cfgSessionMaxCost,
 	cfgSessionWarnCost,
 	cfgSessionWorktreeScope,
@@ -728,7 +721,6 @@ async function runInteractiveMode(
 	initialMessage?: string,
 	initialImages?: ImageContent[],
 	initialCommandStart?: number,
-	joinLink?: string,
 	startDeferredStartupWork?: (mode: InteractiveMode) => void,
 	startupLease?: ComposerLease,
 	startupGoal?: string,
@@ -788,7 +780,7 @@ async function runInteractiveMode(
 			await setupWizard.markSetupWizardComplete(settings);
 		}
 		const playStartupSplash = showStartupSplash && setupScenes.length === 0;
-		const offersStartupWorktree = !resuming && joinLink === undefined;
+		const offersStartupWorktree = !resuming;
 		const foreignConfigTools = await pendingForeignConfigMigration([
 			settings.getGlobalSettings(),
 			settings.getProjectSettings(),
@@ -815,7 +807,6 @@ async function runInteractiveMode(
 			mode.init({
 				suppressWelcomeIntro: resuming || setupScenes.length > 0 || playStartupSplash,
 				clearInitialTerminalHistory: true,
-				autoStartCollab: joinLink === undefined,
 				startupBackgroundWork: startDeferredStartupWork && (() => startDeferredStartupWork(mode)),
 				// Setup scenes, the startup worktree question and the foreign-config offer wait on
 				// the user before any prompt runs, so they keep the boot `idle`.
@@ -877,25 +868,8 @@ async function runInteractiveMode(
 				mode.showWarning(`Could not offer to keep inherited config: ${errorMessage(error)}`);
 			}
 		}
-
-		// `omp join <link>` dispatches like a typed `/join`, keeping collab guards and errors in one place.
-		if (joinLink !== undefined) {
-			const { executeBuiltinSlashCommand } = await import("./slash-commands/builtin-registry");
-			await executeBuiltinSlashCommand(`/join ${joinLink}`, { ctx: mode });
-			// Join failure returns to the local session; success still needs the controller observing its restoration.
-			mode.collabController.autoStart();
-		}
-		// Guest mutations stay gated through setup dialogs and replay; only a successful startup opens the room.
-		mode.collabController.startupComplete();
 	} catch (error) {
-		// Init publishes before startup dialogs: withdraw the room before restoring the terminal.
-		try {
-			await mode.collabController.shutdown("startup failed");
-		} catch (cleanupError) {
-			logger.warn("Failed to stop collaboration after startup failure", { error: String(cleanupError) });
-		} finally {
-			mode.stop();
-		}
+		mode.stop();
 		throw error;
 	}
 
@@ -1611,8 +1585,6 @@ export async function buildSessionOptions(
 
 	const modelMatchPreferences = getModelMatchPreferences(activeSettings);
 	const disabledProviders = disabledProviderIds(activeSettings);
-	// `--model` rewrites the `default` role below; explicit prewalk role targets resolve against the original.
-	const preModelOverrideDefaultRole = activeSettings.getModelRole("default");
 	if (parsed.model) {
 		const provider = parsed.provider?.trim().toLowerCase() || modelSelectorProviderHint(parsed.model);
 		if (provider) await hydrateModelCaches(new Set([provider]));
@@ -1674,51 +1646,6 @@ export async function buildSessionOptions(
 				),
 			});
 			if (!parsed.thinking && resolved.thinkingLevel) options.thinkingLevel = resolved.thinkingLevel;
-		}
-	}
-
-	if (parsed.noPrewalk && (parsed.prewalk || parsed.prewalkInto !== undefined)) {
-		throw new Error("--no-prewalk cannot be combined with --prewalk or --prewalk-into");
-	}
-	options.suppressAutoPrewalk = parsed.noPrewalk;
-	const explicitPrewalk = parsed.prewalk === true || parsed.prewalkInto !== undefined;
-	const prewalkEnabled = parsed.noPrewalk
-		? false
-		: explicitPrewalk
-			? true
-			: !restoringSession && cfgPrewalkEnabled.get(activeSettings);
-	if (prewalkEnabled) {
-		const target = parsed.prewalkInto ?? cfgPrewalkInto.get(activeSettings);
-		// An explicit `--prewalk-into` sees the pre-`--model` default role; `prewalk.into` resolves live.
-		const roleLookup =
-			parsed.prewalkInto === undefined
-				? activeSettings
-				: {
-						getModelRole: (role: string) =>
-							role === "default" ? preModelOverrideDefaultRole : activeSettings.getModelRole(role),
-					};
-
-		// Bare `default` is a backwards-compatible selector outside the prefixed role-alias grammar.
-		const targetSelector = target.trim() === "default" ? expandRoleAlias(target, roleLookup) : target;
-		// Keep every role candidate so a later authenticated fallback can still arm prewalk.
-		const configuredPatterns = resolveConfiguredModelPatterns(targetSelector, roleLookup);
-		const targetPatterns = configuredPatterns.length > 0 ? configuredPatterns : [targetSelector];
-
-		await hydrateModelCaches();
-		const selection = await resolvePrewalkTarget(
-			targetPatterns,
-			target,
-			modelRegistry,
-			modelMatchPreferences,
-			disabledProviders,
-			{ deferUnregistered: true },
-		);
-		if (selection.deferred) {
-			// Preserve role fallback order until extensions have registered their providers.
-			options.deferredPrewalk = { target, patterns: targetPatterns };
-		} else {
-			options.prewalk = selection.prewalk;
-			for (const warning of selection.warnings) warn(warning);
 		}
 	}
 
@@ -2242,7 +2169,6 @@ export async function runRootCommand(
 				settings: settingsInstance,
 				telemetry: startupTelemetry,
 				topLevelExtensions: startupTopLevelExtensions,
-				onPrewalkWarning: startupWarning,
 			});
 		};
 		let sessionOptions = await buildStartupSessionOptions(sessionManager);
@@ -2432,31 +2358,6 @@ export async function runRootCommand(
 			stdoutIsTTY: process.stdout.isTTY,
 		});
 
-		// Read the changelog marker before the post-paint changelog step advances it: the first-launch eval
-		// warning judges it as this launch found it. Abort the interpreter probe on exit so Ctrl-C cannot orphan it.
-		let lastChangelogVersion: string | undefined;
-		let pythonEvalWarningPromise: Promise<string | undefined> | undefined;
-		if (isInteractive) {
-			// Overlap the SDK load with the changelog read and probe; the cached promise surfaces errors at use.
-			if (!deps.createAgentSession) void loadStartupSessionCreator().catch(() => {});
-			lastChangelogVersion = await readLastChangelogVersion();
-			const pythonEvalProbeAbort = new AbortController();
-			const unregisterPythonEvalProbe = postmortem.register(
-				"python-eval-startup-probe",
-				() => pythonEvalProbeAbort.abort(),
-				{ exitOnly: true },
-			);
-			pythonEvalWarningPromise = resolveFirstLaunchPythonEvalWarning({
-				args: parsedArgs,
-				lastChangelogVersion,
-				cwd: sessionOptions.cwd ?? getProjectDir(),
-				settings: settingsInstance,
-				signal: pythonEvalProbeAbort.signal,
-			}).finally(unregisterPythonEvalProbe);
-		}
-		const showsStartupChangelog =
-			isInteractive && !(parsedArgs.continue || parsedArgs.resume || isForeignSessionImport(parsedArgs));
-
 		const preloadProviderRegistrations =
 			isInteractive && autoResumed ? extensionsResult.runtime.pendingProviderRegistrations.slice() : [];
 		const startupContext = {
@@ -2519,11 +2420,6 @@ export async function runRootCommand(
 			validateToolNames(initialArgs.tools, sessionToolNames);
 		} catch (error) {
 			await session.dispose();
-			// Without a working eval backend `--tools eval` fails here: carry the interpreter diagnosis.
-			const evalWarning = sessionToolNames.includes("eval") ? undefined : await pythonEvalWarningPromise;
-			if (evalWarning && error instanceof CliUsageError) {
-				throw new CliUsageError(`${error.message}\n${evalWarning}`);
-			}
 			const maxRecursionDepth = cfgTaskMaxRecursionDepth.get(settingsInstance);
 			if (
 				error instanceof CliUsageError &&
@@ -2582,18 +2478,8 @@ export async function runRootCommand(
 		}
 		// Interactive-only warmup runs after the live composer has had time to handle input; first-turn
 		// dependencies (deferred extensions and MCP) also start on demand.
-		const startDeferredStartupWork = (interactive: InteractiveMode): void => {
+		const startDeferredStartupWork = (_interactive: InteractiveMode): void => {
 			startDeferredInteractiveWork?.();
-			if (showsStartupChangelog) {
-				void resolveStartupChangelogForDisplay({
-					mode: cfgStartupChangelogMode.get(settingsInstance),
-					currentVersion: VERSION,
-					lastVersion: lastChangelogVersion,
-					changelogPath: getChangelogPath(),
-				})
-					.then(selection => selection && interactive.showStartupChangelog(selection))
-					.catch(error => logger.warn("Startup changelog failed", { error: String(error) }));
-			}
 			void session.loadDeferredExtensions();
 			const startCatalogDependentWork = () => {
 				session.startHintCompression();
@@ -2703,9 +2589,6 @@ export async function runRootCommand(
 					cfgStartupQuiet.get(settingsInstance) || !cfgStartupModelScopeNotice.get(settingsInstance),
 				),
 			);
-			const pythonEvalWarning = await pythonEvalWarningPromise;
-			if (pythonEvalWarning) notifs.push({ kind: "warn", message: pythonEvalWarning });
-
 			if ($env.PI_TIMING) {
 				logger.printTimings("interactive handoff, before TUI");
 				if (logger.shouldExitAfterTimings()) process.exit(0);
@@ -2732,7 +2615,6 @@ export async function runRootCommand(
 					initialMessage,
 					initialImages,
 					initialCommandStart,
-					parsedArgs.join,
 					startDeferredStartupWork,
 					startupLease,
 					initialArgs.goal,

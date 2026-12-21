@@ -47,7 +47,6 @@ import type { ToolChoiceQueue } from "../session/tool-choice-queue";
 import { TaskTool } from "../task";
 import type { PerCallModelAdvertisement } from "../task/model-approval";
 import type { AgentOutputManager } from "../task/output-manager";
-import type { VibeModeState } from "../vibe/state";
 import { type AgentDefinition, canSpawnAtDepth } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { EventBus } from "../utils/event-bus";
@@ -83,7 +82,6 @@ import { supportsExternalThinking, ThinkTool } from "./think";
 import { TodoTool } from "./todo";
 import { supportsVideoRead, VideoReadTool } from "./video-read";
 import { WriteTool } from "./write";
-import type * as VibeTools from "./vibe";
 import { WaitTool } from "./wait";
 import { isMountableAsToolCommand, resolveToolCommand, type ToolCommandState } from "./tool-commands";
 import { YieldTool } from "./yield";
@@ -190,8 +188,6 @@ export interface ToolSession {
 	canPromptUser?: boolean;
 	/** Keep `ask` in a headless fork's roster; execution still requires UI. */
 	advertiseHeadlessAsk?: boolean;
-	/** Register the `vibe_*` tools in a `/tan` clone of a vibe-mode parent; every call fails. */
-	advertiseVibeTools?: boolean;
 	/** The user approves `cfg://` writes for this session (top-level TUI session only). */
 	settingsApproval?: boolean;
 	/**
@@ -322,9 +318,6 @@ export interface ToolSession {
 	requireYieldTool?: boolean;
 	/** Whether this session belongs to a child agent, including prefix-only children. */
 	isSubagentSession?: boolean;
-	/** Prewalk claims `todo` (its plan nudge + todo gate need it): offered whatever `todo.enabled` says,
-	 *  including in yield-gated (subagent) registries. */
-	prewalkOwnsTodo?: boolean;
 	/**
 	 * Constrain the active set to the caller's explicit built-in names (plus a
 	 * required yield tool). Suppresses automatic tool-set expansion.
@@ -500,8 +493,6 @@ export interface ToolSession {
 	getGoalModeState?: () => GoalModeState | undefined;
 	/** Goal runtime for the active agent session. */
 	getGoalRuntime?: () => GoalRuntime | undefined;
-	/** Vibe mode state, used to prevent conflicting mode operations. */
-	getVibeModeState?: () => VibeModeState | undefined;
 	/** Precise mode state, used to prevent conflicting mode operations. */
 	getPreciseModeState?: () => PreciseModeState | undefined;
 	/** Get cumulative session usage statistics (input/output tokens, cost). */
@@ -864,8 +855,7 @@ async function buildBuiltinToolPlan(
 		if (name === "bash") return editDisabled || cfgBashEnabled.get(session.settings);
 		if (name === "eval") return allowEval;
 		if (name === "debug") return cfgDebugEnabled.get(session.settings);
-		if (name === "todo")
-			return session.prewalkOwnsTodo === true || (!includeYield && cfgTodoEnabled.get(session.settings));
+		if (name === "todo") return !includeYield && cfgTodoEnabled.get(session.settings);
 		if (name === "glob") return cfgGlobEnabled.get(session.settings);
 		if (name === "grep") return cfgGrepEnabled.get(session.settings);
 		if (name === "find") return isFindEnabled(session);
@@ -991,19 +981,6 @@ export async function createTools(
 	session.toolRegistry = toolRegistry;
 	const builtInNames = new Set(tools.map(tool => tool.name));
 	for (const tool of tools) toolRegistry.set(tool.name, tool);
-	// Same schemas as the parent's runtime-installed vibe tools, so the clone's
-	// request keeps the parent's cached tool prefix.
-	if (session.advertiseVibeTools) {
-		// Lazy, like the vibe-mode activation in sdk.ts: only vibe sessions and their clones need it.
-		const { createVibeTools } = require("./vibe") as typeof VibeTools;
-		for (const tool of createVibeTools(session)) {
-			const wrapped = wrapToolWithMetaNotice(tool);
-			tools.push(wrapped);
-			toolRegistry.set(wrapped.name, wrapped);
-			builtInNames.add(wrapped.name);
-		}
-	}
-
 	// Tool commands run inside the `bash` tool. Structured children must expose
 	// only their host-provided names, so they never allocate command state that
 	// later SDK assembly could populate. Explicitly requested built-ins keep

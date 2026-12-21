@@ -305,7 +305,7 @@ export class SessionObserverRegistry {
 							if (payload.sessionFile) existing.sessionFile = payload.sessionFile;
 						} else {
 							// An agent first seen through progress (its `started` frame not yet emitted,
-							// or emitted before this observer joined: a collab guest, a session reset)
+							// or emitted before this observer joined, e.g. after a session reset)
 							// takes its status from the snapshot, so a settled snapshot never reads as active.
 							this.#sessions.set(id, {
 								id,

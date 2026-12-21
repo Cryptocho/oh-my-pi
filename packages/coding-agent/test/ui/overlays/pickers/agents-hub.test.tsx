@@ -61,7 +61,6 @@ function deps(variant: "normal" | "empty" | "error"): AgentsHubDeps {
 			source: "bundled",
 			disabled: false,
 			advisorOverride: "on",
-			prewalkOverride: "off",
 		},
 		{ name: "ü-user", description: "User agent", systemPrompt: "Prompt", source: "user", disabled: false },
 	];
@@ -86,7 +85,6 @@ function deps(variant: "normal" | "empty" | "error"): AgentsHubDeps {
 		getAvailableModels: () => [sonnet],
 		effectiveModelPatterns: agent => (agent.overrideModel ? [agent.overrideModel] : []),
 		resolvePatterns: patterns => (patterns.length ? "anthropic/claude-sonnet-4-5" : undefined),
-		effectivePrewalkPattern: agent => (agent.prewalkOverride === "on" ? "@smol" : undefined),
 		effectiveAdvisorPattern: agent => (agent.advisorOverride === "on" ? "@advisor" : undefined),
 		setAgentDisabled: () => {},
 		setAgentOverride: () => {},

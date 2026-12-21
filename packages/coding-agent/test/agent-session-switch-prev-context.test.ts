@@ -95,25 +95,6 @@ describe("AgentSession.switchSession", () => {
 		expect(sessionManager.getRecordedCwd()).toBe(recordedCwd);
 	});
 
-	it("adopts a foreign replica without changing the local cwd", async () => {
-		const { session, sessionManager, sourceDir, targetDir, targetFile } = await crossProject();
-		const extraDir = dir("extra");
-		const processCwd = process.cwd();
-		const onCwdChange = vi.fn(async () => {
-			throw new Error("collab must not invoke cwd callback");
-		});
-
-		expect(await session.switchSession(targetFile, { preserveLocalCwd: true, onCwdChange })).toBe(true);
-
-		expect(onCwdChange).not.toHaveBeenCalled();
-		expect(process.cwd()).toBe(processCwd);
-		expect(sessionManager.getSessionFile()).toBe(targetFile);
-		expect(sessionManager.getCwd()).toBe(sourceDir);
-		expect(sessionManager.getRecordedCwd()).toBe(targetDir);
-		await sessionManager.addWorkspaceDirectory(extraDir);
-		expect(await Bun.file(targetFile).text()).not.toContain(extraDir);
-	});
-
 	it("fails closed when cwd rollback throws after changing it", async () => {
 		const { session, sessionManager, sourceDir, targetDir, targetFile } = await crossProject();
 		let actualCwd = sourceDir;

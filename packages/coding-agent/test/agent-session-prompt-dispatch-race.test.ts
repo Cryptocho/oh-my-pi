@@ -39,7 +39,7 @@ afterEach(async () => {
 
 describe("AgentSession concurrent prompt dispatch", () => {
 	it.each(["navigateTree", "branch", "fork", "branchFromBtw"] as const)(
-		"drops an admitted custom prompt when %s replaces its branch before dispatch",
+		"drops an admitted user prompt when %s replaces its branch before dispatch",
 		async transition => {
 			const manager = SessionManager.create(harnessDir().path(), harnessDir().path());
 			const retained = manager.appendMessage({ role: "user", content: "Retained", timestamp: 1 });
@@ -65,12 +65,7 @@ describe("AgentSession concurrent prompt dispatch", () => {
 				);
 				await reachedFlush.promise;
 			}
-			const pending = session.promptCustomMessage({
-				customType: "collab-prompt",
-				content: "Admitted on the abandoned branch",
-				display: true,
-				attribution: "user",
-			});
+			const pending = session.prompt("Admitted on the abandoned branch", { throwOnDrop: true });
 			try {
 				await gate.reached;
 				if (transition === "fork") {
@@ -89,10 +84,8 @@ describe("AgentSession concurrent prompt dispatch", () => {
 				releaseFlush.resolve();
 				gate.release();
 			}
-			expect(await pending).toBe(false);
-			expect(manager.getEntries().some(e => e.type === "custom_message" && e.customType === "collab-prompt")).toBe(
-				false,
-			);
+			await expect(pending).rejects.toBeInstanceOf(PromptDroppedError);
+			expect(JSON.stringify(manager.getEntries())).not.toContain("Admitted on the abandoned branch");
 		},
 	);
 

@@ -2,11 +2,10 @@
  * The panel's reading of a session snapshot: user cards, replies, and Claude-style step groups. Tool calls between
  * two pieces of prose form one group (“4 steps”) instead of a stack of cards.
  */
-import type { ActiveTool } from "@oh-my-pi/collab-web/src/lib/client";
+import type { ActiveTool } from "./session";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import {
 	type AssistantMessage,
-	COLLAB_PROMPT_MESSAGE_TYPE,
 	type ImageContent,
 	type SessionEntry,
 	type TextContent,
@@ -47,8 +46,6 @@ export type TimelineItem =
 			text: string;
 			tabs: TabRef[];
 			images: ImageContent[];
-			/** Guest name for prompts sent through a collab room. */
-			from: string | null;
 	  }
 	| { kind: "reply"; key: string; text: string; streaming: boolean }
 	| { kind: "thinking"; key: string; text: string; redacted: boolean }
@@ -186,7 +183,7 @@ class Builder {
 				if (message.role === "user") {
 					const { text, images } = splitContent(message.content);
 					const parsed = parsePrompt(text);
-					this.push({ kind: "user", key: entry.id, text: parsed.text, tabs: parsed.tabs, images, from: null });
+					this.push({ kind: "user", key: entry.id, text: parsed.text, tabs: parsed.tabs, images });
 				} else if (message.role === "assistant") {
 					this.assistant(message, entry.id, false);
 				}
@@ -209,12 +206,7 @@ class Builder {
 					break;
 				}
 				const { text, images } = splitContent(entry.content);
-				if (entry.customType === COLLAB_PROMPT_MESSAGE_TYPE) {
-					const parsed = parsePrompt(text);
-					const from =
-						isRecord(entry.details) && typeof entry.details.from === "string" ? entry.details.from : null;
-					this.push({ kind: "user", key: entry.id, text: parsed.text, tabs: parsed.tabs, images, from });
-				} else if (entry.display) {
+				if (entry.display) {
 					const label = compactionEntryLabel(entry, portableCompactionSymbols) ?? entry.customType;
 					this.push({ kind: "custom", key: entry.id, customType: label, text });
 				}
@@ -334,12 +326,7 @@ export function workingLabel(
 export function lastUserPrompt(entries: readonly SessionEntry[]): string | null {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
-		const content =
-			entry.type === "message" && entry.message.role === "user"
-				? entry.message.content
-				: entry.type === "custom_message" && entry.customType === COLLAB_PROMPT_MESSAGE_TYPE
-					? entry.content
-					: null;
+		const content = entry.type === "message" && entry.message.role === "user" ? entry.message.content : null;
 		if (content === null) continue;
 		const text = parsePrompt(splitContent(content).text).text;
 		if (text !== "") return text;

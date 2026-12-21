@@ -11,10 +11,6 @@ import type {
 	TranscriptBlock,
 	TranscriptPresentation,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { generateRoomKey, importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
-import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
-import { COLLAB_PROTO, type CollabFrame, formatCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
-import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -27,14 +23,12 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import * as piUtils from "@oh-my-pi/pi-utils";
 import type { Rule } from "../src/capability/rule";
 import type { PendingTool } from "../src/modes/types";
 import { initTheme } from "../src/ui/theme/service";
 import * as clipboard from "../src/utils/clipboard";
 import { nativeShell } from "./helpers/native-shell";
 import { createModeTerminal, type ModeTerminal, renderRows, transcriptText } from "./helpers/mode-terminal";
-import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/in-memory-relay";
 
 const USAGE = {
 	input: 0,
@@ -63,7 +57,7 @@ describe("extension transcript presenters", () => {
 		tempDir = TempDir.createSync("pi-transcript-presenter-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		// Leaving a collab guest restores the local session's model, which needs auth for its provider.
+		// The session's model needs auth for its provider.
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
@@ -458,79 +452,6 @@ describe("extension transcript presenters", () => {
 		finished.add("call2");
 		runner.getUIContext().refreshTranscript(["call1"]);
 		expectText(chat(), ["ROW-call2"], ["ROW-call1", "OUTPUT-call1"]);
-	});
-
-	it("draws a collab guest's transcript with stock cards, and the local presenters again after leaving", async () => {
-		// Regression guard: the local session's presenters drawing the host's transcript, whose runs
-		// they never see, or the restored local transcript staying stock after leaving.
-		const asked: string[] = [];
-		await installExtensions(
-			presenter(block => {
-				if (block.type !== "toolCall") return undefined;
-				asked.push(block.id);
-				return { compact: { label: `ROW-${block.id}` } };
-			}),
-		);
-		appendToolCall("local1", 10);
-		await startRendered();
-		expect(chat()).toContain("ROW-local1");
-		// The joined replica's file goes under the config root.
-		vi.spyOn(piUtils, "getConfigRootDir").mockReturnValue(tempDir.path());
-		installInMemoryRelay();
-		const roomId = "transcript-presenter-guest";
-		const roomKey = generateRoomKey();
-		const hostSocket = new CollabSocket({
-			wsUrl: `ws://localhost:8788/r/${roomId}`,
-			role: "host",
-			key: await importRoomKey(roomKey),
-		});
-		const hostOpen = Promise.withResolvers<void>();
-		hostSocket.onOpen = () => hostOpen.resolve();
-		hostSocket.onFrame = frame => {
-			if (frame.t !== "hello") return;
-			hostSocket.send({
-				t: "welcome",
-				proto: COLLAB_PROTO,
-				header: { type: "session", id: "host-session", timestamp: "2026-11-03T00:00:00Z", cwd: "/tmp" },
-				state: {
-					isStreaming: false,
-					queuedMessageCount: 0,
-					sessionName: "host session",
-					cwd: "/tmp",
-					participants: [{ name: "Host", role: "host" }],
-				},
-				agents: [],
-				entryCount: 0,
-			} as CollabFrame);
-		};
-		hostSocket.connect();
-		await hostOpen.promise;
-		const guest = new CollabGuestLink(mode);
-		try {
-			const joined = guest.join(formatCollabLink("ws://localhost:8788", roomId, roomKey));
-			// The guest claims the process before connecting; the local transcript keeps its drawing meanwhile.
-			expect(chat()).toContain("ROW-local1");
-			await joined;
-			const card = mode.presentToolCall({
-				name: "bash",
-				args: { command: "echo host1" },
-				tool: undefined,
-				id: "host1",
-				cwd: "/tmp",
-			});
-			card.setArgsComplete("host1");
-			card.setExecutionStarted("host1");
-			card.updateResult({ content: [{ type: "text", text: "OUTPUT-host1" }], isError: false }, false, "host1");
-			expect(chat()).toContain("OUTPUT-host1");
-			expect(asked).not.toContain("host1");
-
-			await guest.leave("test");
-			expect(chat()).toContain("ROW-local1");
-		} finally {
-			await guest.leave("test cleanup").catch(() => {});
-			hostSocket.close();
-			uninstallInMemoryRelay();
-		}
 	});
 
 	it("draws a focused subagent's transcript with stock cards, and the main presenters again on return", async () => {

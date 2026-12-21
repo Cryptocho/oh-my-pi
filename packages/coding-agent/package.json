@@ -39,7 +39,6 @@
 		"dist/cli.js",
 		"dist/tool-views.js",
 		"dist/docs-index.generated.txt",
-		"dist/CHANGELOG-*.md",
 		"dist/*.node",
 		"dist/*.json-*.zst",
 		"scripts",
@@ -143,14 +142,6 @@
 		"./commit/analysis/*": {
 			"types": "./src/commit/analysis/*.ts",
 			"import": "./src/commit/analysis/*.ts"
-		},
-		"./commit/changelog": {
-			"types": "./src/commit/changelog/index.ts",
-			"import": "./src/commit/changelog/index.ts"
-		},
-		"./commit/changelog/*": {
-			"types": "./src/commit/changelog/*.ts",
-			"import": "./src/commit/changelog/*.ts"
 		},
 		"./commit/conventional": {
 			"types": "./src/commit/conventional/index.ts",
@@ -568,9 +559,9 @@
 		"fix": "oxlint --fix --fix-suggestions . && bun run fmt",
 		"fmt": "oxfmt --no-error-on-unmatched-pattern 'src/**/*.{ts,tsx}' '{test,bench,examples,scripts}/**/*.ts' '*.ts' && bun run format-prompts",
 		"format-prompts": "bun scripts/format-prompts.ts",
-		"gen:export-viewer": "bun --cwd=../collab-web run gen:export-viewer",
+		"gen:export-viewer": "bun --cwd=../export-viewer run gen:export-viewer",
 		"gen:bundle": "bun scripts/bundle-dist.ts",
-		"gen:tool-views": "bun --cwd=../collab-web run gen:tool-views",
+		"gen:tool-views": "bun --cwd=../export-viewer run gen:tool-views",
 		"gen:rpc": "bun scripts/gen-rpc/index.ts",
 		"prepack": "bun run gen:export-viewer && bun run gen:bundle && bun run gen:tool-views",
 		"bench:guard": "bun scripts/bench-guard.ts"

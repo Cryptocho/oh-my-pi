@@ -1174,11 +1174,6 @@ export function getAgentDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "agent.db", "data");
 }
 
-/** Get the last-seen-changelog-version marker file (~/.omp/agent/last-changelog-version). */
-export function getLastChangelogVersionPath(agentDir?: string): string {
-	return dirs.agentSubdir(agentDir, "last-changelog-version", "state");
-}
-
 /**
  * Get the foreign config review marker (~/.omp/agent/foreign-config-reviewed; XDG default:
  * $XDG_STATE_HOME/omp/foreign-config-reviewed). Copies a legacy agent-dir marker to the XDG

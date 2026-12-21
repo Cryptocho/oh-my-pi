@@ -44,7 +44,6 @@ import {
 	formatModelStringWithRouting,
 	resolveAgentAdvisorRolePattern,
 	resolveAgentAdvisorSelection,
-	resolveAgentPrewalkPattern,
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
 	resolveModelOverride,
@@ -95,7 +94,6 @@ import {
 import {
 	type AgentSession,
 	type AgentSessionEvent,
-	type Prewalk,
 	PromptDroppedError,
 	type PromptOptions,
 } from "../session/agent-session";
@@ -107,7 +105,6 @@ import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/
 import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
 import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
 import type { CompletionJournal } from "../session/model-usage-journal";
-import { canArmPrewalkHandoff } from "../session/prewalk";
 import { hasConversationalHistory, SessionManager } from "../session/session-manager";
 import { EMPTY_SKILL_VISIBILITY, type SkillVisibilitySnapshot } from "../session/session-tools";
 import { remapMovePath } from "../session/move-control";
@@ -118,7 +115,6 @@ import {
 	assertModelFitsTaskEffortCeiling,
 	clampThinkingLevelToCeiling,
 	effortCeilingFor,
-	prewalkWouldBeNoop,
 	resolveTaskEffortLevel,
 	type TaskEffort,
 	type ThinkingLevelCeiling,
@@ -149,7 +145,6 @@ import { TextTap } from "../job-widgets/text-tap";
 import { TOOLS_SOURCE_ID } from "../job-widgets/types";
 import { attributeSubagentError } from "./error-attribution";
 import { generateTaskLabel } from "./label";
-import { resolveAgentPrewalkDefault } from "./prewalk";
 import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
@@ -180,10 +175,7 @@ import { yieldSectionShapes } from "./yield-assembly";
 import { assertPerCallModelApproved, PerCallModelError, type PerCallModelGrants } from "./model-approval";
 import { assembleYieldResult, endsRunOnYield, yieldItem } from "./yield-sections";
 import {
-	cfgTaskPrewalk,
 	cfgTaskAgentMcp,
-	cfgTaskAgentPrewalk,
-	cfgTaskAgentPrewalkAuto,
 	cfgTaskSoftRequestBudgetNotice,
 	cfgTaskSoftRequestBudget,
 	cfgTaskAgentSoftRequestBudget,
@@ -204,11 +196,7 @@ import {
 	cfgProvidersCacheRetention,
 	cfgRetryFallbackChains,
 	cfgDefaultThinkingLevel,
-	cfgPrewalkAutoTarget,
-	PREWALK_INITIAL_TARGET,
 } from "../session/settings";
-import { type AutoPrewalkDecision, classifyAutoPrewalk } from "../auto-prewalk/classifier";
-import { type JudgmentUsage, journalJudgmentUsage, type NativeJudgmentDeps } from "../judgment";
 import { cfgDisabledProviders } from "../config/model-settings";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { getRetryFallbackRole, installRetryFallbackRole } from "../session/retry-fallback-chains";
@@ -597,7 +585,7 @@ export interface ExecutorOptions {
 	 * watchdog is already suspended for the call's duration.
 	 */
 	maxRuntimeMs?: number;
-	/** Include IRC only when the invocation policy permits collaboration. */
+	/** Include IRC only when the invocation policy permits peer messaging. */
 	enableIrc?: boolean;
 	enableLsp?: boolean;
 	/**
@@ -694,8 +682,7 @@ export interface ExecutorOptions {
 	/**
 	 * Tier that task/eval dispatch resolved for this agent (its tagged
 	 * `serviceTier`, else its exact-name `task.agentServiceTierOverrides` entry),
-	 * applied after model resolution. Spawns that keep `tier.subagent` (Vibe
-	 * workers) omit it.
+	 * applied after model resolution. Spawns that keep `tier.subagent` omit it.
 	 */
 	serviceTierOverride?: ServiceTierInheritSettingValue;
 	/** Exact-name `task.agentCompactionThresholdOverrides` pair selected by dispatch. */
@@ -1689,35 +1676,6 @@ interface SubagentRunMonitor {
 	scheduleProgress(flush?: boolean): void;
 	/** Stop processing events and clear listeners/timers. Call once the run settled. */
 	finish(): void;
-}
-
-/**
- * Judges one assignment for `task.agentPrewalkAuto`. False on a non-arming or
- * failed judgment: the spawn then runs without prewalk. An abort still throws.
- */
-async function judgeSubagentAutoPrewalk(
-	request: string,
-	agentName: string,
-	deps: NativeJudgmentDeps,
-): Promise<boolean> {
-	let decision: AutoPrewalkDecision | undefined;
-	try {
-		decision = await classifyAutoPrewalk({ request, history: [] }, deps);
-	} catch (error) {
-		if (deps.signal?.aborted) throw error;
-		logger.debug("Subagent auto-prewalk judgment failed; skipping prewalk", {
-			agent: agentName,
-			error: error instanceof Error ? error.message : String(error),
-		});
-		return false;
-	}
-	if (decision?.arm) return true;
-	logger.debug("Subagent auto-prewalk judgment did not arm; skipping prewalk", {
-		agent: agentName,
-		route: decision?.route,
-		prewalkProbability: decision?.probabilities.prewalk,
-	});
-	return false;
 }
 
 function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
@@ -4160,7 +4118,7 @@ export function observeSubagentRun(session: AgentSession, options: ObserveSubage
 /**
  * Bracket a kept-alive subagent's undriven turns — autonomous IRC wakes,
  * focused-session prompts and bare queued/async continuations — with a task
- * run monitor so RPC/collab subscribers see lifecycle/progress frames and
+ * run monitor so RPC subscribers see lifecycle/progress frames and
  * accepted results rewrite the artifact. Shared by the live executor reviver
  * and the persisted cold-revive path; the observer finishes after the session
  * has flushed its post-prompt settle (see {@link AgentSession.setIrcWakeTurnObserver}).
@@ -4569,7 +4527,7 @@ export async function finalizeSubagentLifecycle(args: {
 	// Manager shutdown also preserves the transcript, but disposes and unregisters
 	// the process-local session (restorable as parked); its exit is recorded as a
 	// process exit, so `omp --restore` goes on with the turn the shutdown cut off.
-	// An explicit kill (Agent Hub, RPC `cancel_subagent`, collab, vibe) publishes
+	// An explicit kill (Agent Hub, RPC `cancel_subagent`) publishes
 	// the `aborted` tombstone before the run observes its abort, and stays terminal.
 	const resumableAbort =
 		args.abortKind !== "shutdown" && args.keepAlive && args.reviveSession !== null && ref?.status !== "aborted";
@@ -5145,8 +5103,6 @@ interface WarmReviveCapture {
 	/** Re-captured whenever the live session is disposed, so a revive restores its latest settings writes. */
 	settings: SubagentSettingsRecipe;
 	parentArtifactManager: ArtifactManagerApi | undefined;
-	/** Todos are parent-owned and stripped from subagents, except under prewalk (its todo gate needs them). */
-	keepTodo: boolean;
 	wake: IrcWakeTurnMonitorOptions;
 	/** Exact agent name the live `task.agentAccountPools` entry is looked up by on revive. */
 	agentName: string;
@@ -5316,9 +5272,6 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		// dispatch and persisted revival do, never the spawn-time copy.
 		const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(capture.settings.parent));
 		capture.spec.prompt.reviving = true;
-		// A session-local switch since spawn (a prewalk handoff) owns the model and effort: the
-		// transcript restores the effort, and the spawn selection only backs the model up when it is
-		// unavailable. The spawn's prewalk stays configured; the coordinator sees it was spent.
 		// A per-call worker never switches models, so its warm revive never prepends a session-local switch.
 		const sessionLocalModel = capture.perCallModel ? undefined : reopened.getSessionLocalModelChange()?.model;
 		try {
@@ -5362,8 +5315,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 			trackSubagentPendingCandidate(revived, capture);
 			trackSubagentIrcRoster(revived, capture.spec.prompt);
 			trackSubagentSkillVisibility(revived, capture);
-			const withoutParentOwnedTools = (toolNames: string[]): string[] =>
-				capture.keepTodo ? toolNames : toolNames.filter(name => name !== "todo");
+			const withoutParentOwnedTools = (toolNames: string[]): string[] => toolNames.filter(name => name !== "todo");
 			// Strip what the spawn stripped, before extensions start: the rebuilt session enables its defaults again.
 			const revivedToolNames = revived.getEnabledToolNames();
 			const subagentToolNames = withoutParentOwnedTools(revivedToolNames);
@@ -5946,78 +5898,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						}
 					: undefined;
 
-			// Per-agent prewalk: the agent definition's `prewalk` frontmatter or the
-			// `task.agentPrewalk` settings override hands the subagent off to a
-			// fast/cheap target at its first edit/write — the same mechanism as the
-			// session-level --prewalk. The bundled generic `task` agent has no
-			// frontmatter default; the `task.prewalk` toggle (default off) arms it.
-			// Resolution failures skip prewalk instead of failing the spawn. A per-call
-			// worker never switches models, so it never prewalks.
-			// `task.agentPrewalkAuto` (same "on"/"off"/pattern grammar; "on" targets
-			// `prewalk.autoTarget`) asks the judge per assignment when nothing arms
-			// unconditionally. The judgment runs only after the target is known to be
-			// usable; a non-arming or failed judgment leaves the spawn without prewalk.
-			// A tool list without any hand-off tool (a read-only agent, a plan-mode
-			// spawn) never reaches the hand-off, so it never prewalks either.
 			const perCallModelGrants = options.perCallModelGrants;
-			let prewalk: Prewalk | undefined;
-			const judgmentUsage: JudgmentUsage[] = [];
-			const canPrewalk = !perCallModelGrants && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
-			const unconditionalPattern = !canPrewalk
-				? undefined
-				: resolveAgentPrewalkPattern({
-						settingsOverride: cfgTaskAgentPrewalk.get(settings)[agent.name],
-						agentPrewalk: resolveAgentPrewalkDefault(agent, cfgTaskPrewalk.get(settings)),
-					});
-			const autoEntry =
-				unconditionalPattern === undefined && canPrewalk && !restrictToolNames
-					? cfgTaskAgentPrewalkAuto.get(settings)[agent.name]?.trim()
-					: undefined;
-			const autoTarget = cfgPrewalkAutoTarget.get(settings);
-			const autoPattern = autoEntry
-				? resolveAgentPrewalkPattern({
-						settingsOverride: autoEntry,
-						// A subagent never moves to a planner, so there is no starting model to hand back to.
-						agentPrewalk: autoTarget === PREWALK_INITIAL_TARGET ? cfgPrewalkAutoTarget.default : autoTarget,
-					})
-				: undefined;
-			const prewalkPattern = unconditionalPattern ?? autoPattern;
-			if (prewalkPattern) {
-				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
-				const resolvedPrewalk = resolveModelOverride([prewalkPattern], modelRegistry, settings);
-				const target = resolvedPrewalk.model;
-				if (!target || !modelRegistry.hasConfiguredAuth(target)) {
-					logger.warn("Subagent prewalk target unavailable; skipping prewalk", {
-						agent: agent.name,
-						pattern: prewalkPattern,
-						warning: resolvedPrewalk.warning,
-					});
-				} else if (prewalkWouldBeNoop(model, effectiveThinkingLevel, target, resolvedPrewalk.thinkingLevel)) {
-					// Same model AND same effective thinking level: switching would only
-					// inject the plan/checklist nudges for no gain — skip. An effort-only
-					// delta on the same model still arms (it is a real cheapening hand-off).
-					logger.debug("Subagent prewalk target matches starting model and thinking level; skipping prewalk", {
-						agent: agent.name,
-						pattern: prewalkPattern,
-					});
-				} else {
-					const armed =
-						unconditionalPattern !== undefined ||
-						(await awaitAbortable(
-							judgeSubagentAutoPrewalk(assignment?.trim() || task, agent.name, {
-								settings,
-								registry: modelRegistry,
-								sessionModel: model,
-								sessionId: id,
-								signal: abortSignal,
-								onUsage: usage => judgmentUsage.push(usage),
-								telemetry: subagentTelemetry,
-							}),
-						));
-					if (armed) prewalk = { target, thinkingLevel: resolvedPrewalk.thinkingLevel };
-				}
-			}
-
 			// `task.agentMcp` replaces the frontmatter declaration; agents without an entry keep theirs.
 			const mcpOverrides = cfgTaskAgentMcp.get(settings);
 			const declaredMcp = Object.hasOwn(mcpOverrides, agent.name)
@@ -6110,7 +5991,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					preloadedPreparedExtensions: options.preloadedPreparedExtensions,
 					preloadedCustomToolPaths: restrictToolNames ? [] : options.preloadedCustomToolPaths,
 					hasUI: false,
-					prewalk,
 					spawns: spawnsEnv,
 					taskDepth: childDepth,
 					// The whole spawn tree shares the root session's observability bus,
@@ -6231,13 +6111,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			) {
 				sessionManager.appendModelChange(formatModelStringWithRouting(model), retryFallbackRole);
 			}
-			// Bill the auto-prewalk judgment to the child session it decided for, only now:
-			// an earlier entry would make the SDK treat this fresh session as resumed and
-			// skip persisting its starting model, effort and service tier.
-			const journalJudgment = journalJudgmentUsage(sessionManager);
-			if (journalJudgment) {
-				for (const usage of judgmentUsage) journalJudgment(usage);
-			}
 			sessionCreatedAt = performance.now();
 
 			monitor.setActiveSession(session);
@@ -6276,10 +6149,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				// createAgentSession was returning.
 				if (runRef.status === "aborted") monitor.requestAbort("signal");
 			}
-			// Todos are parent-owned bookkeeping and stripped from subagents —
-			// except under prewalk, whose plan nudge + todo gate require the
-			// subagent to commit its own todo list before the hand-off.
-			const isParentOwnedTool = (name: string): boolean => !prewalk && name === "todo";
+			// Todos are parent-owned bookkeeping and stripped from subagents.
+			const isParentOwnedTool = (name: string): boolean => name === "todo";
 			if (sessionFile !== null) {
 				const reviveCapture: WarmReviveCapture = {
 					sessionFile,
@@ -6289,7 +6160,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					perCallModel: perCallModelGrants !== undefined,
 					settings: captureSubagentSettings(settings, subagentSettings),
 					parentArtifactManager: options.parentArtifactManager,
-					keepTodo: prewalk !== undefined,
 					wake: wakeOptions,
 					agentName: agent.name,
 					pendingCacheCandidate: undefined,

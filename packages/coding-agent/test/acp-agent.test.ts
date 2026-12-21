@@ -1386,7 +1386,7 @@ describe("ACP agent", () => {
 		]);
 	});
 
-	// Internal callers (slash commands, prewalk hand-offs, retry-fallback) change the session directly;
+	// Internal callers (slash commands, temporary model changes, retry-fallback) change the session directly;
 	// once lifetime delivery opens, clients must still see a `config_option_update`.
 	it.each([
 		{ configId: "thinking", value: "high", change: (s: FakeAgentSession) => s.setThinkingLevel(ThinkingLevel.High) },

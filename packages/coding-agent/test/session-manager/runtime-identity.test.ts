@@ -54,19 +54,15 @@ describe("session runtime identity", () => {
 		expect(runtimeIdentity.runtimeIdentityHistory(reloaded.getEntries())).toEqual([BUILD_A, BUILD_B]);
 	});
 
-	it("keeps the original writers on entries a branched session copies or a collab guest ingests", () => {
+	it("keeps the original writers on entries a branched session copies", () => {
 		runAs(BUILD_A);
 		const session = SessionManager.inMemory();
 		appendTurn(session);
 		const keptLeafId = appendTurn(session);
 		runAs(BUILD_B);
-		const guest = SessionManager.inMemory();
-		guest.ingestReplicatedEntry(structuredClone(session.getEntries()[0]));
-		appendTurn(guest);
 		session.createBranchedSession(keptLeafId);
 		appendTurn(session);
 		expect(writers(session)).toEqual(["will/a", "will/a", "beef"]);
-		expect(writers(guest)).toEqual(["will/a", "beef"]);
 	});
 
 	it("history lists a pre-diff run under the diff it read, once, and malformed stamps as unstamped", () => {

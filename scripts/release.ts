@@ -4,7 +4,7 @@
  *
  * Usage:
  *   bun scripts/release.ts <version|major|minor|patch|canary> [--signing best-effort|required|skip]
- *                                                        Full release (preflight, version, changelog, commit,
+ *                                                        Full release (preflight, version, commit,
  *                                                        push, watch); --signing writes a `Signing:` line into
  *                                                        the release commit, which CI's release_metadata reads:
  *                                                        required (its default) fails the release when signing
@@ -20,7 +20,6 @@ import { parseArgs } from "node:util";
 import { $, Glob } from "bun";
 import { compareVersions } from "../packages/utils/src/version.ts";
 import { STENCIL_RELEASE_KEYS, verifyBuildManifest } from "../packages/coding-agent/src/cli/build-manifest.ts";
-import { runChangelogFixer } from "./fix-changelogs";
 import { generateNixBunDeps, resolveNixBunDepsGenerator } from "./gen-nix-bun";
 
 /**
@@ -44,7 +43,6 @@ async function servesSignedManifest(version: string): Promise<boolean> {
 	}
 }
 
-const changelogGlob = new Glob("packages/*/CHANGELOG.md");
 const packageJsonGlob = new Glob("packages/*/package.json");
 const cargoTomlGlob = new Glob("crates/*/Cargo.toml");
 /**
@@ -191,43 +189,6 @@ async function watchCI(): Promise<boolean> {
 		}
 
 		await Bun.sleep(5000);
-	}
-}
-
-function hasUnreleasedContent(content: string): boolean {
-	const unreleasedMatch = content.match(/## \[Unreleased\]\s*\n([\s\S]*?)(?=## \[\d|$)/);
-	if (!unreleasedMatch) return false;
-	const sectionContent = unreleasedMatch[1].trim();
-	return sectionContent.length > 0;
-}
-
-function removeEmptyVersionEntries(content: string): string {
-	// Remove version entries that have no content (just whitespace until next ## [ or EOF)
-	return content.replace(/## \[\d+\.\d+\.\d+\] - \d{4}-\d{2}-\d{2}\s*\n(?=## \[|\s*$)/g, "");
-}
-
-async function updateChangelogsForRelease(version: string): Promise<void> {
-	const date = new Date().toISOString().split("T")[0];
-
-	for await (const changelog of changelogGlob.scan(".")) {
-		let content = await Bun.file(changelog).text();
-
-		if (!content.includes("## [Unreleased]")) {
-			console.log(`  Skipping ${changelog}: no [Unreleased] section`);
-			continue;
-		}
-
-		// Only create version entry if [Unreleased] has content
-		if (hasUnreleasedContent(content)) {
-			content = content.replace("## [Unreleased]", `## [${version}] - ${date}`);
-			content = content.replace(/^(# Changelog\n\n)/, `$1## [Unreleased]\n\n`);
-		}
-
-		// Clean up any existing empty version entries
-		content = removeEmptyVersionEntries(content);
-
-		await Bun.write(changelog, content);
-		console.log(`  Updated ${changelog}`);
 	}
 }
 
@@ -438,31 +399,8 @@ async function cmdRelease(versionOrBump: string, signing: SigningMode | undefine
 	await $`bun scripts/gen-bazel-lock.ts`;
 	console.log();
 
-	// 5. Update changelogs
-	if (versionOrBump === "canary") {
-		console.log("Skipping CHANGELOGs for canary release.\n");
-	} else {
-		console.log("Updating CHANGELOGs...");
-		// Omit `since` so the fixer resolves its own baseline: the `clog` tag (last
-		// authoritative rewrite) when newer than `latestTag`, else `latestTag`. This
-		// keeps a release run from re-promoting bullets a prior `--recover` restored.
-		const fixResult = await runChangelogFixer({});
-		for (const fixed of fixResult.changedFiles) {
-			console.log(
-				`  Fixed ${fixed.path}: ${fixed.promotedItems} promoted, ` +
-					`${fixed.mergedDuplicateHeadings} duplicate heading(s) merged, ` +
-					`${fixed.removedEmptyHeadings} empty heading(s) removed`,
-			);
-		}
-		await updateChangelogsForRelease(version);
-		console.log();
-
-		// The install scripts refuse a latest install older than their floor: the newest
-		// stable release of an earlier minor line. Trailing a whole minor keeps installs
-		// working while this release publishes and after pulling a bad patch release.
-		// Never lowered: the floor starts at the first release with a signed manifest.
-		// Only a release whose signed manifest is actually served counts: a tag whose
-		// publish failed would refuse every install of what the service still answers.
+	// Keep the install floor at the newest earlier stable minor with a published signed manifest.
+	if (versionOrBump !== "canary") {
 		const current = /^OMP_VERSION_FLOOR="([^"]+)"$/m.exec(await Bun.file("scripts/install.sh").text())?.[1];
 		if (!current) throw new Error("scripts/install.sh has no OMP_VERSION_FLOOR");
 		const [major, minor] = version.split(".").map(Number) as [number, number];

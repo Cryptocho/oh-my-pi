@@ -66,14 +66,14 @@ omp does not lock you to one provider or one model. You can sign in to multiple 
 - `default` handles everyday turns.
 - `smol` handles fast, low-cost background operations.
 - `slow` handles deeper reasoning when toggled with `/slow`.
-- `plan` handles architectural planning in [Plan mode](/docs/plan) and [Prewalk](/docs/prewalk).
+- `plan` handles architectural planning in [Plan mode](/docs/plan).
 - `task` handles delegated subagents.
 - `commit` handles commit generation; `advisor` powers the inline reviewer model.
 - Specialized roles (`web`, `image`, `speech`, `dictation`, `judge`, `memory`) route non-chat capabilities.
 
 Switch models anytime with `/model` (persisted default) or `/switch` (current session only), adjust reasoning effort with `/effort` or `Shift+Tab`, save role combinations with `/modelpreset`, and configure fallback chains so rate limits or outages do not break a run.
 
-See [Providers](/docs/providers), [Models & roles](/docs/roles), [Speed, usage & cost](/docs/usage), and [Prewalk](/docs/prewalk).
+See [Providers](/docs/providers), [Models & roles](/docs/roles), and [Speed, usage & cost](/docs/usage).
 
 ## Subagents
 
@@ -83,7 +83,7 @@ Each subagent runs in-process with its own fresh context window so exploratory r
 
 Press `Alt+A` (or run `/hub`) to open **Agent Hub**, where you can inspect running subagents, read their live transcripts, send steering messages, or stop a worker without canceling your main session. For continuous second-opinion review on every turn, pair a reviewer model with [Advisor](/docs/advisor).
 
-See [Subagents](/docs/subagents), [Advisor](/docs/advisor), and [Vibe mode](/docs/vibe).
+See [Subagents](/docs/subagents) and [Advisor](/docs/advisor).
 
 ## Extensions and customization
 

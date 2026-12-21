@@ -144,7 +144,9 @@ describe("RunStore", () => {
 		store.discover();
 		store.setExperimentGoal("exp", "does the treatment beat the baseline?");
 		expect(store.setRunMeta("exp-base", { role: "baseline", note: "plain model" })).toBe(true);
-		expect(store.setRunMeta("exp-treat", { role: "variant", note: "prewalk flash", label: "flash@edit" })).toBe(true);
+		expect(store.setRunMeta("exp-treat", { role: "variant", note: "flash comparison", label: "flash@edit" })).toBe(
+			true,
+		);
 		expect(store.setRunMeta("exp-missing", { role: "variant" })).toBe(false);
 
 		const detail = experimentDetail(store, "exp");
@@ -152,15 +154,15 @@ describe("RunStore", () => {
 		// ArmSummary.arm resolves to the display label when one is set.
 		expect(detail?.arms.map(a => [a.arm, a.run.role, a.run.note, a.run.label])).toEqual([
 			["base", "baseline", "plain model", ""],
-			["flash@edit", "variant", "prewalk flash", "flash@edit"],
+			["flash@edit", "variant", "flash comparison", "flash@edit"],
 		]);
 
 		// Partial updates keep the omitted fields.
-		expect(store.setRunMeta("exp-treat", { note: "prewalk flash v2" })).toBe(true);
+		expect(store.setRunMeta("exp-treat", { note: "flash comparison v2" })).toBe(true);
 		expect(store.getRun("exp-treat")).toMatchObject({
 			label: "flash@edit",
 			role: "variant",
-			note: "prewalk flash v2",
+			note: "flash comparison v2",
 		});
 	});
 
@@ -329,8 +331,7 @@ describe("resolveArmLaunch", () => {
 			arm: "n8",
 			model: "google/gemini-3.5-flash",
 			role: "variant",
-			note: "prewalk@flash",
-			prewalk: { into: "google/gemini-3.5-flash" },
+			note: "flash comparison",
 		});
 		expect(arm).toMatchObject({
 			jobName: "exp-n8",
@@ -341,7 +342,6 @@ describe("resolveArmLaunch", () => {
 			timeoutMultiplier: 2,
 			model: "google/gemini-3.5-flash",
 			role: "variant",
-			prewalk: { into: "google/gemini-3.5-flash" },
 		});
 	});
 

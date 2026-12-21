@@ -25,7 +25,6 @@ function hubDeps(saved: [PropertyKind, string, string | undefined][]): AgentsHub
 		getAvailableModels: () => [],
 		effectiveModelPatterns: agent => agent.model ?? [],
 		resolvePatterns: () => undefined,
-		effectivePrewalkPattern: () => undefined,
 		effectiveAdvisorPattern: () => undefined,
 		setAgentDisabled: () => {},
 		setAgentOverride: (property, name, value) => saved.push([property, name, value]),

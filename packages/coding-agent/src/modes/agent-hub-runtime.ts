@@ -1,6 +1,5 @@
 import * as fs from "node:fs";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
 import { type AgentCostSnapshot, type AgentTreeSpend, aggregateCost } from "./view-model/overlays/agent-hub-projection";
 import type { AgentTranscriptEntry, AgentTranscriptSource } from "./view-model/overlays/agent-transcript-viewer";
 import type { ObservableSession, SessionObserverRegistry } from "../task/session-observer-registry";
@@ -21,7 +20,7 @@ import { customMessageEntryMessage } from "../session/transcript/transcript-entr
 import { jobResultOf } from "../session/transcript/tool-execution";
 import type { AgentHubProps } from "../ui/overlays/pickers/agent-hub";
 
-/** Filesystem and parser used by local and host-backed transcript viewers. */
+/** Filesystem and parser used by the Agent Hub transcript viewer. */
 export const agentTranscriptSource: AgentTranscriptSource = {
 	fs,
 	parseEntries: text => {
@@ -65,14 +64,13 @@ export const agentTranscriptSource: AgentTranscriptSource = {
 	},
 };
 
-/** Host services the Agent Hub reads (registry, lifecycle, IRC, activity), plus the transcript source its viewer reads. */
+/** Local services the Agent Hub reads (registry, lifecycle, IRC, activity), plus its transcript source. */
 export function createAgentHubRuntime(
 	options: {
 		registry?: AgentRegistryApi;
 		lifecycle?: AgentLifecycleApi;
 		irc?: IrcBusApi;
 		activity?: AgentActivityIndex;
-		remote?: AgentHubRemote;
 		settings?: Settings;
 		sessionFile?: string | null;
 		/** Id of the session whose tree the hub lists; refs whose record names it are in scope. */
@@ -91,20 +89,15 @@ export function createAgentHubRuntime(
 	const copyKey = (ref: { id: string; sessionFile: string | null }): string => `${ref.id}\0${ref.sessionFile}`;
 	return {
 		registry,
-		// Local roster only: a collab guest mirrors the host's registry, whose
-		// transcript paths never sit under the guest's replica session. A ref that
-		// names this session as its root belongs wherever its transcript lives
-		// (a security scan keeps its tree in the security store).
-		inSession:
-			rootSessionFile && !options.remote
-				? ref =>
-						(rootSessionId !== undefined && ref.history?.rootSessionId === rootSessionId) ||
-						isSessionTreeRef(ref, rootSessionFile) ||
-						copied.has(copyKey(ref))
-				: undefined,
+		inSession: rootSessionFile
+			? ref =>
+					(rootSessionId !== undefined && ref.history?.rootSessionId === rootSessionId) ||
+					isSessionTreeRef(ref, rootSessionFile) ||
+					copied.has(copyKey(ref))
+			: undefined,
 		lifecycle: () => options.lifecycle ?? AgentLifecycleManager.global(),
 		irc: options.irc ?? IrcBus.global(),
-		activity: options.activity ?? new AgentActivityIndex({ remote: options.remote }),
+		activity: options.activity ?? new AgentActivityIndex(),
 		manageActivityLive: !options.activity,
 		transcript: agentTranscriptSource,
 		loadPersisted: shouldContinue =>

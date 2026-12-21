@@ -19,7 +19,7 @@ async function startupModel(args: string[]): Promise<string | undefined> {
 		import { runRootCommand } from ${JSON.stringify(path.join(sourceDir, "main.ts"))};
 		import { Settings } from ${JSON.stringify(path.join(sourceDir, "config/settings.ts"))};
 		import { AuthStorage } from ${JSON.stringify(path.join(sourceDir, "session/auth-storage.ts"))};
-		const args = ["--no-title", "--no-skills", "--no-rules", "--no-lsp", "--no-prewalk", "--no-session",
+		const args = ["--no-title", "--no-skills", "--no-rules", "--no-lsp", "--no-session",
 			...${JSON.stringify(args)}, "-p", "hello"];
 		const settings = Settings.isolated({
 			enabledModels: [${JSON.stringify(SONNET)}, ${JSON.stringify(OPUS)}],

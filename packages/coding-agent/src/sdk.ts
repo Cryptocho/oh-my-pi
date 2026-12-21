@@ -236,11 +236,9 @@ import {
 } from "./secrets";
 import {
 	AgentSession,
-	CollabReplicaTurnError,
 	type InitialRetryFallbackState,
 	MCP_DISCOVERY_TURN_WAIT_MS,
 	type PlanYolo,
-	type Prewalk,
 } from "./session/agent-session";
 import type { AgentSessionDisposeOptions } from "./session/agent-session-types";
 import { isLegacyImageDescription } from "./session/queued-messages";
@@ -319,7 +317,6 @@ import {
 	resolveBridgeCompactionThreshold,
 } from "./session/cache-warmer";
 import { SessionModelRestoreError } from "./session/model-restore-error";
-import { resolvePrewalkTarget } from "./session/prewalk-target";
 import { createSettingsAwareStreamFn } from "./session/settings-stream-fn";
 import { SettingsToolCallLoopGuard } from "./session/settings-tool-call-loop-guard";
 import { SnapcompactInlineTransformer } from "./session/snapcompact-inline";
@@ -428,7 +425,6 @@ import { formatLocalCalendarDate } from "./utils/local-date";
 import { persistSessionMediaFile } from "./utils/media-file";
 import { normalizePromptPath } from "./utils/prompt-path";
 import { buildNamedToolChoice } from "./utils/tool-choice";
-import { VibeSessionRegistry } from "./vibe/runtime";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
 import { shutdownTinyTitleClient } from "./tiny/title-client";
 import { buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
@@ -835,14 +831,6 @@ export interface CreateAgentSessionOptions {
 	scopedModels?: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 	/** The cycling scope was derived from enabledModels rather than an explicit override. */
 	scopedModelsFromSettings?: boolean;
-	/** Prewalk from the starting model to a fast/cheap target at the first edit/write once the todo list exists. */
-	prewalk?: Prewalk;
-	/** CLI prewalk selector awaiting extension provider registration; patterns retain role fallback order. */
-	deferredPrewalk?: { target: string; patterns: string[] };
-	/** Host-owned display sink for non-fatal startup prewalk warnings. */
-	onPrewalkWarning?: (warning: string) => void;
-	/** Keep `prewalk.auto` away from the startup session (`--no-prewalk`); `/new` lifts it. */
-	suppressAutoPrewalk?: boolean;
 	/**
 	 * Session is IRC-routable before its owner sends the first prompt (task executor spawns): until
 	 * then, incoming IRC messages queue for that prompt's turn instead of waking one without it.
@@ -1187,16 +1175,9 @@ export interface CreateAgentSessionOptions {
 	/** Keep `ask` advertised in a headless fork sharing a parent's tool-schema prefix; calls still fail without UI. */
 	advertiseHeadlessAsk?: boolean;
 	/**
-	 * Register the `vibe_*` tools in a fork of a vibe-mode parent (a `/tan` clone) so it keeps the
-	 * parent's tool-schema prefix; every call fails. Ignored for top-level sessions, which own the real
-	 * vibe tools.
-	 */
-	advertiseVibeTools?: boolean;
-	/**
 	 * Whether `read` treats an edit tool as available (hashline output and description), overriding the
-	 * value derived from {@link toolNames}. A `/tan` clone passes its parent's value: a vibe-mode parent
-	 * keeps `edit` registered but inactive, and its `read` schema must match for the clone to share the
-	 * parent's prompt cache.
+	 * value derived from {@link toolNames}. A `/tan` clone passes its parent's value so its `read` schema
+	 * matches for prompt-cache sharing.
 	 */
 	hasEditTool?: boolean;
 	/**
@@ -1355,7 +1336,7 @@ export {
 
 export { discoverAuthStorage };
 export { discoverSessionExtensionPaths, loadSessionExtensions };
-export { SessionModelRestoreError, resolvePrewalkTarget };
+export { SessionModelRestoreError };
 
 /**
  * Discover extensions from cwd.
@@ -2210,8 +2191,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				cacheDbPath: getModelDbPath(agentDir),
 			},
 		);
-	let prewalk = options.prewalk;
-	let deferredPrewalk = options.deferredPrewalk;
 	// Track whether we internally created the authStorage so we can close it
 	// if construction fails before the session takes ownership.
 	const ownsAuthStorage = !options.authStorage && !options.modelRegistry;
@@ -2772,7 +2751,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		model !== undefined &&
 		!hasModelScope &&
 		!options.scopedModels?.length &&
-		!deferredPrewalk &&
 		!autoThinking &&
 		!modelRegistry.hasLazyRuntimeMetadata(model.provider) &&
 		!cfgAdvisorEnabled.get(settings) &&
@@ -3005,7 +2983,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			hasUI: options.hasUI ?? false,
 			canPromptUser: options.interactivePrompts ?? options.hasUI ?? false,
 			advertiseHeadlessAsk: options.advertiseHeadlessAsk,
-			advertiseVibeTools: options.advertiseVibeTools === true && isSubagentSession,
 			settingsApproval: options.settingsApproval === true && !isSubagentSession,
 			tuiTranscript,
 			timedPromotion: options.timedPromotion ?? (options.printMode !== true || cfgAsyncPrintWake.get(settings)),
@@ -3072,9 +3049,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			outputSchemaMode: options.outputSchemaMode,
 			requireYieldTool: options.requireYieldTool,
 			isSubagentSession,
-			get prewalkOwnsTodo() {
-				return session ? session.prewalkOwnsTodo : prewalk !== undefined || deferredPrewalk !== undefined;
-			},
 			taskDepth: options.taskDepth ?? 0,
 			tanFork: options.tanFork === true,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
@@ -3126,7 +3100,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getPlanReferencePath: () => session?.getPlanReferencePath() ?? "local://PLAN.md",
 			getGoalModeState: () => session?.getGoalModeState(),
 			getGoalRuntime: () => session?.goalRuntime,
-			getVibeModeState: () => session?.getVibeModeState(),
 			getPreciseModeState: () => session?.getPreciseModeState(),
 			getUsageStatistics: () => sessionManager.getUsageStatistics(),
 			getTurnBudget: () => sessionManager.getTurnBudget(),
@@ -4261,25 +4234,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					patterns && patterns.length > 0
 						? `No model available matching enabledModels (${patterns.join(", ")}) with usable credentials. Configure auth for an allowed provider or adjust enabledModels.`
 						: "No default model selected. Use /login, set an API key environment variable, or select a local model with /model or --model.";
-			}
-		}
-
-		if (deferredPrewalk) {
-			const { target, patterns } = deferredPrewalk;
-			const discoveryInFlight = runtimeDiscoveryPromise;
-			const selection = await resolvePrewalkTarget(
-				patterns,
-				target,
-				modelRegistry,
-				modelMatchPreferences,
-				disabledProviderIds(settings),
-				{ beforeRefresh: discoveryInFlight ? () => discoveryInFlight : undefined },
-			);
-			prewalk = selection.prewalk;
-			deferredPrewalk = undefined;
-			for (const warning of selection.warnings) {
-				logger.warn("Prewalk startup warning", { warning });
-				options.onPrewalkWarning?.(warning);
 			}
 		}
 
@@ -5777,8 +5731,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
 				mainRequestProvider = undefined;
-				// A collab guest's replica sends nothing: continue, retry and queued input reach the loop without a prompt.
-				if (session.isCollabReplica) return Promise.reject(new CollabReplicaTurnError());
 				options.assertDispatchModel?.(streamModel);
 				// The loop checks the cap before each request, but a side request can finish
 				// in between: refuse here, as this run's refusal, before announcing a dispatch.
@@ -6198,8 +6150,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			disableModelFallback: options.disableModelFallback,
 			initialRetryFallback,
 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
-			prewalk,
-			suppressAutoPrewalk: options.suppressAutoPrewalk,
 			awaitingAssignment: options.awaitingAssignment,
 			planYolo: options.planYolo,
 			serviceTierByFamily: initialServiceTierByFamily,
@@ -6260,13 +6210,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			createVideoReadTool: restrictToolNames
 				? undefined
 				: async () => (await HIDDEN_TOOLS.video_read(toolSession)) ?? null,
-			createVibeTools:
-				(options.taskDepth ?? 0) === 0 && !options.parentTaskPrefix
-					? () => {
-							const { createVibeTools } = require("./tools/vibe") as typeof import("./tools/vibe");
-							return createVibeTools(toolSession);
-						}
-					: undefined,
 			builtInToolNames: builtInRegistryToolNames,
 			hasNativeTool: name => extensionRunner.hasNativeTool(name),
 			mcpManagerToolNames: initialMcpManagerToolNames,
@@ -6864,17 +6807,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						// adopted subagent sessions, revivers. Tear it down while shared
 						// resources (kernels, MCP, LSP) are still live. Subagent disposal
 						// must NOT touch the global lifecycle.
-						const vibeRegistry = VibeSessionRegistry.global();
-						const vibeParentSession = {
-							getAgentId: () => resolvedAgentId,
-							getSessionId: () => sessionManager.getSessionId(),
-							getSessionFile: () => sessionManager.getSessionFile() ?? null,
-							sessionManager,
-							asyncJobManager: scopedAsyncJobManager,
-							settings,
-							getActiveModelString,
-						};
-						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
 						await AgentLifecycleManager.global().dispose();
 					}
 					await originalDispose(disposeOptions);

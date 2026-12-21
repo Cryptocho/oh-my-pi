@@ -1417,24 +1417,12 @@ describe("BtwController inject", () => {
 		expect(session.prompt).not.toHaveBeenCalled();
 	});
 
-	it("with btw.inject off or as a collab guest (/btw refused: turns run on the host), neither asks for a block nor sends one", async () => {
+	it("with btw.inject off, does not ask for a block or send one", async () => {
 		const off = await steer({ inject: false });
-		const guest = injectSession(steeringTurn());
-		const guestCtx = Object.assign(makeCtx(guest, { "btw.inject": true }), { collabGuest: {} });
-		const guestController = track(new BtwController(guestCtx));
-		await guestController.start(question);
-		await drain();
-
 		expect(off.turn.mock.calls[0]?.[0].promptText).not.toContain("<inject>");
-		expect(guest.runEphemeralTurn).not.toHaveBeenCalled();
-		for (const { controller, session, ctx } of [
-			off,
-			{ controller: guestController, session: guest, ctx: guestCtx },
-		]) {
-			expect(shown(ctx)).not.toContain(BTW_INJECT_LABEL);
-			expect(controller.handleInject()).toBe(false);
-			expect(session.prompt).not.toHaveBeenCalled();
-		}
+		expect(shown(off.ctx)).not.toContain(BTW_INJECT_LABEL);
+		expect(off.controller.handleInject()).toBe(false);
+		expect(off.session.prompt).not.toHaveBeenCalled();
 	});
 
 	it("never injects a focused subagent's side answer into main", async () => {

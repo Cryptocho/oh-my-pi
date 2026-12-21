@@ -17,7 +17,7 @@ export interface ResolvedCommitModel {
 	model: Model<Api>;
 	/**
 	 * Resolver for the model's bearer: re-resolves on 401 / usage-limit so the
-	 * whole commit pipeline (analysis, map/reduce, changelog) inherits the
+	 * whole commit pipeline (analysis, map/reduce) inherits the
 	 * central force-refresh + account-rotation policy.
 	 */
 	apiKey: ApiKey;

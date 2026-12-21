@@ -111,7 +111,7 @@ describe("wait structured output rendering", () => {
 	});
 
 	test("advertises the disambiguated agentId, not the collision-suffixed job id", async () => {
-		// A task job can reuse a vibe turn's job id, forcing a suffixed job id while artifacts stay under the agent id.
+		// A task job can reuse a prior turn's job id, forcing a suffixed job id while artifacts stay under the agent id.
 		manager.register("task", "collider", async () => Promise.withResolvers<AsyncJobRunResult>().promise, {
 			ownerId: SELF_ID,
 			id: "Foo",

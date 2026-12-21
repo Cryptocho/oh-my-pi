@@ -672,12 +672,10 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 						cleanContent,
 						sessionWriteContext(this.session, { signal, toolCall: { id: toolCallId, onUpdate, context } }),
 					);
-					// The flag tells the prewalk gate this write was not implementation work.
-					const fileFreeDetails: WriteToolDetails = touchesNoFiles ? { touchesNoFiles: true } : {};
 					if (handlerResult) {
 						const result: AgentToolResult<WriteToolDetails> = {
 							content: handlerResult.content,
-							details: { ...handlerResult.details, ...fileFreeDetails },
+							details: handlerResult.details,
 							isError: handlerResult.isError,
 							useless: handlerResult.useless,
 						};
@@ -687,7 +685,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 					const resultText = `Successfully wrote ${cleanBytes} bytes to ${path}`;
 					return {
 						content: [{ type: "text", text: stripped ? `${resultText}\n${STRIPPED_NOTE}` : resultText }],
-						details: fileFreeDetails,
+						details: {},
 					};
 				}
 				// Read-only scheme: the router rejects the write with its uniform error. `via: "file"`

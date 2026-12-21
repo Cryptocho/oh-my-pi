@@ -116,7 +116,7 @@ export interface AgentHubObservers {
 	onChange(listener: () => void): () => void;
 }
 
-/** Merged activity of every agent, local or from the collab host. */
+/** Activity of every local agent. */
 export interface AgentActivitySource {
 	setLive(agentId: string, rows: readonly AgentActivityRow[]): void;
 	sync(agentId: string, sessionFile: string | null | undefined): Promise<void>;
@@ -128,12 +128,6 @@ export interface AgentActivitySource {
 export interface AgentLifecycleLike<T extends AgentRecordLike = AgentRecordLike> {
 	ensureLive(id: string): Promise<unknown>;
 	release(id: string, expected: T, options: { tombstone: true }): Promise<boolean>;
-}
-
-/** Collab guest: actions run on the host. */
-export interface AgentHubRemote {
-	kill(id: string): void;
-	revive(id: string): void;
 }
 
 export interface AgentHubProps<T extends AgentRecordLike = AgentRecordLike> {
@@ -160,7 +154,6 @@ export interface AgentHubProps<T extends AgentRecordLike = AgentRecordLike> {
 	readonly focusAgent?: (id: string) => Promise<void>;
 	/** Open an agent's transcript (at an entry). */
 	readonly openTranscript?: (id: string, entryId?: string) => void;
-	readonly remote?: AgentHubRemote;
 	readonly onDone: () => void;
 	/** Wall clock (ms); default `Date.now`. */
 	readonly now?: () => number;
@@ -294,7 +287,7 @@ export function AgentHub<T extends AgentRecordLike>(
 
 	let disposed = false;
 	let section: AgentHubSection = props.initialSection ?? "agents";
-	let loading = !props.remote && Boolean(props.sessionFile?.endsWith(".jsonl"));
+	let loading = Boolean(props.sessionFile?.endsWith(".jsonl"));
 	let viewMode: ViewMode = "roster";
 	let statusScope: StatusScope = "all";
 	const filter: LineInput = { text: "", cursor: 0, editing: false };
@@ -409,7 +402,7 @@ export function AgentHub<T extends AgentRecordLike>(
 		const generation = ++syncGeneration;
 		const pending: Promise<void>[] = [];
 		for (const ref of refs) {
-			if (!props.remote && !ref.sessionFile) continue;
+			if (!ref.sessionFile) continue;
 			const stamp = `${ref.sessionFile ?? ""}:${ref.lastActivity}`;
 			if (syncStamps.get(ref.id) === stamp) continue;
 			syncStamps.set(ref.id, stamp);
@@ -507,18 +500,16 @@ export function AgentHub<T extends AgentRecordLike>(
 		clearTimeout(changeTimer);
 	});
 
-	const persistedReady = props.remote
-		? Promise.resolve()
-		: props
-				.loadPersisted(() => !disposed)
-				.catch(() => {})
-				.finally(() => {
-					if (disposed) return;
-					// Rank what the scan found before its end turns later arrivals into spawns.
-					refreshRows();
-					loading = false;
-					touch();
-				});
+	const persistedReady = props
+		.loadPersisted(() => !disposed)
+		.catch(() => {})
+		.finally(() => {
+			if (disposed) return;
+			// Rank what the scan found before its end turns later arrivals into spawns.
+			refreshRows();
+			loading = false;
+			touch();
+		});
 	refreshRows();
 
 	// ─── Actions ────────────────────────────────────────────────────────────
@@ -544,7 +535,7 @@ export function AgentHub<T extends AgentRecordLike>(
 		const focusAgent = props.focusAgent;
 		// An advisor is a read-only transcript with nothing to revive; an agent an extension runs elsewhere has no
 		// local session to focus, running or not.
-		if (ref.kind === "advisor" || ref.runsElsewhere || props.remote || !focusAgent) {
+		if (ref.kind === "advisor" || ref.runsElsewhere || !focusAgent) {
 			openChat(ref.id);
 			touch();
 			return;
@@ -572,15 +563,13 @@ export function AgentHub<T extends AgentRecordLike>(
 			notice = `Agent "${ref.id}" is ${ref.status} — only parked or killed agents can be revived.`;
 		else {
 			notice = undefined;
-			if (props.remote) props.remote.revive(ref.id);
-			else
-				props
-					.lifecycle()
-					.ensureLive(ref.id)
-					.catch((error: unknown) => {
-						notice = error instanceof Error ? error.message : String(error);
-						touch();
-					});
+			props
+				.lifecycle()
+				.ensureLive(ref.id)
+				.catch((error: unknown) => {
+					notice = error instanceof Error ? error.message : String(error);
+					touch();
+				});
 		}
 		touch();
 	};
@@ -595,12 +584,6 @@ export function AgentHub<T extends AgentRecordLike>(
 		}
 		notice = undefined;
 		touch();
-		if (props.remote) {
-			props.remote.kill(ref.id);
-			refreshRows();
-			touch();
-			return;
-		}
 		void (async () => {
 			try {
 				if (ref.status === "running" && ref.session) await ref.session.abort({ reason: "Interrupted by user" });

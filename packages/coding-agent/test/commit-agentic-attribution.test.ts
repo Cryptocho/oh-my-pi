@@ -41,8 +41,6 @@ it("attributes generated messages to the agent and completes the proposal before
 		settings: Settings.isolated(),
 		modelRegistry: {} as never,
 		authStorage: {} as never,
-		changelogTargets: [],
-		requireChangelog: false,
 		onComplete: state => void events.push(state.proposal?.summary ?? "missing proposal"),
 	});
 

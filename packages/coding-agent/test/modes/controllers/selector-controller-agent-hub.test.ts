@@ -58,6 +58,7 @@ function setup(
 	agents: AgentRegistry,
 	options: { sessionFile?: string | null; focusAgent?: (id: string) => Promise<void> } = {},
 ) {
+	AgentRegistry.installGlobal(agents);
 	const focused = signal<UiNode | null>(null);
 	/** The editor area: where the shell's home focus rests. */
 	const home = jsx("col", {}) as UiNode;
@@ -71,7 +72,6 @@ function setup(
 			native: () => false,
 			size: () => ({ columns: 120, rows: 40 }),
 		},
-		collabGuest: { agentRegistry: agents, hubRemote: undefined },
 		focusAgentSession: options.focusAgent ?? (async () => {}),
 		session: {},
 		sessionManager: {
@@ -97,7 +97,10 @@ function setup(
 
 describe("SelectorController.showAgentHub", () => {
 	beforeAll(() => initTheme());
-	afterEach(() => resetSettingsForTest());
+	afterEach(() => {
+		resetSettingsForTest();
+		AgentRegistry.resetGlobalForTests();
+	});
 
 	it("opens the hub fullscreen with its picker holding the keys", () => {
 		const agents = new AgentRegistry();

@@ -1,5 +1,3 @@
-import type { Model } from "@oh-my-pi/pi-ai";
-import type { SessionState } from "@oh-my-pi/pi-wire";
 import type {
 	ContextLineMode,
 	StatusLinePreset,
@@ -15,17 +13,6 @@ export interface ContextUsage {
 	/** Context usage as percentage of context window. */
 	percent: number;
 }
-
-/** Debounced footer snapshot a collab host broadcasts to guests. */
-export type CollabSessionState = SessionState & {
-	/**
-	 * Host model (full catalog object). Guests apply it to their replica
-	 * agent state so model display and context-window math are native.
-	 */
-	model?: Model;
-	/** Host status-line context numbers (guest system prompt/tools differ, so local estimates drift). */
-	contextUsage?: ContextUsage;
-};
 
 export interface StatusLineSegmentOptions {
 	pi?: { showProfile?: boolean };

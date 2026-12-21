@@ -176,26 +176,6 @@ describe("input controller — slash command history (#3148)", () => {
 		expect(t.editor.pendingImageLinks).toEqual([]);
 	});
 
-	// #13925: queue shorthand must not write to a guest's local session/history.
-	it.each([
-		{ input: "-> /new", readOnly: false, compacting: false },
-		{ input: "=>\n1. /new\n2. inspect the result", readOnly: true, compacting: false },
-		{ input: "-> inspect the result", readOnly: false, compacting: true },
-	])("refuses guest queue shorthand ($input, readOnly=$readOnly)", async ({ input, readOnly, compacting }) => {
-		const t = makeCtx(true, [], { isCompacting: compacting });
-		const sendPrompt = vi.fn();
-		Object.assign(t.ctx, { collabGuest: { readOnly, sendPrompt } });
-		// The real editor clears its text before invoking the submit callback.
-		t.editor.setText("");
-		await t.submit(input);
-
-		expect(t.ctx.showStatus).toHaveBeenCalledWith("/queue is host-only during a collab session");
-		expect(t.editor.text()).toBe(input);
-		for (const fn of [t.editor.addToHistory, t.session.followUp, t.session.prompt, t.onInput, sendPrompt])
-			expect(fn).not.toHaveBeenCalled();
-		expect(t.ctx.compactionQueuedMessages).toEqual([]);
-	});
-
 	it.each([
 		["/queue inspect the final result", ["inspect the final result"]],
 		[

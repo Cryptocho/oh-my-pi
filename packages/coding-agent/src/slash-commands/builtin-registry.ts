@@ -1,10 +1,8 @@
-import { clearSubmittedText, restoreDetachedDraft } from "./helpers/draft";
+import { clearSubmittedText } from "./helpers/draft";
 import type { AutocompleteItem, SlashCommand } from "../autocomplete/autocomplete";
-import { COLLAB_GUEST_ALLOWED_COMMANDS } from "../collab/guest";
 import { reportTextView } from "../modes/controllers/command-views";
 import type { InteractiveModeContext } from "../modes/types";
 import type { AgentSession } from "../session/agent-session";
-import { BUILTIN_COLLABORATION_SLASH_COMMANDS } from "./builtin-collaboration";
 import { BUILTIN_COMMIT_SLASH_COMMANDS } from "./builtin-commit";
 import {
 	buildArgumentCompletions,
@@ -24,6 +22,7 @@ import { BUILTIN_CONTROL_SLASH_COMMANDS } from "./builtin-control";
 import { BUILTIN_LIFECYCLE_SLASH_COMMANDS } from "./builtin-lifecycle";
 import { BUILTIN_MARKETPLACE_SLASH_COMMANDS, reloadTuiPluginState } from "./builtin-marketplace";
 import { BUILTIN_MODE_SLASH_COMMANDS } from "./builtin-modes";
+import { BUILTIN_MISC_SLASH_COMMANDS } from "./builtin-misc";
 import { BUILTIN_SESSION_SLASH_COMMANDS } from "./builtin-session";
 import { BUILTIN_SKILLS_SLASH_COMMANDS } from "./builtin-skills";
 import { parseSlashCommand } from "./helpers/parse";
@@ -51,7 +50,7 @@ export interface TuiBuiltinSlashCommand
 
 const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	...BUILTIN_MODE_SLASH_COMMANDS,
-	...BUILTIN_COLLABORATION_SLASH_COMMANDS,
+	...BUILTIN_MISC_SLASH_COMMANDS,
 	...BUILTIN_SESSION_SLASH_COMMANDS,
 	...BUILTIN_COMMIT_SLASH_COMMANDS,
 	...BUILTIN_LIFECYCLE_SLASH_COMMANDS,
@@ -156,7 +155,6 @@ export function buildTuiBuiltinSlashCommands(
 			if (complete) {
 				item.getInlineArgumentCompletions = prefix => {
 					const { ctx } = runtime;
-					if (ctx.collabGuest && !COLLAB_GUEST_ALLOWED_COMMANDS[cmd.name]) return null;
 					const choices = complete(prefix);
 					if (!choices) return null;
 					const focused = ctx.focusedAgentId && !ctx.approvalOwnsComposer;
@@ -233,23 +231,6 @@ async function dispatchBuiltinSlashCommand(
 	}
 	const focused = target === "focused";
 	if (focused && !isSubagentCommand(command.name, parsed.args)) return false;
-	// Collab guests run a read-mostly replica: session-mutating builtins are
-	// host-only; the allowlist covers purely local/read-only commands.
-	if (runtime.ctx.collabGuest && !COLLAB_GUEST_ALLOWED_COMMANDS[command.name]) {
-		runtime.ctx.showStatus(`/${command.name} is host-only during a collab session`);
-		// A detached draft already left the editor: give it back, images included.
-		if (runtime.draftDetached) {
-			restoreDetachedDraft(
-				runtime.ctx.composer,
-				runtime.input?.richText ?? parsed.text,
-				runtime.input?.images,
-				runtime.input?.imageLinks,
-			);
-		} else {
-			clearSubmittedText(runtime);
-		}
-		return true;
-	}
 	// A focused view runs the same handler as main; session-scoped handlers act on the viewed session.
 	if (command.handleTui) return promptOrConsumed(await command.handleTui(parsed, runtime));
 	if (command.handle) {

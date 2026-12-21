@@ -41,7 +41,6 @@ const DEFAULT_CONFIG = conventionalGenerationConfig({
 	mapBatchTokenBudget: 16_000,
 	cacheEnabled: true,
 	cacheTtlDays: 14,
-	changelogMaxDiffChars: 120_000,
 });
 
 const SIMPLE_DIFF = `diff --git a/src/parser.ts b/src/parser.ts

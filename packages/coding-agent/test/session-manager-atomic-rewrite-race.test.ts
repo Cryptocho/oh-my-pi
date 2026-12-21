@@ -677,8 +677,6 @@ describe("SessionManager atomic entry batches", () => {
 
 	it("reparents and durably preserves a concurrent append when the staged batch rolls back", async () => {
 		const { storage, manager, ids, sessionFile } = await batchManager("root");
-		const notifiedIds: string[] = [];
-		manager.onEntryAppended = entry => notifiedIds.push(entry.id);
 		const failure = storage.failNextGated(new Error("batch publish failed"));
 		let stagedId = "";
 		const commit = manager.appendEntriesAtomically(() => {
@@ -692,7 +690,6 @@ describe("SessionManager atomic entry batches", () => {
 		expect(manager.getEntries().some(entry => entry.id === stagedId)).toBe(false);
 		expect(manager.getEntries().find(entry => entry.id === concurrentId)?.parentId).toBe(ids[0]);
 		expect(manager.getBranch().at(-1)?.id).toBe(concurrentId);
-		expect(notifiedIds).toEqual([concurrentId]);
 		const content = await storage.readText(sessionFile);
 		expect(content).not.toContain(custom("staged-terminal"));
 		expect(content).toContain(custom("concurrent-survivor"));

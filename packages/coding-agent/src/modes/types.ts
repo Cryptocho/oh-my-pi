@@ -4,10 +4,6 @@ import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageR
 import type { Accessor, JSXNode, KeyEvent, Signal, UiNode } from "@oh-my-pi/pi-tui";
 
 import type { RichTextPart, TspText } from "@oh-my-pi/pi-wire";
-import type { CollabController } from "../collab/controller";
-import type { CollabGuestLink } from "../collab/guest";
-import type { CollabHost } from "../collab/host";
-import type { CollabSessionState } from "../collab/protocol";
 import type { KeyId } from "../config/keybindings/key-id";
 import type { ModelSpeed } from "../config/service-tier";
 import type { KeybindingsManager } from "../config/keybindings/keybindings";
@@ -220,8 +216,6 @@ export interface StatusLineModel extends StatusLineView {
 	setHookStatus(key: string, text: string | undefined): void;
 	/** An ask is waiting for the user's answer. */
 	setAwaitingAnswer(awaiting: boolean): void;
-	/** The collab segment (hosting or joined, participant count); `null` hides it. */
-	setCollabStatus(status: CollabStatus | null): void;
 	/** The running-subagents badge; returns whether the count changed. */
 	setRunningSubagents(agentIds: readonly string[]): boolean;
 	/** Read facts from another session (focus switch); `focusedAgentId` names a focused subagent. */
@@ -231,12 +225,6 @@ export interface StatusLineModel extends StatusLineView {
 	 * live preview); `undefined` drops the preview and re-reads the saved settings.
 	 */
 	previewSettings(settings: Partial<StatusLineSettings> | undefined): void;
-}
-
-/** The collab segment of the status line. */
-export interface CollabStatus extends NonNullable<StatusFacts["collab"]> {
-	/** Guest only: the host's footer snapshot, overriding locally computed facts (context usage). */
-	readonly stateOverride?: CollabSessionState | null;
 }
 
 /** What holds the status row's working row. */
@@ -379,8 +367,6 @@ export type TranscriptEntry =
 export interface InteractiveModeInitOptions {
 	suppressWelcomeIntro?: boolean;
 	clearInitialTerminalHistory?: boolean;
-	/** Opt into hosting when the caller owns outer startup readiness and shutdown. */
-	autoStartCollab?: boolean;
 	/** A command-line prompt runs once startup ends: report `working` from the first frame. */
 	startupRun?: boolean;
 	/** Host-owned work that can wait until the live composer has had time to handle input. */
@@ -395,7 +381,6 @@ export interface ResumeSessionOptions {
 	/**
 	 * The user chose this session to resume (picker, `/resume <id>`, welcome
 	 * card): when its conversation went on in another file, resume that copy.
-	 * Restoring a session the process itself left (collab) opens the path as given.
 	 */
 	followContinuation?: boolean;
 	/**
@@ -638,14 +623,6 @@ export interface InteractiveModeContext {
 	historyStorage?: HistoryStorage;
 	mcpManager?: MCPManager;
 	lspServers?: LspStartupServerInfo[];
-	/** Owns hosting: manual `/collab`, `collab.autoStart`, and room rotation on session switch. */
-	collabController: CollabController;
-	/** Owned room; use {@link collabController}.host for current-session reuse and links. */
-	collabHost?: CollabHost;
-	/** The collab session this process joined as a guest; set with {@link setCollabGuest}. */
-	readonly collabGuest?: CollabGuestLink;
-	/** Join (`guest`) or leave (`undefined`) a collab session as a guest. */
-	setCollabGuest(guest: CollabGuestLink | undefined): void;
 	eventController: EventController;
 	eventBus?: EventBus;
 	/** Root-scoped bus carrying this session tree's `task:subagent:*` frames. */
@@ -677,7 +654,6 @@ export interface InteractiveModeContext {
 	toolActivity: ToolActivityMode;
 	todoExpanded: boolean;
 	planModeEnabled: boolean;
-	vibeModeEnabled: boolean;
 	preciseModeEnabled: boolean;
 	goalModeEnabled: boolean;
 	goalModePaused: boolean;
@@ -1029,7 +1005,7 @@ export interface InteractiveModeContext {
 	keepTranscriptPrefix(shown: readonly AgentMessage[]): boolean;
 	findLastAssistantMessage(): AssistantMessage | undefined;
 	extractAssistantText(message: AssistantMessage): string;
-	/** Refresh the running-subagents status badge from the active local or collab registry. */
+	/** Refresh the running-subagents status badge from the active local registry. */
 	syncRunningSubagentBadge(): void;
 	updateEditorBorderColor(): void;
 	/** Redraw the transcript from the viewed session (the in-flight reply and its pending calls stay live in place). */
@@ -1047,7 +1023,6 @@ export interface InteractiveModeContext {
 	handleAdvisorStatusCommand(): Promise<void>;
 	handleJobsCommand(options?: { full?: boolean }): Promise<void>;
 	handleUsageCommand(reports?: UsageReport[] | null): Promise<void>;
-	handleChangelogCommand(args?: string): Promise<void>;
 	handleHotkeysCommand(): void;
 	handleToolsCommand(): void;
 	handleContextCommand(): Promise<void>;
@@ -1231,10 +1206,6 @@ export interface InteractiveModeContext {
 	setToolsExpanded(expanded: boolean): void;
 	toggleThinkingBlockVisibility(): void;
 	handlePlanModeCommand(
-		initialPrompt?: string,
-		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
-	): Promise<boolean>;
-	handleVibeModeCommand(
 		initialPrompt?: string,
 		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
 	): Promise<boolean>;

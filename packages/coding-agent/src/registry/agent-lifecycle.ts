@@ -75,7 +75,7 @@ async function removeAgentTombstone(ref: AgentRef, sessionFile: string): Promise
 
 /**
  * Builds a reviver for a `parked` ref restored from disk (Agent Hub scan,
- * collab mirror, resumed process) that carries a sessionFile but no in-memory
+ * resumed process) that carries a sessionFile but no in-memory
  * adoption. Returns undefined when the ref cannot be rebuilt right now (no
  * persisted session contract, or its workspace is gone), or a
  * {@link PersistedReviveRefusal} when it can never be revived by design (e.g. an
@@ -297,7 +297,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 
 	/**
 	 * Install the factory used to cold-revive `parked` refs restored from disk
-	 * (Agent Hub scan, collab mirror, resumed process) — they carry a sessionFile
+	 * (Agent Hub scan, resumed process) — they carry a sessionFile
 	 * but no adoption. Set by the top-level session, which owns the ambient deps
 	 * (auth, models, MCP, artifacts) the factory needs at revive time. `idleTtlMs`
 	 * is resolved per revive so a live `task.agentIdleTtlMs` change applies.
@@ -549,7 +549,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			const kept = ref.session && !park.detached && park.cancel();
 			await park.promise;
 			// Release can be waiting on this same park, before it marks or unregisters the ref;
-			// other owners (task executor, vibe runtime) mark a turn aborted without release.
+			// other owners (task executor) mark a turn aborted without release.
 			const becameAborted = !wasKilled && ref.status === "aborted";
 			if (this.#registry.get(id) !== ref || this.#releasing.has(ref) || becameAborted) {
 				throw new Error(`Agent "${id}" changed while waiting for its session to park.`);

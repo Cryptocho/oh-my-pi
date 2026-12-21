@@ -5,7 +5,7 @@ import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
-import { reportTextView } from "../../../src/modes/controllers/command-views";
+import { markdownView, reportTextView } from "../../../src/modes/controllers/command-views";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -23,7 +23,7 @@ describe("command reports in Tern", () => {
 
 	/** A Tern shell whose composer editor holds the keys, as while a command is typed. */
 	async function tern() {
-		const ui = await nativeShell();
+		const ui = await nativeShell(undefined, { features: ["scroll"] });
 		const draft = signal("");
 		ui.shell.dock.slot("composer").set(() =>
 			jsx("editor", {
@@ -114,14 +114,25 @@ describe("command reports in Tern", () => {
 		app.expectClosedToComposer();
 	});
 
-	it("sends the /changelog markdown without the escapes of its closing hint", async () => {
+	it("replaces a native report sheet with another scrollable report, and Escape closes it", async () => {
 		await using app = await tern();
-		await app.controller().handleChangelogCommand("last");
+		const command = app.controller();
+		command.showCommandReport({
+			title: "Initial Report",
+			body: () => markdownView("Initial report body"),
+		});
+		command.showCommandReport({
+			title: "Long Report",
+			body: () => markdownView(Array.from({ length: 80 }, (_, index) => `Row ${index + 1}`).join("\n")),
+		});
 
-		expect(app.sheet().overlay.p).toMatchObject({ role: "omp.overlay.report", head: "Last Release" });
-		const markdown = String(app.body().p.text);
-		expect(markdown).not.toContain("\x1b");
-		expect(markdown.endsWith("Use /changelog full to view the complete changelog.")).toBe(true);
+		expect(app.sheet().overlay.p).toMatchObject({ role: "omp.overlay.report", head: "Long Report" });
+		expect(app.ui.shell.overlays.nodes()).toHaveLength(1);
+		expect(app.ui.scrolls()).toEqual([]);
+		pressKey(app.ui.shell, "pageDown");
+		expect(app.ui.scrolls().map(([, direction]) => direction)).toEqual(["page-down"]);
+		pressKey(app.ui.shell, "escape");
+		app.expectClosedToComposer();
 	});
 
 	it("mounts /hotkeys as the keyboard-shortcuts sheet of grouped keycap tables, closed by Close or Escape", async () => {

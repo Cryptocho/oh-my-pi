@@ -110,15 +110,11 @@ See [Models & roles](/docs/roles), [Speed, usage & cost](/docs/usage), and [Prov
 | `/loop [count\|duration] [--while\|--until '<cmd>'] [prompt]` | Toggle loop mode: your next prompt is sent again after every turn. Bound it with a count or duration, or gate it on a shell command. `/loop` again turns it off. |
 | `/autoresearch [goal\|off\|clear]` | Toggle autoresearch: omp runs a benchmark, changes code, and measures again in a loop. |
 | `/ratchet [flow and goal]` | Build or reuse an evaluation for a model-driven flow, then improve the flow against it unattended. |
-| `/prewalk [into]` | Arm prewalk: plan on the current model, then switch to a faster one at the first edit. `into` names the model to switch to. |
-| `/prewalk restart [from] [into]` | Go back to the planning model and arm the switch again. |
-| `/prewalk off` | Cancel the pending switch. |
-| `/vibe [prompt]` | Toggle vibe mode: the session directs persistent worker sessions. |
 | `/advisor [on\|off\|status]` | Toggle the advisor, a second model that reviews each turn. |
 | `/advisor configure` | Open the advisor configuration editor. |
 | `/advisor dump [raw]` | Copy the advisor's transcript to the clipboard. |
 
-See [Plan mode](/docs/plan), [Goals & loops](/docs/goal), [Prewalk](/docs/prewalk), [Vibe mode](/docs/vibe), and [Advisor](/docs/advisor).
+See [Plan mode](/docs/plan), [Goals & loops](/docs/goal), and [Advisor](/docs/advisor).
 
 ## Steering a turn
 
@@ -140,7 +136,7 @@ See [Using omp](/docs/using).
 | Command | What it does |
 |---|---|
 | `/hub` | Open the Agent Hub: live and finished subagents. Alias: `/subagents`. |
-| `/agents` | Open agent settings: per-agent model, prewalk, and advisor. |
+| `/agents` | Open agent settings: per-agent model and advisor. |
 | `/jobs` | Show background jobs. `/jobs full` shows whole command lines. |
 | `/jobs kill <id>\|all` | Cancel a background job. |
 | `/todo` | Show omp's todo list. |
@@ -220,14 +216,9 @@ See [MCP servers](/docs/mcp).
 | `/dump all` | Write a zip with the transcript, the model request, and one file per subagent. |
 | `/dump anon` | Write a zip of the session with contents redacted, for bug reports. |
 | `/share` | Share the session through an encrypted link. |
-| `/collab [start] [relay-url]` | Share this session live so others can join and prompt. |
-| `/collab view` | Share a read-only link. |
-| `/collab status\|list\|stop` | Show the link and participants, list shared sessions on this machine, or stop sharing. |
-| `/join <link>` | Join a shared session. |
-| `/leave` | Leave the shared session. |
 | `/record` | Start or stop recording the screen to a file you can replay with `omp play`. |
 
-See [Sessions](/docs/sessions) and [Collab & streaming](/docs/collab).
+See [Sessions](/docs/sessions) and [Stream & recordings](/docs/stream).
 
 ## Settings, plugins, and diagnostics
 
@@ -248,7 +239,6 @@ See [Sessions](/docs/sessions) and [Collab & streaming](/docs/collab).
 | `/reload keep` | Reload plugin skills, commands, agents, MCP servers, and prompt files without breaking the prompt cache. The model sees the changes at its next prompt refresh; `/reload` applies them now. Extension hooks and tools need a restart. |
 | `/stats [--port <port>] [--host <host>]` | Open the local usage dashboard. |
 | `/trace` | Open this session's trace in the usage dashboard. |
-| `/changelog` | Show recent changes. `/changelog full` shows everything; `/changelog last [N]` shows the last N releases. |
 | `/debug` | Open the debug menu: logs, system info, terminal tests, and report bundles. |
 
 See [Settings](/docs/settings), [Plugins & marketplaces](/docs/plugins), and [Troubleshooting](/docs/troubleshooting).
@@ -272,10 +262,6 @@ Built-in names are reserved. `/review`, `/green`, `/annotate`, and `/init` ship 
 |---|---|---|
 | `input.bareExitOnEmptySession` | `true` | Typing exactly `exit`, `quit`, or `q` before the first message quits omp. |
 | `input.bareSlashCommands` | `false` | Typing a command name without the `/`, such as `model` or `compact`, runs that command. |
-
-## While a session is shared
-
-Guests in a shared session can run only `/dump`, `/export`, `/copy`, `/open`, `/hotkeys`, `/settings`, `/leave`, `/collab`, `/exit`, and `/quit`. Every other command belongs to the host.
 
 ## Related
 

@@ -62,21 +62,6 @@ describe("--model role override thinking suffix", () => {
 		expect(await overriddenDefaultRole(["--model", model, ...flags])).toBe(expected);
 	});
 
-	test.each(["@default", "default"])("prewalk %s uses the configured role before startup overrides it", async role => {
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const settings = Settings.isolated({ defaultThinkingLevel: "auto" });
-		settings.setModelRole("default", "anthropic/claude-sonnet-4-6");
-		const options = await buildSessionOptions(
-			parseArgs(["--model", opus, "--prewalk-into", role]),
-			[],
-			SessionManager.inMemory(),
-			modelRegistry,
-			settings,
-		);
-		expect(options.model?.id).toBe("claude-opus-4-5");
-		expect(options.prewalk?.target.id).toBe("claude-sonnet-4-6");
-	});
-
 	// Regression (#18389): `--model pi/<role>` recorded the session under `default`, so a
 	// retryable error walked `fallbackChains.default` instead of the role's own chain.
 	describe("role alias retry ownership", () => {

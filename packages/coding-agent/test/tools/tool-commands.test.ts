@@ -352,12 +352,6 @@ describe("dispatchToolCommand", () => {
 		expect(decorated.dispatch).toMatchObject({ tier: "write", inner: { seen: "mutate" } });
 	});
 
-	it.each([true, undefined])("records an MCP tool's read-only hint when present: %s", async mcpReadOnlyHint => {
-		const tool = { ...queryTool("mcp__srv__peek"), mcpReadOnlyHint };
-		const { run } = fixture(tool);
-		expect((await run({ q: "x" })).dispatch.readOnlyHint).toBe(mcpReadOnlyHint);
-	});
-
 	it("forwards partial and final dispatch details", async () => {
 		const { run } = fixture(
 			queryTool("stepping", [], {

@@ -68,7 +68,6 @@ export interface WriteDetails {
 		readonly effective?: string;
 		readonly presetEdit?: string;
 	};
-	readonly touchesNoFiles?: boolean;
 }
 
 /** Collapsed native body: the first lines of the file. */

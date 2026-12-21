@@ -30,7 +30,7 @@ describe("agent identity slots", () => {
 	});
 
 	it("hands out slots by creation time across every registry that registered a subagent", () => {
-		// The collab guest mirrors the host's agents in a registry of its own, beside the process-global one.
+		// A separate registry can host an agent beside the process-global one.
 		const first = new AgentRegistry();
 		const second = new AgentRegistry();
 		const arrivals = [

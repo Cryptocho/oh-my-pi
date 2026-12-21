@@ -15,8 +15,6 @@ import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
 import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger } from "@oh-my-pi/pi-utils";
-import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
-import type { CollabHost } from "../../collab/host";
 import type {
 	CompactOptions,
 	ExtensionActions,
@@ -24,7 +22,6 @@ import type {
 	ExtensionApprovalPrompt,
 	ExtensionAskDialogQuestion,
 	ExtensionAskDialogResult,
-	ExtensionAskDialogResultItem,
 	ExtensionCommandContextActions,
 	ExtensionComposerVimState,
 	ExtensionContextActions,
@@ -54,26 +51,15 @@ import type { SessionUiTeardown } from "../../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { launchTerminal } from "../../subprocess/terminal-launch";
-import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
+import { approvalAnswerForChoice, approvalOnceLabel } from "../../tools/approval";
 import {
 	cardQuestion,
-	choiceValue,
 	defaultFormData,
-	fieldError,
 	fieldQuestions,
 	type HtmlFormData,
 	type HtmlFormResult,
-	type HtmlFormValue,
-	textValue,
 } from "../../tools/html-form/data";
-import {
-	type ChoiceField,
-	type HtmlForm,
-	parseHtmlForm,
-	spansText,
-	type SwipeCard,
-	type TextField,
-} from "../../tools/html-form/parse";
+import { type HtmlForm, parseHtmlForm } from "../../tools/html-form/parse";
 import { extensionOutput, extensionTheme, renderExtension, singleNode } from "../../ui/extensions/render-output";
 import {
 	formMedia,
@@ -85,7 +71,7 @@ import {
 } from "../../ui/forms/html-form";
 import { htmlFormKeyHints } from "../../ui/styles/forms/html-form";
 import { swipeDeckKeyHints } from "../../ui/styles/forms/swipe-deck";
-import { formatKeyHint, formatKeyHints } from "../../ui/keys/hints";
+import { formatKeyHint } from "../../ui/keys/hints";
 import { type ApprovalChoice, ApprovalDialog } from "../../ui/overlays/panels/approval-dialog";
 import { AskDialog, AskDialogModel } from "../../ui/overlays/panels/ask-dialog";
 import { HookEditor, type HookEditorHandle, HookInput } from "../../ui/overlays/panels/hook-dialogs";
@@ -101,8 +87,7 @@ import { findNode } from "../../ui/node-tree";
 import { registerComposerShape } from "../../ui/styles/composer/shapes";
 import { getAvailableThemesWithPaths, getThemeByName, setTheme } from "../../ui/theme/service";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
-import { disambiguateDisplayLabels, sanitizeCarriageReturns } from "../../utils/render-utils";
-import { type BlockedKind, type DialogKind, holdBlockedStatus } from "../../utils/run-status";
+import { type DialogKind, holdBlockedStatus } from "../../utils/run-status";
 import { setExtensionTerminalTitle, setSessionTerminalTitle } from "../../utils/title-generator";
 import {
 	type AskDialogPrompt,
@@ -110,23 +95,10 @@ import {
 	type AskDialogPromptValue,
 	normalizeDialogQuestions,
 } from "../view-model/overlays/ask-dialog";
-import { boundPromptTitle, type HookEditorOptions } from "../view-model/overlays/hook-editor";
+import type { HookEditorOptions } from "../view-model/overlays/hook-editor";
 import type { HookSelectorSlider } from "../view-model/overlays/hook-selector";
 import { extensionOverlay } from "./extension-ui-blocks";
 
-/** Footer hint for a guest-rendered ask selector: the host can't know the guest's bindings, so the defaults. */
-function guestAskHelpText(enterAction: string, extra = ""): string {
-	return `${formatKeyHints(["up", "down"])} navigate  ${formatKeyHint("enter")} ${enterAction}  ${extra}${formatKeyHint("escape")} cancel`;
-}
-
-const ASK_OTHER_OPTION = "Other (type your own)";
-const ASK_CHAT_OPTION = "Chat about this";
-const ASK_NEXT_OPTION = "Next →";
-function guestToggleHelpText(): string {
-	return guestAskHelpText("toggle", `${ASK_NEXT_OPTION} continue  `);
-}
-/** The guest's row leaving a `<booldeck>` card unanswered. */
-const ASK_SKIP_CARD_OPTION = "Skip";
 /** What an inline ask warns while sending the composer's draft would skip it. */
 const ASK_SKIP_NOTICE = "Sending your message skips these questions";
 
@@ -141,21 +113,8 @@ interface MountedAsk {
 	keyHints?(): string;
 }
 
-/** A collab guest's answer, an explicit guest cancel, or no guest to ask (collab teardown, relay drop, abort). */
-type GuestResult<T> = { kind: "answered"; value: T } | { kind: "cancelled" } | { kind: "unavailable" };
-
 function linkedSignal(parent: AbortSignal | undefined, controller: AbortController): AbortSignal {
 	return parent ? AbortSignal.any([parent, controller.signal]) : controller.signal;
-}
-
-function toWireSelectOptions(options: ExtensionUISelectItem[]): CollabUiSelectItem[] {
-	return options.map(option =>
-		typeof option === "string"
-			? option
-			: option.description
-				? { label: option.label, description: option.description }
-				: { label: option.label },
-	);
 }
 
 /** Overlay focus on the first node of `kinds` (in order of preference) inside the view, else its root. */
@@ -265,14 +224,14 @@ export class ExtensionUiController {
 		const uiContext: ExtensionHostUIContext = {
 			timeoutStartsOnPresentation: true,
 			supportsEditor: true,
-			select: (title, options, dialogOptions) => this.showCollabAwareSelector(title, options, dialogOptions),
+			select: (title, options, dialogOptions) => this.showHookSelector(title, options, dialogOptions),
 			searchSelect: (title, source, dialogOptions) => this.showSearchSelector(title, source, dialogOptions),
 			confirm: (title, message, dialogOptions) => this.showHookConfirm(title, message, dialogOptions),
 			input: (title, placeholder, dialogOptions) => this.showHookInput(title, placeholder, dialogOptions),
 			askDialog: (questions, dialogOptions) => this.showAskDialog(questions, dialogOptions),
 			formDialog: (html, dialogOptions) => this.showFormDialog(html, dialogOptions),
 			declinableFormDialog: (html, dialogOptions) => this.showDeclinableFormDialog(html, dialogOptions),
-			approve: (prompt, dialogOptions) => this.showCollabAwareApproval(prompt, dialogOptions),
+			approve: (prompt, dialogOptions) => this.showApproval(prompt, dialogOptions),
 			notify: (message, type) => this.showHookNotify(message, type),
 			onTerminalInput: handler => this.addExtensionTerminalInputListener(handler),
 			rerenderMessage: timestamp => this.#rerenderAssistantMessage(timestamp),
@@ -293,9 +252,7 @@ export class ExtensionUiController {
 			},
 			getEditorText: () => this.ctx.composer.text(),
 			editor: (title, prefill, dialogOptions, editorOptions) =>
-				this.#raceCollabDialog({ kind: "editor", title, prefill }, dialogOptions?.signal, signal =>
-					this.showHookEditor(title, prefill, { ...dialogOptions, signal }, editorOptions),
-				),
+				this.showHookEditor(title, prefill, dialogOptions, editorOptions),
 			addAutocompleteProvider: factory => this.ctx.addAutocompleteProvider(factory),
 			composer: {
 				addKeyHandler: handler => this.ctx.composer.addKeyHandler(key => handler(key)),
@@ -598,46 +555,17 @@ export class ExtensionUiController {
 		this.ctx.statusLine.setHookStatus(key, text);
 	}
 
-	async showCollabAwareSelector(
-		title: string,
-		options: ExtensionUISelectItem[],
-		dialogOptions?: InteractiveSelectorDialogOptions,
-		extra?: { slider?: HookSelectorSlider; kind?: BlockedKind },
-	): Promise<string | undefined> {
-		const request: CollabUiRequestDraft = {
-			kind: "select",
-			title,
-			options: toWireSelectOptions(options),
-			initialIndex: dialogOptions?.initialIndex,
-			selectionMarker: dialogOptions?.selectionMarker,
-			checkedIndices: dialogOptions?.checkedIndices ? [...dialogOptions.checkedIndices] : undefined,
-			markableCount: dialogOptions?.markableCount,
-			helpText: dialogOptions?.helpText,
-			...(extra?.kind === "permission" ? { approval: true } : {}),
-		};
-		return this.#raceCollabDialog(request, dialogOptions?.signal, signal =>
-			this.showHookSelector(title, options, { ...dialogOptions, signal }, extra),
-		);
-	}
-
 	/**
-	 * The tool-approval prompt in the composer's place (compact, the expand key shows the full one);
-	 * a collab guest answers it as a select with the same choices ({@link approvalChoiceLabels}). The
+	 * The tool-approval prompt in the composer's place (compact, the expand key shows the full one).
 	 * composer stays beneath and takes the typing: a user message queued as steering while the call
 	 * waits (even while still queued behind another dialog) denies it, telling the agent why.
 	 */
-	async showCollabAwareApproval(
+	async showApproval(
 		prompt: ExtensionApprovalPrompt,
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<ExtensionApprovalAnswer> {
 		const sessionLabel = prompt.session;
 		const onceLabel = approvalOnceLabel(prompt);
-		const request: CollabUiRequestDraft = {
-			kind: "select",
-			title: prompt.full,
-			options: approvalChoiceLabels(prompt),
-			approval: true,
-		};
 		const session = this.ctx.session;
 		const agent = session.agent;
 		const pendingSteering = agent.peekSteeringQueue();
@@ -662,8 +590,10 @@ export class ExtensionUiController {
 			}
 		});
 		try {
-			const choice = await this.#raceCollabDialog(request, linkedSignal(dialogOptions?.signal, steered), signal =>
-				this.#presentDialog({ kind: "permission", msg: prompt.compact }, signal, settle => {
+			const choice = await this.#presentDialog(
+				{ kind: "permission", msg: prompt.compact },
+				linkedSignal(dialogOptions?.signal, steered),
+				settle => {
 					const composer = this.ctx.composer;
 					const grants = prompt.grants ?? [];
 					const answer = (choice: ApprovalChoice): void => {
@@ -734,7 +664,7 @@ export class ExtensionUiController {
 						slot.clear();
 						this.#focusComposer();
 					};
-				}),
+				},
 			);
 			return approvalAnswerForChoice(prompt, choice);
 		} finally {
@@ -746,21 +676,13 @@ export class ExtensionUiController {
 		questions: ExtensionAskDialogQuestion[],
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<ExtensionAskDialogResult | undefined> {
-		// Normalized once for both race participants: malformed entries coerce to empty
-		// strings/arrays instead of throwing on the guest path or taking down the local render.
 		const normalized = normalizeDialogQuestions(questions);
-		return this.#raceGuest(
-			dialogOptions?.signal,
-			signal => this.#showLocalAskDialog(normalized, signal, dialogOptions),
-			(host, signal) => this.#runGuestAskDialog(host, normalized, signal),
-		);
+		return this.#showLocalAskDialog(normalized, dialogOptions?.signal, dialogOptions);
 	}
 
 	/**
 	 * An agent-written HTML form in the composer's place: a `<booldeck>` deck as a stack of cards
-	 * ({@link SwipeDeckDialog}), any other form whole ({@link HtmlFormDialog}). A collab guest answers
-	 * it field by field — a select per choice group and per card, an editor per text field — and the
-	 * first side to finish wins, as {@link showAskDialog}.
+	 * ({@link SwipeDeckDialog}), any other form whole ({@link HtmlFormDialog}).
 	 */
 	async showFormDialog(
 		html: string,
@@ -784,56 +706,9 @@ export class ExtensionUiController {
 		declinable: boolean,
 	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal | undefined> {
 		const form = parseHtmlForm(html);
-		return this.#raceGuest<ExtensionFormDialogResult | ExtensionFormDismissal>(
-			dialogOptions?.signal,
-			signal =>
-				form.cards.length > 0
-					? this.#showLocalSwipeDeck(form, signal, dialogOptions)
-					: this.#showLocalFormDialog(form, signal, dialogOptions, declinable),
-			(host, signal) => this.#runGuestForm(host, form, signal),
-		);
-	}
-
-	/**
-	 * Race a local dialog against its collab-guest mirror: the first answer (a guest cancel included)
-	 * wins and aborts the other side. A guest `unavailable` is not an answer: the local dialog (the
-	 * host user may be mid-keystroke in it) keeps running and its result is returned.
-	 */
-	async #raceGuest<T>(
-		signal: AbortSignal | undefined,
-		local: (signal: AbortSignal | undefined) => Promise<T | undefined>,
-		remote: (host: CollabHost, signal: AbortSignal) => Promise<GuestResult<T | undefined>> | null,
-	): Promise<T | undefined> {
-		const host = this.ctx.collabHost;
-		const remoteAbort = new AbortController();
-		const remoteResult = host ? remote(host, linkedSignal(signal, remoteAbort)) : null;
-		if (!remoteResult) return local(signal);
-		const localAbort = new AbortController();
-		const localWinner = local(linkedSignal(signal, localAbort)).then(value => ({ remote: false, value }));
-		const winner = await Promise.race([
-			localWinner,
-			remoteResult.then(result =>
-				result.kind === "unavailable"
-					? localWinner
-					: {
-							remote: true,
-							value: result.kind === "answered" ? result.value : undefined,
-						},
-			),
-		]);
-		(winner.remote ? localAbort : remoteAbort).abort();
-		return winner.value;
-	}
-
-	/** Race a single local prompt against the same prompt mirrored to collab guests. */
-	#raceCollabDialog(
-		request: CollabUiRequestDraft,
-		signal: AbortSignal | undefined,
-		local: (signal: AbortSignal | undefined) => Promise<string | undefined>,
-	): Promise<string | undefined> {
-		return this.#raceGuest(signal, local, (host, remoteSignal) =>
-			host.requestGuestUi(request, remoteSignal, { retainOnReconnect: true }),
-		);
+		return form.cards.length > 0
+			? this.#showLocalSwipeDeck(form, dialogOptions?.signal, dialogOptions)
+			: this.#showLocalFormDialog(form, dialogOptions?.signal, dialogOptions, declinable);
 	}
 
 	/**
@@ -1101,176 +976,6 @@ export class ExtensionUiController {
 		});
 	}
 
-	/**
-	 * A guest's run through the form's named fields: choice groups as selects (defaults preselected),
-	 * text fields as prefilled editors, then named cards as selects of their two sides and Skip; re-asked
-	 * with the reason when an answer breaks a rule.
-	 */
-	async #runGuestForm(
-		host: CollabHost,
-		form: HtmlForm,
-		signal: AbortSignal,
-	): Promise<GuestResult<ExtensionFormDialogResult>> {
-		const questions = fieldQuestions(form);
-		const data: HtmlFormData = Object.fromEntries(form.hidden);
-		for (const field of form.fields) {
-			if (!field.name) continue;
-			const question = sanitizeCarriageReturns(questions.get(field) ?? field.name);
-			const result =
-				field.kind === "choice"
-					? await this.#runGuestFormChoice(host, field, question, signal)
-					: await this.#runGuestFormText(host, field, question, signal);
-			if (result.kind !== "answered") return result;
-			if (result.value !== undefined) data[field.name] = result.value;
-		}
-		for (const card of form.cards) {
-			if (!card.name) continue;
-			const result = await this.#runGuestCard(host, card, sanitizeCarriageReturns(cardQuestion(card)), signal);
-			if (result.kind !== "answered") return result;
-			if (result.value !== undefined) data[card.name] = result.value;
-		}
-		return { kind: "answered", value: { data } };
-	}
-
-	/** A guest's verdict on a card: `true`/`false` for its two sides, nothing for Skip. */
-	async #runGuestCard(
-		host: CollabHost,
-		card: SwipeCard,
-		question: string,
-		signal: AbortSignal,
-	): Promise<GuestResult<boolean | undefined>> {
-		const rows = disambiguateDisplayLabels(
-			[card.yes, card.no].map(label => sanitizeCarriageReturns(label)),
-			[ASK_SKIP_CARD_OPTION],
-		);
-		const choice = await this.#requestGuestAsk(
-			host,
-			{
-				kind: "select",
-				title: question,
-				options: [...rows, ASK_SKIP_CARD_OPTION],
-				helpText: guestAskHelpText("select"),
-			},
-			signal,
-		);
-		if (choice.kind !== "answered") return choice;
-		const picked = rows.indexOf(choice.value);
-		return {
-			kind: "answered",
-			value: picked === 0 ? true : picked === 1 ? false : undefined,
-		};
-	}
-
-	/** A choice group as a guest select: radios pick one (or a typed Other); checkboxes toggle until Next. */
-	async #runGuestFormChoice(
-		host: CollabHost,
-		field: ChoiceField,
-		question: string,
-		signal: AbortSignal,
-	): Promise<GuestResult<HtmlFormValue | undefined>> {
-		const enabled = field.options.flatMap((option, index) => (option.disabled ? [] : [index]));
-		// Nothing a guest could pick: the group contributes nothing, as in the local form.
-		if (enabled.length === 0 && !field.other) return { kind: "answered", value: undefined };
-		const checked = new Set(enabled.filter(index => field.options[index]!.checked));
-		const labels = disambiguateDisplayLabels(
-			enabled.map(index => {
-				const option = field.options[index]!;
-				return sanitizeCarriageReturns(spansText(option.label).trim() || option.value);
-			}),
-			[ASK_OTHER_OPTION, ASK_NEXT_OPTION],
-		);
-		// Radio and checkbox groups end with a free-text Other row.
-		const rows = field.other ? [...labels, ASK_OTHER_OPTION] : labels;
-		// Several checked radios: the last wins, as in the local form.
-		const preselected = enabled.findLastIndex(index => checked.has(index));
-		let other: string | undefined;
-		while (true) {
-			const checkedIndices = enabled.flatMap((index, row) => (checked.has(index) ? [row] : []));
-			if (other !== undefined) checkedIndices.push(labels.length);
-			const request: CollabUiRequestDraft = field.multi
-				? {
-						kind: "select",
-						title: question,
-						options: [...rows, ASK_NEXT_OPTION],
-						selectionMarker: "checkbox",
-						checkedIndices,
-						markableCount: rows.length,
-						helpText: guestToggleHelpText(),
-					}
-				: {
-						kind: "select",
-						title: question,
-						options: rows,
-						initialIndex: Math.max(0, preselected),
-						selectionMarker: "radio",
-						helpText: guestAskHelpText("select"),
-					};
-			const choice = await this.#requestGuestAsk(host, request, signal);
-			if (choice.kind !== "answered") return choice;
-			if (field.multi && choice.value === ASK_NEXT_OPTION) {
-				return { kind: "answered", value: choiceValue(field, checked, other) };
-			}
-			if (field.other && choice.value === ASK_OTHER_OPTION) {
-				if (other !== undefined) {
-					other = undefined;
-					continue;
-				}
-				// A free-text answer on one line.
-				const typed = await this.#requestGuestAsk(host, { kind: "editor", title: question }, signal);
-				if (typed.kind === "unavailable") return typed;
-				const text = typed.kind === "answered" ? typed.value.replace(/[\r\n]+/g, " ") : undefined;
-				// A cancelled or blank Other answer re-shows a radio group's options, leaves a checkbox's Other unchecked.
-				const given = text?.trim() ? text : undefined;
-				if (field.multi || given === undefined) {
-					other = given;
-					continue;
-				}
-				return {
-					kind: "answered",
-					value: choiceValue(field, new Set(), given),
-				};
-			}
-			const picked = enabled[labels.indexOf(choice.value)];
-			if (!field.multi) {
-				return {
-					kind: "answered",
-					value: choiceValue(field, new Set(picked === undefined ? [] : [picked])),
-				};
-			}
-			if (picked !== undefined && !checked.delete(picked)) checked.add(picked);
-		}
-	}
-
-	async #runGuestFormText(
-		host: CollabHost,
-		field: TextField,
-		question: string,
-		signal: AbortSignal,
-	): Promise<GuestResult<HtmlFormValue>> {
-		let text = field.value;
-		let error: string | undefined;
-		while (true) {
-			const input = await this.#requestGuestAsk(
-				host,
-				{
-					kind: "editor",
-					title: error ? `${question} (${error})` : question,
-					prefill: text,
-				},
-				signal,
-			);
-			if (input.kind !== "answered") return input;
-			// A single-line input cannot hold line breaks.
-			const next = field.multiline ? input.value : input.value.replace(/[\r\n]+/g, " ");
-			const value = textValue(field, next);
-			// The reason is shown once; the same text sent back over it stands.
-			if (error !== undefined && next === text) return { kind: "answered", value };
-			text = next;
-			error = fieldError(field, value);
-			if (!error) return { kind: "answered", value };
-		}
-	}
-
 	#showLocalAskDialog(
 		questions: ExtensionAskDialogQuestion[],
 		signal: AbortSignal | undefined,
@@ -1402,126 +1107,6 @@ export class ExtensionUiController {
 		});
 	}
 
-	async #runGuestAskDialog(
-		host: CollabHost,
-		questions: ExtensionAskDialogQuestion[],
-		signal: AbortSignal,
-	): Promise<GuestResult<ExtensionAskDialogResult>> {
-		const results: ExtensionAskDialogResultItem[] = [];
-		for (const question of questions) {
-			const result = await this.#runGuestAskQuestion(host, question, signal);
-			if (result.kind !== "answered") return result;
-			if (result.value === "chat") return { kind: "answered", value: { kind: "chat" } };
-			results.push(result.value);
-		}
-		return { kind: "answered", value: { kind: "submit", results } };
-	}
-
-	async #runGuestAskQuestion(
-		host: CollabHost,
-		question: ExtensionAskDialogQuestion,
-		signal: AbortSignal,
-	): Promise<GuestResult<ExtensionAskDialogResultItem | "chat">> {
-		const selected = new Set<string>();
-		let customInput: string | undefined;
-		// Sanitized, unique, sentinel-safe display labels go on the wire; `selected` and results keep the
-		// ORIGINAL labels so both race winners echo identical values. Unknown answers are ignored below.
-		const displayLabels = disambiguateDisplayLabels(
-			question.options.map(option => option.label),
-			[ASK_OTHER_OPTION, ASK_CHAT_OPTION, ASK_NEXT_OPTION],
-		);
-		const originalByDisplay = new Map(question.options.map((option, index) => [displayLabels[index]!, option.label]));
-		const displayQuestion = sanitizeCarriageReturns(question.question);
-		const baseOptions: CollabUiSelectItem[] = question.options.map((option, index) =>
-			option.description?.trim()
-				? {
-						label: displayLabels[index]!,
-						description: sanitizeCarriageReturns(option.description.trim()),
-					}
-				: displayLabels[index]!,
-		);
-		const markableCount = question.options.length;
-		const recommended =
-			typeof question.recommended === "number" && Number.isInteger(question.recommended) ? question.recommended : 0;
-		const initialIndex = Math.max(0, Math.min(recommended, Math.max(0, markableCount - 1)));
-		while (true) {
-			const request: CollabUiRequestDraft = question.multi
-				? {
-						kind: "select",
-						title: displayQuestion,
-						// Next is always offered: an empty answer is the guest's to give, as in the local dialog.
-						options: [...baseOptions, ASK_OTHER_OPTION, ASK_NEXT_OPTION, ASK_CHAT_OPTION],
-						selectionMarker: "checkbox",
-						checkedIndices: question.options.flatMap((option, index) =>
-							selected.has(option.label) ? [index] : [],
-						),
-						markableCount,
-						helpText: guestToggleHelpText(),
-					}
-				: {
-						kind: "select",
-						title: displayQuestion,
-						options: [...baseOptions, ASK_OTHER_OPTION, ASK_CHAT_OPTION],
-						initialIndex,
-						selectionMarker: "radio",
-						markableCount,
-						helpText: guestAskHelpText("select"),
-					};
-			const choice = await this.#requestGuestAsk(host, request, signal);
-			if (choice.kind !== "answered") return choice;
-			if (choice.value === ASK_CHAT_OPTION) return { kind: "answered", value: "chat" };
-			if (question.multi && choice.value === ASK_NEXT_OPTION) break;
-			if (choice.value === ASK_OTHER_OPTION) {
-				const input = await this.#requestGuestAsk(
-					host,
-					{
-						kind: "editor",
-						title: boundPromptTitle("Custom answer: ", displayQuestion, this.ctx.shell.size().columns),
-					},
-					signal,
-				);
-				if (input.kind === "unavailable") return input;
-				// Guest cancelled the Other editor: return to the option list instead of cancelling the whole ask.
-				if (input.kind === "cancelled") continue;
-				customInput = input.value;
-				break;
-			}
-			const picked = originalByDisplay.get(choice.value) ?? choice.value;
-			if (!question.multi) {
-				selected.add(picked);
-				break;
-			}
-			if (!selected.delete(picked)) selected.add(picked);
-		}
-		const labels = question.options.map(option => option.label);
-		return {
-			kind: "answered",
-			value: {
-				id: question.id,
-				question: question.question,
-				options: labels,
-				multi: question.multi ?? false,
-				selectedOptions: labels.filter(label => selected.has(label)),
-				customInput,
-			},
-		};
-	}
-
-	async #requestGuestAsk(
-		host: CollabHost,
-		request: CollabUiRequestDraft,
-		signal: AbortSignal,
-	): Promise<GuestResult<string>> {
-		const remote = host.requestGuestUi(request, signal, {
-			retainOnReconnect: true,
-			ask: true,
-		});
-		if (!remote) return { kind: "unavailable" };
-		const result = await remote;
-		if (result.kind === "unavailable") return result;
-		return typeof result.value === "string" ? { kind: "answered", value: result.value } : { kind: "cancelled" };
-	}
-
 	/** A dialog in the composer's place, the link browser closed first. */
 	#showEditorAreaDialog(view: () => JSXNode, options?: OverlayOptions): OverlayHandle {
 		this.ctx.closeLinkBrowser();
@@ -1571,8 +1156,7 @@ export class ExtensionUiController {
 	}
 
 	/**
-	 * Show a selector over options `source` fetches as the user types. Local only: a collab guest
-	 * cannot drive a live search, so it is not offered to one.
+	 * Show a selector over options `source` fetches as the user types.
 	 */
 	showSearchSelector<T>(
 		title: string,
@@ -1888,17 +1472,6 @@ export class ExtensionUiController {
 		await this.ctx.session.compact(instructions, options);
 	}
 
-	/**
-	 * Collab guest: mirrored host lifecycle events reach guest extensions, but a turn they start on
-	 * the replica would run on the guest's model and diverge from the host. Refused like typed
-	 * prompts (input-controller); true when dropped.
-	 */
-	#rejectGuestExtensionTurn(): boolean {
-		if (!this.ctx.collabGuest) return false;
-		this.ctx.showStatus("Extension-initiated turns are host-only during a collab session");
-		return true;
-	}
-
 	#sendExtensionMessage: SendMessageHandler = (message, options) => {
 		const normalized = normalizeCustomMessagePayload(message);
 		// A row kept out of context never starts a turn, whatever its options ask (see `sendCustomMessage`).
@@ -1908,7 +1481,6 @@ export class ExtensionUiController {
 				options?.deliverAs === "steer" ||
 				options?.deliverAs === "followUp" ||
 				options?.deliverAs === "aside");
-		if (startsTurn && this.#rejectGuestExtensionTurn()) return;
 		const wasStreaming = this.ctx.session.isStreaming;
 		const messageCountBefore = this.ctx.session.messages.length;
 		this.ctx.session
@@ -1927,11 +1499,6 @@ export class ExtensionUiController {
 
 	/** Every `sendUserMessage` form prompts or queues a user turn (see `AgentSession.sendUserMessage`). */
 	#sendExtensionUserMessage: SendUserMessageHandler = (content, options) => {
-		if (this.#rejectGuestExtensionTurn()) {
-			const denied = Promise.reject(new Error("Extension-initiated turns are host-only during a collab session"));
-			denied.catch(() => {});
-			return denied;
-		}
 		const task = this.ctx.session.sendUserMessage(content, options);
 		task.catch((err: unknown) => {
 			this.ctx.showError(`Extension sendUserMessage failed: ${errorMessage(err)}`);

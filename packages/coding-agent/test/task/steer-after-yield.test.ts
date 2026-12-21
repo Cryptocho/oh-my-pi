@@ -6,7 +6,7 @@
  * Regression for #16490: the terminal yield aborted the run with the steer
  * still queued; the post-abort queue drain replayed it as an unobserved turn,
  * so the follow-up returned the stale pre-steer result while the ref was still
- * `running`, and the vibe runtime tombstoned the live worker as unrecoverable.
+ * `running`, and the lifecycle registry no longer found a live worker.
  */
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";

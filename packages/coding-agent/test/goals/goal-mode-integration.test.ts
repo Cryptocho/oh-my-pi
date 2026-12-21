@@ -223,7 +223,7 @@ describe("InteractiveMode goal mode integration", () => {
 	});
 
 	type DraftInput = Pick<SubmittedUserInput, "images" | "imageLinks">;
-	type ModeContext = "sendGoalModeContext" | "sendPlanModeContext" | "sendVibeModeContext";
+	type ModeContext = "sendGoalModeContext" | "sendPlanModeContext";
 	type Submit = (text: string, input: DraftInput) => Promise<unknown>;
 	const modeCommands: Array<[string, ModeContext, Submit, prepare?: () => Promise<unknown>]> = [
 		["/goal", "sendGoalModeContext", (text, input) => mode.handleGoalModeCommand(text, input)],
@@ -234,12 +234,6 @@ describe("InteractiveMode goal mode integration", () => {
 			startGoal,
 		],
 		["/plan", "sendPlanModeContext", (text, input) => mode.handlePlanModeCommand(text, input)],
-		[
-			"/vibe",
-			"sendVibeModeContext",
-			(text, input) => mode.handleVibeModeCommand(text, input),
-			async () => vi.spyOn(session, "activateVibeTools").mockResolvedValue(),
-		],
 	];
 	const attachedText = "[Image #1, 10x10] fix this";
 
@@ -413,7 +407,7 @@ describe("InteractiveMode goal mode integration", () => {
 	});
 
 	// Quitting within the 800ms window must not submit a hidden continuation into the disposing
-	// session while teardown (recorder, collab, memory flush, dispose) is still awaiting.
+	// session while teardown (recorder, memory flush, dispose) is still awaiting.
 	it("cancels an armed goal continuation when shutdown begins, even while teardown lingers", async () => {
 		await startGoal();
 		vi.spyOn(postmortem, "quit").mockResolvedValue(undefined);
@@ -439,22 +433,23 @@ describe("InteractiveMode goal mode integration", () => {
 		await waiter.done;
 	});
 
-	// A turn settling while teardown awaits its pre-dispose steps (recorder, collab, live commands)
-	// delivers `agent_end` to the mode; it must not re-arm a continuation into the closing session.
-	it("does not re-arm a goal continuation from an agent_end delivered during teardown", async () => {
+	// A turn settling after shutdown begins but while close confirmation is pending must not
+	// re-arm a continuation into the closing session.
+	it("does not re-arm a goal continuation from an agent_end while close confirmation is pending", async () => {
 		await initMode();
 		await startGoal();
 		vi.spyOn(postmortem, "quit").mockResolvedValue(undefined);
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		vi.spyOn(mode.collabController, "shutdown").mockImplementation(() => {
+		vi.spyOn(session, "confirmClose").mockImplementation(async () => {
 			entered.resolve();
-			return release.promise;
+			await release.promise;
+			return true;
 		});
 		vi.useFakeTimers();
 		const waiter = await armInputWaiter();
 
-		const shutdown = mode.shutdown({ cancellable: false });
+		const shutdown = mode.shutdown();
 		await entered.promise;
 		const delivered = Promise.withResolvers<void>();
 		const unsubscribe = session.subscribe(event => {
@@ -733,21 +728,15 @@ describe("InteractiveMode goal mode integration", () => {
 	});
 
 	/**
-	 * An inline plan/vibe prompt that invokes a registered skill dispatches it as a user-attributed
+	 * An inline plan prompt that invokes a registered skill dispatches it as a user-attributed
 	 * SKILL_PROMPT_MESSAGE (surrounding prose collapsed into the skill args), not as raw prompt text.
 	 */
 	describe("inline /skill in mode-command prompts", () => {
-		const skillModes = [
-			["plan", "handlePlanModeCommand", "planModeEnabled"],
-			["vibe", "handleVibeModeCommand", "vibeModeEnabled"],
-		] as const;
-
 		beforeEach(async () => {
 			const skillPath = path.join(tempDir.path(), "grilling.md");
 			await Bun.write(skillPath, "---\nname: grilling\n---\nGrill the steak thoroughly.\n");
 			const skill = { name: "grilling", description: "Grilling skill", filePath: skillPath, source: "test" };
 			mode.skillCommands.set("skill:grilling", { ...skill, baseDir: tempDir.path() });
-			vi.spyOn(session, "activateVibeTools").mockResolvedValue(undefined);
 		});
 
 		function captureSubmissions(): string[] {
@@ -758,13 +747,13 @@ describe("InteractiveMode goal mode integration", () => {
 			return submitted;
 		}
 
-		it.each(skillModes)("dispatches an inline /skill with draft images from /%s", async (_name, handler, flag) => {
+		it("dispatches an inline /skill with draft images from /plan", async () => {
 			const promptCustomMessage = vi.spyOn(session, "promptCustomMessage").mockResolvedValue(true);
 			const submitted = captureSubmissions();
 
-			await mode[handler]("do X /skill:grilling", { images: [image("aGk=")] });
+			await mode.handlePlanModeCommand("do X /skill:grilling", { images: [image("aGk=")] });
 
-			expect(mode[flag]).toBe(true);
+			expect(mode.planModeEnabled).toBe(true);
 			expect(submitted).toEqual([]);
 			expect(promptCustomMessage).toHaveBeenCalledTimes(1);
 			const [message] = promptCustomMessage.mock.calls[0] ?? [];
@@ -773,16 +762,16 @@ describe("InteractiveMode goal mode integration", () => {
 			expect(message?.content).toContainEqual(image("aGk="));
 		});
 
-		it.each(skillModes)("clears the /%s draft before awaiting the skill turn", async (name, handler) => {
+		it("clears the /plan draft before awaiting the skill turn", async () => {
 			const turn = Promise.withResolvers<void>();
 			const handleModeCommand = vi.fn((_prompt?: string) => turn.promise);
 			const composer = { clearDraft: vi.fn(), setText: vi.fn() };
-			const command = BUILTIN_MODE_SLASH_COMMANDS.find(candidate => candidate.name === name);
-			if (!command?.handleTui) throw new Error(`Expected /${name} TUI handler`);
+			const command = BUILTIN_MODE_SLASH_COMMANDS.find(candidate => candidate.name === "plan");
+			if (!command?.handleTui) throw new Error("Expected /plan TUI handler");
 
 			const inFlight = command.handleTui(
-				{ name, args: "do X /skill:grilling", text: `/${name} do X /skill:grilling` },
-				{ ctx: { [handler]: handleModeCommand, composer } } as never,
+				{ name: "plan", args: "do X /skill:grilling", text: "/plan do X /skill:grilling" },
+				{ ctx: { handlePlanModeCommand: handleModeCommand, composer } } as never,
 			);
 			await Promise.resolve();
 			const clearedBeforeTurnFinished = composer.clearDraft.mock.calls.length + composer.setText.mock.calls.length;

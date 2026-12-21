@@ -176,19 +176,10 @@ describe("createTools", () => {
 		expect(tools.map(tool => tool.name)).toEqual(["read", "lsp", "write"]);
 	});
 
-	it("gives yield sessions yield but not todo, unless prewalk claims it", async () => {
-		// The prewalk plan nudge + todo gate need the child to commit its own todo list before the model hand-off.
+	it("gives yield sessions yield but not todo", async () => {
 		const subagent = await toolNames({ requireYieldTool: true });
 		expect(subagent).toContain("yield");
 		expect(subagent).not.toContain("todo");
-		expect(await toolNames({ requireYieldTool: true, prewalkOwnsTodo: true })).toContain("todo");
-	});
-
-	it("offers todo to a prewalk even when todo.enabled is off", async () => {
-		const disabled = { "todo.enabled": false };
-		expect(await toolNames({}, disabled)).not.toContain("todo");
-		expect(await toolNames({ prewalkOwnsTodo: true }, disabled)).toContain("todo");
-		expect(await toolNames({ requireYieldTool: true, prewalkOwnsTodo: true }, disabled)).toContain("todo");
 	});
 
 	it("offers ask only with a UI and ask.enabled", async () => {

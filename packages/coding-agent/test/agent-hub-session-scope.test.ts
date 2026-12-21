@@ -7,7 +7,6 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { createAgentHubRuntime } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
-import type { AgentHubRemote } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-hub";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { copySessionArtifacts } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -43,9 +42,7 @@ const BASE: [string, string | undefined, boolean, Status, string | undefined][] 
  * `copied`: running/idle/aborted refs' transcripts were forked into the new root. `collision`: the new
  * root holds separately created transcripts under the same agent ids.
  */
-async function renderHub(
-	options: { remote?: AgentHubRemote; old?: "copied" | "collision"; scans?: boolean } = {},
-): Promise<string> {
+async function renderHub(options: { old?: "copied" | "collision"; scans?: boolean } = {}): Promise<string> {
 	dir = TempDir.createSync("omp-hub-scope-");
 	const at = (file: string) => dir!.join(file);
 	const newRoot = at("new.jsonl");
@@ -93,7 +90,6 @@ async function renderHub(
 	const runtime = createAgentHubRuntime({
 		settings: Settings.isolated(),
 		registry,
-		remote: options.remote,
 		sessionFile: newRoot,
 		sessionId: "new-id",
 	});
@@ -101,7 +97,6 @@ async function renderHub(
 	const hub = mountAgentHub({
 		...runtime,
 		irc: new IrcBus(registry),
-		remote: options.remote,
 		sessionFile: newRoot,
 	});
 	hubs.push(hub);
@@ -120,16 +115,6 @@ it("hides subagents persisted under a previous session's root", async () => {
 
 it("lists a security scan's tree that names the current session, wherever its transcripts live", async () => {
 	expectRoster(await renderHub({ scans: true }), ["NewScan", "NewReviewer"], ["OldScan"]);
-});
-
-it("keeps the host's full roster for a collab guest", async () => {
-	const remote: AgentHubRemote = {
-		chat: () => {},
-		kill: () => {},
-		revive: () => {},
-		readTranscript: async () => null,
-	};
-	expectRoster(await renderHub({ remote }), ["NewLive", "Memory", "OldParked", "OldNested"], []);
 });
 
 it("keeps running, idle and aborted refs when a fork copied their nested and direct transcripts", async () => {

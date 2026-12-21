@@ -2,7 +2,6 @@ import { clearSubmittedText, runWithDetachedDraft } from "./helpers/draft";
 import { feedback } from "../modes/view-model/chrome/status-notice";
 import { stripDraftPrefix } from "../modes/view-model/prompt/queue-input";
 import * as path from "node:path";
-import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
@@ -48,7 +47,7 @@ import { buildArgumentCompletions, buildEffortArgumentCompletions } from "./buil
 import type { SlashCommandResult, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
 import { cfgComputerEnabled, cfgRatchetEnabled } from "../tools/settings";
 import { COMPUTER_PRELUDE, switchPrelude } from "../eval/mentionable-preludes";
-import { cfgPrewalkFrom, cfgPrewalkInto, cfgSkillful } from "../session/settings";
+import { cfgSkillful } from "../session/settings";
 import { formatSlowModeResetClock } from "../session/anthropic-slow-mode";
 import { cfgExtendedContext } from "../session/context-settings";
 import { cfgGoalEnabled } from "../goals/settings";
@@ -56,7 +55,7 @@ import { cfgPlanEnabled } from "../plan-mode/settings";
 import { formatKeyHint } from "../ui/keys/hints";
 
 /**
- * Resolve a `/model` / `/switch` / `/prewalk` selector the way `omp bench` and
+ * Resolve a `/model` / `/switch` selector the way `omp bench` and
  * `--model` do: exact `provider/id`, fuzzy ids (`opus`), role aliases (`@smol`,
  * `smol`), and `:level` thinking suffixes. A leading `^` (the composer's model
  * mention completion) is accepted. Unqualified selectors prefer the session's
@@ -100,16 +99,6 @@ async function switchModelTui(selector: string, ctx: InteractiveModeContext): Pr
 	}
 	if (warning) ctx.showStatus(warning);
 	await ctx.switchSessionModel(model, thinkingLevel, speed);
-}
-
-type ResolvedModel = { model: Model<Api>; thinkingLevel: ResolveCliModelResult["thinkingLevel"] };
-
-/** Resolve a `/prewalk` selector to a model with configured auth, or the reason it cannot be used. */
-function resolveAuthedModel(selector: string, runtime: SlashCommandRuntime): ResolvedModel | string {
-	const { model, thinkingLevel, error } = resolveSessionModelSelector(selector, runtime.session, runtime.settings);
-	if (error || !model) return error ?? `Model "${selector}" not found`;
-	if (!runtime.session.modelRegistry.hasConfiguredAuth(model)) return `No API key for ${model.provider}/${model.id}`;
-	return { model, thinkingLevel };
 }
 
 async function outputCurrentModel(runtime: SlashCommandRuntime): Promise<void> {
@@ -360,7 +349,6 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				const planFile = runtime.ctx.planModePlanFilePath;
 				return `Plan: on${planFile ? ` (${path.basename(planFile)})` : ""}`;
 			}
-			if (runtime.ctx.vibeModeEnabled) return "Plan: blocked by vibe mode";
 			if (runtime.ctx.preciseModeEnabled) return "Plan: blocked by precise mode";
 			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Plan: blocked by goal mode";
 			return "Plan: off";
@@ -403,21 +391,6 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: thenClear(ctx => ctx.openPlanReview()),
 	},
 	{
-		name: "vibe",
-		icon: "wave",
-		description: "Toggle vibe mode (direct persistent fast/good worker sessions; read-only toolset)",
-		inlineHint: "[prompt]",
-		allowArgs: true,
-		getTuiAutocompleteDescription: runtime => {
-			if (runtime.ctx.vibeModeEnabled) return "Vibe: on";
-			if (runtime.ctx.planModeEnabled) return "Vibe: blocked by plan mode";
-			if (runtime.ctx.preciseModeEnabled) return "Vibe: blocked by precise mode";
-			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Vibe: blocked by goal mode";
-			return "Vibe: off";
-		},
-		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleVibeModeCommand(prompt, input)),
-	},
-	{
 		name: "precise",
 		icon: "precise",
 		description: "Toggle precise mode (auto-continues when Jev detects cut corners)",
@@ -426,7 +399,6 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		getTuiAutocompleteDescription: runtime => {
 			if (runtime.ctx.preciseModeEnabled) return "Precise: on";
 			if (runtime.ctx.planModeEnabled) return "Precise: blocked by plan mode";
-			if (runtime.ctx.vibeModeEnabled) return "Precise: blocked by vibe mode";
 			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Precise: blocked by goal mode";
 			return "Precise: off";
 		},
@@ -449,7 +421,6 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgGoalEnabled.get(runtime.ctx.settings)) return "Goal: disabled in settings";
 			if (runtime.ctx.planModeEnabled) return "Goal: blocked by plan mode";
-			if (runtime.ctx.vibeModeEnabled) return "Goal: blocked by vibe mode";
 			if (runtime.ctx.preciseModeEnabled) return "Goal: blocked by precise mode";
 			const state = runtime.ctx.session.getGoalModeState();
 			return state ? `Goal: ${state.goal.status} (${shortDetail(state.goal.objective)})` : "Goal: off";
@@ -693,70 +664,6 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				if (!(error instanceof AgentBusyError)) throw error;
 				await session.followUp(armed.kickoff, images, { synthetic: true });
 			}
-		},
-	},
-	{
-		name: "prewalk",
-		icon: "prewalk",
-		description: "Arm, restart, or cancel a one-shot model handoff",
-		allowArgs: true,
-		acpDescription: "Arm, restart, or cancel prewalk",
-		acpInputHint: "[into] | restart [from] [into] | off",
-		subcommands: subcommands({
-			restart: [
-				"Return to the planning model and re-arm the handoff (default prewalk.from → prewalk.into)",
-				"[from] [into]",
-			],
-			off: "Cancel this session's handoff without changing the active model",
-		}),
-		handle: async (command, runtime) => {
-			const [verb, ...rest] = command.args.trim().split(/\s+/).filter(Boolean);
-			const keyword = verb?.toLowerCase();
-			const restart = keyword === "restart";
-			const off = keyword === "off";
-			const args = restart || off ? rest : verb ? [verb, ...rest] : [];
-			if (args.length > (restart ? 2 : off ? 0 : 1)) {
-				return usage("Usage: /prewalk [into] | restart [from] [into] | off", runtime);
-			}
-			const { session } = runtime;
-			if (off) {
-				const armed = session.getPrewalkState() !== undefined;
-				session.disarmPrewalk();
-				await runtime.output(
-					armed
-						? "Prewalk off: canceled this session's pending handoff; keeping the active model."
-						: "Prewalk already off for this session; keeping the active model.",
-				);
-				return;
-			}
-			const into = (restart ? args[1] : args[0]) ?? cfgPrewalkInto.get(runtime.settings);
-			const target = resolveAuthedModel(into, runtime);
-			if (typeof target === "string") return usage(target, runtime);
-			if (!restart) {
-				if (session.armPrewalk(target.model, target.thinkingLevel)) {
-					await runtime.output(
-						`Prewalk on: switching to ${target.model.provider}/${target.model.id} at the next edit/write (todo-gated).`,
-					);
-				}
-				return;
-			}
-			const from = args[0] ?? cfgPrewalkFrom.get(runtime.settings);
-			const source = resolveAuthedModel(from, runtime);
-			if (typeof source === "string") return usage(source, runtime);
-			const result = await session.restartPrewalk(
-				source.model,
-				source.thinkingLevel,
-				target.model,
-				target.thinkingLevel,
-			);
-			if (result === "rejected") return;
-			const sourceLabel = `${from} (${source.model.provider}/${source.model.id})`;
-			const targetLabel = `${into} (${target.model.provider}/${target.model.id})`;
-			await runtime.output(
-				result === "armed"
-					? `Prewalk restarted: using ${sourceLabel} for planning, then switching to ${targetLabel} at the next edit/write (todo-gated).`
-					: `Prewalk reset: using ${sourceLabel}; ${into} resolves to the same model and thinking level, so no handoff was armed.`,
-			);
 		},
 	},
 	{

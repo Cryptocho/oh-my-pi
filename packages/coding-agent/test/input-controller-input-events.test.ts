@@ -450,26 +450,19 @@ describe("interactive native input ingress", () => {
 		["omfg", "handleOmfgCommand", undefined],
 		["handoff", "handleCompactCommand", undefined],
 		["cleanse", "handleCleanseCommand", undefined],
-		["tan", "handleTanCommand", { collabGuest: {} }],
-	] as const)(
-		"Enter /%s with an image it cannot take keeps the draft and does not run",
-		async (command, handler, ctx) => {
-			const h = await createHarness(() => {});
-			Object.assign(h.ctx, ctx);
-			const run = vi.fn(async () => true);
-			Object.assign(h.ctx, { [handler]: run });
-			h.draftWithImage(`/${command} look at this [Image #1]`);
+	] as const)("Enter /%s with an image it cannot take keeps the draft and does not run", async (command, handler) => {
+		const h = await createHarness(() => {});
+		const run = vi.fn(async () => true);
+		Object.assign(h.ctx, { [handler]: run });
+		h.draftWithImage(`/${command} look at this [Image #1]`);
 
-			await h.pressSubmit(ENTER);
+		await h.pressSubmit(ENTER);
 
-			expect(run).not.toHaveBeenCalled();
-			if (ctx) expect(h.ctx.showStatus).toHaveBeenCalledWith(`/${command} is host-only during a collab session`);
-			else
-				expect(h.ctx.showWarning).toHaveBeenCalledWith(`/${command} takes text only; remove the images to run it`);
-			expect(h.editor.expandedText()).toBe(`/${command} look at this <IMG id="1" path="local://original.png"/>`);
-			expect(h.draft()).toEqual(ORIGINAL);
-		},
-	);
+		expect(run).not.toHaveBeenCalled();
+		expect(h.ctx.showWarning).toHaveBeenCalledWith(`/${command} takes text only; remove the images to run it`);
+		expect(h.editor.expandedText()).toBe(`/${command} look at this <IMG id="1" path="local://original.png"/>`);
+		expect(h.draft()).toEqual(ORIGINAL);
+	});
 
 	it("Enter /tan detaches its image before its input hook runs", async () => {
 		const g = gate();

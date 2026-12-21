@@ -101,18 +101,6 @@ switch (Bun.env.PROBE_SCENARIO) {
 		const port = new FakePort("omp-panel");
 		fire("runtimeOnConnect", port);
 		port.deliver({ kind: "hello", windowId: 1 });
-		port.deliver({ kind: "request", id: 1, request: { op: "collabHosts" } });
-		await settle();
-		const call = probe.sent.find(frame => frame.t === "call");
-		relaySays({
-			t: "callResult",
-			id: call?.id,
-			ok: true,
-			result: [{ instanceId: "host-1", cwd: "/work" }],
-		});
-		// An answer for an id nobody asked about is dropped.
-		relaySays({ t: "callResult", id: 999, ok: true, result: [] });
-		port.deliver({ kind: "request", id: 2, request: { op: "collabLink", instanceId: "host-1" } });
 		probe.tabs.set(5, {
 			id: 5,
 			windowId: 1,
@@ -125,9 +113,8 @@ switch (Bun.env.PROBE_SCENARIO) {
 			height: 800,
 		});
 		probe.zoom = 1.25;
-		port.deliver({ kind: "request", id: 3, request: { op: "tabContext", tabId: 5 } });
-		await settleUntil(() => answered(port, 3), "the panel's tabContext answer");
-		// The relay goes away with the collabLink call unanswered.
+		port.deliver({ kind: "request", id: 1, request: { op: "tabContext", tabId: 5 } });
+		await settleUntil(() => answered(port, 1), "the panel's tabContext answer");
 		host().hostSays({ t: "unlinked", reason: "omp relay went away" });
 		await settle();
 		report.panelReceived = port.received;

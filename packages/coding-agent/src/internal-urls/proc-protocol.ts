@@ -511,7 +511,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 			const updated = await modeService(session, id, mode, context?.signal);
 			return {
 				content: [{ type: "text", text: `${serviceStatus(updated)}; mode=${mode}` }],
-				details: { proc: { action: "mode", daemon: updated, mode }, touchesNoFiles: true },
+				details: { proc: { action: "mode", daemon: updated, mode } },
 			};
 		}
 		if (action === "stdin") {
@@ -519,7 +519,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 			const updated = await sendService(session, id, content, context?.signal);
 			return {
 				content: [{ type: "text", text: `Sent input to ${serviceStatus(updated)}` }],
-				details: { proc: { action: "stdin", daemon: updated, input: content }, touchesNoFiles: true },
+				details: { proc: { action: "stdin", daemon: updated, input: content } },
 			};
 		}
 		if (service) {

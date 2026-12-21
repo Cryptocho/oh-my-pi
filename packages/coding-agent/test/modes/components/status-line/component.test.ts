@@ -8,22 +8,19 @@ import { StatusLineTestComponents } from "../../../helpers/status-line";
 
 const statusLines = new StatusLineTestComponents();
 
-function makeSession(
-	prewalkArmed = false,
-	{
-		cost = 0,
-		advisorCost = 0,
-		usingSubscription = false,
-		advisorUsingSubscription = false,
-		contextPercent,
-	}: {
-		cost?: number;
-		advisorCost?: number;
-		usingSubscription?: boolean;
-		advisorUsingSubscription?: boolean;
-		contextPercent?: number | null;
-	} = {},
-): AgentViewSession {
+function makeSession({
+	cost = 0,
+	advisorCost = 0,
+	usingSubscription = false,
+	advisorUsingSubscription = false,
+	contextPercent,
+}: {
+	cost?: number;
+	advisorCost?: number;
+	usingSubscription?: boolean;
+	advisorUsingSubscription?: boolean;
+	contextPercent?: number | null;
+} = {}): AgentViewSession {
 	const model = { id: "model", name: "Model", provider: "p", api: "x", input: ["text"], contextWindow: 128000 };
 	return {
 		messages: [],
@@ -47,7 +44,6 @@ function makeSession(
 				tokensPerSecond: null,
 			}),
 		}),
-		getPrewalkState: () => (prewalkArmed ? { target: { id: "cheap-model", provider: "openai" } } : undefined),
 		getAdvisorStatusOverview: () => ({
 			configured: advisorCost > 0,
 			advisors: advisorCost > 0 ? [{ name: "test", status: "running" as const }] : [],
@@ -86,14 +82,9 @@ afterAll(() => {
 });
 
 describe("session status line", () => {
-	it("shows the Prewalk annotation when prewalk is armed", () => {
-		expect(statusText(makeSession(true))).toContain("Prewalk");
-		expect(statusText(makeSession(false))).not.toContain("Prewalk");
-	});
-
 	it("shows the context window without a percent while usage is unknown", () => {
 		expect(statusText(makeSession())).toMatch(/\d%/);
-		const unknown = statusText(makeSession(false, { contextPercent: null }));
+		const unknown = statusText(makeSession({ contextPercent: null }));
 		expect(unknown).toContain("128K");
 		expect(unknown).not.toMatch(/\d%/);
 	});
@@ -106,10 +97,10 @@ describe("session status line", () => {
 	});
 
 	it("shows primary and advisor costs separately, omitting an advisor that was never active", () => {
-		const text = statusText(makeSession(false, { cost: 2.67, advisorCost: 0.41, usingSubscription: true }));
+		const text = statusText(makeSession({ cost: 2.67, advisorCost: 0.41, usingSubscription: true }));
 		expect(text.indexOf("2.67")).toBeGreaterThanOrEqual(0);
 		expect(text.indexOf("2.67")).toBeLessThan(text.indexOf("0.41"));
-		const solo = statusText(makeSession(false, { cost: 2.67, usingSubscription: true }));
+		const solo = statusText(makeSession({ cost: 2.67, usingSubscription: true }));
 		expect(solo).toContain("2.67");
 		expect(solo).not.toContain("0.41");
 	});

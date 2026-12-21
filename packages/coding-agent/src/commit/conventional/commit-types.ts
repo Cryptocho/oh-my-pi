@@ -1,11 +1,5 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type {
-	ChangelogCategory,
-	CommitType,
-	ConventionalAnalysis,
-	ConventionalCommit,
-	ConventionalDetail,
-} from "../types";
+import type { CommitType, ConventionalAnalysis, ConventionalCommit, ConventionalDetail } from "../types";
 import commitTypesResource from "./resources/commit_types.json" with { type: "json" };
 
 /** Conventional commit types in llm-git's canonical classification order. */
@@ -63,17 +57,6 @@ for (const entry of commitTypesResource.types) {
 	if (!isCommitType(entry.name)) continue;
 	for (const alias of entry.aliases) TYPE_ALIASES.set(alias.toLowerCase(), entry.name);
 }
-
-const CHANGELOG_CATEGORY_BY_NAME: Record<string, ChangelogCategory> = {
-	"breaking changes": "Breaking Changes",
-	breaking: "Breaking Changes",
-	added: "Added",
-	changed: "Changed",
-	deprecated: "Deprecated",
-	removed: "Removed",
-	fixed: "Fixed",
-	security: "Security",
-};
 
 const NULL_SCOPE_MARKERS: Record<string, true> = { null: true, none: true, "n/a": true };
 
@@ -188,24 +171,15 @@ function normalizeDetails(value: unknown): ConventionalDetail[] {
 	const details: ConventionalDetail[] = [];
 	for (const item of values) {
 		if (typeof item === "string") {
-			if (item) details.push({ text: item, userVisible: false });
+			if (item) details.push({ text: item });
 			continue;
 		}
 		if (!isRecord(item) || item.text === null || item.text === undefined) continue;
 		const text = String(item.text);
 		if (!text) continue;
-		const category =
-			typeof item.changelog_category === "string" ? changelogCategory(item.changelog_category) : undefined;
-		const userVisible = typeof item.user_visible === "boolean" ? item.user_visible : false;
-		details.push({ text, changelogCategory: userVisible ? category : undefined, userVisible });
+		details.push({ text });
 	}
 	return details;
-}
-
-function changelogCategory(raw: string): ChangelogCategory {
-	const category = CHANGELOG_CATEGORY_BY_NAME[raw.trim().toLowerCase()];
-	if (!category) throw new Error(`Unknown changelog category: ${raw}`);
-	return category;
 }
 
 function stringsFrom(value: unknown): string[] {

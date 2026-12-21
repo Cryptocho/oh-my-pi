@@ -1,5 +1,5 @@
 ---
-group: Agents & collaboration
+group: Agents & oversight
 slug: subagents
 title: Subagents
 lede: Split a job across parallel agents, watch them work, and steer or stop each one without leaving your session.
@@ -7,7 +7,7 @@ lede: Split a job across parallel agents, watch them work, and steer or stop eac
 
 A subagent is a separate omp session that your main agent starts for one assignment. It has its own context window, its own model, and its own transcript. When it finishes, its result comes back to the main agent, which integrates the work.
 
-Use subagents when a job splits into pieces that do not depend on each other: research in three parts of a codebase, edits in separate packages, or a review that should not share the author's context. Keep small or strictly sequential work in the main session. If you want the main session to do nothing but coordinate, use [Vibe mode](/docs/vibe) instead.
+Use subagents when a job splits into pieces that do not depend on each other: research in three parts of a codebase, edits in separate packages, or a review that should not share the author's context. Keep small or strictly sequential work in the main session.
 
 ## Delegate work
 
@@ -221,7 +221,7 @@ Manage agents in `/agents`:
 | Key | Action |
 |---|---|
 | `Space` | Enable or disable the selected agent. |
-| `Enter` | Set the agent's model, prewalk, or advisor. |
+| `Enter` | Set the agent's model or advisor. |
 | `Ctrl+R` | Reload definitions after you edit a file. |
 | **New agent…** | Draft a new definition. |
 
@@ -243,6 +243,5 @@ Choices you make in `/agents` are saved in your settings and win over the file's
 ## Related
 
 - [Authoring subagents](/docs/subagent-authoring): write and tune your own agent definitions
-- [Vibe mode](/docs/vibe): make the main session a full-time director of persistent workers
 - [Advisor](/docs/advisor): add a reviewer model to the session or to one agent
 - [Models & roles](/docs/roles): choose the models behind `task`, `smol`, and `slow`

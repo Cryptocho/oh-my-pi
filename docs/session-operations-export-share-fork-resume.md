@@ -4,7 +4,7 @@ This document describes operator-visible behavior for session export, sharing, c
 
 ## Implementation files
 
-- [`src/slash-commands/builtin-collaboration.ts`](../packages/coding-agent/src/slash-commands/builtin-collaboration.ts) — export/dump/share command specs
+- [`src/slash-commands/builtin-misc.ts`](../packages/coding-agent/src/slash-commands/builtin-misc.ts) — export/dump/share command specs
 - [`src/slash-commands/builtin-lifecycle.ts`](../packages/coding-agent/src/slash-commands/builtin-lifecycle.ts) — lifecycle command specs
 - [`src/modes/controllers/command-controller.ts`](../packages/coding-agent/src/modes/controllers/command-controller.ts) — TUI execution
 - [`src/modes/controllers/selector-controller.ts`](../packages/coding-agent/src/modes/controllers/selector-controller.ts) — resume/import picker and cwd transition
@@ -43,7 +43,7 @@ This document describes operator-visible behavior for session export, sharing, c
 
 Flow:
 
-1. The collaboration command spec (`src/slash-commands/builtin-collaboration.ts`) parses headless arguments with `parseExportArgs`; the TUI delegates to `CommandController.handleExportCommand`, which uses the same parser.
+1. The misc command spec (`src/slash-commands/builtin-misc.ts`) parses headless arguments with `parseExportArgs`; the TUI delegates to `CommandController.handleExportCommand`, which uses the same parser.
 2. `--themes` selects the configured dark/light TUI themes instead of the standalone web palette. After removing that flag, at most one path is accepted (wrap a path containing spaces in quotes); extra tokens produce `Usage: /export [--themes] [path]`.
 3. `AgentSession.exportToHtml()` calls `exportSessionToHtml(sessionManager, state, { outputPath, palette, themeNames })`.
 4. The TUI shows the path and opens the file in a browser. Headless command execution prints the path without opening it.
@@ -59,7 +59,7 @@ Behavior details:
 - The viewer uses the `/stats` design, with Auto/Light/Dark themes; Light uses soft-gray surfaces and high-contrast secondary text. The sidebar lists the main session, nested subagents, and advisors; selecting a session or a task-card agent opens its transcript and conversation tree. Session and message links preserve the selected transcript.
 - Child transcripts stored next to the session file (`<session>/<AgentId>.jsonl`, recursively for nested spawns) are embedded as `subSessions`, including advisor and gzip-compressed transcripts. Discovery descends only into real child directories and flags tombstoned agents as `aborted`. `includeSubSessions: false` in `ExportOptions` excludes child transcripts and their trace tracks.
 - The bottom **Timeline** drawer and **Trace** view reuse `/trace`'s span assembly and viewer: duration/turn/call axes, idle compression, search, zoom, nested tracks, entry details, and tool aggregates. **Jump to transcript** opens the corresponding session and message. All transcript and trace data remain embedded; no stats server is needed. Both development and release exports load shared libraries from `stencil.so`, so opening the HTML requires network access.
-- Tool calls use `<omp-tool-view>` (shared with collab-web); traces use `<omp-session-trace>` (shared with stats). `bun gen:export-viewer` bundles these with the shell, styles and default themes. A source checkout inlines the generated viewer into each export; packaged releases load their versioned viewer from `build.stencil.so`. Both load shared Markdown and highlighting libraries from content-addressed `stencil.so/assets/omp/` URLs, pinned with Subresource Integrity. Only viewer code is uploaded, never session data.
+- Tool calls use `<omp-tool-view>` (shared with the export viewer); traces use `<omp-session-trace>` (shared with stats). `bun gen:export-viewer` bundles these with the shell, styles and default themes. A source checkout inlines the generated viewer into each export; packaged releases load their versioned viewer from `build.stencil.so`. Both load shared Markdown and highlighting libraries from content-addressed `stencil.so/assets/omp/` URLs, pinned with Subresource Integrity. Only viewer code is uploaded, never session data.
 - Packaged exports add roughly 2 KiB of fixed HTML overhead; source exports also contain the generated viewer. `--themes` embeds the selected TUI theme overrides in addition to the session data.
 - No session entries are appended during export.
 - The default filename is `omp-session-<session-file-stem>.html` in the current directory. HTML export is not secret-redacted or encrypted; it can contain raw context, image data, and extension payloads.
@@ -220,7 +220,7 @@ path, attempts to delete the old JSONL and artifact tree instead of retaining
 them, and still starts a new session if deletion fails. Unlike `/new`, that
 successor is lazy: no header is written until it has content, so quitting
 without a message leaves no zero-turn session behind. A before-switch hook can
-cancel either operation. Both are rejected while vibe mode is active.
+cancel either operation.
 
 ## Fresh
 
@@ -317,7 +317,6 @@ did not open the fork.
 - Bare `/fork` is rejected with a warning while the agent is streaming.
 - A placement fork during streaming asks before launching. The child can omit
   the partial response, and confirming does not stop the parent response.
-- Forking is rejected while vibe mode is active.
 - Placement forks require an already persisted session transcript; pending
   writes are flushed before the child launches. The parent never switches
   sessions.
@@ -387,7 +386,6 @@ The original bare `/fork` uses `AgentSession.fork()`:
 
 `AgentSession.fork(entryId)` forks from a transcript point instead of the whole session. The RPC `fork` command calls it when `entryId` is given and plain `fork()` otherwise.
 
-- Like the whole-session fork, it is rejected while vibe mode is active.
 - `entryId` must be a `message` entry (user, assistant, or any other message role); anything else throws `Invalid entry ID for forking`.
 - It throws `SessionBusyError` while `AgentSession.isBusyForSnapshot` is true (a response is streaming, or user bash/eval, compaction, handoff, or retry work is running). The check runs before `session_before_branch`, again after it, and once more after pending bash output and session writes flush. That last check comes before anything of the old session is discarded (pending next-turn messages, async jobs, the auto-learn capture), so a refused fork leaves the session as it was. A prompt admitted during the remaining drain awaits is dropped by the prompt-generation bump at the cut, as for `branch()`. `/btw` branches use the same predicate.
 - When `entryId` sits inside an assistant tool-call batch, the fork keeps the batch's recorded results on the active branch, never a sibling answer or a result beyond the current leaf. For an entry outside the active branch, the fork follows the newest recorded results. Selecting a particular result explicitly keeps that result.

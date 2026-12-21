@@ -21,8 +21,8 @@ const onOff = (args: string) => {
  * Headless subagent prompts run the text-mode `handle` and skip commands that
  * have none.
  *
- * Host-only commands (lifecycle, plugins, account, collab), workspace
- * relocation (`/move`, `/wt`, `/add-dir`), main modes (`/plan`, `/vibe`,
+ * Host-only commands (lifecycle, plugins, account), workspace
+ * relocation (`/move`, `/wt`, `/add-dir`), main modes (`/plan`,
  * `/compact`), and mutating forms (such as `/usage reset`, which spends a saved
  * rate-limit reset, or `/jobs kill`, which cancels a running job) stay with the
  * main session.
@@ -47,7 +47,6 @@ const SUBAGENT_COMMANDS: Readonly<Record<string, (args: string) => boolean>> = {
 		const { verb, rest } = parseSubcommand(args);
 		return !verb || verb === "status" || verb === "dump" || ((verb === "on" || verb === "off") && !rest);
 	},
-	changelog: anyArgs,
 	computer: onOff,
 	context: anyArgs,
 	debug: anyArgs,

@@ -321,7 +321,7 @@ describe("AgentSession message pipeline", () => {
 		expect(await session.newSession()).toBe(true);
 		await session.sendUserMessage("Fresh session");
 		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0.3, topP: 0.7, topK: 16 });
-		expect(await session.switchSession(file, { keepModel: true })).toBe(true);
+		expect(await session.switchSession(file, { model })).toBe(true);
 		await session.sendUserMessage("Switched back");
 		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0, topP: 1, topK: 32 });
 

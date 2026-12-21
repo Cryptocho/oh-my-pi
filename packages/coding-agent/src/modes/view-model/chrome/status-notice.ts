@@ -28,7 +28,6 @@ export const feedback = {
 export function noticeFeedback(source: string | undefined): ShowStatusOptions | undefined {
 	switch (source) {
 		case "toolCommands":
-		case "prewalk":
 		case "precise":
 		case "task":
 			return { key: source };

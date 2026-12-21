@@ -87,29 +87,6 @@ describe("AgentSession tool-call loop guard", () => {
 		expect(result.redirects).toHaveLength(redirects);
 	});
 
-	it.each([
-		{ scenario: "still-running poll", result: "Still running", noop: false, redirects: 0 },
-		{
-			scenario: "empty poll with no turn in flight",
-			result: "No turns in flight to wait for.",
-			noop: true,
-			redirects: 2,
-		},
-	])(
-		"exempts repeated vibe_wait calls by default unless the poll is noop (issue #15011): $scenario",
-		async ({ result, noop, redirects }) => {
-			const call: [string, Record<string, unknown>] = ["vibe_wait", { sessions: ["worker"], timeout: 600 }];
-			const tool: AgentTool = {
-				...mockTool("vibe_wait", result),
-				execute: async () => ({ content: [{ type: "text", text: result }], useless: true, noop }),
-			};
-			const outcome = await run(tool, [call, call, call]);
-
-			expect(outcome.mock.calls).toHaveLength(4);
-			expect(outcome.redirects).toHaveLength(redirects);
-		},
-	);
-
 	it("counts repeated empty wait calls toward the loop guard despite the wait exemption", async () => {
 		const manager = new AsyncJobManager({ onJobComplete: () => {} });
 		AgentRegistry.resetGlobalForTests();

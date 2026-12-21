@@ -1,32 +1,13 @@
 /**
- * Shared wire-session-event → extension-event mapping plus the collab-guest
- * lifecycle mirror built on it.
- *
- * A collab guest renders host activity through the ordinary event pipeline,
- * but its own agent loop never runs, so `AgentSession`'s
- * `#emitExtensionEvent` path stays silent for the whole join. Lifecycle
- * integrations installed as extensions (e.g. Herdr's pane-state reporter)
- * therefore never see `agent_start`/`agent_end` and report a stale state for
- * the guest's pane. The mapping below is the single owner of that wire-event
- * → extension-event translation — `AgentSession.#emitExtensionEvent` calls it
- * for its own events and the guest's {@link GuestLifecycleEmitter} calls it
- * for mirrored host events, so neither side can drift from the other.
- *
- * Session-only event types that never travel on the collab wire
- * (`retry_fallback_*`, `ttsr_triggered`, `todo_reminder`, `goal_updated`, …)
- * are mapped here too, so the session's copy stays complete; the guest
- * simply never sees those events (see `WIRE_AGENT_EVENT_TYPES` in
- * `collab/host.ts`).
+ * Maps session events onto the extension events emitted by AgentSession.
  *
  * Extensions keep one `agent_end` per stopped model loop: the session's
  * `agent_pause` (a loop stop inside a run) maps to `agent_end` with
  * `willContinue` (and `awaitingAsyncWork` when only outside work resumes the
  * run), the session's `agent_end` (the run's end) to a plain `agent_end`.
  */
-import { logger } from "@oh-my-pi/pi-utils";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AgentSessionEvent } from "../../session/agent-session";
-import type { ExtensionRunner } from "./runner";
 import type {
 	AgentEndEvent,
 	AutoCompactionEndEvent,
@@ -105,10 +86,8 @@ export type MappedExtensionEvent =
  * extension counterpart, so callers skip the runner entirely instead of
  * emitting a no-op.
  *
- * @param event Session event (locally emitted or mirrored over the collab wire).
- * @param turnIndex Zero-based turn counter the caller owns; `AgentSession`
- *   resets it on `agent_start`, the collab guest's {@link GuestLifecycleEmitter}
- *   does the same for its mirrored stream.
+ * @param event Session event.
+ * @param turnIndex Zero-based turn counter owned by AgentSession.
  */
 export function extensionEventFromSessionEvent(
 	event: AgentSessionEvent,
@@ -142,9 +121,8 @@ export function extensionEventFromSessionEvent(
 		case "message_end": {
 			// `message_end` is a notification, not a context-rewrite hook. Detach its
 			// payload so an async observer that mutates the event after an `await`
-			// cannot race the owner's use of the same reference — locally that is
-			// mid-run maintenance, on a collab guest it is the transcript the same
-			// object is rendered from.
+			// cannot race the owner's use of the same reference during mid-run
+			// maintenance.
 			const messageEnd: MessageEndEvent = {
 				type: "message_end",
 				message: cloneMessageNotification(event.message),
@@ -233,53 +211,5 @@ export function extensionEventFromSessionEvent(
 			return { type: "goal_updated", goal: event.goal, state: event.state };
 		default:
 			return null;
-	}
-}
-
-/**
- * Mirrors lifecycle-relevant collab guest events into an `ExtensionRunner`.
- *
- * Owns the per-join turn index the session maintains for its own extension
- * events (`#turnIndex`): the wire's turn_start/turn_end carry no counter, so
- * this class numbers turns itself exactly like `AgentSession` numbers its
- * own (zero-based, reset on `agent_start`, incremented after each
- * `turn_end`).
- *
- * Emissions are chained onto one promise queue — like the session's
- * `#queueExtensionEvent` — so handler completion order matches event order
- * even when a handler awaits. Unlike the session, delivery is never awaited
- * inline: a slow extension handler must not stall the guest's frame
- * application.
- */
-export class GuestLifecycleEmitter {
-	#turnIndex = 0;
-	#chain: Promise<void> = Promise.resolve();
-	/** True between a mirrored (or synthesized) `agent_start` and the stop of that loop. */
-	#active = false;
-
-	get sawAgentStart(): boolean {
-		return this.#active;
-	}
-
-	emit(runner: ExtensionRunner, event: AgentSessionEvent): void {
-		if (event.type === "agent_start") {
-			this.#turnIndex = 0;
-			this.#active = true;
-		} else if (event.type === "agent_end" || event.type === "agent_pause") {
-			this.#active = false;
-		}
-		const handlerType = event.type === "agent_pause" ? "agent_end" : event.type;
-		if (handlerType !== "agent_start" && !runner.hasHandlers(handlerType)) return;
-		const mapped = extensionEventFromSessionEvent(event, this.#turnIndex);
-		if (!mapped) return;
-		if (event.type === "turn_end") this.#turnIndex++;
-		this.#chain = this.#chain
-			.then(() => runner.emit(mapped))
-			.then(
-				() => {},
-				err => {
-					logger.warn("collab guest extension event emit failed", { type: event.type, error: String(err) });
-				},
-			);
 	}
 }

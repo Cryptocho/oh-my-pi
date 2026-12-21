@@ -87,7 +87,7 @@ describe("SessionObserverRegistry frame ordering", () => {
 	});
 
 	it("creates an agent first seen through a settled snapshot as settled, not active", () => {
-		// An observer that joined after the agent started (collab guest, session reset).
+		// An observer that was attached after the agent started (for example after a session reset).
 		progress("LateJoin", "completed");
 		expect(status("LateJoin")).toBe("completed");
 		expect(registry.getActiveSubagentCount()).toBe(0);

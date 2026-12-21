@@ -48,7 +48,6 @@ const STRING_FIELDS = {
 	"--plan": "plan",
 	/** Start on a saved model preset's roles and default thinking level (ephemeral). */
 	"--preset": "preset",
-	"--prewalk-into": "prewalkInto",
 	"--plan-yolo-into": "planYoloInto",
 	"--api-key": "apiKey",
 	"--system-prompt": "systemPrompt",
@@ -103,8 +102,6 @@ const BOOLEAN_FIELDS = {
 	/** Print mode: wake the session with background-job results before exiting, even when `async.printWake` is off. */
 	"--wait-async": "waitAsync",
 	"--external-thinking": "externalThinking",
-	"--prewalk": "prewalk",
-	"--no-prewalk": "noPrewalk",
 	"--plan-yolo": "planYolo",
 	"--print": "print",
 	"-p": "print",

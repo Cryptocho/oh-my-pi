@@ -158,12 +158,14 @@ describe("AgentSession advisor auto-resume suppression", () => {
 				timestamp: Date.now(),
 			}),
 		});
-		const persisted: string[] = [];
-		sessionManager.onEntryAppended = entry => {
-			if (entry.type === "custom_message" && entry.customType === ADVISOR_TYPE) {
-				persisted.push(typeof entry.content === "string" ? entry.content : JSON.stringify(entry.content));
-			}
-		};
+		const persisted = () =>
+			sessionManager
+				.getEntries()
+				.flatMap(entry =>
+					entry.type === "custom_message" && entry.customType === ADVISOR_TYPE
+						? [typeof entry.content === "string" ? entry.content : JSON.stringify(entry.content)]
+						: [],
+				);
 		return { session, sessionManager, mock, advisorMock, persisted };
 	}
 
@@ -299,7 +301,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 
 			expect(mock.calls).toHaveLength(calls);
 			expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(cards);
-			expect(persisted.at(-1)).toContain("Fixture verdict confirmed");
+			expect(persisted().at(-1)).toContain("Fixture verdict confirmed");
 		},
 	);
 
@@ -329,12 +331,12 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			await hookStarted.promise;
 
 			// Persistence happens at message_end and never waits on its listeners; catch-up does.
-			expect(persisted).toHaveLength(persistedWhileHeld);
+			expect(persisted()).toHaveLength(persistedWhileHeld);
 			expect(await session.waitForAdvisorCatchup(0)).toBe(false);
 			const catchup = session.waitForAdvisorCatchup(1000);
 			releaseHook.resolve();
 			expect(await catchup).toBe(true);
-			expect(persisted).toEqual([expect.stringContaining("Fixture verdict confirmed")]);
+			expect(persisted()).toEqual([expect.stringContaining("Fixture verdict confirmed")]);
 			expect(mock.calls).toHaveLength(1);
 		},
 	);
@@ -349,7 +351,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 
 		expect(session.agent.peekSteeringQueue()).toEqual([]);
 		expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(1);
-		expect(persisted).toEqual(["breaks the build"]);
+		expect(persisted()).toEqual(["breaks the build"]);
 		expect(mock.calls).toHaveLength(1);
 	});
 
@@ -358,12 +360,12 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		const { session, mock, persisted } = parked;
 		await session.sendCustomMessage(advisorCard("parked mid-abort"), { deliverAs: "nextTurn", triggerTurn: false });
 		expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(0);
-		expect(persisted).toEqual([]);
+		expect(persisted()).toEqual([]);
 
 		await userInterrupt(parked);
 
 		expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(1);
-		expect(persisted).toEqual(["parked mid-abort"]);
+		expect(persisted()).toEqual(["parked mid-abort"]);
 		expect(mock.calls).toHaveLength(1);
 	});
 
@@ -393,7 +395,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 
 		expect(session.agent.peekSteeringQueue()).toEqual([]);
 		expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(1);
-		expect(persisted).toEqual(["stranded tail concern"]);
+		expect(persisted()).toEqual(["stranded tail concern"]);
 		expect(mock.calls).toHaveLength(1);
 	});
 
@@ -406,7 +408,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		await userInterrupt(parked);
 
 		expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(1);
-		expect(persisted).toEqual(["breaks the build"]);
+		expect(persisted()).toEqual(["breaks the build"]);
 		expect(session.agent.peekSteeringQueue()).toEqual([]);
 		expect(mock.calls).toHaveLength(2);
 		expect(userTexts(session.agent.state.messages)).toContain("also rename the helper");
@@ -422,7 +424,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		await userInterrupt(parked);
 
 		expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(1);
-		expect(persisted).toEqual(["missing a guard"]);
+		expect(persisted()).toEqual(["missing a guard"]);
 		expect(userTexts(session.agent.peekFollowUpQueue())).toContain("then add the test");
 		expect(userTexts(session.agent.state.messages)).not.toContain("then add the test");
 		expect(mock.calls).toHaveLength(1);

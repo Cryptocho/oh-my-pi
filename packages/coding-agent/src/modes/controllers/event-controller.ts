@@ -94,12 +94,6 @@ import type { WaitRun } from "../../ui/tools/wait";
 import { StreamingRevealController } from "./streaming-reveal";
 import { streamingStringKeysForTool, ToolArgsRevealController } from "./tool-args-reveal";
 
-/** Host compaction/retry activity from a collab `state` snapshot; absent from hosts that predate it. */
-export interface GuestHostActivity {
-	readonly isCompacting?: boolean;
-	readonly isRetrying?: boolean;
-}
-
 /** A parked view's state a replay would hand the controller back ({@link EventController.parkAnchors}). */
 export interface ParkedAnchors {
 	/** The turn's live `todo` snapshot, taken unsealed. */
@@ -1353,24 +1347,19 @@ export class EventController {
 	}
 
 	/**
-	 * Settle main's ended run as `status`, in the dispatch chain: behind the view's
-	 * own handling of the end for a local session, just ahead of it for a collab
-	 * guest's mirrored end ({@link dispatchMainEvent}), which the settle does not
-	 * depend on. A run that opened again by then (a subscriber or
+	 * Settle main's ended run as `status`, in the dispatch chain, behind the view's
+	 * own handling of the end. A run that opened again by then (a subscriber or
 	 * queued input started the next one) leaves the status `working`: reporting
 	 * the older end would tell OSC 7501 receivers such as Rex the agent finished
 	 * while it still works (#17307). A focused subagent still running keeps it too.
 	 */
-	#settleMainRun(generation: number, status: RunFlowStatus, options?: { preserveCompacting?: boolean }): void {
+	#settleMainRun(generation: number, status: RunFlowStatus): void {
 		if (generation !== this.#mainRunGeneration || this.ctx.session.isRunActive) return;
 		this.#mainRunning = false;
 		// A compaction does not outlive the run's end (a lost `auto_compaction_end` must not pin progress on)
-		// unless a snapshot explicitly reports it still active.
-		if (!options?.preserveCompacting) {
-			this.#mainCompacting = false;
-			if (this.#compactionWorkingSpecs.get(this.ctx.session)?.kind === "compaction") {
-				this.#compactionWorkingSpecs.delete(this.ctx.session);
-			}
+		this.#mainCompacting = false;
+		if (this.#compactionWorkingSpecs.get(this.ctx.session)?.kind === "compaction") {
+			this.#compactionWorkingSpecs.delete(this.ctx.session);
 		}
 		if (this.#viewRunning) this.#heldMainStatus = status;
 		else setRunStatus(status);
@@ -1378,71 +1367,8 @@ export class EventController {
 	}
 
 	/**
-	 * Feed a main-session event that reaches the UI without `session.subscribe`
-	 * (a collab guest's mirrored host event): it drives the run status and
-	 * progress as well as the view.
-	 */
-	dispatchMainEvent(event: AgentSessionEvent): Promise<void> {
-		this.#trackMainRun(event);
-		return this.dispatchSessionEvent(event);
-	}
-
-	/**
-	 * Align main's run, compaction and retry latches with an activity snapshot whose
-	 * `agent_start`, `agent_end` or compaction/retry edges never arrived (a collab
-	 * guest across a reconnect, or one that joined mid-compaction). A reported
-	 * `isCompacting` sets the compaction latch either way; absent (an older host), it
-	 * stays as the mirrored events left it. `isRetrying: false` clears the retry latch.
-	 */
-	reconcileMainRun(running: boolean, options?: GuestHostActivity): void {
-		if (options?.isRetrying === false) this.#mainRetryPending = false;
-		const compacting = options?.isCompacting;
-		if (compacting !== undefined) this.#mainCompacting = compacting;
-		if (!running) {
-			if (this.#mainRunning) {
-				this.#settleMainRun(
-					this.#mainRunGeneration,
-					{ state: "idle" },
-					{ preserveCompacting: compacting === true },
-				);
-				return;
-			}
-			this.#syncTerminalProgress();
-			return;
-		}
-		if (!this.#mainRunning) {
-			this.#mainRunning = true;
-			this.#mainRunGeneration++;
-			setRunStatus({ state: "working" });
-		}
-		this.#syncTerminalProgress();
-	}
-
-	/**
-	 * Take down the main view's retry and compaction rows a host activity snapshot reports
-	 * inactive. Serialized behind the mirrored events already queued, so an older
-	 * `auto_retry_start`/`auto_compaction_start` cannot put a row back after it; a run still
-	 * open gets its turn row back.
-	 */
-	reconcileHostViewActivity(running: boolean, activity: GuestHostActivity): Promise<void> {
-		return this.runSerialized(async () => {
-			if (this.ctx.viewSession !== this.ctx.session) return;
-			let cleared = false;
-			if (activity.isRetrying === false) {
-				this.#retryPending = false;
-				cleared = this.ctx.clearWorking("retry") || cleared;
-			}
-			if (activity.isCompacting === false) {
-				this.clearStaleAutoCompactionSpec(this.ctx.session);
-				cleared = this.ctx.clearWorking("compaction") || cleared;
-			}
-			if (cleared && running) this.ctx.ensureWorkingRow();
-		});
-	}
-
-	/**
 	 * Drop main's run, compaction and retry state for a session that is gone: replaced by
-	 * `/new`, `/resume` or an extension switch, or a collab room left for the local session.
+	 * `/new`, `/resume` or an extension switch.
 	 * Bumps the run generation so a queued settle of the old run cannot overwrite the status.
 	 */
 	resetMainRun(): void {
@@ -1805,11 +1731,10 @@ export class EventController {
 
 	/**
 	 * Re-read run progress from live session state after a transient UI reset within the same
-	 * session: a run that ended without its `agent_end` reaching us stops counting. A collab
-	 * guest's main run is the host's, known only from mirrored events and snapshots.
+	 * session: a run that ended without its `agent_end` reaching us stops counting.
 	 */
 	reconcileTerminalProgress(): void {
-		const mainRunning = this.ctx.collabGuest ? this.#mainRunning : this.ctx.session.isRunActive;
+		const mainRunning = this.ctx.session.isRunActive;
 		const view = this.ctx.viewSession;
 		const viewRunning = view !== this.ctx.session && (view.isStreaming || view.runStartedAt !== undefined);
 		const wasMainRunning = this.#mainRunning;
@@ -1937,7 +1862,7 @@ export class EventController {
 			}
 			this.#renderedCustomMessages.add(signature);
 			this.#resetReadGroup();
-			// A directly-invoked `/skill:` or writable-collab custom prompt starts the turn's clock.
+			// A directly-invoked `/skill:` custom prompt starts the turn's clock.
 			this.#turnUsage.observe(event.message);
 			const taskJobToast = this.ctx.shell.native() ? nativeTaskJobToast(event.message) : undefined;
 			if (
@@ -2217,9 +2142,8 @@ export class EventController {
 	 * settles a displaceable `wait`/`todo` result out of `pendingTools` into
 	 * these trackers instead (see the `displaceableBy` branch there), so
 	 * a caller that enumerates only `pendingTools` before replacing the whole
-	 * transcript — the collab guest resync (`guest.ts#finalizeSnapshot`) —
-	 * misses a still-animated "waiting" card. That caller must fold this
-	 * method's result into its own live-block accounting.
+	 * transcript replay misses a still-animated "waiting" card. The replay
+	 * caller must fold this method's result into its own live-block accounting.
 	 */
 	takeDisplaceableComponents(): PendingTool[] {
 		const components: PendingTool[] = [];
@@ -2423,7 +2347,6 @@ export class EventController {
 		// A step that called no tool is the run's answer, which the transcript already shows.
 		if (event.toolResults.length === 0) return;
 		if (message.stopReason === "aborted" || message.stopReason === "error") return;
-		if (this.ctx.collabGuest) return;
 		const owner = this.ctx.viewSession;
 		if (!isLocalAgentSession(owner) || owner.isAborting) return;
 		const digest = buildStepDigest(message, event.toolResults, owner.obfuscator);

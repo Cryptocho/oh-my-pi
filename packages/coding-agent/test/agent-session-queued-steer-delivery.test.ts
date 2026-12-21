@@ -1,9 +1,9 @@
 /**
- * Contract: input queued into a streaming session (steers, follow-ups, collab and
+ * Contract: input queued into a streaming session (steers, follow-ups, custom and
  * skill custom messages) is always delivered exactly once — never stranded in the
- * agent's queues — unless the user removes it first. Collab regressions ("guest
- * messages just disappear"): a steer landing at the run's yield boundary must force
- * another turn, and one landing while the prompt unwinds must drain on settle.
+ * agent's queues — unless the user removes it first. A user steer landing at the
+ * run's yield boundary must force another turn, and a custom message landing while
+ * the prompt unwinds must drain on settle.
  */
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
@@ -23,7 +23,7 @@ import manualContinuePrompt from "../src/prompts/system/manual-continue.md" with
 import { useSessionHarness } from "./helpers/agent-session-9";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
-const COLLAB_PROMPT_TYPE = "collab-prompt";
+const CUSTOM_MESSAGE_TYPE = "test-custom-message";
 const IMAGE_SOURCE_PATH = "/tmp/private-project/screenshot.png";
 const IMAGE = {
 	type: "image" as const,
@@ -47,8 +47,8 @@ const userContents = (session: AgentSession) =>
 function hidden(kind: string, content: string, timestamp: number, extra: Partial<CustomMessage> = {}): CustomMessage {
 	return { role: "custom", customType: kind, content, attribution: "user", display: false, timestamp, ...extra };
 }
-const collabEntries = (sessionManager: SessionManager) =>
-	sessionManager.getEntries().filter(e => e.type === "custom_message" && e.customType === COLLAB_PROMPT_TYPE);
+const customMessageEntries = (sessionManager: SessionManager) =>
+	sessionManager.getEntries().filter(e => e.type === "custom_message" && e.customType === CUSTOM_MESSAGE_TYPE);
 
 function userText(message: AgentMessage): string | undefined {
 	if (message.role !== "user") return undefined;
@@ -161,24 +161,23 @@ describe("AgentSession queued steer delivery", () => {
 		);
 	}
 
-	it("delivers a collab steer that lands at the run's yield boundary", async () => {
-		const { session, sessionManager, mock } = createSession(["host answer", "ack guest"]);
+	it("delivers a user steer that lands at the run's yield boundary", async () => {
+		const { session, mock } = createSession(["host answer", "ack user"]);
 		const streamingAtInject = await runWithYield(session, async () => {
 			// The session is still mid-prompt here, so this takes the steer path.
 			const streaming = session.isStreaming;
-			const message = { customType: COLLAB_PROMPT_TYPE, content: "guest steer", display: true };
-			await session.promptCustomMessage({ ...message, attribution: "user" }, { streamingBehavior: "steer" });
+			await session.prompt("user steer", { streamingBehavior: "steer" });
 			return streaming;
 		});
 
 		expect(streamingAtInject).toBe(true);
-		expect(collabEntries(sessionManager)).toMatchObject([{ content: "guest steer" }]);
+		expect(userContents(session).at(-1)).toMatchObject([{ type: "text", text: "user steer" }]);
 		expect(mock.calls.length).toBe(2);
 		expect(session.agent.hasQueuedMessages()).toBe(false);
 	});
 
 	it("drains a steer stranded in the agent queue when the session settles", async () => {
-		const { session, sessionManager, mock } = createSession(["host answer", "ack guest"]);
+		const { session, sessionManager, mock } = createSession(["host answer", "ack custom"]);
 		// Inject from the wire agent_end subscriber: it fires synchronously while
 		// the session settles (#promptInFlightCount just hit 0), after the agent
 		// loop's final queue poll — a message queued here is invisible to the run
@@ -188,13 +187,13 @@ describe("AgentSession queued steer delivery", () => {
 		session.subscribe(event => {
 			if (event.type !== "agent_end") return;
 			if (++agentEnds === 2) return secondRunDone.resolve();
-			session.agent.steer(hidden(COLLAB_PROMPT_TYPE, "guest steer at settle", Date.now(), { display: true }));
+			session.agent.steer(hidden(CUSTOM_MESSAGE_TYPE, "custom steer at settle", Date.now(), { display: true }));
 		});
 
 		await session.prompt("hello");
 		await secondRunDone.promise;
 
-		expect(collabEntries(sessionManager)).toMatchObject([{ content: "guest steer at settle" }]);
+		expect(customMessageEntries(sessionManager)).toMatchObject([{ content: "custom steer at settle" }]);
 		expect(mock.calls.length).toBe(2);
 		expect(session.agent.hasQueuedMessages()).toBe(false);
 	});
@@ -763,9 +762,9 @@ describe("AgentSession queued steer delivery", () => {
 			const keywordNotice = hidden("ultrathink-notice", "Use extended reasoning for this request.", 9);
 			const companion = hidden("image-attachment-description", "The attached image contains a diagram.", 10);
 			const imagePrompt: AgentMessage = { role: "user", content: [IMAGE], attribution: "user", timestamp: 11 };
-			const guest = "Expanded guest request";
-			const details = { from: "guest", __queueChipText: "/guest request", nested: { preserve: true } };
-			const customPrompt = hidden(COLLAB_PROMPT_TYPE, guest, 12, { display: true, details });
+			const custom = "Expanded custom request";
+			const details = { source: "extension", __queueChipText: "/custom request", nested: { preserve: true } };
+			const customPrompt = hidden(CUSTOM_MESSAGE_TYPE, custom, 12, { display: true, details });
 			const otherCompanion = hidden("image-attachment-description", "Other image description", 13);
 			const otherPrompt: AgentMessage = { role: "user", content: "Other request", timestamp: 14 };
 			const queued = [videoNotice, keywordNotice, companion, imagePrompt, customPrompt, otherCompanion, otherPrompt];
@@ -773,7 +772,7 @@ describe("AgentSession queued steer delivery", () => {
 			session.subscribe(event => {
 				if (event.type !== "turn_end" || promoted.length) return;
 				session.agent.replaceQueues([], queued);
-				promoted = [session.promoteQueuedMessage("[Image]"), session.promoteQueuedMessage("/guest request")];
+				promoted = [session.promoteQueuedMessage("[Image]"), session.promoteQueuedMessage("/custom request")];
 			});
 
 			await session.prompt("start");
@@ -794,12 +793,12 @@ describe("AgentSession queued steer delivery", () => {
 			for (const notice of [companion, keywordNotice, videoNotice]) {
 				expect(firstSteered).toContain(notice.content as string);
 			}
-			expect(firstSteered).not.toContain(guest);
+			expect(firstSteered).not.toContain(custom);
 			expect(firstSteered).not.toContain("Other request");
-			expect(secondSteered).toContain(guest);
+			expect(secondSteered).toContain(custom);
 			expect(secondSteered).not.toContain("Other image description");
-			expect(collabEntries(sessionManager)).toMatchObject([
-				{ content: guest, details: { from: "guest", nested: { preserve: true } }, display: true },
+			expect(customMessageEntries(sessionManager)).toMatchObject([
+				{ content: custom, details: { source: "extension", nested: { preserve: true } }, display: true },
 			]);
 			expect(session.agent.hasQueuedMessages()).toBe(false);
 		});

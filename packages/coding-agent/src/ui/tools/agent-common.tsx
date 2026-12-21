@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * Body pieces the agent tools share (yield, todo, vibe, wait, task…): clean
+ * Body pieces the agent tools share (yield, todo, wait, task…): clean
  * display text, the error text, a toned note, count wording and the resolved
  * model badge of subagent rows.
  */

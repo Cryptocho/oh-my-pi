@@ -117,7 +117,7 @@ Chat roles route interactive sessions, background utilities, and subagents:
 | Role | What routes to it |
 |---|---|
 | `default` | Normal interactive turns and the main-session default. |
-| `smol` | Fast, low-cost utility work and the default handoff target for [Prewalk](/docs/prewalk). |
+| `smol` | Fast, low-cost utility work. |
 | `slow` | Difficult reasoning and review where extra latency is acceptable. |
 | `vision` | Image inspection when a vision-capable model is needed. |
 | `plan` | Architecture and planning in [Plan mode](/docs/plan). |
@@ -235,5 +235,4 @@ By default, omp switches on any provider error (`retry.fallbackOn: any`) and ret
 
 - [Providers](/docs/providers): sign in to providers and check which models are available.
 - [Speed, usage & cost](/docs/usage): fast/ultrafast/slow modes, usage meters, account rotation, and cost controls.
-- [Prewalk](/docs/prewalk): plan with a strong model and hand off automatically to a faster one at the first edit.
 - [Subagents](/docs/subagents): configure specialist agents and per-agent model overrides.

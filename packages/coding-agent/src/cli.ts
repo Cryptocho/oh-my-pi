@@ -514,7 +514,7 @@ function canRestartFromTerminal(argv: string[]): boolean {
 	const routed = resolveCliArgv(argv);
 	if ("error" in routed) return false;
 	const [command, ...rest] = routed.argv;
-	if (command === "join" || command === "setup") return true;
+	if (command === "setup") return true;
 	if (command !== "launch" && command !== "acp") return false;
 	const { args, terminalAuth } = prepareAcpTerminalAuthArgs(rest);
 	if (command === "acp" && !terminalAuth) return false;

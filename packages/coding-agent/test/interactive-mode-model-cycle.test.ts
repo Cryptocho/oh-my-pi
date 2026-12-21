@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { ModelCycleTrack } from "../src/ui/dock";
 import { renderRows } from "./helpers/mode-terminal";
 import { nativeShell } from "./helpers/native-shell";
-import { until } from "./helpers/tcodingagen21";
+import { until } from "./helpers/until";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
 describe("InteractiveMode model-cycle track", () => {

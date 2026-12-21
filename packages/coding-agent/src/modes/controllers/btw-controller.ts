@@ -410,12 +410,9 @@ export class BtwController {
 		return true;
 	}
 
-	/**
-	 * Whether answers asked now may steer the main session (`btw.inject` on, main session in view, not
-	 * a collab guest). Read once per surface so it gates instruction, block, and inject key alike.
-	 */
+	/** Whether answers asked now may steer the main session (`btw.inject` on, main session in view). */
 	#injectEnabled(): boolean {
-		return cfgBtwInject.get(this.ctx.settings) && !this.ctx.focusedAgentId && !this.ctx.collabGuest;
+		return cfgBtwInject.get(this.ctx.settings) && !this.ctx.focusedAgentId;
 	}
 
 	/** The topic's latest answer is ready to send, and no branch or session move would race the new main-session turn. */
@@ -447,7 +444,7 @@ export class BtwController {
 	 * the message instead.
 	 */
 	async askWhileWorking(message: BtwSpanMessage): Promise<boolean> {
-		if (!message.question.trim() || this.ctx.focusedAgentId || this.ctx.collabGuest) return false;
+		if (!message.question.trim() || this.ctx.focusedAgentId) return false;
 		const sessionId = this.ctx.sessionManager.getSessionId();
 		if (this.#span?.sessionId !== sessionId) {
 			// A card held for another session's run does not carry into this one.
@@ -765,7 +762,6 @@ export class BtwController {
 		return (
 			!this.#busy() &&
 			!this.ctx.focusedAgentId &&
-			!this.ctx.collabGuest &&
 			!isRunning(record) &&
 			!this.#steers.has(getBtwTurnKey(record)) &&
 			this.#conversation(record) !== undefined
@@ -1086,7 +1082,6 @@ export class BtwController {
 			const previous = recordId ? store.getRecords().find(record => record.id === recordId) : undefined;
 			if (recordId && (!previous || isRunning(previous)))
 				return refuse("This side conversation is unavailable or still running.");
-			if (this.ctx.collabGuest) return fail("/btw is unavailable in a collab session: the host runs every turn.");
 			if (!viewSession.model) return fail("No active model available for /btw.");
 			await this.#sessionManager.ensureOnDisk();
 			if (stale()) return false;

@@ -6,7 +6,6 @@ import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import {
 	cfgMarketplaceAutoUpdate,
-	cfgStartupChangelogMode,
 	cfgStartupCheckUpdate,
 	cfgStartupSetupWizard,
 	cfgStartupShowSplash,
@@ -209,7 +208,6 @@ export function captureTerminalWrites() {
 
 export function disableStartupChrome(settings: Settings): void {
 	cfgStartupCheckUpdate.override(settings, false);
-	cfgStartupChangelogMode.override(settings, "hidden");
 	cfgStartupSetupWizard.override(settings, false);
 	cfgStartupShowSplash.override(settings, false);
 	cfgMarketplaceAutoUpdate.override(settings, "off");

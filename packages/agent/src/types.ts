@@ -643,7 +643,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	/**
 	 * Per-call description-pruning resolver, read together with {@link getModel}.
 	 * When set, it overrides the static {@link pruneToolDescriptions}, so a mid-run
-	 * model switch (prewalk handoff) sends the next call the new model's tool descriptions.
+	 * model handoff sends the next call the new model's tool descriptions.
 	 */
 	getPruneToolDescriptions?: () => boolean;
 

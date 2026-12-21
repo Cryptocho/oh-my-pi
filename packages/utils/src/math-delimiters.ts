@@ -2,7 +2,8 @@
  * LaTeX delimiter grammar for agent-authored Markdown: where does a math span
  * begin and end, in source offsets. Carries no rendering policy — what to do
  * with an unclosed opener, whether a body is typesettable, and how it is
- * displayed belong to the renderer (Unicode in the TUI, KaTeX in collab web).
+ * displayed belong to the renderer (Unicode in the TUI, KaTeX in the HTML
+ * export viewer).
  */
 
 /** Opening delimiter. Each closer (`$`, `$$`, `\)`, `\]`) is as wide as its opener. */

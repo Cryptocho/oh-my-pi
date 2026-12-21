@@ -163,12 +163,6 @@ describe("InputController keybinding setup", () => {
 	it.each([
 		["retries the failed turn", {}, true, undefined],
 		["retries the focused view session instead of the main one", { focusedAgentId: "worker" }, true, undefined],
-		[
-			"keeps retry host-only for collab guests",
-			{ collabGuest: { readOnly: true } },
-			false,
-			"/retry is host-only during a collab session",
-		],
 		["reports nothing to retry", {}, false, "Nothing to retry"],
 	] as const)(
 		"%s on the retry key, keeping the draft and its attachments",
@@ -1140,13 +1134,6 @@ describe("InputController global editor actions", () => {
 		expect(t.press("ctrl+g")).toBe("unhandled");
 		expect(openLocalFilePicker).toHaveBeenCalledTimes(1);
 		expect(openExternalEditor).not.toHaveBeenCalled();
-	});
-
-	it("refuses Alt+G when collabGuest is active", async () => {
-		const t = wired({ ctx: { collabGuest: {} } });
-		expect(t.press("alt+g")).toBe("global");
-		await Promise.resolve();
-		expect(t.ctx.showStatus).toHaveBeenCalledWith("/local is host-only during a collab session");
 	});
 });
 

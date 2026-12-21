@@ -12,41 +12,6 @@ import { type Driver, type Mounted, panelSuite } from "./harness";
 
 process.env.TZ = "UTC";
 
-const TS = new Date(0).toISOString();
-const usage = {
-	input: 1,
-	output: 1,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 2,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
-const user = (id: string, content: string) =>
-	JSON.stringify({
-		type: "message",
-		id,
-		parentId: null,
-		timestamp: TS,
-		message: { role: "user", content, timestamp: 0 },
-	});
-const assistant = (id: string, text: string) =>
-	JSON.stringify({
-		type: "message",
-		id,
-		parentId: null,
-		timestamp: TS,
-		message: {
-			role: "assistant",
-			content: [{ type: "text", text }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "gpt-5.5",
-			usage,
-			stopReason: "stop",
-			timestamp: 1,
-		},
-	});
-
 const transcript = {
 	fs,
 	parseEntries: (text: string) =>
@@ -63,7 +28,6 @@ const missing = path.join(os.tmpdir(), `atv-missing-${process.pid}`, "long.jsonl
 interface Fixture {
 	ref: (ViewerAgentRef & { status: ViewerAgentRef["status"] }) | undefined;
 	progress: ViewerProgress | undefined;
-	remote?: boolean;
 	lifecycle?: boolean;
 }
 
@@ -79,11 +43,9 @@ const FIXTURES: Record<string, () => Fixture> = {
 		progress: undefined,
 	}),
 	"missing-file-no-ref": () => ({ ref: undefined, progress: undefined }),
-	remote: () => ({ ref: { kind: "task", status: "aborted" }, progress: { ...progress }, remote: true }),
 };
 
 function mount(fixture: Fixture): Mounted {
-	let reads = 0;
 	const model = new AgentTranscriptViewerModel({
 		agentId: "Main/worker",
 		transcript,
@@ -95,17 +57,6 @@ function mount(fixture: Fixture): Mounted {
 						throw new Error("cannot revive: 日本語 failure\nsecond line");
 					},
 				})
-			: undefined,
-		remote: fixture.remote
-			? {
-					chat: () => {},
-					kill: () => {},
-					revive: () => {},
-					readTranscript: async () =>
-						reads++ === 0
-							? { text: `${user("r0", "remote hello")}\n${assistant("r1", "remote reply")}\n`, newSize: 10 }
-							: { text: "", newSize: 10, error: "host transcript read failed" },
-				}
 			: undefined,
 		terminalRows: () => 24,
 		expandKeys: ["ctrl+o"],
@@ -133,10 +84,8 @@ function mount(fixture: Fixture): Mounted {
 				() => (fixture.progress = { contextTokens: 900, durationMs: 0, toolCount: 0, cost: 0 }),
 			),
 			"progress empty": poll(() => (fixture.progress = { durationMs: 0, toolCount: 0, cost: 0 })),
-			"type + submit": type(fixture.remote ? ["q", "\r"] : ["y", "o", "\r"]),
+			"type + submit": type(["y", "o", "\r"]),
 			"native close (draft empty)": driver => void driver.emit({ type: "action", key: "", act: "close", mods: [] }),
-			"remote loaded": () => Bun.sleep(5),
-			"poll error": () => Bun.sleep(5),
 		},
 		dispose: () => model.dispose(),
 	};

@@ -66,7 +66,6 @@ describe("agentic commit model routing", () => {
 			});
 
 		await runAgenticCommit({
-			noChangelog: true,
 			push: false,
 			dryRun: true,
 			model: `${primaryModel.provider}/${primaryModel.id}`,

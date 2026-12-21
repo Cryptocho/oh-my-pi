@@ -225,7 +225,7 @@ export function Editor(props: EditorProps): ReactNode {
 
 	const onKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
 		// An IME composition owns its keys; WebKit even sends the confirming Enter after `compositionend`, which
-		// the deferred reset below covers (same guard as collab-web's `shouldSubmitOnEnter`).
+		// the deferred reset below covers the same submit guard as the guest composer.
 		if (event.nativeEvent.isComposing || composing.current) return;
 		if (props.onKey(event)) {
 			event.preventDefault();

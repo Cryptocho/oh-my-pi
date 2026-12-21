@@ -36,7 +36,6 @@ export interface AgentsListRow {
 	/** Lowercase source tag. */
 	readonly source?: string;
 	readonly override?: string;
-	readonly prewalk?: string;
 	readonly advisor?: string;
 }
 
@@ -56,7 +55,6 @@ export type AgentsHubBody =
 				/** Effective model patterns, comma-joined ("" for the session model). */
 				readonly patterns: string;
 				readonly resolved?: string;
-				readonly prewalk?: string;
 				readonly advisor?: string;
 				readonly path?: string;
 			};
@@ -162,7 +160,6 @@ function listRows(
 		const label = row.disabled ? theme.style("dim", name) : selected ? theme.style("strong accent", name) : name;
 		const badges: string[] = [];
 		if (row.override) badges.push(theme.style("warning", row.override));
-		if (row.prewalk) badges.push(theme.style("dim", `pre:${row.prewalk}`));
 		if (row.advisor) badges.push(theme.style("dim", `adv:${row.advisor}`));
 		let line = ` ${cursor} ${dot} ${label}  ${theme.style("dim", row.source ?? "")}`;
 		const right = badges.join("  ");
@@ -185,7 +182,7 @@ function listRows(
 		lines.push(truncate(` ${theme.style("muted", "model:")} ${model}${resolved}`, width));
 		const flag = (label: string, value: string | undefined): string =>
 			`${theme.style("muted", `${label}:`)} ${value ? theme.style("success", value) : theme.style("dim", "off")}`;
-		const flags = [flag("prewalk", detail.prewalk), flag("advisor", detail.advisor)];
+		const flags = [flag("advisor", detail.advisor)];
 		if (detail.path) flags.push(theme.style("dim", detail.path));
 		lines.push(truncate(` ${flags.join("   ")}`, width));
 	}

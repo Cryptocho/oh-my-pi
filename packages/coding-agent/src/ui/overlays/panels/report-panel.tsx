@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * A titled report (changelog, stats, diagnostics): a scrolling body and Close. Scroll keys move the body (natively
+ * A titled report (stats, diagnostics): a scrolling body and Close. Scroll keys move the body (natively
  * forwarded to its scroller); natively the surrounding sheet frames it and carries the title, so no role is sent.
  */
 import { type Accessor, type JSXNode, nativeRendering, type ScrollRequest, signal, untrack } from "@oh-my-pi/pi-tui";

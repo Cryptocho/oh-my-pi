@@ -48,6 +48,7 @@ export const docsNav: ReadonlyArray<DocsNavGroup> = [
 		heading: "Sessions & context",
 		pages: [
 			{ path: "sessions", title: "Sessions", summary: "Resume, name, pin, move, share, and clean up sessions." },
+			{ path: "stream", title: "Stream & recordings", summary: "Broadcast a terminal, record a session, or publish a clip." },
 			{ path: "session-tree", title: "Session tree", summary: "Rewind to an earlier turn or fork a new path." },
 			{ path: "context", title: "Context & compaction", summary: "Keep long sessions sharp as the context fills." },
 			{ path: "memory", title: "Memory", summary: "Let omp remember across sessions." },
@@ -64,7 +65,6 @@ export const docsNav: ReadonlyArray<DocsNavGroup> = [
 				title: "Custom & local models",
 				summary: "Run local models or any compatible endpoint.",
 			},
-			{ path: "prewalk", title: "Prewalk", summary: "Plan with a strong model, build with a fast one." },
 		],
 	},
 	{
@@ -85,12 +85,10 @@ export const docsNav: ReadonlyArray<DocsNavGroup> = [
 		],
 	},
 	{
-		heading: "Agents & collaboration",
+		heading: "Agents & oversight",
 		pages: [
 			{ path: "subagents", title: "Subagents", summary: "Delegate work to parallel agents and background jobs." },
 			{ path: "advisor", title: "Advisor", summary: "Add a second model that reviews as you go." },
-			{ path: "vibe", title: "Vibe mode", summary: "Direct a team of persistent workers." },
-			{ path: "collab", title: "Collab & streaming", summary: "Share a live session with teammates or viewers." },
 		],
 	},
 	{

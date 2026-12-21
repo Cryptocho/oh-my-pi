@@ -8,7 +8,6 @@ export interface ToolCommandRenderDispatch {
 	exitCode: number;
 	args?: Record<string, unknown>;
 	tier?: ToolTier;
-	readOnlyHint?: true;
 	/** Details object returned by the wrapped tool. */
 	inner?: unknown;
 }

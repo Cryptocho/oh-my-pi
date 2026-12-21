@@ -2,9 +2,9 @@
  * The composer card: error strip, attachment tray, tab chips, editor (or the agent's pending question), footer
  * with Actions, queued pill, model chip and Send/Stop, plus the slash menu that opens above it.
  */
-import { AskOptions } from "@oh-my-pi/collab-web/src/components/shell/AskOptions";
+import { AskOptions } from "@oh-my-pi/export-viewer/src/components/shell/AskOptions";
 import { slashCommandName } from "@oh-my-pi/pi-utils/slash-command";
-import type { CollabUiRequest, ImageContent } from "@oh-my-pi/pi-wire";
+import type { ImageContent, UiRequest } from "@oh-my-pi/pi-wire";
 import {
 	Brain,
 	AppWindow,
@@ -189,7 +189,7 @@ function TabChip(props: {
 	);
 }
 
-function AskCard(props: { request: CollabUiRequest; onAnswer(value: string | undefined): void }): ReactNode {
+function AskCard(props: { request: UiRequest; onAnswer(value: string | undefined): void }): ReactNode {
 	const { request } = props;
 	const [draft, setDraft] = useState(request.kind === "editor" ? (request.prefill ?? "") : "");
 	return (
@@ -245,9 +245,8 @@ export function Composer(props: ComposerProps): ReactNode {
 	const [windowTabs, setWindowTabs] = useState<chrome.tabs.Tab[]>([]);
 
 	const working = snapshot?.working ?? false;
-	const readOnly = snapshot?.readOnly ?? false;
 	const live = session === null || snapshot?.phase === "live";
-	const canPrompt = live && !readOnly;
+	const canPrompt = live;
 	const uiRequest = canPrompt ? (snapshot?.uiRequest ?? null) : null;
 	const queued = snapshot?.state?.queuedMessageCount ?? 0;
 	const currentModel = snapshot?.state?.model ?? null;
@@ -544,7 +543,7 @@ export function Composer(props: ComposerProps): ReactNode {
 				icon: <SquarePen size={16} />,
 				onSelect: run({ kind: "new" }),
 			});
-		if (session?.compact !== undefined && matches("compact"))
+		if (session !== null && matches("compact"))
 			commands.push({
 				kind: "item",
 				id: "cmd-compact",
@@ -553,18 +552,16 @@ export function Composer(props: ComposerProps): ReactNode {
 				icon: <Shrink size={16} />,
 				onSelect: run({ kind: "compact" }),
 			});
-		if (session?.kind !== "collab") {
-			for (const { name, label, icon: Icon } of SPEED_COMMANDS) {
-				if (!matches(name)) continue;
-				commands.push({
-					kind: "item",
-					id: `cmd-${name}`,
-					label,
-					meta: `/${name}`,
-					icon: <Icon size={16} />,
-					onSelect: run({ kind: "speed", text: `/${name}`, tabs: promptTabs }),
-				});
-			}
+		for (const { name, label, icon: Icon } of SPEED_COMMANDS) {
+			if (!matches(name)) continue;
+			commands.push({
+				kind: "item",
+				id: `cmd-${name}`,
+				label,
+				meta: `/${name}`,
+				icon: <Icon size={16} />,
+				onSelect: run({ kind: "speed", text: `/${name}`, tabs: promptTabs }),
+			});
 		}
 		if (canSwitchModel && matches("model", "switch"))
 			commands.push({
@@ -727,7 +724,7 @@ export function Composer(props: ComposerProps): ReactNode {
 	];
 
 	const strip = props.strip;
-	const placeholder = readOnly ? "Read-only session — watching only" : !live ? "Waiting for the session…" : undefined;
+	const placeholder = !live ? "Waiting for the session…" : undefined;
 
 	return (
 		<div className="pn-composer">
@@ -943,7 +940,7 @@ export function Composer(props: ComposerProps): ReactNode {
 							)}
 						</span>
 					)}
-					{working && !readOnly && (
+					{working && (
 						<button
 							type="button"
 							className="pn-stop"

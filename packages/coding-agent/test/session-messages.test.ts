@@ -12,7 +12,6 @@ import {
 	SKILL_PROMPT_MESSAGE_TYPE,
 	wrapSteeringForModel,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import { assistantMsg } from "./utilities";
 
 type Block = TextContent | ImageContent;
@@ -228,20 +227,5 @@ describe("wrapSteeringForModel", () => {
 		expect(rewrapped).not.toBe(wrapped);
 		expect(textOf(rewrapped)).toContain("edited in place");
 		expect(textOf(rewrapped)).not.toContain("first draft");
-	});
-
-	it("presents user-attributed collab prompts as wrapped user turns on every conversion path", () => {
-		const message = {
-			...custom(COLLAB_PROMPT_MESSAGE_TYPE, "Reply with exactly PONG", "user"),
-			details: { from: "guest" },
-		};
-
-		const wrapped = wrapSteeringForModel([message]);
-		for (const converted of [convertToLlm([message]), wrapped, convertToLlm(wrapped)]) {
-			expect(converted.map(entry => entry.role)).toEqual(["user"]);
-			expect(textOf(converted[0])).toContain("<system-notice>");
-			expect(textOf(converted[0])).toContain("Reply with exactly PONG");
-		}
-		expect(message).toMatchObject({ role: "custom", details: { from: "guest" } });
 	});
 });

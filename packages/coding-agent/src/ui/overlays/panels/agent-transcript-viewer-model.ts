@@ -1,13 +1,11 @@
 /**
- * State of the Agent Hub transcript viewer: a parked subagent's, an
- * advisor's or a collab guest's transcript (no live in-view session).
+ * State of the Agent Hub transcript viewer: a parked subagent's or advisor's
+ * transcript (no live in-view session).
  *
  * Local transcripts tail append-only growth: an unchanged file identity and
  * matching sentinel windows mean only new JSONL is parsed and appended; a
- * rewrite, truncation or rotation reloads the whole file. Remote (collab
- * guest) transcripts read the host's byte-capped increments. The message
- * draft revives a parked agent (or steers a live one) on send; advisors are
- * read-only.
+ * rewrite, truncation or rotation reloads the whole file. The message draft
+ * revives a parked agent (or steers a live one) on send; advisors are read-only.
  */
 import type * as fs from "node:fs";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -22,11 +20,9 @@ import { pairedIdleCompaction } from "../../../session/transcript/idle-compactio
 import type { CompactionSummary } from "../../transcript/messages/summaries";
 import { type Accessor, signal, untrack } from "@oh-my-pi/pi-tui";
 import { formatDuration, logger } from "@oh-my-pi/pi-utils";
-import type { TranscriptFileIdentity } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToPlainCopy } from "../../../atoms";
 import type { Settings } from "../../../config/settings";
 import { formatModelString } from "../../../config/model-resolver";
-import type { AgentHubRemote } from "../../../modes/view-model/overlays/agent-hub";
 import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import type { SentPrompt } from "../../transcript/messages/user-message";
 import type {
@@ -83,8 +79,6 @@ export interface AgentTranscriptViewerDeps {
 	readonly agentId: string;
 	readonly transcript: AgentTranscriptSource;
 	readonly registry: { get(id: string): ViewerAgentRef | undefined };
-	/** Collab guest: the host serves the transcript. */
-	readonly remote?: AgentHubRemote;
 	/** Progress snapshot source for the stats row. */
 	readonly observers?: {
 		getSession(id: string):
@@ -243,15 +237,6 @@ export class AgentTranscriptViewerModel {
 	bodyRows = 0;
 	bodyHeight = 1;
 
-	remoteError = "";
-	remoteUnavailable = false;
-	hasRemoteData = false;
-	#remoteBytes = 0;
-	#remoteInFlight = false;
-	#remoteToken = 0;
-	/** The host file of the last remote read, sent back with the next one. */
-	#remoteFile: TranscriptFileIdentity | undefined;
-
 	#local: LocalState | undefined;
 	#localUnavailable = "";
 	#loading = false;
@@ -300,7 +285,7 @@ export class AgentTranscriptViewerModel {
 	get sendable(): boolean {
 		const ref = this.ref();
 		if (!ref || ref.kind === "advisor") return false;
-		return Boolean(this.deps.remote || this.deps.lifecycle);
+		return Boolean(this.deps.lifecycle);
 	}
 
 	/** The latest progress; a running agent's elapsed time advances from the snapshot's arrival, as snapshots that would only advance the clock are not sent. */
@@ -313,23 +298,17 @@ export class AgentTranscriptViewerModel {
 
 	/** What the body says while there are no messages. */
 	placeholder(): string {
-		if (this.deps.remote) {
-			if (this.remoteError) return this.remoteError;
-			if (this.remoteUnavailable) return "Transcript lives on the host — not available.";
-			return this.hasRemoteData ? "No messages yet." : "Loading transcript from host…";
-		}
 		return this.ref()?.sessionFile ? "No messages yet." : "No session file available yet.";
 	}
 
-	/** The error shown above the draft: a send failure, else a remote read error under shown messages. */
+	/** The error shown above the draft. */
 	shownNotice(): string | undefined {
-		return this.notice ?? (this.remoteError && untrack(this.blocks).length > 0 ? this.remoteError : undefined);
+		return this.notice;
 	}
 
 	dispose(): void {
 		this.#disposed = true;
 		this.#stopPolling();
-		this.#remoteToken++;
 		this.#retireCalls();
 	}
 
@@ -350,10 +329,6 @@ export class AgentTranscriptViewerModel {
 
 	#refresh(allowAsync: boolean): void {
 		if (this.#disposed) return;
-		if (this.deps.remote) {
-			this.#fetchRemote();
-			return;
-		}
 		if (this.#loading) return;
 		const file = this.ref()?.sessionFile;
 		if (!file) {
@@ -468,61 +443,6 @@ export class AgentTranscriptViewerModel {
 		else if (this.model !== previousModel) this.touch();
 	}
 
-	#fetchRemote(): void {
-		const remote = this.deps.remote;
-		if (!remote || this.#remoteInFlight) return;
-		const from = this.#remoteBytes;
-		const token = ++this.#remoteToken;
-		this.#remoteInFlight = true;
-		// `from` is 0 or the end of a whole record parsed: the host starts the viewer over when a rewrite moved it,
-		// or replaced the file `#remoteFile` names.
-		remote
-			.readTranscript(this.deps.agentId, from, { atRecordStart: true, file: this.#remoteFile })
-			.then(result => {
-				if (token !== this.#remoteToken || this.#disposed) return;
-				this.#remoteInFlight = false;
-				if (!result) {
-					if (!this.hasRemoteData && !this.remoteUnavailable) {
-						this.remoteUnavailable = true;
-						this.touch();
-					}
-					return;
-				}
-				if (result.error) {
-					this.remoteError = result.error;
-					this.hasRemoteData = true;
-					this.remoteUnavailable = false;
-					this.#stopPolling();
-					this.touch();
-					return;
-				}
-				if (result.newSize < from) {
-					// The host's transcript rotated or was rewritten: start over.
-					this.#remoteBytes = 0;
-					this.#remoteFile = undefined;
-					this.remoteError = "";
-					this.hasRemoteData = false;
-					this.model = undefined;
-					this.#rebuild([]);
-					this.#fetchRemote();
-					return;
-				}
-				this.remoteUnavailable = false;
-				this.remoteError = "";
-				this.hasRemoteData = true;
-				const { complete } = splitComplete(result.text);
-				this.#remoteBytes = from + Buffer.byteLength(complete, "utf-8");
-				this.#remoteFile = result.file;
-				const parsed = complete ? this.#messages(this.deps.transcript.parseEntries(complete)) : [];
-				if (parsed.length > 0) this.#append(parsed);
-				else this.touch();
-			})
-			.catch((error: unknown) => {
-				if (token === this.#remoteToken) this.#remoteInFlight = false;
-				logger.warn("transcript viewer: remote fetch failed", { id: this.deps.agentId, error: String(error) });
-			});
-	}
-
 	/** Messages, compactions and recorded job frames, noting the model (the first reply's, a model change's). */
 	#messages(entries: readonly AgentTranscriptEntry[]): ViewerEntry[] {
 		const messages: ViewerEntry[] = [];
@@ -574,7 +494,7 @@ export class AgentTranscriptViewerModel {
 				continue;
 			}
 			const message = entry.message;
-			// A turn's prompt starts its clock, as in the main transcript (`/skill:` and collab prompts included).
+			// A turn's prompt starts its clock, as in the main transcript (`/skill:` prompts included).
 			this.#tally.observe(message);
 			switch (message.role) {
 				case "user":
@@ -698,10 +618,6 @@ export class AgentTranscriptViewerModel {
 		if (!text) return;
 		this.notice = undefined;
 		const id = this.deps.agentId;
-		if (this.deps.remote) {
-			this.deps.remote.chat(id, text);
-			return;
-		}
 		const lifecycle = this.deps.lifecycle;
 		if (!lifecycle) return;
 		void (async () => {

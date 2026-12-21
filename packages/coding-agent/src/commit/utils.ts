@@ -29,15 +29,9 @@ export function parseJsonPayload(text: string): unknown {
 export function normalizeDetails(
 	details: Array<{
 		text: string;
-		changelog_category?: ConventionalDetail["changelogCategory"];
-		user_visible?: boolean;
 	}>,
 ): ConventionalDetail[] {
-	return details.map(detail => ({
-		text: detail.text.trim(),
-		changelogCategory: detail.user_visible ? detail.changelog_category : undefined,
-		userVisible: detail.user_visible ?? false,
-	}));
+	return details.map(detail => ({ text: detail.text.trim() }));
 }
 
 /** Render numstat entries as `git diff --stat`-style text. */

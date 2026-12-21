@@ -108,8 +108,8 @@ describe("HTML export template", () => {
 		expect(reported).toContain(
 			path.join(tempRoot, "checkout", "packages", "coding-agent", "export-assets", viewerAsset.file),
 		);
-		expect(reported).toContain("Run bun gen:export-viewer");
-		expect(reported).toContain("packages/collab-web/scripts/build-export-viewer.ts");
+		expect(reported).toContain("Run bun run gen:export-viewer");
+		expect(reported).toContain("packages/export-viewer/scripts/build-export-viewer.ts");
 	});
 
 	test("packaged exports load the version-pinned viewer after both integrity-checked shared libraries", async () => {

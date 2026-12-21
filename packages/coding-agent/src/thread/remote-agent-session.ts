@@ -76,7 +76,6 @@ import type {
 	DequeuedMessage,
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
-	Prewalk,
 	PromptOptions,
 	QueueSnapshot,
 	ResolvedRoleModel,
@@ -235,7 +234,6 @@ function emptyViewState(): SessionViewState {
 		serviceTierByFamily: {},
 		fastModeActive: false,
 		anthropicSlowModeLabel: undefined,
-		prewalk: undefined,
 		goalMode: undefined,
 		advisorCost: 0,
 		advisorUsingSubscription: false,
@@ -706,10 +704,6 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	getAnthropicSlowModeLabel(): string | undefined {
 		return this.#view.anthropicSlowModeLabel;
-	}
-
-	getPrewalkState(): Prewalk | undefined {
-		return this.#view.prewalk;
 	}
 
 	getGoalModeState(): GoalModeState | undefined {

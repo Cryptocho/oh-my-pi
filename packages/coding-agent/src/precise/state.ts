@@ -1,4 +1,4 @@
-/** Precise mode session-level state, mirroring {@link ../vibe/state.ts}. */
+/** Precise mode session-level state. */
 export interface PreciseModeState {
 	enabled: boolean;
 }

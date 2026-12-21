@@ -108,8 +108,6 @@ function variantsFor(id: StatusLineSegmentId): readonly SegmentVariantSpec[] {
 			});
 			return [
 				{ label: "active", facts: { plan: true } },
-				{ label: "prewalk active", facts: { plan: undefined, prewalk: true } },
-				{ label: "vibe active", facts: { plan: undefined, vibe: true } },
 				{ label: "loop active", facts: { plan: undefined, loop: { state: "running", limit: LOOP_LIMIT } } },
 				{ label: "loop paused", facts: { plan: undefined, loop: { state: "paused", limit: LOOP_LIMIT } } },
 				{ label: "goal active", facts: goal("active") },
@@ -210,11 +208,6 @@ function variantsFor(id: StatusLineSegmentId): readonly SegmentVariantSpec[] {
 				{ label: "on a branch", facts: { treePosition: { branch: { index: 2, count: 3 }, ahead: 0 } } },
 				{ label: "rewound on a branch", facts: { treePosition: { branch: { index: 1, count: 2 }, ahead: 1 } } },
 				{ label: "hidden (tip of a single line)" },
-			];
-		case "collab":
-			return [
-				{ label: "host active", facts: { collab: { role: "host", participantCount: 3 } } },
-				{ label: "guest active", facts: { collab: { role: "guest", participantCount: 3 } } },
 			];
 		case "vim":
 			return [

@@ -23,7 +23,7 @@ export type DockSlot =
 	| "todo"
 	| "subagents"
 	| "btw"
-	/** A docked command report (`/changelog`, …); Esc clears it. */
+	/** A docked command report; Esc clears it. */
 	| "report"
 	| "omfg"
 	| "cleanse"

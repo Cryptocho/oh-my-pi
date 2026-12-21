@@ -7,7 +7,6 @@ import { createAnalyzeFileTool } from "./analyze-file";
 import { createGitFileDiffTool } from "./git-file-diff";
 import { createGitHunkTool } from "./git-hunk";
 import { createGitOverviewTool } from "./git-overview";
-import { createProposeChangelogTool } from "./propose-changelog";
 import { createProposeCommitTool } from "./propose-commit";
 import { createRecentCommitsTool } from "./recent-commits";
 import { createSplitCommitTool } from "./split-commit";
@@ -19,7 +18,6 @@ export interface CommitToolOptions {
 	settings: Settings;
 	spawns: string;
 	state: CommitAgentState;
-	changelogTargets: string[];
 	enableAnalyzeFiles?: boolean;
 }
 
@@ -44,11 +42,7 @@ export function createCommitTools(options: CommitToolOptions): Array<CustomTool<
 		);
 	}
 
-	tools.push(
-		createProposeChangelogTool(options.state, options.changelogTargets),
-		createProposeCommitTool(options.cwd, options.state),
-		createSplitCommitTool(options.cwd, options.state, options.changelogTargets),
-	);
+	tools.push(createProposeCommitTool(options.cwd, options.state), createSplitCommitTool(options.cwd, options.state));
 
 	return tools;
 }

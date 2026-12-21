@@ -96,13 +96,6 @@ import { outputMeta } from "../../tools/output-meta";
 import { resolveToCwd, stripOuterDoubleQuotes } from "../../tools/path-utils";
 import { replaceTabs, truncateToWidth, wrapTextWithAnsi } from "../../utils/text-width";
 import { sanitizeDisplayWarning, shortenEmbeddedPaths } from "../../utils/render-utils";
-import {
-	getChangelogPath,
-	parseChangelog,
-	parseChangelogView,
-	renderChangelogEntries,
-	selectChangelogEntries,
-} from "../../utils/changelog";
 import { copyToClipboard } from "../../utils/clipboard";
 import { feedback } from "../view-model/chrome/status-notice";
 import { formatDumpArchiveReport, type SessionDumpArchive } from "../../session/session-dump-format";
@@ -1049,35 +1042,6 @@ export class CommandController {
 		}
 
 		this.ctx.showUsageDashboard(usageReports ?? [], this.ctx.session.getSessionStats().aiu);
-	}
-
-	async handleChangelogCommand(args = ""): Promise<void> {
-		const view = parseChangelogView(args);
-		if ("error" in view) {
-			this.ctx.showWarning(view.error);
-			return;
-		}
-		const changelogPath = getChangelogPath();
-		const allEntries = await parseChangelog(changelogPath);
-		const entriesToShow = selectChangelogEntries(allEntries, view);
-		const changelogMarkdown =
-			entriesToShow.length > 0 ? renderChangelogEntries(entriesToShow).markdown : "No changelog entries found.";
-		const shown = entriesToShow.length;
-		const titleCount = shown > 0 ? shown : view.kind === "last" ? view.count : shown;
-		const title =
-			view.kind === "full"
-				? "Full Changelog"
-				: view.kind === "last"
-					? titleCount === 1
-						? "Last Release"
-						: `Last ${titleCount} Releases`
-					: "Recent Changes";
-		const hint =
-			view.kind === "full"
-				? ""
-				: `\n\n${currentTheme().fg("dim", "Use")} ${bold("/changelog full")} ${currentTheme().fg("dim", "to view the complete changelog.")}`;
-
-		this.#showMarkdownPanel(title, changelogMarkdown + hint);
 	}
 
 	handleHotkeysCommand(): void {

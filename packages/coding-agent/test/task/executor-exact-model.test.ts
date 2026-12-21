@@ -134,7 +134,6 @@ describe("per-call exact selection after background discovery", () => {
 			// The worker never switches models.
 			expect(options?.disableModelFallback).toBe(true);
 			expect(options?.disableServerSideFallback).toBe(true);
-			expect(options?.prewalk).toBeUndefined();
 		} else {
 			expect(model.calls).toHaveLength(0);
 			expect(result.exitCode).not.toBe(0);

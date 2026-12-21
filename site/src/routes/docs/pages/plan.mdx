@@ -7,7 +7,7 @@ lede: Explore a change without modifying files, review and annotate the plan, an
 
 Plan mode separates deciding **what** to build from editing code. Use it for cross-file refactors, unfamiliar codebases, migrations with ordering constraints, or any design you want to review before changes touch disk. During planning, omp inspects your project read-only and writes a Markdown plan as a session artifact; leaving without approval changes nothing in your working tree.
 
-For a small, obvious edit, skip plan mode and use a normal turn. If you want a strong model to plan and then hand off automatically to a faster model without a human review screen, use [Prewalk](/docs/prewalk) instead.
+For a small, obvious edit, skip plan mode and use a normal turn.
 
 Start plan mode with your goal and constraints:
 
@@ -83,7 +83,7 @@ Keep the database schema, but revise the rollout so old and new workers can run 
 2. While paused, run `/plan <follow-up>` to re-enter plan mode and submit that follow-up immediately.
 3. While paused, run bare `/plan` once more to turn plan mode completely off and clear the paused state.
 
-Plan mode cannot run at the same time as [Goal mode](/docs/goal) or [Vibe mode](/docs/vibe). Exit the active or paused mode before switching.
+Plan mode cannot run at the same time as [Goal mode](/docs/goal). Exit the active or paused mode before switching.
 
 ## Configure the planner and autosave
 
@@ -118,7 +118,7 @@ From the shell, `omp --plan <model-id>` or `PI_PLAN_MODEL=<model-id>` selects th
 | Symptom | Fix |
 | --- | --- |
 | **Plan mode is disabled** | Set `plan.enabled: true` in `/settings` or `config.yml`, then run `/plan`. |
-| **Exit goal mode first** or **Exit vibe mode first** | Finish or drop the conflicting mode first. A paused plan must also be fully cleared before entering Goal mode. |
+| **Exit goal mode first** | Finish or drop goal mode before switching. A paused plan must also be fully cleared before entering Goal mode. |
 | **No plan to review yet** | Wait for the planning turn to produce a draft, then run `/plan-review`. |
 | **Approve and keep context** is dimmed | Conversation usage is above 95% of the execution model's window. Choose compact or fresh execution. |
 | Compaction was cancelled after approval | The plan stays approved without starting execution. Send a message to continue from the approved plan. |
@@ -128,6 +128,5 @@ From the shell, `omp --plan <model-id>` or `PI_PLAN_MODEL=<model-id>` selects th
 ## Related
 
 - [Using omp](/docs/using): everyday interactive workflow, steering, and approvals.
-- [Prewalk](/docs/prewalk): automatic plan-to-build model handoff without a review pause.
 - [Goals & loops](/docs/goal): autonomous multi-turn work once you know what you want built.
 - [Code review](/docs/review): review diffs, pull requests, and plans.

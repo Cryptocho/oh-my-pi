@@ -50,7 +50,7 @@
       "name": "@oh-my-pi/browser-relay",
       "version": "0.1.0",
       "dependencies": {
-        "@oh-my-pi/collab-web": "workspace:*",
+        "@oh-my-pi/export-viewer": "workspace:*",
         "@oh-my-pi/pi-utils": "catalog:",
         "@oh-my-pi/pi-wire": "catalog:",
         "gifenc": "1.0.3",
@@ -116,9 +116,9 @@
         "resedit": "3.1.1",
       },
     },
-    "packages/collab-web": {
-      "name": "@oh-my-pi/collab-web",
-      "version": "16.3.6",
+    "packages/export-viewer": {
+      "name": "@oh-my-pi/export-viewer",
+      "version": "19.8.4",
       "dependencies": {
         "@oh-my-pi/omp-stats": "catalog:",
         "@oh-my-pi/pi-utils": "catalog:",
@@ -607,7 +607,7 @@
 
     "@oh-my-pi/browser-relay": ["@oh-my-pi/browser-relay@workspace:packages/browser-relay"],
 
-    "@oh-my-pi/collab-web": ["@oh-my-pi/collab-web@workspace:packages/collab-web"],
+    "@oh-my-pi/export-viewer": ["@oh-my-pi/export-viewer@workspace:packages/export-viewer"],
 
     "@oh-my-pi/omp-stats": ["@oh-my-pi/omp-stats@workspace:packages/stats"],
 

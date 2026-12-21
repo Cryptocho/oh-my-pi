@@ -39,7 +39,7 @@ import {
 	statusModel,
 } from "../../ui/status/facts";
 import { effectiveStatusSettings } from "../../ui/status/segments";
-import type { CollabStatus, StatusLineModel } from "../types";
+import type { StatusLineModel } from "../types";
 import { statusLineHost } from "../status-line-host";
 import type { LoopConditionConfig, LoopLimitRuntime } from "../view-model/status-line/loop";
 import {
@@ -82,7 +82,7 @@ function linkedWorktreeNames(
 /** Short machine name, resolved once (`os.hostname()` is a syscall). */
 let shortHostname: string | undefined;
 
-/** Session members the facts read beyond {@link AgentViewSession}; optional so collab replicas still draw. */
+/** Session members the facts read beyond {@link AgentViewSession}. */
 interface StatusSessionExtras {
 	readonly isStreaming?: boolean;
 	getPromptCacheStatus?(nowMs: number, nextTokens?: number): StatusFacts["promptCache"];
@@ -114,7 +114,6 @@ interface ActiveMeter {
 export interface StatusModes {
 	plan?: boolean;
 	goal?: { enabled: boolean; paused: boolean };
-	vibe?: boolean;
 	precise?: boolean;
 	loop?: { state: "waiting" | "running" | "paused"; limit?: LoopLimitRuntime; condition?: LoopConditionConfig };
 	vim?: StatusFacts["vim"];
@@ -124,7 +123,6 @@ export interface StatusModes {
 	subagentTreeCost?: number;
 	/** AI credits of the subagent tree, from the same roll-up as {@link subagentTreeCost}. */
 	subagentTreeAiu?: AiuTotals;
-	vibeWorkerTokenRate?: () => number | null;
 }
 
 interface VcsSnapshot {
@@ -147,7 +145,6 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #preview = signal<Partial<StatusLineSettings> | undefined>(undefined);
 	readonly #hooks = signal<ReadonlyMap<string, string>>(new Map());
 	readonly #awaiting = signal(false);
-	readonly #collab = signal<CollabStatus | null>(null);
 	/** The running subagents the agents badge counts. */
 	readonly #subagents = signal<ReadonlySet<string>>(new Set());
 	readonly #modes = signal<StatusModes>({});
@@ -270,7 +267,7 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#streamRevision();
 		this.#toolRevision();
 		this.#clock();
-		return this.#tokensPerSecond(this.#modes());
+		return this.#tokensPerSecond();
 	});
 
 	/** The composer's live meter, independent of whether any status-bar segment changed. */
@@ -499,10 +496,6 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#awaiting.set(awaiting);
 	}
 
-	setCollabStatus(status: CollabStatus | null): void {
-		this.#collab.set(status);
-	}
-
 	setRunningSubagents(agentIds: readonly string[]): boolean {
 		const current = this.#subagents.peek();
 		if (current.size === agentIds.length && agentIds.every(id => current.has(id))) return false;
@@ -565,7 +558,7 @@ export class SessionStatusLine implements StatusLineModel {
 		this.refresh();
 	}
 
-	/** Context tokens and window as the bar shows them (the collab host broadcasts these). */
+	/** Context tokens and window as the bar shows them. */
 	contextBreakdown(): { usedTokens: number; contextWindow: number } {
 		const usage = this.#session.getContextUsage();
 		return {
@@ -719,16 +712,9 @@ export class SessionStatusLine implements StatusLineModel {
 		let tokens = usage?.tokens ?? 0;
 		let percent: number | null =
 			!live || usage?.percent === null || contextWindow === 0 ? null : (tokens / contextWindow) * 100;
-		const collab = this.#collab();
 		// Until startup reads begin, the prepainted bar's prediction stands in: the handoff keeps its meter.
 		const predicted = live ? undefined : this.#startupContext;
 		if (predicted) ({ tokens, window: contextWindow, percent } = predicted);
-		const override = collab?.stateOverride?.contextUsage;
-		if (override) {
-			contextWindow = override.contextWindow || contextWindow;
-			tokens = override.tokens ?? tokens;
-			percent = override.percent ?? percent;
-		}
 		const compactions = session.sessionManager.getCompactionCount();
 		return previous?.tokens === tokens &&
 			previous.window === contextWindow &&
@@ -746,7 +732,6 @@ export class SessionStatusLine implements StatusLineModel {
 		const model = session.state.model ?? session.model;
 		const segments = this.#segments();
 		const stats = session.sessionManager.getUsageStatistics();
-		const collab = this.#collab();
 		const autoCompact = this.#autoCompact();
 
 		const advisorOverview = session.getAdvisorStatusOverview?.();
@@ -829,7 +814,6 @@ export class SessionStatusLine implements StatusLineModel {
 			...(segments.includes("hostname") ? { hostname: (shortHostname ??= os.hostname().split(".")[0]) } : {}),
 			now,
 			...(modes.plan ? { plan: true } : {}),
-			...(session.getPrewalkState() ? { prewalk: true } : {}),
 			...(modes.goal
 				? {
 						goal: {
@@ -840,11 +824,9 @@ export class SessionStatusLine implements StatusLineModel {
 						},
 					}
 				: {}),
-			...(modes.vibe ? { vibe: true } : {}),
 			...(modes.precise ? { precise: true } : {}),
 			...(modes.loop ? { loop: modes.loop } : {}),
 			...(modes.vim ? { vim: modes.vim } : {}),
-			...(collab ? { collab: { role: collab.role, participantCount: collab.participantCount } } : {}),
 			...(modes.stream ? { stream: modes.stream } : {}),
 			...(modes.recording ? { recording: true } : {}),
 			subagents: subagents.size,
@@ -864,9 +846,7 @@ export class SessionStatusLine implements StatusLineModel {
 		return manager.getTreePosition?.();
 	}
 
-	#tokensPerSecond(modes: StatusModes): number | null {
-		const vibe = modes.vibe ? modes.vibeWorkerTokenRate?.() : null;
-		if (vibe !== null && vibe !== undefined) return vibe;
+	#tokensPerSecond(): number | null {
 		return statusLineHost.calculateTokensPerSecond(this.#session.messages, this.#session.isStreaming === true);
 	}
 

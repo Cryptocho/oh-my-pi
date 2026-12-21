@@ -315,17 +315,6 @@ function modeSeg(input: SegInput): SegView | null {
 			"plan",
 		);
 	}
-	if (facts.prewalk) {
-		return view(
-			input,
-			[span("Prewalk", nativeAccent(input, "accent"))],
-			[
-				{ icon: "prewalk", s: accent },
-				{ t: "Prewalk", s: accent },
-			],
-			"prewalk",
-		);
-	}
 	const goal = facts.goal;
 	if (goal && (goal.enabled || goal.paused)) {
 		const status = goal.status ?? (goal.paused ? "paused" : "active");
@@ -351,17 +340,6 @@ function modeSeg(input: SegInput): SegView | null {
 			],
 			goalLook.native,
 			toneOf(goalLook.color),
-		);
-	}
-	if (facts.vibe) {
-		return view(
-			input,
-			[span("Vibe", nativeAccent(input, "accent"))],
-			[
-				{ icon: "agents", s: accent },
-				{ t: "Vibe", s: accent },
-			],
-			"agents",
 		);
 	}
 	if (facts.precise) {
@@ -916,17 +894,6 @@ export function segmentView(
 		}
 		case "usage":
 			return usageSeg(input);
-		case "collab": {
-			const collab = facts.collab;
-			if (!collab) return null;
-			const label = `collab${collab.role === "host" ? "" : " guest"}:${collab.participantCount}`;
-			return view(
-				input,
-				[span(label, nativeAccent(input, "accent"))],
-				[{ t: `⇄ ${label}`, s: lookAccent(input, "accent") }],
-				"collab",
-			);
-		}
 		case "stream": {
 			const live = facts.stream ? [`LIVE ${facts.stream.viewers}`] : [];
 			if (facts.recording) live.push("REC");

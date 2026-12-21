@@ -254,10 +254,6 @@ describe("EventController step captions", () => {
 			await expectUncaptioned(createContext({ session: { isAborting: true } }));
 		});
 
-		it("for a host's step mirrored onto a collab guest", async () => {
-			await expectUncaptioned(Object.assign(createContext(), { collabGuest: {} }));
-		});
-
 		it("while the view is not a local session", async () => {
 			await expectUncaptioned(createContext({ viewSession: { instanceKey: "remote:1" } as never }));
 		});

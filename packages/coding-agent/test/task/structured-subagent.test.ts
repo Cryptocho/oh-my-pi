@@ -1055,7 +1055,7 @@ describe("session upstream routing inheritance", () => {
 			expect(dispatched).toHaveLength(1);
 			expect(dispatched[0]?.modelOverride).toEqual(["openai-codex/gpt-6-luna:xhigh"]);
 			expect(dispatched[0]).not.toHaveProperty("parentThinkingLevel");
-			expect(dispatched[0]?.thinkingLevelCeiling).toBeUndefined();
+			expect(dispatched[0]).not.toHaveProperty("thinkingLevelCeiling");
 		} finally {
 			await parentSession.dispose();
 		}

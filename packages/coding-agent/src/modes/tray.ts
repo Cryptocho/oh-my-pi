@@ -119,8 +119,6 @@ export interface TraySources {
 	snapshot(): AsyncJobSnapshot | null;
 	readonly irc: IrcBusApi | undefined;
 	readonly showAgents: boolean;
-	/** False where agent transcripts cannot be focused at all (a collab guest). */
-	readonly canFocus: boolean;
 	/** Agents being opened for viewing (see {@link TrayInput.reviving}). */
 	readonly reviving: ReadonlySet<string>;
 }
@@ -150,7 +148,7 @@ export function collectTrayInput(sources: TraySources): TrayInput {
 		showAgents: sources.showAgents,
 		// Focusing revives through the lifecycle: a live session, or a transcript on disk. Advisors are
 		// read-only transcripts that focusing never opens.
-		canOpen: ref => sources.canFocus && ref.kind === "sub" && (ref.session !== null || ref.sessionFile !== null),
+		canOpen: ref => ref.kind === "sub" && (ref.session !== null || ref.sessionFile !== null),
 		reviving: id => sources.reviving.has(id),
 		now: Date.now(),
 	};
@@ -1320,11 +1318,11 @@ export type TrayMain = TspTrayMain;
 
 /**
  * Calls that only block on agents or jobs: `wait` (on background jobs,
- * services or a peer's reply) and `vibe_wait` (on vibe worker sessions).
+ * services or a peer's reply).
  * A `task` call blocks on its agents only while it runs one inline; see
  * {@link TrayMainActivity.state}.
  */
-const WAITING_TOOLS: Readonly<Record<string, true>> = { wait: true, vibe_wait: true };
+const WAITING_TOOLS: Readonly<Record<string, true>> = { wait: true };
 
 /** The session events {@link TrayMainActivity} follows. */
 export type TrayMainEvent =

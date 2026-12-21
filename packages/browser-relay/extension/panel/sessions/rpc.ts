@@ -1,29 +1,23 @@
 /**
  * Panel session over a worker-owned `omp --mode rpc` process behind the native host.
  *
- * The worker relays rpc JSON lines both ways (`rpcSend` request, `rpcLine` events); this adapter turns them into
- * the same {@link PanelSnapshot} collab-web's `GuestClient` builds from collab frames, so the panel renders either
- * source with one transcript. Committed transcript rows come from the session itself (`get_entries`, fetched
- * incrementally after every finished message), which also lets a panel that attaches late show the full history;
- * the streaming assistant message, running tools and liveness come from the event stream.
+ * The worker relays rpc JSON lines both ways (`rpcSend` request, `rpcLine` events). Committed transcript rows come
+ * from the session itself (`get_entries`, fetched incrementally after every finished message), which also lets a
+ * panel that opens late show the full history; the streaming assistant message, running tools and liveness come from
+ * the event stream.
  *
  * High-rate events (`message_update`, `tool_execution_update`) are published at most once per animation frame;
  * everything else publishes synchronously.
  */
-import type { ActiveTool, ConnectionPhase, Notice } from "@oh-my-pi/collab-web/src/lib/client";
-import { compactionNotice } from "@oh-my-pi/collab-web/src/lib/compaction";
+import { compactionNotice } from "../compaction-notice";
 import type {
-	AgentSnapshot,
 	AssistantMessage,
-	CollabUiRequest,
-	CollabUiRequestDraft,
-	CollabUiResponseValue,
 	ImageContent,
 	SessionEntry,
 	SessionHeader,
-	SessionState,
-	SubagentLifecyclePayload,
-	SubagentProgressPayload,
+	UiRequest,
+	UiRequestDraft,
+	UiResponseValue,
 	WireMessage,
 } from "@oh-my-pi/pi-wire";
 import type {
@@ -60,7 +54,18 @@ import type {
 import { shakeDeltaMarker } from "../../../../coding-agent/src/session/compaction/transcript-label";
 import { errorMessage, isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { RpcSessionInfo } from "../../messages";
-import type { PanelModel, PanelSession, PanelSnapshot, PanelThinking, PanelWorker, QueuedDraft } from "../session";
+import type {
+	ActiveTool,
+	Notice,
+	PanelModel,
+	PanelSession,
+	PanelSessionState,
+	PanelSnapshot,
+	PanelThinking,
+	PanelWorker,
+	QueuedDraft,
+	SessionPhase,
+} from "../session";
 
 const MAX_NOTICES = 50;
 /** Coalescing window for high-rate events: about one display frame. */
@@ -103,8 +108,7 @@ type RpcOk =
 				| "resume"
 				| "set_model"
 				| "set_thinking_level"
-				| "compact"
-				| "set_subagent_subscription";
+				| "compact";
 			success: true;
 			data?: unknown;
 	  };
@@ -112,7 +116,7 @@ type RpcOk =
 /** Failed response to any command. */
 type RpcFail = { type: "response"; id?: string; command: string; success: false; error: string; code?: string };
 
-/** Message lifecycle frames, read with pi-wire's message shapes (the same JSON a collab host forwards). */
+/** Message lifecycle frames, read with the shared session message shapes. */
 type RpcMessageEvent = {
 	type: "message_start" | "message_update" | "message_end";
 	message: WireMessage;
@@ -146,9 +150,7 @@ type RpcFrame =
 	| ExtensionUiRequest
 	| ExtensionError
 	| CommandOutputEvent
-	| RpcFrameErrorEvent
-	| { type: "subagent_lifecycle"; payload: SubagentLifecyclePayload }
-	| { type: "subagent_progress"; payload: SubagentProgressPayload };
+	| RpcFrameErrorEvent;
 
 /** Commands this adapter sends, keyed by `type`. */
 type RpcCommand =
@@ -162,12 +164,11 @@ type RpcCommand =
 	| { type: "get_model_picker"; query: string }
 	| { type: "set_model"; provider: string; modelId: string; thinkingLevel?: ConfiguredThinkingLevel; role?: string }
 	| { type: "set_thinking_level"; level: ConfiguredThinkingLevel }
-	| { type: "compact" }
-	| { type: "set_subagent_subscription"; level: "progress" };
+	| { type: "compact" };
 
-/** An rpc dialog shown as a collab UI request; `method` decides how the answer is encoded. */
+/** An rpc dialog shown in the panel; `method` decides how the answer is encoded. */
 interface PendingUi {
-	request: CollabUiRequest;
+	request: UiRequest;
 	rpcId: string;
 	method: "select" | "confirm" | "input" | "editor";
 }
@@ -202,7 +203,6 @@ function entryId(value: unknown): string | undefined {
 
 /** {@link PanelSession} over one rpc session the worker owns. */
 export class RpcPanelSession implements PanelSession {
-	readonly kind = "rpc";
 	readonly id: string;
 	readonly #worker: PanelWorker;
 	readonly #info: RpcSessionInfo;
@@ -216,14 +216,14 @@ export class RpcPanelSession implements PanelSession {
 	#detached = false;
 	#uiSeq = 0;
 
-	#phase: ConnectionPhase = "connecting";
+	#phase: SessionPhase = "connecting";
 	#endedReason: string | null = null;
 	#rpcState: RpcState | null = null;
 	#working = false;
 	#aborting = false;
 	#queuedMessageCount = 0;
 	#header: SessionHeader | null = null;
-	#state: SessionState | null = null;
+	#state: PanelSessionState | null = null;
 	#thinking: PanelThinking | undefined;
 	#entries: readonly SessionEntry[] = [];
 	/** Id of the last raw session entry fetched (any type); the `get_entries` cursor. */
@@ -235,9 +235,6 @@ export class RpcPanelSession implements PanelSession {
 	#stream: AssistantMessage | null = null;
 	#streamDone = false;
 	#activeTools: ReadonlyMap<string, ActiveTool> = new Map();
-	#agents: readonly AgentSnapshot[] = [];
-	#progress: ReadonlyMap<string, SubagentProgressPayload> = new Map();
-	#lifecycle: ReadonlyMap<string, SubagentLifecyclePayload> = new Map();
 	#uiRequests: readonly PendingUi[] = [];
 	#notices: readonly Notice[] = [];
 	#snapshot: PanelSnapshot;
@@ -333,7 +330,7 @@ export class RpcPanelSession implements PanelSession {
 		}
 	}
 
-	answer(reqId: number, value: CollabUiResponseValue): void {
+	answer(reqId: number, value: UiResponseValue): void {
 		const pending = this.#uiRequests.find(candidate => candidate.request.reqId === reqId);
 		if (!pending) return;
 		this.#uiRequests = this.#uiRequests.filter(candidate => candidate !== pending);
@@ -414,7 +411,6 @@ export class RpcPanelSession implements PanelSession {
 
 	/** Loads what a late joiner missed: session state and every committed entry. */
 	async #attach(): Promise<void> {
-		this.#call({ type: "set_subagent_subscription", level: "progress" }).catch(() => {});
 		try {
 			await Promise.all([this.#loadState(), this.#loadEntries()]);
 		} catch (error) {
@@ -562,7 +558,6 @@ export class RpcPanelSession implements PanelSession {
 			model: model && { id: model.id, name: model.name, provider: model.provider, contextWindow: model.contextWindow },
 			thinkingLevel: rpc.thinkingLevel,
 			contextUsage: usage && { tokens: usage.tokens, contextWindow: usage.contextWindow, percent: usage.percent },
-			participants: [],
 			...(this.#aborting ? { isAborting: true } : {}),
 			...(rpc.continueShortcuts ? { continueShortcuts: rpc.continueShortcuts } : {}),
 		};
@@ -729,15 +724,8 @@ export class RpcPanelSession implements PanelSession {
 			case "rpc_frame_error":
 				this.#pushNotice("warning", `${frame.originalType ?? "an event"} was too large to deliver`);
 				break;
-			case "subagent_lifecycle":
-				this.#applyLifecycle(frame.payload);
-				break;
-			case "subagent_progress":
-				this.#progress = new Map(this.#progress).set(frame.payload.progress.id, frame.payload);
-				this.#scheduleCommit();
-				return;
 			default:
-				// ready, turn_start/turn_end, and frames this panel doesn't render.
+				// ready, turn_start/turn_end, subagent frames, and other unrendered frames.
 				return;
 		}
 		this.#commit();
@@ -792,29 +780,9 @@ export class RpcPanelSession implements PanelSession {
 		}
 	}
 
-	#queueUi(rpcId: string, method: PendingUi["method"], draft: CollabUiRequestDraft): void {
-		const request: CollabUiRequest = { ...draft, reqId: ++this.#uiSeq };
+	#queueUi(rpcId: string, method: PendingUi["method"], draft: UiRequestDraft): void {
+		const request: UiRequest = { ...draft, reqId: ++this.#uiSeq };
 		this.#uiRequests = [...this.#uiRequests, { request, rpcId, method }];
-	}
-
-	#applyLifecycle(payload: SubagentLifecyclePayload): void {
-		this.#lifecycle = new Map(this.#lifecycle).set(payload.id, payload);
-		const now = Date.now();
-		const existing = this.#agents.find(agent => agent.id === payload.id);
-		const status: AgentSnapshot["status"] =
-			payload.status === "started" ? "running" : payload.status === "aborted" ? "aborted" : "idle";
-		const agent: AgentSnapshot = {
-			id: payload.id,
-			displayName: payload.description ?? payload.agent,
-			kind: "sub",
-			status,
-			hasSessionFile: payload.sessionFile !== undefined,
-			createdAt: existing?.createdAt ?? now,
-			lastActivity: now,
-		};
-		this.#agents = existing
-			? this.#agents.map(candidate => (candidate === existing ? agent : candidate))
-			: [...this.#agents, agent];
 	}
 
 	#endExited(exited: NonNullable<RpcSessionInfo["exited"]>): void {
@@ -854,12 +822,8 @@ export class RpcPanelSession implements PanelSession {
 			streamDone: this.#streamDone,
 			activeTools: this.#activeTools,
 			working: this.#working,
-			readOnly: false,
 			uiRequest: this.#uiRequests[0]?.request ?? null,
 			notices: this.#notices,
-			agents: this.#agents,
-			progress: this.#progress,
-			lifecycle: this.#lifecycle,
 			...(this.#thinking ? { thinking: this.#thinking } : {}),
 		};
 	}

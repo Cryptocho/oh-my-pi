@@ -179,7 +179,6 @@ function focusHarness(): FocusHarness {
 		updateEditorBorderColor() {},
 		syncIdleMaintenanceView() {},
 		showStatus() {},
-		collabGuest: undefined,
 	} as unknown as InteractiveModeContext;
 	const controller = new SessionFocusController(ctx, AgentRegistry.global(), () => AgentLifecycleManager.global());
 	focus.controller = controller;

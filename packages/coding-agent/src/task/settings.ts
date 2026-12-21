@@ -802,13 +802,6 @@ export const cfgTaskAgentAccountPools = register({
 	validate: validateAgentAccountPools,
 });
 
-export const cfgTaskAgentPrewalk = register({
-	id: "task.agentPrewalk",
-	protocolDefault: ["rpc", "acp"],
-	type: "record",
-	default: {} as Record<string, string>,
-});
-
 /**
  * Per-agent MCP servers (agent name → `mcp:` value: `"*"`, `"none"`, or server names), replacing the
  * agent's frontmatter `mcp:` without unpacking it. Agents without an entry keep their frontmatter.
@@ -833,31 +826,11 @@ export const cfgTaskAgentMcp = register({
 	},
 });
 
-export const cfgTaskAgentPrewalkAuto = register({
-	id: "task.agentPrewalkAuto",
-	protocolDefault: ["rpc", "acp"],
-	type: "record",
-	default: {} as Record<string, string>,
-});
-
 export const cfgTaskAgentAdvisor = register({
 	id: "task.agentAdvisor",
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
 	default: {} as Record<string, string>,
-});
-
-export const cfgTaskPrewalk = register({
-	id: "task.prewalk",
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "tasks",
-		group: "Subagents",
-		label: "Generic Task Prewalk",
-		description:
-			"Arm prewalk for the bundled generic `task` subagent: it starts on its resolved model, plans and begins the implementation, then hands off to the 'smol' role at its first edit/write. Per-agent overrides (task.agentPrewalk, configured from the /agents hub) and user agent `prewalk` frontmatter apply regardless of this toggle.",
-	},
 });
 
 export const cfgTaskShowResolvedModelBadge = register({

@@ -29,29 +29,6 @@ describe("text-mode command reports on a real terminal core", () => {
 		await h.term.waitFor(screen => shows(screen, shown));
 	}
 
-	it.each([5, 40])(
-		"opens `/changelog full` as a scrollable full-screen page and Esc returns to the untouched screen (%i transcript rows)",
-		async rows => {
-			const last = await mountTranscript(rows);
-			const before = rowOf(h.term.screen(), last);
-			await runCommand("/changelog full", "Full Changelog");
-			expect(shows(h.term.screen(), "PgUp/PgDn scroll")).toBe(true);
-			expect(rowOf(h.term.screen(), last)).toBe(-1);
-			const page = h.term.screen().join("\n");
-			h.term.press("pagedown");
-			await h.term.waitFor(screen => screen.join("\n") !== page);
-			expect(shows(h.term.screen(), "Full Changelog")).toBe(true);
-
-			h.term.press("escape");
-			await h.term.waitFor(screen => !shows(screen, "Full Changelog"));
-			expect(rowOf(h.term.screen(), last)).toBe(before);
-			// Nothing of the page reached the main screen, and no transcript row was duplicated.
-			const buffer = [...h.term.scrollback(), ...h.term.screen()];
-			expect(buffer.filter(row => row.trim() === last)).toHaveLength(1);
-			expect(shows(buffer, "Full Changelog")).toBe(false);
-		},
-	);
-
 	it("shows a report that fits above the editor like /btw and Esc takes it away", async () => {
 		const last = await mountTranscript(40);
 		// Typing the command opens the autocomplete menu, which pushes transcript rows into history
@@ -72,6 +49,28 @@ describe("text-mode command reports on a real terminal core", () => {
 		await h.term.waitFor(screen => !shows(screen, "Available Tools"));
 		expect(rowOf(h.term.screen(), last)).toBe(lastRow);
 	});
+
+	it.each([5, 40])(
+		"opens a long report as a scrollable full-screen page and Esc restores the screen (%i rows)",
+		async rows => {
+			const last = await mountTranscript(rows);
+			const lastRow = rowOf(h.term.screen(), last);
+			h.mode.showCommandReport({
+				title: "Full Report",
+				body: () =>
+					jsx("text", { text: Array.from({ length: 80 }, (_, index) => `REPORT ${index + 1}`).join("\n") }),
+			});
+			await h.term.waitFor(screen => shows(screen, "Full Report"));
+
+			expect(shows(h.term.screen(), "to close")).toBe(true);
+			expect(h.term.engine.isMainScreen).toBe(false);
+			expect(shows(h.term.scrollback(), "Full Report")).toBe(false);
+
+			h.term.press("escape");
+			await h.term.waitFor(screen => !shows(screen, "Full Report"));
+			expect(rowOf(h.term.screen(), last)).toBe(lastRow);
+		},
+	);
 
 	it.each([
 		[3, "leaves it in place"],

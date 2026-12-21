@@ -1,6 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as path from "node:path";
-import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -48,9 +47,9 @@ describe("session teardown ordering", () => {
 			const prevTermProgram = Bun.env.TERM_PROGRAM;
 			Bun.env.TERM_PROGRAM = "tern";
 			try {
-				h.mode.eventController.reconcileMainRun(true);
+				Object.defineProperty(h.session, "isRunActive", { configurable: true, value: true });
+				h.mode.eventController.reconcileTerminalProgress();
 				expect(setTerminalProgressSpy).toHaveBeenCalledWith(true);
-				expect(setRunStatusSpy).toHaveBeenLastCalledWith({ state: "working" });
 			} finally {
 				if (prevTermProgram === undefined) delete Bun.env.TERM_PROGRAM;
 				else Bun.env.TERM_PROGRAM = prevTermProgram;
@@ -391,46 +390,6 @@ describe("session teardown ordering", () => {
 			expect(oldSeen).toEqual(["z"]);
 			expect(newSeen).toEqual([]);
 		} finally {
-			await h.dispose();
-		}
-	});
-
-	it("preserves collab guest mirrored run status on same-session clearTransientSessionUi", async () => {
-		const h = await createModeHarness();
-		const prevTermProgram = Bun.env.TERM_PROGRAM;
-		Bun.env.TERM_PROGRAM = "tern";
-		try {
-			await h.mode.init({ suppressWelcomeIntro: true });
-			const guest = new CollabGuestLink(h.mode);
-			h.mode.setCollabGuest(guest);
-			const setTerminalProgressSpy = spyOn(h.mode, "setTerminalProgress");
-			const setRunStatusSpy = spyOn(runStatus, "setRunStatus");
-
-			await h.mode.eventController.dispatchMainEvent({ type: "agent_start" });
-			expect(setTerminalProgressSpy).toHaveBeenLastCalledWith(true);
-
-			await h.mode.eventController.dispatchMainEvent({
-				type: "auto_compaction_start",
-				reason: "idle",
-				action: "handoff",
-			});
-			await h.mode.eventController.dispatchMainEvent({
-				type: "auto_compaction_end",
-				result: undefined,
-				aborted: false,
-				willRetry: false,
-				action: "handoff",
-			});
-
-			setTerminalProgressSpy.mockClear();
-			setRunStatusSpy.mockClear();
-			h.mode.clearTransientSessionUi();
-
-			expect(setTerminalProgressSpy).not.toHaveBeenCalledWith(false);
-			expect(setRunStatusSpy).not.toHaveBeenCalledWith({ state: "idle" });
-		} finally {
-			if (prevTermProgram === undefined) delete Bun.env.TERM_PROGRAM;
-			else Bun.env.TERM_PROGRAM = prevTermProgram;
 			await h.dispose();
 		}
 	});

@@ -11,7 +11,7 @@ export type Channel = {
 	icon: IconName;
 };
 
-type IconName = "debug" | "rules" | "agents" | "advisor" | "collab" | "web" | "conflict" | "codemod";
+type IconName = "debug" | "rules" | "agents" | "advisor" | "web" | "conflict" | "codemod";
 
 /** Grid roster — real sessions captured straight from the omp TUI via vhs. */
 export const channels: ReadonlyArray<Channel> = [
@@ -19,7 +19,6 @@ export const channels: ReadonlyArray<Channel> = [
 	{ id: "ttsr", label: "stream rules", caption: "a rule aborts the stream and retries in place", icon: "rules" },
 	{ id: "irc", label: "subagents", caption: "two workers fan out and return typed results", icon: "agents" },
 	{ id: "advisor", label: "advisor", caption: "a second model files a concern inline", icon: "advisor" },
-	{ id: "collab", label: "collab", caption: "a sealed session join link and QR", icon: "collab" },
 	{ id: "web", label: "web", caption: "web_search finds, read extracts", icon: "web" },
 	{
 		id: "conflict",
@@ -217,13 +216,6 @@ function ChannelIcon({ name }: { name: IconName }) {
 			<>
 				<path d="M12 3 4 7v5c0 5 3.4 8 8 9 4.6-1 8-4 8-9V7l-8-4Z" />
 				<path d="m9 12 2 2 4-4" />
-			</>
-		),
-		collab: (
-			<>
-				<circle cx="8" cy="10" r="3" />
-				<circle cx="17" cy="9" r="2" />
-				<path d="M3 20c.5-3.5 2.3-5 5-5s4.5 1.5 5 5m0-4c2.8-.2 4.5 1 5 3" />
 			</>
 		),
 		web: (

@@ -13,7 +13,7 @@ afterEach(() => {
 
 describe("/branch slash command", () => {
 	it("opens the branch selector even when double-Escape is disabled", async () => {
-		const h = tuiSlash({ collabGuest: false, showTreeSelector: vi.fn(), showUserMessageSelector: vi.fn() });
+		const h = tuiSlash({ showTreeSelector: vi.fn(), showUserMessageSelector: vi.fn() });
 		expect(await h.run("/branch")).toBe(true);
 		expect(h.showUserMessageSelector).toHaveBeenCalledTimes(1);
 		expect(h.showTreeSelector).not.toHaveBeenCalled();

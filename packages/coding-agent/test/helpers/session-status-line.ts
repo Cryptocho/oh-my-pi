@@ -51,7 +51,6 @@ export function statusSession(overrides: StatusSessionStub = {}): AgentViewSessi
 		getAdvisorCost: () => 0,
 		isAdvisorUsingSubscription: () => false,
 		getGoalModeState: () => undefined,
-		getPrewalkState: () => undefined,
 		getAsyncJobSnapshot: () => ({ running: [] }),
 		getContextUsage: () => undefined,
 		compactionSpeculation: undefined,

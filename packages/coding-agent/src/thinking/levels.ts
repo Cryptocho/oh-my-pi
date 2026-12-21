@@ -7,7 +7,6 @@ import {
 	getSupportedEfforts,
 	getSupportedStandardEfforts,
 } from "@oh-my-pi/pi-catalog/model-thinking";
-import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 
 /**
@@ -211,44 +210,6 @@ export function resolveConfiguredThinkingLevel(
 	return selector === AUTO_THINKING
 		? resolveProvisionalAutoLevel(model)
 		: resolveThinkingLevelForModel(model, selector);
-}
-
-/**
- * True when a prewalk hand-off from `current`/`currentLevel` to
- * `target`/`targetLevel` would change nothing observable: same model and
- * upstream route, same auto/fixed mode, and the same model-clamped effort.
- * Prewalk arms and switches only when this is false.
- *
- * An effort-only delta on the same routed model is a legitimate cheapening hand-off
- * — on a reasoning model the effort is the bulk of the cost — so it is NOT a
- * no-op and must still switch. A `targetLevel` of `undefined` means the prewalk
- * pattern carried no explicit `:level` suffix (no effort change requested),
- * which on the same model is a no-op.
- *
- * `auto` mode is compared before efforts: `auto` and a fixed selector that both
- * resolve to `undefined` effort (e.g. `:inherit`) are NOT interchangeable —
- * applying the fixed selector clears per-turn classification, so switching
- * auto↔fixed is always a real change even when the clamped efforts match.
- *
- * Efforts are otherwise compared AFTER model clamping, so a target the model
- * cannot honor (e.g. `:xhigh` on a model capped at `high`) — which
- * `setThinkingLevel` would clamp straight back to the active effort — is
- * recognized as a no-op instead of triggering an ephemeral reset and the
- * plan/checklist nudges for nothing.
- */
-export function prewalkWouldBeNoop(
-	current: Model | undefined,
-	currentLevel: ConfiguredThinkingLevel | undefined,
-	target: Model,
-	targetLevel: ConfiguredThinkingLevel | undefined,
-): boolean {
-	if (!routedModelsAreEqual(current, target)) return false;
-	if (targetLevel === undefined) return true;
-	if ((targetLevel === AUTO_THINKING) !== (currentLevel === AUTO_THINKING)) return false;
-	return (
-		resolveThinkingLevelForModel(target, concreteThinkingLevel(targetLevel)) ===
-		resolveThinkingLevelForModel(target, concreteThinkingLevel(currentLevel))
-	);
 }
 
 /** Metadata used to render the `auto` selector value alongside concrete levels. */

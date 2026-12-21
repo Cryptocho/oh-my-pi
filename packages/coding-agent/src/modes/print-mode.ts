@@ -268,8 +268,7 @@ async function runPrintModeCore(
 	// deterministic way out of plan mode — the model must voluntarily submit a
 	// valid plan with `propose`, and when it does not the run strands until
 	// the deadline (issue #8272). So do not honor the startup default here; the
-	// supported headless plan flow is `--plan-yolo` (auto-approve → implement),
-	// which is wired independently through the prewalk coordinator.
+	// supported headless plan flow is `--plan-yolo` (auto-approve → implement).
 	const planStartupIgnored =
 		cfgPlanDefaultOnStartup.get(session.settings) &&
 		cfgPlanEnabled.get(session.settings) &&

@@ -30,7 +30,7 @@ test("previews of any tool fall back to the generic card when args have the wron
 	const cases: readonly [string, Record<string, unknown>, string][] = [
 		// The presenter throws reading the args.
 		["edit", { path: "a.ts", edits: "x" }, 'edits="x"'],
-		["vibe_wait", { sessions: "a" }, 'sessions="a"'],
+		["custom_wait", { sessions: "a" }, 'sessions="a"'],
 		// The presenter puts a non-text arg in the head.
 		["ast_grep", { pat: 42 }, "pat=42"],
 		// The tool's look throws painting the arg.

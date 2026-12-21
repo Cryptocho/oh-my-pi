@@ -1253,8 +1253,8 @@ export function approvalOnceLabel(prompt: Pick<ExtensionApprovalPrompt, "grants"
 }
 
 /**
- * An approval prompt's choices as select-menu labels, for hosts without an approval dialog (RPC,
- * ACP, collab guests): each grant for this session, each grant across sessions, this call only,
+ * An approval prompt's choices as select-menu labels, for RPC and ACP hosts without an approval dialog:
+ * each grant for this session, each grant across sessions, this call only,
  * the session answer when offered, and Deny.
  */
 export function approvalChoiceLabels(prompt: Pick<ExtensionApprovalPrompt, "session" | "grants">): string[] {
