@@ -1,9 +1,9 @@
 /**
- * Normalizes the RPC wire bundle (JSON Schema 2020-12 + `x-rpc`) into a small
- * type model shared by every language emitter.
+ * Normalizes the RPC wire bundle (JSON Schema 2020-12 + `x-rpc`) into the
+ * compact type model used by the TypeScript emitter.
  *
- * Emitters read only the bundle, never the omptype source, so the bundle is
- * proven sufficient for generators written in other languages.
+ * The emitter reads only the bundle, not the omptype source, so the generated
+ * language-neutral schema remains the protocol contract.
  */
 import type { RpcWireBundle, RpcWireCommand } from "../../src/modes/rpc/wire";
 

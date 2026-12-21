@@ -1,7 +1,7 @@
 //! In-process bridge to Apple's on-device Foundation Models (macOS 27+).
 //!
 //! `bridge.swift` is compiled into a standalone dylib by `build-bridge.sh`
-//! (from `build.rs` and the Bazel `applefm_bridge` genrule) and embedded in the
+//! (from `build.rs`) and embedded in the
 //! addon as bytes. It is never linked: on first use, and only on macOS 27+,
 //! the bytes are written to `$TMPDIR` and `dlopen`ed, so older systems never
 //! load the Swift runtime or `FoundationModels` (linking them crashed the addon

@@ -1422,7 +1422,7 @@ mod tests {
 			&[TempPurpose::HereDoc]
 		};
 		for &purpose in purposes {
-			// Other tests of this process (Bazel runs them all in one) take
+			// Other tests in this process take
 			// names too, so one of this window can be held already: by them,
 			// or by a node an earlier process left. Either serves, and only
 			// the names this test made are its to remove.

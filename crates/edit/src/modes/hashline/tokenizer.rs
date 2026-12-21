@@ -229,7 +229,7 @@ pub fn is_hunk_header_text(text: &str) -> bool {
 		&& parse_hunk_header(text).is_some()
 }
 
-/// Return canonical metaharness labels for operation headers in payload order.
+/// Return canonical edit-tool labels for operation headers in payload order.
 pub fn op_labels(input: &str) -> Vec<String> {
 	let mut tokenizer = Tokenizer::new();
 	let Ok(tokens) = tokenizer.tokenize_all(input) else {

@@ -14,7 +14,7 @@ describe("deriveBashJobSlug", () => {
 		{ command: "gh pr checks 2817 --watch", expected: "gh-pr" },
 		{ command: "python3 scripts/benchmark.py --runs 5", expected: "python3-benchmark" },
 		{ command: "python3 -m pytest -q", expected: "python3-pytest" },
-		{ command: "./scripts/install-tests/run-ci.sh", expected: "run-ci" },
+		{ command: "./scripts/cleanup-scan.ts", expected: "cleanup-scan" },
 		{ command: "cd packages/coding-agent && RUST_LOG=debug cargo test", expected: "cargo-test" },
 		{ command: "set -euo pipefail\nexport FOO=1\npytest -q", expected: "pytest" },
 		{ command: "nohup env FOO=1 timeout -s TERM 30s make test", expected: "make-test" },

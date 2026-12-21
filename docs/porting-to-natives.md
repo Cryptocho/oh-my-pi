@@ -23,12 +23,9 @@ The VCS subpath exposes discovery and Git/Jujutsu operations through `git`,
 clone/detach/patch helpers, and error predicates. `repoForDisplay` prefers Jujutsu on equal-root
 ties; Git-safe automation uses `repo` instead.
 
-Two commands serve different purposes:
-
-- `bun --cwd=packages/natives run build:bindings` runs napi-rs for the host, installs a local variant addon and generated declarations, and regenerates explicit ESM/enum exports. Use this when the Rust public type surface changes.
-- `bun --cwd=packages/natives run build` invokes `scripts/bazel-natives.ts host --dest native`. The host target builds through the local cargo/napi-rs backend by default and therefore also regenerates declarations and exports; `OMP_NATIVE_BUILD_BACKEND=bazel` opts into Bazel, which leaves those committed files unchanged.
-
-Release builds use Bazel targets and publish `.node` files in platform leaf packages. The core publish rewrite removes addons and injects lockstep optional dependencies generated from `LEAF_TARGETS` in `gen-npm-packages.ts`.
+`bun --cwd=packages/natives run build` runs napi-rs for the host, installs the
+addon and generated declarations, regenerates explicit ESM/enum exports, then
+checks that the addon loads and reports its stamped version.
 
 ## Design the N-API boundary
 
@@ -54,7 +51,7 @@ Match an existing export with the same scheduling/error shape rather than introd
 - Add the Rust logic and focused Rust tests for pure invariants when needed.
 - Add the `#[napi]` item and object/enum types.
 - Register a new module in `crates/natives/src/lib.rs`.
-- If the port uses another first-party crate, add the dependency to `crates/natives/Cargo.toml` and its build-system inputs as required by the native build.
+- If the port uses another first-party crate, add the dependency to `crates/natives/Cargo.toml`.
 
 ### 2. Regenerate and inspect the binding
 
@@ -128,9 +125,9 @@ Compiled and staged Windows loads can also win from `<getNativesDir()>/<version>
 
 Remove only the stale local artifacts/cache identified by loader diagnostics, then rebuild. The loader best-effort deletes older `major.minor.patch` cache directories after a successful load only when their mtime is at least ten minutes old; it preserves the current-version directory.
 
-### Declarations changed but shipping addon did not
+### Generated bindings changed but the local addon did not
 
-`build:bindings` and the default Cargo-backed `build` regenerate host declarations and exports. A Bazel-backed `build` and explicit CI/release targets produce artifacts without regenerating those files. Verify both generated source-control outputs and the actual binary used by the scenario.
+`build` regenerates host declarations and exports, then validates the built addon. Verify both generated source-control outputs and the actual binary used by the scenario.
 
 ### Same-version incomplete addon
 

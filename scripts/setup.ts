@@ -1,9 +1,7 @@
 #!/usr/bin/env bun
 /**
  * `bun setup` entrypoint. Chains the setup steps (install → native addon
- * build → omp link). The native host build uses the local Cargo/N-API
- * backend by default; set `OMP_NATIVE_BUILD_BACKEND=bazel` to opt into bazel.
- * Flags after `--` are appended to the native build invocation.
+ * build → omp link). Native addons are built locally with Cargo/N-API.
  *
  * `omp` is linked straight to the source wrapper (`scripts/link-omp.sh`); we
  * intentionally skip `bun --cwd=packages/coding-agent link`, which both leaves
@@ -19,17 +17,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 const repoRoot = path.join(import.meta.dir, "..");
-
-const argv = process.argv.slice(2);
-const passthrough: string[] = [];
-for (let i = 0; i < argv.length; i++) {
-	const arg = argv[i];
-	if (arg === "--") {
-		passthrough.push(...argv.slice(i + 1));
-		break;
-	}
-	passthrough.push(arg);
-}
 
 interface Step {
 	label: string;
@@ -87,7 +74,7 @@ function linkOmpWindows(repoRoot: string): number {
 
 const steps: Step[] = [
 	{ label: "bun install", cmd: ["bun", "install"] },
-	{ label: "build:native", cmd: ["bun", "run", "build:native", ...passthrough] },
+	{ label: "build:native", cmd: ["bun", "run", "build:native"] },
 	{ label: "link omp", cmd: ["sh", "scripts/link-omp.sh"] },
 ];
 

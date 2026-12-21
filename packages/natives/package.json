@@ -29,7 +29,7 @@
   "main": "./native/index.js",
   "types": "./native/index.d.ts",
   "scripts": {
-    "build": "bun ../../scripts/bazel-natives.ts host --dest native",
+    "build": "bun run build:bindings",
     "build:bindings": "bun scripts/build-bindings.ts",
     "check": "oxlint . && oxfmt --check --no-error-on-unmatched-pattern 'src/**/*.{ts,tsx}' '{test,bench,examples,scripts}/**/*.ts' '*.ts' && bun run check:types",
     "check:types": "bun check --no-script -p tsconfig.json",
@@ -37,7 +37,6 @@
     "test": "bun test --parallel",
     "fix": "oxlint --fix --fix-suggestions . && bun run fmt",
     "fmt": "oxfmt --no-error-on-unmatched-pattern 'src/**/*.{ts,tsx}' '{test,bench,examples,scripts}/**/*.ts' '*.ts'",
-    "gen:npm": "bun scripts/gen-npm-packages.ts",
     "bench": "bun bench/grep.ts",
     "bench:text": "bun bench/text.ts",
     "bench:ipc": "bun bench/ipc.ts"

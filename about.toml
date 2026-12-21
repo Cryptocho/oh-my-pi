@@ -3,8 +3,8 @@
 # addon.
 ignore-dev-dependencies = true
 
-# The targets the addon ships for (BUILD.bazel's _ADDONS): a crate only other
-# targets build never ships, so it is not credited.
+# The platform targets supported by the native addon; dependencies used only by
+# unrelated workspace targets are not credited.
 targets = [
     "aarch64-apple-darwin",
     "aarch64-pc-windows-msvc",

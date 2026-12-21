@@ -1,12 +1,13 @@
 /**
- * RPC wire schema: the single source the client libraries are generated from.
+ * RPC wire schema: the source for the language-neutral protocol bundle and
+ * generated TypeScript wire types.
  *
  * Definitions are omptype schemas grouped by domain (`content`, `state`,
  * `events`, `frames`) plus the command table (`commands`). `buildRpcWireBundle`
  * resolves them in one scope and emits a JSON Schema 2020-12 bundle with an
- * `x-rpc` section (commands and notification union) that language generators
- * consume; `bun run gen:rpc` writes it and every generated client. Object
- * definitions marked `"x-open": true` are open records: decoders check only the
+ * `x-rpc` section (commands and notification union); `bun run gen:rpc` writes
+ * the bundle and generated TypeScript wire types. Object definitions marked
+ * `"x-open": true` are open records: decoders check only the
  * discriminator and keep every key. Property markers carry the remaining
  * decoder leniency (see `PROPERTY_MARKERS`).
  *

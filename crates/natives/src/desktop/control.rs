@@ -1368,7 +1368,7 @@ impl Drop for KernelLease {
 /// Real ownership without OS event monitoring: lifecycle regressions must
 /// not depend on an interactive desktop or Accessibility permissions.
 ///
-/// Under a runner that runs every test in one process (bazel, `cargo test`)
+/// Under a runner that runs every test in one process (`cargo test`)
 /// the previous test can still be dropping a source that holds the
 /// process's one lease after it released `OWNERSHIP_TEST`, as a test's
 /// locals outlive the worker that held the lock. Waiting for that release

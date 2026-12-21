@@ -31,13 +31,12 @@ The tiny-model CLI and source registry retain **title** and **memory** groupings
 - **Text/Whisper stack**: `@huggingface/transformers` (transformers.js) v4 running in a Bun
   worker, using the native `onnxruntime-node` backend by default. Phonon TTS runs
   natively in `omp-natives` (no side install) inside an isolated worker; Fluid Speech Pro, Parakeet, Nemotron, and the Silero voice activity detector use `sherpa-onnx-node`.
-- **Non-FHS distros (NixOS, and any host without `libstdc++.so.6` on the loader path)**: the
-  on-demand `onnxruntime-node` / `sherpa-onnx-node` / `sharp` addons are prebuilt binaries that
+- **Hosts without `libstdc++.so.6` on the loader path**: the on-demand
+  `onnxruntime-node` / `sherpa-onnx-node` / `sharp` addons are prebuilt binaries that
   `dlopen` `libstdc++.so.6` and `libgcc_s.so.1`, and they carry their own `DT_RUNPATH`, so nothing in
   the omp executable's own RPATH can resolve them. Set `OMP_NATIVE_LIBRARY_PATH` to the
   colon-separated directories holding those libraries; omp appends it to `LD_LIBRARY_PATH` for the
-  inference worker subprocesses only (never for shell/eval/daemon children). The Nix package
-  (`nix/package.nix`) sets this by default.
+  inference worker subprocesses only (never for shell/eval/daemon children).
 - **One text worker per model/backend, keep-alive not persistent**: each tiny text model/backend
   pair is served by one machine-wide worker owning
   `~/.omp/run/tiny/<model>-<backend>.sock` (Windows: a named pipe).

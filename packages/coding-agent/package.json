@@ -563,7 +563,6 @@
 		"gen:bundle": "bun scripts/bundle-dist.ts",
 		"gen:tool-views": "bun --cwd=../export-viewer run gen:tool-views",
 		"gen:rpc": "bun scripts/gen-rpc/index.ts",
-		"prepack": "bun run gen:export-viewer && bun run gen:bundle && bun run gen:tool-views",
 		"bench:guard": "bun scripts/bench-guard.ts"
 	},
 	"dependencies": {
@@ -593,6 +592,7 @@
 		"yaml": "catalog:"
 	},
 	"devDependencies": {
+		"@babel/traverse": "catalog:",
 		"@types/bun": "catalog:",
 		"resedit": "3.1.1"
 	},

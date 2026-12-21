@@ -1882,9 +1882,7 @@ mod tests {
 	#[test]
 	fn operand_selects_the_mount_holding_it() {
 		// The shell's directory is one this test makes, and the relative
-		// operand names an entry only that directory holds. The directory the
-		// test runs in need not hold `src`: under Bazel's test runner it is the
-		// runfiles tree, and `df` found no `src` there.
+		// operand names an entry only that directory holds.
 		let dir = tempfile::tempdir().unwrap();
 		let held = dir.path().join("df-operand");
 		std::fs::create_dir(&held).unwrap();

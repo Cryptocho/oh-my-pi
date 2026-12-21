@@ -11,14 +11,12 @@ fn main() {
 	build_oauth_callback_helper();
 	if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
 		// Bind references to the addon's own exports (src/bundled_libc.rs, the
-		// wasm C API) within it. Bazel builds hide those exports instead
-		// (BUILD.bazel's :exports_map), which a cargo link cannot: GNU ld
-		// rejects a second anonymous version script beside rustc's.
+		// wasm C API) within it so host libraries cannot interpose on them.
 		println!("cargo:rustc-cdylib-link-arg=-Wl,-Bsymbolic");
 	}
 	if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-		// Without an explicit install name, ld64 records cargo's build-dir path,
-		// which varies per build (and per Nix sandbox).
+		// Without an explicit install name, ld64 records Cargo's temporary
+		// build-directory path.
 		println!("cargo:rustc-cdylib-link-arg=-Wl,-install_name,@rpath/libpi_natives.dylib");
 		build_darwin_native_helper(
 			"src/desktop/macos/capture/helper.m",
@@ -79,7 +77,7 @@ fn build_syntax_set() {
 }
 
 /// Builds the Apple Foundation Models bridge dylib through
-/// `src/applefm/build-bridge.sh` (shared with Bazel) and exposes it to the
+/// `src/applefm/build-bridge.sh` and exposes it to the
 /// crate as `OMP_APPLEFM_BRIDGE` for embedding: `bridge.swift` when a Swift
 /// 6.4+ / macOS 27 SDK toolchain exists and the target is Apple silicon,
 /// otherwise an empty file (bridge not built). A set `OMP_APPLEFM_SWIFTC`

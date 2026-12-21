@@ -1095,8 +1095,8 @@ pub(crate) mod test_support {
 	/// plant a symlink [`super::trusted_owner`] refuses. Root can, unless
 	/// `lchown` to that uid fails with `EPERM` (no `CAP_CHOWN`, or a file
 	/// system that refuses the chown, such as NFS with `root_squash`) or with
-	/// `EINVAL` (a user namespace that maps no other uid: Bazel's
-	/// linux-sandbox, `unshare -r`); any other error panics. A test that
+	/// `EINVAL` (a user namespace that maps no other uid, such as `unshare -r`);
+	/// any other error panics. A test that
 	/// cannot plant one says so and why: a "not run" line written to the
 	/// process's stderr itself, past libtest's capture, so it shows in the log
 	/// of a passing run too.

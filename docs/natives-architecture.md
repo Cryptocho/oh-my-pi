@@ -20,8 +20,6 @@
 - `packages/natives/scripts/build-bindings.ts`
 - `packages/natives/scripts/embed-native.ts`
 - `packages/natives/scripts/gen-enums.ts`
-- `packages/natives/scripts/gen-npm-packages.ts`
-- `scripts/bazel-natives.ts`
 - `crates/natives/src/lib.rs` and its modules
 
 ## Package entrypoints
@@ -61,7 +59,7 @@ Every platform ships one addon named `pi_natives.<platform>-<arch>.node`. x64 ad
 
 The loader probes only `pi_natives.<platform>-<arch>.node`.
 
-The published core package contains loader JS, declarations, and metadata but no `.node` files. Release publishing generates `@oh-my-pi/pi-natives-<platform>-<arch>` optional-dependency leaf packages and injects them at the same version into the core manifest. `LEAF_TARGETS` in `gen-npm-packages.ts` is the authoritative publish target list.
+Published installations may provide platform-specific native leaf packages; the loader resolves those before the core package's local addon. This checkout builds its current-host addon locally with Cargo/N-API.
 
 ### Candidate ownership and order
 
@@ -75,7 +73,7 @@ After an addon loads successfully, the loader best-effort removes cache director
 
 ## Load validation and runtime initialization
 
-Install and compiled candidates normally must report `package.json#version` from `__piNativesBuildVersion()` or a legacy release sentinel. A pre-sentinel addon with no release identity can also pass a narrow compatibility check for token counting, shell execution, text width, and the legacy desktop methods, provided the disk file does not carry the expected current stamp. The version is not compiled in: `scripts/stamp-native-version.ts` writes it into a fixed placeholder slot after linking, during stamp-capable `scripts/bazel-natives.ts` installs, local Cargo binding builds, and Nix package builds (`nix/package.nix`), so a release bump does not recompile the addon crate. Workspace loads skip this check. The loader does not validate a complete symbol list.
+Install and compiled candidates normally must report `package.json#version` from `__piNativesBuildVersion()` or a legacy release sentinel. A pre-sentinel addon with no release identity can also pass a narrow compatibility check for token counting, shell execution, text width, and the legacy desktop methods, provided the disk file does not carry the expected current stamp. The version is not compiled in: `scripts/stamp-native-version.ts` writes it into a fixed placeholder slot after linking in the local Cargo binding build, so a version bump does not recompile the addon crate. Workspace loads skip this check. The loader does not validate a complete symbol list.
 
 After `require(...)` and version validation, the loader calls `__ompInstallTokioRuntime()` when present. Rust deliberately avoids creating worker threads during `#[module_init]`, while the dynamic-loader lock is held. The post-load hook installs bounded Windows Tokio/Rayon pools; older addons without the hook use napi-rs defaults. Hook failure is best-effort and appears only in startup markers when enabled.
 

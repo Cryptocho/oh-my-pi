@@ -161,12 +161,9 @@ async function showHelp(config: CliConfig<CommandMetadata>): Promise<void> {
 /**
  * Smoke-test entry. Exercises bundled workers and serves the stats dashboard once.
  *
- * Purpose: catch the silent worker-load and bundled-asset regressions that hit
- * compiled binaries and the npm CLI bundle. Version/help paths do not spawn
- * worker modules or serve dashboard assets on a fresh install, so this probe is
- * the minimal end-to-end test that proves those distribution-only paths work.
- * Wired into `scripts/install-tests/run-ci.sh` so binary / source-link /
- * tarball installs all exercise it on every CI run.
+ * Purpose: catch silent worker-load and bundled-asset regressions. Version/help
+ * paths do not spawn worker modules or serve dashboard assets on a fresh
+ * install, so this probe exercises those paths directly.
  */
 async function runSmokeTest(): Promise<void> {
 	const { smokeTestSpotlightWorker, smokeTestSyncWorker, startServer } = await import("@oh-my-pi/omp-stats");

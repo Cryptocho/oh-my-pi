@@ -189,7 +189,7 @@ describe("archive prelude", () => {
 	it("searches session titles, recaps, and transcripts, newest session first", async () => {
 		const bench = writeSession(app, "app-bench", "2024-02-15T00:00:00.000Z", {
 			prompt: "run the edit benchmark",
-			reply: "The typescript-edit-benchmark finished: 41 of 50 passed.",
+			reply: "The edit benchmark finished: 41 of 50 passed.",
 			toolOutput: "secret tool payload",
 		});
 		recordSessionTitle(oldApp, "Archive retention policy");
@@ -210,7 +210,7 @@ describe("archive prelude", () => {
 			[
 				bench,
 				[
-					["assistant", "The typescript-edit-benchmark finished: 41 of 50 passed."],
+					["assistant", "The edit benchmark finished: 41 of 50 passed."],
 					["user", "run the edit benchmark"],
 				],
 			],

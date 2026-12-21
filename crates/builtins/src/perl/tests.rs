@@ -208,9 +208,7 @@ async fn cancelled_run_skips_end_blocks() {
 
 #[tokio::test]
 async fn corpus() {
-	// Cargo runs tests in the crate; Bazel stages the corpus under the workspace runfiles root.
 	let root = Path::new("src/perl/tests/corpus");
-	let root = if root.is_dir() { root } else { Path::new("crates/builtins/src/perl/tests/corpus") };
 	let filter = std::env::var("PERL_CORPUS").unwrap_or_default();
 	let mut areas: Vec<_> = fs::read_dir(root)
 		.unwrap()

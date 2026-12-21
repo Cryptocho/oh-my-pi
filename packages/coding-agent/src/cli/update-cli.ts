@@ -73,11 +73,8 @@ const UPDATE_PROBE_TIMEOUT_MS = 10_000;
 const NATIVES_PACKAGE = "@oh-my-pi/pi-natives";
 
 /**
- * Platform tags the release pipeline publishes as
- * `@oh-my-pi/pi-natives-<tag>` leaves. Mirrors `SUPPORTED_PLATFORMS` in
- * `packages/natives/native/loader-state.js` and `LEAF_TARGETS` in
- * `packages/natives/scripts/gen-npm-packages.ts`; kept here as the local
- * source of truth so the update path stays free of cross-package imports.
+ * Platform tags supported by the native loader. Kept here as the local source
+ * of truth so the update path stays free of cross-package imports.
  */
 const SUPPORTED_NATIVE_TAGS: ReadonlySet<string> = new Set([
 	"linux-x64",
@@ -1320,7 +1317,7 @@ function buildVersionedPackageInstallArgs(
  * `validateLoadedBindings` on the next launch
  * (`The .node file on disk is from a different release than this loader`).
  * Listing the natives explicitly forces bun to replace them in lock-step.
- * The leaf is added only on tags the release pipeline actually publishes
+ * The platform-specific leaf is installed when the registry provides one
  * ({@link SUPPORTED_NATIVE_TAGS}) so unsupported platforms still fail with
  * the original "no matching version" message instead of `EBADPLATFORM`.
  * See #1824.

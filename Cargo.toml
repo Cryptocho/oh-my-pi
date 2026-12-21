@@ -99,7 +99,7 @@ codegen-units = 16
 inherits = "release"
 # No LTO: the local addon is rebuilt on every edit, and thin LTO made each
 # rebuild spend minutes in a silent link of the cdylib while defeating
-# incremental. Shipped addons build through Bazel; `ci` keeps thin LTO.
+# incremental. The optional `ci` profile keeps thin LTO and strips the addon.
 lto = false
 codegen-units = 16
 incremental = true

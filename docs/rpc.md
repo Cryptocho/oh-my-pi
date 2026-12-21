@@ -236,8 +236,8 @@ extensions and `get_messages` see it. Non-boolean values are rejected.
 
 Older runtimes ignore unknown fields and would share the output, so send
 `excludeFromContext: true` only when the `ready` frame has
-`supportsBashExcludeFromContext: true`. `RpcClient.bash()` enforces this; with
-the Python, Go and Rust SDKs, check `client.ready` / `Ready()` / `ready()`.
+`supportsBashExcludeFromContext: true`. `RpcClient.bash()` enforces this; other
+clients must check the `ready` frame before sending the field.
 
 `bash` is dispatched concurrently: the RPC server continues reading commands
 while the shell command runs, so `abort_bash` (or any other command) sent
@@ -1886,9 +1886,9 @@ stdin:
 { "type": "extension_ui_response", "id": "ui_7", "value": "feature/rpc-host" }
 ```
 
-## Client libraries
+## Generated types and TypeScript helper
 
-### Wire schema and generated clients
+### Wire schema and generated TypeScript types
 
 `packages/coding-agent/src/modes/rpc/wire` describes every command (parameters,
 success `data`, nullability, timeouts), every unsolicited frame, and every shared
@@ -1897,8 +1897,8 @@ type as omptype schemas. `bun run gen:rpc` emits:
 - `rpc-wire.schema.json`: a JSON Schema 2020-12 bundle plus an `x-rpc` section:
   the command table, the stdout frame union (`serverFrame`: responses, host
   requests, notifications), the notification and session-event unions, and the
-  host-to-server frame union (`inbound`). It is the language-neutral input for
-  client generators, with these decoder rules:
+  host-to-server frame union (`inbound`). It is the language-neutral protocol
+  contract for clients, with these decoder rules:
    - objects marked `"x-open": true` are open records (messages, content, usage,
      assistant streaming events): decoders check the `role`/`type` discriminator
      and keep every key, so persisted messages missing newer fields still decode;
@@ -1911,17 +1911,6 @@ type as omptype schemas. `bun run gen:rpc` emits:
      frame, and `x-scalar-or-array` marks an array older servers sent as a bare
      scalar.
 - `rpc-wire.generated.ts`: the wire types in TypeScript.
-- `sdk/python/omp-rpc/src/omp_rpc/_wire.py`: Python types, decoders, command methods,
-  and frame listeners for the `omp-rpc` package.
-- `sdk/rust/omp-rpc/src/wire.rs`: Rust serde types, frame decoders, and a `Command`
-  trait implemented by one params struct per command (crate `omp-rpc`).
-- `sdk/go/omp-rpc/wire.go`: Go types, frame decoders, and one `Commands` method per
-  command (module `github.com/can1357/oh-my-pi/sdk/go/omp-rpc`).
-
-The Rust and Go packages ship hand-written process transports on top of the
-generated types: they negotiate v2 and reassemble chunks, page message history,
-wait for a prompt's `prompt_result` (`prompt_and_wait` / `PromptAndWait`), and serve
-host-owned tools and URI schemes. Their READMEs cover the APIs.
 
 `packages/coding-agent/test/rpc-wire` fails when a committed output is stale, and
 type-checks the generated TypeScript against `rpc-types.ts` and the internal types
@@ -1943,18 +1932,3 @@ Current helper characteristics:
 - Drives draft-only speech input with `dictationStart(captureId)`, `dictationStop()`, and `onDictation()`
 - `promptAndWait()` waits for that prompt's result (or synchronous local completion); `waitForSettled()` also waits for session quiescence. `waitForIdle()` and `collectEvents()` stop at the next `agent_end`, including a non-terminal one, and are not settle barriers.
 - Wraps common protocol commands including OAuth `getLoginProviders()` / `login(...)` and `getLogoutAccounts(...)` / `logout(...)`; use raw protocol frames for unwrapped surfaces such as host-URI registration or delta-only message updates.
-
-### Python package
-
-The bundled [`omp-rpc`](../sdk/python/omp-rpc/pyproject.toml) distribution provides the process-backed Python client. Its import package is `omp_rpc`; the package API, typed commands and events, host-tool/host-URI helpers, and orchestration examples are maintained in the [`omp-rpc` README](../sdk/python/omp-rpc/README.md).
-
-```python
-from omp_rpc import RpcClient
-
-with RpcClient(provider="anthropic", model="claude-sonnet-4-5") as client:
-    state = client.get_state()
-    turn = client.prompt_and_wait("Reply with just the word hello")
-    print(turn.require_assistant_text())
-```
-
-By default, `RpcClient` starts `omp --mode rpc`; pass `command=[...]` to own the exact child command. It handles request correlation, typed notifications, v2 negotiation and chunk reassembly, message pagination, extension UI (including the opt-in `ask` dialog), and host-owned tools and URI schemes. Its command methods and `on_<frame type>` listeners are generated from the wire schema, so it wraps every command above; the `messageUpdates: "delta"` projection stays raw-protocol only. The Python package owns that client API and process lifecycle; this document and `rpc-types.ts` remain the canonical wire contract. Use raw protocol frames when a client library does not wrap the surface you need.

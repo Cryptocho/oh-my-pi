@@ -157,14 +157,9 @@ fn diff_excerpt(expected: &str, actual: &str) -> String {
 	excerpt.trim_end().to_string()
 }
 
-/// Cargo runs tests from the crate root; Bazel stages the fixtures as `data`
-/// under the workspace runfiles root.
+/// Fixture files live under the crate's test directory.
 fn fixtures_root() -> std::path::PathBuf {
-	let fixtures = Path::new("tests/fixtures/minimizer");
-	if fixtures.is_dir() {
-		return fixtures.to_path_buf();
-	}
-	Path::new("crates/shell/tests/fixtures/minimizer").to_path_buf()
+	Path::new("tests/fixtures/minimizer").to_path_buf()
 }
 
 /// Walk `<root>/<family>/<case>.cmd` and assemble each fixture with its

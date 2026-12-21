@@ -23,8 +23,8 @@
  * Clients pin the public keys ({@link STENCIL_RELEASE_KEYS}) and accept a manifest
  * only when its signature verifies under one of them, so a compromised build
  * service cannot announce, patch, or serve a build CI did not sign. The format is
- * shared with every product the build service publishes; keep it dependency-free
- * so the release scripts can import it.
+ * shared with products served by the build service; keep it dependency-free so
+ * runtime clients can validate manifests directly.
  */
 import * as crypto from "node:crypto";
 
@@ -38,12 +38,9 @@ export const MAX_BUILD_MANIFEST_BYTES = 64 * 1024;
 export const MAX_BUILD_MANIFEST_SIGNATURE_BYTES = 1024;
 
 /**
- * Public keys (SPKI PEM) of Stencil Labs, Inc.'s Cloud KMS signing key
- * (`stencil-labs-authenticode`, RSA 3072), which also signs the Windows binaries and
- * `SHA256SUMS.txt`. A key rotation adds the new key here, and in `scripts/install.sh` and
- * `scripts/install.ps1`, a release before CI signs with it. CI signs through the key's
- * certificate (`scripts/codesign-chain.pem`, valid to 2027-12-03): renewing it must keep this
- * key or rotate it as above, else releases cannot be signed.
+ * Public keys (SPKI PEM) of Stencil Labs, Inc.'s Cloud KMS signing key. A
+ * key rotation must add the new key here before manifests signed by it are
+ * accepted.
  */
 export const STENCIL_RELEASE_KEYS: readonly string[] = [
 	`-----BEGIN PUBLIC KEY-----

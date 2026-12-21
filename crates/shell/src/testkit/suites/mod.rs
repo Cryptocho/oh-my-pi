@@ -2,14 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-/// The testkit fixture directory `sub` (`events`, `skeleton`): under the
-/// crate root for Cargo, the workspace-relative runfile for Bazel.
+/// The testkit fixture directory `sub` (`events`, `skeleton`) under this crate.
 fn fixtures(sub: &str) -> PathBuf {
-	let manifest = Path::new("src/testkit/fixtures").join(sub);
-	if manifest.is_dir() {
-		return manifest;
-	}
-	Path::new("crates/shell/src/testkit/fixtures").join(sub)
+	Path::new("src/testkit/fixtures").join(sub)
 }
 
 mod bang_pid;
