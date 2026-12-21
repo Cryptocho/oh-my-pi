@@ -6,7 +6,6 @@ import { claimResetExpiryNotice, classifyResetExpiry } from "../session/reset-ex
 import { limitMatchesActiveAccount, sessionActiveAccount } from "../slash-commands/helpers/active-oauth-account";
 import { resolveActiveRepoContextSync } from "../utils/active-repo-context";
 import { GH_COMMAND_TIMEOUT_MS, github } from "../utils/github";
-import { calculateTokensPerSecond } from "../utils/token-rate";
 
 import {
 	cfgGitEnabled,
@@ -64,7 +63,6 @@ export const statusLineHost: StatusLineHost<StatusLineHostSession> = {
 	resolveActiveRepo: cwd => (cfgGitChildRepoDiscovery.get(settings) ? resolveActiveRepoContextSync(cwd) : null),
 	lookupPullRequest: cwd =>
 		github.run(cwd, ["pr", "view", "--json", "number,url"], AbortSignal.timeout(GH_COMMAND_TIMEOUT_MS)),
-	calculateTokensPerSecond,
 	limitMatchesActiveAccount,
 	classifyResetExpiry,
 	resetExpiryNotice: (session, reports, nowMs) => {

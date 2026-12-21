@@ -262,15 +262,7 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#toolRevision();
 		return this.#session.compactionSpeculation;
 	});
-	readonly #rate = computed(() => {
-		this.#revision();
-		this.#streamRevision();
-		this.#toolRevision();
-		this.#clock();
-		return this.#tokensPerSecond();
-	});
-
-	/** The composer's live meter, independent of whether any status-bar segment changed. */
+	/** Live generation rate shared by the composer and the optional token_rate segment. */
 	readonly composerRate = computed(() => {
 		this.#revision();
 		this.#streamRevision();
@@ -313,7 +305,7 @@ export class SessionStatusLine implements StatusLineModel {
 			...this.#jobs(),
 			...(slowModeLabel ? { slowModeLabel } : {}),
 			speculation: this.#speculation(),
-			tokensPerSecond: this.#rate(),
+			tokensPerSecond: this.#segments().includes("token_rate") ? this.composerRate() : undefined,
 			...(fingerprintSignalRate !== undefined ? { fingerprintSignalRate } : {}),
 			...(this.#segments().includes("cache") ? { promptCache } : {}),
 		};
@@ -844,10 +836,6 @@ export class SessionStatusLine implements StatusLineModel {
 	#treePosition(): StatusFacts["treePosition"] {
 		const manager = this.#session.sessionManager as { getTreePosition?(): StatusFacts["treePosition"] };
 		return manager.getTreePosition?.();
-	}
-
-	#tokensPerSecond(): number | null {
-		return statusLineHost.calculateTokensPerSecond(this.#session.messages, this.#session.isStreaming === true);
 	}
 
 	// ─── VCS ────────────────────────────────────────────────────────────────

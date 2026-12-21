@@ -118,6 +118,19 @@ describe("status line context usage", () => {
 		expect(readName).toHaveBeenCalled();
 	});
 
+	it("updates token_rate from the live meter before a completed message is available", async () => {
+		vi.useFakeTimers();
+		let rate: number | null = null;
+		const { session, emit } = emittingSession({ tokenRate: { rate: () => rate } });
+		const line = statusLine(session, { preset: "custom", leftSegments: [], rightSegments: ["token_rate"] });
+		expect(segmentText("token_rate", line.facts())).toBeNull();
+		rate = 34.72;
+		emit("message_update");
+		vi.advanceTimersByTime(100);
+		await flushStatus();
+		expect(segmentText("token_rate", line.facts())).toContain("34.7");
+	});
+
 	it("matches a full repaint throughout a stream without publishing unchanged facts", async () => {
 		vi.useFakeTimers();
 		let tokens = 100;

@@ -42,6 +42,7 @@ export function statusSession(overrides: StatusSessionStub = {}): AgentViewSessi
 		subscribeRunState: () => () => {},
 		state: { messages: [], model: undefined, thinkingLevel: undefined },
 		messages: [],
+		tokenRate: { rate: () => null },
 		model: undefined,
 		isStreaming: false,
 		isAutoThinking: false,

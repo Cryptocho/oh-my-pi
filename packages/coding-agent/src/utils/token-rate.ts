@@ -1,8 +1,3 @@
-/**
- * Token-throughput calculator shared by the status line (main session tok/s
- * badge).
- * Lives in `utils/` so rendering and runtime consumers share one formula.
- */
 const MIN_DURATION_MS = 100;
 
 type AssistantUsage = {
@@ -45,8 +40,8 @@ function getLastAssistantMessage(messages: ReadonlyArray<MaybeAssistantMessage>)
 }
 
 /**
- * Output tokens per second over `durationMs`: the one throughput formula for the status line, RPC
- * stats and usage rows. Null without output or below {@link MIN_DURATION_MS} (a cached or instant
+ * Output tokens per second over `durationMs` for RPC stats and usage rows.
+ * Null without output or below {@link MIN_DURATION_MS} (a cached or instant
  * response, whose rate means nothing).
  */
 export function outputRate(outputTokens: number, durationMs: number | undefined): number | null {
