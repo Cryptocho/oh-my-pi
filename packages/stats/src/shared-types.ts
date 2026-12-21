@@ -1038,6 +1038,31 @@ export interface ProviderWindowStats {
 	windowInsights: ProviderWindowInsight[];
 	usageSeries: UsageWindowSeries[];
 }
+
+/** Current OpenAI Codex weekly quota and local API-equivalent value for that reset window. */
+export interface ProviderWeeklyValueStats {
+	provider: "openai-codex";
+	/** `stale` means the reset passed or the snapshot does not belong to its recorded window. */
+	status: "current" | "stale" | "incomplete" | "missing";
+	/** Used quota fraction from the latest recorded weekly snapshot, when available. */
+	usedFraction: number | null;
+	/** Start of the current weekly window, derived from the provider reset time. */
+	windowStart: number | null;
+	resetsAt: number | null;
+	snapshotAt: number | null;
+	/** Locally observed API-equivalent cost through `spendAsOf`, within this reset window. */
+	apiEquivalentSpent: number | null;
+	/** Locally observed API-equivalent cost at the quota snapshot time. */
+	apiEquivalentSpentAtSnapshot: number | null;
+	/** Time through which `apiEquivalentSpent` includes recorded spend. */
+	spendAsOf: number | null;
+	/** Extrapolated remaining API-equivalent value at the quota snapshot time. */
+	estimatedRemaining: number | null;
+	/** Locally recorded unpriced requests through `spendAsOf`. */
+	unpricedRequests: number;
+	/** Locally recorded unpriced requests through the quota snapshot time. */
+	unpricedRequestsAtSnapshot: number | null;
+}
 /**
  * One row of the Traces session list: a root session with every child
  * transcript (task subagents, advisors) folded in.

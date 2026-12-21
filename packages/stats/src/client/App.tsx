@@ -52,7 +52,7 @@ function Dashboard() {
 			case "models":
 				return <ModelsRoute active={active} range={range} />;
 			case "providers":
-				return <ProvidersRoute active={active} range={range} />;
+				return <ProvidersRoute active={active} />;
 			case "costs":
 				return <CostsRoute active={active} range={range} />;
 			case "tools":
@@ -70,7 +70,13 @@ function Dashboard() {
 
 	return (
 		<>
-			<Shell section={section} onSectionChange={setSection} range={range} onRangeChange={setRange}>
+			<Shell
+				section={section}
+				onSectionChange={setSection}
+				range={range}
+				onRangeChange={setRange}
+				showRange={section !== "providers"}
+			>
 				{[...mounted.current].map(target => (
 					<div key={target} hidden={target !== section}>
 						{render(target)}

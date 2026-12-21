@@ -11,6 +11,7 @@ import type {
 	OverviewStats,
 	ProviderDashboardStats,
 	ProviderWindowStats,
+	ProviderWeeklyValueStats,
 	RequestDetails,
 	SessionSummary,
 	SessionTrace,
@@ -230,6 +231,10 @@ export async function getProviderWindowStats(
 	const params = new URLSearchParams({ range });
 	if (provider !== null) params.set("provider", provider);
 	return fetchJson<ProviderWindowStats>(`${API_BASE}/stats/provider-windows?${params}`, { signal });
+}
+
+export async function getProviderWeeklyValueStats(signal?: AbortSignal): Promise<ProviderWeeklyValueStats> {
+	return fetchJson<ProviderWeeklyValueStats>(`${API_BASE}/stats/provider-weekly-value`, { signal });
 }
 
 export async function getSessions(limit = 100, q?: string, signal?: AbortSignal): Promise<SessionSummary[]> {

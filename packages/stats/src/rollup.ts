@@ -952,6 +952,27 @@ export function getStatsByProvider(cutoff: number | null = null): ProviderAggreg
 		.sort((a, b) => b.totalTokens - a.totalTokens);
 }
 
+/** Exact local API-equivalent spend for one provider in an arbitrary timestamp interval. */
+export function getProviderSpendBetween(
+	provider: string,
+	startMs: number,
+	endMs: number,
+): { apiEquivalentSpent: number; unpricedRequests: number } {
+	const database = currentDb();
+	if (!database) return { apiEquivalentSpent: 0, unpricedRequests: 0 };
+	const row = database
+		.query(
+			`SELECT TOTAL(cost_total) AS api_equivalent_spent, SUM(${unpricedRequestSql()}) AS unpriced_requests
+			 FROM messages
+			 WHERE provider = ? AND timestamp >= ? AND timestamp < ?`,
+		)
+		.get(provider, startMs, endMs) as { api_equivalent_spent: number; unpriced_requests: number };
+	return {
+		apiEquivalentSpent: Math.max(0, row.api_equivalent_spent ?? 0),
+		unpricedRequests: row.unpriced_requests ?? 0,
+	};
+}
+
 /**
  * Token burn per provider per local hour of day (0-23). Hours use the
  * server's timezone — a localhost tool, so server and viewer coincide. Rolled

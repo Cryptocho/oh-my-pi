@@ -2,8 +2,12 @@ import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getProviderDashboardStats, getProviderWindowStats } from "@oh-my-pi/omp-stats/aggregator";
-import { initDb, insertMessageStats } from "@oh-my-pi/omp-stats/db";
+import {
+	getProviderDashboardStats,
+	getProviderWeeklyValueStats,
+	getProviderWindowStats,
+} from "@oh-my-pi/omp-stats/aggregator";
+import { currentDb, initDb, insertMessageStats } from "@oh-my-pi/omp-stats/db";
 import type { MessageStats } from "@oh-my-pi/omp-stats/types";
 import {
 	computeUsageWindowStats,
@@ -32,6 +36,7 @@ function snapshot(minutes: number, usedFraction: number | null, overrides: Parti
 		windowLabel: "5h",
 		usedFraction,
 		status: null,
+		resetsAt: null,
 		...overrides,
 	} satisfies UsageSnapshotRow;
 }
@@ -75,8 +80,8 @@ function createAgentDb(rows: UsageSnapshotRow[]): void {
 			)
 		`);
 		const insert = db.prepare(
-			`INSERT INTO usage_history (recorded_at, provider, account_key, email, account_id, limit_id, label, window_label, used_fraction, status)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO usage_history (recorded_at, provider, account_key, email, account_id, limit_id, label, window_label, used_fraction, status, resets_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		);
 		for (const r of rows) {
 			insert.run(
@@ -90,6 +95,7 @@ function createAgentDb(rows: UsageSnapshotRow[]): void {
 				r.windowLabel,
 				r.usedFraction,
 				r.status,
+				r.resetsAt,
 			);
 		}
 	} finally {
@@ -284,6 +290,7 @@ describe("readUsageSnapshots", () => {
 				accountKey: "acct-1",
 				email: "a@example.com",
 				usedFraction: 0.3,
+				resetsAt: null,
 			}),
 		]);
 	});
@@ -315,6 +322,294 @@ db.close();`,
 		const [exitCode, stderr] = await Promise.all([locker.exited, new Response(locker.stderr).text()]);
 		expect(exitCode, stderr).toBe(0);
 		expect(rows).toHaveLength(1);
+	});
+});
+
+describe("getProviderWeeklyValueStats", () => {
+	it("reports a missing quota snapshot without estimating spend", async () => {
+		await initDb();
+		createAgentDb([]);
+		expect(await getProviderWeeklyValueStats()).toMatchObject({
+			provider: "openai-codex",
+			status: "missing",
+			apiEquivalentSpent: null,
+			estimatedRemaining: null,
+		});
+	});
+
+	it("uses the recorded Codex reset boundary and only locally priced openai-codex traffic", async () => {
+		await initDb();
+		const now = Date.now();
+		const resetsAt = now + 4 * 24 * 60 * MINUTE;
+		const windowStart = resetsAt - 7 * 24 * 60 * MINUTE;
+		createAgentDb([
+			snapshot(0, 0.25, {
+				provider: "openai-codex",
+				accountKey: "private-account-key",
+				limitId: "openai-codex:secondary",
+				label: "7 days",
+				windowLabel: "7 days",
+				recordedAt: now - MINUTE,
+				resetsAt,
+			}),
+			snapshot(0, 0.8, {
+				provider: "openai-codex",
+				limitId: "openai-codex:primary",
+				label: "5 hours",
+				windowLabel: "5 hours",
+				recordedAt: now - MINUTE,
+				resetsAt: now + 2 * MINUTE,
+			}),
+			snapshot(0, 0.8, {
+				provider: "openai-codex",
+				limitId: "openai-codex:spark:secondary",
+				label: "7 days (Spark)",
+				windowLabel: "7 days",
+				recordedAt: now - MINUTE,
+				resetsAt,
+			}),
+		]);
+		insertMessageStats([
+			message("before-reset", {
+				provider: "openai-codex",
+				timestamp: windowStart - MINUTE,
+				usage: {
+					input: 100,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 100,
+					cost: { input: 100, output: 0, cacheRead: 0, cacheWrite: 0, total: 100 },
+				},
+			}),
+			message("codex-in-window", {
+				provider: "openai-codex",
+				timestamp: windowStart + MINUTE,
+				usage: {
+					input: 100,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 100,
+					cost: { input: 1.25, output: 0, cacheRead: 0, cacheWrite: 0, total: 1.25 },
+				},
+			}),
+			message("api-in-window", {
+				provider: "openai",
+				timestamp: windowStart + MINUTE,
+				usage: {
+					input: 100,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 100,
+					cost: { input: 50, output: 0, cacheRead: 0, cacheWrite: 0, total: 50 },
+				},
+			}),
+		]);
+
+		const stats = await getProviderWeeklyValueStats();
+		expect(stats).toMatchObject({
+			provider: "openai-codex",
+			status: "current",
+			usedFraction: 0.25,
+			windowStart,
+			resetsAt,
+			apiEquivalentSpent: 1.25,
+			apiEquivalentSpentAtSnapshot: 1.25,
+			estimatedRemaining: 3.75,
+			unpricedRequests: 0,
+			unpricedRequestsAtSnapshot: 0,
+		});
+		expect(stats.spendAsOf).toBeGreaterThan(stats.snapshotAt!);
+	});
+
+	it("does not extrapolate from zero quota use", async () => {
+		await initDb();
+		const now = Date.now();
+		createAgentDb([
+			snapshot(0, 0, {
+				provider: "openai-codex",
+				limitId: "openai-codex:primary",
+				windowLabel: "7 days",
+				recordedAt: now - MINUTE,
+				resetsAt: now + 4 * 24 * 60 * MINUTE,
+			}),
+		]);
+		expect(await getProviderWeeklyValueStats()).toMatchObject({
+			status: "current",
+			usedFraction: 0,
+			apiEquivalentSpent: 0,
+			estimatedRemaining: null,
+		});
+	});
+	it("keeps older in-cycle quota data and aligns its estimate to spend at the snapshot", async () => {
+		await initDb();
+		const now = Date.now();
+		const resetsAt = now + 4 * 24 * 60 * MINUTE;
+		const windowStart = resetsAt - 7 * 24 * 60 * MINUTE;
+		const snapshotAt = now - 2 * 60 * MINUTE;
+		createAgentDb([
+			snapshot(0, 0.5, {
+				provider: "openai-codex",
+				limitId: "openai-codex:secondary",
+				windowLabel: "7 days",
+				recordedAt: snapshotAt,
+				resetsAt,
+			}),
+		]);
+		insertMessageStats([
+			message("before-quota-snapshot", {
+				provider: "openai-codex",
+				timestamp: windowStart + MINUTE,
+				usage: {
+					input: 100,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 100,
+					cost: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, total: 1 },
+				},
+			}),
+			message("after-quota-snapshot", {
+				provider: "openai-codex",
+				timestamp: snapshotAt + MINUTE,
+				usage: {
+					input: 100,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 100,
+					cost: { input: 2, output: 0, cacheRead: 0, cacheWrite: 0, total: 2 },
+				},
+			}),
+		]);
+		expect(await getProviderWeeklyValueStats()).toMatchObject({
+			status: "current",
+			usedFraction: 0.5,
+			apiEquivalentSpent: 3,
+			apiEquivalentSpentAtSnapshot: 1,
+			estimatedRemaining: 1,
+			unpricedRequests: 0,
+			unpricedRequestsAtSnapshot: 0,
+		});
+	});
+
+	it("retains spend through an expired reset but never projects remaining value past it", async () => {
+		await initDb();
+		const now = Date.now();
+		const resetsAt = now - MINUTE;
+		const windowStart = resetsAt - 7 * 24 * 60 * MINUTE;
+		createAgentDb([
+			snapshot(0, 0.5, {
+				provider: "openai-codex",
+				limitId: "openai-codex:secondary",
+				windowLabel: "7 days",
+				recordedAt: resetsAt - MINUTE,
+				resetsAt,
+			}),
+		]);
+		insertMessageStats([
+			message("expired-window-spend", {
+				provider: "openai-codex",
+				timestamp: windowStart + MINUTE,
+				usage: {
+					input: 100,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 100,
+					cost: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, total: 1 },
+				},
+			}),
+			message("next-window-spend", {
+				provider: "openai-codex",
+				timestamp: resetsAt + MINUTE,
+				usage: {
+					input: 100,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 100,
+					cost: { input: 9, output: 0, cacheRead: 0, cacheWrite: 0, total: 9 },
+				},
+			}),
+		]);
+		expect(await getProviderWeeklyValueStats()).toMatchObject({
+			status: "stale",
+			apiEquivalentSpent: 1,
+			spendAsOf: resetsAt,
+			estimatedRemaining: null,
+		});
+	});
+
+	it("treats a full weekly quota as having no remaining equivalent value", async () => {
+		await initDb();
+		const now = Date.now();
+		createAgentDb([
+			snapshot(0, 1, {
+				provider: "openai-codex",
+				limitId: "openai-codex:secondary",
+				windowLabel: "7 days",
+				recordedAt: now - MINUTE,
+				resetsAt: now + 4 * 24 * 60 * MINUTE,
+			}),
+		]);
+		expect(await getProviderWeeklyValueStats()).toMatchObject({
+			status: "current",
+			usedFraction: 1,
+			estimatedRemaining: 0,
+		});
+	});
+
+	it("does not extrapolate remaining value when some local weekly usage is unpriced", async () => {
+		await initDb();
+		const now = Date.now();
+		const resetsAt = now + 4 * 24 * 60 * MINUTE;
+		const windowStart = resetsAt - 7 * 24 * 60 * MINUTE;
+		createAgentDb([
+			snapshot(0, 0.5, {
+				provider: "openai-codex",
+				limitId: "openai-codex:secondary",
+				windowLabel: "7 days",
+				recordedAt: now - MINUTE,
+				resetsAt,
+			}),
+		]);
+		insertMessageStats([
+			message("priced-codex", {
+				provider: "openai-codex",
+				timestamp: windowStart + MINUTE,
+				usage: {
+					input: 100,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 100,
+					cost: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, total: 1 },
+				},
+			}),
+			message("unpriced-codex", {
+				provider: "openai-codex",
+				timestamp: windowStart + 2 * MINUTE,
+				costUnpriced: true,
+				usage: {
+					input: 100,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 100,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+			}),
+		]);
+		currentDb()?.query("UPDATE messages SET cost_unpriced = 1 WHERE entry_id = ?").run("unpriced-codex");
+		expect(await getProviderWeeklyValueStats()).toMatchObject({
+			status: "current",
+			apiEquivalentSpent: 1,
+			unpricedRequests: 1,
+			estimatedRemaining: null,
+		});
 	});
 });
 

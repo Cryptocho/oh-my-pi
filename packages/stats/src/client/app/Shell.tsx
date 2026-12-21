@@ -16,6 +16,8 @@ export interface ShellProps {
 	onSectionChange: (section: DashboardSection) => void;
 	range: TimeRange;
 	onRangeChange: (range: TimeRange) => void;
+	/** Hide the global range picker on pages that use a fixed provider reset window. */
+	showRange?: boolean;
 	children: ReactNode;
 }
 
@@ -30,7 +32,7 @@ const RANGE_OPTIONS = TIME_RANGES.map((range, i) => ({
  * the global keyboard shortcuts: `1`–`8` pick a range, `g` then a letter jumps
  * to a page.
  */
-export function Shell({ section, onSectionChange, range, onRangeChange, children }: ShellProps) {
+export function Shell({ section, onSectionChange, range, onRangeChange, showRange = true, children }: ShellProps) {
 	const [menuOpen, setMenuOpen] = useState(false);
 	const scrolled = useScrolled();
 	const { sync } = useLiveStatus();
@@ -78,7 +80,9 @@ export function Shell({ section, onSectionChange, range, onRangeChange, children
 					<span className="topbar-hide-narrow">
 						<LiveChip />
 					</span>
-					<Segmented options={RANGE_OPTIONS} value={range} onChange={onRangeChange} aria-label="Time range" />
+					{showRange && (
+						<Segmented options={RANGE_OPTIONS} value={range} onChange={onRangeChange} aria-label="Time range" />
+					)}
 					<ThemeToggle store={statsTheme} className="btn" data-variant="ghost" data-icon="true" iconSize={15} />
 					<CloseButton />
 				</div>

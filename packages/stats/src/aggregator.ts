@@ -32,6 +32,7 @@ import {
 	getModelTimeSeries,
 	getOverallStats,
 	getProviderHourlyBurn,
+	getProviderSpendBetween,
 	getProviderTimeSeries,
 	getStatsByFolder,
 	getStatsByModel,
@@ -55,6 +56,7 @@ import type {
 	MessageStats,
 	ProviderDashboardStats,
 	ProviderWindowStats,
+	ProviderWeeklyValueStats,
 	RequestDetails,
 	SessionEntry,
 	SessionModelUsageEntry,
@@ -687,14 +689,14 @@ let usageCache: { key: string; at: number; data: Promise<UsageDataSnapshot> } | 
  * cutoff and source database: the broker fetch takes seconds and the
  * dashboard asks on every range switch and live refresh.
  */
-function cachedUsageData(sinceMs: number): Promise<UsageDataSnapshot> {
+function cachedUsageData(sinceMs: number, includeFleetTokens = true): Promise<UsageDataSnapshot> {
 	const sinceHour = Math.floor(sinceMs / HOUR_MS) * HOUR_MS;
-	const key = `${getAgentDbPath()}:${sinceHour}`;
+	const key = `${getAgentDbPath()}:${sinceHour}:${includeFleetTokens ? "fleet" : "local"}`;
 	const now = Date.now();
 	if (usageCache?.key === key && now - usageCache.at < USAGE_CACHE_TTL_MS) {
 		return usageCache.data;
 	}
-	const data = fetchUsageData(sinceHour);
+	const data = fetchUsageData(sinceHour, { includeFleetTokens });
 	usageCache = { key, at: now, data };
 	data.catch(() => {
 		if (usageCache?.data === data) usageCache = null;
@@ -725,4 +727,115 @@ export async function getProviderWindowStats(
 		windowInsights,
 		usageSeries: provider ? usageSeries.filter(series => series.provider === provider) : [],
 	};
+}
+
+const CODEX_WEEK_MS = 7 * 24 * HOUR_MS;
+
+/**
+ * Weekly Codex plan value uses its recorded 7-day reset boundary, not the
+ * dashboard's selected date range. No billing data is fetched: spend comes
+ * from this install's recorded `openai-codex` message costs.
+ */
+export async function getProviderWeeklyValueStats(): Promise<ProviderWeeklyValueStats> {
+	await initDb();
+	const now = Date.now();
+	const usage = await cachedUsageData(now - 30 * 24 * HOUR_MS, false);
+	const weekly = usage.rows
+		.filter(
+			row =>
+				row.provider === "openai-codex" &&
+				(row.limitId === "openai-codex:primary" || row.limitId === "openai-codex:secondary") &&
+				isCodexWeeklyLabel(row.windowLabel),
+		)
+		.reduce<UsageDataSnapshot["rows"][number] | null>(
+			(latest, row) => (!latest || row.recordedAt > latest.recordedAt ? row : latest),
+			null,
+		);
+
+	if (!weekly) {
+		return {
+			provider: "openai-codex",
+			status: "missing",
+			usedFraction: null,
+			windowStart: null,
+			resetsAt: null,
+			snapshotAt: null,
+			apiEquivalentSpent: null,
+			apiEquivalentSpentAtSnapshot: null,
+			spendAsOf: null,
+			estimatedRemaining: null,
+			unpricedRequests: 0,
+			unpricedRequestsAtSnapshot: null,
+		};
+	}
+
+	const resetsAt =
+		typeof weekly.resetsAt === "number" && Number.isFinite(weekly.resetsAt) && weekly.resetsAt > 0
+			? weekly.resetsAt
+			: null;
+	const windowStart = resetsAt === null ? null : resetsAt - CODEX_WEEK_MS;
+	const usedFraction =
+		typeof weekly.usedFraction === "number" && Number.isFinite(weekly.usedFraction) && weekly.usedFraction >= 0
+			? weekly.usedFraction
+			: null;
+	if (windowStart === null || resetsAt === null || windowStart > now) {
+		return {
+			provider: "openai-codex",
+			status: "incomplete",
+			usedFraction,
+			windowStart,
+			resetsAt,
+			snapshotAt: weekly.recordedAt,
+			apiEquivalentSpent: null,
+			apiEquivalentSpentAtSnapshot: null,
+			spendAsOf: null,
+			estimatedRemaining: null,
+			unpricedRequests: 0,
+			unpricedRequestsAtSnapshot: null,
+		};
+	}
+
+	// Keep the complete recorded spend in this reset week, including requests
+	// after an older quota snapshot. An expired window stops at its reset; it
+	// never absorbs requests from the next quota week.
+	const spendAsOf = Math.min(now, resetsAt);
+	const spend = getProviderSpendBetween("openai-codex", windowStart, spendAsOf + 1);
+	const snapshotInWindow =
+		weekly.recordedAt >= windowStart && weekly.recordedAt <= resetsAt && weekly.recordedAt <= now;
+	const spendAtSnapshot = snapshotInWindow
+		? getProviderSpendBetween("openai-codex", windowStart, weekly.recordedAt + 1)
+		: null;
+	const status = now < resetsAt && snapshotInWindow ? "current" : "stale";
+	let estimatedRemaining: number | null = null;
+	if (status === "current" && usedFraction !== null) {
+		if (usedFraction >= 1) estimatedRemaining = 0;
+		else if (
+			usedFraction > 0 &&
+			spendAtSnapshot !== null &&
+			spendAtSnapshot.apiEquivalentSpent > 0 &&
+			spendAtSnapshot.unpricedRequests === 0
+		) {
+			const estimate = (spendAtSnapshot.apiEquivalentSpent * (1 - usedFraction)) / usedFraction;
+			if (Number.isFinite(estimate)) estimatedRemaining = estimate;
+		}
+	}
+	return {
+		provider: "openai-codex",
+		status,
+		usedFraction,
+		windowStart,
+		resetsAt,
+		snapshotAt: weekly.recordedAt,
+		apiEquivalentSpent: spend.apiEquivalentSpent,
+		apiEquivalentSpentAtSnapshot: spendAtSnapshot?.apiEquivalentSpent ?? null,
+		spendAsOf,
+		estimatedRemaining,
+		unpricedRequests: spend.unpricedRequests,
+		unpricedRequestsAtSnapshot: spendAtSnapshot?.unpricedRequests ?? null,
+	};
+}
+
+function isCodexWeeklyLabel(value: string | null): boolean {
+	const label = value?.trim().toLowerCase();
+	return label === "7d" || label === "1w" || label === "week" || label === "weekly" || /^7 days?$/.test(label ?? "");
 }

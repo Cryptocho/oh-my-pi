@@ -33,6 +33,8 @@ export interface UsageSnapshotRow {
 	/** Used fraction (0..1, >1 = overage) when the provider reported one. */
 	usedFraction: number | null;
 	status: string | null;
+	/** Epoch ms when this quota window resets. */
+	resetsAt: number | null;
 }
 
 /** Utilization series + derived insights for every provider window in range. */
@@ -76,7 +78,7 @@ export function readUsageSnapshots(sinceMs: number, dbPath = getAgentDbPath()): 
 		db.run("PRAGMA busy_timeout = 5000");
 		const rows = db
 			.prepare(
-				`SELECT recorded_at, provider, account_key, email, account_id, limit_id, label, window_label, used_fraction, status
+				`SELECT recorded_at, provider, account_key, email, account_id, limit_id, label, window_label, used_fraction, status, resets_at
 				 FROM usage_history
 				 WHERE recorded_at >= ?
 				 ORDER BY recorded_at ASC`,
@@ -92,6 +94,7 @@ export function readUsageSnapshots(sinceMs: number, dbPath = getAgentDbPath()): 
 			window_label: string | null;
 			used_fraction: number | null;
 			status: string | null;
+			resets_at: number | null;
 		}>;
 		return rows.map(row => ({
 			recordedAt: row.recorded_at,
@@ -104,6 +107,7 @@ export function readUsageSnapshots(sinceMs: number, dbPath = getAgentDbPath()): 
 			windowLabel: row.window_label,
 			usedFraction: row.used_fraction,
 			status: row.status,
+			resetsAt: row.resets_at,
 		}));
 	} catch (err) {
 		// Expected for fresh installs (no agent.db) or pre-usage-history schemas.
@@ -122,14 +126,18 @@ export function readUsageSnapshots(sinceMs: number, dbPath = getAgentDbPath()): 
  * errors fall back to the local read so the dashboard degrades to
  * stale-but-present data instead of failing.
  */
-export async function fetchUsageData(sinceMs: number): Promise<UsageDataSnapshot> {
+export async function fetchUsageData(
+	sinceMs: number,
+	options: { includeFleetTokens?: boolean } = {},
+): Promise<UsageDataSnapshot> {
+	const includeFleetTokens = options.includeFleetTokens ?? true;
 	try {
 		const brokerConfig = await resolveAuthBrokerConfig();
 		if (brokerConfig) {
 			const client = new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
 			const [response, fleetTokensByProvider] = await Promise.all([
 				client.fetchUsageHistory({ sinceMs }),
-				fetchFleetTokens(client, sinceMs),
+				includeFleetTokens ? fetchFleetTokens(client, sinceMs) : Promise.resolve(null),
 			]);
 			return {
 				rows: response.entries.map(entry => ({
@@ -143,6 +151,7 @@ export async function fetchUsageData(sinceMs: number): Promise<UsageDataSnapshot
 					windowLabel: entry.windowLabel ?? null,
 					usedFraction: entry.usedFraction ?? null,
 					status: entry.status ?? null,
+					resetsAt: entry.resetsAt ?? null,
 				})),
 				fleetTokensByProvider,
 			};

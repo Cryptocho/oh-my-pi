@@ -12,6 +12,7 @@ import {
 	getOverviewStats,
 	getProviderDashboardStats,
 	getProviderWindowStats,
+	getProviderWeeklyValueStats,
 	getRecentErrors,
 	getRecentRequests,
 	getRequestDetails,
@@ -290,6 +291,10 @@ export async function handleApi(req: Request): Promise<Response> {
 
 	if (path === "/api/stats/provider-windows") {
 		return Response.json(await getProviderWindowStats(range, url.searchParams.get("provider")));
+	}
+
+	if (path === "/api/stats/provider-weekly-value") {
+		return Response.json(await getProviderWeeklyValueStats());
 	}
 
 	if (path === "/api/stats/providers") {
