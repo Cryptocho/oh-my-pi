@@ -22,7 +22,6 @@ export type ModelRole =
 	| "default"
 	| "smol"
 	| "slow"
-	| "prediction"
 	| "vision"
 	| "plan"
 	| "commit"
@@ -35,13 +34,13 @@ export type ModelRole =
 	| "web"
 	| "speech"
 	| "dictation"
-	| "judge";
+	| "judge"
+	| "prediction";
 
 export const MODEL_ROLE_IDS: ModelRole[] = [
 	"default",
 	"smol",
 	"slow",
-	"prediction",
 	"vision",
 	"plan",
 	"commit",
@@ -55,6 +54,7 @@ export const MODEL_ROLE_IDS: ModelRole[] = [
 	"speech",
 	"dictation",
 	"judge",
+	"prediction",
 ];
 
 /** General-purpose chat roles used by generic fallback/eligibility paths; workload-specific roles stay out. */
@@ -72,7 +72,7 @@ export const CHAT_MODEL_ROLE_IDS: ModelRole[] = [
 	"widget",
 ];
 
-export const KIND_ROLE_IDS: ModelRole[] = ["image", "web", "speech", "dictation", "judge"];
+export const KIND_ROLE_IDS: ModelRole[] = ["image", "web", "speech", "dictation", "judge", "prediction"];
 
 /** Role lookup used for scoped model resolution. */
 export interface ModelRoleLookup {

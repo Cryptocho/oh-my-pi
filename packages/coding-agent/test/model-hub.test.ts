@@ -385,9 +385,9 @@ describe("ModelHub", () => {
 			expect(frame.slice(chatIndex + 1, kindIndex).some(line => line.includes("─"))).toBe(true);
 
 			press(hub, ALT_RIGHT);
-			expectText(screen(hub), ["DEFAULT"], ["IMAGE"]);
+			expectText(screen(hub), ["DEFAULT"], ["IMAGE", "PREDICTION"]);
 			press(hub, OPTION_RIGHT_MAC);
-			expectText(screen(hub), ["IMAGE"], ["DEFAULT"]);
+			expectText(screen(hub), ["IMAGE", "PREDICTION"], ["DEFAULT"]);
 		});
 
 		test.each([
