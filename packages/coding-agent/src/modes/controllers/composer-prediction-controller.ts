@@ -1,5 +1,5 @@
-import { type AgentMessage, isExcludedFromContext } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { type AgentMessage, isExcludedFromContext, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, Effort, Model } from "@oh-my-pi/pi-ai";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { MeterProvider } from "@opentelemetry/api";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -14,6 +14,13 @@ import {
 } from "../../session/composer-prediction";
 import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "../../session/model-usage-journal";
 import { isAdvisorCard } from "../../session/queued-messages";
+import { resolveRoleModelFull } from "../../session/role-models";
+import {
+	concreteThinkingLevel,
+	resolveThinkingLevelForModel,
+	shouldDisableReasoning,
+	toReasoningEffort,
+} from "../../thinking/levels";
 import { cfgComposerPredictionAlternatives, cfgComposerPredictionTimeoutMs, cfgComposerPredictions } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import {
@@ -48,6 +55,12 @@ interface PredictionSource {
 	leafId: string | null;
 	/** `provider/model` serving the request, for metrics. */
 	model: string;
+	/** Request model selected for this prediction, when one was resolved. */
+	requestModel?: Model;
+	/** Explicit role effort, which must not be lowered by `minimizeEffort`. */
+	reasoning?: Effort;
+	/** Explicit role reasoning disablement. */
+	disableReasoning?: boolean;
 }
 
 interface Prediction {
@@ -175,8 +188,36 @@ export class ComposerPredictionController {
 		// Any draft, even whitespace, keeps the ghost hidden (it shows only over a prefix of the
 		// prediction), and a compaction would rewrite the history the prediction reads: skip the
 		// billed request either way.
-		const model = session.model;
-		if (!model || session.isStreaming || session.isCompacting || this.#ctx.composer.text()) return;
+		const sessionModel = session.model;
+		if (!sessionModel || session.isStreaming || session.isCompacting || this.#ctx.composer.text()) return;
+		const roleConfigured = this.#ctx.settings.getModelRole("prediction") !== undefined;
+		let model = sessionModel;
+		let reasoning: Effort | undefined;
+		let disableReasoning: boolean | undefined;
+		if (roleConfigured) {
+			const resolved = resolveRoleModelFull(
+				this.#ctx.settings,
+				"prediction",
+				session.modelRegistry.getAvailable("chat"),
+				sessionModel,
+			);
+			// An explicitly configured but unavailable role is a skip, not permission
+			// to send the conversation to the main model under a different label.
+			if (!resolved.model) return;
+			model = resolved.model;
+			const requestedLevel = concreteThinkingLevel(resolved.thinkingLevel);
+			const selectedLevel = resolveThinkingLevelForModel(model, requestedLevel);
+			reasoning = toReasoningEffort(selectedLevel);
+			disableReasoning = shouldDisableReasoning(selectedLevel);
+			if (
+				resolved.explicitThinkingLevel &&
+				requestedLevel !== undefined &&
+				requestedLevel !== ThinkingLevel.Inherit &&
+				selectedLevel === undefined
+			) {
+				return;
+			}
+		}
 		const abort = new AbortController();
 		this.#abort = abort;
 		const source: PredictionSource = {
@@ -187,6 +228,9 @@ export class ComposerPredictionController {
 			sessionId: session.sessionManager.getSessionId(),
 			leafId: session.sessionManager.getLeafId(),
 			model: `${model.provider}/${model.id}`,
+			...(roleConfigured ? { requestModel: model } : {}),
+			reasoning,
+			disableReasoning,
 		};
 		void this.#run(source, abort, cfgComposerPredictionAlternatives.get(this.#ctx.settings));
 	}
@@ -265,8 +309,15 @@ export class ComposerPredictionController {
 		try {
 			const { replyText, assistantMessage } = await source.session.runEphemeralTurn({
 				promptText: renderComposerPredictionPrompt(alternatives),
-				maxTokens: composerPredictionCapFits(source.session) ? COMPOSER_PREDICTION_MAX_TOKENS : undefined,
-				minimizeEffort: true,
+				...(source.requestModel ? { model: source.requestModel } : {}),
+				...(source.reasoning !== undefined ? { reasoning: source.reasoning } : {}),
+				...(source.disableReasoning !== undefined ? { disableReasoning: source.disableReasoning } : {}),
+				maxTokens: source.requestModel
+					? undefined
+					: composerPredictionCapFits(source.session)
+						? COMPOSER_PREDICTION_MAX_TOKENS
+						: undefined,
+				...(!source.requestModel && source.reasoning === undefined ? { minimizeEffort: true } : {}),
 				signal: AbortSignal.any([abort.signal, deadline]),
 				onUsage: message => {
 					if (pendingUsage) this.#recordUsage(source, pendingUsage);

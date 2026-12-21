@@ -11,6 +11,7 @@ import type {
 	AssistantMessage,
 	AudioContent,
 	Context,
+	Effort,
 	ImageContent,
 	Message,
 	MessageAttribution,
@@ -746,6 +747,12 @@ export type DequeuedMessage = RestoredQueuedMessage & { queue: "steering" | "fol
 /** Options for the same ephemeral side turn used by /btw. */
 export interface EphemeralTurnOptions {
 	promptText: string;
+	/** Select the request model independently of the active session model and its reasoning defaults. */
+	model?: Model;
+	/** Explicit reasoning effort for this side turn; takes precedence over minimizeEffort. */
+	reasoning?: Effort;
+	/** Explicitly enable or disable reasoning for this side turn. */
+	disableReasoning?: boolean;
 	/** Images sent with `promptText`, normalized for the model like a prompt's attachments. */
 	promptImages?: ImageContent[];
 	/** Detached prior side-turn messages to prepend to this request. They are copied and never appended to the session history. */

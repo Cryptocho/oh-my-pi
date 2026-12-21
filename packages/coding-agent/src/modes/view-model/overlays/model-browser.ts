@@ -22,6 +22,7 @@ export type ModelRole =
 	| "default"
 	| "smol"
 	| "slow"
+	| "prediction"
 	| "vision"
 	| "plan"
 	| "commit"
@@ -40,6 +41,7 @@ export const MODEL_ROLE_IDS: ModelRole[] = [
 	"default",
 	"smol",
 	"slow",
+	"prediction",
 	"vision",
 	"plan",
 	"commit",
@@ -55,6 +57,7 @@ export const MODEL_ROLE_IDS: ModelRole[] = [
 	"judge",
 ];
 
+/** General-purpose chat roles used by generic fallback/eligibility paths; workload-specific roles stay out. */
 export const CHAT_MODEL_ROLE_IDS: ModelRole[] = [
 	"default",
 	"smol",

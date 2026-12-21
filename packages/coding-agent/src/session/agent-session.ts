@@ -16959,9 +16959,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Run a single ephemeral side-channel turn against this session's current
-	 * model + system prompt + history. The main turn's tool catalog is sent
-	 * to preserve the prompt cache unless `tools: false` is requested. The
+	 * Run a single ephemeral side-channel turn against this session's model or
+	 * an explicitly selected request model, with this system prompt + history.
+	 * The main turn's tool catalog is sent to preserve the prompt cache unless `tools: false` is requested. The
 	 * model is reminded not to call tools and any tool calls are discarded. The side request
 	 * does not block on, or interfere with, any in-flight main turn. The
 	 * session's history is NOT modified by this call (a snapcompact archive's
@@ -16978,19 +16978,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
 		using _writer = this.#independentMoveWriter.enter();
-		const model = this.model;
-		if (!model) {
+		const sessionModel = this.model;
+		if (!sessionModel) {
 			throw new Error("No active model on session");
 		}
+		const model = args.model ?? sessionModel;
 		const modelDescription = `${model.provider}/${model.id} (${model.api})`;
 		const sessionGeneration = this.#sessionGeneration;
 		const assertEphemeralTurnReady = () => {
 			args.signal?.throwIfAborted();
-			// The side request must use the exact model snapshot captured above.
-			// `modelsAreEqual` intentionally compares only provider/id, while a
-			// replacement with that same identity can still change routing and wire
-			// behavior (baseUrl, requestModelId, compatibility settings, etc.).
-			if (this.model !== model) throw new Error("Active model changed during ephemeral turn; retry.");
+			// Keep the active session model at its captured object. `modelsAreEqual`
+			// compares only provider/id, while a replacement with that same identity
+			// can still change routing and wire behavior (baseUrl, requestModelId,
+			// compatibility settings, etc.). An explicit side-request model never
+			// switches the active session.
+			if (this.model !== sessionModel) throw new Error("Active model changed during ephemeral turn; retry.");
 			if (this.#sessionGeneration !== sessionGeneration) {
 				throw new Error("Active session changed during ephemeral turn; retry.");
 			}
@@ -17004,6 +17006,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const cappedBudgetThinking =
 			args.maxTokens !== undefined &&
 			(model.thinking?.mode === "budget" || model.thinking?.mode === "anthropic-budget-effort");
+		const independentReasoning =
+			args.model !== undefined || args.reasoning !== undefined || args.disableReasoning !== undefined;
+		const requestReasoning = args.reasoning ?? (args.model ? model.thinking?.defaultLevel : undefined);
+		const requestDisableReasoning =
+			cappedBudgetThinking ||
+			(args.disableReasoning ?? (!independentReasoning && this.agent.state.disableReasoning));
 		const maxTokensRejection = args.maxTokens !== undefined ? ephemeralMaxTokensRejection(model) : undefined;
 		if (maxTokensRejection) {
 			throw new Error(
@@ -17061,18 +17069,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: `${cacheSessionId}:side:${Snowflake.next()}`;
 		// Serialized BTW follow-ups reuse a topic-specific lineage; standalone side
 		// requests retain their unique request lineage.
-		const { context: sideContext, options } = this.prepareConversationRequest(
+		const preparedRequest = this.prepareConversationRequest(
 			model,
 			builtContext,
 			this.sideRequestOptions(model, sideSessionId, {
-				minimizeEffort: args.minimizeEffort,
+				...(independentReasoning
+					? { reasoning: requestReasoning, minimizeEffort: false }
+					: { minimizeEffort: args.minimizeEffort }),
 				// Budget-thinking transports can raise explicit caps to make room for their
 				// default thinking budget. A side turn's cap is a hard resource boundary.
-				disableReasoning: this.agent.state.disableReasoning || cappedBudgetThinking,
+				disableReasoning: requestDisableReasoning,
 				maxTokens: args.maxTokens,
 				signal: args.signal ? AbortSignal.any([args.signal, streamAbort.signal]) : streamAbort.signal,
 			}),
 		);
+		const sideContext = preparedRequest.context;
+		const options = !independentReasoning
+			? preparedRequest.options
+			: {
+					...preparedRequest.options,
+					reasoning: requestReasoning,
+					minimizeEffort: false,
+					disableReasoning: requestDisableReasoning,
+					forceReasoningOff: false,
+				};
 		const toolHistory = sideContext.messages.some(
 			message =>
 				message.role === "toolResult" ||
