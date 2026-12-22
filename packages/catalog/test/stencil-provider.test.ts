@@ -124,10 +124,19 @@ describe("Stencil Cloud model discovery", () => {
 			api: "openai-completions",
 			baseUrl: `${origin}/v1`,
 		});
-		expect(byId.get("anthropic/claude-opus-5-5")).toMatchObject({ api: "anthropic-messages", baseUrl: origin });
+		expect(options.staticModels?.find(model => model.id === "anthropic/claude-opus-5-5")).toMatchObject({
+			api: "anthropic-messages",
+			baseUrl: origin,
+		});
+		expect(byId.has("anthropic/claude-opus-5-5")).toBe(false);
 		expect(byId.get("openai/gpt-6.2-sol")).toMatchObject({ api: "openai-responses", baseUrl: `${origin}/v1` });
 		expect(byId.get("openai/gpt-6.3-astra")?.input).toEqual(["text", "image", "audio"]);
 		expect(byId.get("jev-latest")).toMatchObject({ api: "stencil-systemone", kind: "judge", baseUrl: origin });
+		expect(byId.get("xai/grok-imagine-image-2.0")).toMatchObject({
+			api: "openai-images",
+			kind: "image",
+			baseUrl: `${origin}/v1`,
+		});
 	});
 
 	test("the live pool overrides bundled prices in both directions, independently of list price", async () => {
@@ -147,6 +156,23 @@ describe("Stencil Cloud model discovery", () => {
 		expect(getModelPricingStatus(byId.get(flash)!)).toBe("free");
 		expect(getModelPricingStatus(byId.get(glimmer)!)).toBe("included");
 		expect(byId.get("jev-latest")?.kind).toBe("judge");
+	});
+
+	test("the unlisted image models survive a roster without pass models, and System One does not", async () => {
+		const options = stencilModelManagerOptions({
+			fetch: async () => Response.json({ data: [{ id: "meta/muse-glimmer-1.5", capabilities, poolTier: "free" }] }),
+		});
+		const { models } = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online");
+		expect(models.map(model => [model.id, model.kind ?? "chat", model.baseUrl]).sort()).toEqual([
+			["meta/muse-glimmer-1.5", "chat", "https://cloud.stencil.so/v1"],
+			["xai/grok-imagine-image", "image", "https://cloud.stencil.so/v1"],
+			["xai/grok-imagine-image-2.0", "image", "https://cloud.stencil.so/v1"],
+		]);
+	});
+
+	test("an empty roster is not passed off as a complete one by the image models", async () => {
+		const options = stencilModelManagerOptions({ fetch: async () => Response.json({ data: [] }) });
+		expect(await options.fetchDynamicModels?.()).toEqual([]);
 	});
 
 	test("a fresh roster replaces every speed on the previous row, including when none remain", async () => {
@@ -181,17 +207,19 @@ describe("Stencil Cloud model discovery", () => {
 		const compaction = (models: { id: string; remoteCompaction?: unknown }[]) =>
 			Object.fromEntries(models.filter(model => ids.includes(model.id)).map(m => [m.id, m.remoteCompaction]));
 
+		const claude = async () =>
+			(await options.fetchDynamicModels?.())?.find(model => model.id === "anthropic/claude-sonnet-5-5");
+		expect((await claude())?.remoteCompaction).toEqual({ api: "anthropic-messages", enabled: true });
 		const listed = await resolve();
 		expect(compaction(listed.models)).toEqual({
-			"anthropic/claude-sonnet-5-5": { api: "anthropic-messages", enabled: true },
 			"openai/gpt-6.3-astra": { enabled: true, v2StreamingEnabled: true },
 			// Chat Completions has no native compaction wire.
 			"google/gemini-4-neon": { enabled: false },
 		});
 		capabilities = ["streaming"];
+		expect((await claude())?.remoteCompaction).toEqual({ enabled: false });
 		const dropped = await resolve(listed.models);
 		expect(compaction(dropped.models)).toEqual({
-			"anthropic/claude-sonnet-5-5": { enabled: false },
 			"openai/gpt-6.3-astra": { enabled: false },
 			"google/gemini-4-neon": { enabled: false },
 		});
@@ -205,17 +233,28 @@ describe("Stencil Cloud model discovery", () => {
 			return Response.json(roster);
 		};
 		const options = stencilModelManagerOptions({ apiKey: "sk-omp-test", fetch });
-		const { models } = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online");
+		const advertised = await options.fetchDynamicModels?.();
+		const { models } = await resolveProviderModels(
+			{ ...options, cacheDbPath: ":memory:", fetchDynamicModels: async () => advertised ?? null },
+			"online",
+		);
 
 		expect(requests).toEqual([{ url: "https://cloud.example.test/v1/models", authorization: "Bearer sk-omp-test" }]);
 		const byId = new Map(models.map(model => [model.id, model]));
-		expect([...byId.keys()].filter(id => !id.startsWith("jev-")).sort()).toEqual([
-			"anthropic/claude-sonnet-5-5",
+		const chat = models.filter(model => model.kind !== "judge").map(model => model.id);
+		expect(chat.sort()).toEqual([
 			"deepseek/deepseek-v4.1-flash",
 			"google/gemini-4-neon",
 			"openai/gpt-6.3-astra",
+			"xai/grok-imagine-image",
+			"xai/grok-imagine-image-2.0",
 		]);
-		expect(byId.get("anthropic/claude-sonnet-5-5")).toMatchObject({
+		expect(byId.get("xai/grok-imagine-image-2.0")).toMatchObject({
+			api: "openai-images",
+			kind: "image",
+			baseUrl: "https://cloud.example.test/v1",
+		});
+		expect(advertised?.find(model => model.id === "anthropic/claude-sonnet-5-5")).toMatchObject({
 			api: "anthropic-messages",
 			baseUrl: "https://cloud.example.test",
 			cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },

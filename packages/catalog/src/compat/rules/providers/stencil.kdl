@@ -39,9 +39,10 @@ provider "stencil" {
 	inline-image-byte-budget 58720256
 	request-body-byte-limit 67108864
 
-	// Public fallback for cold starts; costs mirror Cloud's primary-route list
-	// prices. Live /v1/models replaces the chat roster.
-	seed api="openai-responses" base-url="https://cloud.stencil.so/v1" {
+	// Runtime fallback for cold starts and models omitted from Cloud's roster.
+	// These rows are not copied into the bundled catalog; the manager adds them
+	// for offline use and when a successful roster needs the unlisted models.
+	seed api="openai-responses" base-url="https://cloud.stencil.so/v1" bundle="never" {
 		model "google/gemini-4-neon" name="Gemini 4 Neon" api="openai-completions" {
 			reasoning #true
 			input "text" "image"
@@ -177,6 +178,28 @@ provider "stencil" {
 			limits context=32000 max-tokens=28800
 			supports-tools #false
 		}
+		// `/v1/images/*` entries are hidden from the roster. Cloud bills them per
+		// image by quality and resolution, which ModelCost cannot represent.
+		model "xai/grok-imagine-image-2.0" name="Grok Imagine Image 2.0" api="openai-images" {
+			reasoning #false
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "xai/grok-imagine-image" name="Grok Imagine Image" api="openai-images" {
+			reasoning #false
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+	}
+
+	// Cloud forwards only function tools on Responses, so the hosted
+	// `image_generation` grant returns no image here.
+	models "openai/*" {
+		hosted-image #false
 	}
 
 	// SGLang serves Glimmer on Chat Completions. The template accepts exactly
@@ -210,5 +233,9 @@ provider "stencil" {
 			min-side 280
 			max-side 1568
 		}
+	}
+
+	models "xai/grok-imagine-image-2.0" "xai/grok-imagine-image" {
+		kind "image"
 	}
 }

@@ -13,6 +13,7 @@ test("the live visualizer shows ASCII key names for mute and end", () => {
 			onStop: () => {},
 			onToggleMute: () => {},
 			onPickDevice: () => {},
+			onPickModel: () => {},
 		});
 	const rows = paintAppRows(view, env, 100);
 	expect(rows.find(row => row.includes("mute"))).toContain("Space mute · Esc end");
@@ -28,6 +29,7 @@ test("native device icons open the corresponding picker and track the selected d
 			onStop: () => {},
 			onToggleMute: () => {},
 			onPickDevice: kind => void picked.push(kind),
+			onPickModel: () => {},
 		}),
 	);
 	for (const { key, icon, aria } of [
@@ -46,6 +48,27 @@ test("native device icons open the corresponding picker and track the selected d
 	expect(ui.node("button", "speaker").p.title).toContain("Headphones");
 });
 
+test("the voice model button opens its picker", async () => {
+	await using ui = await nativeShell();
+	const model = createLiveCallModel();
+	model.setVoiceModel("Grok Voice 3.0");
+	let picked = false;
+	ui.shell.dock.slot("ask").set(() =>
+		LiveVisualizer({
+			model,
+			onStop: () => {},
+			onToggleMute: () => {},
+			onPickDevice: () => {},
+			onPickModel: () => {
+				picked = true;
+			},
+		}),
+	);
+	expect(ui.node("button", "model").p.text).toBe("Grok Voice 3.0");
+	ui.click("button", "model");
+	expect(picked).toBe(true);
+});
+
 const TRANSCRIPT = "hello   world\nthis is a long transcript 日本語 ".repeat(5);
 
 appSuite({
@@ -55,7 +78,14 @@ appSuite({
 		const noop = () => {};
 		return {
 			view: () =>
-				LiveVisualizer({ model, onStop: noop, onToggleMute: noop, onPickDevice: noop, stopKeys: ["ctrl+l"] }),
+				LiveVisualizer({
+					model,
+					onStop: noop,
+					onToggleMute: noop,
+					onPickDevice: noop,
+					onPickModel: noop,
+					stopKeys: ["ctrl+l"],
+				}),
 			steps: {
 				"phase listening": () => model.setPhase("listening"),
 				"input level 0.4": () => model.setInputLevel(0.4),

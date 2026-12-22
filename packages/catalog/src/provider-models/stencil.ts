@@ -1,5 +1,5 @@
 import { apiRouteFor } from "../compat/behavior";
-import { providerBaseUrl, seedModels } from "../compat/providers";
+import { seedModels } from "../compat/providers";
 import { fetchOpenAICompatibleModels, type OpenAICompatibleModelRecord } from "../discovery/openai-compatible";
 import type { ModelManagerOptions } from "../model-manager";
 import { getBundledModels } from "../models";
@@ -15,6 +15,17 @@ function bundledAtOrigin(model: Model, origin: string): ModelSpec {
 	const spec = toModelSpec(model);
 	spec.baseUrl = stencilModelBaseUrl(model.api, origin);
 	return spec;
+}
+
+/** Bundled Stencil rows plus runtime-only seed rows, all on the configured Cloud origin. */
+function stencilStaticModels(origin: string): ModelSpec<Api>[] {
+	const models = new Map(
+		getBundledModels(STENCIL_PROVIDER).map(model => [model.id, bundledAtOrigin(model, origin)] as const),
+	);
+	for (const seed of seedModels(STENCIL_PROVIDER)) {
+		if (!models.has(seed.id)) models.set(seed.id, { ...seed, baseUrl: stencilModelBaseUrl(seed.api, origin) });
+	}
+	return [...models.values()];
 }
 
 function isPriceLeg(value: unknown): value is number {
@@ -99,14 +110,12 @@ export function mapStencilModel(
 	};
 }
 
-/** Stencil Cloud: the `/v1/models` roster plus `/v1/systemone` judges for pass accounts. */
+/** Stencil Cloud: the `/v1/models` roster, unlisted image models, and `/v1/systemone` judges for pass accounts. */
 export function stencilModelManagerOptions(config?: ModelManagerConfig): ModelManagerOptions<Api> {
 	const origin = normalizeStencilCloudOrigin(config?.baseUrl);
 	return {
 		providerId: STENCIL_PROVIDER,
-		...(origin !== providerBaseUrl(STENCIL_PROVIDER) && {
-			staticModels: getBundledModels(STENCIL_PROVIDER).map(model => bundledAtOrigin(model, origin)),
-		}),
+		staticModels: stencilStaticModels(origin),
 		cacheProviderId: resolveModelCacheProviderId(STENCIL_PROVIDER, { baseUrl: origin, apiKey: config?.apiKey }),
 		dynamicModelsAuthoritative: true,
 		dynamicInputAuthoritative: true,
@@ -120,10 +129,14 @@ export function stencilModelManagerOptions(config?: ModelManagerConfig): ModelMa
 				fetch: config?.fetch,
 				mapModel: (entry, defaults) => mapStencilModel(entry, defaults, origin),
 			});
-			// System One isn't listed by chat discovery and requires a pass.
-			if (!discovered?.some(model => model.pricingStatus === "included")) return discovered;
+			// An empty roster stays empty, so the manager retries it soon instead of caching it as complete.
+			if (!discovered?.length) return discovered;
+			// Chat discovery lists neither System One nor image models; Cloud decides access per image request.
+			const hasPass = discovered.some(model => model.pricingStatus === "included");
 			for (const seed of seedModels(STENCIL_PROVIDER)) {
-				if (seed.api === "stencil-systemone") discovered.push({ ...seed, baseUrl: origin });
+				if (seed.api === "openai-images" || (hasPass && seed.api === "stencil-systemone")) {
+					discovered.push({ ...seed, baseUrl: stencilModelBaseUrl(seed.api, origin) });
+				}
 			}
 			return discovered;
 		},
