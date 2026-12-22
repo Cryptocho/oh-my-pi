@@ -280,9 +280,11 @@ pub fn locate_element_click<B: Backend + ?Sized>(
 	// Desktop refs and parent traversal can leave the snapshot's original
 	// window; only the live element can establish ownership.
 	let ax = backend.ax().ok_or_else(DesktopError::ax_unsupported)?;
-	let target = Target::Window(ax.window_id(element, &windows)?);
+	let id = ax.window_id(element, &windows)?;
+	let window = windows.iter().find(|window| window.id == id);
+	let target = Target::Window(id);
 	let event = click.at(x, y);
-	super::cursor::announce_element_click(&event);
+	super::cursor::announce_element_click(&event, window);
 	Ok((target, event))
 }
 

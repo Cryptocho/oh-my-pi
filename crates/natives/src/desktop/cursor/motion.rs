@@ -338,7 +338,7 @@ impl Motion {
 		at
 	}
 
-	const fn held(&self) -> bool {
+	pub(super) const fn held(&self) -> bool {
 		self.press.down && self.press.release_at.is_none()
 	}
 
