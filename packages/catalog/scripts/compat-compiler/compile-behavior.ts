@@ -4,7 +4,7 @@
  * Ports the o2 runtime-behavior grammar (openai-responses-heuristic,
  * model-operations, cursor-effort, cursor-model-parameter, quota-tiers,
  * hosted-default) and adds the pi-only nodes: api-routes, model-limits,
- * exclude-discovery-modes, exclude-models, plan-requirement, pricing-peer,
+ * exclude-discovery-modes, exclude-models, exclude-model-classes, plan-requirement, pricing-peer,
  * retry-reset-timezone, spotlight-models, and role-defaults.
  * Every node kind is optional; per-node shapes are strict.
  */
@@ -326,6 +326,7 @@ export function compileBehavior(source: { file: string; text: string } | undefin
 		modelLimits: [],
 		excludeDiscoveryModes: [],
 		excludeModels: [],
+		excludeModelClasses: [],
 		retiredProviders: [],
 		referenceIsolatedProviders: [],
 		planRequirements: [],
@@ -420,6 +421,20 @@ export function compileBehavior(source: { file: string; text: string } | undefin
 			case "exclude-models":
 				behavior.excludeModels.push(parseExcludeModels(node));
 				break;
+			case "exclude-model-classes": {
+				ensureLeaf(node, []);
+				const classes = positionalStrings(node);
+				if (
+					classes.length === 0 ||
+					classes.some(value => !value) ||
+					new Set(classes).size !== classes.length ||
+					classes.some(value => behavior.excludeModelClasses.includes(value))
+				) {
+					malformed(node);
+				}
+				behavior.excludeModelClasses.push(...classes);
+				break;
+			}
 			case "plan-requirement":
 				behavior.planRequirements.push(parsePlanRequirement(node));
 				break;

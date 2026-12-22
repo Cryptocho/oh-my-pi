@@ -1,6 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import { logger, VERSION } from "@oh-my-pi/pi-utils";
 import { buildModel } from "./build";
+import { isExcludedModel } from "./compat/behavior";
 import { collapseBuiltVariants } from "./compat/collapse";
 import { isRosterManagedModel } from "./compat/providers";
 import { applyCatalogMetrics, CatalogMetricsIndex } from "./identity/metrics";
@@ -351,7 +352,9 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	) {
 		const source: ModelResolutionSource = restoredCache.models.length > 0 ? "cache" : "bundled";
 		return {
-			models: collapseBuiltVariants(restoredCache.models),
+			models: collapseBuiltVariants(
+				restoredCache.models.filter(model => !isExcludedModel(model.provider, model.id)),
+			),
 			stale: false,
 			source,
 			...(source === "cache" ? { updatedAt: cache.updatedAt } : {}),
@@ -446,7 +449,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			: !dynamicFetchSucceeded && isAuthoritativeDynamicCache && usableCachedModels.length > 0
 				? retainModelIds(mergedModels, usableCachedModels)
 				: mergedModels,
-	);
+	).filter(model => !isExcludedModel(model.provider, model.id));
 	const resolutionAuthoritative = !hasRemoteFetcher || remoteResolutionComplete || shouldUseFreshCacheAsAuthoritative;
 	const remoteUpdatedAt = anyRemoteFetchSucceeded ? now() : undefined;
 	if (shouldFetchFromNetwork) {
@@ -512,7 +515,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				isAuthoritativeDynamicCache && latestUsableCacheModels.length > 0
 					? retainModelIds(mergedFallbackModels, latestUsableCacheModels)
 					: mergedFallbackModels,
-			);
+			).filter(model => !isExcludedModel(model.provider, model.id));
 			if (
 				latestRestoredCache.unresolvedModelIds.size === 0 &&
 				(fallbackSnapshotModels.length > 0 || latestCache !== null || cache !== null)

@@ -4,7 +4,7 @@
 // https://api.commandcode.ai/provider/v1/models?view=client
 // Reviewed catalogVersion 846b2b170b58378cdf0e7f82e310cd512aa7cbad1b8791b2e704665411109678.
 provider "commandcode" {
-	default-model "claude-sonnet-5"
+	default-model "gpt-5.6-luna"
 	env "COMMAND_CODE_API_KEY" "COMMANDCODE_API_KEY"
 	allow-unauthenticated #true
 	dynamic-models-authoritative #true

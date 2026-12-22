@@ -131,7 +131,7 @@ const literalIds =
 		ids.includes(provider === undefined ? id : `${provider}/${id}`);
 
 describe("pickDefaultAvailableModel", () => {
-	const anthropicDefault = opus("anthropic", DEFAULT_MODEL_PER_PROVIDER.anthropic);
+	const claude = opus("anthropic", "claude-opus-5-5");
 
 	test("does not auto-select Apple Foundation Models but retains explicit selection", () => {
 		const apple = mk("apple", "on-device", {
@@ -139,14 +139,14 @@ describe("pickDefaultAvailableModel", () => {
 			baseUrl: "local://apple-foundation-models",
 		});
 		expect(pickDefaultAvailableModel([apple])).toBeUndefined();
-		expect(pickDefaultAvailableModel([apple, anthropicDefault])).toBe(anthropicDefault);
-		expect(pickDefaultAvailableModel([apple, anthropicDefault], () => true)).toBe(anthropicDefault);
+		expect(pickDefaultAvailableModel([apple, claude])).toBeUndefined();
+		expect(pickDefaultAvailableModel([apple, claude], () => true)).toBeUndefined();
 		expect(parseModelPattern("apple/on-device", [apple]).model).toBe(apple);
 	});
 
-	test("prefers Codex OAuth for the shared GPT default but keeps earlier provider defaults ahead", () => {
+	test("prefers Codex OAuth for the shared GPT default and never falls back to Claude", () => {
 		expect(route(pickDefaultAvailableModel(gpt55Models))).toBe("openai-codex/gpt-5.5");
-		expect(pickDefaultAvailableModel([anthropicDefault, ...gpt55Models])).toBe(anthropicDefault);
+		expect(route(pickDefaultAvailableModel([claude, ...gpt55Models]))).toBe("openai-codex/gpt-5.5");
 	});
 
 	test("uses the Zhipu Coding Plan login-validated model before newer z.ai defaults", () => {
@@ -164,23 +164,23 @@ describe("pickDefaultAvailableModel", () => {
 	});
 
 	test("prefers a concretely-authed provider over a sentinel-only ambient provider (issue #9967)", () => {
-		// A stray ~/.aws profile makes Bedrock ambiently available ahead of a real Anthropic login.
-		const models = [bedrock(), anthropicDefault];
+		// A stray ~/.aws profile makes Bedrock ambiently available; Anthropic is never auto-selectable.
+		const models = [bedrock(), claude];
 		expect(pickDefaultAvailableModel(models)?.provider).toBe("amazon-bedrock");
-		expect(pickDefaultAvailableModel(models, provider => provider === "anthropic")).toBe(anthropicDefault);
+		expect(pickDefaultAvailableModel(models, provider => provider === "anthropic")?.provider).toBe("amazon-bedrock");
 		// The sentinel-only provider still wins when it is the only option.
 		expect(pickDefaultAvailableModel([bedrock()], () => false)?.provider).toBe("amazon-bedrock");
 	});
 
 	test("checks concrete auth once per provider", () => {
 		const checked: string[] = [];
-		const models = [bedrock(), bedrock({ id: "us.anthropic.claude-sonnet-4-6" }), anthropicDefault];
+		const models = [bedrock(), bedrock({ id: "us.anthropic.claude-sonnet-4-6" }), claude];
 		const picked = pickDefaultAvailableModel(models, provider => {
 			checked.push(provider);
 			return provider === "anthropic";
 		});
-		expect(picked).toBe(anthropicDefault);
-		expect(checked).toEqual(["amazon-bedrock", "anthropic"]);
+		expect(picked?.provider).toBe("amazon-bedrock");
+		expect(checked).toEqual(["amazon-bedrock"]);
 	});
 });
 
@@ -260,12 +260,12 @@ describe("parseModelPattern", () => {
 		const openRouterGemini = mk("openrouter", "google/gemini-openrouter-only");
 
 		test.each<[string, Model<Api>[], string | undefined]>([
-			// Bundled anthropic carries the id but is absent (disabled, no creds): fail closed, case-insensitively.
-			["anthropic/claude-opus-5", [openRouterOpus5], undefined],
-			["Anthropic/Claude-Opus-5", [openRouterOpus5], undefined],
+			// A raw model pool is caller-authoritative; an OpenRouter row can be selected by its full alias.
+			["anthropic/claude-opus-5", [openRouterOpus5], "openrouter/anthropic/claude-opus-5"],
+			["Anthropic/Claude-Opus-5", [openRouterOpus5], "openrouter/anthropic/claude-opus-5"],
 			["anthropic/claude-opus-5", [anthropicOpus5, openRouterOpus5], "anthropic/claude-opus-5"],
 			["openrouter/anthropic/claude-opus-5", [openRouterOpus5], "openrouter/anthropic/claude-opus-5"],
-			["anthropic/claude-fable-5.1", [openRouterFable], undefined],
+			["anthropic/claude-fable-5.1", [openRouterFable], "openrouter/anthropic/claude-fable-5.1"],
 			[
 				"openrouter/anthropic/claude-fable-5-1",
 				[anthropicFable, openRouterFable],
@@ -289,9 +289,9 @@ describe("parseModelPattern", () => {
 			expect(result.thinkingLevel).toBe(Effort.High);
 		});
 
-		test("resolveModelFromString and resolveCliModel apply the same lock", () => {
-			expect(resolveModelFromString("anthropic/claude-opus-5", [openRouterOpus5])).toBeUndefined();
-			const locked = cli("anthropic/claude-opus-5", { modelRegistry: registryOf([openRouterOpus5], []) });
+		test("CLI selection cannot resolve a raw provider alias absent from its registry", () => {
+			expect(resolveModelFromString("anthropic/claude-opus-5", [openRouterOpus5])).toBe(openRouterOpus5);
+			const locked = cli("anthropic/claude-opus-5", { modelRegistry: registryOf([], []) });
 			expect(locked.model).toBeUndefined();
 			expect(locked.error).toBeTruthy();
 			const proxied = cli("anthropic/claude-opus-5", { modelRegistry: registryOf([proxyOpus5]) });
@@ -554,19 +554,15 @@ describe("resolveAgentModelPatterns", () => {
 		expect(patterns("@tiny", { smol: "@tiny:high" })).toEqual(smolChain.map(pattern => `${pattern}:high`));
 	});
 
-	test("slow priority falls forward to Opus 4.8 before older Opus aliases", () => {
+	test("slow priority never falls back to Anthropic models", () => {
 		const settings = Settings.isolated();
 		const patterns = resolveAgentModelPatterns({ agentModel: "@slow", settings });
-		for (const [provider, older, newer] of [
-			["github-copilot", "claude-opus-4.7", "claude-opus-4.8"],
-			["anthropic", "claude-opus-4-7", "claude-opus-4-8"],
+		for (const [provider, id] of [
+			["github-copilot", "claude-opus-4.8"],
+			["anthropic", "claude-opus-4-8"],
 		]) {
-			const resolved = resolveModelOverride(
-				patterns,
-				lookup([opus(provider, older), opus(provider, newer)]),
-				settings,
-			);
-			expect(route(resolved.model)).toBe(`${provider}/${newer}`);
+			const resolved = resolveModelOverride(patterns, lookup([opus(provider, id)]), settings);
+			expect(resolved.model).toBeUndefined();
 		}
 	});
 });

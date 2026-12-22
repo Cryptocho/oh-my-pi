@@ -7,6 +7,7 @@
  */
 import { globMatch } from "./cascade";
 import rules from "./rules.json";
+import { classifyModel } from "./taxonomy";
 import type { CompiledMatchList } from "./types";
 
 const behavior = rules.behavior;
@@ -142,6 +143,7 @@ export function modelLimitsFor(provider: string, model: string): { context?: num
 
 /** Whether a provider roster entry is a declared non-chat/unsupported SKU. */
 export function isExcludedModel(provider: string, model: string): boolean {
+	if (behavior.excludeModelClasses.includes(classifyModel(provider, model, { lenient: true }).class)) return true;
 	const lower = model.toLowerCase();
 	return behavior.excludeModels.some(rule => rule.provider === provider && matchesList(rule.match, lower, lower));
 }

@@ -29,7 +29,6 @@ function duoModel(alias: string) {
 
 /** Duo alias, the transport the catalog routes it to, and the API that transport speaks. */
 type Route = readonly [string, "streamAnthropic" | "streamOpenAICompletions" | "streamOpenAIResponses", Api];
-const ANTHROPIC: Route = ["duo-chat-sonnet-4-5", "streamAnthropic", "anthropic-messages"];
 const COMPLETIONS: Route = ["duo-chat-gpt-5-1", "streamOpenAICompletions", "openai-completions"];
 const RESPONSES: Route = ["duo-chat-gpt-5-codex", "streamOpenAIResponses", "openai-responses"];
 
@@ -60,20 +59,16 @@ async function dispatch([alias, transport, api]: Route, options: SimpleStreamOpt
 }
 
 describe("GitLab Duo catalog mapping", () => {
-	it("builds the complete alias roster from canonical metadata and KDL routes", () => {
+	it("builds only non-Claude aliases from canonical metadata and KDL routes", () => {
 		const expectedUpstreamIds: Readonly<Record<string, string>> = {
-			"duo-chat-opus-4-6": "claude-opus-4-6",
-			"duo-chat-sonnet-4-6": "claude-sonnet-4-6",
-			"duo-chat-opus-4-5": "claude-opus-4-5-20251101",
-			"duo-chat-sonnet-4-5": "claude-sonnet-4-5-20250929",
-			"duo-chat-haiku-4-5": "claude-haiku-4-5-20251001",
 			"duo-chat-gpt-5-1": "gpt-5.1-2025-11-13",
 			"duo-chat-gpt-5-2": "gpt-5.2-2025-12-11",
 			"duo-chat-gpt-5-mini": "gpt-5-mini-2025-08-07",
 			"duo-chat-gpt-5-codex": "gpt-5-codex",
 			"duo-chat-gpt-5-2-codex": "gpt-5.2-codex",
 		};
-		expect(getGitLabDuoModels()).toHaveLength(10);
+		expect(getGitLabDuoModels()).toHaveLength(5);
+		expect(resolveGitLabDuoModelIdentity("duo-chat-sonnet-4-5")).toBeUndefined();
 
 		for (const alias in expectedUpstreamIds) {
 			const model = duoModel(alias);
@@ -94,25 +89,6 @@ describe("GitLab Duo catalog mapping", () => {
 });
 
 describe("GitLab Duo reasoning-off dispatch", () => {
-	it("honors disableReasoning for capped Anthropic-routed requests", async () => {
-		// Budget-mode thinking is the case that raises `max_tokens` from a
-		// thinking budget, so the cap assertion has to run on this route.
-		let payload: unknown;
-		const controller = new AbortController();
-		await dispatch(ANTHROPIC, {
-			maxTokens: 32,
-			reasoning: Effort.Medium,
-			disableReasoning: true,
-			signal: controller.signal,
-			onPayload: captured => {
-				payload = captured;
-				controller.abort();
-				return undefined;
-			},
-		});
-		expect(payload).toMatchObject({ max_tokens: 32, thinking: { type: "disabled" } });
-	});
-
 	it.each([
 		[COMPLETIONS, { disableReasoning: true }, { disableReasoning: true }],
 		// forceReasoningOff has no completions-native field; the wrapper folds it.

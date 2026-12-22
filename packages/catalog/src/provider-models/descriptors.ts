@@ -9,6 +9,7 @@
  * coding-agent runtime) still have a KDL entry but no runtime discovery here.
  */
 import { providerEntries } from "../compat/providers";
+import { isExcludedModel } from "../compat/behavior";
 import type { Api } from "../types";
 import type { ModelManagerOptions } from "../model-manager";
 import { amazonBedrockModelManagerOptions } from "./amazon-bedrock";
@@ -21,7 +22,6 @@ import {
 	aimlApiModelManagerOptions,
 	alibabaCodingPlanModelManagerOptions,
 	alibabaTokenPlanModelManagerOptions,
-	anthropicModelManagerOptions,
 	basetenModelManagerOptions,
 	bedrockMantleModelManagerOptions,
 	arkaneCloudModelManagerOptions,
@@ -120,7 +120,6 @@ const MODEL_MANAGER_FACTORIES: Readonly<Partial<Record<string, ModelManagerFacto
 	"bedrock-mantle": config => bedrockMantleModelManagerOptions(config),
 	arkanecloud: config => arkaneCloudModelManagerOptions(config),
 	bifrost: config => bifrostModelManagerOptions(config),
-	anthropic: config => anthropicModelManagerOptions(config),
 	cerebras: config => cerebrasModelManagerOptions(config),
 	"charm-hyper": config => charmHyperModelManagerOptions(config),
 	cheaperinference: config => cheaperInferenceModelManagerOptions(config),
@@ -234,5 +233,7 @@ export const PROVIDER_DESCRIPTORS: readonly ProviderDescriptor[] = Object.values
 
 /** Default model IDs for all known providers, from their KDL entries. */
 export const DEFAULT_MODEL_PER_PROVIDER: Readonly<Record<string, string>> = Object.fromEntries(
-	Object.values(providerEntries()).map(entry => [entry.id, entry.defaultModel] as const),
+	Object.values(providerEntries())
+		.filter(entry => !isExcludedModel(entry.id, entry.defaultModel))
+		.map(entry => [entry.id, entry.defaultModel] as const),
 );

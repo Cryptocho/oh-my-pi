@@ -203,18 +203,15 @@ describe("simple request stopSequences and frequencyPenalty projection", () => {
 		},
 	);
 
-	it("projects stop and frequency penalty through the GitLab Duo simple dispatcher", async () => {
+	it("projects stop and frequency penalty through the GitLab Duo OpenAI-compatible dispatcher", async () => {
 		const duoModels = getGitLabDuoModels();
-		const anthropic = duoModels.find(candidate => candidate.id === "duo-chat-sonnet-4-5");
 		const completionsBase = duoModels.find(candidate => candidate.id === "duo-chat-gpt-5-1");
-		if (!anthropic || !completionsBase) throw new Error("missing GitLab Duo fixture models");
+		if (!completionsBase) throw new Error("missing GitLab Duo fixture model");
 		const completions = buildModel({
 			...completionsBase,
 			compat: { supportsSamplingParams: true },
 		} as ModelSpec<"openai-completions">);
 		const stopSequences = ["HALT"];
-		const messages = await projected(anthropic, anthropicChunks("ok"), { stopSequences }, true);
-		expect(messages.stop_sequences).toEqual(["HALT"]);
 		const chat = await projected(
 			completions,
 			completionsChunks("ok", "gpt-5.1-2025-11-13"),

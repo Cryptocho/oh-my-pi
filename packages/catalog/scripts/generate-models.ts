@@ -20,6 +20,7 @@ import { isExcludedModel, isRetiredProvider } from "../src/compat/behavior";
 import { collapseVariants } from "../src/compat/collapse";
 import { isKimiCodeEndpoint } from "../src/compat/kimi-code";
 import { providerBaseUrl, providerEntries, providerEntry, seedModels } from "../src/compat/providers";
+import { classifyModel } from "../src/compat/taxonomy";
 import type { CompiledProvider } from "../src/compat/types";
 import { encodeModelCatalog } from "../src/model-catalog-format";
 import { createModelManager } from "../src/model-manager";
@@ -535,6 +536,27 @@ async function fetchCodexDiscoveryModels(): Promise<ModelSpec<"openai-codex-resp
 	return [...models];
 }
 
+/** Remove excluded rows from the current snapshot without discovery or rebaking retained models. */
+async function pruneExcludedModels(selectedProvider?: string, modelClass?: string) {
+	const models = { ...prevModelsJson };
+	let removed = 0;
+	for (const [provider, rows] of Object.entries(prevModelsJson)) {
+		if (selectedProvider !== undefined && provider !== selectedProvider) continue;
+		const retained = Object.entries(rows).filter(([id]) => {
+			if (modelClass !== undefined && classifyModel(provider, id, { lenient: true }).class !== modelClass)
+				return true;
+			return !isExcludedModel(provider, id);
+		});
+		removed += Object.keys(rows).length - retained.length;
+		if (retained.length === 0) delete models[provider];
+		else models[provider] = Object.fromEntries(retained);
+	}
+	if (removed > 0) {
+		await Bun.write(path.join(packageRoot, "src/models.json"), encodeModelCatalog(models));
+	}
+	console.log(`Removed ${removed} excluded models from src/models.json`);
+}
+
 async function generateModels(selectedProvider?: string) {
 	// Retire a single provider without refreshing unrelated model rows.
 	if (selectedProvider !== undefined && isRetiredProvider(selectedProvider)) {
@@ -703,6 +725,9 @@ async function generateModels(selectedProvider?: string) {
 	// Pin every Ollama Cloud model's max-output to the enforced ceiling; runs
 	// after canonical fallback so finalized context windows drive the cap.
 	applyOllamaCloudOutputCap(allModels);
+	// Apply roster exclusions to every source, including authored seeds and
+	// aliases projected after discovery, before writing the shared bundle.
+	allModels = allModels.filter(model => !isExcludedModel(model.provider, model.id));
 
 	for (const model of allModels) {
 		canonicalizeModelCompat(model);
@@ -736,7 +761,10 @@ async function generateModels(selectedProvider?: string) {
 	// source kind (descriptor, special discovery, models.dev, seed) is selectable
 	// and a typo fails before models.json is rewritten.
 	if (selectedProvider !== undefined && modelSpecs[selectedProvider] === undefined) {
-		throw new Error(`No catalog rows generated for provider: ${selectedProvider}`);
+		const previousModels = Object.values(prevModelsJson[selectedProvider] ?? {});
+		const entirelyExcluded =
+			previousModels.length > 0 && previousModels.every(model => isExcludedModel(model.provider, model.id));
+		if (!entirelyExcluded) throw new Error(`No catalog rows generated for provider: ${selectedProvider}`);
 	}
 	// A provider-only update must not re-bake unrelated snapshot metadata.
 	// Keep cross-provider inputs above for reference fills, but replace only
@@ -822,8 +850,21 @@ export function buildGeneratedModel(model: ModelSpec<Api>): Model<Api> {
 }
 
 if (import.meta.main) {
-	const { values } = parseArgs({ args: Bun.argv.slice(2), options: { provider: { type: "string" } } });
-	generateModels(values.provider).catch(error => {
+	const { values } = parseArgs({
+		args: Bun.argv.slice(2),
+		options: {
+			provider: { type: "string" },
+			"prune-excluded": { type: "boolean" },
+			"model-class": { type: "string" },
+		},
+	});
+	if (values["model-class"] !== undefined && !values["prune-excluded"]) {
+		throw new Error("--model-class requires --prune-excluded");
+	}
+	const task = values["prune-excluded"]
+		? pruneExcludedModels(values.provider, values["model-class"])
+		: generateModels(values.provider);
+	task.catch(error => {
 		console.error(error);
 		process.exitCode = 1;
 	});

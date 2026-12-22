@@ -179,46 +179,20 @@ const cursorDiscovery = once(() => import("../discovery/cursor"));
 // GitLab Duo Chat
 // ---------------------------------------------------------------------------
 
-const GITLAB_DUO_ANTHROPIC_BASE_URL = "https://cloud.gitlab.com/ai/v1/proxy/anthropic/";
 const GITLAB_DUO_OPENAI_BASE_URL = "https://cloud.gitlab.com/ai/v1/proxy/openai/v1";
 
 export type GitLabDuoModelIdentity = {
 	upstreamModelId: string;
-	referenceProvider: "anthropic" | "openai";
+	referenceProvider: "openai";
 	referenceModelId: string;
 };
 
 /**
  * Duo's public aliases are deployment identity, not model metadata. The
- * reference ids select bundled first-party rows; capabilities, prices, and
+ * GPT aliases select bundled first-party rows; capabilities, prices, and
  * limits are copied from those rows rather than repeated here.
  */
 const GITLAB_DUO_MODEL_IDENTITIES: Readonly<Record<string, GitLabDuoModelIdentity>> = {
-	"duo-chat-opus-4-6": {
-		upstreamModelId: "claude-opus-4-6",
-		referenceProvider: "anthropic",
-		referenceModelId: "claude-opus-4-6",
-	},
-	"duo-chat-sonnet-4-6": {
-		upstreamModelId: "claude-sonnet-4-6",
-		referenceProvider: "anthropic",
-		referenceModelId: "claude-sonnet-4-6",
-	},
-	"duo-chat-opus-4-5": {
-		upstreamModelId: "claude-opus-4-5-20251101",
-		referenceProvider: "anthropic",
-		referenceModelId: "claude-opus-4-5-20251101",
-	},
-	"duo-chat-sonnet-4-5": {
-		upstreamModelId: "claude-sonnet-4-5-20250929",
-		referenceProvider: "anthropic",
-		referenceModelId: "claude-sonnet-4-5-20250929",
-	},
-	"duo-chat-haiku-4-5": {
-		upstreamModelId: "claude-haiku-4-5-20251001",
-		referenceProvider: "anthropic",
-		referenceModelId: "claude-haiku-4-5-20251001",
-	},
 	"duo-chat-gpt-5-1": {
 		upstreamModelId: "gpt-5.1-2025-11-13",
 		referenceProvider: "openai",
@@ -293,7 +267,7 @@ export function getGitLabDuoModels(): Model<Api>[] {
 				name: gitLabDuoDisplayName(alias),
 				api: route,
 				provider: "gitlab-duo",
-				baseUrl: route === "anthropic-messages" ? GITLAB_DUO_ANTHROPIC_BASE_URL : GITLAB_DUO_OPENAI_BASE_URL,
+				baseUrl: GITLAB_DUO_OPENAI_BASE_URL,
 			}),
 		);
 	}

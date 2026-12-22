@@ -1,7 +1,7 @@
 // Provider-wire compat for "cursor"; regenerated from the frozen census using deployment contract selectors.
 
 provider "cursor" {
-	default-model "claude-opus-5-high"
+	default-model "composer-2.5"
 	env "CURSOR_ACCESS_TOKEN"
 	discovery label="Cursor" oauth-provider="cursor" {
 		env "CURSOR_API_KEY"

@@ -30,6 +30,7 @@ import type {
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { litellmUsageProvider } from "@oh-my-pi/pi-ai/usage/litellm";
 import { buildDiscoveredModel, buildModel, nextBuildPriceChange } from "@oh-my-pi/pi-catalog/build";
+import { isExcludedModel } from "@oh-my-pi/pi-catalog/compat/behavior";
 import {
 	cascadeRulesRevision,
 	catalogAxisProviders,
@@ -2519,7 +2520,9 @@ export class ModelRegistry {
 		);
 		const withModelOverrides = this.#applyModelOverrides(collapseBuiltVariants(combined), this.#modelOverrides);
 		const withProviderBedrock = this.#applyProviderBedrockOverrides(withModelOverrides);
-		return this.#applyDiscoveryPolicies(this.#applyRuntimeProviderOverrides(withProviderBedrock));
+		return this.#applyDiscoveryPolicies(this.#applyRuntimeProviderOverrides(withProviderBedrock)).filter(
+			model => !isExcludedModel(model.provider, model.id),
+		);
 	}
 
 	#staticProjectionFor(providers: Set<string> | undefined): Model<Api>[] {

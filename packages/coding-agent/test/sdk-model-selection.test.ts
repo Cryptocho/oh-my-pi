@@ -57,7 +57,7 @@ import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 const RUNTIME = "runtime-provider/runtime-model";
 const RUNTIME_FALLBACK = "runtime-provider/runtime-fallback-model";
-const SONNET = "anthropic/claude-sonnet-4-5";
+const SONNET = "openai/gpt-5.5";
 const MISSING = "missing-provider/missing-model";
 const RESTORE_FAILED = `Could not restore model ${MISSING}`;
 const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -91,8 +91,8 @@ const cachedModel = (provider: string, id: string, baseUrl: string) =>
 	});
 
 function sonnet() {
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected bundled anthropic/claude-sonnet-4-5");
+	const model = getBundledModel("openai", "gpt-5.5");
+	if (!model) throw new Error("Expected bundled openai/gpt-5.5");
 	return model;
 }
 
@@ -353,11 +353,11 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			thinking: Effort.XHigh,
 		},
 		{
-			// Regression: the startup fallback picked the first anthropic model in catalog order.
-			name: "prefers the provider default over catalog order in the startup fallback",
-			keyed: ["anthropic"],
-			values: { enabledModels: ["anthropic/*"] },
-			model: `anthropic/${DEFAULT_MODEL_PER_PROVIDER.anthropic}`,
+			// Anthropic rows are excluded even when the provider is configured; fall back to a non-Claude default.
+			name: "does not select Claude in the startup fallback",
+			keyed: ["anthropic", "openai"],
+			values: { enabledModels: ["anthropic/*", `openai/${DEFAULT_MODEL_PER_PROVIDER.openai}`] },
+			model: `openai/${DEFAULT_MODEL_PER_PROVIDER.openai}`,
 		},
 		{
 			// Regression: devin/swe-1-6 reasons without an effort ladder, so `high` must resolve away.
@@ -386,7 +386,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		},
 		{
 			name: "restores role model max selector from extension provider after startup resume",
-			keyed: ["anthropic"],
+			keyed: ["openai"],
 			saved: SONNET,
 			smol: `${RUNTIME_FALLBACK}:max`,
 			model: RUNTIME_FALLBACK,
@@ -395,8 +395,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		{
 			// The saved default lacks credentials; the last active role resolves only once extensions register.
 			name: "restores extension role model when saved default cannot be restored before extensions load",
-			keyed: ["anthropic"],
-			saved: "anthropic/not-available",
+			keyed: ["openai"],
+			saved: "openai/not-available",
 			smol: RUNTIME,
 			roles: { default: SONNET },
 			model: RUNTIME,
@@ -408,19 +408,19 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		},
 		{
 			name: "uses auth fallback when a deferred subagent pattern resolves without working credentials",
-			keyed: ["anthropic"],
+			keyed: ["openai"],
 			pattern: RUNTIME,
 			parent: SONNET,
-			anthropicAuthOnly: true,
+			openaiAuthOnly: true,
 			model: SONNET,
 		},
 	])("$name", async row => {
 		const { pattern, parent, keyed = [], roles = {}, values, saved, smol, modelsYml, model, message } = row;
 		if (modelsYml) await Bun.write(modelsPath(), modelsYml);
 		const env = authed(keyed);
-		if (row.anthropicAuthOnly) {
+		if (row.openaiAuthOnly) {
 			vi.spyOn(env.modelRegistry, "getApiKey").mockImplementation(async requested =>
-				requested.provider === "anthropic" ? "test-key" : undefined,
+				requested.provider === "openai" ? "test-key" : undefined,
 			);
 		}
 		const { session, modelFallbackMessage } = await start({
@@ -492,7 +492,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	});
 
 	test("defers online runtime discovery until the UI starts it after first paint", async () => {
-		const env = authed(["anthropic"]);
+		const env = authed(["openai"]);
 		let fetches = 0;
 		const extension: ExtensionFactory = pi => {
 			pi.registerProvider("deferred-runtime-provider", {
@@ -512,10 +512,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	});
 
 	test("preserves an explicit model when a reused registry already finished discovery", async () => {
-		const env = authed(["anthropic"]);
+		const env = authed(["openai"]);
 		env.modelRegistry.refreshInBackground("offline");
 		await env.modelRegistry.awaitInitialBackgroundRefresh();
-		const catalogModel = env.modelRegistry.find("anthropic", "claude-sonnet-4-5");
+		const catalogModel = env.modelRegistry.find("openai", "gpt-5.5");
 		if (!catalogModel) throw new Error("missing bundled registry model");
 		const model = buildModel({
 			id: catalogModel.id,
@@ -585,7 +585,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const { fetch, calls } = await discoveryProviders({ gateway: ["http://127.0.0.1:9995", "dynamic-model"] });
 		const { session, modelFallbackMessage } = await start({
 			...authed([], { fetch }),
-			settings: Settings.isolated({ disabledProviders: ["anthropic"] }),
+			settings: Settings.isolated({ disabledProviders: ["openai"] }),
 			modelPattern: [SONNET, "gateway/dynamic-model"],
 		});
 		expect(calls.gateway).toBeGreaterThan(0);
@@ -820,7 +820,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		"selects the settings default model without waiting for %s usage prefetch or validating auth",
 		async prefetchState => {
 			const defaultModel = sonnet();
-			const env = authed(["anthropic"]);
+			const env = authed(["openai"]);
 			const getApiKey = vi
 				.spyOn(env.modelRegistry, "getApiKey")
 				.mockRejectedValue(new Error("settings default model should not validate auth during startup"));
@@ -834,7 +834,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			const { session } = await start({ ...env, settings: withRoles({ default: SONNET }) });
 			expect(modelKey(session.model)).toBe(SONNET);
 			expect(getApiKey).not.toHaveBeenCalled();
-			expect(prefetch).toHaveBeenCalledWith("anthropic", session.sessionId, {
+			expect(prefetch).toHaveBeenCalledWith("openai", session.sessionId, {
 				baseUrl: defaultModel.baseUrl,
 				modelId: defaultModel.id,
 				accountIds: undefined,
@@ -848,7 +848,6 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			const cachedJudge = fixture === "cached-only native judge";
 			const authStorage = auth();
 			hideEnvAuth(authStorage);
-			authStorage.keys.setRuntime("anthropic", "fixture-chat-key");
 			const judgeId = "cached-startup-judge";
 			const settings = Settings.isolated({
 				"find.enabled": "auto",
@@ -1028,7 +1027,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		"names a configured default %s that does not resolve instead of switching silently",
 		async (configured, reason) => {
 			const { session, modelFallbackMessage } = await start({
-				...authed(["anthropic"]),
+				...authed(["openai"]),
 				settings: withRoles({ default: configured }),
 			});
 			expect(session.model).toBeDefined();
@@ -1063,7 +1062,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		// Regression: restore probed saved-model candidates with async `getApiKey`, which refreshes
 		// OAuth tokens via the broker and hung resume ~10s when it was unreachable. Selection must use
 		// the synchronous `hasConfiguredAuth` probe; a rejecting getApiKey stands in for the broker.
-		const env = authed(["anthropic"]);
+		const env = authed(["openai"]);
 		const getApiKey = vi
 			.spyOn(env.modelRegistry, "getApiKey")
 			.mockRejectedValue(new Error("startup model restore must not resolve auth over the network"));
@@ -1110,7 +1109,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const sessionManager = SessionManager.inMemory();
 		sessionManager.appendModelChange(MISSING);
 		return {
-			...authed(["anthropic"]),
+			...authed(["openai"]),
 			sessionManager,
 			settings: Settings.isolated({ modelRoles: { default: SONNET } }),
 		};
@@ -1233,7 +1232,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			await expect(session.switchSession(await unavailableTarget())).rejects.toThrow(RESTORE_FAILED);
 			expect(session.sessionFile).toBe(previousFile);
 			expect(session.messages).toEqual([]);
-			expect(session.model?.id).toBe("claude-sonnet-4-5");
+			expect(session.model?.id).toBe("gpt-5.5");
 		},
 	);
 
@@ -1246,7 +1245,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const target = await unavailableTarget();
 		await expect(session.switchSession(target)).resolves.toBe(true);
 		expect(session.sessionFile).toBe(target);
-		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(session.model?.id).toBe("gpt-5.5");
 		const warning = `${RESTORE_FAILED}. Using ${SONNET}`;
 		expect(notices).toEqual([`warning: ${warning}`]);
 
@@ -1268,18 +1267,18 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 	test("binds an explicit switch model and restores it on the next switch", async () => {
 		const { session } = await start(switchOptions());
-		const settingsDefault = session.modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		const explicit = session.modelRegistry.find("anthropic", "claude-sonnet-4-6");
-		if (!settingsDefault || !explicit) throw new Error("Expected bundled anthropic Sonnet models");
+		const settingsDefault = session.modelRegistry.find("openai", "gpt-5.5");
+		const explicit = session.modelRegistry.find("openai", "gpt-5.4");
+		if (!settingsDefault || !explicit) throw new Error("Expected bundled OpenAI models");
 		const target = await unavailableTarget();
 		await expect(session.switchSession(target, { model: explicit })).resolves.toBe(true);
-		expect(session.model?.id).toBe("claude-sonnet-4-6");
+		expect(session.model?.id).toBe("gpt-5.4");
 
 		// The target recorded the explicit model, so a later switch restores it.
 		await session.newSession();
 		await session.setModel(settingsDefault);
 		await expect(session.switchSession(target)).resolves.toBe(true);
-		expect(session.model?.id).toBe("claude-sonnet-4-6");
+		expect(session.model?.id).toBe("gpt-5.4");
 	});
 
 	test("restores a discovery-backed session model instead of falling back to the default role", async () => {
@@ -1291,7 +1290,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			"other-gateway": ["http://127.0.0.1:9993", "other-model"],
 		});
 		const { session } = await start({
-			...authed(["anthropic"], { fetch }),
+			...authed(["openai"], { fetch }),
 			sessionManager: await openSaved(["gateway/dynamic-model"]),
 			settings: Settings.isolated({ modelRoles: { default: SONNET } }),
 		});
@@ -1368,7 +1367,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	});
 
 	test("resolves the default role to an extension model in enabledModels instead of silently substituting an in-scope provider (issue #6694)", async () => {
-		const env = authed(["anthropic"]);
+		const env = authed(["openai"]);
 		const enabledModels = [RUNTIME, SONNET];
 		const settings = withRoles({ default: RUNTIME }, { enabledModels });
 		// main.ts resolves the scope BEFORE extensions register providers, so only the
@@ -1387,7 +1386,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	});
 
 	test("adds extension models named by enabledModels to the session scope without waiting for background discovery (issue #6694)", async () => {
-		const env = authed(["anthropic"]);
+		const env = authed(["openai"]);
 		const settings = Settings.isolated({ enabledModels: ["runtime-provider/*", SONNET] });
 		const parsed = parseArgs([]);
 		// main.ts snapshots the scope before extensions register their providers.

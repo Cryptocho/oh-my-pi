@@ -100,13 +100,11 @@ export const observed = [mod.piEscapeRegexLiteral("a.b*c"), mod.piJoinPath("src"
 			expected: ["a\\.b\\*c", path.join("src", "*.ts")],
 		},
 		{
-			name: "catalog root and provider-model exports",
-			keys: ["@oh-my-pi/pi-catalog", "@oh-my-pi/pi-catalog/provider-models"],
-			source: `const catalog = ${loader("@oh-my-pi/pi-catalog")};
-const providers = ${loader("@oh-my-pi/pi-catalog/provider-models")};
-const result = await catalog.createModelManager(providers.anthropicModelManagerOptions()).refresh("offline");
-export const observed = result.models.some(model => model.id === "claude-fable-5");`,
-			expected: true,
+			name: "catalog provider models omit Anthropic discovery",
+			keys: ["@oh-my-pi/pi-catalog/provider-models"],
+			source: `const providers = ${loader("@oh-my-pi/pi-catalog/provider-models")};
+export const observed = providers.PROVIDER_DESCRIPTORS.some(item => item.providerId === "anthropic");`,
+			expected: false,
 		},
 		{
 			name: "catalog build exports",
