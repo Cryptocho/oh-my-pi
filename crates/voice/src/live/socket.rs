@@ -323,7 +323,7 @@ fn open_microphone(
 	let spawned = std::thread::Builder::new()
 		.name("omp-live-socket-mic-open".to_owned())
 		.spawn(move || {
-			if !core.upgrade().is_some_and(|core| !core.is_closing()) {
+			if core.upgrade().is_none_or(|core| core.is_closing()) {
 				return;
 			}
 			let opened = CaptureStream::start(
