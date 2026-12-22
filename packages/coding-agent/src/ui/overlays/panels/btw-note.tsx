@@ -5,7 +5,7 @@
  * head alone carries the note's click and menu, so the answers select and copy like the agent's own output.
  * The host supplies the menu and inject states (read on render: bump `revision` after they change) and runs presses.
  */
-import { type Accessor, type JSXNode, untrack } from "@oh-my-pi/pi-tui";
+import { type Accessor, type JSXNode } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
 import type { BtwInjectState } from "../../../modes/view-model/overlays/btw-inject";
@@ -86,36 +86,35 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 	const run = (action: string): void => {
 		if (NOTE_ACTIONS.has(action)) props.host.run(props.record(), action as BtwNoteAction);
 	};
-	return () => {
-		const record = props.record();
-		const folded = props.folded();
-		const foldKey = props.foldKey();
-		const active = props.active?.() ?? false;
-		props.revision?.();
-		return untrack(() => {
-			const menu = props.host.menu(record, folded);
-			const latest = getBtwLatestTurn(record);
-			const status = TURN_STATUS[latest.status];
-			const line = {
-				name: "btw",
-				question: record.title ?? btwQuestionText(record),
-				running: latest.status === "running",
-				native: true,
-				foldKey,
-				menu,
-			} as const;
-			if (folded) {
-				return (
-					<col role="omp.btw.aside" onAction={run}>
-						<SideAnswerFolded {...line} toggle="btw-expand" status={status} />
-					</col>
+	return (
+		<col
+			role="omp.btw.aside"
+			gap="sm"
+			actions={() => (props.active?.() ? { outside: "btw-blur" } : undefined)}
+			onAction={run}
+		>
+			{() => {
+				const record = props.record();
+				const folded = props.folded();
+				const foldKey = props.foldKey();
+				const active = props.active?.() ?? false;
+				props.revision?.();
+				const menu = props.host.menu(record, folded);
+				const latest = getBtwLatestTurn(record);
+				const status = TURN_STATUS[latest.status];
+				const line = {
+					name: "btw",
+					question: record.title ?? btwQuestionText(record),
+					running: latest.status === "running",
+					native: true,
+					foldKey,
+					menu,
+				} as const;
+				if (folded) return <SideAnswerFolded {...line} toggle="btw-expand" status={status} />;
+				const tool = (key: string, name: string, title: string) => (
+					<icon key={key} role="omp.btw.aside.tool" name={name} title={title} actions={{ click: `btw-${key}` }} />
 				);
-			}
-			const tool = (key: string, name: string, title: string) => (
-				<icon key={key} role="omp.btw.aside.tool" name={name} title={title} actions={{ click: `btw-${key}` }} />
-			);
-			return (
-				<col role="omp.btw.aside" gap="sm" actions={active ? { outside: "btw-blur" } : undefined} onAction={run}>
+				return [
 					<SideAnswerHead
 						{...line}
 						toggle="btw-fold"
@@ -125,8 +124,8 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 							props.host.canSteer(record) && tool("steer", "send", "Steer with this"),
 							getBtwCopyText(record) !== undefined && tool("copy", "copy", "Copy answer"),
 						]}
-					/>
-					{getBtwTurns(record).map((turn, index) => {
+					/>,
+					...getBtwTurns(record).map((turn, index) => {
 						// Nothing to show under the head yet: an empty column would still take a gap.
 						if (index === 0 && turn.status === "running" && !turn.answer.trim() && !turn.images?.length)
 							return null;
@@ -143,17 +142,17 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 								<BtwTurnBody turn={turn} inject={props.host.injectState(record, index)} />
 							</col>
 						);
-					})}
-					{status && status !== FAILED && <text key="status" role="omp.btw.aside.note" spans={[status]} />}
-					{active && (
+					}),
+					status && status !== FAILED && <text key="status" role="omp.btw.aside.note" spans={[status]} />,
+					active && (
 						<text
 							key="active"
 							role="omp.btw.aside.note"
 							spans={[{ s: "dim", t: "Your next message goes to this side chat" }]}
 						/>
-					)}
-				</col>
-			);
-		});
-	};
+					),
+				];
+			}}
+		</col>
+	);
 }
