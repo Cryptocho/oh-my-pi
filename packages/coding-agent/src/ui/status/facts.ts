@@ -135,7 +135,7 @@ export interface StatusFacts {
 	/** Active named profile (`work` → `π-work`). */
 	readonly profile?: string;
 	readonly usage: StatusUsage;
-	/** Latest classified operator message; unknown results are omitted. */
+	/** Latest operator-message emoji (or a legacy frustration classification); unknown is omitted. */
 	readonly frustration?: OperatorFrustration;
 	readonly usingSubscription: boolean;
 	/** Spend of the whole subagent tree (Agent Hub). */

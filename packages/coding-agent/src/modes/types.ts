@@ -203,9 +203,9 @@ export interface StatusLineView {
  * draw, recomputed from the viewed session, settings, git and quota reads.
  */
 export interface StatusLineModel extends StatusLineView {
-	/** Whether the active preset/custom layout includes the independent frustration segment. */
+	/** Whether the active preset/custom layout includes the legacy `frustration` segment. */
 	isFrustrationEnabled(): boolean;
-	/** Set the latest operator-message classification; unknown clears the segment. */
+	/** Set the latest operator-message emoji; the legacy frustration result shape is also accepted. */
 	setFrustrationStatus(value: OperatorFrustration): void;
 	/** Re-read session-derived facts now (usage, model, context, modes). Replaces `statusLine.invalidate()`. */
 	refresh(): void;

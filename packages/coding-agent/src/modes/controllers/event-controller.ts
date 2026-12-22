@@ -224,7 +224,6 @@ function nativeTaskJobToast(message: { role: string; customType?: string; detail
 
 /** User-visible prose the reply judge sees; tool calls and hidden reasoning are never included. */
 function assistantReplyText(message: AssistantMessage): string | undefined {
-	if (message.content.some(block => block.type === "toolCall")) return undefined;
 	const text = message.content
 		.flatMap(block => (block.type === "text" ? [canonicalizeMessage(block.text).trim()] : []))
 		.filter(Boolean)
@@ -2466,7 +2465,7 @@ export class EventController {
 				sessionModel: session.model,
 				sessionId,
 				metadataResolver: provider => session.agent.metadataForProvider(provider),
-				purpose: "stats_frustration",
+				purpose: "assistant-reaction",
 				onUsage: journalJudgmentUsage(session.sessionManager),
 				telemetry: session.agent.telemetry,
 				cache: sharedJudgmentCache(),
@@ -2496,8 +2495,7 @@ export class EventController {
 				!cfgDisplayAssistantReactions.get(this.ctx.settings) ||
 				this.ctx.viewSession !== session ||
 				message.stopReason === "aborted" ||
-				message.stopReason === "error" ||
-				message.stopReason === "toolUse"
+				message.stopReason === "error"
 			)
 				return;
 			const reply = assistantReplyText(message);
@@ -2908,10 +2906,10 @@ export class EventController {
 				}
 				this.ctx.lastAssistantUsage = usage;
 			}
-			this.#startAssistantReplyReaction(event.message, streaming);
 			streaming.servedModelMismatch.set(this.ctx.servedModelTracker.check(event.message));
 			streaming.finalized.set(true);
 			let lastPostToolAssistantComponent: AssistantView | undefined;
+			let reactionView: AssistantView | undefined;
 			for (const [toolCallId, segment] of displayTimeline.afterToolCalls) {
 				const component = this.#upsertPostToolAssistantSegment(
 					toolCallId,
@@ -2921,7 +2919,9 @@ export class EventController {
 				);
 				component?.finalized.set(true);
 				if (component) lastPostToolAssistantComponent = component;
+				if (component && assistantReplyText(segment)) reactionView = component;
 			}
+			this.#startAssistantReplyReaction(event.message, reactionView ?? streaming);
 			const lastAssistant = lastPostToolAssistantComponent ?? streaming;
 			this.#lastAssistantComponent = lastAssistant;
 			const turnUsage = this.#turnUsage.add(event.message);

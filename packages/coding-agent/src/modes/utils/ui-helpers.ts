@@ -763,9 +763,12 @@ export class UiHelpers {
 				const timeline = splitAssistantMessageToolTimeline(message);
 				const reactionKey = assistantReactions?.size ? assistantReplyReactionKey(message) : undefined;
 				const judgedReaction = reactionKey ? assistantReactions?.get(reactionKey) : undefined;
+				const reactionToolCallId = Array.from(timeline.afterToolCalls).findLast(([, segment]) =>
+					extractVisibleAssistantText(segment),
+				)?.[0];
 				const assistant = ctx.presentAssistant(timeline.beforeTools, {
 					linkTargets: assistantMessageLinkTargets(message, linkTargets),
-					...(judgedReaction ? { judgedReaction } : {}),
+					...(judgedReaction && reactionToolCallId === undefined ? { judgedReaction } : {}),
 				});
 				ctx.transcriptBlocks.set(message, assistant.block);
 				const usage = message.usage;
@@ -796,6 +799,7 @@ export class UiHelpers {
 					lastSegment = ctx.presentAssistant(segment, {
 						linkTargets: assistantMessageLinkTargets(segment, linkTargets),
 						...(offset !== undefined ? { contentOffset: offset } : {}),
+						...(judgedReaction && reactionToolCallId === toolCallId ? { judgedReaction } : {}),
 					});
 				};
 

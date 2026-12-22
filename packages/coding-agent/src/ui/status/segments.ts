@@ -886,13 +886,14 @@ export function segmentView(
 			return usageSeg(input);
 		case "frustration": {
 			const frustration = facts.frustration;
-			if (!frustration || frustration.target === "unknown") return null;
-			const emoji = FRUSTRATION_EMOJI[frustration.level];
-			const label = frustration.target === "external" ? `${emoji}↗` : emoji;
+			const emoji =
+				frustration && frustration.target !== "unknown"
+					? (frustration.emoji ?? FRUSTRATION_EMOJI[frustration.level])
+					: "💬";
+			const external = frustration?.target === "external" && frustration.emoji === undefined;
+			const label = external ? `${emoji}↗` : emoji;
 			const segment = view(input, [span(label)], [{ t: label }]);
-			return frustration.target === "external"
-				? { ...segment, title: "Frustration aimed away from the assistant" }
-				: segment;
+			return external ? { ...segment, title: "Frustration aimed away from the assistant" } : segment;
 		}
 		case "stream": {
 			const live = facts.stream ? [`LIVE ${facts.stream.viewers}`] : [];

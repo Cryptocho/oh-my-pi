@@ -38,7 +38,7 @@ function resolvedJudge(choice: string, requests: unknown[] = []): Judge {
 	} as unknown as Judge;
 }
 
-describe("operator-message frustration lifecycle", () => {
+describe("operator-message status reaction lifecycle", () => {
 	it("classifies each real Main operator message once and ignores a slower stale result", async () => {
 		const ctx = createInteractiveModeContext();
 		vi.spyOn(ctx.statusLine, "isFrustrationEnabled").mockReturnValue(true);
@@ -61,12 +61,12 @@ describe("operator-message frustration lifecycle", () => {
 		expect(classify).toHaveBeenNthCalledWith(1, "Please fix the test", expect.anything());
 		expect(classify).toHaveBeenNthCalledWith(2, "The same bug still occurs", expect.anything());
 
-		second.resolve({ target: "assistant", level: "annoyed" });
+		second.resolve({ target: "assistant", level: "neutral", emoji: "🐛" });
 		await flushMicrotasks();
-		first.resolve({ target: "assistant", level: "mild" });
+		first.resolve({ target: "assistant", level: "neutral", emoji: "📄" });
 		await flushMicrotasks();
-		expect(setStatus).toHaveBeenLastCalledWith({ target: "assistant", level: "annoyed" });
-		expect(setStatus).not.toHaveBeenCalledWith({ target: "assistant", level: "mild" });
+		expect(setStatus).toHaveBeenLastCalledWith({ target: "assistant", level: "neutral", emoji: "🐛" });
+		expect(setStatus).not.toHaveBeenCalledWith({ target: "assistant", level: "neutral", emoji: "📄" });
 	});
 
 	it("does not classify non-operator or focused child messages, nor replayed transcript history", async () => {
@@ -90,7 +90,7 @@ describe("operator-message frustration lifecycle", () => {
 		expect(classify).not.toHaveBeenCalled();
 	});
 
-	it("skips the frustration judge when the independent status segment is off", async () => {
+	it("skips the status reaction judge when the independent segment is off", async () => {
 		const ctx = createInteractiveModeContext();
 		const classify = vi.spyOn(operatorFrustration, "classifyOperatorMessage");
 		const setStatus = vi.spyOn(ctx.statusLine, "setFrustrationStatus");
@@ -124,8 +124,8 @@ describe("operator-message frustration lifecycle", () => {
 	});
 });
 
-describe("assistant emotion reactions", () => {
-	it("passes both messages to the static judge question and maps only an allowed emotion choice", async () => {
+describe("assistant reply reactions", () => {
+	it("passes context and target prose and maps only an allowed emotion or topical choice", async () => {
 		const requests: unknown[] = [];
 		const result = await judgeAssistantReplyReaction(
 			"Please help",
@@ -134,10 +134,75 @@ describe("assistant emotion reactions", () => {
 		);
 		expect(result).toBe("😊");
 		expect(requests[0]).toMatchObject({
-			state: { user_message: "Please help", assistant_reply: "I am glad to help." },
+			state: { context: "Please help", target_text: "I am glad to help." },
 		});
 		expect(await judgeAssistantReplyReaction("Question", "Nothing emotional.", resolvedJudge("none"))).toBeNull();
+		expect(await judgeAssistantReplyReaction("Question", "The summary is ready.", resolvedJudge("report"))).toBe(
+			"📝",
+		);
 		expect(await judgeAssistantReplyReaction("Question", "Reply", resolvedJudge("approval"))).toBeNull();
+		expect(
+			await judgeAssistantReplyReaction("Question", "Reply", {
+				label: "malformed",
+				judge: async () => ({ answers: { reaction: { type: "choice", choice: 42 } } }) as never,
+			}),
+		).toBeNull();
+		expect(
+			await judgeAssistantReplyReaction("Question", "Reply", {
+				label: "failed",
+				judge: async () => {
+					throw new Error("provider unavailable");
+				},
+			}),
+		).toBeNull();
+	});
+
+	it("reacts to tool-boundary prose live and replays the badge on the matching text segment", async () => {
+		const manager = SessionManager.inMemory();
+		const ctx = createInteractiveModeContext({ sessionManager: manager });
+		const controller = new EventController(ctx);
+		const prompt = operatorMessage("Please verify the tests.", 1_000);
+		manager.appendMessage(prompt);
+		await controller.handleEvent({ type: "message_end", message: prompt });
+
+		const reply = assistantMessage(
+			[
+				{ type: "text", text: "I will inspect the test run." },
+				{ type: "toolCall", id: "call-tests", name: "bash", arguments: { command: "true" } },
+				{ type: "text", text: "The tests now cover replay." },
+			],
+			{ timestamp: 2_000, responseId: "tool-boundary-reply", stopReason: "toolUse" },
+		);
+		manager.appendMessage(reply);
+		const requests: unknown[] = [];
+		vi.spyOn(judgment, "resolveJudge").mockReturnValue(resolvedJudge("tests", requests) as never);
+		await controller.handleEvent({ type: "message_start", message: reply });
+		await controller.handleEvent({ type: "message_end", message: reply });
+		await flushMicrotasks();
+
+		expect(requests[0]).toMatchObject({
+			state: {
+				context: "Please verify the tests.",
+				target_text: "I will inspect the test run.\n\nThe tests now cover replay.",
+			},
+		});
+		const liveText = ctx.shell.transcript
+			.blocks()
+			.map(block => blockText(block, 40))
+			.join("\n");
+		expect(liveText).toContain("[🧪]");
+		expect(liveText.indexOf("The tests now cover replay.") < liveText.indexOf("[🧪]")).toBe(true);
+
+		const key = assistantReplyReactionKey(reply)!;
+		expect(assistantReplyReactionResults(manager.getEntriesView()).get(key)).toBe("🧪");
+		const replayed = createInteractiveModeContext({ sessionManager: manager });
+		new UiHelpers(replayed).renderSessionContext(manager.buildSessionContext({ transcript: true }));
+		const replayText = replayed.shell.transcript
+			.blocks()
+			.map(block => blockText(block, 40))
+			.join("\n");
+		expect(replayText).toContain("[🧪]");
+		expect(replayText.indexOf("The tests now cover replay.") < replayText.indexOf("[🧪]")).toBe(true);
 	});
 
 	it("renders a separate lower-right emoji, persists none/results, and restores without rejudging", async () => {
@@ -246,7 +311,7 @@ describe("assistant emotion reactions", () => {
 		);
 	});
 
-	it("does not judge tool-call, aborted, or error assistant messages", async () => {
+	it("judges tool-call prose but not tool-only, aborted, or error assistant messages", async () => {
 		const manager = SessionManager.inMemory();
 		const ctx = createInteractiveModeContext({ sessionManager: manager });
 		const controller = new EventController(ctx);
@@ -272,17 +337,25 @@ describe("assistant emotion reactions", () => {
 			errorMessage: "Request failed",
 		});
 		const resolve = vi.spyOn(judgment, "resolveJudge").mockReturnValue(resolvedJudge("happy") as never);
+		const toolOnly = assistantMessage(
+			[{ type: "toolCall", id: "call-only", name: "bash", arguments: { command: "true" } }],
+			{ timestamp: 6_500, responseId: "tool-only", stopReason: "toolUse" },
+		);
 
-		for (const message of [toolCall, aborted, error]) {
+		for (const message of [toolCall, toolOnly, aborted, error]) {
 			manager.appendMessage(message);
 			await controller.handleEvent({ type: "message_start", message });
 			await controller.handleEvent({ type: "message_end", message });
 		}
 
-		expect(resolve).not.toHaveBeenCalled();
-		for (const message of [toolCall, aborted, error]) {
-			const key = assistantReplyReactionKey(message)!;
-			expect(assistantReplyReactionResults(manager.getBranchView()).has(key)).toBe(false);
+		await flushMicrotasks();
+		expect(resolve).toHaveBeenCalledTimes(1);
+		const reactionKey = assistantReplyReactionKey(toolCall)!;
+		expect(assistantReplyReactionResults(manager.getEntriesView()).get(reactionKey)).toBe("😊");
+		for (const message of [toolOnly, aborted, error]) {
+			expect(assistantReplyReactionResults(manager.getEntriesView()).has(assistantReplyReactionKey(message)!)).toBe(
+				false,
+			);
 		}
 	});
 });

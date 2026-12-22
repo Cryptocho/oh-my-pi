@@ -24,7 +24,14 @@ afterEach(() => {
 	disposeStatusLines();
 });
 
-describe("frustration status-line segment", () => {
+describe("operator reaction status-line segment", () => {
+	it("keeps a nonempty default while enabled and accepts the new emoji result", () => {
+		const line = statusLine(statusSession(), FRUSTRATION_ONLY);
+		expect(lineText(line)).toContain("💬");
+		line.setFrustrationStatus({ target: "assistant", level: "neutral", emoji: "🧪" });
+		expect(lineText(line)).toContain("🧪");
+	});
+
 	const levels: [OperatorFrustration, string][] = [
 		[{ target: "assistant", level: "neutral" }, "🙂"],
 		[{ target: "assistant", level: "mild" }, "😐"],
@@ -47,11 +54,11 @@ describe("frustration status-line segment", () => {
 		expect(lineText(line)).toContain("😠↗");
 	});
 
-	it("hides unknown results and is disabled when the segment is removed", () => {
+	it("shows the default for unknown results and is disabled when the segment is removed", () => {
 		const line = statusLine(statusSession(), FRUSTRATION_ONLY);
 		line.setFrustrationStatus({ target: "assistant", level: "angry" });
 		line.setFrustrationStatus({ target: "unknown" });
-		expect(lineText(line)).not.toMatch(/[🙂😐😠🤬]/u);
+		expect(lineText(line)).toContain("💬");
 
 		const optedOut = statusLine(statusSession(), {
 			preset: "custom",
@@ -61,7 +68,8 @@ describe("frustration status-line segment", () => {
 		});
 		expect(optedOut.isFrustrationEnabled()).toBe(false);
 		optedOut.setFrustrationStatus({ target: "assistant", level: "angry" });
+		expect(lineText(optedOut)).not.toContain("💬");
 		optedOut.previewSettings(FRUSTRATION_ONLY);
-		expect(lineText(optedOut)).not.toContain("🤬");
+		expect(lineText(optedOut)).toContain("💬");
 	});
 });

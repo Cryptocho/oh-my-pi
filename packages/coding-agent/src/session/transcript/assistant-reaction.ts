@@ -7,7 +7,7 @@ import { sessionMessagePersistenceKey } from "../turn-persistence";
 /** Display-only journal entries for one finished Main assistant reply's optional reaction. */
 export const ASSISTANT_REPLY_REACTION_ENTRY_TYPE = "assistant-reply-reaction";
 
-/** ASCII judgment ids mapped to the only faces this feature may persist and show. */
+/** ASCII judgment ids mapped to the only emoji this feature may persist and show. */
 export const ASSISTANT_REPLY_REACTION_CHOICES = {
 	happy: "😊",
 	laughing: "😆",
@@ -28,6 +28,17 @@ export const ASSISTANT_REPLY_REACTION_CHOICES = {
 	touched: "🥹",
 	playful: "😋",
 	shy: "🤭",
+	code: "💻",
+	bug: "🐛",
+	tests: "🧪",
+	research: "🔎",
+	report: "📝",
+	plan: "🗺️",
+	files: "📄",
+	data: "📊",
+	git: "🌿",
+	web: "🌐",
+	conversation: "💬",
 } as const;
 export const ASSISTANT_REPLY_REACTIONS = Object.values(ASSISTANT_REPLY_REACTION_CHOICES);
 export type AssistantReplyReaction = (typeof ASSISTANT_REPLY_REACTIONS)[number];
