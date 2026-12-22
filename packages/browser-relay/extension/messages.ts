@@ -8,11 +8,20 @@
  * this file only re-exports the shapes the extension shares with it.
  */
 import type { ImageContent } from "@oh-my-pi/pi-wire";
-import type { OverlayInput, PanelInstall, PanelPastSession } from "../../coding-agent/src/tools/browser/relay/protocol";
+import type {
+	OverlayAppearance,
+	OverlayInput,
+	PanelInstall,
+	PanelPastSession,
+} from "../../coding-agent/src/tools/browser/relay/protocol";
 
-export { NATIVE_HOST, OVERLAY_HOST_TAG } from "../../coding-agent/src/tools/browser/relay/protocol";
+export {
+	MAIN_OVERLAY_APPEARANCE,
+	NATIVE_HOST,
+	OVERLAY_HOST_TAG,
+} from "../../coding-agent/src/tools/browser/relay/protocol";
 export type { FromNativeHost, ToNativeHost } from "../../coding-agent/src/tools/browser/relay/protocol";
-export type { OverlayInput, PanelInstall, PanelPastSession };
+export type { OverlayAppearance, OverlayInput, PanelInstall, PanelPastSession };
 
 // ---- shared shapes -------------------------------------------------------------
 

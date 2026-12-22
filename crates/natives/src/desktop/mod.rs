@@ -1006,13 +1006,13 @@ impl Worker {
 		selector: DisplaySelector,
 		capabilities: Arc<Mutex<Option<DesktopCapabilities>>>,
 		display_awake: Arc<DisplayAwake>,
-		agent_cursor: bool,
+		cursor: cursor::AgentCursor,
 	) -> Self {
 		let backend = create_backend(selector);
 		Self {
 			canvases: Default::default(),
 			presenter: Default::default(),
-			cursor: cursor::AgentCursor::new(agent_cursor),
+			cursor,
 			gestures: Default::default(),
 			viewer: Default::default(),
 			ax_delta: None,
@@ -2797,6 +2797,7 @@ struct SessionCore {
 	operation_timeout: Duration,
 	/// Whether the worker shows the agent cursor (the `agentCursor` option).
 	agent_cursor:      std::sync::atomic::AtomicBool,
+	cursor_state:      Arc<cursor::Shared>,
 }
 impl SessionCore {
 	fn new(
@@ -2829,6 +2830,7 @@ impl SessionCore {
 			cancellation: CancellationSource::counting_escapes(escape_stops, agent),
 			operation_timeout,
 			agent_cursor: std::sync::atomic::AtomicBool::new(true),
+			cursor_state: Arc::default(),
 		})
 	}
 
@@ -2845,12 +2847,14 @@ impl SessionCore {
 		let selector = self.selector.clone();
 		let caps = Arc::clone(&self.capabilities);
 		let display_awake = Arc::clone(&self.display_awake);
-		let agent_cursor = self.agent_cursor.load(Ordering::Acquire);
+		let cursor = cursor::AgentCursor::new(
+			self.agent_cursor.load(Ordering::Acquire),
+			Arc::clone(&self.cursor_state),
+		);
 		let join = thread::Builder::new()
 			.name("omp-desktop-session".into())
 			.spawn(move || {
-				Worker::new(selector, caps, display_awake, agent_cursor)
-					.serve(&rx, DISPLAY_AWAKE_GRACE);
+				Worker::new(selector, caps, display_awake, cursor).serve(&rx, DISPLAY_AWAKE_GRACE);
 				let _ = done_tx.send(());
 			})
 			.map_err(|e| {
@@ -3329,6 +3333,17 @@ impl DesktopSession {
 			.ok()
 			.and_then(|remaining| Instant::now().checked_add(remaining));
 		self.core.cancellation.set_deadline(deadline);
+	}
+
+	/// Draw the agent cursor in the dark or light face and palette `palette`
+	/// (0 is Main's Pass; see `agentCursorArt`) from the next frame on.
+	#[napi]
+	pub fn set_agent_cursor_appearance(&self, dark: bool, palette: u32) -> Result<()> {
+		let appearance = cursor::Appearance::new(dark, palette).ok_or_else(|| {
+			napi::Error::from_reason(format!("unknown agent cursor palette {palette}"))
+		})?;
+		*self.core.cursor_state.appearance.lock() = appearance;
+		Ok(())
 	}
 
 	#[napi]

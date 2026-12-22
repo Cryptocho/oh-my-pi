@@ -110,6 +110,7 @@
 		"gen:compat": "bun --cwd=packages/catalog run gen:compat",
 		"gen:models": "bun --cwd=packages/catalog run gen:models",
 		"gen:grammars": "bun scripts/gen-grammars.ts",
+		"gen:cursor-art": "bun scripts/gen-cursor-art.ts",
 		"gen:stats": "bun --cwd=packages/stats run gen:stats",
 		"gen:stats:reset": "bun --cwd=packages/stats run gen:stats:reset",
 		"gen:export-viewer": "bun --cwd=packages/export-viewer run gen:export-viewer",
