@@ -7,23 +7,26 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AdvisorOutputQuarantinedError, AdvisorRuntime } from "@oh-my-pi/pi-coding-agent/advisor/runtime";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-import { createTestSession, disposeTestSessions, harnessDir, sonnet } from "./helpers/t-agent-session-7";
+import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
 import { userMsg as user } from "./utilities";
 
 const BIG_CALL_ID = "call-big-useless";
 const BIG_TEXT = "match line\n".repeat(20000);
 const ADVISOR_REPLY = "ADVISOR_REPLY_SENTINEL";
 const FIRST_PROMPT = "Investigate every module of the project.";
-const model = sonnet();
+const model = getBundledModel("google", "gemini-2.5-flash");
 const assistantMessage = (content: AssistantMessage["content"]): AssistantMessage => ({
 	...createAssistantMessage(""),
 	content,
+	api: model.api,
+	provider: model.provider,
 	model: model.id,
 	stopReason: content.some(block => block.type === "toolCall") ? "toolUse" : "stop",
 });
@@ -65,11 +68,12 @@ function setup(options: { seed?: (sessionManager: SessionManager) => void } = {}
 		say("Nothing relevant found; moving on."),
 	].forEach(message => sessionManager.appendMessage(message));
 	options.seed?.(sessionManager);
-	const advisorModel = createMockModel({ provider: "anthropic", handler: { content: [ADVISOR_REPLY] } });
+	const advisorModel = createMockModel({ provider: model.provider, handler: { content: [ADVISOR_REPLY] } });
 	const { session } = createTestSession({
 		sessionManager,
+		model,
 		messages: [],
-		mock: { provider: "anthropic", handler: { content: ["Primary step done."] } },
+		mock: { provider: model.provider, handler: { content: ["Primary step done."] } },
 		settings: { "compaction.dropUseless": true, "compaction.supersedeReads": true },
 		config: {
 			advisorStreamFn: advisorModel.stream,
@@ -137,7 +141,7 @@ describe("AgentSession per-turn prune persistence", () => {
 				});
 			},
 		});
-		// Claude reads the raw history behind the compaction it cannot replay.
+		// Gemini reads the raw history behind the OpenAI compaction it cannot replay.
 		expect(resultText(session.agent.state.messages)).toBe(BIG_TEXT);
 
 		await commitTurn(session);
@@ -173,7 +177,7 @@ describe("AgentSession per-turn prune persistence", () => {
 	/** Advisor enabled; `reviewedTurn` runs a real primary turn (advisor delta + prune pass). */
 	function advisorSetup() {
 		const harness = setup();
-		harness.session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		harness.session.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
 		expect(harness.session.setAdvisorEnabled(true)).toBe(true);
 		const reviewedTurn = async (text: string) => {
 			await harness.session.agent.prompt(text);

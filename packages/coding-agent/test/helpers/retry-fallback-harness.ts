@@ -18,8 +18,8 @@ import { __resetDirsFromEnvForTests, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
 import { restoreEnvValue } from "./settings-test-state";
 
-export const SONNET = "anthropic/claude-sonnet-4-5";
-export const HAIKU = "anthropic/claude-haiku-4-5";
+export const SONNET = "openai/gpt-5.5";
+export const HAIKU = "google/gemini-3.8-flash";
 export const MINI = "openai/gpt-4o-mini";
 export const GPT4O = "openai/gpt-4o";
 export const FLASH = "google/gemini-2.5-flash";

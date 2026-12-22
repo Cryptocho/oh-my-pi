@@ -40,7 +40,7 @@ import { ProviderDiscoverySchema } from "@oh-my-pi/pi-coding-agent/config/models
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveDialect } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { logger, removeSyncWithRetries, Snowflake, withTimeout } from "@oh-my-pi/pi-utils";
 
 type Json = Record<string, unknown>;
 interface FetchCall {
@@ -280,22 +280,13 @@ describe("ModelRegistry runtime discovery", () => {
 				refreshCalls.push(providerId);
 				return {
 					...credential,
-					access: providerId === "anthropic" ? FRESH_ANTHROPIC : `fresh-${providerId}`,
+					access: `fresh-${providerId}`,
 					expires: Date.now() + 3_600_000,
 				};
 			},
 		});
 		return { refreshCalls };
 	}
-
-	const FRESH_ANTHROPIC = "sk-ant-oat-fresh-anthropic";
-	const EXPIRED_ANTHROPIC = "sk-ant-oat-expired-anthropic";
-	const ANTHROPIC_API = "https://api.anthropic.com/";
-	const anthropicFetch = () =>
-		routes({
-			"https://catalog.stencil.so/models.json.zstd": {},
-			[`${ANTHROPIC_API}*`]: { data: [{ id: "claude-regression-4893", display_name: "Claude Regression 4893" }] },
-		});
 
 	const CODEX_MODELS = "https://chatgpt.com/backend-api/codex/models";
 	const CODEX_MODELS_URL = `${CODEX_MODELS}?client_version=${CODEX_CLIENT_VERSION}`;
@@ -312,7 +303,7 @@ describe("ModelRegistry runtime discovery", () => {
 		// it, the request goes to the host `{location}-aiplatform.googleapis.com`,
 		// which resolves to no address, so the row cannot be used.
 		const templated = getBundledModels("google-vertex").find(
-			model => model.api === "anthropic-messages" && model.baseUrl.includes("{location}"),
+			model => model.id === "deepseek-ai/deepseek-v4.1-flash-maas",
 		);
 		expect(templated).toBeDefined();
 		const credentials = { ["api" + "Key"]: "vertex-token" };
@@ -480,26 +471,42 @@ describe("ModelRegistry runtime discovery", () => {
 	});
 
 	test("an expired OAuth token that is slow to refresh does not hold back other built-in providers", async () => {
-		await setOAuth("anthropic", "live-anthropic");
+		const fastProvider = "cheaperinference";
+		const fastModel = "ci-fast-model";
+		await authStorage.credentials.set(fastProvider, { type: "api_key", key: "ci_live_test-key" });
 		await setOAuth("openai-codex", "expired-openai-codex", -60_000);
+		const refreshStarted = Promise.withResolvers<void>();
 		const refreshGate = Promise.withResolvers<string | undefined>();
-		const fetch = anthropicFetch();
+		const fetch = routes({
+			"https://api.cheaperinference.com/v1/models": {
+				data: [{ id: fastModel, type: "text", endpoint: "/v1/responses" }],
+			},
+		});
 		const registry = newRegistry(fetch);
 		const getKey = registry.getApiKeyForProvider.bind(registry);
-		vi.spyOn(registry, "getApiKeyForProvider").mockImplementation((id, ...rest) =>
-			id === "openai-codex" ? refreshGate.promise : getKey(id, ...rest),
-		);
+		vi.spyOn(registry, "getApiKeyForProvider").mockImplementation((id, ...rest) => {
+			if (id !== "openai-codex") return getKey(id, ...rest);
+			refreshStarted.resolve();
+			return refreshGate.promise;
+		});
 		const landed = Promise.withResolvers<void>();
 		const stop = registry.onCatalogLanded(() => {
-			if (registry.find("anthropic", "claude-regression-4893")) landed.resolve();
+			if (registry.find(fastProvider, fastModel)) landed.resolve();
 		});
 
-		const refreshed = registry.refreshDiscoverableProviders(["anthropic", "openai-codex"], "online");
-		await landed.promise;
-		stop();
-		refreshGate.resolve(undefined);
-		await refreshed;
-		expect(registry.find("anthropic", "claude-regression-4893")).toBeDefined();
+		const refreshed = registry.refreshDiscoverableProviders([fastProvider, "openai-codex"], "online");
+		try {
+			await withTimeout(
+				Promise.all([refreshStarted.promise, landed.promise]),
+				3_000,
+				"fast built-in catalog did not land while OAuth refresh was pending",
+			);
+			expect(registry.find(fastProvider, fastModel)).toBeDefined();
+		} finally {
+			stop();
+			refreshGate.resolve(undefined);
+			await refreshed;
+		}
 	});
 
 	test("opening a view retries a provider whose last fetch failed, at most once a minute", async () => {
@@ -578,48 +585,46 @@ describe("ModelRegistry runtime discovery", () => {
 
 	test("refreshProvider online refreshes only the target's expired OAuth before model discovery", async () => {
 		const { refreshCalls } = await useAuthStorageWithRefreshTracker();
-		await setOAuth("anthropic", EXPIRED_ANTHROPIC, -60_000);
+		await setOAuth("openai-codex", "expired-codex", -60_000);
 		await setOAuth("openai", "expired-openai", -60_000);
-		const fetch = anthropicFetch();
+		const fetch = routes({ [`${CODEX_MODELS}*`]: codexRoster("gpt-5.6-sol") });
 		const registry = newRegistry(fetch);
 
-		await registry.refreshProvider("anthropic", "online");
+		await registry.refreshProvider("openai-codex", "online");
 
-		expect(refreshCalls).toEqual(["anthropic"]);
+		expect(refreshCalls).toEqual(["openai-codex"]);
 		expect(authStorage.credentials.getOAuth("openai")?.access).toBe("expired-openai");
-		const modelList = fetch.to(ANTHROPIC_API);
-		expect(auth(modelList)).toEqual([`Bearer ${FRESH_ANTHROPIC}`]);
-		expect(modelList[0]?.headers.get("x-api-key")).toBeNull();
-		expect(registry.find("anthropic", "claude-regression-4893")).toBeDefined();
+		expect(auth(fetch.to(CODEX_MODELS))).toEqual(["Bearer fresh-openai-codex"]);
+		expect(registry.find("openai-codex", "gpt-5.6-sol")).toBeDefined();
 	});
 
 	test("refreshProvider offline does not touch expired OAuth credentials", async () => {
 		const { refreshCalls } = await useAuthStorageWithRefreshTracker();
-		await setOAuth("anthropic", EXPIRED_ANTHROPIC, -60_000);
+		await setOAuth("openai-codex", "expired-codex", -60_000);
 
-		await newRegistry(offline).refreshProvider("anthropic", "offline");
+		await newRegistry(offline).refreshProvider("openai-codex", "offline");
 
 		expect(refreshCalls).toEqual([]);
-		expect(authStorage.credentials.getOAuth("anthropic")?.access).toBe(EXPIRED_ANTHROPIC);
+		expect(authStorage.credentials.getOAuth("openai-codex")?.access).toBe("expired-codex");
 	});
 
 	test.each([
-		// Older than the model manager's 2h TTL: the manager will fetch, so the preflight mints a fresh bearer.
-		["stale", 3 * 60 * 60 * 1000, true],
-		// Fresh authoritative cache: opening a cached selector must not rotate (or risk disabling) credentials.
-		["fresh", 60_000, false],
+		// The authoritative Codex manager refreshes before filtering even when its cache is fresh.
+		["stale", 3 * 60 * 60 * 1000],
+		["fresh", 60_000],
 	] as const)(
-		"online-if-uncached with a %s discovery cache refreshes expired OAuth only when it will fetch",
-		async (_label, cacheAge, refreshes) => {
+		"online-if-uncached with a %s cache refreshes expired OAuth for the authoritative Codex roster",
+		async (_label, cacheAge) => {
 			const { refreshCalls } = await useAuthStorageWithRefreshTracker();
-			await setOAuth("anthropic", EXPIRED_ANTHROPIC, -60_000);
-			cacheModels("anthropic", [], Date.now() - cacheAge);
-			const fetch = anthropicFetch();
+			await setOAuth("openai-codex", "expired-codex", -60_000);
+			cacheModels("openai-codex", [], Date.now() - cacheAge);
+			const fetch = routes({ [`${CODEX_MODELS}*`]: codexRoster("gpt-5.6-sol") });
+			const registry = newRegistry(fetch);
 
-			await newRegistry(fetch).refreshProvider("anthropic", "online-if-uncached");
+			await registry.refreshProvider("openai-codex", "online-if-uncached");
 
-			expect(refreshCalls).toEqual(refreshes ? ["anthropic"] : []);
-			expect(auth(fetch.to(ANTHROPIC_API))).toEqual(refreshes ? [`Bearer ${FRESH_ANTHROPIC}`] : []);
+			expect(refreshCalls).toEqual(["openai-codex"]);
+			expect(auth(fetch.to(CODEX_MODELS))).toEqual(["Bearer fresh-openai-codex"]);
 		},
 	);
 
@@ -806,12 +811,12 @@ describe("ModelRegistry runtime discovery", () => {
 	});
 
 	test("auto-updates zenmux models keylessly and caches to models.db", async () => {
-		const fable = "anthropic/claude-fable-5-free";
+		const modelId = "zenmux-neutral-chat";
 		const fetch = routes({
 			"https://zenmux.ai/api/v1/models*": {
 				data: [
 					{
-						id: fable,
+						id: modelId,
 						input_modalities: ["text", "image"],
 						capabilities: { reasoning: true, tool_call: true },
 						context_length: 200000,
@@ -827,13 +832,13 @@ describe("ModelRegistry runtime discovery", () => {
 
 		expect(fetch.calls.some(call => call.headers.has("authorization"))).toBe(false);
 		for (const registry of [online, cached]) {
-			expect(registry.find("zenmux", fable)).toMatchObject({
-				api: "anthropic-messages",
-				baseUrl: "https://zenmux.ai/api/anthropic",
+			expect(registry.find("zenmux", modelId)).toMatchObject({
+				api: "openai-completions",
+				baseUrl: "https://zenmux.ai/api/v1",
 			});
 		}
 		// ZenMux is a paid gateway: without ZENMUX_API_KEY the model must not be selectable (it would 401).
-		expect(online.getAvailable().some(m => m.provider === "zenmux" && m.id === fable)).toBe(false);
+		expect(online.getAvailable().some(m => m.provider === "zenmux" && m.id === modelId)).toBe(false);
 	});
 
 	test("only marks unconfigured implicit local endpoints as optional", async () => {
@@ -2169,20 +2174,19 @@ describe("ModelRegistry runtime discovery", () => {
 	test.each(["openai-models-list", "proxy"])(
 		"%s discovery keeps anthropic-messages routes at the 8192 default",
 		async type => {
-			// Anthropic's stream converter sends `max_tokens` as `(model.maxTokens / 3) | 0`, so the 32K discovery
-			// default would request 10,922 output tokens, above the Claude 3.x hard cap.
-			const anthropic = { supported_endpoint_types: ["anthropic"] };
+			// The Messages stream converter projects a share of maxTokens into max_tokens, so
+			// its protocol default must stay at 8192 even for neutral gateway model ids.
 			const registry = await discoverGateway(
 				type,
 				[
-					{ id: "claude-3-5-sonnet", ...anthropic },
-					// Dual-endpoint advertisements prefer the anthropic route in the proxy branch.
-					{ id: "claude-3-5-haiku", supported_endpoint_types: ["anthropic", "openai"] },
+					{ id: "gateway-message-model", supported_endpoint_types: ["anthropic"] },
+					// Dual-endpoint advertisements prefer the Messages route in the proxy branch.
+					{ id: "gateway-dual-route", supported_endpoint_types: ["anthropic", "openai"] },
 				],
 				type === "proxy" ? {} : { api: "anthropic-messages" },
 			);
 
-			for (const id of ["claude-3-5-sonnet", "claude-3-5-haiku"]) {
+			for (const id of ["gateway-message-model", "gateway-dual-route"]) {
 				expect(registry.find("gw", id)).toMatchObject({ api: "anthropic-messages", maxTokens: 8192 });
 			}
 		},
@@ -2743,7 +2747,7 @@ describe("ModelRegistry runtime discovery", () => {
 		const openai = { supported_endpoint_types: ["openai"] };
 		const cases: [Json, Json][] = [
 			[
-				{ id: "anthropic-model", supported_endpoint_types: ["anthropic"], context_length: 200000 },
+				{ id: "gateway-message-model", supported_endpoint_types: ["anthropic"], context_length: 200000 },
 				{ api: "anthropic-messages", contextWindow: 200000 },
 			],
 			[
@@ -2855,11 +2859,11 @@ describe("ModelRegistry runtime discovery", () => {
 			{ reasoning: true, thinking: { unverified: true, efforts: STANDARD_EFFORTS } },
 		],
 		[
-			// Adaptive-vs-budget is an Anthropic wire choice the identity still owns.
-			"keeps an Anthropic row's thinking mode while adopting the advertised ladder",
-			{ id: "claude-sonnet-4-6", supported_endpoint_types: ["anthropic"], ...ladder("low", "high") },
+			// Adaptive-vs-budget follows the Anthropic Messages route, not a Claude model id.
+			"keeps a neutral Messages row's thinking mode while adopting the advertised ladder",
+			{ id: "gateway-thinking-model", supported_endpoint_types: ["anthropic"], ...ladder("low", "high") },
 			{},
-			{ api: "anthropic-messages", thinking: { mode: "anthropic-adaptive", efforts: [Effort.Low, Effort.High] } },
+			{ api: "anthropic-messages", thinking: { mode: "budget", efforts: [Effort.Low, Effort.High] } },
 		],
 	])("proxy discovery %s", async (_label, row, discovery, expected) => {
 		const registry = await discoverGateway("proxy", [{ supported_endpoint_types: ["openai"], ...row }], {
@@ -3231,12 +3235,12 @@ describe("ModelRegistry runtime discovery", () => {
 		// hydration reads offline, where peek drops an expired token; it must still key that row.
 		const jwt = (claims: Record<string, unknown>) =>
 			`${Buffer.from('{"alg":"HS256"}').toString("base64url")}.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`;
-		const base = getBundledModel("cursor", "claude-opus-5-5");
-		if (!base) throw new Error("Expected bundled Cursor claude-opus-5-5 model to exist");
+		const base = getBundledModel("cursor", "gemini-4-carbon");
+		if (!base) throw new Error("Expected bundled Cursor gemini-4-carbon model to exist");
 		const discovered = buildModel({
 			...(base as ModelSpec<"cursor-agent">),
-			id: "claude-opus-5-5-1m",
-			name: "Claude Opus 5.5 (1M)",
+			id: "gemini-4-carbon-custom-1m",
+			name: "Gemini 4 Carbon Custom (1M)",
 			contextWindow: 1_000_000,
 		});
 		const tokenAtWrite = jwt({ sub: "auth0|user_a", iat: 1_800_000_000, exp: 1_800_003_600 });
@@ -3276,7 +3280,7 @@ describe("ModelRegistry runtime discovery", () => {
 			["cursor", undefined],
 			["cursor", { includeExpired: true }],
 		]);
-		expect(registry.find("cursor", "claude-opus-5-5-1m")?.contextWindow).toBe(1_000_000);
+		expect(registry.find("cursor", "gemini-4-carbon-custom-1m")?.contextWindow).toBe(1_000_000);
 	});
 
 	test("startup drops a current Copilot alias whose headers differ from its bundled base", () => {

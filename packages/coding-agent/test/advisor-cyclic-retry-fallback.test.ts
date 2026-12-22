@@ -73,9 +73,9 @@ it("still reaches later chain entries after a credential switch on the fallback"
 	const requests: string[] = [];
 	const advisorMock = createMockModel();
 	const hAuth = h.authStorage;
-	await hAuth.credentials.set("anthropic", [
-		{ type: "api_key", key: "anthropic-key-1" },
-		{ type: "api_key", key: "anthropic-key-2" },
+	await hAuth.credentials.set("openai", [
+		{ type: "api_key", key: "openai-key-1" },
+		{ type: "api_key", key: "openai-key-2" },
 	]);
 	const { session } = h.fallback({
 		// Advisor chain: primary -> MINI -> FLASH. MINI's own chain names the

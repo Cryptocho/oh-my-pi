@@ -32,7 +32,7 @@ describe("composed startup catalog", () => {
 
 	test("a cache hit preserves order, tiers and current headers without persisting credentials", async () => {
 		const secret = "snapshot-test-header-never-store-1734";
-		await Bun.write(config(), `providers:\n  anthropic:\n    headers:\n      X-Gateway-Token: ${secret}\n`);
+		await Bun.write(config(), `providers:\n  zai:\n    headers:\n      X-Gateway-Token: ${secret}\n`);
 		cacheRow("first", Date.now() - 1000);
 		const cold = open();
 		const expected = cold.getAll("all");
@@ -56,8 +56,8 @@ describe("composed startup catalog", () => {
 		expect(actual.map(m => warm.contextWindowTiers(m))).toEqual(tiers);
 		expect(stamp().created_at).toBe(1);
 		expect(warm.getProviderDiscoveryState("zai")?.fetchedAt).toBe(refreshed);
-		const anthropic = actual.find(m => m.provider === "anthropic")!;
-		expect(await modelHeader(warm, "anthropic", anthropic.id, "X-Gateway-Token")).toBe(secret);
+		const model = actual.find(m => m.provider === "zai")!;
+		expect(await modelHeader(warm, "zai", model.id, "X-Gateway-Token")).toBe(secret);
 	});
 
 	test("provider payloads, effective window settings and models.yml content invalidate the old composition", async () => {
@@ -73,8 +73,8 @@ describe("composed startup catalog", () => {
 		cacheRow("second", Date.now());
 		expect(catalog().find(m => m.id === "snapshot-probe")?.name).toBe("second");
 		keys.push(stamp().inputs);
-		await Bun.write(config(), "providers:\n  anthropic:\n    baseUrl: https://configured.invalid/v1\n");
-		expect(catalog().find(m => m.provider === "anthropic")?.baseUrl).toBe("https://configured.invalid/v1");
+		await Bun.write(config(), "providers:\n  zai:\n    baseUrl: https://configured.invalid/v1\n");
+		expect(catalog().find(m => m.provider === "zai")?.baseUrl).toBe("https://configured.invalid/v1");
 		keys.push(stamp().inputs);
 		for (let i = 1; i < keys.length; i++) expect(keys[i]).not.toBe(keys[i - 1]);
 	});

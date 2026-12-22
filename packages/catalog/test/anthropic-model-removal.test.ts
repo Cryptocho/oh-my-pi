@@ -15,6 +15,7 @@ test("excludes Anthropic class models across direct and hosted provider names", 
 	expect(isExcludedModel("amazon-bedrock", "us.anthropic.claude-opus-5-5")).toBe(true);
 	expect(isExcludedModel("github-copilot", "claude-sonnet-5.5")).toBe(true);
 	expect(isExcludedModel("gitlab-duo", "duo-chat-opus-4-6")).toBe(true);
+	expect(isExcludedModel("nanogpt", "deepclaude")).toBe(true);
 	expect(isExcludedModel("openrouter", "openai/gpt-5.6-luna")).toBe(false);
 	expect(isExcludedModel("openrouter", "deepseek/deepseek-v4.1-flash")).toBe(false);
 });
@@ -31,6 +32,7 @@ test("the generated bundle and runtime descriptors contain no direct or hosted C
 		expect(isExcludedModel(provider, model), `${provider}/${model}`).toBe(false);
 	}
 	expect(getBundledModels("gitlab-duo").some(model => /^duo-chat-(?:opus|sonnet|haiku)-/.test(model.id))).toBe(false);
+	expect(getBundledModels("nanogpt").some(model => model.id === "deepclaude")).toBe(false);
 	expect(
 		Object.values(roleDefaultModels())
 			.flat()

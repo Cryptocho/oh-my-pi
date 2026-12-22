@@ -99,7 +99,7 @@ function makeModel(provider: string, id: string, kind?: Model["kind"]): Model {
 const CHAT = makeModel("test", "chat-model");
 const IMAGE = makeModel("test", "image-model", "image");
 const STT = makeModel("local", "fluid-speech-pro", "stt");
-const HAIKU = makeModel("test", "claude-haiku-4.5");
+const SMOL = makeModel("test", "gemini-3.8-flash");
 const MODEL_A = makeModel("test", "model-a");
 const MODEL_B = makeModel("test", "model-b");
 const MODEL_C = makeModel("test", "model-c");
@@ -423,7 +423,7 @@ describe("ModelHub", () => {
 		});
 
 		test("tags the selected model's roles in the detail line, including custom roles", () => {
-			const model = bundled("anthropic", "claude-sonnet-4-5");
+			const model = bundled("google", "gemini-3.8-flash");
 			const selector = `${model.provider}/${model.id}`;
 			const settings = {
 				cycleOrder: ["smol", "custom-fast", "default"],
@@ -435,8 +435,8 @@ describe("ModelHub", () => {
 		});
 
 		test("list rows carry no role chips; only the selected model's detail line is tagged", () => {
-			const { hub } = createHub([makeModel("test", "gpt-5.1-codex"), HAIKU], { scoped: true });
-			// Auto-selection tags smol → haiku and slow → codex; with row chips both would appear.
+			const { hub } = createHub([makeModel("test", "gpt-5.1-codex"), SMOL], { scoped: true });
+			// Auto-selection tags smol → the Gemini fixture and slow → codex; with row chips both would appear.
 			const rendered = screen(hub);
 			expect(["○ smol", "○ slow"].filter(chip => rendered.includes(chip))).toHaveLength(1);
 			expect(rendered).not.toContain("● smol");
@@ -798,7 +798,7 @@ describe("ModelHub", () => {
 			expect(onAssign).toHaveBeenCalledTimes(2);
 		});
 
-		// Project-storage strip chips in order; claude-haiku auto-selects smol.
+		// Project-storage strip chips in order; the Gemini fixture auto-selects smol.
 		const SCOPED_CHIPS = [
 			["default", "project"],
 			["default", "global"],
@@ -810,7 +810,7 @@ describe("ModelHub", () => {
 			// Nothing is stored, so every chip assigns.
 			const settings = Settings.isolated({ modelRoleStorage: "project" });
 			for (const [index, [role, scope]] of SCOPED_CHIPS.slice(0, 3).entries()) {
-				const { hub, onAssign, onUnassign } = createHub([HAIKU], { scoped: true, settings });
+				const { hub, onAssign, onUnassign } = createHub([SMOL], { scoped: true, settings });
 				expect(screen(hub)).toContain("○ smol");
 				press(hub, ENTER, ENTER);
 				expectText(footer(hub), ["project default", "global default"]);
@@ -834,17 +834,17 @@ describe("ModelHub", () => {
 
 		test("overlay tombstones do not hide stored scoped default assignments", async () => {
 			await using root = await TempDir.create("omp-model-hub-");
-			const roles = "modelRoles:\n  default: test/claude-haiku-4.5\n  smol: test/claude-haiku-4.5\n";
+			const roles = "modelRoles:\n  default: test/gemini-3.8-flash\n  smol: test/gemini-3.8-flash\n";
 			await Bun.write(root.join("agent", "config.yml"), `modelRoleStorage: project\n${roles}`);
 			await Bun.write(root.join("project", ".omp", "config.yml"), roles);
 			await Bun.write(root.join("overlay.yml"), "modelRoles:\n  default: null\n  smol: null\n");
 			const [cwd, agentDir, overlay] = ["project", "agent", "overlay.yml"].map(name => root.join(name));
 			const settings = await Settings.loadReadOnly({ cwd, agentDir, configFiles: [overlay] });
 			expect(settings.getModelRole("default")).toBeUndefined();
-			expect(settings.getGlobalModelRole("default")).toBe("test/claude-haiku-4.5");
-			expect(settings.getProjectModelRole("default")).toBe("test/claude-haiku-4.5");
+			expect(settings.getGlobalModelRole("default")).toBe("test/gemini-3.8-flash");
+			expect(settings.getProjectModelRole("default")).toBe("test/gemini-3.8-flash");
 			for (const [index, [role, scope]] of SCOPED_CHIPS.entries()) {
-				const { hub, onAssign, onUnassign } = createHub([HAIKU], { scoped: true, settings });
+				const { hub, onAssign, onUnassign } = createHub([SMOL], { scoped: true, settings });
 				expect(screen(hub)).toContain("○ smol");
 				press(hub, ENTER, ENTER, ...Array<string>(index).fill(DOWN), ENTER);
 				expect(onUnassign).toHaveBeenCalledWith(role, scope);
@@ -1124,13 +1124,13 @@ describe("ModelHub", () => {
 		});
 
 		test("catalog providers without credentials appear locked and forward to login", () => {
-			const { hub, onLoginRequest } = createHub([makeModel("anthropic", "claude-locked-test")], {
+			const { hub, onLoginRequest } = createHub([makeModel("github-copilot", "gpt-5.6-sol")], {
 				registry: { getAvailable: () => [] },
 			});
-			press(hub, DOWN); // All models → locked anthropic (separator skipped)
-			expectText(screen(hub), ["Anthropic has no credentials configured", "claude-locked-test"]);
+			press(hub, DOWN); // All models → locked GitHub Copilot (separator skipped)
+			expectText(screen(hub), ["GitHub Copilot has no credentials configured", "gpt-5.6-sol"]);
 			press(hub, ENTER);
-			expect(onLoginRequest).toHaveBeenCalledWith("anthropic");
+			expect(onLoginRequest).toHaveBeenCalledWith("github-copilot");
 			expect(screen(hub)).not.toContain("All available models");
 			press(hub, "t"); // typing switches to All models
 			expect(screen(hub)).toContain("All available models");

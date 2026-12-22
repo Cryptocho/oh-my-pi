@@ -171,6 +171,8 @@ behavior {
 	exclude-model-classes "anthropic"
 	// GitLab Duo's Claude model ids are aliases without a Claude lineage token.
 	exclude-models provider="gitlab-duo" prefix="duo-chat-opus-" prefix="duo-chat-sonnet-" prefix="duo-chat-haiku-"
+	// NanoGPT labels this route DeepClaude, but its snapcompact policy identifies the Claude answerer.
+	exclude-models provider="nanogpt" exact="deepclaude"
 	// The AI Ultra plan lists only versioned release models. Do not restore its old Flash-Lite alias.
 	exclude-models provider="google-ai-ultra" exact="gemini-flash-lite-latest"
 	// Modular Cloud retired these ids, and requests for them return 404. Without

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { isExcludedModel } from "../src/compat/behavior";
 import rules from "../src/compat/rules.json";
 import { resolveDecodedAudioBudget } from "../src/compat/request-size";
 import { getBundledModels, getBundledProviders } from "../src/models";
@@ -12,6 +13,9 @@ import { getBundledModels, getBundledProviders } from "../src/models";
  * resolves them.
  */
 const RUNTIME_ONLY_PROVIDERS = new Set([
+	// These providers retain protocol or runtime discovery support but have no selectable Anthropic rows.
+	"anthropic",
+	"gitlab-duo-agent",
 	// Hosted-search facades and routing-variant device peers.
 	"kimi-search",
 	"siliconflow",
@@ -102,6 +106,8 @@ describe("compat rules conformance", () => {
 			if (entry.seed?.bundle !== "always") continue;
 			const bundled = new Set(getBundledModels(provider).map(model => model.id));
 			for (const seed of entry.seed.models) {
+				// Deliberately excluded seed rows are not part of the generated catalog.
+				if (isExcludedModel(provider, seed.id)) continue;
 				if (!bundled.has(seed.id)) offenders.push(`${provider}/${seed.id}`);
 			}
 		}
