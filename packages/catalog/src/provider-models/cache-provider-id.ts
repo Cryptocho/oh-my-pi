@@ -21,6 +21,8 @@ export interface ModelCacheProviderIdOptions {
 
 const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = {
 	arkanecloud: true,
+	neuralwatt: true,
+	"fireworks-nexus": true,
 	"opencode-go": true,
 	"opencode-zen": true,
 	"github-copilot": true,
@@ -229,6 +231,11 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		}
 		case "stencil":
 			return `stencil:models-v2:${stencilCacheScope(normalizeStencilCloudOrigin(options.baseUrl), options.apiKey)}`;
+		case "sarvam": {
+			// The public `/v2/models` roster is endpoint-specific, not key-specific.
+			const baseUrl = (options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!).trim().replace(/\/+$/, "");
+			return `sarvam:models-v1:${Bun.hash(baseUrl).toString(36)}`;
+		}
 		case "kimi-code":
 		case "kimi-code-global": {
 			// The `/coding/v1/models` roster depends on the subscription plan behind
@@ -251,9 +258,11 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		case "muse-code":
 		case "otari":
 		case "arkanecloud":
+		case "neuralwatt":
 		case "bifrost":
 		case "refuseless":
-		case "verda": {
+		case "verda":
+		case "fireworks-nexus": {
 			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;

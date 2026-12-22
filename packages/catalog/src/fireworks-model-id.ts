@@ -4,7 +4,8 @@ const VERSION_SEPARATOR_PATTERN = /(?<=\d)p(?=\d)/g;
 const VERSION_DOT_PATTERN = /(?<=\d)\.(?=\d)/g;
 
 export function toFireworksPublicModelId(modelId: string): string {
-	const stripped = modelId.startsWith(FIREWORKS_WIRE_PREFIX) ? modelId.slice(FIREWORKS_WIRE_PREFIX.length) : modelId;
+	const prefix = modelId.startsWith(FIREPASS_WIRE_PREFIX) ? FIREPASS_WIRE_PREFIX : FIREWORKS_WIRE_PREFIX;
+	const stripped = modelId.startsWith(prefix) ? modelId.slice(prefix.length) : modelId;
 	return stripped.replace(VERSION_SEPARATOR_PATTERN, ".");
 }
 

@@ -6154,3 +6154,222 @@ export function arkaneCloudModelManagerOptions(config?: ModelManagerConfig): Mod
 		mapModel: mapArkaneCloudModel,
 	});
 }
+
+function mapNeuralwattModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<"openai-completions">,
+): ModelSpec<"openai-completions"> | null {
+	const architecture = isRecord(entry.architecture) ? entry.architecture : {};
+	const outputs = architecture.output_modalities;
+	if (Array.isArray(outputs) && !outputs.includes("text")) return null;
+	const metadata = isRecord(entry.metadata) ? entry.metadata : {};
+	const limits = isRecord(metadata.limits) ? metadata.limits : {};
+	const pricing = isRecord(metadata.pricing) ? metadata.pricing : {};
+	const capabilities = isRecord(metadata.capabilities) ? metadata.capabilities : {};
+	const controls = isRecord(metadata.reasoning) ? metadata.reasoning : {};
+	const reasoning = capabilities.reasoning === true;
+	const efforts = controls.supported_efforts;
+	const canDisable = Array.isArray(efforts) && efforts.includes("none");
+	const thinking = reasoning ? toAdvertisedEffortThinking(efforts, controls.default_effort, false) : undefined;
+	if (thinking) thinking.requiresEffort = !canDisable;
+	const contextWindow = toPositiveNumber(limits.max_context_length, toPositiveNumber(entry.max_model_len, null));
+	const inputCost = toPositiveNumber(pricing.input_per_million, 0);
+	return {
+		...defaults,
+		name: toModelName(metadata.display_name, defaults.name),
+		reasoning,
+		...(thinking && { thinking }),
+		...(reasoning && {
+			compat: thinking
+				? { reasoningDisableMode: canDisable ? "none-effort" : "lowest-effort" }
+				: { supportsReasoningEffort: false, reasoningDisableMode: "omit" },
+		}),
+		input: toInputCapabilities(architecture.input_modalities),
+		...(capabilities.tools === false && { supportsTools: false }),
+		cost: {
+			input: inputCost,
+			output: toPositiveNumber(pricing.output_per_million, 0),
+			cacheRead: toNumber(pricing.cached_input_per_million) ?? inputCost,
+			cacheWrite: 0,
+		},
+		contextWindow,
+		maxTokens: toPositiveNumber(limits.max_output_tokens, contextWindow),
+	};
+}
+
+/** Neuralwatt's `/v1/models` is the whole per-key catalog; non-text decision rows are omitted. */
+export function neuralwattModelManagerOptions(config?: ModelManagerConfig): ModelManagerOptions<"openai-completions"> {
+	const apiKey = config?.apiKey;
+	const baseUrl = (config?.baseUrl ?? getDefaultModelDiscoveryBaseUrl("neuralwatt")!).replace(/\/+$/, "");
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "neuralwatt",
+		baseUrl,
+		apiKey,
+		config,
+		requireApiKey: true,
+		skipPublishedEffortLadders: true,
+		cacheProviderId: resolveModelCacheProviderId("neuralwatt", { apiKey, baseUrl }),
+		dynamicCostAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
+		dynamicModelsAuthoritative: true,
+		mapModel: mapNeuralwattModel,
+	});
+}
+
+function extractSarvamAdvertisedReasoning(value: unknown): AdvertisedReasoning | undefined {
+	if (value === false) return { kind: "none" };
+	if (!isRecord(value)) return undefined;
+	const efforts = knownEffortLadder(value.efforts);
+	if (!efforts) return undefined;
+	const defaultLevel = knownEffortLadder([value.default_effort])?.[0];
+	return {
+		kind: "ladder",
+		efforts,
+		acceptsNone: Array.isArray(value.efforts) && value.efforts.includes("none"),
+		...(defaultLevel ? { defaultLevel } : {}),
+		...(typeof value.can_disable === "boolean" ? { requiresEffort: !value.can_disable } : {}),
+	};
+}
+
+/** Sarvam's roster is public and endpoint-specific; only serverless chat rows are callable here. */
+export function sarvamModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("sarvam")!;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "sarvam",
+		defaultBaseUrl,
+		config,
+		cacheProviderId: resolveModelCacheProviderId("sarvam", { baseUrl: config?.baseUrl ?? defaultBaseUrl }),
+		dynamicModelsAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		requireApiKey: true,
+		filterModel: (entry, model) =>
+			(entry.type === undefined || entry.type === "chat") &&
+			(entry.access === undefined || entry.access === "standard") &&
+			!isExcludedModel("sarvam", model.id),
+		mapModel: (entry, defaults, reference) => {
+			const model = mapWithBundledReference(entry, defaults, reference);
+			const modalities = isRecord(entry.modalities) ? entry.modalities : undefined;
+			const mapped: ModelSpec<"openai-completions"> = {
+				...model,
+				name: reference ? model.name : toModelName(entry.display_name, model.name),
+				input: modalities ? toInputCapabilities(modalities.input) : model.input,
+				reasoning: reference ? model.reasoning : isRecord(entry.reasoning) || model.reasoning === true,
+			};
+			if (reference || hasModelScopedEffortLadder(mapped)) return mapped;
+			return withAdvertisedEfforts(
+				mapped,
+				extractSarvamAdvertisedReasoning(entry.reasoning),
+				false,
+			) as ModelSpec<"openai-completions">;
+		},
+	});
+}
+
+/** `/v1/serverless/models` prices each token SKU in USD per million tokens. */
+function fireworksSkuCost(pricing: unknown): TokenCost | undefined {
+	if (!Array.isArray(pricing)) return undefined;
+	const cost: TokenCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	for (const price of pricing) {
+		if (!isRecord(price)) continue;
+		const amount = toNumber(price.amount) ?? 0;
+		if (price.sku === "LLM input tokens (uncached)") cost.input = amount;
+		else if (price.sku === "LLM input tokens (cached)") cost.cacheRead = amount;
+		else if (price.sku === "LLM output tokens") cost.output = amount;
+	}
+	return cost.input > 0 || cost.output > 0 ? cost : undefined;
+}
+
+const FIREWORKS_NEXUS_LANES: Readonly<Record<string, string>> = {
+	ultrafast: "Ultrafast",
+	fast: "Fast",
+	flex: "Flex",
+	us: "US",
+};
+
+/** Discover plan-callable chat models, folding Priority rows into their served model. */
+async function fetchFireworksNexusModels(
+	baseUrl: string,
+	apiKey: string,
+	referenceFor: (id: string) => ModelSpec<"openai-completions"> | undefined,
+	fetch: FetchImpl | undefined,
+): Promise<ModelSpec<"openai-completions">[] | null> {
+	const origin = URL.parse(baseUrl)?.origin;
+	if (!origin) return null;
+	const priority = new Map<string, { model: ModelSpec<"openai-completions">; cost: TokenCost | undefined }>();
+	const models = await fetchOpenAICompatibleModels({
+		api: "openai-completions",
+		provider: "fireworks-nexus",
+		baseUrl: `${origin}/v1/serverless`,
+		apiKey,
+		fetch,
+		mapModel: (entry, defaults) => {
+			if (typeof entry.serverless_mode === "string" && entry.serverless_mode.endsWith("spot")) return null;
+			if (Array.isArray(entry.output_modalities) && !entry.output_modalities.includes("text")) return null;
+			const wireId = typeof entry.usage_identifier === "string" ? entry.usage_identifier : defaults.id;
+			const id = toFireworksPublicModelId(wireId);
+			if (isExcludedModel("fireworks-nexus", id)) return null;
+
+			const suffix = id.slice(id.lastIndexOf("-") + 1);
+			const lane = Object.hasOwn(FIREWORKS_NEXUS_LANES, suffix) ? FIREWORKS_NEXUS_LANES[suffix] : undefined;
+			const reference = referenceFor(id) ?? (lane ? referenceFor(id.slice(0, -suffix.length - 1)) : undefined);
+			const name = toModelName(entry.display_name, reference?.name ?? id);
+			const cost = fireworksSkuCost(entry.pricing);
+			const model: ModelSpec<"openai-completions"> = {
+				...defaults,
+				id,
+				...(wireId !== id && { requestModelId: wireId }),
+				name: lane && !name.endsWith(lane) && !name.endsWith(`(${lane})`) ? `${name} (${lane})` : name,
+				baseUrl,
+				reasoning: reference?.reasoning ?? false,
+				input: Array.isArray(entry.input_modalities)
+					? entry.input_modalities.includes("image")
+						? ["text", "image"]
+						: ["text"]
+					: (reference?.input ?? defaults.input),
+				cost: cost ?? reference?.cost ?? defaults.cost,
+				contextWindow: toPositiveNumber(entry.context_length, reference?.contextWindow ?? null),
+				maxTokens: reference?.maxTokens ?? null,
+				...(reference?.tokenizer && { tokenizer: reference.tokenizer }),
+				...(toBoolean(entry.supports_tools) === false && { supportsTools: false }),
+			};
+			if (entry.service_tier !== "priority") return model;
+			priority.set(id, { model, cost });
+			return null;
+		},
+	});
+	if (!models) return null;
+	for (const model of models) {
+		const lane = priority.get(model.id);
+		if (!lane) continue;
+		priority.delete(model.id);
+		model.serviceTiers = ["priority"];
+		if (lane.cost && model.cost.input > 0) {
+			model.serviceTierCost = { priority: lane.cost.input / model.cost.input };
+		}
+	}
+	for (const { model } of priority.values()) models.push({ ...model, serviceTiers: ["priority"] });
+	return models;
+}
+
+export function fireworksNexusModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const apiKey = config?.apiKey;
+	const baseUrl = config?.baseUrl ?? getDefaultModelDiscoveryBaseUrl("fireworks-nexus")!;
+	const staticModels = seedModels<"openai-completions">("fireworks-nexus");
+	const referenceFor = createReferenceResolver(() => {
+		const references = createBundledReferenceMap<"openai-completions">("fireworks");
+		for (const seed of staticModels) references.set(seed.id, seed);
+		return references;
+	});
+	return {
+		providerId: "fireworks-nexus",
+		staticModels,
+		dynamicModelsAuthoritative: true,
+		cacheProviderId: resolveModelCacheProviderId("fireworks-nexus", { apiKey, baseUrl }),
+		...(apiKey && {
+			fetchDynamicModels: () => fetchFireworksNexusModels(baseUrl, apiKey, referenceFor, config?.fetch),
+		}),
+	};
+}

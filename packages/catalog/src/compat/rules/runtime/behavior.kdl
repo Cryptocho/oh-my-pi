@@ -65,7 +65,7 @@ behavior {
 	// controls; matching them by bare model id contaminates unrelated proxy
 	// models (a LiteLLM proxy serving `glm-5.3-flash`), so its rows are barred
 	// from seeding cross-provider bare-id enrichment references (#10932).
-	reference-isolated-providers "cline-pass"
+	reference-isolated-providers "cline-pass" "fireworks-nexus"
 
 	// Discovered Responses/Codex models receive these additional operations.
 	model-operations provider="openai" {
@@ -193,6 +193,7 @@ behavior {
 	// Control-plane resource ids are not accepted by the inference API.
 	exclude-models provider="fireworks" prefix="accounts/fireworks/"
 	exclude-models provider="firepass" prefix="accounts/fireworks/"
+	exclude-models provider="fireworks-nexus" exact="rune"
 	// Text-chat transports cannot serve Xiaomi's audio-only models.
 	exclude-models provider="xiaomi" substring="-tts" substring="-asr"
 	exclude-models provider="xiaomi-token-plan-ams" substring="-tts" substring="-asr"
@@ -228,6 +229,10 @@ behavior {
 	// metadata-less non-chat rows behind the `<bifrost-provider>/` prefix.
 	exclude-models provider="bifrost" substring="embed" substring="rerank" substring="-tts" substring="transcribe" \
 		substring="whisper" substring="realtime" substring="/dall-e" substring="/gpt-image-" substring="moderation"
+	// Sarvam's sarvam-105b-conversations is a voice-agent variant with a 32K
+	// window and reasoning always off: too small for a coding session's prompt
+	// and tools.
+	exclude-models provider="sarvam" exact="sarvam-105b-conversations"
 	// SuperGrok's roster interleaves media models the chat picker cannot
 	// serve; the dedicated tool surfaces route them instead.
 	exclude-models provider="xai-oauth" exact="grok-imagine-image-quality" exact="grok-imagine-image-2.0" \

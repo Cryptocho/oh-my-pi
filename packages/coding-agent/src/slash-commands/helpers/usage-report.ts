@@ -16,7 +16,7 @@ import { formatCodexUsageReportLabel, reportMatchesActiveAccount } from "./activ
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { formatCoarseDuration, renderAsciiBar } from "../../modes/view-model/chrome/format";
 import { oneLine } from "./reset-usage";
-import { formatRemainingOnlyTotal } from "./usage-amounts";
+import { formatKwh, formatRemainingOnlyTotal } from "./usage-amounts";
 import type { Settings } from "../../config/settings";
 import { usageRefreshIntervalMs } from "../../config/model-settings";
 import type { AuthStorage } from "../../session/auth-storage";
@@ -47,8 +47,13 @@ function formatUsageAmount(limit: UsageLimit): string {
 	const remainingFraction =
 		amount.remainingFraction ??
 		(amount.usedFraction !== undefined ? Math.max(0, 1 - amount.usedFraction) : undefined);
-	const unit = amount.unit === "percent" ? "%" : ` ${amount.unit}`;
-	const usedText = used === undefined ? "unknown used" : `${used.toFixed(2)}${unit} used`;
+	const unit = amount.unit === "percent" ? "%" : amount.unit === "kwh" ? "" : ` ${amount.unit}`;
+	const usedText =
+		used === undefined
+			? "unknown used"
+			: amount.unit === "kwh"
+				? `${formatKwh(used)} used`
+				: `${used.toFixed(2)}${unit} used`;
 	const remainingText = remainingFraction === undefined ? "" : ` (${(remainingFraction * 100).toFixed(1)}% left)`;
 	return `${usedText}${remainingText}`;
 }

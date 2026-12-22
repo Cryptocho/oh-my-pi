@@ -692,6 +692,8 @@ export interface OpenAICompat {
 	clampOutputToModelMax?: boolean;
 	/** Strip image inputs before encoding (text-only serving of a multimodal id). */
 	stripImageInput?: boolean;
+	/** Whether streamed `chunk.model` identifies the model served by this router. */
+	modelRouter?: boolean;
 }
 
 /**
@@ -1230,9 +1232,12 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "supportsSteering"
 			| "uncachedInstructions"
 			| "stripImageInput"
+			| "modelRouter"
 			| "whenThinking"
 		>
 	> & {
+		/** Present when true (`model-router #true`); unset for non-router models. */
+		modelRouter?: OpenAICompat["modelRouter"];
 		vercelGatewayRouting?: OpenAICompat["vercelGatewayRouting"];
 		extraBody?: OpenAICompat["extraBody"];
 		cacheControlFormat?: OpenAICompat["cacheControlFormat"];

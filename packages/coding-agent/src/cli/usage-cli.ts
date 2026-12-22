@@ -81,6 +81,7 @@ import {
 	selectReportableAccounts,
 	type UsageAccountIdentity,
 } from "../slash-commands/helpers/usage-accounts";
+import { formatRemaining } from "../slash-commands/helpers/usage-amounts";
 
 import { cfgRetryUsageReservePct } from "../session/settings";
 
@@ -265,6 +266,7 @@ function aggregateStatus(limits: UsageLimit[]): LimitStatus {
 
 function formatUnitValue(value: number, unit: UsageUnit): string {
 	if (unit === "usd") return `$${value.toFixed(2)}`;
+	if (unit === "kwh") return String(Number(value.toFixed(4)));
 	// Metered balances (e.g. Codex spend-cap credits) arrive as fractional floats.
 	return formatNumber(value, 2);
 }
@@ -277,6 +279,7 @@ const UNIT_SUFFIX: Record<UsageUnit, string> = {
 	bytes: " bytes",
 	percent: "",
 	usd: "",
+	kwh: " kWh",
 	unknown: "",
 };
 
@@ -291,6 +294,8 @@ function describeAmount(limit: UsageLimit): string {
 		parts.push(
 			`${formatUnitValue(amount.used, amount.unit)} / ${formatUnitValue(amount.limit, amount.unit)}${UNIT_SUFFIX[amount.unit]}`,
 		);
+	} else if (amount.unit === "usd" && amount.remaining !== undefined) {
+		parts.push(formatRemaining(amount.remaining, amount.unit));
 	} else if (absoluteUnit && amount.remaining !== undefined) {
 		parts.push(`${formatUnitValue(amount.remaining, amount.unit)}${UNIT_SUFFIX[amount.unit]} left`);
 	} else if (

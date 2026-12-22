@@ -46,6 +46,7 @@ import type {
 	ToolChoice,
 	ToolResultMessage,
 } from "../types";
+import { parseServiceTier } from "../types";
 import {
 	normalizeSystemPrompts,
 	normalizeToolCallId,
@@ -151,6 +152,7 @@ import {
 	resolveOpenAICompletionsOutputClamp,
 	resolveOpenAIOutputTokenParam,
 	resolveOpenAIRequestSetup,
+	scaleUsageCost,
 	shouldDropAutoToolChoiceForReasoning,
 	shouldRetryWithoutStrictTools,
 	withOpenAIPromptCacheBreakpoint,
@@ -1482,6 +1484,7 @@ const streamOpenAICompletionsOnce = (
 			let repetitionStop: string | undefined;
 			let nativeFinishError: string | undefined;
 			const reportsCopilotAiu = resolveCatalogPolicy(model).reportsAiu === true;
+			let servedServiceTier: string | undefined;
 			let sawFinishReason = false;
 			/** Copilot billing frame read so far: a later usage payload replaces `output.usage`, so it is re-attached. */
 			let copilotAiu: AssistantMessage["usage"]["aiu"];
@@ -1596,6 +1599,11 @@ const streamOpenAICompletionsOnce = (
 					const upstreamProvider = (chunk as ProviderAttributedChatCompletionChunk).provider;
 					output.upstreamProvider =
 						typeof upstreamProvider === "string" && upstreamProvider.length > 0 ? upstreamProvider : undefined;
+				}
+
+				servedServiceTier = chunk.service_tier ?? servedServiceTier;
+				if (model.compat.modelRouter && chunk.model && chunk.model !== activeRequestParams?.model) {
+					output.upstreamModel ??= chunk.model;
 				}
 
 				if (chunk.usage) {
@@ -1955,6 +1963,13 @@ const streamOpenAICompletionsOnce = (
 					!awaitingCopilotUsage()
 				)
 					break;
+			}
+
+			if (model.provider === "fireworks-nexus" && activeRequestParams?.service_tier === "priority") {
+				output.serviceTier = servedServiceTier ? parseServiceTier(servedServiceTier) : "priority";
+				if (output.serviceTier === "priority") {
+					scaleUsageCost(output.usage, model.serviceTierCost?.priority ?? 1);
+				}
 			}
 
 			if (streamMarkupHealing) {
