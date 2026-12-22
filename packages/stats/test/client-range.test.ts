@@ -19,4 +19,10 @@ describe("client time ranges", () => {
 		expect(parseHash("#/overview?range=3d").range).toBe("3d");
 		expect(parseHash("#/overview?range=2w").range).toBe("24h");
 	});
+
+	it("redirects removed dashboard sections to overview without breaking active section links", () => {
+		expect(parseHash("#/gain?range=7d")).toMatchObject({ section: "overview", range: "7d" });
+		expect(parseHash("#/spotlight?range=30d")).toMatchObject({ section: "overview", range: "30d" });
+		expect(parseHash("#/models?range=7d")).toMatchObject({ section: "models", range: "7d" });
+	});
 });
