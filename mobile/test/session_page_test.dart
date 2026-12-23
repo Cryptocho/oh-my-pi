@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:omp_remote/remote/app_state.dart';
@@ -35,6 +37,8 @@ class ChatClient extends Fake implements RemoteClient {
   final actions = <JsonMap>[];
   final requests = <String, String>{};
   final attachmentRequests = <String>[];
+  final imageBegins = <JsonMap>[];
+  var _nextTransferId = 0;
   String? actionId;
   Completer<void>? sending;
 
@@ -82,21 +86,44 @@ class ChatClient extends Fake implements RemoteClient {
     String sessionId, {
     JsonMap fields = const {},
   }) async {
-    if (type != 'attachment') throw StateError('Unexpected route: $type');
-    final attachmentId = fields['attachmentId']! as String;
-    attachmentRequests.add(attachmentId);
-    final bytes = base64Decode(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ZpUAAAAASUVORK5CYII=',
-    );
-    return {
-      'type': 'attachment_chunk',
-      'sessionId': sessionId,
-      'attachmentId': attachmentId,
-      'mime': 'image/png',
-      'size': bytes.length,
-      'offset': fields['offset'],
-      'data': base64Encode(bytes),
-    };
+    switch (type) {
+      case 'attachment':
+        final attachmentId = fields['attachmentId']! as String;
+        attachmentRequests.add(attachmentId);
+        final bytes = base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ZpUAAAAASUVORK5CYII=',
+        );
+        return {
+          'type': 'attachment_chunk',
+          'sessionId': sessionId,
+          'attachmentId': attachmentId,
+          'mime': 'image/png',
+          'size': bytes.length,
+          'offset': fields['offset'],
+          'data': base64Encode(bytes),
+        };
+      case 'image_begin':
+        imageBegins.add(fields);
+        final transferId = 'transfer-${_nextTransferId++}';
+        return {
+          'type': 'image_upload',
+          'sessionId': sessionId,
+          'transferId': transferId,
+          'nextOffset': 0,
+        };
+      case 'image_chunk':
+        final bytes = base64Decode(fields['data']! as String);
+        return {
+          'type': 'image_upload',
+          'sessionId': sessionId,
+          'transferId': fields['transferId'],
+          'nextOffset': (fields['offset']! as int) + bytes.length,
+        };
+      case 'image_cancel':
+        return {'type': 'ack'};
+      default:
+        throw StateError('Unexpected route: $type');
+    }
   }
 
   void deliver(JsonMap payload) => _frames.add({
@@ -152,6 +179,105 @@ JsonMap message(int id, String text, {String kind = 'assistant'}) => {
 };
 
 void main() {
+  testWidgets(
+    'gallery multi-select appends to the draft and sends all images together',
+    (tester) async {
+      final directory = (await tester.runAsync(
+        () => Directory.systemTemp.createTemp('omp-remote-picked-images-'),
+      ))!;
+      addTearDown(() async {
+        await tester.runAsync(() => directory.delete(recursive: true));
+      });
+      final png = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ZpUAAAAASUVORK5CYII=',
+      );
+      Future<String> writeImage(String name) async {
+        final file = File('${directory.path}/$name.png');
+        await tester.runAsync(() => file.writeAsBytes(png));
+        return file.path;
+      }
+
+      final paths = [
+        await writeImage('existing'),
+        await writeImage('selected-one'),
+        await writeImage('selected-two'),
+      ];
+      final picks = <List<String>>[
+        [paths[0]],
+        [paths[1], paths[2]],
+      ];
+      final calls = <MethodCall>[];
+      const pickerChannel = MethodChannel('plugins.flutter.io/image_picker');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        pickerChannel,
+        (call) async {
+          calls.add(call);
+          if (call.method != 'pickMultiImage') {
+            throw StateError('Unexpected image picker call: ${call.method}');
+          }
+          return picks.removeAt(0);
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          pickerChannel,
+          null,
+        ),
+      );
+
+      final client = await openChat(tester, []);
+      Future<void> pickFromGallery() async {
+        await tester.tap(find.byTooltip('添加原图（最多 32 MiB/张，单次 64 MiB）'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('从相册选择'));
+        await tester.pumpAndSettle();
+        for (var attempt = 0; attempt < 4; attempt++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 50)),
+          );
+          await tester.pump();
+        }
+      }
+
+      await pickFromGallery();
+      expect(find.byTooltip('移除图片 1'), findsOneWidget);
+      await pickFromGallery();
+      expect(find.byTooltip('移除图片 1'), findsOneWidget);
+      expect(find.byTooltip('移除图片 2'), findsOneWidget);
+      expect(find.byTooltip('移除图片 3'), findsOneWidget);
+      expect(calls.map((call) => call.arguments['limit']), [32, 31]);
+
+      await tester.enterText(find.byType(TextField), '把这些图片一起发送');
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pump();
+      for (var attempt = 0; attempt < 20 && client.actions.isEmpty; attempt++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+      }
+
+      expect(client.imageBegins.map((begin) => begin['name']), [
+        '手机图片 1',
+        '手机图片 2',
+        '手机图片 3',
+      ]);
+      expect(client.actions, [
+        {
+          'kind': 'send',
+          'text': '把这些图片一起发送',
+          'images': [
+            {'transferId': 'transfer-0'},
+            {'transferId': 'transfer-1'},
+            {'transferId': 'transfer-2'},
+          ],
+        },
+      ]);
+      client.deliver({'type': 'ack', 'id': client.actionId, 'accepted': true});
+      await tester.pump();
+    },
+  );
+
   testWidgets('short turns hug their own side and related bubbles stay close', (
     tester,
   ) async {

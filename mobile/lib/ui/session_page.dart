@@ -35,6 +35,9 @@ class SessionPage extends StatefulWidget {
 }
 
 class _SessionPageState extends State<SessionPage> {
+  static const int _maxImages = 32;
+  static const int _maxTotalImageBytes = 64 * 1024 * 1024;
+
   late final SessionController _session;
   final TextEditingController _composer = TextEditingController();
   final ScrollController _scroll = ScrollController(keepScrollOffset: false);
@@ -123,7 +126,7 @@ class _SessionPageState extends State<SessionPage> {
 
   Future<void> _selectImage() async {
     final target = _sessionId;
-    if (_images.length >= 32) {
+    if (_images.length >= _maxImages) {
       _message('单次操作最多添加 32 张图片');
       return;
     }
@@ -149,28 +152,71 @@ class _SessionPageState extends State<SessionPage> {
     );
     if (!mounted || options == null || target != _sessionId) return;
     try {
-      final image = await _picker.pickImage(source: options);
-      if (image == null) return;
-      final size = await image.length();
+      final remaining = _maxImages - _images.length;
+      if (remaining <= 0) {
+        _message('单次操作最多添加 32 张图片');
+        return;
+      }
+      final List<XFile> images;
+      if (options == ImageSource.gallery && remaining > 1) {
+        images = await _picker.pickMultiImage(limit: remaining);
+      } else {
+        final image = await _picker.pickImage(source: options);
+        images = [?image];
+      }
+      if (!mounted || target != _sessionId || _sending || images.isEmpty) {
+        return;
+      }
+
+      final selected = images.take(remaining);
+      var totalSize = _images.fold<int>(0, (total, item) => total + item.size);
+      var unreadable = 0;
+      var invalidSize = 0;
+      var invalidFormat = 0;
+      var totalSizeExceeded = 0;
+      final additions = <_ImageAttachment>[];
+      for (final image in selected) {
+        final int size;
+        try {
+          size = await image.length();
+        } catch (_) {
+          unreadable++;
+          continue;
+        }
+        if (!mounted || target != _sessionId || _sending) return;
+        if (size <= 0 || size > ImageTransferClient.maxImageBytes) {
+          invalidSize++;
+          continue;
+        }
+        final mime = _imageMime(image);
+        if (mime == null || !mime.startsWith('image/')) {
+          invalidFormat++;
+          continue;
+        }
+        if (totalSize + size > _maxTotalImageBytes) {
+          totalSizeExceeded++;
+          continue;
+        }
+        additions.add(_ImageAttachment(image, mime, size));
+        totalSize += size;
+      }
+
       if (!mounted || target != _sessionId || _sending) return;
-      if (size <= 0 || size > ImageTransferClient.maxImageBytes) {
-        _message('图片必须大于 0 且不超过 32 MiB；原图不会被压缩');
-        return;
+      if (additions.isNotEmpty) {
+        setState(() => _images.addAll(additions));
       }
-      final totalSize =
-          _images.fold<int>(0, (total, item) => total + item.size) + size;
-      if (totalSize > 64 * 1024 * 1024) {
-        _message('单次操作图片总量不能超过 64 MiB');
-        return;
+      final feedback = <String>[
+        if (images.length > remaining) '最多还能添加 $remaining 张图片，超出部分已忽略',
+        if (unreadable > 0) '$unreadable 张图片无法读取',
+        if (invalidSize > 0) '$invalidSize 张图片必须大于 0 且不超过 32 MiB',
+        if (invalidFormat > 0) '$invalidFormat 张图片格式无法识别',
+        if (totalSizeExceeded > 0) '图片总量不能超过 64 MiB，$totalSizeExceeded 张图片未添加',
+      ];
+      if (feedback.isNotEmpty) {
+        _message('${feedback.join('；')}；原图不会被压缩');
       }
-      final mime = _imageMime(image);
-      if (mime == null || !mime.startsWith('image/')) {
-        _message('无法识别所选图片格式');
-        return;
-      }
-      setState(() => _images.add(_ImageAttachment(image, mime, size)));
     } catch (_) {
-      _message('无法读取所选图片');
+      if (mounted && target == _sessionId) _message('无法读取所选图片');
     }
   }
 
