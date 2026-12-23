@@ -675,9 +675,14 @@ describe("interactive native input ingress", () => {
 		});
 		h.editor.setText("local action");
 		await h.submitDuring(FOLLOW_UP, g, () => {
-			for (const key of ["alt+l", "escape", "ctrl+c", "ctrl+c"]) h.press(key);
-			expect(h.ctx.resetDisplayAfterAppearanceRefresh).toHaveBeenCalled();
+			h.press("alt+l");
+			h.press("escape");
+			expect(h.session.abort).not.toHaveBeenCalled();
+			h.press("escape");
 			expect(h.session.abort).toHaveBeenCalledTimes(1);
+			h.press("ctrl+c");
+			h.press("ctrl+c");
+			expect(h.ctx.resetDisplayAfterAppearanceRefresh).toHaveBeenCalled();
 			expect(h.ctx.shutdown).toHaveBeenCalledTimes(1);
 			expect(h.prompt).not.toHaveBeenCalled();
 		});
