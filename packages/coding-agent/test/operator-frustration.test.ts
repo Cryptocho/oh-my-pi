@@ -13,33 +13,33 @@ function choiceJudge(choice: string, requests: JudgmentRequest[] = []): Judge {
 }
 
 describe("classifyOperatorMessage", () => {
-	it("chooses topical and emotional emoji for the target message", async () => {
+	it("chooses expressive faces only for the target message", async () => {
 		const requests: JudgmentRequest[] = [];
-		expect(await classifyOperatorMessage("The tests now cover replay.", choiceJudge("tests", requests))).toEqual({
-			target: "assistant",
-			level: "neutral",
-			emoji: "🧪",
-		});
 		expect(await classifyOperatorMessage("I am glad this is fixed.", choiceJudge("happy", requests))).toEqual({
 			target: "assistant",
 			level: "neutral",
 			emoji: "😊",
 		});
+		expect(await classifyOperatorMessage("The tests now cover replay.", choiceJudge("tests", requests))).toEqual({
+			target: "assistant",
+			level: "neutral",
+			emoji: "🙂",
+		});
 		expect(requests.map(request => request.state)).toEqual([
-			{ context: "", target_text: "The tests now cover replay." },
 			{ context: "", target_text: "I am glad this is fixed." },
+			{ context: "", target_text: "The tests now cover replay." },
 		]);
 	});
 
-	it("uses a conversation emoji for empty or malformed judgments and judge failures", async () => {
+	it("uses a neutral face for empty or malformed judgments and judge failures", async () => {
 		const requests: JudgmentRequest[] = [];
 		expect(await classifyOperatorMessage("", choiceJudge("report", requests))).toEqual({
 			target: "assistant",
 			level: "neutral",
-			emoji: "💬",
+			emoji: "🙂",
 		});
 		expect(requests).toHaveLength(0);
-		expect(await classifyOperatorMessage("Done.", choiceJudge("future-choice"))).toMatchObject({ emoji: "💬" });
+		expect(await classifyOperatorMessage("Done.", choiceJudge("future-choice"))).toMatchObject({ emoji: "🙂" });
 		expect(
 			await classifyOperatorMessage("Done.", {
 				label: "failing",
@@ -47,6 +47,6 @@ describe("classifyOperatorMessage", () => {
 					throw new Error("no judge model available");
 				},
 			}),
-		).toMatchObject({ emoji: "💬" });
+		).toMatchObject({ emoji: "🙂" });
 	});
 });

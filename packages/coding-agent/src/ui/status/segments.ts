@@ -83,7 +83,7 @@ interface SegInput {
 }
 
 const glyph = (input: SegInput, key: string): string => input.symbols.symbol(key);
-const FRUSTRATION_EMOJI = { neutral: "🙂", mild: "😐", annoyed: "😠", angry: "🤬" } as const;
+const FRUSTRATION_EMOJI = { neutral: "🙂", mild: "😐", annoyed: "😠", angry: "😡" } as const;
 
 const span = (t: string, s?: string, href?: string, fg?: string): TspSpan => ({
 	t,
@@ -889,7 +889,7 @@ export function segmentView(
 			const emoji =
 				frustration && frustration.target !== "unknown"
 					? (frustration.emoji ?? FRUSTRATION_EMOJI[frustration.level])
-					: "💬";
+					: "🙂";
 			const external = frustration?.target === "external" && frustration.emoji === undefined;
 			const label = external ? `${emoji}↗` : emoji;
 			const segment = view(input, [span(label)], [{ t: label }]);

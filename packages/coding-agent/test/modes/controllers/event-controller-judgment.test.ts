@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { Judge, UserMessage } from "@oh-my-pi/pi-ai";
+import type { Judge, JudgmentRequest, UserMessage } from "@oh-my-pi/pi-ai";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as judgment from "@oh-my-pi/pi-coding-agent/judgment";
 import { cfgDisplayAssistantReactions } from "@oh-my-pi/pi-coding-agent/modes/settings";
@@ -61,12 +61,12 @@ describe("operator-message status reaction lifecycle", () => {
 		expect(classify).toHaveBeenNthCalledWith(1, "Please fix the test", expect.anything());
 		expect(classify).toHaveBeenNthCalledWith(2, "The same bug still occurs", expect.anything());
 
-		second.resolve({ target: "assistant", level: "neutral", emoji: "🐛" });
+		second.resolve({ target: "assistant", level: "neutral", emoji: "😊" });
 		await flushMicrotasks();
-		first.resolve({ target: "assistant", level: "neutral", emoji: "📄" });
+		first.resolve({ target: "assistant", level: "neutral", emoji: "🤩" });
 		await flushMicrotasks();
-		expect(setStatus).toHaveBeenLastCalledWith({ target: "assistant", level: "neutral", emoji: "🐛" });
-		expect(setStatus).not.toHaveBeenCalledWith({ target: "assistant", level: "neutral", emoji: "📄" });
+		expect(setStatus).toHaveBeenLastCalledWith({ target: "assistant", level: "neutral", emoji: "😊" });
+		expect(setStatus).not.toHaveBeenCalledWith({ target: "assistant", level: "neutral", emoji: "🤩" });
 	});
 
 	it("does not classify non-operator or focused child messages, nor replayed transcript history", async () => {
@@ -125,8 +125,8 @@ describe("operator-message status reaction lifecycle", () => {
 });
 
 describe("assistant reply reactions", () => {
-	it("passes context and target prose and maps only an allowed emotion or topical choice", async () => {
-		const requests: unknown[] = [];
+	it("passes context and target prose and offers only expressive face choices", async () => {
+		const requests: JudgmentRequest[] = [];
 		const result = await judgeAssistantReplyReaction(
 			"Please help",
 			"I am glad to help.",
@@ -136,10 +136,31 @@ describe("assistant reply reactions", () => {
 		expect(requests[0]).toMatchObject({
 			state: { context: "Please help", target_text: "I am glad to help." },
 		});
+		const reactionQuestion = requests[0].questions.reaction;
+		expect(reactionQuestion.type).toBe("choice");
+		if (reactionQuestion.type !== "choice") throw new Error("reaction prompt must be a choice question");
+		expect(Object.keys(reactionQuestion.criteria)).toEqual([
+			"none",
+			"happy",
+			"laughing",
+			"excited",
+			"smirking",
+			"surprised",
+			"embarrassed",
+			"nervous_laugh",
+			"silly",
+			"overwhelmed",
+			"pleading",
+			"sad",
+			"frustrated",
+			"touched",
+			"playful",
+		]);
 		expect(await judgeAssistantReplyReaction("Question", "Nothing emotional.", resolvedJudge("none"))).toBeNull();
-		expect(await judgeAssistantReplyReaction("Question", "The summary is ready.", resolvedJudge("report"))).toBe(
-			"📝",
-		);
+		expect(
+			await judgeAssistantReplyReaction("Question", "The summary is ready.", resolvedJudge("report")),
+		).toBeNull();
+		expect(await judgeAssistantReplyReaction("Question", "The tests are fixed.", resolvedJudge("tests"))).toBeNull();
 		expect(await judgeAssistantReplyReaction("Question", "Reply", resolvedJudge("approval"))).toBeNull();
 		expect(
 			await judgeAssistantReplyReaction("Question", "Reply", {
@@ -175,7 +196,7 @@ describe("assistant reply reactions", () => {
 		);
 		manager.appendMessage(reply);
 		const requests: unknown[] = [];
-		vi.spyOn(judgment, "resolveJudge").mockReturnValue(resolvedJudge("tests", requests) as never);
+		vi.spyOn(judgment, "resolveJudge").mockReturnValue(resolvedJudge("happy", requests) as never);
 		await controller.handleEvent({ type: "message_start", message: reply });
 		await controller.handleEvent({ type: "message_end", message: reply });
 		await flushMicrotasks();
@@ -190,19 +211,19 @@ describe("assistant reply reactions", () => {
 			.blocks()
 			.map(block => blockText(block, 40))
 			.join("\n");
-		expect(liveText).toContain("[🧪]");
-		expect(liveText.indexOf("The tests now cover replay.") < liveText.indexOf("[🧪]")).toBe(true);
+		expect(liveText).toContain("[😊]");
+		expect(liveText.indexOf("The tests now cover replay.") < liveText.indexOf("[😊]")).toBe(true);
 
 		const key = assistantReplyReactionKey(reply)!;
-		expect(assistantReplyReactionResults(manager.getEntriesView()).get(key)).toBe("🧪");
+		expect(assistantReplyReactionResults(manager.getEntriesView()).get(key)).toBe("😊");
 		const replayed = createInteractiveModeContext({ sessionManager: manager });
 		new UiHelpers(replayed).renderSessionContext(manager.buildSessionContext({ transcript: true }));
 		const replayText = replayed.shell.transcript
 			.blocks()
 			.map(block => blockText(block, 40))
 			.join("\n");
-		expect(replayText).toContain("[🧪]");
-		expect(replayText.indexOf("The tests now cover replay.") < replayText.indexOf("[🧪]")).toBe(true);
+		expect(replayText).toContain("[😊]");
+		expect(replayText.indexOf("The tests now cover replay.") < replayText.indexOf("[😊]")).toBe(true);
 	});
 
 	it("renders a separate lower-right emoji, persists none/results, and restores without rejudging", async () => {

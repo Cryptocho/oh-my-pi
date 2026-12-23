@@ -1,15 +1,12 @@
 {
 	"reaction": {
-		"instructions": "Choose at most one emoji for target_text. Judge emotion only when target_text itself clearly expresses it; otherwise choose the most specific listed emoji for the subject of the text (including a concise report or routine update). context is only for understanding target_text, never a reason to react to the person who wrote it or to choose approval, completion, praise, or how that person may feel. Prefer none only when target_text has neither a clearly expressed emotion nor a specific subject that fits a listed topical emoji.",
+		"instructions": "Choose at most one expressive smiley-face emoji for target_text, only when target_text itself clearly expresses an emotion. Never choose a topical emoji, object, symbol, or hand gesture. context is only for understanding target_text, never a reason to react to the person who wrote it or to choose approval, completion, praise, or how that person may feel. Choose none when target_text does not clearly express an emotion.",
 		"criteria": {
-			"none": "No clearly expressed emotion and no specific topical emoji fits target_text.",
+			"none": "No clearly expressed emotion fits target_text.",
 			"happy": "😊 — target_text clearly sounds glad or warmly pleased.",
 			"laughing": "😆 — target_text clearly expresses strong amusement or laughter.",
 			"excited": "🤩 — target_text clearly expresses wonder, excitement, or being impressed.",
-			"cool": "😎 — target_text explicitly expresses confident, relaxed coolness.",
 			"smirking": "😏 — target_text clearly sounds playfully sly or smug.",
-			"thinking": "🤔 — target_text clearly signals consideration or uncertainty.",
-			"curious": "🧐 — target_text clearly signals close curiosity or scrutiny.",
 			"surprised": "😮 — target_text clearly expresses surprise.",
 			"embarrassed": "😳 — target_text clearly sounds embarrassed or bashful.",
 			"nervous_laugh": "😅 — target_text clearly expresses awkward or relieved nervous laughter.",
@@ -18,21 +15,8 @@
 			"pleading": "🥺 — target_text clearly sounds pleading or earnestly hopeful.",
 			"sad": "😭 — target_text clearly expresses intense sadness or distress.",
 			"frustrated": "😤 — target_text clearly expresses frustration or determination through frustration.",
-			"loving": "🥰 — target_text clearly expresses affection or adoration.",
 			"touched": "🥹 — target_text clearly expresses being moved or touched.",
-			"playful": "😋 — target_text clearly sounds cheeky or delighted in a playful way.",
-			"shy": "🤭 — target_text clearly expresses shy amusement or a held-back reaction.",
-			"code": "💻 — target_text is specifically about code, programming, or implementation.",
-			"bug": "🐛 — target_text is specifically about a bug, defect, or failure diagnosis.",
-			"tests": "🧪 — target_text is specifically about tests, experiments, or verification.",
-			"research": "🔎 — target_text is specifically about investigating, inspecting, or explaining a subject.",
-			"report": "📝 — target_text is a status report, summary, or written update without a more specific listed subject.",
-			"plan": "🗺️ — target_text is specifically about a plan, roadmap, or sequence of steps.",
-			"files": "📄 — target_text is specifically about files, documents, or their contents.",
-			"data": "📊 — target_text is specifically about measurements, statistics, or data.",
-			"git": "🌿 — target_text is specifically about a repository, branch, commit, or code change history.",
-			"web": "🌐 — target_text is specifically about the web, network, or online services.",
-			"conversation": "💬 — target_text is a direct conversational message with no clearer listed subject."
+			"playful": "😋 — target_text clearly sounds cheeky or delighted in a playful way."
 		}
 	}
 }
