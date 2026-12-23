@@ -475,6 +475,10 @@ export interface AgentSessionConfig {
 	advisorMemoryPrompt?: string;
 	/** Advisors discovered from WATCHDOG.yml. */
 	advisorConfigs?: AdvisorConfig[];
+	/** Initial user prompt preset for this in-memory session. */
+	promptPreset?: string;
+	/** Refreshes the preset-managed advisor WATCHDOG.md block on selection changes. */
+	applyPromptPreset?: (preset: string) => Promise<void>;
 	/** Config problems collected during WATCHDOG.yml discovery. */
 	advisorConfigWarnings?: string[];
 	/** User configuration directory used to rediscover the advisor roster. */

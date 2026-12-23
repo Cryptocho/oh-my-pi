@@ -264,9 +264,13 @@ export interface SystemPromptOverride {
  * and `.agent/.agents` coverage come from the capability providers, so a
  * repo-root file wins from a nested cwd.
  */
-export async function discoverSystemPromptOverride(cwd?: string): Promise<SystemPromptOverride | undefined> {
+export async function discoverSystemPromptOverride(
+	cwd?: string,
+	options: { agentDir?: string; promptPreset?: string } = {},
+): Promise<SystemPromptOverride | undefined> {
 	const result = await loadCapability<SystemPromptFile>(systemPromptCapability.id, {
 		cwd: cwd ?? getProjectDir(),
+		...options,
 	});
 	for (const level of ["project", "user"] as const) {
 		const text = result.items.find(item => item.level === level && (item.kind ?? "text") === "text");
@@ -520,6 +524,10 @@ export interface BuildSystemPromptOptions {
 	resolvedCustomPrompt?: string;
 	/** Raw template rendered with the default prompt's live context. */
 	systemPromptTemplate?: string;
+	/** User config directory for prompt discovery. */
+	agentDir?: string;
+	/** User prompt preset used by the three preset-managed files. */
+	promptPreset?: string;
 	/**
 	 * Compiled `systemPromptTemplates` setting, matched against `model`. The selected file replaces
 	 * only the bundled default and is read only then: explicit and discovered (`SYSTEM.md`/
@@ -791,7 +799,10 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		throw new Error("systemPromptTemplate cannot be combined with a literal custom system prompt");
 	}
 	if (resolvedSystemPromptTemplate === undefined && !hasExplicitCustomPrompt) {
-		const override = await discoverSystemPromptOverride(resolvedCwd);
+		const override = await discoverSystemPromptOverride(resolvedCwd, {
+			agentDir: options.agentDir,
+			promptPreset: options.promptPreset,
+		});
 		if (override?.kind === "template" && override.content !== undefined) {
 			resolvedSystemPromptTemplate = override.content;
 			templateFile = override.path;

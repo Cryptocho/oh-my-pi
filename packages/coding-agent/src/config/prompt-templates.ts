@@ -9,6 +9,7 @@ import {
 	prompt,
 } from "@oh-my-pi/pi-utils";
 import { jtdToTypeScript } from "../tools/jtd-to-typescript";
+import { PROMPT_PRESET_FILES, isPromptPresetName } from "../prompt-presets";
 import { parseCommandArgs, substituteArgs } from "../utils/command-args";
 
 /**
@@ -121,6 +122,14 @@ async function loadTemplatesFromDir(
 		entries.sort((a, b) => a.split("/").length - b.split("/").length);
 
 		for (const entry of entries) {
+			const segments = entry.split("/");
+			if (
+				segments.length === 2 &&
+				isPromptPresetName(segments[0] ?? "") &&
+				PROMPT_PRESET_FILES.some(fileName => fileName === segments[1])
+			) {
+				continue;
+			}
 			const fullPath = path.join(dir, entry);
 			const file = Bun.file(fullPath);
 

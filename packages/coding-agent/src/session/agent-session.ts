@@ -176,6 +176,7 @@ import {
 import { planParallel } from "../auto-parallel/planner";
 import { reset as resetCapabilities } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
+import { DEFAULT_PROMPT_PRESET } from "../prompt-presets";
 import type { SessionAccountPoolScope } from "../config/account-pools";
 import type { ModelRegistry } from "../config/model-registry";
 import {
@@ -1452,6 +1453,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#goalModeState: GoalModeState | undefined;
 	#goalRuntime: GoalRuntime;
 	readonly #advisors: SessionAdvisors;
+	#promptPreset = DEFAULT_PROMPT_PRESET;
+	#applyPromptPreset: ((preset: string) => Promise<void>) | undefined;
 	/** Resolves once the resume-time advisor spend backfill settles. */
 	#advisorCostRestore: Promise<void> = Promise.resolve();
 	/** Per-subagent spend reads the tree roll-up reuses between calls; see {@link getSubagentTreeSpend}. */
@@ -2720,6 +2723,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		this.settings = config.settings;
+		this.#promptPreset = config.promptPreset ?? DEFAULT_PROMPT_PRESET;
+		this.#applyPromptPreset = config.applyPromptPreset;
 		this.#restoreSamplingOverrides();
 		this.#ownsCostGate = config.costGate === undefined;
 		this.#costGate = config.costGate ?? this.#createCostGate();
@@ -15126,6 +15131,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} catch (error) {
 				logger.warn("Failed to reset the memory context for the new session", { error: String(error) });
 			}
+			await this.#resetPromptPresetForNewSession();
 			this.#pendingNextTurnMessages = [];
 			this.#pendingExcludedRows = [];
 			// The abort above may have skipped the loop's final aside poll (issue: stranded
@@ -15301,6 +15307,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.reattachRecorderFeeds();
 			advisorRecordersDetached = false;
 			await this.#memory.resetContextForNewTranscript();
+			await this.#resetPromptPresetForNewSession();
+			try {
+				await this.proposeHeadRefresh();
+			} catch (error) {
+				logger.warn("Failed to refresh the default prompt preset after fork", { error: String(error) });
+			}
 			await this.#reconcileModeAfterTransition();
 
 			this.#recordActivation();
@@ -17407,6 +17419,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		using _transition = this.#beginSessionTransition();
 		const previousSessionFile = this.sessionManager.getSessionFile();
+		const previousPromptPreset = this.#promptPreset;
 		const switchingToDifferentSession = previousSessionFile
 			? path.resolve(previousSessionFile) !== path.resolve(sessionPath)
 			: true;
@@ -17707,6 +17720,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Refresh the workspace-roots block to match the resumed session's directory set.
 			// Wrapped so a rebuild failure (e.g. a gate that intentionally fails in tests)
 			// doesn't roll back an otherwise-successful session switch.
+			if (switchingToDifferentSession) await this.#resetPromptPresetForNewSession();
 			this.#restartHeads();
 			try {
 				await this.proposeHeadRefresh();
@@ -17758,6 +17772,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.sessionManager.restoreSessionClaim(previousSessionClaim, previousSessionState.sessionFile);
 			}
 			this.sessionManager.restoreState(previousSessionState);
+			if (this.#promptPreset !== previousPromptPreset) {
+				this.#promptPreset = previousPromptPreset;
+				try {
+					await this.#applyPromptPreset?.(previousPromptPreset);
+				} catch (restoreError) {
+					logger.warn("Failed to restore prompt preset after session-switch rollback", {
+						error: String(restoreError),
+					});
+				}
+			}
 			uiTeardown?.rollback();
 			this.#secrets.restore(previousObfuscator);
 			this.#restoreSamplingOverrides();
@@ -18044,6 +18068,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId();
 			this.#memory.rekeyForCurrentSessionId();
 			await this.#memory.resetContextForNewTranscript();
+			await this.#resetPromptPresetForNewSession();
 
 			// Reload messages from entries (works for both file and in-memory mode)
 			const sessionContext = this.buildDisplaySessionContext();
@@ -18067,6 +18092,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.reattachRecorderFeeds();
 			advisorRecordersDetached = false;
 			await this.#reconcileModeAfterTransition();
+			try {
+				await this.proposeHeadRefresh();
+			} catch (error) {
+				logger.warn("Failed to refresh the default prompt preset after branch", { error: String(error) });
+			}
 			return true;
 		} finally {
 			if (advisorRecordersDetached) {
@@ -19875,6 +19905,44 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Reload the advisor roster and its imported instructions from disk. */
 	reloadAdvisorConfigs(): Promise<{ count: number; warnings: string[] }> {
 		return this.#advisors.reloadConfigs();
+	}
+
+	/** The preset currently active for this session; it is not persisted to session files. */
+	get promptPreset(): string {
+		return this.#promptPreset;
+	}
+
+	/** Switches this session's preset, refreshes watchdog instructions, and proposes a prompt rebuild. */
+	async setPromptPreset(preset: string): Promise<void> {
+		if (preset === this.#promptPreset) return;
+		const previous = this.#promptPreset;
+		this.#promptPreset = preset;
+		try {
+			await this.#applyPromptPreset?.(preset);
+			await this.proposeHeadRefresh();
+		} catch (error) {
+			this.#promptPreset = previous;
+			try {
+				await this.#applyPromptPreset?.(previous);
+			} catch (restoreError) {
+				logger.warn("Failed to restore prompt preset after a failed switch", { error: String(restoreError) });
+			}
+			throw error;
+		}
+	}
+
+	/** Refreshes the watchdog block built from the active preset. */
+	setAdvisorWatchdogPrompt(watchdogPrompt: string | undefined): void {
+		this.#advisors.setWatchdogPrompt(watchdogPrompt);
+	}
+
+	async #resetPromptPresetForNewSession(): Promise<void> {
+		this.#promptPreset = DEFAULT_PROMPT_PRESET;
+		try {
+			await this.#applyPromptPreset?.(this.#promptPreset);
+		} catch (error) {
+			logger.warn("Failed to refresh the default prompt preset for a new session", { error: String(error) });
+		}
 	}
 
 	/**

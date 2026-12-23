@@ -3,6 +3,7 @@ import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { getAgentDir, isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
 import { expandAtImports } from "../discovery/at-imports";
+import { DEFAULT_PROMPT_PRESET, resolvePromptPresetFile } from "../prompt-presets";
 import activeRepoWatchdogTemplate from "../prompts/advisor/active-repo-watchdog.md" with { type: "text" };
 import contextFilesTemplate from "../prompts/advisor/context-files.md" with { type: "text" };
 import memoryContextTemplate from "../prompts/advisor/memory-context.md" with { type: "text" };
@@ -67,6 +68,7 @@ export async function collectConfigCandidates(
 	cwd: string,
 	agentDir: string | undefined,
 	filenames: string[],
+	options: { includeUser?: boolean } = {},
 ): Promise<ConfigCandidate[]> {
 	const home = os.homedir();
 	const resolvedAgentDir = agentDir ?? getAgentDir();
@@ -81,7 +83,7 @@ export async function collectConfigCandidates(
 	const candidates = new Set<string>();
 
 	// 1. User level: ~/.omp/<F> (or active profile agent dir)
-	if (resolvedAgentDir) {
+	if (options.includeUser !== false && resolvedAgentDir) {
 		for (const filename of filenames) {
 			const userPath = path.resolve(resolvedAgentDir, filename);
 			candidates.add(userPath);
@@ -137,8 +139,21 @@ export async function collectConfigCandidates(
  * Discover and load WATCHDOG.md files walking up from cwd, project .omp folder, and user agent dir.
  * Returns formatted watchdog file blocks ready to be appended to the advisor system prompt.
  */
-export async function discoverWatchdogFiles(cwd: string, agentDir?: string): Promise<string[]> {
-	const items = await collectConfigCandidates(cwd, agentDir, ["WATCHDOG.md"]);
+export async function discoverWatchdogFiles(
+	cwd: string,
+	agentDir?: string,
+	promptPreset: string = DEFAULT_PROMPT_PRESET,
+): Promise<string[]> {
+	const items = await collectConfigCandidates(cwd, agentDir, ["WATCHDOG.md"], { includeUser: false });
+	const userFile = await resolvePromptPresetFile(agentDir ?? getAgentDir(), promptPreset, "WATCHDOG.md");
+	if (userFile) {
+		items.unshift({
+			path: userFile,
+			content: await Bun.file(userFile).text(),
+			level: "user",
+			depth: 0,
+		});
+	}
 	const blocks: string[] = [];
 	for (const item of items) {
 		const expanded = await expandAtImports(item.content, item.path);

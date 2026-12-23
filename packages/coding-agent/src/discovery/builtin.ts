@@ -22,6 +22,7 @@ import { type SlashCommand, slashCommandCapability } from "../capability/slash-c
 import { type SystemPrompt, systemPromptCapability } from "../capability/system-prompt";
 import { type CustomTool, toolCapability } from "../capability/tool";
 import type { LoadContext, LoadResult } from "../capability/types";
+import { DEFAULT_PROMPT_PRESET, resolvePromptPresetFile } from "../prompt-presets";
 import { expandTilde } from "../tools/path-utils";
 import {
 	discoverRuleFromMarkdown,
@@ -302,8 +303,14 @@ async function loadSystemPrompt(ctx: LoadContext): Promise<LoadResult<SystemProm
 		await load(path.join(nearestProjectConfigDir.dir, "SYSTEM.md"), "project", "text");
 		await load(path.join(nearestProjectConfigDir.dir, "SYSTEM_TEMPLATE.md"), "project", "template");
 	}
-	await load(path.join(getAgentDir(), "SYSTEM.md"), "user", "text");
-	await load(path.join(getAgentDir(), "SYSTEM_TEMPLATE.md"), "user", "template");
+	const agentDir = ctx.agentDir ?? getAgentDir();
+	await load(path.join(agentDir, "SYSTEM.md"), "user", "text");
+	const userTemplate = await resolvePromptPresetFile(
+		agentDir,
+		ctx.promptPreset ?? DEFAULT_PROMPT_PRESET,
+		"SYSTEM_TEMPLATE.md",
+	);
+	if (userTemplate) await load(userTemplate, "user", "template");
 
 	return { items, warnings };
 }
@@ -426,10 +433,11 @@ async function loadRules(ctx: LoadContext): Promise<LoadResult<Rule>> {
 	// https://omp.sh/docs/context-files: its full body is carried on every
 	// request (system-prompt text, or image frames under snapcompact
 	// system-prompt imaging) so it keeps its hold across long sessions.
-	// User scope:    <agentDir>/RULES.md (~/.omp/agent/RULES.md by default)
+	// User scope:    <agentDir>/prompts/<preset>/RULES.md (missing files inherit from default)
 	// Project scope: nearest .omp/RULES.md walking up from cwd to repoRoot
-	const userRulesFile = path.join(ctx.agentDir ?? getAgentDir(), "RULES.md");
-	const userRule = await loadStickyRulesFile(userRulesFile, "user");
+	const agentDir = ctx.agentDir ?? getAgentDir();
+	const userRulesFile = await resolvePromptPresetFile(agentDir, ctx.promptPreset ?? DEFAULT_PROMPT_PRESET, "RULES.md");
+	const userRule = userRulesFile ? await loadStickyRulesFile(userRulesFile, "user") : null;
 	if (userRule) items.push(userRule);
 
 	const nearestProjectConfigDir = await findNearestProjectConfigDir(ctx);

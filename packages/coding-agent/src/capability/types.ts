@@ -41,6 +41,8 @@ export interface LoadContext {
 	 * so user-level rules and tools come from that dir.
 	 */
 	agentDir?: string;
+	/** Active user prompt preset. Unset means the `default` preset. */
+	promptPreset?: string;
 	/**
 	 * Session-local extension roots for sub-discovery. When set, extension
 	 * discovery uses these lanes instead of the invocation-scoped snapshot or
@@ -103,6 +105,8 @@ export interface LoadOptions<T = unknown> {
 	cwd?: string;
 	/** Native user config dir, forwarded to {@link LoadContext.agentDir}. Default: getAgentDir() */
 	agentDir?: string;
+	/** Active user prompt preset, forwarded to {@link LoadContext.promptPreset}. Default: `default` */
+	promptPreset?: string;
 	/** Include items even if they fail validation. Default: false */
 	includeInvalid?: boolean;
 	/** Include item-disabled sources for inspection. Default: false. */

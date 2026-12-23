@@ -74,6 +74,7 @@ import {
 } from "./capability/rule";
 import { bucketRules } from "./capability/rule-buckets";
 import type { EffectiveExtensionRoots } from "./capability/types";
+import { DEFAULT_PROMPT_PRESET } from "./prompt-presets";
 import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/account-pools";
 import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mode";
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
@@ -2371,7 +2372,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	};
 	const activeRepoContextPromise = logger.time("resolveActiveRepoContext", resolveRepoContext, cwd);
 	activeRepoContextPromise.catch(() => {});
-	const watchdogFilesPromise = logger.time("discoverWatchdogFiles", () => discoverWatchdogFiles(cwd, agentDir));
+	const watchdogFilesPromise = logger.time("discoverWatchdogFiles", () =>
+		discoverWatchdogFiles(cwd, agentDir, DEFAULT_PROMPT_PRESET),
+	);
 	watchdogFilesPromise.catch(() => {});
 	const advisorConfigsPromise = logger.time("discoverAdvisorConfigs", () => discoverAdvisorConfigs(cwd, agentDir));
 	advisorConfigsPromise.catch(() => {});
@@ -2416,6 +2419,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					loadCapability<Rule>(ruleCapability.id, {
 						cwd,
 						agentDir,
+						promptPreset: DEFAULT_PROMPT_PRESET,
 						disabledExtensions: [...disabledExtensionIds],
 					}),
 				);
@@ -4889,6 +4893,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								loadCapability<Rule>(ruleCapability.id, {
 									cwd: promptCwd,
 									agentDir,
+									promptPreset: session.promptPreset,
 									disabledExtensions,
 									extensionRoots: buildSessionExtensionRoots(),
 								}),
@@ -5083,6 +5088,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			);
 			const defaultPrompt = await buildSystemPromptInternal({
 				cwd: promptCwd,
+				agentDir,
+				promptPreset: session?.promptPreset ?? DEFAULT_PROMPT_PRESET,
 				additionalWorkspaceRoots: sessionManager.getAdditionalDirectories(),
 				noContextFiles: options.noContextFiles,
 				excludeAgentsMd,
@@ -6137,6 +6144,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		session = new AgentSession({
 			cacheWarmer,
 			costGate: options.costGate,
+			promptPreset: DEFAULT_PROMPT_PRESET,
+			applyPromptPreset: async preset => {
+				const files = await discoverWatchdogFiles(sessionManager.getCwd(), agentDir, preset);
+				const blocks = [...files];
+				if (toolRepoContext) blocks.push(formatActiveRepoWatchdogPrompt(toolRepoContext));
+				session.setAdvisorWatchdogPrompt(blocks.length > 0 ? blocks.join("\n\n") : undefined);
+			},
 			advisorWatchdogPrompt,
 			advisorContextPrompt,
 			advisorMemoryPrompt,

@@ -3271,6 +3271,13 @@ export class SessionAdvisors {
 		return this.#advisors.length;
 	}
 
+	/** Replace preset-managed WATCHDOG.md instructions and refresh live advisors. */
+	setWatchdogPrompt(watchdogPrompt: string | undefined): void {
+		if (watchdogPrompt === this.#advisorWatchdogPrompt) return;
+		this.#advisorWatchdogPrompt = watchdogPrompt;
+		this.#rebuildAdvisorRuntime();
+	}
+
 	/**
 	 * Swap the project context prompt handed to advisor sessions after context
 	 * files change (`/reload keep` edit/disable). Rebuilds live runtimes in
