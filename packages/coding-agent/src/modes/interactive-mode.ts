@@ -110,6 +110,17 @@ import planModeCompactInstructionsPrompt from "../prompts/system/plan-mode-compa
 import type { AgentHubRegistry } from "../registry/agent-hub-types";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { isSessionTreeRef } from "../registry/persisted-agents";
+import { RemoteDesktopRuntime } from "../remote/runtime";
+import { remoteConfigPath, remoteCredentialVaultAvailable } from "../remote/store";
+import { createRemoteDesktopHost, remoteAgentSummary } from "../remote/session-host";
+import { projectRemoteMessages } from "../remote/session-projection";
+import type {
+	RemoteActionAuthorization,
+	RemoteAgent,
+	RemoteControlRequest,
+	RemoteControlRequestNotice,
+	RemoteGrant,
+} from "../remote/protocol";
 import { DEFAULT_USAGE_ITEMS, type UsageItem } from "./view-model/overlays/usage-row";
 import {
 	type AgentSession,
@@ -1675,6 +1686,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	#agentRegistrySubscriptionTarget?: AgentHubRegistry;
 	/** MCP servers in first-seen order with their connection state. */
 	readonly #mcpStatus = new Map<string, "pending" | "connected" | McpConnectionFailure>();
+	#remoteRuntime: RemoteDesktopRuntime | undefined;
+	#remoteControlRequests: RemoteControlRequest[] = [];
+	#remoteGrants: RemoteGrant[] = [];
+	#remoteAgentSnapshot: RemoteAgent[] | undefined;
+	readonly #remoteApprovalDialogs = new Map<string, AbortController>();
+	#remoteRuntimeStarted = false;
 	/** Root-scoped bus carrying this session tree's `task:subagent:*` frames. */
 	get subagentEventBus(): EventBus | undefined {
 		return this.#subagentEventBus;
@@ -2439,6 +2456,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#signalTeardown = createSessionTeardown({
 			getDraftText: () => richTextToPlainCopy(obfuscateRichText(this.composer.richText(), this.session.obfuscator)),
 			beginDispose: () => {
+				this.#remoteRuntime?.dispose();
 				this.#closeAttempt?.abort();
 				this.session.beginDispose();
 				this.statusLine.dispose();
@@ -2644,6 +2662,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#eventController.composerPrediction.restore();
 
 		this.#eventController.subscribeToAgent();
+		void this.#startRemoteRuntime();
 
 		this.#syncJobWidgetsListener();
 		this.#eventBusUnsubscribers.push(() => {
@@ -6226,6 +6245,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	stop(): void {
+		this.#remoteRuntime?.dispose();
+		this.#remoteRuntime = undefined;
+		this.#remoteRuntimeStarted = false;
 		this.#cancelStartupBackground?.();
 		this.#frame.releaseStartupInput();
 		// Latch the title and program status first: the cleanup below (dialogs releasing their blocked-status
@@ -7219,6 +7241,280 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#commandController.handleContextCommand();
 	}
 
+	async handleRemoteCommand(args: string): Promise<void> {
+		const [verb = "", value] = args.trim().split(/\s+/, 2);
+		try {
+			const runtime = await this.#ensureRemoteRuntime();
+			if (!verb) {
+				const selected = await this.showHookSelector("OMP Remote", [
+					"setup",
+					"pair",
+					"status",
+					"enable",
+					"disable",
+					"devices",
+					"revoke-control",
+				]);
+				if (selected) await this.handleRemoteCommand(selected);
+				return;
+			}
+			switch (verb) {
+				case "setup": {
+					const address = await this.showHookInput("Remote 服务器 IP 地址", "203.0.113.10");
+					if (!address?.trim()) return;
+					let allowFileFallback = false;
+					if (!(await remoteCredentialVaultAvailable())) {
+						const credentialPath = remoteConfigPath(this.settings.getAgentDir());
+						allowFileFallback = await this.showHookConfirm(
+							"平台安全存储不可用",
+							`是否将 Remote 设备凭证以明文保存到权限受限文件 ${credentialPath}（文件 0600、目录 0700）？`,
+							undefined,
+							{ kind: "permission" },
+						);
+						if (!allowFileFallback) return;
+					}
+					const code = await this.showHookInput("激活码", "输入由服务器操作员私下提供的激活码", {
+						secret: true,
+					});
+					if (!code?.trim()) return;
+					const name = await this.showHookInput("此身份的用户名");
+					if (!name?.trim()) return;
+					const label = await this.showHookInput("这台电脑的名称", "OMP Desktop");
+					if (!label?.trim()) return;
+					const result = await runtime.setup({
+						address,
+						code,
+						name: name.trim(),
+						label: label.trim(),
+						allowFileFallback,
+					});
+					const storage =
+						result.credentialStorage === "platform"
+							? "系统安全存储"
+							: `权限受限的本地文件（明文）：${remoteConfigPath(this.settings.getAgentDir())}`;
+					this.showStatus(`Remote 设备凭证已保存到${storage}。`, { key: "remote-credential" });
+					if (result.pairing) this.#showRemotePairingCode(result.pairing.code, result.pairing.expiresAt);
+					else this.showStatus("Remote 已连接并配对这台电脑。", { key: "remote" });
+					return;
+				}
+				case "pair": {
+					const pairing = await runtime.beginPairing();
+					this.#showRemotePairingCode(pairing.code, pairing.expiresAt);
+					return;
+				}
+				case "cancel":
+					await runtime.cancelPairing();
+					this.showStatus("Remote 配对挑战已取消。", { key: "remote" });
+					return;
+				case "enable":
+					await runtime.setEnabled(true);
+					this.showStatus("Remote 已启用。", { key: "remote" });
+					return;
+				case "disable":
+					await runtime.setEnabled(false);
+					this.showStatus("Remote 已停用并断开连接。", { key: "remote" });
+					return;
+				case "status": {
+					const computer = runtime.computer;
+					const grants = this.#remoteGrants.map(grant => {
+						if (grant.expiresAt === undefined) return `${grant.name}（直到本次会话结束）`;
+						const remaining = Math.max(0, Math.ceil((grant.expiresAt - Date.now()) / 1000));
+						return `${grant.name}（剩余 ${Math.floor(remaining / 60)} 分 ${remaining % 60} 秒）`;
+					});
+					this.showStatus(
+						[
+							`Remote：${runtime.isConnected ? "在线" : "离线"}`,
+							runtime.isPaired ? `电脑：${computer?.label ?? "已配对"}` : "电脑：尚未配对",
+							`访问：${runtime.isEnabled ? "已启用" : "已停用"}`,
+							...(grants.length ? [`控制权：${grants.join("；")}`] : []),
+							...(this.#remoteControlRequests.length
+								? [`待批准：${this.#remoteControlRequests.map(request => request.name).join("、")}`]
+								: []),
+						].join(" · "),
+						{ key: "remote" },
+					);
+					return;
+				}
+				case "devices": {
+					const devices = await runtime.listDevices();
+					if (devices.length === 0) {
+						this.showStatus("没有已配对设备。", { key: "remote" });
+						return;
+					}
+					const selected = await this.showHookSelector(
+						"选择要撤销的设备",
+						devices.map(device => `${device.label}（${device.kind}） · ${device.deviceId}`),
+					);
+					if (!selected) return;
+					const device = devices.find(item => selected.endsWith(item.deviceId));
+					if (!device) return;
+					const confirmed = await this.showHookConfirm(
+						"撤销设备",
+						`撤销「${device.label}」？它将立即失去会话访问权。`,
+					);
+					if (!confirmed) return;
+					await runtime.revokeDevice(device.deviceId);
+					this.showStatus(`已撤销设备「${device.label}」。`, { key: "remote" });
+					return;
+				}
+				case "revoke-control": {
+					let grantId = value;
+					if (!grantId) {
+						const selected = await this.showHookSelector(
+							"收回会话控制权",
+							this.#remoteGrants.map(grant => `${grant.name} · ${grant.grantId}`),
+						);
+						grantId = selected?.split(" · ").at(-1) ?? "";
+					}
+					if (!grantId) return;
+					if (!runtime.revokeGrant(grantId)) {
+						this.showWarning("该控制授权已结束或不存在。");
+						return;
+					}
+					this.showStatus("已立即收回远程控制权。", { key: "remote" });
+					return;
+				}
+				default:
+					this.showWarning(
+						"用法：/remote [setup|pair|cancel|status|enable|disable|devices|revoke-control [授权 ID]]",
+					);
+			}
+		} catch (error) {
+			this.showError(error instanceof Error ? error.message : String(error));
+		}
+	}
+
+	async #ensureRemoteRuntime(): Promise<RemoteDesktopRuntime> {
+		if (!this.#remoteRuntime) {
+			const host = createRemoteDesktopHost(this.session, {
+				getAsk: () => this.#extensionUiController.getRemoteAsk(),
+				answerAsk: (askId, answers) => this.#extensionUiController.answerRemoteAsk(askId, answers),
+				getAgents: () => (this.#remoteAgentSnapshot ??= this.#remoteAgentSummaries()),
+				getSubagentCount: () => AgentRegistry.global().listVisibleTo(MAIN_AGENT_ID).length,
+				createSession: async (authorization?: RemoteActionAuthorization) => {
+					let createdSessionId: string | undefined;
+					await this.handleNewCommand(
+						sessionId => {
+							createdSessionId = sessionId;
+						},
+						() => authorization?.isAuthorized() ?? true,
+					);
+					return createdSessionId;
+				},
+				getTodos: () =>
+					this.todoPhases.flatMap((phase, phaseIndex) =>
+						phase.tasks.map((task, taskIndex) => ({
+							id: `${phaseIndex}:${taskIndex}`,
+							text: `${phase.name}: ${task.content}`,
+							status: task.status,
+						})),
+					),
+				onControlRequest: notice => this.#handleRemoteControlRequest(notice),
+				onControlStateChanged: (requests, grants) => {
+					this.#remoteControlRequests = [...requests];
+					this.#remoteGrants = [...grants];
+					const pendingIds = new Set(requests.map(request => request.requestId));
+					for (const [requestId, abort] of this.#remoteApprovalDialogs) {
+						if (!pendingIds.has(requestId)) abort.abort();
+					}
+					this.#syncHeaderExtras();
+					this.statusLine.refresh();
+				},
+				subscribe: listener => {
+					const unAsk = this.#extensionUiController.subscribeRemoteAsk(listener);
+					const unAgents = AgentRegistry.global().onChange(() => {
+						this.#remoteAgentSnapshot = this.#remoteAgentSummaries();
+						listener();
+					});
+					return () => {
+						unAsk();
+						unAgents();
+					};
+				},
+			});
+			this.#remoteRuntime = new RemoteDesktopRuntime({
+				agentDir: this.settings.getAgentDir(),
+				host,
+				onStatus: message => this.showStatus(message, { key: "remote" }),
+			});
+		}
+		if (!this.#remoteRuntimeStarted) {
+			this.#remoteRuntimeStarted = true;
+			await this.#remoteRuntime.start();
+		}
+		return this.#remoteRuntime;
+	}
+
+	async #startRemoteRuntime(): Promise<void> {
+		try {
+			await this.#ensureRemoteRuntime();
+		} catch (error) {
+			this.showWarning(`Remote 设置读取失败：${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
+	#showRemotePairingCode(code: string, expiresAt: number): void {
+		const expiry = new Date(expiresAt).toLocaleTimeString();
+		this.showStatus(`Remote 配对码：${code} · 有效至 ${expiry}（在手机上输入）`, { key: "remote-pair" });
+	}
+
+	async #handleRemoteControlRequest(notice: RemoteControlRequestNotice): Promise<void> {
+		const { request, actor } = notice;
+		const project = path.basename(this.sessionManager.getCwd()) || this.sessionManager.getCwd();
+		const sessionTitle = this.sessionManager.getHeader()?.title || "未命名会话";
+		const requestDialog = new AbortController();
+		this.#remoteApprovalDialogs.set(request.requestId, requestDialog);
+		try {
+			await this.session.waitForUser(async () => {
+				const selected = await this.showHookSelector(
+					`控制权申请\n设备「${actor.name}（${actor.deviceId.slice(0, 12)}）」请求控制电脑「${this.#remoteRuntime?.computer?.label ?? "OMP"}」\n当前项目「${project}」· 会话「${sessionTitle}」\n申请动作：${request.action}`,
+					["允许 10 分钟", "允许至本次会话结束", "拒绝"],
+					{ signal: AbortSignal.any([this.#dialogLifetime.signal, requestDialog.signal]) },
+					{ kind: "permission" },
+				);
+				const decision =
+					selected === "允许 10 分钟"
+						? "allow_10m"
+						: selected === "允许至本次会话结束"
+							? "allow_session"
+							: selected === "拒绝"
+								? "deny"
+								: undefined;
+				if (decision) this.#remoteRuntime?.decideControlRequest(request.requestId, decision);
+			});
+		} catch (error) {
+			if (!this.#dialogLifetime.signal.aborted) {
+				this.showWarning(`Remote 控制申请未能显示：${error instanceof Error ? error.message : String(error)}`);
+			}
+		} finally {
+			this.#remoteApprovalDialogs.delete(request.requestId);
+		}
+	}
+
+	#remoteAgentSummaries(): ReturnType<typeof remoteAgentSummary>[] {
+		return AgentRegistry.global()
+			.listVisibleTo(MAIN_AGENT_ID)
+			.slice(0, 100)
+			.map(ref => {
+				const summary = remoteAgentSummary(ref);
+				if (!ref.session || !isLocalAgentSession(ref.session)) return summary;
+				try {
+					const projected = projectRemoteMessages({
+						sessionId: ref.session.sessionManager.getSessionId(),
+						messages: ref.session.messages,
+						streaming: ref.session.isStreaming,
+						obfuscator: ref.session.obfuscator,
+						limit: 20,
+					});
+					const result = projected.blocks.findLast(block => block.kind === "assistant" || block.kind === "tool");
+					if (result?.text) summary.result = result.text.slice(0, 8_192);
+				} catch {
+					// Child status is still useful if a transient session projection fails.
+				}
+				return summary;
+			});
+	}
+
 	/** End the session-bound side requests (`/btw`, `/omfg`, `/cleanse`). */
 	async #disposeSideRequests(): Promise<void> {
 		await this.#btwController.dispose();
@@ -7233,15 +7529,22 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#hidePlanReview();
 	}
 
-	async handleClearCommand(): Promise<void> {
+	async handleClearCommand(
+		onSessionCreated?: (sessionId: string) => void,
+		beforeSessionCreated?: () => boolean,
+	): Promise<void> {
 		await this.prepareSessionSwitch();
-		await this.#commandController.handleClearCommand();
+		if (beforeSessionCreated && !beforeSessionCreated()) return;
+		await this.#commandController.handleClearCommand(onSessionCreated, beforeSessionCreated);
 	}
 
 	/** User-initiated `/new`: {@link handleClearCommand}, then `plan.defaultOnStartup` as at launch. */
-	async handleNewCommand(): Promise<void> {
+	async handleNewCommand(
+		onSessionCreated?: (sessionId: string) => void,
+		beforeSessionCreated?: () => boolean,
+	): Promise<void> {
 		const previousSessionId = this.sessionManager.getSessionId();
-		await this.handleClearCommand();
+		await this.handleClearCommand(onSessionCreated, beforeSessionCreated);
 		if (this.sessionManager.getSessionId() === previousSessionId) return;
 		await this.#applyPlanModeDefault();
 	}

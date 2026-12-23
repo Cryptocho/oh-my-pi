@@ -13740,6 +13740,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				!(await this.#queueUserMessage(text, images, queueMode, {
 					attribution: options?.attribution,
 					rawText: text,
+					onPromptQueued: options?.onPromptQueued,
 				}))
 			) {
 				throw new PromptDroppedError();
@@ -13763,6 +13764,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			images,
 			streamingBehavior: deliveredAsAside ? "aside" : "steer",
 			throwOnDrop: true,
+			onPromptQueued: options?.onPromptQueued,
 		});
 	}
 
@@ -13926,17 +13928,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Remove exactly `messages` from the steering and follow-up queues; everything else queued
-	 * stays. A caller takes back what it queued (the groups reported by `onPromptQueued`) without
-	 * touching what other sources queued meanwhile. A message no longer queued (already delivered,
-	 * or removed before) is skipped.
+	 * Remove exactly `messages` from pending queues and undelivered delivery batches. A caller
+	 * takes back what it queued (the groups reported by `onPromptQueued`) without touching what
+	 * other sources queued meanwhile. Extra context associated with a removed delivery is returned
+	 * too, so a final model-boundary guard can keep it out of the provider payload.
 	 */
-	dropQueuedMessages(messages: Iterable<AgentMessage>): void {
-		const dropped = new Set(messages);
-		if (dropped.size === 0) return;
-		const kept = (queue: readonly AgentMessage[]): AgentMessage[] => queue.filter(message => !dropped.has(message));
-		this.agent.replaceQueues(kept(this.agent.peekSteeringQueue()), kept(this.agent.peekFollowUpQueue()));
+	dropQueuedMessages(messages: Iterable<AgentMessage>): AgentMessage[] {
+		const dropped = [...new Set(messages)];
+		if (dropped.length === 0) return [];
+		const removed = this.agent.dropQueuedMessages(dropped);
 		this.#reconcileQueuedMessageDrain();
+		return removed;
 	}
 
 	/**
@@ -15045,10 +15047,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.newSession(options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
+		const beforeSessionCreated = options?.beforeSessionCreated;
+		if (beforeSessionCreated && !beforeSessionCreated()) return false;
 		if (options?.sessionId !== undefined) {
 			await this.sessionManager.assertSessionIdAvailable(options.sessionId, options.sessionDir);
 		}
+		if (beforeSessionCreated && !beforeSessionCreated()) return false;
 		const previousSessionFile = this.sessionFile;
+		const previousSessionId = this.sessionManager.getSessionId();
+		const { onSessionCreated, ...sessionOptions } = options ?? {};
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
@@ -15061,6 +15068,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 		}
+		if (beforeSessionCreated && !beforeSessionCreated()) return false;
 
 		const disconnectGeneration = this.#disconnectFromAgent();
 		let advisorRecordersDetached = false;
@@ -15071,16 +15079,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#closeAllProviderSessions("new session");
 		await this.#bash.flushPending();
 		this.#flushExcludedRows();
+		if (beforeSessionCreated && !beforeSessionCreated()) {
+			this.#reconnectToAgent(disconnectGeneration);
+			return false;
+		}
 		const bashTransition = this.#bash.beginSessionTransition({ persistDetached: options?.drop !== true });
 		let sessionTransitioned = false;
 		try {
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
-				this.#releaseQueuedTtsrReservations();
-				this.agent.reset();
-				this.#prunedTerminalFailure = undefined;
-				this.tokenRate.reset();
+				if (beforeSessionCreated && !beforeSessionCreated()) {
+					this.#reconnectToAgent(disconnectGeneration);
+					return false;
+				}
 				if (options?.drop && previousSessionFile) {
 					try {
 						await this.sessionManager.dropSession(previousSessionFile);
@@ -15090,10 +15102,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else {
 					await this.sessionManager.flush();
 				}
+				if (beforeSessionCreated && !beforeSessionCreated()) {
+					this.#reconnectToAgent(disconnectGeneration);
+					return false;
+				}
 				await this.sessionManager.newSession({
-					...options,
+					...sessionOptions,
 					additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
+					...(onSessionCreated ? { onSessionCreated } : {}),
 				});
+				if (this.sessionManager.getSessionId() === previousSessionId) {
+					this.#reconnectToAgent(disconnectGeneration);
+					return false;
+				}
+				sessionTransitioned = true;
+				this.#releaseQueuedTtsrReservations();
+				this.agent.reset();
+				this.#prunedTerminalFailure = undefined;
+				this.tokenRate.reset();
 				await this.#secrets.load([]);
 				this.#restoreSamplingOverrides();
 				this.ttsrManager?.resetSession();
@@ -15103,7 +15129,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// conversation's advisor spend is retired with it. Clearing at the commit
 				// point keeps the status line honest even if a later step below throws.
 				this.#advisors.clearCost();
-				sessionTransitioned = true;
 			} finally {
 				await this.#finishBashTransition(bashTransition, sessionTransitioned);
 			}
@@ -15191,7 +15216,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				// A committed new session keeps answering whatever failed after the commit. A no-op once
 				// reconnected, after a nested transition disconnected again, or after dispose.
-				if (sessionTransitioned) this.#reconnectToAgent(disconnectGeneration);
+				if (disconnectGeneration !== undefined) this.#reconnectToAgent(disconnectGeneration);
 			}
 		}
 	}

@@ -1,0 +1,12 @@
+[Unit]
+Description=Renew OMP Remote IP certificate
+After=omp-remote-acme.service
+Requires=omp-remote-acme.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/omp-remote/tools/certbot/bin/certbot renew --cert-name omp-remote --webroot --webroot-path /var/lib/omp-remote/acme --deploy-hook "/usr/bin/systemctl reload omp-remote-server.service" --quiet
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/etc/letsencrypt /var/lib/letsencrypt /var/log/letsencrypt /var/lib/omp-remote/acme /var/lib/omp-remote/tls /run/systemd

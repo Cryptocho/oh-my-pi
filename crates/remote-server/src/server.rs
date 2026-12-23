@@ -1,0 +1,2612 @@
+use std::{
+	collections::{HashMap, HashSet},
+	net::{IpAddr, SocketAddr},
+	path::Path,
+	sync::{
+		Arc, Mutex,
+		atomic::{AtomicBool, AtomicUsize, Ordering},
+	},
+	time::Duration,
+};
+
+use axum::{
+	Router,
+	extract::{
+		ConnectInfo, State as AxumState,
+		ws::{Message, WebSocket, WebSocketUpgrade},
+	},
+	http::{HeaderValue, StatusCode, header},
+	response::IntoResponse,
+	routing::get,
+};
+use futures::SinkExt;
+use reqwest::redirect::Policy;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+use uuid::Uuid;
+
+use crate::{
+	config::{Config, ConfigError},
+	store::{Computer, Device, DeviceKind, PushTarget, Store, StoreError, now_ms},
+};
+
+const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_IMAGE_CHUNK_BYTES: usize = 128 * 1024;
+const MAX_IMAGE_CHUNK_BASE64_BYTES: usize = MAX_IMAGE_CHUNK_BYTES.div_ceil(3) * 4;
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+const MAX_CONNECTIONS: usize = 64;
+const MAX_INSTANCES: usize = 256;
+const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ACTIVATION_ATTEMPTS: u32 = 12;
+const MAX_FAILED_AUTH: u32 = 12;
+const MAX_FAILED_PAIRING: u32 = 5;
+const AUTH_WINDOW_MS: i64 = 10 * 60 * 1_000;
+
+pub struct Relay {
+	store:              Arc<Store>,
+	state:              Mutex<State>,
+	push_origin:        Option<Url>,
+	push_tx:            mpsc::Sender<PushBatch>,
+	activation_limiter: RateLimiter,
+	auth_limiter:       RateLimiter,
+	pairing_limiter:    RateLimiter,
+}
+
+#[derive(Default)]
+struct State {
+	connections: HashMap<String, Client>,
+	instances:   HashMap<String, InstanceRecord>,
+}
+
+#[derive(Clone)]
+struct Client {
+	device:              Device,
+	outbound:            Outbound,
+	cancellation:        CancellationToken,
+	registered_instance: Option<String>,
+	subscription:        Option<Subscription>,
+	watching_instances:  bool,
+}
+
+#[derive(Clone)]
+struct Subscription {
+	instance_id: String,
+	session_id:  String,
+}
+
+#[derive(Clone)]
+struct InstanceRecord {
+	instance_id:   String,
+	connection_id: String,
+	computer:      Computer,
+	owner_id:      String,
+	owner_name:    String,
+	status:        Value,
+	online:        bool,
+	last_seen_ms:  i64,
+}
+
+#[derive(Clone)]
+struct Outbound {
+	sender:       mpsc::Sender<QueuedMessage>,
+	queued_bytes: Arc<AtomicUsize>,
+	cancellation: CancellationToken,
+	closing:      Arc<AtomicBool>,
+}
+
+struct QueuedMessage {
+	message:          Message,
+	bytes:            usize,
+	queued_bytes:     Arc<AtomicUsize>,
+	close_after_send: bool,
+}
+
+struct PushBatch {
+	urls: Vec<Url>,
+	body: String,
+}
+
+#[derive(Default)]
+struct RateLimiter {
+	entries: Mutex<HashMap<IpAddr, RateEntry>>,
+}
+
+#[derive(Clone, Copy)]
+struct RateEntry {
+	window_start: i64,
+	counted:      u32,
+	reserved:     u32,
+}
+
+impl Relay {
+	pub fn new(store: Arc<Store>, push_origin: Option<Url>) -> Result<Arc<Self>, reqwest::Error> {
+		install_tls_crypto_provider();
+		let push_client = reqwest::Client::builder()
+			.redirect(Policy::none())
+			.connect_timeout(Duration::from_secs(2))
+			.timeout(Duration::from_secs(4))
+			.build()?;
+		let (push_tx, push_rx) = mpsc::channel(64);
+		tokio::spawn(run_push_worker(push_client, push_rx));
+		Ok(Arc::new(Self {
+			store,
+			state: Mutex::new(State::default()),
+			push_origin,
+			push_tx,
+			activation_limiter: RateLimiter::default(),
+			auth_limiter: RateLimiter::default(),
+			pairing_limiter: RateLimiter::default(),
+		}))
+	}
+
+	fn register_connection(&self, connection_id: &str, client: Client) -> bool {
+		let Ok(mut state) = self.state.lock() else {
+			return false;
+		};
+		if state.connections.len() >= MAX_CONNECTIONS {
+			return false;
+		}
+		state.connections.insert(connection_id.to_owned(), client);
+		true
+	}
+
+	fn get_client(&self, connection_id: &str) -> Option<Client> {
+		self
+			.state
+			.lock()
+			.ok()?
+			.connections
+			.get(connection_id)
+			.cloned()
+	}
+
+	fn enqueue(&self, connection_id: &str, message: Value) -> bool {
+		let Some(client) = self.get_client(connection_id) else {
+			return false;
+		};
+		client.outbound.send(message)
+	}
+
+	fn send_to_device(&self, device_id: &str, message: Value) {
+		let clients = self.state.lock().map_or_else(
+			|_| Vec::new(),
+			|state| {
+				state
+					.connections
+					.iter()
+					.filter(|(_, client)| client.device.device_id == device_id)
+					.map(|(id, client)| (id.clone(), client.outbound.clone()))
+					.collect::<Vec<_>>()
+			},
+		);
+		for (_, outbound) in clients {
+			outbound.send(message.clone());
+		}
+	}
+
+	fn send_computer_update(&self, device_id: &str, requester_id: &str, computer: &Computer) {
+		let peers = self.state.lock().map_or_else(
+			|_| Vec::new(),
+			|state| {
+				state
+					.connections
+					.iter()
+					.filter(|(id, client)| *id != requester_id && client.device.device_id == device_id)
+					.map(|(_, client)| client.outbound.clone())
+					.collect::<Vec<_>>()
+			},
+		);
+		let message = json!({"v":1,"type":"computer","computer":computer});
+		for outbound in peers {
+			outbound.send(message.clone());
+		}
+	}
+
+	fn update_device_computer(&self, device_id: &str, computer: Option<Computer>) {
+		if let Ok(mut state) = self.state.lock() {
+			for client in state
+				.connections
+				.values_mut()
+				.filter(|client| client.device.device_id == device_id)
+			{
+				client.device.computer.clone_from(&computer);
+			}
+		}
+	}
+
+	fn remove_connection(&self, connection_id: &str) {
+		let (offline_event, unsubscribe) = {
+			let Ok(mut state) = self.state.lock() else {
+				return;
+			};
+			let Some(removed) = state.connections.remove(connection_id) else {
+				return;
+			};
+			let unsubscribe = if let Some(subscription) = &removed.subscription {
+				state
+					.instances
+					.get(&subscription.instance_id)
+					.map(|instance| {
+						(
+							instance.connection_id.clone(),
+							actor_value(&removed, connection_id),
+							json!({"type":"unsubscribe"}),
+						)
+					})
+			} else {
+				None
+			};
+			let offline_event = if let Some(instance_id) = &removed.registered_instance {
+				let instance = state.instances.get_mut(instance_id).and_then(|instance| {
+					if instance.connection_id != connection_id {
+						return None;
+					}
+					instance.online = false;
+					instance.last_seen_ms = now_ms();
+					Some(instance.clone())
+				});
+				if instance.is_some() {
+					for client in state.connections.values_mut() {
+						if client
+							.subscription
+							.as_ref()
+							.is_some_and(|subscription| &subscription.instance_id == instance_id)
+						{
+							client.subscription = None;
+						}
+					}
+				}
+				instance.map(|instance| {
+					(
+						instance_value(&instance),
+						state
+							.connections
+							.iter()
+							.filter(|(_, client)| client.watching_instances)
+							.map(|(id, _)| id.clone())
+							.collect::<Vec<_>>(),
+					)
+				})
+			} else {
+				None
+			};
+			(offline_event, unsubscribe)
+		};
+		if let Some((desktop_connection, actor, payload)) = unsubscribe {
+			self.enqueue(
+				&desktop_connection,
+				json!({"v":1,"type":"request","from":actor,"payload":payload}),
+			);
+		}
+		if let Some((instance, watchers)) = offline_event {
+			for watcher in watchers {
+				self.enqueue(&watcher, json!({"v":1,"type":"instance","instance":instance}));
+			}
+		}
+	}
+
+	fn remove_instance(&self, instance_id: &str) {
+		let (removed, watchers) = {
+			let Ok(mut state) = self.state.lock() else {
+				return;
+			};
+			let Some(instance) = state.instances.remove(instance_id) else {
+				return;
+			};
+			for client in state.connections.values_mut() {
+				if client
+					.subscription
+					.as_ref()
+					.is_some_and(|subscription| subscription.instance_id == instance_id)
+				{
+					client.subscription = None;
+				}
+			}
+			if let Some(client) = state.connections.get_mut(&instance.connection_id) {
+				client.registered_instance = None;
+			}
+			let watchers = state
+				.connections
+				.iter()
+				.filter(|(_, client)| client.watching_instances)
+				.map(|(id, _)| id.clone())
+				.collect::<Vec<_>>();
+			(instance, watchers)
+		};
+		let event = json!({"v":1,"type":"instance_remove","instanceId":removed.instance_id});
+		for watcher in watchers {
+			self.enqueue(&watcher, event.clone());
+		}
+	}
+
+	fn revoke_device(&self, device_id: &str, identity_id: &str, except_connection: Option<&str>) {
+		let (targets, instance_connections, instances) = {
+			let Ok(state) = self.state.lock() else {
+				return;
+			};
+			let targets = state
+				.connections
+				.iter()
+				.filter(|(connection_id, client)| {
+					client.device.device_id == device_id
+						&& Some(connection_id.as_str()) != except_connection
+				})
+				.map(|(_, client)| client.cancellation.clone())
+				.collect::<Vec<_>>();
+			let instance_connections = state
+				.connections
+				.iter()
+				.filter(|(_, client)| client.registered_instance.is_some())
+				.map(|(id, client)| (id.clone(), client.outbound.clone()))
+				.collect::<Vec<_>>();
+			let instances = state
+				.connections
+				.values()
+				.filter(|client| client.device.device_id == device_id)
+				.filter_map(|client| client.registered_instance.clone())
+				.collect::<Vec<_>>();
+			(targets, instance_connections, instances)
+		};
+		let event =
+			json!({"v":1,"type":"device_revoked","deviceId":device_id,"identityId":identity_id});
+		for (_, outbound) in instance_connections {
+			outbound.send(event.clone());
+		}
+		for instance_id in instances {
+			self.remove_instance(&instance_id);
+		}
+		for target in targets {
+			target.cancel();
+		}
+	}
+
+	fn register_instance(
+		&self,
+		connection_id: &str,
+		instance_id: &str,
+		status: Value,
+	) -> Result<Option<String>, &'static str> {
+		let mut state = self.state.lock().map_err(|_| "unavailable")?;
+		let client = state
+			.connections
+			.get(connection_id)
+			.cloned()
+			.ok_or("not_authenticated")?;
+		let Some(computer) = client
+			.device
+			.computer
+			.clone()
+			.filter(|computer| computer.enabled)
+		else {
+			return Err("computer_not_enabled");
+		};
+		if instance_id.is_empty() || instance_id.len() > 128 {
+			return Err("invalid_instance");
+		}
+		let evicted =
+			if state.instances.len() >= MAX_INSTANCES && !state.instances.contains_key(instance_id) {
+				let oldest = state
+					.instances
+					.iter()
+					.filter(|(_, instance)| !instance.online)
+					.min_by_key(|(_, instance)| instance.last_seen_ms)
+					.map(|(id, _)| id.clone())
+					.ok_or("too_many_instances")?;
+				state.instances.remove(&oldest);
+				Some(oldest)
+			} else {
+				None
+			};
+		if state
+			.instances
+			.get(instance_id)
+			.is_some_and(|existing| existing.online && existing.connection_id != connection_id)
+		{
+			return Err("duplicate_instance");
+		}
+		if let Some(previous) = client
+			.registered_instance
+			.as_deref()
+			.filter(|previous| *previous != instance_id)
+		{
+			state.instances.remove(previous);
+		}
+		state
+			.instances
+			.insert(instance_id.to_owned(), InstanceRecord {
+				instance_id: instance_id.to_owned(),
+				connection_id: connection_id.to_owned(),
+				computer,
+				owner_id: client.device.identity_id,
+				owner_name: client.device.name,
+				status,
+				online: true,
+				last_seen_ms: now_ms(),
+			});
+		if let Some(client) = state.connections.get_mut(connection_id) {
+			client.registered_instance = Some(instance_id.to_owned());
+		}
+		Ok(evicted)
+	}
+
+	fn update_status(&self, connection_id: &str, status: Value) -> Result<String, &'static str> {
+		let mut state = self.state.lock().map_err(|_| "unavailable")?;
+		let instance_id = state
+			.connections
+			.get(connection_id)
+			.and_then(|client| client.registered_instance.clone())
+			.ok_or("instance_not_registered")?;
+		let instance = state
+			.instances
+			.get_mut(&instance_id)
+			.ok_or("instance_not_registered")?;
+		instance.status = status;
+		instance.last_seen_ms = now_ms();
+		Ok(instance_id)
+	}
+
+	fn instance_snapshot(&self, connection_id: &str) -> Result<Vec<Value>, &'static str> {
+		let mut state = self.state.lock().map_err(|_| "unavailable")?;
+		let client = state
+			.connections
+			.get_mut(connection_id)
+			.ok_or("not_authenticated")?;
+		if client.device.kind != DeviceKind::Phone {
+			return Err("phone_required");
+		}
+		client.watching_instances = true;
+		Ok(state.instances.values().map(instance_value).collect())
+	}
+
+	fn route_request(
+		&self,
+		connection_id: &str,
+		instance_id: &str,
+		payload: Value,
+	) -> Result<(String, Value), &'static str> {
+		let payload_type = payload
+			.get("type")
+			.and_then(Value::as_str)
+			.ok_or("invalid_payload")?;
+		let mut state = self.state.lock().map_err(|_| "unavailable")?;
+		let client = state
+			.connections
+			.get(connection_id)
+			.cloned()
+			.ok_or("not_authenticated")?;
+		if client.device.kind != DeviceKind::Phone {
+			return Err("phone_required");
+		}
+		let instance = state
+			.instances
+			.get(instance_id)
+			.cloned()
+			.ok_or("instance_offline")?;
+		if !instance.online {
+			return Err("instance_offline");
+		}
+		if payload_type == "unsubscribe" {
+			if let Some(registered) = state.connections.get_mut(connection_id)
+				&& registered
+					.subscription
+					.as_ref()
+					.is_some_and(|subscription| subscription.instance_id == instance_id)
+			{
+				registered.subscription = None;
+			}
+			return Ok((instance.connection_id, actor_value(&client, connection_id)));
+		}
+		if payload_type == "subscribe" {
+			let session_id = payload
+				.get("sessionId")
+				.and_then(Value::as_str)
+				.ok_or("invalid_payload")?;
+			if session_id.is_empty() || session_id.len() > 256 {
+				return Err("invalid_payload");
+			}
+			state
+				.connections
+				.get_mut(connection_id)
+				.ok_or("not_authenticated")?
+				.subscription = Some(Subscription {
+				instance_id: instance_id.to_owned(),
+				session_id:  session_id.to_owned(),
+			});
+		} else {
+			let subscription = client.subscription.as_ref().ok_or("not_subscribed")?;
+			if subscription.instance_id != instance_id {
+				return Err("not_subscribed");
+			}
+			let session_id = payload
+				.get("sessionId")
+				.and_then(Value::as_str)
+				.ok_or("invalid_payload")?;
+			if session_id != subscription.session_id {
+				return Err("stale_session");
+			}
+		}
+		Ok((instance.connection_id, actor_value(&client, connection_id)))
+	}
+
+	fn deliver(
+		&self,
+		connection_id: &str,
+		to: &str,
+		payload: Value,
+	) -> Result<(String, Value), &'static str> {
+		let mut state = self.state.lock().map_err(|_| "unavailable")?;
+		let source = state
+			.connections
+			.get(connection_id)
+			.ok_or("not_authenticated")?;
+		let instance_id = source
+			.registered_instance
+			.clone()
+			.ok_or("instance_not_registered")?;
+		let instance = state
+			.instances
+			.get(&instance_id)
+			.ok_or("instance_not_registered")?;
+		if instance.connection_id != connection_id {
+			return Err("instance_not_registered");
+		}
+		if !instance.online {
+			return Err("instance_offline");
+		}
+		let recipient = state.connections.get(to).ok_or("target_offline")?;
+		if recipient.device.kind != DeviceKind::Phone
+			|| recipient
+				.subscription
+				.as_ref()
+				.is_none_or(|subscription| subscription.instance_id != instance_id)
+		{
+			return Err("target_not_subscribed");
+		}
+		if matches!(payload.get("type").and_then(Value::as_str), Some("snapshot" | "subscribed"))
+			&& let Some(session_id) = payload.get("sessionId").and_then(Value::as_str)
+			&& let Some(subscription) = state
+				.connections
+				.get_mut(to)
+				.and_then(|recipient| recipient.subscription.as_mut())
+		{
+			session_id.clone_into(&mut subscription.session_id);
+		}
+		Ok((instance_id, payload))
+	}
+
+	fn update_instance_computer(&self, computer_id: &str, computer: &Computer) -> Vec<String> {
+		let mut removed = Vec::new();
+		let Ok(mut state) = self.state.lock() else {
+			return removed;
+		};
+		for client in state.connections.values_mut() {
+			if client
+				.device
+				.computer
+				.as_ref()
+				.is_some_and(|item| item.computer_id == computer_id)
+			{
+				client.device.computer = Some(computer.clone());
+			}
+		}
+		if !computer.enabled {
+			removed = state
+				.instances
+				.values()
+				.filter(|instance| instance.computer.computer_id == computer_id)
+				.map(|instance| instance.instance_id.clone())
+				.collect();
+		}
+		removed
+	}
+
+	fn broadcast_instance(&self, instance_id: &str) {
+		let (instance, watchers) = {
+			let Ok(state) = self.state.lock() else {
+				return;
+			};
+			let Some(instance) = state.instances.get(instance_id) else {
+				return;
+			};
+			(
+				instance_value(instance),
+				state
+					.connections
+					.iter()
+					.filter(|(_, client)| client.watching_instances)
+					.map(|(connection_id, _)| connection_id.clone())
+					.collect::<Vec<_>>(),
+			)
+		};
+		let message = json!({"v":1,"type":"instance","instance":instance});
+		for watcher in watchers {
+			self.enqueue(&watcher, message.clone());
+		}
+	}
+
+	fn broadcast_instance_remove(&self, instance_id: &str) {
+		let watchers = self.state.lock().map_or_else(
+			|_| Vec::new(),
+			|state| {
+				state
+					.connections
+					.iter()
+					.filter(|(_, client)| client.watching_instances)
+					.map(|(connection_id, _)| connection_id.clone())
+					.collect::<Vec<_>>()
+			},
+		);
+		let message = json!({"v":1,"type":"instance_remove","instanceId":instance_id});
+		for watcher in watchers {
+			self.enqueue(&watcher, message.clone());
+		}
+	}
+
+	fn notify(
+		&self,
+		connection_id: &str,
+		kind: &str,
+		session_id: &str,
+		recipient: &str,
+		target_device_id: Option<&str>,
+		request_id: Option<&str>,
+	) -> Result<(), &'static str> {
+		let (instance, phones) = {
+			let state = self.state.lock().map_err(|_| "unavailable")?;
+			let client = state
+				.connections
+				.get(connection_id)
+				.cloned()
+				.ok_or("not_authenticated")?;
+			let instance_id = client
+				.registered_instance
+				.as_deref()
+				.ok_or("instance_not_registered")?;
+			let instance = state
+				.instances
+				.get(instance_id)
+				.cloned()
+				.ok_or("instance_not_registered")?;
+			if !instance.online {
+				return Err("instance_offline");
+			}
+			if instance.status.get("sessionId").and_then(Value::as_str) != Some(session_id) {
+				return Err("stale_session");
+			}
+			if recipient == "device" && target_device_id.is_none() {
+				return Err("invalid_recipient");
+			}
+			if recipient != "device" && target_device_id.is_some() {
+				return Err("invalid_recipient");
+			}
+			if recipient != "all" && recipient != "owner" && recipient != "device" {
+				return Err("invalid_recipient");
+			}
+			let mut seen_devices = HashSet::new();
+			let phones = state
+				.connections
+				.iter()
+				.filter_map(|(id, phone)| {
+					let matches_recipient = phone.device.kind == DeviceKind::Phone
+						&& match recipient {
+							"all" => true,
+							"owner" => phone.device.identity_slot == client.device.identity_slot,
+							"device" => phone.device.device_id == target_device_id.unwrap_or_default(),
+							_ => false,
+						};
+					(matches_recipient && seen_devices.insert(phone.device.device_id.clone()))
+						.then(|| (id.clone(), phone.device.device_id.clone()))
+				})
+				.collect::<Vec<_>>();
+			(instance, phones)
+		};
+		if let Some(target_device_id) = target_device_id
+			&& !self
+				.store
+				.is_active_phone(target_device_id)
+				.map_err(|_| "unavailable")?
+		{
+			return Err("invalid_recipient");
+		}
+		let mut notification = json!({
+			"v": 1,
+			"type": "notification",
+			"kind": kind,
+			"instanceId": instance.instance_id,
+			"sessionId": session_id,
+			"at": now_ms()
+		});
+		if let Some(request_id) = request_id {
+			notification["requestId"] = Value::String(request_id.to_owned());
+		}
+		let mut online_devices = HashSet::new();
+		for (phone, device_id) in phones {
+			if self.enqueue(&phone, notification.clone()) {
+				online_devices.insert(device_id);
+			}
+		}
+
+		if let Some(origin) = self.push_origin.as_ref() {
+			let targets = self
+				.store
+				.push_targets(
+					&self
+						.get_client(connection_id)
+						.ok_or("not_authenticated")?
+						.device,
+					recipient,
+					target_device_id,
+				)
+				.map_err(|_| "unavailable")?;
+			let urls = push_urls_for_offline(origin, &targets, &online_devices);
+			if !urls.is_empty()
+				&& let Ok(body) = serde_json::to_string(&notification)
+			{
+				let _ = self.push_tx.try_send(PushBatch { urls, body });
+			}
+		}
+		Ok(())
+	}
+}
+
+#[derive(Clone)]
+struct WsState {
+	relay: Arc<Relay>,
+}
+
+pub async fn serve(config: &Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+	install_tls_crypto_provider();
+	config.validate()?;
+	config.verify_certificate(&config.certificate)?;
+	let store = Arc::new(Store::open(&config.database)?);
+	let relay = Relay::new(store, config.push_origin_url()?)?;
+	let router = Router::new()
+		.route("/v1", get(websocket))
+		.with_state(WsState { relay: relay.clone() });
+	let address: SocketAddr = config.listen.parse()?;
+	let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(
+		&config.certificate,
+		&config.private_key,
+	)
+	.await?;
+	let handle = axum_server::Handle::new();
+	let admin_relay = relay.clone();
+	let admin_path = config.admin_socket.clone();
+	#[cfg(unix)]
+	tokio::spawn(async move {
+		if let Err(error) = run_admin_socket(&admin_path, admin_relay).await {
+			tracing::error!("remote admin socket stopped: {error}");
+		}
+	});
+	#[cfg(not(unix))]
+	let _ = (admin_relay, admin_path);
+
+	let server = axum_server::bind_rustls(address, tls.clone())
+		.handle(handle.clone())
+		.serve(router.into_make_service_with_connect_info::<SocketAddr>());
+	tokio::pin!(server);
+	let mut terminate = termination_signal()?;
+	let mut reload = reload_signal()?;
+	loop {
+		tokio::select! {
+			result = &mut server => return result.map_err(Into::into),
+			_ = terminate.recv() => {
+				handle.graceful_shutdown(Some(Duration::from_secs(10)));
+				return server.await.map_err(Into::into);
+			}
+			_ = reload.recv() => {
+				config.verify_certificate(&config.certificate)?;
+				tls.reload_from_pem_file(&config.certificate, &config.private_key).await?;
+				tracing::info!("remote TLS certificate reloaded");
+			}
+		}
+	}
+}
+
+fn install_tls_crypto_provider() {
+	if rustls::crypto::CryptoProvider::get_default().is_none() {
+		let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+	}
+}
+
+pub async fn serve_acme(config: &Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+	config.validate()?;
+	let webroot = Arc::new(config.acme_webroot.clone());
+	let app = Router::new()
+		.route("/.well-known/acme-challenge/{token}", get(acme_challenge))
+		.fallback(|| async { StatusCode::NOT_FOUND })
+		.with_state(webroot);
+	let address: SocketAddr = config.http_listen.parse()?;
+	let listener = tokio::net::TcpListener::bind(address).await?;
+	axum::serve(listener, app)
+		.with_graceful_shutdown(wait_for_shutdown())
+		.await?;
+	Ok(())
+}
+
+pub fn check_certificate(config: &Config, warn_days: u64) -> Result<(), ConfigError> {
+	config.validate()?;
+	let not_after = config.verify_certificate(&config.certificate)?;
+	let now = now_ms() / 1_000;
+	let remaining = not_after.saturating_sub(now);
+	let warning_seconds = warn_days.saturating_mul(24 * 60 * 60).min(i64::MAX as u64) as i64;
+	if remaining <= warning_seconds {
+		return Err(ConfigError::ExpiringSoon);
+	}
+	Ok(())
+}
+
+async fn acme_challenge(
+	AxumState(webroot): AxumState<Arc<std::path::PathBuf>>,
+	axum::extract::Path(token): axum::extract::Path<String>,
+) -> impl IntoResponse {
+	if token.is_empty()
+		|| token.len() > 128
+		|| !token
+			.bytes()
+			.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+	{
+		return StatusCode::NOT_FOUND.into_response();
+	}
+	let path = acme_challenge_path(&webroot, &token);
+	match tokio::fs::read(path).await {
+		Ok(body) => (
+			StatusCode::OK,
+			[(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"))],
+			body,
+		)
+			.into_response(),
+		Err(_) => StatusCode::NOT_FOUND.into_response(),
+	}
+}
+
+fn acme_challenge_path(webroot: &Path, token: &str) -> std::path::PathBuf {
+	webroot
+		.join(".well-known")
+		.join("acme-challenge")
+		.join(token)
+}
+
+async fn websocket(
+	upgrade: WebSocketUpgrade,
+	ConnectInfo(remote): ConnectInfo<SocketAddr>,
+	AxumState(state): AxumState<WsState>,
+) -> impl IntoResponse {
+	upgrade
+		.max_message_size(MAX_FRAME_BYTES)
+		.max_frame_size(MAX_FRAME_BYTES)
+		.max_write_buffer_size(MAX_FRAME_BYTES + 64 * 1024)
+		.on_upgrade(move |socket| connection_loop(socket, state.relay, remote.ip()))
+}
+
+async fn connection_loop(mut socket: WebSocket, relay: Arc<Relay>, remote_ip: IpAddr) {
+	let (sender, mut receiver) = mpsc::channel(32);
+	let cancellation = CancellationToken::new();
+	let outbound = Outbound {
+		sender,
+		queued_bytes: Arc::new(AtomicUsize::new(0)),
+		cancellation: cancellation.clone(),
+		closing: Arc::new(AtomicBool::new(false)),
+	};
+	let mut connection_id = None;
+	let mut device = None;
+	loop {
+		tokio::select! {
+			() = cancellation.cancelled() => break,
+			queued = receiver.recv() => {
+				let Some(queued) = queued else { break };
+				queued.queued_bytes.fetch_sub(queued.bytes, Ordering::AcqRel);
+				if tokio::time::timeout(Duration::from_secs(10), socket.send(queued.message)).await.map_or(true, |result| result.is_err()) {
+					break;
+				}
+				if queued.close_after_send {
+					break;
+				}
+			}
+			frame = socket.recv(), if !outbound.closing.load(Ordering::Acquire) => {
+				let Some(frame) = frame else { break };
+				let Ok(message) = frame else { break };
+				match message {
+					Message::Text(text) => {
+						if text.len() > MAX_FRAME_BYTES {
+							send_error_direct(&mut socket, None, "frame_too_large", "Frame exceeds the relay limit").await;
+							break;
+						}
+						let parsed = serde_json::from_str::<Value>(&text);
+						let Ok(value) = parsed else {
+							send_error_direct(&mut socket, None, "invalid_json", "Frame must be a JSON object").await;
+							continue;
+						};
+						if !value.is_object() || value.get("v").and_then(Value::as_u64) != Some(1) {
+							send_error_direct(&mut socket, message_id(&value).as_ref(), "invalid_version", "Unsupported frame version").await;
+							continue;
+						}
+						if connection_id.is_none() {
+							match authenticate_frame(&mut socket, &relay, &outbound, remote_ip, &value).await {
+								Ok(Some((id, authenticated_device))) => {
+									connection_id = Some(id);
+									device = Some(authenticated_device);
+								}
+								Ok(None) => {}
+								Err(()) => break,
+							}
+						} else if let (Some(id), Some(authenticated_device)) = (connection_id.as_deref(), device.as_ref()) {
+							handle_authenticated(&relay, &outbound, id, authenticated_device, remote_ip, &value);
+						}
+					}
+					Message::Ping(payload) => {
+						if socket.send(Message::Pong(payload)).await.is_err() {
+							break;
+						}
+					}
+					Message::Close(_) => {
+						let _ = tokio::time::timeout(Duration::from_secs(10), socket.flush()).await;
+						break;
+					}
+					Message::Binary(_) | Message::Pong(_) => {
+						send_error_direct(&mut socket, None, "text_only", "Only UTF-8 JSON text frames are supported").await;
+					}
+				}
+			}
+		}
+	}
+	if let Some(connection_id) = connection_id.as_deref() {
+		relay.remove_connection(connection_id);
+	}
+}
+
+async fn authenticate_frame(
+	socket: &mut WebSocket,
+	relay: &Arc<Relay>,
+	outbound: &Outbound,
+	remote_ip: IpAddr,
+	frame: &Value,
+) -> Result<Option<(String, Device)>, ()> {
+	let kind = frame.get("type").and_then(Value::as_str);
+	let id = message_id(frame);
+	if kind == Some("activate") && !relay.activation_limiter.allow(remote_ip) {
+		send_error_direct(socket, id.as_ref(), "rate_limited", "Too many enrollment attempts").await;
+		return Ok(None);
+	}
+	if kind == Some("auth") && !relay.auth_limiter.reserve_auth(remote_ip) {
+		send_error_direct(
+			socket,
+			id.as_ref(),
+			"rate_limited",
+			"Too many failed authentication attempts",
+		)
+		.await;
+		return Ok(None);
+	}
+	if matches!(kind, Some("activate" | "auth")) && id.is_none() {
+		if kind == Some("auth") {
+			relay.auth_limiter.finish_auth(remote_ip, true);
+		}
+		send_error_direct(socket, None, "invalid_request", "Request ID is required").await;
+		return Ok(None);
+	}
+	match kind {
+		Some("activate") => {
+			let Some(code) = frame.get("code").and_then(Value::as_str) else {
+				send_error_direct(
+					socket,
+					id.as_ref(),
+					"invalid_request",
+					"Activation details are required",
+				)
+				.await;
+				return Ok(None);
+			};
+			let Some(name) = frame.get("name").and_then(Value::as_str) else {
+				send_error_direct(
+					socket,
+					id.as_ref(),
+					"invalid_request",
+					"Activation details are required",
+				)
+				.await;
+				return Ok(None);
+			};
+			let Some(label) = frame.get("label").and_then(Value::as_str) else {
+				send_error_direct(
+					socket,
+					id.as_ref(),
+					"invalid_request",
+					"Activation details are required",
+				)
+				.await;
+				return Ok(None);
+			};
+			let device_kind = match frame.get("kind").and_then(Value::as_str) {
+				Some("phone") => DeviceKind::Phone,
+				Some("desktop") => DeviceKind::Desktop,
+				_ => {
+					send_error_direct(
+						socket,
+						id.as_ref(),
+						"invalid_request",
+						"Activation details are invalid",
+					)
+					.await;
+					return Ok(None);
+				},
+			};
+			match relay.store.activate(code, name, device_kind, label) {
+				Ok((credential, device)) => {
+					let response = json!({
+						"v":1,"type":"activated","id":id,
+						"credential":credential,
+						"identityId":device.identity_id,
+						"name":device.name,
+						"deviceId":device.device_id,
+						"kind":device.kind.as_str(),
+						"label":device.label
+					});
+					send_direct(socket, response).await.map_err(|_| ())?;
+				},
+				Err(error) => {
+					send_error_direct(
+						socket,
+						id.as_ref(),
+						store_error_code(&error),
+						store_error_message(&error),
+					)
+					.await;
+				},
+			}
+		},
+		Some("auth") => {
+			let Some(credential) = frame.get("credential").and_then(Value::as_str) else {
+				relay.auth_limiter.finish_auth(remote_ip, true);
+				send_error_direct(
+					socket,
+					id.as_ref(),
+					"invalid_request",
+					"Device credential is required",
+				)
+				.await;
+				return Ok(None);
+			};
+			match relay.store.authenticate(credential) {
+				Ok(authenticated) => {
+					relay.auth_limiter.finish_auth(remote_ip, false);
+					let connection_id = Uuid::new_v4().to_string();
+					let client = Client {
+						device:              authenticated.clone(),
+						outbound:            outbound.clone(),
+						cancellation:        outbound.cancellation.clone(),
+						registered_instance: None,
+						subscription:        None,
+						watching_instances:  false,
+					};
+					if !relay.register_connection(&connection_id, client) {
+						send_error_direct(
+							socket,
+							id.as_ref(),
+							"server_busy",
+							"The relay connection limit has been reached",
+						)
+						.await;
+						return Err(());
+					}
+					let mut response = json!({
+						"v":1,
+						"type":"authenticated",
+						"id":id,
+						"connectionId":connection_id,
+						"identityId":authenticated.identity_id,
+						"name":authenticated.name,
+						"deviceId":authenticated.device_id,
+						"kind":authenticated.kind.as_str(),
+						"label":authenticated.label
+					});
+					if let Some(computer) = &authenticated.computer {
+						response["computer"] = serde_json::to_value(computer).unwrap_or(Value::Null);
+					}
+					send_direct(socket, response).await.map_err(|_| ())?;
+					return Ok(Some((connection_id, authenticated)));
+				},
+				Err(error) => {
+					relay
+						.auth_limiter
+						.finish_auth(remote_ip, matches!(&error, StoreError::Credential));
+					send_error_direct(
+						socket,
+						id.as_ref(),
+						store_error_code(&error),
+						store_error_message(&error),
+					)
+					.await;
+				},
+			}
+		},
+		_ => {
+			send_error_direct(
+				socket,
+				id.as_ref(),
+				"authentication_required",
+				"Activate or authenticate first",
+			)
+			.await;
+		},
+	}
+	Ok(None)
+}
+
+fn handle_authenticated(
+	relay: &Arc<Relay>,
+	outbound: &Outbound,
+	connection_id: &str,
+	_device: &Device,
+	remote_ip: IpAddr,
+	frame: &Value,
+) {
+	let id = message_id(frame);
+	let Some(kind) = frame.get("type").and_then(Value::as_str) else {
+		send_error(outbound, id.as_ref(), "invalid_request", "Message type is required");
+		return;
+	};
+	if requires_message_id(kind) && id.is_none() {
+		send_error(outbound, None, "invalid_request", "Request ID is required");
+		return;
+	}
+	let result = match kind {
+		"pair_begin" => handle_pair_begin(relay, connection_id, frame, id.as_ref()),
+		"pair_cancel" => handle_pair_cancel(relay, connection_id, id.as_ref()),
+		"pair_confirm" => handle_pair_confirm(relay, connection_id, remote_ip, frame, id.as_ref()),
+		"set_enabled" => handle_set_enabled(relay, connection_id, frame, id.as_ref()),
+		"devices_get" => handle_devices_get(relay, connection_id, id.as_ref()),
+		"device_revoke" => handle_device_revoke(relay, connection_id, frame, id.as_ref()),
+		"push_set" => handle_push_set(relay, connection_id, frame, id.as_ref()),
+		"register" => handle_register(relay, connection_id, frame, id.as_ref()),
+		"status" => handle_status(relay, connection_id, frame, id.as_ref()),
+		"instances_get" => handle_instances_get(relay, connection_id, id.as_ref()),
+		"send" => handle_send(relay, connection_id, frame),
+		"deliver" => handle_deliver(relay, connection_id, frame, id.as_ref()),
+		"notify" => handle_notify(relay, connection_id, frame, id.as_ref()),
+		_ => {
+			send_error(outbound, id.as_ref(), "unknown_type", "Unsupported message type");
+			return;
+		},
+	};
+	if let Err((code, message)) = result {
+		send_error(outbound, id.as_ref(), code, message);
+	}
+}
+
+fn handle_pair_begin(
+	relay: &Relay,
+	connection_id: &str,
+	frame: &Value,
+	id: Option<&Value>,
+) -> Result<(), (&'static str, &'static str)> {
+	let client = relay
+		.get_client(connection_id)
+		.ok_or(("not_authenticated", "Authenticate first"))?;
+	let label = frame
+		.get("label")
+		.and_then(Value::as_str)
+		.ok_or(("invalid_request", "Computer label is required"))?;
+	match relay.store.begin_pairing(&client.device, label) {
+		Ok((code, expires_at, _)) => {
+			relay.enqueue(
+				connection_id,
+				json!({"v":1,"type":"pair_challenge","id":id,"code":code,"expiresAt":expires_at}),
+			);
+			Ok(())
+		},
+		Err(error) => Err((store_error_code(&error), store_error_message(&error))),
+	}
+}
+
+fn handle_pair_cancel(
+	relay: &Relay,
+	connection_id: &str,
+	id: Option<&Value>,
+) -> Result<(), (&'static str, &'static str)> {
+	let client = relay
+		.get_client(connection_id)
+		.ok_or(("not_authenticated", "Authenticate first"))?;
+	relay
+		.store
+		.cancel_pairing(&client.device)
+		.map_err(|error| (store_error_code(&error), store_error_message(&error)))?;
+	relay.enqueue(connection_id, ok_message(id));
+	Ok(())
+}
+
+fn handle_pair_confirm(
+	relay: &Relay,
+	connection_id: &str,
+	remote_ip: IpAddr,
+	frame: &Value,
+	id: Option<&Value>,
+) -> Result<(), (&'static str, &'static str)> {
+	let client = relay
+		.get_client(connection_id)
+		.ok_or(("not_authenticated", "Authenticate first"))?;
+	if !relay.pairing_limiter.reserve_pairing(remote_ip) {
+		return Err(("rate_limited", "Too many failed pairing attempts"));
+	}
+	let Some(code) = frame.get("code").and_then(Value::as_str) else {
+		relay.pairing_limiter.finish_pairing(remote_ip, true);
+		return Err(("invalid_request", "Pairing code is required"));
+	};
+	let paired = match relay.store.confirm_pairing(&client.device, code) {
+		Ok(paired) => {
+			relay.pairing_limiter.finish_pairing(remote_ip, false);
+			paired
+		},
+		Err(error) => {
+			let failed =
+				matches!(&error, StoreError::PairingCode | StoreError::Forbidden | StoreError::Invalid);
+			relay.pairing_limiter.finish_pairing(remote_ip, failed);
+			return Err((store_error_code(&error), store_error_message(&error)));
+		},
+	};
+	relay.update_device_computer(&paired.desktop_device_id, Some(paired.computer.clone()));
+	let response = json!({
+		"v":1,
+		"type":"paired",
+		"id":id,
+		"computer":paired.computer,
+		"ownerId":client.device.identity_id,
+		"ownerName":client.device.name
+	});
+	relay.enqueue(connection_id, response.clone());
+	let mut owner_message = response;
+	if let Some(object) = owner_message.as_object_mut() {
+		object.remove("id");
+	}
+	relay.send_to_device(&paired.desktop_device_id, owner_message);
+	Ok(())
+}
+
+fn handle_set_enabled(
+	relay: &Relay,
+	connection_id: &str,
+	frame: &Value,
+	id: Option<&Value>,
+) -> Result<(), (&'static str, &'static str)> {
+	let client = relay
+		.get_client(connection_id)
+		.ok_or(("not_authenticated", "Authenticate first"))?;
+	let enabled = frame
+		.get("enabled")
+		.and_then(Value::as_bool)
+		.ok_or(("invalid_request", "Enabled must be a boolean"))?;
+	let computer = relay
+		.store
+		.set_computer_enabled(&client.device, enabled)
+		.map_err(|error| (store_error_code(&error), store_error_message(&error)))?;
+	relay.send_computer_update(&client.device.device_id, connection_id, &computer);
+	let remove = relay.update_instance_computer(&computer.computer_id, &computer);
+	for instance_id in remove {
+		relay.remove_instance(&instance_id);
+	}
+	relay.enqueue(connection_id, json!({"v":1,"type":"computer","id":id,"computer":computer}));
+	Ok(())
+}
+
+fn handle_devices_get(
+	relay: &Relay,
+	connection_id: &str,
+	id: Option<&Value>,
+) -> Result<(), (&'static str, &'static str)> {
+	let client = relay
+		.get_client(connection_id)
+		.ok_or(("not_authenticated", "Authenticate first"))?;
+	let devices = relay
+		.store
+		.list_devices(&client.device)
+		.map_err(|error| (store_error_code(&error), store_error_message(&error)))?;
+	relay.enqueue(connection_id, json!({"v":1,"type":"devices","id":id,"devices":devices}));
+	Ok(())
+}
+
+fn handle_device_revoke(
+	relay: &Relay,
+	connection_id: &str,
+	frame: &Value,
+	id: Option<&Value>,
+) -> Result<(), (&'static str, &'static str)> {
+	let client = relay
+		.get_client(connection_id)
+		.ok_or(("not_authenticated", "Authenticate first"))?;
+	let target_device_id = frame
+		.get("deviceId")
+		.and_then(Value::as_str)
+		.ok_or(("invalid_request", "Device ID is required"))?;
+	let identity_id = relay
+		.store
+		.revoke_device(&client.device, target_device_id)
+		.map_err(|error| (store_error_code(&error), store_error_message(&error)))?;
+	let revokes_requester = target_device_id == client.device.device_id;
+	relay.revoke_device(target_device_id, &identity_id, revokes_requester.then_some(connection_id));
+	if revokes_requester {
+		client.outbound.send_then_close(ok_message(id));
+	} else {
+		relay.enqueue(connection_id, ok_message(id));
+	}
+	Ok(())
+}
+
+fn handle_push_set(
+	relay: &Relay,
+	connection_id: &str,
+	frame: &Value,
+	id: Option<&Value>,
+) -> Result<(), (&'static str, &'static str)> {
+	let client = relay
+		.get_client(connection_id)
+		.ok_or(("not_authenticated", "Authenticate first"))?;
+	let endpoint = frame
+		.get("endpoint")
+		.ok_or(("invalid_request", "Endpoint is required"))?;
+	let topic = match endpoint {
+		Value::Null => None,
+		Value::String(endpoint) => {
+			let origin = relay
+				.push_origin
+				.as_ref()
+				.ok_or(("push_disabled", "Notifications are not configured"))?;
+			Some(
+				validate_push_endpoint(origin, endpoint)
+					.ok_or(("invalid_endpoint", "Endpoint is not an allowed UnifiedPush topic"))?,
+			)
+		},
+		_ => return Err(("invalid_request", "Endpoint must be a URI or null")),
+	};
+	relay
+		.store
+		.set_push_topic(&client.device, topic.as_deref())
+		.map_err(|error| (store_error_code(&error), store_error_message(&error)))?;
+	relay.enqueue(connection_id, ok_message(id));
+	Ok(())
+}
+
+fn handle_register(
+	relay: &Relay,
+	connection_id: &str,
+	frame: &Value,
+	id: Option<&Value>,
+) -> Result<(), (&'static str, &'static str)> {
+	let instance_id = frame
+		.get("instanceId")
+		.and_then(Value::as_str)
+		.ok_or(("invalid_request", "Instance ID is required"))?;
+	let status = frame
+		.get("status")
+		.cloned()
+		.ok_or(("invalid_request", "Instance status is required"))?;
+	validate_status(&status).map_err(|()| ("invalid_status", "Instance status is invalid"))?;
+	let evicted = relay
+		.register_instance(connection_id, instance_id, status)
+		.map_err(|code| (code, "Instance cannot register"))?;
+	if let Some(evicted) = evicted {
+		relay.broadcast_instance_remove(&evicted);
+	}
+	relay.enqueue(connection_id, ok_message(id));
+	relay.broadcast_instance(instance_id);
+	Ok(())
+}
+
+fn handle_status(
+	relay: &Relay,
+	connection_id: &str,
+	frame: &Value,
+	id: Option<&Value>,
+) -> Result<(), (&'static str, &'static str)> {
+	let status = frame
+		.get("status")
+		.cloned()
+		.ok_or(("invalid_request", "Instance status is required"))?;
+	validate_status(&status).map_err(|()| ("invalid_status", "Instance status is invalid"))?;
+	let instance_id = relay
+		.update_status(connection_id, status)
+		.map_err(|code| (code, "Instance status cannot be updated"))?;
+	relay.broadcast_instance(&instance_id);
+	if id.is_some() {
+		relay.enqueue(connection_id, ok_message(id));
+	}
+	Ok(())
+}
+
+fn handle_instances_get(
+	relay: &Relay,
+	connection_id: &str,
+	id: Option<&Value>,
+) -> Result<(), (&'static str, &'static str)> {
+	let instances = relay
+		.instance_snapshot(connection_id)
+		.map_err(|code| (code, "Instance list is unavailable"))?;
+	relay.enqueue(connection_id, json!({"v":1,"type":"instances","id":id,"instances":instances}));
+	Ok(())
+}
+
+fn handle_send(
+	relay: &Relay,
+	connection_id: &str,
+	frame: &Value,
+) -> Result<(), (&'static str, &'static str)> {
+	let Some(instance_id) = frame.get("instanceId").and_then(Value::as_str) else {
+		send_error(
+			&relay
+				.get_client(connection_id)
+				.ok_or(("not_authenticated", "Authenticate first"))?
+				.outbound,
+			None,
+			"invalid_request",
+			"Instance ID is required",
+		);
+		return Ok(());
+	};
+	let mut payload = frame
+		.get("payload")
+		.cloned()
+		.ok_or(("invalid_request", "Request payload is required"))?;
+	let payload_type = payload
+		.get("type")
+		.and_then(Value::as_str)
+		.ok_or(("invalid_payload", "Request payload is invalid"))?
+		.to_owned();
+	if !is_request_type(&payload_type) {
+		send_error(
+			&relay
+				.get_client(connection_id)
+				.ok_or(("not_authenticated", "Authenticate first"))?
+				.outbound,
+			message_id(&payload).as_ref(),
+			"invalid_payload",
+			"Request payload type is not supported",
+		);
+		return Ok(());
+	}
+	if payload_type != "unsubscribe" && payload.get("sessionId").and_then(Value::as_str).is_none() {
+		send_error(
+			&relay
+				.get_client(connection_id)
+				.ok_or(("not_authenticated", "Authenticate first"))?
+				.outbound,
+			message_id(&payload).as_ref(),
+			"invalid_payload",
+			"Session ID is required",
+		);
+		return Ok(());
+	}
+	if payload_type == "history" {
+		if payload
+			.get("before")
+			.is_some_and(|before| before.as_str().is_none_or(|value| value.len() > 512))
+		{
+			send_error(
+				&relay
+					.get_client(connection_id)
+					.ok_or(("not_authenticated", "Authenticate first"))?
+					.outbound,
+				message_id(&payload).as_ref(),
+				"invalid_payload",
+				"History cursor is invalid",
+			);
+			return Ok(());
+		}
+		if payload
+			.get("limit")
+			.is_some_and(|limit| limit.as_u64().is_none())
+		{
+			send_error(
+				&relay
+					.get_client(connection_id)
+					.ok_or(("not_authenticated", "Authenticate first"))?
+					.outbound,
+				message_id(&payload).as_ref(),
+				"invalid_payload",
+				"History limit is invalid",
+			);
+			return Ok(());
+		}
+		cap_history_limit(&mut payload);
+	}
+	if payload_type != "unsubscribe" && message_id(&payload).is_none() {
+		send_error(
+			&relay
+				.get_client(connection_id)
+				.ok_or(("not_authenticated", "Authenticate first"))?
+				.outbound,
+			None,
+			"invalid_payload",
+			"Request ID is required",
+		);
+		return Ok(());
+	}
+	if !validate_routed_request(&payload) {
+		send_error(
+			&relay
+				.get_client(connection_id)
+				.ok_or(("not_authenticated", "Authenticate first"))?
+				.outbound,
+			message_id(&payload).as_ref(),
+			"invalid_payload",
+			"Request payload exceeds a supported limit",
+		);
+		return Ok(());
+	}
+	if payload_type == "control_request" && payload.get("action").and_then(Value::as_str).is_none() {
+		send_error(
+			&relay
+				.get_client(connection_id)
+				.ok_or(("not_authenticated", "Authenticate first"))?
+				.outbound,
+			message_id(&payload).as_ref(),
+			"invalid_payload",
+			"Control action is required",
+		);
+		return Ok(());
+	}
+	if payload_type == "control_decide"
+		&& (payload.get("requestId").and_then(Value::as_str).is_none()
+			|| !matches!(
+				payload.get("decision").and_then(Value::as_str),
+				Some("allow_10m" | "allow_session" | "deny")
+			)) {
+		send_error(
+			&relay
+				.get_client(connection_id)
+				.ok_or(("not_authenticated", "Authenticate first"))?
+				.outbound,
+			message_id(&payload).as_ref(),
+			"invalid_payload",
+			"Control decision is invalid",
+		);
+		return Ok(());
+	}
+	if payload_type == "control_revoke" && payload.get("grantId").and_then(Value::as_str).is_none() {
+		send_error(
+			&relay
+				.get_client(connection_id)
+				.ok_or(("not_authenticated", "Authenticate first"))?
+				.outbound,
+			message_id(&payload).as_ref(),
+			"invalid_payload",
+			"Grant ID is required",
+		);
+		return Ok(());
+	}
+	let (desktop_connection, actor) =
+		match relay.route_request(connection_id, instance_id, payload.clone()) {
+			Ok(route) => route,
+			Err(code) => {
+				send_error(
+					&relay
+						.get_client(connection_id)
+						.ok_or(("not_authenticated", "Authenticate first"))?
+						.outbound,
+					message_id(&payload).as_ref(),
+					code,
+					"Request is outside the active route",
+				);
+				return Ok(());
+			},
+		};
+	relay
+		.enqueue(&desktop_connection, json!({"v":1,"type":"request","from":actor,"payload":payload}));
+	Ok(())
+}
+
+fn handle_deliver(
+	relay: &Relay,
+	connection_id: &str,
+	frame: &Value,
+	id: Option<&Value>,
+) -> Result<(), (&'static str, &'static str)> {
+	let target = frame
+		.get("to")
+		.and_then(Value::as_str)
+		.ok_or(("invalid_request", "Target connection ID is required"))?;
+	let payload = frame
+		.get("payload")
+		.cloned()
+		.ok_or(("invalid_request", "Response payload is required"))?;
+	if payload.get("type").and_then(Value::as_str).is_none() || !validate_response_payload(&payload)
+	{
+		return Err(("invalid_payload", "Response payload is invalid"));
+	}
+	let (instance_id, payload) = relay
+		.deliver(connection_id, target, payload)
+		.map_err(|code| (code, "Response is outside the active route"))?;
+	relay
+		.enqueue(target, json!({"v":1,"type":"delivery","instanceId":instance_id,"payload":payload}));
+	if id.is_some() {
+		relay.enqueue(connection_id, ok_message(id));
+	}
+	Ok(())
+}
+
+fn handle_notify(
+	relay: &Relay,
+	connection_id: &str,
+	frame: &Value,
+	id: Option<&Value>,
+) -> Result<(), (&'static str, &'static str)> {
+	let kind = frame
+		.get("kind")
+		.and_then(Value::as_str)
+		.ok_or(("invalid_request", "Notification kind is required"))?;
+	if !matches!(kind, "complete" | "ask" | "control_request" | "control_decision") {
+		return Err(("invalid_request", "Notification kind is invalid"));
+	}
+	let session_id = frame
+		.get("sessionId")
+		.and_then(Value::as_str)
+		.ok_or(("invalid_request", "Session ID is required"))?;
+	let recipient = frame
+		.get("recipient")
+		.and_then(Value::as_str)
+		.ok_or(("invalid_request", "Notification recipient is required"))?;
+	let target_device_id = frame.get("deviceId").and_then(Value::as_str);
+	let request_id = frame.get("requestId").and_then(Value::as_str);
+	if request_id.is_some_and(|request_id| request_id.is_empty() || request_id.len() > 128) {
+		return Err(("invalid_request", "Request ID is invalid"));
+	}
+	relay
+		.notify(connection_id, kind, session_id, recipient, target_device_id, request_id)
+		.map_err(|code| (code, "Notification is outside the active route"))?;
+	if id.is_some() {
+		relay.enqueue(connection_id, ok_message(id));
+	}
+	Ok(())
+}
+
+fn requires_message_id(kind: &str) -> bool {
+	!matches!(kind, "status" | "send" | "deliver" | "notify")
+}
+
+fn validate_status(status: &Value) -> Result<(), ()> {
+	let Some(object) = status.as_object() else {
+		return Err(());
+	};
+	for field in ["sessionId", "project", "title"] {
+		let Some(value) = object.get(field).and_then(Value::as_str) else {
+			return Err(());
+		};
+		if value.len() > 16 * 1024 || value.chars().any(char::is_control) {
+			return Err(());
+		}
+	}
+	if !matches!(object.get("state").and_then(Value::as_str), Some("working" | "waiting" | "idle")) {
+		return Err(());
+	}
+	for field in ["elapsedMs", "contextUsed", "contextLimit", "subagentCount"] {
+		if object
+			.get(field)
+			.is_some_and(|value| value.as_u64().is_none())
+		{
+			return Err(());
+		}
+	}
+	if object.get("tokenRate").is_some_and(|value| {
+		value
+			.as_f64()
+			.is_none_or(|number| !number.is_finite() || number < 0.0)
+	}) {
+		return Err(());
+	}
+	for field in ["model", "effort"] {
+		if object
+			.get(field)
+			.is_some_and(|value| value.as_str().is_none_or(|text| text.len() > 512))
+		{
+			return Err(());
+		}
+	}
+	Ok(())
+}
+
+fn validate_action_payload(payload: &Value) -> bool {
+	let Some(action) = payload.get("action").and_then(Value::as_object) else {
+		return false;
+	};
+	match action.get("kind").and_then(Value::as_str) {
+		Some("send" | "steer" | "queue") => {
+			if action
+				.get("text")
+				.and_then(Value::as_str)
+				.is_none_or(|text| text.len() > MAX_FRAME_BYTES)
+			{
+				return false;
+			}
+			let Some(images) = action.get("images") else {
+				return true;
+			};
+			let Some(images) = images.as_array() else {
+				return false;
+			};
+			images.iter().all(|image| {
+				let Some(image) = image.as_object() else {
+					return false;
+				};
+				image.len() == 1
+					&& image
+						.get("transferId")
+						.and_then(Value::as_str)
+						.is_some_and(valid_identifier)
+			})
+		},
+		Some("interrupt" | "new_session") => true,
+		Some("ask") => {
+			action.get("askId").and_then(Value::as_str).is_some()
+				&& action.get("answers").is_some_and(Value::is_object)
+		},
+		Some("model") => action
+			.get("model")
+			.and_then(Value::as_str)
+			.is_some_and(|model| model.len() <= 512),
+		Some("effort") => action
+			.get("effort")
+			.and_then(Value::as_str)
+			.is_some_and(|effort| effort.len() <= 128),
+		_ => false,
+	}
+}
+
+fn validate_routed_request(payload: &Value) -> bool {
+	match payload.get("type").and_then(Value::as_str) {
+		Some("action") => validate_action_payload(payload),
+		Some("attachment") => {
+			payload
+				.get("attachmentId")
+				.and_then(Value::as_str)
+				.is_some_and(valid_identifier)
+				&& payload
+					.get("offset")
+					.and_then(Value::as_u64)
+					.is_some_and(valid_chunk_offset)
+		},
+		Some("image_begin") => {
+			payload
+				.get("mime")
+				.and_then(Value::as_str)
+				.is_some_and(valid_mime)
+				&& payload
+					.get("size")
+					.and_then(Value::as_u64)
+					.is_some_and(|size| {
+						(1..=MAX_IMAGE_BYTES).contains(&size) && size <= MAX_SAFE_INTEGER
+					})
+				&& payload
+					.get("name")
+					.is_none_or(|name| name.as_str().is_some_and(valid_image_name))
+		},
+		Some("image_chunk") => {
+			payload
+				.get("transferId")
+				.and_then(Value::as_str)
+				.is_some_and(valid_identifier)
+				&& payload
+					.get("offset")
+					.and_then(Value::as_u64)
+					.is_some_and(valid_chunk_offset)
+				&& payload
+					.get("data")
+					.and_then(Value::as_str)
+					.is_some_and(valid_image_chunk)
+		},
+		Some("image_cancel") => payload
+			.get("transferId")
+			.and_then(Value::as_str)
+			.is_some_and(valid_identifier),
+		_ => true,
+	}
+}
+
+fn validate_response_payload(payload: &Value) -> bool {
+	match payload.get("type").and_then(Value::as_str) {
+		Some("attachment_chunk") => {
+			let Some(data) = payload.get("data").and_then(Value::as_str) else {
+				return false;
+			};
+			let Some(size) = payload.get("size").and_then(Value::as_u64) else {
+				return false;
+			};
+			let Some(offset) = payload.get("offset").and_then(Value::as_u64) else {
+				return false;
+			};
+			let Some(decoded_size) = decode_image_chunk(data).map(|bytes| bytes.len()) else {
+				return false;
+			};
+			payload
+				.get("attachmentId")
+				.and_then(Value::as_str)
+				.is_some_and(valid_identifier)
+				&& payload
+					.get("mime")
+					.and_then(Value::as_str)
+					.is_some_and(valid_mime)
+				&& (1..=MAX_IMAGE_BYTES).contains(&size)
+				&& offset <= MAX_SAFE_INTEGER
+				&& offset.is_multiple_of(MAX_IMAGE_CHUNK_BYTES as u64)
+				&& offset < size
+				&& decoded_size == MAX_IMAGE_CHUNK_BYTES.min((size - offset) as usize)
+		},
+		Some("image_upload") => {
+			payload
+				.get("transferId")
+				.and_then(Value::as_str)
+				.is_some_and(valid_identifier)
+				&& payload
+					.get("nextOffset")
+					.and_then(Value::as_u64)
+					.is_some_and(|offset| offset <= MAX_IMAGE_BYTES)
+		},
+		_ => true,
+	}
+}
+
+fn valid_identifier(value: &str) -> bool {
+	!value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+}
+
+fn valid_mime(value: &str) -> bool {
+	value.starts_with("image/")
+		&& value.len() <= 128
+		&& !value
+			.chars()
+			.any(|character| character.is_control() || character.is_whitespace())
+}
+
+fn valid_image_name(value: &str) -> bool {
+	!value.is_empty() && value.len() <= 255 && !value.chars().any(char::is_control)
+}
+
+const fn valid_chunk_offset(offset: u64) -> bool {
+	offset < MAX_IMAGE_BYTES
+		&& offset.is_multiple_of(MAX_IMAGE_CHUNK_BYTES as u64)
+		&& offset <= MAX_SAFE_INTEGER
+}
+
+fn valid_image_chunk(value: &str) -> bool {
+	decode_image_chunk(value).is_some_and(|decoded| !decoded.is_empty())
+}
+
+fn decode_image_chunk(value: &str) -> Option<Vec<u8>> {
+	if value.len() > MAX_IMAGE_CHUNK_BASE64_BYTES {
+		return None;
+	}
+	use base64::Engine;
+	let decoded = base64::engine::general_purpose::STANDARD
+		.decode(value)
+		.ok()?;
+	(decoded.len() <= MAX_IMAGE_CHUNK_BYTES).then_some(decoded)
+}
+
+fn cap_history_limit(payload: &mut Value) {
+	if let Some(limit) = payload.get("limit").and_then(Value::as_u64) {
+		payload["limit"] = Value::from(limit.min(50));
+	}
+}
+
+fn is_request_type(kind: &str) -> bool {
+	matches!(
+		kind,
+		"subscribe"
+			| "unsubscribe"
+			| "history"
+			| "attachment"
+			| "image_begin"
+			| "image_chunk"
+			| "image_cancel"
+			| "control_request"
+			| "control_decide"
+			| "control_revoke"
+			| "action"
+	)
+}
+
+fn message_id(message: &Value) -> Option<Value> {
+	message
+		.get("id")
+		.filter(|id| match id {
+			Value::String(value) => !value.is_empty() && value.len() <= 128,
+			Value::Number(number) => number.as_u64().is_some(),
+			_ => false,
+		})
+		.cloned()
+}
+
+fn instance_value(instance: &InstanceRecord) -> Value {
+	json!({
+		"instanceId":instance.instance_id,
+		"computerId":instance.computer.computer_id,
+		"computerLabel":instance.computer.label,
+		"ownerId":instance.owner_id,
+		"ownerName":instance.owner_name,
+		"online":instance.online,
+		"status":instance.status
+	})
+}
+
+fn actor_value(client: &Client, connection_id: &str) -> Value {
+	json!({
+		"connectionId":connection_id,
+		"identityId":client.device.identity_id,
+		"deviceId":client.device.device_id,
+		"name":client.device.name
+	})
+}
+
+fn ok_message(id: Option<&Value>) -> Value {
+	let mut value = json!({"v":1,"type":"ok"});
+	if let (Some(id), Some(object)) = (id, value.as_object_mut()) {
+		object.insert("id".to_owned(), id.clone());
+	}
+	value
+}
+
+fn error_message(id: Option<&Value>, code: &str, message: &str) -> Value {
+	let mut value = json!({"v":1,"type":"error","code":code,"message":message});
+	if let (Some(id), Some(object)) = (id, value.as_object_mut()) {
+		object.insert("id".to_owned(), id.clone());
+	}
+	value
+}
+
+fn send_error(outbound: &Outbound, id: Option<&Value>, code: &str, message: &str) {
+	outbound.send(error_message(id, code, message));
+}
+
+async fn send_error_direct(socket: &mut WebSocket, id: Option<&Value>, code: &str, message: &str) {
+	let _ = send_direct(socket, error_message(id, code, message)).await;
+}
+
+async fn send_direct(socket: &mut WebSocket, value: Value) -> Result<(), axum::Error> {
+	let text = serde_json::to_string(&value).unwrap_or_else(|_| {
+		"{\"v\":1,\"type\":\"error\",\"code\":\"internal\",\"message\":\"Request failed\"}".to_owned()
+	});
+	socket.send(Message::Text(text.into())).await
+}
+
+const fn store_error_code(error: &StoreError) -> &'static str {
+	match error {
+		StoreError::ActivationCode => "invalid_activation",
+		StoreError::Credential => "invalid_credential",
+		StoreError::PairingCode => "invalid_pairing",
+		StoreError::Forbidden => "forbidden",
+		StoreError::DeviceNotFound => "device_not_found",
+		StoreError::NotPaired => "not_paired",
+		StoreError::Invalid => "invalid_request",
+		StoreError::Database(_) | StoreError::Lock => "unavailable",
+	}
+}
+
+const fn store_error_message(error: &StoreError) -> &'static str {
+	match error {
+		StoreError::ActivationCode => "Activation code is invalid or expired",
+		StoreError::Credential => "Device credential is invalid or revoked",
+		StoreError::PairingCode => "Pairing challenge is invalid or expired",
+		StoreError::Forbidden => "Permission denied",
+		StoreError::DeviceNotFound => "Device was not found",
+		StoreError::NotPaired => "Computer is not paired",
+		StoreError::Invalid => "Request is invalid",
+		StoreError::Database(_) | StoreError::Lock => "Relay storage is unavailable",
+	}
+}
+
+fn validate_push_endpoint(origin: &Url, endpoint: &str) -> Option<String> {
+	if endpoint.len() > 2048 {
+		return None;
+	}
+	let endpoint = Url::parse(endpoint).ok()?;
+	if endpoint.origin() != origin.origin()
+		|| !endpoint.username().is_empty()
+		|| endpoint.password().is_some()
+		|| endpoint.fragment().is_some()
+		|| endpoint.query().is_some_and(|query| query != "up=1")
+	{
+		return None;
+	}
+	let topic = endpoint.path().strip_prefix('/')?;
+	if topic.len() != 14
+		|| !topic.starts_with("up")
+		|| !topic[2..].bytes().all(|byte| byte.is_ascii_alphanumeric())
+	{
+		return None;
+	}
+	Some(topic.to_owned())
+}
+
+fn push_url(origin: &Url, target: &PushTarget) -> Option<Url> {
+	let mut url = origin.clone();
+	url.path_segments_mut()
+		.ok()?
+		.pop_if_empty()
+		.push(&target.topic);
+	Some(url)
+}
+
+fn push_urls_for_offline(
+	origin: &Url,
+	targets: &[PushTarget],
+	online_devices: &HashSet<String>,
+) -> Vec<Url> {
+	targets
+		.iter()
+		.filter(|target| !online_devices.contains(&target.device_id))
+		.filter_map(|target| push_url(origin, target))
+		.collect()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn instance_disconnect_is_listed_offline_and_rejects_new_subscription() {
+		let root = tempfile::tempdir().expect("temporary store");
+		let store = Arc::new(Store::open(&root.path().join("remote.sqlite3")).expect("open store"));
+		let (code, _) = store
+			.issue_activation_code(1, 60_000)
+			.expect("issue identity code");
+		let (desktop_credential, desktop) = store
+			.activate(&code, "Alice", DeviceKind::Desktop, "Computer")
+			.expect("activate computer");
+		let (phone_credential, phone) = store
+			.activate(&code, "Alice", DeviceKind::Phone, "Phone")
+			.expect("activate phone");
+		let (pairing_code, ..) = store
+			.begin_pairing(&desktop, "Computer")
+			.expect("begin pairing");
+		store
+			.confirm_pairing(&phone, &pairing_code)
+			.expect("confirm pairing");
+		let desktop = store
+			.authenticate(&desktop_credential)
+			.expect("authenticate desktop");
+		let phone = store
+			.authenticate(&phone_credential)
+			.expect("authenticate phone");
+		let relay = Relay::new(store, None).expect("create relay");
+		let (desktop_sender, _desktop_receiver) = mpsc::channel(8);
+		let desktop_cancel = CancellationToken::new();
+		let desktop_connection = "desktop-connection";
+		assert!(relay.register_connection(desktop_connection, Client {
+			device:              desktop,
+			outbound:            Outbound {
+				sender:       desktop_sender,
+				queued_bytes: Arc::new(AtomicUsize::new(0)),
+				cancellation: desktop_cancel.clone(),
+				closing:      Arc::new(AtomicBool::new(false)),
+			},
+			cancellation:        desktop_cancel,
+			registered_instance: None,
+			subscription:        None,
+			watching_instances:  false,
+		},));
+		let (phone_sender, _phone_receiver) = mpsc::channel(8);
+		let phone_cancel = CancellationToken::new();
+		assert!(relay.register_connection("phone-connection", Client {
+			device:              phone,
+			outbound:            Outbound {
+				sender:       phone_sender,
+				queued_bytes: Arc::new(AtomicUsize::new(0)),
+				cancellation: phone_cancel.clone(),
+				closing:      Arc::new(AtomicBool::new(false)),
+			},
+			cancellation:        phone_cancel,
+			registered_instance: None,
+			subscription:        None,
+			watching_instances:  false,
+		},));
+		let status = json!({
+			"sessionId":"session",
+			"project":"project",
+			"title":"Title",
+			"state":"idle"
+		});
+		relay
+			.register_instance(desktop_connection, "instance", status)
+			.expect("register instance");
+		assert_eq!(
+			relay
+				.instance_snapshot("phone-connection")
+				.expect("online list")[0]["online"],
+			true
+		);
+		relay.remove_connection(desktop_connection);
+		assert_eq!(
+			relay
+				.instance_snapshot("phone-connection")
+				.expect("offline list")[0]["online"],
+			false
+		);
+		assert_eq!(
+			relay
+				.route_request(
+					"phone-connection",
+					"instance",
+					json!({"type":"subscribe","sessionId":"session","id":"subscribe"})
+				)
+				.expect_err("offline instance rejects detail route"),
+			"instance_offline"
+		);
+	}
+
+	#[test]
+	fn unifiedpush_accepts_only_same_origin_android_topic_endpoints() {
+		let origin = Url::parse("https://ntfy.example").expect("valid origin");
+		let topic = "upAbCdEf012345";
+		assert_eq!(
+			validate_push_endpoint(&origin, &format!("https://ntfy.example/{topic}")),
+			Some(topic.to_owned())
+		);
+		assert_eq!(
+			validate_push_endpoint(&origin, &format!("https://ntfy.example/{topic}?up=1")),
+			Some(topic.to_owned())
+		);
+		let push = push_url(&origin, &PushTarget {
+			device_id: "phone".to_owned(),
+			topic:     topic.to_owned(),
+		})
+		.expect("compose push URL");
+		assert_eq!(push.as_str(), format!("https://ntfy.example/{topic}"));
+		for endpoint in [
+			"https://evil.example/upAbCdEf012345",
+			"https://ntfy.example/upAbCdEf01234",
+			"https://ntfy.example/upAbCdEf012345/extra",
+			"https://ntfy.example/upAbCdEf012345?up=1&x=2",
+			"https://ntfy.example/upAbCdEf012345?up=0",
+			"https://ntfy.example:8443/upAbCdEf012345",
+			"https://user@ntfy.example/upAbCdEf012345",
+			"http://ntfy.example/upAbCdEf012345",
+			"https://ntfy.example/upAbCdEf012345#fragment",
+		] {
+			assert!(validate_push_endpoint(&origin, endpoint).is_none(), "{endpoint}");
+		}
+	}
+
+	#[test]
+	fn connected_phone_uses_websocket_instead_of_duplicate_push() {
+		let origin = Url::parse("https://ntfy.example").expect("valid origin");
+		let targets = [
+			PushTarget {
+				device_id: "online-phone".to_owned(),
+				topic:     "upAbCdEf012345".to_owned(),
+			},
+			PushTarget {
+				device_id: "offline-phone".to_owned(),
+				topic:     "upZyXwVu987654".to_owned(),
+			},
+		];
+		let online = HashSet::from(["online-phone".to_owned()]);
+		let urls = push_urls_for_offline(&origin, &targets, &online);
+		assert_eq!(urls.iter().map(Url::as_str).collect::<Vec<_>>(), vec![
+			"https://ntfy.example/upZyXwVu987654"
+		]);
+	}
+
+	#[test]
+	fn actions_reference_uploaded_images_without_inline_bytes() {
+		let mut payload = json!({
+			"action":{
+				"kind":"send",
+				"text":"hello",
+				"images":[{"transferId":"transfer-1"}]
+			}
+		});
+		assert!(validate_action_payload(&payload));
+		payload["action"]["images"][0]["data"] = Value::String("inline base64".to_owned());
+		assert!(!validate_action_payload(&payload));
+	}
+
+	#[test]
+	fn image_chunks_are_limited_to_128_kibibytes_decoded() {
+		use base64::Engine;
+
+		let full_chunk =
+			base64::engine::general_purpose::STANDARD.encode(vec![0; MAX_IMAGE_CHUNK_BYTES]);
+		let too_large =
+			base64::engine::general_purpose::STANDARD.encode(vec![0; MAX_IMAGE_CHUNK_BYTES + 1]);
+		let payload = json!({
+			"type":"image_chunk",
+			"id":"chunk-1",
+			"sessionId":"session",
+			"transferId":"transfer-1",
+			"offset":0,
+			"data":full_chunk
+		});
+		assert!(validate_routed_request(&payload));
+		assert!(!valid_image_chunk(&too_large));
+	}
+
+	#[test]
+	fn attachment_chunks_must_match_the_declared_final_range() {
+		use base64::Engine;
+
+		let last_byte = base64::engine::general_purpose::STANDARD.encode([42]);
+		let mut response = json!({
+			"type":"attachment_chunk",
+			"id":"pull-1",
+			"sessionId":"session",
+			"attachmentId":"attachment-1",
+			"mime":"image/png",
+			"size":MAX_IMAGE_CHUNK_BYTES + 1,
+			"offset":MAX_IMAGE_CHUNK_BYTES,
+			"data":last_byte
+		});
+		assert!(validate_response_payload(&response));
+		response["offset"] = Value::from(0);
+		assert!(!validate_response_payload(&response));
+	}
+
+	#[test]
+	fn history_limit_is_capped_before_forwarding() {
+		let mut payload = json!({"type":"history","id":"request","sessionId":"session","limit":500});
+		cap_history_limit(&mut payload);
+		assert_eq!(payload["limit"], 50);
+	}
+
+	#[test]
+	fn acme_challenges_use_certbot_webroot_layout() {
+		let path = acme_challenge_path(Path::new("/tmp/acme"), "test-token");
+		assert_eq!(path, Path::new("/tmp/acme/.well-known/acme-challenge/test-token"));
+	}
+
+	#[test]
+	fn desktop_notification_event_does_not_require_a_top_level_request_id() {
+		assert!(!requires_message_id("notify"));
+		assert!(requires_message_id("pair_begin"));
+	}
+
+	#[test]
+	fn activation_rate_limit_counts_every_code_attempt() {
+		let limiter = RateLimiter::default();
+		let ip = IpAddr::from([192, 0, 2, 1]);
+		for _ in 0..MAX_ACTIVATION_ATTEMPTS {
+			assert!(limiter.allow(ip));
+		}
+		assert!(!limiter.allow(ip));
+	}
+
+	#[test]
+	fn pairing_failure_budget_is_stricter_and_successes_release_reservations() {
+		let limiter = RateLimiter::default();
+		let ip = IpAddr::from([192, 0, 2, 4]);
+		for _ in 0..16 {
+			assert!(limiter.reserve_pairing(ip));
+			limiter.finish_pairing(ip, false);
+		}
+		for _ in 0..MAX_FAILED_PAIRING {
+			assert!(limiter.reserve_pairing(ip));
+			limiter.finish_pairing(ip, true);
+		}
+		assert!(!limiter.reserve_pairing(ip));
+	}
+
+	#[test]
+	fn successful_auth_reconnects_release_reservations_without_spending_failure_budget() {
+		let limiter = RateLimiter::default();
+		let ip = IpAddr::from([192, 0, 2, 2]);
+		for _ in 0..64 {
+			assert!(limiter.reserve_auth(ip));
+			limiter.finish_auth(ip, false);
+		}
+		for _ in 0..MAX_FAILED_AUTH {
+			assert!(limiter.reserve_auth(ip));
+			limiter.finish_auth(ip, true);
+		}
+		assert!(!limiter.reserve_auth(ip));
+	}
+
+	#[test]
+	fn authentication_rate_limit_reserves_concurrent_attempts() {
+		let limiter = RateLimiter::default();
+		let ip = IpAddr::from([192, 0, 2, 3]);
+		for _ in 0..MAX_FAILED_AUTH {
+			assert!(limiter.reserve_auth(ip));
+		}
+		assert!(!limiter.reserve_auth(ip));
+		for _ in 0..MAX_FAILED_AUTH {
+			limiter.finish_auth(ip, false);
+		}
+		assert!(limiter.reserve_auth(ip));
+		limiter.finish_auth(ip, false);
+	}
+}
+
+async fn run_push_worker(client: reqwest::Client, mut receiver: mpsc::Receiver<PushBatch>) {
+	let concurrency = Arc::new(tokio::sync::Semaphore::new(8));
+	while let Some(batch) = receiver.recv().await {
+		for url in batch.urls {
+			let Ok(permit) = concurrency.clone().acquire_owned().await else {
+				return;
+			};
+			let client = client.clone();
+			let body = batch.body.clone();
+			tokio::spawn(async move {
+				let _permit = permit;
+				let _ = client
+					.post(url)
+					.header("X-UnifiedPush", "1")
+					.header("Cache", "no")
+					.header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+					.body(body)
+					.send()
+					.await;
+			});
+		}
+	}
+}
+
+impl Outbound {
+	fn send(&self, value: Value) -> bool {
+		if self.closing.load(Ordering::Acquire) {
+			return false;
+		}
+		self.send_with_close(value, false)
+	}
+
+	fn send_then_close(&self, value: Value) -> bool {
+		self.closing.store(true, Ordering::Release);
+		self.send_with_close(value, true)
+	}
+
+	fn send_with_close(&self, value: Value, close_after_send: bool) -> bool {
+		let Ok(text) = serde_json::to_string(&value) else {
+			return false;
+		};
+		let bytes = text.len();
+		if bytes > MAX_FRAME_BYTES {
+			self.cancellation.cancel();
+			return false;
+		}
+		if self
+			.queued_bytes
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+				(queued.saturating_add(bytes) <= MAX_QUEUED_BYTES).then_some(queued + bytes)
+			})
+			.is_err()
+		{
+			self.cancellation.cancel();
+			return false;
+		}
+		let queued = QueuedMessage {
+			message: Message::Text(text.into()),
+			bytes,
+			queued_bytes: self.queued_bytes.clone(),
+			close_after_send,
+		};
+		if self.sender.try_send(queued).is_err() {
+			self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+			self.cancellation.cancel();
+			return false;
+		}
+		true
+	}
+}
+
+impl RateLimiter {
+	fn allow(&self, ip: IpAddr) -> bool {
+		let now = now_ms();
+		let Ok(mut entries) = self.entries.lock() else {
+			return false;
+		};
+		entries.retain(|_, entry| now.saturating_sub(entry.window_start) < AUTH_WINDOW_MS);
+		if entries.len() >= 4096 && !entries.contains_key(&ip) {
+			return false;
+		}
+		let entry = entries.entry(ip).or_insert(RateEntry {
+			window_start: now,
+			counted:      0,
+			reserved:     0,
+		});
+		reset_rate_window(entry, now);
+		if entry.counted >= MAX_ACTIVATION_ATTEMPTS {
+			return false;
+		}
+		entry.counted += 1;
+		true
+	}
+
+	fn reserve_auth(&self, ip: IpAddr) -> bool {
+		self.reserve(ip, MAX_FAILED_AUTH)
+	}
+
+	fn reserve_pairing(&self, ip: IpAddr) -> bool {
+		self.reserve(ip, MAX_FAILED_PAIRING)
+	}
+
+	fn reserve(&self, ip: IpAddr, limit: u32) -> bool {
+		let now = now_ms();
+		let Ok(mut entries) = self.entries.lock() else {
+			return false;
+		};
+		entries.retain(|_, entry| now.saturating_sub(entry.window_start) < AUTH_WINDOW_MS);
+		if entries.len() >= 4096 && !entries.contains_key(&ip) {
+			return false;
+		}
+		let entry = entries.entry(ip).or_insert(RateEntry {
+			window_start: now,
+			counted:      0,
+			reserved:     0,
+		});
+		reset_rate_window(entry, now);
+		if entry.counted.saturating_add(entry.reserved) >= limit {
+			return false;
+		}
+		entry.reserved += 1;
+		true
+	}
+
+	fn finish_auth(&self, ip: IpAddr, failed: bool) {
+		self.finish(ip, failed, MAX_FAILED_AUTH);
+	}
+
+	fn finish_pairing(&self, ip: IpAddr, failed: bool) {
+		self.finish(ip, failed, MAX_FAILED_PAIRING);
+	}
+
+	fn finish(&self, ip: IpAddr, failed: bool, limit: u32) {
+		let now = now_ms();
+		let Ok(mut entries) = self.entries.lock() else {
+			return;
+		};
+		entries.retain(|_, entry| now.saturating_sub(entry.window_start) < AUTH_WINDOW_MS);
+		let Some(entry) = entries.get_mut(&ip) else {
+			return;
+		};
+		reset_rate_window(entry, now);
+		entry.reserved = entry.reserved.saturating_sub(1);
+		if failed {
+			entry.counted = entry.counted.saturating_add(1).min(limit);
+		}
+	}
+}
+
+const fn reset_rate_window(entry: &mut RateEntry, now: i64) {
+	if now.saturating_sub(entry.window_start) >= AUTH_WINDOW_MS {
+		*entry = RateEntry { window_start: now, counted: 0, reserved: 0 };
+	}
+}
+
+#[cfg(unix)]
+async fn run_admin_socket(
+	path: &Path,
+	relay: Arc<Relay>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+	use std::os::unix::fs::PermissionsExt;
+
+	use tokio::net::UnixListener;
+	if let Some(parent) = path
+		.parent()
+		.filter(|parent| !parent.as_os_str().is_empty())
+	{
+		tokio::fs::create_dir_all(parent).await?;
+	}
+	if path.exists() {
+		if tokio::net::UnixStream::connect(path).await.is_ok() {
+			return Err("admin socket is already in use".into());
+		}
+		tokio::fs::remove_file(path).await?;
+	}
+	let listener = UnixListener::bind(path)?;
+	tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+	loop {
+		let (stream, _) = listener.accept().await?;
+		let relay = relay.clone();
+		tokio::spawn(async move {
+			let _ = handle_admin(stream, relay).await;
+		});
+	}
+}
+
+#[cfg(unix)]
+async fn handle_admin(
+	mut stream: tokio::net::UnixStream,
+	relay: Arc<Relay>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	let mut bytes = Vec::new();
+	let read = tokio::time::timeout(
+		Duration::from_secs(2),
+		(&mut stream).take(4097).read_to_end(&mut bytes),
+	)
+	.await;
+	let response = if bytes.len() > 4096 {
+		json!({"ok":false,"error":"request_too_large"})
+	} else if read.is_err() || read.is_ok_and(|result| result.is_err()) {
+		json!({"ok":false,"error":"invalid_request"})
+	} else {
+		let request = serde_json::from_slice::<Value>(&bytes).ok();
+		match request {
+			Some(request)
+				if request.get("command").and_then(Value::as_str) == Some("revoke_device")
+					&& request.get("deviceId").and_then(Value::as_str).is_some() =>
+			{
+				let device_id = request
+					.get("deviceId")
+					.and_then(Value::as_str)
+					.unwrap_or_default();
+				match relay.store.revoke_device_admin(device_id) {
+					Ok(identity_id) => {
+						relay.revoke_device(device_id, &identity_id, None);
+						json!({"ok":true})
+					},
+					Err(error) => json!({"ok":false,"error":store_error_code(&error)}),
+				}
+			},
+			_ => json!({"ok":false,"error":"invalid_request"}),
+		}
+	};
+	stream
+		.write_all(serde_json::to_string(&response)?.as_bytes())
+		.await?;
+	stream.shutdown().await?;
+	Ok(())
+}
+
+#[cfg(unix)]
+pub async fn revoke_via_admin_socket(path: &Path, device_id: &str) -> Result<bool, std::io::Error> {
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	let mut stream = tokio::net::UnixStream::connect(path).await?;
+	let request = json!({"command":"revoke_device","deviceId":device_id});
+	stream.write_all(format!("{request}\n").as_bytes()).await?;
+	stream.shutdown().await?;
+	let mut response = String::new();
+	stream.read_to_string(&mut response).await?;
+	Ok(serde_json::from_str::<Value>(&response)
+		.ok()
+		.and_then(|value| value.get("ok").and_then(Value::as_bool))
+		.unwrap_or(false))
+}
+
+#[cfg(not(unix))]
+pub async fn revoke_via_admin_socket(
+	_path: &Path,
+	_device_id: &str,
+) -> Result<bool, std::io::Error> {
+	Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "admin socket requires Unix"))
+}
+
+#[cfg(unix)]
+async fn wait_for_shutdown() {
+	use tokio::signal::unix::{SignalKind, signal};
+	let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+		let _ = tokio::signal::ctrl_c().await;
+		return;
+	};
+	let Ok(mut interrupt) = signal(SignalKind::interrupt()) else {
+		let _ = terminate.recv().await;
+		return;
+	};
+	tokio::select! {
+		_ = terminate.recv() => {},
+		_ = interrupt.recv() => {},
+	}
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown() {
+	let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(unix)]
+fn termination_signal() -> Result<tokio::signal::unix::Signal, std::io::Error> {
+	tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+}
+
+#[cfg(not(unix))]
+fn termination_signal() -> Result<tokio::signal::ctrl_c::CtrlC, std::io::Error> {
+	tokio::signal::ctrl_c()
+}
+
+#[cfg(unix)]
+fn reload_signal() -> Result<tokio::signal::unix::Signal, std::io::Error> {
+	tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+}
+
+#[cfg(not(unix))]
+fn reload_signal() -> Result<tokio::signal::ctrl_c::CtrlC, std::io::Error> {
+	tokio::signal::ctrl_c()
+}

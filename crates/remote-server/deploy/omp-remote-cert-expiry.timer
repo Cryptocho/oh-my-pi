@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily OMP Remote certificate expiry check
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

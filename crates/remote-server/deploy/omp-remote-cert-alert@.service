@@ -1,0 +1,9 @@
+[Unit]
+Description=Report failed OMP Remote certificate check (%i)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/logger --priority=daemon.err --tag=omp-remote-cert "Certificate expiry check failed for %i"
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true

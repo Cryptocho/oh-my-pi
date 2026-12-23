@@ -11,6 +11,7 @@ members = [
    "crates/iso",
    "crates/natives",
    "crates/predict",
+   "crates/remote-server",
    "crates/shell",
    "crates/vcs",
    "crates/vfs",
@@ -302,6 +303,8 @@ rayon = "1.12"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["full"] }
 flume = "0.12"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Serialization & Data Formats
@@ -311,6 +314,15 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 toml = "1.2"
+axum = { version = "0.8", features = ["ws"] }
+axum-server = { version = "0.7", features = ["tls-rustls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pemfile = "2"
+sha2 = "0.10"
+url = "2.5"
+x509-parser = "0.18"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Error Handling

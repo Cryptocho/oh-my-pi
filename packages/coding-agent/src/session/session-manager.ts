@@ -3299,7 +3299,9 @@ export class SessionManager {
 				? await this.resolveBranchOrigin(null)
 				: undefined;
 		await this.#drainAndCloseWriter();
+		if (options?.beforeSessionCreated && !options.beforeSessionCreated()) return undefined;
 		const sessionFile = this.#resetToNewSession(options, undefined, origin);
+		options?.onSessionCreated?.(this.#sessionId);
 		if (options?.drop !== true) await this.ensureOnDisk();
 		return sessionFile;
 	}

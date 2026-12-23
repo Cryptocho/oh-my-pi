@@ -136,6 +136,16 @@ export type AgentBeforeModelCall = (
 	signal?: AbortSignal,
 ) => AgentPreModelCallResult | void | Promise<AgentPreModelCallResult | void>;
 
+/**
+ * Final synchronous authorization point before a provider request opens.
+ * Return exact AgentMessage references to discard; the loop removes them from
+ * current and pending context, rebuilds the provider payload, then checks again.
+ */
+export type AgentBeforeModelDispatch = (
+	context: AgentContext,
+	pendingMessages: readonly AgentMessage[],
+) => readonly AgentMessage[] | undefined;
+
 /** The tool-call shape a {@link SoftToolRequirement} inspects. */
 export type SoftToolCall = { name: string; arguments?: Record<string, unknown> };
 
@@ -554,6 +564,12 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * the run is canceled or its deadline expires.
 	 */
 	beforeModelCall?: AgentBeforeModelCall;
+
+	/**
+	 * Synchronous final guard immediately before the stream function. Return exact
+	 * message references to drop; the loop rebuilds the provider context before retrying.
+	 */
+	beforeModelDispatch?: AgentBeforeModelDispatch;
 
 	/**
 	 * Called once per provider request, immediately before the stream function is invoked: after

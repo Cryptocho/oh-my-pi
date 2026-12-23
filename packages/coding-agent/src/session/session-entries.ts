@@ -178,6 +178,10 @@ export interface NewSessionOptions {
 	additionalDirectories?: string[];
 	/** Directory for the new session file (and later `/new` sessions); defaults to the current session directory. */
 	sessionDir?: string;
+	/** Internal lifecycle callback with the exact committed session id. */
+	onSessionCreated?: (sessionId: string) => void;
+	/** Internal authorization checked after queued session transitions and writer drains. */
+	beforeSessionCreated?: () => boolean;
 	/**
 	 * Id of the new session in place of a minted one. A lowercase UUID no other session carries: callers taking it
 	 * from outside check it with `SessionManager.assertSessionIdAvailable` first.

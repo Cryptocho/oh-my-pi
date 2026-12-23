@@ -635,6 +635,8 @@ export interface SendUserMessageOptions {
 	deliverAs?: "steer" | "followUp" | "aside";
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** Called with queued messages so their owner can withdraw them before delivery. */
+	onPromptQueued?: PromptOptions["onPromptQueued"];
 }
 
 /** Result from cycleModel(). */

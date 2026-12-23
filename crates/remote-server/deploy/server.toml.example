@@ -1,0 +1,10 @@
+listen = "0.0.0.0:443"
+http_listen = "0.0.0.0:80"
+public_ip = "203.0.113.10"
+database = "/var/lib/omp-remote/remote.sqlite3"
+certificate = "/var/lib/omp-remote/tls/fullchain.pem"
+private_key = "/var/lib/omp-remote/tls/privkey.pem"
+acme_webroot = "/var/lib/omp-remote/acme"
+admin_socket = "/run/omp-remote/admin.sock"
+# Set to one trusted HTTPS ntfy origin only when UnifiedPush is enabled.
+# push_origin = "https://ntfy.example"

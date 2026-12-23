@@ -107,6 +107,96 @@ const confirmQuestion: ExtensionAskDialogQuestion[] = [
 ];
 
 describe("ExtensionUiController form dialog", () => {
+	it("advertises HTML forms as desktop-only and rejects remote answers without closing the local prompt", async () => {
+		const h = makeHarness();
+		let remoteAsk = h.controller.getRemoteAsk();
+		h.controller.subscribeRemoteAsk(() => {
+			remoteAsk = h.controller.getRemoteAsk();
+		});
+		const deck = `<form><booldeck><card name="launch"><p>Launch?</p></card></booldeck></form>`;
+		const pending = h.controller.showFormDialog(deck);
+		expect(remoteAsk).toMatchObject({ unsupported: true, questions: [] });
+		expect(h.controller.answerRemoteAsk(remoteAsk!.askId, { launch: "yes" })).toBe(false);
+		expect(h.askSlot()).toBe(true);
+		expect(h.screen()).toContain("Launch?");
+		expect(h.controller.cancelAsk()).toBe(true);
+		expect(await pending).toBeUndefined();
+		expect(h.controller.getRemoteAsk()).toBeUndefined();
+	});
+
+	it("answers native HTML text/select/checkbox controls remotely with defaults, hidden fields and validation", async () => {
+		const h = makeHarness();
+		const html = `<form>
+			<input type="hidden" name="source" value="ci">
+			<label>Release name <input type="text" name="name" value="old" minlength="3" required></label>
+			<p>Target</p>
+			<label><input type="radio" name="target" value="staging" checked> Staging</label>
+			<label><input type="radio" name="target" value="production"> Production</label>
+			<label><input type="radio" name="target" value="disabled" disabled> Disabled target</label>
+			<label>Format <select name="format">
+				<option value="json" selected>JSON</option>
+				<option value="yaml">YAML</option>
+				<option value="disabled" disabled>Disabled format</option>
+			</select></label>
+			<p>Checks</p>
+			<label><input type="checkbox" name="checks" value="lint" checked> Lint</label>
+			<label><input type="checkbox" name="checks" value="e2e"> E2E</label>
+			<label>Notes <textarea name="notes" placeholder="Add notes">Draft note</textarea></label>
+		</form>`;
+		const pending = h.controller.showFormDialog(html);
+		const remoteAsk = h.controller.getRemoteAsk()!;
+		expect(remoteAsk.unsupported).toBeUndefined();
+		expect(remoteAsk.questions.map(({ id, kind }) => [id, kind])).toEqual([
+			["name", "text"],
+			["target", "single"],
+			["format", "single"],
+			["checks", "multiple"],
+			["notes", "text"],
+		]);
+		expect(remoteAsk.questions[0]).toMatchObject({ default: "old", required: true, minLength: 3 });
+		expect(remoteAsk.questions[1]).toMatchObject({
+			default: "staging",
+			choices: [
+				{ value: "staging", label: "Staging" },
+				{ value: "production", label: "Production" },
+			],
+		});
+		expect(remoteAsk.questions[2]).toMatchObject({ default: "json" });
+		expect(remoteAsk.questions[3]).toMatchObject({ default: ["lint"], allowOther: true });
+		expect(remoteAsk.questions[4]).toMatchObject({
+			default: "Draft note",
+			multiline: true,
+			placeholder: "Add notes",
+		});
+		expect(remoteAsk.questions.some(question => question.id === "source")).toBe(false);
+		expect(h.controller.answerRemoteAsk(remoteAsk.askId, { name: "x", target: "production" })).toBe(false);
+		expect(h.controller.answerRemoteAsk(remoteAsk.askId, { name: "release-7", target: "disabled" })).toBe(false);
+		expect(h.controller.answerRemoteAsk(remoteAsk.askId, { name: "release-7", format: "disabled" })).toBe(false);
+		expect(h.controller.answerRemoteAsk(remoteAsk.askId, { name: "release-7", extra: "unknown" })).toBe(false);
+		expect(h.askSlot()).toBe(true);
+
+		expect(
+			h.controller.answerRemoteAsk(remoteAsk.askId, {
+				name: "release-7",
+				target: "production",
+				format: "yaml",
+				checks: ["lint", "manual review"],
+			}),
+		).toBe(true);
+		expect(await pending).toEqual({
+			data: {
+				source: "ci",
+				name: "release-7",
+				target: "production",
+				format: "yaml",
+				checks: ["lint", "manual review"],
+				notes: "Draft note",
+			},
+		});
+		expect(h.controller.getRemoteAsk()).toBeUndefined();
+		expect(h.controller.answerRemoteAsk(remoteAsk.askId, { name: "again" })).toBe(false);
+	});
+
 	it("shows the form above the composer with the keys and resolves the submitted data", async () => {
 		const h = makeHarness();
 		const pending = h.controller.showFormDialog(formHtml);

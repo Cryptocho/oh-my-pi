@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	computed,
@@ -54,12 +55,15 @@ import { launchTerminal } from "../../subprocess/terminal-launch";
 import { approvalAnswerForChoice, approvalOnceLabel } from "../../tools/approval";
 import {
 	cardQuestion,
+	choiceValue,
 	defaultFormData,
+	fieldError,
 	fieldQuestions,
+	textValue,
 	type HtmlFormData,
 	type HtmlFormResult,
 } from "../../tools/html-form/data";
-import { type HtmlForm, parseHtmlForm } from "../../tools/html-form/parse";
+import { type HtmlForm, parseHtmlForm, spansText } from "../../tools/html-form/parse";
 import { extensionOutput, extensionTheme, renderExtension, singleNode } from "../../ui/extensions/render-output";
 import {
 	formMedia,
@@ -98,6 +102,7 @@ import {
 import type { HookEditorOptions } from "../view-model/overlays/hook-editor";
 import type { HookSelectorSlider } from "../view-model/overlays/hook-selector";
 import { extensionOverlay } from "./extension-ui-blocks";
+import type { RemoteAsk } from "../../remote/protocol";
 
 /** What an inline ask warns while sending the composer's draft would skip it. */
 const ASK_SKIP_NOTICE = "Sending your message skips these questions";
@@ -156,6 +161,232 @@ function givenFormAnswers(form: HtmlForm, given: HtmlFormResult): ExtensionFormD
 	return changed ? { ...given, data } : undefined;
 }
 
+const REMOTE_TEXT_INPUT_TYPES = new Set(["text", "search", "tel", "email", "url", "number", "range"]);
+
+/** Project only native text/choice controls; unsupported forms stay local and cannot be guessed at remotely. */
+export function projectRemoteHtmlForm(form: HtmlForm, askId: string): RemoteAsk {
+	const defaults = defaultFormData(form);
+	const questions: RemoteAsk["questions"] = [];
+	let unsupported = form.cards.length > 0;
+	const fields = form.fields.filter(field => field.name);
+	const names = new Set<string>();
+	const captions = fieldQuestions(form);
+	if (fields.length === 0 || form.fields.some(field => !field.name && field.required)) unsupported = true;
+
+	for (const field of fields) {
+		if (names.has(field.name)) unsupported = true;
+		names.add(field.name);
+		if (field.kind === "text") {
+			if (!REMOTE_TEXT_INPUT_TYPES.has(field.type) && field.type !== "textarea") {
+				unsupported = true;
+				continue;
+			}
+			const inputType = field.type === "textarea" ? "text" : field.type;
+			const defaultValue = defaults[field.name];
+			questions.push({
+				id: field.name,
+				label: captions.get(field) || field.name,
+				kind: "text",
+				required: field.required,
+				default: String(defaultValue ?? field.value),
+				...(inputType !== "text" ? { inputType: inputType as RemoteAsk["questions"][number]["inputType"] } : {}),
+				...(field.multiline ? { multiline: true } : {}),
+				...(field.placeholder ? { placeholder: field.placeholder } : {}),
+				...(field.min !== undefined ? { min: field.min } : {}),
+				...(field.max !== undefined ? { max: field.max } : {}),
+				...(field.minLength !== undefined ? { minLength: field.minLength } : {}),
+				...(field.maxLength !== undefined ? { maxLength: field.maxLength } : {}),
+				...(field.pattern !== undefined ? { pattern: field.pattern } : {}),
+			});
+			continue;
+		}
+
+		const choices = field.options
+			.filter(option => !option.disabled)
+			.map(option => ({ value: option.value, label: spansText(option.label) }));
+		if (choices.length === 0) unsupported = true;
+		const value = defaults[field.name];
+		const kind = field.multi ? "multiple" : "single";
+		questions.push({
+			id: field.name,
+			label: captions.get(field) || field.name,
+			kind,
+			choices,
+			required: field.required,
+			...(field.other ? { allowOther: true } : {}),
+			...(typeof value === "string"
+				? { default: field.multi ? [value] : value }
+				: Array.isArray(value)
+					? { default: value.map(String) }
+					: {}),
+		});
+	}
+	const title = form.sections.map(section => spansText(section.title)).find(Boolean);
+	return {
+		askId,
+		...(title ? { title } : {}),
+		questions,
+		...(unsupported ? { unsupported: true } : {}),
+	};
+}
+
+/** Validate literal mobile answers with the original native HTML field semantics. */
+export function answerRemoteHtmlForm(
+	form: HtmlForm,
+	ask: RemoteAsk,
+	answers: RemoteAnswerMap,
+): ExtensionFormDialogResult | undefined {
+	if (ask.unsupported) return undefined;
+	const questions = new Map(ask.questions.map(question => [question.id, question]));
+	if (Object.keys(answers).some(id => !questions.has(id))) return undefined;
+	const fields = new Map(form.fields.filter(field => field.name).map(field => [field.name, field]));
+	if (fields.size !== form.fields.filter(field => field.name).length || fields.size !== ask.questions.length)
+		return undefined;
+	const data = defaultFormData(form);
+
+	for (const question of ask.questions) {
+		const field = fields.get(question.id);
+		if (!field) return undefined;
+		const hasAnswer = Object.hasOwn(answers, question.id);
+		const answer = answers[question.id];
+		if (field.kind === "text") {
+			if (question.kind !== "text") return undefined;
+			const raw = hasAnswer ? answer : String(data[field.name] ?? field.value);
+			if (typeof raw !== "string") return undefined;
+			const value = textValue(field, raw);
+			if (fieldError(field, value) !== undefined) return undefined;
+			data[field.name] = value;
+			continue;
+		}
+
+		const expectedKind = field.multi ? "multiple" : "single";
+		if (question.kind !== expectedKind) return undefined;
+		if (!hasAnswer) {
+			if (fieldError(field, data[field.name]) !== undefined) return undefined;
+			continue;
+		}
+		if (field.multi) {
+			if (!Array.isArray(answer)) return undefined;
+			const selected = new Set<number>();
+			const seen = new Set<string>();
+			let other: string | undefined;
+			for (const value of answer) {
+				let index = field.options.findIndex(option => option.value === value);
+				let customValue: string | undefined;
+				if (index < 0 && field.other) {
+					const trimmed = value.trim();
+					const trimmedIndex = field.options.findIndex(option => option.value === trimmed);
+					if (trimmedIndex >= 0) index = trimmedIndex;
+					else if (trimmed) customValue = trimmed;
+					else continue;
+				}
+				if (index >= 0) {
+					if (field.options[index]!.disabled) return undefined;
+					const canonical = field.options[index]!.value;
+					if (seen.has(canonical)) return undefined;
+					seen.add(canonical);
+					selected.add(index);
+					continue;
+				}
+				if (!field.other || customValue === undefined || other !== undefined) return undefined;
+				const canonical = `other:${customValue}`;
+				if (seen.has(canonical)) return undefined;
+				seen.add(canonical);
+				other = customValue;
+			}
+			const value = choiceValue(field, selected, other);
+			if (fieldError(field, value) !== undefined) return undefined;
+			if (value === undefined) delete data[field.name];
+			else data[field.name] = value;
+			continue;
+		}
+
+		if (typeof answer !== "string") return undefined;
+		if (answer === "") {
+			if (fieldError(field, undefined) !== undefined) return undefined;
+			delete data[field.name];
+			continue;
+		}
+		let index = field.options.findIndex(option => option.value === answer);
+		const trimmed = field.other ? answer.trim() : answer;
+		if (index < 0 && field.other) index = field.options.findIndex(option => option.value === trimmed);
+		let value: HtmlFormData[string] | undefined;
+		if (index >= 0) {
+			if (field.options[index]!.disabled) return undefined;
+			value = choiceValue(field, new Set([index]));
+		} else {
+			if (!field.other) return undefined;
+			value = trimmed ? choiceValue(field, new Set(), trimmed) : undefined;
+		}
+		if (fieldError(field, value) !== undefined) return undefined;
+		if (value === undefined) delete data[field.name];
+		else data[field.name] = value;
+	}
+	return { data };
+}
+
+function remoteAskDialogResult(
+	ask: RemoteAsk,
+	answers: RemoteAnswerMap,
+): Extract<ExtensionAskDialogResult, { kind: "submit" }> | undefined {
+	if (Object.keys(answers).some(id => !ask.questions.some(question => question.id === id))) return undefined;
+	const results: Extract<ExtensionAskDialogResult, { kind: "submit" }>["results"] = [];
+	for (const question of ask.questions) {
+		const answer = Object.hasOwn(answers, question.id) ? answers[question.id] : question.default;
+		const choices = question.choices?.map(choice => choice.value) ?? [];
+		if (answer === undefined) {
+			results.push({
+				id: question.id,
+				question: question.label,
+				options: choices,
+				multi: question.kind === "multiple",
+				selectedOptions: [],
+			});
+			continue;
+		}
+		if (question.kind === "text") {
+			if (typeof answer !== "string") return undefined;
+			results.push({
+				id: question.id,
+				question: question.label,
+				options: choices,
+				multi: false,
+				selectedOptions: [],
+				customInput: answer,
+			});
+			continue;
+		}
+		if (question.kind === "single") {
+			if (typeof answer !== "string") return undefined;
+			results.push({
+				id: question.id,
+				question: question.label,
+				options: choices,
+				multi: false,
+				selectedOptions: choices.includes(answer) ? [answer] : [],
+				...(choices.includes(answer) ? {} : { customInput: answer }),
+			});
+			continue;
+		}
+		if (!Array.isArray(answer) || answer.some(choice => !choices.includes(choice))) return undefined;
+		results.push({
+			id: question.id,
+			question: question.label,
+			options: choices,
+			multi: true,
+			selectedOptions: answer,
+		});
+	}
+	return { kind: "submit", results };
+}
+
+type RemoteAnswerMap = Record<string, string | string[]>;
+
+interface RemoteAskState {
+	ask: RemoteAsk;
+	submit: (answers: RemoteAnswerMap) => boolean;
+}
+
 /** The Decline button of a declinable form; see `ExtensionUIContext.declinableFormDialog`. */
 const DECLINE_ACTIONS: readonly HtmlFormAction[] = [{ id: "decline", label: "Decline" }];
 
@@ -167,6 +398,8 @@ export class ExtensionUiController {
 	#dialogActive = false;
 	#dialogQueue: Array<() => void> = [];
 	readonly #ask = signal<MountedAsk | undefined>(undefined);
+	#remoteAsk: RemoteAskState | undefined;
+	readonly #remoteAskListeners = new Set<() => void>();
 	/**
 	 * The steering messages that last denied an approval. Steering waits for the tool batch to
 	 * end, so while any of them is still pending, later approvals of that batch (an exclusive call
@@ -177,6 +410,23 @@ export class ExtensionUiController {
 	#denyingSteering: readonly AgentMessage[] | undefined;
 	#toolUIContext: ExtensionUIContext | undefined;
 	constructor(private ctx: InteractiveModeContext) {}
+
+	/** Current Ask dialog, including forms that remain desktop-only. */
+	getRemoteAsk(): RemoteAsk | undefined {
+		return this.#remoteAsk?.ask;
+	}
+
+	subscribeRemoteAsk(listener: () => void): () => void {
+		this.#remoteAskListeners.add(listener);
+		return () => this.#remoteAskListeners.delete(listener);
+	}
+
+	/** Submit a remote answer through the same live AskDialog promise as local input. */
+	answerRemoteAsk(askId: string, answers: Record<string, string | string[]>): boolean {
+		const remoteAsk = this.#remoteAsk;
+		if (!remoteAsk || remoteAsk.ask.askId !== askId || remoteAsk.ask.unsupported) return false;
+		return remoteAsk.submit(answers);
+	}
 
 	/** Ctrl+G in a dialog editor: the editor gets the terminal, the TUI stops rendering and reading keys until it exits. */
 	#editDialogExternally = async (text: string): Promise<string | null> => {
@@ -700,15 +950,26 @@ export class ExtensionUiController {
 		return (await this.#formDialog(html, dialogOptions, true)) ?? "cancel";
 	}
 
-	#formDialog(
+	async #formDialog(
 		html: string,
 		dialogOptions: ExtensionUIDialogOptions | undefined,
 		declinable: boolean,
 	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal | undefined> {
 		const form = parseHtmlForm(html);
-		return form.cards.length > 0
-			? this.#showLocalSwipeDeck(form, dialogOptions?.signal, dialogOptions)
-			: this.#showLocalFormDialog(form, dialogOptions?.signal, dialogOptions, declinable);
+		const askId = randomUUID();
+		const remoteAsk: RemoteAskState = { ask: projectRemoteHtmlForm(form, askId), submit: () => false };
+		this.#remoteAsk = remoteAsk;
+		for (const listener of this.#remoteAskListeners) listener();
+		try {
+			return form.cards.length > 0
+				? await this.#showLocalSwipeDeck(form, dialogOptions?.signal, dialogOptions)
+				: await this.#showLocalFormDialog(form, dialogOptions?.signal, dialogOptions, declinable, remoteAsk);
+		} finally {
+			if (this.#remoteAsk?.ask.askId === askId) {
+				this.#remoteAsk = undefined;
+				for (const listener of this.#remoteAskListeners) listener();
+			}
+		}
 	}
 
 	/**
@@ -837,6 +1098,7 @@ export class ExtensionUiController {
 		signal: AbortSignal | undefined,
 		dialogOptions: ExtensionUIDialogOptions = {},
 		declinable: boolean,
+		remoteAsk?: RemoteAskState,
 	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal | undefined> {
 		const first = form.fields.find(field => field.name);
 		const prompt = {
@@ -844,15 +1106,22 @@ export class ExtensionUiController {
 			msg: first && fieldQuestions(form).get(first),
 		} as const;
 		return this.#presentDialog<ExtensionFormDialogResult | ExtensionFormDismissal>(prompt, signal, settle => {
+			let settled = false;
+			const complete = (result: ExtensionFormDialogResult | ExtensionFormDismissal | undefined): void => {
+				if (settled) return;
+				settled = true;
+				if (remoteAsk && this.#remoteAsk === remoteAsk) remoteAsk.submit = () => false;
+				settle(result);
+			};
 			const model = new HtmlFormModel(
 				form,
 				{
-					onSubmit: result => settle(result),
-					onCancel: () => settle(undefined),
-					onAction: id => settle(id === "decline" ? "decline" : undefined),
+					onSubmit: result => complete(result),
+					onCancel: () => complete(undefined),
+					onAction: id => complete(id === "decline" ? "decline" : undefined),
 					onTimeout: result => {
 						dialogOptions.onTimeout?.();
-						settle({ ...result, timedOut: true });
+						complete({ ...result, timedOut: true });
 					},
 					claimKeys: () => this.focusAsk(),
 					releaseKeys: () => this.#focusComposer(),
@@ -872,6 +1141,15 @@ export class ExtensionUiController {
 					actions: declinable ? DECLINE_ACTIONS : undefined,
 				},
 			);
+			if (remoteAsk && !remoteAsk.ask.unsupported) {
+				remoteAsk.submit = answers => {
+					if (settled || this.#remoteAsk !== remoteAsk) return false;
+					const result = answerRemoteHtmlForm(form, remoteAsk.ask, answers);
+					if (!result) return false;
+					complete(result);
+					return true;
+				};
+			}
 			const media = formMedia(form, this.ctx.sessionManager.getCwd());
 			const timeout = dialogOptions.timeout;
 			const unmount = this.#mountAsk(
@@ -886,7 +1164,7 @@ export class ExtensionUiController {
 						// The composer's caret mode (`showHardwareCursor`), live as the setting changes.
 						terminalCursor: () => this.ctx.composer.caret() === "terminal",
 					}),
-				() => settle(undefined),
+				() => complete(undefined),
 				focused => model.focused.set(focused),
 				() => htmlFormKeyHints(model),
 			);
@@ -984,6 +1262,39 @@ export class ExtensionUiController {
 		type PromptAnswer = AskDialogPromptValue | AskDialogPromptDraft | undefined;
 		const prompt = { kind: "question", msg: questions[0]?.question } as const;
 		return this.#presentDialog<ExtensionAskDialogResult>(prompt, signal, settle => {
+			const askId = randomUUID();
+			const remoteQuestions = questions.map(question => {
+				const choices = question.options.map(option => ({ value: option.label, label: option.label }));
+				const kind = question.multi ? "multiple" : choices.length > 0 ? "single" : "text";
+				const defaultChoice = question.options[question.recommended ?? -1]?.label;
+				return {
+					id: question.id,
+					label: question.question,
+					kind: kind as "text" | "single" | "multiple",
+					...(choices.length > 0 ? { choices } : {}),
+					...(defaultChoice ? { default: question.multi ? [defaultChoice] : defaultChoice } : {}),
+				};
+			});
+			const remoteAsk: RemoteAskState = {
+				ask: {
+					askId,
+					...(questions[0]?.header ? { title: questions[0].header } : {}),
+					questions: remoteQuestions,
+					...(questions.some(question => question.multi && question.options.length === 0)
+						? { unsupported: true }
+						: {}),
+				},
+				submit: answers => {
+					if (this.#remoteAsk !== remoteAsk) return false;
+					const result = remoteAskDialogResult(remoteAsk.ask, answers);
+					if (!result) return false;
+					remoteAsk.submit = () => false;
+					settle(result);
+					return true;
+				},
+			};
+			this.#remoteAsk = remoteAsk;
+			for (const listener of this.#remoteAskListeners) listener();
 			let promptEditor: OverlayHandle | undefined;
 			let promptResolve: ((value: PromptAnswer) => void) | undefined;
 			let closed = false;
@@ -1101,6 +1412,10 @@ export class ExtensionUiController {
 
 			return () => {
 				closed = true;
+				if (this.#remoteAsk?.ask.askId === askId) {
+					this.#remoteAsk = undefined;
+					for (const listener of this.#remoteAskListeners) listener();
+				}
 				closePrompt(undefined);
 				unmount();
 			};

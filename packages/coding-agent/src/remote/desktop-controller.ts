@@ -1,0 +1,1535 @@
+import { randomUUID } from "node:crypto";
+import type {
+	RemoteAction,
+	RemoteActor,
+	RemoteControlRequest,
+	RemoteDesktopFrame,
+	RemoteDesktopHost,
+	RemoteActionAuthorization,
+	RemoteGrant,
+	RemoteInstanceStatus,
+	RemoteRights,
+	RemoteSessionProjection,
+	RemoteSessionResponse,
+	RemoteRequest,
+	RemoteSessionAction,
+} from "./protocol";
+
+interface Subscription {
+	actor: RemoteActor;
+	sessionId: string;
+	projection: RemoteSessionProjection;
+	status: RemoteInstanceStatus;
+}
+
+interface PendingControlRequest {
+	actor: RemoteActor;
+	request: RemoteControlRequest;
+	sessionId: string;
+	timer: ReturnType<typeof setTimeout>;
+}
+
+interface ActiveGrant {
+	actor: RemoteActor;
+	grant: RemoteGrant;
+	sessionId: string;
+	timer?: ReturnType<typeof setTimeout>;
+	pendingActions: Set<() => void>;
+}
+
+interface StagedUpload {
+	actor: RemoteActor;
+	sessionId: string;
+	grantId?: string;
+	mime: string;
+	name?: string;
+	size: number;
+	bytes: Uint8Array;
+	nextOffset: number;
+	timer: ReturnType<typeof setTimeout>;
+}
+
+interface PendingRemoteNewSession {
+	sourceSessionId: string;
+	grantId?: string;
+	candidateSessionIds: Set<string>;
+}
+
+interface ActionResult {
+	accepted: boolean;
+	code?: string;
+	message?: string;
+}
+
+const MAX_ACTION_ID_CACHE = 512;
+const MAX_CONTROL_REQUESTS = 64;
+const CONTROL_REQUEST_TTL_MS = 120_000;
+const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
+const MAX_IMAGE_UPLOAD_BYTES = 64 * 1024 * 1024;
+const MAX_IMAGE_UPLOADS = 32;
+const IMAGE_CHUNK_BYTES = 128 * 1024;
+const IMAGE_UPLOAD_IDLE_MS = 5 * 60_000;
+const REMOTE_ASK_INPUT_TYPES = new Set(["text", "search", "tel", "email", "url", "number", "range"]);
+
+/** Process-lifetime idempotency state, preserved if the relay is disabled then re-enabled. */
+export class RemoteDesktopActionLedger {
+	readonly actions = new Map<string, Promise<ActionResult>>();
+	readonly controlRequests = new Map<
+		string,
+		{ actor: RemoteActor; decision: "allow_10m" | "allow_session" | "deny" | "expired" }
+	>();
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown, maxLength = 512): value is string {
+	return typeof value === "string" && value.length > 0 && value.length <= maxLength;
+}
+
+function asActor(value: unknown): RemoteActor | undefined {
+	if (!isRecord(value)) return undefined;
+	if (
+		!nonEmptyString(value.connectionId) ||
+		!nonEmptyString(value.identityId) ||
+		!nonEmptyString(value.deviceId) ||
+		!nonEmptyString(value.name, 256)
+	) {
+		return undefined;
+	}
+	return {
+		connectionId: value.connectionId,
+		identityId: value.identityId,
+		deviceId: value.deviceId,
+		name: value.name,
+	};
+}
+
+function isImageMime(value: unknown): value is string {
+	return typeof value === "string" && /^image\/[a-z0-9][a-z0-9.+-]{0,63}$/i.test(value);
+}
+
+function decodeImageChunk(value: string): Uint8Array | undefined {
+	if (
+		value.length === 0 ||
+		value.length > Math.ceil(IMAGE_CHUNK_BYTES / 3) * 4 ||
+		!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)
+	) {
+		return undefined;
+	}
+	const bytes = Buffer.from(value, "base64");
+	return bytes.byteLength > 0 && bytes.byteLength <= IMAGE_CHUNK_BYTES && bytes.toString("base64") === value
+		? bytes
+		: undefined;
+}
+
+function parseAction(value: unknown): RemoteAction | undefined {
+	if (!isRecord(value) || typeof value.kind !== "string") return undefined;
+	switch (value.kind) {
+		case "send":
+		case "steer":
+		case "queue": {
+			if (typeof value.text !== "string" || Buffer.byteLength(value.text, "utf8") > 1024 * 1024) return undefined;
+			let images: { transferId: string }[] | undefined;
+			if (value.images !== undefined) {
+				if (
+					!Array.isArray(value.images) ||
+					value.images.length > MAX_IMAGE_UPLOADS ||
+					!value.images.every(image => isRecord(image) && nonEmptyString(image.transferId, 128))
+				) {
+					return undefined;
+				}
+				images = value.images.map(image => ({
+					transferId: (image as Record<string, unknown>).transferId as string,
+				}));
+				if (images.length === 0) images = undefined;
+			}
+			return { kind: value.kind, text: value.text, images };
+		}
+		case "interrupt":
+		case "new_session":
+			return { kind: value.kind };
+		case "ask": {
+			if (!nonEmptyString(value.askId) || !isRecord(value.answers)) return undefined;
+			const entries = Object.entries(value.answers);
+			if (entries.length > 100) return undefined;
+			const answers: Record<string, string | string[]> = {};
+			for (const [key, answer] of entries) {
+				if (!nonEmptyString(key, 256)) return undefined;
+				if (typeof answer === "string" && Buffer.byteLength(answer, "utf8") <= 16 * 1024) {
+					answers[key] = answer;
+					continue;
+				}
+				if (
+					Array.isArray(answer) &&
+					answer.length <= 100 &&
+					answer.every(option => typeof option === "string" && Buffer.byteLength(option, "utf8") <= 1024)
+				) {
+					answers[key] = answer;
+					continue;
+				}
+				return undefined;
+			}
+			return { kind: "ask", askId: value.askId, answers };
+		}
+		case "model":
+			return nonEmptyString(value.model, 256) ? { kind: "model", model: value.model } : undefined;
+		case "effort":
+			return nonEmptyString(value.effort, 128) ? { kind: "effort", effort: value.effort } : undefined;
+		default:
+			return undefined;
+	}
+}
+
+function parseRequest(value: unknown): RemoteRequest | undefined {
+	if (!isRecord(value) || typeof value.type !== "string") return undefined;
+	if (value.type === "unsubscribe") {
+		return {
+			type: "unsubscribe",
+			sessionId: typeof value.sessionId === "string" ? value.sessionId : undefined,
+		};
+	}
+	if (!nonEmptyString(value.id)) return undefined;
+	switch (value.type) {
+		case "subscribe":
+			return nonEmptyString(value.sessionId)
+				? {
+						type: "subscribe",
+						id: value.id,
+						sessionId: value.sessionId,
+						afterSeq:
+							Number.isSafeInteger(value.afterSeq) && (value.afterSeq as number) >= 0
+								? (value.afterSeq as number)
+								: undefined,
+					}
+				: undefined;
+		case "history":
+			return nonEmptyString(value.sessionId)
+				? {
+						type: "history",
+						id: value.id,
+						sessionId: value.sessionId,
+						before: typeof value.before === "string" ? value.before : undefined,
+						limit: Number.isSafeInteger(value.limit)
+							? Math.max(1, Math.min(50, value.limit as number))
+							: undefined,
+					}
+				: undefined;
+		case "attachment":
+			return nonEmptyString(value.sessionId) &&
+				nonEmptyString(value.attachmentId, 512) &&
+				Number.isSafeInteger(value.offset) &&
+				(value.offset as number) >= 0
+				? {
+						type: "attachment",
+						id: value.id,
+						sessionId: value.sessionId,
+						attachmentId: value.attachmentId,
+						offset: value.offset as number,
+					}
+				: undefined;
+		case "image_begin":
+			return nonEmptyString(value.sessionId) &&
+				isImageMime(value.mime) &&
+				Number.isSafeInteger(value.size) &&
+				(value.size as number) > 0 &&
+				(value.size as number) <= MAX_IMAGE_BYTES &&
+				(value.name === undefined || (typeof value.name === "string" && value.name.length <= 512))
+				? {
+						type: "image_begin",
+						id: value.id,
+						sessionId: value.sessionId,
+						mime: value.mime,
+						size: value.size as number,
+						name: typeof value.name === "string" ? value.name : undefined,
+					}
+				: undefined;
+		case "image_chunk":
+			return nonEmptyString(value.sessionId) &&
+				nonEmptyString(value.transferId, 128) &&
+				Number.isSafeInteger(value.offset) &&
+				(value.offset as number) >= 0 &&
+				typeof value.data === "string" &&
+				decodeImageChunk(value.data) !== undefined
+				? {
+						type: "image_chunk",
+						id: value.id,
+						sessionId: value.sessionId,
+						transferId: value.transferId,
+						offset: value.offset as number,
+						data: value.data,
+					}
+				: undefined;
+		case "image_cancel":
+			return nonEmptyString(value.sessionId) && nonEmptyString(value.transferId, 128)
+				? { type: "image_cancel", id: value.id, sessionId: value.sessionId, transferId: value.transferId }
+				: undefined;
+		case "control_request":
+			return nonEmptyString(value.sessionId) && nonEmptyString(value.action, 128)
+				? { type: "control_request", id: value.id, sessionId: value.sessionId, action: value.action }
+				: undefined;
+		case "control_decide":
+			return nonEmptyString(value.sessionId) &&
+				nonEmptyString(value.requestId) &&
+				(value.decision === "allow_10m" || value.decision === "allow_session" || value.decision === "deny")
+				? {
+						type: "control_decide",
+						id: value.id,
+						sessionId: value.sessionId,
+						requestId: value.requestId,
+						decision: value.decision,
+					}
+				: undefined;
+		case "control_revoke":
+			return nonEmptyString(value.sessionId) && nonEmptyString(value.grantId)
+				? { type: "control_revoke", id: value.id, sessionId: value.sessionId, grantId: value.grantId }
+				: undefined;
+		case "action": {
+			if (!nonEmptyString(value.sessionId)) return undefined;
+			const action = parseAction(value.action);
+			return action ? { type: "action", id: value.id, sessionId: value.sessionId, action } : undefined;
+		}
+		default:
+			return undefined;
+	}
+}
+
+function sameJson(left: unknown, right: unknown): boolean {
+	return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function truncateUtf8(value: string, maxBytes: number): string {
+	if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
+	let result = "";
+	let used = 0;
+	for (const point of value) {
+		const size = Buffer.byteLength(point, "utf8");
+		if (used + size > maxBytes) break;
+		result += point;
+		used += size;
+	}
+	return `${result}\n[output truncated]`;
+}
+
+function boundedProjection(projection: RemoteSessionProjection): RemoteSessionProjection {
+	const blocks = projection.blocks.slice(-100).map(block => ({
+		...block,
+		text: truncateUtf8(block.text, 8 * 1024),
+		title: block.title?.slice(0, 512),
+		sender: block.sender?.slice(0, 256),
+		attachments: block.attachments?.slice(0, 8),
+	}));
+	const sourceAsk = projection.ask;
+	const askTooLarge =
+		sourceAsk !== undefined &&
+		(sourceAsk.questions.length > 30 ||
+			sourceAsk.questions.some(
+				question =>
+					question.id.length > 256 ||
+					question.label.length > 512 ||
+					(question.inputType !== undefined && !REMOTE_ASK_INPUT_TYPES.has(question.inputType)) ||
+					(question.placeholder?.length ?? 0) > 512 ||
+					(question.pattern?.length ?? 0) > 512 ||
+					(typeof question.default === "string"
+						? question.default.length > 256
+						: (question.default?.length ?? 0) > 30 ||
+							question.default?.some(value => value.length > 256) === true) ||
+					(question.choices?.length ?? 0) > 30 ||
+					question.choices?.some(choice => choice.value.length > 256 || choice.label.length > 256) === true,
+			));
+	return {
+		...projection,
+		blocks,
+		agents: projection.agents.slice(0, 100).map(agent => ({
+			...agent,
+			title: agent.title.slice(0, 512),
+			status: agent.status.slice(0, 128),
+			result: agent.result ? truncateUtf8(agent.result, 2 * 1024) : undefined,
+		})),
+		todos: projection.todos.slice(0, 200).map(todo => ({
+			...todo,
+			text: truncateUtf8(todo.text, 1024),
+			status: todo.status.slice(0, 128),
+		})),
+		ask: sourceAsk
+			? {
+					...sourceAsk,
+					...(askTooLarge ? { unsupported: true } : {}),
+					title: sourceAsk.title ? truncateUtf8(sourceAsk.title, 256) : undefined,
+					questions: sourceAsk.questions.slice(0, 30).map(question => ({
+						...question,
+						id: question.id.slice(0, 256),
+						label: truncateUtf8(question.label, 512),
+						default:
+							typeof question.default === "string"
+								? truncateUtf8(question.default, 256)
+								: question.default?.slice(0, 30).map(value => truncateUtf8(value, 256)),
+						placeholder: question.placeholder ? truncateUtf8(question.placeholder, 512) : undefined,
+						pattern: question.pattern ? truncateUtf8(question.pattern, 512) : undefined,
+						choices: question.choices?.slice(0, 30).map(choice => ({
+							value: truncateUtf8(choice.value, 256),
+							label: truncateUtf8(choice.label, 256),
+						})),
+					})),
+				}
+			: undefined,
+		goal: projection.goal
+			? { text: truncateUtf8(projection.goal.text, 2 * 1024), status: projection.goal.status.slice(0, 128) }
+			: undefined,
+		models: projection.models?.slice(0, 200).map(model => truncateUtf8(model, 256)),
+		efforts: projection.efforts?.slice(0, 100).map(effort => effort.slice(0, 128)),
+	};
+}
+
+/**
+ * Applies authenticated relay requests to one live OMP instance. The host is
+ * deliberately a small boundary so session behavior can be tested without a
+ * terminal, network, or full model runtime.
+ */
+export class RemoteDesktopController {
+	readonly #host: RemoteDesktopHost;
+	readonly #identityId: string;
+	readonly #deviceId: string;
+	readonly #instanceId: string;
+	readonly #send: (frame: RemoteDesktopFrame) => void;
+	readonly #ledger: RemoteDesktopActionLedger;
+	readonly #subscriptions = new Map<string, Subscription>();
+	readonly #requests = new Map<string, PendingControlRequest>();
+	readonly #grants = new Map<string, ActiveGrant>();
+	readonly #ownerPendingActions = new Set<() => void>();
+	readonly #uploads = new Map<string, StagedUpload>();
+	#reservedUploadBytes = 0;
+	#unsubscribeHost: (() => void) | undefined;
+	#sessionId: string | undefined;
+	#lastStatus: RemoteInstanceStatus | undefined;
+	#lastAskId: string | undefined;
+	#seq = 0;
+	#registered = false;
+	#disposed = false;
+	#transportReady = true;
+	#pendingNewSession: PendingRemoteNewSession | undefined;
+	#syncTimer: ReturnType<typeof setTimeout> | undefined;
+
+	constructor(options: {
+		host: RemoteDesktopHost;
+		identityId: string;
+		deviceId: string;
+		instanceId: string;
+		send: (frame: RemoteDesktopFrame) => void;
+		ledger?: RemoteDesktopActionLedger;
+	}) {
+		this.#host = options.host;
+		this.#identityId = options.identityId;
+		this.#deviceId = options.deviceId;
+		this.#instanceId = options.instanceId;
+		this.#send = options.send;
+		this.#ledger = options.ledger ?? new RemoteDesktopActionLedger();
+		this.#sessionId = this.#host.getSessionId();
+	}
+
+	get isRegistered(): boolean {
+		return this.#registered && this.#transportReady && !this.#disposed;
+	}
+
+	start(): void {
+		if (this.#disposed || !this.#transportReady || this.#registered) return;
+		const sessionId = this.#host.getSessionId();
+		if (!sessionId) return;
+		this.#sessionId = sessionId;
+		this.#lastStatus = this.#host.getStatus();
+		this.#lastAskId = this.#host.getSnapshot().ask?.askId;
+		this.#registered = true;
+		this.#sendFrame({
+			v: 1,
+			type: "register",
+			id: randomUUID(),
+			instanceId: this.#instanceId,
+			status: this.#host.getStatus(),
+		});
+		this.#unsubscribeHost ??= this.#host.subscribe(() => this.#onHostChanged());
+		this.#notifyControlStateChanged();
+	}
+
+	/** Drop connection-scoped detail routes but retain this instance's grants and deduplication state. */
+	transportDisconnected(): void {
+		if (this.#disposed) return;
+		this.#transportReady = false;
+		this.#registered = false;
+		if (this.#syncTimer) clearTimeout(this.#syncTimer);
+		this.#syncTimer = undefined;
+		this.#subscriptions.clear();
+		this.#clearUploads();
+		for (const [requestId, pending] of this.#requests) {
+			clearTimeout(pending.timer);
+			this.#rememberControlRequestResult(requestId, pending.actor, "expired");
+		}
+		this.#requests.clear();
+		this.#notifyControlStateChanged();
+	}
+
+	/** Register again after a relay reconnect; no old phone subscription is trusted. */
+	transportReconnected(): void {
+		if (this.#disposed) return;
+		if (this.#registered && this.#transportReady) return;
+		this.#transportReady = true;
+		if (this.#host.getSessionId() !== this.#sessionId) {
+			this.#onHostChanged();
+			return;
+		}
+		this.#seq = 0;
+		this.start();
+	}
+
+	/** Accept a frame received from the authenticated relay connection. */
+	receive(frame: unknown): void {
+		if (this.#disposed || !isRecord(frame) || frame.v !== 1) return;
+		if (frame.type === "request" && isRecord(frame.payload)) {
+			const actor = asActor(frame.from);
+			const request = parseRequest(frame.payload);
+			if (!actor || !request) {
+				const id = isRecord(frame.payload) && nonEmptyString(frame.payload.id) ? frame.payload.id : undefined;
+				const imageRequest =
+					isRecord(frame.payload) &&
+					(frame.payload.type === "image_begin" || frame.payload.type === "image_chunk");
+				if (actor && id && imageRequest) {
+					this.#respondError(actor, id, "invalid_request", "The image transfer request is invalid.");
+				} else if (actor && id) {
+					this.#deliver(actor.connectionId, { type: "ack", id, accepted: false, code: "invalid_request" });
+				}
+				return;
+			}
+			void this.#handleRequest(actor, request).catch(() => {
+				if (request.type !== "unsubscribe") {
+					this.#respondError(actor, request.id, "desktop_error", "The desktop could not complete this request.");
+				}
+			});
+		} else if (frame.type === "device_revoked" && typeof frame.deviceId === "string") {
+			if (frame.deviceId === this.#deviceId) {
+				this.dispose();
+			} else {
+				this.#clearUploads(upload => upload.actor.deviceId === frame.deviceId);
+				for (const [requestId, pending] of this.#requests) {
+					if (pending.actor.deviceId === frame.deviceId) this.#expireControlRequest(requestId);
+				}
+				for (const grant of this.#grants.values()) {
+					if (grant.actor.deviceId === frame.deviceId) this.#revokeGrant(grant, "revoked");
+				}
+			}
+		}
+	}
+
+	/** Resolve an approval from the owner's desktop UI. */
+	decideControlRequest(requestId: string, decision: "allow_10m" | "allow_session" | "deny"): boolean {
+		const pending = this.#requests.get(requestId);
+		if (!pending || !this.#isCurrentSession(pending.sessionId)) return false;
+		this.#resolveControlRequest(pending, decision);
+		return true;
+	}
+
+	/** Revoke a collaborator immediately from the owner's desktop UI. */
+	revokeGrant(grantId: string): boolean {
+		const active = this.#grants.get(grantId);
+		if (!active) return false;
+		this.#revokeGrant(active, "revoked");
+		return true;
+	}
+
+	dispose(): void {
+		if (this.#disposed) return;
+		this.#disposed = true;
+		this.#transportReady = false;
+		for (const [requestId, pending] of this.#requests) {
+			clearTimeout(pending.timer);
+			this.#rememberControlRequestResult(requestId, pending.actor, "expired");
+		}
+		this.#requests.clear();
+		this.#cancelOwnerActions();
+		for (const grant of this.#grants.values()) {
+			if (grant.timer) clearTimeout(grant.timer);
+			this.#cancelGrantActions(grant);
+		}
+		this.#grants.clear();
+		this.#unsubscribeHost?.();
+		this.#unsubscribeHost = undefined;
+		this.#subscriptions.clear();
+		this.#clearUploads();
+		if (this.#syncTimer) clearTimeout(this.#syncTimer);
+		this.#syncTimer = undefined;
+		this.#notifyControlStateChanged();
+	}
+
+	async #handleRequest(actor: RemoteActor, request: RemoteRequest): Promise<void> {
+		if (request.type === "unsubscribe") {
+			const subscription = this.#subscriptions.get(actor.connectionId);
+			if (subscription && (!request.sessionId || subscription.sessionId === request.sessionId)) {
+				this.#subscriptions.delete(actor.connectionId);
+				this.#clearUploads(upload => upload.actor.connectionId === actor.connectionId);
+			}
+			return;
+		}
+
+		if (request.type === "subscribe") {
+			const currentSessionId = this.#host.getSessionId();
+			if (!currentSessionId) {
+				this.#deliver(actor.connectionId, {
+					type: "error",
+					id: request.id,
+					code: "offline",
+					message: "Session is unavailable.",
+				});
+				return;
+			}
+			const projection = boundedProjection(this.#host.getSnapshot());
+			const status = this.#host.getStatus();
+			const subscription: Subscription = { actor, sessionId: currentSessionId, projection, status };
+			this.#subscriptions.set(actor.connectionId, subscription);
+			const rights = this.#rightsFor(actor, currentSessionId);
+			this.#deliver(actor.connectionId, {
+				type: "snapshot",
+				sessionId: currentSessionId,
+				seq: this.#seq,
+				...projection,
+				rights,
+				status,
+				controlRequests: this.#isOwner(actor)
+					? [...this.#requests.values()].map(pending => pending.request)
+					: undefined,
+			});
+			this.#deliver(actor.connectionId, {
+				type: "subscribed",
+				id: request.id,
+				sessionId: currentSessionId,
+				seq: this.#seq,
+				rights,
+			});
+			return;
+		}
+
+		if (!this.#hasSubscription(actor, request.sessionId)) {
+			this.#respondError(
+				actor,
+				request.id,
+				"not_subscribed",
+				"Subscribe to this session before requesting details or control.",
+			);
+			return;
+		}
+
+		if (request.type === "history") {
+			if (!this.#isCurrentSession(request.sessionId)) {
+				this.#respondError(actor, request.id, "session_changed", "The session is no longer active.");
+				return;
+			}
+			if (!this.#host.getHistory) {
+				this.#respondError(actor, request.id, "history_unavailable", "Older history is unavailable.");
+				return;
+			}
+			const page = await this.#host.getHistory(request.before, request.limit ?? 50);
+			this.#deliver(actor.connectionId, {
+				type: "history",
+				id: request.id,
+				sessionId: request.sessionId,
+				blocks: boundedProjection({ ...this.#host.getSnapshot(), blocks: page.blocks }).blocks,
+				before: page.before,
+			});
+			return;
+		}
+
+		if (request.type === "attachment") {
+			if (
+				!this.#isCurrentSession(request.sessionId) ||
+				!this.#host.getAttachment ||
+				request.offset % IMAGE_CHUNK_BYTES !== 0
+			) {
+				this.#respondError(
+					actor,
+					request.id,
+					"attachment_unavailable",
+					"Attachment is not available in this session.",
+				);
+				return;
+			}
+			const attachment = await this.#host.getAttachment(request.attachmentId, request.offset, IMAGE_CHUNK_BYTES);
+			if (
+				!attachment ||
+				attachment.size <= 0 ||
+				attachment.size > MAX_IMAGE_BYTES ||
+				request.offset >= attachment.size ||
+				!isImageMime(attachment.mime)
+			) {
+				this.#respondError(
+					actor,
+					request.id,
+					"attachment_unavailable",
+					"Attachment is not available in this session.",
+				);
+				return;
+			}
+			const expectedLength = Math.min(IMAGE_CHUNK_BYTES, attachment.size - request.offset);
+			if (attachment.bytes.byteLength !== expectedLength) {
+				this.#respondError(actor, request.id, "attachment_unavailable", "Attachment chunk is unavailable.");
+				return;
+			}
+			this.#deliver(actor.connectionId, {
+				type: "attachment_chunk",
+				id: request.id,
+				sessionId: request.sessionId,
+				attachmentId: request.attachmentId,
+				mime: attachment.mime,
+				size: attachment.size,
+				offset: request.offset,
+				data: Buffer.from(attachment.bytes).toString("base64"),
+			});
+			return;
+		}
+
+		if (request.type === "image_cancel") {
+			const upload = this.#uploads.get(request.transferId);
+			if (upload && !this.#uploadBelongsTo(upload, actor)) {
+				this.#respondAck(actor, request.id, { accepted: false, code: "transfer_not_found" });
+				return;
+			}
+			if (upload) this.#removeUpload(request.transferId);
+			this.#respondAck(actor, request.id, { accepted: true });
+			return;
+		}
+
+		if (request.type === "image_begin") {
+			this.#beginImageUpload(actor, request);
+			return;
+		}
+
+		if (request.type === "image_chunk") {
+			this.#appendImageChunk(actor, request);
+			return;
+		}
+
+		if (request.type === "control_request") {
+			this.#handleControlRequest(actor, request);
+			return;
+		}
+
+		if (request.type === "control_decide") {
+			if (!this.#isOwner(actor)) {
+				this.#respondAck(actor, request.id, { accepted: false, code: "owner_only" });
+				return;
+			}
+			const pending = this.#requests.get(request.requestId);
+			if (!pending || pending.sessionId !== request.sessionId || !this.#isCurrentSession(request.sessionId)) {
+				this.#respondAck(actor, request.id, { accepted: false, code: "request_resolved" });
+				return;
+			}
+			this.#resolveControlRequest(pending, request.decision);
+			this.#respondAck(actor, request.id, { accepted: true });
+			return;
+		}
+
+		if (request.type === "control_revoke") {
+			if (!this.#isOwner(actor)) {
+				this.#respondAck(actor, request.id, { accepted: false, code: "owner_only" });
+				return;
+			}
+			const grant = this.#grants.get(request.grantId);
+			if (!grant || grant.sessionId !== request.sessionId || !this.#isCurrentSession(request.sessionId)) {
+				this.#respondAck(actor, request.id, { accepted: false, code: "grant_not_found" });
+				return;
+			}
+			this.#revokeGrant(grant, "revoked");
+			this.#respondAck(actor, request.id, { accepted: true });
+			return;
+		}
+
+		if (request.type === "action") {
+			await this.#handleAction(actor, request);
+		}
+	}
+
+	#beginImageUpload(actor: RemoteActor, request: Extract<RemoteRequest, { type: "image_begin" }>): void {
+		if (!this.#isCurrentSession(request.sessionId)) {
+			this.#respondError(actor, request.id, "session_changed", "The session is no longer active.");
+			return;
+		}
+		const grant = this.#authorizeControl(actor, request.sessionId);
+		if (!grant) {
+			this.#respondError(actor, request.id, "read_only", "Control has not been approved for this device.");
+			return;
+		}
+		if (
+			this.#uploads.size >= MAX_IMAGE_UPLOADS ||
+			this.#reservedUploadBytes + request.size > MAX_IMAGE_UPLOAD_BYTES
+		) {
+			this.#respondError(actor, request.id, "upload_budget_exceeded", "Image upload capacity is full.");
+			return;
+		}
+		const transferId = randomUUID();
+		const upload: StagedUpload = {
+			actor,
+			sessionId: request.sessionId,
+			grantId: this.#isOwner(actor) ? undefined : grant.grant.grantId,
+			mime: request.mime,
+			name: request.name,
+			size: request.size,
+			bytes: new Uint8Array(request.size),
+			nextOffset: 0,
+			timer: setTimeout(() => this.#removeUpload(transferId), IMAGE_UPLOAD_IDLE_MS),
+		};
+		this.#uploads.set(transferId, upload);
+		this.#reservedUploadBytes += request.size;
+		this.#deliver(actor.connectionId, {
+			type: "image_upload",
+			id: request.id,
+			sessionId: request.sessionId,
+			transferId,
+			nextOffset: 0,
+		});
+	}
+
+	#appendImageChunk(actor: RemoteActor, request: Extract<RemoteRequest, { type: "image_chunk" }>): void {
+		const upload = this.#uploads.get(request.transferId);
+		if (!upload || !this.#uploadBelongsTo(upload, actor)) {
+			this.#respondError(actor, request.id, "transfer_not_found", "The image transfer is unavailable.");
+			return;
+		}
+		if (!this.#uploadIsAuthorized(upload, actor, request.sessionId)) {
+			this.#removeUpload(request.transferId);
+			this.#respondError(actor, request.id, "read_only", "The image upload is no longer authorized.");
+			return;
+		}
+		const chunk = decodeImageChunk(request.data);
+		const expectedLength = Math.min(IMAGE_CHUNK_BYTES, upload.size - upload.nextOffset);
+		if (
+			request.offset !== upload.nextOffset ||
+			!chunk ||
+			chunk.byteLength !== expectedLength ||
+			expectedLength <= 0
+		) {
+			this.#removeUpload(request.transferId);
+			this.#respondError(actor, request.id, "invalid_image_chunk", "Image chunk offset or size is invalid.");
+			return;
+		}
+		upload.bytes.set(chunk, request.offset);
+		upload.nextOffset += chunk.byteLength;
+		this.#touchUpload(request.transferId, upload);
+		this.#deliver(actor.connectionId, {
+			type: "image_upload",
+			id: request.id,
+			sessionId: request.sessionId,
+			transferId: request.transferId,
+			nextOffset: upload.nextOffset,
+		});
+	}
+
+	#uploadBelongsTo(upload: StagedUpload, actor: RemoteActor): boolean {
+		return (
+			upload.actor.connectionId === actor.connectionId &&
+			upload.actor.deviceId === actor.deviceId &&
+			upload.actor.identityId === actor.identityId
+		);
+	}
+
+	#uploadIsAuthorized(upload: StagedUpload, actor: RemoteActor, sessionId: string): boolean {
+		if (
+			!this.#uploadBelongsTo(upload, actor) ||
+			upload.sessionId !== sessionId ||
+			!this.#isCurrentSession(sessionId) ||
+			!this.#hasSubscription(actor, sessionId)
+		) {
+			return false;
+		}
+		const grant = this.#authorizeControl(actor, sessionId);
+		if (!grant) return false;
+		return this.#isOwner(actor) ? upload.grantId === undefined : upload.grantId === grant.grant.grantId;
+	}
+
+	#touchUpload(transferId: string, upload: StagedUpload): void {
+		clearTimeout(upload.timer);
+		upload.timer = setTimeout(() => this.#removeUpload(transferId), IMAGE_UPLOAD_IDLE_MS);
+	}
+
+	#removeUpload(transferId: string): void {
+		const upload = this.#uploads.get(transferId);
+		if (!upload) return;
+		clearTimeout(upload.timer);
+		this.#uploads.delete(transferId);
+		this.#reservedUploadBytes = Math.max(0, this.#reservedUploadBytes - upload.size);
+	}
+
+	#clearUploads(predicate: (upload: StagedUpload) => boolean = () => true): void {
+		for (const [transferId, upload] of this.#uploads) {
+			if (predicate(upload)) this.#removeUpload(transferId);
+		}
+	}
+
+	#handleControlRequest(actor: RemoteActor, request: Extract<RemoteRequest, { type: "control_request" }>): void {
+		if (!this.#isCurrentSession(request.sessionId)) {
+			this.#respondAck(actor, request.id, { accepted: false, code: "session_changed" });
+			return;
+		}
+		if (this.#isOwner(actor)) {
+			this.#respondAck(actor, request.id, { accepted: false, code: "owner_already_controls" });
+			return;
+		}
+		const existing = this.#requests.get(request.id);
+		if (existing) {
+			if (existing.actor.deviceId === actor.deviceId && existing.actor.identityId === actor.identityId) {
+				this.#respondAck(actor, request.id, { accepted: true });
+			} else {
+				this.#respondAck(actor, request.id, { accepted: false, code: "request_id_conflict" });
+			}
+			return;
+		}
+		const resolved = this.#ledger.controlRequests.get(request.id);
+		if (resolved) {
+			if (resolved.actor.deviceId !== actor.deviceId || resolved.actor.identityId !== actor.identityId) {
+				this.#respondAck(actor, request.id, { accepted: false, code: "request_id_conflict" });
+				return;
+			}
+			this.#respondAck(actor, request.id, { accepted: true });
+			this.#deliver(actor.connectionId, {
+				type: "control_decision",
+				sessionId: request.sessionId,
+				requestId: request.id,
+				decision: resolved.decision,
+			});
+			return;
+		}
+		if (this.#activeGrantFor(actor, request.sessionId)) {
+			this.#respondAck(actor, request.id, { accepted: false, code: "already_controlled" });
+			return;
+		}
+		const devicePending = [...this.#requests.values()].some(
+			pending =>
+				pending.sessionId === request.sessionId &&
+				pending.actor.identityId === actor.identityId &&
+				pending.actor.deviceId === actor.deviceId,
+		);
+		if (devicePending) {
+			this.#respondAck(actor, request.id, { accepted: false, code: "request_pending" });
+			return;
+		}
+		if (this.#requests.size >= MAX_CONTROL_REQUESTS) {
+			this.#respondAck(actor, request.id, { accepted: false, code: "too_many_requests" });
+			return;
+		}
+		const controlRequest: RemoteControlRequest = {
+			requestId: request.id,
+			deviceId: actor.deviceId,
+			name: actor.name,
+			action: request.action,
+			expiresAt: Date.now() + CONTROL_REQUEST_TTL_MS,
+		};
+		const pending: PendingControlRequest = {
+			actor,
+			request: controlRequest,
+			sessionId: request.sessionId,
+			timer: setTimeout(() => this.#expireControlRequest(request.id), CONTROL_REQUEST_TTL_MS),
+		};
+		this.#requests.set(request.id, pending);
+		this.#deliver(actor.connectionId, { type: "ack", id: request.id, accepted: true });
+		this.#host.onControlRequest?.({ request: controlRequest, actor });
+		this.#broadcastControlRequest(controlRequest);
+		this.#sendFrame({
+			v: 1,
+			type: "notify",
+			kind: "control_request",
+			sessionId: request.sessionId,
+			recipient: "owner",
+			requestId: request.id,
+		});
+		this.#notifyControlStateChanged();
+	}
+
+	async #handleAction(actor: RemoteActor, request: Extract<RemoteRequest, { type: "action" }>): Promise<void> {
+		const key = `${actor.deviceId}\u0000${request.id}`;
+		const cached = this.#ledger.actions.get(key);
+		if (cached) {
+			this.#respondAck(actor, request.id, await cached);
+			return;
+		}
+		const result = this.#applyAction(actor, request.sessionId, request.action);
+		this.#rememberAction(key, result);
+		this.#respondAck(actor, request.id, await result);
+	}
+
+	async #applyAction(actor: RemoteActor, targetSessionId: string, action: RemoteAction): Promise<ActionResult> {
+		if (!this.#isCurrentSession(targetSessionId)) {
+			return { accepted: false, code: "session_changed", message: "The session is no longer active." };
+		}
+		const grant = this.#authorizeControl(actor, targetSessionId);
+		if (!grant)
+			return { accepted: false, code: "read_only", message: "Control has not been approved for this device." };
+		if (action.kind === "new_session") {
+			if (this.#pendingNewSession) {
+				return { accepted: false, code: "new_session_in_progress", message: "A new session is already starting." };
+			}
+			const inheritGrantId = this.#isOwner(actor) ? undefined : grant.grant.grantId;
+			const pending: PendingRemoteNewSession = {
+				sourceSessionId: targetSessionId,
+				candidateSessionIds: new Set(),
+				...(inheritGrantId ? { grantId: inheritGrantId } : {}),
+			};
+			this.#pendingNewSession = pending;
+			let adopted = false;
+			try {
+				const authorization = this.#actionAuthorization(actor, targetSessionId, grant);
+				const createdSessionId = await this.#host.createSession(actor, authorization);
+				this.#onHostChanged();
+				if (!createdSessionId)
+					return { accepted: false, code: "session_cancelled", message: "The new session was cancelled." };
+				if (createdSessionId === targetSessionId || this.#host.getSessionId() !== createdSessionId) {
+					return { accepted: false, code: "session_not_created", message: "The new session did not start." };
+				}
+				pending.candidateSessionIds.add(createdSessionId);
+				if (inheritGrantId) {
+					const active = this.#grants.get(inheritGrantId);
+					if (
+						active?.sessionId === targetSessionId &&
+						(active.grant.expiresAt === undefined || active.grant.expiresAt > Date.now())
+					) {
+						this.#adoptNewSession(createdSessionId, inheritGrantId, actor);
+						adopted = true;
+					}
+				}
+				return { accepted: true };
+			} finally {
+				if (this.#pendingNewSession === pending) this.#pendingNewSession = undefined;
+				if (inheritGrantId && !adopted && pending.candidateSessionIds.size > 0) {
+					const active = this.#grants.get(inheritGrantId);
+					if (active) this.#revokeGrant(active, "session_changed");
+				}
+			}
+		}
+		// Rights are checked immediately before the host applies the operation;
+		// queued/steered input therefore cannot bypass an expired or revoked grant.
+		if (!this.#authorizeControl(actor, targetSessionId)) {
+			return { accepted: false, code: "grant_expired", message: "Control is no longer active." };
+		}
+		const resolved = this.#resolveActionImages(actor, targetSessionId, action);
+		if (!resolved.action) return { accepted: false, code: resolved.code, message: resolved.message };
+		if (!this.#authorizeControl(actor, targetSessionId)) {
+			return { accepted: false, code: "grant_expired", message: "Control is no longer active." };
+		}
+		try {
+			await this.#host.applyAction(resolved.action, actor, this.#actionAuthorization(actor, targetSessionId, grant));
+			return { accepted: true };
+		} catch {
+			return {
+				accepted: false,
+				code: "action_rejected",
+				message: "The desktop could not apply this action.",
+			};
+		}
+	}
+
+	#resolveActionImages(
+		actor: RemoteActor,
+		sessionId: string,
+		action: RemoteAction,
+	): { action: RemoteSessionAction } | { code: string; message: string; action?: undefined } {
+		if (
+			action.kind === "interrupt" ||
+			action.kind === "new_session" ||
+			action.kind === "ask" ||
+			action.kind === "model" ||
+			action.kind === "effort"
+		) {
+			return { action };
+		}
+		if (!action.images?.length) return { action: { kind: action.kind, text: action.text } };
+		if (action.images.length > MAX_IMAGE_UPLOADS) {
+			return { code: "upload_budget_exceeded", message: "Too many image transfers were attached." };
+		}
+		const seen = new Set<string>();
+		const uploads: StagedUpload[] = [];
+		let totalBytes = 0;
+		for (const reference of action.images) {
+			if (seen.has(reference.transferId)) {
+				return { code: "duplicate_transfer", message: "An image transfer was referenced more than once." };
+			}
+			seen.add(reference.transferId);
+			const upload = this.#uploads.get(reference.transferId);
+			if (!upload || !this.#uploadBelongsTo(upload, actor)) {
+				return { code: "transfer_not_found", message: "An image transfer is unavailable." };
+			}
+			if (!this.#uploadIsAuthorized(upload, actor, sessionId)) {
+				this.#removeUpload(reference.transferId);
+				return { code: "read_only", message: "The image upload is no longer authorized." };
+			}
+			if (upload.nextOffset !== upload.size) {
+				return { code: "image_incomplete", message: "An image upload is not complete." };
+			}
+			totalBytes += upload.size;
+			if (totalBytes > MAX_IMAGE_UPLOAD_BYTES) {
+				return { code: "upload_budget_exceeded", message: "Image attachments exceed the per-action limit." };
+			}
+			uploads.push(upload);
+		}
+		const images = uploads.map(upload => ({ mime: upload.mime, bytes: upload.bytes }));
+		for (const reference of action.images) this.#removeUpload(reference.transferId);
+		return { action: { ...action, images } };
+	}
+
+	#resolveControlRequest(pending: PendingControlRequest, decision: "allow_10m" | "allow_session" | "deny"): void {
+		const { request, actor } = pending;
+		if (!this.#requests.delete(request.requestId)) return;
+		clearTimeout(pending.timer);
+		let controlDecision: "allow_10m" | "allow_session" | "deny" | "expired" = decision;
+		if (Date.now() >= request.expiresAt || !this.#isCurrentSession(pending.sessionId)) {
+			controlDecision = "expired";
+		}
+		this.#rememberControlRequestResult(request.requestId, actor, controlDecision);
+		if (controlDecision === "allow_10m" || controlDecision === "allow_session") {
+			for (const existing of this.#grants.values()) {
+				if (
+					existing.sessionId === pending.sessionId &&
+					existing.actor.identityId === actor.identityId &&
+					existing.actor.deviceId === actor.deviceId
+				) {
+					this.#revokeGrant(existing, "revoked");
+				}
+			}
+			const expiresAt = controlDecision === "allow_10m" ? Date.now() + 10 * 60_000 : undefined;
+			const grant: RemoteGrant = { grantId: randomUUID(), deviceId: actor.deviceId, name: actor.name, expiresAt };
+			const active: ActiveGrant = { actor, grant, sessionId: pending.sessionId, pendingActions: new Set() };
+			if (expiresAt) {
+				active.timer = setTimeout(() => this.#revokeGrant(active, "expired"), Math.max(0, expiresAt - Date.now()));
+			}
+			this.#grants.set(grant.grantId, active);
+		}
+		this.#deliver(actor.connectionId, {
+			type: "control_decision",
+			sessionId: pending.sessionId,
+			requestId: request.requestId,
+			decision: controlDecision,
+		});
+		if (controlDecision === "allow_10m" || controlDecision === "allow_session") {
+			const grant = [...this.#grants.values()].find(
+				item => item.actor.deviceId === actor.deviceId && item.sessionId === pending.sessionId,
+			);
+			if (grant)
+				this.#deliver(actor.connectionId, {
+					type: "rights",
+					sessionId: pending.sessionId,
+					rights: this.#rightsFor(actor, pending.sessionId),
+				});
+		}
+		this.#sendFrame({
+			v: 1,
+			type: "notify",
+			kind: "control_decision",
+			sessionId: pending.sessionId,
+			recipient: "owner",
+			requestId: request.requestId,
+		});
+		this.#broadcastControlDecision(pending.sessionId, request.requestId, controlDecision);
+		this.#updateSubscriptionRights();
+		this.#notifyControlStateChanged();
+	}
+
+	#expireControlRequest(requestId: string): void {
+		const pending = this.#requests.get(requestId);
+		if (!pending) return;
+		this.#requests.delete(requestId);
+		this.#rememberControlRequestResult(requestId, pending.actor, "expired");
+		this.#deliver(pending.actor.connectionId, {
+			type: "control_decision",
+			sessionId: pending.sessionId,
+			requestId,
+			decision: "expired",
+		});
+		this.#broadcastControlDecision(pending.sessionId, requestId, "expired");
+		this.#notifyControlStateChanged();
+	}
+
+	#revokeGrant(grant: ActiveGrant, reason: "revoked" | "expired" | "session_changed"): void {
+		if (!this.#grants.delete(grant.grant.grantId)) return;
+		if (grant.timer) clearTimeout(grant.timer);
+		this.#cancelGrantActions(grant);
+		this.#clearUploads(upload => upload.grantId === grant.grant.grantId);
+		this.#deliver(grant.actor.connectionId, {
+			type: "rights",
+			sessionId: grant.sessionId,
+			rights: { mode: "read" },
+		});
+		this.#updateSubscriptionRights();
+		this.#notifyControlStateChanged();
+		if (reason === "expired") {
+			this.#sendFrame({
+				v: 1,
+				type: "notify",
+				kind: "control_decision",
+				sessionId: grant.sessionId,
+				recipient: "device",
+				deviceId: grant.actor.deviceId,
+			});
+		}
+	}
+
+	#onHostChanged(): void {
+		if (this.#disposed) return;
+		const nextSessionId = this.#host.getSessionId();
+		if (nextSessionId !== this.#sessionId) {
+			const previousSessionId = this.#sessionId;
+			const pendingNewSession = this.#pendingNewSession;
+			const preserveForRemoteNew =
+				!!nextSessionId &&
+				!!pendingNewSession &&
+				(pendingNewSession.sourceSessionId === previousSessionId ||
+					(previousSessionId !== undefined && pendingNewSession.candidateSessionIds.has(previousSessionId)));
+			if (preserveForRemoteNew) pendingNewSession!.candidateSessionIds.add(nextSessionId!);
+			if (this.#syncTimer) clearTimeout(this.#syncTimer);
+			this.#syncTimer = undefined;
+			this.#clearUploads();
+			this.#sessionId = nextSessionId;
+			this.#lastStatus = nextSessionId ? this.#host.getStatus() : undefined;
+			this.#lastAskId = nextSessionId ? this.#host.getSnapshot().ask?.askId : undefined;
+			this.#seq = 0;
+			this.#cancelOwnerActions();
+			for (const grant of this.#grants.values()) {
+				if (preserveForRemoteNew && grant.grant.grantId === pendingNewSession?.grantId) continue;
+				this.#revokeGrant(grant, "session_changed");
+			}
+			for (const pending of this.#requests.values()) clearTimeout(pending.timer);
+			this.#requests.clear();
+			if (preserveForRemoteNew && nextSessionId) {
+				const projection = boundedProjection(this.#host.getSnapshot());
+				const status = this.#host.getStatus();
+				for (const [connectionId, subscription] of this.#subscriptions) {
+					if (subscription.sessionId !== previousSessionId) continue;
+					subscription.sessionId = nextSessionId;
+					subscription.projection = projection;
+					subscription.status = status;
+					this.#deliver(connectionId, {
+						type: "snapshot",
+						sessionId: nextSessionId,
+						seq: 0,
+						...projection,
+						status,
+						rights: this.#rightsFor(subscription.actor, nextSessionId),
+					});
+				}
+			} else {
+				for (const [connectionId, subscription] of this.#subscriptions) {
+					this.#deliver(connectionId, {
+						type: "rights",
+						sessionId: subscription.sessionId,
+						rights: this.#rightsFor(subscription.actor, subscription.sessionId),
+					});
+				}
+				this.#subscriptions.clear();
+			}
+			this.#host.onControlStateChanged?.(
+				[],
+				[...this.#grants.values()].map(grant => grant.grant),
+			);
+			if (!nextSessionId) return;
+		}
+		if (!this.#registered) this.start();
+		if (!this.#registered) return;
+		if (this.#syncTimer) return;
+		this.#syncTimer = setTimeout(() => {
+			this.#syncTimer = undefined;
+			this.#flushHostState();
+		}, 50);
+	}
+
+	#flushHostState(): void {
+		if (this.#disposed || !this.#registered) return;
+		this.#sendFrame({ v: 1, type: "status", status: this.#host.getStatus() });
+		const currentSessionId = this.#host.getSessionId();
+		if (!currentSessionId) return;
+		const nextStatus = this.#host.getStatus();
+		const nextProjection = boundedProjection(this.#host.getSnapshot());
+		if (nextProjection.ask && nextProjection.ask.askId !== this.#lastAskId) {
+			this.#sendFrame({
+				v: 1,
+				type: "notify",
+				kind: "ask",
+				sessionId: currentSessionId,
+				recipient: "all",
+			});
+		}
+		if (
+			this.#lastStatus?.sessionId === currentSessionId &&
+			this.#lastStatus.state !== "idle" &&
+			nextStatus.state === "idle"
+		) {
+			this.#sendFrame({
+				v: 1,
+				type: "notify",
+				kind: "complete",
+				sessionId: currentSessionId,
+				recipient: "all",
+			});
+		}
+		this.#lastStatus = nextStatus;
+		this.#lastAskId = nextProjection.ask?.askId;
+		let changed = false;
+		for (const [connectionId, subscription] of this.#subscriptions) {
+			if (subscription.sessionId !== currentSessionId) continue;
+			const menusChanged =
+				!sameJson(subscription.projection.models, nextProjection.models) ||
+				!sameJson(subscription.projection.efforts, nextProjection.efforts);
+			if (menusChanged) {
+				subscription.projection = nextProjection;
+				subscription.status = nextStatus;
+				this.#deliver(connectionId, {
+					type: "snapshot",
+					sessionId: currentSessionId,
+					seq: this.#seq + 1,
+					...nextProjection,
+					status: nextStatus,
+					rights: this.#rightsFor(subscription.actor, currentSessionId),
+					controlRequests: this.#isOwner(subscription.actor)
+						? [...this.#requests.values()].map(pending => pending.request)
+						: undefined,
+				});
+				changed = true;
+				continue;
+			}
+			const delta = this.#diff(subscription, nextProjection, nextStatus);
+			if (!delta) continue;
+			subscription.projection = nextProjection;
+			subscription.status = nextStatus;
+			this.#deliver(connectionId, delta);
+			changed = true;
+		}
+		if (changed) this.#seq++;
+	}
+
+	#adoptNewSession(sessionId: string, grantId: string, actor?: RemoteActor): void {
+		const grant = this.#grants.get(grantId);
+		if (!grant || grant.sessionId === sessionId) return;
+		this.#cancelGrantActions(grant);
+		grant.sessionId = sessionId;
+		if (actor) grant.actor = actor;
+		for (const [connectionId, subscription] of this.#subscriptions) {
+			if (
+				subscription.actor.deviceId !== grant.actor.deviceId ||
+				subscription.actor.identityId !== grant.actor.identityId
+			) {
+				continue;
+			}
+			subscription.sessionId = sessionId;
+			subscription.projection = boundedProjection(this.#host.getSnapshot());
+			subscription.status = this.#host.getStatus();
+			this.#deliver(connectionId, {
+				type: "snapshot",
+				sessionId,
+				seq: 0,
+				...subscription.projection,
+				status: subscription.status,
+				rights: this.#rightsFor(subscription.actor, sessionId),
+			});
+		}
+		this.#seq = 0;
+		this.#updateSubscriptionRights();
+		this.#notifyControlStateChanged();
+	}
+
+	#diff(
+		subscription: Subscription,
+		projection: RemoteSessionProjection,
+		status: RemoteInstanceStatus,
+	): Extract<RemoteSessionResponse, { type: "delta" }> | undefined {
+		const oldBlocks = new Map(subscription.projection.blocks.map(block => [block.blockId, block]));
+		const newBlocks = new Map(projection.blocks.map(block => [block.blockId, block]));
+		const blocks = projection.blocks.filter(block => !sameJson(oldBlocks.get(block.blockId), block));
+		const remove = [...oldBlocks.keys()].filter(blockId => !newBlocks.has(blockId));
+		const delta: Extract<RemoteSessionResponse, { type: "delta" }> = {
+			type: "delta",
+			sessionId: subscription.sessionId,
+			seq: this.#seq + 1,
+		};
+		if (blocks.length > 0) delta.blocks = blocks;
+		if (remove.length > 0) delta.remove = remove;
+		if (!sameJson(subscription.status, status)) delta.status = status;
+		if (!sameJson(subscription.projection.ask, projection.ask)) delta.ask = projection.ask ?? null;
+		if (!sameJson(subscription.projection.agents, projection.agents)) delta.agents = projection.agents;
+		if (!sameJson(subscription.projection.todos, projection.todos)) delta.todos = projection.todos;
+		if (!sameJson(subscription.projection.goal, projection.goal)) delta.goal = projection.goal ?? null;
+		return Object.keys(delta).length > 3 ? delta : undefined;
+	}
+
+	#hasSubscription(actor: RemoteActor, sessionId: string): boolean {
+		const subscription = this.#subscriptions.get(actor.connectionId);
+		return (
+			!!subscription &&
+			subscription.actor.deviceId === actor.deviceId &&
+			subscription.actor.identityId === actor.identityId &&
+			subscription.sessionId === sessionId
+		);
+	}
+
+	#isOwner(actor: RemoteActor): boolean {
+		return actor.identityId === this.#identityId;
+	}
+
+	#isCurrentSession(sessionId: string): boolean {
+		return !!sessionId && this.#host.getSessionId() === sessionId;
+	}
+
+	#rightsFor(actor: RemoteActor, sessionId: string): RemoteRights {
+		if (this.#isOwner(actor)) {
+			const grant = [...this.#grants.values()].find(
+				item =>
+					item.sessionId === sessionId &&
+					(item.grant.expiresAt === undefined || item.grant.expiresAt > Date.now()),
+			)?.grant;
+			return { mode: "owner", grant };
+		}
+		const active = this.#activeGrantFor(actor, sessionId);
+		return active ? { mode: "control", grant: active.grant } : { mode: "read" };
+	}
+
+	#activeGrantFor(actor: RemoteActor, sessionId: string): ActiveGrant | undefined {
+		for (const grant of this.#grants.values()) {
+			if (
+				grant.actor.identityId === actor.identityId &&
+				grant.actor.deviceId === actor.deviceId &&
+				grant.sessionId === sessionId &&
+				(grant.grant.expiresAt === undefined || grant.grant.expiresAt > Date.now())
+			) {
+				return grant;
+			}
+		}
+		return undefined;
+	}
+
+	#authorizeControl(actor: RemoteActor, sessionId: string): ActiveGrant | { grant: RemoteGrant } | undefined {
+		if (!this.#isCurrentSession(sessionId)) return undefined;
+		if (this.#isOwner(actor)) return { grant: { grantId: "owner", deviceId: actor.deviceId, name: actor.name } };
+		return this.#activeGrantFor(actor, sessionId);
+	}
+
+	#actionAuthorization(
+		actor: RemoteActor,
+		sessionId: string,
+		grant: ActiveGrant | { grant: RemoteGrant },
+	): RemoteActionAuthorization {
+		const grantId = grant.grant.grantId;
+		return {
+			isAuthorized: () => !this.#disposed && this.#authorizeControl(actor, sessionId)?.grant.grantId === grantId,
+			onRevoke: cancel => {
+				if (this.#isOwner(actor)) {
+					if (this.#disposed || !this.#isCurrentSession(sessionId)) {
+						cancel();
+						return () => {};
+					}
+					this.#ownerPendingActions.add(cancel);
+					return () => this.#ownerPendingActions.delete(cancel);
+				}
+				const active = this.#grants.get(grantId);
+				if (
+					!active ||
+					active.sessionId !== sessionId ||
+					(active.grant.expiresAt !== undefined && active.grant.expiresAt <= Date.now())
+				) {
+					cancel();
+					return () => {};
+				}
+				active.pendingActions.add(cancel);
+				return () => active.pendingActions.delete(cancel);
+			},
+		};
+	}
+
+	#cancelGrantActions(grant: ActiveGrant): void {
+		for (const cancel of grant.pendingActions) {
+			try {
+				cancel();
+			} catch {
+				// A revoked queued message must not prevent the remaining queued messages from being withdrawn.
+			}
+		}
+		grant.pendingActions.clear();
+	}
+
+	#cancelOwnerActions(): void {
+		for (const cancel of this.#ownerPendingActions) {
+			try {
+				cancel();
+			} catch {
+				// One stale owner action must not keep the other pending inputs alive.
+			}
+		}
+		this.#ownerPendingActions.clear();
+	}
+
+	#updateSubscriptionRights(): void {
+		for (const [connectionId, subscription] of this.#subscriptions) {
+			this.#deliver(connectionId, {
+				type: "rights",
+				sessionId: subscription.sessionId,
+				rights: this.#rightsFor(subscription.actor, subscription.sessionId),
+			});
+		}
+	}
+
+	#broadcastControlRequest(request: RemoteControlRequest): void {
+		for (const [connectionId, subscription] of this.#subscriptions) {
+			if (subscription.sessionId === this.#sessionId && this.#isOwner(subscription.actor)) {
+				this.#deliver(connectionId, { type: "control_request", sessionId: subscription.sessionId, request });
+			}
+		}
+	}
+
+	#broadcastControlDecision(
+		sessionId: string,
+		requestId: string,
+		decision: "allow_10m" | "allow_session" | "deny" | "expired",
+	): void {
+		for (const [connectionId, subscription] of this.#subscriptions) {
+			if (subscription.sessionId === sessionId && this.#isOwner(subscription.actor)) {
+				this.#deliver(connectionId, { type: "control_decision", sessionId, requestId, decision });
+			}
+		}
+	}
+
+	#notifyControlStateChanged(): void {
+		this.#host.onControlStateChanged?.(
+			[...this.#requests.values()].map(pending => pending.request),
+			[...this.#grants.values()].map(grant => grant.grant),
+		);
+	}
+
+	#rememberAction(key: string, result: Promise<ActionResult>): void {
+		this.#ledger.actions.set(key, result);
+		while (this.#ledger.actions.size > MAX_ACTION_ID_CACHE) {
+			this.#ledger.actions.delete(this.#ledger.actions.keys().next().value!);
+		}
+	}
+
+	#rememberControlRequestResult(
+		requestId: string,
+		actor: RemoteActor,
+		decision: "allow_10m" | "allow_session" | "deny" | "expired",
+	): void {
+		this.#ledger.controlRequests.set(requestId, { actor, decision });
+		while (this.#ledger.controlRequests.size > MAX_ACTION_ID_CACHE) {
+			this.#ledger.controlRequests.delete(this.#ledger.controlRequests.keys().next().value!);
+		}
+	}
+
+	#respondAck(actor: RemoteActor, id: string, result: ActionResult): void {
+		this.#deliver(actor.connectionId, { type: "ack", id, ...result });
+	}
+
+	#respondError(actor: RemoteActor, id: string, code: string, message: string): void {
+		this.#deliver(actor.connectionId, { type: "error", id, code, message });
+	}
+
+	#deliver(to: string, payload: RemoteSessionResponse): void {
+		this.#sendFrame({ v: 1, type: "deliver", to, payload });
+	}
+
+	#sendFrame(frame: RemoteDesktopFrame): void {
+		if (this.#disposed || !this.#transportReady) return;
+		try {
+			this.#send(frame);
+		} catch {
+			// The relay may be gone; never let a remote transport failure affect local work.
+		}
+	}
+}

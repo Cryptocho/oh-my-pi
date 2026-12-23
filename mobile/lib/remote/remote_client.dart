@@ -1,0 +1,455 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:uuid/uuid.dart';
+
+import 'models.dart';
+
+class RemoteProtocolException implements Exception {
+  const RemoteProtocolException(this.code, this.message);
+
+  final String code;
+  final String message;
+
+  @override
+  String toString() => 'RemoteProtocolException($code): $message';
+}
+
+class AuthenticatedDevice {
+  const AuthenticatedDevice({required this.credential, required this.response});
+
+  final String credential;
+  final JsonMap response;
+}
+
+/// A single authenticated WSS connection. It never retries mutations.
+///
+/// [httpClient] is intended for controlled integration tests (for example, a
+/// client trusting a loopback test CA). Production callers should omit it so
+/// Dart's normal certificate and hostname verification remain enabled.
+class RemoteClient {
+  RemoteClient._(this._socket, {this.httpClient}) {
+    // RFC WebSocket keepalive detects half-open paths without app polling.
+    _socket.pingInterval = const Duration(seconds: 20);
+    _socketSubscription = _socket.listen(
+      _onData,
+      onError: _onError,
+      onDone: _onDone,
+      cancelOnError: true,
+    );
+  }
+
+  static const int maxFrameBytes = 4 * 1024 * 1024;
+  static const int imageChunkBytes = 128 * 1024;
+  static const Duration _requestTimeout = Duration(seconds: 20);
+  static const bool _connectionDiagnostics = bool.fromEnvironment(
+    'OMP_REMOTE_CONNECTION_DIAGNOSTICS',
+  );
+  static const Uuid _uuid = Uuid();
+
+  final WebSocket _socket;
+  final HttpClient? httpClient;
+  final StreamController<JsonMap> _frames = StreamController<JsonMap>.broadcast(
+    sync: true,
+  );
+  final Map<String, Completer<JsonMap>> _pending = {};
+  final Map<String, Completer<JsonMap>> _pendingRoutes = {};
+  late final StreamSubscription<Object?> _socketSubscription;
+  bool _closed = false;
+
+  Stream<JsonMap> get frames => _frames.stream;
+  bool get isOpen => !_closed && _socket.readyState == WebSocket.open;
+
+  void _diagnose(String message) {
+    if (_connectionDiagnostics) {
+      debugPrint('OMP Remote connection: $message');
+    }
+  }
+
+  static Future<RemoteClient> connect(
+    Uri endpoint, {
+    HttpClient? httpClient,
+  }) async {
+    _validateEndpoint(endpoint);
+    final socket = await WebSocket.connect(
+      endpoint.toString(),
+      customClient: httpClient,
+    );
+    return RemoteClient._(socket, httpClient: httpClient);
+  }
+
+  static void _validateEndpoint(Uri endpoint) {
+    if (endpoint.scheme != 'wss' ||
+        endpoint.host.isEmpty ||
+        endpoint.userInfo.isNotEmpty ||
+        endpoint.query.isNotEmpty ||
+        endpoint.fragment.isNotEmpty ||
+        (endpoint.path.isNotEmpty && endpoint.path != '/v1')) {
+      throw const FormatException('服务器地址必须是 wss://IP/v1。');
+    }
+    final isLocalHost = endpoint.host == 'localhost';
+    final address = InternetAddress.tryParse(endpoint.host);
+    if (address == null && !isLocalHost) {
+      throw const FormatException('服务器地址必须使用 IP，不能使用域名。');
+    }
+    final isLoopback = isLocalHost || (address?.isLoopback ?? false);
+    final effectivePort = endpoint.hasPort ? endpoint.port : 443;
+    if (effectivePort != 443 && !isLoopback) {
+      throw const FormatException('公网连接必须使用 TCP 443。');
+    }
+    if (endpoint.path != '/v1') {
+      throw const FormatException('WSS 接口路径必须是 /v1。');
+    }
+  }
+
+  static Uri endpointFromInput(String input) {
+    final trimmed = input.trim();
+    final uri = Uri.tryParse(
+      trimmed.contains('://') ? trimmed : 'wss://$trimmed',
+    );
+    if (uri == null) throw const FormatException('服务器地址无效。');
+    final endpoint = uri.path.isEmpty ? uri.replace(path: '/v1') : uri;
+    _validateEndpoint(endpoint);
+    return endpoint;
+  }
+
+  Future<AuthenticatedDevice> activateAndAuthenticate({
+    required String code,
+    required String name,
+    required String label,
+  }) async {
+    final activation = await _requestTopLevel('activate', 'activated', {
+      'code': code,
+      'name': name,
+      'kind': 'phone',
+      'label': label,
+    });
+    final credential = activation['credential'];
+    if (credential is! String || credential.isEmpty) {
+      throw const FormatException('服务器没有返回有效设备凭证。');
+    }
+    final response = await _requestTopLevel('auth', 'authenticated', {
+      'credential': credential,
+    });
+    return AuthenticatedDevice(credential: credential, response: response);
+  }
+
+  Future<AuthenticatedDevice> authenticate(String credential) async {
+    final response = await _requestTopLevel('auth', 'authenticated', {
+      'credential': credential,
+    });
+    return AuthenticatedDevice(credential: credential, response: response);
+  }
+
+  Future<JsonMap> getInstances() =>
+      _requestTopLevel('instances_get', 'instances', const {});
+
+  Future<JsonMap> getDevices() =>
+      _requestTopLevel('devices_get', 'devices', const {});
+
+  Future<JsonMap> confirmPairing(String code) =>
+      _requestTopLevel('pair_confirm', 'paired', {'code': code});
+
+  Future<void> revokeDevice(String deviceId) async {
+    await _requestTopLevel('device_revoke', 'ok', {'deviceId': deviceId});
+  }
+
+  Future<String> setPushEndpoint(String? endpoint) async {
+    final id = _uuid.v4();
+    await _requestTopLevel('push_set', 'ok', {'endpoint': endpoint}, id: id);
+    return id;
+  }
+
+  Future<void> sendRoute(String instanceId, JsonMap payload) async {
+    _ensureOpen();
+    _write({
+      'v': 1,
+      'type': 'send',
+      'instanceId': instanceId,
+      'payload': payload,
+    });
+  }
+
+  Future<String> sendRequest(
+    String instanceId,
+    String type,
+    String sessionId, {
+    JsonMap fields = const {},
+    String? id,
+  }) async {
+    final requestId = id ?? _uuid.v4();
+    await sendRoute(instanceId, {
+      'type': type,
+      'id': requestId,
+      'sessionId': sessionId,
+      ...fields,
+    });
+    return requestId;
+  }
+
+  Future<JsonMap> requestRoute(
+    String instanceId,
+    String type,
+    String sessionId, {
+    JsonMap fields = const {},
+  }) async {
+    _ensureOpen();
+    final id = _uuid.v4();
+    final watch = Stopwatch()..start();
+    _diagnose('request method=$type route=start');
+    final completer = Completer<JsonMap>();
+    _pendingRoutes[id] = completer;
+    try {
+      await sendRoute(instanceId, {
+        'type': type,
+        'id': id,
+        'sessionId': sessionId,
+        ...fields,
+      });
+    } catch (_) {
+      _pendingRoutes.remove(id);
+      rethrow;
+    }
+    return _withResponseTimeout(completer.future, '$type route request')
+        .then((frame) {
+          _diagnose(
+            'request method=$type route=response:${frame['type']} '
+            'elapsed_ms=${watch.elapsedMilliseconds}',
+          );
+          return frame;
+        })
+        .catchError((Object error, StackTrace stack) {
+          _diagnose(
+            'request method=$type route=error:${error.runtimeType} '
+            'elapsed_ms=${watch.elapsedMilliseconds}',
+          );
+          Error.throwWithStackTrace(error, stack);
+        })
+        .whenComplete(() => _pendingRoutes.remove(id));
+  }
+
+  Future<String> subscribe(
+    String instanceId,
+    String sessionId, {
+    int? afterSeq,
+  }) => sendRequest(
+    instanceId,
+    'subscribe',
+    sessionId,
+    fields: {'afterSeq': ?afterSeq},
+  );
+
+  Future<void> unsubscribe(String instanceId) =>
+      sendRoute(instanceId, const {'type': 'unsubscribe'});
+
+  Future<String> sendAction(
+    String instanceId,
+    String sessionId,
+    JsonMap action, {
+    String? id,
+  }) => sendRequest(
+    instanceId,
+    'action',
+    sessionId,
+    fields: {'action': action},
+    id: id,
+  );
+
+  Future<JsonMap> _requestTopLevel(
+    String type,
+    String expectedType,
+    JsonMap fields, {
+    String? id,
+  }) {
+    _ensureOpen();
+    final requestId = id ?? _uuid.v4();
+    if (_pending.containsKey(requestId)) {
+      throw StateError('重复的请求 ID。');
+    }
+    final completer = Completer<JsonMap>();
+    final watch = Stopwatch()..start();
+    _diagnose('request method=$type start');
+    _pending[requestId] = completer;
+    try {
+      _write({'v': 1, 'type': type, 'id': requestId, ...fields});
+    } catch (_) {
+      _pending.remove(requestId);
+      rethrow;
+    }
+    return _withResponseTimeout(completer.future, type)
+        .then((frame) {
+          _diagnose(
+            'request method=$type response:${frame['type']} '
+            'elapsed_ms=${watch.elapsedMilliseconds}',
+          );
+          if (frame['type'] == 'error') {
+            throw RemoteProtocolException(
+              '${frame['code'] ?? 'unknown'}',
+              '${frame['message'] ?? '服务器请求失败'}',
+            );
+          }
+          if (frame['type'] != expectedType) {
+            throw RemoteProtocolException(
+              'unexpected_response',
+              '预期 $expectedType，收到 ${frame['type']}。',
+            );
+          }
+          return frame;
+        })
+        .catchError((Object error, StackTrace stack) {
+          _diagnose(
+            'request method=$type error:${error.runtimeType} '
+            'elapsed_ms=${watch.elapsedMilliseconds}',
+          );
+          Error.throwWithStackTrace(error, stack);
+        })
+        .whenComplete(() => _pending.remove(requestId));
+  }
+
+  Future<T> _withResponseTimeout<T>(Future<T> response, String operation) =>
+      response.timeout(
+        _requestTimeout,
+        onTimeout: () {
+          final timeout = TimeoutException(
+            '服务器未响应 $operation；连接将重新建立。',
+            _requestTimeout,
+          );
+          _diagnose(
+            'request timeout method=$operation '
+            'deadline_ms=${_requestTimeout.inMilliseconds}',
+          );
+          _fail(timeout);
+          throw timeout;
+        },
+      );
+
+  void _write(JsonMap frame) {
+    final encoded = jsonEncode(frame);
+    if (utf8.encode(encoded).length > maxFrameBytes) {
+      throw const FormatException('消息超过 4 MiB 限制。');
+    }
+    _socket.add(encoded);
+  }
+
+  void _onData(Object? value) {
+    if (value is! String || utf8.encode(value).length > maxFrameBytes) {
+      _fail(const FormatException('服务器帧格式无效或超过 4 MiB。'));
+      return;
+    }
+    Object? decoded;
+    try {
+      decoded = jsonDecode(value);
+    } on FormatException {
+      _fail(const FormatException('服务器发送了无效 JSON。'));
+      return;
+    }
+    if (decoded is! Map) {
+      _fail(const FormatException('服务器帧必须是 JSON 对象。'));
+      return;
+    }
+    final frame = asJsonMap(decoded);
+    if (frame['v'] != 1 || frame['type'] is! String) {
+      _fail(const FormatException('服务器协议版本无效。'));
+      return;
+    }
+    final id = frame['id'];
+    const topLevelResponses = {
+      'activated',
+      'authenticated',
+      'computer',
+      'devices',
+      'error',
+      'instances',
+      'ok',
+      'pair_challenge',
+      'paired',
+    };
+    if (topLevelResponses.contains(frame['type'])) {
+      final matched = id is String && _pending.containsKey(id);
+      _diagnose(
+        'frame type=${frame['type']} correlation='
+        '${id is String ? (matched ? 'matched' : 'unmatched') : 'missing'}',
+      );
+    }
+    if (id is String) {
+      final pending = _pending[id];
+      if (pending != null && !pending.isCompleted) pending.complete(frame);
+      final routePending = _pendingRoutes[id];
+      if (routePending != null && !routePending.isCompleted) {
+        routePending.complete(frame);
+      }
+    }
+    if (frame['type'] == 'delivery') {
+      final routeId = asJsonMap(frame['payload'])['id'];
+      if (routeId is String) {
+        final routePending = _pendingRoutes[routeId];
+        if (routePending != null && !routePending.isCompleted) {
+          routePending.complete(asJsonMap(frame['payload']));
+        }
+      }
+    }
+    _frames.add(frame);
+  }
+
+  void _onError(Object error, StackTrace stack) => _fail(error);
+
+  void _onDone() {
+    _closed = true;
+    for (final pending in _pending.values) {
+      if (!pending.isCompleted) {
+        pending.completeError(
+          const RemoteProtocolException('disconnected', '连接已断开。'),
+        );
+      }
+    }
+    _pending.clear();
+    _failPendingRoutes();
+    if (!_frames.isClosed) unawaited(_frames.close());
+  }
+
+  void _fail(Object error) {
+    if (_closed) return;
+    _closed = true;
+    for (final pending in _pending.values) {
+      if (!pending.isCompleted) pending.completeError(error);
+    }
+    _pending.clear();
+    _failPendingRoutes();
+    unawaited(_socket.close(WebSocketStatus.protocolError));
+    if (!_frames.isClosed) unawaited(_frames.close());
+  }
+
+  void _ensureOpen() {
+    if (!isOpen) throw StateError('WSS 连接未建立或已断开。');
+  }
+
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    for (final pending in _pending.values) {
+      if (!pending.isCompleted) {
+        pending.completeError(
+          const RemoteProtocolException('disconnected', '连接已关闭。'),
+        );
+      }
+    }
+    _pending.clear();
+    _failPendingRoutes();
+    await _socketSubscription.cancel();
+    await _socket.close(WebSocketStatus.normalClosure);
+    await _frames.close();
+  }
+
+  void _failPendingRoutes() {
+    for (final pending in _pendingRoutes.values) {
+      if (!pending.isCompleted) {
+        pending.completeError(
+          const RemoteProtocolException('disconnected', '连接已断开。'),
+        );
+      }
+    }
+    _pendingRoutes.clear();
+  }
+}

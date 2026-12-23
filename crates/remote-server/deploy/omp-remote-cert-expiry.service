@@ -1,0 +1,12 @@
+[Unit]
+Description=Check OMP Remote certificate expiry
+OnFailure=omp-remote-cert-alert@%p.service
+
+[Service]
+Type=oneshot
+User=omp-remote
+Group=omp-remote
+ExecStart=/usr/bin/omp-remote-server check-certificate --config /etc/omp-remote/server.toml --warn-days 2
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true

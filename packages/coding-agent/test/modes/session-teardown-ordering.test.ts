@@ -1,15 +1,22 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as path from "node:path";
+import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { Extension, ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { RemoteDesktopRuntime } from "@oh-my-pi/pi-coding-agent/remote/runtime";
+import { createRemoteDesktopHost } from "@oh-my-pi/pi-coding-agent/remote/session-host";
+import type { RemoteActionAuthorization, RemoteActor } from "@oh-my-pi/pi-coding-agent/remote/protocol";
+import { executeBuiltinSlashCommand } from "../../src/slash-commands/builtin-registry";
 import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
+import { nativeShell } from "../helpers/native-shell";
 import { createModeHarness, type ModeHarness } from "../helpers/tcodingagen19";
 import { useControllerEnv } from "../helpers/ucodingagen14";
 
@@ -21,10 +28,11 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 
-async function createModeWithExtension(on: (pi: ExtensionAPI) => void): Promise<ModeHarness> {
+async function createModeWithExtension(on: (pi: ExtensionAPI) => void, model?: Model<Api>): Promise<ModeHarness> {
 	let extension: Extension | undefined;
 	const runtime = new ExtensionRuntime();
 	const h = await createModeHarness({
+		...(model ? { model } : {}),
 		startTerminal: true,
 		setup: async ({ dir }) => {
 			extension = await loadExtensionFromFactory(on, dir, new EventBus(), runtime, "test-extension");
@@ -145,23 +153,205 @@ describe("session teardown ordering", () => {
 		}
 	});
 
+	it("reports the exact session id committed through the normal /new TUI flow", async () => {
+		const h = await createModeHarness({ model: createMockModel({ provider: "openai", id: "gpt-test" }) });
+		const previousSessionId = h.session.sessionManager.getSessionId();
+		let createdSessionId: string | undefined;
+		try {
+			await h.mode.handleNewCommand(sessionId => {
+				createdSessionId = sessionId;
+			});
+			expect(createdSessionId).toBe(h.session.sessionManager.getSessionId());
+			expect(createdSessionId).not.toBe(previousSessionId);
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("rechecks remote new-session authorization after an awaited pre-switch hook", async () => {
+		const enteredHook = Promise.withResolvers<void>();
+		const releaseHook = Promise.withResolvers<void>();
+		let waitForHook = true;
+		const h = await createModeWithExtension(
+			pi => {
+				pi.on("session_before_switch", async () => {
+					if (!waitForHook) return;
+					waitForHook = false;
+					enteredHook.resolve();
+					await releaseHook.promise;
+				});
+			},
+			createMockModel({ provider: "openai", id: "gpt-test" }),
+		);
+		const previousSessionId = h.session.sessionManager.getSessionId();
+		let authorized = true;
+		const actor: RemoteActor = {
+			connectionId: "remote-connection",
+			identityId: "remote-identity",
+			deviceId: "remote-device",
+			name: "Remote device",
+		};
+		const authorization: RemoteActionAuthorization = {
+			isAuthorized: () => authorized,
+			onRevoke: () => () => {},
+		};
+		const host = createRemoteDesktopHost(h.session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+			createSession: async currentAuthorization => {
+				let createdSessionId: string | undefined;
+				await h.mode.handleNewCommand(
+					sessionId => (createdSessionId = sessionId),
+					() => currentAuthorization?.isAuthorized() ?? true,
+				);
+				return createdSessionId;
+			},
+		});
+		try {
+			const pending = host.createSession(actor, authorization);
+			await enteredHook.promise;
+			authorized = false;
+			releaseHook.resolve();
+			expect(await pending).toBeUndefined();
+
+			expect(h.session.sessionManager.getSessionId()).toBe(previousSessionId);
+			await h.mode.handleNewCommand();
+			expect(h.session.sessionManager.getSessionId()).not.toBe(previousSessionId);
+		} finally {
+			releaseHook.resolve();
+			await h.dispose();
+		}
+	});
+
+	it("/remote setup masks the activation code before it reaches the activation request", async () => {
+		const h = await createModeHarness({ model: createMockModel({ provider: "openai", id: "gpt-test" }) });
+		try {
+			await using ui = await nativeShell(h.mode.shell);
+			const addressPrompt = Promise.withResolvers<void>();
+			const fallbackPrompt = Promise.withResolvers<void>();
+			const activationPrompt = Promise.withResolvers<boolean>();
+			const namePrompt = Promise.withResolvers<void>();
+			const labelPrompt = Promise.withResolvers<void>();
+			const showHookInput = h.mode.showHookInput.bind(h.mode);
+			const showHookConfirm = h.mode.showHookConfirm.bind(h.mode);
+			let inputOpen = false;
+			const inputSpy = vi.spyOn(h.mode, "showHookInput").mockImplementation((title, placeholder, options, extra) => {
+				const result = showHookInput(title, placeholder, options, extra);
+				inputOpen = true;
+				if (title === "Remote 服务器 IP 地址") addressPrompt.resolve();
+				if (title === "激活码") activationPrompt.resolve(options?.secret === true);
+				if (title === "此身份的用户名") namePrompt.resolve();
+				if (title === "这台电脑的名称") labelPrompt.resolve();
+				return result;
+			});
+			const confirmSpy = vi.spyOn(h.mode, "showHookConfirm").mockImplementation((title, message, options, extra) => {
+				const result = showHookConfirm(title, message, options, extra);
+				if (title === "平台安全存储不可用") fallbackPrompt.resolve();
+				return result;
+			});
+			const runtimeSetup = vi
+				.spyOn(RemoteDesktopRuntime.prototype, "setup")
+				.mockResolvedValue({ credentialStorage: "file" });
+			const showStatus = vi.spyOn(h.mode, "showStatus");
+			const setup = executeBuiltinSlashCommand("/remote setup", { ctx: h.mode, draftDetached: true });
+			try {
+				await addressPrompt.promise;
+				ui.type("127.0.0.1");
+				ui.type("\r");
+				inputOpen = false;
+				await fallbackPrompt.promise;
+				expect(confirmSpy).toHaveBeenCalledWith(
+					"平台安全存储不可用",
+					expect.stringContaining(path.join(h.mode.settings.getAgentDir(), "remote", "desktop.json")),
+					undefined,
+					{ kind: "permission" },
+				);
+				ui.type("\r");
+				expect(await activationPrompt.promise).toBe(true);
+				const code = "01234567890123456789012345678901";
+				ui.type(code);
+				expect(ui.node("input").p.text).toBe("•".repeat(code.length));
+				expect(JSON.stringify(ui.tree("dock"))).not.toContain(code);
+				ui.type("\r");
+				inputOpen = false;
+				await namePrompt.promise;
+				ui.type("Test owner");
+				ui.type("\r");
+				inputOpen = false;
+				await labelPrompt.promise;
+				ui.type("Test desktop");
+				ui.type("\r");
+				inputOpen = false;
+				await setup;
+				expect(runtimeSetup).toHaveBeenCalledWith({
+					address: "127.0.0.1",
+					code,
+					name: "Test owner",
+					label: "Test desktop",
+					allowFileFallback: true,
+				});
+				expect(showStatus).toHaveBeenCalledWith(
+					expect.stringContaining(
+						`Remote 设备凭证已保存到权限受限的本地文件（明文）：${path.join(h.mode.settings.getAgentDir(), "remote", "desktop.json")}`,
+					),
+					{ key: "remote-credential" },
+				);
+			} finally {
+				if (inputOpen) ui.type("\x1b[27u");
+				await setup.catch(() => {});
+				inputSpy.mockRestore();
+				confirmSpy.mockRestore();
+				runtimeSetup.mockRestore();
+				showStatus.mockRestore();
+			}
+		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("/remote pair displays an eight-digit code as a string, preserving leading zeroes", async () => {
+		const h = await createModeHarness({ model: createMockModel({ provider: "openai", id: "gpt-test" }) });
+		const pairBegin = vi
+			.spyOn(RemoteDesktopRuntime.prototype, "beginPairing")
+			.mockResolvedValue({ code: "00123456", expiresAt: Date.now() + 60_000 });
+		const showStatus = vi.spyOn(h.mode, "showStatus");
+		try {
+			await h.mode.handleRemoteCommand("pair");
+			expect(pairBegin).toHaveBeenCalledTimes(1);
+			expect(showStatus).toHaveBeenCalledWith(expect.stringContaining("00123456"), { key: "remote-pair" });
+		} finally {
+			pairBegin.mockRestore();
+			showStatus.mockRestore();
+			await h.dispose();
+		}
+	});
+
 	it("vetoed /new preserves outgoing widgets, terminal input listeners, and working row", async () => {
 		const oldSeen: string[] = [];
-		const h = await createModeWithExtension(pi => {
-			pi.on("session_start", (_event, ctx) => {
-				ctx.ui.setWidget("keep-me", ["kept-line"]);
-				ctx.ui.onTerminalInput(data => {
-					oldSeen.push(data);
-					return undefined;
+		const h = await createModeWithExtension(
+			pi => {
+				pi.on("session_start", (_event, ctx) => {
+					ctx.ui.setWidget("keep-me", ["kept-line"]);
+					ctx.ui.onTerminalInput(data => {
+						oldSeen.push(data);
+						return undefined;
+					});
 				});
-			});
-			pi.on("session_before_switch", () => ({ cancel: true }));
-		});
+				pi.on("session_before_switch", () => ({ cancel: true }));
+			},
+			createMockModel({ provider: "openai", id: "gpt-test" }),
+		);
 		try {
 			h.mode.showWorking("turn", { label: "Working…", startedAt: Date.now() });
 
-			await h.mode.handleClearCommand();
+			let createdSessionId: string | undefined;
+			await h.mode.handleNewCommand(sessionId => {
+				createdSessionId = sessionId;
+			});
 
+			expect(createdSessionId).toBeUndefined();
 			expect(h.mode.hud.widgets.above().map(entry => entry.key)).toEqual(["keep-me"]);
 			expect(h.mode.working).toBe("turn");
 			h.term.type("z");

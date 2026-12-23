@@ -1,0 +1,30 @@
+[Unit]
+Description=OMP Remote authenticated relay
+After=network-online.target omp-remote-acme.service
+Wants=network-online.target
+Requires=omp-remote-acme.service
+
+[Service]
+Type=simple
+User=omp-remote
+Group=omp-remote
+StateDirectory=omp-remote
+RuntimeDirectory=omp-remote
+RuntimeDirectoryMode=0750
+ExecStartPre=+/usr/lib/omp-remote/install-certificate
+ExecStart=/usr/bin/omp-remote-server serve --config /etc/omp-remote/server.toml
+ExecReload=+/usr/lib/omp-remote/install-certificate
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2s
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/omp-remote /run/omp-remote
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

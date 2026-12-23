@@ -59,6 +59,7 @@ import {
 } from "./tool-context";
 import type {
 	AgentBeforeModelCall,
+	AgentBeforeModelDispatch,
 	AgentContext,
 	AgentEvent,
 	AgentLoopConfig,
@@ -533,6 +534,7 @@ export class Agent {
 	#telemetry?: AgentLoopConfig["telemetry"];
 	#beforeQueuedMessageDequeueHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
 	#beforeModelCallHooks = new Set<(signal: AbortSignal | undefined, context: AgentContext) => Promise<void> | void>();
+	#beforeModelDispatchHooks = new Set<AgentBeforeModelDispatch>();
 
 	/**
 	 * Tool calls a dispatched request carried without a result; each encoder
@@ -1241,6 +1243,23 @@ export class Agent {
 		return () => this.#beforeModelCallHooks.delete(registration);
 	}
 
+	/** Register an independently removable synchronous guard at the last boundary before model dispatch. */
+	addBeforeModelDispatchHook(hook: AgentBeforeModelDispatch): () => void {
+		this.#beforeModelDispatchHooks.add(hook);
+		return () => this.#beforeModelDispatchHooks.delete(hook);
+	}
+
+	#runBeforeModelDispatchHooks(
+		context: AgentContext,
+		pendingMessages: readonly AgentMessage[],
+	): readonly AgentMessage[] | undefined {
+		const dropped = new Set<AgentMessage>();
+		for (const hook of this.#beforeModelDispatchHooks) {
+			for (const message of hook(context, pendingMessages) ?? []) dropped.add(message);
+		}
+		return dropped.size > 0 ? [...dropped] : undefined;
+	}
+
 	async #runBeforeModelCallHooks(signal: AbortSignal | undefined, context: AgentContext): Promise<void> {
 		for (const hook of this.#beforeModelCallHooks) await hook(signal, context);
 	}
@@ -1649,6 +1668,65 @@ export class Agent {
 			this.#cancelQueuedMessagePreparation("followUp");
 		}
 		this.#emitQueueChanged();
+	}
+
+	/**
+	 * Remove exact queued messages, including input already dequeued but not yet
+	 * recorded for a model request. Returns preparation-only context attached to
+	 * a removed delivery so the host can keep it out of that request too.
+	 */
+	dropQueuedMessages(messages: Iterable<AgentMessage>): AgentMessage[] {
+		const dropped = new Set(messages);
+		if (dropped.size === 0) return [];
+		const removed = new Set(dropped);
+		let changed = false;
+		for (const queue of ["steering", "followUp"] as const) {
+			const claim = this.#queuedMessageClaims[queue];
+			if (claim?.messages.some(message => dropped.has(message))) {
+				this.#cancelQueuedMessagePreparation(queue, true);
+				changed = true;
+			}
+		}
+		const withoutDropped = (queue: readonly AgentMessage[]): AgentMessage[] => {
+			const kept = queue.filter(message => !dropped.has(message));
+			if (kept.length !== queue.length) changed = true;
+			return kept;
+		};
+		this.#steeringQueue = withoutDropped(this.#steeringQueue);
+		this.#followUpQueue = withoutDropped(this.#followUpQueue);
+		for (const delivery of this.#queuedMessageDeliveries) {
+			const undelivered = delivery.messages.slice(delivery.next);
+			if (!undelivered.some(message => dropped.has(message))) continue;
+			for (const additional of delivery.additional) removed.add(additional);
+			delivery.additional = [];
+			const delivered = delivery.messages.slice(0, delivery.next);
+			const kept = undelivered.filter(message => !dropped.has(message));
+			delivery.messages = [...delivered, ...kept];
+			delivery.next = delivered.length;
+			if (kept.length === 0) this.#queuedMessageDeliveries.delete(delivery);
+			changed = true;
+		}
+		const liveSteered: LiveSteeredEntry[] = [];
+		for (const entry of this.#liveSteered) {
+			if (dropped.has(entry.message)) {
+				for (const additional of entry.additional ?? []) removed.add(additional);
+				changed = true;
+				continue;
+			}
+			if (entry.additional?.some(message => dropped.has(message))) {
+				for (const additional of entry.additional) removed.add(additional);
+				entry.additional = undefined;
+				changed = true;
+			}
+			liveSteered.push(entry);
+		}
+		this.#liveSteered = liveSteered;
+		this.queuedMessageGate?.release([...dropped]);
+		if (changed) {
+			this.#notifySteeringWaiters();
+			this.#emitQueueChanged();
+		}
+		return [...removed];
 	}
 
 	/**
@@ -2336,6 +2414,7 @@ export class Agent {
 				context.standbyTools = this.#standbyTools;
 				requestWire = { wire: this.#wireToolsFor(syncModel) };
 			},
+			beforeModelDispatch: (context, pendingMessages) => this.#runBeforeModelDispatchHooks(context, pendingMessages),
 			beforeModelCall:
 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
 					? async (context, signal) => {

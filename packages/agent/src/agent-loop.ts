@@ -183,6 +183,13 @@ export class AgentLoopError extends Error {
 	}
 }
 
+class ModelInputCancelledError extends Error {
+	constructor(readonly messages: readonly AgentMessage[]) {
+		super("Queued model input was cancelled before dispatch.");
+		this.name = "ModelInputCancelledError";
+	}
+}
+
 /**
  * Whether a hard `toolChoice` for a turn conflicts with a pending soft tool
  * requirement — i.e. forbids tools (`"none"`) or forces a *different* specific
@@ -1614,7 +1621,6 @@ async function runLoopBody(
 
 					preparedProviderCall = await prepareProviderCall(currentContext, config, signal, prep.laps);
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
-					preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
 					gateResult = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
 					prep.laps.lap("beforeModelCallMs");
 				} catch (error) {
@@ -1680,7 +1686,6 @@ async function runLoopBody(
 				let message: AssistantMessage;
 				let inputsEmitted = false;
 				try {
-					if (agentPauseGate.paused) await waitForProcessPause(config, signal);
 					message = await streamAssistantResponse(
 						currentContext,
 						config,
@@ -1696,6 +1701,7 @@ async function runLoopBody(
 							? softRequirementState.forcedToolChoice
 							: undefined,
 						preparedProviderCall,
+						turnMessages,
 						() => {
 							if (config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
 							prep.laps.lap("requestSetupMs");
@@ -1729,6 +1735,18 @@ async function runLoopBody(
 					harmonyRetryAttempt = 0;
 					harmonyTruncateResumeCount = 0;
 				} catch (err) {
+					if (err instanceof ModelInputCancelledError) {
+						const dropped = new Set(err.messages);
+						const keep = turnMessages.filter(message => !dropped.has(message));
+						for (const list of [currentContext.messages, newMessages, turnMessages]) {
+							for (let index = list.length - 1; index >= 0; index--) {
+								if (dropped.has(list[index]!)) list.splice(index, 1);
+							}
+						}
+						prep.end("stopped", turnMessages.length + dropped.size);
+						messagesToEmit = keep;
+						continue;
+					}
 					if (!inputsEmitted) {
 						if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 						prep.end("failed", turnMessages.length);
@@ -2349,6 +2367,7 @@ async function streamAssistantResponse(
 	hostToolChoice?: ToolChoice,
 	forcedToolChoice?: ToolChoice,
 	prepared?: PreparedProviderCall,
+	pendingMessages: readonly AgentMessage[] = [],
 	onProviderStart?: () => void,
 	canDispatchFinalToolCalls?: (message: AssistantMessage) => boolean,
 ): Promise<AssistantMessage> {
@@ -2506,6 +2525,10 @@ async function streamAssistantResponse(
 			if (model.api === "cursor-agent" && !config.cursorExecHandlers && config.loadCursorExecHandlers) {
 				config.cursorExecHandlers = await config.loadCursorExecHandlers();
 			}
+			if (agentPauseGate.paused) await waitForProcessPause(config, signal);
+			const cancelledMessages = config.beforeModelDispatch?.(context, pendingMessages);
+			if (cancelledMessages?.length) throw new ModelInputCancelledError(cancelledMessages);
+			providerCall.liveSteering = openLiveSteering(config, signal, providerCall);
 			onProviderStart?.();
 			config.onModelCallDispatch?.(llmContext);
 			let response = await streamFunction(model, llmContext, {
