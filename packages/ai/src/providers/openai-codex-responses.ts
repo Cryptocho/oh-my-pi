@@ -250,6 +250,8 @@ export interface OpenAICodexCompactionBody extends CodexLiteShapedBody {
 /** Transport controls for a provider-native Codex V2 compaction stream. */
 export interface OpenAICodexCompactionStreamOptions extends OpenAICodexResponsesOptions {
 	apiKey: string;
+	/** Observe wire events immediately, before websocket replay buffering or SSE delivery. */
+	onCompactionEvent?: (event: Record<string, unknown>) => void;
 	/** Open a dedicated disposable WebSocket so background compaction never collides with live turns. */
 	isolateCompactionTransport?: boolean;
 }
@@ -1698,7 +1700,10 @@ async function* streamCodexCompactionEvents(
 			// must replace, not extend, any partial compaction output.
 			const bufferedEvents: Array<Record<string, unknown>> = [];
 			try {
-				for await (const event of initial.eventStream) bufferedEvents.push(event);
+				for await (const event of initial.eventStream) {
+					reportCodexCompactionEvent(options.onCompactionEvent, event);
+					bufferedEvents.push(event);
+				}
 			} catch (error) {
 				if (options.signal?.aborted || !(error instanceof CodexWebSocketTransportError)) {
 					throw error;
@@ -1707,7 +1712,7 @@ async function* streamCodexCompactionEvents(
 				if (state && !(error instanceof CodexWebSocketBusyError)) recordCodexWebSocketFailure(state, true);
 				const fallback = await openCodexSseTransport(model, requestContext, requestSetup, options, state);
 				if (state) state.lastTransport = fallback.transport;
-				yield* drainCodexCompactionEvents(fallback.eventStream, requestContext);
+				yield* drainCodexCompactionEvents(fallback.eventStream, requestContext, options.onCompactionEvent);
 				completed = true;
 				return;
 			}
@@ -1723,7 +1728,7 @@ async function* streamCodexCompactionEvents(
 			) {
 				const replay = await openCodexSseTransport(model, requestContext, requestSetup, options, websocketState);
 				if (websocketState) websocketState.lastTransport = replay.transport;
-				yield* drainCodexCompactionEvents(replay.eventStream, requestContext);
+				yield* drainCodexCompactionEvents(replay.eventStream, requestContext, options.onCompactionEvent);
 				completed = true;
 				return;
 			}
@@ -1734,7 +1739,7 @@ async function* streamCodexCompactionEvents(
 				yield event;
 			}
 		} else {
-			yield* drainCodexCompactionEvents(initial.eventStream, requestContext);
+			yield* drainCodexCompactionEvents(initial.eventStream, requestContext, options.onCompactionEvent);
 		}
 		completed = true;
 	} finally {
@@ -1766,10 +1771,23 @@ function applyCodexCompactionResponseMetadata(
 async function* drainCodexCompactionEvents(
 	events: AsyncGenerator<Record<string, unknown>>,
 	requestContext: CodexRequestContext,
+	observer?: (event: Record<string, unknown>) => void,
 ): AsyncGenerator<Record<string, unknown>> {
 	for await (const event of events) {
 		applyCodexCompactionResponseMetadata(requestContext, event);
+		reportCodexCompactionEvent(observer, event);
 		yield event;
+	}
+}
+
+function reportCodexCompactionEvent(
+	observer: ((event: Record<string, unknown>) => void) | undefined,
+	event: Record<string, unknown>,
+): void {
+	try {
+		observer?.(event);
+	} catch {
+		// Progress reporting must not change request or replay behavior.
 	}
 }
 async function openCodexWebSocketTransport(

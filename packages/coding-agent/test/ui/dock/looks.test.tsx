@@ -481,8 +481,14 @@ describe("status row", () => {
 			interruptKey: "escape",
 		};
 
+		const realistic = paint(() => <WorkingRow spec={spec} />, 120).rows[1]!;
+		expect(realistic).toBe(
+			" ⣾ Server Compaction · F6 local · 01:37 / 05:00 · Attempt 1/3 · Waiting for response · ⎋ cancels all",
+		);
+		expect(visibleWidth(realistic)).toBeLessThanOrEqual(120);
+
 		const wide = paint(() => <WorkingRow spec={spec} />, 80).rows[1]!;
-		expect(wide).toBe(" ⣾ Server Compaction · F6 local · 01:37/05:00 · 1/3 · Waiting · ⎋ cancels all");
+		expect(wide).toBe(" ⣾ Server Compaction · F6 local · 01:37 / 05:00 · Attempt 1/3 · Waiting for res…");
 		expect(visibleWidth(wide)).toBeLessThanOrEqual(80);
 
 		const narrow = paint(() => <WorkingRow spec={spec} />, 52).rows[1]!;

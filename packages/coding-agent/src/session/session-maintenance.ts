@@ -59,6 +59,7 @@ import {
 import type { ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
 import type {
 	AssistantMessage,
+	ApiKey,
 	CodexCompactionContext,
 	Context,
 	Message,
@@ -2125,6 +2126,8 @@ export class SessionMaintenance {
 							codexCompaction,
 						},
 						compactionCandidates,
+						undefined,
+						() => this.#prepareLocalCompactionFallback(pathEntries, activeModel, effectiveSettings),
 					);
 					summary = result.summary;
 					shortSummary = result.shortSummary;
@@ -3180,6 +3183,7 @@ export class SessionMaintenance {
 				},
 				candidates,
 				onAttempt,
+				() => this.#prepareLocalCompactionFallback(branch, model, effectiveSettings),
 			);
 			armed = {
 				result: {
@@ -4806,6 +4810,69 @@ export class SessionMaintenance {
 			this.#host.convertToLlmForSideRequest(messages, candidate, { withImageDescriptions: !!describeFor });
 	}
 
+	#prepareLocalCompactionFallback(
+		entries: SessionEntry[],
+		model: Model,
+		settings: EngineCompactionSettings,
+	): CompactionPreparation | undefined {
+		const preparation = prepareCompaction(entries, { ...settings, remoteEnabled: false }, model, this.#tokenizer);
+		return preparation ? this.#host.obfuscatePreparationForProvider(preparation) : undefined;
+	}
+
+	async #compactWithServerProgress(
+		preparation: CompactionPreparation,
+		model: Model,
+		apiKey: ApiKey,
+		customInstructions: string | undefined,
+		signal: AbortSignal,
+		options: SummaryOptions,
+		prepareLocalFallback?: () => CompactionPreparation | undefined,
+	): Promise<CompactionResult> {
+		const serverController = new AbortController();
+		this.#serverCompactionAbortController = serverController;
+		const onProgress = (progress: RemoteCompactionProgress): void => {
+			if (
+				(progress.phase === "complete" ||
+					(progress.phase === "fallback" &&
+						(progress.method === "local summary" ||
+							progress.method === "remote summary endpoint" ||
+							progress.method === "configured method"))) &&
+				this.#serverCompactionAbortController === serverController
+			) {
+				this.#serverCompactionAbortController = undefined;
+			}
+			try {
+				options.onRemoteCompactionProgress?.(progress);
+			} catch {
+				// Diagnostic UI must not change compaction behavior.
+			}
+			try {
+				this.#host.onServerCompactionProgress?.(progress);
+			} catch {
+				// Diagnostic UI must not change compaction behavior.
+			}
+		};
+		try {
+			return await compact(
+				this.#host.obfuscatePreparationForProvider(preparation),
+				model,
+				apiKey,
+				this.#host.obfuscateTextForProvider(customInstructions),
+				signal,
+				{
+					...options,
+					serverCompactionSignal: serverController.signal,
+					prepareLocalFallback,
+					onRemoteCompactionProgress: onProgress,
+				},
+			);
+		} finally {
+			if (this.#serverCompactionAbortController === serverController) {
+				this.#serverCompactionAbortController = undefined;
+			}
+		}
+	}
+
 	async #compactWithFallbackModel(
 		method: CompactionMethod,
 		preparation: CompactionPreparation,
@@ -4815,6 +4882,7 @@ export class SessionMaintenance {
 		precomputedCandidates?: Model[],
 		/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
 		onAttempt?: (message: AssistantMessage) => void,
+		prepareLocalFallback?: () => CompactionPreparation | undefined,
 	): Promise<CompactionResult> {
 		const candidates =
 			precomputedCandidates ?? this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable());
@@ -4836,66 +4904,38 @@ export class SessionMaintenance {
 
 			try {
 				const convertToLlm = await this.#summaryConvertToLlm(preparation, candidate, signal);
-				const serverController = new AbortController();
-				this.#serverCompactionAbortController = serverController;
-				const onProgress = (progress: RemoteCompactionProgress): void => {
-					if (
-						(progress.phase === "complete" ||
-							(progress.phase === "fallback" && progress.method === "local summary")) &&
-						this.#serverCompactionAbortController === serverController
-					) {
-						this.#serverCompactionAbortController = undefined;
-					}
-					try {
-						options?.onRemoteCompactionProgress?.(progress);
-					} catch {
-						// Diagnostic UI must not change compaction behavior.
-					}
-					try {
-						this.#host.onServerCompactionProgress?.(progress);
-					} catch {
-						// Diagnostic UI must not change compaction behavior.
-					}
-				};
-				try {
-					return await compact(
-						this.#host.obfuscatePreparationForProvider(preparation),
-						candidate,
-						this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
-						this.#host.obfuscateTextForProvider(customInstructions),
-						signal,
-						{
-							...options,
-							...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
-							serverCompactionSignal: serverController.signal,
-							onRemoteCompactionProgress: onProgress,
-							onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
-								? (payload, model, signal) =>
-										this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
-								: undefined,
-							// Route every summarization HTTP request through the
-							// session's side-stream transport so the provider
-							// concurrency cap (e.g. providers.ollama-cloud.maxConcurrency)
-							// brackets compaction the same way it brackets the live
-							// agent turn — without this, multiple ollama-cloud
-							// subagents auto/manually compacting issued uncapped
-							// summary requests in parallel (chatgpt-codex review on
-							// #3751).
-							completeImpl: async (requestModel, requestContext, requestOptions) => {
-								const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
-								const message = await stream.result();
-								// One call per provider attempt, so a retried or failed one is billed too.
-								journal?.(message);
-								return message;
-							},
-							onRemoteUsage: journal,
+				return await this.#compactWithServerProgress(
+					preparation,
+					candidate,
+					this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
+					customInstructions,
+					signal,
+					{
+						...options,
+						...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
+						onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
+							? (payload, model, signal) =>
+									this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
+							: undefined,
+						// Route every summarization HTTP request through the
+						// session's side-stream transport so the provider
+						// concurrency cap (e.g. providers.ollama-cloud.maxConcurrency)
+						// brackets compaction the same way it brackets the live
+						// agent turn — without this, multiple ollama-cloud
+						// subagents auto/manually compacting issued uncapped
+						// summary requests in parallel (chatgpt-codex review on
+						// #3751).
+						completeImpl: async (requestModel, requestContext, requestOptions) => {
+							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
+							const message = await stream.result();
+							// One call per provider attempt, so a retried or failed one is billed too.
+							journal?.(message);
+							return message;
 						},
-					);
-				} finally {
-					if (this.#serverCompactionAbortController === serverController) {
-						this.#serverCompactionAbortController = undefined;
-					}
-				}
+						onRemoteUsage: journal,
+					},
+					prepareLocalFallback,
+				);
 			} catch (error) {
 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
 				if (AIError.is(id, AIError.Flag.AuthFailed)) continue;
@@ -7480,8 +7520,8 @@ export class SessionMaintenance {
 								: false;
 						try {
 							const convertToLlm = await this.#summaryConvertToLlm(preparation, candidate, autoCompactionSignal);
-							compactResult = await compact(
-								this.#host.obfuscatePreparationForProvider(preparation),
+							compactResult = await this.#compactWithServerProgress(
+								preparation,
 								candidate,
 								this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
 								undefined,
@@ -7514,6 +7554,12 @@ export class SessionMaintenance {
 									},
 									onRemoteUsage: journal,
 								},
+								() =>
+									this.#prepareLocalCompactionFallback(
+										pathEntriesForCompaction,
+										liveModel ?? candidate,
+										effectiveSettings,
+									),
 							);
 							break;
 						} catch (error) {

@@ -808,7 +808,9 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 		publisher.session.abortCompaction(reason);
 		publisher.schedule();
 	},
-	abortServerCompaction: publisher => publisher.session.abortServerCompaction(),
+	abortServerCompaction: publisher => {
+		publisher.session.abortServerCompaction();
+	},
 	setModelTemporary: async (publisher, model, thinkingLevel, options) =>
 		settle(
 			publisher,

@@ -49,6 +49,15 @@ describe("InputController escape behavior", () => {
 		expect(t.session.abortCompaction).toHaveBeenCalledTimes(1);
 	});
 
+	it("leaves F6 unhandled when no server compaction is active", () => {
+		const abortServerCompaction = vi.fn(() => false);
+		const t = setup({ session: { abortServerCompaction, isCompacting: true }, ctx: { working: "maintenance" } });
+
+		expect(t.press("f6")).toBe("unhandled");
+		expect(abortServerCompaction).toHaveBeenCalledTimes(1);
+		expect(t.session.abortCompaction).not.toHaveBeenCalled();
+	});
+
 	it("prefers canceling a pending optimistic submission before aborting the session", async () => {
 		const t = setup({ ctx: { working: "turn" } });
 		t.fn.cancelPendingSubmission.mockReturnValue(true);

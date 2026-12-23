@@ -4,6 +4,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import {
 	type CompactionPreparation,
+	type RemoteCompactionProgress,
 	compact,
 	DEFAULT_COMPACTION_SETTINGS,
 	findAnthropicCompactionCut,
@@ -246,6 +247,52 @@ describe("shouldUseAnthropicNativeCompaction", () => {
 });
 
 describe("compact() Anthropic native lane", () => {
+	test("stopping native server compaction resumes a local summary with remote methods disabled", async () => {
+		const model = makeModel();
+		const serverStop = new AbortController();
+		const localPreparation = makePreparation();
+		localPreparation.settings = { ...localPreparation.settings, remoteEnabled: false };
+		const initialPreparation = makePreparation({
+			settings: {
+				...DEFAULT_COMPACTION_SETTINGS,
+				remoteEnabled: true,
+				remoteEndpoint: "https://summary.invalid/v1",
+			},
+		});
+		const progress: RemoteCompactionProgress[] = [];
+		let calls = 0;
+		const completeImpl: SummaryOptions["completeImpl"] = async <TApi extends ai.Api>(
+			requestModel: Model<TApi>,
+			_context: Context,
+			options: SimpleStreamOptions,
+		) => {
+			calls++;
+			if (calls === 1) {
+				serverStop.abort(new DOMException("stopped", "AbortError"));
+				throw options.signal?.reason ?? new DOMException("stopped", "AbortError");
+			}
+			return assistantMessage(requestModel, {
+				content: [{ type: "text", text: "local after native stop" }],
+				stopReason: "stop",
+			});
+		};
+
+		const result = await compact(initialPreparation, model, "sk-ant-test", undefined, undefined, {
+			completeImpl,
+			serverCompactionSignal: serverStop.signal,
+			prepareLocalFallback: () => localPreparation,
+			onRemoteCompactionProgress: update => progress.push(update),
+		});
+
+		expect(result.summary).toContain("local after native stop");
+		expect(calls).toBeGreaterThanOrEqual(2);
+		expect(progress).toContainEqual({
+			phase: "fallback",
+			method: "local summary",
+			reason: "Server compaction stopped",
+		});
+	});
+
 	test("compacts a custom-api model through its own api", async () => {
 		const model = makeGatewayModel();
 		const { calls, run } = signedLane(model, { content: NATIVE_SUMMARY, signature: "sig_gateway" });

@@ -808,6 +808,8 @@ export interface SummaryOptions {
 	fetch?: FetchImpl;
 	/** Aborts the in-flight server request but leaves local summary fallback available. */
 	serverCompactionSignal?: AbortSignal;
+	/** Rebuilds preparation against the full branch for an explicit local fallback. */
+	prepareLocalFallback?: () => CompactionPreparation | undefined;
 	/** Live progress for Responses V2 server compaction and its fallback. */
 	onRemoteCompactionProgress?: (progress: RemoteCompactionProgress) => void;
 	/** Inspect or replace a generic remote-compaction payload before it is sent. */
@@ -1946,6 +1948,7 @@ export async function compact(
 		tools: options?.tools,
 		fetch: options?.fetch,
 		serverCompactionSignal: options?.serverCompactionSignal,
+		prepareLocalFallback: options?.prepareLocalFallback,
 		onRemoteCompactionProgress: options?.onRemoteCompactionProgress,
 		onPayload: options?.onPayload,
 		completeImpl: options?.completeImpl,
@@ -2061,6 +2064,7 @@ export async function compact(
 	let usedRemoteCompaction = false;
 	let serverCompactionAborted = false;
 	let serverCompactionFallbackReason: string | undefined;
+	let serverCompactionFallbackAttempted = false;
 	let remoteReplayThroughEntryId: string | undefined;
 	let nativeCompactionFailure: NativeCompactionFailure | undefined;
 	/**
@@ -2084,6 +2088,33 @@ export async function compact(
 		} catch {
 			// Diagnostic UI must not change compaction behavior.
 		}
+	};
+	const continueLocallyAfterServerStop = async (): Promise<CompactionResult | undefined> => {
+		const fallbackPreparation = summaryOptions.prepareLocalFallback?.();
+		if (summaryOptions.prepareLocalFallback && !fallbackPreparation) {
+			throw new Error("Could not rebuild local compaction context after stopping server compaction");
+		}
+		reportRemoteProgress({
+			phase: "fallback",
+			method: "local summary",
+			reason: "Server compaction stopped",
+		});
+		if (!fallbackPreparation) return undefined;
+		return await compact(
+			{
+				...fallbackPreparation,
+				settings: { ...fallbackPreparation.settings, remoteEnabled: false },
+			},
+			model,
+			apiKey,
+			customInstructions,
+			signal,
+			{
+				...summaryOptions,
+				serverCompactionSignal: undefined,
+				prepareLocalFallback: undefined,
+			},
+		);
 	};
 	const sendRemoteCompaction = async (
 		sendWhole: () => Promise<void>,
@@ -2311,11 +2342,6 @@ export async function compact(
 			if (signal?.aborted) throw err;
 			if (summaryOptions.serverCompactionSignal?.aborted) {
 				serverCompactionAborted = true;
-				reportRemoteProgress({
-					phase: "fallback",
-					method: "local summary",
-					reason: "Server compaction stopped",
-				});
 			} else {
 				serverCompactionFallbackReason = err instanceof Error ? err.message : String(err);
 				// The V2 stream retries transient failures itself (`V2_COMPACTION_MAX_RETRIES`).
@@ -2334,13 +2360,6 @@ export async function compact(
 						provider: model.provider,
 					},
 				);
-				if (!shouldUseOpenAiRemoteCompaction(model)) {
-					reportRemoteProgress({
-						phase: "fallback",
-						method: "local summary",
-						reason: err instanceof Error ? err.message : String(err),
-					});
-				}
 			}
 		}
 	}
@@ -2406,6 +2425,7 @@ export async function compact(
 		try {
 			const whole = await buildV1Input(true);
 			if (whole.history.length > 0) {
+				serverCompactionFallbackAttempted = true;
 				reportRemoteProgress({
 					phase: "fallback",
 					method: "v1 server compaction",
@@ -2430,12 +2450,9 @@ export async function compact(
 			if (signal?.aborted) throw err;
 			if (summaryOptions.serverCompactionSignal?.aborted) {
 				serverCompactionAborted = true;
-				reportRemoteProgress({
-					phase: "fallback",
-					method: "local summary",
-					reason: "Server compaction stopped",
-				});
+				nativeCompactionFailure = undefined;
 			} else {
+				serverCompactionFallbackReason = err instanceof Error ? err.message : String(err);
 				// V1 `/responses/compact` is a single fetch with no retry of its own.
 				nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
 					error: err,
@@ -2445,11 +2462,6 @@ export async function compact(
 					error: err instanceof Error ? err.message : String(err),
 					model: model.id,
 					provider: model.provider,
-				});
-				reportRemoteProgress({
-					phase: "fallback",
-					method: "local summary",
-					reason: err instanceof Error ? err.message : String(err),
 				});
 			}
 		}
@@ -2538,11 +2550,26 @@ export async function compact(
 		}
 		await ensureExtraContext();
 		try {
+			const serverSignal = summaryOptions.serverCompactionSignal;
+			const nativeRequestSignal =
+				signal && serverSignal ? AbortSignal.any([signal, serverSignal]) : (serverSignal ?? signal);
+			if (serverCompactionFallbackReason !== undefined || serverCompactionFallbackAttempted) {
+				reportRemoteProgress({
+					phase: "fallback",
+					method: "native server compaction",
+					reason: serverCompactionFallbackReason,
+				});
+			}
 			// The live turn's own system prompt, wire tools and transformed
 			// history when the host can build them: kept thinking remains valid
 			// only when the summarized prefix matches what was sent byte for byte.
 			const context = summaryOptions.buildProviderContext
-				? await summaryOptions.buildProviderContext(summarizedMessages, allMessages.slice(safeCut), signal, model)
+				? await summaryOptions.buildProviderContext(
+						summarizedMessages,
+						allMessages.slice(safeCut),
+						nativeRequestSignal,
+						model,
+					)
 				: {
 						systemPrompt: summaryOptions.remoteSystemPrompt ?? [],
 						messages: (summaryOptions.convertToLlm ?? defaultConvertToLlm)(summarizedMessages),
@@ -2562,7 +2589,7 @@ export async function compact(
 					maxTokens: Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS),
 					reasoning: nativeCompactionEffort(model, summaryOptions),
 				},
-				signal,
+				nativeRequestSignal,
 				{
 					initiatorOverride: summaryOptions.initiatorOverride,
 					metadata: summaryOptions.metadata,
@@ -2582,29 +2609,60 @@ export async function compact(
 			nativeToolChanges = remote.toolChanges;
 			nativeUsedTokens = calculatePromptTokens(remote.usage);
 			usedRemoteCompaction = true;
+			if (serverCompactionFallbackReason !== undefined || serverCompactionFallbackAttempted) {
+				reportRemoteProgress({ phase: "complete" });
+			}
 		} catch (err) {
 			// A user/session abort is a cancellation, not a remote failure —
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
 			if (signal?.aborted) throw err;
-			// The Anthropic Messages provider loop retries pre-response transport
-			// failures itself; other hosts declaring the protocol are not assumed to.
-			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
-				error: err,
-				transportRetried: model.api === "anthropic-messages",
-			});
-			logger.warn("Anthropic server-side compaction failed", {
-				error: err instanceof Error ? err.message : String(err),
-				model: model.id,
-				provider: model.provider,
-			});
+			if (summaryOptions.serverCompactionSignal?.aborted) {
+				serverCompactionAborted = true;
+				nativeCompactionFailure = undefined;
+			} else {
+				// The Anthropic Messages provider loop retries pre-response transport
+				// failures itself; other hosts declaring the protocol are not assumed to.
+				nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
+					error: err,
+					transportRetried: model.api === "anthropic-messages",
+				});
+				logger.warn("Anthropic server-side compaction failed", {
+					error: err instanceof Error ? err.message : String(err),
+					model: model.id,
+					provider: model.provider,
+				});
+			}
 		}
 	}
 
+	if (serverCompactionAborted) {
+		const fallback = await continueLocallyAfterServerStop();
+		if (fallback) return fallback;
+	}
+
 	if (!usedRemoteCompaction && nativeCompactionFailure !== undefined && !summaryOptions.remoteEndpoint) {
+		reportRemoteProgress({
+			phase: "fallback",
+			method: "configured method",
+			reason:
+				serverCompactionFallbackReason ??
+				(nativeCompactionFailure.error instanceof Error
+					? nativeCompactionFailure.error.message
+					: String(nativeCompactionFailure.error)),
+		});
 		throw new NativeCompactionError(nativeCompactionFailure.error, nativeCompactionFailure.transportRetried);
 	}
-	if (!usedRemoteCompaction && nativeSummary === undefined) await ensureExtraContext();
+	if (!usedRemoteCompaction && nativeSummary === undefined) {
+		if (serverCompactionFallbackReason !== undefined || serverCompactionFallbackAttempted) {
+			reportRemoteProgress({
+				phase: "fallback",
+				method: summaryOptions.remoteEndpoint ? "remote summary endpoint" : "local summary",
+				reason: serverCompactionFallbackReason,
+			});
+		}
+		await ensureExtraContext();
+	}
 
 	// Generate summaries (can be parallel if both needed) and merge into one
 	let summary: string;

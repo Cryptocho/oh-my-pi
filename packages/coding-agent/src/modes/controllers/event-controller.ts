@@ -3642,10 +3642,18 @@ export class EventController {
 			label = `V1 Server Compaction${localKey ? ` · ${formatTooltipKey(localKey)} local` : ""}${
 				reason ? ` · ${reason}` : ""
 			}`;
-		} else {
+		} else if (progress.method === "local summary") {
 			label = `Local summary · server compaction ${
 				progress.reason === "Server compaction stopped" ? "stopped" : "failed"
 			}${reason ? ` · ${reason}` : ""}`;
+		} else {
+			const method =
+				progress.method === "native server compaction"
+					? `Native server compaction${localKey ? ` · ${formatTooltipKey(localKey)} local` : ""}`
+					: progress.method === "remote summary endpoint"
+						? "Remote summary endpoint"
+						: "Compaction fallback";
+			label = `${method}${reason ? ` · ${reason}` : ""}`;
 		}
 		const spec: WorkingSpec = { ...current.spec, label, variant: { kind: "compaction" } };
 		this.#compactionWorkingSpecs.set(session, { ...current, spec });

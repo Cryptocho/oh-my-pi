@@ -313,6 +313,22 @@ describe("InputController keybinding setup", () => {
 		expect(press("ctrl+shift+k")).toBe("composer");
 		expect(handler).toHaveBeenCalledTimes(1);
 	});
+	it("routes F6 to an extension shortcut when no server compaction accepted the stop", () => {
+		const handler = vi.fn();
+		const abortServerCompaction = vi.fn(() => false);
+		const extensionRunner = {
+			getShortcuts: () => new Map([["f6", { extensionPath: "ext", handler }]]),
+			isExtensionActive: () => true,
+			createCommandContext: () => ({}),
+			runScoped: (run: () => void) => run(),
+			emitError: vi.fn(),
+		};
+		const { press } = wired({ session: { abortServerCompaction, extensionRunner } });
+
+		expect(press("f6")).toBe("composer");
+		expect(abortServerCompaction).toHaveBeenCalledTimes(1);
+		expect(handler).toHaveBeenCalledTimes(1);
+	});
 	it.each([
 		[
 			"async rejection",

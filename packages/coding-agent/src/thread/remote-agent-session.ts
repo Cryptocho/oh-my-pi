@@ -332,6 +332,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #ruleSource: AgentViewRuleSource;
 	readonly #listeners = new Set<AgentSessionEventListener>();
 	readonly #serverCompactionProgressListeners = new Set<(progress: RemoteCompactionProgress) => void>();
+	#serverCompactionActive = false;
 	readonly #runStateListeners = new Set<(state: SessionRunState) => void>();
 	readonly #speculationStateListeners = new Set<() => void>();
 	#closed: string | undefined;
@@ -860,13 +861,10 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	abortServerCompaction(): boolean {
-		if (this.#closed !== undefined || !this.#host) return false;
-		try {
-			return this.#host.remote.callSync("abortServerCompaction");
-		} catch (error) {
-			if (error instanceof RpcClosedError) return false;
-			throw error;
-		}
+		if (this.#closed !== undefined || !this.#host || !this.#serverCompactionActive) return false;
+		this.#serverCompactionActive = false;
+		this.#notify("abortServerCompaction");
+		return true;
 	}
 
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
@@ -913,6 +911,11 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: dispatch private progress updates to focused-session UI listeners. */
 	applyServerCompactionProgress(progress: RemoteCompactionProgress): void {
 		if (this.#closed !== undefined) return;
+		this.#serverCompactionActive =
+			progress.phase === "attempt" ||
+			progress.phase === "retry" ||
+			(progress.phase === "fallback" &&
+				(progress.method === "v1 server compaction" || progress.method === "native server compaction"));
 		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: a listener may add or remove listeners
 		for (const listener of [...this.#serverCompactionProgressListeners]) {
 			try {

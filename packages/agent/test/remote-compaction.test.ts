@@ -1436,11 +1436,25 @@ describe("requestCompactionV2Streaming", () => {
 		};
 		const progress: RemoteCompactionProgress[] = [];
 		const model = v2Model();
+		const initialPreparation = v2Preparation({
+			settings: {
+				...v2Preparation().settings,
+				remoteEnabled: true,
+				remoteEndpoint: "https://summary-endpoint.invalid/v1",
+			},
+		});
+		const localPreparation = v2Preparation();
+		localPreparation.settings.remoteEnabled = false;
+		let preparedFallback = false;
 
-		const result = await runCompact(v2Preparation(), model, {
+		const result = await runCompact(initialPreparation, model, {
 			fetch,
 			completeImpl: localSummary,
 			serverCompactionSignal: serverCompaction.signal,
+			prepareLocalFallback: () => {
+				preparedFallback = true;
+				return localPreparation;
+			},
 			onRemoteCompactionProgress: update => {
 				progress.push(update);
 				if (update.phase === "retry") {
@@ -1451,12 +1465,71 @@ describe("requestCompactionV2Streaming", () => {
 
 		expect(result.summary).toContain("local after server stop");
 		expect(localSummary).toHaveBeenCalled();
+		expect(preparedFallback).toBe(true);
+		expect(localPreparation.settings.remoteEnabled).toBe(false);
 		expect(requests).toHaveLength(1);
 		expect(new URL(requests[0]!).pathname).toBe("/v1/responses");
 		expect(progress).toContainEqual(expect.objectContaining({ phase: "retry", reason: "HTTP 500" }));
 		expect(progress).toContainEqual(
 			expect.objectContaining({ phase: "fallback", method: "local summary", reason: "Server compaction stopped" }),
 		);
+	});
+
+	test("stopping during the V1 fallback clears the failed V2 state and runs the prepared local fallback", async () => {
+		const serverCompaction = new AbortController();
+		const requests: string[] = [];
+		const fetch: FetchImpl = async (input, init) => {
+			const pathname = new URL(String(input)).pathname;
+			requests.push(pathname);
+			if (pathname.endsWith("/compact")) {
+				const signal = init?.signal;
+				if (signal?.aborted) throw signal.reason;
+				return await new Promise<Response>((_resolve, reject) => {
+					signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+				});
+			}
+			return new Response("unsupported request", { status: 400, statusText: "Bad Request" });
+		};
+		const localSummary = vi.fn(async () =>
+			assistantMsg([{ type: "text", text: "local after V1 stop" }], { stopReason: "stop" }),
+		);
+		const localPreparation = v2Preparation();
+		localPreparation.settings.remoteEnabled = false;
+		let preparedFallback = false;
+		const progress: RemoteCompactionProgress[] = [];
+
+		const result = await runCompact(v2Preparation(), v2Model(), {
+			fetch,
+			completeImpl: localSummary,
+			serverCompactionSignal: serverCompaction.signal,
+			prepareLocalFallback: () => {
+				preparedFallback = true;
+				return localPreparation;
+			},
+			onRemoteCompactionProgress: update => {
+				progress.push(update);
+				if (update.phase === "fallback" && update.method === "v1 server compaction") {
+					serverCompaction.abort(new DOMException("stopped", "AbortError"));
+				}
+			},
+		});
+
+		expect(result.summary).toContain("local after V1 stop");
+		expect(localSummary).toHaveBeenCalled();
+		expect(preparedFallback).toBe(true);
+		expect(requests).toEqual(["/v1/responses", "/v1/responses/compact"]);
+		expect(progress).toContainEqual(
+			expect.objectContaining({
+				phase: "fallback",
+				method: "local summary",
+				reason: "Server compaction stopped",
+			}),
+		);
+		expect(progress.at(-1)).toMatchObject({
+			phase: "fallback",
+			method: "local summary",
+			reason: "Server compaction stopped",
+		});
 	});
 
 	test("reports a V1 server-method fallback after a deterministic V2 failure", async () => {
@@ -1471,6 +1544,27 @@ describe("requestCompactionV2Streaming", () => {
 		expect(progress).toContainEqual(expect.objectContaining({ phase: "fallback", method: "v1 server compaction" }));
 		expect(progress.at(-1)).toEqual({ phase: "complete" });
 		expect(pathnames(requests)).toEqual(["/v1/responses", "/v1/responses/compact"]);
+	});
+
+	test("does not report Local summary when a V2 failure has no server or local summary path", async () => {
+		const { fetch } = recordFetch(() => new Response("V2 unavailable", { status: 400 }));
+		const progress: RemoteCompactionProgress[] = [];
+
+		await expect(
+			runCompact(v2Preparation(), asCodexModel(v2Model()), {
+				fetch,
+				onRemoteCompactionProgress: update => progress.push(update),
+			}),
+		).rejects.toBeInstanceOf(NativeCompactionError);
+
+		expect(progress).toContainEqual(
+			expect.objectContaining({
+				phase: "fallback",
+				method: "configured method",
+				reason: expect.stringContaining("V2 unavailable"),
+			}),
+		);
+		expect(progress).not.toContainEqual(expect.objectContaining({ method: "local summary" }));
 	});
 
 	test("does not select Codex's unsupported V1 compact endpoint by default or without explicit opt-in", () => {
@@ -2245,6 +2339,59 @@ describe("Responses Lite remote compaction", () => {
 				lastTransport: "sse",
 				websocketDisabled: true,
 			});
+		});
+	});
+
+	test("V2 Codex WebSocket reports response.created before its buffered response completes", async () => {
+		const created = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const respond: CodexSocketResponder = emit => {
+			emit({ type: "response.created", response: { id: "response-enc-stalled-websocket" } });
+			created.resolve();
+			void release.promise.then(() => {
+				for (const event of compactionEvents("enc-stalled-websocket")) emit(event);
+			});
+		};
+
+		await withCodexSocketServer(respond, async ({ baseUrl }, providerSessionState) => {
+			const model = makeCodexLiteModel({ preferWebsockets: true, baseUrl });
+			const sessionId = "codex-paused-websocket";
+			const { fetch } = recordFetch();
+			const progress: RemoteCompactionProgress[] = [];
+			const accepted = Promise.withResolvers<void>();
+			let settled = false;
+			const request = requestCompactionV2Streaming(model, "test-key", liteRequest(model, sessionId), undefined, {
+				fetch,
+				preferWebsockets: true,
+				providerSessionState,
+				onProgress: item => {
+					progress.push(item);
+					if (item.phase === "attempt" && item.status === "Response accepted") accepted.resolve();
+				},
+			}).finally(() => {
+				settled = true;
+			});
+
+			try {
+				await created.promise;
+				const timeout = Promise.withResolvers<never>();
+				const timer = setTimeout(() => timeout.reject(new Error("response.created was not reported live")), 1000);
+				try {
+					await Promise.race([accepted.promise, timeout.promise]);
+				} finally {
+					clearTimeout(timer);
+				}
+				expect(settled).toBe(false);
+				expect(progress).toContainEqual(expect.objectContaining({ phase: "attempt", status: "Response accepted" }));
+			} finally {
+				release.resolve();
+			}
+
+			const result = await request;
+			expect(result).toMatchObject({
+				compactionItem: { type: "compaction", encrypted_content: "enc-stalled-websocket" },
+			});
+			expect(progress).toContainEqual(expect.objectContaining({ phase: "attempt", status: "Response complete" }));
 		});
 	});
 

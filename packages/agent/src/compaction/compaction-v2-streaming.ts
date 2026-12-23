@@ -123,7 +123,12 @@ export type RemoteCompactionProgress =
 	  }
 	| {
 			phase: "fallback";
-			method: "v1 server compaction" | "local summary";
+			method:
+				| "v1 server compaction"
+				| "local summary"
+				| "native server compaction"
+				| "remote summary endpoint"
+				| "configured method";
 			reason?: string;
 	  }
 	| { phase: "complete" };
@@ -394,6 +399,10 @@ export async function requestCompactionV2Streaming(
 				callerSignal: signal,
 				timeoutMs,
 				onProgress: reportStatus,
+				onEvent: event => {
+					const status = compactionV2EventStatus(event);
+					if (status) reportStatus(status);
+				},
 			});
 			reportCompactionProgress(options?.onProgress, { phase: "complete" });
 			return result;
@@ -464,6 +473,7 @@ async function attemptCompactionV2Streaming(
 		callerSignal?: AbortSignal;
 		timeoutMs?: number;
 		onProgress?: (status: string) => void;
+		onEvent?: (event: Record<string, unknown>) => void;
 	},
 ): Promise<CompactionV2Response> {
 	// Faithful to Codex: append the compaction trigger as the final input item
@@ -496,8 +506,9 @@ async function attemptCompactionV2Streaming(
 				context: options.codexCompaction,
 				implementation: "responses_compaction_v2",
 			}),
+			onCompactionEvent: event => options.onEvent?.(event),
 		});
-		return collectCompactionV2Events(eventStream, request, options.onProgress);
+		return collectCompactionV2Events(eventStream, request);
 	}
 
 	const headers = buildCompactionV2Headers(model, apiKey, request, options.codexMetadata);
@@ -750,18 +761,10 @@ function handleCompactionV2Event(
 	onProgress?: (status: string) => void,
 ): void {
 	const type = typeof event.type === "string" ? event.type : eventName;
-	if (type === "response.created") {
-		onProgress?.("Response accepted");
-		return;
-	}
-	if (type === "response.in_progress") {
-		onProgress?.("Response in progress");
-		return;
-	}
+	const status = compactionV2EventStatus(event, type);
+	if (status) onProgress?.(status);
+	if (type === "response.created" || type === "response.in_progress") return;
 	if (type === "response.output_item.added") {
-		if (isRecord(event.item) && event.item.type === "compaction") {
-			onProgress?.("Compaction item streaming");
-		}
 		return;
 	}
 	if (type === "response.output_item.done") {
@@ -769,7 +772,6 @@ function handleCompactionV2Event(
 		const item = event.item;
 		if (isRecord(item) && item.type === "compaction") {
 			state.compactionItems.push(item);
-			onProgress?.("Compaction item received");
 		}
 		return;
 	}
@@ -777,7 +779,6 @@ function handleCompactionV2Event(
 	if (type === "response.completed" || type === "response.done") {
 		state.sawCompleted = true;
 		state.usage = parseResponsesCompactionUsage(isRecord(event.response) ? event.response.usage : undefined);
-		onProgress?.("Response complete");
 		return;
 	}
 
@@ -792,6 +793,20 @@ function handleCompactionV2Event(
 		const status = numberField(event, "status");
 		throw status === undefined ? new Error(message) : new AIError.ProviderHttpError(message, status);
 	}
+}
+
+function compactionV2EventStatus(event: Record<string, unknown>, eventType?: string): string | undefined {
+	const type = eventType ?? (typeof event.type === "string" ? event.type : undefined);
+	if (type === "response.created") return "Response accepted";
+	if (type === "response.in_progress") return "Response in progress";
+	if (type === "response.output_item.added" && isRecord(event.item) && event.item.type === "compaction") {
+		return "Compaction item streaming";
+	}
+	if (type === "response.output_item.done" && isRecord(event.item) && event.item.type === "compaction") {
+		return "Compaction item received";
+	}
+	if (type === "response.completed" || type === "response.done") return "Response complete";
+	return undefined;
 }
 
 /** A Responses `usage` object; undefined when it is missing or lacks the token totals. */

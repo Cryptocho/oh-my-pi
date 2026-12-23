@@ -137,28 +137,21 @@ function serverCompactionLabel(
 ): string {
 	const shortcut = shortcutKey ? `${formatTooltipKey(shortcutKey)} local` : "local fallback";
 	if (progress.phase === "attempt") {
-		const status =
-			progress.status === "Waiting for response"
-				? "Waiting"
-				: progress.status === "Response in progress"
-					? "Streaming"
-					: progress.status === "Compaction item streaming"
-						? "Building"
-						: progress.status === "Response accepted"
-							? "Accepted"
-							: progress.status === "Response received" || progress.status === "Compaction item received"
-								? "Received"
-								: progress.status;
-		return `Server Compaction · ${shortcut} · ${clockDuration(now - progress.startedAt)}/${clockDuration(progress.timeoutMs)} · ${progress.attempt}/${progress.maxAttempts} · ${status}`;
+		return `Server Compaction · ${shortcut} · ${clockDuration(now - progress.startedAt)} / ${clockDuration(progress.timeoutMs)} · Attempt ${progress.attempt}/${progress.maxAttempts} · ${progress.status}`;
 	}
 	if (progress.phase === "retry") {
 		const remaining = Math.max(0, progress.delayMs - (now - progress.startedAt));
 		return `Server Compaction · ${shortcut} · retry ${progress.attempt}/${progress.maxAttempts} after ${cleanProgressReason(progress.reason)} · ${formatDuration(remaining)}`;
 	}
 	if (progress.phase === "fallback") {
-		return progress.method === "v1 server compaction"
-			? `V1 Server Compaction · ${shortcut}${progressReason(progress.reason)}`
-			: `Local summary · server compaction ${progress.reason === "Server compaction stopped" ? "stopped" : "failed"}${progressReason(progress.reason)}`;
+		const reason = progressReason(progress.reason);
+		if (progress.method === "v1 server compaction") return `V1 Server Compaction · ${shortcut}${reason}`;
+		if (progress.method === "local summary") {
+			return `Local summary · server compaction ${progress.reason === "Server compaction stopped" ? "stopped" : "failed"}${reason}`;
+		}
+		if (progress.method === "native server compaction") return `Native Server Compaction · ${shortcut}${reason}`;
+		if (progress.method === "remote summary endpoint") return `Remote summary endpoint${reason}`;
+		return `Compaction fallback${reason}`;
 	}
 	return "Server Compaction complete";
 }
