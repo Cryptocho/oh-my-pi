@@ -144,7 +144,10 @@ describe("assistant reply reactions", () => {
 			"happy",
 			"laughing",
 			"excited",
+			"cool",
 			"smirking",
+			"thinking",
+			"curious",
 			"surprised",
 			"embarrassed",
 			"nervous_laugh",
@@ -153,10 +156,14 @@ describe("assistant reply reactions", () => {
 			"pleading",
 			"sad",
 			"frustrated",
+			"loving",
 			"touched",
 			"playful",
+			"shy",
 		]);
 		expect(await judgeAssistantReplyReaction("Question", "Nothing emotional.", resolvedJudge("none"))).toBeNull();
+		expect(await judgeAssistantReplyReaction("Question", "Let me think.", resolvedJudge("thinking"))).toBe("🤔");
+		expect(await judgeAssistantReplyReaction("Question", "I love this!", resolvedJudge("loving"))).toBe("🥰");
 		expect(
 			await judgeAssistantReplyReaction("Question", "The summary is ready.", resolvedJudge("report")),
 		).toBeNull();

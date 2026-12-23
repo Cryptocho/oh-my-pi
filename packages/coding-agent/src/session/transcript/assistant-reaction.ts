@@ -12,7 +12,10 @@ export const ASSISTANT_REPLY_REACTION_CHOICES = {
 	happy: "😊",
 	laughing: "😆",
 	excited: "🤩",
+	cool: "😎",
 	smirking: "😏",
+	thinking: "🤔",
+	curious: "🧐",
 	surprised: "😮",
 	embarrassed: "😳",
 	nervous_laugh: "😅",
@@ -21,8 +24,10 @@ export const ASSISTANT_REPLY_REACTION_CHOICES = {
 	pleading: "🥺",
 	sad: "😭",
 	frustrated: "😤",
+	loving: "🥰",
 	touched: "🥹",
 	playful: "😋",
+	shy: "🤭",
 } as const;
 export const ASSISTANT_REPLY_REACTIONS = Object.values(ASSISTANT_REPLY_REACTION_CHOICES);
 export type AssistantReplyReaction = (typeof ASSISTANT_REPLY_REACTIONS)[number];

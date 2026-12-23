@@ -1,12 +1,15 @@
 {
 	"reaction": {
-		"instructions": "Choose at most one expressive smiley-face emoji for target_text, only when target_text itself clearly expresses an emotion. Never choose a topical emoji, object, symbol, or hand gesture. context is only for understanding target_text, never a reason to react to the person who wrote it or to choose approval, completion, praise, or how that person may feel. Choose none when target_text does not clearly express an emotion.",
+		"instructions": "Choose at most one expressive face emoji for target_text, only when target_text itself clearly expresses an emotion. Never choose a topical emoji or a standalone object, symbol, or gesture. context is only for understanding target_text, never a reason to react to the person who wrote it or to choose approval, completion, praise, or how that person may feel. Choose none when target_text does not clearly express an emotion.",
 		"criteria": {
 			"none": "No clearly expressed emotion fits target_text.",
 			"happy": "😊 — target_text clearly sounds glad or warmly pleased.",
 			"laughing": "😆 — target_text clearly expresses strong amusement or laughter.",
 			"excited": "🤩 — target_text clearly expresses wonder, excitement, or being impressed.",
+			"cool": "😎 — target_text explicitly expresses confident, relaxed coolness.",
 			"smirking": "😏 — target_text clearly sounds playfully sly or smug.",
+			"thinking": "🤔 — target_text clearly signals consideration or uncertainty.",
+			"curious": "🧐 — target_text clearly signals close curiosity or scrutiny.",
 			"surprised": "😮 — target_text clearly expresses surprise.",
 			"embarrassed": "😳 — target_text clearly sounds embarrassed or bashful.",
 			"nervous_laugh": "😅 — target_text clearly expresses awkward or relieved nervous laughter.",
@@ -15,8 +18,10 @@
 			"pleading": "🥺 — target_text clearly sounds pleading or earnestly hopeful.",
 			"sad": "😭 — target_text clearly expresses intense sadness or distress.",
 			"frustrated": "😤 — target_text clearly expresses frustration or determination through frustration.",
+			"loving": "🥰 — target_text clearly expresses affection or adoration.",
 			"touched": "🥹 — target_text clearly expresses being moved or touched.",
-			"playful": "😋 — target_text clearly sounds cheeky or delighted in a playful way."
+			"playful": "😋 — target_text clearly sounds cheeky or delighted in a playful way.",
+			"shy": "🤭 — target_text clearly expresses shy amusement or a held-back reaction."
 		}
 	}
 }
