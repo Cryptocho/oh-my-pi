@@ -1228,12 +1228,6 @@ export interface InteractiveModeContext {
 		rest?: string,
 		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
 	): Promise<boolean>;
-	handleGuidedGoalCommand(
-		rest?: string,
-		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
-	): Promise<boolean>;
-	/** True while `/guided-goal` is interviewing the user and no goal record exists yet. */
-	isGuidedGoalInterviewActive(): boolean;
 	handleLoopCommand(args?: string): Promise<string | undefined>;
 	setLoopPrompt(prompt: string): void;
 	armLoopAutoSubmit(): void;

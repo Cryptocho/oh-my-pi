@@ -1510,22 +1510,13 @@ export const cfgContinueShortcuts = register({
 			"Submitting exactly one of these resumes the agent without sending a message, interrupting a running turn; unselected ones are sent as normal messages",
 		options: [
 			{ value: ".", label: "." },
-			{
-				value: "c",
-				label: "c",
-				description: "Sent as a normal reply while a /guided-goal interview asks questions",
-			},
+			{ value: "c", label: "c" },
 		],
 	},
 });
 
-/**
- * Whether submitting exactly `text` is a configured continue shortcut. While the agent is
- * `answering` questions (a /guided-goal interview) a letter or digit is a plausible reply,
- * so only punctuation shortcuts apply.
- */
-export function isContinueShortcut(settings: Settings, text: string, answering: boolean): boolean {
-	if (answering && /[\p{L}\p{N}]/u.test(text)) return false;
+/** Whether submitting exactly `text` is a configured continue shortcut. */
+export function isContinueShortcut(settings: Settings, text: string): boolean {
 	return cfgContinueShortcuts.get(settings).includes(text);
 }
 

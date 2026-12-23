@@ -9599,8 +9599,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Selects enabled tools, ignoring names absent from the registry. `modeSwitch` marks a mode change
-	 * (goal mode, the `/guided-goal` interview) whose tools the next request must declare: like entering
-	 * plan mode it is a forced event, so the head folds even while the prompt cache is warm.
+	 * whose tools the next request must declare: like entering goal or plan mode it is a forced event,
+	 * so the head folds even while the prompt cache is warm.
 	 */
 	setActiveToolsByName(toolNames: string[], options?: { modeSwitch?: boolean }): Promise<void> {
 		if (options?.modeSwitch) this.#forceHeadEvent();

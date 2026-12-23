@@ -92,12 +92,9 @@ describe("goal tool activation while the prompt cache is warm", () => {
 		resetSettingsForTest();
 	});
 
-	it.each([
-		["/guided-goal", () => mode.handleGuidedGoalCommand("ship it")],
-		["/goal", () => mode.handleGoalModeCommand("Ship the release")],
-	])("%s declares the goal tool on every following request", async (_command, run) => {
+	it("/goal declares the goal tool on every following request", async () => {
 		const before = declared.length;
-		await run();
+		await mode.handleGoalModeCommand("Ship the release");
 		await session.waitForIdle();
 		await session.prompt("a");
 

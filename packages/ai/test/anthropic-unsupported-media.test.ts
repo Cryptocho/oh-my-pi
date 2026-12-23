@@ -45,8 +45,8 @@ it.each(["video/mp4", "application/pdf", "image/heic"])(
 );
 
 it.each([
-	["first guided-goal kickoff", () => [kickoff()]],
-	["later guided-goal kickoff", () => [user, answer([{ type: "text", text: "ok" }]), kickoff()]],
+	["first synthetic kickoff", () => [kickoff()]],
+	["later synthetic kickoff", () => [user, answer([{ type: "text", text: "ok" }]), kickoff()]],
 	[
 		"user followed by a reminder",
 		() => [attachment("image/heic"), developer("<system-reminder>todo updated</system-reminder>")],

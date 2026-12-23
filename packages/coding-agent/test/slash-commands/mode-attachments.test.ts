@@ -17,7 +17,6 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 	const handlers = {
 		handlePlanModeCommand: handler(),
 		handleGoalModeCommand: handler(),
-		handleGuidedGoalCommand: handler(),
 	};
 	const editor = draftComposer([{ type: "image", data: "b2xk", mimeType: "image/png" }], ["file:///old.png"]);
 	vi.spyOn(editor, "addToHistory");
@@ -25,7 +24,6 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 	const ctx = {
 		composer: editor,
 		settings: Settings.isolated(),
-		isGuidedGoalInterviewActive: () => false,
 		planModeEnabled: false,
 		goalModeEnabled: false,
 		goalModePaused: false,
@@ -130,7 +128,6 @@ describe("mode command attachments", () => {
 	it.each([
 		["/plan", "handlePlanModeCommand"],
 		["/goal", "handleGoalModeCommand"],
-		["/guided-goal", "handleGuidedGoalCommand"],
 	] as const)("restores a failed %s beside a later draft, remapping its image markers", async (command, handler) => {
 		const h = createHarness({});
 		h[handler].mockImplementationOnce(async () => {

@@ -193,7 +193,6 @@ function composerFor(view: AgentViewSession, focusedAgentId: string) {
 	const ctx = {
 		composer: editor,
 		settings: Settings.isolated(),
-		isGuidedGoalInterviewActive: () => false,
 		session: { isStreaming: false, isCompacting: false, extensionRunner: undefined, queuedMessageCount: 0 },
 		viewSession: view,
 		focusedAgentId,

@@ -264,7 +264,6 @@ export function createInputContext<C extends object = object, S extends object =
 		handleCleanseEscape: vi.fn(() => true),
 		dismissCommandReport: vi.fn(() => false),
 		dismissDeferredCommandOutput: vi.fn(() => false),
-		isGuidedGoalInterviewActive: vi.fn(() => false),
 		focusAsk: () => false,
 		cancelAsk: () => false,
 	};

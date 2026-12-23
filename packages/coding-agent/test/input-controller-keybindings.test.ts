@@ -559,21 +559,6 @@ describe("InputController keybinding setup", () => {
 		});
 		expect(editor.text()).toBe("/compact");
 	});
-
-	it("sends a bare 'c' as a normal reply during a guided-goal interview", async () => {
-		const { ctx, editor, fn, session } = createContext({ session: { isStreaming: true } });
-		fn.isGuidedGoalInterviewActive.mockReturnValue(true);
-		const onInput = vi.fn();
-		ctx.onInputCallback = onInput;
-		new InputController(ctx).setupEditorSubmitHandler();
-		await submitDraft(editor, "c");
-		expect(onInput).not.toHaveBeenCalled();
-		expect(session.prompt).toHaveBeenCalledWith("c", {
-			streamingBehavior: "steer",
-			images: undefined,
-			richText: ["c"],
-		});
-	});
 });
 
 describe("InputController image paste into an image-accepting prompt", () => {

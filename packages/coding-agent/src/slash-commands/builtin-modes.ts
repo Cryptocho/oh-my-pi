@@ -412,14 +412,6 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGoalModeCommand(prompt, input)),
 	},
 	{
-		name: "guided-goal",
-		icon: "compass",
-		description: "Have the agent interview you in chat, then set up goal mode",
-		inlineHint: "[rough objective]",
-		allowArgs: true,
-		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGuidedGoalCommand(prompt, input)),
-	},
-	{
 		name: "loop",
 		icon: "loop",
 		get description() {
@@ -635,7 +627,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				runtime.ctx.showWarning(armed.error);
 				return;
 			}
-			// Same delivery as /guided-goal: the kickoff is a hidden developer message queued behind
+			// The kickoff is a hidden developer message queued behind
 			// any in-flight run; the agent's batched `ask` is the first thing the user sees.
 			const images = runtime.input?.images?.length ? runtime.input.images : undefined;
 			if (session.isStreaming) {

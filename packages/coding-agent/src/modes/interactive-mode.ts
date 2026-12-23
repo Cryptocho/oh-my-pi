@@ -26,7 +26,7 @@ import type { JobWidgetRegistry } from "../job-widgets/types";
 import { type TrackSegment } from "./view-model/chrome/segment-track";
 import { actionKey } from "../ui/keys/hints";
 
-import { flattenRichText, type RichText, type RichTextPart, type TspText } from "@oh-my-pi/pi-wire";
+import { type RichText, type RichTextPart, type TspText } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, obfuscateRichText, richTextToPlainCopy, shiftImageAtoms } from "../atoms";
 import {
 	$env,
@@ -422,7 +422,6 @@ import {
 	cfgExtensionHandlersModeControl,
 	cfgExtensionTranscriptPresenters,
 } from "../extensibility/settings";
-import { renderGuidedGoalInterview } from "../goals/guided-interview";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../goals/settings";
 import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../goals/state";
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
@@ -716,10 +715,6 @@ function parseGoalSubcommand(args: string): {
 
 function formatContextTokenCount(value: number): string {
 	return formatNumber(Math.max(0, Math.round(value))).toLowerCase();
-}
-
-function hasAssistantToolCall(message: AgentMessage): boolean {
-	return message.role === "assistant" && message.content.some(block => block.type === "toolCall");
 }
 
 export function shouldEnterPlanModeOnStartup(
@@ -1411,8 +1406,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	#planModePreviousToolPresentation: PlanToolSnapshot | undefined;
 	/** Goal mode owns the `goal` tool in the live roster; exit strips only that tool. */
 	#goalToolAddedByMode = false;
-	// From `/guided-goal` kickoff until the interview ends; while set, short replies like "c" are answers.
-	#guidedGoalInterviewActive = false;
 	#goalContinuationTimer: NodeJS.Timeout | undefined;
 	/** Submitted continuation turns awaiting their asynchronously delivered `agent_end`. */
 	#pendingGoalContinuationTurns = 0;
@@ -4472,7 +4465,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		if (event.type === "goal_updated") {
-			if (event.state) this.#guidedGoalInterviewActive = false;
 			// Before clearing goalModeEnabled, so #exitGoalMode can still restore the previous tools.
 			if (event.state?.goal?.status === "dropped") {
 				await this.#exitGoalMode({ reason: "dropped", silent: true });
@@ -4485,9 +4477,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		if (event.type !== "agent_end") return;
-		if (this.#guidedGoalInterviewActive && event.messages.some(hasAssistantToolCall)) {
-			this.#guidedGoalInterviewActive = false;
-		}
 		if (this.#pendingGoalContinuationTurns > 0) {
 			this.#pendingGoalContinuationTurns--;
 			const activity = goalContinuationActivity(event.messages);
@@ -4598,7 +4587,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	async #reconcileModeFromSession(options?: { preserveActiveGoal?: boolean }): Promise<void> {
 		// Report only the restored result, not the cleared state in between.
 		using _hold = this.#holdModeChanges();
-		this.#guidedGoalInterviewActive = false;
 		const sessionContext = this.sessionManager.buildSessionContext();
 		// A session recording no model keeps the live (transient plan-role) model: restore the pre-plan one.
 		await this.#clearTransientModeState({ restorePlanModel: Object.keys(sessionContext.models).length === 0 });
@@ -5616,58 +5604,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			objective,
 			subRest || !input ? input : { ...input, richText: undefined },
 		);
-	}
-
-	async handleGuidedGoalCommand(rest?: string, input?: ModePromptInput): Promise<boolean> {
-		try {
-			if (this.#goalCommandBlocked()) return false;
-			if (this.goalModeEnabled) {
-				this.showStatus(GOAL_ALREADY_ACTIVE);
-				return false;
-			}
-			if (this.#getPausedGoalState()) {
-				this.showWarning(GOAL_RESUME_FIRST);
-				return false;
-			}
-
-			// Expose the goal tool so the interview can end with `goal create`; exit drops only the tool this added.
-			// A mode switch: the kickoff request must declare it even while the prompt cache is warm.
-			const enabledTools = this.session.getEnabledToolNames();
-			if (!enabledTools.includes("goal")) {
-				this.#goalToolAddedByMode = true;
-				await this.session.setActiveToolsByName([...enabledTools, "goal"], { modeSwitch: true });
-			}
-			this.#guidedGoalInterviewActive = true;
-
-			// The kickoff is a hidden message queued behind an in-flight run; the interview is a normal conversation.
-			const marker = "\uFFFC";
-			const initialRich = input?.richText?.length ? input.richText : undefined;
-			const initial = rest?.trim();
-			const template = renderGuidedGoalInterview(initialRich ? marker : initial);
-			const at = initialRich ? template.indexOf(marker) : -1;
-			const kickoff = at < 0 ? template : template.slice(0, at) + (initial ?? "") + template.slice(at + 1);
-			const richText =
-				initialRich && at >= 0
-					? flattenRichText([template.slice(0, at), initialRich, template.slice(at + 1)])
-					: undefined;
-			const images = input?.images?.length ? input.images : undefined;
-			const options = { synthetic: true, ...(richText ? { richText } : {}) };
-			if (this.session.isStreaming) {
-				await this.session.followUp(kickoff, images, options);
-			} else {
-				try {
-					await this.session.prompt(kickoff, images ? { ...options, images } : options);
-				} catch (error) {
-					if (!(error instanceof AgentBusyError)) throw error;
-					await this.session.followUp(kickoff, images, options);
-				}
-			}
-			return true;
-		} catch (error) {
-			this.#guidedGoalInterviewActive = false;
-			this.showError(errorMessage(error));
-			return false;
-		}
 	}
 
 	async #dispatchGoalSubcommand(sub: GoalSubcommand, rest: string, input?: ModePromptInput): Promise<boolean> {
@@ -8035,10 +7971,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	canCopyBtw(): boolean {
 		return this.#btwController.canCopy();
-	}
-
-	isGuidedGoalInterviewActive(): boolean {
-		return this.#guidedGoalInterviewActive && !this.goalModeEnabled && !this.goalModePaused;
 	}
 
 	handleBtwCopyKey(): Promise<boolean> {
