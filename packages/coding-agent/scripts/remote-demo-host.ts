@@ -140,6 +140,7 @@ export function createDemoHost(screenshot: ImageContent) {
 			getSessionId: () => sessionId,
 			getCwd: () => "remote-demo",
 			getHeader: () => ({ title: "测试回声" }),
+			getEntry: () => undefined,
 			getBranch: () =>
 				messages.map(message => {
 					let id = messageIds.get(message);
@@ -149,6 +150,7 @@ export function createDemoHost(screenshot: ImageContent) {
 					}
 					return { type: "message", message, id };
 				}),
+			getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
 		},
 		tokenRate: { rate: () => null },
 		isStreaming: false,

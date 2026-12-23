@@ -36,9 +36,13 @@ const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_IMAGE_CHUNK_BYTES: usize = 128 * 1024;
 const MAX_IMAGE_CHUNK_BASE64_BYTES: usize = MAX_IMAGE_CHUNK_BYTES.div_ceil(3) * 4;
+const MAX_REPORT_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_BTW_QUESTION_BYTES: usize = 64 * 1024;
+const MAX_BTW_IMAGE_REFERENCES: usize = 32;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_CONNECTIONS: usize = 64;
 const MAX_INSTANCES: usize = 256;
+const MAX_PENDING_ROUTES: usize = 4096;
 const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ACTIVATION_ATTEMPTS: u32 = 12;
 const MAX_FAILED_AUTH: u32 = 12;
@@ -57,8 +61,23 @@ pub struct Relay {
 
 #[derive(Default)]
 struct State {
-	connections: HashMap<String, Client>,
-	instances:   HashMap<String, InstanceRecord>,
+	connections:    HashMap<String, Client>,
+	instances:      HashMap<String, InstanceRecord>,
+	pending_routes: HashMap<(String, String), PendingRoute>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouteKind {
+	Session,
+	Report,
+}
+
+#[derive(Clone)]
+struct PendingRoute {
+	instance_id:           String,
+	desktop_connection_id: String,
+	kind:                  RouteKind,
+	report:                Option<String>,
 }
 
 #[derive(Clone)]
@@ -170,6 +189,17 @@ impl Relay {
 		client.outbound.send(message)
 	}
 
+	fn remove_pending_route(&self, connection_id: &str, payload: &Value) {
+		let Some(request_id) = message_id_key(payload) else {
+			return;
+		};
+		if let Ok(mut state) = self.state.lock() {
+			state
+				.pending_routes
+				.remove(&(connection_id.to_owned(), request_id));
+		}
+	}
+
 	fn send_to_device(&self, device_id: &str, message: Value) {
 		let clients = self.state.lock().map_or_else(
 			|_| Vec::new(),
@@ -225,6 +255,9 @@ impl Relay {
 			let Some(removed) = state.connections.remove(connection_id) else {
 				return;
 			};
+			state.pending_routes.retain(|(requester, _), route| {
+				requester != connection_id && route.desktop_connection_id != connection_id
+			});
 			let unsubscribe = if let Some(subscription) = &removed.subscription {
 				state
 					.instances
@@ -296,6 +329,9 @@ impl Relay {
 			let Some(instance) = state.instances.remove(instance_id) else {
 				return;
 			};
+			state
+				.pending_routes
+				.retain(|_, route| route.instance_id != instance_id);
 			for client in state.connections.values_mut() {
 				if client
 					.subscription
@@ -480,6 +516,11 @@ impl Relay {
 		if client.device.kind != DeviceKind::Phone {
 			return Err("phone_required");
 		}
+		if payload_type == "report"
+			&& payload.get("instanceId").and_then(Value::as_str) != Some(instance_id)
+		{
+			return Err("invalid_payload");
+		}
 		let instance = state
 			.instances
 			.get(instance_id)
@@ -488,6 +529,39 @@ impl Relay {
 		if !instance.online {
 			return Err("instance_offline");
 		}
+		let report = if payload_type == "report" {
+			if instance.owner_id != client.device.identity_id {
+				return Err("not_owner");
+			}
+			let computer_id = payload
+				.get("computerId")
+				.and_then(Value::as_str)
+				.ok_or("invalid_payload")?;
+			if !instance.computer.enabled || instance.computer.computer_id != computer_id {
+				return Err("wrong_computer");
+			}
+			Some(
+				payload
+					.get("report")
+					.and_then(Value::as_str)
+					.ok_or("invalid_payload")?
+					.to_owned(),
+			)
+		} else {
+			None
+		};
+		let pending_key = if payload_type == "unsubscribe" {
+			None
+		} else {
+			let key = (connection_id.to_owned(), message_id_key(&payload).ok_or("invalid_payload")?);
+			if state.pending_routes.contains_key(&key) {
+				return Err("duplicate_request");
+			}
+			if state.pending_routes.len() >= MAX_PENDING_ROUTES {
+				return Err("server_busy");
+			}
+			Some(key)
+		};
 		if payload_type == "unsubscribe" {
 			if let Some(registered) = state.connections.get_mut(connection_id)
 				&& registered
@@ -499,7 +573,9 @@ impl Relay {
 			}
 			return Ok((instance.connection_id, actor_value(&client, connection_id)));
 		}
-		if payload_type == "subscribe" {
+		if payload_type == "report" {
+			// Reports do not attach to or subscribe to session state.
+		} else if payload_type == "subscribe" {
 			let session_id = payload
 				.get("sessionId")
 				.and_then(Value::as_str)
@@ -528,6 +604,18 @@ impl Relay {
 				return Err("stale_session");
 			}
 		}
+		if let Some(key) = pending_key {
+			state.pending_routes.insert(key, PendingRoute {
+				instance_id: instance_id.to_owned(),
+				desktop_connection_id: instance.connection_id.clone(),
+				kind: if report.is_some() {
+					RouteKind::Report
+				} else {
+					RouteKind::Session
+				},
+				report,
+			});
+		}
 		Ok((instance.connection_id, actor_value(&client, connection_id)))
 	}
 
@@ -536,7 +624,7 @@ impl Relay {
 		connection_id: &str,
 		to: &str,
 		payload: Value,
-	) -> Result<(String, Value), &'static str> {
+	) -> Result<(String, Value, bool), &'static str> {
 		let mut state = self.state.lock().map_err(|_| "unavailable")?;
 		let source = state
 			.connections
@@ -556,6 +644,69 @@ impl Relay {
 		if !instance.online {
 			return Err("instance_offline");
 		}
+		let payload_type = payload
+			.get("type")
+			.and_then(Value::as_str)
+			.ok_or("invalid_payload")?;
+		let request_key = message_id_key(&payload).map(|id| (to.to_owned(), id));
+		let pending = request_key
+			.as_ref()
+			.and_then(|key| state.pending_routes.get(key))
+			.cloned();
+		if matches!(payload_type, "report" | "error") {
+			let key = request_key.as_ref().ok_or("request_not_found")?;
+			let pending = pending.as_ref().ok_or("request_not_found")?;
+			if pending.instance_id != instance_id || pending.desktop_connection_id != connection_id {
+				return Err("request_not_found");
+			}
+			let recipient = state.connections.get(to).ok_or("target_offline")?;
+			if pending.kind == RouteKind::Report {
+				if recipient.device.kind != DeviceKind::Phone {
+					return Err("phone_required");
+				}
+				if recipient.device.identity_id != instance.owner_id {
+					return Err("not_owner");
+				}
+				if payload.get("sessionId").is_some() {
+					return Err("invalid_payload");
+				}
+				if payload_type == "report"
+					&& (payload.get("instanceId").and_then(Value::as_str) != Some(&pending.instance_id)
+						|| payload.get("report").and_then(Value::as_str) != pending.report.as_deref())
+				{
+					return Err("invalid_payload");
+				}
+				if payload_type == "error"
+					&& (!payload.as_object().is_some_and(|object| {
+						has_only_fields(object, &["type", "id", "code", "message"])
+					}) || !payload
+						.get("code")
+						.and_then(Value::as_str)
+						.is_some_and(valid_identifier)
+						|| !payload
+							.get("message")
+							.and_then(Value::as_str)
+							.is_some_and(|message| valid_text(message, 1024)))
+				{
+					return Err("invalid_payload");
+				}
+				state.pending_routes.remove(key);
+				return Ok((instance_id, payload, true));
+			}
+			if payload_type == "report" {
+				return Err("request_not_found");
+			}
+		}
+		if payload_type == "error" && pending.is_none() {
+			return Err("request_not_found");
+		}
+		if let Some(pending) = pending.as_ref()
+			&& (pending.instance_id != instance_id
+				|| pending.desktop_connection_id != connection_id
+				|| pending.kind == RouteKind::Report)
+		{
+			return Err("request_not_found");
+		}
 		let recipient = state.connections.get(to).ok_or("target_offline")?;
 		if recipient.device.kind != DeviceKind::Phone
 			|| recipient
@@ -574,7 +725,12 @@ impl Relay {
 		{
 			session_id.clone_into(&mut subscription.session_id);
 		}
-		Ok((instance_id, payload))
+		if pending.is_some()
+			&& let Some(key) = request_key
+		{
+			state.pending_routes.remove(&key);
+		}
+		Ok((instance_id, payload, false))
 	}
 
 	fn update_instance_computer(&self, computer_id: &str, computer: &Computer) -> Vec<String> {
@@ -1465,7 +1621,9 @@ fn handle_send(
 		);
 		return Ok(());
 	}
-	if payload_type != "unsubscribe" && payload.get("sessionId").and_then(Value::as_str).is_none() {
+	if !matches!(payload_type.as_str(), "unsubscribe" | "report")
+		&& payload.get("sessionId").and_then(Value::as_str).is_none()
+	{
 		send_error(
 			&relay
 				.get_client(connection_id)
@@ -1519,6 +1677,18 @@ fn handle_send(
 			None,
 			"invalid_payload",
 			"Request ID is required",
+		);
+		return Ok(());
+	}
+	if payload_type == "report" && report_range_is_valid(&payload) == Some(false) {
+		send_error(
+			&relay
+				.get_client(connection_id)
+				.ok_or(("not_authenticated", "Authenticate first"))?
+				.outbound,
+			message_id(&payload).as_ref(),
+			"invalid_range",
+			"Report range is not supported",
 		);
 		return Ok(());
 	}
@@ -1591,8 +1761,22 @@ fn handle_send(
 				return Ok(());
 			},
 		};
-	relay
+	let forwarded = relay
 		.enqueue(&desktop_connection, json!({"v":1,"type":"request","from":actor,"payload":payload}));
+	if !forwarded {
+		relay.remove_pending_route(connection_id, &payload);
+		if payload_type == "report" {
+			let requester = relay
+				.get_client(connection_id)
+				.ok_or(("not_authenticated", "Authenticate first"))?;
+			send_error(
+				&requester.outbound,
+				message_id(&payload).as_ref(),
+				"report_unavailable",
+				"The report source is unavailable",
+			);
+		}
+	}
 	Ok(())
 }
 
@@ -1614,11 +1798,28 @@ fn handle_deliver(
 	{
 		return Err(("invalid_payload", "Response payload is invalid"));
 	}
-	let (instance_id, payload) = relay
+	let (instance_id, payload, report_reply) = relay
 		.deliver(connection_id, target, payload)
 		.map_err(|code| (code, "Response is outside the active route"))?;
-	relay
-		.enqueue(target, json!({"v":1,"type":"delivery","instanceId":instance_id,"payload":payload}));
+	let payload = if report_reply
+		&& payload.get("type").and_then(Value::as_str) == Some("report")
+		&& serde_json::to_vec(&payload).map_or(true, |frame| frame.len() > MAX_REPORT_RESPONSE_BYTES)
+	{
+		json!({
+			"type":"error",
+			"id":payload.get("id"),
+			"code":"report_too_large",
+			"message":"Report response exceeds the relay limit"
+		})
+	} else {
+		payload
+	};
+	if !relay
+		.enqueue(target, json!({"v":1,"type":"delivery","instanceId":instance_id,"payload":payload}))
+		&& report_reply
+	{
+		return Err(("target_offline", "Report requester is unavailable"));
+	}
 	if id.is_some() {
 		relay.enqueue(connection_id, ok_message(id));
 	}
@@ -1740,6 +1941,94 @@ fn validate_action_payload(payload: &Value) -> bool {
 			action.get("askId").and_then(Value::as_str).is_some()
 				&& action.get("answers").is_some_and(Value::is_object)
 		},
+		Some("btw") => match action.get("operation").and_then(Value::as_str) {
+			Some("history") => has_only_fields(action, &["kind", "operation"]),
+			Some("ask") => {
+				has_only_fields(action, &["kind", "operation", "operationId", "question", "images"])
+					&& action
+						.get("operationId")
+						.and_then(Value::as_str)
+						.is_some_and(valid_identifier)
+					&& action
+						.get("question")
+						.and_then(Value::as_str)
+						.is_some_and(|question| question.len() <= MAX_BTW_QUESTION_BYTES)
+					&& validate_btw_image_refs(action)
+			},
+			Some("follow_up") => {
+				has_only_fields(action, &[
+					"kind",
+					"operation",
+					"operationId",
+					"topicId",
+					"question",
+					"images",
+				]) && action
+					.get("operationId")
+					.and_then(Value::as_str)
+					.is_some_and(valid_identifier)
+					&& action
+						.get("topicId")
+						.and_then(Value::as_str)
+						.is_some_and(valid_identifier)
+					&& action
+						.get("question")
+						.and_then(Value::as_str)
+						.is_some_and(|question| question.len() <= MAX_BTW_QUESTION_BYTES)
+					&& validate_btw_image_refs(action)
+			},
+			Some("cancel") => {
+				has_only_fields(action, &["kind", "operation", "operationId", "topicId"])
+					&& action
+						.get("operationId")
+						.and_then(Value::as_str)
+						.is_some_and(valid_identifier)
+					&& action
+						.get("topicId")
+						.and_then(Value::as_str)
+						.is_some_and(valid_identifier)
+			},
+			_ => false,
+		},
+		Some("compact") => {
+			action
+				.get("operationId")
+				.and_then(Value::as_str)
+				.is_some_and(valid_identifier)
+				&& action
+					.get("mode")
+					.is_none_or(|mode| mode.as_str().is_some_and(|mode| mode.len() <= 512))
+				&& action.get("focus").is_none_or(|focus| {
+					focus
+						.as_str()
+						.is_some_and(|focus| focus.len() <= MAX_FRAME_BYTES)
+				})
+		},
+		Some("rewind") => {
+			action
+				.get("operationId")
+				.and_then(Value::as_str)
+				.is_some_and(valid_identifier)
+				&& match action.get("operation").and_then(Value::as_str) {
+					Some("tree") => action
+						.get("before")
+						.is_none_or(|before| before.as_str().is_some_and(valid_identifier)),
+					Some("select") => {
+						action
+							.get("pointId")
+							.and_then(Value::as_str)
+							.is_some_and(valid_identifier)
+							&& action
+								.get("blockId")
+								.is_none_or(|block_id| block_id.as_str().is_some_and(valid_identifier))
+							&& action.get("confirmed") == Some(&Value::Bool(true))
+							&& action
+								.get("summarize")
+								.is_none_or(|summarize| summarize.is_boolean())
+					},
+					_ => false,
+				}
+		},
 		Some("model") => action
 			.get("model")
 			.and_then(Value::as_str)
@@ -1750,6 +2039,30 @@ fn validate_action_payload(payload: &Value) -> bool {
 			.is_some_and(|effort| effort.len() <= 128),
 		_ => false,
 	}
+}
+
+fn has_only_fields(object: &serde_json::Map<String, Value>, fields: &[&str]) -> bool {
+	object.keys().all(|field| fields.contains(&field.as_str()))
+}
+
+fn validate_btw_image_refs(action: &serde_json::Map<String, Value>) -> bool {
+	let Some(images) = action.get("images") else {
+		return true;
+	};
+	let Some(images) = images.as_array() else {
+		return false;
+	};
+	images.len() <= MAX_BTW_IMAGE_REFERENCES
+		&& images.iter().all(|image| {
+			let Some(image) = image.as_object() else {
+				return false;
+			};
+			image.len() == 1
+				&& image
+					.get("transferId")
+					.and_then(Value::as_str)
+					.is_some_and(valid_identifier)
+		})
 }
 
 fn validate_routed_request(payload: &Value) -> bool {
@@ -1798,6 +2111,7 @@ fn validate_routed_request(payload: &Value) -> bool {
 			.get("transferId")
 			.and_then(Value::as_str)
 			.is_some_and(valid_identifier),
+		Some("report") => validate_report_request(payload),
 		_ => true,
 	}
 }
@@ -1841,12 +2155,82 @@ fn validate_response_payload(payload: &Value) -> bool {
 					.and_then(Value::as_u64)
 					.is_some_and(|offset| offset <= MAX_IMAGE_BYTES)
 		},
+		Some("report") => {
+			payload.as_object().is_some_and(|object| {
+				has_only_fields(object, &["type", "id", "instanceId", "report", "data"])
+			}) && payload
+				.get("id")
+				.and_then(Value::as_str)
+				.is_some_and(|id| Uuid::parse_str(id).is_ok())
+				&& payload
+					.get("instanceId")
+					.and_then(Value::as_str)
+					.is_some_and(valid_identifier)
+				&& payload
+					.get("report")
+					.and_then(Value::as_str)
+					.is_some_and(|report| matches!(report, "usage" | "dashboard"))
+				&& payload.get("data").is_some_and(Value::is_object)
+				&& payload.get("sessionId").is_none()
+		},
 		_ => true,
+	}
+}
+
+fn validate_report_request(payload: &Value) -> bool {
+	let Some(object) = payload.as_object() else {
+		return false;
+	};
+	let Some(id) = payload.get("id").and_then(Value::as_str) else {
+		return false;
+	};
+	has_only_fields(object, &[
+		"type",
+		"id",
+		"computerId",
+		"instanceId",
+		"report",
+		"range",
+		"refresh",
+	]) && Uuid::parse_str(id).is_ok()
+		&& payload
+			.get("computerId")
+			.and_then(Value::as_str)
+			.is_some_and(valid_identifier)
+		&& payload
+			.get("instanceId")
+			.and_then(Value::as_str)
+			.is_some_and(valid_identifier)
+		&& report_range_is_valid(payload) == Some(true)
+		&& report_refresh_is_valid(payload) == Some(true)
+}
+
+fn report_range_is_valid(payload: &Value) -> Option<bool> {
+	match payload.get("report").and_then(Value::as_str)? {
+		"usage" => Some(payload.get("range").is_none()),
+		"dashboard" => Some(payload.get("range").is_none_or(|range| {
+			range.as_str().is_some_and(|range| {
+				matches!(range, "1h" | "24h" | "2d" | "3d" | "7d" | "30d" | "90d" | "all")
+			})
+		})),
+		_ => None,
+	}
+}
+
+fn report_refresh_is_valid(payload: &Value) -> Option<bool> {
+	match payload.get("report").and_then(Value::as_str)? {
+		"usage" => Some(payload.get("refresh").is_none_or(Value::is_boolean)),
+		"dashboard" => Some(payload.get("refresh").is_none()),
+		_ => None,
 	}
 }
 
 fn valid_identifier(value: &str) -> bool {
 	!value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+}
+
+fn valid_text(value: &str, max_bytes: usize) -> bool {
+	value.len() <= max_bytes && !value.chars().any(char::is_control)
 }
 
 fn valid_mime(value: &str) -> bool {
@@ -1891,7 +2275,8 @@ fn cap_history_limit(payload: &mut Value) {
 fn is_request_type(kind: &str) -> bool {
 	matches!(
 		kind,
-		"subscribe"
+		"report"
+			| "subscribe"
 			| "unsubscribe"
 			| "history"
 			| "attachment"
@@ -1914,6 +2299,14 @@ fn message_id(message: &Value) -> Option<Value> {
 			_ => false,
 		})
 		.cloned()
+}
+
+fn message_id_key(message: &Value) -> Option<String> {
+	match message_id(message)? {
+		Value::String(value) => Some(format!("s:{value}")),
+		Value::Number(value) => Some(format!("n:{value}")),
+		_ => None,
+	}
 }
 
 fn instance_value(instance: &InstanceRecord) -> Value {
@@ -2133,6 +2526,354 @@ mod tests {
 		);
 	}
 
+	#[tokio::test]
+	async fn reports_are_owner_only_and_private_without_a_session_subscription() {
+		let root = tempfile::tempdir().expect("temporary store");
+		let store = Arc::new(Store::open(&root.path().join("remote.sqlite3")).expect("open store"));
+		let (code, _) = store
+			.issue_activation_code(1, 60_000)
+			.expect("issue identity code");
+		let (desktop_credential, desktop) = store
+			.activate(&code, "Alice", DeviceKind::Desktop, "Computer")
+			.expect("activate computer");
+		let (phone_credential, phone) = store
+			.activate(&code, "Alice", DeviceKind::Phone, "Phone")
+			.expect("activate phone");
+		let (second_phone_credential, _second_phone) = store
+			.activate(&code, "Alice", DeviceKind::Phone, "Second phone")
+			.expect("activate second phone");
+		let (pairing_code, ..) = store
+			.begin_pairing(&desktop, "Computer")
+			.expect("begin pairing");
+		store
+			.confirm_pairing(&phone, &pairing_code)
+			.expect("confirm pairing");
+		let (other_code, _) = store
+			.issue_activation_code(2, 60_000)
+			.expect("issue another identity code");
+		let (other_phone_credential, _other_phone) = store
+			.activate(&other_code, "Bob", DeviceKind::Phone, "Other phone")
+			.expect("activate other identity");
+		let desktop = store
+			.authenticate(&desktop_credential)
+			.expect("authenticate desktop");
+		let phone = store
+			.authenticate(&phone_credential)
+			.expect("authenticate phone");
+		let second_phone = store
+			.authenticate(&second_phone_credential)
+			.expect("authenticate second phone");
+		let other_phone = store
+			.authenticate(&other_phone_credential)
+			.expect("authenticate other phone");
+		assert_ne!(other_phone.identity_id, desktop.identity_id);
+		let computer_id = desktop
+			.computer
+			.as_ref()
+			.expect("paired computer")
+			.computer_id
+			.clone();
+		let owner_id = desktop.identity_id.clone();
+		let relay = Relay::new(store, None).expect("create relay");
+		let mut desktop_receiver = register_test_connection(&relay, "desktop", desktop);
+		let mut owner_receiver = register_test_connection(&relay, "owner-phone", phone);
+		let mut second_owner_receiver =
+			register_test_connection(&relay, "second-owner-phone", second_phone);
+		let mut other_receiver = register_test_connection(&relay, "other-phone", other_phone);
+		relay
+			.register_instance(
+				"desktop",
+				"instance",
+				json!({"sessionId":"session","project":"project","title":"Title","state":"idle"}),
+			)
+			.expect("register desktop instance");
+
+		let owner_request_id = Uuid::new_v4().to_string();
+		let owner_request = json!({
+			"type":"report",
+			"id":owner_request_id,
+			"computerId":computer_id,
+			"instanceId":"instance",
+			"report":"usage"
+		});
+		handle_send(&relay, "owner-phone", &json!({"instanceId":"instance","payload":owner_request}))
+			.expect("route owner report");
+		let routed = queued_json(&mut desktop_receiver);
+		assert_eq!(routed["type"], "request");
+		assert_eq!(routed["from"]["connectionId"], "owner-phone");
+		assert_eq!(routed["from"]["identityId"], owner_id);
+		assert_eq!(routed["payload"]["type"], "report");
+		assert!(routed["payload"].get("sessionId").is_none());
+		assert!(
+			relay
+				.get_client("owner-phone")
+				.expect("owner connection")
+				.subscription
+				.is_none()
+		);
+		assert_eq!(
+			relay
+				.route_request(
+					"owner-phone",
+					"instance",
+					json!({
+						"type":"action",
+						"id":owner_request_id,
+						"sessionId":"session",
+						"action":{"kind":"send","text":"not forwarded"}
+					})
+				)
+				.expect_err("a concurrent session request cannot reuse a report ID"),
+			"duplicate_request"
+		);
+
+		let second_request_id = Uuid::new_v4().to_string();
+		handle_send(
+			&relay,
+			"second-owner-phone",
+			&json!({
+				"instanceId":"instance",
+				"payload":{
+					"type":"report",
+					"id":second_request_id,
+					"computerId":computer_id,
+					"instanceId":"instance",
+					"report":"dashboard"
+				}
+			}),
+		)
+		.expect("route report from another same-identity phone");
+		queued_json(&mut desktop_receiver);
+
+		let second_response = json!({
+			"type":"report",
+			"id":second_request_id,
+			"instanceId":"instance",
+			"report":"dashboard",
+			"data":{"range":"24h"}
+		});
+		assert_eq!(
+			relay
+				.deliver("desktop", "owner-phone", second_response.clone())
+				.expect_err("response cannot move to a different phone connection"),
+			"request_not_found"
+		);
+		let desktop_delivery_id = json!("desktop-delivery-1");
+		handle_deliver(
+			&relay,
+			"desktop",
+			&json!({"to":"second-owner-phone","payload":second_response}),
+			Some(&desktop_delivery_id),
+		)
+		.expect("unicast to exact requesting connection");
+		let delivered = queued_json(&mut second_owner_receiver);
+		assert_eq!(delivered["type"], "delivery");
+		assert_eq!(delivered["instanceId"], "instance");
+		assert_eq!(delivered["payload"]["id"], second_request_id);
+		assert_eq!(queued_json(&mut desktop_receiver)["type"], "ok");
+		assert!(owner_receiver.try_recv().is_err());
+
+		let owner_response = json!({
+			"type":"report",
+			"id":owner_request_id,
+			"instanceId":"instance",
+			"report":"usage",
+			"data":{"providers":[]}
+		});
+		handle_deliver(
+			&relay,
+			"desktop",
+			&json!({"to":"owner-phone","payload":owner_response}),
+			Some(&desktop_delivery_id),
+		)
+		.expect("unicast without session subscription");
+		assert_eq!(queued_json(&mut owner_receiver)["type"], "delivery");
+		assert_eq!(queued_json(&mut desktop_receiver)["type"], "ok");
+
+		let report_error_id = Uuid::new_v4().to_string();
+		handle_send(
+			&relay,
+			"second-owner-phone",
+			&json!({
+				"instanceId":"instance",
+				"payload":{
+					"type":"report",
+					"id":report_error_id,
+					"computerId":computer_id,
+					"instanceId":"instance",
+					"report":"usage"
+				}
+			}),
+		)
+		.expect("route report that will return an error");
+		queued_json(&mut desktop_receiver);
+		let report_error = json!({
+			"type":"error",
+			"id":report_error_id,
+			"code":"report_unavailable",
+			"message":"Report data is unavailable"
+		});
+		handle_deliver(
+			&relay,
+			"desktop",
+			&json!({"to":"second-owner-phone","payload":report_error.clone()}),
+			Some(&desktop_delivery_id),
+		)
+		.expect("unicast correlated report error");
+		let delivered_error = queued_json(&mut second_owner_receiver);
+		assert_eq!(delivered_error["payload"]["id"], report_error_id);
+		assert_eq!(delivered_error["payload"]["code"], "report_unavailable");
+		assert_eq!(queued_json(&mut desktop_receiver)["type"], "ok");
+		assert_eq!(
+			relay
+				.deliver("desktop", "second-owner-phone", report_error)
+				.expect_err("late duplicate report error is dropped"),
+			"request_not_found"
+		);
+
+		let not_owner_id = Uuid::new_v4().to_string();
+		handle_send(
+			&relay,
+			"other-phone",
+			&json!({
+				"instanceId":"instance",
+				"payload":{
+					"type":"report",
+					"id":not_owner_id,
+					"computerId":computer_id,
+					"instanceId":"instance",
+					"report":"usage"
+				}
+			}),
+		)
+		.expect("reject report from another identity");
+		let error = queued_json(&mut other_receiver);
+		assert_eq!(error["id"], not_owner_id);
+		assert_eq!(error["code"], "not_owner");
+		assert!(desktop_receiver.try_recv().is_err());
+
+		let wrong_computer_id = Uuid::new_v4().to_string();
+		handle_send(
+			&relay,
+			"owner-phone",
+			&json!({
+				"instanceId":"instance",
+				"payload":{
+					"type":"report",
+					"id":wrong_computer_id,
+					"computerId":"wrong-computer",
+					"instanceId":"instance",
+					"report":"usage"
+				}
+			}),
+		)
+		.expect("reject a computer not selected for the instance");
+		let error = queued_json(&mut owner_receiver);
+		assert_eq!(error["id"], wrong_computer_id);
+		assert_eq!(error["code"], "wrong_computer");
+
+		let invalid_range_id = Uuid::new_v4().to_string();
+		handle_send(
+			&relay,
+			"owner-phone",
+			&json!({
+				"instanceId":"instance",
+				"payload":{
+					"type":"report",
+					"id":invalid_range_id,
+					"computerId":computer_id,
+					"instanceId":"instance",
+					"report":"usage",
+					"range":"24h"
+				}
+			}),
+		)
+		.expect("reject a usage range");
+		let error = queued_json(&mut owner_receiver);
+		assert_eq!(error["id"], invalid_range_id);
+		assert_eq!(error["code"], "invalid_range");
+		assert!(desktop_receiver.try_recv().is_err());
+
+		let stale_id = Uuid::new_v4().to_string();
+		handle_send(
+			&relay,
+			"owner-phone",
+			&json!({
+				"instanceId":"instance",
+				"payload":{
+					"type":"report",
+					"id":stale_id,
+					"computerId":computer_id,
+					"instanceId":"instance",
+					"report":"dashboard"
+				}
+			}),
+		)
+		.expect("route report before disconnect");
+		queued_json(&mut desktop_receiver);
+		let reconnected_device = relay
+			.get_client("owner-phone")
+			.expect("active phone")
+			.device;
+		relay.remove_connection("owner-phone");
+		let mut reconnected_receiver =
+			register_test_connection(&relay, "owner-phone-reconnected", reconnected_device);
+		assert_eq!(
+			relay
+				.deliver(
+					"desktop",
+					"owner-phone-reconnected",
+					json!({
+						"type":"report",
+						"id":stale_id,
+						"instanceId":"instance",
+						"report":"dashboard",
+						"data":{}
+					})
+				)
+				.expect_err("old response cannot cross into a new connection"),
+			"request_not_found"
+		);
+		assert!(reconnected_receiver.try_recv().is_err());
+
+		let too_large_id = Uuid::new_v4().to_string();
+		handle_send(
+			&relay,
+			"owner-phone-reconnected",
+			&json!({
+				"instanceId":"instance",
+				"payload":{
+					"type":"report",
+					"id":too_large_id,
+					"computerId":computer_id,
+					"instanceId":"instance",
+					"report":"dashboard"
+				}
+			}),
+		)
+		.expect("route bounded report");
+		queued_json(&mut desktop_receiver);
+		handle_deliver(
+			&relay,
+			"desktop",
+			&json!({
+				"to":"owner-phone-reconnected",
+				"payload":{
+					"type":"report",
+					"id":too_large_id,
+					"instanceId":"instance",
+					"report":"dashboard",
+					"data":{"large":"x".repeat(MAX_REPORT_RESPONSE_BYTES)}
+				}
+			}),
+			Some(&desktop_delivery_id),
+		)
+		.expect("replace oversized report with a private error");
+		let oversized_error = queued_json(&mut reconnected_receiver);
+		assert_eq!(oversized_error["payload"]["code"], "report_too_large");
+		assert_eq!(oversized_error["payload"]["id"], too_large_id);
+	}
+
 	#[test]
 	fn unifiedpush_accepts_only_same_origin_android_topic_endpoints() {
 		let origin = Url::parse("https://ntfy.example").expect("valid origin");
@@ -2198,6 +2939,144 @@ mod tests {
 		assert!(validate_action_payload(&payload));
 		payload["action"]["images"][0]["data"] = Value::String("inline base64".to_owned());
 		assert!(!validate_action_payload(&payload));
+	}
+
+	#[test]
+	fn remote_session_actions_validate_the_v1_wire_fields() {
+		let too_many_btw_images = Value::Array(
+			(0..=MAX_BTW_IMAGE_REFERENCES)
+				.map(|_| json!({"transferId":"upload-1"}))
+				.collect(),
+		);
+		let too_long_btw_question = "x".repeat(MAX_BTW_QUESTION_BYTES + 1);
+		for action in [
+			json!({"kind":"btw","operation":"history"}),
+			json!({"kind":"btw","operation":"ask","operationId":"op-1","question":"?question","images":[{"transferId":"upload-1"}]}),
+			json!({"kind":"btw","operation":"follow_up","operationId":"op-2","question":"follow-up","topicId":"topic-1","images":[{"transferId":"upload-2"}]}),
+			json!({"kind":"btw","operation":"cancel","operationId":"op-3","topicId":"topic-1"}),
+			json!({"kind":"compact","operationId":"op-4"}),
+			json!({"kind":"compact","operationId":"op-5","mode":"default","focus":"focus"}),
+			json!({"kind":"rewind","operation":"tree","operationId":"op-6"}),
+			json!({"kind":"rewind","operation":"tree","operationId":"op-7","before":"point-1"}),
+			json!({"kind":"rewind","operation":"select","operationId":"op-8","blockId":"block-1","pointId":"point-2","confirmed":true,"summarize":false}),
+			json!({"kind":"rewind","operation":"select","operationId":"op-9","pointId":"point-3","confirmed":true,"summarize":true}),
+			json!({"kind":"model","model":"provider/model"}),
+		] {
+			let payload = json!({
+				"type":"action",
+				"id":"request-1",
+				"sessionId":"session-1",
+				"action":action
+			});
+			assert!(validate_routed_request(&payload), "action payload should be accepted: {payload}");
+		}
+
+		for action in [
+			json!({"kind":"btw","operation":"unknown","operationId":"op-1"}),
+			json!({"kind":"btw","operation":"ask","question":"question"}),
+			json!({"kind":"btw","operation":"ask","operationId":"op-2","question":"question","topicId":"topic-1"}),
+			json!({"kind":"btw","operation":"follow_up","operationId":"op-3","question":"question"}),
+			json!({"kind":"btw","operation":"cancel","operationId":"op-2"}),
+			json!({"kind":"btw","operation":"cancel","operationId":"op-2","topicId":"topic-1","images":[{"transferId":"upload-1"}]}),
+			json!({"kind":"btw","operation":"ask","operationId":"op-4","question":"question","images":[{"transferId":"upload-1","data":"inline"}]}),
+			json!({"kind":"btw","operation":"ask","operationId":"op-5","question":too_long_btw_question}),
+			json!({"kind":"btw","operation":"ask","operationId":"op-6","question":"question","images":too_many_btw_images}),
+			json!({"kind":"compact"}),
+			json!({"kind":"compact","operationId":"op-3","mode":false}),
+			json!({"kind":"compact","operationId":"op-3","focus":false}),
+			json!({"kind":"rewind","operation":"tree"}),
+			json!({"kind":"rewind","operation":"tree","operationId":"op-4","before":false}),
+			json!({"kind":"rewind","operation":"select","operationId":"op-4","blockId":"block-1","confirmed":true}),
+			json!({"kind":"rewind","operation":"select","operationId":"op-4","blockId":"block-1","pointId":"point-1","confirmed":false}),
+			json!({"kind":"rewind","operation":"select","operationId":"op-4","pointId":"point-1","confirmed":true,"blockId":false}),
+			json!({"kind":"rewind","operation":"select","operationId":"op-4","pointId":"point-1","confirmed":true,"summarize":"yes"}),
+			json!({"kind":"switch","model":"provider/model"}),
+		] {
+			let payload = json!({
+				"type":"action",
+				"id":"request-2",
+				"sessionId":"session-1",
+				"action":action
+			});
+			assert!(
+				!validate_routed_request(&payload),
+				"action payload should be rejected: {payload}"
+			);
+		}
+	}
+
+	#[test]
+	fn report_payloads_are_sessionless_and_use_the_exact_report_ranges() {
+		let id = Uuid::new_v4().to_string();
+		let request = |report: &str, range: Option<&str>| {
+			let mut payload = json!({
+				"type":"report",
+				"id":id,
+				"computerId":"computer-1",
+				"instanceId":"instance-1",
+				"report":report
+			});
+			if let Some(range) = range {
+				payload["range"] = Value::String(range.to_owned());
+			}
+			payload
+		};
+		assert!(validate_routed_request(&request("usage", None)));
+		let mut force_usage_refresh = request("usage", None);
+		force_usage_refresh["refresh"] = Value::Bool(true);
+		assert!(validate_routed_request(&force_usage_refresh));
+		let mut cached_usage_refresh = request("usage", None);
+		cached_usage_refresh["refresh"] = Value::Bool(false);
+		assert!(validate_routed_request(&cached_usage_refresh));
+		let mut invalid_usage_refresh = request("usage", None);
+		invalid_usage_refresh["refresh"] = Value::String("yes".to_owned());
+		assert!(!validate_routed_request(&invalid_usage_refresh));
+		let mut invalid_dashboard_refresh = request("dashboard", None);
+		invalid_dashboard_refresh["refresh"] = Value::Bool(true);
+		assert!(!validate_routed_request(&invalid_dashboard_refresh));
+		for range in ["1h", "24h", "2d", "3d", "7d", "30d", "90d", "all"] {
+			assert!(validate_routed_request(&request("dashboard", Some(range))));
+		}
+		assert!(validate_routed_request(&request("dashboard", None)));
+		assert!(!validate_routed_request(&request("usage", Some("24h"))));
+		assert!(!validate_routed_request(&request("dashboard", Some("10m"))));
+		assert!(!validate_routed_request(&json!({
+			"type":"report",
+			"id":"not-a-uuid",
+			"computerId":"computer-1",
+			"instanceId":"instance-1",
+			"report":"usage"
+		})));
+		assert!(!validate_routed_request(&json!({
+			"type":"report",
+			"id":id,
+			"computerId":"computer-1",
+			"instanceId":"instance-1",
+			"report":"usage",
+			"sessionId":"session-1"
+		})));
+		assert!(!validate_routed_request(&json!({
+			"type":"report",
+			"id":id,
+			"computerId":"computer-1",
+			"instanceId":"instance-1",
+			"identityId":"caller-controlled",
+			"report":"usage"
+		})));
+		assert!(validate_response_payload(&json!({
+			"type":"report",
+			"id":id,
+			"instanceId":"instance-1",
+			"report":"usage",
+			"data":{"providers":[]}
+		})));
+		assert!(!validate_response_payload(&json!({
+			"type":"report",
+			"id":id,
+			"instanceId":"instance-1",
+			"report":"usage",
+			"data":[]
+		})));
 	}
 
 	#[test]
@@ -2312,6 +3191,37 @@ mod tests {
 		}
 		assert!(limiter.reserve_auth(ip));
 		limiter.finish_auth(ip, false);
+	}
+
+	fn register_test_connection(
+		relay: &Relay,
+		connection_id: &str,
+		device: Device,
+	) -> mpsc::Receiver<QueuedMessage> {
+		let (sender, receiver) = mpsc::channel(8);
+		let cancellation = CancellationToken::new();
+		assert!(relay.register_connection(connection_id, Client {
+			device,
+			outbound: Outbound {
+				sender,
+				queued_bytes: Arc::new(AtomicUsize::new(0)),
+				cancellation: cancellation.clone(),
+				closing: Arc::new(AtomicBool::new(false)),
+			},
+			cancellation,
+			registered_instance: None,
+			subscription: None,
+			watching_instances: false,
+		}));
+		receiver
+	}
+
+	fn queued_json(receiver: &mut mpsc::Receiver<QueuedMessage>) -> Value {
+		let queued = receiver.try_recv().expect("receive queued message");
+		let Message::Text(text) = queued.message else {
+			panic!("expected a JSON text message");
+		};
+		serde_json::from_str(&text.to_string()).expect("parse queued JSON")
 	}
 }
 

@@ -462,8 +462,19 @@ export class SessionStatusLine implements StatusLineModel {
 		return meter.activeMs + (meter.since === undefined ? 0 : Math.max(0, now - meter.since));
 	}
 
-	#meter(): ActiveMeter {
-		const session = this.#session;
+	/** The requested session's accumulated active time, including an open run. */
+	activeMsFor(session: AgentViewSession, now = Date.now()): number {
+		const meter = this.#meter(session as StatusSession);
+		return meter.activeMs + (meter.since === undefined ? 0 : Math.max(0, now - meter.since));
+	}
+
+	/** Cached branch for Remote status; never starts a VCS refresh on the polling path. */
+	cachedGitBranch(): string | undefined {
+		const snapshot = this.#vcs.peek();
+		return snapshot?.cwd === getProjectDir() ? (snapshot.branch ?? undefined) : undefined;
+	}
+
+	#meter(session: StatusSession = this.#session): ActiveMeter {
 		const file = session.sessionFile;
 		let meter = this.#meters.get(session);
 		if (!meter || (file !== undefined && meter.file !== undefined && meter.file !== file)) {
@@ -471,7 +482,11 @@ export class SessionStatusLine implements StatusLineModel {
 			// wait), counted from this first read on the new file; its clock already ticks. A closed one
 			// stays closed: a run starting on the new file opens it.
 			const open = meter?.since !== undefined && session.runStartedAt !== undefined;
-			meter = { activeMs: 0, since: open ? Date.now() : undefined, file };
+			meter = {
+				activeMs: meter?.activeMs ?? 0,
+				since: open ? Date.now() : meter ? undefined : session.runStartedAt,
+				file,
+			};
 			this.#meters.set(session, meter);
 		}
 		meter.file = file;

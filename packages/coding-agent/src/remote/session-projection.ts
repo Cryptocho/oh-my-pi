@@ -4,7 +4,7 @@ import { formatSessionHistoryMarkdown } from "../session/session-history-format"
 import type { CustomMessage, HookMessage } from "../session/transcript/messages";
 import { obfuscateMessages, obfuscateToolArguments } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
-import type { RemoteBlock } from "./protocol";
+import type { RemoteBlock, RemoteRewindPoint } from "./protocol";
 
 const MAX_REMOTE_BLOCKS = 100;
 const MAX_REMOTE_IMAGE_BYTES = 32 * 1024 * 1024;
@@ -18,10 +18,13 @@ function decodedBase64Length(data: string): number | undefined {
 
 function visibleMessage(message: AgentMessage): boolean {
 	if (message.role === "developer") return false;
+	if (message.role === "user" && message.parentIrc) return false;
 	if (message.role === "custom" || message.role === "hookMessage") {
 		return (
 			message.display !== false &&
-			(message.role !== "custom" || !message.excludeFromContext || message.customType === "remote:sender")
+			(message.role !== "custom" ||
+				(!["irc:incoming", "irc:relay"].includes(message.customType) &&
+					(!message.excludeFromContext || message.customType === "remote:sender")))
 		);
 	}
 	if (message.role === "bashExecution" || message.role === "pythonExecution") {
@@ -129,6 +132,32 @@ function userDisplayText(message: Extract<AgentMessage, { role: "user" }>): stri
 		.trim();
 }
 
+function rewindTargetKind(message: AgentMessage): RemoteRewindPoint["targetKind"] {
+	if (message.role === "user") return "user";
+	if (message.role === "assistant") return "assistant";
+	if (message.role === "toolResult" || message.role === "bashExecution" || message.role === "pythonExecution")
+		return "tool";
+	return "system";
+}
+
+function rewindContentKinds(message: AgentMessage, text: string): RemoteRewindPoint["contentKinds"] {
+	const kinds = new Set<NonNullable<RemoteRewindPoint["contentKinds"]>[number]>();
+	const content = "content" in message ? message.content : undefined;
+	if (typeof content === "string") {
+		if (content) kinds.add("text");
+	} else if (Array.isArray(content)) {
+		for (const part of content) {
+			if (part.type === "image") kinds.add("image");
+			else if (part.type === "text") kinds.add("text");
+		}
+	} else if (text) {
+		kinds.add("text");
+	}
+	if (/```/.test(text)) kinds.add("code");
+	if (/^(?:\+\+\+|---|@@ |diff --git )/m.test(text)) kinds.add("diff");
+	return kinds.size > 0 ? [...kinds] : undefined;
+}
+
 function displayText(
 	message: AgentMessage,
 	toolResultIndex: ReadonlyMap<string, Extract<AgentMessage, { role: "toolResult" }>>,
@@ -170,14 +199,25 @@ export function projectRemoteMessages(options: {
 	sessionId: string;
 	messages: readonly AgentMessage[];
 	messageIds?: ReadonlyMap<AgentMessage, string>;
+	messageEntryIds?: ReadonlyMap<AgentMessage, string>;
+	rewindPointForEntry?: (
+		entryId: string | undefined,
+		blockId: string,
+	) => { pointId: string; navigable: boolean; reason?: string };
 	streaming?: boolean;
 	runningToolCallIds?: ReadonlySet<string>;
 	obfuscator?: SecretObfuscator;
 	before?: number;
 	limit?: number;
-}): { blocks: RemoteBlock[]; before?: string; attachments: Map<string, { mime: string; data: string }> } {
+}): {
+	blocks: RemoteBlock[];
+	rewindPoints: RemoteRewindPoint[];
+	before?: string;
+	attachments: Map<string, { mime: string; data: string }>;
+} {
 	const rows = safeMessages(options.messages, options.obfuscator);
 	const safe = rows.map(row => row.safe);
+	const safeByOriginal = new Map(rows.map(row => [row.original, row.safe]));
 	const toolResults = new Map<string, Extract<AgentMessage, { role: "toolResult" }>>();
 	const originalToolResults = new Map<string, AgentMessage>();
 	for (const [index, message] of safe.entries()) {
@@ -187,6 +227,7 @@ export function projectRemoteMessages(options: {
 	}
 	const consumedToolResults = assistantToolResultIds(safe);
 	const fullBlocks: RemoteBlock[] = [];
+	const fullRewindPoints: RemoteRewindPoint[] = [];
 	const attachments = new Map<string, { mime: string; data: string }>();
 	for (let index = 0; index < safe.length; index++) {
 		const message = safe[index]!;
@@ -205,6 +246,25 @@ export function projectRemoteMessages(options: {
 		const sourceImages = sourceMessages.flatMap(messageImages);
 		const messageId = original ? options.messageIds?.get(original) : undefined;
 		const blockId = messageId ?? `m:${index}`;
+		for (const sourceMessage of sourceMessages) {
+			const sourceId = options.messageEntryIds?.get(sourceMessage) ?? options.messageIds?.get(sourceMessage);
+			const point = options.rewindPointForEntry?.(sourceId, blockId);
+			if (!point) continue;
+			const safeSource = safeByOriginal.get(sourceMessage) ?? sourceMessage;
+			const preview =
+				displayText(safeSource, safeSource.role === "assistant" ? new Map() : toolResults, options.obfuscator) ||
+				(messageImages(safeSource).length > 0 ? "[Image attachment]" : "[Message]");
+			const contentKinds = rewindContentKinds(safeSource, preview);
+			fullRewindPoints.push({
+				blockId,
+				pointId: point.pointId,
+				preview,
+				targetKind: rewindTargetKind(safeSource),
+				...(contentKinds ? { contentKinds } : {}),
+				navigable: point.navigable,
+				...(point.reason ? { reason: point.reason } : {}),
+			});
+		}
 		const blockAttachments = sourceImages.flatMap((image, imageIndex) => {
 			const size = decodedBase64Length(image.data);
 			if (size === undefined) return [];
@@ -248,6 +308,7 @@ export function projectRemoteMessages(options: {
 	);
 	return {
 		blocks,
+		rewindPoints: fullRewindPoints.filter(point => blocks.some(block => block.blockId === point.blockId)),
 		...(start > 0 ? { before: `${options.sessionId}:${start}` } : {}),
 		attachments: new Map([...attachments].filter(([attachmentId]) => visibleAttachmentIds.has(attachmentId))),
 	};

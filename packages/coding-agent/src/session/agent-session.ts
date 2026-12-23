@@ -15599,8 +15599,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
 		options?: { ephemeral?: boolean },
+		isCurrent?: () => boolean,
 	): Promise<void> {
-		await this.#models.setModelTemporary(model, thinkingLevel, options);
+		await this.#models.setModelTemporary(model, thinkingLevel, options, "explicit", isCurrent);
 	}
 
 	/** Apply an agent URL change using the same session-only controls as the model and effort pickers. */
@@ -18315,6 +18316,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * recorded results of the tool calls it keeps; the original stays as a branch.
 			 */
 			keepPart?: number;
+			/** Re-check remote authority after hooks/summarization and immediately before committing the branch. */
+			isAuthorized?: () => boolean;
 			/**
 			 * Refuse with {@link SessionBusyError} when work started while the hooks
 			 * or the branch summary were awaited, before any tree change is made.
@@ -18509,6 +18512,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// A run admitted during the hook or summary awaits would keep writing into the branch the leaf leaves.
 		if (options.requireIdle) this.#assertIdleForSnapshot("navigate the session tree");
+		if (options.isAuthorized && !options.isAuthorized()) return { cancelled: true };
 
 		// All cancellation/no-op exits are behind us. Invalidate prompt setup
 		// admitted on the abandoned branch before committing any tree changes.

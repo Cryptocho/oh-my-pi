@@ -1,3 +1,5 @@
+import type { RemoteReportReply, RemoteReportRequest } from "./report-provider";
+
 /** OMP Remote v1 payloads used by the desktop session controller. */
 export interface RemoteActor {
 	connectionId: string;
@@ -18,6 +20,13 @@ export interface RemoteInstanceStatus {
 	contextLimit?: number;
 	tokenRate?: number;
 	subagentCount?: number;
+	gitBranch?: string;
+	inputTokens?: number;
+	outputTokens?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+	cost?: number;
+	timeSpentMs?: number;
 }
 
 export interface RemoteGrant {
@@ -68,7 +77,8 @@ export interface RemoteAsk {
 export interface RemoteAgent {
 	id: string;
 	title: string;
-	status: string;
+	status: "running" | "idle" | "parked" | "aborted";
+	activity?: string;
 	result?: string;
 }
 
@@ -83,6 +93,73 @@ export interface RemoteGoal {
 	status: string;
 }
 
+export interface RemoteTransientEvent {
+	id: string;
+	kind: "irc";
+	direction: "incoming" | "relay";
+	text: string;
+	originLabel: string;
+	recipientLabel: string;
+	createdAt: number;
+	expiresAt: number;
+}
+
+export interface RemoteRewindPoint {
+	blockId: string;
+	pointId: string;
+	preview: string;
+	targetKind: "user" | "assistant" | "tool" | "system";
+	contentKinds?: ("text" | "image" | "code" | "diff")[];
+	navigable: boolean;
+	reason?: string;
+}
+
+export interface RemoteRewindTreeNode {
+	pointId: string;
+	parentPointId?: string;
+	label?: string;
+	preview: string;
+	targetKind: RemoteRewindPoint["targetKind"];
+	contentKinds?: RemoteRewindPoint["contentKinds"];
+	navigable: boolean;
+	reason?: string;
+}
+
+export interface RemoteRewindTreePage {
+	nodes: RemoteRewindTreeNode[];
+	before?: string;
+}
+
+export interface RemoteBtwTurn {
+	question: string;
+	answer: string;
+	status: "running" | "complete" | "cancelled" | "error" | "interrupted";
+	error?: string;
+}
+
+export interface RemoteBtwTopic {
+	topicId: string;
+	title?: string;
+	status: RemoteBtwTurn["status"];
+	turns: RemoteBtwTurn[];
+}
+
+export interface RemoteOperation {
+	operationId: string;
+	kind: "btw" | "compact" | "rewind";
+	state: "running" | "complete" | "failed" | "cancelled";
+	actor?: { name: string };
+	message?: string;
+	code?: string;
+	result?: {
+		topicId?: string;
+		blockId?: string;
+		pointId?: string;
+		restoredTo?: "desktop_composer";
+		tree?: RemoteRewindTreePage;
+	};
+}
+
 export interface RemoteControlRequest {
 	requestId: string;
 	deviceId: string;
@@ -94,12 +171,19 @@ export interface RemoteControlRequest {
 export interface RemoteSessionProjection {
 	blocks: RemoteBlock[];
 	before?: string;
+	branchRevision?: number;
 	ask?: RemoteAsk;
 	agents: RemoteAgent[];
 	todos: RemoteTodo[];
 	goal?: RemoteGoal;
 	models?: string[];
 	efforts?: string[];
+	rewindPoints?: RemoteRewindPoint[];
+	btwTopics?: RemoteBtwTopic[];
+	operations?: RemoteOperation[];
+	compactModes?: string[];
+	branchSummaryEnabled?: boolean;
+	transients?: RemoteTransientEvent[];
 }
 
 export type RemoteAction =
@@ -108,7 +192,33 @@ export type RemoteAction =
 	| { kind: "new_session" }
 	| { kind: "ask"; askId: string; answers: Record<string, string | string[]> }
 	| { kind: "model"; model: string }
-	| { kind: "effort"; effort: string };
+	| { kind: "effort"; effort: string }
+	| { kind: "btw"; operation: "history" }
+	| {
+			kind: "btw";
+			operation: "ask" | "follow_up";
+			operationId: string;
+			question: string;
+			topicId?: string;
+			images?: { transferId: string }[];
+	  }
+	| { kind: "btw"; operation: "cancel"; operationId: string; topicId: string }
+	| { kind: "compact"; operationId: string; mode?: string; focus?: string }
+	| {
+			kind: "rewind";
+			operation: "tree";
+			operationId: string;
+			before?: string;
+	  }
+	| {
+			kind: "rewind";
+			operation: "select";
+			operationId: string;
+			pointId: string;
+			blockId?: string;
+			confirmed: true;
+			summarize?: boolean;
+	  };
 
 export interface RemoteImage {
 	mime: string;
@@ -121,9 +231,31 @@ export type RemoteSessionAction =
 	| { kind: "new_session" }
 	| { kind: "ask"; askId: string; answers: Record<string, string | string[]> }
 	| { kind: "model"; model: string }
-	| { kind: "effort"; effort: string };
+	| { kind: "effort"; effort: string }
+	| { kind: "btw"; operation: "history" }
+	| {
+			kind: "btw";
+			operation: "ask" | "follow_up";
+			operationId: string;
+			question: string;
+			topicId?: string;
+			images?: RemoteImage[];
+	  }
+	| { kind: "btw"; operation: "cancel"; operationId: string; topicId: string }
+	| { kind: "compact"; operationId: string; mode?: string; focus?: string }
+	| { kind: "rewind"; operation: "tree"; operationId: string; before?: string }
+	| {
+			kind: "rewind";
+			operation: "select";
+			operationId: string;
+			pointId: string;
+			blockId?: string;
+			confirmed: true;
+			summarize?: boolean;
+	  };
 
 export type RemoteRequest =
+	| RemoteReportRequest
 	| { type: "subscribe"; id: string; sessionId: string; afterSeq?: number }
 	| { type: "unsubscribe"; sessionId?: string }
 	| { type: "history"; id: string; sessionId: string; before?: string; limit?: number }
@@ -143,6 +275,7 @@ export type RemoteRequest =
 	| { type: "action"; id: string; sessionId: string; action: RemoteAction };
 
 export type RemoteSessionResponse =
+	| RemoteReportReply
 	| { type: "ack"; id: string; accepted: boolean; code?: string; message?: string }
 	| { type: "error"; id?: string; code: string; message: string }
 	| {
@@ -151,6 +284,7 @@ export type RemoteSessionResponse =
 			seq: number;
 			blocks: RemoteBlock[];
 			before?: string;
+			branchRevision?: number;
 			rights: RemoteRights;
 			status: RemoteInstanceStatus;
 			ask?: RemoteAsk;
@@ -159,6 +293,12 @@ export type RemoteSessionResponse =
 			goal?: RemoteGoal;
 			models?: string[];
 			efforts?: string[];
+			rewindPoints?: RemoteRewindPoint[];
+			btwTopics?: RemoteBtwTopic[];
+			operations?: RemoteOperation[];
+			compactModes?: string[];
+			branchSummaryEnabled?: boolean;
+			transients?: RemoteTransientEvent[];
 			controlRequests?: RemoteControlRequest[];
 	  }
 	| {
@@ -173,7 +313,9 @@ export type RemoteSessionResponse =
 			id: string;
 			sessionId: string;
 			blocks: RemoteBlock[];
+			rewindPoints?: RemoteRewindPoint[];
 			before?: string;
+			branchRevision?: number;
 	  }
 	| {
 			type: "attachment_chunk";
@@ -197,6 +339,15 @@ export type RemoteSessionResponse =
 			agents?: RemoteAgent[];
 			todos?: RemoteTodo[];
 			goal?: RemoteGoal | null;
+			models?: string[];
+			efforts?: string[];
+			rewindPoints?: RemoteRewindPoint[];
+			btwTopics?: RemoteBtwTopic[];
+			operations?: RemoteOperation[];
+			compactModes?: string[];
+			branchSummaryEnabled?: boolean;
+			transients?: RemoteTransientEvent[];
+			removeTransients?: string[];
 	  }
 	| { type: "rights"; sessionId: string; rights: RemoteRights }
 	| { type: "control_request"; sessionId: string; request: RemoteControlRequest }
@@ -231,7 +382,18 @@ export interface RemoteDesktopHost {
 	getSessionId(): string | undefined;
 	getStatus(): RemoteInstanceStatus;
 	getSnapshot(): RemoteSessionProjection;
-	getHistory?(before: string | undefined, limit: number): Promise<{ blocks: RemoteBlock[]; before?: string }>;
+	getPrivateSnapshot?(actor: RemoteActor): Partial<Pick<RemoteSessionProjection, "btwTopics" | "operations">>;
+	getHistory?(
+		before: string | undefined,
+		limit: number,
+		actor?: RemoteActor,
+	): Promise<{
+		blocks: RemoteBlock[];
+		before?: string;
+		rewindPoints?: RemoteRewindPoint[];
+		branchRevision?: number;
+		stale?: boolean;
+	}>;
 	getAttachment?(
 		attachmentId: string,
 		offset: number,

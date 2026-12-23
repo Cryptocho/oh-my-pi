@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { RemoteDesktopHost } from "./protocol";
+import type { RemoteReportHandler } from "./report-provider";
 import {
 	RemoteConnection,
 	RemoteConnectionError,
@@ -23,6 +24,7 @@ import {
 export interface RemoteDesktopRuntimeOptions {
 	agentDir: string;
 	host: RemoteDesktopHost;
+	reports?: RemoteReportHandler;
 	onStatus?: (message: string) => void;
 }
 
@@ -30,6 +32,7 @@ export interface RemoteDesktopRuntimeOptions {
 export class RemoteDesktopRuntime {
 	readonly #agentDir: string;
 	readonly #host: RemoteDesktopHost;
+	readonly #reports: RemoteReportHandler | undefined;
 	readonly #onStatus: (message: string) => void;
 	readonly #instanceId = randomUUID();
 	readonly #ledger = new RemoteDesktopActionLedger();
@@ -50,6 +53,7 @@ export class RemoteDesktopRuntime {
 	constructor(options: RemoteDesktopRuntimeOptions) {
 		this.#agentDir = options.agentDir;
 		this.#host = options.host;
+		this.#reports = options.reports;
 		this.#onStatus = options.onStatus ?? (() => {});
 	}
 
@@ -401,6 +405,19 @@ export class RemoteDesktopRuntime {
 			identityId: this.#config.identityId,
 			deviceId: this.#config.deviceId,
 			instanceId: this.#instanceId,
+			computerId: this.#config.computer.computerId,
+			reports:
+				this.#reports ??
+				({
+					handle: async (request, actor) => {
+						const { RemoteReportProvider } = await import("./report-provider");
+						return new RemoteReportProvider({
+							identityId: this.#config!.identityId,
+							computerId: this.#config!.computer!.computerId,
+							instanceId: this.#instanceId,
+						}).handle(request, actor);
+					},
+				} satisfies RemoteReportHandler),
 			ledger: this.#ledger,
 			send: frame => this.#connection?.sendDesktopFrame(frame),
 		});
@@ -463,6 +480,7 @@ export class RemoteDesktopRuntime {
 		if (sameRemoteConfig(previous, next)) return;
 		const identityChanged =
 			previous?.address !== next?.address ||
+			previous?.computer?.computerId !== next?.computer?.computerId ||
 			previous?.credentialStorage !== next?.credentialStorage ||
 			previous?.credential !== next?.credential ||
 			previous?.identityId !== next?.identityId ||

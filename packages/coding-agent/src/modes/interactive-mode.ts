@@ -111,6 +111,11 @@ import type { AgentHubRegistry } from "../registry/agent-hub-types";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { isSessionTreeRef } from "../registry/persisted-agents";
 import { RemoteDesktopRuntime } from "../remote/runtime";
+import {
+	collectStoredAccounts,
+	collectUnreportedAccounts,
+	selectReportableAccounts,
+} from "../slash-commands/helpers/usage-accounts";
 import { remoteConfigPath, remoteCredentialVaultAvailable } from "../remote/store";
 import { createRemoteDesktopHost, remoteAgentSummary } from "../remote/session-host";
 import { projectRemoteMessages } from "../remote/session-projection";
@@ -398,6 +403,7 @@ import {
 import { pickTableChart } from "../auto-graph/planner";
 import { hasNativeJudge } from "../judgment";
 import { setTableCharts } from "../session/transcript/table-chart";
+import { COMPACT_MODES } from "../session/compaction/registry";
 import {
 	cfgArchiveEnabled,
 	cfgCommitEnabled,
@@ -444,6 +450,7 @@ import {
 	cfgCompactionSpotlightTargetTokens,
 	cfgCompactionThresholdPercent,
 	cfgCompactionThresholdTokens,
+	cfgBranchSummaryEnabled,
 } from "../session/context-settings";
 import { followTerminal, getThemeLoadError, onThemeChange, setSymbolPreset } from "../ui/theme/service";
 import {
@@ -1450,6 +1457,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly #toolUiContextSetter: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
 	#fireworks: OverlayHandle | undefined;
 	readonly #btwController: BtwController;
+	readonly #remoteMainBtwController: BtwController;
 	readonly #tanCommandController: TanCommandController;
 	readonly #omfgController: OmfgController;
 	readonly #cleanseController: CleanseCommandController;
@@ -1967,6 +1975,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		this.#uiHelpers = new UiHelpers(this);
 		this.#btwController = new BtwController(this);
+		this.#remoteMainBtwController = new BtwController(this, { remoteMain: true, remoteOnly: true });
 		this.#tanCommandController = new TanCommandController(this);
 		this.#omfgController = new OmfgController(this);
 		this.#cleanseController = new CleanseCommandController(this);
@@ -2457,6 +2466,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			saveDraft: text => this.sessionManager.saveDraft(text),
 			disposeSession: async reason => {
 				await this.#btwController.dispose();
+				await this.#remoteMainBtwController.dispose();
 				await this.session.dispose({
 					mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 					reason,
@@ -7327,6 +7337,19 @@ export class InteractiveMode implements InteractiveModeContext {
 				answerAsk: (askId, answers) => this.#extensionUiController.answerRemoteAsk(askId, answers),
 				getAgents: () => (this.#remoteAgentSnapshot ??= this.#remoteAgentSummaries()),
 				getSubagentCount: () => AgentRegistry.global().listVisibleTo(MAIN_AGENT_ID).length,
+				getBtwTopics: topicIds => this.#remoteMainBtwController.remoteTopics(topicIds),
+				startBtw: (question, topicId, signal, images) =>
+					this.#remoteMainBtwController.startRemote(question, topicId, signal, images),
+				cancelBtw: topicId => this.#remoteMainBtwController.cancelRemote(topicId),
+				subscribeBtw: listener => this.#remoteMainBtwController.subscribeRemote(listener),
+				getCompactModes: () => COMPACT_MODES.map(mode => mode.name),
+				isBranchSummaryEnabled: () => cfgBranchSummaryEnabled.get(this.settings),
+				getGitBranch: () => this.statusLine.cachedGitBranch(),
+				getTimeSpentMs: () => this.statusLine.activeMsFor(this.session),
+				compact: (focus, mode, signal) =>
+					this.handleCompactCommand(focus, mode as CompactMode | undefined, undefined, { signal }),
+				rewind: (entryId, summarize, authorization) =>
+					this.#selectorController.rewindRemoteTarget(entryId, summarize, authorization),
 				createSession: async (authorization?: RemoteActionAuthorization) => {
 					let createdSessionId: string | undefined;
 					await this.handleNewCommand(
@@ -7371,6 +7394,38 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#remoteRuntime = new RemoteDesktopRuntime({
 				agentDir: this.settings.getAgentDir(),
 				host,
+				reports: {
+					handle: async (request, actor) => {
+						const { RemoteReportProvider } = await import("../remote/report-provider");
+						const authStorage = this.session.modelRegistry.authStorage;
+						const provider = new RemoteReportProvider({
+							identityId: actor.identityId,
+							computerId: request.computerId,
+							instanceId: request.instanceId,
+							liveUsage: {
+								load: async ({ refresh }) => {
+									const reports = refresh
+										? await this.session.fetchUsageReports()
+										: this.session.cachedUsageReports;
+									if (!reports) return undefined;
+									const accounts = selectReportableAccounts(
+										collectStoredAccounts(authStorage),
+										providerId => authStorage.usage.providerFor(providerId) !== undefined,
+									);
+									const unavailableAccounts = collectUnreportedAccounts(reports, accounts).map(account => ({
+										provider: account.provider,
+									}));
+									return {
+										reports,
+										unavailableAccounts,
+										...(refresh ? { checkedAt: Date.now() } : {}),
+									};
+								},
+							},
+						});
+						return provider.handle(request, actor);
+					},
+				},
 				onStatus: message => this.showStatus(message, { key: "remote" }),
 			});
 		}
@@ -7453,7 +7508,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** End the session-bound side requests (`/btw`, `/omfg`, `/cleanse`). */
 	async #disposeSideRequests(): Promise<void> {
-		await this.#btwController.dispose();
+		await Promise.all([this.#btwController.dispose(), this.#remoteMainBtwController.dispose()]);
 		this.#omfgController.dispose();
 		this.#cleanseController.dispose();
 	}
@@ -7741,7 +7796,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		options?: Pick<CompactOptions, "internalGuidance" | "readerModel">,
+		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "signal">,
 	): Promise<CompactionOutcome> {
 		return this.#commandController.handleCompactCommand(customInstructions, mode, beforeFlush, options);
 	}

@@ -14,12 +14,14 @@ import type {
 	RemoteRequest,
 	RemoteSessionAction,
 } from "./protocol";
+import type { DashboardReportRange, RemoteReportHandler } from "./report-provider";
 
 interface Subscription {
 	actor: RemoteActor;
 	sessionId: string;
 	projection: RemoteSessionProjection;
 	status: RemoteInstanceStatus;
+	seq: number;
 }
 
 interface PendingControlRequest {
@@ -177,6 +179,100 @@ function parseAction(value: unknown): RemoteAction | undefined {
 			return nonEmptyString(value.model, 256) ? { kind: "model", model: value.model } : undefined;
 		case "effort":
 			return nonEmptyString(value.effort, 128) ? { kind: "effort", effort: value.effort } : undefined;
+		case "btw": {
+			if (value.operation === "history") return { kind: "btw", operation: "history" };
+			if (value.operation === "ask" || value.operation === "follow_up") {
+				if (
+					!nonEmptyString(value.operationId, 128) ||
+					typeof value.question !== "string" ||
+					value.question.trim().length === 0 ||
+					Buffer.byteLength(value.question, "utf8") > 64 * 1024 ||
+					(value.operation === "ask" && value.topicId !== undefined) ||
+					(value.operation === "follow_up" && !nonEmptyString(value.topicId, 128))
+				) {
+					return undefined;
+				}
+				let images: { transferId: string }[] | undefined;
+				if (value.images !== undefined) {
+					if (
+						!Array.isArray(value.images) ||
+						value.images.length > MAX_IMAGE_UPLOADS ||
+						!value.images.every(
+							image =>
+								isRecord(image) &&
+								Object.keys(image).length === 1 &&
+								Object.hasOwn(image, "transferId") &&
+								nonEmptyString(image.transferId, 128),
+						)
+					) {
+						return undefined;
+					}
+					images = value.images.map(image => ({
+						transferId: (image as Record<string, unknown>).transferId as string,
+					}));
+					if (images.length === 0) images = undefined;
+				}
+				return {
+					kind: "btw",
+					operation: value.operation,
+					operationId: value.operationId,
+					question: value.question,
+					...(value.operation === "follow_up" ? { topicId: value.topicId as string } : {}),
+					...(images ? { images } : {}),
+				};
+			}
+			if (
+				value.operation === "cancel" &&
+				nonEmptyString(value.operationId, 128) &&
+				nonEmptyString(value.topicId, 128)
+			) {
+				return { kind: "btw", operation: "cancel", operationId: value.operationId, topicId: value.topicId };
+			}
+			return undefined;
+		}
+		case "compact":
+			return nonEmptyString(value.operationId, 128) &&
+				(value.mode === undefined || nonEmptyString(value.mode, 64)) &&
+				(value.focus === undefined ||
+					(typeof value.focus === "string" && Buffer.byteLength(value.focus, "utf8") <= 16 * 1024))
+				? {
+						kind: "compact",
+						operationId: value.operationId,
+						...(typeof value.mode === "string" ? { mode: value.mode } : {}),
+						...(typeof value.focus === "string" ? { focus: value.focus } : {}),
+					}
+				: undefined;
+		case "rewind": {
+			if (!nonEmptyString(value.operationId, 128)) return undefined;
+			if (value.operation === "tree") {
+				return value.before === undefined || nonEmptyString(value.before, 128)
+					? {
+							kind: "rewind",
+							operation: "tree",
+							operationId: value.operationId,
+							...(typeof value.before === "string" ? { before: value.before } : {}),
+						}
+					: undefined;
+			}
+			if (
+				value.operation !== "select" ||
+				!nonEmptyString(value.pointId, 128) ||
+				(value.blockId !== undefined && !nonEmptyString(value.blockId, 256)) ||
+				value.confirmed !== true ||
+				(value.summarize !== undefined && typeof value.summarize !== "boolean")
+			) {
+				return undefined;
+			}
+			return {
+				kind: "rewind",
+				operation: "select",
+				operationId: value.operationId,
+				pointId: value.pointId,
+				...(typeof value.blockId === "string" ? { blockId: value.blockId } : {}),
+				confirmed: true,
+				...(typeof value.summarize === "boolean" ? { summarize: value.summarize } : {}),
+			};
+		}
 		default:
 			return undefined;
 	}
@@ -192,6 +288,26 @@ function parseRequest(value: unknown): RemoteRequest | undefined {
 	}
 	if (!nonEmptyString(value.id)) return undefined;
 	switch (value.type) {
+		case "report": {
+			if (
+				!nonEmptyString(value.computerId, 128) ||
+				!nonEmptyString(value.instanceId, 128) ||
+				(value.report !== "usage" && value.report !== "dashboard") ||
+				(value.range !== undefined && (typeof value.range !== "string" || value.range.length > 32)) ||
+				(value.refresh !== undefined && typeof value.refresh !== "boolean")
+			) {
+				return undefined;
+			}
+			return {
+				type: "report",
+				id: value.id,
+				computerId: value.computerId,
+				instanceId: value.instanceId,
+				report: value.report,
+				...(typeof value.range === "string" ? { range: value.range as DashboardReportRange } : {}),
+				...(typeof value.refresh === "boolean" ? { refresh: value.refresh } : {}),
+			};
+		}
 		case "subscribe":
 			return nonEmptyString(value.sessionId)
 				? {
@@ -312,6 +428,43 @@ function truncateUtf8(value: string, maxBytes: number): string {
 	return `${result}\n[output truncated]`;
 }
 
+function boundedPrivateProjection(
+	projection: Pick<RemoteSessionProjection, "btwTopics" | "operations"> | undefined,
+): Pick<RemoteSessionProjection, "btwTopics" | "operations"> {
+	if (!projection) return {};
+	return {
+		btwTopics: projection.btwTopics?.slice(0, 100).map(topic => ({
+			...topic,
+			title: topic.title ? truncateUtf8(topic.title, 512) : undefined,
+			turns: topic.turns.slice(-50).map(turn => ({
+				...turn,
+				question: truncateUtf8(turn.question, 8 * 1024),
+				answer: truncateUtf8(turn.answer, 32 * 1024),
+				error: turn.error ? truncateUtf8(turn.error, 2 * 1024) : undefined,
+			})),
+		})),
+		operations: projection.operations?.slice(-20).map(operation => ({
+			...operation,
+			message: operation.message ? truncateUtf8(operation.message, 2 * 1024) : undefined,
+			code: operation.code?.slice(0, 128),
+			result: operation.result?.tree
+				? {
+						...operation.result,
+						tree: {
+							...operation.result.tree,
+							nodes: operation.result.tree.nodes.slice(0, 100).map(node => ({
+								...node,
+								label: node.label ? truncateUtf8(node.label, 256) : undefined,
+								preview: truncateUtf8(node.preview, 2 * 1024),
+								reason: node.reason ? truncateUtf8(node.reason, 512) : undefined,
+							})),
+						},
+					}
+				: operation.result,
+		})),
+	};
+}
+
 function boundedProjection(projection: RemoteSessionProjection): RemoteSessionProjection {
 	const blocks = projection.blocks.slice(-100).map(block => ({
 		...block,
@@ -344,7 +497,8 @@ function boundedProjection(projection: RemoteSessionProjection): RemoteSessionPr
 		agents: projection.agents.slice(0, 100).map(agent => ({
 			...agent,
 			title: agent.title.slice(0, 512),
-			status: agent.status.slice(0, 128),
+			status: agent.status,
+			activity: agent.activity ? truncateUtf8(agent.activity, 1024) : undefined,
 			result: agent.result ? truncateUtf8(agent.result, 2 * 1024) : undefined,
 		})),
 		todos: projection.todos.slice(0, 200).map(todo => ({
@@ -379,6 +533,20 @@ function boundedProjection(projection: RemoteSessionProjection): RemoteSessionPr
 			: undefined,
 		models: projection.models?.slice(0, 200).map(model => truncateUtf8(model, 256)),
 		efforts: projection.efforts?.slice(0, 100).map(effort => effort.slice(0, 128)),
+		rewindPoints: projection.rewindPoints?.slice(0, 500).map(point => ({
+			...point,
+			preview: truncateUtf8(point.preview, 2 * 1024),
+			reason: point.reason ? truncateUtf8(point.reason, 512) : undefined,
+			contentKinds: point.contentKinds?.slice(0, 4),
+		})),
+		...boundedPrivateProjection(projection),
+		compactModes: projection.compactModes?.slice(0, 100).map(mode => mode.slice(0, 64)),
+		transients: projection.transients?.slice(-4).map(event => ({
+			...event,
+			text: truncateUtf8(event.text, 2 * 1024),
+			originLabel: truncateUtf8(event.originLabel, 256),
+			recipientLabel: truncateUtf8(event.recipientLabel, 256),
+		})),
 	};
 }
 
@@ -392,19 +560,20 @@ export class RemoteDesktopController {
 	readonly #identityId: string;
 	readonly #deviceId: string;
 	readonly #instanceId: string;
+	readonly #computerId: string | undefined;
+	readonly #reports: RemoteReportHandler | undefined;
 	readonly #send: (frame: RemoteDesktopFrame) => void;
 	readonly #ledger: RemoteDesktopActionLedger;
 	readonly #subscriptions = new Map<string, Subscription>();
 	readonly #requests = new Map<string, PendingControlRequest>();
 	readonly #grants = new Map<string, ActiveGrant>();
-	readonly #ownerPendingActions = new Set<() => void>();
+	readonly #ownerPendingActions = new Map<() => void, string>();
 	readonly #uploads = new Map<string, StagedUpload>();
 	#reservedUploadBytes = 0;
 	#unsubscribeHost: (() => void) | undefined;
 	#sessionId: string | undefined;
 	#lastStatus: RemoteInstanceStatus | undefined;
 	#lastAskId: string | undefined;
-	#seq = 0;
 	#registered = false;
 	#disposed = false;
 	#transportReady = true;
@@ -416,6 +585,8 @@ export class RemoteDesktopController {
 		identityId: string;
 		deviceId: string;
 		instanceId: string;
+		computerId?: string;
+		reports?: RemoteReportHandler;
 		send: (frame: RemoteDesktopFrame) => void;
 		ledger?: RemoteDesktopActionLedger;
 	}) {
@@ -423,6 +594,8 @@ export class RemoteDesktopController {
 		this.#identityId = options.identityId;
 		this.#deviceId = options.deviceId;
 		this.#instanceId = options.instanceId;
+		this.#computerId = options.computerId;
+		this.#reports = options.reports;
 		this.#send = options.send;
 		this.#ledger = options.ledger ?? new RemoteDesktopActionLedger();
 		this.#sessionId = this.#host.getSessionId();
@@ -477,7 +650,6 @@ export class RemoteDesktopController {
 			this.#onHostChanged();
 			return;
 		}
-		this.#seq = 0;
 		this.start();
 	}
 
@@ -569,8 +741,62 @@ export class RemoteDesktopController {
 			return;
 		}
 
+		if (request.type === "report") {
+			if (!this.#isOwner(actor)) {
+				this.#deliver(actor.connectionId, {
+					type: "error",
+					id: request.id,
+					code: "not_owner",
+					message: "Reports are available only to this computer's owner.",
+				});
+				return;
+			}
+			if (request.instanceId !== this.#instanceId) {
+				this.#deliver(actor.connectionId, {
+					type: "error",
+					id: request.id,
+					code: "instance_offline",
+					message: "The selected OMP instance is unavailable.",
+				});
+				return;
+			}
+			if (this.#computerId && request.computerId !== this.#computerId) {
+				this.#deliver(actor.connectionId, {
+					type: "error",
+					id: request.id,
+					code: "wrong_computer",
+					message: "The selected computer is unavailable.",
+				});
+				return;
+			}
+			if (!this.#reports) {
+				this.#deliver(actor.connectionId, {
+					type: "error",
+					id: request.id,
+					code: "report_unavailable",
+					message: "Reports are unavailable on this desktop.",
+				});
+				return;
+			}
+			try {
+				const reply = await this.#reports.handle(request, actor);
+				if (this.#disposed || !this.#transportReady || reply.id !== request.id) return;
+				this.#deliver(actor.connectionId, reply);
+			} catch {
+				if (!this.#disposed && this.#transportReady) {
+					this.#deliver(actor.connectionId, {
+						type: "error",
+						id: request.id,
+						code: "report_unavailable",
+						message: "The requested report could not be loaded.",
+					});
+				}
+			}
+			return;
+		}
+
 		if (request.type === "subscribe") {
-			const currentSessionId = this.#host.getSessionId();
+			let currentSessionId = this.#host.getSessionId();
 			if (!currentSessionId) {
 				this.#deliver(actor.connectionId, {
 					type: "error",
@@ -580,15 +806,24 @@ export class RemoteDesktopController {
 				});
 				return;
 			}
-			const projection = boundedProjection(this.#host.getSnapshot());
+			// Session changes can be observed between the last host event and this
+			// explicit resubscribe. Synchronize first so the just-created subscription
+			// cannot be treated as belonging to a stale session by a late notification.
+			if (currentSessionId !== this.#sessionId) this.#onHostChanged();
+			currentSessionId = this.#host.getSessionId();
+			if (!currentSessionId) return;
+			const projection = {
+				...boundedProjection(this.#host.getSnapshot()),
+				...boundedPrivateProjection(this.#host.getPrivateSnapshot?.(actor)),
+			};
 			const status = this.#host.getStatus();
-			const subscription: Subscription = { actor, sessionId: currentSessionId, projection, status };
+			const subscription: Subscription = { actor, sessionId: currentSessionId, projection, status, seq: 0 };
 			this.#subscriptions.set(actor.connectionId, subscription);
 			const rights = this.#rightsFor(actor, currentSessionId);
 			this.#deliver(actor.connectionId, {
 				type: "snapshot",
 				sessionId: currentSessionId,
-				seq: this.#seq,
+				seq: subscription.seq,
 				...projection,
 				rights,
 				status,
@@ -600,7 +835,7 @@ export class RemoteDesktopController {
 				type: "subscribed",
 				id: request.id,
 				sessionId: currentSessionId,
-				seq: this.#seq,
+				seq: subscription.seq,
 				rights,
 			});
 			return;
@@ -625,13 +860,28 @@ export class RemoteDesktopController {
 				this.#respondError(actor, request.id, "history_unavailable", "Older history is unavailable.");
 				return;
 			}
-			const page = await this.#host.getHistory(request.before, request.limit ?? 50);
+			const page = await this.#host.getHistory(request.before, request.limit ?? 50, actor);
+			if (
+				page.stale ||
+				(page.branchRevision !== undefined && page.branchRevision !== this.#host.getSnapshot().branchRevision)
+			) {
+				this.#respondError(actor, request.id, "history_stale", "The session branch changed. Reload history.");
+				return;
+			}
+			const pageProjection = boundedProjection({
+				blocks: page.blocks,
+				agents: [],
+				todos: [],
+				rewindPoints: page.rewindPoints,
+			});
 			this.#deliver(actor.connectionId, {
 				type: "history",
 				id: request.id,
 				sessionId: request.sessionId,
-				blocks: boundedProjection({ ...this.#host.getSnapshot(), blocks: page.blocks }).blocks,
+				blocks: pageProjection.blocks,
+				rewindPoints: pageProjection.rewindPoints,
 				before: page.before,
+				branchRevision: page.branchRevision,
 			});
 			return;
 		}
@@ -1032,11 +1282,22 @@ export class RemoteDesktopController {
 			action.kind === "new_session" ||
 			action.kind === "ask" ||
 			action.kind === "model" ||
-			action.kind === "effort"
+			action.kind === "effort" ||
+			action.kind === "compact" ||
+			action.kind === "rewind" ||
+			(action.kind === "btw" && (action.operation === "history" || action.operation === "cancel"))
 		) {
 			return { action };
 		}
-		if (!action.images?.length) return { action: { kind: action.kind, text: action.text } };
+		if (!action.images?.length) {
+			if (action.kind === "btw" && (action.operation === "ask" || action.operation === "follow_up")) {
+				return { action: { ...action, images: undefined } };
+			}
+			if (action.kind === "send" || action.kind === "steer" || action.kind === "queue") {
+				return { action: { kind: action.kind, text: action.text } };
+			}
+			return { code: "invalid_action", message: "This action cannot carry images." };
+		}
 		if (action.images.length > MAX_IMAGE_UPLOADS) {
 			return { code: "upload_budget_exceeded", message: "Too many image transfers were attached." };
 		}
@@ -1184,8 +1445,7 @@ export class RemoteDesktopController {
 			this.#sessionId = nextSessionId;
 			this.#lastStatus = nextSessionId ? this.#host.getStatus() : undefined;
 			this.#lastAskId = nextSessionId ? this.#host.getSnapshot().ask?.askId : undefined;
-			this.#seq = 0;
-			this.#cancelOwnerActions();
+			this.#cancelOwnerActions(nextSessionId);
 			for (const grant of this.#grants.values()) {
 				if (preserveForRemoteNew && grant.grant.grantId === pendingNewSession?.grantId) continue;
 				this.#revokeGrant(grant, "session_changed");
@@ -1193,31 +1453,60 @@ export class RemoteDesktopController {
 			for (const pending of this.#requests.values()) clearTimeout(pending.timer);
 			this.#requests.clear();
 			if (preserveForRemoteNew && nextSessionId) {
-				const projection = boundedProjection(this.#host.getSnapshot());
 				const status = this.#host.getStatus();
+				const sharedProjection = boundedProjection(this.#host.getSnapshot());
 				for (const [connectionId, subscription] of this.#subscriptions) {
 					if (subscription.sessionId !== previousSessionId) continue;
 					subscription.sessionId = nextSessionId;
+					subscription.seq = 0;
+					const projection = {
+						...sharedProjection,
+						...boundedPrivateProjection(this.#host.getPrivateSnapshot?.(subscription.actor)),
+					};
 					subscription.projection = projection;
 					subscription.status = status;
 					this.#deliver(connectionId, {
 						type: "snapshot",
 						sessionId: nextSessionId,
-						seq: 0,
+						seq: subscription.seq,
 						...projection,
 						status,
 						rights: this.#rightsFor(subscription.actor, nextSessionId),
 					});
 				}
 			} else {
+				let sharedProjection: RemoteSessionProjection | undefined;
 				for (const [connectionId, subscription] of this.#subscriptions) {
+					if (nextSessionId && subscription.sessionId === nextSessionId) {
+						sharedProjection ??= boundedProjection(this.#host.getSnapshot());
+						const projection = {
+							...sharedProjection,
+							...boundedPrivateProjection(this.#host.getPrivateSnapshot?.(subscription.actor)),
+						};
+						const status = this.#host.getStatus();
+						subscription.seq++;
+						subscription.projection = projection;
+						subscription.status = status;
+						this.#deliver(connectionId, {
+							type: "snapshot",
+							sessionId: nextSessionId,
+							seq: subscription.seq,
+							...projection,
+							status,
+							rights: this.#rightsFor(subscription.actor, nextSessionId),
+							controlRequests: this.#isOwner(subscription.actor)
+								? [...this.#requests.values()].map(pending => pending.request)
+								: undefined,
+						});
+						continue;
+					}
 					this.#deliver(connectionId, {
 						type: "rights",
 						sessionId: subscription.sessionId,
 						rights: this.#rightsFor(subscription.actor, subscription.sessionId),
 					});
+					this.#subscriptions.delete(connectionId);
 				}
-				this.#subscriptions.clear();
 			}
 			this.#host.onControlStateChanged?.(
 				[],
@@ -1236,12 +1525,12 @@ export class RemoteDesktopController {
 
 	#flushHostState(): void {
 		if (this.#disposed || !this.#registered) return;
-		this.#sendFrame({ v: 1, type: "status", status: this.#host.getStatus() });
+		const nextStatus = this.#host.getStatus();
+		this.#sendFrame({ v: 1, type: "status", status: nextStatus });
 		const currentSessionId = this.#host.getSessionId();
 		if (!currentSessionId) return;
-		const nextStatus = this.#host.getStatus();
-		const nextProjection = boundedProjection(this.#host.getSnapshot());
-		if (nextProjection.ask && nextProjection.ask.askId !== this.#lastAskId) {
+		const sharedProjection = boundedProjection(this.#host.getSnapshot());
+		if (sharedProjection.ask && sharedProjection.ask.askId !== this.#lastAskId) {
 			this.#sendFrame({
 				v: 1,
 				type: "notify",
@@ -1264,20 +1553,21 @@ export class RemoteDesktopController {
 			});
 		}
 		this.#lastStatus = nextStatus;
-		this.#lastAskId = nextProjection.ask?.askId;
-		let changed = false;
+		this.#lastAskId = sharedProjection.ask?.askId;
 		for (const [connectionId, subscription] of this.#subscriptions) {
 			if (subscription.sessionId !== currentSessionId) continue;
-			const menusChanged =
-				!sameJson(subscription.projection.models, nextProjection.models) ||
-				!sameJson(subscription.projection.efforts, nextProjection.efforts);
-			if (menusChanged) {
+			const nextProjection = {
+				...sharedProjection,
+				...boundedPrivateProjection(this.#host.getPrivateSnapshot?.(subscription.actor)),
+			};
+			if (subscription.projection.branchRevision !== nextProjection.branchRevision) {
+				subscription.seq++;
 				subscription.projection = nextProjection;
 				subscription.status = nextStatus;
 				this.#deliver(connectionId, {
 					type: "snapshot",
 					sessionId: currentSessionId,
-					seq: this.#seq + 1,
+					seq: subscription.seq,
 					...nextProjection,
 					status: nextStatus,
 					rights: this.#rightsFor(subscription.actor, currentSessionId),
@@ -1285,17 +1575,15 @@ export class RemoteDesktopController {
 						? [...this.#requests.values()].map(pending => pending.request)
 						: undefined,
 				});
-				changed = true;
 				continue;
 			}
 			const delta = this.#diff(subscription, nextProjection, nextStatus);
 			if (!delta) continue;
 			subscription.projection = nextProjection;
 			subscription.status = nextStatus;
+			subscription.seq = delta.seq;
 			this.#deliver(connectionId, delta);
-			changed = true;
 		}
-		if (changed) this.#seq++;
 	}
 
 	#adoptNewSession(sessionId: string, grantId: string, actor?: RemoteActor): void {
@@ -1304,6 +1592,7 @@ export class RemoteDesktopController {
 		this.#cancelGrantActions(grant);
 		grant.sessionId = sessionId;
 		if (actor) grant.actor = actor;
+		const sharedProjection = boundedProjection(this.#host.getSnapshot());
 		for (const [connectionId, subscription] of this.#subscriptions) {
 			if (
 				subscription.actor.deviceId !== grant.actor.deviceId ||
@@ -1312,18 +1601,21 @@ export class RemoteDesktopController {
 				continue;
 			}
 			subscription.sessionId = sessionId;
-			subscription.projection = boundedProjection(this.#host.getSnapshot());
+			subscription.seq = 0;
+			subscription.projection = {
+				...sharedProjection,
+				...boundedPrivateProjection(this.#host.getPrivateSnapshot?.(subscription.actor)),
+			};
 			subscription.status = this.#host.getStatus();
 			this.#deliver(connectionId, {
 				type: "snapshot",
 				sessionId,
-				seq: 0,
+				seq: subscription.seq,
 				...subscription.projection,
 				status: subscription.status,
 				rights: this.#rightsFor(subscription.actor, sessionId),
 			});
 		}
-		this.#seq = 0;
 		this.#updateSubscriptionRights();
 		this.#notifyControlStateChanged();
 	}
@@ -1340,11 +1632,46 @@ export class RemoteDesktopController {
 		const delta: Extract<RemoteSessionResponse, { type: "delta" }> = {
 			type: "delta",
 			sessionId: subscription.sessionId,
-			seq: this.#seq + 1,
+			seq: subscription.seq + 1,
 		};
 		if (blocks.length > 0) delta.blocks = blocks;
 		if (remove.length > 0) delta.remove = remove;
+		const oldPoints = new Map(
+			(subscription.projection.rewindPoints ?? []).map(point => [`${point.blockId}\u0000${point.pointId}`, point]),
+		);
+		const nextPoints = new Map(
+			(projection.rewindPoints ?? []).map(point => [`${point.blockId}\u0000${point.pointId}`, point]),
+		);
+		const pointBlockIds = new Set<string>();
+		for (const [key, point] of nextPoints) {
+			if (!sameJson(oldPoints.get(key), point)) pointBlockIds.add(point.blockId);
+		}
+		for (const [key, point] of oldPoints) {
+			if (!nextPoints.has(key)) pointBlockIds.add(point.blockId);
+		}
+		for (const block of blocks) pointBlockIds.add(block.blockId);
+		if (pointBlockIds.size > 0) {
+			delta.rewindPoints = (projection.rewindPoints ?? []).filter(point => pointBlockIds.has(point.blockId));
+		}
+		if (!sameJson(subscription.projection.btwTopics, projection.btwTopics))
+			delta.btwTopics = projection.btwTopics ?? [];
+		if (!sameJson(subscription.projection.operations, projection.operations))
+			delta.operations = projection.operations ?? [];
+		if (!sameJson(subscription.projection.compactModes, projection.compactModes))
+			delta.compactModes = projection.compactModes ?? [];
+		if (!sameJson(subscription.projection.branchSummaryEnabled, projection.branchSummaryEnabled))
+			delta.branchSummaryEnabled = projection.branchSummaryEnabled;
+		const oldTransients = new Map((subscription.projection.transients ?? []).map(event => [event.id, event]));
+		const nextTransients = new Map((projection.transients ?? []).map(event => [event.id, event]));
+		const changedTransients = [...nextTransients.values()].filter(
+			event => !sameJson(oldTransients.get(event.id), event),
+		);
+		const removedTransients = [...oldTransients.keys()].filter(id => !nextTransients.has(id));
+		if (changedTransients.length > 0) delta.transients = changedTransients;
+		if (removedTransients.length > 0) delta.removeTransients = removedTransients;
 		if (!sameJson(subscription.status, status)) delta.status = status;
+		if (!sameJson(subscription.projection.models, projection.models)) delta.models = projection.models ?? [];
+		if (!sameJson(subscription.projection.efforts, projection.efforts)) delta.efforts = projection.efforts ?? [];
 		if (!sameJson(subscription.projection.ask, projection.ask)) delta.ask = projection.ask ?? null;
 		if (!sameJson(subscription.projection.agents, projection.agents)) delta.agents = projection.agents;
 		if (!sameJson(subscription.projection.todos, projection.todos)) delta.todos = projection.todos;
@@ -1417,7 +1744,7 @@ export class RemoteDesktopController {
 						cancel();
 						return () => {};
 					}
-					this.#ownerPendingActions.add(cancel);
+					this.#ownerPendingActions.set(cancel, sessionId);
 					return () => this.#ownerPendingActions.delete(cancel);
 				}
 				const active = this.#grants.get(grantId);
@@ -1446,8 +1773,10 @@ export class RemoteDesktopController {
 		grant.pendingActions.clear();
 	}
 
-	#cancelOwnerActions(): void {
-		for (const cancel of this.#ownerPendingActions) {
+	#cancelOwnerActions(keepSessionId?: string): void {
+		for (const [cancel, sessionId] of this.#ownerPendingActions) {
+			if (keepSessionId !== undefined && sessionId === keepSessionId) continue;
+			this.#ownerPendingActions.delete(cancel);
 			try {
 				cancel();
 			} catch {

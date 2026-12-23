@@ -2230,7 +2230,7 @@ export class CommandController {
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		options?: Pick<CompactOptions, "internalGuidance" | "readerModel">,
+		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "signal">,
 	): Promise<CompactionOutcome> {
 		const entries = this.ctx.sessionManager.getEntries();
 		const messageCount = entries.filter(e => e.type === "message").length;
@@ -2254,6 +2254,7 @@ export class CommandController {
 					internalGuidance: options.internalGuidance,
 					suppressContinuation: true,
 					...(mode ? { mode } : {}),
+					...(options.signal ? { signal: options.signal } : {}),
 				},
 				false,
 				beforeFlush,
@@ -2261,7 +2262,14 @@ export class CommandController {
 				options.readerModel,
 			);
 		}
-		return this.executeCompaction(customInstructions, false, beforeFlush, mode, options?.readerModel);
+		return this.executeCompaction(
+			customInstructions,
+			false,
+			beforeFlush,
+			mode,
+			options?.readerModel,
+			options?.signal,
+		);
 	}
 
 	/**
@@ -2375,16 +2383,18 @@ export class CommandController {
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
 		mode?: CompactMode,
 		readerModel?: Model,
+		signal?: AbortSignal,
 	): Promise<CompactionOutcome> {
 		const instructions = typeof customInstructionsOrOptions === "string" ? customInstructionsOrOptions : undefined;
 		const baseOptions = typeof customInstructionsOrOptions === "object" ? customInstructionsOrOptions : undefined;
 		const effectiveMode = mode ?? baseOptions?.mode;
 		const options =
-			baseOptions || effectiveMode || readerModel
+			baseOptions || effectiveMode || readerModel || signal
 				? {
 						...baseOptions,
 						mode: effectiveMode,
 						readerModel: readerModel ?? baseOptions?.readerModel,
+						signal: signal ?? baseOptions?.signal,
 					}
 				: undefined;
 		const session = this.ctx.session;

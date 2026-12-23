@@ -72,6 +72,7 @@ import { isTranscriptEntry, type TranscriptEntry } from "../../session/session-c
 import { isUserRequestEntry } from "../../session/transcript/transcript-entry";
 import { jobResults } from "../../session/transcript/tool-execution";
 import type { TurnAct, TurnMessage } from "../../session/transcript/transcript-actions";
+import type { RemoteActionAuthorization } from "../../remote/protocol";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import {
 	findSessionContinuation,
@@ -1668,6 +1669,20 @@ export class SelectorController {
 		});
 	}
 
+	/** Apply a confirmed remote target through the same branch-navigation and transcript-rebuild lifecycle. */
+	rewindRemoteTarget(entryId: string, summarize: boolean, authorization: RemoteActionAuthorization): Promise<boolean> {
+		const entry = this.ctx.sessionManager.getEntry(entryId);
+		if (!authorization.isAuthorized() || !entry || !isTranscriptEntry(entry)) return Promise.resolve(false);
+		return new Promise(resolve => {
+			void this.#rewindTo(entryId, {
+				summarize,
+				summaryChoiceProvided: true,
+				isAuthorized: () => authorization.isAuthorized(),
+				onResult: resolve,
+			});
+		});
+	}
+
 	/**
 	 * Esc on a turn with no assistant output yet (see `InteractiveMode.restoreUnstartedTurn`):
 	 * take its prompt back the way Edit does on an aborted turn. Moving the leaf past the prompt
@@ -1707,6 +1722,9 @@ export class SelectorController {
 			done?: () => void;
 			reopen?: () => void;
 			summarize?: boolean;
+			summaryChoiceProvided?: boolean;
+			isAuthorized?: () => boolean;
+			onResult?: (applied: boolean) => void;
 			turn?: "edit" | "retry";
 			part?: number;
 			/** No unsaved-preset warning: the move is the feedback (an Esc restore). */
@@ -1729,8 +1747,13 @@ export class SelectorController {
 			links: composer.pendingImageLinks.slice(),
 		};
 		let summarizing = false;
+		let applied = false;
 		let removeEscape: (() => void) | undefined;
 		try {
+			if (options.isAuthorized && !options.isAuthorized()) {
+				done();
+				return;
+			}
 			if (turn || this.ctx.session.isBusyForSnapshot) {
 				if (this.ctx.loopModeEnabled) this.ctx.pauseLoop();
 				this.ctx.cancelGoalContinuation();
@@ -1740,6 +1763,10 @@ export class SelectorController {
 				this.ctx.compactionQueuedMessages = [];
 				this.ctx.updatePendingMessagesDisplay();
 				await this.ctx.session.abortForRewind();
+			}
+			if (options.isAuthorized && !options.isAuthorized()) {
+				done();
+				return;
 			}
 			// Before the first token the bubble exists, but the session may only record
 			// its user entry as the abort unwinds. Never substitute another turn by text.
@@ -1778,7 +1805,7 @@ export class SelectorController {
 
 			let summarize = options.summarize === true;
 			let customInstructions: string | undefined;
-			if (!turn && !summarize && cfgBranchSummaryEnabled.get(settings)) {
+			if (!turn && !options.summaryChoiceProvided && !summarize && cfgBranchSummaryEnabled.get(settings)) {
 				done();
 				while (true) {
 					const choice = await this.ctx.showHookSelector(
@@ -1802,6 +1829,10 @@ export class SelectorController {
 					// Cancelling the custom prompt returns to the summary choice.
 					if (customInstructions !== undefined) break;
 				}
+			}
+			if (options.isAuthorized && !options.isAuthorized()) {
+				done();
+				return;
 			}
 
 			// A cut copy lands on a new entry: the transcript is drawn again, not truncated in place.
@@ -1828,19 +1859,21 @@ export class SelectorController {
 				allowAskReopen: true,
 				requireIdle: true,
 				keepPart: options.part,
+				isAuthorized: options.isAuthorized,
 			});
 			// A past `ask` answer is not landed on: its form opens again, and the fresh answer
 			// becomes a sibling branch (issue #5642).
 			if (result.reopenAsk) {
 				done();
 				const reanswer = await this.#reanswerAsk(result.reopenAsk.html);
-				if (!reanswer) return;
+				if (!reanswer || (options.isAuthorized && !options.isAuthorized())) return;
 				result = await this.ctx.session.navigateTree(entryId, {
 					summarize,
 					customInstructions,
 					allowAskReopen: true,
 					requireIdle: true,
 					reanswerAskResult: reanswer,
+					isAuthorized: options.isAuthorized,
 				});
 			}
 			if (result.aborted) {
@@ -1852,6 +1885,7 @@ export class SelectorController {
 				done();
 				return;
 			}
+			applied = true;
 			const fastRewind =
 				treeRewind !== undefined &&
 				!result.summaryEntry &&
@@ -1899,6 +1933,7 @@ export class SelectorController {
 		} finally {
 			if (summarizing) this.ctx.clearWorking("maintenance");
 			removeEscape?.();
+			options.onResult?.(applied);
 		}
 	}
 

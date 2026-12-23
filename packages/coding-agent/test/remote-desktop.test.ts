@@ -12,6 +12,7 @@ import type {
 	RemoteSessionProjection,
 	RemoteSessionResponse,
 } from "../src/remote/protocol";
+import type { RemoteReportReply } from "../src/remote/report-provider";
 import type { AgentSession, AgentSessionEvent } from "../src/session/agent-session";
 import { projectRemoteMessages } from "../src/remote/session-projection";
 
@@ -96,6 +97,81 @@ function response(
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 
 describe("remote desktop controller", () => {
+	test("keeps a new-session subscription when session change notification arrives late", async () => {
+		let sessionId = "session-1";
+		let operation:
+			| { operationId: string; kind: "compact"; state: "failed"; code: string; actor: { name: string } }
+			| undefined;
+		const listeners = new Set<() => void>();
+		const frames: RemoteDesktopFrame[] = [];
+		const host: RemoteDesktopHost = {
+			getSessionId: () => sessionId,
+			getStatus: () => status(sessionId),
+			getSnapshot: () => ({ blocks: [], agents: [], todos: [] }),
+			getPrivateSnapshot: () => (operation ? { operations: [operation] } : {}),
+			subscribe: listener => {
+				listeners.add(listener);
+				return () => listeners.delete(listener);
+			},
+			applyAction: async (action, actor) => {
+				if (action.kind !== "compact") return;
+				operation = {
+					operationId: action.operationId,
+					kind: "compact",
+					state: "failed",
+					code: "nothing_to_compact",
+					actor: { name: actor.name },
+				};
+				for (const listener of listeners) listener();
+			},
+			createSession: async () => undefined,
+		};
+		const controller = new RemoteDesktopController({
+			host,
+			identityId: owner.identityId,
+			deviceId: "owner-desktop",
+			instanceId: "instance-late-session",
+			send: frame => frames.push(frame),
+		});
+		controller.start();
+		request(controller, owner, { type: "subscribe", id: "subscribe-old", sessionId });
+		sessionId = "session-2";
+		request(controller, owner, { type: "subscribe", id: "subscribe-new", sessionId });
+		const newSnapshot = response(frames, owner.connectionId, "snapshot");
+		expect(newSnapshot?.type === "snapshot" ? newSnapshot.sessionId : undefined).toBe("session-2");
+		expect(response(frames, owner.connectionId, "subscribed")).toMatchObject({
+			id: "subscribe-new",
+			sessionId: "session-2",
+		});
+		// The session manager may notify the controller after the new session subscription
+		// has already completed; that notification must not tear the subscription back down.
+		for (const listener of listeners) listener();
+
+		const operationId = "compact-new-session";
+		request(controller, owner, {
+			type: "action",
+			id: "compact-new-session-request",
+			sessionId: "session-2",
+			action: { kind: "compact", operationId },
+		});
+		await new Promise(resolve => setTimeout(resolve, 80));
+
+		expect(response(frames, owner.connectionId, "ack")).toMatchObject({
+			id: "compact-new-session-request",
+			accepted: true,
+		});
+		const delta = frames.findLast(
+			frame =>
+				frame.type === "deliver" &&
+				frame.to === owner.connectionId &&
+				frame.payload.type === "delta" &&
+				frame.payload.sessionId === "session-2" &&
+				frame.payload.operations?.some(item => item.operationId === operationId),
+		);
+		expect(delta?.type).toBe("deliver");
+		controller.dispose();
+	});
+
 	test("notifies phones when a live Ask appears and the run completes", async () => {
 		let currentStatus = status("session-1");
 		let currentAsk: RemoteSessionProjection["ask"];
@@ -140,7 +216,7 @@ describe("remote desktop controller", () => {
 		controller.dispose();
 	});
 
-	test("sends a fresh snapshot with current effort choices when the selected model changes", async () => {
+	test("refreshes model/effort choices in a same-session delta without replacing the snapshot", async () => {
 		let currentStatus: RemoteInstanceStatus = { ...status("session-1"), model: "openai/fast", effort: "low" };
 		let currentProjection: RemoteSessionProjection = {
 			blocks: [],
@@ -176,10 +252,146 @@ describe("remote desktop controller", () => {
 		for (const listener of listeners) listener();
 		await new Promise(resolve => setTimeout(resolve, 60));
 
-		expect(response(frames, guest.connectionId, "snapshot")).toMatchObject({
+		expect(response(frames, guest.connectionId, "delta")).toMatchObject({
 			status: { model: "openai/reasoning", effort: "high" },
-			models: ["openai/fast", "openai/reasoning"],
 			efforts: ["auto", "high", "max"],
+		});
+		expect(response(frames, guest.connectionId, "delta")).not.toHaveProperty("models");
+		expect(
+			frames.filter(
+				frame => frame.type === "deliver" && frame.to === guest.connectionId && frame.payload.type === "snapshot",
+			),
+		).toHaveLength(1);
+		controller.dispose();
+	});
+
+	test("routes owner reports without a session subscription and returns only to the requester", async () => {
+		const frames: RemoteDesktopFrame[] = [];
+		const listeners = new Set<() => void>();
+		const calls: Array<{ id: string; refresh?: boolean; actor: RemoteActor }> = [];
+		const host: RemoteDesktopHost = {
+			getSessionId: () => "session-1",
+			getStatus: () => status("session-1"),
+			getSnapshot: () => ({ blocks: [], agents: [], todos: [] }),
+			subscribe: listener => {
+				listeners.add(listener);
+				return () => listeners.delete(listener);
+			},
+			applyAction: async () => {},
+			createSession: async () => undefined,
+		};
+		const report: RemoteReportReply = {
+			type: "report",
+			id: "usage-1",
+			instanceId: "instance-report",
+			report: "usage",
+			data: {
+				snapshotSource: "session",
+				snapshotAt: 1,
+				providers: [],
+				activity: {
+					from: "2026-12-23",
+					through: "2026-12-23",
+					costAvailable: false,
+					totalRequests: 0,
+					totalTokens: 0,
+					totalCost: 0,
+					daily: [],
+				},
+				truncated: false,
+			},
+		};
+		const controller = new RemoteDesktopController({
+			host,
+			identityId: "owner-identity",
+			deviceId: "owner-desktop",
+			instanceId: "instance-report",
+			computerId: "computer-1",
+			reports: {
+				handle: async (payload, actor) => {
+					calls.push({
+						id: payload.id,
+						...(payload.refresh !== undefined ? { refresh: payload.refresh } : {}),
+						actor,
+					});
+					return report;
+				},
+			},
+			send: frame => frames.push(frame),
+		});
+		controller.start();
+		request(controller, guest, {
+			type: "report",
+			id: "usage-1",
+			computerId: "computer-1",
+			instanceId: "instance-report",
+			report: "usage",
+		});
+		request(controller, owner, {
+			type: "report",
+			id: "usage-1",
+			computerId: "computer-1",
+			instanceId: "instance-report",
+			report: "usage",
+			refresh: true,
+		});
+		await flush();
+
+		expect(calls).toEqual([{ id: "usage-1", refresh: true, actor: owner }]);
+		expect(response(frames, owner.connectionId, "report")).toEqual(report);
+		expect(response(frames, guest.connectionId, "error")).toMatchObject({ code: "not_owner" });
+		expect(frames.filter(frame => frame.type === "deliver" && frame.payload.type === "report")).toHaveLength(1);
+		controller.dispose();
+	});
+
+	test("keeps private BTW deltas from advancing another subscriber's sequence", async () => {
+		let blockText = "shared";
+		let ownerOperations: RemoteSessionProjection["operations"] = [];
+		const listeners = new Set<() => void>();
+		const frames: RemoteDesktopFrame[] = [];
+		const host: RemoteDesktopHost = {
+			getSessionId: () => "session-1",
+			getStatus: () => status("session-1"),
+			getSnapshot: () => ({
+				blocks: [{ blockId: "b1", kind: "user", text: blockText }],
+				agents: [],
+				todos: [],
+			}),
+			getPrivateSnapshot: actor => (actor.deviceId === owner.deviceId ? { operations: ownerOperations } : {}),
+			subscribe: listener => {
+				listeners.add(listener);
+				return () => listeners.delete(listener);
+			},
+			applyAction: async () => {},
+			createSession: async () => undefined,
+		};
+		const controller = new RemoteDesktopController({
+			host,
+			identityId: owner.identityId,
+			deviceId: "owner-desktop",
+			instanceId: "instance-private-seq",
+			send: frame => frames.push(frame),
+		});
+		controller.start();
+		request(controller, owner, { type: "subscribe", id: "owner-seq", sessionId: "session-1" });
+		request(controller, guest, { type: "subscribe", id: "guest-seq", sessionId: "session-1" });
+		ownerOperations = [{ operationId: "btw-1", kind: "btw", state: "running" }];
+		for (const listener of listeners) listener();
+		await new Promise(resolve => setTimeout(resolve, 60));
+
+		expect(response(frames, owner.connectionId, "delta")).toMatchObject({ seq: 1, operations: ownerOperations });
+		expect(response(frames, guest.connectionId, "delta")).toBeUndefined();
+		blockText = "shared update";
+		for (const listener of listeners) listener();
+		await new Promise(resolve => setTimeout(resolve, 60));
+
+		expect(response(frames, guest.connectionId, "delta")).toMatchObject({
+			seq: 1,
+			blocks: [{ text: "shared update" }],
+		});
+		expect(response(frames, owner.connectionId, "delta")).toMatchObject({
+			seq: 2,
+			blocks: [{ text: "shared update" }],
 		});
 		controller.dispose();
 	});
@@ -711,6 +923,8 @@ describe("remote session action adapter", () => {
 				getCwd: () => `/tmp/${secret}`,
 				getHeader: () => ({ title: `Title ${secret}` }),
 				getBranch: () => [],
+				getEntry: () => undefined,
+				getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
 			},
 			messages: [],
 			isStreaming: false,
@@ -746,6 +960,65 @@ describe("remote session action adapter", () => {
 });
 
 describe("remote live session projection", () => {
+	test("keeps a stable block ID while a persisted system entry becomes rewindable", () => {
+		const message = {
+			role: "custom",
+			customType: "test:system",
+			content: "A user-visible system note",
+			display: true,
+			timestamp: 1,
+		} as unknown as AgentMessage;
+		let messages: AgentMessage[] = [message];
+		const state: { persisted?: Record<string, unknown> } = {};
+		const session = {
+			sessionManager: {
+				getSessionId: () => "session-1",
+				getCwd: () => "/tmp/project",
+				getHeader: () => ({ title: "system message" }),
+				getBranch: () => (state.persisted ? [state.persisted] : []),
+				getEntry: (entryId: string) => (state.persisted?.id === entryId ? state.persisted : undefined),
+				getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
+			},
+			get messages() {
+				return messages;
+			},
+			obfuscator: undefined,
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getGoalModeState: () => undefined,
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+		});
+		const transient = host.getSnapshot();
+		const blockId = transient.blocks[0]?.blockId;
+		expect(transient.rewindPoints?.[0]).toMatchObject({ navigable: false });
+
+		state.persisted = {
+			type: "custom_message",
+			id: "system-entry-1",
+			parentId: null,
+			customType: "test:system",
+			content: message.role === "custom" ? message.content : "",
+			display: true,
+			timestamp: new Date(1).toISOString(),
+		};
+		messages = [message];
+		const committed = host.getSnapshot();
+		expect(committed.blocks[0]?.blockId).toBe(blockId);
+		expect(committed.rewindPoints?.[0]).toMatchObject({
+			blockId,
+			navigable: true,
+			targetKind: "system",
+		});
+	});
+
 	test("streams two assistant updates and partial tool output through the actual host adapter", () => {
 		let sessionId = "session-1";
 		let messages: AgentMessage[] = [];
@@ -756,6 +1029,8 @@ describe("remote live session projection", () => {
 				getCwd: () => "/tmp/project",
 				getHeader: () => ({ title: "streaming" }),
 				getBranch: () => [],
+				getEntry: () => undefined,
+				getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
 			},
 			messages,
 			agent: {
@@ -825,6 +1100,29 @@ describe("remote live session projection", () => {
 		});
 		expect(readBlock()).toMatchObject({ title: "browser", state: "running" });
 		expect(readBlock()?.text).toContain("browser is waiting on a page");
+		const ircCreatedAt = Date.now();
+		emit({
+			type: "irc_message",
+			message: {
+				role: "custom",
+				customType: "irc:relay",
+				content: "[IRC `child-a` → `child-b`]\n\nPlease check the branch.",
+				display: true,
+				details: { from: "child-a", fromLabel: "Scout", to: "child-b", body: "Please check the branch." },
+				timestamp: ircCreatedAt,
+			},
+		});
+		expect(host.getSnapshot().transients).toMatchObject([
+			{
+				kind: "irc",
+				direction: "relay",
+				originLabel: "Scout",
+				recipientLabel: "child-b",
+				text: "Please check the branch.",
+			},
+		]);
+		emit({ type: "agent_end", messages: [] });
+		expect(host.getSnapshot().transients).toHaveLength(1);
 		messages = [];
 		(session as unknown as { messages: AgentMessage[] }).messages = messages;
 		sessionId = "session-2";
@@ -835,6 +1133,51 @@ describe("remote live session projection", () => {
 });
 
 describe("remote visible transcript projection", () => {
+	test("keeps persisted IRC messages out of durable blocks and rewind targets", () => {
+		const messages = [
+			{
+				role: "custom",
+				customType: "irc:incoming",
+				content: "IRC incoming prompt",
+				display: true,
+				timestamp: 1,
+			},
+			{
+				role: "user",
+				content: "Parent IRC steer",
+				parentIrc: { from: "other-main", body: "Parent message" },
+				timestamp: 2,
+			},
+		] as unknown as AgentMessage[];
+		const projection = projectRemoteMessages({
+			sessionId: "s1",
+			messages,
+			rewindPointForEntry: () => ({ pointId: "should-not-exist", navigable: true }),
+		});
+		expect(projection.blocks).toEqual([]);
+		expect(projection.rewindPoints).toEqual([]);
+	});
+
+	test("projects content-less compaction summaries without assuming content is an array", () => {
+		const summary = {
+			role: "compactionSummary",
+			summary: "The first tasks were completed.",
+			timestamp: 1,
+		} as unknown as AgentMessage;
+		const projection = projectRemoteMessages({
+			sessionId: "s1",
+			messages: [summary],
+			messageIds: new Map([[summary, "summary-entry"]]),
+			rewindPointForEntry: () => ({ pointId: "summary-point", navigable: true }),
+		});
+		expect(projection.blocks[0]?.text).toContain("The first tasks were completed.");
+		expect(projection.rewindPoints[0]).toMatchObject({
+			pointId: "summary-point",
+			targetKind: "system",
+			contentKinds: ["text"],
+		});
+	});
+
 	test("projects user and assistant Markdown without synthetic role headers", () => {
 		const secret = "REMOTE_MARKDOWN_SECRET_9384";
 		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);

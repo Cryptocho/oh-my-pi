@@ -42,6 +42,7 @@ import { BTW_INJECT_LABEL, type BtwInjectState } from "../view-model/overlays/bt
 import { type BtwNoteAction, type BtwNoteHost } from "../view-model/overlays/btw-note";
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
+import type { RemoteBtwTopic } from "../../remote/protocol";
 import type { DroppedPrompt } from "../../session/agent-session-types";
 import { cfgBtwInject } from "../settings";
 import type { InteractiveModeContext } from "../types";
@@ -172,6 +173,8 @@ function isCopyable(panel: BtwPanelState): boolean {
 }
 
 export class BtwController {
+	readonly #remoteMain: boolean;
+	readonly #remoteOnly: boolean;
 	#activeRequest: BtwRequest | undefined;
 	#branchInFlight = false;
 	#copyInFlight = false;
@@ -196,6 +199,7 @@ export class BtwController {
 		run: (record, action) => this.#runNoteAction(record, action),
 	};
 	readonly #writes = new Set<Promise<boolean>>();
+	readonly #remoteListeners = new Set<(topic: RemoteBtwTopic) => void>();
 	readonly #failedWrites = new Map<BtwRequest, Error>();
 	/**
 	 * Inject state per answer turn (`getBtwTurnKey`): only turns answered in this process with the
@@ -222,17 +226,25 @@ export class BtwController {
 	/** Placed cards' blocks: a card placed at the same spot later goes after them, keeping send order. */
 	readonly #asideBlocks = new WeakSet<TranscriptBlock>();
 
-	constructor(private readonly ctx: InteractiveModeContext) {}
+	constructor(
+		private readonly ctx: InteractiveModeContext,
+		options: { remoteMain?: boolean; remoteOnly?: boolean } = {},
+	) {
+		this.#remoteMain = options.remoteMain === true;
+		this.#remoteOnly = options.remoteOnly === true;
+	}
 
 	readonly #showImages = () => this.ctx.assistantImagesVisible;
 
 	/** /btw asks about the transcript on screen: the focused agent's session, else main. */
 	get #sessionManager(): AgentViewSessionManager {
+		if (this.#remoteMain) return this.ctx.sessionManager;
 		return this.ctx.focusedAgentId ? this.ctx.viewSession.sessionManager : this.ctx.sessionManager;
 	}
 
 	/** Focused agents share main's artifacts directory; scope their history by session id. */
 	get #historyScope(): string | undefined {
+		if (this.#remoteMain) return undefined;
 		return this.ctx.focusedAgentId ? this.#sessionManager.getSessionId() : undefined;
 	}
 
@@ -243,13 +255,13 @@ export class BtwController {
 
 	/** Shows a dim status; returns `false` so refusals read `return this.#hint(…)`. */
 	#hint(message: string): false {
-		this.ctx.showStatus(message, { dim: true });
+		if (!this.#remoteOnly) this.ctx.showStatus(message, { dim: true });
 		return false;
 	}
 
 	/** Shows a sanitized error; returns `false` for failed actions. */
 	#error(error: unknown): false {
-		this.ctx.showError(sanitizeErrorLine(error));
+		if (!this.#remoteOnly) this.ctx.showError(sanitizeErrorLine(error));
 		return false;
 	}
 
@@ -991,7 +1003,7 @@ export class BtwController {
 			// Keep the current view/store available until outstanding writes settle.
 			await this.flush();
 			this.#historyOverlay?.close();
-			this.#hideInline();
+			if (!this.#remoteOnly) this.#hideInline();
 			this.#focus.set(undefined);
 			this.#notes.clear();
 			this.#activeRequest?.panel.close();
@@ -1084,6 +1096,38 @@ export class BtwController {
 		return this.#start(question, recordId, signal, images);
 	}
 
+	/** Start a remote side question through the established ephemeral BTW lifecycle. */
+	async startRemote(
+		question: string,
+		topicId?: string,
+		signal?: AbortSignal,
+		images?: ImageContent[],
+	): Promise<string | undefined> {
+		const started = topicId
+			? await this.startFollowUp(topicId, question, signal, images)
+			: await this.#start(question, undefined, signal, images);
+		return started ? this.#activeRequest?.record.id : undefined;
+	}
+
+	/** Project only topic IDs explicitly associated with one remote device. */
+	remoteTopics(topicIds: readonly string[]): RemoteBtwTopic[] {
+		const allowed = new Set(topicIds);
+		const store = this.#store;
+		if (!store) return [];
+		return this.#historyRecords(store)
+			.filter(record => allowed.has(record.id))
+			.map(record => this.#remoteTopic(record));
+	}
+
+	cancelRemote(topicId: string): boolean {
+		return this.#activeRequest?.record.id === topicId ? this.handleCancel() : false;
+	}
+
+	subscribeRemote(listener: (topic: RemoteBtwTopic) => void): () => void {
+		this.#remoteListeners.add(listener);
+		return () => this.#remoteListeners.delete(listener);
+	}
+
 	async #start(
 		question: string,
 		recordId?: string,
@@ -1098,7 +1142,11 @@ export class BtwController {
 		const fail = (message: string): false => (spanTurn ? false : this.#error(message));
 		const trimmedQuestion = question.trim();
 		if (this.#busy()) return refuse("A /btw action is in progress. Please wait.");
-		const viewSession = this.ctx.focusedAgentId ? this.ctx.viewSession : this.ctx.session;
+		const viewSession = this.#remoteMain
+			? this.ctx.session
+			: this.ctx.focusedAgentId
+				? this.ctx.viewSession
+				: this.ctx.session;
 		const sessionId = this.#sessionManager.getSessionId();
 		const active = this.#activeRequest;
 		if (active && isRunning(active.record)) {
@@ -1153,7 +1201,7 @@ export class BtwController {
 				store,
 				persisted: false,
 				// A span's blocks are how its messages reach main: always asked for, whatever `btw.inject` says.
-				injectEnabled: spanTurn !== undefined || this.#injectEnabled(),
+				injectEnabled: spanTurn !== undefined || (!this.#remoteOnly && this.#injectEnabled()),
 				span: spanTurn?.span,
 				spanMessage: spanTurn?.message,
 			};
@@ -1161,9 +1209,9 @@ export class BtwController {
 			// Tern draws the topic as a note in its transcript; the text renderer keeps the inline panel.
 			const native = this.ctx.shell.native();
 			// A span turn draws as its own transcript card, never the inline panel or a note.
-			this.#visible = !spanTurn && !native && (!previous || !this.#historyOverlay);
+			this.#visible = !this.#remoteOnly && !spanTurn && !native && (!previous || !this.#historyOverlay);
 			if (this.#visible) this.#mountInline(request);
-			else this.ctx.shell.dock.slot("btw").clear();
+			else if (!this.#remoteOnly) this.ctx.shell.dock.slot("btw").clear();
 			if (!(await this.#persist(request))) {
 				if (this.#activeRequest === request) {
 					this.#activeRequest = undefined;
@@ -1185,11 +1233,12 @@ export class BtwController {
 				return false;
 			}
 			this.#refreshHistory();
+			this.#notifyRemote(request.record);
 			const note = native ? this.#notes.get(request.record.id) : undefined;
 			if (note) {
 				note.record.set(request.record);
 				note.folded.set(false);
-			} else if (native && !previous && !spanTurn) {
+			} else if (native && !previous && !spanTurn && !this.#remoteOnly) {
 				// The held aside was sent before this question: it takes its place above the note. A focused
 				// agent's transcript is not the one it belongs to.
 				if (!this.ctx.focusedAgentId) this.#placeHeldAside();
@@ -1378,6 +1427,26 @@ export class BtwController {
 	#publish(request: BtwRequest): void {
 		this.#refreshHistory();
 		this.#notes.get(request.record.id)?.record.set(request.record);
+		this.#notifyRemote(request.record);
+	}
+
+	#notifyRemote(record: BtwHistoryRecord): void {
+		const topic = this.#remoteTopic(record);
+		for (const listener of this.#remoteListeners) listener(topic);
+	}
+
+	#remoteTopic(record: BtwHistoryRecord): RemoteBtwTopic {
+		return {
+			topicId: record.id,
+			...(record.title ? { title: record.title } : {}),
+			status: getBtwLatestTurn(record).status,
+			turns: getBtwTurns(record).map(turn => ({
+				question: turn.question,
+				answer: turn.answer,
+				status: turn.status,
+				...(turn.status === "error" ? { error: "Side question failed." } : {}),
+			})),
+		};
 	}
 
 	async #runRequest(request: BtwRequest): Promise<void> {
@@ -1440,7 +1509,7 @@ export class BtwController {
 				request.panel.setAnswer(replyText);
 				request.panel.markComplete();
 				// Tern: an answer folded away or left only in history says it is ready. An aside shows in its own card.
-				if (this.ctx.shell.native() && !this.#historyOverlay && !request.span) {
+				if (!this.#remoteOnly && this.ctx.shell.native() && !this.#historyOverlay && !request.span) {
 					const note = this.#notes.get(request.record.id);
 					if (!note) this.ctx.showStatus("/btw answer ready · /btw to read it", feedback.hint);
 					else if (note.folded.peek()) this.ctx.showStatus("/btw answer ready", feedback.hint);
@@ -1471,6 +1540,7 @@ export class BtwController {
 	}
 
 	#hideInline(): void {
+		if (this.#remoteOnly) return;
 		const wasVisible = this.#visible;
 		this.#visible = false;
 		if (wasVisible) this.ctx.shell.dismissDock("btw");
