@@ -1,34 +1,350 @@
+import { ListFilter } from "lucide-react";
 import { format } from "@oh-my-pi/pi-utils/dates";
-import { getProviderWeeklyValueStats } from "../api";
-import { formatCost, formatPercent, formatRelativeTime } from "../data/formatters";
-import { useQuery } from "../data/query";
-import type { ProviderWeeklyValueStats } from "../types";
+import { useEffect, useRef, useState } from "react";
+import { Chart } from "../charts";
+import {
+	getCodexFullRateStats,
+	getProviderDashboardStats,
+	getProviderRoster,
+	getProviderWeeklyValueStats,
+	type ProviderRosterEntry,
+} from "../api";
+import { formatCompact, formatCost, formatEstimatedCost, formatPercent, formatRelativeTime } from "../data/formatters";
+import { useQuery, type QueryResult } from "../data/query";
+import type { CodexFullRateStats, ProviderDashboardStats, ProviderWeeklyValueStats } from "../types";
 import { Card, EmptyState, PageHeader, QueryView, Skeleton, Stat, StatGrid } from "../ui";
 
 export interface ProvidersRouteProps {
 	active: boolean;
 }
 
+const PROVIDER_SELECTION_KEY = "omp.stats.providers.selected.v1";
+const DEFAULT_PROVIDERS = ["openai-codex"];
+
 export function ProvidersRoute({ active }: ProvidersRouteProps) {
+	const [selectedProviders, setSelectedProviders] = useState(readSelectedProviders);
+	const [pickerOpen, setPickerOpen] = useState(false);
+	const pickerRef = useRef<HTMLDivElement>(null);
+	const roster = useQuery(["provider-roster"], ({ signal }) => getProviderRoster(signal), { enabled: active });
+	const providerOptions = roster.data?.providers ?? [{ provider: "openai-codex", label: "OpenAI Codex" }];
+	const visibleSelection = providerOptions.filter(option => selectedProviders.includes(option.provider));
+	const hasCodex = visibleSelection.some(option => option.provider === "openai-codex");
+	const otherProviders = visibleSelection.filter(option => option.provider !== "openai-codex");
+
+	useEffect(() => {
+		try {
+			window.localStorage.setItem(PROVIDER_SELECTION_KEY, JSON.stringify(selectedProviders));
+		} catch {
+			// Storage can be blocked in private browsing; the in-memory selection still works.
+		}
+	}, [selectedProviders]);
+
+	useEffect(() => {
+		if (!pickerOpen) return;
+		const closeOutside = (event: PointerEvent) => {
+			if (event.target instanceof Node && !pickerRef.current?.contains(event.target)) setPickerOpen(false);
+		};
+		const closeOnEscape = (event: KeyboardEvent) => {
+			if (event.key === "Escape") setPickerOpen(false);
+		};
+		document.addEventListener("pointerdown", closeOutside);
+		document.addEventListener("keydown", closeOnEscape);
+		return () => {
+			document.removeEventListener("pointerdown", closeOutside);
+			document.removeEventListener("keydown", closeOnEscape);
+		};
+	}, [pickerOpen]);
+
 	const weekly = useQuery(["provider-weekly-value"], ({ signal }) => getProviderWeeklyValueStats(signal), {
-		enabled: active,
+		enabled: active && hasCodex,
+	});
+	const fullRate = useQuery(["codex-full-rate"], ({ signal }) => getCodexFullRateStats(signal), {
+		enabled: active && hasCodex,
+		pollMs: 15 * 60_000,
+	});
+	const providerDetails = useQuery(["providers", "24h"], ({ signal }) => getProviderDashboardStats("24h", signal), {
+		enabled: active && otherProviders.length > 0,
 	});
 
 	return (
 		<div className="page">
-			<PageHeader title="Providers" />
-			<Card
-				index={1}
-				title="OpenAI Codex · weekly"
-				description="Local openai-codex API-equivalent usage versus its weekly subscription quota."
-				stale={weekly.stale}
-			>
-				<QueryView query={weekly} skeleton={<Skeleton height={84} style={{ borderRadius: 8 }} />}>
-					{summary => <WeeklySummary summary={summary} />}
+			<PageHeader
+				title={
+					<div className="row" style={{ gap: 8 }}>
+						<span>Providers</span>
+						<div ref={pickerRef} style={{ position: "relative", display: "inline-flex" }}>
+							<button
+								type="button"
+								className="btn"
+								data-variant="ghost"
+								data-size="sm"
+								data-icon="true"
+								aria-label="Choose providers"
+								aria-expanded={pickerOpen}
+								aria-controls="provider-selection"
+								title="Choose providers"
+								onClick={() => setPickerOpen(open => !open)}
+							>
+								<ListFilter size={15} />
+							</button>
+							{pickerOpen && (
+								<div
+									id="provider-selection"
+									role="group"
+									aria-label="Providers to display"
+									style={{
+										position: "absolute",
+										top: "calc(100% + 8px)",
+										left: 0,
+										zIndex: 10,
+										minWidth: 210,
+										maxHeight: 320,
+										overflowY: "auto",
+										padding: 10,
+										borderRadius: "var(--r-control)",
+										border: "1px solid var(--line-2)",
+										background: "var(--raised)",
+										boxShadow: "var(--shadow-2)",
+									}}
+								>
+									{roster.loading && (
+										<div className="dim" style={{ fontSize: 12, padding: 4 }}>
+											Loading providers…
+										</div>
+									)}
+									{providerOptions.map(option => (
+										<label
+											key={option.provider}
+											className="check"
+											style={{ display: "flex", padding: "6px 4px" }}
+										>
+											<input
+												type="checkbox"
+												checked={selectedProviders.includes(option.provider)}
+												onChange={event =>
+													setSelectedProviders(current =>
+														event.target.checked
+															? [...current, option.provider]
+															: current.filter(provider => provider !== option.provider),
+													)
+												}
+											/>
+											{option.label}
+										</label>
+									))}
+									{roster.error && (
+										<div className="dim" style={{ fontSize: 11, padding: "6px 4px 2px" }}>
+											Provider list unavailable
+										</div>
+									)}
+								</div>
+							)}
+						</div>
+					</div>
+				}
+			/>
+			{visibleSelection.length === 0 && (
+				<EmptyState title="No providers selected" hint="Choose one or more providers above." />
+			)}
+			{hasCodex && <CodexWeeklyCard weekly={weekly} fullRate={fullRate} />}
+			{otherProviders.length > 0 && (
+				<QueryView query={providerDetails} skeleton={<Skeleton height={190} style={{ borderRadius: 8 }} />}>
+					{stats =>
+						otherProviders.map((provider, index) => (
+							<ProviderUsageCard
+								key={provider.provider}
+								provider={provider}
+								stats={stats}
+								stale={providerDetails.stale}
+								index={index + (hasCodex ? 2 : 1)}
+							/>
+						))
+					}
 				</QueryView>
-			</Card>
+			)}
 		</div>
 	);
+}
+
+function CodexWeeklyCard({
+	weekly,
+	fullRate,
+}: {
+	weekly: QueryResult<ProviderWeeklyValueStats>;
+	fullRate: QueryResult<CodexFullRateStats>;
+}) {
+	return (
+		<Card
+			index={1}
+			title="OpenAI Codex · weekly"
+			description="Local openai-codex API-equivalent usage versus its weekly subscription quota."
+			stale={weekly.stale || fullRate.stale}
+		>
+			<QueryView query={weekly} skeleton={<Skeleton height={84} style={{ borderRadius: 8 }} />}>
+				{summary => <WeeklySummary summary={summary} />}
+			</QueryView>
+			<div style={{ marginTop: 18, paddingTop: 16, borderTop: "1px solid var(--line-1)" }}>
+				<div
+					style={{
+						display: "flex",
+						alignItems: "flex-start",
+						justifyContent: "space-between",
+						gap: 12,
+						flexWrap: "wrap",
+						marginBottom: 12,
+					}}
+				>
+					<div>
+						<h3 style={{ fontSize: 13, fontWeight: 550, margin: 0 }}>Codex full-rate · rolling 24h</h3>
+						<p className="dim" style={{ fontSize: 12, margin: "3px 0 0" }}>
+							ModelDial full-rate (100% − rate), weighted by your local openai-codex requests.
+						</p>
+					</div>
+					<a
+						href="https://modeldial.com/status"
+						target="_blank"
+						rel="noreferrer"
+						style={{ color: "var(--ink-2)", fontSize: 12, textDecoration: "underline" }}
+					>
+						ModelDial status ↗
+					</a>
+				</div>
+				<QueryView query={fullRate} skeleton={<Skeleton height={210} style={{ borderRadius: 8 }} />}>
+					{stats => <CodexFullRate stats={stats} />}
+				</QueryView>
+			</div>
+		</Card>
+	);
+}
+
+function ProviderUsageCard({
+	provider,
+	stats,
+	stale,
+	index,
+}: {
+	provider: ProviderRosterEntry;
+	stats: ProviderDashboardStats;
+	stale: boolean;
+	index: number;
+}) {
+	const usage = stats.providers.find(row => row.provider === provider.provider);
+	const points = stats.series.filter(point => point.provider === provider.provider);
+	const cost =
+		usage && usage.unpricedRequests > 0 && usage.totalCost > 0
+			? `≥${formatCost(usage.totalCost)}`
+			: formatEstimatedCost(usage?.totalCost ?? 0, usage?.unpricedRequests ?? 0);
+	return (
+		<Card title={provider.label} description="Local usage · last 24 hours" stale={stale} index={index}>
+			<div className="stack" style={{ gap: 12 }}>
+				<StatGrid min={170}>
+					<Stat label="Requests" value={formatCompact(usage?.totalRequests ?? 0)} />
+					<Stat label="Tokens" value={formatCompact(usage?.totalTokens ?? 0)} />
+					<Stat
+						label="API-equivalent cost"
+						value={cost}
+						hint={
+							usage && usage.unpricedRequests > 0
+								? `${formatCompact(usage.unpricedRequests)} unpriced requests excluded`
+								: undefined
+						}
+					/>
+				</StatGrid>
+				{points.length === 0 ? (
+					<EmptyState title="No provider usage in the last 24 hours" />
+				) : (
+					<Chart
+						slots={points.length}
+						tickLabel={index => format(new Date(points[index].timestamp), "HH:mm")}
+						tooltipTitle={index => format(new Date(points[index].timestamp), "MMM d, HH:mm")}
+						series={[
+							{
+								key: `${provider.provider}-tokens`,
+								label: "Tokens",
+								color: "var(--chart-blue)",
+								kind: "area",
+								values: points.map(point => point.totalTokens),
+							},
+						]}
+						height={180}
+						format={formatCompact}
+						formatTooltip={formatCompact}
+					/>
+				)}
+			</div>
+		</Card>
+	);
+}
+
+function CodexFullRate({ stats }: { stats: CodexFullRateStats }) {
+	const matchedText =
+		stats.totalRequests === 0
+			? "No local requests in the last 24 hours"
+			: `${stats.matchedRequests} of ${stats.totalRequests} requests matched`;
+
+	return (
+		<div className="stack" style={{ gap: 12 }}>
+			<StatGrid min={190}>
+				<Stat
+					label="My average full-rate"
+					value={stats.averageFullRate === null ? "—" : formatPercent(stats.averageFullRate / 100)}
+					hint={matchedText}
+					title="Request-weighted average of 100% − ModelDial rate, using only local openai-codex requests with a matching hourly sample."
+				/>
+				<Stat
+					label="Request coverage"
+					value={`${stats.matchedRequests} / ${stats.totalRequests}`}
+					hint={
+						stats.totalRequests === 0
+							? "No local requests in the last 24 hours"
+							: `${formatPercent(stats.matchedRequests / stats.totalRequests)} of local requests matched`
+					}
+				/>
+			</StatGrid>
+			{stats.status === "offline" ? (
+				<EmptyState
+					title="ModelDial data unavailable"
+					hint="The latest Codex full-rate signal could not be loaded."
+				/>
+			) : stats.points.length === 0 ? (
+				<EmptyState
+					title="No sufficient hourly samples"
+					hint="ModelDial has no valid Codex samples for the last 24 hours."
+				/>
+			) : (
+				<Chart
+					slots={stats.points.length}
+					tickLabel={index => format(new Date(stats.points[index].hourStart * 1000), "HH:mm")}
+					tooltipTitle={index => formatInterval(stats.points[index])}
+					series={[
+						{
+							key: "full-rate",
+							label: "Full-rate",
+							color: "var(--chart-primary)",
+							kind: "line",
+							values: stats.points.map(point => point.fullRate),
+						},
+					]}
+					yMax={100}
+					format={value => formatPercent(value / 100)}
+					formatTooltip={value => formatPercent(value / 100)}
+					height={190}
+					tooltipExtra={index => (
+						<div className="chart-tooltip-row">
+							<span className="chart-tooltip-label">Matched local requests</span>
+							<span className="chart-tooltip-value">{stats.points[index].localRequests}</span>
+						</div>
+					)}
+				/>
+			)}
+		</div>
+	);
+}
+
+function formatInterval(point: CodexFullRateStats["points"][number]): string {
+	const start = format(new Date(point.hourStart * 1000), "MMM d, HH:mm");
+	const end = format(new Date(point.hourEnd * 1000), "HH:mm");
+	return `${start} – ${end}`;
 }
 
 function WeeklySummary({ summary }: { summary: ProviderWeeklyValueStats }) {
@@ -108,4 +424,17 @@ function WeeklySummary({ summary }: { summary: ProviderWeeklyValueStats }) {
 
 function formatTimestamp(timestamp: number): string {
 	return format(new Date(timestamp), "MMM d, yyyy HH:mm");
+}
+
+function readSelectedProviders(): string[] {
+	if (typeof window === "undefined") return DEFAULT_PROVIDERS;
+	try {
+		const stored = window.localStorage.getItem(PROVIDER_SELECTION_KEY);
+		if (stored === null) return DEFAULT_PROVIDERS;
+		const parsed: unknown = JSON.parse(stored);
+		if (!Array.isArray(parsed)) return DEFAULT_PROVIDERS;
+		return [...new Set(parsed.filter((value): value is string => typeof value === "string" && value.length > 0))];
+	} catch {
+		return DEFAULT_PROVIDERS;
+	}
 }

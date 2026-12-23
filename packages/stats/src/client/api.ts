@@ -1,5 +1,6 @@
 import type {
 	CostDashboardStats,
+	CodexFullRateStats,
 	FolderStats,
 	FrustrationDashboardStats,
 	FrustrationEstimate,
@@ -222,6 +223,15 @@ export async function getProviderDashboardStats(
 	});
 }
 
+export interface ProviderRosterEntry {
+	provider: string;
+	label: string;
+}
+
+export async function getProviderRoster(signal?: AbortSignal): Promise<{ providers: ProviderRosterEntry[] }> {
+	return fetchJson<{ providers: ProviderRosterEntry[] }>(`${API_BASE}/stats/provider-roster`, { signal });
+}
+
 /** Subscription-window insights (all providers) plus utilization series for `provider` only. */
 export async function getProviderWindowStats(
 	range: TimeRange,
@@ -235,6 +245,10 @@ export async function getProviderWindowStats(
 
 export async function getProviderWeeklyValueStats(signal?: AbortSignal): Promise<ProviderWeeklyValueStats> {
 	return fetchJson<ProviderWeeklyValueStats>(`${API_BASE}/stats/provider-weekly-value`, { signal });
+}
+
+export async function getCodexFullRateStats(signal?: AbortSignal): Promise<CodexFullRateStats> {
+	return fetchJson<CodexFullRateStats>(`${API_BASE}/stats/codex-full-rate`, { signal });
 }
 
 export async function getSessions(limit = 100, q?: string, signal?: AbortSignal): Promise<SessionSummary[]> {

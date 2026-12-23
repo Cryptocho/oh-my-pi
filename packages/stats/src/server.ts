@@ -19,6 +19,7 @@ import {
 	getTimeRangeConfig,
 	getToolDashboardStats,
 } from "./aggregator";
+import { getCodexFullRateStats } from "./modeldial-codex";
 import { initDb } from "./db";
 import { decodeEmbeddedClientArchive, hasEmbeddedClientArchive } from "./embedded-client";
 import embeddedClientArchiveTxt from "./embedded-client.generated.txt";
@@ -32,6 +33,7 @@ import {
 } from "./frustration";
 import { getGainDashboardStats } from "./gain-aggregator";
 import { statsLive } from "./live";
+import { getProviderRoster } from "./provider-roster";
 import {
 	hasCurrentStatsDashboard,
 	prepareStatsPort,
@@ -297,9 +299,17 @@ export async function handleApi(req: Request): Promise<Response> {
 		return Response.json(await getProviderWeeklyValueStats());
 	}
 
+	if (path === "/api/stats/codex-full-rate") {
+		return Response.json(await getCodexFullRateStats());
+	}
+
 	if (path === "/api/stats/providers") {
 		const stats = await getProviderDashboardStats(range);
 		return Response.json(stats);
+	}
+
+	if (path === "/api/stats/provider-roster") {
+		return Response.json({ providers: await getProviderRoster() });
 	}
 
 	if (path === "/api/stats/recent") {

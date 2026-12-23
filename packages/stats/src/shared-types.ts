@@ -1063,6 +1063,30 @@ export interface ProviderWeeklyValueStats {
 	/** Locally recorded unpriced requests through the quota snapshot time. */
 	unpricedRequestsAtSnapshot: number | null;
 }
+
+/** One sufficient ModelDial Codex hourly sample and the local requests assigned to it. */
+export interface CodexFullRatePoint {
+	/** Unix seconds, as supplied by ModelDial. */
+	hourStart: number;
+	/** Unix seconds; intervals are treated as [hourStart, hourEnd). */
+	hourEnd: number;
+	/** 100 × (1 − ModelDial's reported rate). */
+	fullRate: number;
+	/** Local openai-codex requests matched to this interval, each counted once. */
+	localRequests: number;
+}
+
+/** Fixed rolling-24-hour ModelDial Codex signal and local request estimate. */
+export interface CodexFullRateStats {
+	status: "available" | "insufficient" | "offline";
+	windowStart: number;
+	windowEnd: number;
+	points: CodexFullRatePoint[];
+	totalRequests: number;
+	matchedRequests: number;
+	/** Request-weighted average of the matched intervals' full-rate values. */
+	averageFullRate: number | null;
+}
 /**
  * One row of the Traces session list: a root session with every child
  * transcript (task subagents, advisors) folded in.

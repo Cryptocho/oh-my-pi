@@ -1492,6 +1492,17 @@ export function getRecentRequests(limit = 100): MessageStats[] {
 	return stmt.all(limit).map(rowToMessageStats);
 }
 
+/** Local request timestamps for one provider in the half-open millisecond window. */
+export function getProviderRequestTimestamps(provider: string, startMs: number, endMs: number): number[] {
+	if (!db) return [];
+	const stmt = db.query(`
+		SELECT timestamp FROM messages
+		WHERE provider = ? AND timestamp >= ? AND timestamp < ?
+		ORDER BY timestamp
+	`);
+	return (stmt.all(provider, startMs, endMs) as { timestamp: number }[]).map(row => row.timestamp);
+}
+
 export function getRecentErrors(limit = 100, cutoff?: number | null): MessageStats[] {
 	if (!db) return [];
 	const hasCutoff = cutoff !== undefined && cutoff !== null;

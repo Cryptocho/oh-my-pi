@@ -681,6 +681,12 @@ export async function getProviderDashboardStats(range?: string | null): Promise<
 	};
 }
 
+/** Providers with any recorded local request, including env/config and custom providers. */
+export async function getRecordedProviderIds(): Promise<string[]> {
+	await initDb();
+	return getStatsByProvider(null).map(provider => provider.provider);
+}
+
 const USAGE_CACHE_TTL_MS = 60_000;
 let usageCache: { key: string; at: number; data: Promise<UsageDataSnapshot> } | null = null;
 
@@ -702,6 +708,12 @@ function cachedUsageData(sinceMs: number, includeFleetTokens = true): Promise<Us
 		if (usageCache?.data === data) usageCache = null;
 	});
 	return data;
+}
+
+/** Providers in the default seven-day `omp usage --history` window, including broker history. */
+export async function getUsageHistoryProviderIds(): Promise<string[]> {
+	const usage = await cachedUsageData(Date.now() - 7 * DAY_MS, false);
+	return usage.rows.map(row => row.provider);
 }
 
 /**
