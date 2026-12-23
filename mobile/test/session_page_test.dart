@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:omp_remote/remote/app_state.dart';
@@ -32,6 +34,7 @@ class ChatClient extends Fake implements RemoteClient {
   final _frames = StreamController<JsonMap>.broadcast(sync: true);
   final actions = <JsonMap>[];
   final requests = <String, String>{};
+  final attachmentRequests = <String>[];
   String? actionId;
   Completer<void>? sending;
 
@@ -70,6 +73,30 @@ class ChatClient extends Fake implements RemoteClient {
   }) async {
     requests[type] = id ?? type;
     return id ?? type;
+  }
+
+  @override
+  Future<JsonMap> requestRoute(
+    String instanceId,
+    String type,
+    String sessionId, {
+    JsonMap fields = const {},
+  }) async {
+    if (type != 'attachment') throw StateError('Unexpected route: $type');
+    final attachmentId = fields['attachmentId']! as String;
+    attachmentRequests.add(attachmentId);
+    final bytes = base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ZpUAAAAASUVORK5CYII=',
+    );
+    return {
+      'type': 'attachment_chunk',
+      'sessionId': sessionId,
+      'attachmentId': attachmentId,
+      'mime': 'image/png',
+      'size': bytes.length,
+      'offset': fields['offset'],
+      'data': base64Encode(bytes),
+    };
   }
 
   void deliver(JsonMap payload) => _frames.add({
@@ -159,7 +186,7 @@ void main() {
   testWidgets(
     'a tool stays collapsed until tapped; code and image-only attachments remain accessible',
     (tester) async {
-      await openChat(tester, [
+      final client = await openChat(tester, [
         for (var i = 2; i <= 18; i++) message(i, '消息 $i'),
         {
           ...message(
@@ -168,6 +195,14 @@ void main() {
             kind: 'tool',
           ),
           'title': 'read',
+          'attachments': [
+            {
+              'attachmentId': 'collapsed-tool-image',
+              'name': '折叠工具截图.png',
+              'mime': 'image/png',
+              'size': 68,
+            },
+          ],
         },
         {
           ...message(1, '', kind: 'user'),
@@ -184,6 +219,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byTooltip('复制代码'), findsNothing);
       expect(find.text('界面截图.png').hitTestable(), findsOneWidget);
+      expect(find.byType(Image), findsOneWidget);
+      expect(client.attachmentRequests, ['image']);
       final toolY = tester.getTopLeft(find.text('read')).dy;
       await tester.tap(find.text('read'));
       await tester.pumpAndSettle();
@@ -198,13 +235,90 @@ void main() {
   );
 
   testWidgets(
+    'a newly delivered captioned user image renders as a thumbnail and reopens without another download',
+    (tester) async {
+      final client = await openChat(tester, []);
+      client.deliver({
+        'type': 'delta',
+        'seq': 2,
+        'blocks': [
+          {
+            ...message(1, '这张图', kind: 'user'),
+            'attachments': [
+              {
+                'attachmentId': 'image',
+                'name': '手机截图.png',
+                'mime': 'image/png',
+                'size': 68,
+              },
+            ],
+          },
+        ],
+      });
+      await tester.pump();
+      await tester.pumpAndSettle();
+
+      final thumbnail = find.byType(Image);
+      expect(thumbnail, findsOneWidget);
+      final provider = tester.widget<Image>(thumbnail).image;
+      expect(provider, isA<ResizeImage>());
+      expect((provider as ResizeImage).imageProvider, isA<MemoryImage>());
+      expect(client.attachmentRequests, ['image']);
+
+      await tester.tap(thumbnail);
+      await tester.pumpAndSettle();
+      expect(find.text('关闭'), findsOneWidget);
+      expect(find.byType(Image), findsNWidgets(2));
+      expect(client.attachmentRequests, ['image']);
+
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(Image).first);
+      await tester.pumpAndSettle();
+      expect(find.text('关闭'), findsOneWidget);
+      expect(client.attachmentRequests, ['image']);
+    },
+  );
+
+  testWidgets('history image previews only load lazy sliver children', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [
+        for (var index = 0; index < 60; index++)
+          {
+            ...message(index, '历史图片 $index', kind: 'user'),
+            'attachments': [
+              {
+                'attachmentId': 'history-image-$index',
+                'name': '$index.png',
+                'mime': 'image/png',
+                'size': 68,
+              },
+            ],
+          },
+      ],
+      snapshot: {'before': 'page'},
+    );
+    await tester.pumpAndSettle();
+
+    expect(client.attachmentRequests, isNotEmpty);
+    expect(client.attachmentRequests.length, lessThan(60));
+    expect(client.attachmentRequests, contains('history-image-59'));
+  });
+
+  testWidgets(
     'streaming, history prepends and jump-to-latest respect the reading position',
     (tester) async {
       final client = await openChat(
         tester,
         [for (var index = 0; index <= 45; index++) message(index, '消息 $index')],
+        size: const Size(320, 640),
         snapshot: {'before': 'page'},
       );
+      await tester.enterText(find.byType(TextField), '刚刚发送图片');
+      tester.view.viewInsets = const FakeViewPadding(bottom: 260);
       await tester.pumpAndSettle();
       final view = find.byType(CustomScrollView);
       final position = tester
@@ -226,7 +340,10 @@ void main() {
         tester.getBottomLeft(last).dy,
         closeTo(tester.getBottomLeft(view).dy, 12),
       );
-      await tester.drag(view, const Offset(0, 260));
+      await tester.drag(
+        find.textContaining('新增一行').hitTestable().first,
+        const Offset(0, 260),
+      );
       await tester.pumpAndSettle();
       expect(find.byTooltip('跳到最新'), findsOneWidget);
 
@@ -259,6 +376,131 @@ void main() {
         closeTo(tester.getBottomLeft(view).dy, 12),
       );
       expect(find.byTooltip('跳到最新'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'a live update does not pull an active downward drag back to latest',
+    (tester) async {
+      final client = await openChat(tester, [
+        for (var index = 0; index < 45; index++) message(index, '消息 $index'),
+        {...message(45, '消息 45'), 'sender': 'Agent'},
+      ]);
+      await tester.pumpAndSettle();
+
+      final view = find.byType(CustomScrollView);
+      final position = tester
+          .widget<CustomScrollView>(view)
+          .controller!
+          .position;
+      final gesture = await tester.startGesture(
+        tester.getCenter(find.text('Agent')),
+        kind: PointerDeviceKind.touch,
+      );
+      await gesture.moveBy(
+        const Offset(0, 100),
+        timeStamp: const Duration(milliseconds: 50),
+      );
+      await tester.pump();
+      await gesture.moveBy(
+        const Offset(0, -76),
+        timeStamp: const Duration(milliseconds: 100),
+      );
+      final readingPosition = position.pixels;
+      final previousMax = position.maxScrollExtent;
+      expect(readingPosition, lessThan(previousMax));
+      expect(position.extentAfter, lessThan(48));
+
+      client.deliver({
+        'type': 'delta',
+        'seq': 2,
+        'blocks': [message(45, '新的流式输出\n\n' * 18)],
+      });
+      await tester.pumpAndSettle();
+
+      expect(position.maxScrollExtent, greaterThan(previousMax + 48));
+      expect(position.pixels, closeTo(readingPosition, 1));
+      await gesture.moveBy(
+        const Offset(0, 20),
+        timeStamp: const Duration(milliseconds: 150),
+      );
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(position.pixels, lessThan(position.maxScrollExtent - 48));
+      expect(find.byTooltip('跳到最新'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'downward touch drags from selectable Markdown reach older pages and keep the anchor',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [for (var index = 0; index <= 45; index++) message(index, '消息 $index')],
+        snapshot: {'before': 'page'},
+      );
+      await tester.pumpAndSettle();
+
+      final view = find.byType(CustomScrollView);
+      final latest = find.text('消息 45');
+      final startingPixels = tester
+          .widget<CustomScrollView>(view)
+          .controller!
+          .position
+          .pixels;
+      await tester.drag(latest, const Offset(0, 280));
+      await tester.pumpAndSettle();
+      final position = tester
+          .widget<CustomScrollView>(view)
+          .controller!
+          .position;
+      expect(position.pixels, lessThan(startingPixels));
+      expect(find.byTooltip('跳到最新'), findsOneWidget);
+
+      final bubble = find.bySemanticsLabel('OMP').hitTestable().last;
+      final bubbleRect = tester.getRect(bubble);
+      await tester.dragFrom(
+        Offset(bubbleRect.left + 3, bubbleRect.top + 3),
+        const Offset(0, 180),
+      );
+      await tester.pumpAndSettle();
+
+      final scrollRect = tester.getRect(view);
+      for (
+        var index = 0;
+        index < 16 && !client.requests.containsKey('history');
+        index++
+      ) {
+        await tester.dragFrom(
+          Offset(scrollRect.center.dx, scrollRect.center.dy),
+          const Offset(0, 360),
+        );
+        if (client.requests.containsKey('history')) {
+          await tester.pump();
+        } else {
+          await tester.pumpAndSettle();
+        }
+      }
+      expect(client.requests, contains('history'));
+      final anchor = find.byKey(const ValueKey('0'));
+      final anchorTop = tester.getTopLeft(anchor).dy;
+      client.deliver({
+        'type': 'history',
+        'id': client.requests['history']!,
+        'blocks': [
+          for (var index = -20; index < 0; index++) message(index, '更早 $index'),
+        ],
+      });
+      await tester.pumpAndSettle();
+
+      expect(tester.getTopLeft(anchor).dy, closeTo(anchorTop, 3));
+      await tester.tap(find.byTooltip('跳到最新'));
+      await tester.pumpAndSettle();
+      expect(
+        tester.getBottomLeft(find.byKey(const ValueKey('45'))).dy,
+        closeTo(tester.getBottomLeft(view).dy, 12),
+      );
     },
   );
 

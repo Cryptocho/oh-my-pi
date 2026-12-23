@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_highlight/flutter_highlight.dart';
@@ -38,10 +40,15 @@ class _SessionPageState extends State<SessionPage> {
   final ScrollController _scroll = ScrollController(keepScrollOffset: false);
   final ImagePicker _picker = ImagePicker();
   final List<_ImageAttachment> _images = [];
+  final LinkedHashMap<String, ImageDownload> _attachmentCache =
+      LinkedHashMap<String, ImageDownload>();
+  final Map<String, Future<ImageDownload>> _attachmentLoads = {};
   String? _transferProgress;
+  int _cachedAttachmentBytes = 0;
   bool _sending = false;
   late String _sessionId;
   String? _firstBlock;
+  bool _userDragging = false;
   bool _followLatest = true;
 
   @override
@@ -73,7 +80,7 @@ class _SessionPageState extends State<SessionPage> {
   bool _onMetrics(ScrollMetricsNotification event) {
     if (event.depth != 0) return false;
     if (_followLatest) {
-      _scrollToLatest();
+      if (!_userDragging) _scrollToLatest();
     } else if (event.metrics.extentAfter == 0) {
       setState(() => _followLatest = true);
     }
@@ -93,6 +100,9 @@ class _SessionPageState extends State<SessionPage> {
       _sessionId = _session.sessionId;
       _firstBlock = null;
       _followLatest = true;
+      _attachmentCache.clear();
+      _attachmentLoads.clear();
+      _cachedAttachmentBytes = 0;
       _composer.clear();
       _images.clear();
     }
@@ -280,18 +290,56 @@ class _SessionPageState extends State<SessionPage> {
     }
   }
 
-  Future<void> _openAttachment(String id) async {
+  Future<ImageDownload> _loadAttachment(String id) {
+    final cached = _attachmentCache.remove(id);
+    if (cached != null) {
+      _attachmentCache[id] = cached;
+      return Future.value(cached);
+    }
+    final existing = _attachmentLoads[id];
+    if (existing != null) return existing;
+
+    final targetSession = _session.sessionId;
+    late final Future<ImageDownload> load;
+    load = _session
+        .fetchAttachment(id)
+        .then((data) {
+          if (mounted &&
+              _session.sessionId == targetSession &&
+              data.size <= 16 * 1024 * 1024) {
+            while (_cachedAttachmentBytes + data.size > 16 * 1024 * 1024 &&
+                _attachmentCache.isNotEmpty) {
+              final oldest = _attachmentCache.keys.first;
+              _cachedAttachmentBytes -= _attachmentCache.remove(oldest)!.size;
+            }
+            _attachmentCache[id] = data;
+            _cachedAttachmentBytes += data.size;
+          }
+          return data;
+        })
+        .whenComplete(() {
+          if (identical(_attachmentLoads[id], load)) {
+            _attachmentLoads.remove(id);
+          }
+        });
+    _attachmentLoads[id] = load;
+    return load;
+  }
+
+  Future<void> _openAttachment(String id, [ImageDownload? loaded]) async {
     try {
-      final data = await _session.fetchAttachment(
-        id,
-        onProgress: (complete, total) {
-          if (!mounted) return;
-          setState(
-            () => _transferProgress =
-                '下载图片 · ${_formatBytes(complete)} / ${_formatBytes(total)}',
+      final data =
+          loaded ??
+          await _session.fetchAttachment(
+            id,
+            onProgress: (complete, total) {
+              if (!mounted) return;
+              setState(
+                () => _transferProgress =
+                    '下载图片 · ${_formatBytes(complete)} / ${_formatBytes(total)}',
+              );
+            },
           );
-        },
-      );
       if (!mounted) return;
       await showDialog<void>(
         context: context,
@@ -335,6 +383,24 @@ class _SessionPageState extends State<SessionPage> {
       if (mounted) setState(() => _transferProgress = null);
       _message('$error');
     }
+  }
+
+  bool _onScrollNotification(ScrollNotification event) {
+    if (event.depth != 0) return false;
+    if (event is ScrollStartNotification) {
+      _userDragging = event.dragDetails != null;
+    } else if (event is ScrollEndNotification) {
+      _userDragging = false;
+    }
+    if (event is ScrollUpdateNotification &&
+        event.dragDetails != null &&
+        (event.scrollDelta ?? 0) < 0 &&
+        _followLatest) {
+      // Mark a deliberate drag toward older messages before lazy sliver
+      // extent corrections can report metrics and pull the view back down.
+      setState(() => _followLatest = false);
+    }
+    return false;
   }
 
   Future<void> _openAgentHub() async {
@@ -516,71 +582,77 @@ class _SessionPageState extends State<SessionPage> {
       previous: index > 0 && index != split ? blocks[index - 1] : null,
       next: index + 1 < blocks.length ? blocks[index + 1] : null,
       onAttachment: _openAttachment,
+      loadAttachment: _loadAttachment,
       onToolExpansion: _onToolExpansion,
     );
     return Stack(
       children: [
-        NotificationListener<ScrollMetricsNotification>(
-          onNotification: _onMetrics,
-          child: CustomScrollView(
-            key: ValueKey(_sessionId),
-            center: center,
-            controller: _scroll,
-            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-            slivers: [
-              if (_session.hasOlder)
-                SliverToBoxAdapter(
-                  child: Center(
-                    child: _session.loadingOlder
-                        ? const Padding(
-                            padding: EdgeInsets.all(12),
-                            child: SizedBox.square(
-                              dimension: 22,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            ),
-                          )
-                        : TextButton.icon(
-                            onPressed: _session.stale
-                                ? null
-                                : _session.loadOlder,
-                            icon: const Icon(Icons.history_rounded),
-                            label: const Text('加载更早的消息'),
-                          ),
-                  ),
-                ),
-              if (split > 0)
-                SliverList.builder(
-                  itemCount: split,
-                  itemBuilder: (_, index) => message(split - index - 1),
-                ),
-              SliverList.builder(
-                key: center,
-                itemCount: blocks.length - split,
-                itemBuilder: (_, index) => message(split + index),
-              ),
-              if (_session.isOwner && !_session.stale)
-                for (final request in requests)
+        NotificationListener<ScrollNotification>(
+          onNotification: _onScrollNotification,
+          child: NotificationListener<ScrollMetricsNotification>(
+            onNotification: _onMetrics,
+            child: CustomScrollView(
+              key: ValueKey(_sessionId),
+              center: center,
+              controller: _scroll,
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+              slivers: [
+                if (_session.hasOlder)
                   SliverToBoxAdapter(
-                    child: _ControlRequestCard(
-                      request: request,
-                      ownerName: widget.instance.ownerName,
-                      computerLabel: widget.instance.computerLabel,
-                      project: status.project,
-                      sessionTitle: status.title,
-                      onDecision: (decision, label) =>
-                          _decideControl(request.requestId, decision, label),
+                    child: Center(
+                      child: _session.loadingOlder
+                          ? const Padding(
+                              padding: EdgeInsets.all(12),
+                              child: SizedBox.square(
+                                dimension: 22,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              ),
+                            )
+                          : TextButton.icon(
+                              onPressed: _session.stale
+                                  ? null
+                                  : _session.loadOlder,
+                              icon: const Icon(Icons.history_rounded),
+                              label: const Text('加载更早的消息'),
+                            ),
                     ),
                   ),
-              if (_session.ask case final ask?)
-                SliverToBoxAdapter(
-                  child: AskCard(
-                    ask: ask,
-                    canAnswer: _session.canControl && !_session.stale,
-                    onSubmit: _answerAsk,
+                if (split > 0)
+                  SliverList.builder(
+                    itemCount: split,
+                    itemBuilder: (_, index) => message(split - index - 1),
                   ),
+                SliverList.builder(
+                  key: center,
+                  itemCount: blocks.length - split,
+                  itemBuilder: (_, index) => message(split + index),
                 ),
-              const SliverToBoxAdapter(child: SizedBox(height: 10)),
-            ],
+                if (_session.isOwner && !_session.stale)
+                  for (final request in requests)
+                    SliverToBoxAdapter(
+                      child: _ControlRequestCard(
+                        request: request,
+                        ownerName: widget.instance.ownerName,
+                        computerLabel: widget.instance.computerLabel,
+                        project: status.project,
+                        sessionTitle: status.title,
+                        onDecision: (decision, label) =>
+                            _decideControl(request.requestId, decision, label),
+                      ),
+                    ),
+                if (_session.ask case final ask?)
+                  SliverToBoxAdapter(
+                    child: AskCard(
+                      ask: ask,
+                      canAnswer: _session.canControl && !_session.stale,
+                      onSubmit: _answerAsk,
+                    ),
+                  ),
+                const SliverToBoxAdapter(child: SizedBox(height: 10)),
+              ],
+            ),
           ),
         ),
         if (!_followLatest)
@@ -885,13 +957,15 @@ class _ChatMessage extends StatelessWidget {
     required this.previous,
     required this.next,
     required this.onAttachment,
+    required this.loadAttachment,
     required this.onToolExpansion,
   });
 
   final RemoteBlock block;
   final RemoteBlock? previous;
   final RemoteBlock? next;
-  final Future<void> Function(String id) onAttachment;
+  final Future<void> Function(String id, [ImageDownload? loaded]) onAttachment;
+  final Future<ImageDownload> Function(String id) loadAttachment;
   final ValueChanged<bool> onToolExpansion;
 
   bool _sameSpeaker(RemoteBlock? other) =>
@@ -932,33 +1006,11 @@ class _ChatMessage extends StatelessWidget {
           else
             _MessageMarkdown(text: block.text, subdued: system),
         for (final file in block.attachments ?? const <RemoteAttachment>[])
-          TextButton.icon(
-            onPressed: () => onAttachment(file.attachmentId),
-            style: TextButton.styleFrom(
-              backgroundColor: Mocha.mantle.withValues(alpha: .42),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(11),
-              ),
-              foregroundColor: Mocha.text,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-            ),
-            icon: const Icon(Icons.image_outlined, color: Mocha.blue, size: 23),
-            label: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  file.name ?? '查看图片',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                if (file.size > 0)
-                  Text(
-                    _formatBytes(file.size),
-                    style: const TextStyle(color: Mocha.muted, fontSize: 11),
-                  ),
-              ],
-            ),
+          _AttachmentPreview(
+            key: ValueKey('attachment-${file.attachmentId}'),
+            attachment: file,
+            load: () => loadAttachment(file.attachmentId),
+            onOpen: (image) => onAttachment(file.attachmentId, image),
           ),
         if (!isTool && block.state != null && block.state != 'done')
           _MessageState(
@@ -1052,6 +1104,236 @@ class _ChatMessage extends StatelessWidget {
                       ),
               ),
               child: body,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AttachmentPreview extends StatefulWidget {
+  const _AttachmentPreview({
+    super.key,
+    required this.attachment,
+    required this.load,
+    required this.onOpen,
+  });
+
+  final RemoteAttachment attachment;
+  final Future<ImageDownload> Function() load;
+  final Future<void> Function(ImageDownload image) onOpen;
+
+  @override
+  State<_AttachmentPreview> createState() => _AttachmentPreviewState();
+}
+
+class _AttachmentPreviewState extends State<_AttachmentPreview> {
+  ImageDownload? _image;
+  Object? _error;
+  bool _loading = false;
+  int _loadGeneration = 0;
+  bool _visibilityCheckScheduled = false;
+  ScrollPosition? _scrollPosition;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final nextPosition = Scrollable.maybeOf(context)?.position;
+    if (!identical(nextPosition, _scrollPosition)) {
+      _scrollPosition?.removeListener(_onScroll);
+      _scrollPosition = nextPosition;
+      _scrollPosition?.addListener(_onScroll);
+    }
+    _scheduleVisibleLoad();
+  }
+
+  @override
+  void didUpdateWidget(covariant _AttachmentPreview oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.attachment.attachmentId != widget.attachment.attachmentId) {
+      _loadGeneration++;
+      _image = null;
+      _error = null;
+      _loading = false;
+      _scheduleVisibleLoad();
+    }
+  }
+
+  void _onScroll() => _scheduleVisibleLoad();
+
+  void _scheduleVisibleLoad() {
+    if (_loading ||
+        _image != null ||
+        _error != null ||
+        _visibilityCheckScheduled) {
+      return;
+    }
+    _visibilityCheckScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _visibilityCheckScheduled = false;
+      if (!mounted ||
+          _loading ||
+          _image != null ||
+          _error != null ||
+          !_isVisible) {
+        return;
+      }
+      unawaited(_load());
+    });
+  }
+
+  bool get _isVisible {
+    final child = context.findRenderObject();
+    if (child is! RenderBox || !child.attached || !child.hasSize) return false;
+    final viewportObject = RenderAbstractViewport.maybeOf(child);
+    if (viewportObject is! RenderViewport) return false;
+    final RenderBox viewport = viewportObject;
+    if (!viewport.attached || !viewport.hasSize) {
+      return false;
+    }
+    final childRect = child.localToGlobal(Offset.zero) & child.size;
+    final viewportRect = viewport.localToGlobal(Offset.zero) & viewport.size;
+    return childRect.overlaps(viewportRect);
+  }
+
+  Future<void> _load() async {
+    if (_loading || _image != null) return;
+    final generation = ++_loadGeneration;
+    final attachmentId = widget.attachment.attachmentId;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final image = await widget.load();
+      if (mounted &&
+          generation == _loadGeneration &&
+          attachmentId == widget.attachment.attachmentId) {
+        setState(() => _image = image);
+      }
+    } catch (error) {
+      if (mounted &&
+          generation == _loadGeneration &&
+          attachmentId == widget.attachment.attachmentId) {
+        setState(() => _error = error);
+      }
+    } finally {
+      if (mounted && generation == _loadGeneration) {
+        setState(() => _loading = false);
+      }
+    }
+  }
+
+  Future<void> _open() async {
+    final attachmentId = widget.attachment.attachmentId;
+    final load = widget.load;
+    final onOpen = widget.onOpen;
+    try {
+      final image = _image ?? await load();
+      if (!mounted || attachmentId != widget.attachment.attachmentId) return;
+      if (_image == null) setState(() => _image = image);
+      await onOpen(image);
+    } catch (error) {
+      if (mounted && attachmentId == widget.attachment.attachmentId) {
+        setState(() => _error = error);
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _scrollPosition?.removeListener(_onScroll);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final attachment = widget.attachment;
+    final name = attachment.name?.trim();
+    return Semantics(
+      button: true,
+      label: '打开图片 ${name?.isNotEmpty == true ? name : ''}',
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: _open,
+          borderRadius: BorderRadius.circular(12),
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 230),
+            decoration: BoxDecoration(
+              color: Mocha.mantle.withValues(alpha: .42),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (_image case final image?)
+                  SizedBox(
+                    width: 230,
+                    height: 160,
+                    child: Image.memory(
+                      image.bytes,
+                      fit: BoxFit.cover,
+                      cacheWidth: 460,
+                      errorBuilder: (_, _, _) => const Center(
+                        child: Icon(
+                          Icons.broken_image_outlined,
+                          color: Mocha.muted,
+                          size: 32,
+                        ),
+                      ),
+                    ),
+                  )
+                else
+                  SizedBox(
+                    width: 230,
+                    height: 160,
+                    child: Center(
+                      child: _loading
+                          ? const SizedBox.square(
+                              dimension: 24,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : _error != null
+                          ? const Icon(
+                              Icons.refresh_rounded,
+                              color: Mocha.blue,
+                              size: 30,
+                            )
+                          : const Icon(
+                              Icons.image_outlined,
+                              color: Mocha.blue,
+                              size: 30,
+                            ),
+                    ),
+                  ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 7, 10, 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        name?.isNotEmpty == true ? name! : '查看图片',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Mocha.text),
+                      ),
+                      if (attachment.size > 0)
+                        Text(
+                          _formatBytes(attachment.size),
+                          style: const TextStyle(
+                            color: Mocha.muted,
+                            fontSize: 11,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
             ),
           ),
         ),

@@ -4,8 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
 	RemoteConnection,
 	RemoteConnectionError,
@@ -14,7 +13,6 @@ import {
 	remoteWebSocketUrl,
 } from "../src/remote/connection";
 import { RemoteDesktopController } from "../src/remote/desktop-controller";
-import { createRemoteDesktopHost } from "../src/remote/session-host";
 import {
 	loadRemoteCredential,
 	readRemoteConfig,
@@ -23,8 +21,7 @@ import {
 	storeRemoteCredential,
 	writeRemoteConfig,
 } from "../src/remote/store";
-import type { AgentSession } from "../src/session/agent-session";
-import type { AgentSessionEvent } from "../src/session/agent-session-events";
+import { createDemoHost } from "./remote-demo-host";
 
 const HELP = `OMP Remote 测试桌面（只使用合成会话，不运行模型）。
 
@@ -45,7 +42,7 @@ const HELP = `OMP Remote 测试桌面（只使用合成会话，不运行模型�
 不要指定日常 OMP 配置目录。激活码只从 0600 文件读取，不要把码粘贴到终端。
 配对码只显示在交互终端；重定向或非交互运行时仅写入测试目录的
 pairing-code 文件（0600）。请在同一身份的手机上输入。
-过期后加 --pair 重跑会签发新码。配对后，打开「测试回声」会话并发送文本。
+过期后加 --pair 重跑会签发新码。配对后，打开「测试回声」会话并发送文本或图片。
 如果旧电脑已配对但原凭证丢失，请在手机撤销旧测试设备，再用新的独立目录设置。`;
 
 const LABEL = "OMP Remote 测试电脑";
@@ -55,132 +52,6 @@ const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
 class DemoError extends Error {}
 class DemoStopped extends Error {}
-
-function assistant(content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"]): AssistantMessage {
-	return {
-		role: "assistant",
-		content,
-		api: "openai-responses",
-		provider: "openai",
-		model: "synthetic-echo",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason,
-		timestamp: Date.now(),
-	};
-}
-
-function createDemoHost(screenshot: ImageContent) {
-	const listeners = new Set<(event: AgentSessionEvent) => void>();
-	const messageIds = new WeakMap<AgentMessage, string>();
-	let sessionId = randomUUID();
-	function initialMessages(): AgentMessage[] {
-		const toolCallId = randomUUID();
-		return [
-			assistant([{ type: "text", text: "这是隔离测试会话。发送任意文本即可收到原文回声。" }], "stop"),
-			assistant(
-				[{ type: "toolCall", id: toolCallId, name: "browser", arguments: { action: "screenshot" } }],
-				"toolUse",
-			),
-			{
-				role: "toolResult",
-				toolCallId,
-				toolName: "browser",
-				content: [{ type: "text", text: "示例工具截图" }, screenshot],
-				isError: false,
-				timestamp: Date.now(),
-			},
-		];
-	}
-	let messages = initialMessages();
-
-	function echo(content: string | (TextContent | ImageContent)[]): void {
-		const text =
-			typeof content === "string"
-				? content
-				: content
-						.filter(part => part.type === "text")
-						.map(part => part.text)
-						.join("\n");
-		const user: AgentMessage = { role: "user", content: text || "［已收到测试图片］", timestamp: Date.now() };
-		const response = assistant([{ type: "text", text: text || "已收到图片。" }], "stop");
-		// Keep the sample screenshot and a bounded in-memory transcript. Do not write either to logs or disk.
-		messages = [...messages.slice(0, 3), ...messages.slice(3).slice(-38), user, response];
-		for (const listener of listeners) listener({ type: "message_end", message: response });
-	}
-
-	// Only the AgentSession/model boundary is synthetic. Use the real host for projection and actions.
-	const session = {
-		get messages() {
-			return messages;
-		},
-		agent: {
-			get state() {
-				return { messages };
-			},
-			peekSteeringQueue: () => [],
-			peekFollowUpQueue: () => [],
-			peekUndeliveredQueuedMessages: () => [],
-		},
-		sessionManager: {
-			getSessionId: () => sessionId,
-			getCwd: () => "remote-demo",
-			getHeader: () => ({ title: "测试回声" }),
-			getBranch: () =>
-				messages.map(message => {
-					let id = messageIds.get(message);
-					if (!id) {
-						id = randomUUID();
-						messageIds.set(message, id);
-					}
-					return { type: "message", message, id };
-				}),
-		},
-		tokenRate: { rate: () => null },
-		isStreaming: false,
-		isRunActive: false,
-		getContextUsage: () => undefined,
-		configuredThinkingLevel: () => undefined,
-		getGoalModeState: () => undefined,
-		getAvailableModels: () => [],
-		getAvailableEffortSelectors: () => [],
-		subscribe(listener: (event: AgentSessionEvent) => void) {
-			listeners.add(listener);
-			return () => listeners.delete(listener);
-		},
-		async sendCustomMessage() {},
-		async sendUserMessage(content: string | (TextContent | ImageContent)[]) {
-			echo(content);
-		},
-		async steer(text: string, images?: ImageContent[]) {
-			echo(images?.length ? [{ type: "text", text }, ...images] : text);
-		},
-		async followUp(text: string, images?: ImageContent[]) {
-			echo(images?.length ? [{ type: "text", text }, ...images] : text);
-		},
-		async abort() {},
-	};
-
-	return createRemoteDesktopHost(session as unknown as AgentSession, {
-		getAsk: () => undefined,
-		answerAsk: () => false,
-		getAgents: () => [],
-		getTodos: () => [],
-		createSession: async authorization => {
-			if (authorization && !authorization.isAuthorized()) return undefined;
-			sessionId = randomUUID();
-			messages = initialMessages();
-			return sessionId;
-		},
-		onControlRequest: () => console.log("收到控制申请，请在所有者手机上处理。"),
-	});
-}
 
 async function readActivation(file: string): Promise<string> {
 	const handle = await fs.open(file, "r").catch(() => {
