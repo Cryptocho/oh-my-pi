@@ -16,6 +16,9 @@ import '../remote/image_transfers.dart';
 import '../remote/models.dart';
 import '../remote/session_controller.dart';
 import 'ask_card.dart';
+import 'remote_status.dart';
+import 'session_subagents.dart';
+import 'session_transients.dart';
 import 'theme.dart';
 
 class SessionPage extends StatefulWidget {
@@ -34,6 +37,8 @@ class SessionPage extends StatefulWidget {
   State<SessionPage> createState() => _SessionPageState();
 }
 
+enum _SessionMenuAction { btw, model, effort, compact, rewindTree, newSession }
+
 class _SessionPageState extends State<SessionPage> {
   static const int _maxImages = 32;
   static const int _maxTotalImageBytes = 64 * 1024 * 1024;
@@ -46,9 +51,11 @@ class _SessionPageState extends State<SessionPage> {
   final LinkedHashMap<String, ImageDownload> _attachmentCache =
       LinkedHashMap<String, ImageDownload>();
   final Map<String, Future<ImageDownload>> _attachmentLoads = {};
+  final Map<String, String> _operationStates = {};
   String? _transferProgress;
   int _cachedAttachmentBytes = 0;
   bool _sending = false;
+  bool _subagentsExpanded = false;
   late String _sessionId;
   String? _firstBlock;
   bool _userDragging = false;
@@ -101,6 +108,7 @@ class _SessionPageState extends State<SessionPage> {
     if (!mounted) return;
     if (_sessionId != _session.sessionId) {
       _sessionId = _session.sessionId;
+      _subagentsExpanded = false;
       _firstBlock = null;
       _followLatest = true;
       _attachmentCache.clear();
@@ -108,6 +116,17 @@ class _SessionPageState extends State<SessionPage> {
       _cachedAttachmentBytes = 0;
       _composer.clear();
       _images.clear();
+      _operationStates.clear();
+    }
+    if (_session.activeAgents.isEmpty) _subagentsExpanded = false;
+    for (final operation in _session.operations) {
+      final previous = _operationStates[operation.operationId];
+      if (previous != null &&
+          previous != operation.state &&
+          operation.state != 'running') {
+        _message(_operationFeedback(operation));
+      }
+      _operationStates[operation.operationId] = operation.state;
     }
     setState(() {});
   }
@@ -222,8 +241,10 @@ class _SessionPageState extends State<SessionPage> {
 
   Future<void> _send(String kind) async {
     if (_sending) return;
+    final rawText = _composer.text;
     final text = _composer.text.trim();
     if (text.isEmpty && _images.isEmpty) return;
+    final quickBtwQuestion = _quickBtwQuestion(rawText);
     final client = widget.app.client;
     if (client == null || !client.isOpen) {
       _message('连接已断开，消息没有发送');
@@ -273,14 +294,19 @@ class _SessionPageState extends State<SessionPage> {
         throw StateError('会话已切换，消息没有发送');
       }
       if (_transferProgress != null) setState(() => _transferProgress = null);
-      await _session.sendAction({
-        'kind': kind,
-        'text': text,
-        if (transferIds.isNotEmpty)
-          'images': transferIds
-              .map((transferId) => {'transferId': transferId})
-              .toList(),
-      }, imageTransferIds: transferIds);
+      if (quickBtwQuestion != null) {
+        await _session.askBtw(quickBtwQuestion, imageTransferIds: transferIds);
+        if (mounted) _message('顺便问已创建独立话题；不占用主会话回复。');
+      } else {
+        await _session.sendAction({
+          'kind': kind,
+          'text': text,
+          if (transferIds.isNotEmpty)
+            'images': transferIds
+                .map((transferId) => {'transferId': transferId})
+                .toList(),
+        }, imageTransferIds: transferIds);
+      }
       if (!mounted || _sessionId != targetSession) return;
       _composer.clear();
       setState(() {
@@ -449,23 +475,350 @@ class _SessionPageState extends State<SessionPage> {
     return false;
   }
 
-  Future<void> _openAgentHub() async {
+  PopupMenuItem<_SessionMenuAction> _sessionMenuItem(
+    _SessionMenuAction action,
+    String label,
+    IconData icon,
+    bool canAct,
+  ) {
+    final disabledReason = !_session.loaded
+        ? '等待同步'
+        : _session.stale
+        ? '正在同步'
+        : _session.canControl
+        ? null
+        : '旁观模式';
+    return PopupMenuItem(
+      value: action,
+      enabled: canAct,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 18),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+          ),
+          if (disabledReason != null) ...[
+            const SizedBox(width: 8),
+            Text(
+              disabledReason,
+              style: const TextStyle(fontSize: 10, color: Mocha.muted),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Future<void> _handleSessionMenuAction(_SessionMenuAction action) async {
+    if (!_session.canControl || _session.stale || !_session.loaded) {
+      _message(
+        !_session.loaded
+            ? '会话尚未同步完成。'
+            : _session.stale
+            ? '会话正在同步，暂时不能操作。'
+            : '旁观模式；申请控制权后才能执行此操作。',
+      );
+      return;
+    }
+    switch (action) {
+      case _SessionMenuAction.btw:
+        await _openBtw();
+      case _SessionMenuAction.model:
+        await _selectModelOrEffort(showModels: true);
+      case _SessionMenuAction.effort:
+        await _selectModelOrEffort(showEfforts: true);
+      case _SessionMenuAction.compact:
+        await _openCompact();
+      case _SessionMenuAction.rewindTree:
+        await _openRewindTree();
+      case _SessionMenuAction.newSession:
+        try {
+          await _session.sendAction({'kind': 'new_session'});
+          _message('已请求在当前项目新建会话');
+        } catch (error) {
+          _message('$error');
+        }
+    }
+  }
+
+  Future<void> _openAgentHub({String? expandAgentId}) async {
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Mocha.base,
-      builder: (_) => _AgentHubSheet(session: _session),
+      builder: (_) => _AgentHubSheet(
+        session: _session,
+        initiallyExpandedAgentId: expandAgentId,
+      ),
     );
   }
 
-  Future<void> _selectModelOrEffort() async {
+  Future<void> _openBtw() async {
+    final target = _sessionId;
+    try {
+      await _session.sendAction({'kind': 'btw', 'operation': 'history'});
+      if (!mounted || target != _sessionId) return;
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: Mocha.base,
+        builder: (_) => _BtwSheet(session: _session),
+      );
+    } catch (error) {
+      _message('$error');
+    }
+  }
+
+  Future<void> _openCompact() async {
+    final target = _sessionId;
+    final choice = await showModalBottomSheet<_CompactChoice>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Mocha.surface,
+      builder: (_) => _CompactSheet(modes: _session.compactModes),
+    );
+    if (!mounted || choice == null || target != _sessionId) return;
+    try {
+      await _session.compact(mode: choice.mode, focus: choice.focus);
+      _message('已提交压缩操作；完成状态会在这里更新。');
+    } catch (error) {
+      _message('$error');
+    }
+  }
+
+  Future<void> _openRewindTargets(RemoteBlock block) async {
+    final points = _session.rewindPointsFor(block.blockId);
+    final canSelect = _session.loaded && _session.canControl && !_session.stale;
+    final point = await showModalBottomSheet<RemoteRewindPoint>(
+      context: context,
+      backgroundColor: Mocha.surface,
+      builder: (_) => _RewindTargetsSheet(
+        points: points,
+        canSelect: canSelect,
+        unavailableReason: !_session.loaded
+            ? '会话尚未同步完成。'
+            : _session.stale
+            ? '会话正在同步，暂时无法回退。'
+            : !_session.canControl
+            ? '旁观模式；申请控制权后才能回退。'
+            : null,
+      ),
+    );
+    if (!mounted || point == null) return;
+    if (!point.navigable) {
+      _message(point.reason ?? '此目标尚不能回退。');
+      return;
+    }
+    await _confirmRewind(point);
+  }
+
+  Future<void> _openRewindTree() async {
+    final targetSession = _sessionId;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Mocha.surface,
+      builder: (_) => _RewindTreeSheet(
+        session: _session,
+        onSelect: (node) async {
+          if (!mounted || targetSession != _sessionId) return;
+          await _confirmTreeRewind(node);
+        },
+      ),
+    );
+  }
+
+  Future<void> _confirmTreeRewind(RemoteRewindTreeNode node) async {
+    if (!node.navigable) {
+      _message(node.reason ?? '此会话树节点暂不可回退。');
+      return;
+    }
+    var summarize = false;
+    final summaryAvailable = _session.branchSummaryEnabled == true;
+    final status = _session.status;
+    final busy =
+        status?.state == InstanceState.working ||
+        status?.state == InstanceState.waiting;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('确认回退到此会话树节点？'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  node.preview,
+                  maxLines: 7,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Mocha.text),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  node.targetKind == 'user'
+                      ? '会回到这条用户输入之前，把文字/图片恢复到桌面 TUI 输入框；手机输入框不会被改写，也不会自动发送。'
+                      : '会定位到此节点对应的会话树位置。',
+                  style: const TextStyle(color: Mocha.muted, fontSize: 12),
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  '原分支会完整保留，不会被覆盖或删除。',
+                  style: TextStyle(color: Mocha.muted, fontSize: 12),
+                ),
+                if (busy) ...[
+                  const SizedBox(height: 6),
+                  const Text(
+                    '当前任务正在运行或等待；确认后桌面会先停止当前任务，再切换到此节点。',
+                    style: TextStyle(color: Mocha.yellow, fontSize: 12),
+                  ),
+                ],
+                if (summaryAvailable) ...[
+                  const SizedBox(height: 10),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    value: summarize,
+                    onChanged: (value) =>
+                        setDialogState(() => summarize = value ?? false),
+                    title: const Text('为新落点分支生成摘要'),
+                    subtitle: const Text('摘要写入新分支；原分支仍完整保留。'),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(
+                dialogContext,
+                summaryAvailable ? summarize : true,
+              ),
+              child: const Text('确认回退'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || confirmed == null) return;
+    try {
+      await _session.selectRewindTreeNode(
+        node.pointId,
+        summarize: summaryAvailable ? confirmed : null,
+      );
+      _message('已提交回退；完成后会切换到选定节点。');
+    } catch (error) {
+      _message('$error');
+    }
+  }
+
+  Future<void> _confirmRewind(RemoteRewindPoint point) async {
+    var summarize = false;
+    final summaryAvailable = _session.branchSummaryEnabled == true;
+    final status = _session.status;
+    final busy =
+        status?.state == InstanceState.working ||
+        status?.state == InstanceState.waiting;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('确认回退到这里？'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  point.preview,
+                  maxLines: 7,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Mocha.text),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  point.targetKind == 'user'
+                      ? '会回到这条用户输入之前，把文字/图片恢复到桌面 TUI 输入框；手机输入框不会被改写，也不会自动发送。'
+                      : '会定位到这条消息对应的会话节点。',
+                  style: const TextStyle(color: Mocha.muted, fontSize: 12),
+                ),
+                if (busy) ...[
+                  const SizedBox(height: 6),
+                  const Text(
+                    '当前任务正在运行或等待；确认后桌面会先停止当前任务，再切换到此节点。',
+                    style: TextStyle(color: Mocha.yellow, fontSize: 12),
+                  ),
+                ],
+                const SizedBox(height: 6),
+                const Text(
+                  '这之后的旧对话会保留为另一分支，不会覆盖或删除。',
+                  style: TextStyle(color: Mocha.muted, fontSize: 12),
+                ),
+                if (summaryAvailable) ...[
+                  const SizedBox(height: 10),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    value: summarize,
+                    onChanged: (value) =>
+                        setDialogState(() => summarize = value ?? false),
+                    title: const Text('为新落点分支生成摘要'),
+                    subtitle: const Text('摘要写入新分支；原分支仍完整保留。'),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(
+                dialogContext,
+                summaryAvailable ? summarize : true,
+              ),
+              child: const Text('确认回退'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || confirmed == null) return;
+    try {
+      await _session.rewind(
+        point,
+        summarize: summaryAvailable ? confirmed : null,
+      );
+      _message('已提交回退；完成后会切换到选定节点。');
+    } catch (error) {
+      _message('$error');
+    }
+  }
+
+  Future<void> _selectModelOrEffort({
+    bool showModels = false,
+    bool showEfforts = false,
+  }) async {
     final target = _sessionId;
     final models = _session.models;
     final efforts = _session.efforts;
     final choice = await showModalBottomSheet<_SessionChoice>(
       context: context,
       backgroundColor: Mocha.surface,
-      builder: (_) => _ModelEffortSheet(models: models, efforts: efforts),
+      builder: (_) => _ModelEffortSheet(
+        models: showModels ? models : const [],
+        efforts: showEfforts ? efforts : const [],
+        title: showModels ? '临时换模型' : '调整工作量',
+      ),
     );
     if (!mounted || choice == null || target != _sessionId) return;
     try {
@@ -473,8 +826,6 @@ class _SessionPageState extends State<SessionPage> {
         await _session.sendAction({'kind': 'model', 'model': choice.model});
       } else if (choice.effort != null) {
         await _session.sendAction({'kind': 'effort', 'effort': choice.effort});
-      } else if (choice.newSession) {
-        await _session.sendAction({'kind': 'new_session'});
       }
     } catch (error) {
       _message('$error');
@@ -492,12 +843,56 @@ class _SessionPageState extends State<SessionPage> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(value)));
   }
 
+  String _operationFeedback(RemoteOperation operation) {
+    final message = operation.message?.trim();
+    final actor = operation.actorName?.trim();
+    final owner = actor == null || actor.isEmpty ? '' : '$actor：';
+    if (message != null && message.isNotEmpty) return '$owner$message';
+    if (operation.kind == 'rewind' &&
+        operation.state == 'complete' &&
+        operation.result?['restoredTo'] == 'desktop_composer') {
+      return '$owner已回退；用户输入已恢复到桌面 TUI 输入框，手机输入框未改动。';
+    }
+    if (operation.state == 'failed') {
+      final code = operation.code;
+      return code == null || code.isEmpty ? '$owner操作失败' : '$owner操作失败（$code）';
+    }
+    final fallback = switch ((operation.kind, operation.state)) {
+      ('btw', 'complete') => '顺便问已完成；答案保存在独立话题中。',
+      ('btw', 'cancelled') => '顺便问已取消。',
+      ('compact', 'complete') => '上下文压缩已完成。',
+      ('rewind', 'complete') => '已回退到选定节点；原来的后续内容保留为另一分支。',
+      (_, 'cancelled') => '操作已取消。',
+      _ => '操作已完成。',
+    };
+    return '$owner$fallback';
+  }
+
+  String _operationProgress(RemoteOperation operation) {
+    final actor = operation.actorName?.trim();
+    final owner = actor == null || actor.isEmpty ? '' : '$actor · ';
+    return '$owner${switch (operation.kind) {
+      'btw' => '顺便问正在处理…',
+      'compact' => '正在压缩当前会话上下文…',
+      'rewind' => '正在切换到选定的会话节点…',
+      _ => '操作正在进行…',
+    }}';
+  }
+
   @override
   Widget build(BuildContext context) {
     final status = _session.status ?? widget.instance.status;
     final isWorking = status.state == InstanceState.working;
     final canAct = _session.loaded && _session.canControl && !_session.stale;
-    final action = _transferProgress ?? _session.actionStates.values.lastOrNull;
+    final runningOperation = _session.operations
+        .where((operation) => operation.state == 'running')
+        .lastOrNull;
+    final latestAction = _session.actionStates.values.lastOrNull;
+    final action =
+        _transferProgress ??
+        (runningOperation == null
+            ? (latestAction == '已接受' ? null : latestAction)
+            : _operationProgress(runningOperation));
     return Scaffold(
       backgroundColor: Mocha.mantle,
       appBar: AppBar(
@@ -507,7 +902,7 @@ class _SessionPageState extends State<SessionPage> {
         title: Tooltip(
           message:
               '${status.title}\n${widget.instance.ownerName} · ${widget.instance.computerLabel}',
-          child: _SessionTitle(
+          child: RemoteSessionTitle(
             instance: widget.instance,
             status: status,
             syncing: !_session.loaded || _session.stale,
@@ -517,19 +912,51 @@ class _SessionPageState extends State<SessionPage> {
           IconButton(
             tooltip: 'Agent Hub、TODO 与 Goal',
             onPressed: _openAgentHub,
-            icon: const Icon(Icons.account_tree_outlined),
+            icon: const Icon(RemoteGlyphs.hub, size: 21),
           ),
-          IconButton(
-            tooltip: _session.optionsRefreshing ? '正在刷新模型选项' : '模型、工作量或新会话',
-            onPressed: canAct && !_session.optionsRefreshing
-                ? _selectModelOrEffort
-                : null,
-            icon: _session.optionsRefreshing
-                ? const SizedBox.square(
-                    dimension: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.tune_rounded),
+          PopupMenuButton<_SessionMenuAction>(
+            tooltip: '更多会话操作',
+            icon: const Icon(RemoteGlyphs.more, size: 21),
+            itemBuilder: (context) => [
+              _sessionMenuItem(
+                _SessionMenuAction.btw,
+                '顺便问',
+                Icons.question_answer_outlined,
+                canAct,
+              ),
+              _sessionMenuItem(
+                _SessionMenuAction.model,
+                '临时换模型',
+                RemoteGlyphs.controls,
+                canAct,
+              ),
+              _sessionMenuItem(
+                _SessionMenuAction.effort,
+                '调整工作量',
+                Icons.tune_rounded,
+                canAct,
+              ),
+              _sessionMenuItem(
+                _SessionMenuAction.compact,
+                '压缩上下文',
+                Icons.compress_rounded,
+                canAct,
+              ),
+              _sessionMenuItem(
+                _SessionMenuAction.rewindTree,
+                '回退到会话树节点',
+                Icons.history_rounded,
+                canAct,
+              ),
+              const PopupMenuDivider(),
+              _sessionMenuItem(
+                _SessionMenuAction.newSession,
+                '在当前项目新建会话',
+                Icons.add_comment_outlined,
+                canAct,
+              ),
+            ],
+            onSelected: (action) => unawaited(_handleSessionMenuAction(action)),
           ),
         ],
       ),
@@ -576,10 +1003,19 @@ class _SessionPageState extends State<SessionPage> {
                 ),
               ),
             if (_session.loaded)
-              _StatusBand(
+              RemoteStatusBand(
                 status: status,
                 onInterrupt: isWorking && canAct ? _interrupt : null,
               ),
+            if (_session.loaded) SessionTransients(events: _session.transients),
+            SessionSubagents(
+              agents: _session.activeAgents,
+              expanded: _subagentsExpanded,
+              keyboardOpen: MediaQuery.viewInsetsOf(context).bottom > 0,
+              onToggle: () =>
+                  setState(() => _subagentsExpanded = !_subagentsExpanded),
+              onOpenAgent: (agent) => _openAgentHub(expandAgentId: agent.id),
+            ),
             if (!canAct)
               _readOnlyBar()
             else
@@ -627,6 +1063,7 @@ class _SessionPageState extends State<SessionPage> {
       // the last message of an older page is by the same speaker.
       previous: index > 0 && index != split ? blocks[index - 1] : null,
       next: index + 1 < blocks.length ? blocks[index + 1] : null,
+      onRewind: _openRewindTargets,
       onAttachment: _openAttachment,
       loadAttachment: _loadAttachment,
       onToolExpansion: _onToolExpansion,
@@ -772,173 +1209,6 @@ class _SessionPageState extends State<SessionPage> {
   }
 }
 
-class _SessionTitle extends StatelessWidget {
-  const _SessionTitle({
-    required this.instance,
-    required this.status,
-    required this.syncing,
-  });
-  final RemoteInstance instance;
-  final InstanceStatus status;
-  final bool syncing;
-
-  @override
-  Widget build(BuildContext context) {
-    final stateColor = syncing
-        ? Mocha.yellow
-        : switch (status.state) {
-            InstanceState.working => Mocha.blue,
-            InstanceState.waiting => Mocha.yellow,
-            InstanceState.idle => Mocha.green,
-          };
-    final owner = instance.ownerName.trim();
-    return Row(
-      children: [
-        Stack(
-          children: [
-            CircleAvatar(
-              radius: 19,
-              backgroundColor: Mocha.mauve,
-              foregroundColor: Mocha.mantle,
-              child: Text(
-                owner.isEmpty ? 'O' : owner.characters.first.toUpperCase(),
-                style: const TextStyle(
-                  fontWeight: FontWeight.w700,
-                  fontSize: 17,
-                ),
-              ),
-            ),
-            Positioned(
-              bottom: 0,
-              right: 0,
-              child: Container(
-                width: 12,
-                height: 12,
-                decoration: BoxDecoration(
-                  color: stateColor,
-                  shape: BoxShape.circle,
-                  border: Border.all(color: Mocha.base, width: 2),
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(width: 9),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                status.title.isEmpty ? 'OMP 会话' : status.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              Text.rich(
-                TextSpan(
-                  children: [
-                    TextSpan(
-                      text: syncing ? '正在同步' : _instanceState(status.state),
-                      style: TextStyle(color: stateColor),
-                    ),
-                    TextSpan(text: '  ·  $owner / ${instance.computerLabel}'),
-                  ],
-                ),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: Mocha.muted, fontSize: 12),
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _StatusBand extends StatelessWidget {
-  const _StatusBand({required this.status, required this.onInterrupt});
-  final InstanceStatus status;
-  final VoidCallback? onInterrupt;
-
-  @override
-  Widget build(BuildContext context) {
-    final model = [status.model, status.effort].nonNulls.join(' · ');
-    final used = status.contextUsed;
-    final limit = status.contextLimit;
-    final rate = status.tokenRate;
-    if (model.isEmpty && used == null && rate == null && onInterrupt == null) {
-      return const SizedBox.shrink();
-    }
-    return DefaultTextStyle.merge(
-      style: const TextStyle(color: Mocha.muted, fontSize: 12),
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      child: Container(
-        color: Mocha.base,
-        constraints: const BoxConstraints(minHeight: 31),
-        padding: const EdgeInsets.symmetric(horizontal: 10),
-        child: Row(
-          children: [
-            Expanded(
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: [
-                    if (model.isNotEmpty) Text(model),
-                    if (used != null) ...[
-                      if (model.isNotEmpty) const SizedBox(width: 10),
-                      const Icon(
-                        Icons.data_usage_rounded,
-                        color: Mocha.mauve,
-                        size: 14,
-                        semanticLabel: '上下文',
-                      ),
-                      const SizedBox(width: 4),
-                      Tooltip(
-                        message: limit == null
-                            ? '上下文：$used'
-                            : '上下文：$used / $limit',
-                        child: Text(
-                          limit != null && limit > 0
-                              ? '${(used * 100 / limit).round()}%'
-                              : _compact(used),
-                        ),
-                      ),
-                    ],
-                    if (rate != null) ...[
-                      const SizedBox(width: 8),
-                      Text(
-                        '${rate.toStringAsFixed(1)} tok/s',
-                        style: const TextStyle(color: Mocha.teal),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-            if (onInterrupt != null)
-              TextButton.icon(
-                onPressed: onInterrupt,
-                icon: const Icon(Icons.stop_circle_outlined, size: 17),
-                label: const Text('停止'),
-                style: TextButton.styleFrom(
-                  foregroundColor: Mocha.red,
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.only(left: 10),
-                ),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
 class _GrantBar extends StatelessWidget {
   const _GrantBar({required this.grant, required this.onRevoke});
   final Grant grant;
@@ -1002,6 +1272,7 @@ class _ChatMessage extends StatelessWidget {
     required this.block,
     required this.previous,
     required this.next,
+    required this.onRewind,
     required this.onAttachment,
     required this.loadAttachment,
     required this.onToolExpansion,
@@ -1010,6 +1281,7 @@ class _ChatMessage extends StatelessWidget {
   final RemoteBlock block;
   final RemoteBlock? previous;
   final RemoteBlock? next;
+  final ValueChanged<RemoteBlock> onRewind;
   final Future<void> Function(String id, [ImageDownload? loaded]) onAttachment;
   final Future<ImageDownload> Function(String id) loadAttachment;
   final ValueChanged<bool> onToolExpansion;
@@ -1048,15 +1320,24 @@ class _ChatMessage extends StatelessWidget {
           ),
         if (block.text.isNotEmpty)
           if (diff)
-            _CodePanel(source: block.text, language: 'diff')
+            _CodePanel(
+              source: block.text,
+              language: 'diff',
+              onRewind: () => onRewind(block),
+            )
           else
-            _MessageMarkdown(text: block.text, subdued: system),
+            _MessageMarkdown(
+              text: block.text,
+              subdued: system,
+              onRewind: () => onRewind(block),
+            ),
         for (final file in block.attachments ?? const <RemoteAttachment>[])
           _AttachmentPreview(
             key: ValueKey('attachment-${file.attachmentId}'),
             attachment: file,
             load: () => loadAttachment(file.attachmentId),
             onOpen: (image) => onAttachment(file.attachmentId, image),
+            onLongPress: () => onRewind(block),
           ),
         if (!isTool && block.state != null && block.state != 'done')
           _MessageState(
@@ -1066,37 +1347,41 @@ class _ChatMessage extends StatelessWidget {
       ],
     );
     if (isTool) {
-      return ExpansionTile(
-        key: PageStorageKey(block.blockId),
-        onExpansionChanged: onToolExpansion,
-        tilePadding: const EdgeInsets.symmetric(horizontal: 18),
-        childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-        expandedAlignment: Alignment.centerLeft,
-        shape: const Border(),
-        collapsedShape: const Border(),
-        dense: true,
-        iconColor: Mocha.blue,
-        collapsedIconColor: Mocha.muted,
-        title: Row(
-          children: [
-            const Icon(Icons.terminal_rounded, size: 17, color: Mocha.muted),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                block.title ?? '工具',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 13, color: Mocha.muted),
+      return GestureDetector(
+        onLongPress: () => onRewind(block),
+        behavior: HitTestBehavior.opaque,
+        child: ExpansionTile(
+          key: PageStorageKey(block.blockId),
+          onExpansionChanged: onToolExpansion,
+          tilePadding: const EdgeInsets.symmetric(horizontal: 18),
+          childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          expandedAlignment: Alignment.centerLeft,
+          shape: const Border(),
+          collapsedShape: const Border(),
+          dense: true,
+          iconColor: Mocha.blue,
+          collapsedIconColor: Mocha.muted,
+          title: Row(
+            children: [
+              const Icon(Icons.terminal_rounded, size: 17, color: Mocha.muted),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  block.title ?? '工具',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 13, color: Mocha.muted),
+                ),
               ),
-            ),
-            if (block.state != null) _MessageState(state: block.state!),
+              if (block.state != null) _MessageState(state: block.state!),
+            ],
+          ),
+          // Nested code scrollers mustn't read the tile's saved boolean as
+          // a scroll offset when an expanded result comes back into view.
+          children: [
+            KeyedSubtree(key: const PageStorageKey('result'), child: body),
           ],
         ),
-        // Nested code scrollers mustn't read the tile's saved boolean as
-        // a scroll offset when an expanded result comes back into view.
-        children: [
-          KeyedSubtree(key: const PageStorageKey('result'), child: body),
-        ],
       );
     }
 
@@ -1104,7 +1389,7 @@ class _ChatMessage extends StatelessWidget {
     const joint = Radius.circular(5);
     final top = grouped ? joint : round;
     final bottom = _sameSpeaker(next) ? joint : const Radius.circular(3);
-    return Padding(
+    final message = Padding(
       padding: EdgeInsets.fromLTRB(
         10,
         grouped
@@ -1155,6 +1440,12 @@ class _ChatMessage extends StatelessWidget {
         ),
       ),
     );
+    if (block.text.isNotEmpty) return message;
+    return GestureDetector(
+      onLongPress: () => onRewind(block),
+      behavior: HitTestBehavior.opaque,
+      child: message,
+    );
   }
 }
 
@@ -1164,11 +1455,13 @@ class _AttachmentPreview extends StatefulWidget {
     required this.attachment,
     required this.load,
     required this.onOpen,
+    required this.onLongPress,
   });
 
   final RemoteAttachment attachment;
   final Future<ImageDownload> Function() load;
   final Future<void> Function(ImageDownload image) onOpen;
+  final VoidCallback onLongPress;
 
   @override
   State<_AttachmentPreview> createState() => _AttachmentPreviewState();
@@ -1297,89 +1590,95 @@ class _AttachmentPreviewState extends State<_AttachmentPreview> {
   Widget build(BuildContext context) {
     final attachment = widget.attachment;
     final name = attachment.name?.trim();
-    return Semantics(
-      button: true,
-      label: '打开图片 ${name?.isNotEmpty == true ? name : ''}',
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          onTap: _open,
-          borderRadius: BorderRadius.circular(12),
-          child: Container(
-            constraints: const BoxConstraints(maxWidth: 230),
-            decoration: BoxDecoration(
-              color: Mocha.mantle.withValues(alpha: .42),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (_image case final image?)
-                  SizedBox(
-                    width: 230,
-                    height: 160,
-                    child: Image.memory(
-                      image.bytes,
-                      fit: BoxFit.cover,
-                      cacheWidth: 460,
-                      errorBuilder: (_, _, _) => const Center(
-                        child: Icon(
-                          Icons.broken_image_outlined,
-                          color: Mocha.muted,
-                          size: 32,
-                        ),
-                      ),
-                    ),
-                  )
-                else
-                  SizedBox(
-                    width: 230,
-                    height: 160,
-                    child: Center(
-                      child: _loading
-                          ? const SizedBox.square(
-                              dimension: 24,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : _error != null
-                          ? const Icon(
-                              Icons.refresh_rounded,
-                              color: Mocha.blue,
-                              size: 30,
-                            )
-                          : const Icon(
-                              Icons.image_outlined,
-                              color: Mocha.blue,
-                              size: 30,
-                            ),
-                    ),
-                  ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(10, 7, 10, 8),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        name?.isNotEmpty == true ? name! : '查看图片',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(color: Mocha.text),
-                      ),
-                      if (attachment.size > 0)
-                        Text(
-                          _formatBytes(attachment.size),
-                          style: const TextStyle(
+    return GestureDetector(
+      onLongPress: widget.onLongPress,
+      behavior: HitTestBehavior.opaque,
+      child: Semantics(
+        button: true,
+        label: '打开图片 ${name?.isNotEmpty == true ? name : ''}',
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            onTap: _open,
+            borderRadius: BorderRadius.circular(12),
+            child: Container(
+              constraints: const BoxConstraints(maxWidth: 230),
+              decoration: BoxDecoration(
+                color: Mocha.mantle.withValues(alpha: .42),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (_image case final image?)
+                    SizedBox(
+                      width: 230,
+                      height: 160,
+                      child: Image.memory(
+                        image.bytes,
+                        fit: BoxFit.cover,
+                        cacheWidth: 460,
+                        errorBuilder: (_, _, _) => const Center(
+                          child: Icon(
+                            Icons.broken_image_outlined,
                             color: Mocha.muted,
-                            fontSize: 11,
+                            size: 32,
                           ),
                         ),
-                    ],
+                      ),
+                    )
+                  else
+                    SizedBox(
+                      width: 230,
+                      height: 160,
+                      child: Center(
+                        child: _loading
+                            ? const SizedBox.square(
+                                dimension: 24,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : _error != null
+                            ? const Icon(
+                                Icons.refresh_rounded,
+                                color: Mocha.blue,
+                                size: 30,
+                              )
+                            : const Icon(
+                                Icons.image_outlined,
+                                color: Mocha.blue,
+                                size: 30,
+                              ),
+                      ),
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(10, 7, 10, 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          name?.isNotEmpty == true ? name! : '查看图片',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: Mocha.text),
+                        ),
+                        if (attachment.size > 0)
+                          Text(
+                            _formatBytes(attachment.size),
+                            style: const TextStyle(
+                              color: Mocha.muted,
+                              fontSize: 11,
+                            ),
+                          ),
+                      ],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -1389,9 +1688,14 @@ class _AttachmentPreviewState extends State<_AttachmentPreview> {
 }
 
 class _CodePanel extends StatelessWidget {
-  const _CodePanel({required this.source, required this.language});
+  const _CodePanel({
+    required this.source,
+    required this.language,
+    this.onRewind,
+  });
   final String source;
   final String? language;
+  final VoidCallback? onRewind;
 
   @override
   Widget build(BuildContext context) {
@@ -1399,78 +1703,84 @@ class _CodePanel extends StatelessWidget {
     final text = source.endsWith('\n')
         ? source.substring(0, source.length - 1)
         : source;
-    return Container(
-      decoration: BoxDecoration(
-        color: Mocha.mantle,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              const SizedBox(width: 11),
-              Expanded(
-                child: Text(
-                  diff ? '变更' : language ?? '代码',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 12, color: Mocha.muted),
+    return GestureDetector(
+      onLongPress: onRewind,
+      behavior: HitTestBehavior.opaque,
+      child: Container(
+        decoration: BoxDecoration(
+          color: Mocha.mantle,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const SizedBox(width: 11),
+                Expanded(
+                  child: Text(
+                    diff ? '变更' : language ?? '代码',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12, color: Mocha.muted),
+                  ),
                 ),
-              ),
-              IconButton(
-                tooltip: '复制代码',
-                visualDensity: VisualDensity.compact,
-                onPressed: () => Clipboard.setData(ClipboardData(text: source)),
-                icon: const Icon(
-                  Icons.copy_rounded,
-                  size: 16,
-                  color: Mocha.muted,
+                IconButton(
+                  tooltip: '复制代码',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () =>
+                      Clipboard.setData(ClipboardData(text: source)),
+                  icon: const Icon(
+                    Icons.copy_rounded,
+                    size: 16,
+                    color: Mocha.muted,
+                  ),
                 ),
-              ),
-            ],
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(11, 0, 11, 11),
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: diff
-                  ? _DiffContent(text: text)
-                  : HighlightView(
-                      text,
-                      language: language ?? 'plaintext',
-                      theme: const {
-                        'root': TextStyle(
-                          color: Mocha.text,
-                          backgroundColor: Mocha.mantle,
-                        ),
-                        'keyword': TextStyle(color: Mocha.mauve),
-                        'literal': TextStyle(color: Mocha.peach),
-                        'number': TextStyle(color: Mocha.peach),
-                        'title': TextStyle(color: Mocha.blue),
-                        'name': TextStyle(color: Mocha.blue),
-                        'type': TextStyle(color: Mocha.yellow),
-                        'attribute': TextStyle(color: Mocha.teal),
-                        'string': TextStyle(color: Mocha.green),
-                        'comment': TextStyle(color: Mocha.muted),
-                      },
-                      textStyle: const TextStyle(
-                        fontFamily: 'monospace',
-                        fontSize: 13,
-                        height: 1.45,
-                      ),
-                    ),
+              ],
             ),
-          ),
-        ],
+            Padding(
+              padding: const EdgeInsets.fromLTRB(11, 0, 11, 11),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: diff
+                    ? _DiffContent(text: text, onRewind: onRewind)
+                    : HighlightView(
+                        text,
+                        language: language ?? 'plaintext',
+                        theme: const {
+                          'root': TextStyle(
+                            color: Mocha.text,
+                            backgroundColor: Mocha.mantle,
+                          ),
+                          'keyword': TextStyle(color: Mocha.mauve),
+                          'literal': TextStyle(color: Mocha.peach),
+                          'number': TextStyle(color: Mocha.peach),
+                          'title': TextStyle(color: Mocha.blue),
+                          'name': TextStyle(color: Mocha.blue),
+                          'type': TextStyle(color: Mocha.yellow),
+                          'attribute': TextStyle(color: Mocha.teal),
+                          'string': TextStyle(color: Mocha.green),
+                          'comment': TextStyle(color: Mocha.muted),
+                        },
+                        textStyle: const TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 13,
+                          height: 1.45,
+                        ),
+                      ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
 }
 
 class _DiffContent extends StatelessWidget {
-  const _DiffContent({required this.text});
+  const _DiffContent({required this.text, this.onRewind});
   final String text;
+  final VoidCallback? onRewind;
 
   @override
   Widget build(BuildContext context) {
@@ -1500,14 +1810,20 @@ class _DiffContent extends StatelessWidget {
           height: 1.45,
         ),
       ),
+      contextMenuBuilder: (_, state) => _selectableToolbar(state, onRewind),
     );
   }
 }
 
 class _MessageMarkdown extends StatelessWidget {
-  const _MessageMarkdown({required this.text, this.subdued = false});
+  const _MessageMarkdown({
+    required this.text,
+    this.subdued = false,
+    this.onRewind,
+  });
   final String text;
   final bool subdued;
+  final VoidCallback? onRewind;
 
   @override
   Widget build(BuildContext context) => MarkdownBody(
@@ -1515,10 +1831,9 @@ class _MessageMarkdown extends StatelessWidget {
     selectable: true,
     // The Markdown package's default toolbar expects the SDK's old
     // MaterialLocalizations. Use the app's material_ui toolbar instead.
-    contextMenuBuilder: (_, state) =>
-        AdaptiveTextSelectionToolbar.editableText(editableTextState: state),
+    contextMenuBuilder: (_, state) => _selectableToolbar(state, onRewind),
     imageBuilder: (_, title, alt) => Text(alt ?? title ?? '图片'),
-    builders: {'pre': _PreformattedBuilder()},
+    builders: {'pre': _PreformattedBuilder(onRewind: onRewind)},
     styleSheet: MarkdownStyleSheet(
       a: const TextStyle(color: Mocha.blue),
       p: TextStyle(
@@ -1553,7 +1868,32 @@ class _MessageMarkdown extends StatelessWidget {
   );
 }
 
+Widget _selectableToolbar(EditableTextState state, VoidCallback? onRewind) {
+  final items = [...state.contextMenuButtonItems];
+  if (onRewind != null) {
+    final copyIndex = items.indexWhere(
+      (item) => item.type == ContextMenuButtonType.copy,
+    );
+    items.insert(
+      copyIndex < 0 ? 0 : copyIndex + 1,
+      ContextMenuButtonItem(
+        type: ContextMenuButtonType.custom,
+        label: '回退到这里',
+        onPressed: onRewind,
+      ),
+    );
+  }
+  return AdaptiveTextSelectionToolbar.buttonItems(
+    anchors: state.contextMenuAnchors,
+    buttonItems: items,
+  );
+}
+
 class _PreformattedBuilder extends MarkdownElementBuilder {
+  _PreformattedBuilder({this.onRewind});
+
+  final VoidCallback? onRewind;
+
   @override
   bool isBlockElement() => true;
 
@@ -1570,7 +1910,7 @@ class _PreformattedBuilder extends MarkdownElementBuilder {
     final language = className.startsWith('language-')
         ? className.substring(9)
         : null;
-    return _CodePanel(source: source, language: language);
+    return _CodePanel(source: source, language: language, onRewind: onRewind);
   }
 
   String _nodeText(md.Node node) {
@@ -1721,8 +2061,9 @@ class _DecisionButton extends StatelessWidget {
 }
 
 class _AgentHubSheet extends StatelessWidget {
-  const _AgentHubSheet({required this.session});
+  const _AgentHubSheet({required this.session, this.initiallyExpandedAgentId});
   final SessionController session;
+  final String? initiallyExpandedAgentId;
 
   @override
   Widget build(BuildContext context) => SafeArea(
@@ -1799,9 +2140,20 @@ class _AgentHubSheet extends StatelessWidget {
                         children: session.agents
                             .map(
                               (agent) => ExpansionTile(
+                                key: PageStorageKey('agent-${agent.id}'),
+                                initiallyExpanded:
+                                    agent.id == initiallyExpandedAgentId,
                                 tilePadding: EdgeInsets.zero,
                                 title: Text(agent.title),
-                                subtitle: Text(agent.status),
+                                subtitle: Text(
+                                  [
+                                    agent.status,
+                                    if (agent.activity?.isNotEmpty == true)
+                                      agent.activity!,
+                                  ].join(' · '),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
                                 children: [
                                   if (agent.result case final result?)
                                     Padding(
@@ -1867,16 +2219,20 @@ class _HubSection extends StatelessWidget {
 }
 
 class _SessionChoice {
-  const _SessionChoice({this.model, this.effort, this.newSession = false});
+  const _SessionChoice({this.model, this.effort});
   final String? model;
   final String? effort;
-  final bool newSession;
 }
 
 class _ModelEffortSheet extends StatelessWidget {
-  const _ModelEffortSheet({required this.models, required this.efforts});
+  const _ModelEffortSheet({
+    required this.models,
+    required this.efforts,
+    required this.title,
+  });
   final List<String> models;
   final List<String> efforts;
+  final String title;
 
   @override
   Widget build(BuildContext context) => SafeArea(
@@ -1884,16 +2240,14 @@ class _ModelEffortSheet extends StatelessWidget {
       shrinkWrap: true,
       padding: const EdgeInsets.fromLTRB(14, 12, 14, 20),
       children: [
-        const ListTile(title: Text('会话操作'), subtitle: Text('只显示当前实例提供的可用选项')),
         ListTile(
-          leading: const Icon(Icons.add_comment_outlined),
-          title: const Text('在当前项目新建会话'),
-          onTap: () =>
-              Navigator.pop(context, const _SessionChoice(newSession: true)),
+          title: Text(title),
+          subtitle: Text(
+            models.isNotEmpty ? '仅影响当前会话；只显示这台电脑提供的选项。' : '只显示这台电脑提供的选项。',
+          ),
         ),
         if (models.isNotEmpty) ...[
           const Divider(),
-          const ListTile(title: Text('切换模型')),
           ...models.map(
             (model) => ListTile(
               leading: const Icon(Icons.auto_awesome_outlined),
@@ -1901,10 +2255,10 @@ class _ModelEffortSheet extends StatelessWidget {
               onTap: () => Navigator.pop(context, _SessionChoice(model: model)),
             ),
           ),
-        ],
+        ] else if (title == '临时换模型')
+          const ListTile(enabled: false, title: Text('电脑尚未提供可切换模型')),
         if (efforts.isNotEmpty) ...[
           const Divider(),
-          const ListTile(title: Text('工作量')),
           ...efforts.map(
             (effort) => ListTile(
               leading: const Icon(Icons.tune_rounded),
@@ -1913,9 +2267,727 @@ class _ModelEffortSheet extends StatelessWidget {
                   Navigator.pop(context, _SessionChoice(effort: effort)),
             ),
           ),
-        ],
+        ] else if (title == '调整工作量')
+          const ListTile(enabled: false, title: Text('电脑尚未提供工作量选项')),
       ],
     ),
+  );
+}
+
+class _CompactChoice {
+  const _CompactChoice({this.mode, this.focus});
+
+  final String? mode;
+  final String? focus;
+}
+
+class _CompactSheet extends StatefulWidget {
+  const _CompactSheet({required this.modes});
+
+  final List<String> modes;
+
+  @override
+  State<_CompactSheet> createState() => _CompactSheetState();
+}
+
+class _CompactSheetState extends State<_CompactSheet> {
+  final TextEditingController _focus = TextEditingController();
+  String? _mode;
+
+  @override
+  void dispose() {
+    _focus.dispose();
+    super.dispose();
+  }
+
+  bool get _acceptsFocus => _mode != 'shake' && _mode != 'snapcompact';
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(16, 12, 16, bottomInset + 16),
+        child: SingleChildScrollView(
+          child: RadioGroup<String?>(
+            groupValue: _mode,
+            onChanged: (value) => setState(() => _mode = value),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '压缩当前会话上下文',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+                const SizedBox(height: 5),
+                const Text(
+                  '压缩当前会话上下文供后续回答使用；具体保留内容由压缩方式和重点决定。',
+                  style: TextStyle(color: Mocha.muted, fontSize: 12),
+                ),
+                const SizedBox(height: 10),
+                RadioListTile<String?>(
+                  contentPadding: EdgeInsets.zero,
+                  value: null,
+                  title: const Text('电脑默认方式'),
+                  subtitle: const Text('使用当前会话的标准压缩行为'),
+                ),
+                for (final mode in widget.modes)
+                  RadioListTile<String?>(
+                    contentPadding: EdgeInsets.zero,
+                    value: mode,
+                    title: Text(_compactModeTitle(mode)),
+                    subtitle: Text(mode),
+                  ),
+                if (widget.modes.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.only(left: 16, bottom: 8),
+                    child: Text(
+                      '当前电脑未提供额外压缩方式。',
+                      style: TextStyle(color: Mocha.muted, fontSize: 12),
+                    ),
+                  ),
+                if (_acceptsFocus)
+                  TextField(
+                    controller: _focus,
+                    minLines: 1,
+                    maxLines: 3,
+                    textInputAction: TextInputAction.newline,
+                    decoration: const InputDecoration(
+                      labelText: '压缩重点（可选）',
+                      hintText: '例如：保留当前 API 约定和待办事项',
+                      border: OutlineInputBorder(),
+                    ),
+                  )
+                else
+                  const Padding(
+                    padding: EdgeInsets.only(left: 16, bottom: 8),
+                    child: Text(
+                      '所选方式不接受压缩重点。',
+                      style: TextStyle(color: Mocha.muted, fontSize: 12),
+                    ),
+                  ),
+                const SizedBox(height: 12),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: FilledButton(
+                    onPressed: () {
+                      Navigator.pop(
+                        context,
+                        _CompactChoice(
+                          mode: _mode,
+                          focus: _acceptsFocus ? _focus.text : null,
+                        ),
+                      );
+                    },
+                    child: const Text('开始压缩'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+String _compactModeTitle(String mode) => switch (mode) {
+  'remote' => '远程压缩',
+  'snapcompact' => '快照压缩',
+  'handoff' => '交接摘要',
+  'spotlight' => '重点提炼',
+  'shake' => '快速精简',
+  'smolscan' => '快速扫描',
+  'soft' => '柔和压缩',
+  _ => mode,
+};
+
+class _RewindTargetsSheet extends StatelessWidget {
+  const _RewindTargetsSheet({
+    required this.points,
+    required this.canSelect,
+    required this.unavailableReason,
+  });
+
+  final List<RemoteRewindPoint> points;
+  final bool canSelect;
+  final String? unavailableReason;
+
+  @override
+  Widget build(BuildContext context) => SafeArea(
+    child: Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('选择精确回退目标', style: Theme.of(context).textTheme.titleLarge),
+          const SizedBox(height: 4),
+          const Text(
+            '先核对目标预览和分支影响；不会自动改选其他节点。',
+            style: TextStyle(color: Mocha.muted, fontSize: 12),
+          ),
+          if (unavailableReason != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              unavailableReason!,
+              style: const TextStyle(color: Mocha.yellow, fontSize: 12),
+            ),
+          ],
+          const SizedBox(height: 8),
+          if (points.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 18),
+              child: Text(
+                '这条消息没有可验证的会话树目标，因此不能回退。',
+                style: TextStyle(color: Mocha.muted),
+              ),
+            )
+          else
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: (points.length * 82.0).clamp(82.0, 320.0),
+              ),
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final point in points)
+                    ListTile(
+                      enabled: canSelect && point.navigable,
+                      leading: Icon(
+                        point.navigable
+                            ? Icons.history_rounded
+                            : Icons.lock_clock_outlined,
+                        color: point.navigable ? Mocha.blue : Mocha.muted,
+                      ),
+                      title: Text(_rewindKindLabel(point.targetKind)),
+                      subtitle: Text(
+                        point.navigable
+                            ? point.preview
+                            : (point.reason ?? '此目标暂不可回退'),
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      onTap: canSelect && point.navigable
+                          ? () => Navigator.pop(context, point)
+                          : null,
+                    ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    ),
+  );
+}
+
+String _rewindKindLabel(String kind) => switch (kind) {
+  'user' => '用户输入',
+  'assistant' => '助手回复',
+  'tool' => '工具消息',
+  'system' => '系统消息',
+  'diff' => '变更内容',
+  _ => '会话消息',
+};
+
+class _RewindTreeSheet extends StatefulWidget {
+  const _RewindTreeSheet({required this.session, required this.onSelect});
+
+  final SessionController session;
+  final ValueChanged<RemoteRewindTreeNode> onSelect;
+
+  @override
+  State<_RewindTreeSheet> createState() => _RewindTreeSheetState();
+}
+
+class _RewindTreeSheetState extends State<_RewindTreeSheet> {
+  final List<RemoteRewindTreePage> _pages = [];
+  final Set<String> _requested = {};
+  final Set<String> _received = {};
+  String? _before;
+  String? _error;
+  bool _loading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.session.addListener(_onSessionChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_loadPage());
+    });
+  }
+
+  @override
+  void dispose() {
+    widget.session.removeListener(_onSessionChanged);
+    super.dispose();
+  }
+
+  Future<void> _loadPage({String? before}) async {
+    if (_loading) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final operationId = await widget.session.loadRewindTree(before: before);
+      _requested.add(operationId);
+      final current = widget.session.operations
+          .where((operation) => operation.operationId == operationId)
+          .firstOrNull;
+      if (current != null) _accept(current);
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _error = '$error';
+        });
+      }
+    }
+  }
+
+  void _onSessionChanged() {
+    for (final operation in widget.session.operations) {
+      if (_requested.contains(operation.operationId)) _accept(operation);
+    }
+  }
+
+  void _accept(RemoteOperation operation) {
+    if (_received.contains(operation.operationId)) return;
+    if (operation.rewindTree != null) {
+      _received.add(operation.operationId);
+      setState(() {
+        _pages.add(operation.rewindTree!);
+        _before = operation.rewindTree!.before;
+        _loading = false;
+        _error = null;
+      });
+    } else if (operation.state == 'failed' || operation.state == 'cancelled') {
+      _received.add(operation.operationId);
+      setState(() {
+        _loading = false;
+        _error = operation.message ?? '无法载入会话树。';
+      });
+    }
+  }
+
+  List<RemoteRewindTreeNode> get _nodes {
+    final byId = <String, RemoteRewindTreeNode>{};
+    for (final page in _pages.reversed) {
+      for (final node in page.nodes) {
+        if (node.pointId.isNotEmpty) byId[node.pointId] = node;
+      }
+    }
+    return byId.values.toList(growable: false);
+  }
+
+  int _depth(
+    RemoteRewindTreeNode node,
+    Map<String, RemoteRewindTreeNode> byId,
+  ) {
+    var depth = 0;
+    var parent = node.parentPointId;
+    final visited = <String>{node.pointId};
+    while (parent != null && visited.add(parent) && depth < 6) {
+      depth++;
+      parent = byId[parent]?.parentPointId;
+    }
+    return depth;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final nodes = _nodes;
+    final byId = {for (final node in nodes) node.pointId: node};
+    final canSelect =
+        widget.session.loaded &&
+        widget.session.canControl &&
+        !widget.session.stale;
+    final reason = !widget.session.loaded
+        ? '会话尚未同步完成。'
+        : widget.session.stale
+        ? '会话正在同步，暂时无法回退。'
+        : !widget.session.canControl
+        ? '旁观模式；申请控制权后才能回退。'
+        : null;
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 10, 14, 16),
+        child: SizedBox(
+          height: MediaQuery.sizeOf(context).height * .78,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('会话树回退', style: Theme.of(context).textTheme.titleLarge),
+              const SizedBox(height: 4),
+              const Text(
+                '按会话树层级显示全部保留分支；点选后先确认具体落点。',
+                style: TextStyle(color: Mocha.muted, fontSize: 12),
+              ),
+              if (reason != null) ...[
+                const SizedBox(height: 6),
+                Text(
+                  reason,
+                  style: const TextStyle(color: Mocha.yellow, fontSize: 12),
+                ),
+              ],
+              const SizedBox(height: 8),
+              Expanded(
+                child: nodes.isEmpty
+                    ? Center(
+                        child: _loading
+                            ? const CircularProgressIndicator()
+                            : Text(
+                                _error ?? '没有可回退的会话树节点。',
+                                style: const TextStyle(color: Mocha.muted),
+                              ),
+                      )
+                    : ListView.builder(
+                        itemCount: nodes.length,
+                        itemBuilder: (context, index) {
+                          final node = nodes[index];
+                          return ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.only(
+                              left: 8 + _depth(node, byId) * 12.0,
+                              right: 8,
+                            ),
+                            enabled: canSelect && node.navigable,
+                            leading: Icon(
+                              node.navigable
+                                  ? Icons.account_tree_outlined
+                                  : Icons.lock_clock_outlined,
+                              size: 18,
+                              color: node.navigable ? Mocha.blue : Mocha.muted,
+                            ),
+                            title: Text(
+                              node.label?.isNotEmpty == true
+                                  ? node.label!
+                                  : _rewindKindLabel(node.targetKind),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            subtitle: Text(
+                              node.navigable
+                                  ? node.preview
+                                  : (node.reason ?? '此节点暂不可回退'),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            onTap: canSelect && node.navigable
+                                ? () {
+                                    final select = widget.onSelect;
+                                    Navigator.pop(context);
+                                    WidgetsBinding.instance
+                                        .addPostFrameCallback((_) {
+                                          select(node);
+                                        });
+                                  }
+                                : null,
+                          );
+                        },
+                      ),
+              ),
+              if (_error != null && nodes.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 5),
+                  child: Text(
+                    _error!,
+                    style: const TextStyle(color: Mocha.red, fontSize: 12),
+                  ),
+                ),
+              if (_before != null)
+                Align(
+                  alignment: Alignment.center,
+                  child: TextButton.icon(
+                    onPressed: _loading
+                        ? null
+                        : () => _loadPage(before: _before),
+                    icon: _loading
+                        ? const SizedBox.square(
+                            dimension: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.history_rounded),
+                    label: Text(_loading ? '正在载入…' : '载入更早节点'),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _BtwSheet extends StatefulWidget {
+  const _BtwSheet({required this.session});
+
+  final SessionController session;
+
+  @override
+  State<_BtwSheet> createState() => _BtwSheetState();
+}
+
+class _BtwSheetState extends State<_BtwSheet> {
+  final TextEditingController _question = TextEditingController();
+  String? _followUpTopicId;
+  bool _sending = false;
+
+  @override
+  void dispose() {
+    _question.dispose();
+    super.dispose();
+  }
+
+  String _topicTitle(RemoteBtwTopic topic) {
+    final title = topic.title?.trim();
+    if (title != null && title.isNotEmpty) return title;
+    return topic.turns.firstOrNull?.question ?? '顺便问话题';
+  }
+
+  String _topicStatus(String status) => switch (status) {
+    'running' => '正在运行',
+    'complete' => '已完成',
+    'cancelled' => '已取消',
+    'error' => '失败',
+    'interrupted' => '已中断',
+    _ => status,
+  };
+
+  Future<void> _send() async {
+    if (_sending) return;
+    final question = _question.text.trim();
+    if (question.isEmpty) return;
+    setState(() => _sending = true);
+    try {
+      await widget.session.askBtw(question, topicId: _followUpTopicId);
+      _question.clear();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('$error')));
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  Future<void> _cancel(String topicId) async {
+    try {
+      await widget.session.cancelBtw(topicId);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('$error')));
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: widget.session,
+    builder: (context, _) {
+      final topics = widget.session.btwTopics;
+      final followUpTopic = topics
+          .where((topic) => topic.topicId == _followUpTopicId)
+          .firstOrNull;
+      final latestOperation = widget.session.operations
+          .where((operation) => operation.kind == 'btw')
+          .lastOrNull;
+      final canAct = widget.session.canControl && !widget.session.stale;
+      final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+      return SafeArea(
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(16, 10, 16, bottomInset + 12),
+          child: SizedBox(
+            height:
+                (MediaQuery.sizeOf(context).height - bottomInset - 24).clamp(
+                  240.0,
+                  600.0,
+                ) *
+                .85,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('顺便问', style: Theme.of(context).textTheme.titleLarge),
+                const SizedBox(height: 4),
+                const Text(
+                  '独立只读话题；问题和回答不会加入主会话消息。',
+                  style: TextStyle(color: Mocha.muted, fontSize: 12),
+                ),
+                const SizedBox(height: 10),
+                if (latestOperation?.state == 'running')
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 8),
+                    child: Text(
+                      '顺便问正在处理；完成后会显示在独立话题中。',
+                      style: TextStyle(color: Mocha.blue, fontSize: 12),
+                    ),
+                  )
+                else if (latestOperation?.state == 'failed' ||
+                    latestOperation?.state == 'cancelled')
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Text(
+                      latestOperation?.message ?? '顺便问操作失败。',
+                      style: const TextStyle(color: Mocha.red, fontSize: 12),
+                    ),
+                  ),
+                Expanded(
+                  child: topics.isEmpty
+                      ? const Center(
+                          child: Text(
+                            '暂无顺便问历史',
+                            style: TextStyle(color: Mocha.muted),
+                          ),
+                        )
+                      : ListView(
+                          children: [
+                            for (final topic in topics)
+                              Card(
+                                color: Mocha.surface,
+                                child: Column(
+                                  children: [
+                                    ListTile(
+                                      selected:
+                                          _followUpTopicId == topic.topicId,
+                                      title: Text(_topicTitle(topic)),
+                                      subtitle: Text(
+                                        _topicStatus(topic.status),
+                                      ),
+                                      trailing: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          if (topic.status == 'running')
+                                            IconButton(
+                                              tooltip: '取消此话题',
+                                              onPressed: canAct
+                                                  ? () => _cancel(topic.topicId)
+                                                  : null,
+                                              icon: const Icon(
+                                                Icons.stop_circle_outlined,
+                                                color: Mocha.red,
+                                              ),
+                                            ),
+                                          IconButton(
+                                            tooltip:
+                                                _followUpTopicId ==
+                                                    topic.topicId
+                                                ? '取消选择话题'
+                                                : '继续此话题',
+                                            onPressed: () => setState(
+                                              () => _followUpTopicId =
+                                                  _followUpTopicId ==
+                                                      topic.topicId
+                                                  ? null
+                                                  : topic.topicId,
+                                            ),
+                                            icon: Icon(
+                                              _followUpTopicId == topic.topicId
+                                                  ? Icons.check_circle
+                                                  : Icons.reply_rounded,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    for (final turn in topic.turns)
+                                      Padding(
+                                        padding: const EdgeInsets.fromLTRB(
+                                          14,
+                                          0,
+                                          14,
+                                          12,
+                                        ),
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              '问：${turn.question}',
+                                              style: const TextStyle(
+                                                color: Mocha.blue,
+                                                fontSize: 12,
+                                              ),
+                                            ),
+                                            const SizedBox(height: 3),
+                                            if (turn.answer.isNotEmpty)
+                                              _MessageMarkdown(
+                                                text: turn.answer,
+                                                subdued:
+                                                    turn.status != 'complete',
+                                              ),
+                                            if (turn.error case final error?)
+                                              Text(
+                                                error,
+                                                style: const TextStyle(
+                                                  color: Mocha.red,
+                                                  fontSize: 12,
+                                                ),
+                                              ),
+                                          ],
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                          ],
+                        ),
+                ),
+                if (_followUpTopicId != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 5),
+                    child: Text(
+                      '继续：${followUpTopic == null ? '此话题' : _topicTitle(followUpTopic)}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Mocha.blue, fontSize: 11),
+                    ),
+                  ),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _question,
+                        minLines: 1,
+                        maxLines: 3,
+                        enabled: canAct && !_sending,
+                        onChanged: (_) => setState(() {}),
+                        decoration: InputDecoration(
+                          hintText: _followUpTopicId == null
+                              ? '输入独立问题'
+                              : '继续追问此话题',
+                          border: const OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    IconButton.filled(
+                      tooltip: _followUpTopicId == null ? '提出问题' : '追问',
+                      onPressed:
+                          canAct &&
+                              !_sending &&
+                              _question.text.trim().isNotEmpty
+                          ? _send
+                          : null,
+                      icon: _sending
+                          ? const SizedBox.square(
+                              dimension: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.send_rounded),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    },
   );
 }
 
@@ -2109,12 +3181,6 @@ String? _imageMime(XFile image) {
   return null;
 }
 
-String _instanceState(InstanceState state) => switch (state) {
-  InstanceState.working => '工作中',
-  InstanceState.waiting => '等待回答',
-  InstanceState.idle => '空闲',
-};
-
 String _blockState(String state) => switch (state) {
   'running' => '运行中',
   'done' => '已完成',
@@ -2122,10 +3188,13 @@ String _blockState(String state) => switch (state) {
   _ => state,
 };
 
-String _compact(int count) {
-  if (count >= 1000000) return '${(count / 1000000).toStringAsFixed(1)}M';
-  if (count >= 1000) return '${(count / 1000).toStringAsFixed(1)}k';
-  return '$count';
+String? _quickBtwQuestion(String input) {
+  final trimmed = input.trimLeft();
+  if (trimmed.length < 2 || !trimmed.startsWith('?') || trimmed[1] == '?') {
+    return null;
+  }
+  final question = trimmed.substring(1).trim();
+  return question.isEmpty ? null : question;
 }
 
 String _formatBytes(int count) {

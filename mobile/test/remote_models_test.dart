@@ -93,6 +93,144 @@ void main() {
     expect(snapshot.efforts, ['high']);
   });
 
+  test(
+    'parses optional Nerd status facts and remote operation projections',
+    () {
+      final snapshot = RemoteSnapshot.fromJson({
+        'sessionId': 's',
+        'seq': 4,
+        'blocks': [],
+        'rights': {'mode': 'control'},
+        'agents': [
+          {
+            'id': 'agent-1',
+            'title': 'MobileUI',
+            'status': 'running',
+            'activity': '正在检查 Flutter 布局',
+          },
+        ],
+        'status': {
+          'sessionId': 's',
+          'project': '/workspace/project',
+          'title': '会话',
+          'state': 'working',
+          'gitBranch': 'feature/mobile',
+          'inputTokens': 1234,
+          'outputTokens': 567,
+          'cacheRead': 345,
+          'cacheWrite': 67,
+          'timeSpentMs': 89000,
+          'cost': 0.0123,
+        },
+        'compactModes': ['remote', 'soft'],
+        'branchSummaryEnabled': true,
+        'branchRevision': 7,
+        'rewindPoints': [
+          {
+            'blockId': 'tool-1',
+            'pointId': 'point-1',
+            'preview': '执行读取',
+            'targetKind': 'tool',
+            'navigable': true,
+          },
+        ],
+        'btwTopics': [
+          {
+            'topicId': 'topic-1',
+            'title': '解释这段代码',
+            'status': 'complete',
+            'turns': [
+              {
+                'question': '这段代码做什么？',
+                'answer': '它读取配置并返回结果。',
+                'status': 'complete',
+              },
+            ],
+          },
+        ],
+        'operations': [
+          {
+            'operationId': 'operation-1',
+            'kind': 'btw',
+            'state': 'complete',
+            'message': '顺便问已完成',
+            'actor': {'name': '小林手机'},
+            'result': {'topicId': 'topic-1'},
+          },
+          {
+            'operationId': 'tree-1',
+            'kind': 'rewind',
+            'state': 'complete',
+            'result': {
+              'tree': {
+                'before': 'older-cursor',
+                'nodes': [
+                  {
+                    'pointId': 'tree-point-1',
+                    'parentPointId': 'tree-parent-1',
+                    'label': '用户输入',
+                    'preview': '帮我检查配置',
+                    'targetKind': 'user',
+                    'contentKinds': ['text', 'image'],
+                    'navigable': true,
+                  },
+                ],
+              },
+            },
+          },
+        ],
+        'transients': [
+          {
+            'id': 'irc-1',
+            'kind': 'irc',
+            'direction': 'relay',
+            'text': '请检查当前输出',
+            'originLabel': 'worker-1',
+            'recipientLabel': 'worker-2',
+            'createdAt': 1000,
+            'expiresAt': 11000,
+          },
+        ],
+      });
+
+      expect(snapshot.status.gitBranch, 'feature/mobile');
+      expect(snapshot.status.inputTokens, 1234);
+      expect(snapshot.status.outputTokens, 567);
+      expect(snapshot.status.cacheRead, 345);
+      expect(snapshot.status.cacheWrite, 67);
+      expect(snapshot.status.timeSpentMs, 89000);
+      expect(snapshot.status.cost, 0.0123);
+      expect(snapshot.compactModes, ['remote', 'soft']);
+      expect(snapshot.branchSummaryEnabled, isTrue);
+      expect(snapshot.branchRevision, 7);
+      expect(snapshot.rewindPoints.single.pointId, 'point-1');
+      expect(snapshot.rewindPoints.single.navigable, isTrue);
+      expect(snapshot.btwTopics.single.turns.single.answer, '它读取配置并返回结果。');
+      expect(
+        snapshot.operations
+            .firstWhere((operation) => operation.operationId == 'operation-1')
+            .result?['topicId'],
+        'topic-1',
+      );
+      expect(
+        snapshot.operations
+            .firstWhere((operation) => operation.operationId == 'operation-1')
+            .actorName,
+        '小林手机',
+      );
+      expect(snapshot.transients.single.direction, 'relay');
+      expect(snapshot.transients.single.originLabel, 'worker-1');
+      expect(snapshot.transients.single.recipientLabel, 'worker-2');
+      expect(snapshot.agents.single.title, 'MobileUI');
+      expect(snapshot.agents.single.status, 'running');
+      expect(snapshot.agents.single.activity, '正在检查 Flutter 布局');
+      final tree = snapshot.operations.last.rewindTree!;
+      expect(tree.before, 'older-cursor');
+      expect(tree.nodes.single.parentPointId, 'tree-parent-1');
+      expect(tree.nodes.single.contentKinds, ['text', 'image']);
+    },
+  );
+
   test('read-only rights discard a stale revoked grant', () {
     final rights = Rights.fromJson({
       'mode': 'read',

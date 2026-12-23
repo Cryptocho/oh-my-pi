@@ -40,6 +40,13 @@ class InstanceStatus {
     this.contextLimit,
     this.tokenRate,
     this.subagentCount,
+    this.gitBranch,
+    this.inputTokens,
+    this.outputTokens,
+    this.cacheRead,
+    this.cacheWrite,
+    this.timeSpentMs,
+    this.cost,
   });
 
   final String sessionId;
@@ -53,6 +60,13 @@ class InstanceStatus {
   final int? contextLimit;
   final double? tokenRate;
   final int? subagentCount;
+  final String? gitBranch;
+  final int? inputTokens;
+  final int? outputTokens;
+  final int? cacheRead;
+  final int? cacheWrite;
+  final int? timeSpentMs;
+  final double? cost;
 
   factory InstanceStatus.fromJson(JsonMap json) => InstanceStatus(
     sessionId: _string(json, 'sessionId'),
@@ -69,6 +83,23 @@ class InstanceStatus {
     contextLimit: json['contextLimit'] as int?,
     tokenRate: _double(json, 'tokenRate'),
     subagentCount: json['subagentCount'] as int?,
+    gitBranch: json['gitBranch'] as String?,
+    inputTokens: json['inputTokens'] is num
+        ? (json['inputTokens']! as num).toInt()
+        : null,
+    outputTokens: json['outputTokens'] is num
+        ? (json['outputTokens']! as num).toInt()
+        : null,
+    cacheRead: json['cacheRead'] is num
+        ? (json['cacheRead']! as num).toInt()
+        : null,
+    cacheWrite: json['cacheWrite'] is num
+        ? (json['cacheWrite']! as num).toInt()
+        : null,
+    timeSpentMs: json['timeSpentMs'] is num
+        ? (json['timeSpentMs']! as num).toInt()
+        : null,
+    cost: _double(json, 'cost'),
   );
 
   JsonMap toJson() => {
@@ -83,6 +114,13 @@ class InstanceStatus {
     if (contextLimit != null) 'contextLimit': contextLimit,
     if (tokenRate != null) 'tokenRate': tokenRate,
     if (subagentCount != null) 'subagentCount': subagentCount,
+    if (gitBranch != null) 'gitBranch': gitBranch,
+    if (inputTokens != null) 'inputTokens': inputTokens,
+    if (outputTokens != null) 'outputTokens': outputTokens,
+    if (cacheRead != null) 'cacheRead': cacheRead,
+    if (cacheWrite != null) 'cacheWrite': cacheWrite,
+    if (timeSpentMs != null) 'timeSpentMs': timeSpentMs,
+    if (cost != null) 'cost': cost,
   };
 }
 
@@ -461,17 +499,20 @@ class RemoteAgent {
     required this.title,
     required this.status,
     this.result,
+    this.activity,
   });
   final String id;
   final String title;
   final String status;
   final String? result;
+  final String? activity;
 
   factory RemoteAgent.fromJson(JsonMap json) => RemoteAgent(
     id: _string(json, 'id'),
     title: _string(json, 'title'),
     status: _string(json, 'status'),
     result: json['result'] as String?,
+    activity: json['activity'] as String?,
   );
 }
 
@@ -499,6 +540,201 @@ class RemoteGoal {
 
   factory RemoteGoal.fromJson(JsonMap json) =>
       RemoteGoal(text: _string(json, 'text'), status: _string(json, 'status'));
+}
+
+class RemoteRewindPoint {
+  const RemoteRewindPoint({
+    required this.blockId,
+    required this.pointId,
+    required this.preview,
+    required this.targetKind,
+    required this.navigable,
+    this.contentKinds = const [],
+    this.reason,
+  });
+
+  final String blockId;
+  final String pointId;
+  final String preview;
+  final String targetKind;
+  final bool navigable;
+  final List<String> contentKinds;
+  final String? reason;
+
+  factory RemoteRewindPoint.fromJson(JsonMap json) => RemoteRewindPoint(
+    blockId: _string(json, 'blockId'),
+    pointId: _string(json, 'pointId'),
+    preview: _string(json, 'preview'),
+    targetKind: _string(json, 'targetKind'),
+    navigable: _bool(json, 'navigable'),
+    contentKinds: (json['contentKinds'] as List? ?? const [])
+        .whereType<String>()
+        .toList(growable: false),
+    reason: json['reason'] is String ? json['reason']! as String : null,
+  );
+}
+
+class RemoteBtwTurn {
+  const RemoteBtwTurn({
+    required this.question,
+    required this.answer,
+    required this.status,
+    this.error,
+  });
+
+  final String question;
+  final String answer;
+  final String status;
+  final String? error;
+
+  factory RemoteBtwTurn.fromJson(JsonMap json) => RemoteBtwTurn(
+    question: _string(json, 'question'),
+    answer: _string(json, 'answer'),
+    status: _string(json, 'status'),
+    error: json['error'] is String ? json['error']! as String : null,
+  );
+}
+
+class RemoteBtwTopic {
+  const RemoteBtwTopic({
+    required this.topicId,
+    required this.title,
+    required this.status,
+    required this.turns,
+  });
+
+  final String topicId;
+  final String? title;
+  final String status;
+  final List<RemoteBtwTurn> turns;
+
+  factory RemoteBtwTopic.fromJson(JsonMap json) => RemoteBtwTopic(
+    topicId: _string(json, 'topicId'),
+    title: json['title'] is String ? json['title']! as String : null,
+    status: _string(json, 'status'),
+    turns: _maps(json['turns']).map(RemoteBtwTurn.fromJson).toList(),
+  );
+}
+
+class RemoteOperation {
+  const RemoteOperation({
+    required this.operationId,
+    required this.kind,
+    required this.state,
+    this.message,
+    this.code,
+    this.result,
+    this.rewindTree,
+    this.actorName,
+  });
+
+  final String operationId;
+  final String kind;
+  final String state;
+  final String? message;
+  final String? code;
+  final JsonMap? result;
+  final RemoteRewindTreePage? rewindTree;
+  final String? actorName;
+
+  factory RemoteOperation.fromJson(JsonMap json) {
+    final result = json['result'] is Map ? asJsonMap(json['result']) : null;
+    final actor = json['actor'] is Map ? asJsonMap(json['actor']) : const {};
+    return RemoteOperation(
+      operationId: _string(json, 'operationId'),
+      kind: _string(json, 'kind'),
+      state: _string(json, 'state'),
+      message: json['message'] is String ? json['message']! as String : null,
+      code: json['code'] is String ? json['code']! as String : null,
+      result: result,
+      rewindTree: result?['tree'] is Map
+          ? RemoteRewindTreePage.fromJson(asJsonMap(result!['tree']))
+          : null,
+      actorName: actor['name'] is String ? actor['name']! as String : null,
+    );
+  }
+}
+
+class RemoteRewindTreeNode {
+  const RemoteRewindTreeNode({
+    required this.pointId,
+    required this.preview,
+    required this.targetKind,
+    required this.navigable,
+    this.parentPointId,
+    this.label,
+    this.contentKinds = const [],
+    this.reason,
+  });
+
+  final String pointId;
+  final String? parentPointId;
+  final String? label;
+  final String preview;
+  final String targetKind;
+  final List<String> contentKinds;
+  final bool navigable;
+  final String? reason;
+
+  factory RemoteRewindTreeNode.fromJson(JsonMap json) => RemoteRewindTreeNode(
+    pointId: _string(json, 'pointId'),
+    parentPointId: json['parentPointId'] is String
+        ? json['parentPointId']! as String
+        : null,
+    label: json['label'] is String ? json['label']! as String : null,
+    preview: _string(json, 'preview'),
+    targetKind: _string(json, 'targetKind'),
+    contentKinds: (json['contentKinds'] as List? ?? const [])
+        .whereType<String>()
+        .toList(growable: false),
+    navigable: _bool(json, 'navigable'),
+    reason: json['reason'] is String ? json['reason']! as String : null,
+  );
+}
+
+class RemoteRewindTreePage {
+  const RemoteRewindTreePage({required this.nodes, this.before});
+
+  final List<RemoteRewindTreeNode> nodes;
+  final String? before;
+
+  factory RemoteRewindTreePage.fromJson(JsonMap json) => RemoteRewindTreePage(
+    nodes: _maps(json['nodes']).map(RemoteRewindTreeNode.fromJson).toList(),
+    before: json['before'] is String ? json['before']! as String : null,
+  );
+}
+
+class RemoteTransientEvent {
+  const RemoteTransientEvent({
+    required this.id,
+    required this.kind,
+    required this.direction,
+    required this.text,
+    required this.originLabel,
+    required this.recipientLabel,
+    required this.createdAt,
+    required this.expiresAt,
+  });
+
+  final String id;
+  final String kind;
+  final String direction;
+  final String text;
+  final String originLabel;
+  final String recipientLabel;
+  final int createdAt;
+  final int expiresAt;
+
+  factory RemoteTransientEvent.fromJson(JsonMap json) => RemoteTransientEvent(
+    id: _string(json, 'id'),
+    kind: _string(json, 'kind'),
+    direction: _string(json, 'direction'),
+    text: _string(json, 'text'),
+    originLabel: _string(json, 'originLabel'),
+    recipientLabel: _string(json, 'recipientLabel'),
+    createdAt: _int(json, 'createdAt'),
+    expiresAt: _int(json, 'expiresAt'),
+  );
 }
 
 class ControlRequest {
@@ -540,6 +776,13 @@ class RemoteSnapshot {
     this.before,
     this.ask,
     this.goal,
+    this.rewindPoints = const [],
+    this.btwTopics = const [],
+    this.operations = const [],
+    this.compactModes = const [],
+    this.branchSummaryEnabled,
+    this.transients = const [],
+    this.branchRevision,
   });
 
   final String sessionId;
@@ -555,6 +798,13 @@ class RemoteSnapshot {
   final String? before;
   final RemoteAsk? ask;
   final RemoteGoal? goal;
+  final List<RemoteRewindPoint> rewindPoints;
+  final List<RemoteBtwTopic> btwTopics;
+  final List<RemoteOperation> operations;
+  final List<String> compactModes;
+  final bool? branchSummaryEnabled;
+  final List<RemoteTransientEvent> transients;
+  final int? branchRevision;
 
   factory RemoteSnapshot.fromJson(JsonMap json) => RemoteSnapshot(
     sessionId: _string(json, 'sessionId'),
@@ -575,6 +825,25 @@ class RemoteSnapshot {
     ask: json['ask'] is Map ? RemoteAsk.fromJson(asJsonMap(json['ask'])) : null,
     goal: json['goal'] is Map
         ? RemoteGoal.fromJson(asJsonMap(json['goal']))
+        : null,
+    rewindPoints: _maps(json['rewindPoints'])
+        .map(RemoteRewindPoint.fromJson)
+        .toList(),
+    btwTopics: _maps(json['btwTopics']).map(RemoteBtwTopic.fromJson).toList(),
+    operations: _maps(json['operations'])
+        .map(RemoteOperation.fromJson)
+        .toList(),
+    compactModes: (json['compactModes'] as List? ?? const [])
+        .whereType<String>()
+        .toList(growable: false),
+    branchSummaryEnabled: json['branchSummaryEnabled'] is bool
+        ? json['branchSummaryEnabled']! as bool
+        : null,
+    transients: _maps(json['transients'])
+        .map(RemoteTransientEvent.fromJson)
+        .toList(growable: false),
+    branchRevision: json['branchRevision'] is num
+        ? (json['branchRevision']! as num).toInt()
         : null,
   );
 }

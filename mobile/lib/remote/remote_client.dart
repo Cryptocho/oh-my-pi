@@ -5,6 +5,9 @@ import 'dart:io';
 import 'package:uuid/uuid.dart';
 
 import 'models.dart';
+import 'reports.dart';
+
+export 'reports.dart';
 
 class RemoteProtocolException implements Exception {
   const RemoteProtocolException(this.code, this.message);
@@ -150,6 +153,85 @@ class RemoteClient {
     final id = _uuid.v4();
     await _requestTopLevel('push_set', 'ok', {'endpoint': endpoint}, id: id);
     return id;
+  }
+
+  Future<RemoteUsageReport> fetchUsage(
+    String computerId,
+    String instanceId, {
+    bool refresh = false,
+  }) async {
+    final response = await _requestReport(
+      computerId: computerId,
+      instanceId: instanceId,
+      report: 'usage',
+      refresh: refresh,
+    );
+    return RemoteUsageReport.fromJson(asJsonMap(response['data']));
+  }
+
+  Future<RemoteDashboardReport> fetchDashboard(
+    String computerId,
+    String instanceId, {
+    RemoteDashboardRange range = RemoteDashboardRange.day,
+  }) async {
+    final response = await _requestReport(
+      computerId: computerId,
+      instanceId: instanceId,
+      report: 'dashboard',
+      range: range,
+    );
+    return RemoteDashboardReport.fromJson(asJsonMap(response['data']));
+  }
+
+  Future<JsonMap> _requestReport({
+    required String computerId,
+    required String instanceId,
+    required String report,
+    RemoteDashboardRange? range,
+    bool refresh = false,
+  }) async {
+    _ensureOpen();
+    if (computerId.isEmpty || instanceId.isEmpty) {
+      throw const FormatException('报表请求必须指定电脑和在线实例。');
+    }
+    final id = _uuid.v4();
+    final completer = Completer<JsonMap>();
+    _pendingRoutes[id] = completer;
+    try {
+      await sendRoute(instanceId, {
+        'type': 'report',
+        'id': id,
+        'computerId': computerId,
+        'instanceId': instanceId,
+        'report': report,
+        if (range != null) 'range': range.value,
+        if (report == 'usage' && refresh) 'refresh': true,
+      });
+    } catch (_) {
+      _pendingRoutes.remove(id);
+      rethrow;
+    }
+    final response = await _withResponseTimeout(
+      completer.future,
+      '$report report',
+    ).whenComplete(() => _pendingRoutes.remove(id));
+    if (response['type'] == 'error') {
+      throw RemoteProtocolException(
+        '${response['code'] ?? 'unknown'}',
+        '${response['message'] ?? '报表请求失败'}',
+      );
+    }
+    if (response['type'] != 'report' ||
+        response['id'] != id ||
+        response['report'] != report ||
+        response['instanceId'] != instanceId ||
+        response['data'] is! Map) {
+      throw const RemoteProtocolException(
+        'invalid_report_response',
+        '电脑返回的报表来源或格式无效。',
+      );
+    }
+    return response;
   }
 
   Future<void> sendRoute(String instanceId, JsonMap payload) async {

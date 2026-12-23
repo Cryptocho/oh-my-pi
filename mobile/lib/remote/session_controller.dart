@@ -25,6 +25,12 @@ class SessionController extends ChangeNotifier {
   RemoteGoal? goal;
   List<RemoteAgent> agents = const [];
   List<RemoteTodo> todos = const [];
+  List<RemoteRewindPoint> rewindPoints = const [];
+  List<RemoteBtwTopic> btwTopics = const [];
+  List<RemoteOperation> operations = const [];
+  List<RemoteTransientEvent> transients = const [];
+  List<String> compactModes = const [];
+  bool? branchSummaryEnabled;
   List<String> models = const [];
   List<String> efforts = const [];
   List<ControlRequest> controlRequests = const [];
@@ -32,12 +38,14 @@ class SessionController extends ChangeNotifier {
   List<RemoteBlock> get blocks => List.unmodifiable(_blocks);
   final Map<String, String> actionStates = {};
   final Map<String, List<String>> _actionTransfers = {};
-  final Map<String, String> _actionKinds = {};
   final Map<String, String> _actionTargets = {};
+  final Map<String, Completer<JsonMap>> _actionAcks = {};
   StreamSubscription<JsonMap>? _subscription;
   StreamSubscription<RemoteClient?>? _connectionSubscription;
+  Timer? _transientExpiryTimer;
   String? _historyRequestId;
   int seq = 0;
+  int? branchRevision;
   String? before;
   String? error;
   String? pendingControlRequestId;
@@ -51,6 +59,12 @@ class SessionController extends ChangeNotifier {
   bool get loaded => snapshot != null;
   bool get canControl => rights?.canControl ?? false;
   bool get isOwner => rights?.mode == RightsMode.owner;
+  List<RemoteAgent> get activeAgents => agents
+      .where((agent) => agent.status == 'running')
+      .toList(growable: false);
+  List<RemoteRewindPoint> rewindPointsFor(String blockId) => rewindPoints
+      .where((point) => point.blockId == blockId)
+      .toList(growable: false);
   bool get controlRequestPending =>
       pendingControlRequestId != null ||
       app.pendingControlRequest(instance.instanceId, sessionId) != null;
@@ -86,7 +100,6 @@ class SessionController extends ChangeNotifier {
     final currentModel = current?.status.model;
     if (currentModel != null && currentModel != status?.model) {
       status = current!.status;
-      unawaited(refreshOptions());
     }
   }
 
@@ -108,17 +121,26 @@ class SessionController extends ChangeNotifier {
     goal = null;
     agents = const [];
     todos = const [];
+    rewindPoints = const [];
+    btwTopics = const [];
+    operations = const [];
+    transients = const [];
+    compactModes = const [];
+    branchSummaryEnabled = null;
     models = const [];
     efforts = const [];
     controlRequests = const [];
     _blocks.clear();
+    _transientExpiryTimer?.cancel();
+    _transientExpiryTimer = null;
     _actionTargets.clear();
     actionStates.clear();
-    _actionKinds.clear();
+    _failActionAcks('会话已切换，操作未确认。');
     _historyRequestId = null;
     loadingOlder = false;
     pendingControlRequestId = null;
     seq = 0;
+    branchRevision = null;
     before = null;
     hasOlder = false;
     stale = true;
@@ -146,8 +168,8 @@ class SessionController extends ChangeNotifier {
         }
       }
       _actionTargets.clear();
-      _actionKinds.clear();
       _actionTransfers.clear();
+      _failActionAcks('连接中断，操作未确认；没有重试。');
       if (loadingOlder) {
         loadingOlder = false;
         _historyRequestId = null;
@@ -280,7 +302,6 @@ class SessionController extends ChangeNotifier {
 
     final targetSession = _actionTargets.remove(id);
     if (targetSession == null) return false;
-    final actionKind = _actionKinds.remove(id);
     final transfers = _actionTransfers.remove(id);
     if (targetSession != sessionId) {
       return false;
@@ -288,12 +309,11 @@ class SessionController extends ChangeNotifier {
     actionStates[id] = accepted
         ? (payload['message'] as String? ?? '已接受')
         : (payload['message'] as String? ?? '已拒绝');
-    if (actionKind == 'model' && accepted) {
-      unawaited(refreshOptions());
-    }
     if (!accepted && transfers != null) {
       unawaited(_cancelTransfers(transfers));
     }
+    final ack = _actionAcks.remove(id);
+    if (ack != null && !ack.isCompleted) ack.complete(payload);
     return true;
   }
 
@@ -313,12 +333,15 @@ class SessionController extends ChangeNotifier {
 
     final targetSession = _actionTargets.remove(id);
     if (targetSession == null) return false;
-    _actionKinds.remove(id);
     final transfers = _actionTransfers.remove(id);
     if (targetSession != sessionId) {
       return false;
     }
     actionStates[id] = message;
+    final ack = _actionAcks.remove(id);
+    if (ack != null && !ack.isCompleted) {
+      ack.complete({'accepted': false, 'message': message});
+    }
     if (transfers != null) unawaited(_cancelTransfers(transfers));
     return true;
   }
@@ -332,6 +355,7 @@ class SessionController extends ChangeNotifier {
     snapshot = next;
     error = null;
     seq = next.seq;
+    branchRevision = next.branchRevision;
     status = next.status;
     rights = next.rights;
     if (rights?.mode == RightsMode.control) {
@@ -342,6 +366,16 @@ class SessionController extends ChangeNotifier {
     goal = next.goal;
     agents = next.agents;
     todos = next.todos;
+    rewindPoints = next.rewindPoints;
+    btwTopics = next.btwTopics;
+    operations = next.operations;
+    transients = next.transients
+        .where(
+          (event) => event.expiresAt > DateTime.now().millisecondsSinceEpoch,
+        )
+        .toList(growable: false);
+    compactModes = next.compactModes;
+    branchSummaryEnabled = next.branchSummaryEnabled;
     models = next.models;
     efforts = next.efforts;
     optionsRefreshing = false;
@@ -349,8 +383,11 @@ class SessionController extends ChangeNotifier {
     _blocks
       ..clear()
       ..addAll(next.blocks);
+    _scheduleTransientExpiry();
     before = next.before;
     hasOlder = next.before != null;
+    _historyRequestId = null;
+    loadingOlder = false;
     stale = false;
     resyncing = false;
     if (switchedSession) {
@@ -396,11 +433,19 @@ class SessionController extends ChangeNotifier {
       }
     }
     if (payload['status'] is Map) {
-      final nextStatus = InstanceStatus.fromJson(asJsonMap(payload['status']));
-      final modelChanged =
-          nextStatus.model != null && nextStatus.model != status?.model;
-      status = nextStatus;
-      if (modelChanged) unawaited(refreshOptions());
+      status = InstanceStatus.fromJson(asJsonMap(payload['status']));
+    }
+    if (payload['models'] is List) {
+      models = (payload['models'] as List).whereType<String>().toList(
+        growable: false,
+      );
+      optionsRefreshing = false;
+    }
+    if (payload['efforts'] is List) {
+      efforts = (payload['efforts'] as List).whereType<String>().toList(
+        growable: false,
+      );
+      optionsRefreshing = false;
     }
     if (payload.containsKey('ask')) {
       ask = payload['ask'] is Map
@@ -418,6 +463,82 @@ class SessionController extends ChangeNotifier {
           .whereType<Map>()
           .map((item) => RemoteTodo.fromJson(asJsonMap(item)))
           .toList();
+    }
+    final removedIds = payload['remove'] is List
+        ? (payload['remove'] as List).whereType<String>().toSet()
+        : const <String>{};
+    if (removedIds.isNotEmpty) {
+      rewindPoints = rewindPoints
+          .where((point) => !removedIds.contains(point.blockId))
+          .toList(growable: false);
+    }
+    if (payload['rewindPoints'] is List) {
+      final incoming = (payload['rewindPoints'] as List)
+          .whereType<Map>()
+          .map((item) => RemoteRewindPoint.fromJson(asJsonMap(item)))
+          .toList();
+      final updatedBlocks = <String>{
+        if (payload['blocks'] is List)
+          for (final item in payload['blocks'] as List)
+            if (item is Map)
+              asJsonMap(item)['blockId'] is String
+                  ? asJsonMap(item)['blockId']! as String
+                  : '',
+        ...incoming.map((point) => point.blockId),
+      }..remove('');
+      rewindPoints = [
+        ...rewindPoints.where(
+          (point) => !updatedBlocks.contains(point.blockId),
+        ),
+        ...incoming,
+      ];
+    }
+    if (payload['btwTopics'] is List) {
+      btwTopics = (payload['btwTopics'] as List)
+          .whereType<Map>()
+          .map((item) => RemoteBtwTopic.fromJson(asJsonMap(item)))
+          .toList(growable: false);
+    }
+    if (payload['operations'] is List) {
+      operations = (payload['operations'] as List)
+          .whereType<Map>()
+          .map((item) => RemoteOperation.fromJson(asJsonMap(item)))
+          .toList(growable: false);
+    }
+    if (payload['removeTransients'] is List) {
+      final removed = (payload['removeTransients'] as List)
+          .whereType<String>()
+          .toSet();
+      transients = transients
+          .where((event) => !removed.contains(event.id))
+          .toList(growable: false);
+    }
+    if (payload['transients'] is List) {
+      final incoming = (payload['transients'] as List)
+          .whereType<Map>()
+          .map((item) => RemoteTransientEvent.fromJson(asJsonMap(item)))
+          .where(
+            (event) =>
+                event.id.isNotEmpty &&
+                event.expiresAt > DateTime.now().millisecondsSinceEpoch,
+          );
+      final byId = {for (final event in transients) event.id: event};
+      for (final event in incoming) {
+        byId[event.id] = event;
+      }
+      transients = byId.values.toList(growable: false)
+        ..sort((left, right) => left.createdAt.compareTo(right.createdAt));
+      _scheduleTransientExpiry();
+    } else if (payload['removeTransients'] is List) {
+      _scheduleTransientExpiry();
+    }
+    if (payload['compactModes'] is List) {
+      compactModes = (payload['compactModes'] as List)
+          .whereType<String>()
+          .toList(growable: false);
+    }
+    if (payload['branchSummaryEnabled'] is bool) {
+      branchSummaryEnabled = payload['branchSummaryEnabled']! as bool;
     }
     if (payload.containsKey('goal')) {
       goal = payload['goal'] is Map
@@ -477,6 +598,12 @@ class SessionController extends ChangeNotifier {
       loadingOlder = false;
       return;
     }
+    if (branchRevision != null && payload['branchRevision'] != branchRevision) {
+      _historyRequestId = null;
+      loadingOlder = false;
+      error = '会话分支已切换；旧历史页已丢弃。';
+      return;
+    }
     _historyRequestId = null;
     final older = (payload['blocks'] as List? ?? const [])
         .whereType<Map>()
@@ -487,6 +614,19 @@ class SessionController extends ChangeNotifier {
       0,
       older.where((block) => !existing.contains(block.blockId)),
     );
+    if (payload['rewindPoints'] is List) {
+      final olderPoints = (payload['rewindPoints'] as List)
+          .whereType<Map>()
+          .map((item) => RemoteRewindPoint.fromJson(asJsonMap(item)))
+          .toList();
+      final olderBlockIds = older.map((block) => block.blockId).toSet();
+      rewindPoints = [
+        ...rewindPoints.where(
+          (point) => !olderBlockIds.contains(point.blockId),
+        ),
+        ...olderPoints,
+      ];
+    }
     before = payload['before'] as String?;
     hasOlder = before != null;
     loadingOlder = false;
@@ -495,6 +635,7 @@ class SessionController extends ChangeNotifier {
   Future<String> sendAction(
     JsonMap action, {
     List<String> imageTransferIds = const [],
+    bool awaitAck = false,
   }) async {
     if (!canControl || stale || !loaded) {
       throw StateError('当前会话为只读或正在同步，请稍后再试。');
@@ -506,7 +647,8 @@ class SessionController extends ChangeNotifier {
     final targetSession = sessionId;
     final id = const Uuid().v4();
     _actionTargets[id] = targetSession;
-    if (action['kind'] is String) _actionKinds[id] = action['kind']! as String;
+    final ack = awaitAck ? Completer<JsonMap>() : null;
+    if (ack != null) _actionAcks[id] = ack;
     if (imageTransferIds.isNotEmpty) {
       _actionTransfers[id] = List.unmodifiable(imageTransferIds);
     }
@@ -519,10 +661,19 @@ class SessionController extends ChangeNotifier {
         action,
         id: id,
       );
+      if (ack != null) {
+        final result = await ack.future.timeout(
+          const Duration(seconds: 20),
+          onTimeout: () => throw StateError('电脑未确认此顺便问；草稿已保留，没有重试。'),
+        );
+        if (result['accepted'] != true) {
+          throw StateError('${result['message'] ?? '顺便问未被电脑接受；草稿已保留。'}');
+        }
+      }
     } catch (_) {
       _actionTargets.remove(id);
-      _actionKinds.remove(id);
       _actionTransfers.remove(id);
+      _actionAcks.remove(id);
       actionStates[id] = '发送失败；没有重试';
       if (imageTransferIds.isNotEmpty) {
         unawaited(_cancelTransfers(imageTransferIds));
@@ -531,6 +682,199 @@ class SessionController extends ChangeNotifier {
       rethrow;
     }
     return id;
+  }
+
+  void _scheduleTransientExpiry() {
+    _transientExpiryTimer?.cancel();
+    _transientExpiryTimer = null;
+    if (transients.isEmpty || _disposed) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final nextExpiry = transients
+        .map((event) => event.expiresAt)
+        .reduce((left, right) => left < right ? left : right);
+    _transientExpiryTimer = Timer(
+      Duration(milliseconds: (nextExpiry - now).clamp(1, 1 << 30)),
+      () {
+        if (_disposed) return;
+        final now = DateTime.now().millisecondsSinceEpoch;
+        transients = transients
+            .where((event) => event.expiresAt > now)
+            .toList(growable: false);
+        _scheduleTransientExpiry();
+        notifyListeners();
+      },
+    );
+  }
+
+  void _failActionAcks(String message) {
+    for (final ack in _actionAcks.values) {
+      if (!ack.isCompleted) {
+        ack.complete({'accepted': false, 'message': message});
+      }
+    }
+    _actionAcks.clear();
+  }
+
+  Future<void> _waitForBtwTopic(String operationId) async {
+    final targetSession = sessionId;
+    final result = Completer<void>();
+    void inspect() {
+      if (result.isCompleted) return;
+      if (_disposed || sessionId != targetSession) {
+        result.completeError(StateError('会话已切换，顺便问草稿已保留。'));
+        return;
+      }
+      final operation = operations
+          .where((item) => item.operationId == operationId)
+          .firstOrNull;
+      if (operation == null) return;
+      final topicId = operation.result?['topicId'];
+      if (topicId is String && topicId.isNotEmpty) {
+        result.complete();
+      } else if (operation.state == 'failed' ||
+          operation.state == 'cancelled' ||
+          operation.state == 'complete') {
+        result.completeError(
+          StateError(operation.message ?? '顺便问未能创建话题；草稿已保留。'),
+        );
+      }
+    }
+
+    addListener(inspect);
+    final timer = Timer(const Duration(seconds: 20), () {
+      if (!result.isCompleted) {
+        result.completeError(StateError('顺便问尚未确认创建话题；草稿已保留，没有重试。'));
+      }
+    });
+    try {
+      inspect();
+      await result.future;
+    } finally {
+      timer.cancel();
+      removeListener(inspect);
+    }
+  }
+
+  Future<String> askBtw(
+    String question, {
+    String? topicId,
+    List<String> imageTransferIds = const [],
+  }) async {
+    final text = question.trim();
+    if (text.isEmpty) throw StateError('先输入要顺便问的问题。');
+    final operationId = const Uuid().v4();
+    await sendAction(
+      {
+        'kind': 'btw',
+        'operation': topicId == null ? 'ask' : 'follow_up',
+        'operationId': operationId,
+        'topicId': ?topicId,
+        'question': text,
+        if (imageTransferIds.isNotEmpty)
+          'images': imageTransferIds
+              .map((transferId) => {'transferId': transferId})
+              .toList(growable: false),
+      },
+      imageTransferIds: imageTransferIds,
+      awaitAck: true,
+    );
+    await _waitForBtwTopic(operationId);
+    return operationId;
+  }
+
+  Future<String> cancelBtw(String topicId) async {
+    final operationId = const Uuid().v4();
+    await sendAction({
+      'kind': 'btw',
+      'operation': 'cancel',
+      'operationId': operationId,
+      'topicId': topicId,
+    });
+    return operationId;
+  }
+
+  Future<String> compact({String? mode, String? focus}) async {
+    final normalizedMode = mode?.trim();
+    if (normalizedMode != null &&
+        normalizedMode.isNotEmpty &&
+        !compactModes.contains(normalizedMode)) {
+      throw StateError('当前电脑没有提供这种压缩方式。');
+    }
+    final normalizedFocus = focus?.trim();
+    final operationId = const Uuid().v4();
+    await sendAction({
+      'kind': 'compact',
+      'operationId': operationId,
+      if (normalizedMode != null && normalizedMode.isNotEmpty)
+        'mode': normalizedMode,
+      if (normalizedFocus != null && normalizedFocus.isNotEmpty)
+        'focus': normalizedFocus,
+    });
+    return operationId;
+  }
+
+  Future<String> rewind(RemoteRewindPoint point, {bool? summarize}) async {
+    if (!point.navigable) {
+      throw StateError(point.reason ?? '此消息尚不能作为回退目标。');
+    }
+    final currentTarget = rewindPoints.where(
+      (value) =>
+          value.blockId == point.blockId && value.pointId == point.pointId,
+    );
+    if (stale || currentTarget.length != 1 || !currentTarget.single.navigable) {
+      throw StateError('回退目标已变化，请重新长按目标消息后再试。');
+    }
+    if (branchSummaryEnabled == true && summarize == null) {
+      throw StateError('请先选择是否生成分支摘要。');
+    }
+    if (summarize == true && branchSummaryEnabled != true) {
+      throw StateError('此会话未启用分支摘要。');
+    }
+    final operationId = const Uuid().v4();
+    await sendAction({
+      'kind': 'rewind',
+      'operation': 'select',
+      'operationId': operationId,
+      'blockId': point.blockId,
+      'pointId': point.pointId,
+      'confirmed': true,
+      if (branchSummaryEnabled == true) 'summarize': summarize,
+    });
+    return operationId;
+  }
+
+  Future<String> loadRewindTree({String? before}) async {
+    final operationId = const Uuid().v4();
+    await sendAction({
+      'kind': 'rewind',
+      'operation': 'tree',
+      'operationId': operationId,
+      if (before != null && before.isNotEmpty) 'before': before,
+    });
+    return operationId;
+  }
+
+  Future<String> selectRewindTreeNode(String pointId, {bool? summarize}) async {
+    if (pointId.isEmpty) throw StateError('回退目标无效，请重新选择。');
+    if (stale || !loaded) {
+      throw StateError('会话正在同步，请重新选择回退目标。');
+    }
+    if (branchSummaryEnabled == true && summarize == null) {
+      throw StateError('请先选择是否生成分支摘要。');
+    }
+    if (summarize == true && branchSummaryEnabled != true) {
+      throw StateError('此会话未启用分支摘要。');
+    }
+    final operationId = const Uuid().v4();
+    await sendAction({
+      'kind': 'rewind',
+      'operation': 'select',
+      'operationId': operationId,
+      'pointId': pointId,
+      'confirmed': true,
+      if (branchSummaryEnabled == true) 'summarize': summarize,
+    });
+    return operationId;
   }
 
   Future<String> requestControl() async {
@@ -643,6 +987,8 @@ class SessionController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _failActionAcks('会话页面已关闭；操作结果未知。');
+    _transientExpiryTimer?.cancel();
     _actionTransfers.clear();
     app.removeListener(_onAppStateChanged);
     unawaited(_subscription?.cancel());

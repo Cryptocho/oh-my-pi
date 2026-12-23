@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -39,6 +40,10 @@ class ChatClient extends Fake implements RemoteClient {
   final attachmentRequests = <String>[];
   final imageBegins = <JsonMap>[];
   var _nextTransferId = 0;
+  var _sequence = 1;
+  bool autoCreateBtwTopic = false;
+  bool rejectBtwAction = false;
+  bool autoLoadRewindTree = false;
   String? actionId;
   Completer<void>? sending;
 
@@ -64,6 +69,78 @@ class ChatClient extends Fake implements RemoteClient {
     actions.add(action);
     actionId = id;
     await sending?.future;
+    if (action['kind'] == 'btw' &&
+        (action['operation'] == 'ask' || action['operation'] == 'follow_up') &&
+        (autoCreateBtwTopic || rejectBtwAction)) {
+      deliver({
+        'type': 'ack',
+        'id': id,
+        'accepted': !rejectBtwAction,
+        if (rejectBtwAction) 'message': '桌面拒绝了此操作',
+      });
+      if (!rejectBtwAction) {
+        _sequence++;
+        final topicId =
+            action['topicId'] as String? ?? 'topic-${action['operationId']}';
+        deliver({
+          'type': 'delta',
+          'seq': _sequence,
+          'operations': [
+            {
+              'operationId': action['operationId'],
+              'kind': 'btw',
+              'state': 'running',
+              'result': {'topicId': topicId},
+            },
+          ],
+          'btwTopics': [
+            {
+              'topicId': topicId,
+              'title': action['question'],
+              'status': 'running',
+              'turns': [
+                {
+                  'question': action['question'],
+                  'answer': '',
+                  'status': 'running',
+                },
+              ],
+            },
+          ],
+        });
+      }
+    }
+    if (action['kind'] == 'rewind' &&
+        action['operation'] == 'tree' &&
+        autoLoadRewindTree) {
+      deliver({'type': 'ack', 'id': id, 'accepted': true, 'message': '已接受'});
+      _sequence++;
+      deliver({
+        'type': 'delta',
+        'seq': _sequence,
+        'operations': [
+          {
+            'operationId': action['operationId'],
+            'kind': 'rewind',
+            'state': 'complete',
+            'result': {
+              'tree': {
+                'nodes': [
+                  {
+                    'pointId': 'tree-user-1',
+                    'label': '用户输入',
+                    'preview': '请检查这个 API。',
+                    'targetKind': 'user',
+                    'contentKinds': ['text'],
+                    'navigable': true,
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      });
+    }
     return id!;
   }
 
@@ -126,37 +203,55 @@ class ChatClient extends Fake implements RemoteClient {
     }
   }
 
-  void deliver(JsonMap payload) => _frames.add({
-    'type': 'delivery',
-    'instanceId': instance.instanceId,
-    'payload': {'sessionId': instance.status.sessionId, ...payload},
-  });
+  void deliver(JsonMap payload) {
+    if ((payload['type'] == 'delta' || payload['type'] == 'snapshot') &&
+        payload['seq'] is int) {
+      _sequence = payload['seq']! as int;
+    }
+    _frames.add({
+      'type': 'delivery',
+      'instanceId': instance.instanceId,
+      'payload': {'sessionId': instance.status.sessionId, ...payload},
+    });
+  }
 }
 
 Future<ChatClient> openChat(
   WidgetTester tester,
   List<JsonMap> blocks, {
   Size size = const Size(390, 844),
+  double devicePixelRatio = 1,
+  FakeViewPadding viewPadding = const FakeViewPadding(),
+  FakeViewPadding viewInsets = const FakeViewPadding(),
+  Key? captureKey,
   JsonMap snapshot = const {},
 }) async {
-  tester.view.devicePixelRatio = 1;
+  tester.view.devicePixelRatio = devicePixelRatio;
   tester.view.physicalSize = size;
+  tester.view.viewPadding = viewPadding;
+  tester.view.viewInsets = viewInsets;
   addTearDown(tester.view.reset);
   final app = ChatApp();
   addTearDown(app.dispose);
+  final appWidget = MaterialApp(
+    theme: buildRemoteTheme(),
+    locale: const Locale('zh', 'CN'),
+    supportedLocales: const [Locale('zh', 'CN')],
+    localizationsDelegates: GlobalMaterialLocalizations.delegates,
+    home: const SizedBox.shrink(),
+    initialRoute: '/session',
+    routes: {
+      '/session': (_) => SessionPage(
+        app: app,
+        instance: instance,
+        initialSessionId: instance.status.sessionId,
+      ),
+    },
+  );
   await tester.pumpWidget(
-    MaterialApp(
-      theme: buildRemoteTheme(),
-      home: const SizedBox.shrink(),
-      initialRoute: '/session',
-      routes: {
-        '/session': (_) => SessionPage(
-          app: app,
-          instance: instance,
-          initialSessionId: instance.status.sessionId,
-        ),
-      },
-    ),
+    captureKey == null
+        ? appWidget
+        : RepaintBoundary(key: captureKey, child: appWidget),
   );
   await tester.pump();
   app.client.deliver({
@@ -747,6 +842,418 @@ void main() {
       await tester.pump();
       expect(find.byTooltip('发送'), findsNothing);
       expect(find.text('申请控制权'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'leading ASCII question routes to BTW even during a run, without a main steer',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [message(0, '主会话消息')],
+        snapshot: {
+          'status': {...instance.status.toJson(), 'state': 'working'},
+        },
+      );
+      client.autoCreateBtwTopic = true;
+
+      await tester.enterText(find.byType(TextField).first, '  ? 请解释这段代码  ');
+      await tester.pump();
+      expect(
+        tester.widget<TextField>(find.byType(TextField).first).controller!.text,
+        '  ? 请解释这段代码  ',
+      );
+      await tester.tap(find.byTooltip('插话'));
+      await tester.pumpAndSettle();
+
+      expect(client.actions, hasLength(1));
+      expect(client.actions.single['kind'], 'btw');
+      expect(client.actions.single['operation'], 'ask');
+      expect(client.actions.single['question'], '请解释这段代码');
+      expect(find.text('主会话消息'), findsOneWidget);
+      expect(find.text('请解释这段代码'), findsNothing);
+      expect(find.text('顺便问已创建独立话题；不占用主会话回复。'), findsOneWidget);
+      expect(
+        tester.widget<TextField>(find.byType(TextField).first).controller!.text,
+        '',
+      );
+    },
+  );
+
+  testWidgets(
+    'bare, escaped, doubled and fullwidth question marks remain ordinary messages',
+    (tester) async {
+      final client = await openChat(tester, []);
+      for (final draft in ['?', '??保留前缀', '？全角前缀', r'\?转义']) {
+        await tester.enterText(find.byType(TextField).first, draft);
+        await tester.pump();
+        await tester.tap(find.byTooltip('发送'));
+        await tester.pumpAndSettle();
+      }
+
+      expect(client.actions, [
+        {'kind': 'send', 'text': '?'},
+        {'kind': 'send', 'text': '??保留前缀'},
+        {'kind': 'send', 'text': '？全角前缀'},
+        {'kind': 'send', 'text': r'\?转义'},
+      ]);
+    },
+  );
+
+  testWidgets(
+    'quick BTW preserves uploaded images and keeps the draft on reject',
+    (tester) async {
+      final directory = (await tester.runAsync(
+        () => Directory.systemTemp.createTemp('omp-remote-btw-picked-image-'),
+      ))!;
+      addTearDown(
+        () async => tester.runAsync(() => directory.delete(recursive: true)),
+      );
+      final png = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ZpUAAAAASUVORK5CYII=',
+      );
+      final file = File('${directory.path}/picked.png');
+      await tester.runAsync(() => file.writeAsBytes(png));
+      const pickerChannel = MethodChannel('plugins.flutter.io/image_picker');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        pickerChannel,
+        (call) async => call.method == 'pickMultiImage'
+            ? [file.path]
+            : throw StateError('Unexpected picker call: ${call.method}'),
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          pickerChannel,
+          null,
+        ),
+      );
+
+      final client = await openChat(tester, []);
+      await tester.tap(find.byTooltip('添加原图（最多 32 MiB/张，单次 64 MiB）'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('从相册选择'), findsOneWidget);
+      await tester.tap(find.text('从相册选择'));
+      await tester.pump();
+      for (
+        var attempt = 0;
+        attempt < 20 && find.byTooltip('移除图片 1').evaluate().isEmpty;
+        attempt++
+      ) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+      }
+      expect(find.byTooltip('移除图片 1'), findsOneWidget);
+      await tester.enterText(find.byType(TextField).first, '? 帮我看看这张图');
+      await tester.pump();
+      client.autoCreateBtwTopic = true;
+      await tester.tap(find.byTooltip('发送'));
+      for (var attempt = 0; attempt < 20 && client.actions.isEmpty; attempt++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+      }
+      for (
+        var attempt = 0;
+        attempt < 20 &&
+            tester
+                .widget<TextField>(find.byType(TextField).first)
+                .controller!
+                .text
+                .isNotEmpty;
+        attempt++
+      ) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+      }
+
+      expect(client.imageBegins, hasLength(1));
+      expect(client.actions.single['kind'], 'btw');
+      expect(client.actions.single['question'], '帮我看看这张图');
+      expect(client.actions.single['images'], [
+        {'transferId': 'transfer-0'},
+      ]);
+      expect(
+        client.actions.where((action) => action['kind'] == 'send'),
+        isEmpty,
+      );
+
+      client.rejectBtwAction = true;
+      await tester.enterText(find.byType(TextField).first, '? 这次桌面会拒绝');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      for (
+        var attempt = 0;
+        attempt < 20 && find.textContaining('桌面拒绝了此操作').evaluate().isEmpty;
+        attempt++
+      ) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+      }
+      expect(
+        tester.widget<TextField>(find.byType(TextField).first).controller!.text,
+        '? 这次桌面会拒绝',
+      );
+      expect(client.actions.last['kind'], 'btw');
+      expect(client.actions.last['question'], '这次桌面会拒绝');
+    },
+  );
+
+  testWidgets('the selected-text toolbar puts rewind beside copy', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [message(0, '用户可选正文')],
+      snapshot: {
+        'rewindPoints': [
+          {
+            'blockId': '0',
+            'pointId': 'point-user',
+            'preview': '用户可选正文',
+            'targetKind': 'assistant',
+            'navigable': true,
+          },
+        ],
+      },
+    );
+
+    await tester.longPress(find.text('用户可选正文'));
+    await tester.pumpAndSettle();
+    expect(find.text('复制'), findsOneWidget);
+    expect(find.text('回退到这里'), findsOneWidget);
+    await tester.tap(find.text('回退到这里'));
+    await tester.pumpAndSettle();
+    expect(find.text('选择精确回退目标'), findsOneWidget);
+    expect(find.text('用户可选正文'), findsWidgets);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(client.actions, isEmpty);
+  });
+
+  testWidgets('full tree picker loads and selects an exact point', (
+    tester,
+  ) async {
+    final client = await openChat(tester, []);
+    client.autoLoadRewindTree = true;
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('回退到会话树节点'));
+    await tester.pumpAndSettle();
+    expect(find.text('请检查这个 API。'), findsOneWidget);
+    await tester.tap(find.text('请检查这个 API。'));
+    await tester.pumpAndSettle();
+    expect(find.text('确认回退到此会话树节点？'), findsOneWidget);
+    expect(find.textContaining('桌面 TUI 输入框'), findsOneWidget);
+    await tester.tap(find.text('确认回退'));
+    await tester.pumpAndSettle();
+    expect(
+      client.actions.any((action) {
+        final payload = action['kind'] == 'rewind' ? action : const {};
+        return payload['operation'] == 'select' &&
+            payload['pointId'] == 'tree-user-1' &&
+            !payload.containsKey('blockId');
+      }),
+      isTrue,
+    );
+  });
+
+  testWidgets(
+    'user, assistant, system and diff text expose a visible rewind selection action',
+    (tester) async {
+      final previousPlatform = debugDefaultTargetPlatformOverride;
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = previousPlatform);
+      final cases = [
+        (id: 'user-1', kind: 'user', text: '用户提交的正文'),
+        (id: 'assistant-1', kind: 'assistant', text: '助手回复的正文'),
+        (id: 'system-1', kind: 'system', text: '系统提示正文'),
+        (id: 'diff-1', kind: 'diff', text: '+新增一行'),
+      ];
+      await openChat(
+        tester,
+        [
+          for (var index = 0; index < cases.length; index++)
+            {
+              ...message(index, cases[index].text, kind: cases[index].kind),
+              'blockId': cases[index].id,
+            },
+        ],
+        snapshot: {
+          'rewindPoints': [
+            for (final item in cases)
+              {
+                'blockId': item.id,
+                'pointId': 'point-${item.id}',
+                'preview': item.text,
+                'targetKind': item.kind,
+                'navigable': true,
+              },
+          ],
+        },
+      );
+
+      for (final item in cases) {
+        final text = find.text(item.text);
+        await tester.ensureVisible(text);
+        await tester.longPress(text);
+        await tester.pumpAndSettle();
+        expect(find.text('回退到这里'), findsOneWidget, reason: item.kind);
+
+        await tester.tap(find.text('回退到这里'));
+        await tester.pumpAndSettle();
+        expect(find.text('选择精确回退目标'), findsOneWidget);
+        expect(find.text(item.text), findsWidgets);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+      }
+    },
+  );
+
+  testWidgets(
+    'user rewind confirms desktop composer, busy interruption, branch summary and exact pair',
+    (tester) async {
+      final previousPlatform = debugDefaultTargetPlatformOverride;
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = previousPlatform);
+      final client = await openChat(
+        tester,
+        [message(0, '回退后的用户输入', kind: 'user')],
+        snapshot: {
+          'status': {...instance.status.toJson(), 'state': 'working'},
+          'branchSummaryEnabled': true,
+          'rewindPoints': [
+            {
+              'blockId': '0',
+              'pointId': 'user-point',
+              'preview': '回退后的用户输入',
+              'targetKind': 'user',
+              'contentKinds': ['text', 'image'],
+              'navigable': true,
+            },
+          ],
+        },
+      );
+
+      await tester.longPress(find.text('回退后的用户输入'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('回退到这里'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('回退后的用户输入').last);
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('桌面 TUI 输入框'), findsOneWidget);
+      expect(find.textContaining('手机输入框不会被改写'), findsOneWidget);
+      expect(find.textContaining('先停止当前任务'), findsOneWidget);
+      expect(find.text('为新落点分支生成摘要'), findsOneWidget);
+      await tester.tap(find.text('确认回退'));
+      await tester.pumpAndSettle();
+
+      expect(client.actions, hasLength(1));
+      final action = client.actions.single;
+      expect(action['kind'], 'rewind');
+      expect(action['operation'], 'select');
+      expect(action['blockId'], '0');
+      expect(action['pointId'], 'user-point');
+      expect(action['confirmed'], isTrue);
+      expect(action['summarize'], isFalse);
+    },
+  );
+
+  testWidgets(
+    'collapsed and expanded generic tool card both expose their own rewind entries',
+    (tester) async {
+      final previousPlatform = debugDefaultTargetPlatformOverride;
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = previousPlatform);
+      final tool = {
+        ...message(0, '读取配置完成：保留了中文说明。', kind: 'tool'),
+        'title': '读取配置',
+      };
+      await openChat(
+        tester,
+        [tool],
+        snapshot: {
+          'rewindPoints': [
+            {
+              'blockId': '0',
+              'pointId': 'tool-call',
+              'preview': '读取配置工具调用',
+              'targetKind': 'tool',
+              'navigable': true,
+            },
+            {
+              'blockId': '0',
+              'pointId': 'tool-result',
+              'preview': '读取配置完成：保留了中文说明。',
+              'targetKind': 'tool',
+              'navigable': true,
+            },
+          ],
+        },
+      );
+
+      await tester.longPress(find.text('读取配置'));
+      await tester.pumpAndSettle();
+      expect(find.text('选择精确回退目标'), findsOneWidget);
+      expect(find.text('读取配置工具调用'), findsOneWidget);
+      expect(find.text('读取配置完成：保留了中文说明。'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('读取配置'));
+      await tester.pumpAndSettle();
+      await tester.longPress(find.text('读取配置完成：保留了中文说明。'));
+      await tester.pumpAndSettle();
+      expect(find.text('回退到这里'), findsOneWidget);
+      await tester.tap(find.text('回退到这里'));
+      await tester.pumpAndSettle();
+      expect(find.text('读取配置完成：保留了中文说明。'), findsWidgets);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'read-only message rewind sheet explains the missing control grant',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [message(0, '旁观可选正文')],
+        snapshot: {
+          'rights': {'mode': 'read'},
+          'rewindPoints': [
+            {
+              'blockId': '0',
+              'pointId': 'read-point',
+              'preview': '旁观可选正文',
+              'targetKind': 'assistant',
+              'navigable': true,
+            },
+          ],
+        },
+      );
+      final previousPlatform = debugDefaultTargetPlatformOverride;
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = previousPlatform);
+
+      await tester.longPress(find.text('旁观可选正文'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('回退到这里'));
+      await tester.pumpAndSettle();
+      expect(find.text('旁观模式；申请控制权后才能回退。'), findsOneWidget);
+      expect(
+        tester.widget<ListTile>(find.byType(ListTile).last).enabled,
+        isFalse,
+      );
+      expect(client.actions, isEmpty);
     },
   );
 }

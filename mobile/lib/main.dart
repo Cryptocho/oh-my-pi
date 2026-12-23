@@ -55,6 +55,9 @@ class _RemoteAppRootState extends State<RemoteAppRoot>
       title: 'OMP Remote',
       debugShowCheckedModeBanner: false,
       theme: buildRemoteTheme(),
+      locale: const Locale('zh', 'CN'),
+      supportedLocales: const [Locale('zh', 'CN')],
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
       home: !app.initialized
           ? const _LaunchingPage()
           : app.authenticated

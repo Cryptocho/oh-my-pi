@@ -72,6 +72,93 @@ void main() {
               );
             case 'push_set':
               socket.add(jsonEncode({'v': 1, 'type': 'ok', 'id': frame['id']}));
+            case 'send':
+              final payload = asJsonMap(frame['payload']);
+              if (payload['type'] == 'report') {
+                if (payload['range'] == '1h') {
+                  socket.add(
+                    jsonEncode({
+                      'v': 1,
+                      'type': 'error',
+                      'id': payload['id'],
+                      'code': 'invalid_range',
+                      'message': '此范围不可用',
+                    }),
+                  );
+                } else {
+                  final dashboard = payload['report'] == 'dashboard';
+                  socket.add(
+                    jsonEncode({
+                      'v': 1,
+                      'type': 'delivery',
+                      'instanceId': frame['instanceId'],
+                      'payload': {
+                        'type': 'report',
+                        'id': payload['id'],
+                        'instanceId': payload['computerId'] == 'wrong-computer'
+                            ? 'other-instance'
+                            : frame['instanceId'],
+                        'report': payload['report'],
+                        'data': dashboard
+                            ? {
+                                'range': payload['range'] ?? '24h',
+                                'period': {
+                                  'from': 1000,
+                                  'through': 2000,
+                                  'currentDay': '2026-12-24',
+                                },
+                                'summary': {
+                                  'requests': 4,
+                                  'successfulRequests': 3,
+                                  'failedRequests': 1,
+                                  'errorRate': 0.25,
+                                  'inputTokens': 20,
+                                  'outputTokens': 10,
+                                  'cacheReadTokens': 2,
+                                  'cacheWriteTokens': 1,
+                                  'cacheRate': 0.1,
+                                  'cacheSavings': 0.02,
+                                  'costAvailable': true,
+                                  'apiEquivalentCost': 0.03,
+                                  'unpricedRequests': 1,
+                                  'activeTimeMs': 1200,
+                                  'avgDurationMs': 300,
+                                  'avgTtftMs': 50,
+                                  'avgTokensPerSecond': 10,
+                                  'costBreakdown': {
+                                    'input': 0.01,
+                                    'output': 0.015,
+                                    'cacheRead': 0.002,
+                                    'cacheWrite': 0.003,
+                                  },
+                                },
+                                'series': [],
+                                'models': [],
+                                'providers': [],
+                                'attribution': [],
+                                'costSeries': [],
+                              }
+                            : {
+                                'snapshotAt': 1234,
+                                'snapshotSource': 'history',
+                                if (payload['refresh'] == true)
+                                  'checkedAt': 5678,
+                                'providers': [],
+                                'activity': {
+                                  'from': '2026-01-01',
+                                  'through': '2026-12-31',
+                                  'costAvailable': false,
+                                  'totalRequests': 4,
+                                  'totalTokens': 30,
+                                  'totalCost': 0,
+                                  'daily': [],
+                                },
+                              },
+                      },
+                    }),
+                  );
+                }
+              }
             case 'pair_confirm':
               socket.add(
                 jsonEncode({
@@ -137,6 +224,80 @@ void main() {
         'kind': 'queue',
         'text': '请继续',
       });
+
+      final usageFrame = incoming.stream.firstWhere(
+        (frame) =>
+            frame['type'] == 'send' &&
+            asJsonMap(frame['payload'])['report'] == 'usage',
+      );
+      final usage = await client.fetchUsage('computer-a', 'instance-a');
+      final usageRequest = asJsonMap((await usageFrame)['payload']);
+      expect(usageRequest['type'], 'report');
+      expect(usageRequest['computerId'], 'computer-a');
+      expect(usageRequest['instanceId'], 'instance-a');
+      expect(usageRequest.containsKey('sessionId'), isFalse);
+      expect(usageRequest.containsKey('refresh'), isFalse);
+      expect(usage.activity.totalRequests, 4);
+      expect(usage.activity.costAvailable, isFalse);
+      expect(usage.snapshotSource, 'history');
+
+      final refreshedUsageFrame = incoming.stream.firstWhere(
+        (frame) =>
+            frame['type'] == 'send' &&
+            asJsonMap(frame['payload'])['report'] == 'usage' &&
+            asJsonMap(frame['payload'])['refresh'] == true,
+      );
+      final refreshedUsage = await client.fetchUsage(
+        'computer-a',
+        'instance-a',
+        refresh: true,
+      );
+      expect(
+        asJsonMap((await refreshedUsageFrame)['payload'])['refresh'],
+        isTrue,
+      );
+      expect(refreshedUsage.snapshotAt, 1234);
+      expect(refreshedUsage.checkedAt, 5678);
+
+      final dashboardFrame = incoming.stream.firstWhere(
+        (frame) =>
+            frame['type'] == 'send' &&
+            asJsonMap(frame['payload'])['report'] == 'dashboard',
+      );
+      final dashboard = await client.fetchDashboard(
+        'computer-a',
+        'instance-a',
+        range: RemoteDashboardRange.week,
+      );
+      final dashboardRequest = asJsonMap((await dashboardFrame)['payload']);
+      expect(dashboardRequest['range'], '7d');
+      expect(dashboard.summary.unpricedRequests, 1);
+      expect(dashboard.summary.apiEquivalentCost, 0.03);
+      expect(dashboard.period.currentDay, '2026-12-24');
+      await expectLater(
+        client.fetchDashboard(
+          'computer-a',
+          'instance-a',
+          range: RemoteDashboardRange.hour,
+        ),
+        throwsA(
+          isA<RemoteProtocolException>().having(
+            (error) => error.code,
+            'code',
+            'invalid_range',
+          ),
+        ),
+      );
+      await expectLater(
+        client.fetchUsage('wrong-computer', 'instance-a'),
+        throwsA(
+          isA<RemoteProtocolException>().having(
+            (error) => error.code,
+            'code',
+            'invalid_report_response',
+          ),
+        ),
+      );
 
       final pairing = await client.confirmPairing('one-time-pair-code');
       expect(pairing['type'], 'paired');

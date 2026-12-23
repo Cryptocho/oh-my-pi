@@ -1,0 +1,1035 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../remote/app_state.dart';
+import '../remote/models.dart';
+import '../remote/remote_client.dart';
+import 'report_components.dart';
+import 'report_source_selector.dart';
+import 'report_trend_chart.dart';
+import 'theme.dart';
+
+class StatisticsPage extends StatefulWidget {
+  const StatisticsPage({required this.app, required this.active, super.key});
+
+  final RemoteAppState app;
+  final bool active;
+
+  @override
+  State<StatisticsPage> createState() => _StatisticsPageState();
+}
+
+class _StatisticsPageState extends State<StatisticsPage> {
+  String? _sourceId;
+  RemoteDashboardRange _range = RemoteDashboardRange.day;
+  RemoteDashboardReport? _report;
+  String? _error;
+  bool _loading = false;
+  int _requestVersion = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.active) _scheduleInitialLoad();
+  }
+
+  @override
+  void didUpdateWidget(covariant StatisticsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active && _sourceId == null) _scheduleInitialLoad();
+  }
+
+  void _scheduleInitialLoad() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !widget.active || _sourceId != null) return;
+      final source = _onlineOwnedSources.firstOrNull;
+      if (source == null) return;
+      setState(() => _sourceId = source.instanceId);
+      unawaited(_load(source));
+    });
+  }
+
+  List<RemoteInstance> get _onlineOwnedSources =>
+      widget.app.instances
+          .where((item) => item.ownerId == widget.app.identityId && item.online)
+          .toList()
+        ..sort((a, b) {
+          final label = a.computerLabel.compareTo(b.computerLabel);
+          return label != 0 ? label : a.instanceId.compareTo(b.instanceId);
+        });
+
+  RemoteInstance? get _selectedSource => widget.app.instances
+      .where(
+        (item) =>
+            item.instanceId == _sourceId &&
+            item.ownerId == widget.app.identityId,
+      )
+      .firstOrNull;
+
+  void _selectSource(RemoteInstance source) {
+    if (!source.online || source.ownerId != widget.app.identityId) return;
+    setState(() {
+      _sourceId = source.instanceId;
+      _report = null;
+      _error = null;
+    });
+    if (widget.active) unawaited(_load(source));
+  }
+
+  void _selectRange(RemoteDashboardRange range) {
+    if (_range == range) return;
+    setState(() {
+      _range = range;
+      _report = null;
+      _error = null;
+    });
+    final source = _selectedSource;
+    if (widget.active && source?.online == true) unawaited(_load(source!));
+  }
+
+  Future<void> _load(RemoteInstance source) async {
+    if (!source.online || source.ownerId != widget.app.identityId) return;
+    final client = widget.app.client;
+    if (client?.isOpen != true) {
+      setState(() {
+        _report = null;
+        _error = '手机当前未连接到 Relay，请恢复连接后重试。';
+        _loading = false;
+      });
+      return;
+    }
+    final version = ++_requestVersion;
+    final range = _range;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final report = await client!.fetchDashboard(
+        source.computerId,
+        source.instanceId,
+        range: range,
+      );
+      if (!mounted || version != _requestVersion) return;
+      if (!identical(widget.app.client, client)) {
+        setState(() => _loading = false);
+        return;
+      }
+      setState(() {
+        _report = report;
+        _loading = false;
+        _error = null;
+      });
+    } catch (error) {
+      if (!mounted || version != _requestVersion) return;
+      setState(() {
+        _loading = false;
+        _error = _errorMessage(error);
+      });
+    }
+  }
+
+  Future<void> _refresh() async {
+    await widget.app.refreshInstances();
+    final source = _selectedSource;
+    if (source == null || !source.online) {
+      setState(() {
+        _report = null;
+        _loading = false;
+      });
+      return;
+    }
+    await _load(source);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final source = _selectedSource;
+    final report = _report;
+    return RefreshIndicator(
+      onRefresh: _refresh,
+      child: CustomScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        slivers: [
+          SliverAppBar(
+            pinned: true,
+            title: const Text('统计'),
+            actions: [
+              IconButton(
+                tooltip: '刷新统计',
+                onPressed: source?.online == true && !_loading
+                    ? () => unawaited(_refresh())
+                    : null,
+                icon: const Icon(Icons.refresh_rounded),
+              ),
+            ],
+          ),
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+            sliver: SliverToBoxAdapter(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  ReportSourceSelector(
+                    instances: widget.app.instances,
+                    ownerId: widget.app.identityId,
+                    selectedInstanceId: _sourceId,
+                    onSelected: _selectSource,
+                  ),
+                  const SizedBox(height: 12),
+                  _RangePicker(value: _range, onChanged: _selectRange),
+                  const SizedBox(height: 12),
+                  if (source != null && !source.online)
+                    const _OfflineReport()
+                  else if (_sourceId != null && source == null)
+                    const _SourceUnavailable()
+                  else if (_error != null)
+                    ReportErrorCard(
+                      message: _error!,
+                      onRetry: () {
+                        if (source != null) unawaited(_load(source));
+                      },
+                    )
+                  else if (_loading && report == null)
+                    const _ReportLoading()
+                  else if (report == null && _onlineOwnedSources.isNotEmpty)
+                    const _ReportIdle()
+                  else if (report != null) ...[
+                    if (_loading) ...[
+                      const LinearProgressIndicator(minHeight: 2),
+                      const SizedBox(height: 10),
+                    ],
+                    if (report.truncated) ...[
+                      const _TruncatedNotice(),
+                      const SizedBox(height: 10),
+                    ],
+                    _DashboardOverview(report: report),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _RangePicker extends StatelessWidget {
+  const _RangePicker({required this.value, required this.onChanged});
+
+  final RemoteDashboardRange value;
+  final ValueChanged<RemoteDashboardRange> onChanged;
+
+  static const _ranges = RemoteDashboardRange.values;
+
+  @override
+  Widget build(BuildContext context) => SingleChildScrollView(
+    scrollDirection: Axis.horizontal,
+    child: Row(
+      children: [
+        for (final range in _ranges) ...[
+          ChoiceChip(
+            label: Text(_rangeLabel(range)),
+            selected: value == range,
+            onSelected: (_) => onChanged(range),
+            visualDensity: VisualDensity.compact,
+            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
+          if (range != _ranges.last) const SizedBox(width: 7),
+        ],
+      ],
+    ),
+  );
+}
+
+class _DashboardOverview extends StatelessWidget {
+  const _DashboardOverview({required this.report});
+
+  final RemoteDashboardReport report;
+
+  @override
+  Widget build(BuildContext context) {
+    final totals = report.summary;
+    final totalTokens =
+        totals.inputTokens +
+        totals.outputTokens +
+        totals.cacheReadTokens +
+        totals.cacheWriteTokens;
+    final costPoints = report.costSeries
+        .where((point) => point.costAvailable)
+        .map(
+          (point) => ReportTrendPoint(
+            at: DateTime.fromMillisecondsSinceEpoch(point.timestamp).toLocal(),
+            value:
+                point.input + point.output + point.cacheRead + point.cacheWrite,
+          ),
+        )
+        .toList();
+    final requestPoints = report.series
+        .map(
+          (point) => ReportTrendPoint(
+            at: DateTime.fromMillisecondsSinceEpoch(point.timestamp).toLocal(),
+            value: point.requests.toDouble(),
+          ),
+        )
+        .toList();
+    final tokenPoints = report.series
+        .map(
+          (point) => ReportTrendPoint(
+            at: DateTime.fromMillisecondsSinceEpoch(point.timestamp).toLocal(),
+            value: point.tokens.toDouble(),
+          ),
+        )
+        .toList();
+    final periodLabel = report.period.currentDay == null
+        ? '截至 ${reportDateTime(report.period.through)}'
+        : '截至 ${report.period.currentDay} · 源电脑本地日期';
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _SummaryGrid(totals: totals, totalTokens: totalTokens),
+        const SizedBox(height: 12),
+        ReportSection(
+          title: '请求活动',
+          subtitle:
+              '${_rangeLabel(_rangeFrom(report.range))} · $periodLabel · 按本机统计记录汇总',
+          child: ReportTrendChart(
+            points: requestPoints,
+            color: Mocha.blue,
+            currentDay: report.period.currentDay,
+            formatValue: (value) => '${reportCount(value)} 次请求',
+          ),
+        ),
+        const SizedBox(height: 12),
+        ReportSection(
+          title: 'Token 活动',
+          subtitle: '缓存读写与输入/输出在下方组成图中分别列出',
+          child: ReportTrendChart(
+            points: tokenPoints,
+            color: Mocha.mauve,
+            currentDay: report.period.currentDay,
+            formatValue: (value) => '${reportTokens(value)} tokens',
+          ),
+        ),
+        const SizedBox(height: 12),
+        _TokenMixSection(totals: totals, series: report.series),
+        const SizedBox(height: 12),
+        ReportSection(
+          title: 'API 等价成本',
+          subtitle: '按公开 API 价格估算，不是账单；未定价调用不会计为免费。',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (totals.costAvailable) ...[
+                ReportTrendChart(
+                  points: costPoints,
+                  color: Mocha.peach,
+                  formatValue: reportCost,
+                ),
+                const SizedBox(height: 14),
+                _CostMix(breakdown: totals.costBreakdown),
+              ] else
+                Text(
+                  totals.requests == 0
+                      ? '此时间范围暂无活动。'
+                      : '此范围内没有可公开估价的成本；未定价调用不会被当作免费。',
+                  style: const TextStyle(color: Mocha.muted, height: 1.4),
+                ),
+              if (totals.unpricedRequests > 0) ...[
+                const SizedBox(height: 10),
+                Text(
+                  '${reportCount(totals.unpricedRequests)} 次调用没有公开价格，成本合计不包含这些调用。',
+                  style: const TextStyle(color: Mocha.yellow, fontSize: 12),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        _ModelBreakdown(models: report.models),
+        const SizedBox(height: 12),
+        _ProviderBreakdown(providers: report.providers),
+        const SizedBox(height: 12),
+        _AttributionBreakdown(attribution: report.attribution),
+      ],
+    );
+  }
+}
+
+class _SummaryGrid extends StatelessWidget {
+  const _SummaryGrid({required this.totals, required this.totalTokens});
+
+  final RemoteDashboardSummary totals;
+  final int totalTokens;
+
+  @override
+  Widget build(BuildContext context) {
+    final metrics = [
+      ReportMetricCard(
+        label: '请求',
+        value: reportCount(totals.requests),
+        detail:
+            '${reportCount(totals.successfulRequests)} 成功 · ${reportCount(totals.failedRequests)} 失败',
+        icon: Icons.forum_outlined,
+        color: Mocha.blue,
+      ),
+      ReportMetricCard(
+        label: 'Tokens',
+        value: reportTokens(totalTokens),
+        detail:
+            '输入 ${reportTokens(totals.inputTokens)} · 输出 ${reportTokens(totals.outputTokens)}',
+        icon: Icons.token_outlined,
+        color: Mocha.mauve,
+      ),
+      ReportMetricCard(
+        label: '错误率',
+        value: reportPercent(totals.errorRate),
+        detail: '${reportCount(totals.failedRequests)} 次失败请求',
+        icon: Icons.error_outline_rounded,
+        color: totals.errorRate > 0 ? Mocha.red : Mocha.green,
+      ),
+      ReportMetricCard(
+        label: 'API 等价成本',
+        value: totals.costAvailable
+            ? reportCost(totals.apiEquivalentCost)
+            : totals.requests == 0
+            ? '暂无数据'
+            : '无定价',
+        detail: totals.unpricedRequests > 0
+            ? '${reportCount(totals.unpricedRequests)} 次未定价，不代表免费'
+            : !totals.costAvailable && totals.requests > 0
+            ? '此范围内没有公开价格'
+            : '不是实际账单',
+        icon: Icons.payments_outlined,
+        color: Mocha.peach,
+      ),
+      ReportMetricCard(
+        label: 'Cache 命中率',
+        value: reportPercent(totals.cacheRate),
+        detail: totals.costAvailable
+            ? reportCacheSavings(totals.cacheSavings)
+            : '暂无已定价成本估算',
+        icon: Icons.cached_rounded,
+        color: Mocha.teal,
+      ),
+      ReportMetricCard(
+        label: '模型请求耗时',
+        value: reportDuration(totals.activeTimeMs),
+        detail: totals.avgDurationMs == null
+            ? '平均请求耗时暂无数据'
+            : '平均请求 ${reportDuration(totals.avgDurationMs!)}',
+        icon: Icons.timer_outlined,
+        color: Mocha.yellow,
+      ),
+      ReportMetricCard(
+        label: '首字时间 TTFT',
+        value: totals.avgTtftMs == null
+            ? '暂无数据'
+            : reportDuration(totals.avgTtftMs!),
+        icon: Icons.hourglass_top_rounded,
+        color: Mocha.green,
+      ),
+      ReportMetricCard(
+        label: '生成速度',
+        value: totals.avgTokensPerSecond == null
+            ? '暂无数据'
+            : '${totals.avgTokensPerSecond!.toStringAsFixed(1)} tok/s',
+        icon: Icons.speed_rounded,
+        color: Mocha.blue,
+      ),
+    ];
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = (constraints.maxWidth - 10) / 2;
+        return Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          children: [
+            for (final metric in metrics) SizedBox(width: width, child: metric),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _TokenMixSection extends StatelessWidget {
+  const _TokenMixSection({required this.totals, required this.series});
+
+  final RemoteDashboardSummary totals;
+  final List<RemoteDashboardSeriesPoint> series;
+
+  @override
+  Widget build(BuildContext context) {
+    final values = [
+      _MixValue('输入', totals.inputTokens.toDouble(), Mocha.blue),
+      _MixValue('输出', totals.outputTokens.toDouble(), Mocha.mauve),
+      _MixValue('缓存读取', totals.cacheReadTokens.toDouble(), Mocha.green),
+      _MixValue('缓存写入', totals.cacheWriteTokens.toDouble(), Mocha.peach),
+    ];
+    final total = values.fold<double>(0, (sum, item) => sum + item.value);
+    return ReportSection(
+      title: 'Token 组成',
+      subtitle: '按时间堆叠输入、输出与缓存读写',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (series.isEmpty)
+            const Padding(
+              padding: EdgeInsets.only(bottom: 8),
+              child: Text(
+                '此时间范围暂无 Token 序列。',
+                style: TextStyle(color: Mocha.muted, fontSize: 12),
+              ),
+            )
+          else
+            SizedBox(
+              height: 84,
+              width: double.infinity,
+              child: CustomPaint(
+                painter: _TokenMixPainter(series),
+                child: const SizedBox.expand(),
+              ),
+            ),
+          const SizedBox(height: 12),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(6),
+            child: SizedBox(
+              height: 13,
+              child: Row(
+                children: [
+                  for (final value in values)
+                    if (value.value > 0)
+                      Expanded(
+                        flex: (value.value / (total == 0 ? 1 : total) * 1000)
+                            .round()
+                            .clamp(1, 1000)
+                            .toInt(),
+                        child: ColoredBox(color: value.color),
+                      ),
+                  if (total == 0)
+                    const Expanded(child: ColoredBox(color: Mocha.overlay)),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 13),
+          for (final value in values) ...[
+            Row(
+              children: [
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: value.color,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    value.label,
+                    style: const TextStyle(color: Mocha.muted, fontSize: 12),
+                  ),
+                ),
+                Text(
+                  reportTokens(value.value),
+                  style: const TextStyle(color: Mocha.text, fontSize: 12),
+                ),
+              ],
+            ),
+            if (value != values.last) const SizedBox(height: 7),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _TokenMixPainter extends CustomPainter {
+  const _TokenMixPainter(this.series);
+
+  final List<RemoteDashboardSeriesPoint> series;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (series.isEmpty || size.width <= 0 || size.height <= 0) return;
+    const top = 4.0;
+    const bottom = 5.0;
+    final plot = Rect.fromLTRB(0, top, size.width, size.height - bottom);
+    final points = [...series]
+      ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    final values = points
+        .map(
+          (point) => [
+            point.inputTokens.toDouble(),
+            point.outputTokens.toDouble(),
+            point.cacheReadTokens.toDouble(),
+            point.cacheWriteTokens.toDouble(),
+          ],
+        )
+        .toList();
+    var maxTotal = 0.0;
+    for (final item in values) {
+      final total = item.fold<double>(0, (sum, value) => sum + value);
+      if (total > maxTotal) maxTotal = total;
+    }
+    if (maxTotal <= 0) return;
+
+    final grid = Paint()
+      ..color = Mocha.overlay.withValues(alpha: .52)
+      ..strokeWidth = 1;
+    for (var row = 0; row <= 2; row++) {
+      final y = plot.top + plot.height * row / 2;
+      canvas.drawLine(Offset(0, y), Offset(size.width, y), grid);
+    }
+    const colors = [Mocha.blue, Mocha.mauve, Mocha.green, Mocha.peach];
+    final barWidth = (plot.width / points.length * .72)
+        .clamp(1.0, 6.0)
+        .toDouble();
+    final first = points.first.timestamp;
+    final last = points.last.timestamp;
+    final span = last - first;
+    for (var index = 0; index < values.length; index++) {
+      var y = plot.bottom;
+      final fraction = points.length == 1
+          ? .5
+          : span <= 0
+          ? index / (points.length - 1)
+          : (points[index].timestamp - first) / span;
+      final center = plot.left + plot.width * fraction;
+      final x = center - barWidth / 2;
+      for (var component = 0; component < colors.length; component++) {
+        final height = plot.height * values[index][component] / maxTotal;
+        if (height > 0) {
+          y -= height;
+          canvas.drawRect(
+            Rect.fromLTWH(x, y, barWidth, height),
+            Paint()..color = colors[component],
+          );
+        }
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _TokenMixPainter oldDelegate) =>
+      oldDelegate.series != series;
+}
+
+class _MixValue {
+  const _MixValue(this.label, this.value, this.color);
+
+  final String label;
+  final double value;
+  final Color color;
+}
+
+class _CostMix extends StatelessWidget {
+  const _CostMix({required this.breakdown});
+
+  final RemoteDashboardCostBreakdown breakdown;
+
+  @override
+  Widget build(BuildContext context) {
+    final values = [
+      _MixValue('输入', breakdown.input, Mocha.blue),
+      _MixValue('输出', breakdown.output, Mocha.mauve),
+      _MixValue('缓存读取', breakdown.cacheRead, Mocha.green),
+      _MixValue('缓存写入', breakdown.cacheWrite, Mocha.peach),
+    ];
+    final total = values.fold<double>(0, (sum, item) => sum + item.value);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Text(
+          '成本组成',
+          style: TextStyle(
+            color: Mocha.text,
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        const SizedBox(height: 8),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(6),
+          child: SizedBox(
+            height: 9,
+            child: Row(
+              children: [
+                for (final value in values)
+                  if (value.value > 0)
+                    Expanded(
+                      flex: (value.value / (total == 0 ? 1 : total) * 1000)
+                          .round()
+                          .clamp(1, 1000)
+                          .toInt(),
+                      child: ColoredBox(color: value.color),
+                    ),
+                if (total == 0)
+                  const Expanded(child: ColoredBox(color: Mocha.overlay)),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 9),
+        Wrap(
+          spacing: 12,
+          runSpacing: 5,
+          children: [
+            for (final value in values)
+              Text(
+                '${value.label} ${reportCost(value.value)}',
+                style: const TextStyle(color: Mocha.muted, fontSize: 10),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _ModelBreakdown extends StatelessWidget {
+  const _ModelBreakdown({required this.models});
+
+  final List<RemoteDashboardModel> models;
+
+  @override
+  Widget build(BuildContext context) => _BreakdownCard(
+    title: '模型',
+    emptyMessage: '此时间范围没有模型调用统计。',
+    count: models.length,
+    children: [
+      for (final model in models)
+        _BreakdownEntry(
+          title: model.model,
+          subtitle: model.provider,
+          totals: model.totals,
+          modelTotals: model.totals,
+        ),
+    ],
+  );
+}
+
+class _ProviderBreakdown extends StatelessWidget {
+  const _ProviderBreakdown({required this.providers});
+
+  final List<RemoteDashboardProvider> providers;
+
+  @override
+  Widget build(BuildContext context) => _BreakdownCard(
+    title: '提供商',
+    emptyMessage: '此时间范围没有提供商统计。',
+    count: providers.length,
+    children: [
+      for (final provider in providers)
+        _BreakdownEntry(title: provider.provider, totals: provider.totals),
+    ],
+  );
+}
+
+class _AttributionBreakdown extends StatelessWidget {
+  const _AttributionBreakdown({required this.attribution});
+
+  final List<RemoteDashboardAttribution> attribution;
+
+  @override
+  Widget build(BuildContext context) => _BreakdownCard(
+    title: '调用来源',
+    emptyMessage: '此时间范围没有来源归因。',
+    count: attribution.length,
+    children: [
+      for (final item in attribution)
+        _BreakdownEntry(
+          title: _attributionLabel(item.kind),
+          subtitle: item.name,
+          attributionTotals: item.totals,
+        ),
+    ],
+  );
+}
+
+class _BreakdownCard extends StatelessWidget {
+  const _BreakdownCard({
+    required this.title,
+    required this.emptyMessage,
+    required this.count,
+    required this.children,
+  });
+
+  final String title;
+  final String emptyMessage;
+  final int count;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => ReportSection(
+    title: title,
+    subtitle: count == 0 ? null : '$count 项 · 点按查看聚合明细',
+    child: count == 0
+        ? Text(emptyMessage, style: const TextStyle(color: Mocha.muted))
+        : Column(children: [for (final child in children) child]),
+  );
+}
+
+class _BreakdownEntry extends StatelessWidget {
+  const _BreakdownEntry({
+    required this.title,
+    this.subtitle,
+    this.totals,
+    this.modelTotals,
+    this.attributionTotals,
+  });
+
+  final String title;
+  final String? subtitle;
+  final RemoteDashboardBreakdown? totals;
+  final RemoteDashboardModelTotals? modelTotals;
+  final RemoteDashboardAttributionTotals? attributionTotals;
+
+  @override
+  Widget build(BuildContext context) => ExpansionTile(
+    tilePadding: EdgeInsets.zero,
+    childrenPadding: const EdgeInsets.only(bottom: 10),
+    title: Text(
+      title,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: const TextStyle(color: Mocha.text, fontSize: 13),
+    ),
+    subtitle: subtitle == null
+        ? null
+        : Text(
+            subtitle!,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: Mocha.muted, fontSize: 11),
+          ),
+    trailing: Text(
+      _entryMetric(totals, attributionTotals),
+      style: const TextStyle(color: Mocha.peach, fontSize: 12),
+    ),
+    children: [
+      _TotalsDetails(
+        totals: totals,
+        modelTotals: modelTotals,
+        attributionTotals: attributionTotals,
+      ),
+    ],
+  );
+}
+
+class _TotalsDetails extends StatelessWidget {
+  const _TotalsDetails({this.totals, this.modelTotals, this.attributionTotals});
+
+  final RemoteDashboardBreakdown? totals;
+  final RemoteDashboardModelTotals? modelTotals;
+  final RemoteDashboardAttributionTotals? attributionTotals;
+
+  @override
+  Widget build(BuildContext context) {
+    final breakdown = totals;
+    final details = <(String, String)>[
+      if (breakdown != null) ...[
+        ('请求', reportCount(breakdown.requests)),
+        ('成功', reportCount(breakdown.successfulRequests)),
+        ('失败', reportCount(breakdown.failedRequests)),
+        ('错误率', reportPercent(breakdown.errorRate)),
+        ('输入 tokens', reportTokens(breakdown.inputTokens)),
+        ('输出 tokens', reportTokens(breakdown.outputTokens)),
+        ('缓存读取', reportTokens(breakdown.cacheReadTokens)),
+        ('缓存写入', reportTokens(breakdown.cacheWriteTokens)),
+        ('未定价请求', reportCount(breakdown.unpricedRequests)),
+      ] else if (attributionTotals case final attribution?) ...[
+        ('请求', reportCount(attribution.requests)),
+        ('输入 tokens', reportTokens(attribution.inputTokens)),
+        ('输出 tokens', reportTokens(attribution.outputTokens)),
+        ('缓存读取', reportTokens(attribution.cacheReadTokens)),
+        ('缓存写入', reportTokens(attribution.cacheWriteTokens)),
+      ],
+      if (modelTotals?.avgDurationMs != null)
+        ('平均耗时', reportDuration(modelTotals!.avgDurationMs!)),
+      if (modelTotals?.avgTtftMs != null)
+        ('TTFT', reportDuration(modelTotals!.avgTtftMs!)),
+      if (modelTotals?.avgTokensPerSecond != null)
+        (
+          '生成速度',
+          '${modelTotals!.avgTokensPerSecond!.toStringAsFixed(1)} tok/s',
+        ),
+    ];
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = (constraints.maxWidth - 8) / 2;
+        return Wrap(
+          spacing: 8,
+          runSpacing: 7,
+          children: [
+            for (final (label, value) in details)
+              SizedBox(
+                width: width,
+                child: Text(
+                  '$label  $value',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Mocha.muted, fontSize: 11),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+String _entryMetric(
+  RemoteDashboardBreakdown? totals,
+  RemoteDashboardAttributionTotals? attributionTotals,
+) {
+  final cost =
+      totals?.apiEquivalentCost ?? attributionTotals!.apiEquivalentCost;
+  final requests = totals?.requests ?? attributionTotals!.requests;
+  return cost > 0 ? reportCost(cost) : '${reportCount(requests)} 次';
+}
+
+class _ReportLoading extends StatelessWidget {
+  const _ReportLoading();
+
+  @override
+  Widget build(BuildContext context) => const Card(
+    child: Padding(
+      padding: EdgeInsets.all(22),
+      child: Column(
+        children: [
+          CircularProgressIndicator(),
+          SizedBox(height: 12),
+          Text('正在读取统计报表…', style: TextStyle(color: Mocha.muted)),
+        ],
+      ),
+    ),
+  );
+}
+
+class _ReportIdle extends StatelessWidget {
+  const _ReportIdle();
+
+  @override
+  Widget build(BuildContext context) => const Card(
+    child: Padding(
+      padding: EdgeInsets.all(18),
+      child: Row(
+        children: [
+          Icon(Icons.touch_app_outlined, color: Mocha.muted),
+          SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              '选择一台在线的自有电脑，再查看其统计数据。',
+              style: TextStyle(color: Mocha.muted),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+class _OfflineReport extends StatelessWidget {
+  const _OfflineReport();
+
+  @override
+  Widget build(BuildContext context) => const Card(
+    child: Padding(
+      padding: EdgeInsets.all(16),
+      child: Row(
+        children: [
+          Icon(Icons.cloud_off_rounded, color: Mocha.peach),
+          SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              '这台电脑当前离线。选择另一台在线电脑，或稍后刷新；不会自动切换数据来源。',
+              style: TextStyle(color: Mocha.muted, height: 1.4),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+class _SourceUnavailable extends StatelessWidget {
+  const _SourceUnavailable();
+
+  @override
+  Widget build(BuildContext context) => const Card(
+    child: Padding(
+      padding: EdgeInsets.all(16),
+      child: Row(
+        children: [
+          Icon(Icons.info_outline_rounded, color: Mocha.yellow),
+          SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              '原报表来源当前不可用。请从上方明确选择另一台在线电脑。',
+              style: TextStyle(color: Mocha.muted, height: 1.4),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+class _TruncatedNotice extends StatelessWidget {
+  const _TruncatedNotice();
+
+  @override
+  Widget build(BuildContext context) => const Card(
+    child: Padding(
+      padding: EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      child: Row(
+        children: [
+          Icon(Icons.info_outline_rounded, color: Mocha.yellow, size: 18),
+          SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '为限制报表大小，部分聚合条目已省略。',
+              style: TextStyle(color: Mocha.muted, fontSize: 12),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+String _errorMessage(Object error) {
+  final text = error.toString();
+  return text.startsWith('Exception: ') ? text.substring(11) : text;
+}
+
+RemoteDashboardRange _rangeFrom(String value) =>
+    RemoteDashboardRange.values
+        .where((range) => range.value == value)
+        .firstOrNull ??
+    RemoteDashboardRange.day;
+
+String _rangeLabel(RemoteDashboardRange range) => switch (range) {
+  RemoteDashboardRange.hour => '1 小时',
+  RemoteDashboardRange.day => '24 小时',
+  RemoteDashboardRange.twoDays => '2 天',
+  RemoteDashboardRange.threeDays => '3 天',
+  RemoteDashboardRange.week => '7 天',
+  RemoteDashboardRange.month => '30 天',
+  RemoteDashboardRange.quarter => '90 天',
+  RemoteDashboardRange.all => '全部时间',
+};
+
+String _attributionLabel(String kind) => switch (kind) {
+  'main' => 'Main',
+  'subagent' => '子 Agent',
+  'advisor' => 'Advisor',
+  'side-channel' => '侧信道',
+  _ => kind,
+};

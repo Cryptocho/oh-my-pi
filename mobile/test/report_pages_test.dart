@@ -1,0 +1,1031 @@
+import 'dart:async';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:omp_remote/remote/app_state.dart';
+import 'package:omp_remote/remote/models.dart';
+import 'package:omp_remote/remote/remote_client.dart';
+import 'package:omp_remote/ui/home_shell.dart';
+import 'package:omp_remote/ui/report_components.dart';
+import 'package:omp_remote/ui/report_trend_chart.dart';
+import 'package:omp_remote/ui/statistics_page.dart';
+import 'package:omp_remote/ui/theme.dart';
+import 'package:omp_remote/ui/usage_page.dart';
+
+const _firstComputer = RemoteInstance(
+  instanceId: 'omp-a',
+  computerId: 'computer-a',
+  computerLabel: '工作站 A',
+  ownerId: 'owner-a',
+  ownerName: '我',
+  online: true,
+  status: InstanceStatus(
+    sessionId: 'unused',
+    project: '',
+    title: '',
+    state: InstanceState.idle,
+  ),
+);
+
+const _secondComputer = RemoteInstance(
+  instanceId: 'omp-b',
+  computerId: 'computer-b',
+  computerLabel: '工作站 B',
+  ownerId: 'owner-a',
+  ownerName: '我',
+  online: true,
+  status: InstanceStatus(
+    sessionId: 'unused',
+    project: '',
+    title: '',
+    state: InstanceState.idle,
+  ),
+);
+
+const _otherOwner = RemoteInstance(
+  instanceId: 'omp-other',
+  computerId: 'computer-other',
+  computerLabel: '他人的电脑',
+  ownerId: 'owner-b',
+  ownerName: '他人',
+  online: true,
+  status: InstanceStatus(
+    sessionId: 'unused',
+    project: '',
+    title: '',
+    state: InstanceState.idle,
+  ),
+);
+
+final _quotaReset = DateTime(2026, 12, 25, 8).millisecondsSinceEpoch;
+
+String _localDay(DateTime date) =>
+    '${date.year.toString().padLeft(4, '0')}-'
+    '${date.month.toString().padLeft(2, '0')}-'
+    '${date.day.toString().padLeft(2, '0')}';
+
+RemoteDashboardPeriod _periodFor(RemoteDashboardRange range) {
+  final through = DateTime.utc(2026, 12, 24, 10).millisecondsSinceEpoch;
+  final duration = switch (range) {
+    RemoteDashboardRange.hour => const Duration(hours: 1),
+    RemoteDashboardRange.day => const Duration(days: 1),
+    RemoteDashboardRange.twoDays => const Duration(days: 2),
+    RemoteDashboardRange.threeDays => const Duration(days: 3),
+    RemoteDashboardRange.week => const Duration(days: 7),
+    RemoteDashboardRange.month => const Duration(days: 30),
+    RemoteDashboardRange.quarter => const Duration(days: 90),
+    RemoteDashboardRange.all => null,
+  };
+  return RemoteDashboardPeriod(
+    from: duration == null ? null : through - duration.inMilliseconds,
+    through: through,
+    currentDay: '2026-12-24',
+  );
+}
+
+RemoteUsageReport _usageReport({
+  List<RemoteUsageProvider>? providers,
+  List<RemoteUsageDay>? daily,
+  bool costAvailable = true,
+  double totalCost = 24.12,
+  int? snapshotAt,
+  String? snapshotSource = 'history',
+  int? checkedAt,
+  int totalRequests = 2048,
+  int totalTokens = 1234567,
+}) => RemoteUsageReport(
+  snapshotAt:
+      snapshotAt ?? DateTime.utc(2026, 12, 24, 9, 30).millisecondsSinceEpoch,
+  snapshotSource: snapshotSource,
+  checkedAt: checkedAt,
+  providers: providers ?? [_provider],
+  truncated: false,
+  activity: RemoteUsageActivity(
+    from: '2025-12-25',
+    through: '2026-12-24',
+    costAvailable: costAvailable,
+    totalRequests: totalRequests,
+    totalTokens: totalTokens,
+    totalCost: totalCost,
+    daily:
+        daily ??
+        [
+          const RemoteUsageDay(
+            day: '2026-12-22',
+            requests: 12,
+            totalTokens: 1700,
+            cost: .14,
+          ),
+          const RemoteUsageDay(
+            day: '2026-12-23',
+            requests: 21,
+            totalTokens: 3200,
+            cost: .31,
+          ),
+          const RemoteUsageDay(
+            day: '2026-12-24',
+            requests: 8,
+            totalTokens: 900,
+            cost: .08,
+          ),
+        ],
+  ),
+);
+
+final _provider = RemoteUsageProvider(
+  provider: 'openai-codex',
+  name: 'OpenAI Codex',
+  status: 'warning',
+  accountCount: 2,
+  unavailableCount: 0,
+  unlimited: false,
+  idle: false,
+  windows: [
+    RemoteQuotaWindow(
+      label: '周额度',
+      status: 'warning',
+      fraction: .42,
+      remainingFraction: .58,
+      resetsAt: _quotaReset,
+      amount: const RemoteQuotaAmount(
+        unit: 'tokens',
+        used: 42000,
+        limit: 100000,
+        remaining: 58000,
+      ),
+    ),
+    RemoteQuotaWindow(
+      label: '短时窗口',
+      status: 'ok',
+      fraction: .13,
+      resetsAt: _quotaReset + 60 * 60 * 1000,
+      amount: const RemoteQuotaAmount(unit: 'percent', used: 13, limit: 100),
+    ),
+    RemoteQuotaWindow(
+      label: '已重置窗口',
+      status: 'exhausted',
+      fraction: .72,
+      remainingFraction: .28,
+      expired: true,
+      resetsAt: DateTime.now()
+          .subtract(const Duration(hours: 2))
+          .millisecondsSinceEpoch,
+    ),
+  ],
+  accounts: [
+    RemoteUsageAccount(
+      key: 'account-1',
+      status: 'available',
+      windows: [
+        RemoteQuotaWindow(
+          label: '周额度',
+          status: 'warning',
+          fraction: .42,
+          remainingFraction: .58,
+          resetsAt: _quotaReset,
+          amount: const RemoteQuotaAmount(
+            unit: 'tokens',
+            used: 42000,
+            limit: 100000,
+            remaining: 58000,
+          ),
+        ),
+      ],
+    ),
+    RemoteUsageAccount(
+      key: 'account-2',
+      status: 'available',
+      windows: [
+        RemoteQuotaWindow(
+          label: '周额度',
+          status: 'ok',
+          fraction: .18,
+          resetsAt: _quotaReset,
+          amount: const RemoteQuotaAmount(
+            unit: 'tokens',
+            used: 18000,
+            limit: 100000,
+            remaining: 82000,
+          ),
+        ),
+      ],
+    ),
+  ],
+  resetCredits: RemoteResetCredits(
+    bankedCount: 2,
+    redeemableCount: 1,
+    soonestExpiryAt: _quotaReset,
+  ),
+);
+
+RemoteDashboardBreakdown _breakdown({
+  int requests = 130,
+  int failed = 4,
+  double cost = 1.24,
+  int unpriced = 2,
+}) => RemoteDashboardBreakdown(
+  requests: requests,
+  successfulRequests: requests - failed,
+  failedRequests: failed,
+  errorRate: requests == 0 ? 0 : failed / requests,
+  inputTokens: 38000,
+  outputTokens: 12000,
+  cacheReadTokens: 9000,
+  cacheWriteTokens: 1700,
+  apiEquivalentCost: cost,
+  unpricedRequests: unpriced,
+);
+
+RemoteDashboardModelTotals _modelTotals() => RemoteDashboardModelTotals(
+  requests: 130,
+  successfulRequests: 126,
+  failedRequests: 4,
+  errorRate: 4 / 130,
+  inputTokens: 38000,
+  outputTokens: 12000,
+  cacheReadTokens: 9000,
+  cacheWriteTokens: 1700,
+  apiEquivalentCost: 1.24,
+  unpricedRequests: 2,
+  avgDurationMs: 2400,
+  avgTtftMs: 390,
+  avgTokensPerSecond: 31.2,
+);
+
+RemoteDashboardAttributionTotals _attributionTotals({
+  int requests = 130,
+  double cost = 1.24,
+}) => RemoteDashboardAttributionTotals(
+  requests: requests,
+  inputTokens: 38000,
+  outputTokens: 12000,
+  cacheReadTokens: 9000,
+  cacheWriteTokens: 1700,
+  apiEquivalentCost: cost,
+);
+
+final _dashboardReport = RemoteDashboardReport(
+  range: '24h',
+  period: _periodFor(RemoteDashboardRange.day),
+  summary: RemoteDashboardSummary(
+    breakdown: _breakdown(),
+    cacheRate: .28,
+    cacheSavings: .32,
+    costAvailable: true,
+    activeTimeMs: 960000,
+    avgDurationMs: 2400,
+    avgTtftMs: 390,
+    avgTokensPerSecond: 31.2,
+    costBreakdown: const RemoteDashboardCostBreakdown(
+      input: .52,
+      output: .48,
+      cacheRead: .08,
+      cacheWrite: .16,
+    ),
+  ),
+  truncated: false,
+  series: [
+    RemoteDashboardSeriesPoint(
+      timestamp: DateTime.utc(2026, 12, 24, 8).millisecondsSinceEpoch,
+      requests: 35,
+      errors: 1,
+      tokens: 14100,
+      inputTokens: 9500,
+      outputTokens: 2800,
+      cacheReadTokens: 1600,
+      cacheWriteTokens: 200,
+      cost: .24,
+      activeTimeMs: 210000,
+    ),
+    RemoteDashboardSeriesPoint(
+      timestamp: DateTime.utc(2026, 12, 24, 9).millisecondsSinceEpoch,
+      requests: 52,
+      errors: 2,
+      tokens: 24900,
+      inputTokens: 16000,
+      outputTokens: 5100,
+      cacheReadTokens: 3200,
+      cacheWriteTokens: 600,
+      cost: .48,
+      activeTimeMs: 330000,
+    ),
+    RemoteDashboardSeriesPoint(
+      timestamp: DateTime.utc(2026, 12, 24, 10).millisecondsSinceEpoch,
+      requests: 43,
+      errors: 1,
+      tokens: 25700,
+      inputTokens: 12500,
+      outputTokens: 4100,
+      cacheReadTokens: 4200,
+      cacheWriteTokens: 900,
+      cost: .52,
+      activeTimeMs: 420000,
+    ),
+  ],
+  models: [
+    RemoteDashboardModel(
+      model: 'gpt-6-luna',
+      provider: 'openai-codex',
+      totals: _modelTotals(),
+    ),
+  ],
+  providers: [
+    RemoteDashboardProvider(provider: 'openai-codex', totals: _breakdown()),
+  ],
+  attribution: [
+    RemoteDashboardAttribution(kind: 'main', totals: _attributionTotals()),
+    RemoteDashboardAttribution(
+      kind: 'subagent',
+      name: 'research',
+      totals: _attributionTotals(requests: 28, cost: .28),
+    ),
+  ],
+  costSeries: [
+    RemoteDashboardCostPoint(
+      timestamp: DateTime.utc(2026, 12, 24, 8).millisecondsSinceEpoch,
+      input: .52,
+      output: .48,
+      cacheRead: .08,
+      cacheWrite: .16,
+      unpricedRequests: 2,
+      costAvailable: true,
+    ),
+  ],
+);
+
+final _unpricedDashboardReport = RemoteDashboardReport(
+  range: '24h',
+  period: _periodFor(RemoteDashboardRange.day),
+  summary: RemoteDashboardSummary(
+    breakdown: _breakdown(requests: 40, failed: 1, cost: 0, unpriced: 40),
+    cacheRate: 0,
+    cacheSavings: 0,
+    costAvailable: false,
+    activeTimeMs: 120000,
+    avgDurationMs: null,
+    avgTtftMs: null,
+    avgTokensPerSecond: null,
+    costBreakdown: const RemoteDashboardCostBreakdown(
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+    ),
+  ),
+  series: const [],
+  models: const [],
+  providers: const [],
+  attribution: const [],
+  costSeries: const [],
+  truncated: false,
+);
+
+class _ReportClient extends Fake implements RemoteClient {
+  _ReportClient({RemoteUsageReport? usage, RemoteDashboardReport? dashboard})
+    : usage = usage ?? _usageReport(),
+      dashboard = dashboard ?? _dashboardReport;
+
+  final RemoteUsageReport usage;
+  final RemoteDashboardReport dashboard;
+  final usageRequests = <(String, String)>[];
+  final usageRefreshes = <bool>[];
+  final dashboardRequests = <(String, String, RemoteDashboardRange)>[];
+  Object? usageError;
+  Object? dashboardError;
+  Completer<RemoteUsageReport>? pendingUsage;
+
+  @override
+  bool get isOpen => true;
+
+  @override
+  Future<RemoteUsageReport> fetchUsage(
+    String computerId,
+    String instanceId, {
+    bool refresh = false,
+  }) async {
+    usageRequests.add((computerId, instanceId));
+    usageRefreshes.add(refresh);
+    if (usageError case final error?) throw error;
+    return pendingUsage?.future ?? usage;
+  }
+
+  @override
+  Future<RemoteDashboardReport> fetchDashboard(
+    String computerId,
+    String instanceId, {
+    RemoteDashboardRange range = RemoteDashboardRange.day,
+  }) async {
+    dashboardRequests.add((computerId, instanceId, range));
+    if (dashboardError case final error?) throw error;
+    return RemoteDashboardReport(
+      range: range.value,
+      period: _periodFor(range),
+      summary: dashboard.summary,
+      series: dashboard.series,
+      models: dashboard.models,
+      providers: dashboard.providers,
+      attribution: dashboard.attribution,
+      costSeries: dashboard.costSeries,
+      truncated: dashboard.truncated,
+    );
+  }
+}
+
+class _ReportApp extends RemoteAppState {
+  _ReportApp(this.reportClient, List<RemoteInstance> instances)
+    : _instances = instances {
+    identityId = 'owner-a';
+    authenticated = true;
+  }
+
+  final _ReportClient reportClient;
+  final List<RemoteInstance> _instances;
+  int refreshCount = 0;
+
+  @override
+  RemoteClient get client => reportClient;
+
+  @override
+  List<RemoteInstance> get instances => List.unmodifiable(_instances);
+
+  @override
+  Future<void> refreshInstances() async {
+    refreshCount++;
+  }
+}
+
+void main() {
+  testWidgets('top-level 用量 and 统计 tabs preserve notifications', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final app = _ReportApp(_ReportClient(), [_firstComputer]);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: HomeShell(app: app),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byType(NavigationBar), findsOneWidget);
+    expect(find.text('实例'), findsWidgets);
+    expect(find.text('用量'), findsOneWidget);
+    expect(find.text('统计'), findsOneWidget);
+    expect(find.text('通知'), findsOneWidget);
+    expect(find.text('设置'), findsOneWidget);
+
+    await tester.tap(find.text('用量'));
+    await tester.pumpAndSettle();
+    expect(find.text('过去一年活动'), findsOneWidget);
+    expect(app.reportClient.usageRequests, hasLength(1));
+
+    await tester.tap(find.text('统计'));
+    await tester.pumpAndSettle();
+    expect(find.text('请求活动'), findsOneWidget);
+    expect(app.reportClient.dashboardRequests, hasLength(1));
+
+    await tester.tap(find.text('通知'));
+    await tester.pumpAndSettle();
+    expect(find.text('暂无通知'), findsOneWidget);
+  });
+
+  testWidgets(
+    'usage shows quota resets, separate anonymous accounts and activity',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final app = _ReportApp(_ReportClient(), [_firstComputer]);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: Scaffold(
+            body: UsagePage(
+              key: const ValueKey('quota-details'),
+              app: app,
+              active: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('OpenAI Codex'), findsOneWidget);
+      expect(find.text('重置 ${reportDateTime(_quotaReset)}'), findsOneWidget);
+      expect(find.textContaining('历史额度快照'), findsOneWidget);
+      expect(find.textContaining('已用 42% · 剩余 58%'), findsWidgets);
+      expect(find.textContaining('已过重置时间'), findsOneWidget);
+      expect(find.textContaining('快照额度可能已变化'), findsOneWidget);
+      expect(find.textContaining('已累积 2 · 可兑换 1'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsNWidgets(2));
+      expect(find.text('API 等价成本，不代表账单金额'), findsOneWidget);
+      expect(find.text('账户 1'), findsNothing);
+
+      final accounts = find.text('各账户额度 · 2');
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, -500));
+      await tester.pumpAndSettle();
+      await tester.tap(accounts);
+      await tester.pumpAndSettle();
+      expect(find.text('账户 1 · 可用'), findsOneWidget);
+      expect(find.text('账户 2 · 可用'), findsOneWidget);
+
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('usage switches only to an explicitly selected owned computer', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _ReportClient();
+    final app = _ReportApp(client, [
+      _otherOwner,
+      _firstComputer,
+      _secondComputer,
+    ]);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(body: UsagePage(app: app, active: true)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(client.usageRequests.single, ('computer-a', 'omp-a'));
+    expect(find.text('他人的电脑'), findsNothing);
+
+    await tester.tap(find.byType(DropdownButtonFormField<String>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('工作站 B'));
+    await tester.pumpAndSettle();
+    expect(client.usageRequests.last, ('computer-b', 'omp-b'));
+    expect(client.usageRequests, hasLength(2));
+  });
+
+  testWidgets(
+    'usage handles offline, loading, errors, refresh and empty activity',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      const offline = RemoteInstance(
+        instanceId: 'offline',
+        computerId: 'offline-computer',
+        computerLabel: '离线工作站',
+        ownerId: 'owner-a',
+        ownerName: '我',
+        online: false,
+        status: InstanceStatus(
+          sessionId: 'unused',
+          project: '',
+          title: '',
+          state: InstanceState.idle,
+        ),
+      );
+      final offlineClient = _ReportClient();
+      final offlineApp = _ReportApp(offlineClient, [offline, _otherOwner]);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: Scaffold(
+            body: UsagePage(
+              key: const ValueKey('offline-usage'),
+              app: offlineApp,
+              active: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('没有在线的自有电脑'), findsOneWidget);
+      expect(offlineClient.usageRequests, isEmpty);
+
+      final noPriceApp = _ReportApp(
+        _ReportClient(
+          usage: _usageReport(
+            costAvailable: false,
+            totalCost: 0,
+            daily: [
+              const RemoteUsageDay(
+                day: '2026-12-24',
+                requests: 12,
+                totalTokens: 2400,
+                cost: 0,
+              ),
+            ],
+          ),
+        ),
+        [_firstComputer],
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: Scaffold(
+            body: UsagePage(
+              key: const ValueKey('unpriced-usage'),
+              app: noPriceApp,
+              active: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('当前没有已定价成本，按请求数显示活动'), findsOneWidget);
+      expect(find.text('过去一年 tokens'), findsOneWidget);
+      expect(find.text('\$0.00'), findsNothing);
+
+      final pending = Completer<RemoteUsageReport>();
+      final loadingClient = _ReportClient()..pendingUsage = pending;
+      final loadingApp = _ReportApp(loadingClient, [_firstComputer]);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: Scaffold(
+            body: UsagePage(
+              key: const ValueKey('loading-usage'),
+              app: loadingApp,
+              active: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      pending.complete(
+        _usageReport(
+          providers: const [],
+          daily: const [],
+          snapshotAt: 0,
+          snapshotSource: null,
+          totalRequests: 0,
+          totalTokens: 0,
+          totalCost: 0,
+          costAvailable: false,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('所选电脑尚无本地活动记录。'), findsOneWidget);
+      expect(find.text('此电脑没有可显示的配额快照。'), findsOneWidget);
+      expect(find.text('本机尚无已保存额度快照'), findsOneWidget);
+
+      final errorClient = _ReportClient(
+        usage: _usageReport(
+          checkedAt: DateTime(2026, 12, 24, 10).millisecondsSinceEpoch,
+        ),
+      )..usageError = StateError('report_unavailable');
+      final errorApp = _ReportApp(errorClient, [_firstComputer]);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: Scaffold(
+            body: UsagePage(
+              key: const ValueKey('error-usage'),
+              app: errorApp,
+              active: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('报表暂时不可用'), findsOneWidget);
+      errorClient.usageError = null;
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+      expect(find.text('过去一年活动'), findsOneWidget);
+      expect(find.textContaining('最近检查'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('刷新用量'));
+      await tester.pumpAndSettle();
+      expect(errorApp.refreshCount, 1);
+      expect(errorClient.usageRequests, hasLength(3));
+      expect(errorClient.usageRefreshes, [false, true, true]);
+    },
+  );
+
+  testWidgets('usage recent-30-days window ends today, including idle days', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1080, 2400);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final staleActivityDay = DateTime.parse('2026-12-24')
+        .subtract(const Duration(days: 45));
+    final app = _ReportApp(
+      _ReportClient(
+        usage: _usageReport(
+          daily: [
+            RemoteUsageDay(
+              day: _localDay(staleActivityDay),
+              requests: 17,
+              totalTokens: 4200,
+              cost: .21,
+            ),
+          ],
+          totalRequests: 17,
+          totalTokens: 4200,
+          totalCost: .21,
+        ),
+      ),
+      [_firstComputer],
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(
+          body: SafeArea(child: UsagePage(app: app, active: true)),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('最近 30 天 0 次请求'), findsOneWidget);
+  });
+
+  testWidgets(
+    'statistics filters ranges, draws charts and expands safe aggregates',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final client = _ReportClient();
+      final app = _ReportApp(client, [_firstComputer]);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: Scaffold(body: StatisticsPage(app: app, active: true)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('API 等价成本'), findsWidgets);
+      expect(find.textContaining('不是账单'), findsOneWidget);
+      expect(find.textContaining('成本约节省 32%'), findsOneWidget);
+      expect(reportCacheSavings(-.42), '成本约增加 42%');
+      expect(find.byType(ReportTrendChart), findsNWidgets(3));
+      expect(find.text('gpt-6-luna'), findsOneWidget);
+      expect(find.textContaining('未定价'), findsWidgets);
+      expect(client.dashboardRequests.single.$3, RemoteDashboardRange.day);
+
+      final month = find.text('30 天');
+      await tester.ensureVisible(month);
+      await tester.tap(month);
+      await tester.pumpAndSettle();
+      expect(client.dashboardRequests.last.$3, RemoteDashboardRange.month);
+      expect(find.textContaining('截至 2026-12-24 · 源电脑本地日期'), findsOneWidget);
+
+      final model = find.text('gpt-6-luna');
+      for (var attempt = 0; attempt < 6; attempt++) {
+        final center = tester.getCenter(model);
+        if (center.dy >= 0 && center.dy < tester.view.physicalSize.height) {
+          break;
+        }
+        await tester.drag(find.byType(CustomScrollView), const Offset(0, -500));
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(model);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('平均耗时'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('statistics has empty/offline and error states', (tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    const offline = RemoteInstance(
+      instanceId: 'offline',
+      computerId: 'offline-computer',
+      computerLabel: '离线工作站',
+      ownerId: 'owner-a',
+      ownerName: '我',
+      online: false,
+      status: InstanceStatus(
+        sessionId: 'unused',
+        project: '',
+        title: '',
+        state: InstanceState.idle,
+      ),
+    );
+    final offlineClient = _ReportClient();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(
+          body: StatisticsPage(
+            app: _ReportApp(offlineClient, [offline]),
+            active: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('没有在线的自有电脑'), findsOneWidget);
+    expect(offlineClient.dashboardRequests, isEmpty);
+
+    final errorClient = _ReportClient()
+      ..dashboardError = StateError('instance_offline');
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(
+          body: StatisticsPage(
+            app: _ReportApp(errorClient, [_firstComputer]),
+            active: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('报表暂时不可用'), findsOneWidget);
+  });
+
+  testWidgets('statistics does not treat unpriced requests as zero-cost', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _ReportClient(dashboard: _unpricedDashboardReport);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(
+          body: StatisticsPage(
+            app: _ReportApp(client, [_firstComputer]),
+            active: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('无定价'), findsOneWidget);
+    expect(find.text('此范围内没有可公开估价的成本；未定价调用不会被当作免费。'), findsOneWidget);
+    expect(find.textContaining('40 次调用没有公开价格'), findsOneWidget);
+    expect(find.text('\$0.00'), findsNothing);
+  });
+
+  testWidgets(
+    'portrait report pages fit common Android densities and cutouts',
+    (tester) async {
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        tester.view.padding = const FakeViewPadding();
+        tester.view.viewPadding = const FakeViewPadding();
+      });
+      final app = _ReportApp(_ReportClient(), [_firstComputer]);
+      const cutout = FakeViewPadding(top: 120, bottom: 90);
+      final devices = [
+        (physical: const Size(1080, 2400), logical: const Size(360, 800)),
+        (physical: const Size(1260, 2800), logical: const Size(420, 2800 / 3)),
+      ];
+
+      for (final device in devices) {
+        tester.view.physicalSize = device.physical;
+        tester.view.devicePixelRatio = 3;
+        tester.view.padding = cutout;
+        tester.view.viewPadding = cutout;
+        expect(
+          tester.view.physicalSize.width / tester.view.devicePixelRatio,
+          device.logical.width,
+        );
+        expect(
+          tester.view.physicalSize.height / tester.view.devicePixelRatio,
+          device.logical.height,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildRemoteTheme(),
+            home: Scaffold(
+              body: SafeArea(child: UsagePage(app: app, active: true)),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('报表来源电脑'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildRemoteTheme(),
+            home: Scaffold(
+              body: SafeArea(child: StatisticsPage(app: app, active: true)),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('报表来源电脑'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
+    },
+  );
+
+  testWidgets('time-series chart uses timestamp spacing for idle gaps', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1080, 2400);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final start = DateTime(2026, 1, 1);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(
+          body: Center(
+            child: SizedBox(
+              width: 320,
+              child: ReportTrendChart(
+                points: [
+                  ReportTrendPoint(at: start, value: 1),
+                  ReportTrendPoint(
+                    at: start.add(const Duration(hours: 1)),
+                    value: 2,
+                  ),
+                  ReportTrendPoint(
+                    at: start.add(const Duration(hours: 10)),
+                    value: 10,
+                  ),
+                ],
+                currentDay: '2026-01-01',
+                formatValue: (value) => reportCount(value),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('01/01 10:00'), findsOneWidget);
+    expect(find.text('00:00'), findsOneWidget);
+    expect(find.text('10:00'), findsOneWidget);
+    final chart = find.byType(GestureDetector);
+    final rect = tester.getRect(chart);
+    await tester.tapAt(Offset(rect.left + rect.width * .2, rect.center.dy));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('01/01 01:00'), findsOneWidget);
+
+    await tester.tapAt(Offset(rect.left + rect.width * .58, rect.center.dy));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('01/01 10:00'), findsOneWidget);
+  });
+
+  testWidgets('daily chart keeps source-date labels without invented hours', (
+    tester,
+  ) async {
+    final start = DateTime(2026, 1, 1);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(
+          body: Center(
+            child: SizedBox(
+              width: 320,
+              child: ReportTrendChart(
+                points: [
+                  ReportTrendPoint(at: start, value: 1),
+                  ReportTrendPoint(
+                    at: start.add(const Duration(days: 1)),
+                    value: 2,
+                  ),
+                ],
+                currentDay: '2026-01-02',
+                formatValue: reportCount,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('2026-01-02'), findsOneWidget);
+    expect(find.text('01/01'), findsOneWidget);
+    expect(find.text('01/02'), findsOneWidget);
+    expect(find.textContaining('00:00'), findsNothing);
+  });
+}

@@ -1,0 +1,635 @@
+import 'models.dart';
+
+enum RemoteDashboardRange {
+  hour('1h'),
+  day('24h'),
+  twoDays('2d'),
+  threeDays('3d'),
+  week('7d'),
+  month('30d'),
+  quarter('90d'),
+  all('all');
+
+  const RemoteDashboardRange(this.value);
+  final String value;
+}
+
+String _text(JsonMap json, String key, [String fallback = '']) =>
+    json[key] is String ? json[key]! as String : fallback;
+
+double? _optionalDouble(JsonMap json, String key) {
+  final value = json[key];
+  return value is num && value.isFinite ? value.toDouble() : null;
+}
+
+double _double(JsonMap json, String key) => _optionalDouble(json, key) ?? 0;
+
+int _int(JsonMap json, String key, [int fallback = 0]) {
+  final value = json[key];
+  return value is num && value.isFinite ? value.toInt() : fallback;
+}
+
+int? _optionalInt(JsonMap json, String key) {
+  final value = json[key];
+  return value is num && value.isFinite ? value.toInt() : null;
+}
+
+bool _bool(JsonMap json, String key) => json[key] == true;
+bool? _optionalBool(JsonMap json, String key) =>
+    json[key] is bool ? json[key]! as bool : null;
+
+List<JsonMap> _maps(Object? value) =>
+    value is List ? value.whereType<Map>().map(asJsonMap).toList() : const [];
+
+class RemoteQuotaAmount {
+  const RemoteQuotaAmount({
+    required this.unit,
+    this.used,
+    this.limit,
+    this.remaining,
+  });
+
+  final String unit;
+  final double? used;
+  final double? limit;
+  final double? remaining;
+
+  factory RemoteQuotaAmount.fromJson(JsonMap json) => RemoteQuotaAmount(
+    unit: _text(json, 'unit', 'unknown'),
+    used: _optionalDouble(json, 'used'),
+    limit: _optionalDouble(json, 'limit'),
+    remaining: _optionalDouble(json, 'remaining'),
+  );
+}
+
+class RemoteQuotaWindow {
+  const RemoteQuotaWindow({
+    required this.label,
+    required this.status,
+    this.windowTag,
+    this.fraction,
+    this.resetsAt,
+    this.remainingFraction,
+    this.resetLabel,
+    this.expired = false,
+    this.amount,
+  });
+
+  final String label;
+  final String status;
+  final String? windowTag;
+  final double? fraction;
+  final int? resetsAt;
+  final double? remainingFraction;
+  final String? resetLabel;
+  final bool expired;
+  final RemoteQuotaAmount? amount;
+
+  factory RemoteQuotaWindow.fromJson(JsonMap json) => RemoteQuotaWindow(
+    label: _text(json, 'label'),
+    status: _text(json, 'status', 'unknown'),
+    windowTag: json['windowTag'] is String
+        ? json['windowTag']! as String
+        : null,
+    fraction: _optionalDouble(json, 'fraction'),
+    resetsAt: _optionalInt(json, 'resetsAt'),
+    remainingFraction: _optionalDouble(json, 'remainingFraction'),
+    resetLabel: json['resetLabel'] is String
+        ? json['resetLabel']! as String
+        : null,
+    expired: _bool(json, 'expired'),
+    amount: json['amount'] is Map
+        ? RemoteQuotaAmount.fromJson(asJsonMap(json['amount']))
+        : null,
+  );
+}
+
+class RemoteUsageAccount {
+  const RemoteUsageAccount({
+    required this.key,
+    required this.status,
+    required this.windows,
+  });
+
+  final String key;
+  final String status;
+  final List<RemoteQuotaWindow> windows;
+
+  factory RemoteUsageAccount.fromJson(JsonMap json) => RemoteUsageAccount(
+    key: _text(json, 'key'),
+    status: _text(json, 'status', 'unavailable'),
+    windows: _maps(json['windows']).map(RemoteQuotaWindow.fromJson).toList(),
+  );
+}
+
+class RemoteUsageProvider {
+  const RemoteUsageProvider({
+    required this.provider,
+    required this.name,
+    required this.status,
+    required this.accountCount,
+    required this.windows,
+    required this.accounts,
+    this.unavailableCount,
+    this.unlimited,
+    this.idle,
+    this.resetCredits,
+  });
+
+  final String provider;
+  final String name;
+  final String status;
+  final int accountCount;
+  final int? unavailableCount;
+  final bool? unlimited;
+  final bool? idle;
+  final List<RemoteQuotaWindow> windows;
+  final List<RemoteUsageAccount> accounts;
+  final RemoteResetCredits? resetCredits;
+
+  factory RemoteUsageProvider.fromJson(JsonMap json) => RemoteUsageProvider(
+    provider: _text(json, 'provider'),
+    name: _text(json, 'name'),
+    status: _text(json, 'status', 'unknown'),
+    accountCount: _int(json, 'accountCount'),
+    unavailableCount: _optionalInt(json, 'unavailableCount'),
+    unlimited: _optionalBool(json, 'unlimited'),
+    idle: _optionalBool(json, 'idle'),
+    windows: _maps(json['windows']).map(RemoteQuotaWindow.fromJson).toList(),
+    accounts: _maps(json['accounts']).map(RemoteUsageAccount.fromJson).toList(),
+    resetCredits: json['resetCredits'] is Map
+        ? RemoteResetCredits.fromJson(asJsonMap(json['resetCredits']))
+        : null,
+  );
+}
+
+class RemoteResetCredits {
+  const RemoteResetCredits({
+    required this.bankedCount,
+    required this.redeemableCount,
+    this.soonestExpiryAt,
+  });
+
+  final int bankedCount;
+  final int redeemableCount;
+  final int? soonestExpiryAt;
+
+  factory RemoteResetCredits.fromJson(JsonMap json) => RemoteResetCredits(
+    bankedCount: _int(json, 'bankedCount'),
+    redeemableCount: _int(json, 'redeemableCount'),
+    soonestExpiryAt: _optionalInt(json, 'soonestExpiryAt'),
+  );
+}
+
+class RemoteUsageDay {
+  const RemoteUsageDay({
+    required this.day,
+    required this.requests,
+    required this.totalTokens,
+    required this.cost,
+  });
+
+  final String day;
+  final int requests;
+  final int totalTokens;
+  final double cost;
+
+  factory RemoteUsageDay.fromJson(JsonMap json) => RemoteUsageDay(
+    day: _text(json, 'day'),
+    requests: _int(json, 'requests'),
+    totalTokens: _int(json, 'totalTokens'),
+    cost: _double(json, 'cost'),
+  );
+}
+
+class RemoteUsageActivity {
+  const RemoteUsageActivity({
+    required this.from,
+    required this.through,
+    required this.costAvailable,
+    required this.totalRequests,
+    required this.totalTokens,
+    required this.totalCost,
+    required this.daily,
+  });
+
+  final String from;
+  final String through;
+  final bool costAvailable;
+  final int totalRequests;
+  final int totalTokens;
+  final double totalCost;
+  final List<RemoteUsageDay> daily;
+
+  factory RemoteUsageActivity.fromJson(JsonMap json) => RemoteUsageActivity(
+    from: _text(json, 'from'),
+    through: _text(json, 'through'),
+    costAvailable: _bool(json, 'costAvailable'),
+    totalRequests: _int(json, 'totalRequests'),
+    totalTokens: _int(json, 'totalTokens'),
+    totalCost: _double(json, 'totalCost'),
+    daily: _maps(json['daily']).map(RemoteUsageDay.fromJson).toList(),
+  );
+}
+
+class RemoteUsageReport {
+  const RemoteUsageReport({
+    required this.snapshotAt,
+    required this.snapshotSource,
+    required this.providers,
+    required this.activity,
+    required this.truncated,
+    this.checkedAt,
+  });
+
+  final int snapshotAt;
+  final String? snapshotSource;
+  final int? checkedAt;
+  final List<RemoteUsageProvider> providers;
+  final RemoteUsageActivity activity;
+  final bool truncated;
+
+  factory RemoteUsageReport.fromJson(JsonMap json) => RemoteUsageReport(
+    snapshotAt: _int(json, 'snapshotAt'),
+    snapshotSource: json['snapshotSource'] is String
+        ? json['snapshotSource']! as String
+        : null,
+    checkedAt: _optionalInt(json, 'checkedAt'),
+    providers: _maps(json['providers'])
+        .map(RemoteUsageProvider.fromJson)
+        .toList(),
+    activity: RemoteUsageActivity.fromJson(asJsonMap(json['activity'])),
+    truncated: _bool(json, 'truncated'),
+  );
+}
+
+class RemoteDashboardBreakdown {
+  const RemoteDashboardBreakdown({
+    required this.requests,
+    required this.successfulRequests,
+    required this.failedRequests,
+    required this.errorRate,
+    required this.inputTokens,
+    required this.outputTokens,
+    required this.cacheReadTokens,
+    required this.cacheWriteTokens,
+    required this.apiEquivalentCost,
+    required this.unpricedRequests,
+  });
+
+  final int requests;
+  final int successfulRequests;
+  final int failedRequests;
+  final double errorRate;
+  final int inputTokens;
+  final int outputTokens;
+  final int cacheReadTokens;
+  final int cacheWriteTokens;
+  final double apiEquivalentCost;
+  final int unpricedRequests;
+
+  factory RemoteDashboardBreakdown.fromJson(JsonMap json) =>
+      RemoteDashboardBreakdown(
+        requests: _int(json, 'requests'),
+        successfulRequests: _int(json, 'successfulRequests'),
+        failedRequests: _int(json, 'failedRequests'),
+        errorRate: _double(json, 'errorRate'),
+        inputTokens: _int(json, 'inputTokens'),
+        outputTokens: _int(json, 'outputTokens'),
+        cacheReadTokens: _int(json, 'cacheReadTokens'),
+        cacheWriteTokens: _int(json, 'cacheWriteTokens'),
+        apiEquivalentCost: _double(json, 'apiEquivalentCost'),
+        unpricedRequests: _int(json, 'unpricedRequests'),
+      );
+}
+
+class RemoteDashboardCostBreakdown {
+  const RemoteDashboardCostBreakdown({
+    required this.input,
+    required this.output,
+    required this.cacheRead,
+    required this.cacheWrite,
+  });
+
+  final double input;
+  final double output;
+  final double cacheRead;
+  final double cacheWrite;
+
+  factory RemoteDashboardCostBreakdown.fromJson(JsonMap json) =>
+      RemoteDashboardCostBreakdown(
+        input: _double(json, 'input'),
+        output: _double(json, 'output'),
+        cacheRead: _double(json, 'cacheRead'),
+        cacheWrite: _double(json, 'cacheWrite'),
+      );
+}
+
+class RemoteDashboardSummary {
+  const RemoteDashboardSummary({
+    required this.breakdown,
+    required this.cacheRate,
+    required this.cacheSavings,
+    required this.costAvailable,
+    required this.activeTimeMs,
+    required this.avgDurationMs,
+    required this.avgTtftMs,
+    required this.avgTokensPerSecond,
+    required this.costBreakdown,
+  });
+
+  final RemoteDashboardBreakdown breakdown;
+  final double cacheRate;
+  final double cacheSavings;
+  final bool costAvailable;
+  final int activeTimeMs;
+  final double? avgDurationMs;
+  final double? avgTtftMs;
+  final double? avgTokensPerSecond;
+  final RemoteDashboardCostBreakdown costBreakdown;
+
+  int get requests => breakdown.requests;
+  int get successfulRequests => breakdown.successfulRequests;
+  int get failedRequests => breakdown.failedRequests;
+  double get errorRate => breakdown.errorRate;
+  int get inputTokens => breakdown.inputTokens;
+  int get outputTokens => breakdown.outputTokens;
+  int get cacheReadTokens => breakdown.cacheReadTokens;
+  int get cacheWriteTokens => breakdown.cacheWriteTokens;
+  double get apiEquivalentCost => breakdown.apiEquivalentCost;
+  int get unpricedRequests => breakdown.unpricedRequests;
+
+  factory RemoteDashboardSummary.fromJson(JsonMap json) =>
+      RemoteDashboardSummary(
+        breakdown: RemoteDashboardBreakdown.fromJson(json),
+        cacheRate: _double(json, 'cacheRate'),
+        cacheSavings: _double(json, 'cacheSavings'),
+        costAvailable: _bool(json, 'costAvailable'),
+        activeTimeMs: _int(json, 'activeTimeMs'),
+        avgDurationMs: _optionalDouble(json, 'avgDurationMs'),
+        avgTtftMs: _optionalDouble(json, 'avgTtftMs'),
+        avgTokensPerSecond: _optionalDouble(json, 'avgTokensPerSecond'),
+        costBreakdown: RemoteDashboardCostBreakdown.fromJson(
+          asJsonMap(json['costBreakdown']),
+        ),
+      );
+}
+
+class RemoteDashboardModelTotals extends RemoteDashboardBreakdown {
+  const RemoteDashboardModelTotals({
+    required super.requests,
+    required super.successfulRequests,
+    required super.failedRequests,
+    required super.errorRate,
+    required super.inputTokens,
+    required super.outputTokens,
+    required super.cacheReadTokens,
+    required super.cacheWriteTokens,
+    required super.apiEquivalentCost,
+    required super.unpricedRequests,
+    required this.avgDurationMs,
+    required this.avgTtftMs,
+    required this.avgTokensPerSecond,
+  });
+
+  final double? avgDurationMs;
+  final double? avgTtftMs;
+  final double? avgTokensPerSecond;
+
+  factory RemoteDashboardModelTotals.fromJson(JsonMap json) {
+    final base = RemoteDashboardBreakdown.fromJson(json);
+    return RemoteDashboardModelTotals(
+      requests: base.requests,
+      successfulRequests: base.successfulRequests,
+      failedRequests: base.failedRequests,
+      errorRate: base.errorRate,
+      inputTokens: base.inputTokens,
+      outputTokens: base.outputTokens,
+      cacheReadTokens: base.cacheReadTokens,
+      cacheWriteTokens: base.cacheWriteTokens,
+      apiEquivalentCost: base.apiEquivalentCost,
+      unpricedRequests: base.unpricedRequests,
+      avgDurationMs: _optionalDouble(json, 'avgDurationMs'),
+      avgTtftMs: _optionalDouble(json, 'avgTtftMs'),
+      avgTokensPerSecond: _optionalDouble(json, 'avgTokensPerSecond'),
+    );
+  }
+}
+
+class RemoteDashboardSeriesPoint {
+  const RemoteDashboardSeriesPoint({
+    required this.timestamp,
+    required this.requests,
+    required this.errors,
+    required this.tokens,
+    required this.inputTokens,
+    required this.outputTokens,
+    required this.cacheReadTokens,
+    required this.cacheWriteTokens,
+    required this.cost,
+    required this.activeTimeMs,
+  });
+
+  final int timestamp;
+  final int requests;
+  final int errors;
+  final int tokens;
+  final int inputTokens;
+  final int outputTokens;
+  final int cacheReadTokens;
+  final int cacheWriteTokens;
+  final double cost;
+  final int activeTimeMs;
+
+  factory RemoteDashboardSeriesPoint.fromJson(JsonMap json) =>
+      RemoteDashboardSeriesPoint(
+        timestamp: _int(json, 'timestamp'),
+        requests: _int(json, 'requests'),
+        errors: _int(json, 'errors'),
+        tokens: _int(json, 'tokens'),
+        inputTokens: _int(json, 'inputTokens'),
+        outputTokens: _int(json, 'outputTokens'),
+        cacheReadTokens: _int(json, 'cacheReadTokens'),
+        cacheWriteTokens: _int(json, 'cacheWriteTokens'),
+        cost: _double(json, 'cost'),
+        activeTimeMs: _int(json, 'activeTimeMs'),
+      );
+}
+
+class RemoteDashboardModel {
+  const RemoteDashboardModel({
+    required this.model,
+    required this.provider,
+    required this.totals,
+  });
+
+  final String model;
+  final String provider;
+  final RemoteDashboardModelTotals totals;
+
+  factory RemoteDashboardModel.fromJson(JsonMap json) => RemoteDashboardModel(
+    model: _text(json, 'model'),
+    provider: _text(json, 'provider'),
+    totals: RemoteDashboardModelTotals.fromJson(asJsonMap(json['totals'])),
+  );
+}
+
+class RemoteDashboardProvider {
+  const RemoteDashboardProvider({required this.provider, required this.totals});
+
+  final String provider;
+  final RemoteDashboardBreakdown totals;
+
+  factory RemoteDashboardProvider.fromJson(JsonMap json) =>
+      RemoteDashboardProvider(
+        provider: _text(json, 'provider'),
+        totals: RemoteDashboardBreakdown.fromJson(asJsonMap(json['totals'])),
+      );
+}
+
+class RemoteDashboardAttribution {
+  const RemoteDashboardAttribution({
+    required this.kind,
+    required this.totals,
+    this.name,
+    this.decision,
+  });
+
+  final String kind;
+  final String? name;
+  final bool? decision;
+  final RemoteDashboardAttributionTotals totals;
+
+  factory RemoteDashboardAttribution.fromJson(JsonMap json) =>
+      RemoteDashboardAttribution(
+        kind: _text(json, 'kind'),
+        name: json['name'] is String ? json['name']! as String : null,
+        decision: _optionalBool(json, 'decision'),
+        totals: RemoteDashboardAttributionTotals.fromJson(
+          asJsonMap(json['totals']),
+        ),
+      );
+}
+
+class RemoteDashboardAttributionTotals {
+  const RemoteDashboardAttributionTotals({
+    required this.requests,
+    required this.inputTokens,
+    required this.outputTokens,
+    required this.cacheReadTokens,
+    required this.cacheWriteTokens,
+    required this.apiEquivalentCost,
+  });
+
+  final int requests;
+  final int inputTokens;
+  final int outputTokens;
+  final int cacheReadTokens;
+  final int cacheWriteTokens;
+  final double apiEquivalentCost;
+
+  factory RemoteDashboardAttributionTotals.fromJson(JsonMap json) =>
+      RemoteDashboardAttributionTotals(
+        requests: _int(json, 'requests'),
+        inputTokens: _int(json, 'inputTokens'),
+        outputTokens: _int(json, 'outputTokens'),
+        cacheReadTokens: _int(json, 'cacheReadTokens'),
+        cacheWriteTokens: _int(json, 'cacheWriteTokens'),
+        apiEquivalentCost: _double(json, 'apiEquivalentCost'),
+      );
+}
+
+class RemoteDashboardCostPoint {
+  const RemoteDashboardCostPoint({
+    required this.timestamp,
+    required this.input,
+    required this.output,
+    required this.cacheRead,
+    required this.cacheWrite,
+    required this.unpricedRequests,
+    required this.costAvailable,
+  });
+
+  final int timestamp;
+  final double input;
+  final double output;
+  final double cacheRead;
+  final double cacheWrite;
+  final int unpricedRequests;
+  final bool costAvailable;
+
+  factory RemoteDashboardCostPoint.fromJson(JsonMap json) =>
+      RemoteDashboardCostPoint(
+        timestamp: _int(json, 'timestamp'),
+        input: _double(json, 'input'),
+        output: _double(json, 'output'),
+        cacheRead: _double(json, 'cacheRead'),
+        cacheWrite: _double(json, 'cacheWrite'),
+        unpricedRequests: _int(json, 'unpricedRequests'),
+        costAvailable: _bool(json, 'costAvailable'),
+      );
+}
+
+class RemoteDashboardReport {
+  const RemoteDashboardReport({
+    required this.range,
+    required this.period,
+    required this.summary,
+    required this.series,
+    required this.models,
+    required this.providers,
+    required this.attribution,
+    required this.costSeries,
+    required this.truncated,
+  });
+
+  final String range;
+  final RemoteDashboardPeriod period;
+  final RemoteDashboardSummary summary;
+  final List<RemoteDashboardSeriesPoint> series;
+  final List<RemoteDashboardModel> models;
+  final List<RemoteDashboardProvider> providers;
+  final List<RemoteDashboardAttribution> attribution;
+  final List<RemoteDashboardCostPoint> costSeries;
+  final bool truncated;
+
+  factory RemoteDashboardReport.fromJson(JsonMap json) => RemoteDashboardReport(
+    range: _text(json, 'range', '24h'),
+    period: RemoteDashboardPeriod.fromJson(asJsonMap(json['period'])),
+    summary: RemoteDashboardSummary.fromJson(asJsonMap(json['summary'])),
+    series: _maps(json['series'])
+        .map(RemoteDashboardSeriesPoint.fromJson)
+        .toList(),
+    models: _maps(json['models']).map(RemoteDashboardModel.fromJson).toList(),
+    providers: _maps(json['providers'])
+        .map(RemoteDashboardProvider.fromJson)
+        .toList(),
+    attribution: _maps(json['attribution'])
+        .map(RemoteDashboardAttribution.fromJson)
+        .toList(),
+    costSeries: _maps(json['costSeries'])
+        .map(RemoteDashboardCostPoint.fromJson)
+        .toList(),
+    truncated: _bool(json, 'truncated'),
+  );
+}
+
+class RemoteDashboardPeriod {
+  const RemoteDashboardPeriod({
+    required this.from,
+    required this.through,
+    this.currentDay,
+  });
+
+  final int? from;
+  final int through;
+  final String? currentDay;
+
+  factory RemoteDashboardPeriod.fromJson(JsonMap json) => RemoteDashboardPeriod(
+    from: _optionalInt(json, 'from'),
+    through: _int(json, 'through'),
+    currentDay: json['currentDay'] is String
+        ? json['currentDay']! as String
+        : null,
+  );
+}
