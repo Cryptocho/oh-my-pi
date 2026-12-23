@@ -34,9 +34,9 @@ class SessionController extends ChangeNotifier {
   final Map<String, List<String>> _actionTransfers = {};
   final Map<String, String> _actionKinds = {};
   final Map<String, String> _actionTargets = {};
-  final Set<String> _staleActionIds = {};
   StreamSubscription<JsonMap>? _subscription;
   StreamSubscription<RemoteClient?>? _connectionSubscription;
+  String? _historyRequestId;
   int seq = 0;
   String? before;
   String? error;
@@ -112,11 +112,11 @@ class SessionController extends ChangeNotifier {
     efforts = const [];
     controlRequests = const [];
     _blocks.clear();
-    _staleActionIds.addAll(_actionTargets.keys);
-    if (_staleActionIds.length > 128) _staleActionIds.clear();
     _actionTargets.clear();
     actionStates.clear();
     _actionKinds.clear();
+    _historyRequestId = null;
+    loadingOlder = false;
     pendingControlRequestId = null;
     seq = 0;
     before = null;
@@ -148,6 +148,11 @@ class SessionController extends ChangeNotifier {
       _actionTargets.clear();
       _actionKinds.clear();
       _actionTransfers.clear();
+      if (loadingOlder) {
+        loadingOlder = false;
+        _historyRequestId = null;
+        error = '连接中断，更早的消息未载入；可以重试。';
+      }
       stale = true;
       notifyListeners();
       return;
@@ -185,22 +190,8 @@ class SessionController extends ChangeNotifier {
     }
     if (frame['type'] == 'error') {
       final id = frame['id'];
-      if (id is String) {
-        if (_staleActionIds.remove(id)) return;
-        final actionTarget = _actionTargets.remove(id);
-        if (actionTarget != null && actionTarget != sessionId) return;
-        if (id == pendingControlRequestId) {
-          pendingControlRequestId = null;
-          app.setPendingControlRequest(instance.instanceId, sessionId, null);
-        }
-        actionStates[id] = '${frame['message'] ?? '请求失败'}';
-        final transfers = _actionTransfers.remove(id);
-        if (transfers != null) unawaited(_cancelTransfers(transfers));
-        if (loadingOlder) {
-          loadingOlder = false;
-          error = '${frame['message'] ?? '无法载入更早的消息'}';
-        }
-        if (!loaded) error = '${frame['message'] ?? '会话暂不可用'}';
+      if (id is String &&
+          _applyRequestError(id, '${frame['message'] ?? '请求失败'}')) {
         notifyListeners();
       }
       return;
@@ -239,31 +230,9 @@ class SessionController extends ChangeNotifier {
         }
       case 'ack':
         final id = payload['id'];
-        if (id is String) {
-          final accepted = payload['accepted'] == true;
-          if (id == pendingControlRequestId) {
-            if (!accepted) {
-              pendingControlRequestId = null;
-              app.setPendingControlRequest(
-                instance.instanceId,
-                sessionId,
-                null,
-              );
-              actionStates[id] = payload['message'] as String? ?? '控制权申请未被接受';
-            }
-          } else {
-            actionStates[id] = accepted
-                ? (payload['message'] as String? ?? '已接受')
-                : (payload['message'] as String? ?? '已拒绝');
-          }
-          final actionKind = _actionKinds.remove(id);
-          if (actionKind == 'model' && accepted) {
-            unawaited(refreshOptions());
-          }
-          final transfers = _actionTransfers.remove(id);
-          if (!accepted && transfers != null) {
-            unawaited(_cancelTransfers(transfers));
-          }
+        if (id is! String ||
+            !_applyActionAck(id, payload['accepted'] == true, payload)) {
+          return;
         }
       case 'control_request':
         if (isOwner && payload['sessionId'] == sessionId) {
@@ -287,25 +256,71 @@ class SessionController extends ChangeNotifier {
         _applyHistory(payload);
       case 'error':
         final message = '${payload['message'] ?? '会话请求失败'}';
-        error = message;
-        loadingOlder = false;
         final id = payload['id'];
-        if (id is String) {
-          if (_staleActionIds.remove(id)) return;
-          final actionTarget = _actionTargets.remove(id);
-          if (actionTarget != null && actionTarget != sessionId) return;
-          if (id == pendingControlRequestId) {
-            pendingControlRequestId = null;
-            app.setPendingControlRequest(instance.instanceId, sessionId, null);
-          }
-          actionStates[id] = message;
-          final transfers = _actionTransfers.remove(id);
-          if (transfers != null) unawaited(_cancelTransfers(transfers));
+        if (id is! String || !_applyRequestError(id, message)) {
+          return;
         }
+        if (!loaded) error = message;
       case 'attachment':
         break;
     }
     notifyListeners();
+  }
+
+  bool _applyActionAck(String id, bool accepted, JsonMap payload) {
+    if (id == pendingControlRequestId) {
+      if (!accepted) {
+        pendingControlRequestId = null;
+        app.setPendingControlRequest(instance.instanceId, sessionId, null);
+        actionStates[id] = payload['message'] as String? ?? '控制权申请未被接受';
+        return true;
+      }
+      return false;
+    }
+
+    final targetSession = _actionTargets.remove(id);
+    if (targetSession == null) return false;
+    final actionKind = _actionKinds.remove(id);
+    final transfers = _actionTransfers.remove(id);
+    if (targetSession != sessionId) {
+      return false;
+    }
+    actionStates[id] = accepted
+        ? (payload['message'] as String? ?? '已接受')
+        : (payload['message'] as String? ?? '已拒绝');
+    if (actionKind == 'model' && accepted) {
+      unawaited(refreshOptions());
+    }
+    if (!accepted && transfers != null) {
+      unawaited(_cancelTransfers(transfers));
+    }
+    return true;
+  }
+
+  bool _applyRequestError(String id, String message) {
+    if (id == pendingControlRequestId) {
+      pendingControlRequestId = null;
+      app.setPendingControlRequest(instance.instanceId, sessionId, null);
+      actionStates[id] = message;
+      return true;
+    }
+    if (id == _historyRequestId) {
+      _historyRequestId = null;
+      loadingOlder = false;
+      error = message;
+      return true;
+    }
+
+    final targetSession = _actionTargets.remove(id);
+    if (targetSession == null) return false;
+    _actionKinds.remove(id);
+    final transfers = _actionTransfers.remove(id);
+    if (targetSession != sessionId) {
+      return false;
+    }
+    actionStates[id] = message;
+    if (transfers != null) unawaited(_cancelTransfers(transfers));
+    return true;
   }
 
   void _applySnapshot(RemoteSnapshot next) {
@@ -428,23 +443,41 @@ class SessionController extends ChangeNotifier {
   Future<void> loadOlder() async {
     final cursor = before;
     if (loadingOlder || !hasOlder || cursor == null) return;
+    final client = app.client;
+    if (client == null || !client.isOpen) {
+      error = '连接已断开，无法载入更早的消息。';
+      notifyListeners();
+      return;
+    }
+    final requestId = const Uuid().v4();
+    _historyRequestId = requestId;
     loadingOlder = true;
     notifyListeners();
     try {
-      await app.client?.sendRequest(
+      await client.sendRequest(
         instance.instanceId,
         'history',
         sessionId,
         fields: {'before': cursor, 'limit': 50},
+        id: requestId,
       );
     } catch (_) {
-      loadingOlder = false;
-      notifyListeners();
+      if (_historyRequestId == requestId) {
+        _historyRequestId = null;
+        loadingOlder = false;
+        notifyListeners();
+      }
     }
   }
 
   void _applyHistory(JsonMap payload) {
-    if (payload['sessionId'] != sessionId) return;
+    if (payload['id'] != _historyRequestId) return;
+    if (payload['sessionId'] != sessionId) {
+      _historyRequestId = null;
+      loadingOlder = false;
+      return;
+    }
+    _historyRequestId = null;
     final older = (payload['blocks'] as List? ?? const [])
         .whereType<Map>()
         .map((item) => RemoteBlock.fromJson(asJsonMap(item)))

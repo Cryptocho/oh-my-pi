@@ -20,6 +20,13 @@ const collaborator: RemoteActor = {
 	name: "Collaborator",
 };
 
+const desktopOwner: RemoteActor = {
+	connectionId: "desktop-owner-connection",
+	identityId: "desktop-owner",
+	deviceId: "desktop-device",
+	name: "Desktop owner",
+};
+
 function textInModelCalls(mock: MockModel): string {
 	return JSON.stringify(mock.calls.map(call => call.context.messages));
 }
@@ -36,6 +43,80 @@ describe("remote queued authorization with a real AgentSession", () => {
 		authStorage = undefined;
 		tempDir?.removeSync();
 		tempDir = undefined;
+	});
+
+	it("acknowledges a send through the real host and controller", async () => {
+		tempDir = TempDir.createSync("omp-remote-action-ack-");
+		authStorage = await AuthStorage.create(":memory:");
+		authStorage.keys.setRuntime("openai", "test-key");
+		const settings = Settings.isolated({ "compaction.enabled": false, "todo.enabled": false });
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
+		const mock = createMockModel({
+			provider: "openai",
+			id: "gpt-test",
+			handler: { content: ["Synthetic desktop received the message."] },
+		});
+		session = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model: mock, systemPrompt: ["Test"], tools: [], messages: [] },
+				convertToLlm,
+				streamFn: mock.stream,
+			}),
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			settings,
+			modelRegistry,
+			toolRegistry: new Map(),
+		});
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+		});
+		const ack = Promise.withResolvers<boolean>();
+		const controller = new RemoteDesktopController({
+			host,
+			identityId: desktopOwner.identityId,
+			deviceId: desktopOwner.deviceId,
+			instanceId: "instance-real-action-ack",
+			send: frame => {
+				if (
+					frame.type === "deliver" &&
+					frame.to === desktopOwner.connectionId &&
+					frame.payload.type === "ack" &&
+					frame.payload.id === "send-through-host"
+				) {
+					ack.resolve(frame.payload.accepted);
+				}
+			},
+		});
+		controller.start();
+		try {
+			controller.receive({
+				v: 1,
+				type: "request",
+				from: desktopOwner,
+				payload: { type: "subscribe", id: "subscribe-real-action-ack", sessionId: host.getSessionId() },
+			});
+			controller.receive({
+				v: 1,
+				type: "request",
+				from: desktopOwner,
+				payload: {
+					type: "action",
+					id: "send-through-host",
+					sessionId: host.getSessionId(),
+					action: { kind: "send", text: "A real remote desktop send." },
+				},
+			});
+
+			expect(await ack.promise).toBe(true);
+			expect(textInModelCalls(mock)).toContain("A real remote desktop send.");
+			expect(host.getSnapshot().blocks.at(-1)?.text).toContain("Synthetic desktop received the message.");
+		} finally {
+			controller.dispose();
+		}
 	});
 
 	it("withdraws a collaborator follow-up when its grant is revoked before dispatch", async () => {

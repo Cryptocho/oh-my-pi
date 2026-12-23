@@ -835,6 +835,48 @@ describe("remote live session projection", () => {
 });
 
 describe("remote visible transcript projection", () => {
+	test("projects user and assistant Markdown without synthetic role headers", () => {
+		const secret = "REMOTE_MARKDOWN_SECRET_9384";
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+		const messages = [
+			{
+				role: "user",
+				content: `## User-authored heading\n\nUse ${secret} and keep this Markdown.`,
+				timestamp: 1,
+			},
+			{
+				role: "assistant",
+				content: [{ type: "text", text: "# Assistant-authored heading\n\nKeep this reply." }],
+				timestamp: 2,
+			},
+		] as unknown as AgentMessage[];
+		const projection = projectRemoteMessages({ sessionId: "s1", messages, obfuscator });
+		expect(projection.blocks.map(block => block.text)).toEqual([
+			`## User-authored heading\n\nUse ${obfuscator.obfuscate(secret)} and keep this Markdown.`,
+			"# Assistant-authored heading\n\nKeep this reply.",
+		]);
+		expect(projection.blocks.map(block => block.text).join("\n")).not.toContain(secret);
+	});
+
+	test("keeps pure-image attachment data without adding synthetic prose", () => {
+		const imageBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x03, 0x04]);
+		const imageData = Buffer.from(imageBytes).toString("base64");
+		const messages = [
+			{
+				role: "user",
+				content: [{ type: "image", mimeType: "image/png", data: imageData }],
+				timestamp: 1,
+			},
+		] as unknown as AgentMessage[];
+		const projection = projectRemoteMessages({ sessionId: "s1", messages });
+		expect(projection.blocks).toHaveLength(1);
+		expect(projection.blocks[0]?.text).toBe("");
+		expect(projection.blocks[0]?.attachments).toEqual([
+			{ attachmentId: "s1:m:0:0", mime: "image/png", size: imageBytes.byteLength },
+		]);
+		expect(projection.attachments.get("s1:m:0:0")?.data).toBe(imageData);
+	});
+
 	test("omits hidden developer/custom/thinking content and redacts visible secrets", () => {
 		const secret = "SUPER_SECRET_REMOTE_TOKEN_12345";
 		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);

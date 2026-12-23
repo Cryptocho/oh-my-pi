@@ -1,0 +1,384 @@
+import 'dart:async';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:omp_remote/remote/app_state.dart';
+import 'package:omp_remote/remote/models.dart';
+import 'package:omp_remote/remote/remote_client.dart';
+import 'package:omp_remote/ui/session_page.dart';
+import 'package:omp_remote/ui/theme.dart';
+
+const instance = RemoteInstance(
+  instanceId: 'instance',
+  computerId: 'computer',
+  computerLabel: '工作站',
+  ownerId: 'owner',
+  ownerName: '小林',
+  online: true,
+  status: InstanceStatus(
+    sessionId: 'session',
+    project: '/project',
+    title: '移动端消息同步',
+    state: InstanceState.idle,
+  ),
+);
+
+class ChatApp extends RemoteAppState {
+  @override
+  final ChatClient client = ChatClient();
+}
+
+class ChatClient extends Fake implements RemoteClient {
+  final _frames = StreamController<JsonMap>.broadcast(sync: true);
+  final actions = <JsonMap>[];
+  final requests = <String, String>{};
+  String? actionId;
+  Completer<void>? sending;
+
+  @override
+  bool get isOpen => true;
+  @override
+  Stream<JsonMap> get frames => _frames.stream;
+  @override
+  Future<String> subscribe(
+    String instanceId,
+    String sessionId, {
+    int? afterSeq,
+  }) async => 'subscribe';
+  @override
+  Future<void> unsubscribe(String instanceId) async {}
+  @override
+  Future<String> sendAction(
+    String instanceId,
+    String sessionId,
+    JsonMap action, {
+    String? id,
+  }) async {
+    actions.add(action);
+    actionId = id;
+    await sending?.future;
+    return id!;
+  }
+
+  @override
+  Future<String> sendRequest(
+    String instanceId,
+    String type,
+    String sessionId, {
+    String? id,
+    JsonMap fields = const {},
+  }) async {
+    requests[type] = id ?? type;
+    return id ?? type;
+  }
+
+  void deliver(JsonMap payload) => _frames.add({
+    'type': 'delivery',
+    'instanceId': instance.instanceId,
+    'payload': {'sessionId': instance.status.sessionId, ...payload},
+  });
+}
+
+Future<ChatClient> openChat(
+  WidgetTester tester,
+  List<JsonMap> blocks, {
+  Size size = const Size(390, 844),
+  JsonMap snapshot = const {},
+}) async {
+  tester.view.devicePixelRatio = 1;
+  tester.view.physicalSize = size;
+  addTearDown(tester.view.reset);
+  final app = ChatApp();
+  addTearDown(app.dispose);
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: buildRemoteTheme(),
+      home: const SizedBox.shrink(),
+      initialRoute: '/session',
+      routes: {
+        '/session': (_) => SessionPage(
+          app: app,
+          instance: instance,
+          initialSessionId: instance.status.sessionId,
+        ),
+      },
+    ),
+  );
+  await tester.pump();
+  app.client.deliver({
+    'type': 'snapshot',
+    'seq': 1,
+    'blocks': blocks,
+    'rights': {'mode': 'owner'},
+    'status': instance.status.toJson(),
+    ...snapshot,
+  });
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 300));
+  return app.client;
+}
+
+JsonMap message(int id, String text, {String kind = 'assistant'}) => {
+  'blockId': '$id',
+  'text': text,
+  'kind': kind,
+};
+
+void main() {
+  testWidgets('short turns hug their own side and related bubbles stay close', (
+    tester,
+  ) async {
+    await openChat(tester, [
+      message(0, '准备好了'),
+      message(1, '继续', kind: 'user'),
+      message(2, '别忘了截图', kind: 'user'),
+      message(3, '## assistant\n\n原文标题'),
+    ]);
+    final reply = tester.getRect(find.text('准备好了'));
+    final outgoing = tester.getRect(find.text('继续'));
+    final grouped = tester.getRect(find.text('别忘了截图'));
+    expect(reply.right, lessThan(outgoing.left));
+    expect(grouped.right, closeTo(outgoing.right, 1));
+    expect(
+      grouped.top - outgoing.bottom,
+      lessThan(outgoing.top - reply.bottom),
+    );
+    expect(find.text('assistant'), findsOneWidget);
+    await tester.longPress(find.text('准备好了'));
+    await tester.pump();
+    expect(
+      tester
+          .widget<EditableText>(find.text('准备好了'))
+          .controller
+          .selection
+          .isCollapsed,
+      isFalse,
+    );
+  });
+
+  testWidgets(
+    'a tool stays collapsed until tapped; code and image-only attachments remain accessible',
+    (tester) async {
+      await openChat(tester, [
+        for (var i = 2; i <= 18; i++) message(i, '消息 $i'),
+        {
+          ...message(
+            0,
+            '```dart\nfinal x = 1;\n```\n\n${'结果\n\n' * 24}',
+            kind: 'tool',
+          ),
+          'title': 'read',
+        },
+        {
+          ...message(1, '', kind: 'user'),
+          'attachments': [
+            {
+              'attachmentId': 'image',
+              'name': '界面截图.png',
+              'mime': 'image/png',
+              'size': 4096,
+            },
+          ],
+        },
+      ], size: const Size(320, 640));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('复制代码'), findsNothing);
+      expect(find.text('界面截图.png').hitTestable(), findsOneWidget);
+      final toolY = tester.getTopLeft(find.text('read')).dy;
+      await tester.tap(find.text('read'));
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(find.text('read')).dy, closeTo(toolY, 1));
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, -140));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('复制代码').hitTestable(), findsOneWidget);
+      await tester.tap(find.text('read'));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('复制代码'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'streaming, history prepends and jump-to-latest respect the reading position',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [for (var index = 0; index <= 45; index++) message(index, '消息 $index')],
+        snapshot: {'before': 'page'},
+      );
+      await tester.pumpAndSettle();
+      final view = find.byType(CustomScrollView);
+      final position = tester
+          .widget<CustomScrollView>(view)
+          .controller!
+          .position;
+      final last = find.byKey(const ValueKey('45'));
+      expect(
+        tester.getBottomLeft(last).dy,
+        closeTo(tester.getBottomLeft(view).dy, 12),
+      );
+      client.deliver({
+        'type': 'delta',
+        'seq': 2,
+        'blocks': [message(45, '新增一行\n\n' * 8)],
+      });
+      await tester.pumpAndSettle();
+      expect(
+        tester.getBottomLeft(last).dy,
+        closeTo(tester.getBottomLeft(view).dy, 12),
+      );
+      await tester.drag(view, const Offset(0, 260));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('跳到最新'), findsOneWidget);
+
+      position.jumpTo(8);
+      await tester.pump();
+      final anchor = find.byKey(const ValueKey('3'));
+      final before = tester.getTopLeft(anchor).dy;
+      client.deliver({
+        'type': 'delta',
+        'seq': 3,
+        'blocks': [message(45, '内容仍在增长\n\n' * 20), message(46, '最新')],
+      });
+      await tester.pump();
+      expect(tester.getTopLeft(anchor).dy, closeTo(before, 1));
+      client.deliver({
+        'type': 'history',
+        'id': client.requests['history']!,
+        'blocks': [
+          for (var index = -20; index < 0; index++)
+            message(index, '更早的消息\n\n' * 3),
+        ],
+      });
+      await tester.pumpAndSettle();
+      expect(position.minScrollExtent, lessThan(-300));
+      expect(tester.getTopLeft(anchor).dy, closeTo(before, 1));
+      await tester.tap(find.byTooltip('跳到最新'));
+      await tester.pumpAndSettle();
+      expect(
+        tester.getBottomLeft(find.byKey(const ValueKey('46'))).dy,
+        closeTo(tester.getBottomLeft(view).dy, 12),
+      );
+      expect(find.byTooltip('跳到最新'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'narrow keyboard layout keeps the current reply and send controls reachable',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [for (var i = 0; i < 12; i++) message(i, '消息 $i')],
+        size: const Size(320, 640),
+        snapshot: {
+          'status': {
+            ...instance.status.toJson(),
+            'state': 'working',
+            'model': 'very-long-model-name-with-a-provider',
+            'title': '一段很长的中文标题' * 8,
+            'effort': 'high',
+            'contextUsed': 32768,
+            'contextLimit': 128000,
+            'tokenRate': 128.9,
+          },
+        },
+      );
+      await tester.enterText(find.byType(TextField), '先看看\n这一行');
+      tester.view.viewInsets = const FakeViewPadding(bottom: 260);
+      await tester.pumpAndSettle();
+      expect(
+        tester.getBottomLeft(find.byType(TextField)).dy,
+        lessThanOrEqualTo(380),
+      );
+      expect(
+        tester.getBottomLeft(find.byKey(const ValueKey('11'))).dy,
+        closeTo(tester.getBottomLeft(find.byType(CustomScrollView)).dy, 12),
+      );
+      client.sending = Completer<void>();
+      await tester.tap(find.byTooltip('插话'));
+      await tester.pump();
+      expect(client.actions.single, {'kind': 'steer', 'text': '先看看\n这一行'});
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      client.sending!.complete();
+      await tester.pumpAndSettle();
+      client.deliver({
+        'type': 'ack',
+        'id': client.actionId,
+        'accepted': false,
+        'message': '桌面已切换会话',
+      });
+      await tester.pump();
+      expect(find.text('桌面已切换会话'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), '稍后');
+      await tester.pump();
+      await tester.tap(find.byTooltip('排队发送'));
+      await tester.pump();
+      await tester.tap(find.text('停止'));
+      await tester.pump();
+      client.deliver({
+        'type': 'delta',
+        'seq': 2,
+        'status': instance.status.toJson(),
+      });
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '现在发送');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pump();
+      expect(client.actions.map((item) => item['kind']), [
+        'steer',
+        'queue',
+        'interrupt',
+        'send',
+      ]);
+    },
+  );
+
+  testWidgets(
+    'watchers request control, then answer Ask without losing access to the transcript',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [message(0, '确认一个选项')],
+        size: const Size(320, 480),
+        snapshot: {
+          'rights': {'mode': 'read'},
+          'ask': {
+            'askId': 'ask-1',
+            'questions': [
+              {'id': 'note', 'kind': 'text', 'label': '备注', 'required': true},
+            ],
+          },
+        },
+      );
+      expect(find.byTooltip('发送'), findsNothing);
+      expect(find.text('提交回答'), findsNothing);
+      await tester.tap(find.text('申请控制权'));
+      await tester.pump();
+      expect(client.requests, contains('control_request'));
+      client.deliver({
+        'type': 'rights',
+        'rights': {
+          'mode': 'control',
+          'grant': {'grantId': 'grant', 'deviceId': 'phone', 'name': '小林'},
+        },
+      });
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextFormField), '继续');
+      await tester.tap(find.text('提交回答'));
+      await tester.pump();
+      expect(client.actions.single, {
+        'kind': 'ask',
+        'askId': 'ask-1',
+        'answers': {'note': '继续'},
+      });
+      client.deliver({'type': 'delta', 'seq': 2, 'ask': null});
+      await tester.pump();
+      expect(find.text('提交回答'), findsNothing);
+      expect(find.byTooltip('发送'), findsOneWidget);
+      client.deliver({'type': 'delta', 'seq': 4});
+      await tester.pump();
+      expect(find.byTooltip('发送'), findsNothing);
+      expect(find.text('申请控制权'), findsNothing);
+    },
+  );
+}

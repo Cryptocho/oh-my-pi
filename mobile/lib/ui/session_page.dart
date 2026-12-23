@@ -2,9 +2,9 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_highlight/flutter_highlight.dart';
-import 'package:flutter_highlight/themes/dracula.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:markdown/markdown.dart' as md;
@@ -35,19 +35,19 @@ class SessionPage extends StatefulWidget {
 class _SessionPageState extends State<SessionPage> {
   late final SessionController _session;
   final TextEditingController _composer = TextEditingController();
-  final ScrollController _scroll = ScrollController();
+  final ScrollController _scroll = ScrollController(keepScrollOffset: false);
   final ImagePicker _picker = ImagePicker();
   final List<_ImageAttachment> _images = [];
   String? _transferProgress;
   bool _sending = false;
-  int _observedBlocks = -1;
-  bool _wasNearLatest = true;
-  double? _historyOffset;
-  double? _historyExtent;
+  late String _sessionId;
+  String? _firstBlock;
+  bool _followLatest = true;
 
   @override
   void initState() {
     super.initState();
+    _sessionId = widget.initialSessionId;
     _session = SessionController(
       app: widget.app,
       instance: widget.instance,
@@ -58,40 +58,45 @@ class _SessionPageState extends State<SessionPage> {
   }
 
   void _onScroll() {
-    if (!_scroll.hasClients) return;
     final position = _scroll.position;
-    _wasNearLatest = position.extentAfter < 100;
-    if (position.pixels < 80 && _session.hasOlder && !_session.loadingOlder) {
-      _historyOffset = position.pixels;
-      _historyExtent = position.maxScrollExtent;
+    final nearLatest = position.extentAfter < 48;
+    if (_followLatest != nearLatest) {
+      setState(() => _followLatest = nearLatest);
+    }
+    if (!nearLatest && position.extentBefore < 64 && !_session.stale) {
       unawaited(_session.loadOlder());
+    }
+  }
+
+  // Covers replacement of a streaming block, lazy sliver extent corrections,
+  // keyboard insets and composer growth, not just a change in message count.
+  bool _onMetrics(ScrollMetricsNotification event) {
+    if (event.depth != 0) return false;
+    if (_followLatest) {
+      _scrollToLatest();
+    } else if (event.metrics.extentAfter == 0) {
+      setState(() => _followLatest = true);
+    }
+    return false;
+  }
+
+  void _onToolExpansion(bool expanded) {
+    // Expanding a result is a reading action. Don't scroll past its start.
+    if (expanded && _followLatest && _scroll.position.maxScrollExtent > 0) {
+      setState(() => _followLatest = false);
     }
   }
 
   void _onSessionChanged() {
     if (!mounted) return;
-    final count = _session.blocks.length;
-    final firstSnapshot = _observedBlocks == -1 && _session.loaded;
-    final newBlocks = count > _observedBlocks && _observedBlocks >= 0;
-    _observedBlocks = count;
+    if (_sessionId != _session.sessionId) {
+      _sessionId = _session.sessionId;
+      _firstBlock = null;
+      _followLatest = true;
+      _composer.clear();
+      _images.clear();
+    }
     setState(() {});
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!_scroll.hasClients) return;
-      if (_historyOffset != null && _historyExtent != null && newBlocks) {
-        final delta = _scroll.position.maxScrollExtent - _historyExtent!;
-        _scroll.jumpTo(
-          (_historyOffset! + delta).clamp(0, _scroll.position.maxScrollExtent),
-        );
-        _historyOffset = null;
-        _historyExtent = null;
-      } else if (firstSnapshot || (_wasNearLatest && newBlocks)) {
-        _scroll.animateTo(
-          _scroll.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 220),
-          curve: Curves.easeOut,
-        );
-      }
-    });
   }
 
   @override
@@ -107,6 +112,7 @@ class _SessionPageState extends State<SessionPage> {
   }
 
   Future<void> _selectImage() async {
+    final target = _sessionId;
     if (_images.length >= 32) {
       _message('单次操作最多添加 32 张图片');
       return;
@@ -131,11 +137,12 @@ class _SessionPageState extends State<SessionPage> {
         ),
       ),
     );
-    if (options == null) return;
+    if (!mounted || options == null || target != _sessionId) return;
     try {
       final image = await _picker.pickImage(source: options);
       if (image == null) return;
       final size = await image.length();
+      if (!mounted || target != _sessionId || _sending) return;
       if (size <= 0 || size > ImageTransferClient.maxImageBytes) {
         _message('图片必须大于 0 且不超过 32 MiB；原图不会被压缩');
         return;
@@ -163,10 +170,11 @@ class _SessionPageState extends State<SessionPage> {
     if (text.isEmpty && _images.isEmpty) return;
     final client = widget.app.client;
     if (client == null || !client.isOpen) {
-      _message('连接已断开，图片没有上传');
+      _message('连接已断开，消息没有发送');
       return;
     }
     final targetSession = _session.sessionId;
+    final instanceId = widget.instance.instanceId;
     final transferClient = ImageTransferClient(client);
     final transferIds = <String>[];
     setState(() => _sending = true);
@@ -174,7 +182,7 @@ class _SessionPageState extends State<SessionPage> {
       for (var index = 0; index < _images.length; index++) {
         final image = _images[index];
         final uploaded = await transferClient.upload(
-          instanceId: widget.instance.instanceId,
+          instanceId: instanceId,
           sessionId: targetSession,
           mime: image.mime,
           name: '手机图片 ${index + 1}',
@@ -205,6 +213,10 @@ class _SessionPageState extends State<SessionPage> {
         );
         transferIds.add(uploaded.transferId);
       }
+      if (!mounted || _sessionId != targetSession) {
+        throw StateError('会话已切换，消息没有发送');
+      }
+      if (_transferProgress != null) setState(() => _transferProgress = null);
       await _session.sendAction({
         'kind': kind,
         'text': text,
@@ -213,6 +225,7 @@ class _SessionPageState extends State<SessionPage> {
               .map((transferId) => {'transferId': transferId})
               .toList(),
       }, imageTransferIds: transferIds);
+      if (!mounted || _sessionId != targetSession) return;
       _composer.clear();
       setState(() {
         _images.clear();
@@ -222,7 +235,7 @@ class _SessionPageState extends State<SessionPage> {
     } catch (error) {
       for (final transferId in transferIds) {
         await transferClient.cancel(
-          instanceId: widget.instance.instanceId,
+          instanceId: instanceId,
           sessionId: targetSession,
           transferId: transferId,
           quiet: true,
@@ -288,15 +301,19 @@ class _SessionPageState extends State<SessionPage> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(12),
-                  child: Image.memory(
-                    data.bytes,
-                    fit: BoxFit.contain,
-                    cacheWidth: 1200,
-                    errorBuilder: (_, _, _) => const Padding(
-                      padding: EdgeInsets.all(24),
-                      child: Text('无法解码此图片附件'),
+                Flexible(
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: InteractiveViewer(
+                      child: Image.memory(
+                        data.bytes,
+                        fit: BoxFit.contain,
+                        cacheWidth: 1200,
+                        errorBuilder: (_, _, _) => const Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Text('无法解码此图片附件'),
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -330,6 +347,7 @@ class _SessionPageState extends State<SessionPage> {
   }
 
   Future<void> _selectModelOrEffort() async {
+    final target = _sessionId;
     final models = _session.models;
     final efforts = _session.efforts;
     final choice = await showModalBottomSheet<_SessionChoice>(
@@ -337,7 +355,7 @@ class _SessionPageState extends State<SessionPage> {
       backgroundColor: Mocha.surface,
       builder: (_) => _ModelEffortSheet(models: models, efforts: efforts),
     );
-    if (choice == null) return;
+    if (!mounted || choice == null || target != _sessionId) return;
     try {
       if (choice.model != null) {
         await _session.sendAction({'kind': 'model', 'model': choice.model});
@@ -353,11 +371,8 @@ class _SessionPageState extends State<SessionPage> {
 
   void _scrollToLatest() {
     if (!_scroll.hasClients) return;
-    _scroll.animateTo(
-      _scroll.position.maxScrollExtent,
-      duration: const Duration(milliseconds: 220),
-      curve: Curves.easeOut,
-    );
+    final position = _scroll.position;
+    if (position.extentAfter > 0) position.jumpTo(position.maxScrollExtent);
   }
 
   void _message(String value) {
@@ -369,26 +384,22 @@ class _SessionPageState extends State<SessionPage> {
   Widget build(BuildContext context) {
     final status = _session.status ?? widget.instance.status;
     final isWorking = status.state == InstanceState.working;
+    final canAct = _session.loaded && _session.canControl && !_session.stale;
+    final action = _transferProgress ?? _session.actionStates.values.lastOrNull;
     return Scaffold(
+      backgroundColor: Mocha.mantle,
       appBar: AppBar(
-        titleSpacing: 4,
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              status.title.isEmpty ? 'OMP 会话' : status.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.titleSmall,
-            ),
-            Text(
-              '${widget.instance.ownerName} · ${widget.instance.computerLabel}',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.labelSmall
-                  ?.copyWith(color: Mocha.muted),
-            ),
-          ],
+        leadingWidth: 48,
+        titleSpacing: 0,
+        scrolledUnderElevation: 0,
+        title: Tooltip(
+          message:
+              '${status.title}\n${widget.instance.ownerName} · ${widget.instance.computerLabel}',
+          child: _SessionTitle(
+            instance: widget.instance,
+            status: status,
+            syncing: !_session.loaded || _session.stale,
+          ),
         ),
         actions: [
           IconButton(
@@ -398,10 +409,7 @@ class _SessionPageState extends State<SessionPage> {
           ),
           IconButton(
             tooltip: _session.optionsRefreshing ? '正在刷新模型选项' : '模型、工作量或新会话',
-            onPressed:
-                _session.canControl &&
-                    !_session.stale &&
-                    !_session.optionsRefreshing
+            onPressed: canAct && !_session.optionsRefreshing
                 ? _selectModelOrEffort
                 : null,
             icon: _session.optionsRefreshing
@@ -413,125 +421,178 @@ class _SessionPageState extends State<SessionPage> {
           ),
         ],
       ),
-      body: Column(
-        children: [
-          _StatusBand(
-            status: status,
-            rights: _session.rights,
-            stale: _session.stale,
-            onRevoke: _revokeGrant,
-          ),
-          if (_session.stale && _session.loaded)
-            const _SessionNotice(
-              icon: Icons.sync_problem_rounded,
-              color: Mocha.yellow,
-              text: '连接中断或事件序号不连续；正在重新同步。控制已停用。',
-            ),
-          if (_session.controlRequests.isNotEmpty && _session.isOwner)
-            ..._session.controlRequests.map(
-              (request) => _ControlRequestCard(
-                request: request,
-                ownerName: widget.instance.ownerName,
-                computerLabel: widget.instance.computerLabel,
-                project: status.project,
-                sessionTitle: status.title,
-                onDecision: (decision, label) =>
-                    _decideControl(request.requestId, decision, label),
+      body: SafeArea(
+        top: false,
+        child: Column(
+          children: [
+            if (_session.stale && _session.loaded)
+              const _SessionNotice(
+                icon: Icons.sync_problem_rounded,
+                color: Mocha.yellow,
+                text: '连接中断或事件序号不连续；正在重新同步。控制已停用。',
+              )
+            else if (_session.rights?.grant case final grant?)
+              _GrantBar(
+                grant: grant,
+                onRevoke: _session.isOwner ? _revokeGrant : null,
               ),
+            Expanded(
+              child: _session.loaded
+                  ? _buildBlocks(status)
+                  : _session.error != null
+                  ? _SessionNotice(
+                      icon: Icons.cloud_off_rounded,
+                      color: Mocha.red,
+                      text: _session.error!,
+                    )
+                  : const Center(child: CircularProgressIndicator()),
             ),
-          if (_session.ask case final ask?)
-            AskCard(
-              ask: ask,
-              canAnswer: _session.canControl && !_session.stale,
-              onSubmit: _answerAsk,
-            ),
-          Expanded(
-            child: _session.loaded
-                ? _buildBlocks()
-                : _session.error != null
-                ? _SessionNotice(
-                    icon: Icons.cloud_off_rounded,
-                    color: Mocha.red,
-                    text: _session.error!,
-                  )
-                : const Center(child: CircularProgressIndicator()),
-          ),
-          if (_session.actionStates.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 4, 14, 6),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  _session.actionStates.values.last,
-                  style: const TextStyle(color: Mocha.muted, fontSize: 12),
+            if (action != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 4,
+                ),
+                child: Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    action,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Mocha.muted, fontSize: 12),
+                  ),
                 ),
               ),
-            ),
-          if (!_session.canControl || !_session.loaded || _session.stale)
-            _readOnlyBar()
-          else
-            _Composer(
-              controller: _composer,
-              images: _images,
-              transferProgress: _transferProgress,
-              busy: _sending,
-              onAddImage: _selectImage,
-              onRemoveImage: (index) => setState(() => _images.removeAt(index)),
-              onSend: () => _send(isWorking ? 'steer' : 'send'),
-              onQueue: () => _send('queue'),
-              onInterrupt: isWorking ? _interrupt : null,
-              working: isWorking,
-            ),
-        ],
+            if (_session.loaded)
+              _StatusBand(
+                status: status,
+                onInterrupt: isWorking && canAct ? _interrupt : null,
+              ),
+            if (!canAct)
+              _readOnlyBar()
+            else
+              _Composer(
+                controller: _composer,
+                keyboardOpen: MediaQuery.viewInsetsOf(context).bottom > 0,
+                images: _images,
+                busy: _sending,
+                onAddImage: _selectImage,
+                onRemoveImage: (index) =>
+                    setState(() => _images.removeAt(index)),
+                onSend: () => _send(isWorking ? 'steer' : 'send'),
+                onQueue: () => _send('queue'),
+                working: isWorking,
+              ),
+          ],
+        ),
       ),
     );
   }
 
-  Widget _buildBlocks() {
+  Widget _buildBlocks(InstanceStatus status) {
     final blocks = _session.blocks;
-    if (blocks.isEmpty) {
+    final requests = _session.controlRequests;
+    if (blocks.isEmpty &&
+        _session.ask == null &&
+        requests.isEmpty &&
+        !_session.hasOlder) {
       return const Center(
         child: Text('此会话暂无可见消息', style: TextStyle(color: Mocha.muted)),
       );
     }
+    // The first snapshot block stays at offset zero. Loading history grows
+    // the list up from it, while streamed replies grow down.
+    var split = blocks.indexWhere((block) => block.blockId == _firstBlock);
+    if (split < 0) {
+      split = 0;
+      _firstBlock = blocks.firstOrNull?.blockId;
+    }
+    const center = ValueKey('live');
+    Widget message(int index) => _ChatMessage(
+      key: ValueKey(blocks[index].blockId),
+      block: blocks[index],
+      // Don't shrink the anchor's top margin or remove its sender when
+      // the last message of an older page is by the same speaker.
+      previous: index > 0 && index != split ? blocks[index - 1] : null,
+      next: index + 1 < blocks.length ? blocks[index + 1] : null,
+      onAttachment: _openAttachment,
+      onToolExpansion: _onToolExpansion,
+    );
     return Stack(
       children: [
-        ListView.builder(
-          controller: _scroll,
-          padding: const EdgeInsets.fromLTRB(14, 12, 14, 24),
-          itemCount: blocks.length + (_session.hasOlder ? 1 : 0),
-          itemBuilder: (context, index) {
-            if (_session.hasOlder && index == 0) {
-              return Padding(
-                padding: const EdgeInsets.only(bottom: 10),
-                child: Center(
-                  child: _session.loadingOlder
-                      ? const CircularProgressIndicator()
-                      : TextButton.icon(
-                          onPressed: _session.loadOlder,
-                          icon: const Icon(Icons.history_rounded),
-                          label: const Text('加载更早的消息'),
-                        ),
+        NotificationListener<ScrollMetricsNotification>(
+          onNotification: _onMetrics,
+          child: CustomScrollView(
+            key: ValueKey(_sessionId),
+            center: center,
+            controller: _scroll,
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+            slivers: [
+              if (_session.hasOlder)
+                SliverToBoxAdapter(
+                  child: Center(
+                    child: _session.loadingOlder
+                        ? const Padding(
+                            padding: EdgeInsets.all(12),
+                            child: SizedBox.square(
+                              dimension: 22,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                          )
+                        : TextButton.icon(
+                            onPressed: _session.stale
+                                ? null
+                                : _session.loadOlder,
+                            icon: const Icon(Icons.history_rounded),
+                            label: const Text('加载更早的消息'),
+                          ),
+                  ),
                 ),
-              );
-            }
-            final blockIndex = index - (_session.hasOlder ? 1 : 0);
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 12),
-              child: _BlockCard(
-                block: blocks[blockIndex],
-                onAttachment: _openAttachment,
+              if (split > 0)
+                SliverList.builder(
+                  itemCount: split,
+                  itemBuilder: (_, index) => message(split - index - 1),
+                ),
+              SliverList.builder(
+                key: center,
+                itemCount: blocks.length - split,
+                itemBuilder: (_, index) => message(split + index),
               ),
-            );
-          },
+              if (_session.isOwner && !_session.stale)
+                for (final request in requests)
+                  SliverToBoxAdapter(
+                    child: _ControlRequestCard(
+                      request: request,
+                      ownerName: widget.instance.ownerName,
+                      computerLabel: widget.instance.computerLabel,
+                      project: status.project,
+                      sessionTitle: status.title,
+                      onDecision: (decision, label) =>
+                          _decideControl(request.requestId, decision, label),
+                    ),
+                  ),
+              if (_session.ask case final ask?)
+                SliverToBoxAdapter(
+                  child: AskCard(
+                    ask: ask,
+                    canAnswer: _session.canControl && !_session.stale,
+                    onSubmit: _answerAsk,
+                  ),
+                ),
+              const SliverToBoxAdapter(child: SizedBox(height: 10)),
+            ],
+          ),
         ),
-        if (!_wasNearLatest)
+        if (!_followLatest)
           Positioned(
             right: 12,
             bottom: 10,
             child: FloatingActionButton.small(
               heroTag: 'jump_latest',
               tooltip: '跳到最新',
+              backgroundColor: Mocha.overlay,
+              foregroundColor: Mocha.text,
+              shape: const CircleBorder(),
               onPressed: _scrollToLatest,
               child: const Icon(Icons.arrow_downward_rounded),
             ),
@@ -544,38 +605,28 @@ class _SessionPageState extends State<SessionPage> {
     if (_session.loaded &&
         _session.rights?.mode == RightsMode.read &&
         !_session.stale) {
-      return SafeArea(
-        top: false,
-        child: Container(
-          width: double.infinity,
-          padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-          decoration: const BoxDecoration(
-            color: Mocha.surface,
-            border: Border(top: BorderSide(color: Mocha.overlay)),
-          ),
-          child: FilledButton.icon(
-            onPressed: _session.controlRequestPending ? null : _requestControl,
-            icon: Icon(
-              _session.controlRequestPending
-                  ? Icons.hourglass_top_rounded
-                  : Icons.lock_open_rounded,
+      return ColoredBox(
+        color: Mocha.base,
+        child: Row(
+          children: [
+            const SizedBox(width: 14),
+            const Icon(Icons.visibility_outlined, size: 18, color: Mocha.muted),
+            const SizedBox(width: 7),
+            const Expanded(
+              child: Text('旁观模式', style: TextStyle(color: Mocha.muted)),
             ),
-            label: Text(_session.controlRequestPending ? '等待批准' : '申请控制权'),
-          ),
+            TextButton(
+              onPressed: _session.controlRequestPending
+                  ? null
+                  : _requestControl,
+              child: Text(_session.controlRequestPending ? '等待批准' : '申请控制权'),
+            ),
+            const SizedBox(width: 6),
+          ],
         ),
       );
     }
-    return const SafeArea(
-      top: false,
-      child: Padding(
-        padding: EdgeInsets.fromLTRB(16, 10, 16, 12),
-        child: Text(
-          '正在连接实时会话…',
-          textAlign: TextAlign.center,
-          style: TextStyle(color: Mocha.muted),
-        ),
-      ),
-    );
+    return const SizedBox.shrink();
   }
 
   Future<void> _revokeGrant() async {
@@ -603,146 +654,198 @@ class _SessionPageState extends State<SessionPage> {
   }
 }
 
-class _StatusBand extends StatelessWidget {
-  const _StatusBand({
+class _SessionTitle extends StatelessWidget {
+  const _SessionTitle({
+    required this.instance,
     required this.status,
-    required this.rights,
-    required this.stale,
-    required this.onRevoke,
+    required this.syncing,
   });
-
+  final RemoteInstance instance;
   final InstanceStatus status;
-  final Rights? rights;
-  final bool stale;
-  final VoidCallback onRevoke;
+  final bool syncing;
 
   @override
   Widget build(BuildContext context) {
-    final stateColor = stale
+    final stateColor = syncing
         ? Mocha.yellow
         : switch (status.state) {
             InstanceState.working => Mocha.blue,
             InstanceState.waiting => Mocha.yellow,
             InstanceState.idle => Mocha.green,
           };
-    final contextPercent =
-        status.contextLimit == null || status.contextLimit! == 0
-        ? null
-        : ((status.contextUsed ?? 0) / status.contextLimit!).clamp(0, 1);
-    final grant = rights?.grant;
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.fromLTRB(16, 10, 16, 11),
-      decoration: const BoxDecoration(
-        color: Mocha.mantle,
-        border: Border(bottom: BorderSide(color: Mocha.overlay)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(
-                stale ? Icons.sync_problem_rounded : Icons.circle,
-                size: 10,
-                color: stateColor,
+    final owner = instance.ownerName.trim();
+    return Row(
+      children: [
+        Stack(
+          children: [
+            CircleAvatar(
+              radius: 19,
+              backgroundColor: Mocha.mauve,
+              foregroundColor: Mocha.mantle,
+              child: Text(
+                owner.isEmpty ? 'O' : owner.characters.first.toUpperCase(),
+                style: const TextStyle(
+                  fontWeight: FontWeight.w700,
+                  fontSize: 17,
+                ),
               ),
-              const SizedBox(width: 7),
-              Text(
-                stale ? '正在同步' : _instanceState(status.state),
-                style: TextStyle(
+            ),
+            Positioned(
+              bottom: 0,
+              right: 0,
+              child: Container(
+                width: 12,
+                height: 12,
+                decoration: BoxDecoration(
                   color: stateColor,
+                  shape: BoxShape.circle,
+                  border: Border.all(color: Mocha.base, width: 2),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(width: 9),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                status.title.isEmpty ? 'OMP 会话' : status.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 16,
                   fontWeight: FontWeight.w600,
                 ),
               ),
-              const Spacer(),
-              if (status.model != null)
-                Text(
-                  status.model!,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: Mocha.muted, fontSize: 12),
+              Text.rich(
+                TextSpan(
+                  children: [
+                    TextSpan(
+                      text: syncing ? '正在同步' : _instanceState(status.state),
+                      style: TextStyle(color: stateColor),
+                    ),
+                    TextSpan(text: '  ·  $owner / ${instance.computerLabel}'),
+                  ],
                 ),
-              if (status.effort != null) ...[
-                const SizedBox(width: 8),
-                Text(
-                  status.effort!,
-                  style: const TextStyle(color: Mocha.muted, fontSize: 12),
-                ),
-              ],
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Mocha.muted, fontSize: 12),
+              ),
             ],
           ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              if (contextPercent != null) ...[
-                Expanded(
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(10),
-                    child: LinearProgressIndicator(
-                      minHeight: 4,
-                      value: contextPercent.toDouble(),
-                      backgroundColor: Mocha.overlay,
-                      color: Mocha.mauve,
-                    ),
-                  ),
+        ),
+      ],
+    );
+  }
+}
+
+class _StatusBand extends StatelessWidget {
+  const _StatusBand({required this.status, required this.onInterrupt});
+  final InstanceStatus status;
+  final VoidCallback? onInterrupt;
+
+  @override
+  Widget build(BuildContext context) {
+    final model = [status.model, status.effort].nonNulls.join(' · ');
+    final used = status.contextUsed;
+    final limit = status.contextLimit;
+    final rate = status.tokenRate;
+    if (model.isEmpty && used == null && rate == null && onInterrupt == null) {
+      return const SizedBox.shrink();
+    }
+    return DefaultTextStyle.merge(
+      style: const TextStyle(color: Mocha.muted, fontSize: 12),
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      child: Container(
+        color: Mocha.base,
+        constraints: const BoxConstraints(minHeight: 31),
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        child: Row(
+          children: [
+            Expanded(
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    if (model.isNotEmpty) Text(model),
+                    if (used != null) ...[
+                      if (model.isNotEmpty) const SizedBox(width: 10),
+                      const Icon(
+                        Icons.data_usage_rounded,
+                        color: Mocha.mauve,
+                        size: 14,
+                        semanticLabel: '上下文',
+                      ),
+                      const SizedBox(width: 4),
+                      Tooltip(
+                        message: limit == null
+                            ? '上下文：$used'
+                            : '上下文：$used / $limit',
+                        child: Text(
+                          limit != null && limit > 0
+                              ? '${(used * 100 / limit).round()}%'
+                              : _compact(used),
+                        ),
+                      ),
+                    ],
+                    if (rate != null) ...[
+                      const SizedBox(width: 8),
+                      Text(
+                        '${rate.toStringAsFixed(1)} tok/s',
+                        style: const TextStyle(color: Mocha.teal),
+                      ),
+                    ],
+                  ],
                 ),
-                const SizedBox(width: 9),
-                Text(
-                  '${_compact(status.contextUsed ?? 0)} / ${_compact(status.contextLimit!)}',
-                  style: const TextStyle(color: Mocha.muted, fontSize: 11),
-                ),
-              ] else
-                const Expanded(
-                  child: Text(
-                    '会话实时状态',
-                    style: TextStyle(color: Mocha.muted, fontSize: 12),
-                  ),
-                ),
-              const SizedBox(width: 10),
-              if (status.tokenRate != null)
-                Text(
-                  '${status.tokenRate!.toStringAsFixed(1)} tok/s',
-                  style: const TextStyle(color: Mocha.teal, fontSize: 11),
-                ),
-            ],
-          ),
-          if (grant != null) ...[
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Icon(
-                  rights?.mode == RightsMode.owner
-                      ? Icons.person_add_alt_1_rounded
-                      : Icons.verified_user_rounded,
-                  size: 15,
-                  color: Mocha.mauve,
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    rights?.mode == RightsMode.owner
-                        ? '${grant.name} 正在控制此会话${_grantExpiry(grant.expiresAt)}'
-                        : '你已获得控制权${_grantExpiry(grant.expiresAt)}',
-                    style: const TextStyle(color: Mocha.mauve, fontSize: 12),
-                  ),
-                ),
-                if (rights?.mode == RightsMode.owner)
-                  TextButton(
-                    onPressed: onRevoke,
-                    style: TextButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                    ),
-                    child: const Text('收回'),
-                  ),
-              ],
+              ),
             ),
+            if (onInterrupt != null)
+              TextButton.icon(
+                onPressed: onInterrupt,
+                icon: const Icon(Icons.stop_circle_outlined, size: 17),
+                label: const Text('停止'),
+                style: TextButton.styleFrom(
+                  foregroundColor: Mocha.red,
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.only(left: 10),
+                ),
+              ),
           ],
-        ],
+        ),
       ),
     );
   }
+}
+
+class _GrantBar extends StatelessWidget {
+  const _GrantBar({required this.grant, required this.onRevoke});
+  final Grant grant;
+  final VoidCallback? onRevoke;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
+    child: Row(
+      children: [
+        const Icon(Icons.verified_user_rounded, size: 16, color: Mocha.mauve),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(
+            onRevoke != null
+                ? '${grant.name} 正在控制此会话${_grantExpiry(grant.expiresAt)}'
+                : '你已获得控制权${_grantExpiry(grant.expiresAt)}',
+            style: const TextStyle(color: Mocha.mauve, fontSize: 12),
+          ),
+        ),
+        if (onRevoke != null)
+          TextButton(onPressed: onRevoke, child: const Text('收回')),
+      ],
+    ),
+  );
 }
 
 class _SessionNotice extends StatelessWidget {
@@ -775,141 +878,264 @@ class _SessionNotice extends StatelessWidget {
   );
 }
 
-class _BlockCard extends StatelessWidget {
-  const _BlockCard({required this.block, required this.onAttachment});
+class _ChatMessage extends StatelessWidget {
+  const _ChatMessage({
+    super.key,
+    required this.block,
+    required this.previous,
+    required this.next,
+    required this.onAttachment,
+    required this.onToolExpansion,
+  });
 
   final RemoteBlock block;
+  final RemoteBlock? previous;
+  final RemoteBlock? next;
   final Future<void> Function(String id) onAttachment;
+  final ValueChanged<bool> onToolExpansion;
+
+  bool _sameSpeaker(RemoteBlock? other) =>
+      (block.kind == 'assistant' || block.kind == 'user') &&
+      other?.kind == block.kind &&
+      other?.sender == block.sender;
 
   @override
   Widget build(BuildContext context) {
     final isUser = block.kind == 'user';
     final isTool = block.kind == 'tool';
-    final color = switch (block.kind) {
-      'user' => Mocha.blue,
-      'assistant' => Mocha.mauve,
-      'diff' => Mocha.teal,
-      'system' => Mocha.muted,
-      _ => Mocha.yellow,
-    };
-    final header =
-        block.title ??
-        switch (block.kind) {
-          'user' => block.sender ?? '你',
-          'assistant' => 'OMP',
-          'diff' => '变更',
-          'system' => '系统',
-          _ => '工具',
-        };
+    final system = block.kind == 'system';
+    final diff = block.kind == 'diff';
+    final grouped = _sameSpeaker(previous);
+    final header = [
+      if (!grouped) ?block.sender,
+      if (!isTool && block.title != block.sender) ?block.title,
+    ].join(' · ');
+    final body = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: system
+          ? CrossAxisAlignment.center
+          : CrossAxisAlignment.start,
+      spacing: 5,
+      children: [
+        if (header.isNotEmpty)
+          Text(
+            header,
+            style: TextStyle(
+              color: diff ? Mocha.teal : Mocha.blue,
+              fontWeight: FontWeight.w600,
+              fontSize: 13,
+            ),
+          ),
+        if (block.text.isNotEmpty)
+          if (diff)
+            _CodePanel(source: block.text, language: 'diff')
+          else
+            _MessageMarkdown(text: block.text, subdued: system),
+        for (final file in block.attachments ?? const <RemoteAttachment>[])
+          TextButton.icon(
+            onPressed: () => onAttachment(file.attachmentId),
+            style: TextButton.styleFrom(
+              backgroundColor: Mocha.mantle.withValues(alpha: .42),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(11),
+              ),
+              foregroundColor: Mocha.text,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+            ),
+            icon: const Icon(Icons.image_outlined, color: Mocha.blue, size: 23),
+            label: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  file.name ?? '查看图片',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                if (file.size > 0)
+                  Text(
+                    _formatBytes(file.size),
+                    style: const TextStyle(color: Mocha.muted, fontSize: 11),
+                  ),
+              ],
+            ),
+          ),
+        if (!isTool && block.state != null && block.state != 'done')
+          _MessageState(
+            state: block.state!,
+            assistant: block.kind == 'assistant',
+          ),
+      ],
+    );
+    if (isTool) {
+      return ExpansionTile(
+        key: PageStorageKey(block.blockId),
+        onExpansionChanged: onToolExpansion,
+        tilePadding: const EdgeInsets.symmetric(horizontal: 18),
+        childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+        expandedAlignment: Alignment.centerLeft,
+        shape: const Border(),
+        collapsedShape: const Border(),
+        dense: true,
+        iconColor: Mocha.blue,
+        collapsedIconColor: Mocha.muted,
+        title: Row(
+          children: [
+            const Icon(Icons.terminal_rounded, size: 17, color: Mocha.muted),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                block.title ?? '工具',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 13, color: Mocha.muted),
+              ),
+            ),
+            if (block.state != null) _MessageState(state: block.state!),
+          ],
+        ),
+        // Nested code scrollers mustn't read the tile's saved boolean as
+        // a scroll offset when an expanded result comes back into view.
+        children: [
+          KeyedSubtree(key: const PageStorageKey('result'), child: body),
+        ],
+      );
+    }
 
-    final body = Padding(
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 13),
+    const round = Radius.circular(18);
+    const joint = Radius.circular(5);
+    final top = grouped ? joint : round;
+    final bottom = _sameSpeaker(next) ? joint : const Radius.circular(3);
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        10,
+        grouped
+            ? 3
+            : previous?.kind == 'tool'
+            ? 0
+            : 10,
+        10,
+        0,
+      ),
+      child: Align(
+        alignment: system
+            ? Alignment.center
+            : isUser
+            ? Alignment.centerRight
+            : Alignment.centerLeft,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: (MediaQuery.sizeOf(context).width * .84).clamp(0, 560),
+          ),
+          child: Semantics(
+            container: true,
+            label: isUser
+                ? '用户'
+                : system
+                ? '系统'
+                : 'OMP',
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
+              decoration: BoxDecoration(
+                color: system
+                    ? Mocha.base
+                    : isUser
+                    ? const Color(0xff354f78)
+                    : Mocha.surface,
+                borderRadius: system
+                    ? BorderRadius.circular(14)
+                    : BorderRadius.only(
+                        topLeft: isUser ? round : top,
+                        topRight: isUser ? top : round,
+                        bottomLeft: isUser ? round : bottom,
+                        bottomRight: isUser ? bottom : round,
+                      ),
+              ),
+              child: body,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CodePanel extends StatelessWidget {
+  const _CodePanel({required this.source, required this.language});
+  final String source;
+  final String? language;
+
+  @override
+  Widget build(BuildContext context) {
+    final diff = language == 'diff' || language == 'patch';
+    final text = source.endsWith('\n')
+        ? source.substring(0, source.length - 1)
+        : source;
+    return Container(
+      decoration: BoxDecoration(
+        color: Mocha.mantle,
+        borderRadius: BorderRadius.circular(10),
+      ),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
-              Icon(
-                isUser
-                    ? Icons.person_outline
-                    : isTool
-                    ? Icons.terminal_rounded
-                    : Icons.auto_awesome_outlined,
-                size: 16,
-                color: color,
-              ),
-              const SizedBox(width: 7),
+              const SizedBox(width: 11),
               Expanded(
                 child: Text(
-                  header,
-                  style: TextStyle(color: color, fontWeight: FontWeight.w600),
+                  diff ? '变更' : language ?? '代码',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12, color: Mocha.muted),
                 ),
               ),
-              if (block.state != null)
-                _StatePill(text: _blockState(block.state!), color: color),
+              IconButton(
+                tooltip: '复制代码',
+                visualDensity: VisualDensity.compact,
+                onPressed: () => Clipboard.setData(ClipboardData(text: source)),
+                icon: const Icon(
+                  Icons.copy_rounded,
+                  size: 16,
+                  color: Mocha.muted,
+                ),
+              ),
             ],
           ),
-          if (block.text.isNotEmpty) ...[
-            const SizedBox(height: 9),
-            if (block.kind == 'diff')
-              _DiffContent(text: block.text)
-            else
-              _MessageMarkdown(text: block.text),
-          ],
-          if (block.attachments?.isNotEmpty == true) ...[
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              children: block.attachments!
-                  .map(
-                    (attachment) => ActionChip(
-                      avatar: const Icon(Icons.image_outlined, size: 18),
-                      label: Text(attachment.name ?? '查看图片'),
-                      onPressed: () => onAttachment(attachment.attachmentId),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(11, 0, 11, 11),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: diff
+                  ? _DiffContent(text: text)
+                  : HighlightView(
+                      text,
+                      language: language ?? 'plaintext',
+                      theme: const {
+                        'root': TextStyle(
+                          color: Mocha.text,
+                          backgroundColor: Mocha.mantle,
+                        ),
+                        'keyword': TextStyle(color: Mocha.mauve),
+                        'literal': TextStyle(color: Mocha.peach),
+                        'number': TextStyle(color: Mocha.peach),
+                        'title': TextStyle(color: Mocha.blue),
+                        'name': TextStyle(color: Mocha.blue),
+                        'type': TextStyle(color: Mocha.yellow),
+                        'attribute': TextStyle(color: Mocha.teal),
+                        'string': TextStyle(color: Mocha.green),
+                        'comment': TextStyle(color: Mocha.muted),
+                      },
+                      textStyle: const TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 13,
+                        height: 1.45,
+                      ),
                     ),
-                  )
-                  .toList(),
             ),
-          ],
+          ),
         ],
       ),
-    );
-    return Card(
-      color: isUser ? const Color(0xff29334a) : Mocha.surface,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
-        side: BorderSide(
-          color: isUser ? Mocha.blue.withValues(alpha: .28) : Mocha.overlay,
-        ),
-      ),
-      child: isTool
-          ? ExpansionTile(
-              tilePadding: const EdgeInsets.symmetric(horizontal: 14),
-              childrenPadding: EdgeInsets.zero,
-              title: Row(
-                children: [
-                  Icon(Icons.terminal_rounded, size: 16, color: color),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      header,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  if (block.state != null)
-                    _StatePill(text: _blockState(block.state!), color: color),
-                ],
-              ),
-              children: [
-                const Divider(height: 1),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: _MessageMarkdown(text: block.text),
-                ),
-                if (block.attachments?.isNotEmpty == true)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
-                    child: Wrap(
-                      spacing: 8,
-                      children: block.attachments!
-                          .map(
-                            (attachment) => ActionChip(
-                              avatar: const Icon(
-                                Icons.image_outlined,
-                                size: 18,
-                              ),
-                              label: Text(attachment.name ?? '查看截图'),
-                              onPressed: () =>
-                                  onAttachment(attachment.attachmentId),
-                            ),
-                          )
-                          .toList(),
-                    ),
-                  ),
-              ],
-            )
-          : body,
     );
   }
 }
@@ -921,36 +1147,29 @@ class _DiffContent extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final lines = text.split('\n');
-    return Container(
-      width: double.infinity,
-      decoration: BoxDecoration(
-        color: Mocha.mantle,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      padding: const EdgeInsets.all(12),
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: SelectableText.rich(
-          TextSpan(
-            children: [
-              for (var index = 0; index < lines.length; index++) ...[
-                TextSpan(
-                  text: lines[index],
-                  style: TextStyle(
-                    color: lines[index].startsWith('+')
-                        ? Mocha.green
-                        : lines[index].startsWith('-')
-                        ? Mocha.red
-                        : lines[index].startsWith('@@')
-                        ? Mocha.mauve
-                        : Mocha.text,
-                  ),
-                ),
-                if (index < lines.length - 1) const TextSpan(text: '\n'),
-              ],
-            ],
-            style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
-          ),
+    return SelectableText.rich(
+      TextSpan(
+        children: [
+          for (var index = 0; index < lines.length; index++) ...[
+            TextSpan(
+              text: lines[index],
+              style: TextStyle(
+                color: lines[index].startsWith('+')
+                    ? Mocha.green
+                    : lines[index].startsWith('-')
+                    ? Mocha.red
+                    : lines[index].startsWith('@@')
+                    ? Mocha.mauve
+                    : Mocha.text,
+              ),
+            ),
+            if (index < lines.length - 1) const TextSpan(text: '\n'),
+          ],
+        ],
+        style: const TextStyle(
+          fontFamily: 'monospace',
+          fontSize: 13,
+          height: 1.45,
         ),
       ),
     );
@@ -958,17 +1177,27 @@ class _DiffContent extends StatelessWidget {
 }
 
 class _MessageMarkdown extends StatelessWidget {
-  const _MessageMarkdown({required this.text});
+  const _MessageMarkdown({required this.text, this.subdued = false});
   final String text;
+  final bool subdued;
 
   @override
   Widget build(BuildContext context) => MarkdownBody(
     data: text,
     selectable: true,
+    // The Markdown package's default toolbar expects the SDK's old
+    // MaterialLocalizations. Use the app's material_ui toolbar instead.
+    contextMenuBuilder: (_, state) =>
+        AdaptiveTextSelectionToolbar.editableText(editableTextState: state),
+    imageBuilder: (_, title, alt) => Text(alt ?? title ?? '图片'),
     builders: {'pre': _PreformattedBuilder()},
     styleSheet: MarkdownStyleSheet(
       a: const TextStyle(color: Mocha.blue),
-      p: const TextStyle(color: Mocha.text, height: 1.43, fontSize: 14),
+      p: TextStyle(
+        color: subdued ? Mocha.muted : Mocha.text,
+        height: 1.45,
+        fontSize: subdued ? 13 : 16,
+      ),
       h1: const TextStyle(color: Mocha.text, fontSize: 22),
       h2: const TextStyle(color: Mocha.text, fontSize: 19),
       h3: const TextStyle(color: Mocha.text, fontSize: 17),
@@ -981,7 +1210,7 @@ class _MessageMarkdown extends StatelessWidget {
       code: const TextStyle(
         color: Mocha.peach,
         fontFamily: 'monospace',
-        fontSize: 12,
+        fontSize: 14,
       ),
       codeblockDecoration: BoxDecoration(
         color: Mocha.mantle,
@@ -1013,27 +1242,7 @@ class _PreformattedBuilder extends MarkdownElementBuilder {
     final language = className.startsWith('language-')
         ? className.substring(9)
         : null;
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(10),
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: HighlightView(
-          source,
-          language: language,
-          theme: {
-            ...draculaTheme,
-            'root': const TextStyle(
-              color: Mocha.text,
-              backgroundColor: Mocha.mantle,
-              fontFamily: 'monospace',
-              fontSize: 12,
-            ),
-          },
-          padding: const EdgeInsets.all(12),
-          textStyle: const TextStyle(fontFamily: 'monospace', fontSize: 12),
-        ),
-      ),
-    );
+    return _CodePanel(source: source, language: language);
   }
 
   String _nodeText(md.Node node) {
@@ -1045,20 +1254,40 @@ class _PreformattedBuilder extends MarkdownElementBuilder {
   }
 }
 
-class _StatePill extends StatelessWidget {
-  const _StatePill({required this.text, required this.color});
-  final String text;
-  final Color color;
+class _MessageState extends StatelessWidget {
+  const _MessageState({required this.state, this.assistant = false});
+  final String state;
+  final bool assistant;
 
   @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-    decoration: BoxDecoration(
-      color: color.withValues(alpha: .13),
-      borderRadius: BorderRadius.circular(99),
-    ),
-    child: Text(text, style: TextStyle(color: color, fontSize: 11)),
-  );
+  Widget build(BuildContext context) {
+    final color = switch (state) {
+      'running' => Mocha.blue,
+      'error' => Mocha.red,
+      _ => Mocha.muted,
+    };
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (state == 'running')
+          const SizedBox.square(
+            dimension: 11,
+            child: CircularProgressIndicator(strokeWidth: 1.5),
+          )
+        else
+          Icon(
+            state == 'error' ? Icons.error_outline : Icons.check_rounded,
+            size: 14,
+            color: color,
+          ),
+        const SizedBox(width: 5),
+        Text(
+          assistant && state == 'running' ? '正在回复' : _blockState(state),
+          style: TextStyle(color: color, fontSize: 12),
+        ),
+      ],
+    );
+  }
 }
 
 class _ControlRequestCard extends StatelessWidget {
@@ -1365,146 +1594,165 @@ class _ModelEffortSheet extends StatelessWidget {
 class _Composer extends StatelessWidget {
   const _Composer({
     required this.controller,
+    required this.keyboardOpen,
     required this.images,
-    required this.transferProgress,
     required this.busy,
     required this.onAddImage,
     required this.onRemoveImage,
     required this.onSend,
     required this.onQueue,
-    required this.onInterrupt,
     required this.working,
   });
 
   final TextEditingController controller;
+  final bool keyboardOpen;
   final List<_ImageAttachment> images;
-  final String? transferProgress;
   final bool busy;
   final VoidCallback onAddImage;
   final ValueChanged<int> onRemoveImage;
   final VoidCallback onSend;
   final VoidCallback onQueue;
-  final VoidCallback? onInterrupt;
   final bool working;
 
   @override
-  Widget build(BuildContext context) => SafeArea(
-    top: false,
-    child: Container(
-      padding: const EdgeInsets.fromLTRB(12, 10, 12, 11),
-      decoration: const BoxDecoration(
-        color: Mocha.surface,
-        border: Border(top: BorderSide(color: Mocha.overlay)),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (images.isNotEmpty)
-            SizedBox(
-              height: 78,
-              child: ListView.separated(
-                scrollDirection: Axis.horizontal,
-                itemCount: images.length,
-                separatorBuilder: (_, _) => const SizedBox(width: 8),
-                itemBuilder: (context, index) => Stack(
-                  children: [
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(10),
-                      child: Image.file(
-                        File(images[index].file.path),
-                        width: 76,
-                        height: 76,
-                        fit: BoxFit.cover,
-                        cacheWidth: 160,
-                      ),
-                    ),
-                    Positioned(
-                      right: 2,
-                      top: 2,
-                      child: InkWell(
-                        onTap: busy ? null : () => onRemoveImage(index),
-                        child: const CircleAvatar(
-                          radius: 11,
-                          backgroundColor: Mocha.mantle,
-                          child: Icon(Icons.close, size: 14),
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
+    color: Mocha.base,
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (images.isNotEmpty)
+          SizedBox(
+            height: 66,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: images.length,
+              separatorBuilder: (_, _) => const SizedBox(width: 8),
+              itemBuilder: (context, index) => Stack(
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(10),
+                    child: Image.file(
+                      File(images[index].file.path),
+                      width: 60,
+                      height: 60,
+                      fit: BoxFit.cover,
+                      cacheWidth: 160,
+                      errorBuilder: (_, _, _) => const SizedBox.square(
+                        dimension: 60,
+                        child: Icon(
+                          Icons.broken_image_outlined,
+                          color: Mocha.muted,
                         ),
                       ),
                     ),
-                  ],
-                ),
+                  ),
+                  Positioned(
+                    right: 0,
+                    top: 0,
+                    child: IconButton(
+                      tooltip: '移除图片 ${index + 1}',
+                      onPressed: busy ? null : () => onRemoveImage(index),
+                      alignment: Alignment.topRight,
+                      padding: const EdgeInsets.all(3),
+                      icon: const CircleAvatar(
+                        radius: 11,
+                        backgroundColor: Mocha.mantle,
+                        child: Icon(Icons.close, size: 14),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
-          if (transferProgress case final progress?)
-            Align(
-              alignment: Alignment.centerLeft,
-              child: Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: Text(
-                  progress,
-                  style: const TextStyle(color: Mocha.muted, fontSize: 12),
-                ),
-              ),
-            ),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              IconButton(
-                tooltip: '添加原图（最多 32 MiB/张，单次 64 MiB）',
-                onPressed: busy ? null : onAddImage,
-                icon: const Icon(Icons.add_photo_alternate_outlined),
-              ),
-              Expanded(
-                child: TextField(
-                  controller: controller,
-                  minLines: 1,
-                  maxLines: 5,
-                  textCapitalization: TextCapitalization.sentences,
-                  decoration: const InputDecoration(
-                    hintText: '给 OMP 一条指令…',
-                    isDense: true,
-                    contentPadding: EdgeInsets.symmetric(
-                      horizontal: 13,
-                      vertical: 12,
+          ),
+        ValueListenableBuilder<TextEditingValue>(
+          valueListenable: controller,
+          builder: (context, value, child) {
+            final ready =
+                !busy && (value.text.trim().isNotEmpty || images.isNotEmpty);
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Expanded(
+                  child: Material(
+                    color: Mocha.surface,
+                    borderRadius: BorderRadius.circular(24),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        IconButton(
+                          tooltip: '添加原图（最多 32 MiB/张，单次 64 MiB）',
+                          onPressed: busy ? null : onAddImage,
+                          icon: const Icon(
+                            Icons.attach_file_rounded,
+                            color: Mocha.muted,
+                          ),
+                        ),
+                        Expanded(
+                          child: TextField(
+                            controller: controller,
+                            readOnly: busy,
+                            minLines: 1,
+                            maxLines: keyboardOpen ? 3 : 5,
+                            keyboardType: TextInputType.multiline,
+                            textInputAction: TextInputAction.newline,
+                            textCapitalization: TextCapitalization.sentences,
+                            style: const TextStyle(
+                              color: Mocha.text,
+                              fontSize: 16,
+                              height: 1.4,
+                            ),
+                            decoration: const InputDecoration(
+                              hintText: '消息',
+                              hintStyle: TextStyle(color: Mocha.muted),
+                              isDense: true,
+                              filled: false,
+                              enabledBorder: InputBorder.none,
+                              focusedBorder: InputBorder.none,
+                              contentPadding: EdgeInsets.symmetric(
+                                vertical: 13,
+                              ),
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: '排队发送',
+                          onPressed: ready ? onQueue : null,
+                          icon: const Icon(Icons.playlist_add_rounded),
+                        ),
+                      ],
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 8),
-              FilledButton(
-                onPressed: busy ? null : onSend,
-                style: FilledButton.styleFrom(
-                  minimumSize: const Size(58, 46),
-                  padding: const EdgeInsets.symmetric(horizontal: 11),
+                const SizedBox(width: 8),
+                Tooltip(
+                  message: working ? '插话' : '发送',
+                  child: FilledButton(
+                    onPressed: ready ? onSend : null,
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                      padding: EdgeInsets.symmetric(
+                        horizontal: working ? 13 : 0,
+                      ),
+                      disabledBackgroundColor: Mocha.overlay,
+                      disabledForegroundColor: Mocha.muted,
+                    ),
+                    child: busy
+                        ? const SizedBox.square(
+                            dimension: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : working
+                        ? const Text('插话')
+                        : const Icon(Icons.send_rounded, size: 22),
+                  ),
                 ),
-                child: Text(working ? '插话' : '发送'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 7),
-          Row(
-            children: [
-              if (working && !busy)
-                TextButton.icon(
-                  onPressed: onInterrupt,
-                  icon: const Icon(Icons.stop_circle_outlined, size: 18),
-                  label: const Text('停止'),
-                  style: TextButton.styleFrom(foregroundColor: Mocha.red),
-                ),
-              TextButton.icon(
-                onPressed: busy ? null : onQueue,
-                icon: const Icon(Icons.playlist_add_rounded, size: 18),
-                label: const Text('排队发送'),
-                style: TextButton.styleFrom(foregroundColor: Mocha.muted),
-              ),
-              const Spacer(),
-              const Text(
-                '仅在此会话获得批准后生效',
-                style: TextStyle(color: Mocha.muted, fontSize: 11),
-              ),
-            ],
-          ),
-        ],
-      ),
+              ],
+            );
+          },
+        ),
+      ],
     ),
   );
 }

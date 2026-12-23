@@ -115,11 +115,26 @@ function assistantToolResultIds(messages: readonly AgentMessage[]): Set<string> 
 	);
 }
 
+function userDisplayText(message: Extract<AgentMessage, { role: "user" }>): string {
+	if (typeof message.content === "string") return message.content.trim();
+	return message.content
+		.map(part => {
+			if (part.type === "text") return part.text;
+			if (part.type === "image") return "";
+			if (part.type === "audio") return "[audio]";
+			return "[video]";
+		})
+		.filter(Boolean)
+		.join("\n")
+		.trim();
+}
+
 function displayText(
 	message: AgentMessage,
 	toolResultIndex: ReadonlyMap<string, Extract<AgentMessage, { role: "toolResult" }>>,
 	obfuscator?: SecretObfuscator,
 ): string {
+	if (message.role === "user") return userDisplayText(message);
 	if (message.role === "custom" && message.customType === "remote:sender") {
 		return typeof message.content === "string" ? message.content : "[Remote action]";
 	}
@@ -133,13 +148,21 @@ function displayText(
 						.join("\n");
 		return content ? `[${message.customType}] ${content}` : `[${message.customType}]`;
 	}
-	return formatSessionHistoryMarkdown([message], {
+	const text = formatSessionHistoryMarkdown([message], {
 		audience: "human",
+		watchedRoles: true,
 		expandToolIO: true,
 		expandEditDiffs: true,
 		toolResultIndex,
 		transformExpandedToolIO: obfuscator?.obfuscates() ? text => obfuscator.obfuscate(text) : undefined,
 	}).trim();
+	const syntheticRole =
+		message.role === "assistant"
+			? "**agent**:\n"
+			: message.role === "bashExecution" || message.role === "pythonExecution"
+				? "**user**:\n"
+				: undefined;
+	return syntheticRole && text.startsWith(syntheticRole) ? text.slice(syntheticRole.length).trim() : text;
 }
 
 /** Turn only user-visible transcript messages into bounded, secret-redacted remote blocks. */
@@ -207,7 +230,7 @@ export function projectRemoteMessages(options: {
 		fullBlocks.push({
 			blockId,
 			kind: messageKind(message),
-			text: text || "[Image attachment]",
+			text,
 			...(toolName ? { title: toolName } : {}),
 			...(active || runningTool ? { state: "running" as const } : {}),
 			...(message.role === "toolResult" && message.isError ? { state: "error" as const } : {}),

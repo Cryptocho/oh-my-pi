@@ -11,10 +11,6 @@ import 'foreground_notifications.dart';
 import 'notification_center.dart';
 import 'remote_client.dart';
 
-const bool _connectionDiagnostics = bool.fromEnvironment(
-  'OMP_REMOTE_CONNECTION_DIAGNOSTICS',
-);
-
 class PairedDevice {
   const PairedDevice({
     required this.deviceId,
@@ -164,12 +160,6 @@ class RemoteAppState extends ChangeNotifier {
   Stream<RemoteClient?> get connectionEvents => _connectionEvents.stream;
   RemoteClient? get client => _client;
 
-  void _diagnoseConnection(String event) {
-    if (_connectionDiagnostics) {
-      debugPrint('OMP Remote connection: $event');
-    }
-  }
-
   String? pendingControlRequest(String instanceId, String sessionId) =>
       _pendingControlRequests[instanceId]?[sessionId];
 
@@ -257,7 +247,6 @@ class RemoteAppState extends ChangeNotifier {
     String? savedCredential,
   }) async {
     if (connecting) return;
-    _diagnoseConnection('app connect start');
     final preserveSession = authenticated && !activate;
     _reconnectTimer?.cancel();
     connecting = true;
@@ -289,9 +278,6 @@ class RemoteAppState extends ChangeNotifier {
       deviceLabel = response['label'] as String? ?? deviceLabel;
       computerLabel = asJsonMap(response['computer'])['label'] as String?;
       authenticated = true;
-      _diagnoseConnection(
-        'app authenticate result=success client_open=${nextClient.isOpen}',
-      );
       _reconnectAttempt = 0;
       _connectionEvents.add(nextClient);
       await _storage.write(key: _serverKey, value: server);
@@ -310,7 +296,6 @@ class RemoteAppState extends ChangeNotifier {
         openNotification(event);
       }
     } catch (exception) {
-      _diagnoseConnection('app connect result=${exception.runtimeType}');
       error = _friendlyError(exception);
       final keepSession =
           preserveSession && exception is! RemoteProtocolException;
@@ -346,7 +331,6 @@ class RemoteAppState extends ChangeNotifier {
 
   void _connectionLost(RemoteClient lost) {
     if (!identical(_client, lost)) return;
-    _diagnoseConnection('app socket event=done');
     _client = null;
     _frameSubscription = null;
     error = '连接中断，正在尝试重新连接；离线期间不会发送操作';
@@ -380,7 +364,6 @@ class RemoteAppState extends ChangeNotifier {
       return;
     }
     _reconnecting = true;
-    _diagnoseConnection('app reconnect start');
     connecting = true;
     notifyListeners();
     RemoteClient? nextClient;
@@ -404,9 +387,6 @@ class RemoteAppState extends ChangeNotifier {
       connecting = false;
       _reconnecting = false;
       _reconnectAttempt = 0;
-      _diagnoseConnection(
-        'app reconnect result=success client_open=${nextClient.isOpen}',
-      );
       error = null;
       info = '连接已恢复';
       _connectionEvents.add(nextClient);
@@ -416,7 +396,6 @@ class RemoteAppState extends ChangeNotifier {
       );
       unawaited(refreshInstances());
     } catch (exception) {
-      _diagnoseConnection('app reconnect result=${exception.runtimeType}');
       if (identical(_client, nextClient)) {
         _client = null;
         _connectionEvents.add(null);
@@ -438,9 +417,6 @@ class RemoteAppState extends ChangeNotifier {
   Future<void> pauseConnection() async {
     _reconnectTimer?.cancel();
     final oldClient = _client;
-    _diagnoseConnection(
-      'app lifecycle=paused client_open=${oldClient?.isOpen ?? false}',
-    );
     _client = null;
     await _frameSubscription?.cancel();
     _frameSubscription = null;
@@ -450,9 +426,6 @@ class RemoteAppState extends ChangeNotifier {
   }
 
   Future<void> resumeConnection() async {
-    _diagnoseConnection(
-      'app lifecycle=resumed authenticated=$authenticated client_open=${_client?.isOpen ?? false}',
-    );
     if (authenticated && credential != null && _client == null) {
       await _reconnect();
     }

@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 
 import 'models.dart';
@@ -44,9 +43,6 @@ class RemoteClient {
   static const int maxFrameBytes = 4 * 1024 * 1024;
   static const int imageChunkBytes = 128 * 1024;
   static const Duration _requestTimeout = Duration(seconds: 20);
-  static const bool _connectionDiagnostics = bool.fromEnvironment(
-    'OMP_REMOTE_CONNECTION_DIAGNOSTICS',
-  );
   static const Uuid _uuid = Uuid();
 
   final WebSocket _socket;
@@ -61,12 +57,6 @@ class RemoteClient {
 
   Stream<JsonMap> get frames => _frames.stream;
   bool get isOpen => !_closed && _socket.readyState == WebSocket.open;
-
-  void _diagnose(String message) {
-    if (_connectionDiagnostics) {
-      debugPrint('OMP Remote connection: $message');
-    }
-  }
 
   static Future<RemoteClient> connect(
     Uri endpoint, {
@@ -197,8 +187,6 @@ class RemoteClient {
   }) async {
     _ensureOpen();
     final id = _uuid.v4();
-    final watch = Stopwatch()..start();
-    _diagnose('request method=$type route=start');
     final completer = Completer<JsonMap>();
     _pendingRoutes[id] = completer;
     try {
@@ -212,22 +200,10 @@ class RemoteClient {
       _pendingRoutes.remove(id);
       rethrow;
     }
-    return _withResponseTimeout(completer.future, '$type route request')
-        .then((frame) {
-          _diagnose(
-            'request method=$type route=response:${frame['type']} '
-            'elapsed_ms=${watch.elapsedMilliseconds}',
-          );
-          return frame;
-        })
-        .catchError((Object error, StackTrace stack) {
-          _diagnose(
-            'request method=$type route=error:${error.runtimeType} '
-            'elapsed_ms=${watch.elapsedMilliseconds}',
-          );
-          Error.throwWithStackTrace(error, stack);
-        })
-        .whenComplete(() => _pendingRoutes.remove(id));
+    return _withResponseTimeout(
+      completer.future,
+      '$type route request',
+    ).whenComplete(() => _pendingRoutes.remove(id));
   }
 
   Future<String> subscribe(
@@ -269,8 +245,6 @@ class RemoteClient {
       throw StateError('重复的请求 ID。');
     }
     final completer = Completer<JsonMap>();
-    final watch = Stopwatch()..start();
-    _diagnose('request method=$type start');
     _pending[requestId] = completer;
     try {
       _write({'v': 1, 'type': type, 'id': requestId, ...fields});
@@ -280,10 +254,6 @@ class RemoteClient {
     }
     return _withResponseTimeout(completer.future, type)
         .then((frame) {
-          _diagnose(
-            'request method=$type response:${frame['type']} '
-            'elapsed_ms=${watch.elapsedMilliseconds}',
-          );
           if (frame['type'] == 'error') {
             throw RemoteProtocolException(
               '${frame['code'] ?? 'unknown'}',
@@ -298,13 +268,6 @@ class RemoteClient {
           }
           return frame;
         })
-        .catchError((Object error, StackTrace stack) {
-          _diagnose(
-            'request method=$type error:${error.runtimeType} '
-            'elapsed_ms=${watch.elapsedMilliseconds}',
-          );
-          Error.throwWithStackTrace(error, stack);
-        })
         .whenComplete(() => _pending.remove(requestId));
   }
 
@@ -315,10 +278,6 @@ class RemoteClient {
           final timeout = TimeoutException(
             '服务器未响应 $operation；连接将重新建立。',
             _requestTimeout,
-          );
-          _diagnose(
-            'request timeout method=$operation '
-            'deadline_ms=${_requestTimeout.inMilliseconds}',
           );
           _fail(timeout);
           throw timeout;
@@ -355,24 +314,6 @@ class RemoteClient {
       return;
     }
     final id = frame['id'];
-    const topLevelResponses = {
-      'activated',
-      'authenticated',
-      'computer',
-      'devices',
-      'error',
-      'instances',
-      'ok',
-      'pair_challenge',
-      'paired',
-    };
-    if (topLevelResponses.contains(frame['type'])) {
-      final matched = id is String && _pending.containsKey(id);
-      _diagnose(
-        'frame type=${frame['type']} correlation='
-        '${id is String ? (matched ? 'matched' : 'unmatched') : 'missing'}',
-      );
-    }
     if (id is String) {
       final pending = _pending[id];
       if (pending != null && !pending.isCompleted) pending.complete(frame);
