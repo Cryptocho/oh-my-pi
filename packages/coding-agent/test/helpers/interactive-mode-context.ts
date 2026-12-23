@@ -184,6 +184,8 @@ export function createSessionStub(
 		getAsyncJobSnapshot: () => null,
 		requests: new RequestMonitor(),
 		subscribe: vi.fn(() => () => {}),
+		subscribeServerCompactionProgress: vi.fn(() => () => {}),
+		abortServerCompaction: vi.fn(() => false),
 		subscribeRunState: vi.fn(() => () => {}),
 		onBeforeSessionSwitchHooks: vi.fn(() => () => {}),
 	} satisfies SessionOverrides;

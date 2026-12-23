@@ -1,4 +1,5 @@
 import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { RemoteCompactionProgress } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
@@ -48,6 +49,7 @@ import {
 	toolRenderName,
 } from "../../session/transcript/tool-execution";
 import type { WorkingSpec } from "../../ui/dock";
+import { formatTooltipKey } from "../../ui/keys/hints";
 import { textContent } from "../../session/transcript/transcript-entry";
 import {
 	assistantHasVisibleContent,
@@ -124,6 +126,8 @@ export interface ParkedAnchors {
 export interface CompactionWorkingRow {
 	kind: "compaction" | "maintenance";
 	spec: WorkingSpec;
+	/** Original command-owned spec, retained when progress decorates the visible row. */
+	ownerSpec?: WorkingSpec;
 }
 
 type AgentSessionEventKind = AgentSessionEvent["type"];
@@ -518,6 +522,8 @@ export class EventController {
 	#viewCompacting = false;
 	/** Each session's live compaction row: label and start time survive focus round-trips. */
 	readonly #compactionWorkingSpecs = new WeakMap<AgentViewSession, CompactionWorkingRow>();
+	/** In-flight V2 progress backing a live server-compaction label. */
+	readonly #serverCompactionProgress = new WeakMap<AgentViewSession, { progress: RemoteCompactionProgress }>();
 	/** Subagent sessions {@link watchCompactionRows} already follows. */
 	readonly #compactionRowsWatched = new WeakSet<AgentViewSession>();
 	/** Counts main's `agent_start`s: a settle queued for an older run is superseded by a newer one. */
@@ -1306,9 +1312,13 @@ export class EventController {
 		const unsubscribeRunState = session.subscribeRunState(state => {
 			if (state === "idle") this.#watchMainRunClose();
 		});
+		const unsubscribeProgress = session.subscribeServerCompactionProgress?.(progress =>
+			this.#handleServerCompactionProgress(session, progress),
+		);
 		this.#unwatchMainRun = () => {
 			unsubscribeEvents();
 			unsubscribeRunState();
+			unsubscribeProgress?.();
 		};
 	}
 
@@ -1395,6 +1405,7 @@ export class EventController {
 		this.#mainCompacting = false;
 		if (this.#compactionWorkingSpecs.get(this.ctx.session)?.kind === "compaction") {
 			this.#compactionWorkingSpecs.delete(this.ctx.session);
+			this.#serverCompactionProgress.delete(this.ctx.session);
 		}
 		if (this.#viewRunning) this.#heldMainStatus = status;
 		else setRunStatus(status);
@@ -3571,14 +3582,16 @@ export class EventController {
 
 	/** Record the row of a foreground `/compact` running on `session`; it outranks auto-compaction rows. */
 	setManualCompactionSpec(session: AgentViewSession, spec: WorkingSpec): void {
-		this.#compactionWorkingSpecs.set(session, { kind: "maintenance", spec });
+		this.#serverCompactionProgress.delete(session);
+		this.#compactionWorkingSpecs.set(session, { kind: "maintenance", spec, ownerSpec: spec });
 	}
 
 	/** Drop the foreground `/compact` row recorded with `spec`; a newer run's row stays. */
 	clearManualCompactionSpec(session: AgentViewSession, spec: WorkingSpec): void {
 		const current = this.#compactionWorkingSpecs.get(session);
-		if (current?.kind === "maintenance" && current.spec === spec) {
+		if (current?.kind === "maintenance" && (current.spec === spec || current.ownerSpec === spec)) {
 			this.#compactionWorkingSpecs.delete(session);
+			this.#serverCompactionProgress.delete(session);
 		}
 	}
 
@@ -3586,7 +3599,57 @@ export class EventController {
 	clearStaleAutoCompactionSpec(session: AgentViewSession): void {
 		if (this.#compactionWorkingSpecs.get(session)?.kind === "compaction") {
 			this.#compactionWorkingSpecs.delete(session);
+			this.#serverCompactionProgress.delete(session);
 		}
+	}
+
+	/** Update the private progress row without adding provider events to the transcript. */
+	#handleServerCompactionProgress(session: AgentViewSession, progress: RemoteCompactionProgress): void {
+		const current = this.#compactionWorkingSpecs.get(session);
+		if (!current) return;
+		if (progress.phase === "attempt" || progress.phase === "retry") {
+			const state = this.#serverCompactionProgress.get(session) ?? { progress };
+			state.progress = progress;
+			this.#serverCompactionProgress.set(session, state);
+			const shortcutKey = this.ctx.keybindings.keysFor("app.compaction.localFallback")[0];
+			const spec: WorkingSpec = {
+				...current.spec,
+				label: "",
+				variant: {
+					kind: "serverCompaction",
+					progress: () => state.progress,
+					...(shortcutKey ? { shortcutKey } : {}),
+				},
+			};
+			this.#compactionWorkingSpecs.set(session, { ...current, spec });
+			if (session === this.ctx.viewSession) this.ctx.showWorking(current.kind, spec);
+			return;
+		}
+
+		this.#serverCompactionProgress.delete(session);
+		const localKey = this.ctx.keybindings.keysFor("app.compaction.localFallback")[0];
+		const reason =
+			progress.phase === "fallback"
+				? sanitizeText(progress.reason ?? "")
+						.replace(/[\r\n\t]+/g, " ")
+						.trim()
+						.slice(0, 80)
+				: "";
+		let label: string;
+		if (progress.phase === "complete") {
+			label = "Server Compaction complete";
+		} else if (progress.method === "v1 server compaction") {
+			label = `V1 Server Compaction${localKey ? ` · ${formatTooltipKey(localKey)} local` : ""}${
+				reason ? ` · ${reason}` : ""
+			}`;
+		} else {
+			label = `Local summary · server compaction ${
+				progress.reason === "Server compaction stopped" ? "stopped" : "failed"
+			}${reason ? ` · ${reason}` : ""}`;
+		}
+		const spec: WorkingSpec = { ...current.spec, label, variant: { kind: "compaction" } };
+		this.#compactionWorkingSpecs.set(session, { ...current, spec });
+		if (session === this.ctx.viewSession) this.ctx.showWorking(current.kind, spec);
 	}
 
 	#buildAutoCompactionSpec(event: Extract<AgentSessionEvent, { type: "auto_compaction_start" }>): WorkingSpec {
@@ -3671,6 +3734,7 @@ export class EventController {
 				this.clearStaleAutoCompactionSpec(session);
 			}
 		});
+		session.subscribeServerCompactionProgress?.(progress => this.#handleServerCompactionProgress(session, progress));
 	}
 
 	async #handleAutoCompactionEnd(event: Extract<AgentSessionEvent, { type: "auto_compaction_end" }>): Promise<void> {
@@ -3680,6 +3744,7 @@ export class EventController {
 		}
 		if (this.#compactionWorkingSpecs.get(this.ctx.viewSession)?.kind === "compaction") {
 			this.#compactionWorkingSpecs.delete(this.ctx.viewSession);
+			this.#serverCompactionProgress.delete(this.ctx.viewSession);
 		}
 		this.ctx.clearWorking("compaction");
 		const facts = getCompactionPresentation(event);

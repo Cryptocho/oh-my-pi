@@ -271,6 +271,7 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		patch: (bridge, key, patch) => bridge.session(key)?.applyPatch(patch),
 		messages: (bridge, key, delta) => bridge.session(key)?.applyMessages(delta),
 		event: (bridge, key, event, tokenRate) => bridge.session(key)?.applyEvent(event, tokenRate),
+		serverCompactionProgress: (bridge, key, progress) => bridge.session(key)?.applyServerCompactionProgress(progress),
 		streamEvents: (bridge, key, events) => {
 			const session = bridge.session(key);
 			if (session) for (const [event, tokenRate] of events) session.applyEvent(event, tokenRate);

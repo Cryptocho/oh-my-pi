@@ -3,6 +3,7 @@ import type { ServerWebSocket } from "bun";
 import { ThinkingLevel, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
 	type CompactionPreparation,
+	type RemoteCompactionProgress,
 	compact,
 	createCustomMessage,
 	DEFAULT_COMPACTION_SETTINGS,
@@ -1377,6 +1378,99 @@ describe("requestCompactionV2Streaming", () => {
 
 		expect(requests).toHaveLength(2);
 		expect(result.compactionItem).toEqual({ type: "compaction", encrypted_content: "enc_123" });
+	});
+
+	test("reports stalled transport timeouts, retry reasons, and streamed response progress", async () => {
+		const progress: RemoteCompactionProgress[] = [];
+		let requests = 0;
+		const fetch: FetchImpl = async (_input, init) => {
+			requests++;
+			if (requests === 1) {
+				const signal = init?.signal as AbortSignal | undefined;
+				const { promise, reject } = Promise.withResolvers<Response>();
+				signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+				return promise;
+			}
+			return sseResponse([
+				{ type: "response.created", response: { id: "response-1" } },
+				{ type: "response.in_progress", response: { id: "response-1" } },
+				{ type: "response.output_item.added", output_index: 0, item: { type: "compaction" } },
+				...compactionEvents(),
+			]);
+		};
+
+		await requestCompactionV2Streaming(v2Model(), "test-key", v2Request(v2Model()), undefined, {
+			fetch,
+			timeoutMs: 20,
+			retryWait: async () => {},
+			onProgress: update => progress.push(update),
+		});
+
+		expect(requests).toBe(2);
+		expect(progress[0]).toMatchObject({
+			phase: "attempt",
+			attempt: 1,
+			maxAttempts: 3,
+			timeoutMs: 20,
+			status: "Waiting for response",
+		});
+		expect(progress).toContainEqual(expect.objectContaining({ phase: "retry", attempt: 2, reason: "timeout" }));
+		expect(progress).toContainEqual(
+			expect.objectContaining({ phase: "attempt", attempt: 2, status: "Response accepted" }),
+		);
+		expect(progress).toContainEqual(
+			expect.objectContaining({ phase: "attempt", status: "Compaction item received" }),
+		);
+		expect(progress.at(-1)).toEqual({ phase: "complete" });
+	});
+
+	test("stopping the server request skips V1 and continues through the ordinary local summary", async () => {
+		const serverCompaction = new AbortController();
+		const localSummary = vi.fn(async () =>
+			assistantMsg([{ type: "text", text: "local after server stop" }], { stopReason: "stop" }),
+		);
+		const requests: string[] = [];
+		const fetch: FetchImpl = async input => {
+			requests.push(String(input));
+			return new Response("temporary server failure", { status: 500, statusText: "Internal Server Error" });
+		};
+		const progress: RemoteCompactionProgress[] = [];
+		const model = v2Model();
+
+		const result = await runCompact(v2Preparation(), model, {
+			fetch,
+			completeImpl: localSummary,
+			serverCompactionSignal: serverCompaction.signal,
+			onRemoteCompactionProgress: update => {
+				progress.push(update);
+				if (update.phase === "retry") {
+					serverCompaction.abort(new DOMException("stopped", "AbortError"));
+				}
+			},
+		});
+
+		expect(result.summary).toContain("local after server stop");
+		expect(localSummary).toHaveBeenCalled();
+		expect(requests).toHaveLength(1);
+		expect(new URL(requests[0]!).pathname).toBe("/v1/responses");
+		expect(progress).toContainEqual(expect.objectContaining({ phase: "retry", reason: "HTTP 500" }));
+		expect(progress).toContainEqual(
+			expect.objectContaining({ phase: "fallback", method: "local summary", reason: "Server compaction stopped" }),
+		);
+	});
+
+	test("reports a V1 server-method fallback after a deterministic V2 failure", async () => {
+		const { fetch, requests } = recordFetch(v2Fails(400));
+		const progress: RemoteCompactionProgress[] = [];
+
+		await runCompact(v2Preparation(), v2Model(), {
+			fetch,
+			onRemoteCompactionProgress: update => progress.push(update),
+		});
+
+		expect(progress).toContainEqual(expect.objectContaining({ phase: "fallback", method: "v1 server compaction" }));
+		expect(progress.at(-1)).toEqual({ phase: "complete" });
+		expect(pathnames(requests)).toEqual(["/v1/responses", "/v1/responses/compact"]);
 	});
 
 	test("does not select Codex's unsupported V1 compact endpoint by default or without explicit opt-in", () => {

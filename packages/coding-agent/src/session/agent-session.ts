@@ -53,6 +53,7 @@ import {
 import {
 	type CompactionPreparation,
 	type CompactionResult,
+	type RemoteCompactionProgress,
 	calculatePromptTokens,
 	collectEntriesForBranchSummary,
 	generateBranchSummary,
@@ -1372,6 +1373,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Idle recap and idle compaction, once the owner opts in via {@link enableIdleMaintenance}. */
 	#idleMaintenance: IdleMaintenance | undefined;
 	#eventListeners: AgentSessionEventListener[] = [];
+	#serverCompactionProgressListeners = new Set<(progress: RemoteCompactionProgress) => void>();
 	#activeToolExecutionUpdates = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>>();
 	/**
 	 * Calls of this logical session that returned while their background job runs. The job's settled frame
@@ -3678,6 +3680,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			memoryBackendSession: () => this,
 			emitSessionEvent: (event, options) => this.#emitSessionEvent(event, options),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
+			onServerCompactionProgress: progress => {
+				for (const listener of this.#serverCompactionProgressListeners) {
+					try {
+						listener(progress);
+					} catch (error) {
+						logger.warn("Server compaction progress listener threw", {
+							error: error instanceof Error ? error.message : String(error),
+						});
+					}
+				}
+			},
 			onSpeculationChange: () => this.#emitSpeculationChange(),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
 			scheduleCompactionContinuation: options => this.#scheduleCompactionContinuation(options),
@@ -7510,6 +7523,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
+	/** Subscribe to private server-compaction progress, outside transcript/session events. */
+	subscribeServerCompactionProgress(listener: (progress: RemoteCompactionProgress) => void): () => void {
+		this.#serverCompactionProgressListeners.add(listener);
+		return () => this.#serverCompactionProgressListeners.delete(listener);
+	}
+
+	/** Abort only the in-flight server compaction; local summary fallback remains active. */
+	abortServerCompaction(): boolean {
+		return this.#maintenance.abortServerCompaction();
+	}
+
 	/**
 	 * Snapshot the latest unpersisted display result for each active tool or
 	 * returned background call. Focus rebuilds replay these after reconstructing
@@ -8833,6 +8857,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// beginDispose() drained the rest; this catches registrations made during teardown.
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		this.#eventListeners = [];
+		this.#serverCompactionProgressListeners.clear();
 		this.#runStateListeners.clear();
 		this.#wakeStateListeners.clear();
 		this.#beforeSessionSwitchListeners.clear();

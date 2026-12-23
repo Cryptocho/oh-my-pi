@@ -22,6 +22,7 @@
  * travel back to main as references to the originals.
  */
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { RemoteCompactionProgress } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Effort, ImageContent, Model, ServiceTierByFamily, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
@@ -452,6 +453,7 @@ export type SessionHostProtocol = {
 	retry: RpcMethod<[], boolean>;
 	abortRetry: RpcMethod<[], void>;
 	abortCompaction: RpcMethod<[reason?: unknown], void>;
+	abortServerCompaction: RpcMethod<[], boolean>;
 	setModelTemporary: RpcMethod<
 		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: { ephemeral?: boolean }],
 		void
@@ -489,6 +491,8 @@ export type SessionBridgeProtocol = {
 	messages: RpcMethod<[key: string, delta: SessionMessagesDelta], void>;
 	/** A forwarded event, with what main's tok/s mirror lacks after it (see {@link TokenRateUpdate}). */
 	event: RpcMethod<[key: string, ...event: SessionEventFrame], void>;
+	/** Private progress only; unlike `event`, never enters session or extension event streams. */
+	serverCompactionProgress: RpcMethod<[key: string, progress: RemoteCompactionProgress], void>;
 	/** A burst of stream updates in emission order, each with its own meter delta. */
 	streamEvents: RpcMethod<[key: string, events: SessionEventFrame[]], void>;
 	/** A request's facts at home: a begin, a milestone, or the once-a-second refresh while live. */

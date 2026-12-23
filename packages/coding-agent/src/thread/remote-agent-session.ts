@@ -36,6 +36,7 @@
  * with an error naming the worker, and treats `dispose` as already done.
  */
 import { type AgentMessage, type AgentTool, ThinkingLevel, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import type { RemoteCompactionProgress } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
 import { AUTO_THINKING } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -330,6 +331,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	#tokenizer: { model: Model | undefined; tokenizer: Tokenizer } | undefined;
 	readonly #ruleSource: AgentViewRuleSource;
 	readonly #listeners = new Set<AgentSessionEventListener>();
+	readonly #serverCompactionProgressListeners = new Set<(progress: RemoteCompactionProgress) => void>();
 	readonly #runStateListeners = new Set<(state: SessionRunState) => void>();
 	readonly #speculationStateListeners = new Set<() => void>();
 	#closed: string | undefined;
@@ -857,6 +859,16 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#notify("abortCompaction", toWireData(reason));
 	}
 
+	abortServerCompaction(): boolean {
+		if (this.#closed !== undefined || !this.#host) return false;
+		try {
+			return this.#host.remote.callSync("abortServerCompaction");
+		} catch (error) {
+			if (error instanceof RpcClosedError) return false;
+			throw error;
+		}
+	}
+
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
 		return this.#command("runEphemeralTurn", args);
 	}
@@ -891,6 +903,27 @@ export class RemoteAgentSession implements AgentViewSession {
 			if (!this.#listeners.delete(listener)) return;
 			if (this.#listeners.size === 0) this.#watch(false);
 		};
+	}
+
+	subscribeServerCompactionProgress(listener: (progress: RemoteCompactionProgress) => void): () => void {
+		this.#serverCompactionProgressListeners.add(listener);
+		return () => this.#serverCompactionProgressListeners.delete(listener);
+	}
+
+	/** Bridge only: dispatch private progress updates to focused-session UI listeners. */
+	applyServerCompactionProgress(progress: RemoteCompactionProgress): void {
+		if (this.#closed !== undefined) return;
+		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: a listener may add or remove listeners
+		for (const listener of [...this.#serverCompactionProgressListeners]) {
+			try {
+				listener(progress);
+			} catch (error) {
+				logger.warn("Remote server compaction progress listener threw", {
+					key: this.instanceKey,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
 	}
 
 	subscribeRunState(listener: (state: SessionRunState) => void): () => void {
@@ -1126,6 +1159,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#settledQueued.clear();
 		this.#withdrawnQueued.clear();
 		this.#listeners.clear();
+		this.#serverCompactionProgressListeners.clear();
 		this.#runStateListeners.clear();
 		this.#speculationStateListeners.clear();
 	}

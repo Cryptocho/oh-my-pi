@@ -12,6 +12,7 @@ import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { setKeyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { formatDuration } from "@oh-my-pi/pi-utils";
+import type { RemoteCompactionProgress } from "@oh-my-pi/pi-agent-core/compaction";
 import type { DownloadActivity } from "../../../src/downloads/activity";
 import type { ObservableSession } from "../../../src/task/session-observer-registry";
 import type { JobWidgetView } from "../../../src/tools/details/job-widget";
@@ -461,6 +462,56 @@ describe("status row", () => {
 		} as const;
 		expect(workingMessage(spec, NOW + 2000, key => (key === "escape" ? "⎋" : key))).toBe(
 			"Retrying (1/3) in 2.0s · 529 Overloaded (⎋ to cancel)",
+		);
+	});
+
+	test("server compaction shows its request clock, attempt and local fallback key in narrow terminals", () => {
+		const progress: RemoteCompactionProgress = {
+			phase: "attempt",
+			attempt: 1,
+			maxAttempts: 3,
+			startedAt: NOW - 97_000,
+			timeoutMs: 300_000,
+			status: "Waiting for response",
+		};
+		const spec = {
+			label: "",
+			startedAt: NOW,
+			variant: { kind: "serverCompaction" as const, progress: () => progress, shortcutKey: "f6" },
+			interruptKey: "escape",
+		};
+
+		const wide = paint(() => <WorkingRow spec={spec} />, 80).rows[1]!;
+		expect(wide).toBe(" ⣾ Server Compaction · F6 local · 01:37/05:00 · 1/3 · Waiting · ⎋ cancels all");
+		expect(visibleWidth(wide)).toBeLessThanOrEqual(80);
+
+		const narrow = paint(() => <WorkingRow spec={spec} />, 52).rows[1]!;
+		expect(narrow).toContain("F6 local");
+		expect(visibleWidth(narrow)).toBeLessThanOrEqual(52);
+	});
+
+	test("server retries keep the previous failure reason visible during backoff", () => {
+		const spec = {
+			label: "",
+			startedAt: NOW,
+			variant: {
+				kind: "serverCompaction" as const,
+				progress: () => ({
+					phase: "retry" as const,
+					attempt: 2,
+					maxAttempts: 3,
+					startedAt: NOW,
+					delayMs: 2_000,
+					reason: "timeout",
+				}),
+				shortcutKey: "f6",
+			},
+			interruptKey: "escape",
+		};
+
+		expect(workingMessage(spec, NOW + 500, key => (key === "escape" ? "⎋" : key))).toContain("after timeout");
+		expect(workingMessage(spec, NOW + 500, key => (key === "escape" ? "⎋" : key))).toContain(
+			"retry 2/3 after timeout",
 		);
 	});
 

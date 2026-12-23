@@ -36,6 +36,19 @@ afterEach(() => {
 });
 
 describe("InputController escape behavior", () => {
+	it("F6 falls back from server compaction without cancelling the whole compaction", () => {
+		const abortServerCompaction = vi.fn(() => true);
+		const t = setup({ session: { abortServerCompaction, isCompacting: true }, ctx: { working: "maintenance" } });
+
+		t.press("f6");
+
+		expect(abortServerCompaction).toHaveBeenCalledTimes(1);
+		expect(t.session.abortCompaction).not.toHaveBeenCalled();
+		expect(t.session.abort).not.toHaveBeenCalled();
+		t.press("escape");
+		expect(t.session.abortCompaction).toHaveBeenCalledTimes(1);
+	});
+
 	it("prefers canceling a pending optimistic submission before aborting the session", async () => {
 		const t = setup({ ctx: { working: "turn" } });
 		t.fn.cancelPendingSubmission.mockReturnValue(true);

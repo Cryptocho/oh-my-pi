@@ -9,6 +9,7 @@
  * view additionally reads {@link AgentViewSession}.
  */
 import type { AgentMessage, AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { RemoteCompactionProgress } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
@@ -347,6 +348,10 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly hasInterruptibleInput: boolean;
 	/** Tool execution updates of tools still running, for mid-tool attach. */
 	activeToolExecutionUpdates(): readonly ToolExecutionUpdateEvent[];
+	/** Private local-UI progress for a server compaction; never a session/transcript event. */
+	subscribeServerCompactionProgress?(listener: (progress: RemoteCompactionProgress) => void): () => void;
+	/** Abort only the current server compaction, falling through to local summary. */
+	abortServerCompaction?(): boolean;
 	/** Await persistence of messages already emitted. */
 	settleInFlightMessagePersistence(): Promise<void>;
 	/** Session context for transcript rendering. */

@@ -222,6 +222,7 @@ export class SessionPublisher {
 	#streamImmediate: NodeJS.Immediate | undefined;
 	readonly #gate: QueuedMessageGate;
 	readonly #unsubscribe: () => void;
+	readonly #unsubscribeCompactionProgress: () => void;
 	readonly #unsubscribeRunState: () => void;
 	readonly #unsubscribeWakeState: () => void;
 	readonly #unsubscribeSpeculationState: () => void;
@@ -263,6 +264,14 @@ export class SessionPublisher {
 		};
 		session.agent.queuedMessageGate = this.#gate;
 		this.#unsubscribe = session.subscribe(event => this.#onEvent(event));
+		this.#unsubscribeCompactionProgress = session.subscribeServerCompactionProgress(progress => {
+			if (this.#closed) return;
+			try {
+				this.#bridge.remote.notify("serverCompactionProgress", this.#key, progress);
+			} catch (error) {
+				logger.warn("Server compaction progress forwarding failed", { key: this.#key, error: String(error) });
+			}
+		});
 		this.#unsubscribeRunState = session.subscribeRunState(state => this.#onRunState(state));
 		// `ircWakesPending` gates main's idle parking and, like `hasPendingWake`, changes without an event.
 		this.#unsubscribeWakeState = session.subscribeWakeState(() => this.schedule());
@@ -394,6 +403,7 @@ export class SessionPublisher {
 		this.#closed = true;
 		if (this.session.agent.queuedMessageGate === this.#gate) this.session.agent.queuedMessageGate = undefined;
 		this.#unsubscribe();
+		this.#unsubscribeCompactionProgress();
 		this.#unsubscribeRunState();
 		this.#unsubscribeWakeState();
 		this.#unsubscribeSpeculationState();
@@ -798,6 +808,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 		publisher.session.abortCompaction(reason);
 		publisher.schedule();
 	},
+	abortServerCompaction: publisher => publisher.session.abortServerCompaction(),
 	setModelTemporary: async (publisher, model, thinkingLevel, options) =>
 		settle(
 			publisher,

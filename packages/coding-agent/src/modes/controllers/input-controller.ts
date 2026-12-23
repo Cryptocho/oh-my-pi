@@ -869,6 +869,9 @@ export class InputController {
 			this.cycleThinkingFromComposer();
 			return true;
 		}
+		if (km.matches(key, "app.compaction.localFallback")) {
+			return this.ctx.viewSession.abortServerCompaction?.() ?? false;
+		}
 		// An open completion popup takes Esc first (#1655), and Vim takes it to leave Insert or
 		// Visual mode; only then is Esc the interrupt.
 		if (km.matches(key, "app.interrupt") && !this.ctx.composer.completing() && !this.#vimHoldsEscape()) {

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import type { RemoteCompactionProgress } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
@@ -63,6 +64,76 @@ function emptyOutputError(): AssistantMessage {
 }
 
 describe("EventController error banner", () => {
+	it("updates manual and automatic work rows from private server progress and clears the row on fallback", async () => {
+		let progressListener: ((progress: RemoteCompactionProgress) => void) | undefined;
+		const ctx = createInteractiveModeContext({
+			session: {
+				subscribeServerCompactionProgress: listener => {
+					progressListener = listener;
+					return () => {
+						progressListener = undefined;
+					};
+				},
+			},
+		});
+		const controller = new EventController(ctx);
+		controller.subscribeToAgent();
+		const startedAt = Date.now();
+		const attempt: RemoteCompactionProgress = {
+			phase: "attempt",
+			attempt: 1,
+			maxAttempts: 3,
+			startedAt,
+			timeoutMs: 300_000,
+			status: "Waiting for response",
+		};
+		const localFallback: RemoteCompactionProgress = {
+			phase: "fallback",
+			method: "local summary",
+			reason: "Server compaction stopped",
+		};
+		const v1Fallback: RemoteCompactionProgress = {
+			phase: "fallback",
+			method: "v1 server compaction",
+			reason: "HTTP 400",
+		};
+		const manualSpec: WorkingSpec = {
+			label: "Compacting context…",
+			startedAt,
+			variant: { kind: "compaction" },
+			interruptKey: "escape",
+		};
+
+		controller.setManualCompactionSpec(ctx.session, manualSpec);
+		progressListener?.(attempt);
+		let row = (ctx.showWorking as unknown as { mock: { calls: [string, WorkingSpec][] } }).mock.calls.at(-1);
+		expect(row?.[0]).toBe("maintenance");
+		expect(workingLabel(row![1], startedAt)).toContain("F6 local");
+		progressListener?.(v1Fallback);
+		row = (ctx.showWorking as unknown as { mock: { calls: [string, WorkingSpec][] } }).mock.calls.at(-1);
+		expect(workingLabel(row![1], startedAt)).toContain("V1 Server Compaction");
+		expect(workingLabel(row![1], startedAt)).toContain("HTTP 400");
+		progressListener?.(localFallback);
+		row = (ctx.showWorking as unknown as { mock: { calls: [string, WorkingSpec][] } }).mock.calls.at(-1);
+		expect(workingLabel(row![1], startedAt)).toContain("Local summary");
+		controller.clearManualCompactionSpec(ctx.session, manualSpec);
+		expect(controller.compactionWorkingSpec(ctx.session)).toBeUndefined();
+
+		await emit(controller, "auto_compaction_start", { reason: "threshold", action: "remote" });
+		progressListener?.(attempt);
+		row = (ctx.showWorking as unknown as { mock: { calls: [string, WorkingSpec][] } }).mock.calls.at(-1);
+		expect(row?.[0]).toBe("compaction");
+		expect(workingLabel(row![1], startedAt)).toContain("Server Compaction");
+		progressListener?.(localFallback);
+		await emit(controller, "auto_compaction_end", {
+			action: "remote",
+			result: undefined,
+			aborted: false,
+			willRetry: false,
+		});
+		expect(controller.compactionWorkingSpec(ctx.session)).toBeUndefined();
+	});
+
 	it("bounds and sanitizes multiline provider errors in fallback warnings", async () => {
 		const { controller, ctx } = createFixture();
 		const showWarning = vi.spyOn(ctx, "showWarning");

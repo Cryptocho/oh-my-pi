@@ -67,8 +67,10 @@ import {
 	requestCompactionV2Streaming,
 	shouldUseCompactionV2Streaming,
 	storeCompactionV2PreserveData,
+	type RemoteCompactionProgress,
 	V2_RETAINED_MESSAGE_TOKEN_BUDGET,
 } from "./compaction-v2-streaming";
+export type { RemoteCompactionProgress } from "./compaction-v2-streaming";
 import type { CompactionEntry, SessionEntry } from "./entries";
 import { NativeCompactionError } from "./errors";
 import {
@@ -804,6 +806,10 @@ export interface SummaryOptions {
 	tools?: Tool[];
 	/** Optional fetch implementation threaded into remote compaction calls. */
 	fetch?: FetchImpl;
+	/** Aborts the in-flight server request but leaves local summary fallback available. */
+	serverCompactionSignal?: AbortSignal;
+	/** Live progress for Responses V2 server compaction and its fallback. */
+	onRemoteCompactionProgress?: (progress: RemoteCompactionProgress) => void;
 	/** Inspect or replace a generic remote-compaction payload before it is sent. */
 	onPayload?: SimpleStreamOptions["onPayload"];
 	/**
@@ -1939,6 +1945,8 @@ export async function compact(
 		codexCompaction: options?.codexCompaction,
 		tools: options?.tools,
 		fetch: options?.fetch,
+		serverCompactionSignal: options?.serverCompactionSignal,
+		onRemoteCompactionProgress: options?.onRemoteCompactionProgress,
 		onPayload: options?.onPayload,
 		completeImpl: options?.completeImpl,
 		onRemoteUsage: options?.onRemoteUsage,
@@ -2051,6 +2059,8 @@ export async function compact(
 			: await summaryOptions.buildProviderContext(summarized, recentMessages, signal, model);
 	};
 	let usedRemoteCompaction = false;
+	let serverCompactionAborted = false;
+	let serverCompactionFallbackReason: string | undefined;
 	let remoteReplayThroughEntryId: string | undefined;
 	let nativeCompactionFailure: NativeCompactionFailure | undefined;
 	/**
@@ -2066,6 +2076,13 @@ export async function compact(
 	const reportRemoteUsage = (usage: ResponsesCompactionUsage | undefined, startedAt: number): void => {
 		if (usage && summaryOptions.onRemoteUsage) {
 			summaryOptions.onRemoteUsage(remoteCompactionUsageMessage(model, usage, startedAt));
+		}
+	};
+	const reportRemoteProgress = (progress: RemoteCompactionProgress): void => {
+		try {
+			summaryOptions.onRemoteCompactionProgress?.(progress);
+		} catch {
+			// Diagnostic UI must not change compaction behavior.
 		}
 	};
 	const sendRemoteCompaction = async (
@@ -2252,11 +2269,15 @@ export async function compact(
 				request.body.input = trimmed.input;
 			}
 			const startedAt = Date.now();
+			const serverSignal = summaryOptions.serverCompactionSignal;
+			const requestSignal =
+				signal && serverSignal ? AbortSignal.any([signal, serverSignal]) : (serverSignal ?? signal);
 			const remote = await withAuth(
 				apiKey,
 				key =>
-					requestCompactionV2Streaming(model, key, request, signal, {
+					requestCompactionV2Streaming(model, key, request, requestSignal, {
 						fetch: summaryOptions.fetch,
+						onProgress: summaryOptions.onRemoteCompactionProgress,
 						providerSessionState: summaryOptions.providerSessionState,
 						preferWebsockets: summaryOptions.preferWebsockets,
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
@@ -2288,26 +2309,48 @@ export async function compact(
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
 			if (signal?.aborted) throw err;
-			// The V2 stream retries transient failures itself (`V2_COMPACTION_MAX_RETRIES`).
-			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
-				error: err,
-				transportRetried: true,
-			});
-			// Claim the V1 fallback only when the V1 block below will run.
-			logger.warn(
-				shouldUseOpenAiRemoteCompaction(model)
-					? "OpenAI V2 remote compaction failed, falling back to V1 remote compaction"
-					: "OpenAI V2 remote compaction failed",
-				{
-					error: err instanceof Error ? err.message : String(err),
-					model: model.id,
-					provider: model.provider,
-				},
-			);
+			if (summaryOptions.serverCompactionSignal?.aborted) {
+				serverCompactionAborted = true;
+				reportRemoteProgress({
+					phase: "fallback",
+					method: "local summary",
+					reason: "Server compaction stopped",
+				});
+			} else {
+				serverCompactionFallbackReason = err instanceof Error ? err.message : String(err);
+				// The V2 stream retries transient failures itself (`V2_COMPACTION_MAX_RETRIES`).
+				nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
+					error: err,
+					transportRetried: true,
+				});
+				// Claim the V1 fallback only when the V1 block below will run.
+				logger.warn(
+					shouldUseOpenAiRemoteCompaction(model)
+						? "OpenAI V2 remote compaction failed, falling back to V1 remote compaction"
+						: "OpenAI V2 remote compaction failed",
+					{
+						error: err instanceof Error ? err.message : String(err),
+						model: model.id,
+						provider: model.provider,
+					},
+				);
+				if (!shouldUseOpenAiRemoteCompaction(model)) {
+					reportRemoteProgress({
+						phase: "fallback",
+						method: "local summary",
+						reason: err instanceof Error ? err.message : String(err),
+					});
+				}
+			}
 		}
 	}
 
-	if (!usedRemoteCompaction && settings.remoteEnabled !== false && shouldUseOpenAiRemoteCompaction(model)) {
+	if (
+		!usedRemoteCompaction &&
+		!serverCompactionAborted &&
+		settings.remoteEnabled !== false &&
+		shouldUseOpenAiRemoteCompaction(model)
+	) {
 		const previousRemoteCompaction = getPreservedOpenAiRemoteCompactionData(previousPreserveData);
 		const previousV2Compaction = getCompactionV2PreserveData(previousPreserveData);
 		const previousReplacementHistory =
@@ -2324,10 +2367,13 @@ export async function compact(
 			rewriteOutputs: boolean,
 		): Promise<void> => {
 			const startedAt = Date.now();
+			const serverSignal = summaryOptions.serverCompactionSignal;
+			const requestSignal =
+				signal && serverSignal ? AbortSignal.any([signal, serverSignal]) : (serverSignal ?? signal);
 			const { usage, ...remote } = await withAuth(
 				apiKey,
 				key =>
-					requestOpenAiRemoteCompaction(model, key, remoteHistory, instructions, signal, {
+					requestOpenAiRemoteCompaction(model, key, remoteHistory, instructions, requestSignal, {
 						fetch: summaryOptions.fetch,
 						sessionId: summaryOptions.sessionId,
 						promptCacheKey: summaryOptions.remotePromptCacheKey,
@@ -2360,6 +2406,11 @@ export async function compact(
 		try {
 			const whole = await buildV1Input(true);
 			if (whole.history.length > 0) {
+				reportRemoteProgress({
+					phase: "fallback",
+					method: "v1 server compaction",
+					reason: serverCompactionFallbackReason,
+				});
 				await sendRemoteCompaction(
 					() => sendV1(whole.history, whole.instructions, !canCompactBeforeTail),
 					async () => {
@@ -2370,22 +2421,37 @@ export async function compact(
 					},
 				);
 				usedRemoteCompaction = true;
+				reportRemoteProgress({ phase: "complete" });
 			}
 		} catch (err) {
 			// A user/session abort is a cancellation, not a remote failure —
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
 			if (signal?.aborted) throw err;
-			// V1 `/responses/compact` is a single fetch with no retry of its own.
-			nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
-				error: err,
-				transportRetried: false,
-			});
-			logger.warn("OpenAI remote compaction failed", {
-				error: err instanceof Error ? err.message : String(err),
-				model: model.id,
-				provider: model.provider,
-			});
+			if (summaryOptions.serverCompactionSignal?.aborted) {
+				serverCompactionAborted = true;
+				reportRemoteProgress({
+					phase: "fallback",
+					method: "local summary",
+					reason: "Server compaction stopped",
+				});
+			} else {
+				// V1 `/responses/compact` is a single fetch with no retry of its own.
+				nativeCompactionFailure = selectNativeCompactionFailure(nativeCompactionFailure, {
+					error: err,
+					transportRetried: false,
+				});
+				logger.warn("OpenAI remote compaction failed", {
+					error: err instanceof Error ? err.message : String(err),
+					model: model.id,
+					provider: model.provider,
+				});
+				reportRemoteProgress({
+					phase: "fallback",
+					method: "local summary",
+					reason: err instanceof Error ? err.message : String(err),
+				});
+			}
 		}
 	}
 
@@ -2397,7 +2463,12 @@ export async function compact(
 	let nativeUsedTokens: number | undefined;
 	let nativeRetainedFiles: AnthropicCompactionFiles[] | undefined;
 	let nativeToolChanges: Record<string, unknown>[] | undefined;
-	if (!usedRemoteCompaction && settings.remoteEnabled !== false && shouldUseAnthropicNativeCompaction(model)) {
+	if (
+		!usedRemoteCompaction &&
+		!serverCompactionAborted &&
+		settings.remoteEnabled !== false &&
+		shouldUseAnthropicNativeCompaction(model)
+	) {
 		const previousNative = getPreservedAnthropicCompactionData(previousPreserveData);
 		// Natively when this provider wrote the previous summary, as text otherwise.
 		const previousSummaryMessage = createPreviousSummaryMessage(

@@ -26,7 +26,8 @@ import {
 	signal,
 	untrack,
 } from "@oh-my-pi/pi-tui";
-import { formatDuration } from "@oh-my-pi/pi-utils";
+import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
+import type { RemoteCompactionProgress } from "@oh-my-pi/pi-agent-core/compaction";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import "../styles/dock";
 import type { WorkingTerm } from "../styles/dock/working";
@@ -46,7 +47,12 @@ export type WorkingVariant =
 			/** Epoch ms the account's usage limit resets: the reason ends with a live `resets in …`. */
 			readonly resetAt?: number;
 	  }
-	| { readonly kind: "compaction" };
+	| { readonly kind: "compaction" }
+	| {
+			readonly kind: "serverCompaction";
+			readonly progress: () => RemoteCompactionProgress;
+			readonly shortcutKey?: string;
+	  };
 
 /** The session accent the label shimmers in (hex colors). */
 export interface WorkingAccent {
@@ -105,6 +111,58 @@ function retryReason(variant: Extract<WorkingVariant, { kind: "retry" }>, now: n
 	return variant.reason ? `${variant.reason}; ${reset}` : reset;
 }
 
+function clockDuration(milliseconds: number): string {
+	const seconds = Math.floor(Math.max(0, milliseconds) / 1000);
+	return `${Math.floor(seconds / 60)
+		.toString()
+		.padStart(2, "0")}:${(seconds % 60).toString().padStart(2, "0")}`;
+}
+
+function cleanProgressReason(reason: string): string {
+	return sanitizeText(reason)
+		.replace(/[\r\n\t]+/g, " ")
+		.trim()
+		.slice(0, 80);
+}
+
+function progressReason(reason: string | undefined): string {
+	if (!reason) return "";
+	return ` · ${cleanProgressReason(reason)}`;
+}
+
+function serverCompactionLabel(
+	progress: RemoteCompactionProgress,
+	now: number,
+	shortcutKey: string | undefined,
+): string {
+	const shortcut = shortcutKey ? `${formatTooltipKey(shortcutKey)} local` : "local fallback";
+	if (progress.phase === "attempt") {
+		const status =
+			progress.status === "Waiting for response"
+				? "Waiting"
+				: progress.status === "Response in progress"
+					? "Streaming"
+					: progress.status === "Compaction item streaming"
+						? "Building"
+						: progress.status === "Response accepted"
+							? "Accepted"
+							: progress.status === "Response received" || progress.status === "Compaction item received"
+								? "Received"
+								: progress.status;
+		return `Server Compaction · ${shortcut} · ${clockDuration(now - progress.startedAt)}/${clockDuration(progress.timeoutMs)} · ${progress.attempt}/${progress.maxAttempts} · ${status}`;
+	}
+	if (progress.phase === "retry") {
+		const remaining = Math.max(0, progress.delayMs - (now - progress.startedAt));
+		return `Server Compaction · ${shortcut} · retry ${progress.attempt}/${progress.maxAttempts} after ${cleanProgressReason(progress.reason)} · ${formatDuration(remaining)}`;
+	}
+	if (progress.phase === "fallback") {
+		return progress.method === "v1 server compaction"
+			? `V1 Server Compaction · ${shortcut}${progressReason(progress.reason)}`
+			: `Local summary · server compaction ${progress.reason === "Server compaction stopped" ? "stopped" : "failed"}${progressReason(progress.reason)}`;
+	}
+	return "Server Compaction complete";
+}
+
 /** The intent the native row shows at wall time `now`. */
 export function workingLabel(spec: WorkingSpec, now: number): string {
 	const variant = spec.variant;
@@ -112,6 +170,9 @@ export function workingLabel(spec: WorkingSpec, now: number): string {
 		const attempt = `Retrying · attempt ${variant.attempt} of ${variant.max}`;
 		const reason = retryReason(variant, now);
 		return reason ? `${attempt} · ${reason}` : attempt;
+	}
+	if (variant?.kind === "serverCompaction") {
+		return serverCompactionLabel(variant.progress(), now, variant.shortcutKey);
 	}
 	return oneRow(typeof spec.label === "function" ? spec.label() : spec.label);
 }
@@ -121,12 +182,19 @@ export function workingMessage(spec: WorkingSpec, now: number, keyLabel: (key: s
 	const variant = spec.variant;
 	// Only a maintenance line names the cancel key; the working look draws the key as its glyph.
 	const cancel =
-		variant === undefined || spec.interruptKey === undefined ? "" : ` (${keyLabel(spec.interruptKey)} to cancel)`;
+		variant === undefined || spec.interruptKey === undefined
+			? ""
+			: variant.kind === "serverCompaction"
+				? ` · ${keyLabel(spec.interruptKey)} cancels all`
+				: ` (${keyLabel(spec.interruptKey)} to cancel)`;
 	if (variant?.kind === "retry") {
 		const remaining = Math.max(0, variant.delayMs - (now - spec.startedAt));
 		const wait = `Retrying (${variant.attempt}/${variant.max}) in ${formatDuration(remaining)}`;
 		const reason = retryReason(variant, now);
 		return `${reason ? `${wait} · ${reason}` : `${wait}…`}${cancel}`;
+	}
+	if (variant?.kind === "serverCompaction") {
+		return `${serverCompactionLabel(variant.progress(), now, variant.shortcutKey)}${cancel}`;
 	}
 	const label = oneRow(typeof spec.label === "function" ? spec.label() : spec.label);
 	return variant?.kind === "compaction" ? `${label}${cancel}` : label;
@@ -140,7 +208,7 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 	const shimmer = spec.shimmer ?? "classic";
 	// Natively the terminal clocks spinner, elapsed and shimmer; omp only moves a retry ring and a live label.
 	const tick = signal(0);
-	const live = typeof spec.label === "function";
+	const live = typeof spec.label === "function" || variant?.kind === "serverCompaction";
 	if (live || variant?.kind === "retry") {
 		const timer = setInterval(() => tick.set(tick.peek() + 1), live ? LIVE_LABEL_MS : NATIVE_TICK_MS);
 		timer.unref?.();
@@ -195,7 +263,7 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 			) : (
 				<spinner key="spinner" style="starburst" tone="accent" />
 			)}
-			<elapsed key="elapsed" age={age} format="short" />
+			{variant?.kind !== "serverCompaction" && <elapsed key="elapsed" age={age} format="short" />}
 			<text key="sep" text="·" role="omp.working.sep" />
 			{shimmer === "disabled" || spec.labelTone ? (
 				<text key="label" spans={spans} role="omp.working.label" />
@@ -203,7 +271,9 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 				<shimmer key="label" spans={spans} mode={shimmer} palette={palette} role="omp.working.label" />
 			)}
 			<row key="fill" grow={1} />
-			{variant?.kind === "compaction" && <progress key="progress" value={null} />}
+			{(variant?.kind === "compaction" || variant?.kind === "serverCompaction") && (
+				<progress key="progress" value={null} />
+			)}
 			{spec.interruptKey !== undefined && (
 				<row
 					key="stop"

@@ -111,6 +111,8 @@ function stubSession() {
 		abortBash: vi.fn(),
 		abortEval: vi.fn(),
 		abortCompaction: vi.fn(),
+		abortServerCompaction: vi.fn(() => false),
+		subscribeServerCompactionProgress: vi.fn(() => () => {}),
 		abortRetry: vi.fn(),
 		clearQueue: vi.fn((_options?: unknown) => ({
 			steering: [] as { text: string }[],

@@ -31,6 +31,7 @@ import {
 	createCompactionSummaryMessage,
 	DEFAULT_SHAKE_CONFIG,
 	type CompactionSettings as EngineCompactionSettings,
+	type RemoteCompactionProgress,
 	effectiveReserveTokens,
 	isTranscriptUsageAnchor,
 	ManualCompactionNoOpError,
@@ -574,6 +575,8 @@ export interface SessionMaintenanceHost {
 	memoryBackendSession(): MemoryBackendOperationContext["session"];
 	emitSessionEvent(event: AgentSessionEvent, options?: { detachExtensions?: boolean }): Promise<void>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
+	/** Private UI channel: progress does not become a transcript/session event. */
+	onServerCompactionProgress?(progress: RemoteCompactionProgress): void;
 	scheduleAgentContinue(options: {
 		source: string;
 		delayMs?: number;
@@ -786,6 +789,7 @@ type ShapedRender = snapcompact.ArchiveView | "undrawable" | "failed";
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
 export class SessionMaintenance {
 	#compactionAbortController: AbortController | undefined;
+	#serverCompactionAbortController: AbortController | undefined;
 	/** Resolves after an active manual compaction has reconnected the agent subscription. */
 	#manualCompactionCleanup: Promise<void> | undefined;
 	#readyCompaction: ReadyCompaction | undefined;
@@ -995,6 +999,14 @@ export class SessionMaintenance {
 		this.#speculation = undefined;
 		run.controller.abort();
 		this.#host.onSpeculationChange?.();
+	}
+
+	/** Stop only the active server compaction request; its normal local summary continues. */
+	abortServerCompaction(): boolean {
+		const controller = this.#serverCompactionAbortController;
+		if (!controller || controller.signal.aborted) return false;
+		controller.abort(new DOMException("Server compaction stopped", "AbortError"));
+		return true;
 	}
 
 	/** Assistant timestamp whose post-turn maintenance must be skipped once. */
@@ -4824,37 +4836,66 @@ export class SessionMaintenance {
 
 			try {
 				const convertToLlm = await this.#summaryConvertToLlm(preparation, candidate, signal);
-				return await compact(
-					this.#host.obfuscatePreparationForProvider(preparation),
-					candidate,
-					this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
-					this.#host.obfuscateTextForProvider(customInstructions),
-					signal,
-					{
-						...options,
-						...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
-						onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
-							? (payload, model, signal) =>
-									this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
-							: undefined,
-						// Route every summarization HTTP request through the
-						// session's side-stream transport so the provider
-						// concurrency cap (e.g. providers.ollama-cloud.maxConcurrency)
-						// brackets compaction the same way it brackets the live
-						// agent turn — without this, multiple ollama-cloud
-						// subagents auto/manually compacting issued uncapped
-						// summary requests in parallel (chatgpt-codex review on
-						// #3751).
-						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
-							const message = await stream.result();
-							// One call per provider attempt, so a retried or failed one is billed too.
-							journal?.(message);
-							return message;
+				const serverController = new AbortController();
+				this.#serverCompactionAbortController = serverController;
+				const onProgress = (progress: RemoteCompactionProgress): void => {
+					if (
+						(progress.phase === "complete" ||
+							(progress.phase === "fallback" && progress.method === "local summary")) &&
+						this.#serverCompactionAbortController === serverController
+					) {
+						this.#serverCompactionAbortController = undefined;
+					}
+					try {
+						options?.onRemoteCompactionProgress?.(progress);
+					} catch {
+						// Diagnostic UI must not change compaction behavior.
+					}
+					try {
+						this.#host.onServerCompactionProgress?.(progress);
+					} catch {
+						// Diagnostic UI must not change compaction behavior.
+					}
+				};
+				try {
+					return await compact(
+						this.#host.obfuscatePreparationForProvider(preparation),
+						candidate,
+						this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
+						this.#host.obfuscateTextForProvider(customInstructions),
+						signal,
+						{
+							...options,
+							...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
+							serverCompactionSignal: serverController.signal,
+							onRemoteCompactionProgress: onProgress,
+							onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
+								? (payload, model, signal) =>
+										this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
+								: undefined,
+							// Route every summarization HTTP request through the
+							// session's side-stream transport so the provider
+							// concurrency cap (e.g. providers.ollama-cloud.maxConcurrency)
+							// brackets compaction the same way it brackets the live
+							// agent turn — without this, multiple ollama-cloud
+							// subagents auto/manually compacting issued uncapped
+							// summary requests in parallel (chatgpt-codex review on
+							// #3751).
+							completeImpl: async (requestModel, requestContext, requestOptions) => {
+								const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
+								const message = await stream.result();
+								// One call per provider attempt, so a retried or failed one is billed too.
+								journal?.(message);
+								return message;
+							},
+							onRemoteUsage: journal,
 						},
-						onRemoteUsage: journal,
-					},
-				);
+					);
+				} finally {
+					if (this.#serverCompactionAbortController === serverController) {
+						this.#serverCompactionAbortController = undefined;
+					}
+				}
 			} catch (error) {
 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
 				if (AIError.is(id, AIError.Flag.AuthFailed)) continue;

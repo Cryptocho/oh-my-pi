@@ -7,6 +7,7 @@ import { type KeyId } from "./key-id";
  */
 interface AppKeybindings {
 	"app.interrupt": true;
+	"app.compaction.localFallback": true;
 	"app.clear": true;
 	"app.exit": true;
 	"app.suspend": true;
@@ -97,6 +98,10 @@ export const KEYBINDINGS = {
 	"app.interrupt": {
 		defaultKeys: "escape",
 		description: "Interrupt current operation",
+	},
+	"app.compaction.localFallback": {
+		defaultKeys: "f6",
+		description: "Stop server compaction and continue with a local summary",
 	},
 	"app.clear": {
 		defaultKeys: "ctrl+c",

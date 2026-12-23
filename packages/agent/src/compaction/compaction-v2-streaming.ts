@@ -28,6 +28,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openOpenAIResponsesCompactionEventStream } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { ResponsesWebSocketTransportError } from "@oh-my-pi/pi-ai/providers/responses-websocket-connection";
+import { waitForRetry } from "@oh-my-pi/pi-ai/utils/retry-wait";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
@@ -101,6 +102,31 @@ export interface CompactionV2Response {
 	usage?: ResponsesCompactionUsage;
 	retainedImageCount: number;
 }
+
+/** User-visible progress of a streaming server compaction request. */
+export type RemoteCompactionProgress =
+	| {
+			phase: "attempt";
+			attempt: number;
+			maxAttempts: number;
+			startedAt: number;
+			timeoutMs: number;
+			status: string;
+	  }
+	| {
+			phase: "retry";
+			attempt: number;
+			maxAttempts: number;
+			startedAt: number;
+			delayMs: number;
+			reason: string;
+	  }
+	| {
+			phase: "fallback";
+			method: "v1 server compaction" | "local summary";
+			reason?: string;
+	  }
+	| { phase: "complete" };
 
 // ============================================================================
 // Endpoint Resolution
@@ -302,6 +328,7 @@ export async function requestCompactionV2Streaming(
 		fetch?: FetchImpl;
 		timeoutMs?: number;
 		retryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
+		onProgress?: (progress: RemoteCompactionProgress) => void;
 		providerSessionState?: Map<string, ProviderSessionState>;
 		codexCompaction?: CodexCompactionContext;
 		preferWebsockets?: boolean;
@@ -323,7 +350,7 @@ export async function requestCompactionV2Streaming(
 		throw new Error(`Model ${model.id} does not support V2 streaming compaction`);
 	}
 
-	const retryWait = options?.retryWait ?? ((delayMs: number) => Bun.sleep(delayMs));
+	const timeoutMs = options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS;
 	const isCodexResponses = compactionV2Api(model) === "openai-codex-responses" || model.provider === "openai-codex";
 	let codexMetadata: OpenAICodexCompatibilityMetadata | undefined;
 	if (isCodexResponses && !shouldUseCodexProviderTransport(model)) {
@@ -343,9 +370,21 @@ export async function requestCompactionV2Streaming(
 	let lastError: Error | undefined;
 
 	for (let attempt = 0; attempt <= V2_COMPACTION_MAX_RETRIES; attempt++) {
-		const timeoutSignal = ptree.combineSignals(signal, options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS);
+		const startedAt = Date.now();
+		const reportStatus = (status: string): void => {
+			reportCompactionProgress(options?.onProgress, {
+				phase: "attempt",
+				attempt: attempt + 1,
+				maxAttempts: V2_COMPACTION_MAX_RETRIES + 1,
+				startedAt,
+				timeoutMs,
+				status,
+			});
+		};
+		reportStatus("Waiting for response");
+		const timeoutSignal = ptree.combineSignals(signal, timeoutMs);
 		try {
-			return await attemptCompactionV2Streaming(endpoint, apiKey, model, request, fetchImpl, timeoutSignal, {
+			const result = await attemptCompactionV2Streaming(endpoint, apiKey, model, request, fetchImpl, timeoutSignal, {
 				codexMetadata,
 				providerSessionState: options?.providerSessionState,
 				codexCompaction: options?.codexCompaction,
@@ -353,8 +392,11 @@ export async function requestCompactionV2Streaming(
 				codexAccessPrograms: options?.codexAccessPrograms,
 				isolateCompactionTransport: options?.isolateCompactionTransport,
 				callerSignal: signal,
-				timeoutMs: options?.timeoutMs,
+				timeoutMs,
+				onProgress: reportStatus,
 			});
+			reportCompactionProgress(options?.onProgress, { phase: "complete" });
+			return result;
 		} catch (err) {
 			const error = toError(err);
 			if (signal?.aborted) throw error;
@@ -362,11 +404,19 @@ export async function requestCompactionV2Streaming(
 			if (isRetryableCompactionError(error) && attempt < V2_COMPACTION_MAX_RETRIES) {
 				lastError = error;
 				const backoffMs = 2 ** attempt * 1000;
+				reportCompactionProgress(options?.onProgress, {
+					phase: "retry",
+					attempt: attempt + 2,
+					maxAttempts: V2_COMPACTION_MAX_RETRIES + 1,
+					startedAt: Date.now(),
+					delayMs: backoffMs,
+					reason: compactionRetryReason(error),
+				});
 				logger.warn(`V2 compaction attempt ${attempt + 1} failed, retrying in ${backoffMs}ms`, {
 					error: error.message,
 					model: model.id,
 				});
-				await retryWait(backoffMs, signal);
+				await waitForRetry(options?.retryWait, backoffMs, signal);
 				if (signal?.aborted) throw error;
 				continue;
 			}
@@ -376,6 +426,25 @@ export async function requestCompactionV2Streaming(
 	}
 
 	throw lastError ?? new Error("V2 compaction failed after max retries");
+}
+
+function reportCompactionProgress(
+	observer: ((progress: RemoteCompactionProgress) => void) | undefined,
+	progress: RemoteCompactionProgress,
+): void {
+	try {
+		observer?.(progress);
+	} catch {
+		// Diagnostic UI must not change the compaction request.
+	}
+}
+
+function compactionRetryReason(error: Error): string {
+	const message = error.message.toLowerCase();
+	if (error.name === "TimeoutError" || message.includes("timeout") || message.includes("timed out")) return "timeout";
+	if (error instanceof AIError.ProviderHttpError) return `HTTP ${error.status}`;
+	if (isUnexpectedSocketCloseMessage(message) || message.includes("socket connection")) return "connection closed";
+	return error.message.split("\n", 1)[0]?.trim().slice(0, 96) || "transient server error";
 }
 
 async function attemptCompactionV2Streaming(
@@ -394,6 +463,7 @@ async function attemptCompactionV2Streaming(
 		isolateCompactionTransport?: boolean;
 		callerSignal?: AbortSignal;
 		timeoutMs?: number;
+		onProgress?: (status: string) => void;
 	},
 ): Promise<CompactionV2Response> {
 	// Faithful to Codex: append the compaction trigger as the final input item
@@ -427,7 +497,7 @@ async function attemptCompactionV2Streaming(
 				implementation: "responses_compaction_v2",
 			}),
 		});
-		return collectCompactionV2Events(eventStream, request);
+		return collectCompactionV2Events(eventStream, request, options.onProgress);
 	}
 
 	const headers = buildCompactionV2Headers(model, apiKey, request, options.codexMetadata);
@@ -443,7 +513,7 @@ async function attemptCompactionV2Streaming(
 			timeoutMs: options.timeoutMs,
 		});
 		if (eventStream) {
-			return collectCompactionV2Events(eventStream, request);
+			return collectCompactionV2Events(eventStream, request, options.onProgress);
 		}
 	}
 
@@ -472,7 +542,8 @@ async function attemptCompactionV2Streaming(
 		);
 	}
 
-	return collectCompactionV2Output(response, request);
+	options.onProgress?.("Response received");
+	return collectCompactionV2Output(response, request, options.onProgress);
 }
 
 function buildCompactionV2Headers(
@@ -559,10 +630,11 @@ function createCompactionV2CollectionState(): CompactionV2CollectionState {
 async function collectCompactionV2Events(
 	events: AsyncIterable<Record<string, unknown>>,
 	request: CompactionV2Request,
+	onProgress?: (status: string) => void,
 ): Promise<CompactionV2Response> {
 	const state = createCompactionV2CollectionState();
 	for await (const event of events) {
-		handleCompactionV2Event(event, undefined, state);
+		handleCompactionV2Event(event, undefined, state, onProgress);
 	}
 	return finishCompactionV2Collection(state, request);
 }
@@ -570,6 +642,7 @@ async function collectCompactionV2Events(
 async function collectCompactionV2Output(
 	response: Response,
 	request: CompactionV2Request,
+	onProgress?: (status: string) => void,
 ): Promise<CompactionV2Response> {
 	const reader = response.body?.getReader();
 	if (!reader) {
@@ -588,7 +661,7 @@ async function collectCompactionV2Output(
 				eventName = undefined;
 				return;
 			}
-			handleCompactionV2SseEvent(dataLines.join("\n"), eventName, state);
+			handleCompactionV2SseEvent(dataLines.join("\n"), eventName, state, onProgress);
 			eventName = undefined;
 			dataLines = [];
 		};
@@ -658,6 +731,7 @@ function handleCompactionV2SseEvent(
 	data: string,
 	eventName: string | undefined,
 	state: CompactionV2CollectionState,
+	onProgress?: (status: string) => void,
 ): void {
 	if (data === "[DONE]") return;
 	let event: Record<string, unknown>;
@@ -666,20 +740,36 @@ function handleCompactionV2SseEvent(
 	} catch (err) {
 		throw new Error(`V2 compaction stream parse failed: ${err instanceof Error ? err.message : String(err)}`);
 	}
-	handleCompactionV2Event(event, eventName, state);
+	handleCompactionV2Event(event, eventName, state, onProgress);
 }
 
 function handleCompactionV2Event(
 	event: Record<string, unknown>,
 	eventName: string | undefined,
 	state: CompactionV2CollectionState,
+	onProgress?: (status: string) => void,
 ): void {
 	const type = typeof event.type === "string" ? event.type : eventName;
+	if (type === "response.created") {
+		onProgress?.("Response accepted");
+		return;
+	}
+	if (type === "response.in_progress") {
+		onProgress?.("Response in progress");
+		return;
+	}
+	if (type === "response.output_item.added") {
+		if (isRecord(event.item) && event.item.type === "compaction") {
+			onProgress?.("Compaction item streaming");
+		}
+		return;
+	}
 	if (type === "response.output_item.done") {
 		state.outputItemCount++;
 		const item = event.item;
 		if (isRecord(item) && item.type === "compaction") {
 			state.compactionItems.push(item);
+			onProgress?.("Compaction item received");
 		}
 		return;
 	}
@@ -687,6 +777,7 @@ function handleCompactionV2Event(
 	if (type === "response.completed" || type === "response.done") {
 		state.sawCompleted = true;
 		state.usage = parseResponsesCompactionUsage(isRecord(event.response) ? event.response.usage : undefined);
+		onProgress?.("Response complete");
 		return;
 	}
 
