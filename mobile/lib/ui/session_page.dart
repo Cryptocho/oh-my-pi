@@ -62,6 +62,7 @@ class _SessionPageState extends State<SessionPage> {
   bool _todosExpanded = false;
   bool _subagentsExpanded = false;
   bool _keyboardOpen = false;
+  bool _rewinding = false;
   late String _sessionId;
   String? _firstBlock;
   final _openRuns = <String>{};
@@ -156,7 +157,8 @@ class _SessionPageState extends State<SessionPage> {
       final previous = _operationStates[operation.operationId];
       if (previous != null &&
           previous != operation.state &&
-          operation.state != 'running') {
+          operation.state != 'running' &&
+          !(operation.kind == 'rewind' && operation.state == 'complete')) {
         _message(_operationFeedback(operation));
       }
       _operationStates[operation.operationId] = operation.state;
@@ -779,6 +781,7 @@ class _SessionPageState extends State<SessionPage> {
       _message(node.reason ?? '此会话树节点暂不可回退。');
       return;
     }
+    final plan = _rewindPlanForTreeNode(node);
     var summarize = false;
     final summaryAvailable = _session.branchSummaryEnabled == true;
     final status = _session.status;
@@ -803,11 +806,18 @@ class _SessionPageState extends State<SessionPage> {
                 ),
                 const SizedBox(height: 12),
                 Text(
-                  node.targetKind == 'user'
-                      ? '会回到这条用户输入之前，把文字/图片恢复到桌面 TUI 输入框；手机输入框不会被改写，也不会自动发送。'
-                      : '会定位到此节点对应的会话树位置。',
+                  plan.restore
+                      ? '原文和图片将放回输入框，不会自动发送。'
+                      : plan.reason ?? '手机输入框不会被改写。',
                   style: const TextStyle(color: Mocha.muted, fontSize: 12),
                 ),
+                if (plan.restore && _hasComposerDraft) ...[
+                  const SizedBox(height: 6),
+                  const Text(
+                    '将替换当前草稿；取消或失败时保留。',
+                    style: TextStyle(color: Mocha.yellow, fontSize: 12),
+                  ),
+                ],
                 const SizedBox(height: 6),
                 const Text(
                   '原分支会完整保留，不会被覆盖或删除。',
@@ -852,18 +862,17 @@ class _SessionPageState extends State<SessionPage> {
       ),
     );
     if (!mounted || confirmed == null) return;
-    try {
-      await _session.selectRewindTreeNode(
+    await _performRewind(
+      plan,
+      () => _session.selectRewindTreeNode(
         node.pointId,
         summarize: summaryAvailable ? confirmed : null,
-      );
-      _message('已提交回退；完成后会切换到选定节点。');
-    } catch (error) {
-      _message('$error');
-    }
+      ),
+    );
   }
 
   Future<void> _confirmRewind(RemoteRewindPoint point) async {
+    final plan = _rewindPlanForPoint(point);
     var summarize = false;
     final summaryAvailable = _session.branchSummaryEnabled == true;
     final status = _session.status;
@@ -888,11 +897,18 @@ class _SessionPageState extends State<SessionPage> {
                 ),
                 const SizedBox(height: 12),
                 Text(
-                  point.targetKind == 'user'
-                      ? '会回到这条用户输入之前，把文字/图片恢复到桌面 TUI 输入框；手机输入框不会被改写，也不会自动发送。'
-                      : '会定位到这条消息对应的会话节点。',
+                  plan.restore
+                      ? '原文和图片将放回输入框，不会自动发送。'
+                      : plan.reason ?? '手机输入框不会被改写。',
                   style: const TextStyle(color: Mocha.muted, fontSize: 12),
                 ),
+                if (plan.restore && _hasComposerDraft) ...[
+                  const SizedBox(height: 6),
+                  const Text(
+                    '将替换当前草稿；取消或失败时保留。',
+                    style: TextStyle(color: Mocha.yellow, fontSize: 12),
+                  ),
+                ],
                 if (busy) ...[
                   const SizedBox(height: 6),
                   const Text(
@@ -937,14 +953,188 @@ class _SessionPageState extends State<SessionPage> {
       ),
     );
     if (!mounted || confirmed == null) return;
-    try {
-      await _session.rewind(
+    await _performRewind(
+      plan,
+      () => _session.rewind(
         point,
         summarize: summaryAvailable ? confirmed : null,
+      ),
+    );
+  }
+
+  bool get _hasComposerDraft => _composer.text.isNotEmpty || _images.isNotEmpty;
+
+  _RewindComposerPlan _rewindPlanForTreeNode(RemoteRewindTreeNode node) {
+    if (node.targetKind != 'user') return const _RewindComposerPlan.preserve();
+    final points = _session.rewindPoints
+        .where((point) => point.pointId == node.pointId)
+        .toList(growable: false);
+    if (points.length != 1) {
+      return const _RewindComposerPlan.preserve('用户输入尚未同步到手机；继续回退会保留当前草稿。');
+    }
+    return _rewindPlanForPoint(points.single);
+  }
+
+  _RewindComposerPlan _rewindPlanForPoint(RemoteRewindPoint point) {
+    if (point.targetKind != 'user') {
+      return const _RewindComposerPlan.preserve();
+    }
+    final matches = _session.blocks
+        .where((block) => block.blockId == point.blockId)
+        .toList(growable: false);
+    if (matches.length != 1 || matches.single.kind != 'user') {
+      return const _RewindComposerPlan.preserve('用户输入尚未同步到手机；继续回退会保留当前草稿。');
+    }
+    final block = matches.single;
+    final senderId = block.senderIdentityId?.trim();
+    if (senderId != null && senderId.isNotEmpty) {
+      final currentIdentityId = widget.app.identityId.trim();
+      if (currentIdentityId.isEmpty) {
+        return const _RewindComposerPlan.preserve('无法确认当前身份；继续回退会保留当前草稿。');
+      }
+      if (senderId != currentIdentityId) {
+        return const _RewindComposerPlan.preserve('这条消息来自其他用户；保留当前草稿。');
+      }
+    } else if (block.sender?.trim().isNotEmpty == true) {
+      return const _RewindComposerPlan.preserve('旧消息没有可验证的发送身份；保留当前草稿。');
+    } else {
+      final currentIdentityId = widget.app.identityId.trim();
+      if (currentIdentityId.isEmpty) {
+        return const _RewindComposerPlan.preserve('无法确认当前身份；保留当前草稿。');
+      }
+      if (widget.instance.ownerId != currentIdentityId) {
+        return const _RewindComposerPlan.preserve('这条消息来自电脑所有者；保留当前草稿。');
+      }
+    }
+    if (block.editableText == null) {
+      return const _RewindComposerPlan.preserve('这条消息含有手机输入框无法恢复的内容；保留当前草稿。');
+    }
+    final attachments = block.attachments ?? const <RemoteAttachment>[];
+    if (block.attachmentsTruncated) {
+      return const _RewindComposerPlan.preserve('原图数量超出手机输入限制；保留当前草稿。');
+    }
+    if (point.contentKinds.contains('image') && attachments.isEmpty) {
+      return const _RewindComposerPlan.preserve('原图未同步到手机；保留当前草稿。');
+    }
+    if (attachments.length > _maxImages ||
+        attachments.any(
+          (item) =>
+              item.size <= 0 ||
+              item.size > ImageTransferClient.maxImageBytes ||
+              !item.mime.startsWith('image/'),
+        ) ||
+        attachments.fold<int>(0, (total, image) => total + image.size) >
+            _maxTotalImageBytes) {
+      return const _RewindComposerPlan.preserve('原图超出手机输入限制；保留当前草稿。');
+    }
+    return _RewindComposerPlan.restore(block);
+  }
+
+  Future<_RestoredComposerDraft> _loadRewindDraft(RemoteBlock block) async {
+    final restoredImages = <_ImageAttachment>[];
+    final attachments = block.attachments ?? const <RemoteAttachment>[];
+    for (var index = 0; index < attachments.length; index++) {
+      final attachment = attachments[index];
+      final data = await _loadAttachment(attachment.attachmentId);
+      if (data.size != attachment.size || data.mime != attachment.mime) {
+        throw StateError('原始图片校验失败。');
+      }
+      restoredImages.add(
+        _ImageAttachment(
+          XFile.fromData(
+            data.bytes,
+            name: attachment.name ?? '回退图片 ${index + 1}',
+            mimeType: data.mime,
+          ),
+          data.mime,
+          data.size,
+          previewBytes: data.bytes,
+        ),
       );
-      _message('已提交回退；完成后会切换到选定节点。');
+    }
+    return _RestoredComposerDraft(
+      text: block.editableText!,
+      images: restoredImages,
+    );
+  }
+
+  bool _sameComposerDraft(String text, List<_ImageAttachment> images) =>
+      _composer.text == text &&
+      _images.length == images.length &&
+      List.generate(
+        _images.length,
+        (index) => identical(_images[index], images[index]),
+      ).every((same) => same);
+
+  Future<void> _performRewind(
+    _RewindComposerPlan plan,
+    Future<String> Function() rewind,
+  ) async {
+    if (_sending || _rewinding) {
+      _message('当前输入操作尚未完成；回退未执行，手机草稿已保留。');
+      return;
+    }
+    final targetSession = _sessionId;
+    final draftText = _composer.text;
+    final draftImages = List<_ImageAttachment>.of(_images);
+    setState(() => _rewinding = true);
+    try {
+      _RestoredComposerDraft? restored;
+      if (plan.block != null) {
+        try {
+          restored = await _loadRewindDraft(plan.block!);
+        } catch (error) {
+          if (!mounted || targetSession != _sessionId) return;
+          final proceed = await showDialog<bool>(
+            context: context,
+            builder: (dialogContext) => AlertDialog(
+              title: const Text('无法准备原始输入'),
+              content: Text('$error\n\n继续回退不会恢复这条消息，手机当前草稿会保留。'),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogContext, false),
+                  child: const Text('取消'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(dialogContext, true),
+                  child: const Text('继续回退'),
+                ),
+              ],
+            ),
+          );
+          if (!mounted || proceed != true) return;
+        }
+      }
+      if (!mounted || targetSession != _sessionId) return;
+      if (!_sameComposerDraft(draftText, draftImages)) {
+        throw StateError('手机草稿已变化；回退未执行，请重新确认。');
+      }
+      await rewind();
+      if (!mounted || targetSession != _sessionId) return;
+      if (restored != null) {
+        final restoredDraft = restored;
+        if (_sameComposerDraft(draftText, draftImages)) {
+          _composer.value = TextEditingValue(
+            text: restoredDraft.text,
+            selection: TextSelection.collapsed(
+              offset: restoredDraft.text.length,
+            ),
+          );
+          setState(() {
+            _images
+              ..clear()
+              ..addAll(restoredDraft.images);
+          });
+        }
+      }
     } catch (error) {
-      _message('$error');
+      if (mounted && targetSession == _sessionId) {
+        _message('$error');
+      }
+    } finally {
+      if (mounted && targetSession == _sessionId) {
+        setState(() => _rewinding = false);
+      }
     }
   }
 
@@ -1197,7 +1387,7 @@ class _SessionPageState extends State<SessionPage> {
                 controller: _composer,
                 keyboardOpen: _keyboardOpen,
                 images: _images,
-                busy: _sending,
+                busy: _sending || _rewinding,
                 onAddImage: _selectImage,
                 onRemoveImage: (index) =>
                     setState(() => _images.removeAt(index)),
@@ -1292,7 +1482,11 @@ class _SessionPageState extends State<SessionPage> {
       final open = _openRuns.contains(id);
       final foldable = all
           .getRange(start, i - 3)
-          .where((b) => b.state == 'done' || b.state == null)
+          .where(
+            (b) =>
+                (b.state == 'done' || b.state == null) &&
+                (b.attachments?.isEmpty ?? true),
+          )
           .toSet();
       if (foldable.length >= 3) {
         folds[blocks.length] = ToolFold(
@@ -3546,20 +3740,25 @@ class _Composer extends StatelessWidget {
                 children: [
                   ClipRRect(
                     borderRadius: BorderRadius.circular(10),
-                    child: Image.file(
-                      File(images[index].file.path),
-                      width: 60,
-                      height: 60,
-                      fit: BoxFit.cover,
-                      cacheWidth: 160,
-                      errorBuilder: (_, _, _) => const SizedBox.square(
-                        dimension: 60,
-                        child: Icon(
-                          Icons.broken_image_outlined,
-                          color: Mocha.muted,
-                        ),
-                      ),
-                    ),
+                    child: images[index].previewBytes == null
+                        ? Image.file(
+                            File(images[index].file.path),
+                            width: 60,
+                            height: 60,
+                            fit: BoxFit.cover,
+                            cacheWidth: 160,
+                            errorBuilder: (_, _, _) =>
+                                const _BrokenImagePreview(),
+                          )
+                        : Image.memory(
+                            images[index].previewBytes!,
+                            width: 60,
+                            height: 60,
+                            fit: BoxFit.cover,
+                            cacheWidth: 160,
+                            errorBuilder: (_, _, _) =>
+                                const _BrokenImagePreview(),
+                          ),
                   ),
                   Positioned(
                     right: 0,
@@ -3667,10 +3866,39 @@ class _Composer extends StatelessWidget {
 }
 
 class _ImageAttachment {
-  const _ImageAttachment(this.file, this.mime, this.size);
+  const _ImageAttachment(this.file, this.mime, this.size, {this.previewBytes});
   final XFile file;
   final String mime;
   final int size;
+  final Uint8List? previewBytes;
+}
+
+class _BrokenImagePreview extends StatelessWidget {
+  const _BrokenImagePreview();
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.square(
+    dimension: 60,
+    child: Icon(Icons.broken_image_outlined, color: Mocha.muted),
+  );
+}
+
+class _RewindComposerPlan {
+  const _RewindComposerPlan.preserve([this.reason]) : block = null;
+  const _RewindComposerPlan.restore(RemoteBlock value)
+    : block = value,
+      reason = null;
+
+  final RemoteBlock? block;
+  final String? reason;
+  bool get restore => block != null;
+}
+
+class _RestoredComposerDraft {
+  const _RestoredComposerDraft({required this.text, required this.images});
+
+  final String text;
+  final List<_ImageAttachment> images;
 }
 
 String? _imageMime(XFile image) {

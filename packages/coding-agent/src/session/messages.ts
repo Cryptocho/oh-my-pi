@@ -1366,11 +1366,17 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 		}
 		case "user": {
 			if (!m.richText) {
-				const { remoteSender: _remoteSender, ...user } = m;
+				const { remoteSender: _remoteSender, remoteSenderIdentityId: _remoteSenderIdentityId, ...user } = m;
 				const converted = convertMessageToLlm(user);
 				return converted ? [converted] : [];
 			}
-			const { richText, steering: _steering, remoteSender: _remoteSender, ...user } = m;
+			const {
+				richText,
+				steering: _steering,
+				remoteSender: _remoteSender,
+				remoteSenderIdentityId: _remoteSenderIdentityId,
+				...user
+			} = m;
 			const projected = richTextToLlmText(richText, { obfuscator });
 			const text = richSteeringEnvelopes.has(m) && projected ? renderSteeringEnvelope(projected) : projected;
 			const content: string | UserContentBlock[] =

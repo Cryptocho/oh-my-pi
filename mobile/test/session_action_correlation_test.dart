@@ -396,8 +396,10 @@ void main() {
         await controller.loadOlder();
         final historyId = client.requests['history']!;
         expect(controller.loadingOlder, isTrue);
+        Future<String>? pendingRewind;
         if (rights == 'owner') {
-          await controller.selectRewindTreeNode('tree-target');
+          pendingRewind = controller.selectRewindTreeNode('tree-target');
+          await Future<void>.delayed(Duration.zero);
           final rewindId = client.sentActions.single['id']! as String;
           client.emit(
             _delivery(instance.instanceId, {
@@ -405,6 +407,21 @@ void main() {
               'id': rewindId,
               'accepted': true,
               'message': '已接受',
+            }),
+          );
+          final rewindAction = asJsonMap(client.sentActions.single['action']);
+          client.emit(
+            _delivery(instance.instanceId, {
+              'type': 'delta',
+              'sessionId': 'session-a',
+              'seq': 2,
+              'operations': [
+                {
+                  'operationId': rewindAction['operationId'],
+                  'kind': 'rewind',
+                  'state': 'complete',
+                },
+              ],
             }),
           );
         }
@@ -423,8 +440,19 @@ void main() {
             'rights': {'mode': rights},
             'status': instance.status.toJson(),
             'rewindPoints': [],
+            if (pendingRewind != null)
+              'operations': [
+                {
+                  'operationId': asJsonMap(
+                    client.sentActions.single['action'],
+                  )['operationId'],
+                  'kind': 'rewind',
+                  'state': 'complete',
+                },
+              ],
           },
         });
+        await pendingRewind;
         expect(controller.blocks.map((block) => block.blockId), ['branch-new']);
         expect(controller.loadingOlder, isFalse);
         expect(controller.hasOlder, isFalse);
@@ -845,6 +873,174 @@ void main() {
       app.dispose();
     }
   });
+
+  test('rewind waits for the matching ACK, completed operation, and branch snapshot', () async {
+    final harness = _newRecoveryHarness();
+    final client = harness.client;
+    final app = harness.app;
+    final controller = harness.controller;
+    final instance = harness.instance;
+    const point = RemoteRewindPoint(
+      blockId: 'user-block',
+      pointId: 'user-point',
+      preview: 'restore this',
+      targetKind: 'user',
+      navigable: true,
+    );
+    try {
+      await controller.start();
+      client.emit(
+        _delivery(instance.instanceId, {
+          'type': 'snapshot',
+          'sessionId': 'session-a',
+          'seq': 0,
+          'branchRevision': 4,
+          'blocks': [
+            {'blockId': 'user-block', 'kind': 'user', 'text': 'restore this'},
+          ],
+          'rights': {'mode': 'owner'},
+          'status': instance.status.toJson(),
+          'rewindPoints': [
+            {
+              'blockId': point.blockId,
+              'pointId': point.pointId,
+              'preview': point.preview,
+              'targetKind': point.targetKind,
+              'navigable': true,
+            },
+          ],
+        }),
+      );
+
+      var completed = false;
+      final rewind = controller.rewind(point).then((_) => completed = true);
+      await Future<void>.delayed(Duration.zero);
+      final action = client.sentActions.single;
+      final actionPayload = action['action']! as JsonMap;
+      expect(actionPayload, containsPair('kind', 'rewind'));
+      expect(actionPayload, containsPair('pointId', 'user-point'));
+      expect(completed, isFalse);
+
+      client.emit(
+        _delivery(instance.instanceId, {
+          'type': 'ack',
+          'id': action['id'],
+          'accepted': true,
+          'message': '已接受',
+        }),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(completed, isFalse);
+
+      client.emit(
+        _delivery(instance.instanceId, {
+          'type': 'delta',
+          'sessionId': 'session-a',
+          'seq': 1,
+          'operations': [
+            {
+              'operationId': actionPayload['operationId'],
+              'kind': 'rewind',
+              'state': 'complete',
+            },
+          ],
+        }),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        completed,
+        isFalse,
+        reason: 'operation completion alone is not a refreshed branch',
+      );
+
+      client.emit(
+        _delivery(instance.instanceId, {
+          'type': 'snapshot',
+          'sessionId': 'session-a',
+          'seq': 2,
+          'branchRevision': 5,
+          'blocks': const [],
+          'rewindPoints': const [],
+          'operations': [
+            {
+              'operationId': actionPayload['operationId'],
+              'kind': 'rewind',
+              'state': 'complete',
+            },
+          ],
+          'rights': {'mode': 'owner'},
+          'status': instance.status.toJson(),
+        }),
+      );
+      await rewind.timeout(const Duration(seconds: 1));
+      expect(completed, isTrue);
+      expect(controller.branchRevision, 5);
+    } finally {
+      controller.dispose();
+      await client.close();
+      app.dispose();
+    }
+  });
+
+  test(
+    'rejected rewind ACK leaves completion pending path unstarted',
+    () async {
+      final harness = _newRecoveryHarness();
+      final client = harness.client;
+      final app = harness.app;
+      final controller = harness.controller;
+      final instance = harness.instance;
+      const point = RemoteRewindPoint(
+        blockId: 'user-block',
+        pointId: 'user-point',
+        preview: 'restore this',
+        targetKind: 'user',
+        navigable: true,
+      );
+      try {
+        await controller.start();
+        client.emit(
+          _delivery(instance.instanceId, {
+            'type': 'snapshot',
+            'sessionId': 'session-a',
+            'seq': 0,
+            'branchRevision': 4,
+            'blocks': [
+              {'blockId': 'user-block', 'kind': 'user', 'text': 'restore this'},
+            ],
+            'rights': {'mode': 'owner'},
+            'status': instance.status.toJson(),
+            'rewindPoints': [
+              {
+                'blockId': point.blockId,
+                'pointId': point.pointId,
+                'preview': point.preview,
+                'targetKind': point.targetKind,
+                'navigable': true,
+              },
+            ],
+          }),
+        );
+        final rewind = controller.rewind(point);
+        await Future<void>.delayed(Duration.zero);
+        final action = client.sentActions.single;
+        client.emit(
+          _delivery(instance.instanceId, {
+            'type': 'ack',
+            'id': action['id'],
+            'accepted': false,
+            'message': 'desk rejected',
+          }),
+        );
+        await expectLater(rewind, throwsStateError);
+        expect(controller.branchRevision, 4);
+      } finally {
+        controller.dispose();
+        await client.close();
+        app.dispose();
+      }
+    },
+  );
 }
 
 ({
@@ -927,6 +1123,8 @@ class _FakeRemoteClient implements RemoteClient {
   final Map<String, String> requests = {};
   int subscribeCount = 0;
   bool autoAcceptActions = false;
+  int _sequence = 0;
+  int? _branchRevision;
   bool _open = true;
 
   @override
@@ -935,7 +1133,17 @@ class _FakeRemoteClient implements RemoteClient {
   @override
   bool get isOpen => _open;
 
-  void emit(JsonMap frame) => _frames.add(frame);
+  void emit(JsonMap frame) {
+    final payload = frame['payload'];
+    if (payload is Map) {
+      final seq = asJsonMap(payload)['seq'];
+      if (seq is int) _sequence = seq > _sequence ? seq : _sequence;
+      final branchRevision = asJsonMap(payload)['branchRevision'];
+      if (branchRevision is int) _branchRevision = branchRevision;
+    }
+    _frames.add(frame);
+  }
+
   void disconnect() => _open = false;
 
   @override
@@ -981,11 +1189,12 @@ class _FakeRemoteClient implements RemoteClient {
         }),
       );
       if (action['kind'] == 'btw' && action['operation'] == 'ask') {
+        final seq = ++_sequence;
         emit(
           _delivery(instanceId, {
             'type': 'delta',
             'sessionId': sessionId,
-            'seq': 1,
+            'seq': seq,
             'operations': [
               {
                 'operationId': action['operationId'],
@@ -1007,6 +1216,51 @@ class _FakeRemoteClient implements RemoteClient {
                 ],
               },
             ],
+          }),
+        );
+      }
+      if (action['kind'] == 'rewind' && action['operation'] == 'select') {
+        final operationId = action['operationId'];
+        final operationSeq = ++_sequence;
+        emit(
+          _delivery(instanceId, {
+            'type': 'delta',
+            'sessionId': sessionId,
+            'seq': operationSeq,
+            'operations': [
+              {
+                'operationId': operationId,
+                'kind': 'rewind',
+                'state': 'complete',
+              },
+            ],
+          }),
+        );
+        final snapshotSeq = ++_sequence;
+        final branchRevision = (_branchRevision ?? 0) + 1;
+        emit(
+          _delivery(instanceId, {
+            'type': 'snapshot',
+            'sessionId': sessionId,
+            'seq': snapshotSeq,
+            'branchRevision': branchRevision,
+            'blocks': const [],
+            'rewindPoints': const [],
+            'operations': [
+              {
+                'operationId': operationId,
+                'kind': 'rewind',
+                'state': 'complete',
+              },
+            ],
+            'branchSummaryEnabled': true,
+            'rights': {'mode': 'control'},
+            'status': {
+              'sessionId': sessionId,
+              'project': '/project',
+              'title': 'Loopback session',
+              'state': 'idle',
+            },
           }),
         );
       }

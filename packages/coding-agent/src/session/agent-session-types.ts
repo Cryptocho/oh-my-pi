@@ -543,6 +543,8 @@ export interface PromptOptions {
 	attribution?: MessageAttribution;
 	/** Remote username displayed with this user message; never included in provider content. */
 	remoteSender?: string;
+	/** Stable remote sender identity; never included in provider content. */
+	remoteSenderIdentityId?: string;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */
@@ -617,6 +619,8 @@ export interface FollowUpOptions {
 	attribution?: MessageAttribution;
 	/** Remote username displayed with this user message; never included in provider content. */
 	remoteSender?: string;
+	/** Stable remote sender identity; never included in provider content. */
+	remoteSenderIdentityId?: string;
 	/** Called synchronously with the messages pushed onto the follow-up queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 }
@@ -631,6 +635,8 @@ export interface SteerOptions {
 	attribution?: MessageAttribution;
 	/** Remote username displayed with this user message; never included in provider content. */
 	remoteSender?: string;
+	/** Stable remote sender identity; never included in provider content. */
+	remoteSenderIdentityId?: string;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 }
@@ -643,6 +649,8 @@ export interface SendUserMessageOptions {
 	attribution?: MessageAttribution;
 	/** Remote username displayed with this user message; never included in provider content. */
 	remoteSender?: string;
+	/** Stable remote sender identity; never included in provider content. */
+	remoteSenderIdentityId?: string;
 	/** Called with queued messages so their owner can withdraw them before delivery. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 }

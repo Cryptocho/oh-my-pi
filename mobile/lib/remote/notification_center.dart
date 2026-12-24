@@ -57,7 +57,7 @@ class NotificationCenter extends ChangeNotifier {
   }) async {
     await plugin.initialize(
       settings: const InitializationSettings(
-        android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+        android: AndroidInitializationSettings('ic_notification'),
       ),
       onDidReceiveNotificationResponse: (response) =>
           onOpen?.call(response.payload),

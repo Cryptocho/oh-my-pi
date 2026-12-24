@@ -4,6 +4,29 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:omp_remote/remote/models.dart';
 
 void main() {
+  test(
+    'parses user rewind source identity, exact text, and bounded images',
+    () {
+      final block = RemoteBlock.fromJson({
+        'blockId': 'user-1',
+        'kind': 'user',
+        'text': 'preview',
+        'editableText': '  exact user text\n',
+        'sender': '同名用户',
+        'senderIdentityId': 'identity-1',
+        'attachmentsTruncated': true,
+        'attachments': [
+          {'attachmentId': 'image-1', 'mime': 'image/png', 'size': 10},
+        ],
+      });
+
+      expect(block.editableText, '  exact user text\n');
+      expect(block.senderIdentityId, 'identity-1');
+      expect(block.attachmentsTruncated, isTrue);
+      expect(block.attachments!.single.attachmentId, 'image-1');
+    },
+  );
+
   group('RemoteNotification.tryParse', () {
     test('accepts the minimal v1 notification fields', () {
       final value = RemoteNotification.tryParse(

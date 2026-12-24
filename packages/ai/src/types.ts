@@ -1670,6 +1670,8 @@ export interface UserMessage {
 	content: string | UserContentBlock[];
 	/** Remote username for local transcript rendering; never included in provider content. */
 	remoteSender?: string;
+	/** Stable remote identity for ownership checks; never included in provider content. */
+	remoteSenderIdentityId?: string;
 	/** Structured prompt; projected to provider content only at the request boundary. */
 	richText?: readonly RichTextPart[];
 	/** Original sender and body of a parent-agent IRC steer, for transcript presentation only. */

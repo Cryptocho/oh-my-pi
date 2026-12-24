@@ -41,13 +41,22 @@ describe("remote sender transcript metadata", () => {
 			mock: { handler: { content: ["answer"] } },
 		});
 
-		await session.sendUserMessage("idle phone input", { remoteSender: "PhoneOwner" });
+		await session.sendUserMessage("idle phone input", {
+			remoteSender: "PhoneOwner",
+			remoteSenderIdentityId: "phone-owner-identity",
+		});
 
 		const stored = manager.getBranch().find(entry => entry.type === "message" && entry.message.role === "user");
 		expect(
 			stored?.type === "message" && stored.message.role === "user" ? stored.message.remoteSender : undefined,
 		).toBe("PhoneOwner");
+		expect(
+			stored?.type === "message" && stored.message.role === "user"
+				? stored.message.remoteSenderIdentityId
+				: undefined,
+		).toBe("phone-owner-identity");
 		expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain("PhoneOwner");
+		expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain("phone-owner-identity");
 
 		await manager.flush();
 		const reopened = await SessionManager.open(manager.getSessionFile()!, sessionDirectory, undefined, {
@@ -57,5 +66,10 @@ describe("remote sender transcript metadata", () => {
 		expect(
 			restored?.type === "message" && restored.message.role === "user" ? restored.message.remoteSender : undefined,
 		).toBe("PhoneOwner");
+		expect(
+			restored?.type === "message" && restored.message.role === "user"
+				? restored.message.remoteSenderIdentityId
+				: undefined,
+		).toBe("phone-owner-identity");
 	});
 });

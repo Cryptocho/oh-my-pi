@@ -828,6 +828,7 @@ class SessionController extends ChangeNotifier {
     JsonMap action, {
     List<String> imageTransferIds = const [],
     bool awaitAck = false,
+    String acknowledgementLabel = '操作',
   }) async {
     if (!canControl || stale || !loaded) {
       throw StateError('当前会话为只读或正在同步，请稍后再试。');
@@ -858,10 +859,13 @@ class SessionController extends ChangeNotifier {
       if (ack != null) {
         final result = await ack.future.timeout(
           const Duration(seconds: 20),
-          onTimeout: () => throw StateError('电脑未确认此顺便问；草稿已保留，没有重试。'),
+          onTimeout: () =>
+              throw StateError('电脑未确认此$acknowledgementLabel；草稿已保留，没有重试。'),
         );
         if (result['accepted'] != true) {
-          throw StateError('${result['message'] ?? '顺便问未被电脑接受；草稿已保留。'}');
+          throw StateError(
+            '${result['message'] ?? '电脑未接受此$acknowledgementLabel；草稿已保留。'}',
+          );
         }
       }
     } catch (_) {
@@ -1019,6 +1023,7 @@ class SessionController extends ChangeNotifier {
       },
       imageTransferIds: imageTransferIds,
       awaitAck: true,
+      acknowledgementLabel: '顺便问',
     );
     await _waitForBtwTopic(operationId);
     return operationId;
@@ -1073,15 +1078,21 @@ class SessionController extends ChangeNotifier {
       throw StateError('此会话未启用分支摘要。');
     }
     final operationId = const Uuid().v4();
-    await sendAction({
-      'kind': 'rewind',
-      'operation': 'select',
-      'operationId': operationId,
-      'blockId': point.blockId,
-      'pointId': point.pointId,
-      'confirmed': true,
-      if (branchSummaryEnabled == true) 'summarize': summarize,
-    });
+    final previousBranchRevision = branchRevision;
+    await sendAction(
+      {
+        'kind': 'rewind',
+        'operation': 'select',
+        'operationId': operationId,
+        'blockId': point.blockId,
+        'pointId': point.pointId,
+        'confirmed': true,
+        if (branchSummaryEnabled == true) 'summarize': summarize,
+      },
+      awaitAck: true,
+      acknowledgementLabel: '回退',
+    );
+    await _waitForRewindCompletion(operationId, previousBranchRevision);
     return operationId;
   }
 
@@ -1108,15 +1119,65 @@ class SessionController extends ChangeNotifier {
       throw StateError('此会话未启用分支摘要。');
     }
     final operationId = const Uuid().v4();
-    await sendAction({
-      'kind': 'rewind',
-      'operation': 'select',
-      'operationId': operationId,
-      'pointId': pointId,
-      'confirmed': true,
-      if (branchSummaryEnabled == true) 'summarize': summarize,
-    });
+    final previousBranchRevision = branchRevision;
+    await sendAction(
+      {
+        'kind': 'rewind',
+        'operation': 'select',
+        'operationId': operationId,
+        'pointId': pointId,
+        'confirmed': true,
+        if (branchSummaryEnabled == true) 'summarize': summarize,
+      },
+      awaitAck: true,
+      acknowledgementLabel: '回退',
+    );
+    await _waitForRewindCompletion(operationId, previousBranchRevision);
     return operationId;
+  }
+
+  Future<void> _waitForRewindCompletion(
+    String operationId,
+    int? previousBranchRevision,
+  ) async {
+    final targetSession = sessionId;
+    final result = Completer<void>();
+    void inspect() {
+      if (result.isCompleted) return;
+      if (_disposed || sessionId != targetSession) {
+        result.completeError(StateError('会话已切换，回退结果未同步。'));
+        return;
+      }
+      final operation = operations
+          .where((item) => item.operationId == operationId)
+          .firstOrNull;
+      if (operation == null) return;
+      if (operation.state == 'failed' ||
+          operation.state == 'cancelled' ||
+          operation.state == 'interrupted') {
+        result.completeError(StateError(operation.message ?? '回退未完成，手机草稿已保留。'));
+        return;
+      }
+      if (operation.state == 'complete' &&
+          !stale &&
+          branchRevision != previousBranchRevision) {
+        result.complete();
+      }
+    }
+
+    addListener(inspect);
+    final timer = Timer(const Duration(seconds: 20), () {
+      if (!result.isCompleted) {
+        result.completeError(StateError('回退尚未完成同步；手机草稿已保留，请确认桌面会话状态。'));
+      }
+    });
+    try {
+      inspect();
+      await result.future;
+    } finally {
+      timer.cancel();
+      removeListener(inspect);
+    }
   }
 
   Future<String> requestControl() async {

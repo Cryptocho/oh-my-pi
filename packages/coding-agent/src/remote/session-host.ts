@@ -1101,6 +1101,7 @@ async function applyRemoteAction(
 	const queueOptions = {
 		attribution: "user" as const,
 		...(sender ? { remoteSender: sender } : {}),
+		remoteSenderIdentityId: actor.identityId,
 		...(onPromptQueued ? { onPromptQueued } : {}),
 	};
 	const images = action.images?.map(image => toImage(image));

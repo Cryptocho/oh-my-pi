@@ -360,6 +360,9 @@ class RemoteBlock {
     this.summary,
     this.state,
     this.sender,
+    this.senderIdentityId,
+    this.editableText,
+    this.attachmentsTruncated = false,
     this.attachments,
   });
 
@@ -371,6 +374,9 @@ class RemoteBlock {
   final String? summary;
   final String? state;
   final String? sender;
+  final String? senderIdentityId;
+  final String? editableText;
+  final bool attachmentsTruncated;
   final List<RemoteAttachment>? attachments;
 
   factory RemoteBlock.fromJson(JsonMap json) => RemoteBlock(
@@ -382,6 +388,9 @@ class RemoteBlock {
     summary: json['summary'] as String?,
     state: json['state'] as String?,
     sender: json['sender'] as String?,
+    senderIdentityId: json['senderIdentityId'] as String?,
+    editableText: json['editableText'] as String?,
+    attachmentsTruncated: json['attachmentsTruncated'] == true,
     attachments: json['attachments'] is List
         ? _maps(json['attachments'])
               .map(RemoteAttachment.fromJson)

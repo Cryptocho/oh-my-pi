@@ -11302,6 +11302,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
 				remoteSender: options?.remoteSender,
+				remoteSenderIdentityId: options?.remoteSenderIdentityId,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
@@ -11384,6 +11385,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
 				remoteSender: options?.remoteSender,
+				remoteSenderIdentityId: options?.remoteSenderIdentityId,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
@@ -11419,6 +11421,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					...(input.richText && { richText: input.richText }),
 					attribution: promptAttribution,
 					...(options?.remoteSender ? { remoteSender: options.remoteSender } : {}),
+					...(options?.remoteSenderIdentityId ? { remoteSenderIdentityId: options.remoteSenderIdentityId } : {}),
 					timestamp: submittedAt,
 				};
 
@@ -12510,6 +12513,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp: submittedAt,
 			attribution: options?.attribution,
 			remoteSender: options?.remoteSender,
+			remoteSenderIdentityId: options?.remoteSenderIdentityId,
 			richText: expanded.richText,
 			audios: options?.audios,
 			rawText: text,
@@ -12578,6 +12582,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				timestamp: submittedAt,
 				attribution: options?.attribution,
 				remoteSender: options?.remoteSender,
+				remoteSenderIdentityId: options?.remoteSenderIdentityId,
 				richText: expanded.richText,
 				audios: options?.audios,
 				rawText: text,
@@ -12723,6 +12728,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp?: number;
 			attribution?: MessageAttribution;
 			remoteSender?: string;
+			remoteSenderIdentityId?: string;
 			prependMessages?: readonly CustomMessage[];
 			/** Text the caller originally submitted, before slash/custom-command
 			 *  rewriting, prompt-template expansion, or `^model` mention substitution.
@@ -12851,6 +12857,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				...(richText && { richText }),
 				attribution,
 				...(options?.remoteSender ? { remoteSender: options.remoteSender } : {}),
+				...(options?.remoteSenderIdentityId ? { remoteSenderIdentityId: options.remoteSenderIdentityId } : {}),
 				timestamp: timestamp ?? Date.now(),
 			};
 			if (this.activeVoiceCall) markDuringLiveCall(userMessage);
@@ -12876,6 +12883,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rawText,
 			richText,
 			options?.remoteSender,
+			options?.remoteSenderIdentityId,
 		);
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
@@ -12901,6 +12909,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		rawText: string,
 		richText?: readonly RichTextPart[],
 		remoteSender?: string,
+		remoteSenderIdentityId?: string,
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
 		const userMessage: AgentMessage = {
@@ -12908,6 +12917,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			content,
 			...(richText && { richText }),
 			...(remoteSender ? { remoteSender } : {}),
+			...(remoteSenderIdentityId ? { remoteSenderIdentityId } : {}),
 			...(mode === "steer" && { steering: true }),
 			attribution,
 			timestamp,
@@ -13775,6 +13785,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				!(await this.#queueUserMessage(text, images, queueMode, {
 					attribution: options?.attribution,
 					remoteSender: options?.remoteSender,
+					remoteSenderIdentityId: options?.remoteSenderIdentityId,
 					rawText: text,
 					onPromptQueued: options?.onPromptQueued,
 				}))
@@ -13797,6 +13808,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.prompt(text, {
 			attribution: options?.attribution,
 			remoteSender: options?.remoteSender,
+			remoteSenderIdentityId: options?.remoteSenderIdentityId,
 			expandPromptTemplates: false,
 			images,
 			streamingBehavior: deliveredAsAside ? "aside" : "steer",

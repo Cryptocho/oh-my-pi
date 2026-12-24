@@ -54,6 +54,12 @@ export interface RemoteBlock {
 	attachments?: { attachmentId: string; mime: string; size: number; name?: string }[];
 	/** Username of the sender of this user-input block only. */
 	sender?: string;
+	/** Stable identity ID of the sender of this user-input block only. */
+	senderIdentityId?: string;
+	/** Exact user-authored text suitable for restoring into a composer. */
+	editableText?: string;
+	/** True when the attachment list exceeds the bounded wire projection. */
+	attachmentsTruncated?: boolean;
 }
 
 export interface RemoteAsk {

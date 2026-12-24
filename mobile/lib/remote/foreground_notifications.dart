@@ -91,6 +91,9 @@ class ForegroundNotificationService extends ChangeNotifier {
         serviceTypes: const [ForegroundServiceTypes.remoteMessaging],
         notificationTitle: 'OMP Remote · 后台接收',
         notificationText: status,
+        notificationIcon: const NotificationIcon(
+          metaDataName: 'dev.ohmypi.omp_remote.NOTIFICATION_ICON',
+        ),
         notificationInitialRoute: '/',
         callback: startRemoteForegroundTask,
       );

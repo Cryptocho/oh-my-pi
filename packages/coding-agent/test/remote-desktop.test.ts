@@ -1219,17 +1219,29 @@ describe("remote session action adapter", () => {
 		expect(calls.filter(call => call.kind === "send")).toHaveLength(1);
 		expect(calls.find(call => call.kind === "send")?.value).toMatchObject({
 			content: "hello",
-			options: { attribution: "user", remoteSender: guest.name },
+			options: {
+				attribution: "user",
+				remoteSender: guest.name,
+				remoteSenderIdentityId: guest.identityId,
+			},
 		});
 		expect(calls.find(call => call.kind === "steer")?.value).toMatchObject({
 			text: "change direction",
 			images: [{ type: "image", mimeType: "image/png", data: expectedSteerImage }],
-			options: { attribution: "user", remoteSender: guest.name },
+			options: {
+				attribution: "user",
+				remoteSender: guest.name,
+				remoteSenderIdentityId: guest.identityId,
+			},
 		});
 		expect(calls.find(call => call.kind === "queue")?.value).toMatchObject({
 			text: "next",
 			images: [{ type: "image", mimeType: "image/png", data: expectedQueueImage }],
-			options: { attribution: "user", remoteSender: guest.name },
+			options: {
+				attribution: "user",
+				remoteSender: guest.name,
+				remoteSenderIdentityId: guest.identityId,
+			},
 		});
 		expect(calls.some(call => call.kind === "attribution")).toBe(false);
 		expect(JSON.stringify(calls)).not.toContain(guest.deviceId);
@@ -1247,6 +1259,31 @@ describe("remote session action adapter", () => {
 			"Remote control is no longer active.",
 		);
 		expect(calls.filter(call => call.kind === "send")).toHaveLength(1);
+	});
+
+	test("projects exact editable text and sender identity only on the target user block", () => {
+		const input = {
+			role: "user",
+			content: [
+				{ type: "text", text: "  keep this exactly\n" },
+				{ type: "image", mimeType: "image/png", data: "AQ==" },
+			],
+			remoteSender: "Guest",
+			remoteSenderIdentityId: guest.identityId,
+			timestamp: 1,
+		} as unknown as AgentMessage;
+		const projection = projectRemoteMessages({ sessionId: "session-1", messages: [input] });
+
+		expect(projection.blocks).toHaveLength(1);
+		expect(projection.blocks[0]).toMatchObject({
+			kind: "user",
+			text: "keep this exactly",
+			editableText: "  keep this exactly\n",
+			sender: "Guest",
+			senderIdentityId: guest.identityId,
+			attachments: [{ mime: "image/png", size: 1 }],
+		});
+		expect(projection.attachments.size).toBe(1);
 	});
 
 	test("redacts Ask/TODO/Goal snapshot fields and blocks answers whose choices contain secrets", async () => {

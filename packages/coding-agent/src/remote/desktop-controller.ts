@@ -487,9 +487,14 @@ function boundedProjection(projection: RemoteSessionProjection): RemoteSessionPr
 	const blocks = projection.blocks.slice(-100).map(block => ({
 		...block,
 		text: truncateUtf8(block.text, 8 * 1024),
+		editableText:
+			block.editableText !== undefined && Buffer.byteLength(block.editableText, "utf8") <= 8 * 1024
+				? block.editableText
+				: undefined,
 		title: block.title?.slice(0, 512),
 		sender: block.sender?.slice(0, 256),
-		attachments: block.attachments?.slice(0, 8),
+		attachments: block.attachments?.slice(0, 32),
+		attachmentsTruncated: block.attachments !== undefined && block.attachments.length > 32 ? true : undefined,
 	}));
 	const sourceAsk = projection.ask;
 	const askTooLarge =

@@ -30,6 +30,10 @@ const instance = RemoteInstance(
 );
 
 class ChatApp extends RemoteAppState {
+  ChatApp({Set<String> failingAttachments = const {}}) {
+    client.failingAttachments.addAll(failingAttachments);
+  }
+
   @override
   final ChatClient client = ChatClient();
 }
@@ -45,6 +49,11 @@ class ChatClient extends Fake implements RemoteClient {
   bool autoCreateBtwTopic = false;
   bool rejectBtwAction = false;
   bool autoLoadRewindTree = false;
+  bool rejectRewindAction = false;
+  bool failRewindOperation = false;
+  final Set<String> failingAttachments = {};
+  int branchRevision = 1;
+  final List<String> eventOrder = [];
   String? actionId;
   Completer<void>? sending;
   Completer<void>? imageUploading;
@@ -145,6 +154,51 @@ class ChatClient extends Fake implements RemoteClient {
         ],
       });
     }
+    if (action['kind'] == 'rewind' && action['operation'] == 'select') {
+      eventOrder.add('rewind action');
+      deliver({
+        'type': 'ack',
+        'id': id,
+        'accepted': !rejectRewindAction,
+        if (rejectRewindAction) 'message': '桌面拒绝了此回退',
+      });
+      if (!rejectRewindAction) {
+        _sequence++;
+        final failed = failRewindOperation;
+        deliver({
+          'type': 'delta',
+          'seq': _sequence,
+          'operations': [
+            {
+              'operationId': action['operationId'],
+              'kind': 'rewind',
+              'state': failed ? 'failed' : 'complete',
+              if (failed) 'message': '桌面回退失败',
+            },
+          ],
+        });
+        if (!failed) {
+          branchRevision++;
+          _sequence++;
+          deliver({
+            'type': 'snapshot',
+            'seq': _sequence,
+            'branchRevision': branchRevision,
+            'blocks': const [],
+            'status': instance.status.toJson(),
+            'rights': {'mode': 'owner'},
+            'rewindPoints': const [],
+            'operations': [
+              {
+                'operationId': action['operationId'],
+                'kind': 'rewind',
+                'state': 'complete',
+              },
+            ],
+          });
+        }
+      }
+    }
     return id!;
   }
 
@@ -170,7 +224,11 @@ class ChatClient extends Fake implements RemoteClient {
     switch (type) {
       case 'attachment':
         final attachmentId = fields['attachmentId']! as String;
+        eventOrder.add('attachment:$attachmentId');
         attachmentRequests.add(attachmentId);
+        if (failingAttachments.contains(attachmentId)) {
+          throw StateError('原始图片当前不可下载');
+        }
         final bytes = base64Decode(
           'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ZpUAAAAASUVORK5CYII=',
         );
@@ -235,13 +293,18 @@ Future<ChatClient> openChat(
   Key? captureKey,
   JsonMap snapshot = const {},
   List<JsonMap> agents = const [],
+  String identityId = 'owner',
+  String displayName = '',
+  Set<String> failingAttachments = const {},
 }) async {
   tester.view.devicePixelRatio = devicePixelRatio;
   tester.view.physicalSize = size;
   tester.view.viewPadding = viewPadding;
   tester.view.viewInsets = viewInsets;
   addTearDown(tester.view.reset);
-  final app = ChatApp();
+  final app = ChatApp(failingAttachments: failingAttachments);
+  app.identityId = identityId;
+  app.displayName = displayName;
   addTearDown(app.dispose);
   final appWidget = MaterialApp(
     debugShowCheckedModeBanner: false,
@@ -1136,6 +1199,38 @@ const answer = 42;
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('tool images stay visible when an old run is folded', (
+    tester,
+  ) async {
+    final client = await openChat(tester, [
+      for (var index = 0; index < 8; index++)
+        {
+          ...message(index, 'private tool output $index', kind: 'tool'),
+          'title': index == 1 ? 'read' : 'grep',
+          'state': 'done',
+          if (index == 1)
+            'attachments': [
+              {'attachmentId': 'read-image-1', 'mime': 'image/png', 'size': 68},
+              {'attachmentId': 'read-image-2', 'mime': 'image/png', 'size': 68},
+            ],
+        },
+    ], size: const Size(360, 720));
+    await tester.pumpAndSettle();
+
+    expect(find.text('private tool output 1'), findsNothing);
+    expect(find.text('read'), findsOneWidget);
+    expect(find.text('查看图片'), findsNWidgets(2));
+    expect(
+      client.attachmentRequests,
+      containsAll(['read-image-1', 'read-image-2']),
+    );
+
+    await tester.tap(find.text('查看图片').first);
+    await tester.pumpAndSettle();
+    expect(find.text('关闭'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
     'a newly delivered captioned user image renders as a thumbnail and reopens without another download',
@@ -2076,6 +2171,10 @@ const answer = 42;
   ) async {
     final client = await openChat(tester, []);
     client.autoLoadRewindTree = true;
+    await tester.enterText(
+      find.byKey(const ValueKey('session-composer')),
+      '保留树回退前的手机草稿',
+    );
     await tester.tap(find.byTooltip('更多会话操作'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('回退到会话树节点'));
@@ -2084,7 +2183,7 @@ const answer = 42;
     await tester.tap(find.text('请检查这个 API。'));
     await tester.pumpAndSettle();
     expect(find.text('确认回退到此会话树节点？'), findsOneWidget);
-    expect(find.textContaining('桌面 TUI 输入框'), findsOneWidget);
+    expect(find.textContaining('未同步到手机'), findsOneWidget);
     await tester.tap(find.text('确认回退'));
     await tester.pumpAndSettle();
     expect(
@@ -2095,6 +2194,13 @@ const answer = 42;
             !payload.containsKey('blockId');
       }),
       isTrue,
+    );
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+          .controller!
+          .text,
+      '保留树回退前的手机草稿',
     );
   });
 
@@ -2151,7 +2257,7 @@ const answer = 42;
   );
 
   testWidgets(
-    'user rewind confirms desktop composer, busy interruption, branch summary and exact pair',
+    'user rewind confirms the exact target, busy interruption and branch summary',
     (tester) async {
       final previousPlatform = debugDefaultTargetPlatformOverride;
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
@@ -2182,8 +2288,8 @@ const answer = 42;
       await tester.tap(find.text('回退后的用户输入').last);
       await tester.pumpAndSettle();
 
-      expect(find.textContaining('桌面 TUI 输入框'), findsOneWidget);
-      expect(find.textContaining('手机输入框不会被改写'), findsOneWidget);
+      expect(find.textContaining('无法恢复的内容'), findsOneWidget);
+      expect(find.textContaining('保留当前草稿'), findsOneWidget);
       expect(find.textContaining('先停止当前任务'), findsOneWidget);
       expect(find.text('为新落点分支生成摘要'), findsOneWidget);
       await tester.tap(find.text('确认回退'));
@@ -2197,6 +2303,497 @@ const answer = 42;
       expect(action['pointId'], 'user-point');
       expect(action['confirmed'], isTrue);
       expect(action['summarize'], isFalse);
+    },
+  );
+
+  testWidgets(
+    'rewind restores exact own user text and ordered original images without sending',
+    (tester) async {
+      const imageBytes =
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ZpUAAAAASUVORK5CYII=';
+      final imageSize = base64Decode(imageBytes).length;
+      final client = await openChat(
+        tester,
+        [
+          {
+            ...message(9, '较早用户输入'),
+            'blockId': 'older-user',
+            'kind': 'user',
+            'senderIdentityId': 'owner',
+            'editableText': '不应恢复这条',
+          },
+          {
+            ...message(0, '展示预览'),
+            'blockId': 'own-user',
+            'kind': 'user',
+            'sender': '同一账号',
+            'senderIdentityId': 'owner',
+            'editableText': '  原始文字\n保留空白  ',
+            'attachments': [
+              {
+                'attachmentId': 'image-first',
+                'mime': 'image/png',
+                'size': imageSize,
+              },
+              {
+                'attachmentId': 'image-second',
+                'mime': 'image/png',
+                'size': imageSize,
+              },
+            ],
+          },
+        ],
+        snapshot: {
+          'rewindPoints': [
+            {
+              'blockId': 'older-user',
+              'pointId': 'older-user-point',
+              'preview': '较早用户输入',
+              'targetKind': 'user',
+              'contentKinds': ['text'],
+              'navigable': true,
+            },
+            {
+              'blockId': 'own-user',
+              'pointId': 'own-user-point',
+              'preview': '展示预览',
+              'targetKind': 'user',
+              'contentKinds': ['text', 'image'],
+              'navigable': true,
+            },
+          ],
+        },
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('session-composer')),
+        '当前草稿',
+      );
+
+      await tester.longPress(find.text('展示预览'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('回退到这里'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('展示预览').last);
+      await tester.pumpAndSettle();
+      expect(find.text('将替换当前草稿；取消或失败时保留。'), findsOneWidget);
+      await tester.tap(find.text('确认回退'));
+      await tester.pumpAndSettle();
+
+      final composer = tester.widget<TextField>(
+        find.byKey(const ValueKey('session-composer')),
+      );
+      expect(composer.controller!.text, '  原始文字\n保留空白  ');
+      expect(find.byTooltip('移除图片 1'), findsOneWidget);
+      expect(find.byTooltip('移除图片 2'), findsOneWidget);
+      expect(client.attachmentRequests, ['image-first', 'image-second']);
+      expect(
+        client.eventOrder.indexOf('attachment:image-second'),
+        lessThan(client.eventOrder.indexOf('rewind action')),
+      );
+      expect(client.actions, hasLength(1));
+      expect(client.actions.single['kind'], 'rewind');
+      expect(asJsonMap(client.actions.single)['blockId'], 'own-user');
+    },
+  );
+
+  testWidgets(
+    'image-only rewind can edit/remove the restored images and resend them',
+    (tester) async {
+      const imageBytes =
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ZpUAAAAASUVORK5CYII=';
+      final imageSize = base64Decode(imageBytes).length;
+      final client = await openChat(
+        tester,
+        [
+          {
+            ...message(0, ''),
+            'blockId': 'image-only-user',
+            'kind': 'user',
+            'senderIdentityId': 'owner',
+            'editableText': '',
+            'attachments': [
+              {
+                'attachmentId': 'image-only-first',
+                'mime': 'image/png',
+                'size': imageSize,
+              },
+              {
+                'attachmentId': 'image-only-second',
+                'mime': 'image/png',
+                'size': imageSize,
+              },
+            ],
+          },
+        ],
+        snapshot: {
+          'rewindPoints': [
+            {
+              'blockId': 'image-only-user',
+              'pointId': 'image-only-point',
+              'preview': '[Image attachment]',
+              'targetKind': 'user',
+              'contentKinds': ['image'],
+              'navigable': true,
+            },
+          ],
+        },
+      );
+
+      final imageTarget = find.byKey(
+        const ValueKey('attachment-image-only-first'),
+      );
+      expect(imageTarget, findsOneWidget);
+      await tester.ensureVisible(imageTarget);
+      await tester.longPress(imageTarget);
+      await tester.pumpAndSettle();
+      expect(find.text('选择精确回退目标'), findsOneWidget);
+      await tester.tap(find.text('[Image attachment]').last);
+      await tester.pumpAndSettle();
+      expect(find.text('确认回退到这里？'), findsOneWidget);
+      await tester.tap(find.text('确认回退'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+            .controller!
+            .text,
+        '',
+      );
+      expect(find.byTooltip('移除图片 1'), findsOneWidget);
+      expect(find.byTooltip('移除图片 2'), findsOneWidget);
+      expect(client.actions, hasLength(1));
+      await tester.enterText(
+        find.byKey(const ValueKey('session-composer')),
+        '图片说明',
+      );
+      await tester.tap(find.byTooltip('移除图片 1'));
+      await tester.pump();
+      expect(find.byTooltip('移除图片 2'), findsNothing);
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+      expect(client.actions, hasLength(2));
+      expect(client.actions.last['kind'], 'send');
+      expect(client.actions.last['text'], '图片说明');
+      expect((client.actions.last['images'] as List), hasLength(1));
+      expect(client.imageBegins.single['name'], '手机图片 1');
+    },
+  );
+
+  testWidgets('desktop-entered user messages restore for the computer owner', (
+    tester,
+  ) async {
+    await openChat(
+      tester,
+      [
+        {
+          ...message(0, '桌面输入预览'),
+          'blockId': 'desktop-user',
+          'kind': 'user',
+          'editableText': '桌面上输入的原文',
+        },
+      ],
+      snapshot: {
+        'rewindPoints': [
+          {
+            'blockId': 'desktop-user',
+            'pointId': 'desktop-user-point',
+            'preview': '桌面输入预览',
+            'targetKind': 'user',
+            'contentKinds': ['text'],
+            'navigable': true,
+          },
+        ],
+      },
+    );
+    await tester.longPress(find.text('桌面输入预览'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('回退到这里'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('桌面输入预览').last);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('原文和图片将放回输入框'), findsOneWidget);
+    await tester.tap(find.text('确认回退'));
+    await tester.pumpAndSettle();
+
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+          .controller!
+          .text,
+      '桌面上输入的原文',
+    );
+  });
+
+  testWidgets('cancelling rewind confirmation preserves the unsent draft', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [
+        {
+          ...message(0, '用户输入'),
+          'blockId': 'user-target',
+          'kind': 'user',
+          'senderIdentityId': 'owner',
+          'editableText': 'original text',
+        },
+      ],
+      snapshot: {
+        'rewindPoints': [
+          {
+            'blockId': 'user-target',
+            'pointId': 'user-point',
+            'preview': '用户输入',
+            'targetKind': 'user',
+            'contentKinds': ['text'],
+            'navigable': true,
+          },
+        ],
+      },
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('session-composer')),
+      '未发送草稿',
+    );
+    await tester.longPress(find.text('用户输入'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('回退到这里'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('用户输入').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+
+    expect(client.actions, isEmpty);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+          .controller!
+          .text,
+      '未发送草稿',
+    );
+  });
+
+  testWidgets(
+    'unavailable source image is reported before rewind and can be cancelled',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [
+          {
+            ...message(0, '包含原图的输入'),
+            'blockId': 'image-user',
+            'kind': 'user',
+            'senderIdentityId': 'owner',
+            'editableText': '这条输入有图片',
+            'attachments': [
+              {
+                'attachmentId': 'unavailable-image',
+                'mime': 'image/png',
+                'size': 68,
+              },
+            ],
+          },
+        ],
+        snapshot: {
+          'rewindPoints': [
+            {
+              'blockId': 'image-user',
+              'pointId': 'image-user-point',
+              'preview': '包含原图的输入',
+              'targetKind': 'user',
+              'contentKinds': ['text', 'image'],
+              'navigable': true,
+            },
+          ],
+        },
+        failingAttachments: {'unavailable-image'},
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('session-composer')),
+        '要保留的草稿',
+      );
+      await tester.longPress(find.text('包含原图的输入'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('回退到这里'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('包含原图的输入').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确认回退'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.text('无法准备原始输入'), findsOneWidget);
+      expect(client.actions, isEmpty);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(client.actions, isEmpty);
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+            .controller!
+            .text,
+        '要保留的草稿',
+      );
+    },
+  );
+
+  testWidgets('rejected or failed rewind keeps the current draft unchanged', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [
+        {
+          ...message(0, '目标输入'),
+          'blockId': 'user-target',
+          'kind': 'user',
+          'senderIdentityId': 'owner',
+          'editableText': 'restored text',
+        },
+      ],
+      snapshot: {
+        'rewindPoints': [
+          {
+            'blockId': 'user-target',
+            'pointId': 'user-point',
+            'preview': '目标输入',
+            'targetKind': 'user',
+            'contentKinds': ['text'],
+            'navigable': true,
+          },
+        ],
+      },
+    );
+    client.failRewindOperation = true;
+    await tester.enterText(
+      find.byKey(const ValueKey('session-composer')),
+      '失败时保留的草稿',
+    );
+    await tester.longPress(find.text('目标输入'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('回退到这里'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('目标输入').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认回退'));
+    await tester.pumpAndSettle();
+
+    expect(client.actions, hasLength(1));
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+          .controller!
+          .text,
+      '失败时保留的草稿',
+    );
+    expect(find.textContaining('桌面回退失败'), findsOneWidget);
+  });
+
+  testWidgets('same-name other identity never replaces this phone draft', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [
+        {
+          ...message(0, '他人发送'),
+          'blockId': 'other-user',
+          'kind': 'user',
+          'sender': '同名账号',
+          'senderIdentityId': 'other-identity',
+          'editableText': 'other person input',
+        },
+      ],
+      snapshot: {
+        'rewindPoints': [
+          {
+            'blockId': 'other-user',
+            'pointId': 'other-user-point',
+            'preview': '他人发送',
+            'targetKind': 'user',
+            'contentKinds': ['text'],
+            'navigable': true,
+          },
+        ],
+      },
+      displayName: '同名账号',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('session-composer')),
+      '我的未发送草稿',
+    );
+    await tester.longPress(find.text('他人发送'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('回退到这里'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('他人发送').last);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('这条消息来自其他用户'), findsOneWidget);
+    await tester.tap(find.text('确认回退'));
+    await tester.pumpAndSettle();
+    expect(client.actions, hasLength(1));
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+          .controller!
+          .text,
+      '我的未发送草稿',
+    );
+  });
+
+  testWidgets(
+    'legacy remote sender without identity keeps original rewind behavior',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [
+          {
+            ...message(0, '旧远程输入'),
+            'blockId': 'legacy-user',
+            'kind': 'user',
+            'sender': '同名账号',
+            'editableText': '可能是旧设备发来的内容',
+          },
+        ],
+        snapshot: {
+          'rewindPoints': [
+            {
+              'blockId': 'legacy-user',
+              'pointId': 'legacy-user-point',
+              'preview': '旧远程输入',
+              'targetKind': 'user',
+              'contentKinds': ['text'],
+              'navigable': true,
+            },
+          ],
+        },
+        displayName: '同名账号',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('session-composer')),
+        '旧消息回退时保留此草稿',
+      );
+      await tester.longPress(find.text('旧远程输入'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('回退到这里'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('旧远程输入').last);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('没有可验证的发送身份'), findsOneWidget);
+      await tester.tap(find.text('确认回退'));
+      await tester.pumpAndSettle();
+
+      expect(client.actions, hasLength(1));
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+            .controller!
+            .text,
+        '旧消息回退时保留此草稿',
+      );
     },
   );
 

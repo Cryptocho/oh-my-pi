@@ -386,6 +386,15 @@ function userDisplayText(message: Extract<AgentMessage, { role: "user" }>): stri
 		.trim();
 }
 
+function editableUserText(message: Extract<AgentMessage, { role: "user" }>): string | undefined {
+	if (typeof message.content === "string") return message.content;
+	if (message.content.some(part => part.type !== "text" && part.type !== "image")) return undefined;
+	return message.content
+		.filter((part): part is Extract<UserContentBlock, { type: "text" }> => part.type === "text")
+		.map(part => part.text)
+		.join("");
+}
+
 function rewindTargetKind(message: AgentMessage): RemoteRewindPoint["targetKind"] {
 	if (message.role === "user") return "user";
 	if (message.role === "assistant") return "assistant";
@@ -630,12 +639,17 @@ export function projectRemoteMessages(options: {
 		});
 		if (!text && blockAttachments.length === 0) continue;
 		const sender = message.role === "user" ? sanitizeDisplayLine(message.remoteSender ?? "") : undefined;
+		const senderIdentityId =
+			message.role === "user" ? message.remoteSenderIdentityId?.trim() || undefined : undefined;
+		const editableText = message.role === "user" ? editableUserText(message) : undefined;
 		fullBlocks.push({
 			blockId,
 			kind: messageKind(message),
 			text,
 			...(message.role === "toolResult" && message.isError ? { state: "error" as const } : {}),
 			...(sender ? { sender } : {}),
+			...(senderIdentityId ? { senderIdentityId } : {}),
+			...(editableText !== undefined ? { editableText } : {}),
 			...(blockAttachments.length > 0 ? { attachments: blockAttachments } : {}),
 		});
 	}
