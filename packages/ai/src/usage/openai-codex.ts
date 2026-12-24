@@ -216,6 +216,10 @@ function parseUsageWindow(payload: unknown): ParsedUsageWindow | undefined {
 	const limitWindowSeconds = toNumber(payload.limit_window_seconds);
 	const resetAfterSeconds = toNumber(payload.reset_after_seconds);
 	const resetAt = toNumber(payload.reset_at);
+	// Codex can return a zero-duration placeholder alongside real account
+	// windows. It is not a quota window; treating it as one makes the label
+	// fallback display "1 hour" and adds a bogus 0ms capacity bucket.
+	if (limitWindowSeconds !== undefined && limitWindowSeconds <= 0) return undefined;
 	if (
 		usedPercent === undefined &&
 		limitWindowSeconds === undefined &&
@@ -567,6 +571,7 @@ export function parseCodexRateLimitHeaders(
 		const usedPercent = toNumber(headers[`x-codex-${key}-used-percent`]);
 		if (usedPercent === undefined) return undefined;
 		const windowMinutes = toNumber(headers[`x-codex-${key}-window-minutes`]);
+		if (windowMinutes !== undefined && windowMinutes <= 0) return undefined;
 		const resetAt = toNumber(headers[`x-codex-${key}-reset-at`]);
 		return {
 			usedPercent,
@@ -608,8 +613,9 @@ function buildPlanMeterState(
 
 export const openaiCodexUsageProvider: UsageProvider = {
 	id: "openai-codex",
-	// v1: credit-billed seats gained the spend-cap limit; retire their limitless reports.
-	cacheVersion: 1,
+	// v1: credit-billed seats gained the spend-cap limit; v2 drops zero-duration
+	// placeholder windows so stale reports cannot keep projecting them.
+	cacheVersion: 2,
 	supports(params: UsageFetchParams): boolean {
 		return params.provider === "openai-codex" && params.credential.type === "oauth";
 	},

@@ -7,7 +7,11 @@ import { describe, expect, it } from "bun:test";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import type { UsageReport } from "@oh-my-pi/pi-ai/usage";
-import { codexRankingStrategy, openaiCodexUsageProvider } from "@oh-my-pi/pi-ai/usage/openai-codex";
+import {
+	codexRankingStrategy,
+	openaiCodexUsageProvider,
+	parseCodexRateLimitHeaders,
+} from "@oh-my-pi/pi-ai/usage/openai-codex";
 
 const CREDENTIAL = { type: "oauth", accessToken: "tok", accountId: "acct-1" } as const;
 const ACCOUNT_URLS = [
@@ -150,6 +154,71 @@ describe("openai-codex usage parser", () => {
 		// A request gates only on the meters it actually spends.
 		expect(scopeIds(r, CHAT)).toEqual(["openai-codex:primary", "openai-codex:secondary"]);
 		expect(scopeIds(r, SPARK)).toEqual(["openai-codex:spark:primary", "openai-codex:spark:secondary"]);
+	});
+
+	it("omits zero-duration plan placeholders without hiding real windows or reset credits", async () => {
+		const cases = [
+			{
+				primary_window: { used_percent: 0, limit_window_seconds: 0 },
+				secondary_window: window(51, 604800, 2_000_500_000),
+				expectedId: "secondary",
+				expectedLabel: "7 days",
+			},
+			{
+				primary_window: window(8, 18000, 2_000_000_000),
+				secondary_window: { used_percent: 0, limit_window_seconds: 0 },
+				expectedId: "primary",
+				expectedLabel: "5 hours",
+			},
+		] as const;
+
+		for (const { primary_window, secondary_window, expectedId, expectedLabel } of cases) {
+			const { report: r } = await fetchUsage(
+				{
+					plan_type: "pro",
+					rate_limit: { allowed: true, limit_reached: false, primary_window, secondary_window },
+					rate_limit_reset_credits: { available_count: 1 },
+				},
+				{
+					route: url =>
+						url.includes("rate-limit-reset-credits")
+							? Response.json({
+									available_count: 1,
+									credits: [
+										{
+											id: "RateLimitResetCredit_fixture",
+											status: "available",
+											granted_at: "2025-01-15T00:00:00Z",
+											expires_at: "2025-02-14T00:00:00Z",
+										},
+									],
+								})
+							: undefined,
+				},
+			);
+
+			expect(r?.limits.map(l => l.id)).toEqual([`openai-codex:${expectedId}`]);
+			expect(r?.limits[0].label).toBe(expectedLabel);
+			expect(r?.limits[0].window?.durationMs).toBeGreaterThan(0);
+			expect(r?.resetCredits).toMatchObject({ availableCount: 1, credits: [{ status: "available" }] });
+		}
+	});
+
+	it("omits zero-duration Codex header snapshots while keeping real windows", () => {
+		const r = parseCodexRateLimitHeaders({
+			"x-codex-primary-used-percent": "0",
+			"x-codex-primary-window-minutes": "0",
+			"x-codex-secondary-used-percent": "51",
+			"x-codex-secondary-window-minutes": "10080",
+		});
+		expect(r?.limits.map(l => l.id)).toEqual(["openai-codex:secondary"]);
+		expect(r?.limits[0].label).toBe("7 days");
+		expect(
+			parseCodexRateLimitHeaders({
+				"x-codex-primary-used-percent": "0",
+				"x-codex-primary-window-minutes": "0",
+			}),
+		).toBeNull();
 	});
 
 	it("treats bengalfox codename as spark even without explicit limit_name", async () => {
