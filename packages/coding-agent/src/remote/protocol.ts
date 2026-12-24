@@ -13,6 +13,7 @@ export interface RemoteInstanceStatus {
 	project: string;
 	title: string;
 	state: "working" | "waiting" | "idle";
+	steeringTarget?: "steer" | "aside";
 	model?: string;
 	effort?: string;
 	elapsedMs?: number;

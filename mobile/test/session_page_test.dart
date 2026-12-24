@@ -46,6 +46,7 @@ class ChatClient extends Fake implements RemoteClient {
   bool autoLoadRewindTree = false;
   String? actionId;
   Completer<void>? sending;
+  Completer<void>? imageUploading;
 
   @override
   bool get isOpen => true;
@@ -181,6 +182,7 @@ class ChatClient extends Fake implements RemoteClient {
         };
       case 'image_begin':
         imageBegins.add(fields);
+        await imageUploading?.future;
         final transferId = 'transfer-${_nextTransferId++}';
         return {
           'type': 'image_upload',
@@ -920,6 +922,9 @@ const answer = 42;
         },
       );
       await tester.enterText(find.byType(TextField), '先看看\n这一行');
+      expect(find.byTooltip('发送'), findsOneWidget);
+      expect(find.byTooltip('插话'), findsNothing);
+      expect(find.byTooltip('排队发送'), findsNothing);
       tester.view.viewInsets = const FakeViewPadding(bottom: 260);
       await tester.pumpAndSettle();
       expect(
@@ -931,7 +936,7 @@ const answer = 42;
         closeTo(tester.getBottomLeft(find.byType(CustomScrollView)).dy, 12),
       );
       client.sending = Completer<void>();
-      await tester.tap(find.byTooltip('插话'));
+      await tester.tap(find.byTooltip('发送'));
       await tester.pump();
       expect(client.actions.single, {'kind': 'steer', 'text': '先看看\n这一行'});
       expect(find.byType(CircularProgressIndicator), findsOneWidget);
@@ -945,10 +950,6 @@ const answer = 42;
       });
       await tester.pump();
       expect(find.text('桌面已切换会话'), findsOneWidget);
-      await tester.enterText(find.byType(TextField), '稍后');
-      await tester.pump();
-      await tester.tap(find.byTooltip('排队发送'));
-      await tester.pump();
       await tester.tap(find.text('停止'));
       await tester.pump();
       client.deliver({
@@ -963,7 +964,6 @@ const answer = 42;
       await tester.pump();
       expect(client.actions.map((item) => item['kind']), [
         'steer',
-        'queue',
         'interrupt',
         'send',
       ]);
@@ -1020,7 +1020,7 @@ const answer = 42;
   );
 
   testWidgets(
-    'leading ASCII question routes to BTW even during a run, without a main steer',
+    'quick BTW opens before a delayed response and follows its exact topic',
     (tester) async {
       final client = await openChat(
         tester,
@@ -1030,29 +1030,119 @@ const answer = 42;
         },
       );
       client.autoCreateBtwTopic = true;
+      client.sending = Completer<void>();
 
-      await tester.enterText(find.byType(TextField).first, '  ? 请解释这段代码  ');
-      await tester.pump();
-      expect(
-        tester.widget<TextField>(find.byType(TextField).first).controller!.text,
+      await tester.enterText(
+        find.byKey(const ValueKey('session-composer')),
         '  ? 请解释这段代码  ',
       );
-      await tester.tap(find.byTooltip('插话'));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+            .controller!
+            .text,
+        '  ? 请解释这段代码  ',
+      );
+      final sendButton = find.descendant(
+        of: find.byTooltip('发送'),
+        matching: find.byType(FilledButton),
+      );
+      expect(tester.widget<FilledButton>(sendButton).onPressed, isNotNull);
+      await tester.testTextInput.receiveAction(TextInputAction.send);
+      await tester.pump(const Duration(milliseconds: 500));
 
+      expect(client.actions, hasLength(1));
+      expect(find.text('顺便问'), findsOneWidget);
+      expect(find.text('问：请解释这段代码'), findsOneWidget);
+      expect(find.text('正在创建独立话题…'), findsOneWidget);
       expect(client.actions, hasLength(1));
       expect(client.actions.single['kind'], 'btw');
       expect(client.actions.single['operation'], 'ask');
       expect(client.actions.single['question'], '请解释这段代码');
       expect(find.text('主会话消息'), findsOneWidget);
-      expect(find.text('请解释这段代码'), findsNothing);
+
+      client.sending!.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('继续：请解释这段代码'), findsOneWidget);
       expect(find.text('顺便问已创建独立话题；不占用主会话回复。'), findsOneWidget);
       expect(
-        tester.widget<TextField>(find.byType(TextField).first).controller!.text,
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+            .controller!
+            .text,
         '',
+      );
+
+      await tester.enterText(
+        find.byKey(const ValueKey('btw-question')),
+        '补充一下',
+      );
+      await tester.pump();
+      await tester.tap(find.byTooltip('追问'));
+      await tester.pumpAndSettle();
+      expect(client.actions, hasLength(2));
+      expect(client.actions.last['operation'], 'follow_up');
+      expect(
+        client.actions.last['topicId'],
+        'topic-${client.actions.first['operationId']}',
       );
     },
   );
+
+  testWidgets('busy aside sends ordinary text to BTW', (tester) async {
+    final client = await openChat(
+      tester,
+      [],
+      snapshot: {
+        'status': {
+          ...instance.status.toJson(),
+          'state': 'working',
+          'steeringTarget': 'aside',
+        },
+      },
+    );
+    client.autoCreateBtwTopic = true;
+
+    await tester.enterText(
+      find.byKey(const ValueKey('session-composer')),
+      '顺便查一下',
+    );
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(client.actions.single['kind'], 'btw');
+    expect(client.actions.single['question'], '顺便查一下');
+  });
+
+  testWidgets('busy aside does not divert slash-prefixed input to BTW', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [],
+      snapshot: {
+        'status': {
+          ...instance.status.toJson(),
+          'state': 'working',
+          'steeringTarget': 'aside',
+        },
+      },
+    );
+
+    await tester.enterText(
+      find.byKey(const ValueKey('session-composer')),
+      '/help',
+    );
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+
+    expect(client.actions, [
+      {'kind': 'steer', 'text': '/help'},
+    ]);
+    expect(find.text('顺便问'), findsNothing);
+  });
 
   testWidgets(
     'bare, escaped, doubled and fullwidth question marks remain ordinary messages',
@@ -1075,7 +1165,7 @@ const answer = 42;
   );
 
   testWidgets(
-    'quick BTW preserves uploaded images and keeps the draft on reject',
+    'quick BTW shows pending before upload and retains images for retry after rejection',
     (tester) async {
       final directory = (await tester.runAsync(
         () => Directory.systemTemp.createTemp('omp-remote-btw-picked-image-'),
@@ -1120,24 +1210,33 @@ const answer = 42;
         await tester.pump();
       }
       expect(find.byTooltip('移除图片 1'), findsOneWidget);
-      await tester.enterText(find.byType(TextField).first, '? 帮我看看这张图');
+      await tester.enterText(
+        find.byKey(const ValueKey('session-composer')),
+        '? 帮我看看这张图',
+      );
       await tester.pump();
+      client.imageUploading = Completer<void>();
       client.autoCreateBtwTopic = true;
+      client.rejectBtwAction = true;
       await tester.tap(find.byTooltip('发送'));
-      for (var attempt = 0; attempt < 20 && client.actions.isEmpty; attempt++) {
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 50)),
-        );
-        await tester.pump();
-      }
+      await tester.pump();
+      expect(find.text('顺便问'), findsOneWidget);
+      expect(find.text('问：帮我看看这张图'), findsOneWidget);
+      expect(find.text('正在创建独立话题…'), findsOneWidget);
+      expect(client.imageBegins, hasLength(1));
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+            .controller!
+            .text,
+        '? 帮我看看这张图',
+      );
+      expect(find.byTooltip('移除图片 1'), findsOneWidget);
+
+      client.imageUploading!.complete();
       for (
         var attempt = 0;
-        attempt < 20 &&
-            tester
-                .widget<TextField>(find.byType(TextField).first)
-                .controller!
-                .text
-                .isNotEmpty;
+        attempt < 20 && find.textContaining('桌面拒绝了此操作').evaluate().isEmpty;
         attempt++
       ) {
         await tester.runAsync(
@@ -1153,17 +1252,22 @@ const answer = 42;
         {'transferId': 'transfer-0'},
       ]);
       expect(
-        client.actions.where((action) => action['kind'] == 'send'),
-        isEmpty,
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+            .controller!
+            .text,
+        '? 帮我看看这张图',
       );
+      expect(find.byTooltip('移除图片 1'), findsOneWidget);
+      expect(find.text('重试'), findsOneWidget);
 
-      client.rejectBtwAction = true;
-      await tester.enterText(find.byType(TextField).first, '? 这次桌面会拒绝');
-      await tester.pump();
-      await tester.tap(find.byTooltip('发送'));
+      client.rejectBtwAction = false;
+      await tester.ensureVisible(find.text('重试'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('重试'));
       for (
         var attempt = 0;
-        attempt < 20 && find.textContaining('桌面拒绝了此操作').evaluate().isEmpty;
+        attempt < 20 && client.actions.length < 2;
         attempt++
       ) {
         await tester.runAsync(
@@ -1171,12 +1275,149 @@ const answer = 42;
         );
         await tester.pump();
       }
-      expect(
-        tester.widget<TextField>(find.byType(TextField).first).controller!.text,
-        '? 这次桌面会拒绝',
-      );
+      await tester.pumpAndSettle();
+      expect(client.imageBegins, hasLength(2));
+      expect(client.actions, hasLength(2));
       expect(client.actions.last['kind'], 'btw');
-      expect(client.actions.last['question'], '这次桌面会拒绝');
+      expect(client.actions.last['question'], '帮我看看这张图');
+      expect(client.actions.last['images'], [
+        {'transferId': 'transfer-1'},
+      ]);
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+            .controller!
+            .text,
+        '',
+      );
+    },
+  );
+
+  testWidgets(
+    'image-only aside uses ordered image refs and dismissal preserves its draft',
+    (tester) async {
+      final directory = (await tester.runAsync(
+        () => Directory.systemTemp.createTemp('omp-remote-aside-image-'),
+      ))!;
+      addTearDown(
+        () async => tester.runAsync(() => directory.delete(recursive: true)),
+      );
+      final file = File('${directory.path}/picked.png');
+      await tester.runAsync(
+        () => file.writeAsBytes(
+          base64Decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ZpUAAAAASUVORK5CYII=',
+          ),
+        ),
+      );
+      const pickerChannel = MethodChannel('plugins.flutter.io/image_picker');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        pickerChannel,
+        (call) async => call.method == 'pickMultiImage'
+            ? [file.path]
+            : throw StateError('Unexpected picker call: ${call.method}'),
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          pickerChannel,
+          null,
+        ),
+      );
+
+      final client = await openChat(
+        tester,
+        [],
+        snapshot: {
+          'status': {
+            ...instance.status.toJson(),
+            'state': 'working',
+            'steeringTarget': 'aside',
+          },
+        },
+      );
+      client.imageUploading = Completer<void>();
+      client.autoCreateBtwTopic = true;
+      client.rejectBtwAction = true;
+      await tester.tap(find.byTooltip('添加原图（最多 32 MiB/张，单次 64 MiB）'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.text('从相册选择'));
+      await tester.pump();
+      for (
+        var attempt = 0;
+        attempt < 20 && find.byTooltip('移除图片 1').evaluate().isEmpty;
+        attempt++
+      ) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+      }
+
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pump();
+      expect(find.text('问：<IMG id="1"/>'), findsOneWidget);
+      expect(find.text('正在创建独立话题…'), findsOneWidget);
+      expect(client.imageBegins, hasLength(1));
+      expect(client.actions, isEmpty);
+
+      await tester.binding.handlePopRoute();
+      await tester.pump(const Duration(milliseconds: 500));
+      client.imageUploading!.complete();
+      for (var attempt = 0; attempt < 20 && client.actions.isEmpty; attempt++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+      }
+      for (
+        var attempt = 0;
+        attempt < 20 &&
+            tester
+                .widget<TextField>(
+                  find.byKey(const ValueKey('session-composer')),
+                )
+                .readOnly;
+        attempt++
+      ) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+      }
+      expect(client.actions, hasLength(1));
+      expect(client.actions.single['kind'], 'btw');
+      expect(client.actions.single['question'], '<IMG id="1"/>');
+      expect(client.actions.single['images'], [
+        {'transferId': 'transfer-0'},
+      ]);
+      expect(find.byTooltip('移除图片 1'), findsOneWidget);
+
+      client.rejectBtwAction = false;
+      await tester.tap(find.byTooltip('发送'));
+      for (
+        var attempt = 0;
+        attempt < 20 && client.actions.length < 2;
+        attempt++
+      ) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+      expect(client.actions, hasLength(2));
+      expect(client.actions.last['question'], '<IMG id="1"/>');
+      expect(client.actions.last['images'], [
+        {'transferId': 'transfer-1'},
+      ]);
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+            .controller!
+            .text,
+        '',
+      );
     },
   );
 

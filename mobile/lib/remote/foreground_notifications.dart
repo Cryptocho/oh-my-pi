@@ -3,9 +3,12 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 
 import 'models.dart';
+import 'notification_center.dart';
 import 'remote_client.dart';
 
 @pragma('vm:entry-point')
@@ -14,19 +17,22 @@ void startRemoteForegroundTask() {
 }
 
 class ForegroundNotificationService extends ChangeNotifier {
-  final StreamController<RemoteNotification> _events =
+  final StreamController<RemoteNotification> _stateEvents =
       StreamController.broadcast();
+  final FlutterLocalNotificationsPlugin _local =
+      FlutterLocalNotificationsPlugin();
   bool enabled = false;
-  String status = '前台接收未启用';
-  Stream<RemoteNotification> get events => _events.stream;
+  bool connected = false;
+  String status = '后台常驻接收已关闭';
+  Stream<RemoteNotification> get stateEvents => _stateEvents.stream;
 
   void initialize() {
     FlutterForegroundTask.addTaskDataCallback(_onTaskData);
     FlutterForegroundTask.init(
       androidNotificationOptions: AndroidNotificationOptions(
         channelId: 'omp_remote_foreground',
-        channelName: 'OMP Remote 前台接收',
-        channelDescription: '用户主动开启的实时通知连接',
+        channelName: 'OMP Remote 后台接收',
+        channelDescription: '保持已登录设备的实时通知连接',
         onlyAlertOnce: true,
       ),
       iosNotificationOptions: const IOSNotificationOptions(
@@ -46,100 +52,221 @@ class ForegroundNotificationService extends ChangeNotifier {
   Future<bool> start({
     required String endpoint,
     required String credential,
+    required bool notificationsEnabled,
+    required Map<String, bool> categories,
+    bool requestPermission = false,
   }) async {
     if (credential.isEmpty) {
-      status = '请先连接服务器';
+      status = '请先登录 OMP Remote';
       notifyListeners();
       return false;
     }
-    final permission =
-        await FlutterForegroundTask.checkNotificationPermission();
-    if (permission != NotificationPermission.granted) {
+    var permission = await _notificationPermissionGranted();
+    if (!permission && requestPermission) {
       final requested =
           await FlutterForegroundTask.requestNotificationPermission();
-      if (requested != NotificationPermission.granted) {
-        status = '需要通知权限才能显示前台连接状态';
+      permission =
+          requested == NotificationPermission.granted &&
+          await _notificationPermissionGranted();
+    }
+    if (!permission) {
+      if (await FlutterForegroundTask.isRunningService) {
+        await FlutterForegroundTask.stopService();
+      }
+      enabled = false;
+      connected = false;
+      status = '通知权限已关闭，请在设置中允许通知后重试';
+      notifyListeners();
+      return false;
+    }
+
+    enabled = true;
+    connected = false;
+    status = '正在连接服务器…';
+    notifyListeners();
+    if (!await FlutterForegroundTask.isRunningService) {
+      final result = await FlutterForegroundTask.startService(
+        serviceId: 5831,
+        serviceTypes: const [ForegroundServiceTypes.remoteMessaging],
+        notificationTitle: 'OMP Remote · 后台接收',
+        notificationText: status,
+        notificationInitialRoute: '/',
+        callback: startRemoteForegroundTask,
+      );
+      if (result is ServiceRequestFailure) {
+        enabled = false;
+        status = '无法启动后台接收：${result.error}';
         notifyListeners();
         return false;
       }
     }
-    final result = await FlutterForegroundTask.startService(
-      serviceId: 5831,
-      serviceTypes: const [ForegroundServiceTypes.remoteMessaging],
-      notificationTitle: 'OMP Remote · 前台通知',
-      notificationText: '正在连接服务器…',
-      notificationInitialRoute: '/',
-      callback: startRemoteForegroundTask,
-    );
-    if (result is ServiceRequestFailure) {
-      status = '无法启动前台通知：${result.error}';
-      notifyListeners();
-      return false;
-    }
     FlutterForegroundTask.sendDataToTask({
+      'type': 'connect',
       'endpoint': endpoint,
       'credential': credential,
+      'notificationsEnabled': notificationsEnabled,
+      'categories': categories,
     });
-    enabled = true;
-    status = '正在连接；此模式会持续使用网络并显示通知';
-    notifyListeners();
     return true;
   }
 
   Future<void> stop() async {
-    await FlutterForegroundTask.stopService();
+    if (await FlutterForegroundTask.isRunningService) {
+      await FlutterForegroundTask.stopService();
+    }
     enabled = false;
-    status = '前台接收已关闭';
+    connected = false;
+    status = '后台常驻接收已关闭';
     notifyListeners();
   }
 
   Future<void> restoreRunningState() async {
     enabled = await FlutterForegroundTask.isRunningService;
-    if (enabled) {
-      status = '前台连接服务正在运行';
+    if (enabled && !await _notificationPermissionGranted()) {
+      await FlutterForegroundTask.stopService();
+      enabled = false;
+      connected = false;
+      status = '通知权限已关闭，后台接收已停止';
+    } else if (!enabled) {
+      connected = false;
+      status = '后台常驻接收已关闭';
+    } else if (!connected) {
+      status = '后台接收服务正在恢复连接…';
     }
     notifyListeners();
   }
 
+  Future<bool> _notificationPermissionGranted() async {
+    final permission =
+        await FlutterForegroundTask.checkNotificationPermission();
+    if (permission != NotificationPermission.granted) return false;
+    final notificationsAllowed = await _local
+        .resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin
+        >()
+        ?.areNotificationsEnabled();
+    return notificationsAllowed != false;
+  }
+
+  void updateNotificationPreferences({
+    required bool notificationsEnabled,
+    required Map<String, bool> categories,
+  }) {
+    if (!enabled) return;
+    FlutterForegroundTask.sendDataToTask({
+      'type': 'preferences',
+      'notificationsEnabled': notificationsEnabled,
+      'categories': categories,
+    });
+  }
+
   void _onTaskData(Object data) {
     if (data is! Map) return;
-    final event = RemoteNotification.tryParse(jsonEncode(data));
-    if (event == null) return;
-    _events.add(event);
+    if (data['type'] == 'notification') {
+      final event = RemoteNotification.tryParse(jsonEncode(data));
+      if (event != null) _stateEvents.add(event);
+      return;
+    }
+    if (data['type'] != 'status') return;
+    enabled = data['running'] is bool ? data['running']! as bool : enabled;
+    connected = data['connected'] is bool
+        ? data['connected']! as bool
+        : connected;
+    if (data['status'] is String) status = data['status']! as String;
+    notifyListeners();
   }
 
   @override
   void dispose() {
     FlutterForegroundTask.removeTaskDataCallback(_onTaskData);
-    unawaited(_events.close());
+    unawaited(_stateEvents.close());
     super.dispose();
   }
 }
 
 class _RemoteNotificationTask extends TaskHandler {
+  _RemoteNotificationTask({
+    FlutterSecureStorage? storage,
+    Future<RemoteClient> Function(Uri endpoint)? connect,
+    this._deliver,
+  }) : _storage = storage ?? const FlutterSecureStorage(),
+       _connectClient = connect ?? RemoteClient.connect;
+
+  final FlutterSecureStorage _storage;
+  final Future<RemoteClient> Function(Uri endpoint) _connectClient;
+  final Future<void> Function(RemoteNotification event)? _deliver;
+  final FlutterLocalNotificationsPlugin _local =
+      FlutterLocalNotificationsPlugin();
   RemoteClient? _client;
   StreamSubscription<JsonMap>? _frames;
   Timer? _retryTimer;
   String? _endpoint;
   String? _credential;
   int _attempt = 0;
+  int _generation = 0;
   bool _connecting = false;
   bool _stopping = false;
+  bool _notificationsEnabled = true;
+  String _shutdownStatus = '后台常驻接收已停止';
+  Map<String, bool> _categories = {
+    for (final kind in NotificationCenter.kinds) kind: true,
+  };
 
   @override
-  Future<void> onStart(DateTime timestamp, TaskStarter starter) async {}
+  Future<void> onStart(DateTime timestamp, TaskStarter starter) async {
+    await NotificationCenter.initializeLocalNotifications(_local);
+    if (await _storage.read(key: 'notifications.resident_enabled') == 'false') {
+      _shutdownStatus = '后台常驻接收已关闭';
+      _setStatus(_shutdownStatus, connected: false, running: false);
+      unawaited(FlutterForegroundTask.stopService());
+      return;
+    }
+    _notificationsEnabled =
+        await _storage.read(key: 'notifications.enabled') != 'false';
+    final categories = <String, bool>{};
+    for (final kind in NotificationCenter.kinds) {
+      categories[kind] =
+          await _storage.read(key: 'notifications.category.$kind') != 'false';
+    }
+    _categories = categories;
+    final endpoint = await _storage.read(key: 'remote.server');
+    final credential = await _storage.read(key: 'remote.credential');
+    if (endpoint == null || credential == null || credential.isEmpty) {
+      _shutdownStatus = '未找到登录凭证，后台接收已停止';
+      _setStatus(_shutdownStatus, connected: false, running: false);
+      unawaited(FlutterForegroundTask.stopService());
+      return;
+    }
+    _endpoint = endpoint;
+    _credential = credential;
+    _generation++;
+    unawaited(_connect());
+  }
 
   @override
   void onReceiveData(Object data) {
     if (data is! Map) return;
+    if (data['type'] == 'preferences') {
+      _notificationsEnabled = data['notificationsEnabled'] is bool
+          ? data['notificationsEnabled']! as bool
+          : _notificationsEnabled;
+      _categories = _parseCategories(data['categories'], _categories);
+      return;
+    }
+    if (data['type'] != 'connect') return;
     final endpoint = data['endpoint'];
     final credential = data['credential'];
     if (endpoint is! String || credential is! String) return;
     _endpoint = endpoint;
     _credential = credential;
+    _notificationsEnabled = data['notificationsEnabled'] is bool
+        ? data['notificationsEnabled']! as bool
+        : _notificationsEnabled;
+    _categories = _parseCategories(data['categories'], _categories);
+    _generation++;
     _retryTimer?.cancel();
     _attempt = 0;
-    unawaited(_connect());
+    if (!_connecting) unawaited(_connect());
   }
 
   Future<void> _connect() async {
@@ -147,57 +274,151 @@ class _RemoteNotificationTask extends TaskHandler {
     final endpoint = _endpoint;
     final credential = _credential;
     if (endpoint == null || credential == null) return;
+    final generation = _generation;
     _connecting = true;
+    _setStatus('正在连接服务器…', connected: false);
+    RemoteClient? next;
     try {
       await _frames?.cancel();
       await _client?.close();
-      final next = await RemoteClient.connect(Uri.parse(endpoint));
-      await next.authenticate(credential);
-      if (_stopping) {
+      next = await _connectClient(Uri.parse(endpoint));
+      final authenticatedDevice = await next.authenticate(credential);
+      final identityId = await _storage.read(key: 'remote.identity');
+      final deviceId = await _storage.read(key: 'remote.device');
+      if ((identityId != null &&
+              identityId.isNotEmpty &&
+              authenticatedDevice.response['identityId'] != identityId) ||
+          (deviceId != null &&
+              deviceId.isNotEmpty &&
+              authenticatedDevice.response['deviceId'] != deviceId)) {
+        throw const RemoteProtocolException(
+          'identity_changed',
+          '服务器返回的设备身份不匹配。',
+        );
+      }
+      if (_stopping || generation != _generation) {
         await next.close();
         return;
       }
       _client = next;
       _frames = next.frames.listen(
         (frame) {
-          if (frame['type'] != 'notification') return;
-          final event = RemoteNotification.tryParse(jsonEncode(frame));
-          if (event != null) {
-            FlutterForegroundTask.sendDataToMain({
-              'v': 1,
-              'type': 'notification',
-              'kind': event.kind,
-              'instanceId': event.instanceId,
-              'sessionId': event.sessionId,
-              'requestId': event.requestId,
-              'at': event.at,
-            });
+          switch (frame['type']) {
+            case 'notification':
+              final event = RemoteNotification.tryParse(jsonEncode(frame));
+              if (event != null) {
+                unawaited(
+                  dispatchRemoteNotification(
+                    event,
+                    enabled: _notificationsEnabled,
+                    categories: _categories,
+                    deliver:
+                        _deliver ??
+                        (notification) =>
+                            NotificationCenter.showLocalNotification(
+                              _local,
+                              notification,
+                            ),
+                  ),
+                );
+                FlutterForegroundTask.sendDataToMain({
+                  'v': 1,
+                  'type': 'notification',
+                  'kind': event.kind,
+                  'instanceId': event.instanceId,
+                  'sessionId': event.sessionId,
+                  if (event.requestId != null) 'requestId': event.requestId,
+                  'at': event.at,
+                });
+              }
+            case 'device_revoked':
+              _stopForRevocation();
           }
         },
-        onError: (_) => _scheduleRetry(),
-        onDone: _scheduleRetry,
+        onError: (_) => _scheduleRetry(generation),
+        onDone: () => _scheduleRetry(generation),
       );
       _attempt = 0;
-      FlutterForegroundTask.updateService(
-        notificationTitle: 'OMP Remote · 前台通知',
-        notificationText: '已连接；点击打开应用',
-      );
-    } catch (_) {
-      _scheduleRetry();
+      _setStatus('已连接 · 正在接收通知', connected: true);
+    } catch (exception) {
+      if (next != null && !identical(next, _client)) {
+        try {
+          await next.close();
+        } catch (_) {
+          // Retry behavior is more important than a failed cleanup.
+        }
+      }
+      if (generation != _generation || _stopping) return;
+      if (exception is RemoteProtocolException &&
+          const {
+            'invalid_credential',
+            'device_revoked',
+            'identity_changed',
+          }.contains(exception.code)) {
+        _stopping = true;
+        _shutdownStatus = '登录凭证已失效，请重新登录';
+        _setStatus(_shutdownStatus, connected: false, running: false);
+        unawaited(FlutterForegroundTask.stopService());
+      } else {
+        _scheduleRetry(generation);
+      }
     } finally {
       _connecting = false;
+      if (generation != _generation && !_stopping) unawaited(_connect());
     }
   }
 
-  void _scheduleRetry() {
-    if (_stopping || _retryTimer?.isActive == true) return;
+  void _scheduleRetry(int generation) {
+    if (_stopping ||
+        generation != _generation ||
+        _retryTimer?.isActive == true) {
+      return;
+    }
     final seconds = math.min(60, 1 << math.min(_attempt, 6)).toInt();
     _attempt++;
-    FlutterForegroundTask.updateService(
-      notificationTitle: 'OMP Remote · 前台通知',
-      notificationText: '连接中断，$seconds 秒后重试',
-    );
+    _setStatus('连接中断，$seconds 秒后重试', connected: false);
     _retryTimer = Timer(Duration(seconds: seconds), _connect);
+  }
+
+  void _setStatus(
+    String value, {
+    required bool connected,
+    bool running = true,
+  }) {
+    FlutterForegroundTask.sendDataToMain({
+      'type': 'status',
+      'running': running,
+      'connected': connected,
+      'status': value,
+    });
+    unawaited(
+      FlutterForegroundTask.updateService(
+        notificationTitle: 'OMP Remote · 后台接收',
+        notificationText: value,
+      ),
+    );
+  }
+
+  void _stopForRevocation() {
+    if (_stopping) return;
+    _stopping = true;
+    _credential = null;
+    _endpoint = null;
+    _retryTimer?.cancel();
+    _shutdownStatus = '设备已撤销，后台接收已停止';
+    _setStatus(_shutdownStatus, connected: false, running: false);
+    unawaited(FlutterForegroundTask.stopService());
+  }
+
+  static Map<String, bool> _parseCategories(
+    Object? value,
+    Map<String, bool> fallback,
+  ) {
+    if (value is! Map) return fallback;
+    return {
+      for (final kind in NotificationCenter.kinds)
+        kind: value[kind] is bool ? value[kind]! as bool : false,
+    };
   }
 
   @override
@@ -211,5 +432,22 @@ class _RemoteNotificationTask extends TaskHandler {
     await _client?.close();
     _frames = null;
     _client = null;
+    FlutterForegroundTask.sendDataToMain({
+      'type': 'status',
+      'running': false,
+      'connected': false,
+      'status': _shutdownStatus,
+    });
   }
 }
+
+@visibleForTesting
+TaskHandler createRemoteNotificationTask({
+  FlutterSecureStorage? storage,
+  Future<RemoteClient> Function(Uri endpoint)? connect,
+  Future<void> Function(RemoteNotification event)? deliver,
+}) => _RemoteNotificationTask(
+  storage: storage,
+  connect: connect,
+  deliver: deliver,
+);

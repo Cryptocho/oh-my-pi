@@ -16,45 +16,7 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
-  String? _selectedDistributor;
   bool _working = false;
-
-  Future<void> _enablePush() async {
-    final app = widget.app;
-    final selected =
-        _selectedDistributor ??
-        (app.notifications.distributors.length == 1
-            ? app.notifications.distributors.single
-            : null);
-    if (selected == null) {
-      _toast('未发现可用 UnifiedPush distributor。安装并启用 ntfy 后再试。');
-      return;
-    }
-    setState(() => _working = true);
-    try {
-      final enabled = await app.notifications.enable(selected);
-      if (enabled) {
-        _toast('正在通过 ${_shortName(selected)} 注册后台通知');
-      } else {
-        _toast(app.notifications.status);
-      }
-    } catch (error) {
-      _toast('无法启用后台通知：$error');
-    } finally {
-      if (mounted) setState(() => _working = false);
-    }
-  }
-
-  Future<void> _disablePush() async {
-    setState(() => _working = true);
-    try {
-      await widget.app.notifications.disable();
-    } catch (error) {
-      _toast('关闭后台通知失败：$error');
-    } finally {
-      if (mounted) setState(() => _working = false);
-    }
-  }
 
   Future<void> _setLocalNotifications(bool value) async {
     if (value) {
@@ -67,14 +29,17 @@ class _SettingsPageState extends State<SettingsPage> {
     await widget.app.setNotificationsEnabled(value);
   }
 
-  Future<void> _setForeground(bool value) async {
-    if (value) {
-      setState(() => _working = true);
-      final started = await widget.app.startForegroundNotifications();
-      if (!started) _toast(widget.app.foreground.status);
+  Future<void> _setResidentNotifications(bool value) async {
+    setState(() => _working = true);
+    try {
+      await widget.app.setResidentNotificationsEnabled(value);
+      if (value && !widget.app.foreground.enabled) {
+        _toast(widget.app.foreground.status);
+      }
+    } catch (error) {
+      _toast('无法更改后台接收状态：$error');
+    } finally {
       if (mounted) setState(() => _working = false);
-    } else {
-      await widget.app.stopForegroundNotifications();
     }
   }
 
@@ -283,119 +248,12 @@ class _SettingsPageState extends State<SettingsPage> {
                               value: app.notifications.categories[kind] ?? true,
                               onChanged: !app.notifications.enabled || _working
                                   ? null
-                                  : (value) => app.notifications.setCategory(
+                                  : (value) => app.setNotificationCategory(
                                       kind,
                                       value,
                                     ),
                             ),
                         ],
-                      ),
-                      const Divider(height: 1),
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 14, 16, 15),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                const Icon(
-                                  Icons.notifications_outlined,
-                                  color: Mocha.muted,
-                                ),
-                                const SizedBox(width: 14),
-                                Expanded(
-                                  child: Text(
-                                    '后台通知 · UnifiedPush',
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .titleSmall,
-                                  ),
-                                ),
-                                if (app.notifications.distributor != null)
-                                  IconButton(
-                                    tooltip: '关闭后台通知',
-                                    onPressed: _working ? null : _disablePush,
-                                    icon: const Icon(
-                                      Icons.stop_circle_outlined,
-                                    ),
-                                  ),
-                              ],
-                            ),
-                            const SizedBox(height: 6),
-                            Text(
-                              app.notifications.status,
-                              style: const TextStyle(
-                                color: Mocha.muted,
-                                height: 1.4,
-                              ),
-                            ),
-                            if (app.notifications.distributors.isNotEmpty) ...[
-                              const SizedBox(height: 12),
-                              DropdownButtonFormField<String>(
-                                initialValue:
-                                    _selectedDistributor != null &&
-                                        app.notifications.distributors.contains(
-                                          _selectedDistributor,
-                                        )
-                                    ? _selectedDistributor
-                                    : app.notifications.distributor != null &&
-                                          app.notifications.distributors
-                                              .contains(
-                                                app.notifications.distributor,
-                                              )
-                                    ? app.notifications.distributor
-                                    : app.notifications.distributors.first,
-                                decoration: const InputDecoration(
-                                  labelText: '选择 UnifiedPush distributor',
-                                ),
-                                items: app.notifications.distributors
-                                    .map(
-                                      (value) => DropdownMenuItem(
-                                        value: value,
-                                        child: Text(
-                                          _shortName(value),
-                                          overflow: TextOverflow.ellipsis,
-                                        ),
-                                      ),
-                                    )
-                                    .toList(),
-                                onChanged: (value) => setState(
-                                  () => _selectedDistributor = value,
-                                ),
-                              ),
-                              const SizedBox(height: 9),
-                              SizedBox(
-                                width: double.infinity,
-                                child: FilledButton.tonal(
-                                  onPressed: _working ? null : _enablePush,
-                                  child: Text(
-                                    app.notifications.distributor == null
-                                        ? '启用后台通知'
-                                        : '重新注册',
-                                  ),
-                                ),
-                              ),
-                            ] else ...[
-                              const SizedBox(height: 12),
-                              const Text(
-                                '需要安装支持 UnifiedPush 的 distributor（例如 ntfy）。本应用不会使用 Google 服务，也不会在后台保持 OMP WebSocket。',
-                                style: TextStyle(
-                                  color: Mocha.muted,
-                                  fontSize: 12,
-                                  height: 1.4,
-                                ),
-                              ),
-                              TextButton.icon(
-                                onPressed: () async {
-                                  await app.notifications.refreshDistributors();
-                                  if (mounted) setState(() {});
-                                },
-                                icon: const Icon(Icons.refresh_rounded),
-                                label: const Text('重新检查 distributor'),
-                              ),
-                            ],
-                          ],
-                        ),
                       ),
                     ],
                   ),
@@ -404,21 +262,23 @@ class _SettingsPageState extends State<SettingsPage> {
                 Card(
                   child: SwitchListTile(
                     secondary: const Icon(Icons.wifi_tethering_rounded),
-                    title: const Text('前台连接替代方案'),
+                    title: const Text('后台常驻接收'),
                     subtitle: Text(
-                      app.foreground.enabled
-                          ? '持续接收通知中；Android 会显示常驻通知并使用网络'
-                          : '仅在你明确开启时建立后台 WSS；不适用于省电或隐私优先的场景',
+                      !app.foreground.enabled &&
+                              app.residentNotificationsEnabled &&
+                              !app.authenticated
+                          ? '登录后自动启动'
+                          : app.foreground.status,
                     ),
-                    value: app.foreground.enabled,
-                    onChanged: _working ? null : _setForeground,
+                    value: app.residentNotificationsEnabled,
+                    onChanged: _working ? null : _setResidentNotifications,
                   ),
                 ),
                 const SizedBox(height: 5),
                 const Padding(
                   padding: EdgeInsets.symmetric(horizontal: 4),
                   child: Text(
-                    'UnifiedPush 不可用时，前台连接会持续使用网络并在系统通知栏显示。关闭开关即可断开，不会自动在开机后启动。',
+                    '登录后保持 WSS 接收通知，Android 会显示常驻状态通知。可随时关闭；系统通知权限关闭时无法启动。',
                     style: TextStyle(
                       color: Mocha.muted,
                       fontSize: 12,
@@ -689,11 +549,6 @@ String _identityNameError(Object error) => switch (error) {
   StateError(:final message) => message,
   _ => '$error',
 };
-
-String _shortName(String value) =>
-    value.startsWith('org.unifiedpush.android.distributor.')
-    ? value.substring('org.unifiedpush.android.distributor.'.length)
-    : value;
 
 String _notificationKindLabel(String kind) => switch (kind) {
   'complete' => '任务完成',

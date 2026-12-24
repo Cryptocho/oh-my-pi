@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../remote/app_state.dart';
@@ -21,18 +23,168 @@ class UsagePage extends StatefulWidget {
 }
 
 class _UsagePageState extends State<UsagePage> {
+  static const _providerSelectionKey = 'omp.remote.usage.providers.selected.v1';
+
+  final FlutterSecureStorage _storage = const FlutterSecureStorage();
+  Future<void> _providerSelectionWrites = Future<void>.value();
   String? _sourceComputerId;
   String? _sourceInstanceId;
   String? _reportSourceInstanceId;
   RemoteUsageReport? _report;
   String? _error;
   bool _loading = false;
+  bool _providerSelectionLoaded = false;
+  Set<String>? _selectedProviderIds;
   int _requestVersion = 0;
 
   @override
   void initState() {
     super.initState();
+    unawaited(_loadProviderSelection());
     if (widget.active) _scheduleSourceReconciliation();
+  }
+
+  Future<void> _loadProviderSelection() async {
+    String? stored;
+    try {
+      stored = await _storage.read(key: _providerSelectionKey);
+    } catch (_) {
+      // Keep a usable in-memory default if secure storage is unavailable.
+    }
+    if (!mounted) return;
+    setState(() {
+      _providerSelectionLoaded = true;
+      _selectedProviderIds = _decodeProviderSelection(stored);
+    });
+    _initializeProviderSelectionIfNeeded();
+  }
+
+  Set<String>? _decodeProviderSelection(String? value) {
+    if (value == null) return null;
+    try {
+      final decoded = jsonDecode(value);
+      if (decoded is! List) return null;
+      return decoded
+          .whereType<String>()
+          .where((provider) => provider.isNotEmpty)
+          .toSet();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _initializeProviderSelectionIfNeeded() {
+    final report = _report;
+    if (!_providerSelectionLoaded ||
+        _selectedProviderIds != null ||
+        report == null ||
+        report.providers.isEmpty) {
+      return;
+    }
+    final available = report.providers
+        .map((item) => item.provider)
+        .where((provider) => provider.isNotEmpty)
+        .toSet();
+    if (available.isEmpty) return;
+    final selected = available.contains('openai-codex')
+        ? {'openai-codex'}
+        : available;
+    setState(() => _selectedProviderIds = selected);
+    _persistProviderSelection(selected);
+  }
+
+  void _setProviderSelection(Set<String> providers) {
+    setState(() => _selectedProviderIds = providers);
+    _persistProviderSelection(providers);
+  }
+
+  void _persistProviderSelection(Set<String> providers) {
+    final value = jsonEncode(providers.toList()..sort());
+    _providerSelectionWrites = _providerSelectionWrites.then((_) async {
+      try {
+        await _storage.write(key: _providerSelectionKey, value: value);
+      } catch (_) {
+        // The current selection still works for this page if storage fails.
+      }
+    });
+  }
+
+  Future<void> _showProviderSelection(
+    List<RemoteUsageProvider> providers,
+  ) async {
+    if (!_providerSelectionLoaded || providers.isEmpty) return;
+    final available = {
+      for (final provider in providers)
+        if (provider.provider.isNotEmpty) provider.provider,
+    };
+    final initial = _selectedProviderIds ?? available;
+    final result = await showDialog<Set<String>>(
+      context: context,
+      builder: (context) {
+        var selected = {...initial};
+        return StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: const Text('显示提供商配额'),
+            content: SizedBox(
+              width: double.maxFinite,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Wrap(
+                      spacing: 4,
+                      children: [
+                        TextButton(
+                          onPressed: () => setDialogState(
+                            () => selected = {...selected, ...available},
+                          ),
+                          child: const Text('全选'),
+                        ),
+                        TextButton(
+                          onPressed: () =>
+                              setDialogState(() => selected = <String>{}),
+                          child: const Text('全不选'),
+                        ),
+                      ],
+                    ),
+                    for (final provider in providers)
+                      if (provider.provider.isNotEmpty)
+                        CheckboxListTile(
+                          contentPadding: EdgeInsets.zero,
+                          controlAffinity: ListTileControlAffinity.leading,
+                          value: selected.contains(provider.provider),
+                          title: Text(
+                            provider.name.isEmpty
+                                ? provider.provider
+                                : provider.name,
+                          ),
+                          onChanged: (checked) => setDialogState(() {
+                            if (checked == true) {
+                              selected.add(provider.provider);
+                            } else {
+                              selected.remove(provider.provider);
+                            }
+                          }),
+                        ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(context).pop(selected),
+                child: const Text('完成'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+    if (result != null && mounted) _setProviderSelection(result);
   }
 
   @override
@@ -129,6 +281,7 @@ class _UsagePageState extends State<UsagePage> {
         _loading = false;
         _error = null;
       });
+      _initializeProviderSelectionIfNeeded();
     } catch (error) {
       if (!mounted || version != _requestVersion) return;
       setState(() {
@@ -256,7 +409,13 @@ class _UsagePageState extends State<UsagePage> {
                       recent30Requests: recent30Requests,
                     ),
                     const SizedBox(height: 12),
-                    _ProviderSection(providers: report.providers),
+                    _ProviderSection(
+                      providers: report.providers,
+                      selectedProviderIds: _selectedProviderIds,
+                      selectionEnabled: _providerSelectionLoaded,
+                      onSelect: () =>
+                          unawaited(_showProviderSelection(report.providers)),
+                    ),
                     if (_loading) ...[
                       const SizedBox(height: 12),
                       const LinearProgressIndicator(minHeight: 2),
@@ -432,9 +591,17 @@ class _ActivitySection extends StatelessWidget {
 }
 
 class _ProviderSection extends StatelessWidget {
-  const _ProviderSection({required this.providers});
+  const _ProviderSection({
+    required this.providers,
+    required this.selectedProviderIds,
+    required this.selectionEnabled,
+    required this.onSelect,
+  });
 
   final List<RemoteUsageProvider> providers;
+  final Set<String>? selectedProviderIds;
+  final bool selectionEnabled;
+  final VoidCallback onSelect;
 
   @override
   Widget build(BuildContext context) {
@@ -445,26 +612,58 @@ class _ProviderSection extends StatelessWidget {
         child: SizedBox.shrink(),
       );
     }
+    final visibleProviders = _visibleProviders();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const Padding(
-          padding: EdgeInsets.fromLTRB(3, 4, 3, 10),
-          child: Text(
-            '提供商配额',
-            style: TextStyle(
-              color: Mocha.text,
-              fontSize: 16,
-              fontWeight: FontWeight.w700,
-            ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(3, 0, 0, 4),
+          child: Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  '提供商配额',
+                  style: TextStyle(
+                    color: Mocha.text,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: '选择显示的提供商',
+                onPressed: selectionEnabled ? onSelect : null,
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.filter_list_rounded),
+              ),
+            ],
           ),
         ),
-        for (final provider in providers) ...[
+        if (visibleProviders.isEmpty)
+          const Padding(
+            padding: EdgeInsets.fromLTRB(3, 4, 3, 10),
+            child: Text(
+              '未选择提供商配额。使用右侧筛选按钮重新选择。',
+              style: TextStyle(color: Mocha.muted, fontSize: 12),
+            ),
+          ),
+        for (final provider in visibleProviders) ...[
           _ProviderCard(provider: provider),
           const SizedBox(height: 10),
         ],
       ],
     );
+  }
+
+  List<RemoteUsageProvider> _visibleProviders() {
+    final selected =
+        selectedProviderIds ??
+        (providers.any((provider) => provider.provider == 'openai-codex')
+            ? const {'openai-codex'}
+            : providers.map((provider) => provider.provider).toSet());
+    return providers
+        .where((provider) => selected.contains(provider.provider))
+        .toList();
   }
 }
 

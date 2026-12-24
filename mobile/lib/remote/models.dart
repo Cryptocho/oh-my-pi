@@ -39,6 +39,7 @@ class InstanceStatus {
     this.contextUsed,
     this.contextLimit,
     this.tokenRate,
+    this.steeringTarget,
     this.subagentCount,
     this.gitBranch,
     this.inputTokens,
@@ -59,6 +60,7 @@ class InstanceStatus {
   final int? contextUsed;
   final int? contextLimit;
   final double? tokenRate;
+  final String? steeringTarget;
   final int? subagentCount;
   final String? gitBranch;
   final int? inputTokens;
@@ -82,6 +84,11 @@ class InstanceStatus {
     contextUsed: json['contextUsed'] as int?,
     contextLimit: json['contextLimit'] as int?,
     tokenRate: _double(json, 'tokenRate'),
+    steeringTarget: switch (json['steeringTarget']) {
+      'steer' => 'steer',
+      'aside' => 'aside',
+      _ => null,
+    },
     subagentCount: json['subagentCount'] as int?,
     gitBranch: json['gitBranch'] as String?,
     inputTokens: json['inputTokens'] is num
@@ -113,6 +120,7 @@ class InstanceStatus {
     if (contextUsed != null) 'contextUsed': contextUsed,
     if (contextLimit != null) 'contextLimit': contextLimit,
     if (tokenRate != null) 'tokenRate': tokenRate,
+    if (steeringTarget != null) 'steeringTarget': steeringTarget,
     if (subagentCount != null) 'subagentCount': subagentCount,
     if (gitBranch != null) 'gitBranch': gitBranch,
     if (inputTokens != null) 'inputTokens': inputTokens,

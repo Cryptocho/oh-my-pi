@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:flutter_secure_storage/test/test_flutter_secure_storage_platform.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_secure_storage_platform_interface/flutter_secure_storage_platform_interface.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:omp_remote/remote/app_state.dart';
 import 'package:omp_remote/remote/models.dart';
@@ -384,6 +386,16 @@ final _dashboardReport = RemoteDashboardReport(
   ],
 );
 
+RemoteUsageProvider _providerOption(String provider, String name) =>
+    RemoteUsageProvider(
+      provider: provider,
+      name: name,
+      status: 'ok',
+      accountCount: 0,
+      windows: const [],
+      accounts: const [],
+    );
+
 final _unpricedDashboardReport = RemoteDashboardReport(
   range: '24h',
   period: _periodFor(RemoteDashboardRange.day),
@@ -492,6 +504,17 @@ class _ReportApp extends RemoteAppState {
 }
 
 void main() {
+  late FlutterSecureStoragePlatform originalStorage;
+  setUp(() {
+    originalStorage = FlutterSecureStoragePlatform.instance;
+    FlutterSecureStoragePlatform.instance = TestFlutterSecureStoragePlatform(
+      {},
+    );
+  });
+  tearDown(() {
+    FlutterSecureStoragePlatform.instance = originalStorage;
+  });
+
   test('report sources select one stable live instance per owned computer', () {
     const offlineComputer = RemoteInstance(
       instanceId: 'omp-offline',
@@ -527,7 +550,7 @@ void main() {
     expect(sources.first.instanceId, 'omp-a2');
   });
 
-  testWidgets('top-level 用量 and 统计 tabs preserve notifications', (
+  testWidgets('top-level navigation omits notification history', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(360, 780);
@@ -548,8 +571,9 @@ void main() {
     expect(find.text('实例'), findsWidgets);
     expect(find.text('用量'), findsOneWidget);
     expect(find.text('统计'), findsOneWidget);
-    expect(find.text('通知'), findsOneWidget);
+    expect(find.text('通知'), findsNothing);
     expect(find.text('设置'), findsOneWidget);
+    expect(find.byType(NavigationDestination), findsNWidgets(4));
 
     await tester.tap(find.text('用量'));
     await tester.pumpAndSettle();
@@ -560,11 +584,165 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('请求活动'), findsOneWidget);
     expect(app.reportClient.dashboardRequests, hasLength(1));
-
-    await tester.tap(find.text('通知'));
-    await tester.pumpAndSettle();
-    expect(find.text('暂无通知'), findsOneWidget);
   });
+
+  testWidgets(
+    'usage provider checklist defaults to Codex, remembers none and restores all',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 720);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final client = _ReportClient(
+        usage: _usageReport(
+          providers: [_provider, _providerOption('anthropic', 'Anthropic')],
+        ),
+      );
+      final app = _ReportApp(client, [_firstComputer]);
+
+      Future<void> showUsage(String key) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildRemoteTheme(),
+            home: Scaffold(
+              body: UsagePage(key: ValueKey(key), app: app, active: true),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      await showUsage('providers-first-use');
+      expect(find.text('OpenAI Codex'), findsOneWidget);
+      expect(find.text('Anthropic'), findsNothing);
+      expect(find.text('过去一年活动'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('选择显示的提供商'));
+      await tester.pumpAndSettle();
+      expect(find.text('全不选'), findsOneWidget);
+      await tester.tap(find.text('全不选'));
+      await tester.pump();
+      await tester.tap(find.text('完成'));
+      await tester.pumpAndSettle();
+      expect(find.text('未选择提供商配额。使用右侧筛选按钮重新选择。'), findsOneWidget);
+      expect(find.text('OpenAI Codex'), findsNothing);
+      expect(find.text('过去一年活动'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await showUsage('providers-restored-none');
+      expect(find.text('未选择提供商配额。使用右侧筛选按钮重新选择。'), findsOneWidget);
+      await tester.tap(find.byTooltip('选择显示的提供商'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('全选'));
+      await tester.pump();
+      await tester.tap(find.text('完成'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('OpenAI Codex'), findsOneWidget);
+      expect(find.text('Anthropic'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('usage first use selects every provider when Codex is absent', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final app = _ReportApp(
+      _ReportClient(
+        usage: _usageReport(
+          providers: [
+            _providerOption('anthropic', 'Anthropic'),
+            _providerOption('google', 'Google Gemini'),
+          ],
+        ),
+      ),
+      [_firstComputer],
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(body: UsagePage(app: app, active: true)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Anthropic'), findsOneWidget);
+    expect(find.text('Google Gemini'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'usage keeps selected provider IDs while temporarily unavailable',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 720);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final appWithProviders = _ReportApp(
+        _ReportClient(
+          usage: _usageReport(
+            providers: [_provider, _providerOption('anthropic', 'Anthropic')],
+          ),
+        ),
+        [_firstComputer],
+      );
+
+      Future<void> showUsage(String key, _ReportApp app) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildRemoteTheme(),
+            home: Scaffold(
+              body: UsagePage(key: ValueKey(key), app: app, active: true),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      await showUsage('provider-selection-edit', appWithProviders);
+      await tester.tap(find.byTooltip('选择显示的提供商'));
+      await tester.pumpAndSettle();
+      final codexOption = find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('OpenAI Codex'),
+      );
+      await tester.tap(codexOption);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('Anthropic'),
+        ),
+      );
+      await tester.tap(find.text('完成'));
+      await tester.pumpAndSettle();
+      expect(find.text('Anthropic'), findsOneWidget);
+      expect(find.text('OpenAI Codex'), findsNothing);
+
+      await tester.tap(find.byTooltip('刷新用量'));
+      await tester.pumpAndSettle();
+      expect(find.text('Anthropic'), findsOneWidget);
+      expect(find.text('OpenAI Codex'), findsNothing);
+
+      final appWithoutAnthropic = _ReportApp(
+        _ReportClient(usage: _usageReport(providers: [_provider])),
+        [_firstComputer],
+      );
+      await showUsage('provider-selection-unavailable', appWithoutAnthropic);
+      expect(find.text('未选择提供商配额。使用右侧筛选按钮重新选择。'), findsOneWidget);
+
+      await showUsage('provider-selection-returned', appWithProviders);
+      expect(find.text('Anthropic'), findsOneWidget);
+      expect(find.text('OpenAI Codex'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets(
     'usage shows quota resets, separate anonymous accounts and activity',

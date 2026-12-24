@@ -15,6 +15,25 @@ class _ActivationCancelled implements Exception {
   const _ActivationCancelled();
 }
 
+RemoteNotification? notificationFromDeepLink(Uri uri) {
+  if (uri.scheme != 'ompremote' ||
+      uri.host != 'session' ||
+      uri.pathSegments.length != 1) {
+    return null;
+  }
+  final instanceId = uri.pathSegments.single;
+  final sessionId = uri.queryParameters['sessionId'];
+  if (instanceId.isEmpty || sessionId == null || sessionId.isEmpty) {
+    return null;
+  }
+  return RemoteNotification(
+    kind: 'complete',
+    instanceId: instanceId,
+    sessionId: sessionId,
+    at: DateTime.now().millisecondsSinceEpoch,
+  );
+}
+
 class PairedDevice {
   const PairedDevice({
     required this.deviceId,
@@ -93,26 +112,34 @@ class PairedComputer {
 }
 
 class RemoteAppState extends ChangeNotifier {
-  RemoteAppState() : this._(null);
+  RemoteAppState() : this._(null, startResidentService: true);
 
   @visibleForTesting
-  RemoteAppState.testing({required HttpClient httpClient}) : this._(httpClient);
+  RemoteAppState.testing({
+    required HttpClient httpClient,
+    bool startResidentService = false,
+    ForegroundNotificationService? foregroundService,
+  }) : this._(
+         httpClient,
+         startResidentService: startResidentService,
+         foregroundService: foregroundService,
+       );
 
-  RemoteAppState._(this._httpClient) : _storage = const FlutterSecureStorage() {
+  RemoteAppState._(
+    this._httpClient, {
+    required this._startResidentService,
+    ForegroundNotificationService? foregroundService,
+  }) : _storage = const FlutterSecureStorage() {
     notifications = NotificationCenter(
       storage: _storage,
       onOpen: openNotification,
-      onReceived: _recordNotification,
-      onEndpoint: _savePushEndpoint,
     );
-    foreground = ForegroundNotificationService();
+    foreground = foregroundService ?? ForegroundNotificationService();
     notifications.addListener(notifyListeners);
     foreground.addListener(notifyListeners);
-    foreground.events.listen((event) {
-      _recordNotification(event);
-      if (notifications.shouldShow(event)) {
-        unawaited(notifications.show(event));
-      }
+    foreground.stateEvents.listen((event) {
+      _applyNotificationState(event);
+      notifyListeners();
     });
   }
 
@@ -122,9 +149,12 @@ class RemoteAppState extends ChangeNotifier {
   static const String _identityKey = 'remote.identity';
   static const String _deviceKey = 'remote.device';
   static const String _deviceLabelKey = 'remote.device_label';
+  static const String _residentNotificationsKey =
+      'notifications.resident_enabled';
 
   final FlutterSecureStorage _storage;
   final HttpClient? _httpClient;
+  final bool _startResidentService;
   late final NotificationCenter notifications;
   late final ForegroundNotificationService foreground;
   final StreamController<RemoteNotification> _openEvents =
@@ -151,6 +181,7 @@ class RemoteAppState extends ChangeNotifier {
   bool connecting = false;
   bool authenticated = false;
   bool initialized = false;
+  bool residentNotificationsEnabled = true;
   int _identityNameRevision = 0;
   Future<void> _displayNameWrite = Future<void>.value();
   final Map<String, RemoteInstance> _instances = {};
@@ -159,7 +190,6 @@ class RemoteAppState extends ChangeNotifier {
   bool devicesLoading = false;
   Object? devicesError;
   final Map<String, Map<String, String>> _pendingControlRequests = {};
-  final List<RemoteNotification> _notifications = [];
   List<RemoteInstance> get instances => List.unmodifiable(
     _instances.values.toList()..sort((a, b) {
       final owner = a.ownerName.compareTo(b.ownerName);
@@ -171,8 +201,6 @@ class RemoteAppState extends ChangeNotifier {
     }),
   );
   List<PairedDevice> get devices => List.unmodifiable(_devices);
-  List<RemoteNotification> get recentNotifications =>
-      List.unmodifiable(_notifications);
   Stream<RemoteNotification> get openEvents => _openEvents.stream;
   Stream<RemoteClient?> get connectionEvents => _connectionEvents.stream;
   RemoteClient? get client => _client;
@@ -202,6 +230,10 @@ class RemoteAppState extends ChangeNotifier {
     identityId = await _storage.read(key: _identityKey) ?? '';
     deviceId = await _storage.read(key: _deviceKey) ?? '';
     deviceLabel = await _storage.read(key: _deviceLabelKey) ?? '';
+    residentNotificationsEnabled =
+        await _storage.read(key: _residentNotificationsKey) != 'false';
+    await _storage.delete(key: 'push.endpoint');
+    await _storage.delete(key: 'notifications.push_enabled');
     await notifications.initialize();
     foreground.initialize();
     await foreground.restoreRunningState();
@@ -317,10 +349,9 @@ class RemoteAppState extends ChangeNotifier {
       await _storage.write(key: _deviceKey, value: deviceId);
       await _storage.write(key: _deviceLabelKey, value: deviceLabel);
       info = '已安全连接';
-      final pendingPush = await _storage.read(key: 'push.endpoint');
-      unawaited(
-        _syncSavedPushEndpoint(notifications.pushEnabled ? pendingPush : null),
-      );
+      if (residentNotificationsEnabled) {
+        await _startResidentNotifications(requestPermission: activate);
+      }
       unawaited(refreshInstances());
       if (_pendingOpen case final event?) {
         openNotification(event);
@@ -331,8 +362,12 @@ class RemoteAppState extends ChangeNotifier {
       info = null;
     } catch (exception) {
       error = _friendlyError(exception);
+      if (_startResidentService &&
+          (activate || _isPermanentAuthenticationFailure(exception))) {
+        await foreground.stop();
+      }
       final keepSession =
-          preserveSession && exception is! RemoteProtocolException;
+          preserveSession && !_isPermanentAuthenticationFailure(exception);
       await _disconnect(clearCredential: activate || !keepSession);
       if (keepSession) {
         authenticated = true;
@@ -470,10 +505,12 @@ class RemoteAppState extends ChangeNotifier {
       error = null;
       info = '连接已恢复';
       _connectionEvents.add(nextClient);
-      final pendingPush = await _storage.read(key: 'push.endpoint');
-      unawaited(
-        _syncSavedPushEndpoint(notifications.pushEnabled ? pendingPush : null),
-      );
+      if (_pendingOpen case final event?) {
+        openNotification(event);
+      }
+      if (residentNotificationsEnabled && !foreground.enabled) {
+        await _startResidentNotifications();
+      }
       unawaited(refreshInstances());
     } catch (exception) {
       if (identical(_client, nextClient)) {
@@ -482,9 +519,10 @@ class RemoteAppState extends ChangeNotifier {
       }
       await nextClient?.close();
       error = _friendlyError(exception);
-      if (exception is RemoteProtocolException) {
+      if (_isPermanentAuthenticationFailure(exception)) {
+        if (_startResidentService) await foreground.stop();
         await _disconnect(clearCredential: true);
-      } else {
+      } else if (_isTransientConnectionError(exception)) {
         _scheduleReconnect();
       }
     } finally {
@@ -508,6 +546,12 @@ class RemoteAppState extends ChangeNotifier {
   Future<void> resumeConnection() async {
     if (authenticated && credential != null && _client == null) {
       await _reconnect();
+    }
+    if (authenticated &&
+        residentNotificationsEnabled &&
+        _startResidentService) {
+      await foreground.restoreRunningState();
+      if (!foreground.enabled) unawaited(_startResidentNotifications());
     }
   }
 
@@ -624,59 +668,56 @@ class RemoteAppState extends ChangeNotifier {
     return _displayNameWrite;
   }
 
-  Future<PushEndpointSync> _savePushEndpoint(String? endpoint) async {
-    final current = _client;
-    if (authenticated && current != null && current.isOpen) {
-      try {
-        if (endpoint == null) {
-          await _storage.delete(key: 'push.endpoint');
-        } else {
-          await _storage.write(key: 'push.endpoint', value: endpoint);
-        }
-        await current.setPushEndpoint(endpoint);
-        return PushEndpointSync.registered;
-      } catch (_) {
-        return PushEndpointSync.rejected;
-      }
-    }
-    try {
-      if (endpoint == null) {
-        await _storage.delete(key: 'push.endpoint');
-      } else {
-        await _storage.write(key: 'push.endpoint', value: endpoint);
-      }
-    } catch (_) {
-      return PushEndpointSync.rejected;
-    }
-    notifyListeners();
-    return PushEndpointSync.savedForReconnect;
-  }
-
-  Future<void> _syncSavedPushEndpoint(String? endpoint) async {
-    final result = await _savePushEndpoint(endpoint);
-    notifications.reportEndpointSync(endpoint, result);
-  }
-
   Future<void> setNotificationsEnabled(bool value) async {
     await notifications.setEnabled(value);
+    foreground.updateNotificationPreferences(
+      notificationsEnabled: notifications.enabled,
+      categories: notifications.categories,
+    );
     notifyListeners();
   }
 
-  Future<bool> startForegroundNotifications() async {
+  Future<void> setNotificationCategory(String kind, bool value) async {
+    await notifications.setCategory(kind, value);
+    foreground.updateNotificationPreferences(
+      notificationsEnabled: notifications.enabled,
+      categories: notifications.categories,
+    );
+  }
+
+  Future<void> setResidentNotificationsEnabled(bool value) async {
+    residentNotificationsEnabled = value;
+    await _storage.write(
+      key: _residentNotificationsKey,
+      value: value.toString(),
+    );
+    if (value) {
+      if (authenticated) {
+        await _startResidentNotifications(requestPermission: true);
+      }
+    } else {
+      if (_startResidentService) {
+        await foreground.stop();
+      }
+    }
+    notifyListeners();
+  }
+
+  Future<bool> _startResidentNotifications({bool requestPermission = false}) {
+    if (!_startResidentService) return Future.value(false);
     if (!authenticated || credential == null || server.isEmpty) {
       error = '请先连接服务器';
       notifyListeners();
-      return false;
+      return Future.value(false);
     }
-    final started = await foreground.start(
+    return foreground.start(
       endpoint: server,
       credential: credential!,
+      notificationsEnabled: notifications.enabled,
+      categories: notifications.categories,
+      requestPermission: requestPermission,
     );
-    if (started) await setNotificationsEnabled(true);
-    return started;
   }
-
-  Future<void> stopForegroundNotifications() => foreground.stop();
 
   void openNotification(RemoteNotification event) {
     _pendingOpen = event;
@@ -684,6 +725,10 @@ class RemoteAppState extends ChangeNotifier {
       return;
     }
     _openEvents.add(event);
+  }
+
+  void deferNotificationOpen(RemoteNotification event) {
+    _pendingOpen = event;
   }
 
   RemoteNotification? takePendingOpen() {
@@ -696,7 +741,7 @@ class RemoteAppState extends ChangeNotifier {
     if (identical(_pendingOpen, event)) _pendingOpen = null;
   }
 
-  void _recordNotification(RemoteNotification event) {
+  void _applyNotificationState(RemoteNotification event) {
     if (event.kind == 'control_decision' && event.requestId != null) {
       final sessions = _pendingControlRequests[event.instanceId];
       sessions?.removeWhere((_, requestId) => requestId == event.requestId);
@@ -704,16 +749,6 @@ class RemoteAppState extends ChangeNotifier {
         _pendingControlRequests.remove(event.instanceId);
       }
     }
-    _notifications.removeWhere(
-      (item) =>
-          item.kind == event.kind &&
-          item.instanceId == event.instanceId &&
-          item.sessionId == event.sessionId &&
-          item.at == event.at,
-    );
-    _notifications.insert(0, event);
-    if (_notifications.length > 50) _notifications.removeLast();
-    notifyListeners();
   }
 
   void _onFrame(JsonMap frame) {
@@ -741,9 +776,10 @@ class RemoteAppState extends ChangeNotifier {
         final instanceId = frame['instanceId'];
         if (instanceId is String) _instances.remove(instanceId);
       case 'notification':
+        // The relay delivers each device event to only one of its WSS sockets.
         final notification = RemoteNotification.tryParse(jsonEncode(frame));
         if (notification != null) {
-          _recordNotification(notification);
+          _applyNotificationState(notification);
           if (notifications.shouldShow(notification)) {
             unawaited(notifications.show(notification));
           }
@@ -771,22 +807,8 @@ class RemoteAppState extends ChangeNotifier {
   }
 
   void _handleUri(Uri uri) {
-    if (uri.scheme != 'ompremote' ||
-        uri.host != 'session' ||
-        uri.pathSegments.length != 1) {
-      return;
-    }
-    final instanceId = uri.pathSegments.single;
-    final sessionId = uri.queryParameters['sessionId'];
-    if (instanceId.isEmpty || sessionId == null || sessionId.isEmpty) return;
-    openNotification(
-      RemoteNotification(
-        kind: 'complete',
-        instanceId: instanceId,
-        sessionId: sessionId,
-        at: DateTime.now().millisecondsSinceEpoch,
-      ),
-    );
+    final notification = notificationFromDeepLink(uri);
+    if (notification != null) openNotification(notification);
   }
 
   RemoteClient _requireClient() {
@@ -799,14 +821,7 @@ class RemoteAppState extends ChangeNotifier {
 
   Future<void> signOut() async {
     _reconnectTimer?.cancel();
-    if (foreground.enabled) await foreground.stop();
-    if (notifications.pushEnabled) {
-      try {
-        await notifications.disable();
-      } catch (_) {
-        // Always remove local credentials even if the distributor is down.
-      }
-    }
+    await foreground.stop();
     await _disconnect(clearCredential: true);
     credential = null;
     authenticated = false;
@@ -860,8 +875,19 @@ class RemoteAppState extends ChangeNotifier {
     return '连接失败：$exception';
   }
 
+  static bool _isPermanentAuthenticationFailure(Object exception) =>
+      exception is RemoteProtocolException &&
+      const {
+        'invalid_credential',
+        'device_revoked',
+        'identity_changed',
+      }.contains(exception.code);
+
   static bool _isTransientConnectionError(Object exception) =>
-      exception is SocketException || exception is TimeoutException;
+      exception is SocketException ||
+      exception is TimeoutException ||
+      (exception is RemoteProtocolException &&
+          const {'disconnected', 'server_busy'}.contains(exception.code));
 
   @override
   void dispose() {

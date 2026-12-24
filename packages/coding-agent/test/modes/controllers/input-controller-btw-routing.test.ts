@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BtwSpanMessage } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { createInputContext, submitDraft } from "../../helpers/tcodingagen16";
+import { createInputContext, pngImage, submitDraft } from "../../helpers/tcodingagen16";
 
 /** An editor wired for Enter while main streams, with `steeringTarget` set and the /btw side taking `takes`. */
 function streaming(target: "steer" | "aside", takes = true) {
@@ -29,6 +29,23 @@ describe("Enter while main works", () => {
 			draft: { text: "also add new arrivals" },
 		});
 		expect(t.session.prompt).not.toHaveBeenCalled();
+	});
+
+	it("with aside, preserves images for text and image-only Enter submissions", async () => {
+		for (const text of ["What is in this image?", ""]) {
+			const t = streaming("aside");
+			const image = pngImage();
+			t.editor.setText(text);
+			t.editor.attachImage(image);
+			await t.editor.onSubmit?.(text, t.editor.richText());
+
+			expect(t.askBtwWhileWorking).toHaveBeenCalledTimes(1);
+			const message = t.askBtwWhileWorking.mock.calls[0]![0];
+			expect(message.question).toContain('<IMG id="1"/>');
+			if (text) expect(message.question).toContain(text);
+			expect(message.images).toEqual([image]);
+			expect(t.session.prompt).not.toHaveBeenCalled();
+		}
 	});
 
 	it("steers as before with steer, for slash input, and when no side turn took the message", async () => {

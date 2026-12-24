@@ -2,11 +2,53 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_secure_storage/test/test_flutter_secure_storage_platform.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_secure_storage_platform_interface/flutter_secure_storage_platform_interface.dart';
 import 'package:omp_remote/remote/app_state.dart';
+import 'package:omp_remote/remote/foreground_notifications.dart';
 import 'package:omp_remote/remote/remote_client.dart';
+
+class _ForegroundService extends ForegroundNotificationService {
+  final starts = <(String, String)>[];
+
+  @override
+  void initialize() {}
+
+  @override
+  Future<void> restoreRunningState() async {}
+
+  @override
+  Future<bool> start({
+    required String endpoint,
+    required String credential,
+    required bool notificationsEnabled,
+    required Map<String, bool> categories,
+    bool requestPermission = false,
+  }) async {
+    starts.add((endpoint, credential));
+    enabled = true;
+    connected = false;
+    status = '正在连接服务器…';
+    notifyListeners();
+    return true;
+  }
+
+  @override
+  Future<void> stop() async {
+    enabled = false;
+    connected = false;
+    status = '后台常驻接收已关闭';
+    notifyListeners();
+  }
+
+  @override
+  void updateNotificationPreferences({
+    required bool notificationsEnabled,
+    required Map<String, bool> categories,
+  }) {}
+}
 
 void main() {
   test('AppState closes a timed-out socket before user retry', () async {
@@ -37,6 +79,7 @@ void main() {
     var identityHasName = false;
     var rejectNextRename = true;
     var canonicalIdentityName = 'Test owner';
+    String? nextAuthError;
     var instanceSnapshot = <Map<String, Object?>>[];
     final subscription = server.listen((request) async {
       final socket = await WebSocketTransformer.upgrade(request);
@@ -47,21 +90,33 @@ void main() {
         final id = frame['id'];
         switch (frame['type']) {
           case 'auth':
-            socket.add(
-              jsonEncode({
-                'v': 1,
-                'type': 'authenticated',
-                'id': id,
-                'connectionId': 'connection-a',
-                'identityId': 'identity-a',
-                'name': canonicalIdentityName,
-                'deviceId': 'phone-a',
-                'kind': 'phone',
-                'label': 'loopback test phone',
-              }),
-            );
-          case 'push_set':
-            socket.add(jsonEncode({'v': 1, 'type': 'ok', 'id': id}));
+            final authError = nextAuthError;
+            nextAuthError = null;
+            if (authError != null) {
+              socket.add(
+                jsonEncode({
+                  'v': 1,
+                  'type': 'error',
+                  'id': id,
+                  'code': authError,
+                  'message': authError,
+                }),
+              );
+            } else {
+              socket.add(
+                jsonEncode({
+                  'v': 1,
+                  'type': 'authenticated',
+                  'id': id,
+                  'connectionId': 'connection-a',
+                  'identityId': 'identity-a',
+                  'name': canonicalIdentityName,
+                  'deviceId': 'phone-a',
+                  'kind': 'phone',
+                  'label': 'loopback test phone',
+                }),
+              );
+            }
           case 'instances_get':
             socket.add(
               jsonEncode({
@@ -179,7 +234,12 @@ void main() {
     });
 
     final httpClient = HttpClient(context: clientContext);
-    final app = RemoteAppState.testing(httpClient: httpClient);
+    final foreground = _ForegroundService();
+    final app = RemoteAppState.testing(
+      httpClient: httpClient,
+      startResidentService: true,
+      foregroundService: foreground,
+    );
     try {
       app
         ..server = 'wss://127.0.0.1:${server.port}/v1'
@@ -190,6 +250,21 @@ void main() {
       await app.connectSaved();
       expect(app.authenticated, isTrue, reason: app.error);
       expect(app.client?.isOpen, isTrue);
+      expect(foreground.starts, [
+        ('wss://127.0.0.1:${server.port}/v1', 'synthetic-test-credential'),
+      ]);
+      nextAuthError = 'disconnected';
+      final coldRetry = app.connectionEvents.firstWhere(
+        (client) => client?.isOpen == true,
+      );
+      await app.connectSaved();
+      expect(app.authenticated, isTrue);
+      expect(app.credential, 'synthetic-test-credential');
+      expect(
+        await const FlutterSecureStorage().read(key: 'remote.credential'),
+        'synthetic-test-credential',
+      );
+      await coldRetry.timeout(const Duration(seconds: 5));
 
       final firstSocket = app.client!;
       final reconnected = app.connectionEvents.firstWhere(
@@ -297,7 +372,18 @@ void main() {
       await app.pauseConnection();
       expect(app.instances.map((item) => item.instanceId), ['instance-b']);
       canonicalIdentityName = 'Changed while disconnected';
+      nextAuthError = 'server_busy';
+      final warmRetry = app.connectionEvents.firstWhere(
+        (client) => client?.isOpen == true,
+      );
       await app.resumeConnection();
+      expect(app.authenticated, isTrue);
+      expect(app.credential, 'synthetic-test-credential');
+      expect(
+        await const FlutterSecureStorage().read(key: 'remote.credential'),
+        'synthetic-test-credential',
+      );
+      await warmRetry.timeout(const Duration(seconds: 5));
       await app.refreshInstances();
       expect(app.instances.map((item) => item.instanceId), ['instance-b']);
       expect(app.displayName, 'Changed while disconnected');
@@ -378,6 +464,30 @@ void main() {
       expect(app.client?.isOpen, isTrue);
       expect(requests.last['type'], 'identity_rename');
       expect(requests.last['name'], 'cryptocho');
+
+      await app.pauseConnection();
+      nextAuthError = 'invalid_credential';
+      await app.resumeConnection();
+      expect(app.authenticated, isFalse);
+      expect(app.credential, isNull);
+      expect(
+        await const FlutterSecureStorage().read(key: 'remote.credential'),
+        isNull,
+      );
+
+      app
+        ..credential = 'synthetic-test-credential'
+        ..identityId = 'identity-a'
+        ..deviceId = 'phone-a'
+        ..authenticated = true;
+      nextAuthError = 'invalid_credential';
+      await app.connectSaved();
+      expect(app.authenticated, isFalse);
+      expect(app.credential, isNull);
+      expect(
+        await const FlutterSecureStorage().read(key: 'remote.credential'),
+        isNull,
+      );
     } finally {
       await app.pauseConnection();
       app.dispose();

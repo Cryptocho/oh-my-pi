@@ -70,8 +70,6 @@ void main() {
                   'instances': [],
                 }),
               );
-            case 'push_set':
-              socket.add(jsonEncode({'v': 1, 'type': 'ok', 'id': frame['id']}));
             case 'send':
               final payload = asJsonMap(frame['payload']);
               if (payload['type'] == 'report') {
@@ -302,13 +300,6 @@ void main() {
       final pairing = await client.confirmPairing('one-time-pair-code');
       expect(pairing['type'], 'paired');
       expect(asJsonMap(pairing['computer'])['computerId'], 'computer-a');
-
-      final pushedEndpoint = 'https://ntfy.example/upabcdefghijkl';
-      final endpointSet = incoming.stream.firstWhere(
-        (frame) => frame['type'] == 'push_set',
-      );
-      await client.setPushEndpoint(pushedEndpoint);
-      expect((await endpointSet)['endpoint'], pushedEndpoint);
     },
   );
 

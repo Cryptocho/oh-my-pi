@@ -14,6 +14,7 @@ import 'package:markdown/markdown.dart' as md;
 import '../remote/app_state.dart';
 import '../remote/image_transfers.dart';
 import '../remote/models.dart';
+import '../remote/remote_client.dart';
 import '../remote/session_controller.dart';
 import 'ask_card.dart';
 import 'remote_status.dart';
@@ -244,7 +245,24 @@ class _SessionPageState extends State<SessionPage> {
     final rawText = _composer.text;
     final text = _composer.text.trim();
     if (text.isEmpty && _images.isEmpty) return;
+    final images = List<_ImageAttachment>.of(_images);
     final quickBtwQuestion = _quickBtwQuestion(rawText);
+    final asideQuestion =
+        quickBtwQuestion == null &&
+            kind == 'steer' &&
+            _session.status?.state == InstanceState.working &&
+            _session.status?.steeringTarget == 'aside' &&
+            !text.startsWith('/') &&
+            (text.isNotEmpty || images.isNotEmpty)
+        ? text.isNotEmpty
+              ? text
+              : _imageOnlyBtwQuestion(images.length)
+        : null;
+    final btwQuestion = quickBtwQuestion ?? asideQuestion;
+    if (btwQuestion != null) {
+      await _openQuickBtw(btwQuestion, images);
+      return;
+    }
     final client = widget.app.client;
     if (client == null || !client.isOpen) {
       _message('连接已断开，消息没有发送');
@@ -256,57 +274,25 @@ class _SessionPageState extends State<SessionPage> {
     final transferIds = <String>[];
     setState(() => _sending = true);
     try {
-      for (var index = 0; index < _images.length; index++) {
-        final image = _images[index];
-        final uploaded = await transferClient.upload(
-          instanceId: instanceId,
-          sessionId: targetSession,
-          mime: image.mime,
-          name: '手机图片 ${index + 1}',
-          size: image.size,
-          readChunk: (offset, length) async {
-            final bytes = BytesBuilder(copy: false);
-            await for (final chunk in image.file.openRead(
-              offset,
-              offset + length,
-            )) {
-              bytes.add(chunk);
-            }
-            return bytes.takeBytes();
-          },
-          isCurrent: () =>
-              mounted &&
-              identical(widget.app.client, client) &&
-              _session.sessionId == targetSession &&
-              !_session.stale &&
-              _session.canControl,
-          onProgress: (complete, total) {
-            if (!mounted) return;
-            setState(
-              () => _transferProgress =
-                  '上传图片 ${index + 1}/${_images.length} · ${_formatBytes(complete)} / ${_formatBytes(total)}',
-            );
-          },
-        );
-        transferIds.add(uploaded.transferId);
-      }
+      transferIds.addAll(
+        await _uploadImages(
+          images: images,
+          client: client,
+          targetSession: targetSession,
+        ),
+      );
       if (!mounted || _sessionId != targetSession) {
         throw StateError('会话已切换，消息没有发送');
       }
       if (_transferProgress != null) setState(() => _transferProgress = null);
-      if (quickBtwQuestion != null) {
-        await _session.askBtw(quickBtwQuestion, imageTransferIds: transferIds);
-        if (mounted) _message('顺便问已创建独立话题；不占用主会话回复。');
-      } else {
-        await _session.sendAction({
-          'kind': kind,
-          'text': text,
-          if (transferIds.isNotEmpty)
-            'images': transferIds
-                .map((transferId) => {'transferId': transferId})
-                .toList(),
-        }, imageTransferIds: transferIds);
-      }
+      await _session.sendAction({
+        'kind': kind,
+        'text': text,
+        if (transferIds.isNotEmpty)
+          'images': transferIds
+              .map((transferId) => {'transferId': transferId})
+              .toList(),
+      }, imageTransferIds: transferIds);
       if (!mounted || _sessionId != targetSession) return;
       _composer.clear();
       setState(() {
@@ -325,6 +311,131 @@ class _SessionPageState extends State<SessionPage> {
       }
       if (mounted) setState(() => _transferProgress = null);
       _message('$error');
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  Future<List<String>> _uploadImages({
+    required List<_ImageAttachment> images,
+    required RemoteClient client,
+    required String targetSession,
+  }) async {
+    final transferClient = ImageTransferClient(client);
+    final instanceId = widget.instance.instanceId;
+    final transferIds = <String>[];
+    for (var index = 0; index < images.length; index++) {
+      final image = images[index];
+      final uploaded = await transferClient.upload(
+        instanceId: instanceId,
+        sessionId: targetSession,
+        mime: image.mime,
+        name: '手机图片 ${index + 1}',
+        size: image.size,
+        readChunk: (offset, length) async {
+          final bytes = BytesBuilder(copy: false);
+          await for (final chunk in image.file.openRead(
+            offset,
+            offset + length,
+          )) {
+            bytes.add(chunk);
+          }
+          return bytes.takeBytes();
+        },
+        isCurrent: () =>
+            mounted &&
+            identical(widget.app.client, client) &&
+            _session.sessionId == targetSession &&
+            !_session.stale &&
+            _session.canControl,
+        onProgress: (complete, total) {
+          if (!mounted) return;
+          setState(
+            () => _transferProgress =
+                '上传图片 ${index + 1}/${images.length} · ${_formatBytes(complete)} / ${_formatBytes(total)}',
+          );
+        },
+      );
+      transferIds.add(uploaded.transferId);
+    }
+    return transferIds;
+  }
+
+  Future<void> _openQuickBtw(
+    String question,
+    List<_ImageAttachment> images,
+  ) async {
+    final targetSession = _session.sessionId;
+    setState(() => _sending = true);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Mocha.base,
+      builder: (_) => _BtwSheet(
+        session: _session,
+        initialQuestion: question,
+        onSubmitInitial: () => _submitQuickBtw(
+          question: question,
+          images: images,
+          targetSession: targetSession,
+        ),
+      ),
+    );
+  }
+
+  Future<String> _submitQuickBtw({
+    required String question,
+    required List<_ImageAttachment> images,
+    required String targetSession,
+  }) async {
+    if (!mounted || _sessionId != targetSession) {
+      throw StateError('会话已切换，问题和图片草稿已保留。');
+    }
+    if (!_sending) setState(() => _sending = true);
+    final client = widget.app.client;
+    if (client == null || !client.isOpen) {
+      if (mounted) setState(() => _sending = false);
+      throw StateError('连接已断开，问题和图片草稿已保留。');
+    }
+    final transferClient = ImageTransferClient(client);
+    final transferIds = <String>[];
+    try {
+      transferIds.addAll(
+        await _uploadImages(
+          images: images,
+          client: client,
+          targetSession: targetSession,
+        ),
+      );
+      if (!mounted || _sessionId != targetSession) {
+        throw StateError('会话已切换，问题和图片草稿已保留。');
+      }
+      if (_transferProgress != null) setState(() => _transferProgress = null);
+      final operationId = await _session.askBtw(
+        question,
+        imageTransferIds: transferIds,
+      );
+      if (mounted && _sessionId == targetSession) {
+        _composer.clear();
+        setState(() {
+          _images.clear();
+          _transferProgress = null;
+        });
+        _scrollToLatest();
+        _message('顺便问已创建独立话题；不占用主会话回复。');
+      }
+      return operationId;
+    } catch (error) {
+      for (final transferId in transferIds) {
+        await transferClient.cancel(
+          instanceId: widget.instance.instanceId,
+          sessionId: targetSession,
+          transferId: transferId,
+          quiet: true,
+        );
+      }
+      if (mounted) setState(() => _transferProgress = null);
+      rethrow;
     } finally {
       if (mounted) setState(() => _sending = false);
     }
@@ -1059,8 +1170,6 @@ class _SessionPageState extends State<SessionPage> {
                 onRemoveImage: (index) =>
                     setState(() => _images.removeAt(index)),
                 onSend: () => _send(isWorking ? 'steer' : 'send'),
-                onQueue: () => _send('queue'),
-                working: isWorking,
               ),
           ],
         ),
@@ -2762,9 +2871,15 @@ class _RewindTreeSheetState extends State<_RewindTreeSheet> {
 }
 
 class _BtwSheet extends StatefulWidget {
-  const _BtwSheet({required this.session});
+  const _BtwSheet({
+    required this.session,
+    this.initialQuestion,
+    this.onSubmitInitial,
+  });
 
   final SessionController session;
+  final String? initialQuestion;
+  final Future<String> Function()? onSubmitInitial;
 
   @override
   State<_BtwSheet> createState() => _BtwSheetState();
@@ -2773,7 +2888,20 @@ class _BtwSheet extends StatefulWidget {
 class _BtwSheetState extends State<_BtwSheet> {
   final TextEditingController _question = TextEditingController();
   String? _followUpTopicId;
+  String? _initialOperationId;
+  String? _initialError;
+  bool _initialInFlight = false;
   bool _sending = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.initialQuestion != null) {
+      _initialInFlight = true;
+      _sending = true;
+      unawaited(_completeInitialSubmit());
+    }
+  }
 
   @override
   void dispose() {
@@ -2785,6 +2913,41 @@ class _BtwSheetState extends State<_BtwSheet> {
     final title = topic.title?.trim();
     if (title != null && title.isNotEmpty) return title;
     return topic.turns.firstOrNull?.question ?? '顺便问话题';
+  }
+
+  Future<void> _completeInitialSubmit() async {
+    try {
+      final operationId = await widget.onSubmitInitial!();
+      final operation = widget.session.operations
+          .where((item) => item.operationId == operationId)
+          .firstOrNull;
+      final topicId = operation?.result?['topicId'];
+      if (topicId is! String || topicId.isEmpty) {
+        throw StateError('顺便问已提交，但没有找到对应话题。');
+      }
+      if (!mounted) return;
+      setState(() {
+        _initialOperationId = operationId;
+        _followUpTopicId = topicId;
+        _initialError = null;
+      });
+    } catch (error) {
+      if (mounted) setState(() => _initialError = '$error');
+    } finally {
+      _initialInFlight = false;
+      _sending = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  void _retryInitial() {
+    if (_initialInFlight || widget.onSubmitInitial == null) return;
+    setState(() {
+      _initialInFlight = true;
+      _sending = true;
+      _initialError = null;
+    });
+    unawaited(_completeInitialSubmit());
   }
 
   String _topicStatus(String status) => switch (status) {
@@ -2873,6 +3036,48 @@ class _BtwSheetState extends State<_BtwSheet> {
                     child: Text(
                       latestOperation?.message ?? '顺便问操作失败。',
                       style: const TextStyle(color: Mocha.red, fontSize: 12),
+                    ),
+                  ),
+                if (widget.initialQuestion != null &&
+                    _initialOperationId == null)
+                  Card(
+                    color: Mocha.surface,
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '问：${widget.initialQuestion}',
+                            style: const TextStyle(
+                              color: Mocha.blue,
+                              fontSize: 13,
+                            ),
+                          ),
+                          const SizedBox(height: 5),
+                          Text(
+                            _initialError ??
+                                (_initialInFlight ? '正在创建独立话题…' : '等待发送'),
+                            style: TextStyle(
+                              color: _initialError == null
+                                  ? Mocha.muted
+                                  : Mocha.red,
+                              fontSize: 12,
+                            ),
+                          ),
+                          if (_initialError != null)
+                            Align(
+                              alignment: Alignment.centerRight,
+                              child: TextButton.icon(
+                                onPressed: canAct && !_initialInFlight
+                                    ? _retryInitial
+                                    : null,
+                                icon: const Icon(Icons.refresh_rounded),
+                                label: const Text('重试'),
+                              ),
+                            ),
+                        ],
+                      ),
                     ),
                   ),
                 Expanded(
@@ -2991,6 +3196,7 @@ class _BtwSheetState extends State<_BtwSheet> {
                   children: [
                     Expanded(
                       child: TextField(
+                        key: const ValueKey('btw-question'),
                         controller: _question,
                         minLines: 1,
                         maxLines: 3,
@@ -3040,8 +3246,6 @@ class _Composer extends StatelessWidget {
     required this.onAddImage,
     required this.onRemoveImage,
     required this.onSend,
-    required this.onQueue,
-    required this.working,
   });
 
   final TextEditingController controller;
@@ -3051,8 +3255,6 @@ class _Composer extends StatelessWidget {
   final VoidCallback onAddImage;
   final ValueChanged<int> onRemoveImage;
   final VoidCallback onSend;
-  final VoidCallback onQueue;
-  final bool working;
 
   @override
   Widget build(BuildContext context) => Container(
@@ -3131,12 +3333,16 @@ class _Composer extends StatelessWidget {
                         ),
                         Expanded(
                           child: TextField(
+                            key: const ValueKey('session-composer'),
                             controller: controller,
                             readOnly: busy,
                             minLines: 1,
                             maxLines: keyboardOpen ? 3 : 5,
                             keyboardType: TextInputType.multiline,
-                            textInputAction: TextInputAction.newline,
+                            textInputAction: TextInputAction.send,
+                            onSubmitted: (_) {
+                              if (ready) onSend();
+                            },
                             textCapitalization: TextCapitalization.sentences,
                             style: const TextStyle(
                               color: Mocha.text,
@@ -3156,25 +3362,18 @@ class _Composer extends StatelessWidget {
                             ),
                           ),
                         ),
-                        IconButton(
-                          tooltip: '排队发送',
-                          onPressed: ready ? onQueue : null,
-                          icon: const Icon(Icons.playlist_add_rounded),
-                        ),
                       ],
                     ),
                   ),
                 ),
                 const SizedBox(width: 8),
                 Tooltip(
-                  message: working ? '插话' : '发送',
+                  message: '发送',
                   child: FilledButton(
                     onPressed: ready ? onSend : null,
                     style: FilledButton.styleFrom(
                       minimumSize: const Size(48, 48),
-                      padding: EdgeInsets.symmetric(
-                        horizontal: working ? 13 : 0,
-                      ),
+                      padding: EdgeInsets.zero,
                       disabledBackgroundColor: Mocha.overlay,
                       disabledForegroundColor: Mocha.muted,
                     ),
@@ -3183,8 +3382,6 @@ class _Composer extends StatelessWidget {
                             dimension: 20,
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
-                        : working
-                        ? const Text('插话')
                         : const Icon(Icons.send_rounded, size: 22),
                   ),
                 ),
@@ -3236,6 +3433,9 @@ String? _quickBtwQuestion(String input) {
   final question = trimmed.substring(1).trim();
   return question.isEmpty ? null : question;
 }
+
+String _imageOnlyBtwQuestion(int imageCount) =>
+    List.generate(imageCount, (index) => '<IMG id="${index + 1}"/>').join();
 
 String _formatBytes(int count) {
   if (count < 1024) return '$count B';

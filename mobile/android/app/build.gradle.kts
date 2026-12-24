@@ -17,12 +17,6 @@ if (releaseTasksRequested &&
     )
 }
 
-configurations.configureEach {
-    // flutter_secure_storage already supplies Tink's Android artifact; the
-    // UnifiedPush connector also requests the overlapping pure-Java artifact.
-    exclude(group = "com.google.crypto.tink", module = "tink")
-}
-
 android {
     namespace = "dev.ohmypi.omp_remote"
     compileSdk = 37

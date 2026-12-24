@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Settings } from "../src/config/settings";
 import { SecretObfuscator } from "../src/secrets/obfuscator";
 import { RemoteDesktopController } from "../src/remote/desktop-controller";
 import { createRemoteDesktopHost } from "../src/remote/session-host";
+import { cfgSteeringTarget } from "../src/modes/settings";
 import type {
 	RemoteActionAuthorization,
 	RemoteActor,
@@ -1175,9 +1177,90 @@ describe("remote live session projection", () => {
 			getTodos: () => [],
 		});
 		expect(host.getStatus().title).toBe("Terminal Ω");
+		expect(host.getStatus().steeringTarget).toBe("steer");
 		state.terminalTitle = "\uE0B0 Terminal";
 		expect(host.getStatus().title).toBe(state.terminalTitle);
 		expect(JSON.stringify(host.getStatus())).not.toContain("/private/workspaces/Terminal Ω");
+	});
+
+	test("reports the active steering target and notifies remote subscribers when it changes", async () => {
+		const settings = Settings.isolated({});
+		const state = { compacting: false };
+		let sessionListener: ((event: AgentSessionEvent) => void) | undefined;
+		const session = {
+			settings,
+			get isCompacting() {
+				return state.compacting;
+			},
+			isStreaming: false,
+			isRunActive: false,
+			agent: {
+				state: { messages: [] },
+				peekSteeringQueue: () => [],
+				peekFollowUpQueue: () => [],
+				peekUndeliveredQueuedMessages: () => [],
+			},
+			sessionManager: {
+				getSessionId: () => "session-1",
+				getCwd: () => "/tmp/project",
+				getHeader: () => ({ title: "steering target" }),
+				getBranch: () => [],
+				getEntry: () => undefined,
+				getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
+			},
+			obfuscator: undefined,
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getGoalModeState: () => undefined,
+			subscribe: (listener: (event: AgentSessionEvent) => void) => {
+				sessionListener = listener;
+				return () => {
+					sessionListener = undefined;
+				};
+			},
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+		});
+		const observed: Array<RemoteInstanceStatus["steeringTarget"]> = [];
+		const unsubscribe = host.subscribe(() => observed.push(host.getStatus().steeringTarget));
+
+		expect(host.getStatus().steeringTarget).toBe("steer");
+		cfgSteeringTarget.override(session, "aside");
+		await Promise.resolve();
+		expect(host.getStatus().steeringTarget).toBe("aside");
+		expect(observed).toEqual(["aside"]);
+		state.compacting = true;
+		sessionListener?.({ type: "auto_compaction_start", reason: "threshold", action: "context-full" });
+		expect(host.getStatus().steeringTarget).toBe("steer");
+		expect(observed).toEqual(["aside", "steer"]);
+		state.compacting = false;
+		sessionListener?.({
+			type: "auto_compaction_end",
+			action: "context-full",
+			result: undefined,
+			aborted: false,
+			willRetry: false,
+		});
+		expect(host.getStatus().steeringTarget).toBe("aside");
+		expect(observed).toEqual(["aside", "steer", "aside"]);
+		unsubscribe();
+		cfgSteeringTarget.override(session, "steer");
+		await Promise.resolve();
+		expect(observed).toEqual(["aside", "steer", "aside"]);
+
+		const reenabled: Array<RemoteInstanceStatus["steeringTarget"]> = [];
+		const unsubscribeAgain = host.subscribe(() => reenabled.push(host.getStatus().steeringTarget));
+		cfgSteeringTarget.override(session, "aside");
+		await Promise.resolve();
+		expect(reenabled).toEqual(["aside"]);
+		unsubscribeAgain();
 	});
 
 	test("retains persisted block IDs for simple assistant messages", () => {

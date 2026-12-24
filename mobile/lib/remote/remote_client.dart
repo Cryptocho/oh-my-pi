@@ -152,12 +152,6 @@ class RemoteClient {
     await _requestTopLevel('device_revoke', 'ok', {'deviceId': deviceId});
   }
 
-  Future<String> setPushEndpoint(String? endpoint) async {
-    final id = _uuid.v4();
-    await _requestTopLevel('push_set', 'ok', {'endpoint': endpoint}, id: id);
-    return id;
-  }
-
   Future<RemoteUsageReport> fetchUsage(
     String computerId,
     String instanceId, {

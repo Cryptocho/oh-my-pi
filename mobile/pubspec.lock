@@ -57,22 +57,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "2.1.2"
-  boring:
-    dependency: transitive
-    description:
-      name: boring
-      sha256: "4dec1614ca21785a7ff7311ad201a93433f9ef59fdc1bd09f1ecf22ebe26a369"
-      url: "https://pub.dev"
-    source: hosted
-    version: "0.6.0"
-  change_case:
-    dependency: transitive
-    description:
-      name: change_case
-      sha256: e41ef3df58521194ef8d7649928954805aeb08061917cf658322305e61568003
-      url: "https://pub.dev"
-    source: hosted
-    version: "2.2.0"
   characters:
     dependency: transitive
     description:
@@ -613,14 +597,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "0.19.7"
-  native_toolchain_cmake:
-    dependency: transitive
-    description:
-      name: native_toolchain_cmake
-      sha256: "86748a3c54f15a332100deeb1e2f33f6286d2727f39876f5b60d1bd04510705a"
-      url: "https://pub.dev"
-    source: hosted
-    version: "0.3.4"
   nativeapi:
     dependency: transitive
     description:
@@ -882,46 +858,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "1.4.0"
-  unifiedpush:
-    dependency: "direct main"
-    description:
-      name: unifiedpush
-      sha256: "2aba2120de8de89e7ffa44242172dce9adae9680d09fdb36fe128a2110e18164"
-      url: "https://pub.dev"
-    source: hosted
-    version: "6.2.1"
-  unifiedpush_android:
-    dependency: transitive
-    description:
-      name: unifiedpush_android
-      sha256: "16046225b30840aa2584aa695a684dfb6dccb85c96fd29c8024bd68640befeba"
-      url: "https://pub.dev"
-    source: hosted
-    version: "3.5.1"
-  unifiedpush_linux:
-    dependency: transitive
-    description:
-      name: unifiedpush_linux
-      sha256: adda5b4bc40105d38421082bef5860df98a0817a98652dae10a449e84e7b4745
-      url: "https://pub.dev"
-    source: hosted
-    version: "1.1.0"
-  unifiedpush_platform_interface:
-    dependency: transitive
-    description:
-      name: unifiedpush_platform_interface
-      sha256: fef734ee537098bf9b187c2c00cd1a57a12645ebe0322ee1465b8d74daffb405
-      url: "https://pub.dev"
-    source: hosted
-    version: "4.1.0"
-  unifiedpush_storage_interface:
-    dependency: transitive
-    description:
-      name: unifiedpush_storage_interface
-      sha256: b8d423a4695efc616aa21d8ab48fb5ef99d6288c68b56282b8faac1579ceabd9
-      url: "https://pub.dev"
-    source: hosted
-    version: "1.0.0"
   uuid:
     dependency: "direct main"
     description:
@@ -954,22 +890,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "1.1.2"
-  webcrypto:
-    dependency: transitive
-    description:
-      name: webcrypto
-      sha256: "218a9848047b56785bbd97369cb62449b29da8a14b65fd993fcb173b340226ae"
-      url: "https://pub.dev"
-    source: hosted
-    version: "0.6.4"
-  webpush_encryption:
-    dependency: transitive
-    description:
-      name: webpush_encryption
-      sha256: "5b83272b91acda6ae515fcd980c94f06bf413702282497c5a68f5dfc64fed27f"
-      url: "https://pub.dev"
-    source: hosted
-    version: "1.0.1"
   win32:
     dependency: transitive
     description:

@@ -73,6 +73,12 @@ class _SettingsApp extends RemoteAppState {
     displayName = name;
     notifyListeners();
   }
+
+  @override
+  Future<void> setResidentNotificationsEnabled(bool value) async {
+    residentNotificationsEnabled = value;
+    notifyListeners();
+  }
 }
 
 class _EnrollmentApp extends RemoteAppState {
@@ -145,6 +151,14 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    expect(find.text('后台常驻接收'), findsOneWidget);
+    expect(find.textContaining('UnifiedPush'), findsNothing);
+    expect(widgetResidentSwitch(tester).value, isTrue);
+    expect(app.foreground.enabled, isFalse);
+    await tester.tap(find.text('后台常驻接收'));
+    await tester.pumpAndSettle();
+    expect(widgetResidentSwitch(tester).value, isFalse);
+    expect(app.foreground.enabled, isFalse);
 
     await tester.tap(find.byTooltip('修改用户名'));
     await tester.pumpAndSettle();
@@ -189,3 +203,6 @@ void main() {
     expect(find.text('配对电脑名称'), findsOneWidget);
   });
 }
+
+SwitchListTile widgetResidentSwitch(WidgetTester tester) => tester
+    .widget<SwitchListTile>(find.widgetWithText(SwitchListTile, '后台常驻接收'));
