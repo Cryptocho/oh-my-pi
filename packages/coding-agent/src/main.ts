@@ -102,7 +102,7 @@ import { offerForeignConfigMigration, pendingForeignConfigMigration } from "./mo
 import { formatSessionContinuationNotice } from "./modes/persistence-failure";
 import { claimRpcInput } from "./modes/rpc/rpc-input";
 import type { NoticeEvent } from "./modes/rpc/wire/rpc-wire.generated";
-import { DISPLAY_VERSION } from "./config/display-version";
+import { refreshDisplayVersion } from "./config/display-version";
 import { CURRENT_SETUP_VERSION } from "./config/setup-version";
 import type * as SetupWizardModule from "./modes/setup";
 import type * as StatsDashboard from "./slash-commands/helpers/stats-dashboard";
@@ -1751,7 +1751,7 @@ export async function runRootCommand(
 		const notifs: (InteractiveModeNotify | null)[] = [];
 
 		if (parsedArgs.version) {
-			writeStartupNotice(parsedArgs, `${DISPLAY_VERSION}\n`);
+			writeStartupNotice(parsedArgs, `${await refreshDisplayVersion()}\n`);
 			process.exit(0);
 		}
 

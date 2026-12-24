@@ -40,7 +40,7 @@ import {
 } from "@oh-my-pi/pi-utils/worker-host";
 import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
 import { commands, resolveCliArgv } from "./cli-commands";
-import { DISPLAY_VERSION } from "./config/display-version";
+import { refreshDisplayVersion } from "./config/display-version";
 import type * as LaunchArgs from "./cli/args";
 import { isNativeShell, runNativeShell } from "./cli/native-shell";
 import { isSessionPathArg } from "./cli/flag-tables";
@@ -659,7 +659,7 @@ export async function runCli(argv: string[]): Promise<void> {
 		return;
 	}
 	if (resolvedArgv[0] === "--version" || resolvedArgv[0] === "-v") {
-		process.stdout.write(`${DISPLAY_VERSION}\n`);
+		process.stdout.write(`${await refreshDisplayVersion()}\n`);
 		return;
 	}
 	const isHelp = resolvedArgv[0] === "--help" || resolvedArgv[0] === "-h" || resolvedArgv[0] === "help";
@@ -700,6 +700,7 @@ export async function runCli(argv: string[]): Promise<void> {
 			return;
 		}
 		runningCommand = resolved.argv[0];
+		if (resolved.argv[0] === "launch") await refreshDisplayVersion();
 		await run({ bin: APP_NAME, version: VERSION, argv: resolved.argv, commands, metadataHelp: showHelp });
 	} finally {
 		stopStartupComposer?.();
