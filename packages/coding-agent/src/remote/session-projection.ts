@@ -1,6 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Message, UserContentBlock } from "@oh-my-pi/pi-ai";
-import { toolCallSummary } from "../modes/view-model/overlays/agent-activity";
 import { formatSessionHistoryMarkdown } from "../session/session-history-format";
 import type { CustomMessage, HookMessage } from "../session/transcript/messages";
 import { obfuscateMessages, obfuscateToolArguments } from "../secrets/message-transform";
@@ -286,35 +285,32 @@ function toolBlockSummary(
 	obfuscator?: SecretObfuscator,
 ): string | undefined {
 	const args = isRecord(argsValue) ? argsValue : {};
-	const intent = typeof args.i === "string" && args.i.trim() ? toolCallSummary(toolName, args) : undefined;
-	let summary = intent?.summaryIsToolIntent ? intent.summary : undefined;
-	if (!summary) {
-		switch (toolName) {
-			case "read":
-				summary = readPathSummary(args);
-				break;
-			case "write":
-			case "edit":
-			case "grep":
-			case "glob":
-				summary = safeSummaryPath(args);
-				break;
-			case "changes": {
-				const count = Array.isArray(args.changes) ? args.changes.length : undefined;
-				const path = safeSummaryPath(args);
-				summary = count === undefined ? path : `${count} file${count === 1 ? "" : "s"}${path ? ` in ${path}` : ""}`;
-				break;
-			}
-			case "task":
-				summary = taskSummary(args);
-				break;
-			case "todo":
-				summary = todoSummary(args);
-				break;
-			case "wait":
-				summary = waitSummary(result);
-				break;
+	let summary: string | undefined;
+	switch (toolName) {
+		case "read":
+			summary = readPathSummary(args);
+			break;
+		case "write":
+		case "edit":
+		case "grep":
+		case "glob":
+			summary = safeSummaryPath(args);
+			break;
+		case "changes": {
+			const count = Array.isArray(args.changes) ? args.changes.length : undefined;
+			const path = safeSummaryPath(args);
+			summary = count === undefined ? path : `${count} file${count === 1 ? "" : "s"}${path ? ` in ${path}` : ""}`;
+			break;
 		}
+		case "task":
+			summary = taskSummary(args);
+			break;
+		case "todo":
+			summary = todoSummary(args);
+			break;
+		case "wait":
+			summary = waitSummary(result);
+			break;
 	}
 
 	if (result?.isError) {
@@ -504,6 +500,7 @@ export function projectRemoteMessages(options: {
 				const segmentBlockId = assistantSegmentBlockId(blockId, segment, segmentIndex);
 				let text = "";
 				let title: string | undefined;
+				let intent: string | undefined;
 				let summary: string | undefined;
 				let state: RemoteBlock["state"];
 				const sourceMessages: Array<{
@@ -533,6 +530,9 @@ export function projectRemoteMessages(options: {
 					const result = toolResults.get(segment.call.id);
 					text = displayText(callMessage, toolResults, options.obfuscator);
 					title = segment.call.name;
+					intent = segment.call.intent
+						? cleanToolSummary(segment.call.intent, options.obfuscator) || undefined
+						: undefined;
 					if (resultMessage) {
 						const projectedResult = safeByOriginal.get(resultMessage) ?? resultMessage;
 						sourceImages = messageImages(projectedResult);
@@ -594,6 +594,7 @@ export function projectRemoteMessages(options: {
 					kind: segment.kind === "tool" ? "tool" : "assistant",
 					text,
 					...(title ? { title } : {}),
+					...(intent ? { intent } : {}),
 					...(summary ? { summary } : {}),
 					...(state ? { state } : {}),
 					...(blockAttachments.length > 0 ? { attachments: blockAttachments } : {}),

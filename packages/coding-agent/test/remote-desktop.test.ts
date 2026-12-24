@@ -69,6 +69,7 @@ function controllerFixture(ledger?: RemoteDesktopActionLedger, instanceId = "ins
 		send: frame => frames.push(frame),
 	});
 	controller.start();
+	acknowledgeRegistration(controller, frames);
 	return {
 		controller,
 		host,
@@ -95,6 +96,11 @@ function response(
 		frame => frame.type === "deliver" && frame.to === connectionId && frame.payload.type === type,
 	);
 	return frame?.type === "deliver" ? frame.payload : undefined;
+}
+
+function acknowledgeRegistration(controller: RemoteDesktopController, frames: RemoteDesktopFrame[]): void {
+	const registration = frames.findLast(frame => frame.type === "register");
+	if (registration?.type === "register") controller.receive({ v: 1, type: "ok", id: registration.id });
 }
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -128,6 +134,7 @@ describe("remote desktop controller", () => {
 			send: frame => frames.push(frame),
 		});
 		controller.start();
+		acknowledgeRegistration(controller, frames);
 		request(controller, owner, { type: "subscribe", id: "todo-sub", sessionId: "session-1" });
 		const snapshot = response(frames, owner.connectionId, "snapshot");
 		const snapshotPhase = snapshot?.type === "snapshot" ? snapshot.todos[0]?.phase : undefined;
@@ -188,6 +195,7 @@ describe("remote desktop controller", () => {
 			send: frame => frames.push(frame),
 		});
 		controller.start();
+		acknowledgeRegistration(controller, frames);
 		request(controller, owner, { type: "subscribe", id: "eviction-sub", sessionId: "session-1" });
 
 		projection = {
@@ -238,6 +246,7 @@ describe("remote desktop controller", () => {
 			send: frame => frames.push(frame),
 		});
 		controller.start();
+		acknowledgeRegistration(controller, frames);
 		request(controller, owner, { type: "subscribe", id: "subscribe-old", sessionId });
 		sessionId = "session-2";
 		request(controller, owner, { type: "subscribe", id: "subscribe-new", sessionId });
@@ -250,6 +259,7 @@ describe("remote desktop controller", () => {
 		// The session manager may notify the controller after the new session subscription
 		// has already completed; that notification must not tear the subscription back down.
 		for (const listener of listeners) listener();
+		acknowledgeRegistration(controller, frames);
 
 		const operationId = "compact-new-session";
 		request(controller, owner, {
@@ -300,6 +310,7 @@ describe("remote desktop controller", () => {
 			send: frame => frames.push(frame),
 		});
 		controller.start();
+		acknowledgeRegistration(controller, frames);
 		request(controller, guest, { type: "subscribe", id: "notify-sub", sessionId: "session-1" });
 
 		currentStatus = { ...currentStatus, state: "waiting" };
@@ -350,6 +361,7 @@ describe("remote desktop controller", () => {
 			send: frame => frames.push(frame),
 		});
 		controller.start();
+		acknowledgeRegistration(controller, frames);
 		request(controller, guest, { type: "subscribe", id: "model-sub", sessionId: "session-1" });
 		currentStatus = { ...currentStatus, model: "openai/reasoning", effort: "high" };
 		currentProjection = { ...currentProjection, efforts: ["auto", "high", "max"] };
@@ -424,6 +436,7 @@ describe("remote desktop controller", () => {
 			send: frame => frames.push(frame),
 		});
 		controller.start();
+		acknowledgeRegistration(controller, frames);
 		request(controller, guest, {
 			type: "report",
 			id: "usage-1",
@@ -477,6 +490,7 @@ describe("remote desktop controller", () => {
 			send: frame => frames.push(frame),
 		});
 		controller.start();
+		acknowledgeRegistration(controller, frames);
 		request(controller, owner, { type: "subscribe", id: "owner-seq", sessionId: "session-1" });
 		request(controller, guest, { type: "subscribe", id: "guest-seq", sessionId: "session-1" });
 		ownerOperations = [{ operationId: "btw-1", kind: "btw", state: "running" }];
@@ -661,6 +675,7 @@ describe("remote desktop controller", () => {
 			action: { kind: "new_session" },
 		});
 		await flush();
+		acknowledgeRegistration(fixture.controller, fixture.frames);
 		expect(response(fixture.frames, guest.connectionId, "ack")).toMatchObject({
 			id: "new-session",
 			accepted: true,
@@ -707,6 +722,7 @@ describe("remote desktop controller", () => {
 		await started.promise;
 		fixture.setSessionId("owner-local-session");
 		fixture.emit();
+		acknowledgeRegistration(fixture.controller, fixture.frames);
 		expect(response(fixture.frames, guest.connectionId, "snapshot")).toMatchObject({
 			sessionId: "owner-local-session",
 			rights: { mode: "read" },
@@ -736,6 +752,7 @@ describe("remote desktop controller", () => {
 		fixture.controller.decideControlRequest("request-2", "allow_session");
 		fixture.setSessionId("session-2");
 		fixture.emit();
+		acknowledgeRegistration(fixture.controller, fixture.frames);
 		request(fixture.controller, guest, {
 			type: "action",
 			id: "stale",
@@ -957,6 +974,7 @@ describe("remote desktop controller", () => {
 		});
 		fixture.setSessionId("session-2");
 		fixture.emit();
+		acknowledgeRegistration(fixture.controller, fixture.frames);
 
 		const reconnectedOwner = { ...owner, connectionId: "owner-after-switch" };
 		request(fixture.controller, reconnectedOwner, {
@@ -1980,6 +1998,65 @@ describe("remote visible transcript projection", () => {
 		]);
 	});
 
+	test("projects structured tool intent for live, completed, and historical calls", () => {
+		const secret = "REMOTE_TOOL_INTENT_SECRET_4187";
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+		const assistant = {
+			role: "assistant",
+			content: [
+				{
+					type: "toolCall",
+					id: "finished-intent",
+					name: "read",
+					arguments: { path: "src/index.ts" },
+					intent: "Review the changed source",
+				},
+				{
+					type: "toolCall",
+					id: "live-intent",
+					name: "grep",
+					arguments: { pattern: "private input" },
+					intent: `Inspect matches for ${secret}\u001b[31m hidden\u001b[0m\nwithout echoing args`,
+				},
+			],
+			timestamp: 1,
+			stopReason: "toolUse",
+		} as unknown as AgentMessage;
+		const finishedResult = {
+			role: "toolResult",
+			toolCallId: "finished-intent",
+			toolName: "read",
+			content: [{ type: "text", text: "Source loaded." }],
+			isError: false,
+			timestamp: 2,
+		} as unknown as AgentMessage;
+		const options = {
+			sessionId: "s1",
+			messages: [assistant, finishedResult],
+			obfuscator,
+			streaming: true,
+			runningToolCallIds: new Set(["finished-intent", "live-intent"]),
+		};
+		const projection = projectRemoteMessages(options);
+		const tools = projection.blocks.filter(block => block.kind === "tool");
+
+		expect(tools.map(block => [block.intent, block.state])).toEqual([
+			["Review the changed source", "done"],
+			[expect.stringContaining("Inspect matches for"), "running"],
+		]);
+		expect(tools[1]?.intent).not.toContain(secret);
+		expect(tools[1]?.intent).not.toContain("\u001b");
+		expect(tools[1]?.intent).not.toContain("\n");
+		expect(Array.from(tools[1]?.intent ?? "").length).toBeLessThanOrEqual(112);
+
+		const historicalPage = projectRemoteMessages({ ...options, before: 1, limit: 1 });
+		expect(historicalPage.blocks).toHaveLength(1);
+		expect(historicalPage.blocks[0]).toMatchObject({
+			intent: "Review the changed source",
+			state: "done",
+		});
+	});
+
 	test("settles background task/bash receipts and earlier waits without settling the live wait", () => {
 		const assistant = {
 			role: "assistant",
@@ -2411,13 +2488,22 @@ describe("remote visible transcript projection", () => {
 			"read",
 			"write",
 		]);
+		expect(tools.map(block => block.intent)).toEqual([
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+		]);
 		expect(summaries[0]).toBe("src/session.ts:5-7");
-		expect(summaries[1]).toContain("Save");
-		expect(summaries[1]).not.toContain("src/report.md");
+		expect(summaries[1]).toBe("src/report.md");
 		expect(summaries[1]).not.toContain(secret);
 		expect(summaries[2]).toBe("agent://reviewer");
-		expect(summaries[3]).toContain("检查项目");
-		expect(summaries[3]).toContain("退出码 2");
+		expect(summaries[3]).toBe("退出码 2");
 		expect(summaries[3]).not.toContain("bun run check");
 		expect(summaries[3]).not.toContain(secret);
 		expect(summaries[4]).toBe("委派给 reviewer（1 项任务）");

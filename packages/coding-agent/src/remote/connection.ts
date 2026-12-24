@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import type { RemoteDesktopFrame } from "./protocol";
+import type { RemoteLaunchDesktopFrame, RemoteLaunchRegistration } from "./launch-protocol";
 
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -190,6 +191,28 @@ export class RemoteConnection {
 
 	sendDesktopFrame(frame: RemoteDesktopFrame): void {
 		this.#send(frame);
+	}
+
+	async registerLauncher(registration: RemoteLaunchRegistration): Promise<void> {
+		await this.#request(
+			"launch_register",
+			{
+				id: randomUUID(),
+				projects: registration.projects.map(project => ({
+					projectId: project.projectId,
+					label: project.label,
+					models: [...project.models],
+					effortsByModel: Object.fromEntries(
+						Object.entries(project.effortsByModel).map(([model, efforts]) => [model, [...efforts]]),
+					),
+				})),
+			},
+			"ok",
+		);
+	}
+
+	sendLaunchFrame(frame: RemoteLaunchDesktopFrame): void {
+		this.#send(frame as unknown as Record<string, unknown>);
 	}
 
 	close(): void {

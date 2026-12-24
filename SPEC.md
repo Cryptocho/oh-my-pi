@@ -44,21 +44,30 @@ An **instance** is one running OMP process with a unique lifetime ID, not just a
 | Read visible transcript, live output, tools, TODO, Goal and subagent status/results | Yes | Yes | Yes |
 | Send text/images, steer, queue, interrupt, answer Ask, change model/effort | Yes | No | Yes, in the approved session |
 | Create a new session in an online instance's current project | Yes | No | Yes; the grant continues to the new session |
+| Launch an independent background instance on a locally authorized computer | Yes | Request one launch from the owner | Same one-launch approval required |
 | Approve control, revoke grants or manage the owner's devices | Yes | No | No |
 
-**Control flow:** `旁观模式` → `申请控制权` → `等待批准` → `已获控制权` or back to read-only. Show the requester, computer, project, session and requested action on the owner's phone and desktop. The owner chooses `允许 10 分钟`, `允许至本次会话结束` or `拒绝`. Creating a new session is part of control, not a separate request: it requires an active grant and is available only in the instance's current project.
+**Control flow:** `旁观模式` → `申请控制权` → `等待批准` → `已获控制权` or back to read-only. Show the requester, computer, project, session and requested action on the owner's phone and desktop. The owner chooses `允许 10 分钟`, `允许至本次会话结束` or `拒绝`. The in-session `/new` action is part of control and stays in the instance's current project.
 
 - Bind each grant to the requester device, owner, instance lifetime and session. A new session created under the grant becomes the bound session. Show the active collaborator and remaining validity on both sides. The owner can `收回控制权` immediately. Attribute remote actions to their actual sender.
 - The desktop is authoritative. Verify identity, grant, scope and freshness **at execution**, including queued actions. Only owner devices can approve. A request is not a grant; no response, expiry or conflicting stale approval means no new authority. Resolve duplicate decisions once.
 - End access on revocation, expiry, device removal, owner session switch/end or instance exit. A new session created by the collaborator under an active grant inherits that grant under the same expiry rule. On reconnect, show read-only until the desktop confirms current rights. Never transfer grants to a replacement process. Revocation prevents subsequent actions; it does not undo completed operations.
 - A control grant allows instructing an agent with the owner's local tool permissions. Keep existing local safeguards.
 
+## Background instances and local attachment
+
+On a paired, remote-enabled computer, the local operator starts `omp privilege` in an interactive terminal and authorizes that run through polkit. The launcher offers the current project by default, or the projects explicitly selected on that computer. These choices constrain the initial working directory; the agent runs with the operator's normal user permissions.
+
+While the launcher is online, `＋` on the phone's `实例` page can start a separate instance even when the computer has no open sessions. The phone selects the computer, project, model and effort from the advertised options. The other user's request identifies the exact launch for the owner to approve or deny. Approval is single-use and does not grant control of the new session. Stopping the launcher withdraws the offer and cancels pending requests. Existing instances continue running.
+
+`omp attach` lists live background instances for the local OS user. `omp attach <id>` connects directly to one. The terminal and phone share the same running session, including in-flight tools and subagents. `/detach` or closing the attached terminal leaves the instance running; `/quit` ends it after confirmation. `/resume` remains a history operation.
+
 ## Live session behavior
 
 - The list subscribes to lightweight presence and status changes only. Opening a session fetches a recent snapshot and live deltas; page older visible history from the computer on demand. Stop detail delivery when leaving the view. Fetch attachments on demand with size limits.
 - Order events per session. Resume from the last acknowledged position or replace with a fresh snapshot on a gap. Reconcile in-progress text and tool blocks in place. Bound queues for slow readers; resync instead of blocking local work or growing memory without limit.
 - Give actions unique IDs and show pending, accepted or rejected state based on desktop acknowledgments. Never silently retry an uncertain mutation as a new action. Reject stale session targets and already-resolved forms. If the owner answers an Ask locally, the phone closes that form too.
-- Distinguish `插话`, `排队发送` and `停止` using OMP's own semantics. A typed message is not a guaranteed interrupt. Remote session creation uses a live instance, respects local busy-state rules and does not start arbitrary processes on an offline computer.
+- Distinguish `插话`, `排队发送` and `停止` using OMP's own semantics. A typed message is not a guaranteed interrupt. In-session `/new` respects local busy-state rules; starting a separate instance requires an online launcher.
 - On network loss, mark stale/offline state, disable mutations and reconnect with backoff. Never replay offline controls. The computer remains the source of history and continues operating if the relay fails.
 
 ## Android interface

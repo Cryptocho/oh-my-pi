@@ -163,6 +163,50 @@ void main() {
     expect(opened.every((event) => event.instanceId == 'omp-a'), isTrue);
   });
 
+  test('launch notification retains one-shot request details on tap', () async {
+    const event = RemoteNotification(
+      kind: 'launch_request',
+      instanceId: 'computer-a',
+      sessionId: '',
+      requestId: 'launch-1',
+      at: 456,
+      computerId: 'computer-a',
+      computerLabel: 'Gentoo 工作站',
+      projectId: 'opaque-project',
+      projectLabel: '/work/omp-demo',
+      ownerId: 'owner-a',
+      requesterIdentityId: 'guest-b',
+      requesterDeviceId: 'phone-b',
+      requesterName: '小周',
+      model: 'openai-codex/gpt-6-luna',
+      effort: 'medium',
+      expiresAt: 5000,
+    );
+    final plugin = FlutterLocalNotificationsPlugin();
+    final payload = jsonEncode(event.toJson());
+    final opened = RemoteNotification.tryParse(payload);
+    expect(opened?.requestId, 'launch-1');
+    expect(opened?.projectLabel, '/work/omp-demo');
+    expect(opened?.computerLabel, 'Gentoo 工作站');
+    expect(opened?.model, 'openai-codex/gpt-6-luna');
+    expect(opened?.effort, 'medium');
+    expect(opened?.requesterName, '小周');
+    expect(opened?.ownerId, 'owner-a');
+
+    await NotificationCenter.showLocalNotification(plugin, event);
+    final show = calls.singleWhere((call) => call.method == 'show');
+    final arguments = Map<Object?, Object?>.from(show.arguments as Map);
+    expect(arguments['title'], '收到新建实例请求');
+    expect(
+      arguments['body'],
+      '小周 请求在 Gentoo 工作站\n/work/omp-demo\nopenai-codex/gpt-6-luna\nmedium',
+    );
+    expect(
+      RemoteNotification.tryParse(arguments['payload'])?.requestId,
+      'launch-1',
+    );
+  });
+
   test('own-session preference defaults off and persists', () async {
     final center = NotificationCenter(
       storage: const FlutterSecureStorage(),

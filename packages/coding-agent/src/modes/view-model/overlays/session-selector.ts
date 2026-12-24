@@ -3,7 +3,15 @@ import type { ConversationNode } from "../../../session/conversation-tree";
 import { FuzzyQuery, FuzzyText } from "../../../utils/fuzzy";
 
 /** Session lifecycle status presented by the picker. */
-export type SessionSelectorStatus = "complete" | "interrupted" | "aborted" | "error" | "pending" | "unknown";
+export type SessionSelectorStatus =
+	| "complete"
+	| "interrupted"
+	| "aborted"
+	| "error"
+	| "pending"
+	| "unknown"
+	| "active"
+	| "idle";
 
 /** Session listing fields consumed by the picker. */
 export interface SessionSelectorEntry {
@@ -29,6 +37,10 @@ export interface SessionSelectorEntry {
 	lastPrompt?: string;
 	/** One-line excerpt of the reply to that prompt, when it has one. */
 	lastReply?: string;
+	/** Short detail supplied by non-session pickers, such as a live-instance selector. */
+	pickerDetail?: string;
+	/** Optional effort selector displayed beside the model fact. */
+	effort?: string;
 }
 
 /**
@@ -56,6 +68,8 @@ function sessionSearchText(session: SessionSelectorEntry): string {
 		session.allMessagesText.startsWith(session.firstMessage) ? "" : session.firstMessage,
 		session.allMessagesText,
 		session.model ?? "",
+		session.effort ?? "",
+		session.pickerDetail ?? "",
 		session.path,
 	];
 	return parts.filter(Boolean).join(" ");

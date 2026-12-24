@@ -139,6 +139,9 @@ class RemoteClient {
   Future<JsonMap> getInstances() =>
       _requestTopLevel('instances_get', 'instances', const {});
 
+  Future<JsonMap> getLaunchers() =>
+      _requestTopLevel('launchers_get', 'launchers', const {});
+
   Future<JsonMap> getDevices() =>
       _requestTopLevel('devices_get', 'devices', const {});
 
@@ -150,6 +153,48 @@ class RemoteClient {
 
   Future<void> revokeDevice(String deviceId) async {
     await _requestTopLevel('device_revoke', 'ok', {'deviceId': deviceId});
+  }
+
+  String requestLaunch({
+    required String computerId,
+    required String projectId,
+    String? model,
+    String? effort,
+  }) {
+    _ensureOpen();
+    final id = _uuid.v4();
+    _write({
+      'v': 1,
+      'type': 'launch_request',
+      'id': id,
+      'computerId': computerId,
+      'projectId': projectId,
+      'model': ?model,
+      'effort': ?effort,
+    });
+    return id;
+  }
+
+  String checkLaunchRequest(String requestId) {
+    _ensureOpen();
+    final id = _uuid.v4();
+    _write({'v': 1, 'type': 'launch_check', 'id': id, 'requestId': requestId});
+    return id;
+  }
+
+  String decideLaunch({required String requestId, required String decision}) {
+    _ensureOpen();
+    if (decision != 'allow' && decision != 'deny') {
+      throw const FormatException('新建会话决定无效。');
+    }
+    _write({
+      'v': 1,
+      'type': 'launch_decide',
+      'id': requestId,
+      'requestId': requestId,
+      'decision': decision,
+    });
+    return requestId;
   }
 
   Future<RemoteUsageReport> fetchUsage(

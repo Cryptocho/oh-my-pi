@@ -4,33 +4,19 @@ import '../remote/models.dart';
 import 'theme.dart';
 
 class SessionTransients extends StatelessWidget {
-  const SessionTransients({required this.events, super.key});
+  const SessionTransients({required this.event, super.key});
 
-  final List<RemoteTransientEvent> events;
+  final RemoteTransientEvent? event;
 
   @override
   Widget build(BuildContext context) {
-    final ircEvents = events
-        .where(
-          (event) =>
-              event.kind == 'irc' &&
-              (event.direction == 'incoming' || event.direction == 'relay'),
-        )
-        .toList(growable: false);
-    if (ircEvents.isEmpty) return const SizedBox.shrink();
+    final transient = event;
+    if (transient == null) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.fromLTRB(10, 5, 10, 0),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        mainAxisSize: MainAxisSize.min,
-        spacing: 5,
-        children: [
-          for (final event in ircEvents)
-            _TransientIrcCard(
-              key: ValueKey('transient-${event.id}'),
-              event: event,
-            ),
-        ],
+      child: _TransientIrcCard(
+        key: ValueKey('transient-${transient.id}'),
+        event: transient,
       ),
     );
   }

@@ -1694,6 +1694,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#remoteAgentSnapshot: RemoteAgent[] | undefined;
 	readonly #remoteApprovalDialogs = new Map<string, AbortController>();
 	#remoteRuntimeStarted = false;
+	#remoteRuntimeStartPromise: Promise<void> | undefined;
+	#managedInstance: boolean;
 	/** Root-scoped bus carrying this session tree's `task:subagent:*` frames. */
 	get subagentEventBus(): EventBus | undefined {
 		return this.#subagentEventBus;
@@ -1708,6 +1710,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		eventBus?: EventBus,
 		frame?: AppFrame,
 		subagentEventBus?: EventBus,
+		managedInstance = false,
 	) {
 		this.session = session;
 		this.sessionManager = session.sessionManager;
@@ -1728,6 +1731,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.keybindings = KeybindingsManager.inMemory();
 		this.agent = session.agent;
 		this.#version = version;
+		this.#managedInstance = managedInstance;
 		this.#toolUiContextSetter = setToolUIContext;
 		this.lspServers = lspServers;
 		this.mcpManager = mcpManager;
@@ -6200,6 +6204,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#remoteRuntime?.dispose();
 		this.#remoteRuntime = undefined;
 		this.#remoteRuntimeStarted = false;
+		this.#remoteRuntimeStartPromise = undefined;
 		this.#cancelStartupBackground?.();
 		this.#frame.releaseStartupInput();
 		// Latch the title and program status first: the cleanup below (dialogs releasing their blocked-status
@@ -6296,6 +6301,25 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		const signal = this.#beginClose();
+		if (this.#managedInstance && options?.cancellable !== false) {
+			let confirmed = false;
+			try {
+				confirmed = await this.showHookConfirm(
+					"Terminate managed instance?",
+					"This stops the OMP process and its running work. Use /detach to leave it running.",
+					undefined,
+					{ kind: "user" },
+				);
+			} catch (error) {
+				this.#abandonClose();
+				this.showError(`Could not confirm managed instance termination: ${errorMessage(error)}`);
+				return;
+			}
+			if (!confirmed) {
+				this.#abandonClose();
+				return;
+			}
+		}
 		// Reversible decisions first: a refusal leaves the session exactly as it was.
 		if (options?.cancellable !== false && !(await this.session.confirmClose(signal))) {
 			this.#abandonClose();
@@ -7450,9 +7474,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		if (!this.#remoteRuntimeStarted) {
 			this.#remoteRuntimeStarted = true;
-			await this.#remoteRuntime.start();
+			this.#remoteRuntimeStartPromise = this.#remoteRuntime.start();
 		}
+		await this.#remoteRuntimeStartPromise;
 		return this.#remoteRuntime;
+	}
+
+	/** Managed sessions are not advertised as started until Relay confirms this exact session registration. */
+	async waitForRemoteRegistration(sessionId: string): Promise<string> {
+		if (!sessionId || this.sessionManager.getSessionId() !== sessionId) {
+			throw new Error("Managed session changed before Remote registration.");
+		}
+		const runtime = await this.#ensureRemoteRuntime();
+		await runtime.waitUntilRegistered(sessionId, { timeoutMs: 60_000 });
+		return runtime.instanceId;
 	}
 
 	async #startRemoteRuntime(): Promise<void> {

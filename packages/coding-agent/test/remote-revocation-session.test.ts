@@ -31,6 +31,11 @@ function textInModelCalls(mock: MockModel): string {
 	return JSON.stringify(mock.calls.map(call => call.context.messages));
 }
 
+function acknowledgeRegistration(controller: RemoteDesktopController, frames: RemoteDesktopFrame[]): void {
+	const registration = frames.findLast(frame => frame.type === "register");
+	if (registration?.type === "register") controller.receive({ v: 1, type: "ok", id: registration.id });
+}
+
 describe("remote queued authorization with a real AgentSession", () => {
 	let session: AgentSession | undefined;
 	let authStorage: AuthStorage | undefined;
@@ -75,12 +80,14 @@ describe("remote queued authorization with a real AgentSession", () => {
 			getTodos: () => [],
 		});
 		const ack = Promise.withResolvers<boolean>();
+		const frames: RemoteDesktopFrame[] = [];
 		const controller = new RemoteDesktopController({
 			host,
 			identityId: desktopOwner.identityId,
 			deviceId: desktopOwner.deviceId,
 			instanceId: "instance-real-action-ack",
 			send: frame => {
+				frames.push(frame);
 				if (
 					frame.type === "deliver" &&
 					frame.to === desktopOwner.connectionId &&
@@ -92,6 +99,7 @@ describe("remote queued authorization with a real AgentSession", () => {
 			},
 		});
 		controller.start();
+		acknowledgeRegistration(controller, frames);
 		try {
 			controller.receive({
 				v: 1,
@@ -172,6 +180,7 @@ describe("remote queued authorization with a real AgentSession", () => {
 			send: frame => frames.push(frame),
 		});
 		controller.start();
+		acknowledgeRegistration(controller, frames);
 		controller.receive({
 			v: 1,
 			type: "request",
@@ -317,6 +326,7 @@ describe("remote queued authorization with a real AgentSession", () => {
 			send: frame => frames.push(frame),
 		});
 		controller.start();
+		acknowledgeRegistration(controller, frames);
 		controller.receive({
 			v: 1,
 			type: "request",

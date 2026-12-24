@@ -182,10 +182,17 @@ class RemoteAppState extends ChangeNotifier {
   bool authenticated = false;
   bool initialized = false;
   bool _instancesLoaded = false;
+  bool launchersLoaded = false;
   bool residentNotificationsEnabled = true;
   int _identityNameRevision = 0;
   Future<void> _displayNameWrite = Future<void>.value();
   final Map<String, RemoteInstance> _instances = {};
+  final Map<String, LauncherPresence> _launchers = {};
+  final Map<String, RemoteLaunchRequest> _launchRequests = {};
+  final Map<String, String> _pendingLaunchChecks = {};
+  final Map<String, Completer<RemoteLaunchRequest?>> _launchCheckWaiters = {};
+  final Map<String, Timer> _launchExpiryTimers = {};
+  final Set<String> _notifiedLaunchRequests = {};
   late final NotificationOwnershipFilter _ownershipFilter =
       NotificationOwnershipFilter(
         ownerIdFor: (instanceId) =>
@@ -207,6 +214,32 @@ class RemoteAppState extends ChangeNotifier {
       return computer != 0
           ? computer
           : a.status.title.compareTo(b.status.title);
+    }),
+  );
+  List<LauncherPresence> get launchers => List.unmodifiable(
+    _launchers.values.toList()..sort((a, b) => a.label.compareTo(b.label)),
+  );
+  List<RemoteLaunchRequest> get launchRequests => List.unmodifiable(
+    _launchRequests.values.toList().map((request) {
+      final launcher = _launchers[request.computerId];
+      LauncherProject? project;
+      for (final candidate in launcher?.projects ?? const <LauncherProject>[]) {
+        if (candidate.projectId == request.projectId) {
+          project = candidate;
+          break;
+        }
+      }
+      return request.copyWith(
+        ownerId: request.ownerId.isEmpty ? launcher?.ownerId : null,
+        computerLabel: request.computerLabel ?? launcher?.label,
+        projectLabel: request.projectLabel ?? project?.label,
+        state: request.state == 'pending' && request.isExpired
+            ? 'expired'
+            : null,
+      );
+    }).toList()..sort((a, b) {
+      final pending = (b.isPending ? 1 : 0).compareTo(a.isPending ? 1 : 0);
+      return pending != 0 ? pending : b.requestId.compareTo(a.requestId);
     }),
   );
   List<PairedDevice> get devices => List.unmodifiable(_devices);
@@ -364,6 +397,7 @@ class RemoteAppState extends ChangeNotifier {
         await _startResidentNotifications(requestPermission: activate);
       }
       unawaited(refreshInstances());
+      unawaited(refreshLaunchers());
       if (_pendingOpen case final event?) {
         openNotification(event);
       }
@@ -433,6 +467,160 @@ class RemoteAppState extends ChangeNotifier {
     }
   }
 
+  Future<void> refreshLaunchers() async {
+    final current = _client;
+    if (!authenticated || current == null || !current.isOpen) return;
+    try {
+      final response = await current.getLaunchers();
+      if (!identical(current, _client)) return;
+      _replaceLaunchers(response['launchers']);
+      launchersLoaded = true;
+      _notifyPendingLaunchApprovals();
+      notifyListeners();
+    } catch (exception) {
+      if (identical(current, _client)) {
+        error ??= _friendlyError(exception);
+        notifyListeners();
+      }
+    }
+  }
+
+  String requestLaunch({
+    required String computerId,
+    required String projectId,
+    String? model,
+    String? effort,
+  }) {
+    final current = _requireClient();
+    final launcher = _launchers[computerId];
+    if (launcher == null) {
+      throw StateError('这台电脑的新建入口已离线，请刷新后重试。');
+    }
+    LauncherProject? project;
+    for (final candidate in launcher.projects) {
+      if (candidate.projectId == projectId) {
+        project = candidate;
+        break;
+      }
+    }
+    if (project == null) {
+      throw StateError('所选项目已不可用，请重新选择。');
+    }
+    if (model != null && !project.models.contains(model)) {
+      throw StateError('所选模型已不可用，请重新选择。');
+    }
+    final allowedEfforts = model == null
+        ? const <String>[]
+        : project.effortsByModel[model] ?? const <String>[];
+    if (effort != null && !allowedEfforts.contains(effort)) {
+      throw StateError('所选 effort 已不可用，请重新选择。');
+    }
+    final requestId = current.requestLaunch(
+      computerId: computerId,
+      projectId: projectId,
+      model: model,
+      effort: effort,
+    );
+    _launchRequests[requestId] = RemoteLaunchRequest(
+      requestId: requestId,
+      computerId: computerId,
+      projectId: projectId,
+      ownerId: launcher.ownerId,
+      computerLabel: launcher.label,
+      projectLabel: project.label,
+      model: model,
+      effort: effort,
+      state: 'sending',
+      requesterIdentityId: identityId,
+      requesterDeviceId: deviceId,
+      requesterName: displayName,
+    );
+    notifyListeners();
+    return requestId;
+  }
+
+  Future<RemoteLaunchRequest?> checkLaunchRequest(
+    RemoteNotification event,
+  ) async {
+    final requestId = event.requestId;
+    if (event.kind != 'launch_request' || requestId == null) return null;
+    if (requestId.isEmpty) return null;
+    final client = _requireClient();
+    final checkId = client.checkLaunchRequest(requestId);
+    final waiter = Completer<RemoteLaunchRequest?>();
+    _pendingLaunchChecks[checkId] = requestId;
+    _launchCheckWaiters[checkId] = waiter;
+    _launchRequests.putIfAbsent(
+      requestId,
+      () => RemoteLaunchRequest(
+        requestId: requestId,
+        computerId: event.computerId ?? event.instanceId,
+        projectId: event.projectId ?? '',
+        ownerId: event.ownerId ?? '',
+        state: 'checking',
+        projectLabel: event.projectLabel,
+        computerLabel: event.computerLabel,
+        model: event.model,
+        effort: event.effort,
+        expiresAt: event.expiresAt,
+        requesterIdentityId: event.requesterIdentityId,
+        requesterDeviceId: event.requesterDeviceId,
+        requesterName: event.requesterName,
+      ),
+    );
+    _launchRequests[requestId] = _launchRequests[requestId]!.copyWith(
+      state: 'checking',
+    );
+    notifyListeners();
+    try {
+      final result = await waiter.future.timeout(
+        const Duration(seconds: 10),
+        onTimeout: () => null,
+      );
+      if (result == null) {
+        final current = _launchRequests[requestId];
+        if (current?.state == 'checking') {
+          _launchRequests[requestId] = current!.copyWith(
+            state: current.isExpired ? 'expired' : 'rejected',
+            message: current.isExpired ? '请求已过期' : '无法确认请求状态，请重新查看实例列表',
+          );
+        }
+      }
+      return result;
+    } finally {
+      _pendingLaunchChecks.remove(checkId);
+      _launchCheckWaiters.remove(checkId);
+      notifyListeners();
+    }
+  }
+
+  void decideLaunch(String requestId, {required bool allow}) {
+    final request = launchRequests
+        .where((item) => item.requestId == requestId)
+        .firstOrNull;
+    if (request == null || !request.canDecide(identityId)) {
+      throw StateError('该请求已失效或你不是这台电脑的所有者。');
+    }
+    _launchRequests[requestId] = request.copyWith(
+      state: 'deciding',
+      decision: allow ? 'allow' : 'deny',
+    );
+    notifyListeners();
+    try {
+      _requireClient().decideLaunch(
+        requestId: requestId,
+        decision: allow ? 'allow' : 'deny',
+      );
+    } catch (exception) {
+      _launchRequests[requestId] = request.copyWith(
+        state: 'rejected',
+        message: _friendlyError(exception),
+      );
+      notifyListeners();
+      rethrow;
+    }
+  }
+
   void _listenToClient(RemoteClient client) {
     _frameSubscription = client.frames.listen(
       (frame) {
@@ -447,8 +635,12 @@ class RemoteAppState extends ChangeNotifier {
     if (!identical(_client, lost)) return;
     _client = null;
     _instancesLoaded = false;
+    launchersLoaded = false;
     _frameSubscription = null;
     _instances.clear();
+    _launchers.clear();
+    _failLaunchChecks();
+    _cancelLocalLaunchRequests();
     _ownershipFilter.clear();
     _devices.clear();
     devicesLoading = false;
@@ -526,6 +718,7 @@ class RemoteAppState extends ChangeNotifier {
         await _startResidentNotifications();
       }
       unawaited(refreshInstances());
+      unawaited(refreshLaunchers());
     } catch (exception) {
       if (identical(_client, nextClient)) {
         _client = null;
@@ -551,6 +744,10 @@ class RemoteAppState extends ChangeNotifier {
     final oldClient = _client;
     _client = null;
     _instancesLoaded = false;
+    launchersLoaded = false;
+    _launchers.clear();
+    _failLaunchChecks();
+    _cancelLocalLaunchRequests();
     _ownershipFilter.clear();
     await _frameSubscription?.cancel();
     _frameSubscription = null;
@@ -774,6 +971,38 @@ class RemoteAppState extends ChangeNotifier {
     if (identical(_pendingOpen, event)) _pendingOpen = null;
   }
 
+  RemoteLaunchRequest? launchRequestFromNotification(RemoteNotification event) {
+    final requestId = event.requestId;
+    if (event.kind != 'launch_request' || requestId == null) return null;
+    if (event.expiresAt != null &&
+        event.expiresAt! <= DateTime.now().millisecondsSinceEpoch) {
+      return null;
+    }
+    return _launchRequests.putIfAbsent(
+      requestId,
+      () => RemoteLaunchRequest(
+        requestId: requestId,
+        computerId: event.computerId ?? event.instanceId,
+        projectId: event.projectId ?? '',
+        ownerId:
+            event.ownerId ??
+            _launchers[event.computerId ?? event.instanceId]?.ownerId ??
+            '',
+        state: 'pending',
+        computerLabel:
+            event.computerLabel ??
+            _launchers[event.computerId ?? event.instanceId]?.label,
+        projectLabel: event.projectLabel,
+        model: event.model,
+        effort: event.effort,
+        expiresAt: event.expiresAt,
+        requesterIdentityId: event.requesterIdentityId,
+        requesterDeviceId: event.requesterDeviceId,
+        requesterName: event.requesterName,
+      ),
+    );
+  }
+
   void _applyNotificationState(RemoteNotification event) {
     if (event.kind == 'control_decision' && event.requestId != null) {
       final sessions = _pendingControlRequests[event.instanceId];
@@ -781,6 +1010,12 @@ class RemoteAppState extends ChangeNotifier {
       if (sessions?.isEmpty == true) {
         _pendingControlRequests.remove(event.instanceId);
       }
+    }
+    if (event.kind == 'launch_request') {
+      if (event.requestId != null) {
+        _notifiedLaunchRequests.add(event.requestId!);
+      }
+      launchRequestFromNotification(event);
     }
   }
 
@@ -799,11 +1034,35 @@ class RemoteAppState extends ChangeNotifier {
           ..clear()
           ..addAll(online);
         _instancesLoaded = true;
+        _acknowledgeStartedLaunches();
         _ownershipFilter.ownershipChanged();
+      case 'launchers':
+        _replaceLaunchers(frame['launchers']);
+        launchersLoaded = true;
+        _notifyPendingLaunchApprovals();
+      case 'launcher_presence':
+        final computerId = frame['computerId'];
+        if (frame['state'] == 'online' && frame['launcher'] is Map) {
+          final launcher = LauncherPresence.fromJson(
+            asJsonMap(frame['launcher']),
+          );
+          if (launcher.computerId.isNotEmpty) {
+            _launchers[launcher.computerId] = launcher;
+          }
+        } else if (computerId is String) {
+          _launchers.remove(computerId);
+        }
+        _notifyPendingLaunchApprovals();
+      case 'launch_pending':
+      case 'launch_notify':
+        _applyLaunchPending(frame);
+      case 'launch_result':
+        _applyLaunchResult(frame);
       case 'instance':
         final instance = RemoteInstance.fromJson(asJsonMap(frame['instance']));
         if (instance.online && instance.instanceId.isNotEmpty) {
           _instances[instance.instanceId] = instance;
+          _acknowledgeStartedLaunches();
         } else {
           _instances.remove(instance.instanceId);
         }
@@ -836,7 +1095,34 @@ class RemoteAppState extends ChangeNotifier {
           unawaited(_updateDisplayName(updatedName.trim()));
         }
       case 'error':
-        if (frame['id'] is! String) {
+        final requestId = frame['id'] is String ? frame['id']! as String : null;
+        if (requestId != null) {
+          final checkedRequestId = _pendingLaunchChecks.remove(requestId);
+          if (checkedRequestId != null) {
+            final pending = _launchRequests[checkedRequestId];
+            if (pending != null) {
+              _launchRequests[checkedRequestId] = pending.copyWith(
+                state: _isExpiredLaunchError(frame['code'])
+                    ? 'expired'
+                    : 'rejected',
+                message: '${frame['message'] ?? '请求已失效'}',
+              );
+            }
+            _clearLaunchExpiry(checkedRequestId);
+            _launchCheckWaiters.remove(requestId)?.complete(null);
+          } else {
+            final pendingLaunch = _launchRequests[requestId];
+            if (pendingLaunch != null) {
+              _launchRequests[requestId] = pendingLaunch.copyWith(
+                state: _isExpiredLaunchError(frame['code'])
+                    ? 'expired'
+                    : 'rejected',
+                message: '${frame['message'] ?? '请求已失效'}',
+              );
+              _clearLaunchExpiry(requestId);
+            }
+          }
+        } else {
           error = '${frame['message'] ?? '连接错误'}';
         }
     }
@@ -849,7 +1135,252 @@ class RemoteAppState extends ChangeNotifier {
   }
 
   void _showNotification(RemoteNotification event) {
+    if (event.kind == 'launch_request') {
+      unawaited(notifications.show(event));
+      return;
+    }
     _ownershipFilter.handle(event);
+  }
+
+  void _replaceLaunchers(Object? value) {
+    _launchers.clear();
+    if (value is List) {
+      for (final item in value.whereType<Map>()) {
+        final launcher = LauncherPresence.fromJson(asJsonMap(item));
+        if (launcher.computerId.isNotEmpty) {
+          _launchers[launcher.computerId] = launcher;
+        }
+      }
+    }
+  }
+
+  void _notifyPendingLaunchApprovals({String? requestId}) {
+    for (final request in launchRequests) {
+      if (requestId != null && request.requestId != requestId) continue;
+      if (!request.canDecide(identityId) ||
+          !_notifiedLaunchRequests.add(request.requestId)) {
+        continue;
+      }
+      _showNotification(
+        RemoteNotification(
+          kind: 'launch_request',
+          instanceId: request.computerId,
+          sessionId: '',
+          requestId: request.requestId,
+          at: DateTime.now().millisecondsSinceEpoch,
+          computerId: request.computerId,
+          computerLabel: request.computerLabel,
+          projectId: request.projectId,
+          projectLabel: request.projectLabel,
+          model: request.model,
+          effort: request.effort,
+          expiresAt: request.expiresAt,
+          ownerId: request.ownerId,
+          requesterIdentityId: request.requesterIdentityId,
+          requesterDeviceId: request.requesterDeviceId,
+          requesterName: request.requesterName,
+        ),
+      );
+    }
+  }
+
+  void _applyLaunchPending(JsonMap frame) {
+    final requestId = frame['requestId'];
+    final computerId = frame['computerId'];
+    final projectId = frame['projectId'];
+    if (requestId is! String ||
+        requestId.isEmpty ||
+        computerId is! String ||
+        projectId is! String) {
+      return;
+    }
+    final requester = asJsonMap(frame['requester']);
+    final launcher = _launchers[computerId];
+    final previous = _launchRequests[requestId];
+    final isCheckResponse = _pendingLaunchChecks.values.contains(requestId);
+    LauncherProject? project;
+    for (final candidate in launcher?.projects ?? const <LauncherProject>[]) {
+      if (candidate.projectId == projectId) {
+        project = candidate;
+        break;
+      }
+    }
+    final request = RemoteLaunchRequest(
+      requestId: requestId,
+      computerId: computerId,
+      projectId: projectId,
+      ownerId:
+          launcher?.ownerId ??
+          (isCheckResponse ? identityId : previous?.ownerId ?? ''),
+      computerLabel: launcher?.label ?? previous?.computerLabel,
+      projectLabel: project?.label ?? previous?.projectLabel,
+      model: frame['model'] as String?,
+      effort: frame['effort'] as String?,
+      expiresAt: frame['expiresAt'] is num
+          ? (frame['expiresAt']! as num).toInt()
+          : null,
+      state:
+          (frame['expiresAt'] is num &&
+              (frame['expiresAt']! as num).toInt() <=
+                  DateTime.now().millisecondsSinceEpoch)
+          ? 'expired'
+          : 'pending',
+      requesterIdentityId:
+          requester['identityId'] as String? ??
+          frame['requesterIdentityId'] as String? ??
+          previous?.requesterIdentityId,
+      requesterDeviceId:
+          requester['deviceId'] as String? ??
+          frame['requesterDeviceId'] as String? ??
+          previous?.requesterDeviceId,
+      requesterName:
+          requester['name'] as String? ??
+          frame['requesterName'] as String? ??
+          previous?.requesterName,
+    );
+    _launchRequests[requestId] = request;
+    if (request.state == 'pending') _scheduleLaunchExpiry(request);
+    if (!request.isPending) _clearLaunchExpiry(requestId);
+    _completeLaunchCheck(
+      requestId,
+      request.canDecide(identityId) ? request : null,
+    );
+    if (isCheckResponse) {
+      _notifiedLaunchRequests.add(requestId);
+    } else {
+      _notifyPendingLaunchApprovals(requestId: requestId);
+    }
+  }
+
+  void _applyLaunchResult(JsonMap frame) {
+    final requestId = frame['requestId'];
+    final state = frame['state'];
+    if (requestId is! String || state is! String) return;
+    final previous = _launchRequests[requestId];
+    if (previous != null) {
+      final instanceId = frame['instanceId'] as String?;
+      final sessionId = frame['sessionId'] as String?;
+      final registered = instanceId == null ? null : _instances[instanceId];
+      final matchingInstance =
+          registered != null &&
+          registered.computerId == previous.computerId &&
+          registered.ownerId == previous.ownerId &&
+          registered.status.sessionId == sessionId;
+      final resolvedState = state == 'started'
+          ? matchingInstance
+                ? 'started'
+                : instanceId == null || sessionId == null
+                ? 'rejected'
+                : 'starting'
+          : state;
+      _launchRequests[requestId] = previous.copyWith(
+        state: resolvedState,
+        sessionId: sessionId,
+        instanceId: instanceId,
+        message: state == 'started' && !matchingInstance
+            ? instanceId == null || sessionId == null
+                  ? '电脑没有返回可进入的实例 ID'
+                  : '等待已注册的会话实例上线'
+            : frame['message'] as String?,
+      );
+    }
+    _clearLaunchExpiry(requestId);
+    _completeLaunchCheck(requestId, null);
+    if (state == 'started') unawaited(refreshInstances());
+  }
+
+  void _completeLaunchCheck(String requestId, RemoteLaunchRequest? result) {
+    final checkIds = _pendingLaunchChecks.entries
+        .where((entry) => entry.value == requestId)
+        .map((entry) => entry.key)
+        .toList(growable: false);
+    for (final checkId in checkIds) {
+      _pendingLaunchChecks.remove(checkId);
+      _launchCheckWaiters.remove(checkId)?.complete(result);
+    }
+  }
+
+  void _acknowledgeStartedLaunches() {
+    for (final entry in _launchRequests.entries.toList()) {
+      final request = entry.value;
+      if (request.state != 'starting' || request.instanceId == null) continue;
+      final instance = _instances[request.instanceId];
+      if (instance == null ||
+          instance.computerId != request.computerId ||
+          instance.ownerId != request.ownerId ||
+          instance.status.sessionId != request.sessionId) {
+        continue;
+      }
+      _launchRequests[entry.key] = request.copyWith(
+        state: 'started',
+        clearMessage: true,
+      );
+    }
+  }
+
+  void _failLaunchChecks() {
+    for (final waiter in _launchCheckWaiters.values) {
+      if (!waiter.isCompleted) waiter.complete(null);
+    }
+    _launchCheckWaiters.clear();
+    _pendingLaunchChecks.clear();
+  }
+
+  bool _isExpiredLaunchError(Object? code) {
+    final value = '$code'.toLowerCase();
+    return value.contains('expired') ||
+        value.contains('not_found') ||
+        value.contains('not_pending') ||
+        value.contains('unknown_request');
+  }
+
+  void _scheduleLaunchExpiry(RemoteLaunchRequest request) {
+    final expiresAt = request.expiresAt;
+    if (expiresAt == null) return;
+    _clearLaunchExpiry(request.requestId);
+    final delay = expiresAt - DateTime.now().millisecondsSinceEpoch;
+    if (delay <= 0) {
+      _expireLaunchRequest(request.requestId);
+      return;
+    }
+    _launchExpiryTimers[request.requestId] = Timer(
+      Duration(milliseconds: delay),
+      () => _expireLaunchRequest(request.requestId),
+    );
+  }
+
+  void _expireLaunchRequest(String requestId) {
+    _launchExpiryTimers.remove(requestId);
+    final request = _launchRequests[requestId];
+    if (request == null ||
+        !{'pending', 'checking', 'deciding'}.contains(request.state)) {
+      return;
+    }
+    _launchRequests[requestId] = request.copyWith(
+      state: 'expired',
+      message: '请求已过期',
+    );
+    notifyListeners();
+  }
+
+  void _clearLaunchExpiry(String requestId) {
+    _launchExpiryTimers.remove(requestId)?.cancel();
+  }
+
+  void _cancelLocalLaunchRequests() {
+    for (final entry in _launchRequests.entries.toList()) {
+      if (!{'pending', 'checking', 'deciding'}.contains(entry.value.state)) {
+        continue;
+      }
+      _launchRequests[entry.key] = entry.value.copyWith(
+        state: 'cancelled',
+        message: '连接已断开，请重新发起请求',
+      );
+    }
+    for (final timer in _launchExpiryTimers.values) {
+      timer.cancel();
+    }
+    _launchExpiryTimers.clear();
   }
 
   RemoteClient _requireClient() {
@@ -893,6 +1424,8 @@ class RemoteAppState extends ChangeNotifier {
     }
     if (oldClient != null) await oldClient.close();
     _instances.clear();
+    _failLaunchChecks();
+    _cancelLocalLaunchRequests();
     _ownershipFilter.clear();
     _devices.clear();
     _deviceRequestGeneration++;
@@ -939,6 +1472,8 @@ class RemoteAppState extends ChangeNotifier {
     foreground.removeListener(notifyListeners);
     notifications.dispose();
     foreground.dispose();
+    _failLaunchChecks();
+    _cancelLocalLaunchRequests();
     unawaited(_disconnect(clearCredential: false));
     unawaited(_openEvents.close());
     unawaited(_connectionEvents.close());

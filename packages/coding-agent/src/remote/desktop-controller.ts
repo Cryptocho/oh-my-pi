@@ -582,6 +582,7 @@ export class RemoteDesktopController {
 	readonly #reports: RemoteReportHandler | undefined;
 	readonly #send: (frame: RemoteDesktopFrame) => void;
 	readonly #ledger: RemoteDesktopActionLedger;
+	readonly #onRegistrationResult: ((sessionId: string, error?: Error) => void) | undefined;
 	readonly #subscriptions = new Map<string, Subscription>();
 	readonly #requests = new Map<string, PendingControlRequest>();
 	readonly #grants = new Map<string, ActiveGrant>();
@@ -592,6 +593,7 @@ export class RemoteDesktopController {
 	#sessionId: string | undefined;
 	#lastStatus: RemoteInstanceStatus | undefined;
 	#lastAskId: string | undefined;
+	#registrationId: string | undefined;
 	#registered = false;
 	#disposed = false;
 	#transportReady = true;
@@ -607,6 +609,7 @@ export class RemoteDesktopController {
 		reports?: RemoteReportHandler;
 		send: (frame: RemoteDesktopFrame) => void;
 		ledger?: RemoteDesktopActionLedger;
+		onRegistrationResult?: (sessionId: string, error?: Error) => void;
 	}) {
 		this.#host = options.host;
 		this.#identityId = options.identityId;
@@ -616,6 +619,7 @@ export class RemoteDesktopController {
 		this.#reports = options.reports;
 		this.#send = options.send;
 		this.#ledger = options.ledger ?? new RemoteDesktopActionLedger();
+		this.#onRegistrationResult = options.onRegistrationResult;
 		this.#sessionId = this.#host.getSessionId();
 	}
 
@@ -624,28 +628,37 @@ export class RemoteDesktopController {
 	}
 
 	start(): void {
-		if (this.#disposed || !this.#transportReady || this.#registered) return;
+		if (this.#disposed || !this.#transportReady || this.#registered || this.#registrationId) return;
 		const sessionId = this.#host.getSessionId();
 		if (!sessionId) return;
 		this.#sessionId = sessionId;
 		this.#lastStatus = this.#host.getStatus();
 		this.#lastAskId = this.#host.getSnapshot().ask?.askId;
-		this.#registered = true;
+		const registrationId = randomUUID();
+		this.#registrationId = registrationId;
 		this.#sendFrame({
 			v: 1,
 			type: "register",
-			id: randomUUID(),
+			id: registrationId,
 			instanceId: this.#instanceId,
 			status: this.#host.getStatus(),
 		});
 		this.#unsubscribeHost ??= this.#host.subscribe(() => this.#onHostChanged());
-		this.#notifyControlStateChanged();
 	}
 
 	/** Drop connection-scoped detail routes but retain this instance's grants and deduplication state. */
 	transportDisconnected(): void {
 		if (this.#disposed) return;
 		this.#transportReady = false;
+		if (this.#registrationId) {
+			this.#registrationId = undefined;
+			if (this.#sessionId) {
+				this.#onRegistrationResult?.(
+					this.#sessionId,
+					new Error("Remote transport disconnected before instance registration."),
+				);
+			}
+		}
 		this.#registered = false;
 		if (this.#syncTimer) clearTimeout(this.#syncTimer);
 		this.#syncTimer = undefined;
@@ -674,6 +687,7 @@ export class RemoteDesktopController {
 	/** Accept a frame received from the authenticated relay connection. */
 	receive(frame: unknown): void {
 		if (this.#disposed || !isRecord(frame) || frame.v !== 1) return;
+		if (this.#handleRegistrationResponse(frame)) return;
 		if (frame.type === "request" && isRecord(frame.payload)) {
 			const actor = asActor(frame.from);
 			const request = parseRequest(frame.payload);
@@ -729,6 +743,15 @@ export class RemoteDesktopController {
 		if (this.#disposed) return;
 		this.#disposed = true;
 		this.#transportReady = false;
+		if (this.#registrationId) {
+			this.#registrationId = undefined;
+			if (this.#sessionId) {
+				this.#onRegistrationResult?.(
+					this.#sessionId,
+					new Error("Remote instance controller was disposed before registration."),
+				);
+			}
+		}
 		for (const [requestId, pending] of this.#requests) {
 			clearTimeout(pending.timer);
 			this.#rememberControlRequestResult(requestId, pending.actor, "expired");
@@ -747,6 +770,27 @@ export class RemoteDesktopController {
 		if (this.#syncTimer) clearTimeout(this.#syncTimer);
 		this.#syncTimer = undefined;
 		this.#notifyControlStateChanged();
+	}
+
+	#handleRegistrationResponse(frame: Record<string, unknown>): boolean {
+		if ((frame.type !== "ok" && frame.type !== "error") || typeof frame.id !== "string") return false;
+		if (!this.#registrationId || frame.id !== this.#registrationId) return false;
+		const sessionId = this.#sessionId;
+		this.#registrationId = undefined;
+		if (frame.type === "ok") {
+			this.#registered = true;
+			if (sessionId) this.#onRegistrationResult?.(sessionId);
+			this.#notifyControlStateChanged();
+			this.#flushHostState();
+			return true;
+		}
+		this.#registered = false;
+		if (sessionId) {
+			const message =
+				typeof frame.message === "string" ? frame.message : "The relay rejected instance registration.";
+			this.#onRegistrationResult?.(sessionId, new Error(message));
+		}
+		return true;
 	}
 
 	async #handleRequest(actor: RemoteActor, request: RemoteRequest): Promise<void> {
@@ -1509,6 +1553,14 @@ export class RemoteDesktopController {
 		const nextSessionId = this.#host.getSessionId();
 		if (nextSessionId !== this.#sessionId) {
 			const previousSessionId = this.#sessionId;
+			if (this.#registrationId) {
+				this.#registrationId = undefined;
+				this.#onRegistrationResult?.(
+					previousSessionId ?? "",
+					new Error("The OMP session changed before relay instance registration completed."),
+				);
+			}
+			this.#registered = false;
 			const pendingNewSession = this.#pendingNewSession;
 			const preserveForRemoteNew =
 				!!nextSessionId &&

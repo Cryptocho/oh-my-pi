@@ -215,6 +215,9 @@ class _RemoteNotificationTask extends TaskHandler {
   bool _ownershipLoaded = false;
   RemoteClient? _ownershipClient;
   final Map<String, String> _instanceOwners = {};
+  final Map<String, LauncherPresence> _launchers = {};
+  final List<JsonMap> _pendingLaunchFrames = [];
+  bool _launchersLoaded = false;
   late final NotificationOwnershipFilter _ownershipFilter =
       NotificationOwnershipFilter(
         ownerIdFor: (instanceId) => _instanceOwners[instanceId],
@@ -343,6 +346,9 @@ class _RemoteNotificationTask extends TaskHandler {
       }
       _identityId = authenticatedDevice.response['identityId'] as String? ?? '';
       _instanceOwners.clear();
+      _launchers.clear();
+      _pendingLaunchFrames.clear();
+      _launchersLoaded = false;
       _ownershipLoaded = false;
       _ownershipClient = null;
       _ownershipFilter.clear();
@@ -362,6 +368,24 @@ class _RemoteNotificationTask extends TaskHandler {
               final instanceId = frame['instanceId'];
               if (instanceId is String) _instanceOwners.remove(instanceId);
               _ownershipFilter.ownershipChanged();
+            case 'launchers':
+              _replaceLaunchers(frame['launchers']);
+              _flushPendingLaunchFrames();
+            case 'launcher_presence':
+              final computerId = frame['computerId'];
+              if (frame['state'] == 'online' && frame['launcher'] is Map) {
+                final launcher = LauncherPresence.fromJson(
+                  asJsonMap(frame['launcher']),
+                );
+                if (launcher.computerId.isNotEmpty) {
+                  _launchers[launcher.computerId] = launcher;
+                  _flushPendingLaunchFrames();
+                }
+              } else if (computerId is String) {
+                _launchers.remove(computerId);
+              }
+            case 'launch_pending':
+              _receiveLaunchPending(frame);
             case 'notification':
               final event = RemoteNotification.tryParse(jsonEncode(frame));
               if (event != null) {
@@ -383,6 +407,7 @@ class _RemoteNotificationTask extends TaskHandler {
         onError: (_) => _scheduleRetry(generation),
         onDone: () => _scheduleRetry(generation),
       );
+      await _loadLaunchers(next, generation);
       if (_ownershipFilter.onlyOwnedSessions) {
         await _loadOwnership(next, generation);
       }
@@ -493,6 +518,17 @@ class _RemoteNotificationTask extends TaskHandler {
     }
   }
 
+  Future<void> _loadLaunchers(RemoteClient client, int generation) async {
+    try {
+      final response = await client.getLaunchers();
+      if (generation != _generation || !identical(_client, client)) return;
+      _replaceLaunchers(response['launchers']);
+      _flushPendingLaunchFrames();
+    } catch (_) {
+      if (!client.isOpen) rethrow;
+    }
+  }
+
   Future<void> _loadOwnershipSafely(RemoteClient client, int generation) async {
     try {
       await _loadOwnership(client, generation);
@@ -512,6 +548,70 @@ class _RemoteNotificationTask extends TaskHandler {
         _applyInstanceOwner(item);
       }
     }
+  }
+
+  void _replaceLaunchers(Object? value) {
+    _launchers.clear();
+    _launchersLoaded = true;
+    if (value is List) {
+      for (final item in value.whereType<Map>()) {
+        final launcher = LauncherPresence.fromJson(asJsonMap(item));
+        if (launcher.computerId.isNotEmpty) {
+          _launchers[launcher.computerId] = launcher;
+        }
+      }
+    }
+  }
+
+  void _receiveLaunchPending(JsonMap frame) {
+    final computerId = frame['computerId'];
+    if (computerId is String && _launchers.containsKey(computerId)) {
+      _deliverLaunchPending(frame);
+    } else if (!_launchersLoaded && _pendingLaunchFrames.length < 32) {
+      _pendingLaunchFrames.add(frame);
+    }
+  }
+
+  void _flushPendingLaunchFrames() {
+    if (_pendingLaunchFrames.isEmpty) return;
+    final pending = List<JsonMap>.of(_pendingLaunchFrames);
+    _pendingLaunchFrames.clear();
+    for (final frame in pending) {
+      _receiveLaunchPending(frame);
+    }
+  }
+
+  void _deliverLaunchPending(JsonMap frame) {
+    final event = _launchNotification(frame);
+    if (event == null ||
+        event.ownerId != _identityId ||
+        event.requesterIdentityId == event.ownerId) {
+      return;
+    }
+    if (_notificationsEnabled && (_categories[event.kind] ?? false)) {
+      _dispatchNotification(event);
+    }
+    FlutterForegroundTask.sendDataToMain(event.toJson());
+  }
+
+  RemoteNotification? _launchNotification(JsonMap frame) {
+    final computerId = frame['computerId'];
+    final projectId = frame['projectId'];
+    if (computerId is! String || projectId is! String) return null;
+    final launcher = _launchers[computerId];
+    String? projectLabel;
+    for (final project in launcher?.projects ?? const <LauncherProject>[]) {
+      if (project.projectId == projectId) {
+        projectLabel = project.label;
+        break;
+      }
+    }
+    return RemoteNotification.fromLaunchPending(
+      frame,
+      computerLabel: launcher?.label,
+      projectLabel: projectLabel,
+      ownerId: launcher?.ownerId,
+    );
   }
 
   void _applyInstanceOwner(Object? value) {

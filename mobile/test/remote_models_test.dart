@@ -68,7 +68,13 @@ void main() {
       'sessionId': 's',
       'seq': 3,
       'blocks': [
-        {'blockId': 'b', 'kind': 'tool', 'text': 'running', 'state': 'running'},
+        {
+          'blockId': 'b',
+          'kind': 'tool',
+          'text': 'running',
+          'intent': 'Inspect the current changes',
+          'state': 'running',
+        },
       ],
       'rights': {'mode': 'read'},
       'status': {
@@ -89,6 +95,7 @@ void main() {
     expect(snapshot.status.state, InstanceState.waiting);
     expect(snapshot.status.model, isNull);
     expect(snapshot.blocks.single.state, 'running');
+    expect(snapshot.blocks.single.intent, 'Inspect the current changes');
     expect(snapshot.models, ['model-a']);
     expect(snapshot.efforts, ['high']);
   });

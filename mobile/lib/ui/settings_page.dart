@@ -562,5 +562,6 @@ String _notificationKindLabel(String kind) => switch (kind) {
   'ask' => '等待回答',
   'control_request' => '控制权申请',
   'control_decision' => '控制权决定',
+  'launch_request' => '新建实例审批',
   _ => kind,
 };

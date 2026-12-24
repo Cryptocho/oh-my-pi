@@ -832,6 +832,11 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	};
 	/** One line of transcript text, as excerpts reach a row. */
 	const line = (text: string): string => flattenLine(sanitizeText(text));
+	const pickerDetailPassage = (session: SessionSelectorEntry): Passage | undefined => {
+		if (!session.pickerDetail) return undefined;
+		const text = line(session.pickerDetail);
+		return { text, hits: [], spans: [{ t: text }] };
+	};
 	const leafText = (row: FamilyTreeLeafRow): { name: string; detail: string } =>
 		conversationLeafText(row.leaf, row.siblings, row.copies);
 	/** The first row of each unfolded family in the list, which carries the family's heading. */
@@ -867,6 +872,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			const label = truncateToWidth(leaf?.name ?? sessionLabel(session), TRUNCATE_LENGTHS.LINE);
 			const hidden = view?.folded.get(session.path);
 			const passage =
+				pickerDetailPassage(session) ??
 				lookupPassage(session, label) ??
 				(leaf
 					? leaf.detail
@@ -886,6 +892,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			if (session.status === "interrupted") badges.push({ text: "Interrupted", tone: "warning" });
 			if (session.status === "error") badges.push({ text: "Error", tone: "error" });
 			if (session.status === "aborted") badges.push({ text: "Aborted", tone: "muted" });
+			if (session.status === "active") badges.push({ text: "Active", tone: "accent" });
+			if (session.status === "idle") badges.push({ text: "Idle", tone: "muted" });
 			// A folded family's row stands for the family, not the fork it resumes.
 			if (session.parentSessionPath && !hidden)
 				badges.push({
@@ -906,7 +914,9 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				facts: {
 					when: pickerAge(session.modified.getTime(), at),
 					...(session.size > 0 ? { size: formatBytes(session.size) } : {}),
-					...(session.model ? { model: session.model } : {}),
+					...(session.model || session.effort
+						? { model: [session.model, session.effort].filter(Boolean).join(" · ") }
+						: {}),
 				},
 				title: [
 					session.cwd ? shortenPath(session.cwd) : "",
@@ -1213,6 +1223,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				const leaf = tree ? leafText(tree) : undefined;
 				const title = replaceTabs(leaf?.name ?? sessionLabel(session));
 				const passage =
+					pickerDetailPassage(session) ??
 					lookupPassage(session, title) ??
 					(leaf
 						? leaf.detail
@@ -1239,7 +1250,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					current: session.path === props.currentSessionPath,
 					pinned: pinned.has(session.id),
 					status: session.status,
-					model: session.model ?? "",
+					model: [session.model, session.effort].filter(Boolean).join(" · "),
 					fork:
 						session.parentSessionPath === undefined || hidden
 							? undefined

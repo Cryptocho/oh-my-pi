@@ -29,6 +29,7 @@ class SessionController extends ChangeNotifier {
   List<RemoteBtwTopic> btwTopics = const [];
   List<RemoteOperation> operations = const [];
   List<RemoteTransientEvent> transients = const [];
+  RemoteTransientEvent? _latestIrcTransient;
   List<String> compactModes = const [];
   bool? branchSummaryEnabled;
   List<String> models = const [];
@@ -68,6 +69,7 @@ class SessionController extends ChangeNotifier {
   bool get loaded => snapshot != null;
   bool get canControl => rights?.canControl ?? false;
   bool get isOwner => rights?.mode == RightsMode.owner;
+  RemoteTransientEvent? get latestIrcTransient => _latestIrcTransient;
   List<RemoteAgent> get activeAgents => agents
       .where((agent) => agent.status == 'running')
       .toList(growable: false);
@@ -152,6 +154,7 @@ class SessionController extends ChangeNotifier {
     btwTopics = const [];
     operations = const [];
     transients = const [];
+    _latestIrcTransient = null;
     compactModes = const [];
     branchSummaryEnabled = null;
     models = const [];
@@ -428,6 +431,7 @@ class SessionController extends ChangeNotifier {
     btwTopics = const [];
     operations = const [];
     transients = const [];
+    _latestIrcTransient = null;
     compactModes = const [];
     branchSummaryEnabled = null;
     models = const [];
@@ -552,11 +556,11 @@ class SessionController extends ChangeNotifier {
     rewindPoints = next.rewindPoints;
     btwTopics = next.btwTopics;
     operations = next.operations;
-    transients = next.transients
-        .where(
-          (event) => event.expiresAt > DateTime.now().millisecondsSinceEpoch,
-        )
-        .toList(growable: false);
+    transients = _retainLatestIrcTransient(
+      next.transients.where(
+        (event) => event.expiresAt > DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
     compactModes = next.compactModes;
     branchSummaryEnabled = next.branchSummaryEnabled;
     models = next.models;
@@ -695,6 +699,10 @@ class SessionController extends ChangeNotifier {
       transients = transients
           .where((event) => !removed.contains(event.id))
           .toList(growable: false);
+      final currentIrc = _latestIrcTransient;
+      if (currentIrc != null && removed.contains(currentIrc.id)) {
+        _latestIrcTransient = null;
+      }
     }
     if (payload['transients'] is List) {
       final incoming = (payload['transients'] as List)
@@ -709,8 +717,9 @@ class SessionController extends ChangeNotifier {
       for (final event in incoming) {
         byId[event.id] = event;
       }
-      transients = byId.values.toList(growable: false)
+      final sorted = byId.values.toList(growable: false)
         ..sort((left, right) => left.createdAt.compareTo(right.createdAt));
+      transients = _retainLatestIrcTransient(sorted);
       _scheduleTransientExpiry();
     } else if (payload['removeTransients'] is List) {
       _scheduleTransientExpiry();
@@ -897,10 +906,34 @@ class SessionController extends ChangeNotifier {
         transients = transients
             .where((event) => event.expiresAt > now)
             .toList(growable: false);
+        final latestIrc = _latestIrcTransient;
+        if (latestIrc != null && latestIrc.expiresAt <= now) {
+          _latestIrcTransient = null;
+        }
         _scheduleTransientExpiry();
         notifyListeners();
       },
     );
+  }
+
+  List<RemoteTransientEvent> _retainLatestIrcTransient(
+    Iterable<RemoteTransientEvent> events,
+  ) {
+    final retained = <RemoteTransientEvent>[];
+    RemoteTransientEvent? latestIrc;
+    for (final event in events) {
+      if (event.kind == 'irc' &&
+          (event.direction == 'incoming' || event.direction == 'relay')) {
+        if (latestIrc == null || event.createdAt >= latestIrc.createdAt) {
+          latestIrc = event;
+        }
+      } else {
+        retained.add(event);
+      }
+    }
+    _latestIrcTransient = latestIrc;
+    if (latestIrc != null) retained.add(latestIrc);
+    return retained;
   }
 
   void _failActionAcks(String message) {

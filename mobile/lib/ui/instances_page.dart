@@ -22,6 +22,13 @@ class _InstancesPageState extends State<InstancesPage> {
   @override
   Widget build(BuildContext context) {
     final app = widget.app;
+    final approvals = app.launchRequests
+        .where((request) => request.canDecide(app.identityId))
+        .toList();
+    final requestStatus = app.launchRequests
+        .where((request) => !request.canDecide(app.identityId))
+        .take(3)
+        .toList();
     final owners = app.instances.map((item) => item.ownerName).toSet().toList()
       ..sort();
     final filtered =
@@ -51,7 +58,9 @@ class _InstancesPageState extends State<InstancesPage> {
     }
 
     return RefreshIndicator(
-      onRefresh: app.refreshInstances,
+      onRefresh: () async {
+        await Future.wait([app.refreshInstances(), app.refreshLaunchers()]);
+      },
       child: CustomScrollView(
         physics: const AlwaysScrollableScrollPhysics(),
         slivers: [
@@ -60,8 +69,18 @@ class _InstancesPageState extends State<InstancesPage> {
             title: const Text('实例'),
             actions: [
               IconButton(
-                tooltip: '刷新在线实例',
-                onPressed: app.refreshInstances,
+                tooltip: '新建实例',
+                onPressed: () => _showCreateSession(context, app),
+                icon: const Icon(Icons.add_rounded),
+              ),
+              IconButton(
+                tooltip: '刷新实例与电脑',
+                onPressed: () async {
+                  await Future.wait([
+                    app.refreshInstances(),
+                    app.refreshLaunchers(),
+                  ]);
+                },
                 icon: const Icon(Icons.refresh_rounded),
               ),
             ],
@@ -89,10 +108,36 @@ class _InstancesPageState extends State<InstancesPage> {
               ),
             ),
           ),
+          if (approvals.isNotEmpty)
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
+              sliver: SliverList.separated(
+                itemCount: approvals.length,
+                itemBuilder: (context, index) =>
+                    _LaunchApprovalCard(request: approvals[index], app: app),
+                separatorBuilder: (_, _) => const SizedBox(height: 9),
+              ),
+            ),
+          if (requestStatus.isNotEmpty)
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+              sliver: SliverList.separated(
+                itemCount: requestStatus.length,
+                itemBuilder: (context, index) =>
+                    _LaunchStatusCard(request: requestStatus[index], app: app),
+                separatorBuilder: (_, _) => const SizedBox(height: 8),
+              ),
+            ),
           if (filtered.isEmpty)
             SliverFillRemaining(
               hasScrollBody: false,
-              child: _EmptyInstances(loading: app.connecting),
+              child: _EmptyInstances(
+                loading:
+                    app.connecting ||
+                    (app.client?.isOpen == true && !app.instancesLoaded),
+                app: app,
+                onCreate: () => _showCreateSession(context, app),
+              ),
             )
           else
             ...grouped.entries.map((entry) {
@@ -131,6 +176,29 @@ class _InstancesPageState extends State<InstancesPage> {
       ),
     );
   }
+}
+
+Future<void> _showCreateSession(
+  BuildContext context,
+  RemoteAppState app,
+) async {
+  final submitted = await showModalBottomSheet<({bool owner, String computer})>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    showDragHandle: true,
+    builder: (_) => _CreateSessionSheet(app: app),
+  );
+  if (!context.mounted || submitted == null) return;
+  ScaffoldMessenger.of(context).showSnackBar(
+    SnackBar(
+      content: Text(
+        submitted.owner
+            ? '已向 ${submitted.computer} 发送新建实例请求'
+            : '已请求 ${submitted.computer} 的所有者批准',
+      ),
+    ),
+  );
 }
 
 class _ComputerHeading extends StatelessWidget {
@@ -328,40 +396,612 @@ class _Metadata extends StatelessWidget {
 }
 
 class _EmptyInstances extends StatelessWidget {
-  const _EmptyInstances({required this.loading});
+  const _EmptyInstances({
+    required this.loading,
+    required this.app,
+    required this.onCreate,
+  });
 
   final bool loading;
+  final RemoteAppState app;
+  final VoidCallback onCreate;
 
   @override
-  Widget build(BuildContext context) => Center(
-    child: Padding(
-      padding: const EdgeInsets.all(32),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
+  Widget build(BuildContext context) {
+    final connected = app.client?.isOpen == true;
+    final foundLauncher = app.launchers.isNotEmpty;
+    final heading = loading
+        ? '正在同步实例…'
+        : foundLauncher
+        ? '电脑已就绪，还没有会话'
+        : connected
+        ? '暂未发现可用电脑'
+        : '电脑连接不可用';
+    final detail = loading
+        ? '会话和可新建会话的电脑正在同步。'
+        : foundLauncher
+        ? ''
+        : connected
+        ? '请在电脑运行 `omp privilege` 并保持 OMP Remote 在线。'
+        : '连接恢复后可查看电脑状态并创建会话。';
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              loading
+                  ? Icons.sync_rounded
+                  : foundLauncher
+                  ? Icons.rocket_launch_outlined
+                  : Icons.laptop_chromebook_outlined,
+              size: 44,
+              color: foundLauncher ? Mocha.blue : Mocha.muted,
+            ),
+            const SizedBox(height: 14),
+            Text(heading, style: Theme.of(context).textTheme.titleMedium),
+            if (detail.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                detail,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Mocha.muted, height: 1.4),
+              ),
+            ],
+            const SizedBox(height: 18),
+            FilledButton.icon(
+              onPressed: onCreate,
+              icon: const Icon(Icons.add_rounded),
+              label: const Text('新建实例'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _CreateSessionSheet extends StatefulWidget {
+  const _CreateSessionSheet({required this.app});
+
+  final RemoteAppState app;
+
+  @override
+  State<_CreateSessionSheet> createState() => _CreateSessionSheetState();
+}
+
+class _CreateSessionSheetState extends State<_CreateSessionSheet> {
+  String? _computerId;
+  String? _projectId;
+  String? _model;
+  String? _effort;
+  String? _error;
+  bool _submitting = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final app = widget.app;
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+
+    return AnimatedBuilder(
+      animation: app,
+      builder: (context, _) {
+        final currentComputers = app.launchers;
+        final currentComputer = currentComputers
+            .where((item) => item.computerId == _computerId)
+            .firstOrNull;
+        final activeComputer = currentComputer ?? currentComputers.firstOrNull;
+        final activeProjects = activeComputer?.projects ?? const [];
+        final selectedProjectId =
+            activeProjects.any((project) => project.projectId == _projectId)
+            ? _projectId
+            : activeProjects.firstOrNull?.projectId;
+        final selectedProject = activeProjects
+            .where((project) => project.projectId == selectedProjectId)
+            .firstOrNull;
+        final activeModels = selectedProject?.models ?? const <String>[];
+        final selectedModel = activeModels.contains(_model) ? _model : null;
+        final activeEfforts = selectedModel == null
+            ? const <String>[]
+            : selectedProject?.effortsByModel[selectedModel] ??
+                  const <String>[];
+        final selectedEffort = activeEfforts.contains(_effort) ? _effort : null;
+        return Padding(
+          padding: EdgeInsets.only(bottom: bottomInset),
+          child: SafeArea(
+            top: false,
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text('新建实例', style: Theme.of(context).textTheme.titleLarge),
+                  const SizedBox(height: 5),
+                  const Text(
+                    '在所选电脑后台运行 OMP。',
+                    style: TextStyle(color: Mocha.muted, height: 1.35),
+                  ),
+                  const SizedBox(height: 18),
+                  if (currentComputers.isEmpty) ...[
+                    _LauncherUnavailable(
+                      loading: !app.launchersLoaded,
+                      connected: app.client?.isOpen == true,
+                    ),
+                    const SizedBox(height: 12),
+                    OutlinedButton.icon(
+                      onPressed: _submitting ? null : app.refreshLaunchers,
+                      icon: const Icon(Icons.refresh_rounded),
+                      label: const Text('重新查找电脑'),
+                    ),
+                  ] else ...[
+                    DropdownButtonFormField<String>(
+                      isExpanded: true,
+                      initialValue: activeComputer?.computerId,
+                      decoration: const InputDecoration(
+                        labelText: '电脑',
+                        prefixIcon: Icon(Icons.computer_rounded),
+                      ),
+                      items: currentComputers
+                          .map(
+                            (item) => DropdownMenuItem(
+                              value: item.computerId,
+                              child: Text(
+                                item.ownerId == app.identityId
+                                    ? item.label
+                                    : '${item.label} · ${item.ownerName}',
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          )
+                          .toList(),
+                      onChanged: _submitting
+                          ? null
+                          : (value) => setState(() {
+                              _computerId = value;
+                              _projectId = null;
+                              _model = null;
+                              _effort = null;
+                              _error = null;
+                            }),
+                    ),
+                    const SizedBox(height: 13),
+                    if (activeProjects.isEmpty)
+                      const _LauncherUnavailable(
+                        loading: false,
+                        connected: true,
+                        message: '这台电脑当前没有可选项目。',
+                      )
+                    else
+                      DropdownButtonFormField<String>(
+                        key: ValueKey(
+                          'project-${activeComputer?.computerId}-$selectedProjectId',
+                        ),
+                        isExpanded: true,
+                        initialValue: selectedProjectId,
+                        decoration: const InputDecoration(
+                          labelText: '项目目录',
+                          prefixIcon: Icon(Icons.folder_open_rounded),
+                        ),
+                        items: activeProjects
+                            .map(
+                              (item) => DropdownMenuItem(
+                                value: item.projectId,
+                                child: Text(
+                                  item.label,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            )
+                            .toList(),
+                        onChanged: _submitting
+                            ? null
+                            : (value) => setState(() {
+                                _projectId = value;
+                                _model = null;
+                                _effort = null;
+                                _error = null;
+                              }),
+                      ),
+                    const SizedBox(height: 13),
+                    DropdownButtonFormField<String>(
+                      isExpanded: true,
+                      initialValue: selectedModel ?? '',
+                      decoration: const InputDecoration(
+                        labelText: '模型',
+                        prefixIcon: Icon(RemoteGlyphs.model),
+                      ),
+                      items: [
+                        const DropdownMenuItem(
+                          value: '',
+                          child: Text('使用电脑默认模型'),
+                        ),
+                        ...activeModels.map(
+                          (value) => DropdownMenuItem(
+                            value: value,
+                            child: Text(value, overflow: TextOverflow.ellipsis),
+                          ),
+                        ),
+                      ],
+                      onChanged: _submitting
+                          ? null
+                          : (value) => setState(() {
+                              _model = value == null || value.isEmpty
+                                  ? null
+                                  : value;
+                              _effort = null;
+                              _error = null;
+                            }),
+                    ),
+                    const SizedBox(height: 13),
+                    DropdownButtonFormField<String>(
+                      isExpanded: true,
+                      initialValue: selectedEffort ?? '',
+                      decoration: const InputDecoration(
+                        labelText: '推理强度',
+                        prefixIcon: Icon(RemoteGlyphs.controls),
+                      ),
+                      items: [
+                        const DropdownMenuItem(
+                          value: '',
+                          child: Text('使用电脑默认强度'),
+                        ),
+                        ...activeEfforts.map(
+                          (value) => DropdownMenuItem(
+                            value: value,
+                            child: Text(value),
+                          ),
+                        ),
+                      ],
+                      onChanged: _submitting || selectedModel == null
+                          ? null
+                          : (value) => setState(() {
+                              _effort = value == null || value.isEmpty
+                                  ? null
+                                  : value;
+                              _error = null;
+                            }),
+                    ),
+                    if (_model == null) ...[
+                      const SizedBox(height: 5),
+                      const Text(
+                        '先选模型，再选推理强度。',
+                        style: TextStyle(color: Mocha.muted, fontSize: 12),
+                      ),
+                    ],
+                    if (_error != null) ...[
+                      const SizedBox(height: 12),
+                      Text(_error!, style: const TextStyle(color: Mocha.red)),
+                    ],
+                    const SizedBox(height: 18),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        onPressed:
+                            _submitting ||
+                                activeComputer == null ||
+                                activeProjects.isEmpty ||
+                                app.client?.isOpen != true
+                            ? null
+                            : () => _submit(
+                                activeComputer,
+                                selectedProjectId!,
+                                model: selectedModel,
+                                effort: selectedEffort,
+                              ),
+                        icon: const Icon(Icons.rocket_launch_rounded),
+                        label: Text(
+                          activeComputer?.ownerId == app.identityId
+                              ? '创建实例'
+                              : '请求所有者批准',
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  void _submit(
+    LauncherPresence computer,
+    String projectId, {
+    required String? model,
+    required String? effort,
+  }) {
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    try {
+      widget.app.requestLaunch(
+        computerId: computer.computerId,
+        projectId: projectId,
+        model: model,
+        effort: effort,
+      );
+      Navigator.of(context).pop((
+        owner: computer.ownerId == widget.app.identityId,
+        computer: computer.label,
+      ));
+    } catch (error) {
+      setState(() {
+        _submitting = false;
+        _error = '$error';
+      });
+    }
+  }
+}
+
+class _LauncherUnavailable extends StatelessWidget {
+  const _LauncherUnavailable({
+    required this.loading,
+    required this.connected,
+    this.message,
+  });
+
+  final bool loading;
+  final bool connected;
+  final String? message;
+
+  @override
+  Widget build(BuildContext context) {
+    final text =
+        message ??
+        (loading
+            ? '正在查找可新建会话的电脑…'
+            : connected
+            ? '没有在线的 launcher。请在电脑执行 `omp privilege` 并保持 Remote 在线。'
+            : '连接已断开，暂时无法请求新建会话。');
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Mocha.surface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Mocha.overlay),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Icon(
-            loading ? Icons.sync_rounded : Icons.laptop_chromebook_outlined,
-            size: 44,
-            color: Mocha.muted,
+            loading ? Icons.sync_rounded : Icons.cloud_off_rounded,
+            size: 19,
+            color: loading ? Mocha.yellow : Mocha.muted,
           ),
-          const SizedBox(height: 14),
-          Text(
-            loading ? '正在同步实例…' : '还没有在线实例',
-            style: Theme.of(context).textTheme.titleMedium,
+          const SizedBox(width: 10),
+          Expanded(child: Text(text, style: const TextStyle(height: 1.35))),
+        ],
+      ),
+    );
+  }
+}
+
+class _LaunchApprovalCard extends StatelessWidget {
+  const _LaunchApprovalCard({required this.request, required this.app});
+
+  final RemoteLaunchRequest request;
+  final RemoteAppState app;
+
+  @override
+  Widget build(BuildContext context) => Card(
+    child: Padding(
+      padding: const EdgeInsets.fromLTRB(15, 13, 15, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(
+                Icons.verified_user_outlined,
+                size: 19,
+                color: Mocha.yellow,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '新建实例请求',
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
+              ),
+              Text(
+                '待审批',
+                style: const TextStyle(color: Mocha.yellow, fontSize: 12),
+              ),
+            ],
           ),
           const SizedBox(height: 8),
           Text(
-            loading
-                ? '实例列表会在连接后自动更新'
-                : '在电脑上的 OMP 启用 Remote 并配对后，运行中的会话会显示在这里。',
-            textAlign: TextAlign.center,
-            style: const TextStyle(color: Mocha.muted, height: 1.4),
+            '${request.requesterName ?? '其他用户'} · ${request.computerLabel ?? request.computerId}',
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+          const SizedBox(height: 3),
+          Text(
+            request.projectLabel ?? request.projectId,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          const SizedBox(height: 3),
+          Text(
+            '${request.model ?? '电脑默认模型'} · ${request.effort ?? '默认强度'}',
+            style: const TextStyle(color: Mocha.muted, fontSize: 12),
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            '仅批准本次新建，不授予控制权。',
+            style: TextStyle(color: Mocha.muted, fontSize: 12, height: 1.3),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton(
+                onPressed: () => _decide(context, allow: false),
+                child: const Text('拒绝'),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.tonal(
+                onPressed: () => _decide(context, allow: true),
+                child: const Text('允许一次'),
+              ),
+            ],
           ),
         ],
       ),
     ),
   );
+
+  void _decide(BuildContext context, {required bool allow}) {
+    try {
+      app.decideLaunch(request.requestId, allow: allow);
+    } catch (error) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('无法提交审批：$error')));
+    }
+  }
 }
+
+class _LaunchStatusCard extends StatelessWidget {
+  const _LaunchStatusCard({required this.request, required this.app});
+
+  final RemoteLaunchRequest request;
+  final RemoteAppState app;
+
+  @override
+  Widget build(BuildContext context) {
+    final (label, color) = switch (request.state) {
+      'sending' => ('正在提交', Mocha.blue),
+      'pending' =>
+        request.requesterIdentityId == app.identityId
+            ? ('等待电脑响应', Mocha.yellow)
+            : ('等待所有者批准', Mocha.yellow),
+      'checking' => ('正在确认请求状态', Mocha.blue),
+      'deciding' => ('正在发送决定', Mocha.blue),
+      'starting' => ('等待实例上线', Mocha.blue),
+      'started' => ('实例已就绪', Mocha.green),
+      'denied' => ('所有者已拒绝', Mocha.red),
+      'expired' => ('请求已过期', Mocha.muted),
+      'cancelled' => ('请求已取消', Mocha.muted),
+      _ => ('创建失败', Mocha.red),
+    };
+    final instance = app.instances
+        .where((item) => item.instanceId == request.instanceId)
+        .firstOrNull;
+    final canOpen = request.state == 'started' && instance != null;
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: canOpen
+            ? () => Navigator.of(context).push<void>(
+                MaterialPageRoute(
+                  builder: (_) => SessionPage(
+                    app: app,
+                    instance: instance,
+                    initialSessionId:
+                        request.sessionId ?? instance.status.sessionId,
+                  ),
+                ),
+              )
+            : null,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+          child: Row(
+            children: [
+              Icon(
+                request.state == 'started'
+                    ? Icons.check_circle_outline_rounded
+                    : request.state == 'rejected'
+                    ? Icons.error_outline_rounded
+                    : Icons.hourglass_top_rounded,
+                size: 18,
+                color: color,
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${request.computerLabel ?? request.computerId} · ${request.projectLabel ?? request.projectId} · $label',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    if (request.message case final message?)
+                      Text(
+                        message,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Mocha.muted,
+                          fontSize: 12,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              if (canOpen)
+                const Icon(
+                  Icons.open_in_new_rounded,
+                  size: 17,
+                  color: Mocha.blue,
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+Future<void> showLaunchApprovalDialog(
+  BuildContext context,
+  RemoteAppState app,
+  RemoteLaunchRequest request,
+) => showDialog<void>(
+  context: context,
+  builder: (dialogContext) => AlertDialog(
+    icon: const Icon(Icons.verified_user_outlined, color: Mocha.yellow),
+    title: const Text('新建实例请求'),
+    content: Text(
+      '${request.requesterName ?? '其他用户'} 希望在 ${request.computerLabel ?? request.computerId} 的 ${request.projectLabel ?? request.projectId} 新建实例。\n\n'
+      '模型：${request.model ?? '电脑默认模型'}\n'
+      '推理强度：${request.effort ?? '默认强度'}\n\n'
+      '仅批准本次新建，不授予控制权。',
+    ),
+    actions: [
+      TextButton(
+        onPressed: () {
+          try {
+            app.decideLaunch(request.requestId, allow: false);
+            Navigator.pop(dialogContext);
+          } catch (error) {
+            ScaffoldMessenger.of(context)
+                .showSnackBar(SnackBar(content: Text('无法提交审批：$error')));
+          }
+        },
+        child: const Text('拒绝'),
+      ),
+      FilledButton(
+        onPressed: () {
+          try {
+            app.decideLaunch(request.requestId, allow: true);
+            Navigator.pop(dialogContext);
+          } catch (error) {
+            ScaffoldMessenger.of(context)
+                .showSnackBar(SnackBar(content: Text('无法提交审批：$error')));
+          }
+        },
+        child: const Text('允许一次'),
+      ),
+    ],
+  ),
+);
 
 String _elapsed(int ms) {
   final seconds = (ms / 1000).floor();

@@ -4,37 +4,6 @@ import '../remote/models.dart';
 import 'terminal_title.dart';
 import 'theme.dart';
 
-/// Older desktops sent a history line followed by arbitrary tool output.
-/// Only preview a relative file target or the output count, never the body,
-/// serialized arguments or shell command.
-String _summary(RemoteBlock block) {
-  final summary = block.summary?.trim();
-  if (summary != null && summary.isNotEmpty) return summary;
-  final end = block.text.indexOf('\n');
-  final head = end < 0 ? block.text : block.text.substring(0, end);
-  final target = RegExp(
-    r'^→ (?:read|write|edit)\(([\p{L}\w.~-][\p{L}\w./:~-]*)\) ⇒ ',
-    unicode: true,
-  ).firstMatch(head)?[1];
-  if (target != null &&
-      !RegExp(r'^[A-Za-z]:/').hasMatch(target) &&
-      !target.contains('://') &&
-      !target.split('/').contains('..')) {
-    return target;
-  }
-  final lines = RegExp(r' ⇒ (?:ok|error) · (\d+) lines?\b')
-      .firstMatch(head)?[1];
-  if (lines != null) return '输出 $lines 行';
-  if (block.attachments?.isNotEmpty ?? false) {
-    return '${block.attachments!.length} 张图片';
-  }
-  return switch (block.state) {
-    'running' => '运行中',
-    'error' => '执行失败',
-    _ => '查看详情',
-  };
-}
-
 (String, Color) _appearance(String title) => switch (title) {
   'read' => ('\uf02d', Mocha.blue),
   'write' || 'edit' || 'apply_patch' => ('\uf040', Mocha.peach),
@@ -111,26 +80,28 @@ class ToolActivity extends StatelessWidget {
     required this.first,
     required this.last,
     required this.fold,
-    required this.expanded,
-    required this.onTap,
     required this.onLongPress,
-    required this.child,
+    required this.attachments,
   });
 
   final RemoteBlock block;
   final bool first;
   final bool last;
   final ToolFold? fold;
-  final bool expanded;
-  final VoidCallback onTap;
   final VoidCallback onLongPress;
-  final Widget child;
+  final List<Widget> attachments;
 
   @override
   Widget build(BuildContext context) {
     final title = block.title ?? '工具';
     final (glyph, color) = _appearance(title);
-    final summary = _summary(block);
+    final intent = block.intent?.trim();
+    final summary = block.summary?.trim();
+    final description = intent != null && intent.isNotEmpty
+        ? intent
+        : summary != null && summary.isNotEmpty
+        ? summary
+        : null;
     final (state, indicator) = switch (block.state) {
       'running' => (
         '运行中',
@@ -149,53 +120,48 @@ class ToolActivity extends StatelessWidget {
       ),
       _ => (null, null),
     };
-    final label = Row(
+    final label = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
       children: [
-        SizedBox(
-          width: 18,
-          child: Text(
-            glyph,
-            textScaler: TextScaler.noScaling,
-            textAlign: TextAlign.center,
-            style: terminalTypeface.copyWith(color: color, fontSize: 15),
-          ),
+        Row(
+          children: [
+            SizedBox(
+              width: 18,
+              child: Text(
+                glyph,
+                textScaler: TextScaler.noScaling,
+                textAlign: TextAlign.center,
+                style: terminalTypeface.copyWith(color: color, fontSize: 15),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: terminalTypeface.copyWith(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: color,
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            ?indicator,
+          ],
         ),
-        const SizedBox(width: 8),
-        SizedBox(
-          width:
-              MediaQuery.textScalerOf(context).scale(13).clamp(13.0, 19.0) *
-              4.1,
-          child: Text(
-            title,
-            maxLines: expanded ? null : 1,
-            overflow: expanded ? null : TextOverflow.ellipsis,
-            style: terminalTypeface.copyWith(
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-              color: color,
+        if (description != null)
+          Padding(
+            padding: const EdgeInsets.only(left: 26, top: 3),
+            child: Text(
+              description,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: terminalTypeface.copyWith(fontSize: 12, color: Mocha.text),
             ),
           ),
-        ),
-        const SizedBox(width: 5),
-        Expanded(
-          child: Text(
-            summary,
-            maxLines: expanded ? null : 1,
-            overflow: expanded ? null : TextOverflow.ellipsis,
-            style: terminalTypeface.copyWith(
-              fontSize: 13,
-              color: block.state == 'error' ? Mocha.red : Mocha.text,
-            ),
-          ),
-        ),
-        const SizedBox(width: 6),
-        ?indicator,
-        const SizedBox(width: 5),
-        Icon(
-          expanded ? Icons.keyboard_arrow_up : Icons.keyboard_arrow_right,
-          size: 14,
-          color: Mocha.muted,
-        ),
       ],
     );
     const round = Radius.circular(14);
@@ -213,29 +179,27 @@ class ToolActivity extends StatelessWidget {
           children: [
             ?fold,
             Semantics(
-              button: true,
-              expanded: expanded,
-              label: [title, if (summary != state) ?state, summary].join('，'),
+              label: [title, ?state, ?description].join('，'),
               onLongPressHint: '选择回退目标',
               child: InkWell(
-                onTap: onTap,
                 onLongPress: onLongPress,
                 child: ExcludeSemantics(
                   child: Container(
+                    padding: const EdgeInsets.fromLTRB(11, 6, 11, 8),
                     constraints: const BoxConstraints(minHeight: 48),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 11,
-                      vertical: 6,
-                    ),
                     child: label,
                   ),
                 ),
               ),
             ),
-            if (expanded)
+            if (attachments.isNotEmpty)
               Padding(
-                padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
-                child: child,
+                padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: attachments,
+                ),
               ),
           ],
         ),

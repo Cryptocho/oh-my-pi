@@ -17,16 +17,22 @@ const _localNotificationChannel = MethodChannel(
 );
 
 class _FakeClient extends Fake implements RemoteClient {
-  _FakeClient({this.authenticationError, this.onGetInstances});
+  _FakeClient({
+    this.authenticationError,
+    this.onGetInstances,
+    this.onGetLaunchers,
+  });
 
   final Object? authenticationError;
   final Future<JsonMap> Function()? onGetInstances;
+  final Future<JsonMap> Function()? onGetLaunchers;
   final StreamController<JsonMap> _frames = StreamController.broadcast(
     sync: true,
   );
   String? authenticatedCredential;
   bool closed = false;
   int getInstancesCalls = 0;
+  int getLaunchersCalls = 0;
 
   @override
   bool get isOpen => !closed;
@@ -51,6 +57,15 @@ class _FakeClient extends Fake implements RemoteClient {
     const instances = <JsonMap>[];
     emit({'v': 1, 'type': 'instances', 'instances': instances});
     return {'instances': instances};
+  }
+
+  @override
+  Future<JsonMap> getLaunchers() async {
+    getLaunchersCalls++;
+    if (onGetLaunchers case final handler?) return handler();
+    const launchers = <JsonMap>[];
+    emit({'v': 1, 'type': 'launchers', 'launchers': launchers});
+    return {'launchers': launchers};
   }
 
   @override
@@ -378,6 +393,97 @@ void main() {
         'own-before-snapshot',
         'own-after-snapshot',
       ]);
+      await task.onDestroy(DateTime.now(), false);
+    },
+  );
+
+  test(
+    'launch approval notification bypasses own-session filtering for owner',
+    () async {
+      running = true;
+      final client = _FakeClient(
+        onGetLaunchers: () async => {
+          'launchers': [
+            {
+              'computerId': 'computer-a',
+              'label': 'Gentoo 工作站',
+              'ownerId': 'identity-a',
+              'ownerName': '小林',
+              'projects': [
+                {
+                  'projectId': 'opaque-project',
+                  'label': '/work/omp-demo',
+                  'models': ['openai-codex/gpt-6-luna'],
+                  'effortsByModel': {
+                    'openai-codex/gpt-6-luna': ['medium'],
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      );
+      FlutterSecureStoragePlatform.instance = TestFlutterSecureStoragePlatform({
+        'remote.server': 'wss://relay.example/v1',
+        'remote.credential': 'protected-device-secret',
+        'remote.identity': 'identity-a',
+        'remote.device': 'phone-a',
+        'notifications.resident_enabled': 'true',
+        'notifications.enabled': 'true',
+        'notifications.own_sessions_only': 'true',
+        'notifications.category.launch_request': 'true',
+      });
+      final delivered = <RemoteNotification>[];
+      final task = createRemoteNotificationTask(
+        connect: (_) async => client,
+        deliver: (event) async => delivered.add(event),
+      );
+
+      await task.onStart(DateTime.now(), TaskStarter.system);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(client.getLaunchersCalls, 1);
+      expect(client.getInstancesCalls, 1);
+
+      client.emit({
+        'v': 1,
+        'type': 'launch_pending',
+        'requestId': 'launch-request-1',
+        'computerId': 'computer-a',
+        'projectId': 'opaque-project',
+        'model': 'openai-codex/gpt-6-luna',
+        'effort': 'medium',
+        'expiresAt': 5000,
+        'requester': {
+          'identityId': 'identity-b',
+          'deviceId': 'phone-b',
+          'name': '小周',
+        },
+      });
+      await Future<void>.delayed(Duration.zero);
+
+      expect(delivered, hasLength(1));
+      expect(delivered.single.kind, 'launch_request');
+      expect(delivered.single.requesterName, '小周');
+      expect(delivered.single.computerLabel, 'Gentoo 工作站');
+      expect(delivered.single.projectLabel, '/work/omp-demo');
+      expect(delivered.single.model, 'openai-codex/gpt-6-luna');
+      expect(delivered.single.effort, 'medium');
+      expect(delivered.single.ownerId, 'identity-a');
+
+      client.emit({
+        'v': 1,
+        'type': 'launch_pending',
+        'requestId': 'owner-direct-1',
+        'computerId': 'computer-a',
+        'projectId': 'opaque-project',
+        'requester': {
+          'identityId': 'identity-a',
+          'deviceId': 'phone-a',
+          'name': '小林',
+        },
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(delivered, hasLength(1));
       await task.onDestroy(DateTime.now(), false);
     },
   );

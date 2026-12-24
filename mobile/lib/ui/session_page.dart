@@ -63,7 +63,6 @@ class _SessionPageState extends State<SessionPage> {
   bool _keyboardOpen = false;
   late String _sessionId;
   String? _firstBlock;
-  final _openTools = <String>{};
   final _openRuns = <String>{};
   bool _userDragging = false;
   bool _followLatest = true;
@@ -115,10 +114,10 @@ class _SessionPageState extends State<SessionPage> {
     return false;
   }
 
-  void _toggleTool(Set<String> open, String id) {
+  void _toggleToolRun(String id) {
     setState(() {
       // Expanding is a reading action. Don't scroll past its start.
-      if (open.add(id)) {
+      if (_openRuns.add(id)) {
         _followLatest = false;
         // Short results that still fit don't trigger a metrics notification.
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -129,7 +128,7 @@ class _SessionPageState extends State<SessionPage> {
           }
         });
       } else {
-        open.remove(id);
+        _openRuns.remove(id);
       }
     });
   }
@@ -141,7 +140,6 @@ class _SessionPageState extends State<SessionPage> {
       _todosExpanded = false;
       _subagentsExpanded = false;
       _firstBlock = null;
-      _openTools.clear();
       _openRuns.clear();
       _followLatest = true;
       _attachmentCache.clear();
@@ -1188,7 +1186,7 @@ class _SessionPageState extends State<SessionPage> {
                     onInterrupt: isWorking && canAct ? _interrupt : null,
                   ),
                 if (_session.loaded)
-                  SessionTransients(events: _session.transients),
+                  SessionTransients(event: _session.latestIrcTransient),
               ]),
             ),
             if (!canAct)
@@ -1287,21 +1285,14 @@ class _SessionPageState extends State<SessionPage> {
       final open = _openRuns.contains(id);
       final foldable = all
           .getRange(start, i - 3)
-          .where(
-            (b) =>
-                (b.state == 'done' || b.state == null) &&
-                (open || !_openTools.contains(b.blockId)),
-          )
+          .where((b) => b.state == 'done' || b.state == null)
           .toSet();
       if (foldable.length >= 3) {
         folds[blocks.length] = ToolFold(
           count: i - start,
           hidden: foldable.length,
           expanded: open,
-          onTap: () {
-            if (open) _openTools.removeAll(foldable.map((b) => b.blockId));
-            _toggleTool(_openRuns, id);
-          },
+          onTap: () => _toggleToolRun(id),
         );
         if (!open) {
           blocks.addAll(
@@ -1326,8 +1317,6 @@ class _SessionPageState extends State<SessionPage> {
       onAttachment: _openAttachment,
       loadAttachment: _loadAttachment,
       fold: folds[index],
-      toolExpanded: _openTools.contains(blocks[index].blockId),
-      onToolExpansion: () => _toggleTool(_openTools, blocks[index].blockId),
     );
     return Stack(
       children: [
@@ -1537,8 +1526,6 @@ class _ChatMessage extends StatelessWidget {
     required this.onAttachment,
     required this.loadAttachment,
     required this.fold,
-    required this.toolExpanded,
-    required this.onToolExpansion,
   });
 
   final RemoteBlock block;
@@ -1548,8 +1535,6 @@ class _ChatMessage extends StatelessWidget {
   final Future<void> Function(String id, [ImageDownload? loaded]) onAttachment;
   final Future<ImageDownload> Function(String id) loadAttachment;
   final ToolFold? fold;
-  final bool toolExpanded;
-  final VoidCallback onToolExpansion;
 
   bool _sameSpeaker(RemoteBlock? other) =>
       (block.kind == 'assistant' || block.kind == 'user') &&
@@ -1562,10 +1547,31 @@ class _ChatMessage extends StatelessWidget {
     final isTool = block.kind == 'tool';
     final system = block.kind == 'system';
     final diff = block.kind == 'diff';
+    final attachments = [
+      for (final file in block.attachments ?? const <RemoteAttachment>[])
+        _AttachmentPreview(
+          key: ValueKey('attachment-${file.attachmentId}'),
+          attachment: file,
+          load: () => loadAttachment(file.attachmentId),
+          onOpen: (image) => onAttachment(file.attachmentId, image),
+          onLongPress: () => onRewind(block),
+        ),
+    ];
+    if (isTool) {
+      return ToolActivity(
+        block: block,
+        first: previous?.kind != 'tool',
+        last: next?.kind != 'tool',
+        fold: fold,
+        attachments: attachments,
+        onLongPress: () => onRewind(block),
+      );
+    }
+
     final grouped = _sameSpeaker(previous);
     final header = [
       if (!grouped) ?block.sender,
-      if (!isTool && block.title != block.sender) ?block.title,
+      if (block.title != block.sender) ?block.title,
     ].join(' · ');
     final body = Column(
       mainAxisSize: MainAxisSize.min,
@@ -1596,33 +1602,14 @@ class _ChatMessage extends StatelessWidget {
               subdued: system,
               onRewind: () => onRewind(block),
             ),
-        for (final file in block.attachments ?? const <RemoteAttachment>[])
-          _AttachmentPreview(
-            key: ValueKey('attachment-${file.attachmentId}'),
-            attachment: file,
-            load: () => loadAttachment(file.attachmentId),
-            onOpen: (image) => onAttachment(file.attachmentId, image),
-            onLongPress: () => onRewind(block),
-          ),
-        if (!isTool && block.state != null && block.state != 'done')
+        ...attachments,
+        if (block.state != null && block.state != 'done')
           _MessageState(
             state: block.state!,
             assistant: block.kind == 'assistant',
           ),
       ],
     );
-    if (isTool) {
-      return ToolActivity(
-        block: block,
-        first: previous?.kind != 'tool',
-        last: next?.kind != 'tool',
-        fold: fold,
-        expanded: toolExpanded,
-        onTap: onToolExpansion,
-        onLongPress: () => onRewind(block),
-        child: body,
-      );
-    }
 
     const round = Radius.circular(18);
     const joint = Radius.circular(5);
@@ -2089,6 +2076,8 @@ class _MessageMarkdown extends StatelessWidget {
       em: const TextStyle(fontStyle: FontStyle.italic),
       strong: const TextStyle(fontWeight: FontWeight.bold),
       del: const TextStyle(decoration: TextDecoration.lineThrough),
+      checkbox: TextStyle(color: subdued ? Mocha.muted : Mocha.text),
+      listBullet: TextStyle(color: subdued ? Mocha.muted : Mocha.text),
       blockquote: TextStyle(color: subdued ? Mocha.muted : Mocha.text),
       tableHead: const TextStyle(
         color: Mocha.text,

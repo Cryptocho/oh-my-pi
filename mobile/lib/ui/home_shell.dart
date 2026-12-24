@@ -34,6 +34,31 @@ class _HomeShellState extends State<HomeShell> {
 
   Future<void> _open(RemoteNotification event) async {
     widget.app.consumePendingOpen(event);
+    if (event.kind == 'launch_request') {
+      if (widget.app.client?.isOpen != true) {
+        widget.app.deferNotificationOpen(event);
+        return;
+      }
+      if (!mounted) return;
+      setState(() => _selectedIndex = 0);
+      RemoteLaunchRequest? request;
+      try {
+        request = await widget.app.checkLaunchRequest(event);
+      } catch (error) {
+        if (mounted) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(SnackBar(content: Text('无法确认新建请求状态：$error')));
+        }
+        return;
+      }
+      if (!mounted) return;
+      if (request == null || !request.canDecide(widget.app.identityId)) {
+        await _openLaunchResult(event);
+        return;
+      }
+      await showLaunchApprovalDialog(context, widget.app, request);
+      return;
+    }
     if (widget.app.client?.isOpen != true) {
       widget.app.deferNotificationOpen(event);
       return;
@@ -61,6 +86,47 @@ class _HomeShellState extends State<HomeShell> {
         ),
       ),
     );
+  }
+
+  Future<void> _openLaunchResult(RemoteNotification event) async {
+    final request = widget.app.launchRequests
+        .where((item) => item.requestId == event.requestId)
+        .firstOrNull;
+    if (request?.state == 'starting') {
+      await widget.app.refreshInstances();
+    }
+    if (!mounted) return;
+    final current = widget.app.launchRequests
+        .where((item) => item.requestId == event.requestId)
+        .firstOrNull;
+    final instanceId = current?.instanceId;
+    final instance = instanceId == null
+        ? null
+        : widget.app.instances
+              .where((item) => item.instanceId == instanceId)
+              .firstOrNull;
+    if (current != null && current.state == 'started' && instance != null) {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => SessionPage(
+            app: widget.app,
+            instance: instance,
+            initialSessionId: current.sessionId ?? instance.status.sessionId,
+          ),
+        ),
+      );
+      return;
+    }
+    final message = switch (current?.state) {
+      'denied' => '所有者已拒绝此新建请求',
+      'expired' => '此新建请求已过期',
+      'cancelled' => '此新建请求已取消',
+      'starting' => '正在等待实例上线，请稍后从实例列表进入',
+      'rejected' => current?.message ?? '实例创建失败',
+      _ => '此新建请求已失效或已处理',
+    };
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
   }
 
   @override

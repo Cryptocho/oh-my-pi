@@ -43,7 +43,15 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_CONNECTIONS: usize = 64;
 const MAX_INSTANCES: usize = 256;
 const MAX_PENDING_ROUTES: usize = 4096;
+const MAX_LAUNCHERS: usize = MAX_CONNECTIONS;
+const MAX_PENDING_LAUNCHES: usize = 256;
+const MAX_LAUNCH_HISTORY: usize = 2048;
+const MAX_LAUNCH_PROJECTS: usize = 64;
+const MAX_LAUNCH_OPTIONS: usize = 128;
+const MAX_LAUNCH_REGISTRATION_BYTES: usize = 48 * 1024;
 const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
+const LAUNCH_REQUEST_TTL_MS: i64 = 30 * 1_000;
+const LAUNCH_RESULT_TTL_MS: i64 = 10 * 60 * 1_000;
 const MAX_ACTIVATION_ATTEMPTS: u32 = 12;
 const MAX_FAILED_AUTH: u32 = 12;
 const MAX_FAILED_PAIRING: u32 = 5;
@@ -61,9 +69,12 @@ pub struct Relay {
 
 #[derive(Default)]
 struct State {
-	connections:    HashMap<String, Client>,
-	instances:      HashMap<String, InstanceRecord>,
-	pending_routes: HashMap<(String, String), PendingRoute>,
+	connections:      HashMap<String, Client>,
+	instances:        HashMap<String, InstanceRecord>,
+	launchers:        HashMap<String, LauncherRecord>,
+	pending_routes:   HashMap<(String, String), PendingRoute>,
+	pending_launches: HashMap<String, PendingLaunch>,
+	launch_history:   HashMap<String, LaunchTerminal>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,8 +97,10 @@ struct Client {
 	outbound:            Outbound,
 	cancellation:        CancellationToken,
 	registered_instance: Option<String>,
+	registered_launcher: bool,
 	subscription:        Option<Subscription>,
 	watching_instances:  bool,
+	watching_launchers:  bool,
 }
 
 #[derive(Clone)]
@@ -106,6 +119,54 @@ struct InstanceRecord {
 	status:        Value,
 	online:        bool,
 	last_seen_ms:  i64,
+}
+
+#[derive(Clone)]
+struct LaunchProject {
+	project_id:       String,
+	label:            String,
+	models:           Vec<String>,
+	efforts_by_model: HashMap<String, Vec<String>>,
+}
+
+#[derive(Clone)]
+struct LauncherRecord {
+	connection_id: String,
+	computer:      Computer,
+	owner_id:      String,
+	owner_name:    String,
+	projects:      Vec<LaunchProject>,
+}
+
+#[derive(Clone)]
+struct PendingLaunch {
+	request_id:              String,
+	computer_id:             String,
+	requester_connection_id: String,
+	launcher_connection_id:  String,
+	existing_instance_ids:   HashSet<String>,
+	existing_session_ids:    HashSet<String>,
+	requester_identity_id:   String,
+	requester_device_id:     String,
+	requester_name:          String,
+	owner_id:                String,
+	project_id:              String,
+	model:                   Option<String>,
+	effort:                  Option<String>,
+	expires_at:              i64,
+	start_result:            Option<Value>,
+	notified_owner:          bool,
+	decision:                Option<String>,
+}
+
+#[derive(Clone)]
+struct LaunchTerminal {
+	computer_id:         String,
+	requester_device_id: String,
+	owner_id:            String,
+	requester_result:    Value,
+	owner_result:        Value,
+	expires_at:          i64,
 }
 
 #[derive(Clone)]
@@ -150,7 +211,7 @@ impl Relay {
 			.build()?;
 		let (push_tx, push_rx) = mpsc::channel(64);
 		tokio::spawn(run_push_worker(push_client, push_rx));
-		Ok(Arc::new(Self {
+		let relay = Arc::new(Self {
 			store,
 			state: Mutex::new(State::default()),
 			push_origin,
@@ -158,7 +219,19 @@ impl Relay {
 			activation_limiter: RateLimiter::default(),
 			auth_limiter: RateLimiter::default(),
 			pairing_limiter: RateLimiter::default(),
-		}))
+		});
+		let weak_relay = Arc::downgrade(&relay);
+		tokio::spawn(async move {
+			let mut interval = tokio::time::interval(Duration::from_secs(1));
+			loop {
+				interval.tick().await;
+				let Some(relay) = weak_relay.upgrade() else {
+					break;
+				};
+				relay.expire_launch_requests(now_ms());
+			}
+		});
+		Ok(relay)
 	}
 
 	fn register_connection(&self, connection_id: &str, client: Client) -> bool {
@@ -248,7 +321,7 @@ impl Relay {
 	}
 
 	fn update_identity_name(&self, identity_id: &str, name: &str) {
-		let (outbounds, instance_ids) = {
+		let (outbounds, instance_ids, launcher_ids) = {
 			let Ok(mut state) = self.state.lock() else {
 				return;
 			};
@@ -270,7 +343,16 @@ impl Relay {
 				name.clone_into(&mut instance.owner_name);
 				instance_ids.push(instance.instance_id.clone());
 			}
-			(outbounds, instance_ids)
+			let mut launcher_ids = Vec::new();
+			for launcher in state
+				.launchers
+				.values_mut()
+				.filter(|launcher| launcher.owner_id == identity_id)
+			{
+				name.clone_into(&mut launcher.owner_name);
+				launcher_ids.push(launcher.computer.computer_id.clone());
+			}
+			(outbounds, instance_ids, launcher_ids)
 		};
 		let message = json!({"v":1,"type":"identity_updated","identityId":identity_id,"name":name});
 		for outbound in outbounds {
@@ -279,10 +361,13 @@ impl Relay {
 		for instance_id in instance_ids {
 			self.broadcast_instance(&instance_id);
 		}
+		for computer_id in launcher_ids {
+			self.broadcast_launcher_presence(&computer_id, "online");
+		}
 	}
 
 	fn remove_connection(&self, connection_id: &str) {
-		let (offline_event, unsubscribe) = {
+		let (offline_event, unsubscribe, launcher_computer_id, pending_launch_ids) = {
 			let Ok(mut state) = self.state.lock() else {
 				return;
 			};
@@ -340,7 +425,18 @@ impl Relay {
 			} else {
 				None
 			};
-			(offline_event, unsubscribe)
+			let launcher_computer_id = state
+				.launchers
+				.iter()
+				.find(|(_, launcher)| launcher.connection_id == connection_id)
+				.map(|(computer_id, _)| computer_id.clone());
+			let pending_launch_ids = state
+				.pending_launches
+				.iter()
+				.filter(|(_, pending)| pending.requester_connection_id == connection_id)
+				.map(|(request_id, _)| request_id.clone())
+				.collect::<Vec<_>>();
+			(offline_event, unsubscribe, launcher_computer_id, pending_launch_ids)
 		};
 		if let Some((desktop_connection, actor, payload)) = unsubscribe {
 			self.enqueue(
@@ -352,6 +448,18 @@ impl Relay {
 			for watcher in watchers {
 				self.enqueue(&watcher, json!({"v":1,"type":"instance","instance":instance}));
 			}
+		}
+		if let Some(computer_id) = launcher_computer_id {
+			self.remove_launcher(&computer_id, "Launcher disconnected");
+		}
+		for request_id in pending_launch_ids {
+			self.finish_launch_request(
+				&request_id,
+				"rejected",
+				None,
+				Some("Requester disconnected"),
+				None,
+			);
 		}
 	}
 
@@ -393,7 +501,7 @@ impl Relay {
 	}
 
 	fn revoke_device(&self, device_id: &str, identity_id: &str, except_connection: Option<&str>) {
-		let (targets, instance_connections, instances) = {
+		let (targets, instance_connections, instances, launchers, pending_launches) = {
 			let Ok(state) = self.state.lock() else {
 				return;
 			};
@@ -418,7 +526,24 @@ impl Relay {
 				.filter(|client| client.device.device_id == device_id)
 				.filter_map(|client| client.registered_instance.clone())
 				.collect::<Vec<_>>();
-			(targets, instance_connections, instances)
+			let launchers = state
+				.launchers
+				.iter()
+				.filter(|(_, launcher)| {
+					state
+						.connections
+						.get(&launcher.connection_id)
+						.is_some_and(|client| client.device.device_id == device_id)
+				})
+				.map(|(computer_id, _)| computer_id.clone())
+				.collect::<Vec<_>>();
+			let pending_launches = state
+				.pending_launches
+				.iter()
+				.filter(|(_, pending)| pending.requester_device_id == device_id)
+				.map(|(request_id, _)| request_id.clone())
+				.collect::<Vec<_>>();
+			(targets, instance_connections, instances, launchers, pending_launches)
 		};
 		let event =
 			json!({"v":1,"type":"device_revoked","deviceId":device_id,"identityId":identity_id});
@@ -427,6 +552,18 @@ impl Relay {
 		}
 		for instance_id in instances {
 			self.remove_instance(&instance_id);
+		}
+		for computer_id in launchers {
+			self.remove_launcher(&computer_id, "Launcher device revoked");
+		}
+		for request_id in pending_launches {
+			self.finish_launch_request(
+				&request_id,
+				"rejected",
+				None,
+				Some("Requester device revoked"),
+				None,
+			);
 		}
 		for target in targets {
 			target.cancel();
@@ -445,6 +582,9 @@ impl Relay {
 			.get(connection_id)
 			.cloned()
 			.ok_or("not_authenticated")?;
+		if client.registered_launcher {
+			return Err("launcher_connection");
+		}
 		let Some(computer) = client
 			.device
 			.computer
@@ -518,6 +658,43 @@ impl Relay {
 		Ok(instance_id)
 	}
 
+	fn finish_registered_launches(&self) {
+		let ready = self.state.lock().map_or_else(
+			|_| Vec::new(),
+			|state| {
+				state
+					.pending_launches
+					.iter()
+					.filter_map(|(request_id, pending)| {
+						if pending.expires_at <= now_ms() {
+							return None;
+						}
+						let result = pending.start_result.as_ref()?;
+						let instance_id = result.get("instanceId").and_then(Value::as_str)?;
+						let session_id = result.get("sessionId").and_then(Value::as_str)?;
+						let instance = state.instances.get(instance_id)?;
+						(instance.online
+							&& instance.computer.computer_id == pending.computer_id
+							&& instance.owner_id == pending.owner_id
+							&& !pending.existing_instance_ids.contains(instance_id)
+							&& instance.status.get("sessionId").and_then(Value::as_str)
+								== Some(session_id))
+						.then(|| (request_id.clone(), session_id.to_owned(), instance_id.to_owned()))
+					})
+					.collect::<Vec<_>>()
+			},
+		);
+		for (request_id, session_id, instance_id) in ready {
+			self.finish_launch_request(
+				&request_id,
+				"started",
+				Some(&session_id),
+				None,
+				Some(&instance_id),
+			);
+		}
+	}
+
 	fn instance_snapshot(&self, connection_id: &str) -> Result<Vec<Value>, &'static str> {
 		let mut state = self.state.lock().map_err(|_| "unavailable")?;
 		let client = state
@@ -529,6 +706,762 @@ impl Relay {
 		}
 		client.watching_instances = true;
 		Ok(state.instances.values().map(instance_value).collect())
+	}
+
+	fn launcher_snapshot(&self, connection_id: &str) -> Result<Vec<Value>, &'static str> {
+		let mut state = self.state.lock().map_err(|_| "unavailable")?;
+		let client = state
+			.connections
+			.get_mut(connection_id)
+			.ok_or("not_authenticated")?;
+		if client.device.kind != DeviceKind::Phone {
+			return Err("phone_required");
+		}
+		client.watching_launchers = true;
+		Ok(state.launchers.values().map(launcher_value).collect())
+	}
+
+	fn register_launcher(
+		&self,
+		connection_id: &str,
+		projects: Vec<LaunchProject>,
+	) -> Result<(), &'static str> {
+		let mut state = self.state.lock().map_err(|_| "unavailable")?;
+		let client = state
+			.connections
+			.get(connection_id)
+			.cloned()
+			.ok_or("not_authenticated")?;
+		if client.device.kind != DeviceKind::Desktop {
+			return Err("desktop_required");
+		}
+		if client.registered_instance.is_some() {
+			return Err("session_connection");
+		}
+		let Some(computer) = client
+			.device
+			.computer
+			.clone()
+			.filter(|computer| computer.enabled)
+		else {
+			return Err("computer_not_enabled");
+		};
+		let computer_id = computer.computer_id.clone();
+		let replacing = state
+			.launchers
+			.get(&computer_id)
+			.is_some_and(|existing| existing.connection_id == connection_id);
+		if let Some(existing) = state.launchers.get(&computer_id) {
+			if existing.connection_id != connection_id {
+				return Err("duplicate_launcher");
+			}
+		} else if state.launchers.len() >= MAX_LAUNCHERS {
+			return Err("too_many_launchers");
+		}
+		state.launchers.insert(computer_id.clone(), LauncherRecord {
+			connection_id: connection_id.to_owned(),
+			computer,
+			owner_id: client.device.identity_id,
+			owner_name: client.device.name,
+			projects,
+		});
+		if let Some(client) = state.connections.get_mut(connection_id) {
+			client.registered_launcher = true;
+		}
+		drop(state);
+		if replacing {
+			let request_ids = self.state.lock().map_or_else(
+				|_| Vec::new(),
+				|state| {
+					state
+						.pending_launches
+						.iter()
+						.filter(|(_, pending)| pending.computer_id == computer_id)
+						.map(|(request_id, _)| request_id.clone())
+						.collect::<Vec<_>>()
+				},
+			);
+			for request_id in request_ids {
+				self.finish_launch_request(
+					&request_id,
+					"rejected",
+					None,
+					Some("Launcher options changed"),
+					None,
+				);
+			}
+		}
+		Ok(())
+	}
+
+	fn broadcast_launcher_presence(&self, computer_id: &str, state: &str) {
+		let (event, watchers) = {
+			let Ok(state_guard) = self.state.lock() else {
+				return;
+			};
+			let event = if let Some(launcher) = state_guard.launchers.get(computer_id) {
+				json!({
+					"v":1,
+					"type":"launcher_presence",
+					"state":state,
+					"computerId":computer_id,
+					"launcher":launcher_value(launcher)
+				})
+			} else {
+				json!({
+					"v":1,
+					"type":"launcher_presence",
+					"state":"offline",
+					"computerId":computer_id
+				})
+			};
+			let watchers = state_guard
+				.connections
+				.iter()
+				.filter(|(_, client)| {
+					client.device.kind == DeviceKind::Phone && client.watching_launchers
+				})
+				.map(|(connection_id, _)| connection_id.clone())
+				.collect::<Vec<_>>();
+			(event, watchers)
+		};
+		for watcher in watchers {
+			self.enqueue(&watcher, event.clone());
+		}
+	}
+
+	fn remove_launcher(&self, computer_id: &str, result_message: &str) {
+		let connection_id = {
+			let Ok(mut state) = self.state.lock() else {
+				return;
+			};
+			let Some(launcher) = state.launchers.remove(computer_id) else {
+				return;
+			};
+			if let Some(client) = state.connections.get_mut(&launcher.connection_id) {
+				client.registered_launcher = false;
+			}
+			Some(launcher.connection_id)
+		};
+		self.broadcast_launcher_presence(computer_id, "offline");
+		if let Some(connection_id) = connection_id {
+			let request_ids = self.state.lock().map_or_else(
+				|_| Vec::new(),
+				|state| {
+					state
+						.pending_launches
+						.iter()
+						.filter(|(_, pending)| pending.launcher_connection_id == connection_id)
+						.map(|(request_id, _)| request_id.clone())
+						.collect::<Vec<_>>()
+				},
+			);
+			for request_id in request_ids {
+				self.finish_launch_request(&request_id, "rejected", None, Some(result_message), None);
+			}
+		}
+	}
+
+	fn expire_launch_requests(&self, now: i64) {
+		let expired = self.state.lock().map_or_else(
+			|_| Vec::new(),
+			|mut state| {
+				state
+					.launch_history
+					.retain(|_, terminal| terminal.expires_at > now);
+				state
+					.pending_launches
+					.iter()
+					.filter(|(_, pending)| pending.expires_at <= now)
+					.map(|(request_id, _)| request_id.clone())
+					.collect::<Vec<_>>()
+			},
+		);
+		for request_id in expired {
+			self.finish_launch_request(
+				&request_id,
+				"expired",
+				None,
+				Some("Launcher request expired"),
+				None,
+			);
+		}
+	}
+
+	fn finish_launch_request(
+		&self,
+		request_id: &str,
+		result_state: &str,
+		session_id: Option<&str>,
+		message: Option<&str>,
+		instance_id: Option<&str>,
+	) -> bool {
+		let (pending, requester_result, owner_result, owner_connections) = {
+			let Ok(mut state) = self.state.lock() else {
+				return false;
+			};
+			let Some(pending) = state.pending_launches.remove(request_id) else {
+				return false;
+			};
+			let mut result = json!({
+				"v":1,
+				"type":"launch_result",
+				"requestId":request_id,
+				"state":result_state,
+				"projectId":pending.project_id
+			});
+			if let Some(model) = &pending.model {
+				result["model"] = Value::String(model.clone());
+			}
+			if let Some(effort) = &pending.effort {
+				result["effort"] = Value::String(effort.clone());
+			}
+			if let Some(session_id) = session_id {
+				result["sessionId"] = Value::String(session_id.to_owned());
+			}
+			if let Some(instance_id) = instance_id {
+				result["instanceId"] = Value::String(instance_id.to_owned());
+			}
+			if let Some(message) = message {
+				result["message"] = Value::String(message.to_owned());
+			}
+			let mut owner_result = result.clone();
+			owner_result["requester"] = json!({
+				"identityId":pending.requester_identity_id,
+				"deviceId":pending.requester_device_id,
+				"name":pending.requester_name
+			});
+			let owner_connections = state
+				.connections
+				.iter()
+				.filter(|(connection_id, client)| {
+					client.device.kind == DeviceKind::Phone
+						&& client.device.identity_id == pending.owner_id
+						&& connection_id.as_str() != pending.requester_connection_id
+				})
+				.map(|(connection_id, _)| connection_id.clone())
+				.collect::<Vec<_>>();
+			let terminal = LaunchTerminal {
+				computer_id:         pending.computer_id.clone(),
+				requester_device_id: pending.requester_device_id.clone(),
+				owner_id:            pending.owner_id.clone(),
+				requester_result:    result.clone(),
+				owner_result:        owner_result.clone(),
+				expires_at:          now_ms() + LAUNCH_RESULT_TTL_MS,
+			};
+			state
+				.launch_history
+				.retain(|_, terminal| terminal.expires_at > now_ms());
+			state.launch_history.insert(request_id.to_owned(), terminal);
+			(pending, result, owner_result, owner_connections)
+		};
+		self.enqueue(&pending.requester_connection_id, requester_result);
+		for owner_connection in owner_connections {
+			self.enqueue(&owner_connection, owner_result.clone());
+		}
+		true
+	}
+
+	fn route_launch_request(&self, connection_id: &str, frame: &Value) -> Result<(), &'static str> {
+		self.expire_launch_requests(now_ms());
+		let request_id = frame
+			.get("id")
+			.and_then(Value::as_str)
+			.filter(|id| valid_identifier(id))
+			.ok_or("invalid_payload")?;
+		let computer_id = frame
+			.get("computerId")
+			.and_then(Value::as_str)
+			.ok_or("invalid_payload")?;
+		let project_id = frame
+			.get("projectId")
+			.and_then(Value::as_str)
+			.ok_or("invalid_payload")?;
+		let model = frame.get("model").and_then(Value::as_str);
+		let effort = frame.get("effort").and_then(Value::as_str);
+		let (launcher, client, pending, duplicate_terminal) = {
+			let mut state = self.state.lock().map_err(|_| "unavailable")?;
+			let client = state
+				.connections
+				.get(connection_id)
+				.cloned()
+				.ok_or("not_authenticated")?;
+			if client.device.kind != DeviceKind::Phone {
+				return Err("phone_required");
+			}
+			if let Some(terminal) = state.launch_history.get(request_id) {
+				if terminal.computer_id != computer_id
+					|| terminal.requester_device_id != client.device.device_id
+				{
+					return Err("duplicate_request");
+				}
+				(None, client, None, Some(terminal.requester_result.clone()))
+			} else if let Some(existing) = state.pending_launches.get_mut(request_id) {
+				if existing.computer_id != computer_id
+					|| existing.requester_device_id != client.device.device_id
+				{
+					return Err("duplicate_request");
+				}
+				connection_id.clone_into(&mut existing.requester_connection_id);
+				(None, client, Some(existing.clone()), None)
+			} else {
+				let launcher = state
+					.launchers
+					.get(computer_id)
+					.cloned()
+					.ok_or("launcher_offline")?;
+				if !launcher.computer.enabled {
+					return Err("computer_not_enabled");
+				}
+				let project = launcher
+					.projects
+					.iter()
+					.find(|project| project.project_id == project_id);
+				if project.is_none_or(|project| {
+					model.is_some_and(|model| !project.models.iter().any(|option| option == model))
+						|| effort.is_some_and(|effort| {
+							model.is_none_or(|model| {
+								!project
+									.efforts_by_model
+									.get(model)
+									.is_some_and(|options| options.iter().any(|option| option == effort))
+							})
+						})
+				}) {
+					return Err("stale_options");
+				}
+				if state.pending_launches.len() >= MAX_PENDING_LAUNCHES {
+					return Err("server_busy");
+				}
+				if state.launch_history.len() + state.pending_launches.len() >= MAX_LAUNCH_HISTORY {
+					return Err("server_busy");
+				}
+				let pending = PendingLaunch {
+					request_id:              request_id.to_owned(),
+					computer_id:             computer_id.to_owned(),
+					requester_connection_id: connection_id.to_owned(),
+					launcher_connection_id:  launcher.connection_id.clone(),
+					existing_instance_ids:   state
+						.instances
+						.values()
+						.filter(|instance| instance.computer.computer_id == computer_id)
+						.map(|instance| instance.instance_id.clone())
+						.collect(),
+					existing_session_ids:    state
+						.instances
+						.values()
+						.filter(|instance| instance.computer.computer_id == computer_id)
+						.filter_map(|instance| {
+							instance
+								.status
+								.get("sessionId")
+								.and_then(Value::as_str)
+								.map(ToOwned::to_owned)
+						})
+						.collect(),
+					requester_identity_id:   client.device.identity_id.clone(),
+					requester_device_id:     client.device.device_id.clone(),
+					requester_name:          client.device.name.clone(),
+					owner_id:                launcher.owner_id.clone(),
+					project_id:              project_id.to_owned(),
+					model:                   model.map(ToOwned::to_owned),
+					effort:                  effort.map(ToOwned::to_owned),
+					expires_at:              now_ms() + LAUNCH_REQUEST_TTL_MS,
+					start_result:            None,
+					notified_owner:          false,
+					decision:                None,
+				};
+				state
+					.pending_launches
+					.insert(request_id.to_owned(), pending.clone());
+				(Some(launcher), client, Some(pending), None)
+			}
+		};
+		if let Some(result) = duplicate_terminal {
+			self.enqueue(connection_id, result);
+			return Ok(());
+		}
+		let pending = pending.ok_or("request_not_found")?;
+		let expires_at = pending.expires_at;
+		let launch_pending = launch_pending_value(&pending, false);
+		if let Some(launcher) = launcher {
+			let mut payload = frame.clone();
+			payload["expiresAt"] = Value::from(expires_at);
+			let forwarded = json!({
+				"v":1,
+				"type":"launch_request",
+				"from":actor_value(&client, connection_id),
+				"payload":payload
+			});
+			if !self.enqueue(&launcher.connection_id, forwarded) {
+				self.finish_launch_request(
+					request_id,
+					"rejected",
+					None,
+					Some("Launcher is unavailable"),
+					None,
+				);
+				return Ok(());
+			}
+		}
+		if !self.enqueue(connection_id, launch_pending) {
+			self.finish_launch_request(
+				request_id,
+				"rejected",
+				None,
+				Some("Requester is unavailable"),
+				None,
+			);
+		}
+		Ok(())
+	}
+
+	fn route_launch_decision(&self, connection_id: &str, frame: &Value) -> Result<(), &'static str> {
+		self.expire_launch_requests(now_ms());
+		let request_id = frame
+			.get("requestId")
+			.and_then(Value::as_str)
+			.filter(|id| valid_identifier(id))
+			.ok_or("invalid_payload")?;
+		let decision = frame
+			.get("decision")
+			.and_then(Value::as_str)
+			.filter(|decision| matches!(*decision, "allow" | "deny"))
+			.ok_or("invalid_payload")?;
+		let (launcher_connection, actor, payload) = {
+			let mut state = self.state.lock().map_err(|_| "unavailable")?;
+			let client = state
+				.connections
+				.get(connection_id)
+				.cloned()
+				.ok_or("not_authenticated")?;
+			if client.device.kind != DeviceKind::Phone {
+				return Err("phone_required");
+			}
+			let pending = state
+				.pending_launches
+				.get_mut(request_id)
+				.ok_or("request_not_found")?;
+			if pending.expires_at <= now_ms() {
+				return Err("request_expired");
+			}
+			if client.device.identity_id != pending.owner_id {
+				return Err("not_owner");
+			}
+			if pending.requester_identity_id == pending.owner_id {
+				return Err("decision_not_required");
+			}
+			if !pending.notified_owner {
+				return Err("request_not_pending");
+			}
+			if pending.decision.is_some() {
+				return Err("decision_consumed");
+			}
+			pending.decision = Some(decision.to_owned());
+			let launcher_connection = pending.launcher_connection_id.clone();
+			(launcher_connection, actor_value(&client, connection_id), frame.clone())
+		};
+		if !self.enqueue(
+			&launcher_connection,
+			json!({
+				"v":1,
+				"type":"launch_decide",
+				"from":actor,
+				"payload":payload
+			}),
+		) {
+			self.finish_launch_request(
+				request_id,
+				"rejected",
+				None,
+				Some("Launcher is unavailable"),
+				None,
+			);
+		}
+		Ok(())
+	}
+
+	fn check_launch_request(&self, connection_id: &str, frame: &Value) -> Result<(), &'static str> {
+		self.expire_launch_requests(now_ms());
+		let query_id = frame
+			.get("id")
+			.and_then(Value::as_str)
+			.filter(|id| valid_identifier(id))
+			.ok_or("invalid_payload")?;
+		let request_id = frame
+			.get("requestId")
+			.and_then(Value::as_str)
+			.filter(|id| valid_identifier(id))
+			.ok_or("invalid_payload")?;
+		let response = {
+			let state = self.state.lock().map_err(|_| "unavailable")?;
+			let client = state
+				.connections
+				.get(connection_id)
+				.ok_or("not_authenticated")?;
+			if client.device.kind != DeviceKind::Phone {
+				return Err("phone_required");
+			}
+			if let Some(pending) = state.pending_launches.get(request_id) {
+				if client.device.identity_id != pending.owner_id || !pending.notified_owner {
+					return Err("not_owner");
+				}
+				if pending.expires_at <= now_ms() {
+					return Err("request_expired");
+				}
+				let mut value = launch_pending_value(pending, true);
+				value["id"] = Value::String(query_id.to_owned());
+				value
+			} else if let Some(terminal) = state.launch_history.get(request_id) {
+				if client.device.identity_id != terminal.owner_id {
+					return Err("not_owner");
+				}
+				let mut value = terminal.owner_result.clone();
+				value["id"] = Value::String(query_id.to_owned());
+				value
+			} else {
+				return Err("request_not_found");
+			}
+		};
+		self.enqueue(connection_id, response);
+		Ok(())
+	}
+
+	fn notify_launch_owner(&self, connection_id: &str, frame: &Value) -> Result<(), &'static str> {
+		let request_id = frame
+			.get("requestId")
+			.and_then(Value::as_str)
+			.filter(|id| valid_identifier(id))
+			.ok_or("invalid_payload")?;
+		let project_id = frame
+			.get("projectId")
+			.and_then(Value::as_str)
+			.ok_or("invalid_payload")?;
+		let model = frame.get("model").and_then(Value::as_str);
+		let effort = frame.get("effort").and_then(Value::as_str);
+		let expires_at = frame
+			.get("expiresAt")
+			.and_then(Value::as_i64)
+			.ok_or("invalid_payload")?;
+		let (pending, owner_connections) = {
+			let mut state = self.state.lock().map_err(|_| "unavailable")?;
+			let launcher = state
+				.connections
+				.get(connection_id)
+				.filter(|client| client.registered_launcher)
+				.ok_or("launcher_required")?;
+			let computer_id = launcher
+				.device
+				.computer
+				.as_ref()
+				.filter(|computer| computer.enabled)
+				.map(|computer| computer.computer_id.clone())
+				.ok_or("computer_not_enabled")?;
+			let pending = state
+				.pending_launches
+				.get_mut(request_id)
+				.ok_or("request_not_found")?;
+			if pending.computer_id != computer_id
+				|| pending.launcher_connection_id != connection_id
+				|| pending.requester_identity_id == pending.owner_id
+				|| pending.project_id != project_id
+				|| pending.model.as_deref() != model
+				|| pending.effort.as_deref() != effort
+				|| pending.expires_at != expires_at
+				|| pending.expires_at <= now_ms()
+				|| pending.decision.is_some()
+			{
+				return Err("request_not_pending");
+			}
+			pending.notified_owner = true;
+			let pending = pending.clone();
+			let owner_connections = state
+				.connections
+				.iter()
+				.filter(|(_, client)| {
+					client.device.kind == DeviceKind::Phone
+						&& client.device.identity_id == pending.owner_id
+				})
+				.map(|(id, _)| id.clone())
+				.collect::<Vec<_>>();
+			(pending, owner_connections)
+		};
+		let notification = launch_pending_value(&pending, true);
+		let mut delivered = false;
+		for owner_connection in owner_connections {
+			delivered |= self.enqueue(&owner_connection, notification.clone());
+		}
+		if !delivered {
+			self.finish_launch_request(
+				request_id,
+				"rejected",
+				None,
+				Some("Owner is unavailable"),
+				None,
+			);
+			return Err("owner_offline");
+		}
+		Ok(())
+	}
+
+	fn accept_launch_result(&self, connection_id: &str, frame: &Value) -> Result<(), &'static str> {
+		let request_id = frame
+			.get("requestId")
+			.and_then(Value::as_str)
+			.filter(|id| valid_identifier(id))
+			.ok_or("invalid_payload")?;
+		let result_state = frame
+			.get("state")
+			.and_then(Value::as_str)
+			.filter(|state| {
+				matches!(*state, "started" | "denied" | "expired" | "cancelled" | "rejected")
+			})
+			.ok_or("invalid_payload")?;
+		let project_id = frame
+			.get("projectId")
+			.and_then(Value::as_str)
+			.ok_or("invalid_payload")?;
+		let model = frame.get("model").and_then(Value::as_str);
+		let effort = frame.get("effort").and_then(Value::as_str);
+		let session_id = frame.get("sessionId").and_then(Value::as_str);
+		let instance_id = frame.get("instanceId").and_then(Value::as_str);
+		let message = frame.get("message").and_then(Value::as_str);
+		let mut reject_started = false;
+		let mut started_registered = false;
+		{
+			let mut state = self.state.lock().map_err(|_| "unavailable")?;
+			let client = state
+				.connections
+				.get(connection_id)
+				.filter(|client| client.registered_launcher)
+				.cloned()
+				.ok_or("launcher_required")?;
+			let pending = state
+				.pending_launches
+				.get(request_id)
+				.cloned()
+				.ok_or("request_not_found")?;
+			if pending.launcher_connection_id != connection_id
+				|| client
+					.device
+					.computer
+					.as_ref()
+					.map(|computer| &computer.computer_id)
+					!= Some(&pending.computer_id)
+				|| pending.project_id != project_id
+				|| pending.model.as_deref() != model
+				|| pending.effort.as_deref() != effort
+			{
+				return Err("request_not_found");
+			}
+			if pending.expires_at <= now_ms() {
+				return Err("request_expired");
+			}
+			if result_state == "started"
+				&& (session_id.is_none_or(|session_id| !valid_identifier(session_id))
+					|| instance_id.is_none_or(|instance_id| !valid_identifier(instance_id)))
+			{
+				return Err("invalid_payload");
+			}
+			if result_state != "started" && (session_id.is_some() || instance_id.is_some()) {
+				return Err("invalid_payload");
+			}
+			if message.is_some_and(|message| !valid_text(message, 1024)) {
+				return Err("invalid_payload");
+			}
+			if result_state == "started"
+				&& pending.requester_identity_id != pending.owner_id
+				&& pending.decision.as_deref() != Some("allow")
+			{
+				return Err("approval_required");
+			}
+			if result_state == "denied"
+				&& pending.requester_identity_id != pending.owner_id
+				&& pending.decision.as_deref() == Some("allow")
+			{
+				return Err("decision_consumed");
+			}
+			if result_state == "started" {
+				let instance_id = instance_id.ok_or("invalid_payload")?;
+				let session_id = session_id.ok_or("invalid_payload")?;
+				let already_claimed = state.pending_launches.iter().any(|(other_id, other)| {
+					other_id != request_id
+						&& other.computer_id == pending.computer_id
+						&& other
+							.start_result
+							.as_ref()
+							.and_then(|result| result.get("instanceId"))
+							.and_then(Value::as_str)
+							== Some(instance_id)
+				}) || state.launch_history.values().any(|terminal| {
+					terminal.computer_id == pending.computer_id
+						&& terminal.owner_result.get("state").and_then(Value::as_str) == Some("started")
+						&& terminal
+							.owner_result
+							.get("instanceId")
+							.and_then(Value::as_str)
+							== Some(instance_id)
+				});
+				if pending.existing_instance_ids.contains(instance_id)
+					|| pending.existing_session_ids.contains(session_id)
+					|| already_claimed
+				{
+					reject_started = true;
+				} else if let Some(instance) = state.instances.get(instance_id) {
+					if instance.computer.computer_id != pending.computer_id
+						|| instance.owner_id != pending.owner_id
+					{
+						reject_started = true;
+					} else if instance.online
+						&& instance.status.get("sessionId").and_then(Value::as_str) == Some(session_id)
+					{
+						started_registered = true;
+					} else {
+						let tracked = state
+							.pending_launches
+							.get_mut(request_id)
+							.ok_or("request_not_found")?;
+						if tracked
+							.start_result
+							.as_ref()
+							.is_some_and(|result| result != frame)
+						{
+							return Err("result_consumed");
+						}
+						tracked.start_result = Some(frame.clone());
+						return Ok(());
+					}
+				} else {
+					let tracked = state
+						.pending_launches
+						.get_mut(request_id)
+						.ok_or("request_not_found")?;
+					if tracked
+						.start_result
+						.as_ref()
+						.is_some_and(|result| result != frame)
+					{
+						return Err("result_consumed");
+					}
+					tracked.start_result = Some(frame.clone());
+					return Ok(());
+				}
+			}
+		}
+		if reject_started {
+			self.finish_launch_request(
+				request_id,
+				"rejected",
+				None,
+				Some("The reported instance was not a new session on this computer."),
+				None,
+			);
+		} else if result_state == "started" && started_registered {
+			self.finish_launch_request(request_id, "started", session_id, message, instance_id);
+		} else if result_state != "started" {
+			self.finish_launch_request(request_id, result_state, session_id, message, instance_id);
+		}
+		Ok(())
 	}
 
 	fn route_request(
@@ -1276,8 +2209,10 @@ async fn authenticate_frame(
 						outbound:            outbound.clone(),
 						cancellation:        outbound.cancellation.clone(),
 						registered_instance: None,
+						registered_launcher: false,
 						subscription:        None,
 						watching_instances:  false,
+						watching_launchers:  false,
 					};
 					if !relay.register_connection(&connection_id, client) {
 						send_error_direct(
@@ -1360,6 +2295,13 @@ fn handle_authenticated(
 		"device_revoke" => handle_device_revoke(relay, connection_id, frame, id.as_ref()),
 		"push_set" => handle_push_set(relay, connection_id, frame, id.as_ref()),
 		"register" => handle_register(relay, connection_id, frame, id.as_ref()),
+		"launch_register" => handle_launch_register(relay, connection_id, frame, id.as_ref()),
+		"launch_result" => handle_launch_result(relay, connection_id, frame),
+		"launch_notify" => handle_launch_notify(relay, connection_id, frame, id.as_ref()),
+		"launchers_get" => handle_launchers_get(relay, connection_id, id.as_ref()),
+		"launch_request" => handle_launch_request(relay, connection_id, frame),
+		"launch_decide" => handle_launch_decide(relay, connection_id, frame, id.as_ref()),
+		"launch_check" => handle_launch_check(relay, connection_id, frame),
 		"status" => handle_status(relay, connection_id, frame, id.as_ref()),
 		"instances_get" => handle_instances_get(relay, connection_id, id.as_ref()),
 		"send" => handle_send(relay, connection_id, frame),
@@ -1484,6 +2426,9 @@ fn handle_set_enabled(
 	let remove = relay.update_instance_computer(&computer.computer_id, &computer);
 	for instance_id in remove {
 		relay.remove_instance(&instance_id);
+	}
+	if !enabled {
+		relay.remove_launcher(&computer.computer_id, "Computer is disabled");
 	}
 	relay.enqueue(connection_id, json!({"v":1,"type":"computer","id":id,"computer":computer}));
 	Ok(())
@@ -1620,7 +2565,113 @@ fn handle_register(
 	}
 	relay.enqueue(connection_id, ok_message(id));
 	relay.broadcast_instance(instance_id);
+	relay.finish_registered_launches();
 	Ok(())
+}
+
+fn handle_launch_register(
+	relay: &Relay,
+	connection_id: &str,
+	frame: &Value,
+	id: Option<&Value>,
+) -> Result<(), (&'static str, &'static str)> {
+	let projects = parse_launch_registration(frame)
+		.ok_or(("invalid_payload", "Launcher options are invalid"))?;
+	let computer_id = relay
+		.get_client(connection_id)
+		.and_then(|client| client.device.computer.map(|computer| computer.computer_id))
+		.ok_or(("computer_not_enabled", "Paired computer is unavailable"))?;
+	relay
+		.register_launcher(connection_id, projects)
+		.map_err(|code| (code, "Launcher cannot register"))?;
+	relay.enqueue(connection_id, ok_message(id));
+	relay.broadcast_launcher_presence(&computer_id, "online");
+	Ok(())
+}
+
+fn handle_launch_result(
+	relay: &Relay,
+	connection_id: &str,
+	frame: &Value,
+) -> Result<(), (&'static str, &'static str)> {
+	if !validate_launch_result_frame(frame) {
+		return Err(("invalid_payload", "Launcher result is invalid"));
+	}
+	relay
+		.accept_launch_result(connection_id, frame)
+		.map_err(|code| (code, "Launcher result is outside an active request"))
+}
+
+fn handle_launch_notify(
+	relay: &Relay,
+	connection_id: &str,
+	frame: &Value,
+	id: Option<&Value>,
+) -> Result<(), (&'static str, &'static str)> {
+	if !validate_launch_notify_frame(frame) {
+		return Err(("invalid_payload", "Launcher notification is invalid"));
+	}
+	relay
+		.notify_launch_owner(connection_id, frame)
+		.map_err(|code| (code, "Launcher notification is outside an active request"))?;
+	if id.is_some() {
+		relay.enqueue(connection_id, ok_message(id));
+	}
+	Ok(())
+}
+
+fn handle_launchers_get(
+	relay: &Relay,
+	connection_id: &str,
+	id: Option<&Value>,
+) -> Result<(), (&'static str, &'static str)> {
+	let launchers = relay
+		.launcher_snapshot(connection_id)
+		.map_err(|code| (code, "Launcher list is unavailable"))?;
+	relay.enqueue(connection_id, json!({"v":1,"type":"launchers","id":id,"launchers":launchers}));
+	Ok(())
+}
+
+fn handle_launch_request(
+	relay: &Relay,
+	connection_id: &str,
+	frame: &Value,
+) -> Result<(), (&'static str, &'static str)> {
+	if !validate_launch_request_frame(frame) {
+		return Err(("invalid_payload", "Launch request is invalid"));
+	}
+	relay
+		.route_launch_request(connection_id, frame)
+		.map_err(|code| (code, "Launch request is outside an active launcher"))
+}
+
+fn handle_launch_decide(
+	relay: &Relay,
+	connection_id: &str,
+	frame: &Value,
+	id: Option<&Value>,
+) -> Result<(), (&'static str, &'static str)> {
+	if !validate_launch_decision_frame(frame) {
+		return Err(("invalid_payload", "Launch decision is invalid"));
+	}
+	relay
+		.route_launch_decision(connection_id, frame)
+		.map_err(|code| (code, "Launch decision is outside an active request"))?;
+	relay.enqueue(connection_id, ok_message(id));
+	Ok(())
+}
+
+fn handle_launch_check(
+	relay: &Relay,
+	connection_id: &str,
+	frame: &Value,
+) -> Result<(), (&'static str, &'static str)> {
+	if !validate_launch_check_frame(frame) {
+		return Err(("invalid_payload", "Launch request check is invalid"));
+	}
+	relay
+		.check_launch_request(connection_id, frame)
+		.map_err(|code| (code, "Launch request is no longer pending"))
 }
 
 fn handle_status(
@@ -1638,6 +2689,7 @@ fn handle_status(
 		.update_status(connection_id, status)
 		.map_err(|code| (code, "Instance status cannot be updated"))?;
 	relay.broadcast_instance(&instance_id);
+	relay.finish_registered_launches();
 	if id.is_some() {
 		relay.enqueue(connection_id, ok_message(id));
 	}
@@ -1935,7 +2987,7 @@ fn handle_notify(
 }
 
 fn requires_message_id(kind: &str) -> bool {
-	!matches!(kind, "status" | "send" | "deliver" | "notify")
+	!matches!(kind, "status" | "send" | "deliver" | "notify" | "launch_result" | "launch_notify")
 }
 
 fn validate_status(status: &Value) -> Result<(), ()> {
@@ -1977,6 +3029,248 @@ fn validate_status(status: &Value) -> Result<(), ()> {
 		}
 	}
 	Ok(())
+}
+
+fn parse_launch_registration(frame: &Value) -> Option<Vec<LaunchProject>> {
+	let object = frame.as_object()?;
+	if serde_json::to_vec(frame).map_or(true, |frame| frame.len() > MAX_LAUNCH_REGISTRATION_BYTES)
+		|| !has_only_fields(object, &["v", "type", "id", "projects"])
+		|| frame.get("v").and_then(Value::as_u64) != Some(1)
+		|| frame.get("type").and_then(Value::as_str) != Some("launch_register")
+		|| message_id(frame).is_none()
+	{
+		return None;
+	}
+	let projects = frame.get("projects")?.as_array()?;
+	if projects.is_empty() || projects.len() > MAX_LAUNCH_PROJECTS {
+		return None;
+	}
+	let mut seen_projects = HashSet::new();
+	let projects = projects
+		.iter()
+		.map(|project| {
+			let project = project.as_object()?;
+			if !has_only_fields(project, &["projectId", "label", "models", "effortsByModel"]) {
+				return None;
+			}
+			let project_id = project.get("projectId")?.as_str()?;
+			let label = project.get("label")?.as_str()?;
+			let models = launch_option_list(project.get("models")?)?;
+			let efforts_by_model_object = project.get("effortsByModel")?.as_object()?;
+			if efforts_by_model_object.len() > MAX_LAUNCH_OPTIONS {
+				return None;
+			}
+			let mut efforts_by_model = HashMap::new();
+			for (model, values) in efforts_by_model_object {
+				if !models.iter().any(|known| known == model) {
+					return None;
+				}
+				efforts_by_model.insert(model.clone(), launch_option_list(values)?);
+			}
+			if !valid_project_id(project_id)
+				|| !valid_text(label, 256)
+				|| label.is_empty()
+				|| !seen_projects.insert(project_id.to_owned())
+			{
+				return None;
+			}
+			Some(LaunchProject {
+				project_id: project_id.to_owned(),
+				label: label.to_owned(),
+				models,
+				efforts_by_model,
+			})
+		})
+		.collect::<Option<Vec<_>>>()?;
+	Some(projects)
+}
+
+fn launch_option_list(value: &Value) -> Option<Vec<String>> {
+	let values = value.as_array()?;
+	if values.len() > MAX_LAUNCH_OPTIONS {
+		return None;
+	}
+	let mut seen = HashSet::new();
+	values
+		.iter()
+		.map(|value| {
+			let value = value.as_str()?;
+			if value.is_empty() || !valid_text(value, 512) || !seen.insert(value.to_owned()) {
+				return None;
+			}
+			Some(value.to_owned())
+		})
+		.collect()
+}
+
+fn valid_project_id(value: &str) -> bool {
+	valid_identifier(value) && !value.contains(['/', '\\']) && !value.starts_with('.')
+}
+
+fn validate_launch_request_frame(frame: &Value) -> bool {
+	let Some(object) = frame.as_object() else {
+		return false;
+	};
+	has_only_fields(object, &["v", "type", "id", "computerId", "projectId", "model", "effort"])
+		&& frame.get("v").and_then(Value::as_u64) == Some(1)
+		&& frame.get("type").and_then(Value::as_str) == Some("launch_request")
+		&& frame
+			.get("id")
+			.and_then(Value::as_str)
+			.is_some_and(valid_identifier)
+		&& frame
+			.get("computerId")
+			.and_then(Value::as_str)
+			.is_some_and(valid_identifier)
+		&& frame
+			.get("projectId")
+			.and_then(Value::as_str)
+			.is_some_and(valid_project_id)
+		&& frame.get("model").is_none_or(|model| {
+			model
+				.as_str()
+				.is_some_and(|model| !model.is_empty() && valid_text(model, 512))
+		})
+		&& frame.get("effort").is_none_or(|effort| {
+			effort
+				.as_str()
+				.is_some_and(|effort| !effort.is_empty() && valid_text(effort, 512))
+		})
+}
+
+fn validate_launch_decision_frame(frame: &Value) -> bool {
+	let Some(object) = frame.as_object() else {
+		return false;
+	};
+	has_only_fields(object, &["v", "type", "id", "requestId", "decision"])
+		&& frame.get("v").and_then(Value::as_u64) == Some(1)
+		&& frame.get("type").and_then(Value::as_str) == Some("launch_decide")
+		&& message_id(frame).is_some()
+		&& frame
+			.get("requestId")
+			.and_then(Value::as_str)
+			.is_some_and(valid_identifier)
+		&& matches!(frame.get("decision").and_then(Value::as_str), Some("allow" | "deny"))
+}
+
+fn validate_launch_check_frame(frame: &Value) -> bool {
+	let Some(object) = frame.as_object() else {
+		return false;
+	};
+	has_only_fields(object, &["v", "type", "id", "requestId"])
+		&& frame.get("v").and_then(Value::as_u64) == Some(1)
+		&& frame.get("type").and_then(Value::as_str) == Some("launch_check")
+		&& frame
+			.get("id")
+			.and_then(Value::as_str)
+			.is_some_and(valid_identifier)
+		&& frame
+			.get("requestId")
+			.and_then(Value::as_str)
+			.is_some_and(valid_identifier)
+}
+
+fn validate_launch_notify_frame(frame: &Value) -> bool {
+	let Some(object) = frame.as_object() else {
+		return false;
+	};
+	has_only_fields(object, &[
+		"v",
+		"type",
+		"id",
+		"requestId",
+		"recipient",
+		"projectId",
+		"model",
+		"effort",
+		"expiresAt",
+	]) && frame.get("v").and_then(Value::as_u64) == Some(1)
+		&& frame.get("type").and_then(Value::as_str) == Some("launch_notify")
+		&& frame
+			.get("requestId")
+			.and_then(Value::as_str)
+			.is_some_and(valid_identifier)
+		&& frame.get("recipient").and_then(Value::as_str) == Some("owner")
+		&& frame
+			.get("projectId")
+			.and_then(Value::as_str)
+			.is_some_and(valid_project_id)
+		&& frame.get("model").is_none_or(|model| {
+			model
+				.as_str()
+				.is_some_and(|model| !model.is_empty() && valid_text(model, 512))
+		})
+		&& frame.get("effort").is_none_or(|effort| {
+			effort
+				.as_str()
+				.is_some_and(|effort| !effort.is_empty() && valid_text(effort, 512))
+		})
+		&& frame
+			.get("expiresAt")
+			.and_then(Value::as_i64)
+			.is_some_and(|expires_at| expires_at > 0)
+		&& frame
+			.get("id")
+			.is_none_or(|id| message_id(&json!({"id":id})).is_some())
+}
+
+fn validate_launch_result_frame(frame: &Value) -> bool {
+	let Some(object) = frame.as_object() else {
+		return false;
+	};
+	let Some(state) = frame.get("state").and_then(Value::as_str) else {
+		return false;
+	};
+	let session_id = frame.get("sessionId");
+	let instance_id = frame.get("instanceId");
+	let message = frame.get("message");
+	has_only_fields(object, &[
+		"v",
+		"type",
+		"requestId",
+		"state",
+		"sessionId",
+		"instanceId",
+		"message",
+		"projectId",
+		"model",
+		"effort",
+	]) && frame.get("v").and_then(Value::as_u64) == Some(1)
+		&& frame.get("type").and_then(Value::as_str) == Some("launch_result")
+		&& frame
+			.get("requestId")
+			.and_then(Value::as_str)
+			.is_some_and(valid_identifier)
+		&& matches!(state, "started" | "denied" | "expired" | "cancelled" | "rejected")
+		&& frame
+			.get("projectId")
+			.and_then(Value::as_str)
+			.is_some_and(valid_project_id)
+		&& frame.get("model").is_none_or(|model| {
+			model
+				.as_str()
+				.is_some_and(|model| !model.is_empty() && valid_text(model, 512))
+		})
+		&& frame.get("effort").is_none_or(|effort| {
+			effort
+				.as_str()
+				.is_some_and(|effort| !effort.is_empty() && valid_text(effort, 512))
+		})
+		&& if state == "started" {
+			session_id
+				.and_then(Value::as_str)
+				.is_some_and(valid_identifier)
+				&& instance_id
+					.and_then(Value::as_str)
+					.is_some_and(valid_identifier)
+		} else {
+			session_id.is_none() && instance_id.is_none()
+		}
+		&& message.is_none_or(|message| {
+			message
+				.as_str()
+				.is_some_and(|message| valid_text(message, 1024))
+		})
 }
 
 fn validate_action_payload(payload: &Value) -> bool {
@@ -2394,6 +3688,46 @@ fn instance_value(instance: &InstanceRecord) -> Value {
 	})
 }
 
+fn launcher_value(launcher: &LauncherRecord) -> Value {
+	json!({
+		"computerId":launcher.computer.computer_id,
+		"label":launcher.computer.label,
+		"ownerId":launcher.owner_id,
+		"ownerName":launcher.owner_name,
+		"projects":launcher.projects.iter().map(|project| json!({
+			"projectId":project.project_id,
+			"label":project.label,
+			"models":project.models,
+			"effortsByModel":project.efforts_by_model
+		})).collect::<Vec<_>>()
+	})
+}
+
+fn launch_pending_value(pending: &PendingLaunch, include_requester: bool) -> Value {
+	let mut value = json!({
+		"v":1,
+		"type":"launch_pending",
+		"requestId":pending.request_id,
+		"computerId":pending.computer_id,
+		"projectId":pending.project_id,
+		"expiresAt":pending.expires_at
+	});
+	if let Some(model) = &pending.model {
+		value["model"] = Value::String(model.clone());
+	}
+	if let Some(effort) = &pending.effort {
+		value["effort"] = Value::String(effort.clone());
+	}
+	if include_requester {
+		value["requester"] = json!({
+			"identityId":pending.requester_identity_id,
+			"deviceId":pending.requester_device_id,
+			"name":pending.requester_name
+		});
+	}
+	value
+}
+
 fn actor_value(client: &Client, connection_id: &str) -> Value {
 	json!({
 		"connectionId":connection_id,
@@ -2549,8 +3883,10 @@ mod tests {
 			},
 			cancellation:        desktop_cancel,
 			registered_instance: None,
+			registered_launcher: false,
 			subscription:        None,
 			watching_instances:  false,
+			watching_launchers:  false,
 		},));
 		let (phone_sender, _phone_receiver) = mpsc::channel(8);
 		let phone_cancel = CancellationToken::new();
@@ -2564,8 +3900,10 @@ mod tests {
 			},
 			cancellation:        phone_cancel,
 			registered_instance: None,
+			registered_launcher: false,
 			subscription:        None,
 			watching_instances:  false,
+			watching_launchers:  false,
 		},));
 		let status = json!({
 			"sessionId":"session",
@@ -3405,6 +4743,487 @@ mod tests {
 		limiter.finish_auth(ip, false);
 	}
 
+	#[tokio::test]
+	async fn sessionless_launchers_route_private_one_shot_decisions_without_fake_instances() {
+		let root = tempfile::tempdir().expect("temporary store");
+		let store = Arc::new(Store::open(&root.path().join("remote.sqlite3")).expect("open store"));
+		let (owner_code, _) = store
+			.issue_activation_code(1, 60_000)
+			.expect("issue owner activation");
+		let (desktop_credential, desktop) = store
+			.activate(&owner_code, "Owner", DeviceKind::Desktop, "Workstation")
+			.expect("activate desktop");
+		let (owner_phone_credential, owner_phone) = store
+			.activate(&owner_code, "Owner", DeviceKind::Phone, "Owner phone")
+			.expect("activate owner phone");
+		let (pairing_code, ..) = store
+			.begin_pairing(&desktop, "Workstation")
+			.expect("begin pairing");
+		store
+			.confirm_pairing(&owner_phone, &pairing_code)
+			.expect("pair desktop");
+		let (requester_code, _) = store
+			.issue_activation_code(2, 60_000)
+			.expect("issue requester activation");
+		let (requester_credential, _requester) = store
+			.activate(&requester_code, "Requester", DeviceKind::Phone, "Requester phone")
+			.expect("activate requester");
+		let desktop = store
+			.authenticate(&desktop_credential)
+			.expect("authenticate desktop");
+		let owner_phone = store
+			.authenticate(&owner_phone_credential)
+			.expect("authenticate owner phone");
+		let requester = store
+			.authenticate(&requester_credential)
+			.expect("authenticate requester");
+		let computer_id = desktop
+			.computer
+			.as_ref()
+			.expect("paired computer")
+			.computer_id
+			.clone();
+		let owner_id = desktop.identity_id.clone();
+		let session_desktop = desktop.clone();
+		let requester_identity = requester.identity_id.clone();
+		let requester_device = requester.device_id.clone();
+		let relay = Relay::new(store, None).expect("create relay");
+		let mut desktop_receiver = register_test_connection(&relay, "launcher", desktop);
+		let mut session_receiver =
+			register_test_connection(&relay, "session-instance", session_desktop);
+		let mut owner_receiver = register_test_connection(&relay, "owner-phone", owner_phone);
+		let mut requester_receiver = register_test_connection(&relay, "requester-phone", requester);
+
+		assert!(
+			relay
+				.launcher_snapshot("owner-phone")
+				.expect("subscribe owner phone")
+				.is_empty()
+		);
+		assert!(
+			relay
+				.launcher_snapshot("requester-phone")
+				.expect("subscribe requester phone")
+				.is_empty()
+		);
+		assert_eq!(
+			relay
+				.route_launch_request(
+					"requester-phone",
+					&json!({
+						"v":1,
+						"type":"launch_request",
+						"id":"offline-launch",
+						"computerId":computer_id,
+						"projectId":"project-opaque"
+					})
+				)
+				.expect_err("offline launcher cannot accept a request"),
+			"launcher_offline"
+		);
+		let registration = json!({
+			"v":1,
+			"type":"launch_register",
+			"id":"register-1",
+			"projects":[
+				{
+					"projectId":"project-opaque",
+					"label":"Work",
+					"models":["provider/model"],
+					"effortsByModel":{"provider/model":["low"]}
+				},
+				{
+					"projectId":"other-project",
+					"label":"Other",
+					"models":["provider/other"],
+					"effortsByModel":{"provider/other":["high"]}
+				}
+			]
+		});
+		handle_launch_register(&relay, "launcher", &registration, Some(&json!("register-1")))
+			.expect("register sessionless launcher");
+		assert_eq!(queued_json(&mut desktop_receiver), json!({"v":1,"type":"ok","id":"register-1"}));
+		let owner_presence = queued_json(&mut owner_receiver);
+		assert_eq!(owner_presence["type"], "launcher_presence");
+		assert_eq!(owner_presence["v"], 1);
+		assert_eq!(owner_presence["state"], "online");
+		assert_eq!(owner_presence["launcher"]["computerId"], computer_id);
+		assert_eq!(owner_presence["launcher"]["ownerId"], owner_id);
+		assert_eq!(
+			owner_presence["launcher"]["projects"][0]["effortsByModel"]["provider/model"],
+			json!(["low"])
+		);
+		let requester_presence = queued_json(&mut requester_receiver);
+		assert_eq!(requester_presence["launcher"], owner_presence["launcher"]);
+		assert_eq!(
+			relay
+				.launcher_snapshot("requester-phone")
+				.expect("discover launcher")
+				.len(),
+			1
+		);
+		assert!(
+			relay
+				.instance_snapshot("requester-phone")
+				.expect("session instances")
+				.is_empty()
+		);
+
+		let invalid_effort = json!({
+			"v":1,
+			"type":"launch_request",
+			"id":"bad-effort",
+			"computerId":computer_id,
+			"projectId":"project-opaque",
+			"model":"provider/model",
+			"effort":"high"
+		});
+		assert_eq!(
+			relay
+				.route_launch_request("requester-phone", &invalid_effort)
+				.expect_err("effort must match selected model"),
+			"stale_options"
+		);
+		let invalid_project_model = json!({
+			"v":1,
+			"type":"launch_request",
+			"id":"bad-project-model",
+			"computerId":computer_id,
+			"projectId":"project-opaque",
+			"model":"provider/other",
+			"effort":"high"
+		});
+		assert_eq!(
+			relay
+				.route_launch_request("requester-phone", &invalid_project_model)
+				.expect_err("model options belong to their project"),
+			"stale_options"
+		);
+		assert_eq!(
+			relay
+				.route_request(
+					"requester-phone",
+					&computer_id,
+					json!({"type":"subscribe","id":"fake-session","sessionId":"fake"})
+				)
+				.expect_err("launcher must not appear as a session"),
+			"instance_offline"
+		);
+
+		let request = json!({
+			"v":1,
+			"type":"launch_request",
+			"id":"launch-1",
+			"computerId":computer_id,
+			"projectId":"project-opaque",
+			"model":"provider/model",
+			"effort":"low"
+		});
+		relay
+			.route_launch_request("requester-phone", &request)
+			.expect("route non-owner launch request");
+		let forwarded = queued_json(&mut desktop_receiver);
+		assert_eq!(forwarded["type"], "launch_request");
+		assert_eq!(forwarded["from"]["identityId"], requester_identity);
+		assert_eq!(forwarded["from"]["deviceId"], requester_device);
+		let pending = queued_json(&mut requester_receiver);
+		assert_eq!(pending["v"], 1);
+		assert_eq!(forwarded["payload"]["expiresAt"], pending["expiresAt"]);
+		let mut expected_request = request.clone();
+		expected_request["expiresAt"] = pending["expiresAt"].clone();
+		assert_eq!(forwarded["payload"], expected_request);
+		assert_eq!(pending["type"], "launch_pending");
+		assert_eq!(pending["requestId"], "launch-1");
+
+		let notify = json!({
+			"v":1,
+			"type":"launch_notify",
+			"recipient":"owner",
+			"requestId":"launch-1",
+			"projectId":"project-opaque",
+			"model":"provider/model",
+			"effort":"low",
+			"expiresAt":pending["expiresAt"]
+		});
+		let mut mismatched_expiry = notify.clone();
+		mismatched_expiry["expiresAt"] =
+			Value::from(pending["expiresAt"].as_i64().expect("authoritative expiry") + 1);
+		assert_eq!(
+			relay
+				.notify_launch_owner("launcher", &mismatched_expiry)
+				.expect_err("desktop must echo the relay deadline exactly"),
+			"request_not_pending"
+		);
+		relay
+			.notify_launch_owner("launcher", &notify)
+			.expect("notify owner privately");
+		let owner_notification = queued_json(&mut owner_receiver);
+		assert_eq!(owner_notification["type"], "launch_pending");
+		assert_eq!(owner_notification["v"], 1);
+		assert_eq!(owner_notification["requester"]["identityId"], requester_identity);
+		assert_eq!(owner_notification["requester"]["deviceId"], requester_device);
+		assert_eq!(owner_notification["expiresAt"], pending["expiresAt"]);
+		assert!(requester_receiver.try_recv().is_err());
+		handle_launch_check(
+			&relay,
+			"owner-phone",
+			&json!({"v":1,"type":"launch_check","id":"check-live","requestId":"launch-1"}),
+		)
+		.expect("owner refreshes authoritative pending request");
+		let fresh_pending = queued_json(&mut owner_receiver);
+		assert_eq!(fresh_pending["type"], "launch_pending");
+		assert_eq!(fresh_pending["id"], "check-live");
+		assert_eq!(fresh_pending["requester"]["deviceId"], requester_device);
+		assert_eq!(fresh_pending["expiresAt"], pending["expiresAt"]);
+
+		let decision = json!({
+			"v":1,
+			"type":"launch_decide",
+			"id":"launch-1",
+			"requestId":"launch-1",
+			"decision":"allow"
+		});
+		assert_eq!(
+			relay
+				.route_launch_decision("requester-phone", &decision)
+				.expect_err("only owner may decide"),
+			"not_owner"
+		);
+		relay
+			.route_launch_decision("owner-phone", &decision)
+			.expect("owner approves one request");
+		let forwarded_decision = queued_json(&mut desktop_receiver);
+		assert_eq!(forwarded_decision["type"], "launch_decide");
+		assert_eq!(forwarded_decision["from"]["identityId"], owner_id);
+		assert_eq!(forwarded_decision["payload"]["decision"], "allow");
+		assert_eq!(
+			relay
+				.route_launch_decision("owner-phone", &decision)
+				.expect_err("owner approval is one-shot"),
+			"decision_consumed"
+		);
+
+		let result = json!({
+			"v":1,
+			"type":"launch_result",
+			"requestId":"launch-1",
+			"state":"started",
+			"instanceId":"managed-instance-1",
+			"sessionId":"created-session",
+			"projectId":"project-opaque",
+			"model":"provider/model",
+			"effort":"low"
+		});
+		relay
+			.accept_launch_result("launcher", &result)
+			.expect("hold success until actual instance registration");
+		assert!(requester_receiver.try_recv().is_err());
+		handle_register(
+			&relay,
+			"session-instance",
+			&json!({
+				"instanceId":"managed-instance-1",
+				"status":{
+					"sessionId":"created-session",
+					"project":"Work",
+					"title":"Created",
+					"state":"idle"
+				}
+			}),
+			Some(&json!("session-register-1")),
+		)
+		.expect("commit the managed session instance");
+		assert_eq!(
+			queued_json(&mut session_receiver),
+			json!({"v":1,"type":"ok","id":"session-register-1"})
+		);
+		assert_eq!(queued_json(&mut requester_receiver)["type"], "instance");
+		let requester_result = queued_json(&mut requester_receiver);
+		assert_eq!(requester_result["v"], 1);
+		assert_eq!(requester_result["state"], "started");
+		assert_eq!(requester_result["instanceId"], "managed-instance-1");
+		assert!(requester_result.get("requester").is_none());
+		let owner_result = queued_json(&mut owner_receiver);
+		assert_eq!(owner_result["state"], "started");
+		assert_eq!(owner_result["instanceId"], "managed-instance-1");
+		assert_eq!(owner_result["requester"]["identityId"], requester_identity);
+		relay
+			.route_launch_request("requester-phone", &request)
+			.expect("replay cached terminal result");
+		assert_eq!(queued_json(&mut requester_receiver), requester_result);
+		assert!(desktop_receiver.try_recv().is_err(), "replay must never launch again");
+		handle_launch_check(
+			&relay,
+			"owner-phone",
+			&json!({"v":1,"type":"launch_check","id":"check-terminal","requestId":"launch-1"}),
+		)
+		.expect("owner rechecks a terminal request");
+		let terminal_refresh = queued_json(&mut owner_receiver);
+		assert_eq!(terminal_refresh["type"], "launch_result");
+		assert_eq!(terminal_refresh["id"], "check-terminal");
+		assert_eq!(terminal_refresh["instanceId"], "managed-instance-1");
+
+		let owner_request = json!({
+			"v":1,
+			"type":"launch_request",
+			"id":"owner-launch",
+			"computerId":computer_id,
+			"projectId":"project-opaque"
+		});
+		relay
+			.route_launch_request("owner-phone", &owner_request)
+			.expect("owner may request direct launch");
+		let direct_request = queued_json(&mut desktop_receiver);
+		assert_eq!(direct_request["from"]["identityId"], owner_id);
+		let owner_pending = queued_json(&mut owner_receiver);
+		assert_eq!(owner_pending["type"], "launch_pending");
+		let mut expected_owner_request = owner_request.clone();
+		expected_owner_request["expiresAt"] = owner_pending["expiresAt"].clone();
+		assert_eq!(direct_request["payload"], expected_owner_request);
+		handle_register(
+			&relay,
+			"session-instance",
+			&json!({
+				"instanceId":"managed-instance-2",
+				"status":{
+					"sessionId":"owner-session",
+					"project":"Work",
+					"title":"Owner session",
+					"state":"idle"
+				}
+			}),
+			Some(&json!("session-register-2")),
+		)
+		.expect("register the direct owner session");
+		assert_eq!(queued_json(&mut session_receiver)["id"], "session-register-2");
+		assert_eq!(queued_json(&mut requester_receiver)["type"], "instance");
+		relay
+			.accept_launch_result(
+				"launcher",
+				&json!({
+					"v":1,
+					"type":"launch_result",
+					"requestId":"owner-launch",
+					"state":"started",
+					"instanceId":"managed-instance-2",
+					"sessionId":"owner-session",
+					"projectId":"project-opaque"
+				}),
+			)
+			.expect("owner can start without a decision");
+		assert_eq!(queued_json(&mut owner_receiver)["sessionId"], "owner-session");
+
+		let pending_request = json!({
+			"v":1,
+			"type":"launch_request",
+			"id":"launch-disable",
+			"computerId":computer_id,
+			"projectId":"project-opaque"
+		});
+		relay
+			.route_launch_request("requester-phone", &pending_request)
+			.expect("route request before disable");
+		assert_eq!(queued_json(&mut desktop_receiver)["type"], "launch_request");
+		assert_eq!(queued_json(&mut requester_receiver)["type"], "launch_pending");
+		handle_set_enabled(&relay, "launcher", &json!({"enabled":false}), Some(&json!("disable")))
+			.expect("disable paired computer");
+		let offline = queued_json(&mut owner_receiver);
+		assert_eq!(offline["type"], "launcher_presence");
+		assert_eq!(offline["state"], "offline");
+		assert_eq!(offline["computerId"], computer_id);
+		assert_eq!(queued_json(&mut requester_receiver)["type"], "instance_remove");
+		let requester_offline = queued_json(&mut requester_receiver);
+		assert_eq!(requester_offline["type"], "launcher_presence");
+		assert_eq!(requester_offline["state"], "offline");
+		assert_eq!(queued_json(&mut requester_receiver)["state"], "rejected");
+		let owner_rejected = queued_json(&mut owner_receiver);
+		assert_eq!(owner_rejected["state"], "rejected");
+		assert_eq!(owner_rejected["requester"]["deviceId"], requester_device);
+		assert!(
+			relay
+				.launcher_snapshot("requester-phone")
+				.expect("launcher list after disable")
+				.is_empty()
+		);
+		assert_eq!(queued_json(&mut desktop_receiver)["type"], "computer");
+
+		handle_set_enabled(&relay, "launcher", &json!({"enabled":true}), Some(&json!("enable")))
+			.expect("re-enable paired computer");
+		assert_eq!(queued_json(&mut desktop_receiver)["type"], "computer");
+		handle_launch_register(
+			&relay,
+			"launcher",
+			&json!({
+				"v":1,
+				"type":"launch_register",
+				"id":"register-2",
+				"projects":[
+					{
+						"projectId":"project-opaque",
+						"label":"Work",
+						"models":["provider/model"],
+						"effortsByModel":{"provider/model":["low"]}
+					},
+					{
+						"projectId":"other-project",
+						"label":"Other",
+						"models":["provider/other"],
+						"effortsByModel":{"provider/other":["high"]}
+					}
+				]
+			}),
+			Some(&json!("register-2")),
+		)
+		.expect("register launcher after re-enable");
+		assert_eq!(queued_json(&mut desktop_receiver)["id"], "register-2");
+		assert_eq!(queued_json(&mut owner_receiver)["state"], "online");
+		assert_eq!(queued_json(&mut requester_receiver)["state"], "online");
+		let disconnect_request = json!({
+			"v":1,
+			"type":"launch_request",
+			"id":"launch-disconnect",
+			"computerId":computer_id,
+			"projectId":"project-opaque"
+		});
+		relay
+			.route_launch_request("requester-phone", &disconnect_request)
+			.expect("route request before launcher disconnect");
+		assert_eq!(queued_json(&mut desktop_receiver)["type"], "launch_request");
+		assert_eq!(queued_json(&mut requester_receiver)["type"], "launch_pending");
+		relay.remove_connection("launcher");
+		assert_eq!(queued_json(&mut owner_receiver)["state"], "offline");
+		assert_eq!(queued_json(&mut requester_receiver)["state"], "offline");
+		assert_eq!(queued_json(&mut requester_receiver)["state"], "rejected");
+		let owner_rejected = queued_json(&mut owner_receiver);
+		assert_eq!(owner_rejected["state"], "rejected");
+		assert_eq!(owner_rejected["requester"]["deviceId"], requester_device);
+	}
+
+	#[test]
+	fn launcher_registration_rejects_paths_unknown_fields_and_invalid_effort_maps() {
+		let valid = json!({
+			"v":1,
+			"type":"launch_register",
+			"id":"register",
+			"projects":[{
+				"projectId":"opaque-id",
+				"label":"Project",
+				"models":["provider/model"],
+				"effortsByModel":{"provider/model":["low"]}
+			}]
+		});
+		assert!(parse_launch_registration(&valid).is_some());
+		let mut path = valid.clone();
+		path["projects"][0]["projectId"] = Value::String("/home/user/project".to_owned());
+		assert!(parse_launch_registration(&path).is_none());
+		let mut unknown = valid.clone();
+		unknown["projects"][0]["path"] = Value::String("/home/user/project".to_owned());
+		assert!(parse_launch_registration(&unknown).is_none());
+		let mut invalid_efforts = valid;
+		invalid_efforts["projects"][0]["effortsByModel"]["provider/model"] = json!(["low", "low"]);
+		assert!(parse_launch_registration(&invalid_efforts).is_none());
+	}
+
 	fn register_test_connection(
 		relay: &Relay,
 		connection_id: &str,
@@ -3422,8 +5241,10 @@ mod tests {
 			},
 			cancellation,
 			registered_instance: None,
+			registered_launcher: false,
 			subscription: None,
 			watching_instances: false,
+			watching_launchers: false,
 		}));
 		receiver
 	}

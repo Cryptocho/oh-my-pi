@@ -17,7 +17,9 @@ class FakeRelay {
 	readonly sockets = new Set<FakeWebSocket>();
 	readonly instances = new Map<FakeWebSocket, string>();
 	readonly activationRequests: Array<{ socket: FakeWebSocket; frame: RelayFrame }> = [];
+	readonly pendingRegistrations: Array<{ socket: FakeWebSocket; frame: RelayFrame }> = [];
 	registerCount = 0;
+	holdRegisterAcks = false;
 	enabled = true;
 	pairingCode = "00123456";
 	pairBeginCount = 0;
@@ -71,8 +73,11 @@ class FakeRelay {
 				break;
 			case "register":
 				this.registerCount++;
-				this.instances.set(socket, String(frame.instanceId));
-				socket.deliver({ v: 1, type: "ok", id: frame.id });
+				if (this.holdRegisterAcks) {
+					this.pendingRegistrations.push({ socket, frame });
+				} else {
+					this.acknowledgeRegistration(socket, frame);
+				}
 				break;
 			case "set_enabled": {
 				this.enabled = frame.enabled === true;
@@ -108,6 +113,17 @@ class FakeRelay {
 			default:
 				throw new Error(`Unexpected fake relay request: ${frame.type}`);
 		}
+	}
+
+	acknowledgeRegistrations(): void {
+		for (const registration of this.pendingRegistrations.splice(0)) {
+			this.acknowledgeRegistration(registration.socket, registration.frame);
+		}
+	}
+
+	acknowledgeRegistration(socket: FakeWebSocket, frame: RelayFrame): void {
+		this.instances.set(socket, String(frame.instanceId));
+		socket.deliver({ v: 1, type: "ok", id: frame.id });
 	}
 
 	confirmPairing(): void {
@@ -387,6 +403,109 @@ describe("remote runtime coordinates already-running instances", () => {
 			expect(runtime.isConnected).toBe(true);
 			expect(relay.registerCount).toBe(1);
 			expect(statuses).toContain("Remote 身份名称已更新为「cryptocho」。");
+		} finally {
+			runtime.dispose();
+			Reflect.set(globalThis, "WebSocket", originalWebSocket);
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("waits for the relay registration ACK for the exact managed session", async () => {
+		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-registration-ack-"));
+		const relay = new FakeRelay();
+		relay.holdRegisterAcks = true;
+		useFakeWebSocket(relay);
+		const runtime = new RemoteDesktopRuntime({ agentDir, host: host("session-managed") });
+		try {
+			await writeRemoteConfig(agentDir, {
+				address: "127.0.0.1",
+				identityId: "owner",
+				deviceId: "desktop-device",
+				name: "Owner",
+				label: "Desktop",
+				computer: { computerId: "computer-1", label: "Work", enabled: true },
+				enabled: true,
+				credentialStorage: "file",
+				credential: "fixture-credential",
+			});
+			await runtime.start();
+			await waitFor(() => relay.pendingRegistrations.length === 1);
+
+			let resolved = false;
+			const registered = runtime.waitUntilRegistered("session-managed").then(() => {
+				resolved = true;
+			});
+			await new Promise(resolve => setTimeout(resolve, 5));
+			expect(resolved).toBe(false);
+			await expect(runtime.waitUntilRegistered("another-session")).rejects.toThrow("does not match");
+
+			relay.acknowledgeRegistrations();
+			await registered;
+			expect(resolved).toBe(true);
+			await expect(runtime.waitUntilRegistered("session-managed")).resolves.toBeUndefined();
+		} finally {
+			runtime.dispose();
+			Reflect.set(globalThis, "WebSocket", originalWebSocket);
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("rejects a registration wait when the transport is lost", async () => {
+		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-registration-loss-"));
+		const relay = new FakeRelay();
+		relay.holdRegisterAcks = true;
+		useFakeWebSocket(relay);
+		const runtime = new RemoteDesktopRuntime({ agentDir, host: host("session-loss") });
+		try {
+			await writeRemoteConfig(agentDir, {
+				address: "127.0.0.1",
+				identityId: "owner",
+				deviceId: "desktop-device",
+				name: "Owner",
+				label: "Desktop",
+				computer: { computerId: "computer-1", label: "Work", enabled: true },
+				enabled: true,
+				credentialStorage: "file",
+				credential: "fixture-credential",
+			});
+			await runtime.start();
+			await waitFor(() => relay.pendingRegistrations.length === 1);
+			const registered = runtime.waitUntilRegistered("session-loss");
+			const socket = [...relay.sockets][0]!;
+			socket.close();
+			await expect(registered).rejects.toThrow("disconnected");
+		} finally {
+			runtime.dispose();
+			Reflect.set(globalThis, "WebSocket", originalWebSocket);
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("rejects and clears registration waits on timeout and runtime disposal", async () => {
+		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-registration-timeout-"));
+		const relay = new FakeRelay();
+		relay.holdRegisterAcks = true;
+		useFakeWebSocket(relay);
+		const runtime = new RemoteDesktopRuntime({ agentDir, host: host("session-timeout") });
+		try {
+			await writeRemoteConfig(agentDir, {
+				address: "127.0.0.1",
+				identityId: "owner",
+				deviceId: "desktop-device",
+				name: "Owner",
+				label: "Desktop",
+				computer: { computerId: "computer-1", label: "Work", enabled: true },
+				enabled: true,
+				credentialStorage: "file",
+				credential: "fixture-credential",
+			});
+			await runtime.start();
+			await waitFor(() => relay.pendingRegistrations.length === 1);
+			await expect(runtime.waitUntilRegistered("session-timeout", { timeoutMs: 10 })).rejects.toThrow("Timed out");
+
+			const disposedWait = runtime.waitUntilRegistered("session-timeout");
+			runtime.dispose();
+			await expect(disposedWait).rejects.toThrow("disposed");
 		} finally {
 			runtime.dispose();
 			Reflect.set(globalThis, "WebSocket", originalWebSocket);

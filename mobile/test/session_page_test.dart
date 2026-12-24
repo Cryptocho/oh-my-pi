@@ -296,16 +296,12 @@ void main() {
     tester,
   ) async {
     await openChat(tester, [
-      message(
-        0,
-        '普通正文\n\n> 引用正文\n\n| 字段 | 说明 |\n| --- | --- |\n| 状态 | 已完成 |',
-      ),
+      message(0, '普通正文\n\n> 引用正文\n\n| 字段 | 说明 |\n| --- | --- |\n| 状态 | 已完成 |'),
     ]);
 
     EditableText renderedText(String text) {
       final finder = find.byWidgetPredicate(
-        (widget) =>
-            widget is EditableText && widget.controller.text == text,
+        (widget) => widget is EditableText && widget.controller.text == text,
       );
       expect(finder, findsOneWidget);
       return tester.widget<EditableText>(finder);
@@ -320,6 +316,56 @@ void main() {
     expect(header.style.color, Mocha.text);
     expect(header.style.fontWeight, FontWeight.w600);
     expect(cell.style.color, Mocha.text);
+  });
+
+  testWidgets('Markdown list markers match conversation colors', (
+    tester,
+  ) async {
+    await openChat(tester, [
+      message(0, '- 无序条目\n\n1. 有序条目\n\n- [ ] 待处理\n- [x] 已完成'),
+    ]);
+
+    void expectTextMarkers(String marker, int count, Color color) {
+      final markers = find.byWidgetPredicate(
+        (widget) => widget is Text && widget.data == marker,
+      );
+      expect(markers, findsNWidgets(count));
+      for (final element in markers.evaluate()) {
+        expect((element.widget as Text).style?.color, color);
+      }
+    }
+
+    void expectCheckboxes(IconData icon, int count, Color color) {
+      final checkboxes = find.byWidgetPredicate(
+        (widget) =>
+            widget is Icon && widget.icon == icon && widget.color == color,
+      );
+      expect(checkboxes, findsNWidgets(count));
+    }
+
+    expectTextMarkers('•', 1, Mocha.text);
+    expectTextMarkers('1.', 1, Mocha.text);
+    expectCheckboxes(Icons.check_box_outline_blank, 1, Mocha.text);
+    expectCheckboxes(Icons.check_box, 1, Mocha.text);
+  });
+
+  testWidgets('subdued Markdown list markers use muted color', (tester) async {
+    await openChat(tester, [
+      message(0, '- 系统无序条目\n\n1. 系统有序条目\n\n  - 系统嵌套条目', kind: 'system'),
+    ]);
+
+    void expectTextMarkers(String marker, int count) {
+      final markers = find.byWidgetPredicate(
+        (widget) => widget is Text && widget.data == marker,
+      );
+      expect(markers, findsNWidgets(count));
+      for (final element in markers.evaluate()) {
+        expect((element.widget as Text).style?.color, Mocha.muted);
+      }
+    }
+
+    expectTextMarkers('•', 2);
+    expectTextMarkers('1.', 1);
   });
 
   testWidgets('Agent Hub renders selectable markdown in the root overlay', (
@@ -634,7 +680,8 @@ const answer = 42;
       ...message(index, '任务结果 $index', kind: 'tool'),
       'title': 'read',
       if (index != 1) 'state': state,
-      'summary': 'src/任务$index.ts',
+      'intent': '读取 src/任务$index.ts',
+      'summary': '旧输出摘要 $index',
     };
     final client = await openChat(
       tester,
@@ -664,96 +711,84 @@ const answer = 42;
     );
     expect(find.text('14 次工具调用'), findsOneWidget);
     expect(find.text('再显示 9 条'), findsOneWidget);
-    expect(find.text('src/任务1.ts'), findsNothing);
-    expect(find.bySemanticsLabel('read，失败，src/任务2.ts'), findsOneWidget);
-    expect(find.bySemanticsLabel('read，运行中，src/任务5.ts'), findsOneWidget);
+    expect(find.text('读取 src/任务1.ts'), findsNothing);
+    expect(find.textContaining('任务结果'), findsNothing);
+    expect(find.bySemanticsLabel('read，失败，读取 src/任务2.ts'), findsOneWidget);
+    expect(find.bySemanticsLabel('read，运行中，读取 src/任务5.ts'), findsOneWidget);
     final order = [
       '开始核对队列',
-      for (final i in [2, 5, 12, 13, 14]) 'src/任务$i.ts',
+      for (final i in [2, 5, 12, 13, 14]) '读取 src/任务$i.ts',
       '我再检查一次。',
-      'src/任务16.ts',
+      '读取 src/任务16.ts',
     ].map((text) => tester.getTopLeft(find.text(text)).dy).toList();
     expect(order, orderedEquals([...order]..sort()));
 
-    await tester.tap(find.text('src/任务5.ts'));
+    await tester.tap(find.text('读取 src/任务5.ts'));
     await tester.pump();
+    expect(find.text('任务结果 5'), findsNothing);
+    expect(find.text('旧输出摘要 5'), findsNothing);
     client.deliver({
       'type': 'delta',
       'seq': 2,
       'blocks': [call(5, 'done')],
     });
     await tester.pumpAndSettle();
-    expect(find.text('任务结果 5'), findsOneWidget);
+    expect(find.text('任务结果 5'), findsNothing);
     expect(find.byTooltip('跳到最新'), findsNothing);
-    await tester.tap(find.text('src/任务5.ts'));
-    await tester.pumpAndSettle();
     await tester.tap(find.text('再显示 10 条'));
     await tester.pumpAndSettle();
     expect(find.text('收起'), findsOneWidget);
-    await tester.longPress(find.text('src/任务1.ts'));
+    await tester.longPress(find.text('读取 src/任务1.ts'));
     await tester.pumpAndSettle();
     expect(find.text('第 1 次调用'), findsOneWidget);
     expect(find.text('第 2 次调用'), findsNothing);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
-    await tester.tap(find.text('src/任务1.ts'));
+    await tester.tap(find.text('读取 src/任务1.ts'));
     await tester.pumpAndSettle();
-    expect(find.text('任务结果 1'), findsOneWidget);
+    expect(find.text('任务结果 1'), findsNothing);
     await tester.tap(find.text('收起'));
     await tester.pumpAndSettle();
-    expect(find.text('src/任务1.ts'), findsNothing);
-    expect(find.text('src/任务2.ts'), findsOneWidget);
+    expect(find.text('读取 src/任务1.ts'), findsNothing);
+    expect(find.text('读取 src/任务2.ts'), findsOneWidget);
   });
 
   testWidgets(
-    'legacy tool previews use file targets or counts, not raw input',
+    'tool intents are visible by default and tapping rows never reveals output',
     (tester) async {
-      final longSummary = '检查移动端中文和超长文件路径' * 8;
+      const calls = [
+        (title: 'read', intent: '检查项目配置文件'),
+        (title: 'bash', intent: '运行指定测试'),
+        (title: 'eval', intent: '解析工具返回结果'),
+        (title: 'task', intent: '等待后台任务完成'),
+        (title: 'custom', intent: '确认页面显示内容'),
+      ];
       await openChat(tester, [
-        {
-          ...message(0, '→ read(src/队列.ts:4-6) ⇒ ok · 3 lines', kind: 'tool'),
-          'title': 'read',
-        },
-        {
-          ...message(
-            1,
-            '→ todo({"task":"隐藏参数"}) ⇒ ok · 1 line\n结果正文',
-            kind: 'tool',
-          ),
-          'title': 'todo',
-        },
-        {
-          ...message(2, '→ bash(隐藏命令) ⇒ ok · 26 lines', kind: 'tool'),
-          'title': 'bash',
-        },
-        {
-          ...message(3, '→ read(x.txt) ⇒ ok · 4 lines', kind: 'tool'),
-          'title': '自定义长名称工具',
-          'summary': longSummary,
-        },
-        {
-          ...message(
-            4,
-            '→ read(C:/隐藏目录/x.ts:2-6) ⇒ ok · 5 lines',
-            kind: 'tool',
-          ),
-          'title': 'read',
-        },
+        for (var index = 0; index < calls.length; index++)
+          {
+            ...message(index, '未格式化的工具输出 ${calls[index].title}', kind: 'tool'),
+            'title': calls[index].title,
+            'intent': calls[index].intent,
+            'summary': '旧输出摘要 ${calls[index].title}',
+            'state': 'done',
+          },
       ], size: const Size(320, 640));
-      expect(find.text('src/队列.ts:4-6'), findsOneWidget);
-      expect(find.text('输出 1 行'), findsOneWidget);
-      expect(find.text('输出 5 行'), findsOneWidget);
-      expect(find.text('输出 26 行'), findsOneWidget);
-      expect(find.textContaining('隐藏'), findsNothing);
-      expect(find.textContaining('结果正文'), findsNothing);
-      expect(find.text('x.txt'), findsNothing);
-      expect(
-        tester.widget<Text>(find.text(longSummary)).overflow,
-        TextOverflow.ellipsis,
-      );
-      await tester.tap(find.text(longSummary));
-      await tester.pumpAndSettle();
-      expect(tester.widget<Text>(find.text(longSummary)).maxLines, isNull);
+
+      expect(find.text(calls.last.intent).hitTestable(), findsOneWidget);
+      expect(find.textContaining('未格式化的工具输出'), findsNothing);
+      expect(find.textContaining('旧输出摘要'), findsNothing);
+      expect(find.textContaining('输出'), findsNothing);
+      expect(find.text('查看详情'), findsNothing);
+      expect(find.byIcon(Icons.keyboard_arrow_right), findsNothing);
+
+      for (final call in calls) {
+        await tester.ensureVisible(find.text(call.title));
+        await tester.tap(find.text(call.title));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('未格式化的工具输出'), findsNothing);
+        expect(find.textContaining('旧输出摘要'), findsNothing);
+        expect(find.text('查看详情'), findsNothing);
+      }
       expect(tester.takeException(), isNull);
     },
   );
@@ -903,7 +938,7 @@ const answer = 42;
   });
 
   testWidgets(
-    'a tool stays collapsed until tapped; code and image-only attachments remain accessible',
+    'tool rows do not reveal output; image attachments remain accessible',
     (tester) async {
       final client = await openChat(tester, [
         for (var i = 2; i <= 18; i++) message(i, '消息 $i'),
@@ -937,19 +972,22 @@ const answer = 42;
       ], size: const Size(320, 640));
       await tester.pumpAndSettle();
       expect(find.byTooltip('复制代码'), findsNothing);
+      expect(find.text('折叠工具截图.png').hitTestable(), findsOneWidget);
       expect(find.text('界面截图.png').hitTestable(), findsOneWidget);
-      expect(find.byType(Image), findsOneWidget);
-      expect(client.attachmentRequests, ['image']);
-      final toolY = tester.getTopLeft(find.text('read')).dy;
+      expect(
+        client.attachmentRequests,
+        containsAll(['collapsed-tool-image', 'image']),
+      );
       await tester.tap(find.text('read'));
       await tester.pumpAndSettle();
-      expect(tester.getTopLeft(find.text('read')).dy, closeTo(toolY, 1));
-      await tester.drag(find.byType(CustomScrollView), const Offset(0, -140));
-      await tester.pumpAndSettle();
-      expect(find.byTooltip('复制代码').hitTestable(), findsOneWidget);
-      await tester.tap(find.text('read'));
-      await tester.pumpAndSettle();
+      expect(find.textContaining('结果'), findsNothing);
       expect(find.byTooltip('复制代码'), findsNothing);
+      await tester.tap(find.text('折叠工具截图.png'));
+      await tester.pumpAndSettle();
+      expect(find.text('关闭'), findsOneWidget);
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
     },
   );
 
@@ -1904,59 +1942,51 @@ const answer = 42;
     },
   );
 
-  testWidgets(
-    'collapsed and expanded generic tool card both expose their own rewind entries',
-    (tester) async {
-      final previousPlatform = debugDefaultTargetPlatformOverride;
-      debugDefaultTargetPlatformOverride = TargetPlatform.android;
-      addTearDown(() => debugDefaultTargetPlatformOverride = previousPlatform);
-      final tool = {
-        ...message(0, '读取配置完成：保留了中文说明。', kind: 'tool'),
-        'title': '读取配置',
-      };
-      await openChat(
-        tester,
-        [tool],
-        snapshot: {
-          'rewindPoints': [
-            {
-              'blockId': '0',
-              'pointId': 'tool-call',
-              'preview': '读取配置工具调用',
-              'targetKind': 'tool',
-              'navigable': true,
-            },
-            {
-              'blockId': '0',
-              'pointId': 'tool-result',
-              'preview': '读取配置完成：保留了中文说明。',
-              'targetKind': 'tool',
-              'navigable': true,
-            },
-          ],
-        },
-      );
+  testWidgets('tool row long press keeps exact rewind targets available', (
+    tester,
+  ) async {
+    final previousPlatform = debugDefaultTargetPlatformOverride;
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = previousPlatform);
+    final tool = {
+      ...message(0, '未格式化的工具输出不应显示', kind: 'tool'),
+      'title': '读取配置',
+      'intent': '读取项目配置并保留中文说明',
+    };
+    await openChat(
+      tester,
+      [tool],
+      snapshot: {
+        'rewindPoints': [
+          {
+            'blockId': '0',
+            'pointId': 'tool-call',
+            'preview': '读取配置工具调用',
+            'targetKind': 'tool',
+            'navigable': true,
+          },
+          {
+            'blockId': '0',
+            'pointId': 'tool-result',
+            'preview': '读取配置完成：保留了中文说明。',
+            'targetKind': 'tool',
+            'navigable': true,
+          },
+        ],
+      },
+    );
 
-      await tester.longPress(find.text('读取配置'));
-      await tester.pumpAndSettle();
-      expect(find.text('选择精确回退目标'), findsOneWidget);
-      expect(find.text('读取配置工具调用'), findsOneWidget);
-      expect(find.text('读取配置完成：保留了中文说明。'), findsOneWidget);
-      await tester.binding.handlePopRoute();
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.text('读取配置'));
-      await tester.pumpAndSettle();
-      await tester.longPress(find.text('读取配置完成：保留了中文说明。'));
-      await tester.pumpAndSettle();
-      expect(find.text('回退到这里'), findsOneWidget);
-      await tester.tap(find.text('回退到这里'));
-      await tester.pumpAndSettle();
-      expect(find.text('读取配置完成：保留了中文说明。'), findsWidgets);
-      await tester.binding.handlePopRoute();
-      await tester.pumpAndSettle();
-    },
-  );
+    await tester.longPress(find.text('读取配置'));
+    await tester.pumpAndSettle();
+    expect(find.text('选择精确回退目标'), findsOneWidget);
+    expect(find.text('读取配置工具调用'), findsOneWidget);
+    expect(find.text('读取配置完成：保留了中文说明。'), findsOneWidget);
+    expect(find.text('未格式化的工具输出不应显示'), findsNothing);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('读取项目配置并保留中文说明'), findsOneWidget);
+    expect(find.text('未格式化的工具输出不应显示'), findsNothing);
+  });
 
   testWidgets(
     'read-only message rewind sheet explains the missing control grant',

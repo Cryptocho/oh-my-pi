@@ -162,6 +162,153 @@ class RemoteInstance {
   );
 }
 
+class LauncherProject {
+  const LauncherProject({
+    required this.projectId,
+    required this.label,
+    this.models = const [],
+    this.effortsByModel = const {},
+  });
+
+  final String projectId;
+  final String label;
+  final List<String> models;
+  final Map<String, List<String>> effortsByModel;
+
+  factory LauncherProject.fromJson(JsonMap json) {
+    final efforts = asJsonMap(json['effortsByModel']);
+    return LauncherProject(
+      projectId: _string(json, 'projectId'),
+      label: _string(json, 'label'),
+      models: (json['models'] as List? ?? const []).whereType<String>().toList(
+        growable: false,
+      ),
+      effortsByModel: {
+        for (final entry in efforts.entries)
+          if (entry.value is List)
+            entry.key: (entry.value! as List).whereType<String>().toList(),
+      },
+    );
+  }
+}
+
+class LauncherPresence {
+  const LauncherPresence({
+    required this.computerId,
+    required this.label,
+    required this.ownerId,
+    required this.ownerName,
+    required this.projects,
+  });
+
+  final String computerId;
+  final String label;
+  final String ownerId;
+  final String ownerName;
+  final List<LauncherProject> projects;
+
+  factory LauncherPresence.fromJson(JsonMap json) {
+    return LauncherPresence(
+      computerId: _string(json, 'computerId'),
+      label: _string(json, 'label', 'OMP 电脑'),
+      ownerId: _string(json, 'ownerId'),
+      ownerName: _string(json, 'ownerName'),
+      projects: _maps(json['projects'])
+          .map(LauncherProject.fromJson)
+          .where((project) => project.projectId.isNotEmpty)
+          .toList(growable: false),
+    );
+  }
+}
+
+class RemoteLaunchRequest {
+  const RemoteLaunchRequest({
+    required this.requestId,
+    required this.computerId,
+    required this.projectId,
+    required this.ownerId,
+    required this.state,
+    this.projectLabel,
+    this.computerLabel,
+    this.model,
+    this.effort,
+    this.expiresAt,
+    this.sessionId,
+    this.instanceId,
+    this.message,
+    this.requesterIdentityId,
+    this.requesterDeviceId,
+    this.requesterName,
+    this.decision,
+  });
+
+  final String requestId;
+  final String computerId;
+  final String projectId;
+  final String ownerId;
+  final String state;
+  final String? projectLabel;
+  final String? computerLabel;
+  final String? model;
+  final String? effort;
+  final int? expiresAt;
+  final String? sessionId;
+  final String? instanceId;
+  final String? message;
+  final String? requesterIdentityId;
+  final String? requesterDeviceId;
+  final String? requesterName;
+  final String? decision;
+
+  bool get isPending => const {
+    'pending',
+    'sending',
+    'checking',
+    'deciding',
+    'starting',
+  }.contains(state);
+  bool get isExpired =>
+      expiresAt != null && expiresAt! <= DateTime.now().millisecondsSinceEpoch;
+  bool canDecide(String identityId) =>
+      state == 'pending' &&
+      expiresAt != null &&
+      !isExpired &&
+      ownerId.isNotEmpty &&
+      ownerId == identityId &&
+      requesterIdentityId != null &&
+      requesterIdentityId != ownerId;
+
+  RemoteLaunchRequest copyWith({
+    String? ownerId,
+    String? computerLabel,
+    String? state,
+    String? projectLabel,
+    String? sessionId,
+    String? instanceId,
+    String? message,
+    String? decision,
+    bool clearMessage = false,
+  }) => RemoteLaunchRequest(
+    requestId: requestId,
+    computerId: computerId,
+    projectId: projectId,
+    ownerId: ownerId ?? this.ownerId,
+    state: state ?? this.state,
+    computerLabel: computerLabel ?? this.computerLabel,
+    projectLabel: projectLabel ?? this.projectLabel,
+    model: model,
+    effort: effort,
+    expiresAt: expiresAt,
+    sessionId: sessionId ?? this.sessionId,
+    instanceId: instanceId ?? this.instanceId,
+    message: clearMessage ? null : message ?? this.message,
+    requesterIdentityId: requesterIdentityId,
+    requesterDeviceId: requesterDeviceId,
+    requesterName: requesterName,
+    decision: decision ?? this.decision,
+  );
+}
+
 class Grant {
   const Grant({
     required this.grantId,
@@ -209,6 +356,7 @@ class RemoteBlock {
     required this.kind,
     required this.text,
     this.title,
+    this.intent,
     this.summary,
     this.state,
     this.sender,
@@ -219,6 +367,7 @@ class RemoteBlock {
   final String kind;
   final String text;
   final String? title;
+  final String? intent;
   final String? summary;
   final String? state;
   final String? sender;
@@ -229,6 +378,7 @@ class RemoteBlock {
     kind: _string(json, 'kind'),
     text: _string(json, 'text'),
     title: json['title'] as String?,
+    intent: json['intent'] as String?,
     summary: json['summary'] as String?,
     state: json['state'] as String?,
     sender: json['sender'] as String?,
@@ -871,6 +1021,17 @@ class RemoteNotification {
     required this.sessionId,
     required this.at,
     this.requestId,
+    this.computerId,
+    this.computerLabel,
+    this.projectId,
+    this.projectLabel,
+    this.model,
+    this.effort,
+    this.expiresAt,
+    this.ownerId,
+    this.requesterIdentityId,
+    this.requesterDeviceId,
+    this.requesterName,
   });
 
   final String kind;
@@ -878,6 +1039,71 @@ class RemoteNotification {
   final String sessionId;
   final int at;
   final String? requestId;
+  final String? computerId;
+  final String? computerLabel;
+  final String? projectId;
+  final String? projectLabel;
+  final String? model;
+  final String? effort;
+  final int? expiresAt;
+  final String? ownerId;
+  final String? requesterIdentityId;
+  final String? requesterDeviceId;
+  final String? requesterName;
+
+  factory RemoteNotification.fromLaunchPending(
+    JsonMap json, {
+    String? computerLabel,
+    String? projectLabel,
+    String? ownerId,
+    String? requesterName,
+  }) {
+    final requester = asJsonMap(json['requester']);
+    final computerId = _string(json, 'computerId');
+    return RemoteNotification(
+      kind: 'launch_request',
+      instanceId: computerId,
+      sessionId: '',
+      requestId: _string(json, 'requestId'),
+      at: DateTime.now().millisecondsSinceEpoch,
+      computerId: computerId,
+      computerLabel: computerLabel,
+      projectId: _string(json, 'projectId'),
+      projectLabel: projectLabel,
+      model: json['model'] as String?,
+      effort: json['effort'] as String?,
+      expiresAt: json['expiresAt'] is num
+          ? (json['expiresAt']! as num).toInt()
+          : null,
+      ownerId: ownerId,
+      requesterIdentityId: requester['identityId'] as String?,
+      requesterDeviceId: requester['deviceId'] as String?,
+      requesterName:
+          requesterName ??
+          (requester['name'] is String ? requester['name']! as String : null),
+    );
+  }
+
+  JsonMap toJson() => {
+    'v': 1,
+    'type': 'notification',
+    'kind': kind,
+    'instanceId': instanceId,
+    'sessionId': sessionId,
+    if (requestId != null) 'requestId': requestId,
+    'at': at,
+    if (computerId != null) 'computerId': computerId,
+    if (computerLabel != null) 'computerLabel': computerLabel,
+    if (projectId != null) 'projectId': projectId,
+    if (projectLabel != null) 'projectLabel': projectLabel,
+    if (model != null) 'model': model,
+    if (effort != null) 'effort': effort,
+    if (expiresAt != null) 'expiresAt': expiresAt,
+    if (ownerId != null) 'ownerId': ownerId,
+    if (requesterIdentityId != null) 'requesterIdentityId': requesterIdentityId,
+    if (requesterDeviceId != null) 'requesterDeviceId': requesterDeviceId,
+    if (requesterName != null) 'requesterName': requesterName,
+  };
 
   static RemoteNotification? tryParse(Object? input) {
     if (input is! String) return null;
@@ -896,6 +1122,17 @@ class RemoteNotification {
               'sessionId',
               'requestId',
               'at',
+              'computerId',
+              'computerLabel',
+              'projectId',
+              'projectLabel',
+              'model',
+              'effort',
+              'expiresAt',
+              'ownerId',
+              'requesterIdentityId',
+              'requesterDeviceId',
+              'requesterName',
             }.contains(key),
           ) ||
           !const {
@@ -903,10 +1140,27 @@ class RemoteNotification {
             'ask',
             'control_request',
             'control_decision',
+            'launch_request',
           }.contains(json['kind']) ||
           json['instanceId'] is! String ||
           json['sessionId'] is! String ||
           (json.containsKey('requestId') && json['requestId'] is! String) ||
+          (json.containsKey('computerId') && json['computerId'] is! String) ||
+          (json.containsKey('computerLabel') &&
+              json['computerLabel'] is! String) ||
+          (json.containsKey('projectId') && json['projectId'] is! String) ||
+          (json.containsKey('projectLabel') &&
+              json['projectLabel'] is! String) ||
+          (json.containsKey('model') && json['model'] is! String) ||
+          (json.containsKey('effort') && json['effort'] is! String) ||
+          (json.containsKey('expiresAt') && json['expiresAt'] is! int) ||
+          (json.containsKey('ownerId') && json['ownerId'] is! String) ||
+          (json.containsKey('requesterIdentityId') &&
+              json['requesterIdentityId'] is! String) ||
+          (json.containsKey('requesterDeviceId') &&
+              json['requesterDeviceId'] is! String) ||
+          (json.containsKey('requesterName') &&
+              json['requesterName'] is! String) ||
           json['at'] is! int) {
         return null;
       }
@@ -916,6 +1170,17 @@ class RemoteNotification {
         sessionId: json['sessionId']! as String,
         at: json['at']! as int,
         requestId: json['requestId'] as String?,
+        computerId: json['computerId'] as String?,
+        computerLabel: json['computerLabel'] as String?,
+        projectId: json['projectId'] as String?,
+        projectLabel: json['projectLabel'] as String?,
+        model: json['model'] as String?,
+        effort: json['effort'] as String?,
+        expiresAt: json['expiresAt'] as int?,
+        ownerId: json['ownerId'] as String?,
+        requesterIdentityId: json['requesterIdentityId'] as String?,
+        requesterDeviceId: json['requesterDeviceId'] as String?,
+        requesterName: json['requesterName'] as String?,
       );
     } on FormatException {
       return null;

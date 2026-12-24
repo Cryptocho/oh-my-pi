@@ -70,6 +70,32 @@ void main() {
                   'instances': [],
                 }),
               );
+            case 'launchers_get':
+              socket.add(
+                jsonEncode({
+                  'v': 1,
+                  'type': 'launchers',
+                  'id': frame['id'],
+                  'launchers': [
+                    {
+                      'computerId': 'computer-a',
+                      'label': 'Alice desktop',
+                      'ownerId': 'identity-a',
+                      'ownerName': 'Alice',
+                      'projects': [
+                        {
+                          'projectId': 'opaque-project',
+                          'label': '/work/a',
+                          'models': ['openai-codex/gpt-6-luna'],
+                          'effortsByModel': {
+                            'openai-codex/gpt-6-luna': ['medium'],
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                }),
+              );
             case 'send':
               final payload = asJsonMap(frame['payload']);
               if (payload['type'] == 'report') {
@@ -205,6 +231,46 @@ void main() {
       final instances = await client.getInstances();
       expect(instances['type'], 'instances');
       expect(instances['instances'], isEmpty);
+      final launchers = await client.getLaunchers();
+      expect(launchers['type'], 'launchers');
+      expect(
+        asJsonMap((launchers['launchers'] as List).first)['computerId'],
+        'computer-a',
+      );
+
+      final launchRequestFrame = incoming.stream.firstWhere(
+        (frame) => frame['type'] == 'launch_request',
+      );
+      final launchRequestId = client.requestLaunch(
+        computerId: 'computer-a',
+        projectId: 'opaque-project',
+        model: 'openai-codex/gpt-6-luna',
+        effort: 'medium',
+      );
+      final launchRequest = await launchRequestFrame;
+      expect(launchRequest['id'], launchRequestId);
+      expect(launchRequest['computerId'], 'computer-a');
+      expect(launchRequest['projectId'], 'opaque-project');
+      expect(launchRequest['model'], 'openai-codex/gpt-6-luna');
+      expect(launchRequest['effort'], 'medium');
+      expect(launchRequest.containsKey('path'), isFalse);
+
+      final launchCheckFrame = incoming.stream.firstWhere(
+        (frame) => frame['type'] == 'launch_check',
+      );
+      final checkId = client.checkLaunchRequest(launchRequestId);
+      final launchCheck = await launchCheckFrame;
+      expect(launchCheck['id'], checkId);
+      expect(launchCheck['requestId'], launchRequestId);
+
+      final launchDecisionFrame = incoming.stream.firstWhere(
+        (frame) => frame['type'] == 'launch_decide',
+      );
+      client.decideLaunch(requestId: launchRequestId, decision: 'allow');
+      final launchDecision = await launchDecisionFrame;
+      expect(launchDecision['id'], launchRequestId);
+      expect(launchDecision['requestId'], launchRequestId);
+      expect(launchDecision['decision'], 'allow');
 
       final actionFrame = incoming.stream.firstWhere((frame) {
         final payload = asJsonMap(frame['payload']);

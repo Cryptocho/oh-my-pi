@@ -53,6 +53,11 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.authGatewayHelp,
 	},
 	{
+		name: "attach",
+		load: () => import("./commands/attach").then(m => m.default),
+		help: { description: "Attach to a live managed OMP instance" },
+	},
+	{
 		name: "agents",
 		load: () => import("./commands/agents").then(m => m.default),
 		help: commandHelp.agentsHelp,
@@ -188,6 +193,11 @@ export const commands: CommandEntry[] = [
 		load: () => import("./commands/plugin").then(m => m.default),
 		aliases: ["plugins"],
 		help: commandHelp.pluginHelp,
+	},
+	{
+		name: "privilege",
+		load: () => import("./commands/privilege").then(m => m.default),
+		help: { description: "Authorize a local OMP Remote launcher for explicitly trusted project directories" },
 	},
 	{
 		name: "predict",

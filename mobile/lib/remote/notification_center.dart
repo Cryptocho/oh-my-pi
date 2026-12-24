@@ -20,6 +20,7 @@ class NotificationCenter extends ChangeNotifier {
     'ask',
     'control_request',
     'control_decision',
+    'launch_request',
   ];
 
   final FlutterSecureStorage _storage;
@@ -130,6 +131,7 @@ class NotificationCenter extends ChangeNotifier {
       'ask' => '正在等待你的回答',
       'control_request' => '收到控制权申请',
       'control_decision' => '控制权状态已更新',
+      'launch_request' => '收到新建实例请求',
       _ => 'OMP Remote',
     };
     final detail = switch (event.kind) {
@@ -137,6 +139,12 @@ class NotificationCenter extends ChangeNotifier {
       'ask' => '打开会话查看需要回答的问题',
       'control_request' => '打开会话查看请求详情',
       'control_decision' => '打开会话查看当前权限',
+      'launch_request' => [
+        '${event.requesterName ?? '其他用户'} 请求在 ${event.computerLabel ?? event.computerId ?? '电脑'}',
+        event.projectLabel ?? event.projectId ?? '新建项目',
+        event.model ?? '默认模型',
+        event.effort ?? '默认强度',
+      ].join('\n'),
       _ => '打开 OMP Remote',
     };
     await plugin.show(
@@ -153,15 +161,7 @@ class NotificationCenter extends ChangeNotifier {
           category: AndroidNotificationCategory.status,
         ),
       ),
-      payload: jsonEncode({
-        'v': 1,
-        'type': 'notification',
-        'kind': event.kind,
-        'instanceId': event.instanceId,
-        'sessionId': event.sessionId,
-        if (event.requestId != null) 'requestId': event.requestId,
-        'at': event.at,
-      }),
+      payload: jsonEncode(event.toJson()),
     );
   }
 }

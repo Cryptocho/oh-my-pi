@@ -164,6 +164,44 @@ void main() {
         },
       });
       expect(controller.rewindPoints, isEmpty);
+
+      final now = DateTime.now().millisecondsSinceEpoch;
+      client.emit({
+        'type': 'delivery',
+        'instanceId': instance.instanceId,
+        'payload': {
+          'type': 'delta',
+          'sessionId': 'session-a',
+          'seq': 3,
+          'transients': [
+            {
+              'id': 'irc-c',
+              'kind': 'irc',
+              'direction': 'incoming',
+              'text': '较早的一条',
+              'originLabel': 'Desktop/IRC',
+              'recipientLabel': '主会话',
+              'createdAt': now,
+              'expiresAt': now + 10000,
+            },
+            {
+              'id': 'irc-d',
+              'kind': 'irc',
+              'direction': 'relay',
+              'text': '最新的一条',
+              'originLabel': 'Agent',
+              'recipientLabel': 'Main',
+              'createdAt': now + 1,
+              'expiresAt': now + 50,
+            },
+          ],
+        },
+      });
+      expect(controller.transients.map((event) => event.id), ['irc-d']);
+      expect(controller.latestIrcTransient?.id, 'irc-d');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(controller.transients, isEmpty);
+      expect(controller.latestIrcTransient, isNull);
     } finally {
       controller.dispose();
       await client.close();

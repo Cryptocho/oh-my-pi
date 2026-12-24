@@ -28,6 +28,15 @@ export interface RemoteDesktopRuntimeOptions {
 	onStatus?: (message: string) => void;
 }
 
+interface RegistrationWaiter {
+	sessionId: string;
+	resolve: () => void;
+	reject: (error: Error) => void;
+	timer: NodeJS.Timeout;
+	signal?: AbortSignal;
+	onAbort?: () => void;
+}
+
 /** Owns one per-process relay connection and its live session controller. */
 export class RemoteDesktopRuntime {
 	readonly #agentDir: string;
@@ -36,6 +45,7 @@ export class RemoteDesktopRuntime {
 	readonly #onStatus: (message: string) => void;
 	readonly #instanceId = randomUUID();
 	readonly #ledger = new RemoteDesktopActionLedger();
+	readonly #registrationWaiters = new Set<RegistrationWaiter>();
 	#config: RemoteDesktopConfig | undefined;
 	#connection: RemoteConnection | undefined;
 	#controller: RemoteDesktopController | undefined;
@@ -61,6 +71,10 @@ export class RemoteDesktopRuntime {
 		return this.#connection?.isOpen === true;
 	}
 
+	get instanceId(): string {
+		return this.#instanceId;
+	}
+
 	get isPaired(): boolean {
 		return !!this.#config?.computer?.computerId;
 	}
@@ -75,6 +89,61 @@ export class RemoteDesktopRuntime {
 
 	get identityName(): string | undefined {
 		return this.#config?.name;
+	}
+
+	/** Resolve only after the relay acknowledges this exact live session's instance registration. */
+	waitUntilRegistered(sessionId: string, options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<void> {
+		if (!sessionId) return Promise.reject(new Error("Cannot wait for a Remote registration without a session ID."));
+		if (this.#stopped || !this.#started) return Promise.reject(new Error("Remote runtime is not active."));
+		if (this.#host.getSessionId() !== sessionId) {
+			return Promise.reject(new Error("The active OMP session does not match the requested Remote registration."));
+		}
+		if (this.#controller?.isRegistered) return Promise.resolve();
+		if (!this.#config?.enabled || !this.#config.computer?.computerId || !this.#config.computer.enabled) {
+			return Promise.reject(new Error("OMP Remote is not paired and enabled for this session."));
+		}
+		const timeoutMs = options.timeoutMs ?? 90_000;
+		if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
+			return Promise.reject(new Error("Remote registration timeout must be a positive integer."));
+		}
+		if (options.signal?.aborted) {
+			return Promise.reject(
+				options.signal.reason instanceof Error
+					? options.signal.reason
+					: new Error("Remote registration wait was cancelled."),
+			);
+		}
+		return new Promise((resolve, reject) => {
+			const waiter: RegistrationWaiter = {
+				sessionId,
+				resolve,
+				reject,
+				timer: setTimeout(() => {
+					this.#settleRegistrationWaiter(
+						waiter,
+						new Error("Timed out waiting for the relay to register the OMP session."),
+					);
+				}, timeoutMs),
+				...(options.signal ? { signal: options.signal } : {}),
+			};
+			if (options.signal) {
+				const signal = options.signal;
+				waiter.onAbort = () => {
+					const reason = signal.reason;
+					this.#settleRegistrationWaiter(
+						waiter,
+						reason instanceof Error ? reason : new Error("Remote registration wait was cancelled."),
+					);
+				};
+				signal.addEventListener("abort", waiter.onAbort, { once: true });
+			}
+			this.#registrationWaiters.add(waiter);
+			if (this.#controller?.isRegistered) {
+				this.#settleRegistrationWaiter(waiter);
+			} else {
+				this.#startController();
+			}
+		});
 	}
 
 	async start(): Promise<void> {
@@ -351,12 +420,14 @@ export class RemoteDesktopRuntime {
 	}
 
 	#attach(client: RemoteConnection, device: RemoteAuthenticatedDevice): void {
-		this.#stopConnection();
+		this.#stopConnection(false);
 		this.#connection = client;
 		this.#unsubscribeFrames = client.onFrame(frame => {
 			if (!frame || typeof frame !== "object") return;
 			const message = frame as Record<string, unknown>;
-			if (message.type === "request") this.#controller?.receive(frame);
+			if (message.type === "request" || message.type === "ok" || message.type === "error") {
+				this.#controller?.receive(frame);
+			}
 			if (
 				message.type === "identity_updated" &&
 				message.identityId === this.#config?.identityId &&
@@ -383,6 +454,7 @@ export class RemoteDesktopRuntime {
 			}
 			if (message.type === "closed") {
 				this.#controller?.transportDisconnected();
+				this.#rejectRegistrationWaiters(new Error("Remote transport disconnected before instance registration."));
 				if (!this.#stopped && this.#config?.enabled) this.#scheduleReconnect();
 			}
 		});
@@ -455,6 +527,7 @@ export class RemoteDesktopRuntime {
 				} satisfies RemoteReportHandler),
 			ledger: this.#ledger,
 			send: frame => this.#connection?.sendDesktopFrame(frame),
+			onRegistrationResult: (sessionId, error) => this.#settleRegistrationWaiters(sessionId, error),
 		});
 		this.#controller.start();
 	}
@@ -462,16 +535,44 @@ export class RemoteDesktopRuntime {
 	#stopController(): void {
 		this.#controller?.dispose();
 		this.#controller = undefined;
+		this.#rejectRegistrationWaiters(new Error("Remote instance registration was cancelled."));
 	}
 
-	#stopConnection(): void {
+	#stopConnection(rejectWaiters = true): void {
 		this.#connectionGeneration++;
+		if (rejectWaiters) {
+			this.#rejectRegistrationWaiters(new Error("Remote connection closed before instance registration."));
+		}
 		this.#clearReconnectTimer();
 		this.#clearPairingTimer();
 		this.#unsubscribeFrames?.();
 		this.#unsubscribeFrames = undefined;
 		this.#connection?.close();
 		this.#connection = undefined;
+	}
+
+	#settleRegistrationWaiters(sessionId: string, error?: Error): void {
+		for (const waiter of this.#registrationWaiters) {
+			if (waiter.sessionId === sessionId) this.#settleRegistrationWaiter(waiter, error);
+			else if (!error) {
+				this.#settleRegistrationWaiter(
+					waiter,
+					new Error("The relay registered a different OMP session than requested."),
+				);
+			}
+		}
+	}
+
+	#rejectRegistrationWaiters(error: Error): void {
+		for (const waiter of this.#registrationWaiters) this.#settleRegistrationWaiter(waiter, error);
+	}
+
+	#settleRegistrationWaiter(waiter: RegistrationWaiter, error?: Error): void {
+		if (!this.#registrationWaiters.delete(waiter)) return;
+		clearTimeout(waiter.timer);
+		if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
+		if (error) waiter.reject(error);
+		else waiter.resolve();
 	}
 
 	#watchRemoteConfig(): void {

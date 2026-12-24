@@ -118,6 +118,7 @@ import { createWarpEventBridgeExtension } from "./modes/warp-events";
 import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "./registry/agent-lifecycle";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, createAgentSession } from "./sdk";
 import type { AgentSession } from "./session/agent-session";
+import type { ManagedInstanceState } from "./remote/attach-manager";
 import {
 	createAuthStorageSettingsSync,
 	describeAuthBrokerStartupError,
@@ -728,6 +729,10 @@ async function runInteractiveMode(
 	startupRestore?: () => Promise<RestoreOutcome>,
 	modelFallbackMessage?: string,
 	initialAudios?: AudioContent[],
+	managedInstance?: {
+		onReady: (sessionId: string, state: ManagedInstanceState, remoteInstanceId: string) => Promise<void> | void;
+		onUpdate: (state: ManagedInstanceState) => Promise<void> | void;
+	},
 ): Promise<void> {
 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
 	const modelBeforeSetup = session.model;
@@ -746,6 +751,7 @@ async function runInteractiveMode(
 			eventBus,
 			startupLease?.frame,
 			subagentEventBus,
+			managedInstance !== undefined,
 		);
 		startupLease?.adopt();
 	} catch (error) {
@@ -781,11 +787,22 @@ async function runInteractiveMode(
 			await setupWizard.markSetupWizardComplete(settings);
 		}
 		const playStartupSplash = showStartupSplash && setupScenes.length === 0;
-		const offersStartupWorktree = !resuming;
+		const offersStartupWorktree = !resuming && managedInstance === undefined;
 		const foreignConfigTools = await pendingForeignConfigMigration([
 			settings.getGlobalSettings(),
 			settings.getProjectSettings(),
 		]);
+		if (managedInstance) {
+			if (setupScenes.length > 0) {
+				throw new Error("Complete OMP's interactive setup locally before creating a managed instance.");
+			}
+			if (foreignConfigTools.length > 0) {
+				throw new Error("Review inherited project configuration locally before creating a managed instance.");
+			}
+			if (mode.mayAskForStartupWorktree()) {
+				throw new Error("Resolve the startup worktree prompt locally before creating a managed instance.");
+			}
+		}
 
 		// The terminal going away ends the session. When this process has lost
 		// its parent (the shell or terminal host exited and it was reparented)
@@ -826,6 +843,42 @@ async function runInteractiveMode(
 		await logger.time("InteractiveMode.renderInitialMessages", () =>
 			mode.renderInitialMessages({ preserveExistingChat: true }),
 		);
+		if (managedInstance) {
+			const sessionId = session.sessionManager.getSessionId();
+			const snapshot = (): ManagedInstanceState => ({
+				title: session.sessionManager.getSessionName(),
+				status: session.isStreaming || session.queuedMessageCount > 0 ? "active" : "idle",
+				model: session.model ? formatModelStringWithRouting(session.model) : undefined,
+				effort: session.configuredThinkingLevel()?.toString(),
+			});
+			const remoteInstanceId = await mode.waitForRemoteRegistration(sessionId);
+			let lastState = snapshot();
+			await managedInstance.onReady(sessionId, lastState, remoteInstanceId);
+			const update = (): void => {
+				const state = snapshot();
+				if (JSON.stringify(state) === JSON.stringify(lastState)) return;
+				lastState = state;
+				void Promise.resolve()
+					.then(() => managedInstance.onUpdate(state))
+					.catch(error => {
+						logger.warn("Managed instance picker state could not be refreshed", { error: errorMessage(error) });
+					});
+			};
+			session.subscribe(event => {
+				if (
+					event.type === "agent_start" ||
+					event.type === "agent_end" ||
+					event.type === "agent_pause" ||
+					event.type === "queue_update" ||
+					event.type === "model_changed" ||
+					event.type === "thinking_level_changed"
+				) {
+					update();
+				}
+			});
+			session.sessionManager.onSessionNameChanged(update);
+			update();
+		}
 		const notifyNewVersion = (newVersion: string): void => {
 			if (cfgStartupCheckUpdate.get(settings)) mode.showNewVersionNotification(newVersion);
 		};
@@ -1721,6 +1774,12 @@ export interface RunRootCommandDependencies {
 	createForeignSessionStore?: (source: ForeignSessionSource) => ForeignSessionStore;
 	settings?: Settings;
 	forceSetupWizard?: boolean;
+	/** Managed launcher identity and readiness hook; kept local to this child process. */
+	managedInstance?: {
+		projectIdentity: { dev: number; ino: number };
+		onReady: (sessionId: string, state: ManagedInstanceState, remoteInstanceId: string) => Promise<void> | void;
+		onUpdate: (state: ManagedInstanceState) => Promise<void> | void;
+	};
 }
 
 /**
@@ -1744,7 +1803,17 @@ export async function runRootCommand(
 
 		try {
 			await logger.time("applyStartupCwd", applyStartupCwd, parsedArgs);
+			if (deps.managedInstance) {
+				const cwdStat = fsSync.statSync(".");
+				const { dev, ino } = deps.managedInstance.projectIdentity;
+				if (cwdStat.dev !== dev || cwdStat.ino !== ino) {
+					throw new Error("The authorized project directory changed before the managed OMP process started.");
+				}
+			}
 		} catch (error: unknown) {
+			if (deps.managedInstance) {
+				throw new Error(`Cannot start the managed OMP process: ${errorMessage(error)}`);
+			}
 			exitWithError(`Error: ${errorMessage(error)}`);
 		}
 
@@ -2646,6 +2715,7 @@ export async function runRootCommand(
 						: undefined,
 					modelFallbackMessage,
 					initialAudios,
+					deps.managedInstance,
 				);
 			} finally {
 				startupLease?.dispose();
