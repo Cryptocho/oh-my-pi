@@ -42,7 +42,7 @@ import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-mes
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
-import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { markPerCallContextMessage, markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { writesToolCallsAsText } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { $env, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
@@ -53,6 +53,7 @@ import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { DEFAULT_FRAME_DATA_BYTES_BUDGET, frameDataBytesBudget } from "@oh-my-pi/snapcompact";
+import personaPortraitReferencePrompt from "./prompts/system/persona-portrait-reference.md" with { type: "text" };
 import { discoverAdvisorConfigs } from "./advisor/config";
 import { cfgAdvisorEnabled } from "./advisor/settings";
 import {
@@ -74,7 +75,7 @@ import {
 } from "./capability/rule";
 import { bucketRules } from "./capability/rule-buckets";
 import type { EffectiveExtensionRoots } from "./capability/types";
-import { DEFAULT_PROMPT_PRESET } from "./prompt-presets";
+import { DEFAULT_PROMPT_PRESET, resolvePromptPresetPortrait } from "./prompt-presets";
 import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/account-pools";
 import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mode";
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
@@ -5464,8 +5465,32 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const createTransformProviderContext = (journal?: DateCwdReminderJournal) => {
 			const dateCwdReminder = new DateCwdReminderInjector(journal);
 			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
+				let requestContext = context;
+				const activePreset = session?.promptPreset ?? DEFAULT_PROMPT_PRESET;
+				if (!isSubagentSession && sendsImageInputOnWire(transformModel) && activePreset !== DEFAULT_PROMPT_PRESET) {
+					const portrait = await resolvePromptPresetPortrait(agentDir, activePreset);
+					if (portrait) {
+						const portraitMessage = {
+							role: "user" as const,
+							content: [
+								{
+									type: "text" as const,
+									text: personaPortraitReferencePrompt,
+								},
+								portrait,
+							],
+							timestamp: 0,
+							synthetic: true,
+						};
+						markPerCallContextMessage(portraitMessage);
+						requestContext = {
+							...context,
+							messages: [portraitMessage, ...context.messages],
+						};
+					}
+				}
 				// First, so the obfuscator also redacts secrets a description read off an image.
-				let transformed = await imageDescriptions.transform(context, transformModel, signal);
+				let transformed = await imageDescriptions.transform(requestContext, transformModel, signal);
 				// Before the obfuscator, so it also redacts the source paths the omitted-audio notes name.
 				transformed = clampProviderContextAudio(transformed, transformModel, cfgImagesEvictionStep.get(settings));
 				transformed = obfuscateProviderContext(secrets.obfuscator, transformed);

@@ -1,5 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { PNG_SIGNATURE } from "./utils/png-encode";
 
 export const DEFAULT_PROMPT_PRESET = "default";
 export const PROMPT_PRESET_FILES = ["SYSTEM_TEMPLATE.md", "RULES.md", "WATCHDOG.md"] as const;
@@ -80,4 +82,25 @@ export async function resolvePromptPresetFile(
 	if (!defaultDirectory || !(await isDirectory(defaultDirectory))) return undefined;
 	const fallback = path.join(defaultDirectory, file);
 	return (await isRegularFile(fallback)) ? fallback : undefined;
+}
+
+/** Read a preset's optional portrait without inheriting it from `default`. */
+export async function resolvePromptPresetPortrait(agentDir: string, preset: string): Promise<ImageContent | undefined> {
+	if (preset === DEFAULT_PROMPT_PRESET) return undefined;
+	const directory = presetPath(agentDir, preset);
+	if (!directory || !(await isDirectory(directory))) return undefined;
+	const file = path.join(directory, "portrait.png");
+	if (!(await isRegularFile(file))) return undefined;
+	try {
+		const data = await fs.readFile(file);
+		if (
+			data.length < PNG_SIGNATURE.length ||
+			!data.subarray(0, PNG_SIGNATURE.length).every((byte, index) => byte === PNG_SIGNATURE[index])
+		) {
+			return undefined;
+		}
+		return { type: "image", data: data.toString("base64"), mimeType: "image/png" };
+	} catch {
+		return undefined;
+	}
 }

@@ -2,6 +2,11 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import type { StreamFn } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { convertCodexResponsesMessages } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { createAgentSession } from "../src/sdk";
 import { Settings } from "../src/config/settings";
 import { reset as resetCapabilities, loadCapability } from "../src/capability";
@@ -11,18 +16,27 @@ import { slashCommandCapability, type SlashCommand } from "../src/capability/sla
 import { systemPromptCapability, type SystemPrompt } from "../src/capability/system-prompt";
 import { discoverWatchdogFiles } from "../src/advisor/watchdog";
 import { discoverSystemPromptOverride } from "../src/system-prompt";
-import { hasPromptPreset, listPromptPresets, resolvePromptPresetFile } from "../src/prompt-presets";
+import {
+	hasPromptPreset,
+	listPromptPresets,
+	resolvePromptPresetFile,
+	resolvePromptPresetPortrait,
+} from "../src/prompt-presets";
 import { lookupBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
 import type { SlashCommandRuntime } from "../src/slash-commands/types";
 import type { AgentSession } from "../src/session/agent-session";
+import type { AuthStorage } from "../src/session/auth-storage";
 import { AgentStorage } from "../src/session/agent-storage";
 import { SessionManager } from "../src/session/session-manager";
+import { encodeRawPng } from "../src/utils/png-encode";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 import "../src/discovery/builtin";
 
 const sandboxes: string[] = [];
 const sessions: AgentSession[] = [];
+const authStorages: AuthStorage[] = [];
 
 async function sandbox() {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-prompt-presets-"));
@@ -39,8 +53,36 @@ async function put(directory: string, filename: string, content: string) {
 	await fs.writeFile(path.join(directory, filename), content);
 }
 
+function offlineStreamFn(requests: Context[]): StreamFn {
+	return (model, context) => {
+		requests.push(context);
+		const stream = new AssistantMessageEventStream();
+		const message: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "text", text: "offline" }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		};
+		stream.push({ type: "done", reason: "stop", message });
+		stream.end(message);
+		return stream;
+	};
+}
+
 afterEach(async () => {
 	for (const session of sessions.splice(0)) await session.dispose();
+	for (const authStorage of authStorages.splice(0)) authStorage.close();
 	AgentStorage.close();
 	resetCapabilities();
 	for (const directory of sandboxes.splice(0)) await fs.rm(directory, { recursive: true, force: true });
@@ -171,6 +213,132 @@ describe("prompt presets", () => {
 		await command?.handle?.({ name: "promptpreset", args: "../secret", text: "/promptpreset ../secret" }, runtime);
 		expect(warnings[0]).toContain("Invalid prompt preset name");
 		expect(selected).toEqual(["creative"]);
+	});
+
+	it("loads only a valid portrait directly from the selected non-default preset", async () => {
+		const { agentDir } = await sandbox();
+		const portrait = encodeRawPng(Uint8Array.of(255, 0, 0), 1, 1, 3);
+		await fs.mkdir(path.join(agentDir, "prompts", "default"), { recursive: true });
+		await fs.mkdir(path.join(agentDir, "prompts", "chat"), { recursive: true });
+		await fs.mkdir(path.join(agentDir, "prompts", "alternate"), { recursive: true });
+		await fs.writeFile(
+			path.join(agentDir, "prompts", "default", "portrait.png"),
+			encodeRawPng(Uint8Array.of(0, 0, 0), 1, 1, 3),
+		);
+		await fs.writeFile(path.join(agentDir, "prompts", "chat", "portrait.png"), portrait);
+		await put(path.join(agentDir, "prompts", "bad"), "portrait.png", "not a PNG");
+
+		expect(await resolvePromptPresetPortrait(agentDir, "default")).toBeUndefined();
+		expect(await resolvePromptPresetPortrait(agentDir, "missing")).toBeUndefined();
+		expect(await resolvePromptPresetPortrait(agentDir, "alternate")).toBeUndefined();
+		expect(await resolvePromptPresetPortrait(agentDir, "bad")).toBeUndefined();
+		expect(await resolvePromptPresetPortrait(agentDir, "chat")).toEqual({
+			type: "image",
+			data: portrait.toString("base64"),
+			mimeType: "image/png",
+		});
+	});
+
+	it("injects one ephemeral portrait for vision requests, follows preset switches, and keeps user images separate", async () => {
+		const { cwd, agentDir } = await sandbox();
+		const chatDir = path.join(agentDir, "prompts", "chat");
+		const alternateDir = path.join(agentDir, "prompts", "alternate");
+		const portrait = encodeRawPng(Uint8Array.of(255, 0, 0), 1, 1, 3);
+		const userImage = encodeRawPng(Uint8Array.of(0, 255, 0), 1, 1, 3);
+		await put(chatDir, "SYSTEM_TEMPLATE.md", "Chat persona prompt");
+		await put(alternateDir, "SYSTEM_TEMPLATE.md", "Alternate prompt");
+		await fs.writeFile(path.join(chatDir, "portrait.png"), portrait);
+
+		const authStorage = createInMemoryAuthStorage();
+		authStorages.push(authStorage);
+		const model = getBundledModel("openai-codex", "gpt-6.3-astra");
+		expect(model?.api).toBe("openai-codex-responses");
+		expect(model?.input).toContain("image");
+		if (!model) throw new Error("Expected bundled Codex vision model");
+		authStorage.keys.setRuntime(model.provider, "offline-test-key");
+		const requests: Context[] = [];
+		const result = await createAgentSession({
+			...bareSessionOptions(),
+			sessionManager: SessionManager.inMemory(),
+			cwd,
+			agentDir,
+			authStorage,
+			settings: Settings.isolated({
+				"features.precise": false,
+				"compaction.enabled": false,
+				"todo.enabled": false,
+			}),
+			extensions: [],
+			toolNames: ["read"],
+			model,
+		});
+		const { session } = result;
+		sessions.push(session);
+		session.agent.streamFn = offlineStreamFn(requests);
+		await session.setPromptPreset("chat");
+		await session.prompt("What is in my picture?", {
+			images: [{ type: "image", data: userImage.toString("base64"), mimeType: "image/png" }],
+		});
+		await session.waitForIdle();
+
+		const imageBlocks = (context: Context) =>
+			context.messages.flatMap(message =>
+				message.role === "user" && Array.isArray(message.content)
+					? message.content.filter(part => part.type === "image")
+					: [],
+			);
+		const portraitMessage = requests[0]?.messages.find(
+			message => message.role === "user" && message.synthetic === true,
+		);
+		expect(portraitMessage?.role).toBe("user");
+		const portraitContent =
+			portraitMessage?.role === "user" && Array.isArray(portraitMessage.content) ? portraitMessage.content : [];
+		expect(portraitContent.some(part => part.type === "text" && part.text.includes("portrait reference"))).toBe(true);
+		expect(portraitContent.some(part => part.type === "image" && part.data === portrait.toString("base64"))).toBe(
+			true,
+		);
+		const firstImages = imageBlocks(requests[0]!);
+		expect(firstImages).toHaveLength(2);
+		expect(firstImages[0]?.data).toBe(portrait.toString("base64"));
+		expect(firstImages[1]?.data).not.toBe(portrait.toString("base64"));
+		const serializedImages = convertCodexResponsesMessages(
+			model as Model<"openai-codex-responses">,
+			requests[0]!,
+		).flatMap(message =>
+			"content" in message && Array.isArray(message.content)
+				? message.content.filter(part => part.type === "input_image")
+				: [],
+		);
+		expect(serializedImages).toHaveLength(2);
+		expect(serializedImages[0]?.image_url).toContain(portrait.toString("base64"));
+		expect(serializedImages[1]?.image_url).not.toContain(portrait.toString("base64"));
+		expect(session.agent.state.messages.some(message => message.role === "user" && message.synthetic)).toBe(false);
+
+		await session.setPromptPreset("alternate");
+		await session.prompt("No portrait here.");
+		await session.waitForIdle();
+		const alternateImages = imageBlocks(requests[1]!);
+		expect(alternateImages).toHaveLength(1);
+		expect(alternateImages[0]?.data).not.toBe(portrait.toString("base64"));
+
+		await session.setPromptPreset("chat");
+		await session.prompt("Portrait is back.");
+		await session.waitForIdle();
+		expect(imageBlocks(requests[2]!)).toHaveLength(2);
+		expect(imageBlocks(requests[2]!).filter(image => image.data === portrait.toString("base64"))).toHaveLength(1);
+
+		await session.setPromptPreset("default");
+		await session.prompt("Back to the default preset.");
+		await session.waitForIdle();
+		expect(imageBlocks(requests[3]!)).toHaveLength(1);
+		expect(imageBlocks(requests[3]!)[0]?.data).not.toBe(portrait.toString("base64"));
+
+		session.agent.setModel({ ...model, input: ["text"] as ("text" | "image")[] });
+		await session.setPromptPreset("chat");
+		await session.prompt("Text-only model check.");
+		await session.waitForIdle();
+		expect(imageBlocks(requests[4]!)).toHaveLength(0);
+		expect(requests[4]?.messages.some(message => message.role === "user" && message.synthetic === true)).toBe(false);
 	});
 
 	it("refreshes the current session prompt and watchdog on a session-local switch", async () => {
