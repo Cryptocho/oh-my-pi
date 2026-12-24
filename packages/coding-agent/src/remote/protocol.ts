@@ -258,7 +258,7 @@ export type RemoteSessionAction =
 
 export type RemoteRequest =
 	| RemoteReportRequest
-	| { type: "subscribe"; id: string; sessionId: string; afterSeq?: number }
+	| { type: "subscribe"; id: string; sessionId: string; afterSeq?: number; recoverActionIds?: string[] }
 	| { type: "unsubscribe"; sessionId?: string }
 	| { type: "history"; id: string; sessionId: string; before?: string; limit?: number }
 	| { type: "attachment"; id: string; sessionId: string; attachmentId: string; offset: number }
@@ -309,6 +309,7 @@ export type RemoteSessionResponse =
 			sessionId: string;
 			seq: number;
 			rights: RemoteRights;
+			recoveringActionIds?: string[];
 	  }
 	| {
 			type: "history";

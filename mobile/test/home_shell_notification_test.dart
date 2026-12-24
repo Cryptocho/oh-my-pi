@@ -25,6 +25,8 @@ class _Client extends Fake implements RemoteClient {
     String instanceId,
     String sessionId, {
     int? afterSeq,
+    List<String> recoverActionIds = const [],
+    String? id,
   }) async {
     subscriptions.add((instanceId, sessionId));
     return 'subscription';

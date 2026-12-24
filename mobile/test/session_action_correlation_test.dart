@@ -516,6 +516,337 @@ void main() {
       }
     },
   );
+
+  test(
+    'reconnect queries receipts and applies the recovered action result',
+    () async {
+      final harness = _newRecoveryHarness();
+      final oldClient = harness.client;
+      final app = harness.app;
+      final controller = harness.controller;
+      final instance = harness.instance;
+      final resumedClient = _FakeRemoteClient();
+      try {
+        await controller.start();
+        oldClient.emit(_snapshot(instance.instanceId, 'session-a'));
+        final actionId = await controller.sendAction({
+          'kind': 'send',
+          'text': '只发送一次',
+        });
+        final missedId = await controller.sendAction({
+          'kind': 'send',
+          'text': '桌面已无结果记录',
+        });
+
+        oldClient.disconnect();
+        app.setClient(null);
+        await _flush();
+        expect(controller.instanceUnavailable, isFalse);
+        expect(controller.actionStates[actionId], '正在恢复电脑确认…');
+        expect(controller.actionStates[missedId], '正在恢复电脑确认…');
+
+        app.setClient(resumedClient);
+        await _flush();
+        final query = resumedClient.subscriptions.single;
+        expect(query['recoverActionIds'], [actionId, missedId]);
+        expect(query['id'], isA<String>());
+        expect(oldClient.sentActions, hasLength(2));
+        expect(resumedClient.sentActions, isEmpty);
+
+        resumedClient.emit(
+          _delivery(instance.instanceId, {
+            'type': 'subscribed',
+            'id': query['id'],
+            'sessionId': 'session-a',
+            'seq': 0,
+            'rights': {'mode': 'control'},
+            'recoveringActionIds': [actionId],
+          }),
+        );
+        resumedClient.emit(
+          _delivery(instance.instanceId, {
+            'type': 'ack',
+            'id': actionId,
+            'accepted': true,
+            'message': '已接受',
+          }),
+        );
+        expect(controller.actionStates[actionId], '断线前操作已确认');
+        expect(controller.actionStates[missedId], '操作结果未知；没有重试，请到桌面确认');
+        resumedClient.emit(
+          _delivery(instance.instanceId, {
+            'type': 'ack',
+            'id': missedId,
+            'accepted': false,
+            'message': '迟到的 miss 结果',
+          }),
+        );
+        expect(controller.actionStates[missedId], '操作结果未知；没有重试，请到桌面确认');
+        expect(oldClient.sentActions, hasLength(2));
+        expect(resumedClient.sentActions, isEmpty);
+      } finally {
+        controller.dispose();
+        await oldClient.close();
+        await resumedClient.close();
+        app.dispose();
+      }
+    },
+  );
+
+  test(
+    'unsupported recovery leaves unknown status and rejects a late old ack',
+    () async {
+      final harness = _newRecoveryHarness();
+      final oldClient = harness.client;
+      final app = harness.app;
+      final controller = harness.controller;
+      final instance = harness.instance;
+      final resumedClient = _FakeRemoteClient();
+      try {
+        await controller.start();
+        oldClient.emit(_snapshot(instance.instanceId, 'session-a'));
+        final actionId = await controller.sendAction({
+          'kind': 'send',
+          'text': '只发送一次',
+        });
+
+        oldClient.disconnect();
+        app.setClient(null);
+        await _flush();
+        app.setClient(resumedClient);
+        await _flush();
+        final query = resumedClient.subscriptions.single;
+        resumedClient.emit(
+          _delivery(instance.instanceId, {
+            'type': 'subscribed',
+            'id': 'stale-subscribe-id',
+            'sessionId': 'session-a',
+            'seq': 0,
+            'rights': {'mode': 'control'},
+            'recoveringActionIds': [actionId],
+          }),
+        );
+        expect(controller.actionStates[actionId], '正在恢复电脑确认…');
+        resumedClient.emit(
+          _delivery(instance.instanceId, {
+            'type': 'subscribed',
+            'id': query['id'],
+            'sessionId': 'session-a',
+            'seq': 0,
+            'rights': {'mode': 'control'},
+          }),
+        );
+        expect(controller.actionStates[actionId], '操作结果未知；没有重试，请到桌面确认');
+
+        resumedClient.emit(
+          _delivery(instance.instanceId, {
+            'type': 'ack',
+            'id': actionId,
+            'accepted': false,
+            'message': '迟到的旧结果',
+          }),
+        );
+        expect(controller.actionStates[actionId], '操作结果未知；没有重试，请到桌面确认');
+
+        final nextId = await controller.sendAction({
+          'kind': 'send',
+          'text': '重连后的新消息',
+        });
+        expect(resumedClient.sentActions.map((action) => action['id']), [
+          nextId,
+        ]);
+        resumedClient.emit(
+          _delivery(instance.instanceId, {
+            'type': 'ack',
+            'id': nextId,
+            'accepted': true,
+            'message': '已接受',
+          }),
+        );
+        expect(controller.actionStates[nextId], '已接受');
+        expect(oldClient.sentActions, hasLength(1));
+        expect(resumedClient.sentActions, hasLength(1));
+      } finally {
+        controller.dispose();
+        await oldClient.close();
+        await resumedClient.close();
+        app.dispose();
+      }
+    },
+  );
+
+  test(
+    'reconnect ack waits for its matching subscribed recovery result',
+    () async {
+      final harness = _newRecoveryHarness();
+      final oldClient = harness.client;
+      final app = harness.app;
+      final controller = harness.controller;
+      final instance = harness.instance;
+      final resumedClient = _FakeRemoteClient();
+      try {
+        await controller.start();
+        oldClient.emit(_snapshot(instance.instanceId, 'session-a'));
+        final actionId = await controller.sendAction({
+          'kind': 'send',
+          'text': '只发送一次',
+        });
+
+        oldClient.disconnect();
+        app.setClient(null);
+        await _flush();
+        app.setClient(resumedClient);
+        await _flush();
+        final query = resumedClient.subscriptions.single;
+        resumedClient.emit(
+          _delivery(instance.instanceId, {
+            'type': 'ack',
+            'id': actionId,
+            'accepted': true,
+            'message': '已接受',
+          }),
+        );
+        expect(controller.actionStates[actionId], '正在恢复电脑确认…');
+
+        resumedClient.emit(
+          _delivery(instance.instanceId, {
+            'type': 'subscribed',
+            'id': query['id'],
+            'sessionId': 'session-a',
+            'seq': 0,
+            'rights': {'mode': 'control'},
+            'recoveringActionIds': [actionId],
+          }),
+        );
+        expect(controller.actionStates[actionId], '正在恢复电脑确认…');
+        resumedClient.emit(
+          _delivery(instance.instanceId, {
+            'type': 'ack',
+            'id': actionId,
+            'accepted': true,
+            'message': '已接受',
+          }),
+        );
+        expect(controller.actionStates[actionId], '断线前操作已确认');
+        oldClient.emit(
+          _delivery(instance.instanceId, {
+            'type': 'ack',
+            'id': actionId,
+            'accepted': false,
+            'message': '旧连接的迟到结果',
+          }),
+        );
+        expect(controller.actionStates[actionId], '断线前操作已确认');
+        expect(oldClient.sentActions, hasLength(1));
+        expect(resumedClient.sentActions, isEmpty);
+      } finally {
+        controller.dispose();
+        await oldClient.close();
+        await resumedClient.close();
+        app.dispose();
+      }
+    },
+  );
+
+  test('recovery queries the most recent 32 action IDs only', () async {
+    final harness = _newRecoveryHarness();
+    final oldClient = harness.client;
+    final app = harness.app;
+    final controller = harness.controller;
+    final instance = harness.instance;
+    final resumedClient = _FakeRemoteClient();
+    try {
+      await controller.start();
+      oldClient.emit(_snapshot(instance.instanceId, 'session-a'));
+      final actionIds = <String>[];
+      for (var index = 0; index < 33; index++) {
+        actionIds.add(
+          await controller.sendAction({
+            'kind': 'send',
+            'text': 'message $index',
+          }),
+        );
+      }
+
+      oldClient.disconnect();
+      app.setClient(null);
+      await _flush();
+      app.setClient(resumedClient);
+      await _flush();
+      final query = resumedClient.subscriptions.single;
+      final requestedIds = query['recoverActionIds'] as List<String>;
+      expect(requestedIds, hasLength(32));
+      expect(requestedIds, actionIds.skip(1).toList());
+      expect(controller.actionStates[actionIds.first], '操作结果未知；没有重试，请到桌面确认');
+
+      resumedClient.emit(
+        _delivery(instance.instanceId, {
+          'type': 'subscribed',
+          'id': query['id'],
+          'sessionId': 'session-a',
+          'seq': 0,
+          'rights': {'mode': 'control'},
+          'recoveringActionIds': requestedIds,
+        }),
+      );
+      resumedClient.emit(
+        _delivery(instance.instanceId, {
+          'type': 'ack',
+          'id': actionIds.first,
+          'accepted': true,
+          'message': '迟到的溢出结果',
+        }),
+      );
+      expect(controller.actionStates[actionIds.first], '操作结果未知；没有重试，请到桌面确认');
+      expect(oldClient.sentActions, hasLength(33));
+      expect(resumedClient.sentActions, isEmpty);
+    } finally {
+      controller.dispose();
+      await oldClient.close();
+      await resumedClient.close();
+      app.dispose();
+    }
+  });
+}
+
+({
+  _FakeRemoteClient client,
+  _FakeRemoteAppState app,
+  SessionController controller,
+  RemoteInstance instance,
+})
+_newRecoveryHarness() {
+  final client = _FakeRemoteClient();
+  final app = _FakeRemoteAppState(client);
+  const instance = RemoteInstance(
+    instanceId: 'instance-a',
+    computerId: 'computer-a',
+    computerLabel: 'Loopback desktop',
+    ownerId: 'owner-a',
+    ownerName: 'Test owner',
+    online: true,
+    status: InstanceStatus(
+      sessionId: 'session-a',
+      project: '/project',
+      title: 'Loopback session',
+      state: InstanceState.idle,
+    ),
+  );
+  return (
+    client: client,
+    app: app,
+    controller: SessionController(
+      app: app,
+      instance: instance,
+      sessionId: 'session-a',
+    ),
+    instance: instance,
+  );
+}
+
+Future<void> _flush() async {
+  await Future<void>.delayed(Duration.zero);
+  await Future<void>.delayed(Duration.zero);
 }
 
 JsonMap _snapshot(String instanceId, String sessionId) => {
@@ -554,6 +885,7 @@ class _FakeRemoteClient implements RemoteClient {
     sync: true,
   );
   final List<JsonMap> sentActions = [];
+  final List<JsonMap> subscriptions = [];
   final Map<String, String> requests = {};
   int subscribeCount = 0;
   bool autoAcceptActions = false;
@@ -566,15 +898,25 @@ class _FakeRemoteClient implements RemoteClient {
   bool get isOpen => _open;
 
   void emit(JsonMap frame) => _frames.add(frame);
+  void disconnect() => _open = false;
 
   @override
   Future<String> subscribe(
     String instanceId,
     String sessionId, {
     int? afterSeq,
+    List<String> recoverActionIds = const [],
+    String? id,
   }) async {
     subscribeCount++;
-    return 'subscribe-id';
+    subscriptions.add({
+      'instanceId': instanceId,
+      'sessionId': sessionId,
+      'afterSeq': afterSeq,
+      'recoverActionIds': recoverActionIds,
+      'id': id,
+    });
+    return id ?? 'subscribe-id';
   }
 
   @override
@@ -661,14 +1003,32 @@ class _FakeRemoteClient implements RemoteClient {
 }
 
 class _FakeRemoteAppState extends RemoteAppState {
-  _FakeRemoteAppState(this.fakeClient);
+  _FakeRemoteAppState(RemoteClient? client) : _client = client;
 
-  final _FakeRemoteClient fakeClient;
+  final StreamController<RemoteClient?> _connectionEvents =
+      StreamController<RemoteClient?>.broadcast(sync: true);
+  RemoteClient? _client;
+  bool _instancesLoaded = false;
 
   @override
-  RemoteClient? get client => fakeClient;
+  RemoteClient? get client => _client;
 
   @override
-  Stream<RemoteClient?> get connectionEvents =>
-      const Stream<RemoteClient?>.empty();
+  Stream<RemoteClient?> get connectionEvents => _connectionEvents.stream;
+
+  @override
+  bool get instancesLoaded => _instancesLoaded;
+
+  void setClient(RemoteClient? next) {
+    _client = next;
+    _instancesLoaded = false;
+    notifyListeners();
+    _connectionEvents.add(next);
+  }
+
+  @override
+  void dispose() {
+    unawaited(_connectionEvents.close());
+    super.dispose();
+  }
 }

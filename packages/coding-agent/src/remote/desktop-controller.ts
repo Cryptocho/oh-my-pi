@@ -63,7 +63,16 @@ interface ActionResult {
 	message?: string;
 }
 
+interface ActionLedgerEntry {
+	identityId: string;
+	deviceId: string;
+	instanceId: string;
+	sessionId: string;
+	result: Promise<ActionResult>;
+}
+
 const MAX_ACTION_ID_CACHE = 512;
+const MAX_RECOVER_ACTION_IDS = 32;
 const MAX_CONTROL_REQUESTS = 64;
 const CONTROL_REQUEST_TTL_MS = 120_000;
 const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
@@ -75,7 +84,7 @@ const REMOTE_ASK_INPUT_TYPES = new Set(["text", "search", "tel", "email", "url",
 
 /** Process-lifetime idempotency state, preserved if the relay is disabled then re-enabled. */
 export class RemoteDesktopActionLedger {
-	readonly actions = new Map<string, Promise<ActionResult>>();
+	readonly actions = new Map<string, ActionLedgerEntry>();
 	readonly controlRequests = new Map<
 		string,
 		{ actor: RemoteActor; decision: "allow_10m" | "allow_session" | "deny" | "expired" }
@@ -309,17 +318,26 @@ function parseRequest(value: unknown): RemoteRequest | undefined {
 			};
 		}
 		case "subscribe":
-			return nonEmptyString(value.sessionId)
-				? {
-						type: "subscribe",
-						id: value.id,
-						sessionId: value.sessionId,
-						afterSeq:
-							Number.isSafeInteger(value.afterSeq) && (value.afterSeq as number) >= 0
-								? (value.afterSeq as number)
-								: undefined,
-					}
-				: undefined;
+			if (
+				!nonEmptyString(value.sessionId) ||
+				(value.recoverActionIds !== undefined &&
+					(!Array.isArray(value.recoverActionIds) ||
+						value.recoverActionIds.length > MAX_RECOVER_ACTION_IDS ||
+						value.recoverActionIds.some(id => !nonEmptyString(id)) ||
+						new Set(value.recoverActionIds).size !== value.recoverActionIds.length))
+			) {
+				return undefined;
+			}
+			return {
+				type: "subscribe",
+				id: value.id,
+				sessionId: value.sessionId,
+				afterSeq:
+					Number.isSafeInteger(value.afterSeq) && (value.afterSeq as number) >= 0
+						? (value.afterSeq as number)
+						: undefined,
+				...(Array.isArray(value.recoverActionIds) ? { recoverActionIds: value.recoverActionIds as string[] } : {}),
+			};
 		case "history":
 			return nonEmptyString(value.sessionId)
 				? {
@@ -820,6 +838,20 @@ export class RemoteDesktopController {
 			const subscription: Subscription = { actor, sessionId: currentSessionId, projection, status, seq: 0 };
 			this.#subscriptions.set(actor.connectionId, subscription);
 			const rights = this.#rightsFor(actor, currentSessionId);
+			const recovered = request.recoverActionIds?.flatMap(id => {
+				if (request.sessionId !== currentSessionId) return [];
+				const entry = this.#ledger.actions.get(`${actor.deviceId}\u0000${id}`);
+				if (
+					!entry ||
+					entry.identityId !== actor.identityId ||
+					entry.deviceId !== actor.deviceId ||
+					entry.instanceId !== this.#instanceId ||
+					entry.sessionId !== currentSessionId
+				) {
+					return [];
+				}
+				return [{ id, entry }];
+			});
 			this.#deliver(actor.connectionId, {
 				type: "snapshot",
 				sessionId: currentSessionId,
@@ -837,7 +869,29 @@ export class RemoteDesktopController {
 				sessionId: currentSessionId,
 				seq: subscription.seq,
 				rights,
+				...(request.recoverActionIds !== undefined
+					? { recoveringActionIds: recovered?.map(({ id }) => id) ?? [] }
+					: {}),
 			});
+			for (const { id, entry } of recovered ?? []) {
+				void entry.result.then(
+					result => {
+						if (
+							this.#disposed ||
+							!this.#transportReady ||
+							this.#subscriptions.get(actor.connectionId) !== subscription ||
+							subscription.actor.deviceId !== entry.deviceId ||
+							subscription.actor.identityId !== entry.identityId ||
+							subscription.sessionId !== entry.sessionId ||
+							this.#host.getSessionId() !== entry.sessionId
+						) {
+							return;
+						}
+						this.#respondAck(actor, id, result);
+					},
+					() => {},
+				);
+			}
 			return;
 		}
 
@@ -1194,12 +1248,35 @@ export class RemoteDesktopController {
 		const key = `${actor.deviceId}\u0000${request.id}`;
 		const cached = this.#ledger.actions.get(key);
 		if (cached) {
-			this.#respondAck(actor, request.id, await cached);
+			if (
+				cached.identityId !== actor.identityId ||
+				cached.deviceId !== actor.deviceId ||
+				cached.instanceId !== this.#instanceId ||
+				cached.sessionId !== request.sessionId
+			) {
+				this.#respondAck(actor, request.id, {
+					accepted: false,
+					code: "action_id_conflict",
+					message: "This action ID belongs to another session.",
+				});
+				return;
+			}
+			this.#respondAck(actor, request.id, await cached.result);
 			return;
 		}
-		const result = this.#applyAction(actor, request.sessionId, request.action);
-		this.#rememberAction(key, result);
-		this.#respondAck(actor, request.id, await result);
+		const entry = {
+			identityId: actor.identityId,
+			deviceId: actor.deviceId,
+			instanceId: this.#instanceId,
+			sessionId: request.sessionId,
+			result: this.#applyAction(actor, request.sessionId, request.action).catch(() => ({
+				accepted: false,
+				code: "action_rejected",
+				message: "The desktop could not apply this action.",
+			})),
+		};
+		this.#rememberAction(key, entry);
+		this.#respondAck(actor, request.id, await entry.result);
 	}
 
 	async #applyAction(actor: RemoteActor, targetSessionId: string, action: RemoteAction): Promise<ActionResult> {
@@ -1823,8 +1900,8 @@ export class RemoteDesktopController {
 		);
 	}
 
-	#rememberAction(key: string, result: Promise<ActionResult>): void {
-		this.#ledger.actions.set(key, result);
+	#rememberAction(key: string, entry: ActionLedgerEntry): void {
+		this.#ledger.actions.set(key, entry);
 		while (this.#ledger.actions.size > MAX_ACTION_ID_CACHE) {
 			this.#ledger.actions.delete(this.#ledger.actions.keys().next().value!);
 		}

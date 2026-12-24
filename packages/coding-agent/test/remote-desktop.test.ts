@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "../src/config/settings";
 import { SecretObfuscator } from "../src/secrets/obfuscator";
-import { RemoteDesktopController } from "../src/remote/desktop-controller";
+import { RemoteDesktopActionLedger, RemoteDesktopController } from "../src/remote/desktop-controller";
 import { createRemoteDesktopHost } from "../src/remote/session-host";
 import { cfgSteeringTarget } from "../src/modes/settings";
 import type {
@@ -36,7 +36,7 @@ function status(sessionId: string): RemoteInstanceStatus {
 	return { sessionId, project: "example", title: "session", state: "idle" };
 }
 
-function controllerFixture() {
+function controllerFixture(ledger?: RemoteDesktopActionLedger, instanceId = "instance-1") {
 	let sessionId = "session-1";
 	const listeners = new Set<() => void>();
 	const frames: RemoteDesktopFrame[] = [];
@@ -64,7 +64,8 @@ function controllerFixture() {
 		host,
 		identityId: "owner-identity",
 		deviceId: "owner-desktop",
-		instanceId: "instance-1",
+		instanceId,
+		...(ledger ? { ledger } : {}),
 		send: frame => frames.push(frame),
 	});
 	controller.start();
@@ -702,10 +703,35 @@ describe("remote desktop controller", () => {
 			type: "subscribe",
 			id: "guest-resubscribe",
 			sessionId: "session-1",
+			recoverActionIds: ["once-only"],
 		});
 		expect(response(fixture.frames, reconnectedGuest.connectionId, "snapshot")).toMatchObject({
 			rights: { mode: "control" },
 		});
+		expect(response(fixture.frames, reconnectedGuest.connectionId, "subscribed")).toMatchObject({
+			recoveringActionIds: ["once-only"],
+		});
+		await flush();
+		expect(response(fixture.frames, reconnectedGuest.connectionId, "ack")).toMatchObject({
+			id: "once-only",
+			accepted: true,
+		});
+		const subscribedIndex = fixture.frames.findIndex(
+			frame =>
+				frame.type === "deliver" &&
+				frame.to === reconnectedGuest.connectionId &&
+				frame.payload.type === "subscribed" &&
+				frame.payload.id === "guest-resubscribe",
+		);
+		const recoveredAckIndex = fixture.frames.findIndex(
+			frame =>
+				frame.type === "deliver" &&
+				frame.to === reconnectedGuest.connectionId &&
+				frame.payload.type === "ack" &&
+				frame.payload.id === "once-only",
+		);
+		expect(subscribedIndex).toBeGreaterThanOrEqual(0);
+		expect(recoveredAckIndex).toBeGreaterThan(subscribedIndex);
 		request(fixture.controller, reconnectedGuest, {
 			type: "action",
 			id: "once-only",
@@ -714,6 +740,206 @@ describe("remote desktop controller", () => {
 		});
 		await flush();
 		expect(fixture.actions).toHaveLength(1);
+	});
+
+	test("resubscribe reports pending action IDs immediately and delivers their result only to the live subscription", async () => {
+		const fixture = controllerFixture();
+		const pending = Promise.withResolvers<void>();
+		let actionCalls = 0;
+		fixture.host.applyAction = async () => {
+			actionCalls++;
+			await pending.promise;
+		};
+		request(fixture.controller, owner, { type: "subscribe", id: "owner-sub", sessionId: "session-1" });
+		request(fixture.controller, owner, {
+			type: "action",
+			id: "pending-action",
+			sessionId: "session-1",
+			action: { kind: "interrupt" },
+		});
+		fixture.controller.transportDisconnected();
+		fixture.controller.transportReconnected();
+
+		const reconnectedOwner = { ...owner, connectionId: "owner-reconnected" };
+		request(fixture.controller, reconnectedOwner, {
+			type: "subscribe",
+			id: "owner-resubscribe",
+			sessionId: "session-1",
+			recoverActionIds: ["pending-action"],
+		});
+		expect(response(fixture.frames, reconnectedOwner.connectionId, "subscribed")).toMatchObject({
+			recoveringActionIds: ["pending-action"],
+		});
+		expect(response(fixture.frames, reconnectedOwner.connectionId, "ack")).toBeUndefined();
+
+		pending.resolve();
+		await flush();
+		expect(response(fixture.frames, reconnectedOwner.connectionId, "ack")).toMatchObject({
+			id: "pending-action",
+			accepted: true,
+		});
+		expect(actionCalls).toBe(1);
+	});
+
+	test("resubscribe distinguishes denied results from missing IDs and never reveals another device's result", async () => {
+		const fixture = controllerFixture();
+		request(fixture.controller, guest, { type: "subscribe", id: "guest-sub", sessionId: "session-1" });
+		request(fixture.controller, guest, {
+			type: "action",
+			id: "denied-action",
+			sessionId: "session-1",
+			action: { kind: "send", text: "not allowed" },
+		});
+		await flush();
+		fixture.controller.transportDisconnected();
+		fixture.controller.transportReconnected();
+
+		const reconnectedGuest = { ...guest, connectionId: "guest-reconnected" };
+		request(fixture.controller, reconnectedGuest, {
+			type: "subscribe",
+			id: "guest-resubscribe",
+			sessionId: "session-1",
+			recoverActionIds: ["denied-action", "missing-action"],
+		});
+		expect(response(fixture.frames, reconnectedGuest.connectionId, "subscribed")).toMatchObject({
+			recoveringActionIds: ["denied-action"],
+		});
+		await flush();
+		expect(response(fixture.frames, reconnectedGuest.connectionId, "ack")).toMatchObject({
+			id: "denied-action",
+			accepted: false,
+			code: "read_only",
+		});
+		expect(
+			fixture.frames.some(
+				frame =>
+					frame.type === "deliver" &&
+					frame.to === reconnectedGuest.connectionId &&
+					frame.payload.type === "ack" &&
+					frame.payload.id === "missing-action",
+			),
+		).toBe(false);
+
+		request(fixture.controller, owner, { type: "subscribe", id: "owner-sub", sessionId: "session-1" });
+		request(fixture.controller, owner, {
+			type: "action",
+			id: "other-device-action",
+			sessionId: "session-1",
+			action: { kind: "interrupt" },
+		});
+		await flush();
+		request(fixture.controller, reconnectedGuest, {
+			type: "subscribe",
+			id: "guest-resubscribe-again",
+			sessionId: "session-1",
+			recoverActionIds: ["other-device-action"],
+		});
+		expect(response(fixture.frames, reconnectedGuest.connectionId, "subscribed")).toMatchObject({
+			recoveringActionIds: [],
+		});
+	});
+
+	test("stale session results are not reported or delivered after the session changes", async () => {
+		const fixture = controllerFixture();
+		const pending = Promise.withResolvers<void>();
+		let actionCalls = 0;
+		fixture.host.applyAction = async () => {
+			actionCalls++;
+			await pending.promise;
+		};
+		request(fixture.controller, owner, { type: "subscribe", id: "owner-sub", sessionId: "session-1" });
+		request(fixture.controller, owner, {
+			type: "action",
+			id: "old-session-action",
+			sessionId: "session-1",
+			action: { kind: "interrupt" },
+		});
+		fixture.setSessionId("session-2");
+		fixture.emit();
+
+		const reconnectedOwner = { ...owner, connectionId: "owner-after-switch" };
+		request(fixture.controller, reconnectedOwner, {
+			type: "subscribe",
+			id: "owner-new-session-sub",
+			sessionId: "session-1",
+			recoverActionIds: ["old-session-action"],
+		});
+		expect(response(fixture.frames, reconnectedOwner.connectionId, "subscribed")).toMatchObject({
+			sessionId: "session-2",
+			recoveringActionIds: [],
+		});
+		request(fixture.controller, reconnectedOwner, {
+			type: "action",
+			id: "old-session-action",
+			sessionId: "session-2",
+			action: { kind: "interrupt" },
+		});
+		expect(response(fixture.frames, reconnectedOwner.connectionId, "ack")).toMatchObject({
+			id: "old-session-action",
+			accepted: false,
+			code: "action_id_conflict",
+		});
+		pending.resolve();
+		await flush();
+		expect(
+			fixture.frames.some(
+				frame =>
+					frame.type === "deliver" &&
+					frame.to === reconnectedOwner.connectionId &&
+					frame.payload.type === "ack" &&
+					frame.payload.id === "old-session-action" &&
+					frame.payload.accepted === true,
+			),
+		).toBe(false);
+		expect(actionCalls).toBe(1);
+	});
+
+	test("action results are not shared across desktop instances", async () => {
+		const ledger = new RemoteDesktopActionLedger();
+		const first = controllerFixture(ledger, "instance-1");
+		request(first.controller, owner, { type: "subscribe", id: "owner-sub", sessionId: "session-1" });
+		request(first.controller, owner, {
+			type: "action",
+			id: "instance-scoped-action",
+			sessionId: "session-1",
+			action: { kind: "interrupt" },
+		});
+		await flush();
+
+		const second = controllerFixture(ledger, "instance-2");
+		const otherInstanceOwner = { ...owner, connectionId: "owner-other-instance" };
+		request(second.controller, otherInstanceOwner, {
+			type: "subscribe",
+			id: "other-instance-sub",
+			sessionId: "session-1",
+			recoverActionIds: ["instance-scoped-action"],
+		});
+		expect(response(second.frames, otherInstanceOwner.connectionId, "subscribed")).toMatchObject({
+			recoveringActionIds: [],
+		});
+		expect(response(second.frames, otherInstanceOwner.connectionId, "ack")).toBeUndefined();
+		expect(second.actions).toHaveLength(0);
+	});
+
+	test("recovery input is bounded and rejects duplicate IDs", () => {
+		const fixture = controllerFixture();
+		for (const [id, recoverActionIds] of [
+			["too-many", Array.from({ length: 33 }, (_, index) => `action-${index}`)],
+			["duplicate", ["same", "same"]],
+			["oversized-id", ["x".repeat(513)]],
+		] as const) {
+			request(fixture.controller, owner, {
+				type: "subscribe",
+				id,
+				sessionId: "session-1",
+				recoverActionIds,
+			});
+			expect(response(fixture.frames, owner.connectionId, "ack")).toMatchObject({
+				id,
+				accepted: false,
+				code: "invalid_request",
+			});
+		}
 	});
 
 	test("uploads decoded chunks under a grant and consumes each transfer only once", async () => {

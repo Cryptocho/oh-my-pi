@@ -289,11 +289,17 @@ class RemoteClient {
     String instanceId,
     String sessionId, {
     int? afterSeq,
+    List<String> recoverActionIds = const [],
+    String? id,
   }) => sendRequest(
     instanceId,
     'subscribe',
     sessionId,
-    fields: {'afterSeq': ?afterSeq},
+    fields: {
+      'afterSeq': ?afterSeq,
+      if (recoverActionIds.isNotEmpty) 'recoverActionIds': recoverActionIds,
+    },
+    id: id,
   );
 
   Future<void> unsubscribe(String instanceId) =>

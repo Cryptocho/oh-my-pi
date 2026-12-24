@@ -40,6 +40,13 @@ class SessionController extends ChangeNotifier {
   final Map<String, List<String>> _actionTransfers = {};
   final Map<String, String> _actionTargets = {};
   final Map<String, Completer<JsonMap>> _actionAcks = {};
+  final Set<String> _recoveryNeeded = {};
+  final Set<String> _recoveryQueryIds = {};
+  final Set<String> _recoveringActionIds = {};
+  RemoteClient? _boundClient;
+  RemoteClient? _recoveryQueryClient;
+  String? _recoveryRequestId;
+  int _bindGeneration = 0;
   StreamSubscription<JsonMap>? _subscription;
   StreamSubscription<RemoteClient?>? _connectionSubscription;
   Timer? _transientExpiryTimer;
@@ -95,7 +102,12 @@ class SessionController extends ChangeNotifier {
         .where((item) => item.instanceId == instance.instanceId)
         .firstOrNull;
     if (current == null) {
-      if (_instanceWasOnline) _markInstanceUnavailable();
+      if (_instanceWasOnline && app.instancesLoaded) {
+        _markInstanceUnavailable();
+      } else if (_instanceWasOnline) {
+        stale = true;
+        notifyListeners();
+      }
       return;
     }
     _instanceWasOnline = true;
@@ -109,8 +121,7 @@ class SessionController extends ChangeNotifier {
       if (client != null && client.isOpen) unawaited(_bindClient(client));
     }
     final nextSessionId = current.status.sessionId;
-    if (nextSessionId.isNotEmpty &&
-        nextSessionId != sessionId) {
+    if (nextSessionId.isNotEmpty && nextSessionId != sessionId) {
       _switchSession(nextSessionId, current.status);
     }
     final currentModel = current.status.model;
@@ -150,6 +161,7 @@ class SessionController extends ChangeNotifier {
     _transientExpiryTimer?.cancel();
     _transientExpiryTimer = null;
     _actionTargets.clear();
+    _clearRecoveryState();
     actionStates.clear();
     _failActionAcks('会话已切换，操作未确认。');
     _historyRequestId = null;
@@ -175,16 +187,29 @@ class SessionController extends ChangeNotifier {
   }
 
   Future<void> _bindClient(RemoteClient? client) async {
+    final bindGeneration = ++_bindGeneration;
+    if (!identical(_boundClient, client)) {
+      if (_boundClient != null) _recoveryNeeded.addAll(_actionTargets.keys);
+      _boundClient = client;
+      _clearRecoveryQuery();
+      _recoveringActionIds.clear();
+    }
     await _subscription?.cancel();
+    if (_disposed ||
+        bindGeneration != _bindGeneration ||
+        !identical(_boundClient, client)) {
+      return;
+    }
     _subscription = null;
     if (client == null || !client.isOpen) {
-      for (final id in actionStates.keys.toList()) {
-        if (actionStates[id] == '正在等待电脑确认…') {
-          actionStates[id] = '操作结果未知；没有重试，请到桌面确认';
+      _recoveryNeeded.addAll(_actionTargets.keys);
+      _clearRecoveryQuery();
+      _recoveringActionIds.clear();
+      for (final id in _actionTargets.keys) {
+        if (_actionTargets[id] == sessionId) {
+          actionStates[id] = '正在恢复电脑确认…';
         }
       }
-      _actionTargets.clear();
-      _actionTransfers.clear();
       _failActionAcks('连接中断，操作未确认；没有重试。');
       if (loadingOlder) {
         loadingOlder = false;
@@ -196,7 +221,7 @@ class SessionController extends ChangeNotifier {
       return;
     }
     _subscription = client.frames.listen(
-      _onFrame,
+      (frame) => _onFrame(frame, source: client),
       onDone: () {
         stale = true;
         notifyListeners();
@@ -207,18 +232,63 @@ class SessionController extends ChangeNotifier {
       },
     );
     try {
+      final pendingRecoveryIds = _actionTargets.keys
+          .where(
+            (id) =>
+                _recoveryNeeded.contains(id) && _actionTargets[id] == sessionId,
+          )
+          .toList(growable: false);
+      final overflowCount = pendingRecoveryIds.length > 32
+          ? pendingRecoveryIds.length - 32
+          : 0;
+      final overflowIds = pendingRecoveryIds.take(overflowCount).toList();
+      final recoveryIds = pendingRecoveryIds.skip(overflowCount).toList();
+      for (final id in overflowIds) {
+        actionStates[id] = '操作结果未知；没有重试，请到桌面确认';
+        _recoveryNeeded.remove(id);
+        _actionTargets.remove(id);
+        _actionTransfers.remove(id);
+      }
+      _recoveryQueryIds
+        ..clear()
+        ..addAll(recoveryIds);
+      final requestId = recoveryIds.isEmpty ? null : const Uuid().v4();
+      _recoveryQueryClient = recoveryIds.isEmpty ? null : client;
+      _recoveryRequestId = requestId;
+      for (final id in _actionTargets.keys) {
+        if (_actionTargets[id] == sessionId) {
+          actionStates[id] = recoveryIds.contains(id)
+              ? '正在恢复电脑确认…'
+              : '操作结果未知；没有重试，请到桌面确认';
+        }
+      }
       await client.subscribe(
         instance.instanceId,
         sessionId,
         afterSeq: loaded ? seq : null,
+        recoverActionIds: recoveryIds,
+        id: requestId,
       );
     } catch (_) {
+      if (_disposed ||
+          bindGeneration != _bindGeneration ||
+          !identical(_boundClient, client)) {
+        return;
+      }
       stale = true;
+      for (final id in _recoveryQueryIds) {
+        if (_actionTargets[id] == sessionId) {
+          actionStates[id] = '操作结果未知；没有重试，请到桌面确认';
+        }
+      }
       notifyListeners();
     }
   }
 
-  void _onFrame(JsonMap frame) {
+  void _onFrame(JsonMap frame, {required RemoteClient source}) {
+    if (!identical(source, app.client) || !identical(source, _boundClient)) {
+      return;
+    }
     if (frame['type'] == 'instance_remove' &&
         frame['instanceId'] == instance.instanceId) {
       _markInstanceUnavailable();
@@ -244,6 +314,41 @@ class SessionController extends ChangeNotifier {
         _applyDelta(payload);
       case 'subscribed':
         if (payload['sessionId'] == sessionId) {
+          final isRecoveryResponse =
+              identical(source, _recoveryQueryClient) &&
+              _recoveryRequestId != null &&
+              payload['id'] == _recoveryRequestId;
+          if (isRecoveryResponse) {
+            final rawRecovering = payload['recoveringActionIds'];
+            final recovering = rawRecovering is List
+                ? rawRecovering
+                      .whereType<String>()
+                      .where(
+                        (id) =>
+                            _recoveryQueryIds.contains(id) &&
+                            _actionTargets[id] == sessionId,
+                      )
+                      .toSet()
+                : <String>{};
+            _recoveringActionIds
+              ..clear()
+              ..addAll(recovering);
+            for (final id in _recoveryQueryIds) {
+              if (_actionTargets[id] != sessionId) continue;
+              if (recovering.contains(id)) {
+                actionStates[id] = '正在恢复电脑确认…';
+                _recoveryNeeded.remove(id);
+              } else {
+                actionStates[id] = '操作结果未知；没有重试，请到桌面确认';
+                _recoveryNeeded.remove(id);
+                _actionTargets.remove(id);
+                _actionTransfers.remove(id);
+              }
+            }
+          }
+          if (isRecoveryResponse) {
+            _clearRecoveryQuery();
+          }
           seq = payload['seq'] as int? ?? seq;
           rights = Rights.fromJson(asJsonMap(payload['rights']));
           stale = false;
@@ -267,7 +372,12 @@ class SessionController extends ChangeNotifier {
       case 'ack':
         final id = payload['id'];
         if (id is! String ||
-            !_applyActionAck(id, payload['accepted'] == true, payload)) {
+            !_applyActionAck(
+              id,
+              payload['accepted'] == true,
+              payload,
+              source: source,
+            )) {
           return;
         }
       case 'control_request':
@@ -327,6 +437,7 @@ class SessionController extends ChangeNotifier {
     _transientExpiryTimer?.cancel();
     _transientExpiryTimer = null;
     _actionTargets.clear();
+    _clearRecoveryState();
     actionStates.clear();
     _failActionAcks('实例已离线，操作结果未知；没有重试。');
     _historyRequestId = null;
@@ -338,7 +449,12 @@ class SessionController extends ChangeNotifier {
     notifyListeners();
   }
 
-  bool _applyActionAck(String id, bool accepted, JsonMap payload) {
+  bool _applyActionAck(
+    String id,
+    bool accepted,
+    JsonMap payload, {
+    required RemoteClient source,
+  }) {
     if (id == pendingControlRequestId) {
       if (!accepted) {
         pendingControlRequestId = null;
@@ -349,15 +465,30 @@ class SessionController extends ChangeNotifier {
       return false;
     }
 
-    final targetSession = _actionTargets.remove(id);
+    final targetSession = _actionTargets[id];
     if (targetSession == null) return false;
+    final wasConfirmedByRecovery =
+        identical(source, _boundClient) && _recoveringActionIds.contains(id);
+    if (_recoveryNeeded.contains(id) && !wasConfirmedByRecovery) {
+      return false;
+    }
+    _actionTargets.remove(id);
+    final recovered = wasConfirmedByRecovery;
+    _recoveryNeeded.remove(id);
+    _recoveryQueryIds.remove(id);
+    _recoveringActionIds.remove(id);
     final transfers = _actionTransfers.remove(id);
     if (targetSession != sessionId) {
       return false;
     }
+    final message = payload['message'] as String?;
     actionStates[id] = accepted
-        ? (payload['message'] as String? ?? '已接受')
-        : (payload['message'] as String? ?? '已拒绝');
+        ? (recovered
+              ? (message == null || message == '已接受'
+                    ? '断线前操作已确认'
+                    : '恢复确认：$message')
+              : (message ?? '已接受'))
+        : (message ?? (recovered ? '断线前操作已拒绝' : '已拒绝'));
     if (!accepted && transfers != null) {
       unawaited(_cancelTransfers(transfers));
     }
@@ -382,6 +513,9 @@ class SessionController extends ChangeNotifier {
 
     final targetSession = _actionTargets.remove(id);
     if (targetSession == null) return false;
+    _recoveryNeeded.remove(id);
+    _recoveryQueryIds.remove(id);
+    _recoveringActionIds.remove(id);
     final transfers = _actionTransfers.remove(id);
     if (targetSession != sessionId) {
       return false;
@@ -703,6 +837,7 @@ class SessionController extends ChangeNotifier {
     }
     actionStates[id] = '正在等待电脑确认…';
     notifyListeners();
+    var submitted = false;
     try {
       await client.sendAction(
         instance.instanceId,
@@ -710,6 +845,7 @@ class SessionController extends ChangeNotifier {
         action,
         id: id,
       );
+      submitted = true;
       if (ack != null) {
         final result = await ack.future.timeout(
           const Duration(seconds: 20),
@@ -720,12 +856,24 @@ class SessionController extends ChangeNotifier {
         }
       }
     } catch (_) {
-      _actionTargets.remove(id);
-      _actionTransfers.remove(id);
       _actionAcks.remove(id);
-      actionStates[id] = '发送失败；没有重试';
-      if (imageTransferIds.isNotEmpty) {
-        unawaited(_cancelTransfers(imageTransferIds));
+      if (!submitted && _actionTargets[id] == targetSession) {
+        _actionTargets.remove(id);
+        final transfers = _actionTransfers.remove(id);
+        _recoveryNeeded.remove(id);
+        _recoveryQueryIds.remove(id);
+        _recoveringActionIds.remove(id);
+        actionStates[id] = '发送失败；没有重试';
+        if (transfers != null) unawaited(_cancelTransfers(transfers));
+      } else if (submitted && _actionTargets[id] == targetSession) {
+        final currentClient = app.client;
+        final disconnected = currentClient == null || !currentClient.isOpen;
+        if (disconnected) {
+          _recoveryNeeded.add(id);
+          actionStates[id] = '正在恢复电脑确认…';
+        } else {
+          actionStates[id] = '操作结果未知；没有重试，请到桌面确认';
+        }
       }
       notifyListeners();
       rethrow;
@@ -762,6 +910,18 @@ class SessionController extends ChangeNotifier {
       }
     }
     _actionAcks.clear();
+  }
+
+  void _clearRecoveryQuery() {
+    _recoveryQueryIds.clear();
+    _recoveryQueryClient = null;
+    _recoveryRequestId = null;
+  }
+
+  void _clearRecoveryState() {
+    _recoveryNeeded.clear();
+    _recoveringActionIds.clear();
+    _clearRecoveryQuery();
   }
 
   Future<void> _waitForBtwTopic(String operationId) async {

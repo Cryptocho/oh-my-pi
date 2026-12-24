@@ -57,6 +57,8 @@ class ChatClient extends Fake implements RemoteClient {
     String instanceId,
     String sessionId, {
     int? afterSeq,
+    List<String> recoverActionIds = const [],
+    String? id,
   }) async => 'subscribe';
   @override
   Future<void> unsubscribe(String instanceId) async {}

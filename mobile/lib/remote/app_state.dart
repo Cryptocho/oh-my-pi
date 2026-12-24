@@ -181,6 +181,7 @@ class RemoteAppState extends ChangeNotifier {
   bool connecting = false;
   bool authenticated = false;
   bool initialized = false;
+  bool _instancesLoaded = false;
   bool residentNotificationsEnabled = true;
   int _identityNameRevision = 0;
   Future<void> _displayNameWrite = Future<void>.value();
@@ -204,6 +205,7 @@ class RemoteAppState extends ChangeNotifier {
   Stream<RemoteNotification> get openEvents => _openEvents.stream;
   Stream<RemoteClient?> get connectionEvents => _connectionEvents.stream;
   RemoteClient? get client => _client;
+  bool get instancesLoaded => _instancesLoaded;
 
   String? pendingControlRequest(String instanceId, String sessionId) =>
       _pendingControlRequests[instanceId]?[sessionId];
@@ -411,6 +413,7 @@ class RemoteAppState extends ChangeNotifier {
   Future<void> refreshInstances() async {
     final current = _client;
     if (!authenticated || current == null || !current.isOpen) return;
+    _instancesLoaded = false;
     try {
       await current.getInstances();
     } catch (exception) {
@@ -434,6 +437,7 @@ class RemoteAppState extends ChangeNotifier {
   void _connectionLost(RemoteClient lost) {
     if (!identical(_client, lost)) return;
     _client = null;
+    _instancesLoaded = false;
     _frameSubscription = null;
     _instances.clear();
     _devices.clear();
@@ -536,6 +540,7 @@ class RemoteAppState extends ChangeNotifier {
     _reconnectTimer?.cancel();
     final oldClient = _client;
     _client = null;
+    _instancesLoaded = false;
     await _frameSubscription?.cancel();
     _frameSubscription = null;
     if (oldClient != null) await oldClient.close();
@@ -765,6 +770,7 @@ class RemoteAppState extends ChangeNotifier {
         _instances
           ..clear()
           ..addAll(online);
+        _instancesLoaded = true;
       case 'instance':
         final instance = RemoteInstance.fromJson(asJsonMap(frame['instance']));
         if (instance.online && instance.instanceId.isNotEmpty) {
@@ -842,6 +848,7 @@ class RemoteAppState extends ChangeNotifier {
   Future<void> _disconnect({required bool clearCredential}) async {
     _reconnectTimer?.cancel();
     authenticated = false;
+    _instancesLoaded = false;
     await _frameSubscription?.cancel();
     _frameSubscription = null;
     final oldClient = _client;
