@@ -1705,8 +1705,9 @@ export class SelectorController {
 	/**
 	 * Rewind in place to `target` ({@link AgentSession.navigateTree}): the one move behind Esc Esc
 	 * (`/branch`, `/rewind`), `/tree`, and a turn's Edit and Retry, whose pickers differ only in how
-	 * they draw the history. The path the leaf leaves stays in the session file as a branch. Work still
-	 * running stops first. A user-request target rewinds past itself and its draft replaces the editor
+	 * they draw the history. The path the leaf leaves stays in the session file as a branch. The active
+	 * turn stops first; session-owned background jobs continue across the history change. A user-request
+	 * target rewinds past itself and its draft replaces the editor
 	 * text; any other target is kept. A past `ask` answer reopens its form and is answered again as a
 	 * sibling branch. With `branchSummary.enabled`, a picker pick asks whether to summarize the path it
 	 * leaves (`summarize` pre-answers yes, as Shift+Enter in `/tree`); Escape there, or aborting the

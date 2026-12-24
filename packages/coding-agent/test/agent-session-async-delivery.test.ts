@@ -47,7 +47,7 @@ import "../src/ui/styles/messages";
 import { printRows } from "../src/ui/print-rows";
 import { AsyncResult } from "../src/ui/transcript/messages/async-cards";
 
-const MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const MODEL = getBundledModel("openai", "gpt-4o-mini")!;
 
 let session: AgentSession;
 const authStorages: AuthStorage[] = [];
@@ -74,7 +74,7 @@ async function startSession(options: StartOptions = {}) {
 	const mock = options.mock ?? createMockModel({ handler: () => ({ content: ["Done"] }) });
 	const authStorage = await AuthStorage.create(":memory:");
 	authStorages.push(authStorage);
-	authStorage.keys.setRuntime("anthropic", "test-key");
+	authStorage.keys.setRuntime(MODEL.provider, "test-key");
 	const jobs = options.jobs ?? "borrowed";
 	const manager = new AsyncJobManager(
 		jobs === "owned" ? { retentionMs: 60_000 } : { retentionMs: options.retentionMs },
@@ -82,7 +82,7 @@ async function startSession(options: StartOptions = {}) {
 	if (jobs !== "none") AsyncJobManager.setInstance(manager);
 	const settings = options.settings ?? Settings.isolated();
 	const sessionManager = options.sessionManager ?? SessionManager.inMemory();
-	// The registry shares the session's isolated settings: the process-global Settings may disable anthropic.
+	// The registry shares the session's isolated settings, including the model provider's test key.
 	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
 	let extensionRunner: ExtensionRunner | undefined;
 	if (options.extension) {
@@ -897,6 +897,60 @@ describe("AgentSession owner-routed async delivery", () => {
 		expect(manager.getJob(completedJobId)).toBeUndefined();
 		expect(manager.getJob(failedJobId)).toBeUndefined();
 		expect(manager.getJob(otherOwnerJobId)?.status).toBe("completed");
+	});
+
+	it("keeps a post-target subagent running through rewind and delivers its result once", async () => {
+		const { mock, manager } = await startSession({ agentId: "Main", jobs: "owned" });
+		await session.prompt("Keep this turn");
+		const targetId = session.getUserMessagesForBranching()[0]!.entryId;
+		await session.prompt("Rewind past this turn");
+
+		const started = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const jobId = manager.register(
+			"task",
+			"subagent started after rewind target",
+			async () => {
+				started.resolve();
+				await gate.promise;
+				return "POST-TARGET SUBAGENT RESULT";
+			},
+			{ id: "post-target-subagent", ownerId: "Main", agentId: "Worker" },
+		);
+		await started.promise;
+
+		await session.abortForRewind();
+		expect(manager.getJob(jobId)?.status).toBe("running");
+		expect(await session.navigateTree(targetId, { summarize: false })).toMatchObject({
+			cancelled: false,
+			editorText: "Keep this turn",
+		});
+		expect(manager.getJob(jobId)?.status).toBe("running");
+
+		gate.resolve();
+		await settleOwnedJobs(manager);
+		expect(manager.getJob(jobId)?.status).toBe("completed");
+		expect(contextText(mock)).toContain("POST-TARGET SUBAGENT RESULT");
+		expect(contextText(mock).match(/POST-TARGET SUBAGENT RESULT/g)).toHaveLength(1);
+
+		const stopStarted = Promise.withResolvers<void>();
+		const stoppableId = manager.register(
+			"task",
+			"explicit stop remains available",
+			async ({ signal }) => {
+				stopStarted.resolve();
+				await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+				return "stopped";
+			},
+			{
+				id: "explicit-stop-after-rewind",
+				ownerId: "Main",
+			},
+		);
+		await stopStarted.promise;
+		expect(manager.cancel(stoppableId, { ownerId: "Main" })).toBe(true);
+		await manager.waitForOwnerJobs("Main");
+		expect(manager.getJob(stoppableId)?.status).toBe("cancelled");
 	});
 
 	it("does not inject a prior session's pending async result after a new session", async () => {

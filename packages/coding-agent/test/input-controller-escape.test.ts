@@ -274,6 +274,25 @@ describe("InputController escape behavior", () => {
 		expect(queued.session.abort).toHaveBeenCalledWith({ ...INTERRUPT, detachTools: true });
 	});
 
+	it("routes Esc from a main wait to wait-stop and then the rewind picker", () => {
+		const t = setup({ ctx: { working: "turn" } });
+		t.ctx.eventController.isAwaitingAsyncWork.mockReturnValue(true);
+
+		t.esc();
+		expect(t.ctx.eventController.stopAwaitingAsyncWork).not.toHaveBeenCalled();
+		t.esc();
+		expect(t.ctx.eventController.stopAwaitingAsyncWork).toHaveBeenCalledTimes(1);
+
+		// Once the main wait settles, another double-Esc opens the picker, not a job-stop path.
+		t.ctx.eventController.isAwaitingAsyncWork.mockReturnValue(false);
+		t.ctx.working = undefined;
+		t.esc();
+		t.esc();
+		expect(t.fn.showUserMessageSelector).toHaveBeenCalledTimes(1);
+		expect(t.session.abort).not.toHaveBeenCalled();
+		expect(t.session.clearQueue).not.toHaveBeenCalled();
+	});
+
 	it("requires a double-Esc to pause an active loop iteration; an idle loop still pauses on one", () => {
 		for (const streaming of [true, false]) {
 			const t = setup({ ctx: { loopModeEnabled: true, pauseLoop: vi.fn() }, session: { isStreaming: streaming } });

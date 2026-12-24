@@ -14898,11 +14898,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptDropped = handler;
 	}
 
-	/** Stop work owned by the abandoned conversation before a transcript edit or retry. */
+	/** Stop the active turn before a transcript edit or retry, but keep session-owned background jobs. */
 	async abortForRewind(): Promise<void> {
 		await this.withQueueDrainPaused(async () => {
 			await this.abort({ reason: USER_INTERRUPT_LABEL });
-			this.#cancelOwnAsyncJobs();
+			// Jobs belong to the session, not the transcript branch. Some may have
+			// started after the selected rewind target, so preserve both their runs
+			// and the delivery epoch used by their eventual results.
 			await Promise.all([
 				this.waitForIdle(),
 				this.waitForAdmittedSubmissions(),

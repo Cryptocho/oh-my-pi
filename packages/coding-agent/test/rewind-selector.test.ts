@@ -272,6 +272,20 @@ describe("RewindSelector", () => {
 		expect(selected).toEqual(["u1"]);
 	});
 
+	it("Esc closes the picker without selecting a rewind target", () => {
+		let cancelled = false;
+		const { press, selected } = mount({
+			onCancel: () => {
+				cancelled = true;
+			},
+		});
+
+		press("\x1b");
+
+		expect(cancelled).toBe(true);
+		expect(selected).toEqual([]);
+	});
+
 	describe("past the startup tail", () => {
 		it("steps into earlier history without splitting the cutoff tool exchange", () => {
 			const entries = longEntriesWithBoundaryTool();
