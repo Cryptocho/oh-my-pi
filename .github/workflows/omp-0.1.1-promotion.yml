@@ -1,0 +1,120 @@
+name: Promote verified OMP 0.1.1 artifact
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  promote:
+    if: github.repository == 'Cryptocho/oh-my-pi' && github.actor == 'Cryptocho' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_REPO: Cryptocho/oh-my-pi
+      RELEASE_TAG: omp-v0.1.1
+      TAG_COMMIT: 1f06ac12248d34dd2d040f9423517950ac845458
+      BUILD_COMMIT: e18f1dab25129d9fabc457e2fbc6234c67d13db4
+      BUILD_RUN: '51601484541'
+      ARTIFACT: '17776019355'
+      ARTIFACT_DIGEST: 6add68d9ef2d2268208838093dd11d37326fceed87fffccefa5206e6ba4395c0
+    steps:
+      - name: Verify provenance and download the existing CI artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GH_REPO"
+          ref=$(gh api "$repo/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')
+          test "$(gh api "$repo/git/tags/$ref" --jq '.object.sha')" = "$TAG_COMMIT"
+          gh run view "$BUILD_RUN" -R "$GH_REPO" --json headSha,event,status,conclusion,jobs |
+            jq -e --arg sha "$BUILD_COMMIT" '
+              .headSha == $sha and .event == "workflow_dispatch" and .status == "completed" and .conclusion == "success" and
+              any(.jobs[]; .name == "build" and .conclusion == "success") and
+              any(.jobs[]; .name == "publish" and .conclusion == "skipped")'
+          gh api "$repo/actions/artifacts/$ARTIFACT" |
+            jq -e --arg run "$BUILD_RUN" --arg sha "$BUILD_COMMIT" --arg digest "sha256:$ARTIFACT_DIGEST" '
+              .name == "omp-linux-x64" and .expired == false and .digest == $digest and
+              (.workflow_run.id | tostring) == $run and .workflow_run.head_sha == $sha'
+          cd "$RUNNER_TEMP"
+          gh api "$repo/actions/artifacts/$ARTIFACT/zip" > omp-ci.zip
+          printf '%s  omp-ci.zip\n' "$ARTIFACT_DIGEST" | sha256sum -c -
+          unzip -Z1 omp-ci.zip | sort | diff -u <(printf 'omp-linux-x64\nomp-linux-x64.sha256\n') -
+          unzip -q omp-ci.zip -d omp-release
+      - name: Verify assets and run the compiled executable without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/omp-release"
+          grep -Ex '[0-9a-f]{64}  omp-linux-x64' omp-linux-x64.sha256
+          sha256sum -c omp-linux-x64.sha256
+          chmod 755 omp-linux-x64
+          export LC_ALL=C
+          readelf --file-header omp-linux-x64 | grep -E 'Machine:.*X86-64'
+          max_glibc=$(readelf --version-info omp-linux-x64 | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | tail -1)
+          test "$max_glibc" = GLIBC_2.17
+          home=$(mktemp -d)
+          trap 'rm -rf "$home"' EXIT
+          test "$(env -i HOME="$home" PATH=/usr/bin:/bin ./omp-linux-x64 --version)" = omp/0.1.1
+          test "$(env -i HOME="$home" PATH=/usr/bin:/bin ./omp-linux-x64 --smoke-test)" = 'smoke-test: ok'
+      - name: Publish only after checking both complete draft assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/omp-release"
+          binary=$(cut -d' ' -f1 omp-linux-x64.sha256)
+          checksum=$(sha256sum omp-linux-x64.sha256 | cut -d' ' -f1)
+          gh release create "$RELEASE_TAG" omp-linux-x64 omp-linux-x64.sha256 \
+            -R "$GH_REPO" --draft --verify-tag --target "$TAG_COMMIT" --latest=false --title 'OMP v0.1.1' \
+            --notes 'Linux x86_64（glibc）独立版，附 SHA-256 校验文件。'
+          verify() {
+            gh release view "$RELEASE_TAG" -R "$GH_REPO" --json tagName,isDraft,isPrerelease,targetCommitish,assets |
+              jq -e --arg tag "$RELEASE_TAG" --arg commit "$TAG_COMMIT" --argjson draft "$1" --arg bin "sha256:$binary" --arg sum "sha256:$checksum" '
+                .tagName == $tag and .targetCommitish == $commit and .isDraft == $draft and .isPrerelease == false and
+                ([.assets[].name] | sort) == ["omp-linux-x64", "omp-linux-x64.sha256"] and
+                all(.assets[]; .state == "uploaded" and .size > 0) and
+                any(.assets[]; .name == "omp-linux-x64" and .digest == $bin) and
+                any(.assets[]; .name == "omp-linux-x64.sha256" and .digest == $sum)'
+          }
+          verify true
+          gh release edit "$RELEASE_TAG" -R "$GH_REPO" --draft=false --latest=false --verify-tag
+          verify false
+          printf 'OMP Linux executable SHA-256: %s\n' "$binary"
+      - name: Test the public installer and updater in an isolated HOME
+        shell: bash
+        run: |
+          set -euo pipefail
+          home=$(mktemp -d)
+          empty=$(mktemp -d)
+          trap 'rm -rf "$home" "$empty"' EXIT
+          cd "$empty"
+          env -i HOME="$home" PATH=/usr/bin:/bin TERM=dumb bash -euo pipefail -c \
+            'curl -fsSL https://raw.githubusercontent.com/Cryptocho/oh-my-pi/main/scripts/install.sh | sh'
+          target="$home/.local/bin/omp"
+          test -x "$target" && test ! -L "$target"
+          hash=$(cut -d' ' -f1 "$RUNNER_TEMP/omp-release/omp-linux-x64.sha256")
+          printf '%s  %s\n' "$hash" "$target" | sha256sum -c -
+          before=$(stat -c '%d:%i:%a:%s:%Y' "$target")
+          isolated() {
+            env -i HOME="$home" PATH="$home/alias:$home/.local/bin:/usr/bin:/bin" TERM=dumb "$@"
+          }
+          test "$(isolated omp --version)" = omp/0.1.1
+          printf '准确载入了便携原生搜索\n' > test.txt
+          isolated omp grep '便携原生' test.txt | tee grep.log
+          grep -F 'Total matches: 1' grep.log
+          isolated omp update --plugins | tee plugins.log
+          grep -F 'All marketplace plugins are up to date.' plugins.log
+          isolated omp update --check | tee check.log
+          grep -F 'Already up to date' check.log
+          test "$(stat -c '%d:%i:%a:%s:%Y' "$target")" = "$before"
+          mkdir "$home/alias"
+          ln -s ../.local/bin/omp "$home/alias/omp"
+          symlink=$(stat -c '%d:%i:%a:%Y' "$home/alias/omp")
+          isolated omp update --force | tee update.log
+          grep -F 'Updated to 0.1.1' update.log
+          test "$(stat -c '%d:%i:%a:%Y' "$home/alias/omp")" = "$symlink"
+          test "$(readlink "$home/alias/omp")" = '../.local/bin/omp'
+          test "$(stat -c '%d:%i:%a:%s:%Y' "$target")" != "$before"
+          printf '%s  %s\n' "$hash" "$target" | sha256sum -c -
