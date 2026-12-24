@@ -2804,4 +2804,111 @@ describe("remote visible transcript projection", () => {
 		]);
 		expect(projection.attachments.get("s1:m:0:0")?.data).toBe(imageData);
 	});
+
+	test("serves repeated image reads across live streaming projections", async () => {
+		const sizes = [121, 94, 118, 91, 72].map(size => size * 1024);
+		const images = sizes.map((size, index) => {
+			const bytes = Buffer.alloc(size, (index + 1) * 19);
+			bytes.set([0xff, 0xd8, 0xff], 0);
+			return bytes;
+		});
+		const messages: AgentMessage[] = [];
+		const session = {
+			sessionManager: {
+				getSessionId: () => "image-session",
+				getCwd: () => "/tmp/project",
+				getHeader: () => ({ title: "Image session" }),
+				getBranch: () => [],
+				branchNavigationRevision: 7,
+				getEntry: () => undefined,
+				getUsageStatistics: () => ({
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					cost: 0,
+				}),
+			},
+			get messages() {
+				return messages;
+			},
+			isStreaming: true,
+			isRunActive: true,
+			isCompacting: false,
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getGoalModeState: () => undefined,
+			subscribe: () => () => {},
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+		});
+		const frames: RemoteDesktopFrame[] = [];
+		const controller = new RemoteDesktopController({
+			host,
+			identityId: owner.identityId,
+			deviceId: "owner-desktop",
+			instanceId: "image-instance",
+			send: frame => frames.push(frame),
+		});
+		controller.start();
+		acknowledgeRegistration(controller, frames);
+		request(controller, owner, {
+			type: "subscribe",
+			id: "image-subscribe",
+			sessionId: "image-session",
+		});
+		await flush();
+
+		for (let index = 0; index < images.length; index++) {
+			messages.push({
+				role: "user",
+				content: [
+					{
+						type: "image",
+						mimeType: "image/jpeg",
+						data: images[index]!.toString("base64"),
+					},
+				],
+				timestamp: index + 1,
+			} as unknown as AgentMessage);
+			const snapshot = host.getSnapshot();
+			expect(snapshot.branchRevision).toBe(7);
+			let attachmentRead = 0;
+			for (const block of snapshot.blocks) {
+				for (const attachment of block.attachments ?? []) {
+					const expected = images[Number(block.blockId.slice(2))]!;
+					expect(attachment.size).toBe(expected.byteLength);
+					const requestId = `image-read-${index}-${attachmentRead++}`;
+					request(controller, owner, {
+						type: "attachment",
+						id: requestId,
+						sessionId: "image-session",
+						attachmentId: attachment.attachmentId,
+						offset: 0,
+					});
+					await flush();
+					const chunk = response(frames, owner.connectionId, "attachment_chunk");
+					expect(chunk).toMatchObject({
+						type: "attachment_chunk",
+						id: requestId,
+						attachmentId: attachment.attachmentId,
+						size: expected.byteLength,
+						offset: 0,
+					});
+					expect(chunk?.type).toBe("attachment_chunk");
+					if (chunk?.type === "attachment_chunk") {
+						expect(Buffer.from(chunk.data, "base64")).toEqual(expected);
+					}
+				}
+			}
+		}
+		controller.dispose();
+	});
 });

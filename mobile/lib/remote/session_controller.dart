@@ -1248,21 +1248,28 @@ class SessionController extends ChangeNotifier {
   Future<ImageDownload> fetchAttachment(
     String attachmentId, {
     TransferProgress? onProgress,
-  }) {
+  }) async {
     final client = app.client;
     if (client == null || !client.isOpen) {
       throw StateError('连接已断开，无法载入图片。');
     }
+    if (instanceUnavailable) {
+      throw StateError('实例已离线，无法载入图片。');
+    }
     final targetSession = sessionId;
+    final targetBranchRevision = branchRevision;
     return ImageTransferClient(client).download(
       instanceId: instance.instanceId,
       sessionId: targetSession,
       attachmentId: attachmentId,
+      // Content resync does not invalidate attachments; a branch change does.
       isCurrent: () =>
           !_disposed &&
+          !instanceUnavailable &&
           identical(app.client, client) &&
+          client.isOpen &&
           sessionId == targetSession &&
-          !stale,
+          branchRevision == targetBranchRevision,
       onProgress: onProgress,
     );
   }

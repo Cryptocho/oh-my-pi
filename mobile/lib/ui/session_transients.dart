@@ -81,6 +81,7 @@ class _TransientIrcCard extends StatelessWidget {
                         style: const TextStyle(
                           color: Mocha.muted,
                           fontSize: 11,
+                          fontFamilyFallback: ['OmpTitle'],
                         ),
                       ),
                     ),

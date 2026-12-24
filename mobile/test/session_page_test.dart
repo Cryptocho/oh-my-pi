@@ -11,6 +11,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:omp_remote/remote/app_state.dart';
 import 'package:omp_remote/remote/models.dart';
 import 'package:omp_remote/remote/remote_client.dart';
+import 'package:omp_remote/save_image.dart';
 import 'package:omp_remote/ui/session_page.dart';
 import 'package:omp_remote/ui/theme.dart';
 
@@ -40,8 +41,12 @@ RemoteInstance instanceWithOwnerName(String ownerName) => RemoteInstance(
 );
 
 class ChatApp extends RemoteAppState {
-  ChatApp({Set<String> failingAttachments = const {}}) {
+  ChatApp({
+    Set<String> failingAttachments = const {},
+    Set<String> invalidAttachments = const {},
+  }) {
     client.failingAttachments.addAll(failingAttachments);
+    client.invalidAttachments.addAll(invalidAttachments);
   }
 
   @override
@@ -62,6 +67,7 @@ class ChatClient extends Fake implements RemoteClient {
   bool rejectRewindAction = false;
   bool failRewindOperation = false;
   final Set<String> failingAttachments = {};
+  final Set<String> invalidAttachments = {};
   int branchRevision = 1;
   final List<String> eventOrder = [];
   String? actionId;
@@ -239,9 +245,11 @@ class ChatClient extends Fake implements RemoteClient {
         if (failingAttachments.contains(attachmentId)) {
           throw StateError('原始图片当前不可下载');
         }
-        final bytes = base64Decode(
-          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ZpUAAAAASUVORK5CYII=',
-        );
+        final bytes = invalidAttachments.contains(attachmentId)
+            ? <int>[137, 80, 78, 71, 13, 10, 26, 10, 0, 1, 2]
+            : base64Decode(
+                'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ZpUAAAAASUVORK5CYII=',
+              );
         return {
           'type': 'attachment_chunk',
           'sessionId': sessionId,
@@ -307,13 +315,17 @@ Future<ChatClient> openChat(
   String displayName = '',
   RemoteInstance? displayedInstance,
   Set<String> failingAttachments = const {},
+  Set<String> invalidAttachments = const {},
 }) async {
   tester.view.devicePixelRatio = devicePixelRatio;
   tester.view.physicalSize = size;
   tester.view.viewPadding = viewPadding;
   tester.view.viewInsets = viewInsets;
   addTearDown(tester.view.reset);
-  final app = ChatApp(failingAttachments: failingAttachments);
+  final app = ChatApp(
+    failingAttachments: failingAttachments,
+    invalidAttachments: invalidAttachments,
+  );
   app.identityId = identityId;
   app.displayName = displayName;
   addTearDown(app.dispose);
@@ -1252,8 +1264,8 @@ const answer = 42;
       expect(find.byTooltip('复制代码'), findsNothing);
       await tester.tap(find.text('折叠工具截图.png'));
       await tester.pumpAndSettle();
-      expect(find.text('关闭'), findsOneWidget);
-      await tester.tap(find.text('关闭'));
+      expect(find.byTooltip('关闭图片'), findsOneWidget);
+      await tester.tap(find.byTooltip('关闭图片'));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
     },
@@ -1287,14 +1299,39 @@ const answer = 42;
 
     await tester.tap(find.text('查看图片').first);
     await tester.pumpAndSettle();
-    expect(find.text('关闭'), findsOneWidget);
+    expect(find.byTooltip('关闭图片'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
   testWidgets(
-    'a newly delivered captioned user image renders as a thumbnail and reopens without another download',
+    'a 20:9 image opens full screen, zooms and pans, and closes with back',
     (tester) async {
-      final client = await openChat(tester, []);
+      const screenSize = Size(432, 960);
+      final savedImages = <List<int>>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        saveImageChannel,
+        (call) async {
+          expect(call.method, 'saveImage');
+          savedImages.add(
+            List<int>.from(
+              (call.arguments as Map<Object?, Object?>)['bytes']! as List,
+            ),
+          );
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          saveImageChannel,
+          null,
+        ),
+      );
+      final client = await openChat(
+        tester,
+        [],
+        size: screenSize,
+        viewPadding: const FakeViewPadding(top: 24, bottom: 24),
+      );
       client.deliver({
         'type': 'delta',
         'seq': 2,
@@ -1324,18 +1361,153 @@ const answer = 42;
 
       await tester.tap(thumbnail);
       await tester.pumpAndSettle();
-      expect(find.text('关闭'), findsOneWidget);
-      expect(find.byType(Image), findsNWidgets(2));
+      expect(find.byTooltip('关闭图片'), findsOneWidget);
+      expect(
+        tester.getRect(find.byTooltip('关闭图片')).top,
+        greaterThanOrEqualTo(24),
+      );
+      expect(find.byType(Image), findsOneWidget);
       expect(client.attachmentRequests, ['image']);
-
-      await tester.tap(find.text('关闭'));
+      expect(tester.getSize(find.byType(Scaffold).last), screenSize);
+      final viewer = find.byType(InteractiveViewer);
+      expect(viewer, findsOneWidget);
+      expect(tester.widget<Image>(find.byType(Image).last).fit, BoxFit.contain);
+      await tester.longPress(viewer);
       await tester.pumpAndSettle();
+      expect(find.text('保存到手机'), findsOneWidget);
+      expect(
+        tester.getRect(find.text('保存到手机')).bottom,
+        lessThanOrEqualTo(screenSize.height - 16),
+      );
+      await tester.tap(find.text('保存到手机'));
+      await tester.pumpAndSettle();
+      expect(find.text('图片已保存到手机'), findsOneWidget);
+      expect(savedImages, hasLength(1));
+
+      final viewerRect = tester.getRect(viewer);
+      final center = viewerRect.center;
+      final firstFinger = await tester.startGesture(
+        center - const Offset(30, 0),
+        pointer: 11,
+      );
+      final secondFinger = await tester.startGesture(
+        center + const Offset(30, 0),
+        pointer: 12,
+      );
+      await tester.pump();
+      await firstFinger.moveTo(center - const Offset(70, 0));
+      await secondFinger.moveTo(center + const Offset(70, 0));
+      await tester.pump();
+      await firstFinger.up();
+      await secondFinger.up();
+      await tester.pumpAndSettle();
+
+      final transformFinder = find.descendant(
+        of: viewer,
+        matching: find.byType(Transform),
+      );
+      expect(
+        tester.widget<Transform>(transformFinder).transform.getMaxScaleOnAxis(),
+        greaterThan(1),
+      );
+      final beforePan = tester
+          .widget<Transform>(transformFinder)
+          .transform
+          .storage[12];
+      await tester.drag(viewer, const Offset(60, 30));
+      await tester.pumpAndSettle();
+      final afterPan = tester
+          .widget<Transform>(transformFinder)
+          .transform
+          .storage[12];
+      expect(afterPan, isNot(beforePan));
+
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('关闭图片'), findsNothing);
+      await tester.longPress(find.byType(Image).first);
+      await tester.pumpAndSettle();
+      expect(find.text('保存到手机'), findsOneWidget);
+      expect(find.text('回退到这里'), findsOneWidget);
+      expect(find.byTooltip('关闭图片'), findsNothing);
+      await tester.tap(find.text('保存到手机'));
+      await tester.pumpAndSettle();
+      expect(find.text('图片已保存到手机'), findsOneWidget);
+      expect(savedImages, hasLength(2));
+
       await tester.tap(find.byType(Image).first);
       await tester.pumpAndSettle();
-      expect(find.text('关闭'), findsOneWidget);
+      expect(find.byTooltip('关闭图片'), findsOneWidget);
       expect(client.attachmentRequests, ['image']);
+      await tester.tap(find.byTooltip('关闭图片'));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('关闭图片'), findsNothing);
     },
   );
+
+  testWidgets('image save errors are shown to the user', (tester) async {
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      saveImageChannel,
+      (call) async => throw StateError('储存空间不足'),
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        saveImageChannel,
+        null,
+      ),
+    );
+    await openChat(tester, [
+      {
+        ...message(1, '', kind: 'user'),
+        'attachments': [
+          {'attachmentId': 'image', 'mime': 'image/png', 'size': 68},
+        ],
+      },
+    ]);
+    await tester.pumpAndSettle();
+
+    await tester.longPress(find.byType(Image));
+    await tester.pumpAndSettle();
+    expect(find.text('保存到手机'), findsOneWidget);
+    await tester.tap(find.text('保存到手机'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('保存失败：'), findsOneWidget);
+  });
+
+  testWidgets('thumbnail decode failure evicts bytes before retry', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [
+        {
+          ...message(1, '', kind: 'user'),
+          'attachments': [
+            {
+              'attachmentId': 'invalid-image',
+              'name': 'invalid.png',
+              'mime': 'image/png',
+              'size': 3,
+            },
+          ],
+        },
+      ],
+      invalidAttachments: {'invalid-image'},
+    );
+    await tester.pumpAndSettle();
+    expect(client.attachmentRequests, ['invalid-image']);
+    expect(find.byIcon(Icons.refresh_rounded), findsOneWidget);
+
+    client.invalidAttachments.remove('invalid-image');
+    await tester.tap(find.byIcon(Icons.refresh_rounded));
+    await tester.pumpAndSettle();
+    expect(client.attachmentRequests, ['invalid-image', 'invalid-image']);
+    expect(find.byTooltip('关闭图片'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭图片'));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.refresh_rounded), findsNothing);
+    expect(find.byType(Image), findsOneWidget);
+  });
 
   testWidgets('history image previews only load lazy sliver children', (
     tester,
@@ -2573,6 +2745,9 @@ const answer = 42;
       expect(imageTarget, findsOneWidget);
       await tester.ensureVisible(imageTarget);
       await tester.longPress(imageTarget);
+      await tester.pumpAndSettle();
+      expect(find.text('回退到这里'), findsOneWidget);
+      await tester.tap(find.text('回退到这里'));
       await tester.pumpAndSettle();
       expect(find.text('选择精确回退目标'), findsOneWidget);
       await tester.tap(find.text('[Image attachment]').last);

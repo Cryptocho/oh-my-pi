@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:omp_remote/remote/models.dart';
@@ -5,6 +6,12 @@ import 'package:omp_remote/ui/session_transients.dart';
 import 'package:omp_remote/ui/theme.dart';
 
 void main() {
+  setUpAll(() async {
+    final loader = FontLoader('OmpTitle')
+      ..addFont(rootBundle.load('assets/fonts/OmpTitle.ttf'));
+    await loader.load();
+  });
+
   testWidgets(
     'relayed IRC transient renders without chat controls',
     (tester) async {
@@ -60,6 +67,54 @@ void main() {
     expect(find.text('IRC 收件 · 临时'), findsOneWidget);
     expect(find.text('Desktop/IRC → 主会话'), findsOneWidget);
     expect(find.text('请检查当前构建状态。'), findsOneWidget);
+  });
+
+  testWidgets('IRC route uses the bundled Nerd Font for title glyphs', (
+    tester,
+  ) async {
+    const route = 'Helm → \uf11b YON';
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: const Scaffold(
+          body: SessionTransients(
+            event: RemoteTransientEvent(
+              id: 'incoming-title-glyph',
+              kind: 'irc',
+              direction: 'incoming',
+              text: '制作四个可玩小样',
+              originLabel: 'Helm',
+              recipientLabel: '\uf11b YON',
+              createdAt: 100,
+              expiresAt: 10100,
+            ),
+          ),
+        ),
+      ),
+    );
+
+    final routeText = tester.widget<Text>(find.text(route));
+    expect(routeText.style?.fontFamilyFallback, contains('OmpTitle'));
+
+    double glyphWidth(TextStyle style) {
+      final painter = TextPainter(
+        text: TextSpan(text: '\uf11b', style: style.copyWith(fontSize: 40)),
+        textDirection: TextDirection.ltr,
+      );
+      addTearDown(painter.dispose);
+      painter.layout();
+      return painter.width;
+    }
+
+    final bundledWidth = glyphWidth(
+      const TextStyle(fontFamily: 'OmpTitle', fontSize: 40),
+    );
+    expect(bundledWidth, greaterThan(0));
+    expect(
+      glyphWidth(routeText.style!),
+      closeTo(bundledWidth, 0.5),
+      reason: 'the route fallback must resolve the gamepad icon from OmpTitle',
+    );
   });
 
   testWidgets('no selected IRC transient renders no card', (tester) async {

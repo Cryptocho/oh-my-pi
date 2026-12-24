@@ -24,6 +24,7 @@ void main() {
     );
     final socketList = <WebSocket>[];
     final uploaded = BytesBuilder(copy: false);
+    final attachments = <String, Uint8List>{};
     final chunkSizes = <int>[];
     var uploadOffset = 0;
     final subscription = server.listen((request) async {
@@ -93,7 +94,8 @@ void main() {
             );
           case 'attachment':
             final offset = request['offset'] as int;
-            final source = uploaded.toBytes();
+            final source =
+                attachments[request['attachmentId']] ?? uploaded.toBytes();
             final end = (offset + RemoteClient.imageChunkBytes)
                 .clamp(0, source.length)
                 .toInt();
@@ -170,6 +172,7 @@ void main() {
     ]);
     expect(progress.last, original.length);
 
+    attachments['attachment-a'] = original;
     final downloaded = await transfer.download(
       instanceId: 'instance-a',
       sessionId: 'session-a',
@@ -177,6 +180,34 @@ void main() {
     );
     expect(downloaded.mime, 'image/jpeg');
     expect(downloaded.bytes, original);
+
+    const observedKilobytes = [121, 94, 118, 91, 72];
+    for (var batch = 0; batch < 3; batch++) {
+      final batchAttachments = <String, Uint8List>{};
+      for (final size in observedKilobytes) {
+        final id = 'batch-$batch-$size';
+        final bytes = Uint8List(size * 1024);
+        bytes.setRange(0, 3, const [0xff, 0xd8, 0xff]);
+        for (var index = 3; index < bytes.length; index++) {
+          bytes[index] = (index + size + batch) % 251;
+        }
+        attachments[id] = bytes;
+        batchAttachments[id] = bytes;
+      }
+
+      final results = await Future.wait(
+        batchAttachments.entries.map(
+          (entry) => transfer.download(
+            instanceId: 'instance-a',
+            sessionId: 'session-a',
+            attachmentId: entry.key,
+          ),
+        ),
+      );
+      for (var index = 0; index < batchAttachments.length; index++) {
+        expect(results[index].bytes, batchAttachments.values.elementAt(index));
+      }
+    }
 
     await transfer.cancel(
       instanceId: 'instance-a',

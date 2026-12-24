@@ -72,16 +72,18 @@ class _LaunchingPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    body: Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const _AppMark(size: 64),
-          const SizedBox(height: 22),
-          Text('OMP Remote', style: Theme.of(context).textTheme.titleLarge),
-          const SizedBox(height: 20),
-          const CircularProgressIndicator(),
-        ],
+    body: SafeArea(
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const _AppMark(size: 64),
+            const SizedBox(height: 22),
+            Text('OMP Remote', style: Theme.of(context).textTheme.titleLarge),
+            const SizedBox(height: 20),
+            const CircularProgressIndicator(),
+          ],
+        ),
       ),
     ),
   );

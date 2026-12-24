@@ -17,6 +17,7 @@ import '../remote/image_transfers.dart';
 import '../remote/models.dart';
 import '../remote/remote_client.dart';
 import '../remote/session_controller.dart';
+import '../save_image.dart';
 import 'ask_card.dart';
 import 'remote_status.dart';
 import 'session_subagents.dart';
@@ -543,52 +544,22 @@ class _SessionPageState extends State<SessionPage> {
     return load;
   }
 
+  void _evictAttachment(String id) {
+    final cached = _attachmentCache.remove(id);
+    if (cached != null) _cachedAttachmentBytes -= cached.size;
+    _attachmentLoads.remove(id);
+  }
+
   Future<void> _openAttachment(String id, [ImageDownload? loaded]) async {
     try {
-      final data =
-          loaded ??
-          await _session.fetchAttachment(
-            id,
-            onProgress: (complete, total) {
-              if (!mounted) return;
-              setState(
-                () => _transferProgress =
-                    '下载图片 · ${_formatBytes(complete)} / ${_formatBytes(total)}',
-              );
-            },
-          );
+      final data = loaded ?? await _loadAttachment(id);
       if (!mounted) return;
-      await showDialog<void>(
-        context: context,
-        builder: (context) => Dialog(
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Flexible(
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(12),
-                    child: InteractiveViewer(
-                      child: Image.memory(
-                        data.bytes,
-                        fit: BoxFit.contain,
-                        cacheWidth: 1200,
-                        errorBuilder: (_, _, _) => const Padding(
-                          padding: EdgeInsets.all(24),
-                          child: Text('无法解码此图片附件'),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextButton(
-                  onPressed: () => Navigator.pop(context),
-                  child: const Text('关闭'),
-                ),
-              ],
-            ),
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (context) => _AttachmentViewer(
+            image: data,
+            load: () => _loadAttachment(id),
+            onDecodeError: () => _evictAttachment(id),
           ),
         ),
       );
@@ -1518,6 +1489,7 @@ class _SessionPageState extends State<SessionPage> {
       onRewind: _openRewindTargets,
       onAttachment: _openAttachment,
       loadAttachment: _loadAttachment,
+      onAttachmentDecodeError: _evictAttachment,
       fold: folds[index],
     );
     return Stack(
@@ -1737,6 +1709,7 @@ class _ChatMessage extends StatelessWidget {
     required this.onRewind,
     required this.onAttachment,
     required this.loadAttachment,
+    required this.onAttachmentDecodeError,
     required this.fold,
   });
 
@@ -1747,6 +1720,7 @@ class _ChatMessage extends StatelessWidget {
   final ValueChanged<RemoteBlock> onRewind;
   final Future<void> Function(String id, [ImageDownload? loaded]) onAttachment;
   final Future<ImageDownload> Function(String id) loadAttachment;
+  final ValueChanged<String> onAttachmentDecodeError;
   final ToolFold? fold;
 
   String? _userDisplayName(RemoteBlock? message) {
@@ -1774,7 +1748,8 @@ class _ChatMessage extends StatelessWidget {
           attachment: file,
           load: () => loadAttachment(file.attachmentId),
           onOpen: (image) => onAttachment(file.attachmentId, image),
-          onLongPress: () => onRewind(block),
+          onRewind: () => onRewind(block),
+          onDecodeError: () => onAttachmentDecodeError(file.attachmentId),
         ),
     ];
     if (isTool) {
@@ -1897,19 +1872,200 @@ class _ChatMessage extends StatelessWidget {
   }
 }
 
+enum _AttachmentAction { save, rewind }
+
+Future<void> _showAttachmentActions(
+  BuildContext context, {
+  ImageDownload? image,
+  required Future<ImageDownload> Function() load,
+  VoidCallback? onRewind,
+}) async {
+  final action = await showModalBottomSheet<_AttachmentAction>(
+    context: context,
+    builder: (context) => SafeArea(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ListTile(
+            title: const Text('保存到手机'),
+            onTap: () => Navigator.pop(context, _AttachmentAction.save),
+          ),
+          if (onRewind != null)
+            ListTile(
+              title: const Text('回退到这里'),
+              onTap: () => Navigator.pop(context, _AttachmentAction.rewind),
+            ),
+        ],
+      ),
+    ),
+  );
+  if (!context.mounted) return;
+  if (action == _AttachmentAction.rewind) {
+    onRewind?.call();
+    return;
+  }
+  if (action != _AttachmentAction.save) return;
+
+  try {
+    final data = image ?? await load();
+    await saveImage(data.bytes);
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('图片已保存到手机')));
+  } catch (error) {
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text('保存失败：$error')));
+  }
+}
+
+class _AttachmentViewer extends StatefulWidget {
+  const _AttachmentViewer({
+    required this.image,
+    required this.load,
+    required this.onDecodeError,
+  });
+
+  final ImageDownload image;
+  final Future<ImageDownload> Function() load;
+  final VoidCallback onDecodeError;
+
+  @override
+  State<_AttachmentViewer> createState() => _AttachmentViewerState();
+}
+
+class _AttachmentViewerState extends State<_AttachmentViewer> {
+  late ImageDownload _image = widget.image;
+  bool _loading = false;
+  bool _decodeErrorReported = false;
+  Object? _loadError;
+
+  void _reportDecodeError() {
+    if (_decodeErrorReported) return;
+    _decodeErrorReported = true;
+    widget.onDecodeError();
+  }
+
+  Future<void> _reload() async {
+    setState(() {
+      _loading = true;
+      _decodeErrorReported = false;
+      _loadError = null;
+    });
+    widget.onDecodeError();
+    try {
+      final image = await widget.load();
+      if (mounted) setState(() => _image = image);
+    } catch (error) {
+      if (mounted) setState(() => _loadError = error);
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final viewPadding = MediaQuery.viewPaddingOf(context);
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: PreferredSize(
+        preferredSize: Size.fromHeight(kToolbarHeight + viewPadding.top),
+        child: Padding(
+          padding: EdgeInsets.only(
+            top: viewPadding.top,
+            left: viewPadding.left,
+            right: viewPadding.right,
+          ),
+          child: AppBar(
+            primary: false,
+            backgroundColor: Colors.black,
+            foregroundColor: Colors.white,
+            leading: Tooltip(
+              message: '关闭图片',
+              child: TextButton(
+                onPressed: () => Navigator.maybePop(context),
+                style: TextButton.styleFrom(foregroundColor: Colors.white),
+                child: const Text('关闭'),
+              ),
+            ),
+          ),
+        ),
+      ),
+      body: SafeArea(
+        top: false,
+        child: GestureDetector(
+          onLongPress: () => unawaited(
+            _showAttachmentActions(context, image: _image, load: widget.load),
+          ),
+          child: InteractiveViewer(
+            minScale: 1,
+            maxScale: 5,
+            boundaryMargin: const EdgeInsets.all(80),
+            child: SizedBox.expand(
+              child: _loading
+                  ? const Center(child: CircularProgressIndicator())
+                  : _loadError != null
+                  ? Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '无法加载图片：$_loadError',
+                            style: const TextStyle(color: Colors.white),
+                          ),
+                          TextButton(
+                            onPressed: _reload,
+                            child: const Text('重试'),
+                          ),
+                        ],
+                      ),
+                    )
+                  : Image.memory(
+                      _image.bytes,
+                      key: ObjectKey(_image),
+                      fit: BoxFit.contain,
+                      errorBuilder: (_, _, _) {
+                        _reportDecodeError();
+                        return Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Text(
+                                '无法解码此图片附件',
+                                style: TextStyle(color: Colors.white),
+                              ),
+                              TextButton(
+                                onPressed: _reload,
+                                child: const Text('重新加载'),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _AttachmentPreview extends StatefulWidget {
   const _AttachmentPreview({
     super.key,
     required this.attachment,
     required this.load,
     required this.onOpen,
-    required this.onLongPress,
+    required this.onRewind,
+    required this.onDecodeError,
   });
 
   final RemoteAttachment attachment;
   final Future<ImageDownload> Function() load;
   final Future<void> Function(ImageDownload image) onOpen;
-  final VoidCallback onLongPress;
+  final VoidCallback onRewind;
+  final VoidCallback onDecodeError;
 
   @override
   State<_AttachmentPreview> createState() => _AttachmentPreviewState();
@@ -1919,6 +2075,7 @@ class _AttachmentPreviewState extends State<_AttachmentPreview> {
   ImageDownload? _image;
   Object? _error;
   bool _loading = false;
+  bool _decodeErrorReported = false;
   int _loadGeneration = 0;
   bool _visibilityCheckScheduled = false;
   ScrollPosition? _scrollPosition;
@@ -1943,6 +2100,7 @@ class _AttachmentPreviewState extends State<_AttachmentPreview> {
       _image = null;
       _error = null;
       _loading = false;
+      _decodeErrorReported = false;
       _scheduleVisibleLoad();
     }
   }
@@ -1991,6 +2149,7 @@ class _AttachmentPreviewState extends State<_AttachmentPreview> {
     setState(() {
       _loading = true;
       _error = null;
+      _decodeErrorReported = false;
     });
     try {
       final image = await widget.load();
@@ -2028,6 +2187,23 @@ class _AttachmentPreviewState extends State<_AttachmentPreview> {
     }
   }
 
+  Future<void> _save() => _showAttachmentActions(
+    context,
+    image: _image,
+    load: widget.load,
+    onRewind: widget.onRewind,
+  );
+
+  void _reportDecodeError() {
+    if (_decodeErrorReported) return;
+    _decodeErrorReported = true;
+    widget.onDecodeError();
+    setState(() {
+      _image = null;
+      _error = StateError('图片无法解码');
+    });
+  }
+
   @override
   void dispose() {
     _scrollPosition?.removeListener(_onScroll);
@@ -2039,7 +2215,7 @@ class _AttachmentPreviewState extends State<_AttachmentPreview> {
     final attachment = widget.attachment;
     final name = attachment.name?.trim();
     return GestureDetector(
-      onLongPress: widget.onLongPress,
+      onLongPress: () => unawaited(_save()),
       behavior: HitTestBehavior.opaque,
       child: Semantics(
         button: true,
@@ -2068,13 +2244,18 @@ class _AttachmentPreviewState extends State<_AttachmentPreview> {
                         image.bytes,
                         fit: BoxFit.cover,
                         cacheWidth: 460,
-                        errorBuilder: (_, _, _) => const Center(
-                          child: Icon(
-                            Icons.broken_image_outlined,
-                            color: Mocha.muted,
-                            size: 32,
-                          ),
-                        ),
+                        errorBuilder: (_, _, _) {
+                          WidgetsBinding.instance.addPostFrameCallback((_) {
+                            if (mounted) _reportDecodeError();
+                          });
+                          return const Center(
+                            child: Icon(
+                              Icons.broken_image_outlined,
+                              color: Mocha.muted,
+                              size: 32,
+                            ),
+                          );
+                        },
                       ),
                     )
                   else
