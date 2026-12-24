@@ -14,13 +14,15 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as titleDriftClassifier from "@oh-my-pi/pi-coding-agent/session/title-drift-classifier";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { createTheme } from "@oh-my-pi/pi-tui/theme/theme";
 import { logger, setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
-const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const model = getBundledModel("openai", "gpt-4o")!;
 const sharedDir = TempDir.createSync("pi-agent-session-eager-todo-shared-");
 const authStorage = await AuthStorage.create(path.join(sharedDir.path(), "auth.db"));
-authStorage.keys.setRuntime("anthropic", "test-key");
+authStorage.keys.setRuntime("openai", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(sharedDir.path(), "models.yml"));
 const previousNoTitle = Bun.env.PI_NO_TITLE;
 afterAll(() => {
@@ -73,7 +75,7 @@ describe("AgentSession eager todo enforcement", () => {
 		sessionOverride: Partial<AgentSessionConfig> = {},
 		sessionModel = model,
 	): Promise<void> {
-		// The bundled model keeps real Anthropic tool-choice handling; the mock only scripts and records turns.
+		// The bundled model keeps real tool-choice metadata; the mock only scripts and records turns.
 		mock = createMockModel({ handler: { content: ["done"] } });
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
@@ -139,7 +141,7 @@ describe("AgentSession eager todo enforcement", () => {
 	});
 
 	it.each([
-		["always", { type: "tool" as const, name: "todo" }],
+		["always", { type: "function" as const, name: "todo" }],
 		["preferred", undefined],
 	])("todo.eager %s prepends a hidden reminder without repeating the prompt text", async (mode, toolChoice) => {
 		await createSession({ "todo.eager": mode });
@@ -161,7 +163,7 @@ describe("AgentSession eager todo enforcement", () => {
 	});
 
 	it("offers the todo reminder without requiring the first call on a model that cannot force tools", async () => {
-		await createSession({}, {}, getBundledModel("anthropic", "claude-opus-5-5")!);
+		await createSession({}, {}, getBundledModel("deepseek", "deepseek-v4-flash")!);
 		await session.prompt("list all work trees");
 
 		expect(observedCalls()).toEqual([
@@ -180,7 +182,7 @@ describe("AgentSession eager todo enforcement", () => {
 		await session.prompt("list all work trees");
 
 		const calls = observedCalls();
-		expect(calls.map(call => call.toolChoice)).toEqual([{ type: "tool", name: "todo" }, undefined]);
+		expect(calls.map(call => call.toolChoice)).toEqual([{ type: "function", name: "todo" }, undefined]);
 		expect(calls[1]?.roles.slice(-2)).toEqual(["assistant", "toolResult"]);
 		expect(session.getTodoPhases()).toMatchObject([{ tasks: [{ content: "List all git worktrees" }] }]);
 	});
@@ -244,13 +246,52 @@ describe("AgentSession eager todo enforcement", () => {
 		expect(userId.session_id).not.toBe(session.sessionId);
 	});
 
-	it("keeps a card title's icon and code when a replan refreshes it", async () => {
-		// Tern indexes parked panes by the card; the title model names none, so the refresh must carry it over.
-		await createSession({ "title.refreshOnReplan": true });
+	it("keeps the same-topic card while refreshing a replan title", async () => {
+		await createSession({ "title.refreshOnReplan": true, "title.icons": "emoji" });
 		await session.setSessionName("🧪 FLAKY: Fix flaky park tests", "auto");
-		mockTitles("Stabilize park test timing");
+		const titleModel = mockTitles("🧪 FLAKY: Stabilize park test timing");
 
 		await replan("🧪 FLAKY: Stabilize park test timing");
+		expect(titleModel).toHaveBeenCalledTimes(1);
+	});
+
+	it("updates the card with a replan title when the session changes topic", async () => {
+		await createSession({ "title.refreshOnReplan": true, "title.icons": "emoji" });
+		await session.setSessionName("🧪 FLAKY: Fix flaky park tests", "auto");
+		const titleModel = mockTitles("🔐 AUTH: Rotate service credentials");
+
+		await replan("🔐 AUTH: Rotate service credentials");
+
+		expect(titleModel).toHaveBeenCalledTimes(1);
+		expect(session.sessionManager.getSessionName()).toBe("🔐 AUTH: Rotate service credentials");
+	});
+
+	it("replaces a stale GPUI card with a Git Nerd card in one title pass", async () => {
+		const previousTheme = currentTheme();
+		setCurrentTheme(createTheme(previousTheme.json, { symbolPreset: "nerd" }));
+		try {
+			await createSession({ "title.refreshOnReplan": true, "title.icons": "nf+emoji" });
+			await session.setSessionName("\uE7A8 GPUI: Move GPUI to main and use Git short commit IDs", "auto");
+			const titleModel = mockTitles("nf-dev-git 🐙 GIT: Use short Git commit IDs");
+
+			await replan("\uE702 GIT: Use short Git commit IDs");
+
+			expect(titleModel).toHaveBeenCalledTimes(1);
+			expect(session.sessionManager.getSessionName()).toBe("\uE702 GIT: Use short Git commit IDs");
+		} finally {
+			setCurrentTheme(previousTheme);
+		}
+	});
+
+	it("keeps the current card when a replan returns only a plain title", async () => {
+		await createSession({ "title.refreshOnReplan": true, "title.icons": "emoji" });
+		await session.setSessionName("🧪 FLAKY: Fix flaky park tests", "auto");
+		const titleModel = mockTitles("Stabilize park test timing");
+
+		await replan("🧪 FLAKY: Stabilize park test timing");
+
+		expect(titleModel).toHaveBeenCalledTimes(1);
+		expect(session.sessionManager.getSessionName()).toBe("🧪 FLAKY: Stabilize park test timing");
 	});
 
 	it("refreshes and cards todo-init titles for a subagent focusable in an interactive host", async () => {
@@ -368,6 +409,19 @@ describe("AgentSession eager todo enforcement", () => {
 			const titleApplied = waitForSessionName("🧪 PARSER: Fix parser recovery");
 			await session.prompt("keep fixing parser recovery");
 			await titleApplied;
+		});
+
+		it("updates the card when a prompt-count refresh moves to another topic", async () => {
+			await autoTitled({ "title.refreshAfterPrompts": 1, "title.icons": "emoji" });
+			await session.setSessionName("🧪 PARSER: Fix parser recovery", "auto");
+			vi.spyOn(titleDriftClassifier, "classifyTitleDrift").mockResolvedValue(true);
+			const titleModel = mockTitles("🔐 AUTH: Rotate service credentials");
+
+			const titleApplied = waitForSessionName("🔐 AUTH: Rotate service credentials");
+			await session.prompt("change how service credentials are rotated");
+			await titleApplied;
+
+			expect(titleModel).toHaveBeenCalledTimes(1);
 		});
 
 		it("does not regenerate a title the user renames while the judge is deciding", async () => {

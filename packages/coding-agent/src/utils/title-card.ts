@@ -3,9 +3,9 @@
  * tests`), the form Tern heads parked panes with. The card is part of the title
  * string itself, so everything that shows a session title (terminal title, the
  * `/resume` picker, listings) shows it; {@link splitCardTitle} takes one apart
- * where a piece is needed. A regenerated title keeps the session's card
- * ({@link keepTitleCard}); a title named without one can get a card of its own
- * from a card reply ({@link parseCardReply}).
+ * where a piece is needed. A title refresh can regenerate its card together
+ * with the title; plain title paths keep the current card with
+ * {@link keepTitleCard}.
  */
 import type { TitleIcons } from "./title-settings";
 import { normalizeGeneratedTitle } from "../tiny/text";
@@ -44,6 +44,8 @@ const CODE = /^[A-Z0-9]+$/;
 const CODE_MAX = 8;
 /** The card form, `<icon> <CODE>: <title>`. */
 const CARD_LINE = /^(\S+) ([A-Z0-9]{1,8}): (\S.*)$/u;
+/** A refreshed title's plain-text card: `nf-md-flask 🧪 FLAKY: Fix flaky park tests`. */
+const NF_CARD_LINE = /^(nf-\S+) (\S+) ([A-Z0-9]{1,8}): (\S.*)$/u;
 /**
  * A code heading the title text instead of filling `code` (`WAIT Observe agent
  * waits`); two characters at least, so a leading `A` or `I` stays a word.
@@ -143,11 +145,16 @@ export function parseCardTitleReply(reply: string, icons: TitleIcons, sourceText
 	let text = tag[2].replace(/\s+/g, " ").trim();
 	let card = buildCard(attrs.code, attrs.emoji, attrs.nf);
 	if (!card && attrs.code === undefined) {
+		const nfLine = NF_CARD_LINE.exec(text);
+		const nfLineCard = nfLine ? buildCard(nfLine[3], nfLine[2], nfLine[1]) : undefined;
 		const line = CARD_LINE.exec(text);
 		const lineCard = line ? buildCard(line[2], line[1], attrs.nf) : undefined;
 		const lead = lineCard ? undefined : LEADING_CODE.exec(text);
 		const leadCard = lead ? buildCard(lead[1], attrs.emoji, attrs.nf) : undefined;
-		if (lineCard) {
+		if (nfLineCard) {
+			card = nfLineCard;
+			text = nfLine![4]!;
+		} else if (lineCard) {
 			card = lineCard;
 			text = line![3]!;
 		} else if (leadCard) {

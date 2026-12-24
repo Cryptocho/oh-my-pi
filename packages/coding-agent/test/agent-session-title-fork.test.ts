@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, it, vi } from "bun:test";
 import * as ai from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModelOptions, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -18,6 +19,9 @@ import {
 
 const harness = useSessionHarness();
 useTitlingEnabled();
+
+const model = getBundledModel("openai", "gpt-4o");
+if (!model) throw new Error("Expected gpt-4o model to exist");
 
 const FIRST_MESSAGE = "fix the flaky park tests";
 const CARD_REPLY = '<title nf="nf-md-flask" emoji="🧪" code="FLAKY">Fix flaky park tests</title>';
@@ -37,12 +41,14 @@ function createSession({
 	modelRegistry,
 }: SessionOptions = {}) {
 	const sideModel = createMockModel(side);
+	harness.authStorage.keys.setRuntime("openai", "test-key");
 	const { session, mock } = harness.create({
+		model,
 		mock: main,
 		modelRegistry,
 		// The default `nf+emoji` follows the global theme's symbol preset, which an
 		// earlier file in the suite can leave on nerd glyphs; the card under test is emoji.
-		settings: { modelRoles: { tiny: "anthropic/claude-sonnet-4-5" }, "title.icons": "emoji", ...settings },
+		settings: { modelRoles: { tiny: "openai/gpt-4o" }, "title.icons": "emoji", ...settings },
 		config: { sideStreamFn: sideModel.stream, autoTitle: true, ...config },
 	});
 	return { target: session, main: mock, side: sideModel };
@@ -247,7 +253,7 @@ describe("AgentSession auto-titling", () => {
 	it("isolates the title provider session without changing credentials and aborts it during disposal", async () => {
 		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
 		for (const account of ["account-a", "account-b"]) {
-			await store.saveOAuth("anthropic", {
+			await store.saveOAuth("openai", {
 				access: `${account}-token`,
 				refresh: `${account}-refresh`,
 				expires: Date.now() + 60_000,
@@ -259,8 +265,8 @@ describe("AgentSession auto-titling", () => {
 		await storage.credentials.reload();
 		storage.keys.clearConfig();
 		const providerSessionId = "provider-session";
-		const pinned = storage.oauth.accounts("anthropic").find(account => account.accountId === "account-b")!;
-		storage.sessions.pin("anthropic", providerSessionId, pinned.credentialId);
+		const pinned = storage.oauth.accounts("openai").find(account => account.accountId === "account-b")!;
+		storage.sessions.pin("openai", providerSessionId, pinned.credentialId);
 		let titleCredentialId: number | undefined;
 		const getApiKey = vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (requestModel, sessionId) => {
 			titleCredentialId = storage.oauth
@@ -282,7 +288,7 @@ describe("AgentSession auto-titling", () => {
 		const generation = target.generateTitle("Investigate shutdown");
 		await started.promise;
 		const [titleModel, titleSessionId] = getApiKey.mock.calls[0]!;
-		expect(titleModel.provider).toBe("anthropic");
+		expect(titleModel.provider).toBe("openai");
 		expect(titleSessionId).toBeTruthy();
 		expect(titleSessionId).not.toBe(providerSessionId);
 		expect(resolver.mock.calls[0]?.[1]).toBe(titleSessionId);

@@ -76,6 +76,12 @@ describe("parseCardTitleReply", () => {
 		expect(parseCardTitleReply("<title>Fix: the parser</title>", "emoji")).toBe("Fix: the parser");
 	});
 
+	it("reads a refreshed title with a fresh Nerd Fonts card", () => {
+		expect(parseCardTitleReply("<title>nf-md-flask 🧪 FLAKY: Fix flaky park tests</title>", "nf+emoji")).toBe(
+			"\u{f0093} FLAKY: Fix flaky park tests",
+		);
+	});
+
 	it("reads a code heading the text when the icons are attributes, but not a plain title's leading word", () => {
 		expect(parseCardTitleReply('<title emoji="⏳">WAIT Observe agent waits</title>', "emoji")).toBe(
 			"⏳ WAIT: Observe agent waits",

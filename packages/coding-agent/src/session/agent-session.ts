@@ -14745,8 +14745,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * The title `/rename` gives the session: `title` as typed, else a fresh
-	 * title-model title for the recent conversation that keeps the current
-	 * title's card. A result without a card is headed by one the title model
+	 * title-model title for the recent conversation, updating its card when its
+	 * subject changes. A result without a card is headed by one the title model
 	 * names for it, unless `title.icons` is `boring`; a failed card leaves it plain.
 	 *
 	 * A request that asks a model reserves a title revision first, which
@@ -14791,8 +14791,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return card ? formatCardTitle(card, title) : title;
 	}
 
-	/** A fresh title-model title for `context` that keeps the current title's card; null when generation fails. */
+	/** A fresh title-model title and, for card titles, a matching card; null when generation fails. */
 	async #retitle(context: string, signal?: AbortSignal): Promise<string | null> {
+		const icons = this.#cardIcons();
+		if (this.#cardsAutoTitles() && icons !== "boring") {
+			const titlePrompt = prompt.render(titleForkPrompt, {
+				card: true,
+				nerdFonts: icons === "nf+emoji",
+				currentTitle: escapeXmlText(this.sessionName ?? ""),
+				retitle: true,
+			});
+			const previous = this.sessionName;
+			const generated = await this.generateTitle(context, titlePrompt, signal);
+			if (!generated) return null;
+			const carded = parseCardTitleReply(`<title>${generated}</title>`, icons, context);
+			return carded && splitCardTitle(carded) ? carded : keepTitleCard(previous, carded ?? generated);
+		}
 		const title = await this.generateTitle(context, undefined, signal);
 		return title && keepTitleCard(this.sessionName, title);
 	}

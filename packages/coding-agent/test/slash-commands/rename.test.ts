@@ -29,15 +29,15 @@ function createRuntime(
 	sessionManager = SessionManager.inMemory(),
 ) {
 	authStorage = createInMemoryAuthStorage();
-	authStorage.keys.setRuntime("anthropic", "test-key");
+	authStorage.keys.setRuntime("openai", "test-key");
 	// Plain titles keep the rename lifecycle tests to one title request; the card tests opt in.
 	const settings = Settings.isolated({
 		"compaction.enabled": false,
 		"title.icons": "boring",
 		modelRoles: { tiny: `local/${DEFAULT_TINY_TITLE_LOCAL_MODEL_KEY}` },
 	});
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+	const model = getBundledModel("openai", "gpt-4o");
+	if (!model) throw new Error("Expected gpt-4o model to exist");
 	const agent = new Agent({
 		getApiKey: () => "test-key",
 		initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
@@ -178,15 +178,17 @@ for (const mode of ["TUI", "headless"] as const) {
 			expect(session.sessionName).toBe("Cache invalidation repair");
 		});
 
-		it("keeps the current title's card on a generated title without asking for a new one", async () => {
+		it("updates a generated card when no-argument rename changes the topic", async () => {
 			const { session, sessionManager, runtime, execute } = createRuntime(mode);
 			cfgTitleIcons.override(runtime.settings, "emoji");
 			await sessionManager.setSessionName("🧪 CACHE: Fix cache writes", "auto");
-			const generate = vi.spyOn(tinyTitleClient, "generate").mockResolvedValue("Cache invalidation repair");
+			const generate = vi
+				.spyOn(tinyTitleClient, "generate")
+				.mockResolvedValue("🔐 TOKEN: Rotate service credentials");
 
 			await execute("/rename");
 
-			expect(session.sessionName).toBe("🧪 CACHE: Cache invalidation repair");
+			expect(session.sessionName).toBe("🔐 TOKEN: Rotate service credentials");
 			expect(generate).toHaveBeenCalledTimes(1);
 		});
 
@@ -196,7 +198,9 @@ for (const mode of ["TUI", "headless"] as const) {
 			const generate = vi
 				.spyOn(tinyTitleClient, "generate")
 				.mockImplementation(async (_model, _message, options) =>
-					options && "systemPrompt" in options ? "🗄 CACHE" : "Cache invalidation repair",
+					options && "systemPrompt" in options
+						? "🗄️ CACHE: Cache invalidation repair"
+						: "Cache invalidation repair",
 				);
 
 			await execute("/rename");
@@ -206,7 +210,7 @@ for (const mode of ["TUI", "headless"] as const) {
 			expect(generate.mock.calls.at(-1)?.[1]).toBe("Cache ownership");
 			await execute("/rename 🐳 DOCKER: Docker builds");
 			expect(session.sessionName).toBe("🐳 DOCKER: Docker builds");
-			expect(generate).toHaveBeenCalledTimes(3);
+			expect(generate).toHaveBeenCalledTimes(2);
 		});
 
 		it("applies a typed title without its card when an interrupt cancels the card", async () => {
