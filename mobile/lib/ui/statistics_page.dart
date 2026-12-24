@@ -343,7 +343,6 @@ class _DashboardOverview extends StatelessWidget {
         const SizedBox(height: 12),
         ReportSection(
           title: 'Token 活动',
-          subtitle: '缓存读写与输入/输出在下方组成图中分别列出',
           child: ReportTrendChart(
             points: tokenPoints,
             color: Mocha.mauve,
@@ -356,7 +355,6 @@ class _DashboardOverview extends StatelessWidget {
         const SizedBox(height: 12),
         ReportSection(
           title: 'API 等价成本',
-          subtitle: '按公开 API 价格估算，不是账单；未定价调用不会计为免费。',
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -370,9 +368,7 @@ class _DashboardOverview extends StatelessWidget {
                 _CostMix(breakdown: totals.costBreakdown),
               ] else
                 Text(
-                  totals.requests == 0
-                      ? '此时间范围暂无活动。'
-                      : '此范围内没有可公开估价的成本；未定价调用不会被当作免费。',
+                  totals.requests == 0 ? '此时间范围暂无活动。' : '此范围内暂无已定价成本。',
                   style: const TextStyle(color: Mocha.muted, height: 1.4),
                 ),
               if (totals.unpricedRequests > 0) ...[
@@ -436,10 +432,10 @@ class _SummaryGrid extends StatelessWidget {
             ? '暂无数据'
             : '无定价',
         detail: totals.unpricedRequests > 0
-            ? '${reportCount(totals.unpricedRequests)} 次未定价，不代表免费'
+            ? '${reportCount(totals.unpricedRequests)} 次未定价'
             : !totals.costAvailable && totals.requests > 0
             ? '此范围内没有公开价格'
-            : '不是实际账单',
+            : null,
         icon: Icons.payments_outlined,
         color: Mocha.peach,
       ),

@@ -17,12 +17,16 @@ const _localNotificationChannel = MethodChannel(
 );
 
 class _FakeClient extends Fake implements RemoteClient {
-  _FakeClient({this.authenticationError});
+  _FakeClient({this.authenticationError, this.onGetInstances});
 
   final Object? authenticationError;
-  final StreamController<JsonMap> _frames = StreamController.broadcast();
+  final Future<JsonMap> Function()? onGetInstances;
+  final StreamController<JsonMap> _frames = StreamController.broadcast(
+    sync: true,
+  );
   String? authenticatedCredential;
   bool closed = false;
+  int getInstancesCalls = 0;
 
   @override
   bool get isOpen => !closed;
@@ -38,6 +42,15 @@ class _FakeClient extends Fake implements RemoteClient {
       credential: credential,
       response: const {'identityId': 'identity-a', 'deviceId': 'phone-a'},
     );
+  }
+
+  @override
+  Future<JsonMap> getInstances() async {
+    getInstancesCalls++;
+    if (onGetInstances case final handler?) return handler();
+    const instances = <JsonMap>[];
+    emit({'v': 1, 'type': 'instances', 'instances': instances});
+    return {'instances': instances};
   }
 
   @override
@@ -125,6 +138,7 @@ void main() {
         endpoint: 'wss://relay.example/v1',
         credential: 'device-secret',
         notificationsEnabled: true,
+        ownSessionsOnly: false,
         categories: const {'complete': true},
         requestPermission: true,
       );
@@ -159,6 +173,7 @@ void main() {
         endpoint: 'wss://relay.example/v1',
         credential: 'device-secret',
         notificationsEnabled: true,
+        ownSessionsOnly: false,
         categories: const {'complete': true},
       );
 
@@ -255,6 +270,291 @@ void main() {
       });
       await Future<void>.delayed(Duration.zero);
       expect(delivered, hasLength(1));
+      await task.onDestroy(DateTime.now(), false);
+    },
+  );
+
+  test(
+    'own-session filter defers cold-start notices and uses owner IDs',
+    () async {
+      running = true;
+      const instances = [
+        {
+          'instanceId': 'omp-own',
+          'computerId': 'computer-own',
+          'computerLabel': 'same desktop',
+          'ownerId': 'identity-a',
+          'ownerName': 'Same name',
+          'online': true,
+          'status': {},
+        },
+        {
+          'instanceId': 'omp-other',
+          'computerId': 'computer-other',
+          'computerLabel': 'same desktop',
+          'ownerId': 'identity-b',
+          'ownerName': 'Same name',
+          'online': true,
+          'status': {},
+        },
+      ];
+      late final _FakeClient client;
+      client = _FakeClient(
+        onGetInstances: () async {
+          client.emit({
+            'v': 1,
+            'type': 'notification',
+            'kind': 'complete',
+            'instanceId': 'omp-own',
+            'sessionId': 'own-before-snapshot',
+            'at': 1,
+          });
+          client.emit({
+            'v': 1,
+            'type': 'notification',
+            'kind': 'complete',
+            'instanceId': 'omp-other',
+            'sessionId': 'other-before-snapshot',
+            'at': 2,
+          });
+          client.emit({'v': 1, 'type': 'instances', 'instances': instances});
+          return {'instances': instances};
+        },
+      );
+      FlutterSecureStoragePlatform.instance = TestFlutterSecureStoragePlatform({
+        'remote.server': 'wss://relay.example/v1',
+        'remote.credential': 'protected-device-secret',
+        'remote.identity': 'identity-a',
+        'remote.device': 'phone-a',
+        'notifications.resident_enabled': 'true',
+        'notifications.enabled': 'true',
+        'notifications.own_sessions_only': 'true',
+      });
+      final delivered = <RemoteNotification>[];
+      final task = createRemoteNotificationTask(
+        connect: (_) async => client,
+        deliver: (event) async => delivered.add(event),
+      );
+
+      await task.onStart(DateTime.now(), TaskStarter.system);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(client.getInstancesCalls, 1);
+      expect(delivered.map((event) => event.sessionId), [
+        'own-before-snapshot',
+      ]);
+
+      client.emit({
+        'v': 1,
+        'type': 'notification',
+        'kind': 'complete',
+        'instanceId': 'omp-other',
+        'sessionId': 'other-after-snapshot',
+        'at': 3,
+      });
+      client.emit({
+        'v': 1,
+        'type': 'notification',
+        'kind': 'complete',
+        'instanceId': 'omp-own',
+        'sessionId': 'own-after-snapshot',
+        'at': 4,
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(delivered.map((event) => event.sessionId), [
+        'own-before-snapshot',
+        'own-after-snapshot',
+      ]);
+      client.emit({
+        'v': 1,
+        'type': 'notification',
+        'kind': 'complete',
+        'instanceId': 'unknown-instance',
+        'sessionId': 'unknown-owner',
+        'at': 5,
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 5100));
+      expect(delivered.map((event) => event.sessionId), [
+        'own-before-snapshot',
+        'own-after-snapshot',
+      ]);
+      await task.onDestroy(DateTime.now(), false);
+    },
+  );
+
+  test(
+    'enabling own-session filtering live loads resident ownership',
+    () async {
+      running = true;
+      const instances = [
+        {
+          'instanceId': 'omp-own',
+          'computerId': 'computer-a',
+          'computerLabel': 'desktop',
+          'ownerId': 'identity-a',
+          'ownerName': 'Same name',
+          'online': true,
+          'status': {},
+        },
+      ];
+      final client = _FakeClient(
+        onGetInstances: () async => {'instances': instances},
+      );
+      FlutterSecureStoragePlatform.instance = TestFlutterSecureStoragePlatform({
+        'remote.server': 'wss://relay.example/v1',
+        'remote.credential': 'protected-device-secret',
+        'remote.identity': 'identity-a',
+        'remote.device': 'phone-a',
+        'notifications.resident_enabled': 'true',
+        'notifications.enabled': 'true',
+      });
+      final delivered = <RemoteNotification>[];
+      final task = createRemoteNotificationTask(
+        connect: (_) async => client,
+        deliver: (event) async => delivered.add(event),
+      );
+
+      await task.onStart(DateTime.now(), TaskStarter.system);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(client.getInstancesCalls, 0);
+
+      task.onReceiveData({
+        'type': 'preferences',
+        'notificationsEnabled': true,
+        'ownSessionsOnly': true,
+        'categories': const {'complete': true},
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(client.getInstancesCalls, 1);
+      client.emit({
+        'v': 1,
+        'type': 'notification',
+        'kind': 'complete',
+        'instanceId': 'omp-own',
+        'sessionId': 'enabled-without-reconnect',
+        'at': 5,
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(delivered.map((event) => event.sessionId), [
+        'enabled-without-reconnect',
+      ]);
+      await task.onDestroy(DateTime.now(), false);
+    },
+  );
+
+  test(
+    'own-session filtering refreshes its ownership snapshot on reconnect',
+    () async {
+      running = true;
+      const ownInstances = [
+        {
+          'instanceId': 'omp-changing-owner',
+          'computerId': 'computer-a',
+          'computerLabel': 'desktop',
+          'ownerId': 'identity-a',
+          'ownerName': 'Same name',
+          'online': true,
+          'status': {},
+        },
+      ];
+      const otherInstances = [
+        {
+          'instanceId': 'omp-changing-owner',
+          'computerId': 'computer-a',
+          'computerLabel': 'desktop',
+          'ownerId': 'identity-b',
+          'ownerName': 'Same name',
+          'online': true,
+          'status': {},
+        },
+      ];
+      final first = _FakeClient(
+        onGetInstances: () async => {'instances': ownInstances},
+      );
+      final second = _FakeClient(
+        onGetInstances: () async => {'instances': otherInstances},
+      );
+      var connectCount = 0;
+      FlutterSecureStoragePlatform.instance = TestFlutterSecureStoragePlatform({
+        'remote.server': 'wss://relay.example/v1',
+        'remote.credential': 'protected-device-secret',
+        'remote.identity': 'identity-a',
+        'remote.device': 'phone-a',
+        'notifications.resident_enabled': 'true',
+        'notifications.enabled': 'true',
+        'notifications.own_sessions_only': 'true',
+      });
+      final delivered = <RemoteNotification>[];
+      final task = createRemoteNotificationTask(
+        connect: (_) async => ++connectCount == 1 ? first : second,
+        deliver: (event) async => delivered.add(event),
+      );
+
+      await task.onStart(DateTime.now(), TaskStarter.system);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(first.getInstancesCalls, 1);
+
+      task.onReceiveData({
+        'type': 'connect',
+        'endpoint': 'wss://relay.example/v1',
+        'credential': 'protected-device-secret',
+        'notificationsEnabled': true,
+        'ownSessionsOnly': true,
+        'categories': const {'complete': true},
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(second.getInstancesCalls, 1);
+      second.emit({
+        'v': 1,
+        'type': 'notification',
+        'kind': 'complete',
+        'instanceId': 'omp-changing-owner',
+        'sessionId': 'now-other',
+        'at': 10,
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(delivered, isEmpty);
+      await task.onDestroy(DateTime.now(), false);
+    },
+  );
+
+  test(
+    'live ownership lookup failure schedules retry without escaping',
+    () async {
+      running = true;
+      late final _FakeClient client;
+      client = _FakeClient(
+        onGetInstances: () async {
+          client.closed = true;
+          throw const RemoteProtocolException('disconnected', 'disconnected');
+        },
+      );
+      FlutterSecureStoragePlatform.instance = TestFlutterSecureStoragePlatform({
+        'remote.server': 'wss://relay.example/v1',
+        'remote.credential': 'protected-device-secret',
+        'remote.identity': 'identity-a',
+        'remote.device': 'phone-a',
+        'notifications.resident_enabled': 'true',
+        'notifications.enabled': 'true',
+      });
+      final task = createRemoteNotificationTask(connect: (_) async => client);
+
+      await task.onStart(DateTime.now(), TaskStarter.system);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      task.onReceiveData({
+        'type': 'preferences',
+        'notificationsEnabled': true,
+        'ownSessionsOnly': true,
+        'categories': const {'complete': true},
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(
+        foregroundCalls
+            .where((call) => call.method == 'updateService')
+            .any((call) => call.arguments.toString().contains('重试')),
+        isTrue,
+      );
       await task.onDestroy(DateTime.now(), false);
     },
   );

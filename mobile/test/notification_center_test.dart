@@ -162,4 +162,93 @@ void main() {
     ]);
     expect(opened.every((event) => event.instanceId == 'omp-a'), isTrue);
   });
+
+  test('own-session preference defaults off and persists', () async {
+    final center = NotificationCenter(
+      storage: const FlutterSecureStorage(),
+      onOpen: (_) {},
+    );
+    addTearDown(center.dispose);
+
+    await center.initialize();
+    expect(center.ownSessionsOnly, isFalse);
+    var observedImmediately = false;
+    center.addListener(() {
+      observedImmediately = center.ownSessionsOnly;
+    });
+    final preferenceWrite = center.setOwnSessionsOnly(true);
+    expect(center.ownSessionsOnly, isTrue);
+    expect(observedImmediately, isTrue);
+    await preferenceWrite;
+    expect(
+      await const FlutterSecureStorage().read(
+        key: 'notifications.own_sessions_only',
+      ),
+      'true',
+    );
+
+    final restored = NotificationCenter(
+      storage: const FlutterSecureStorage(),
+      onOpen: (_) {},
+    );
+    addTearDown(restored.dispose);
+    await restored.initialize();
+    expect(restored.ownSessionsOnly, isTrue);
+    expect(restored.enabled, isTrue);
+    expect(restored.categories.values, everyElement(isTrue));
+  });
+
+  test('ownership filter uses IDs and clears unresolved events on toggle', () {
+    String? ownerId;
+    final delivered = <RemoteNotification>[];
+    final filter = NotificationOwnershipFilter(
+      ownerIdFor: (_) => ownerId,
+      identityId: () => 'identity-a',
+      canDeliver: (_) => true,
+      deliver: delivered.add,
+    );
+    filter.setOnlyOwnedSessions(true);
+
+    filter.handle(_event);
+    ownerId = 'identity-a';
+    filter.ownershipChanged();
+    ownerId = 'identity-b';
+    filter.handle(
+      RemoteNotification(
+        kind: _event.kind,
+        instanceId: _event.instanceId,
+        sessionId: 'other-owner',
+        at: _event.at,
+      ),
+    );
+    expect(delivered.map((event) => event.sessionId), ['session-specific']);
+
+    ownerId = null;
+    filter.handle(
+      RemoteNotification(
+        kind: _event.kind,
+        instanceId: _event.instanceId,
+        sessionId: 'pending-on-toggle',
+        at: _event.at,
+      ),
+    );
+    filter.setOnlyOwnedSessions(false);
+    ownerId = 'identity-b';
+    filter.ownershipChanged();
+    expect(delivered.map((event) => event.sessionId), ['session-specific']);
+
+    filter.handle(
+      RemoteNotification(
+        kind: _event.kind,
+        instanceId: _event.instanceId,
+        sessionId: 'all-owners',
+        at: _event.at,
+      ),
+    );
+    expect(delivered.map((event) => event.sessionId), [
+      'session-specific',
+      'all-owners',
+    ]);
+    filter.clear();
+  });
 }

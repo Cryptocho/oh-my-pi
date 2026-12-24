@@ -112,7 +112,10 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 	const attachments = new Map<string, { mime: string; data: string }>();
 	const stableMessageIds = new WeakMap<AgentMessage, string>();
 	let liveAssistantMessage: AgentMessage | undefined;
-	const partialToolResults = new Map<string, Extract<AgentMessage, { role: "toolResult" }>>();
+	const liveToolResults = new Map<
+		string,
+		{ message: Extract<AgentMessage, { role: "toolResult" }>; partial: boolean }
+	>();
 	const runningToolCallIds = new Set<string>();
 	const pendingRemoteInputs = new Set<PendingRemoteInput>();
 	const actorStates = new Map<string, RemoteActorState>();
@@ -228,7 +231,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 	};
 	const clearTransientMessages = (): void => {
 		liveAssistantMessage = undefined;
-		partialToolResults.clear();
+		liveToolResults.clear();
 		runningToolCallIds.clear();
 	};
 	const observeStreamEvent = (event: AgentSessionEvent): void => {
@@ -255,27 +258,62 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 				liveAssistantMessage = undefined;
 			}
 			if (event.message.role === "toolResult") {
-				partialToolResults.set(event.message.toolCallId, event.message);
+				liveToolResults.set(event.message.toolCallId, { message: event.message, partial: false });
 				runningToolCallIds.delete(event.message.toolCallId);
 			}
 		} else if (event.type === "tool_execution_start") {
+			liveToolResults.delete(event.toolCallId);
 			runningToolCallIds.add(event.toolCallId);
-		} else if (event.type === "tool_execution_update" || event.type === "tool_execution_end") {
+		} else if (event.type === "tool_execution_update") {
+			const previous = liveToolResults.get(event.toolCallId);
+			const terminalMessage =
+				previous?.partial === false
+					? undefined
+					: session.messages.find(
+							(message): message is Extract<AgentMessage, { role: "toolResult" }> =>
+								message.role === "toolResult" && message.toolCallId === event.toolCallId,
+						);
+			// Background reporters may race a completed launch receipt. Never let
+			// their late progress turn the terminal tool call back into a spinner.
+			if (previous?.partial === false || terminalMessage) {
+				if (terminalMessage) liveToolResults.set(event.toolCallId, { message: terminalMessage, partial: false });
+				runningToolCallIds.delete(event.toolCallId);
+				return;
+			}
 			runningToolCallIds.add(event.toolCallId);
-			const result = (event.type === "tool_execution_update" ? event.partialResult : event.result) as
-				| { content?: unknown; isError?: unknown }
-				| undefined;
+			const result = event.partialResult as { content?: unknown; isError?: unknown } | undefined;
 			if (result && Array.isArray(result.content)) {
-				partialToolResults.set(event.toolCallId, {
-					role: "toolResult",
-					toolCallId: event.toolCallId,
-					toolName: event.toolName,
-					content: result.content as Extract<AgentMessage, { role: "toolResult" }>["content"],
-					isError: result.isError === true,
-					timestamp: Date.now(),
+				liveToolResults.set(event.toolCallId, {
+					message: {
+						role: "toolResult",
+						toolCallId: event.toolCallId,
+						toolName: event.toolName,
+						content: result.content as Extract<AgentMessage, { role: "toolResult" }>["content"],
+						isError: result.isError === true,
+						timestamp: Date.now(),
+					},
+					partial: true,
 				});
 			}
-			if (event.type === "tool_execution_end") runningToolCallIds.delete(event.toolCallId);
+		} else if (event.type === "tool_execution_end") {
+			const result = event.result as { content?: unknown; isError?: unknown } | undefined;
+			if (result && Array.isArray(result.content)) {
+				liveToolResults.set(event.toolCallId, {
+					message: {
+						role: "toolResult",
+						toolCallId: event.toolCallId,
+						toolName: event.toolName,
+						content: result.content as Extract<AgentMessage, { role: "toolResult" }>["content"],
+						isError: result.isError === true,
+						timestamp: Date.now(),
+					},
+					partial: false,
+				});
+			} else {
+				const previous = liveToolResults.get(event.toolCallId);
+				if (previous) liveToolResults.set(event.toolCallId, { ...previous, partial: false });
+			}
+			runningToolCallIds.delete(event.toolCallId);
 		} else if (event.type === "agent_end" || event.type === "agent_pause") {
 			clearTransientMessages();
 		}
@@ -484,13 +522,20 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 				customEntries.splice(matchingIndex, 1);
 			}
 		}
+		const projectedPartialToolCallIds = new Set<string>();
 		if (before === undefined) {
 			if (liveAssistantMessage && !messages.includes(liveAssistantMessage)) messages.push(liveAssistantMessage);
-			for (const [toolCallId, result] of partialToolResults) {
-				if (messages.some(message => message.role === "toolResult" && message.toolCallId === toolCallId)) {
-					partialToolResults.delete(toolCallId);
+			for (const [toolCallId, liveResult] of liveToolResults) {
+				const terminalMessage = messages.find(
+					message => message.role === "toolResult" && message.toolCallId === toolCallId,
+				);
+				if (terminalMessage?.role === "toolResult") {
+					if (liveResult.message !== terminalMessage || liveResult.partial) {
+						liveToolResults.set(toolCallId, { message: terminalMessage, partial: false });
+					}
 				} else {
-					messages.push(result);
+					messages.push(liveResult.message);
+					if (liveResult.partial) projectedPartialToolCallIds.add(toolCallId);
 				}
 			}
 		}
@@ -512,6 +557,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			rewindPointForEntry: (entryId, blockId) => getPointHandle(sessionId, entryId, blockId),
 			streaming: session.isStreaming,
 			runningToolCallIds,
+			partialToolCallIds: projectedPartialToolCallIds,
 			obfuscator: session.obfuscator,
 			taskResultMode: "receipt",
 			before,
@@ -540,7 +586,11 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		}));
 	};
 	const getTodos = (): RemoteTodo[] => {
-		return ui.getTodos().map(todo => ({ ...todo, text: redact(todo.text), status: redact(todo.status) }));
+		return ui.getTodos().map(todo => ({
+			...todo,
+			text: redact(todo.text),
+			...(todo.phase !== undefined ? { phase: redact(todo.phase) } : {}),
+		}));
 	};
 
 	const getStatus = () => {

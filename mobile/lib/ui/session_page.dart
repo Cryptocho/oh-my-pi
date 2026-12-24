@@ -19,6 +19,7 @@ import '../remote/session_controller.dart';
 import 'ask_card.dart';
 import 'remote_status.dart';
 import 'session_subagents.dart';
+import 'session_todos.dart';
 import 'session_transients.dart';
 import 'theme.dart';
 import 'tool_activity.dart';
@@ -57,7 +58,9 @@ class _SessionPageState extends State<SessionPage> {
   String? _transferProgress;
   int _cachedAttachmentBytes = 0;
   bool _sending = false;
+  bool _todosExpanded = false;
   bool _subagentsExpanded = false;
+  bool _keyboardOpen = false;
   late String _sessionId;
   String? _firstBlock;
   final _openTools = <String>{};
@@ -76,6 +79,17 @@ class _SessionPageState extends State<SessionPage> {
     )..addListener(_onSessionChanged);
     _scroll.addListener(_onScroll);
     unawaited(_session.start());
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final open = MediaQuery.viewInsetsOf(context).bottom > 0;
+    if (open && !_keyboardOpen) {
+      _todosExpanded = false;
+      _subagentsExpanded = false;
+    }
+    _keyboardOpen = open;
   }
 
   void _onScroll() {
@@ -124,6 +138,7 @@ class _SessionPageState extends State<SessionPage> {
     if (!mounted) return;
     if (_sessionId != _session.sessionId) {
       _sessionId = _session.sessionId;
+      _todosExpanded = false;
       _subagentsExpanded = false;
       _firstBlock = null;
       _openTools.clear();
@@ -137,6 +152,7 @@ class _SessionPageState extends State<SessionPage> {
       _operationStates.clear();
     }
     if (_session.activeAgents.isEmpty) _subagentsExpanded = false;
+    if (_session.todos.isEmpty) _todosExpanded = false;
     for (final operation in _session.operations) {
       final previous = _operationStates[operation.operationId];
       if (previous != null &&
@@ -1135,52 +1151,52 @@ class _SessionPageState extends State<SessionPage> {
                 onRevoke: _session.isOwner ? _revokeGrant : null,
               ),
             Expanded(
-              child: _session.loaded
-                  ? _buildBlocks(status)
-                  : _session.error != null
-                  ? _SessionNotice(
-                      icon: Icons.cloud_off_rounded,
-                      color: Mocha.red,
-                      text: _session.error!,
-                    )
-                  : const Center(child: CircularProgressIndicator()),
-            ),
-            if (action != null)
-              Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 4,
+              child: _withTaskStrips([
+                Expanded(
+                  child: _session.loaded
+                      ? _buildBlocks(status)
+                      : _session.error != null
+                      ? _SessionNotice(
+                          icon: Icons.cloud_off_rounded,
+                          color: Mocha.red,
+                          text: _session.error!,
+                        )
+                      : const Center(child: CircularProgressIndicator()),
                 ),
-                child: Semantics(
-                  liveRegion: true,
-                  child: Text(
-                    action,
-                    maxLines: 3,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Mocha.muted, fontSize: 12),
+                if (action != null)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 4,
+                    ),
+                    child: Semantics(
+                      liveRegion: true,
+                      child: Text(
+                        action,
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Mocha.muted,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
                   ),
-                ),
-              ),
-            if (_session.loaded)
-              RemoteStatusBand(
-                status: status,
-                onInterrupt: isWorking && canAct ? _interrupt : null,
-              ),
-            if (_session.loaded) SessionTransients(events: _session.transients),
-            SessionSubagents(
-              agents: _session.activeAgents,
-              expanded: _subagentsExpanded,
-              keyboardOpen: MediaQuery.viewInsetsOf(context).bottom > 0,
-              onToggle: () =>
-                  setState(() => _subagentsExpanded = !_subagentsExpanded),
-              onOpenAgent: (agent) => _openAgentHub(expandAgentId: agent.id),
+                if (_session.loaded)
+                  RemoteStatusBand(
+                    status: status,
+                    onInterrupt: isWorking && canAct ? _interrupt : null,
+                  ),
+                if (_session.loaded)
+                  SessionTransients(events: _session.transients),
+              ]),
             ),
             if (!canAct)
               _readOnlyBar()
             else
               _Composer(
                 controller: _composer,
-                keyboardOpen: MediaQuery.viewInsetsOf(context).bottom > 0,
+                keyboardOpen: _keyboardOpen,
                 images: _images,
                 busy: _sending,
                 onAddImage: _selectImage,
@@ -1191,6 +1207,42 @@ class _SessionPageState extends State<SessionPage> {
           ],
         ),
       ),
+    );
+  }
+
+  Widget _withTaskStrips(List<Widget> chat) {
+    final agents = _session.activeAgents;
+    final todos = _session.todos;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // Together the two lists take less than half the space above the
+        // composer, shrinking as the keyboard opens or a draft grows.
+        final maxBodyHeight = (constraints.maxHeight * .23).clamp(0.0, 152.0);
+        return Column(
+          children: [
+            ...chat,
+            SessionTodos(
+              todos: todos,
+              expanded: _todosExpanded,
+              maxBodyHeight: maxBodyHeight,
+              onToggle: () => setState(() {
+                _todosExpanded = !_todosExpanded;
+                if (_keyboardOpen) _subagentsExpanded = false;
+              }),
+            ),
+            SessionSubagents(
+              agents: agents,
+              expanded: _subagentsExpanded,
+              maxBodyHeight: maxBodyHeight,
+              onToggle: () => setState(() {
+                _subagentsExpanded = !_subagentsExpanded;
+                if (_keyboardOpen) _todosExpanded = false;
+              }),
+              onOpenAgent: (agent) => _openAgentHub(expandAgentId: agent.id),
+            ),
+          ],
+        );
+      },
     );
   }
 
@@ -2292,27 +2344,7 @@ class _AgentHubSheet extends StatelessWidget {
                         '暂无 TODO',
                         style: TextStyle(color: Mocha.muted),
                       )
-                    : Column(
-                        children: session.todos
-                            .map(
-                              (item) => ListTile(
-                                dense: true,
-                                contentPadding: EdgeInsets.zero,
-                                leading: Icon(
-                                  item.status == 'completed'
-                                      ? Icons.check_circle
-                                      : Icons.circle_outlined,
-                                  size: 19,
-                                  color: item.status == 'completed'
-                                      ? Mocha.green
-                                      : Mocha.muted,
-                                ),
-                                title: Text(item.text),
-                                subtitle: Text(item.status),
-                              ),
-                            )
-                            .toList(),
-                      ),
+                    : Column(children: todoRows(session.todos)),
               ),
               const SizedBox(height: 10),
               _HubSection(

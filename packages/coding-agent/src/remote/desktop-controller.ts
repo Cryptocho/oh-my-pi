@@ -522,7 +522,7 @@ function boundedProjection(projection: RemoteSessionProjection): RemoteSessionPr
 		todos: projection.todos.slice(0, 200).map(todo => ({
 			...todo,
 			text: truncateUtf8(todo.text, 1024),
-			status: todo.status.slice(0, 128),
+			...(todo.phase !== undefined ? { phase: truncateUtf8(todo.phase, 256) } : {}),
 		})),
 		ask: sourceAsk
 			? {

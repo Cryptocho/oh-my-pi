@@ -24,6 +24,7 @@ class _ForegroundService extends ForegroundNotificationService {
     required String endpoint,
     required String credential,
     required bool notificationsEnabled,
+    required bool ownSessionsOnly,
     required Map<String, bool> categories,
     bool requestPermission = false,
   }) async {
@@ -46,6 +47,7 @@ class _ForegroundService extends ForegroundNotificationService {
   @override
   void updateNotificationPreferences({
     required bool notificationsEnabled,
+    required bool ownSessionsOnly,
     required Map<String, bool> categories,
   }) {}
 }

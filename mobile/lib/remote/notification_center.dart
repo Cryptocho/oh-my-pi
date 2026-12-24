@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
@@ -13,6 +14,7 @@ class NotificationCenter extends ChangeNotifier {
   static const String channelName = 'OMP Remote 通知';
   static const String channelDescription = '任务完成、等待回答及控制权状态';
   static const String _enabledKey = 'notifications.enabled';
+  static const String _ownSessionsOnlyKey = 'notifications.own_sessions_only';
   static const List<String> kinds = [
     'complete',
     'ask',
@@ -25,11 +27,13 @@ class NotificationCenter extends ChangeNotifier {
   final FlutterLocalNotificationsPlugin _local =
       FlutterLocalNotificationsPlugin();
   bool enabled = true;
+  bool ownSessionsOnly = false;
   bool initialized = false;
   final Map<String, bool> categories = {for (final kind in kinds) kind: true};
 
   Future<void> initialize() async {
     enabled = await _storage.read(key: _enabledKey) != 'false';
+    ownSessionsOnly = await _storage.read(key: _ownSessionsOnlyKey) == 'true';
     for (final kind in kinds) {
       categories[kind] =
           await _storage.read(key: 'notifications.category.$kind') != 'false';
@@ -84,6 +88,12 @@ class NotificationCenter extends ChangeNotifier {
     enabled = value;
     await _storage.write(key: _enabledKey, value: value.toString());
     notifyListeners();
+  }
+
+  Future<void> setOwnSessionsOnly(bool value) async {
+    ownSessionsOnly = value;
+    notifyListeners();
+    await _storage.write(key: _ownSessionsOnlyKey, value: value.toString());
   }
 
   bool shouldShow(RemoteNotification event) => shouldShowRemoteNotification(
@@ -200,5 +210,81 @@ Future<void> dispatchRemoteNotification(
     categories: categories,
   )) {
     await deliver(event);
+  }
+}
+
+class NotificationOwnershipFilter {
+  NotificationOwnershipFilter({
+    required this.ownerIdFor,
+    required this.identityId,
+    required this.canDeliver,
+    required this.deliver,
+  });
+
+  static const _maxPending = 32;
+  static const _ownershipTimeout = Duration(seconds: 5);
+
+  final String? Function(String instanceId) ownerIdFor;
+  final String Function() identityId;
+  final bool Function(RemoteNotification event) canDeliver;
+  final void Function(RemoteNotification event) deliver;
+  final List<RemoteNotification> _pending = [];
+  Timer? _timer;
+  bool _onlyOwnedSessions = false;
+
+  bool get onlyOwnedSessions => _onlyOwnedSessions;
+
+  void setOnlyOwnedSessions(bool value) {
+    if (_onlyOwnedSessions == value) return;
+    _onlyOwnedSessions = value;
+    clear();
+  }
+
+  void handle(RemoteNotification event) {
+    if (!canDeliver(event)) return;
+    if (!_onlyOwnedSessions) {
+      deliver(event);
+      return;
+    }
+    final ownerId = ownerIdFor(event.instanceId);
+    if (ownerId != null && ownerId.isNotEmpty) {
+      if (_isOwnedByCurrentIdentity(ownerId)) deliver(event);
+      return;
+    }
+    if (_pending.length == _maxPending) _pending.removeAt(0);
+    _pending.add(event);
+    _timer ??= Timer(_ownershipTimeout, clear);
+  }
+
+  void ownershipChanged() {
+    if (!_onlyOwnedSessions || _pending.isEmpty) return;
+    final unresolved = <RemoteNotification>[];
+    for (final event in _pending) {
+      if (!canDeliver(event)) continue;
+      final ownerId = ownerIdFor(event.instanceId);
+      if (ownerId == null || ownerId.isEmpty) {
+        unresolved.add(event);
+      } else if (_isOwnedByCurrentIdentity(ownerId)) {
+        deliver(event);
+      }
+    }
+    _pending
+      ..clear()
+      ..addAll(unresolved);
+    if (_pending.isEmpty) {
+      _timer?.cancel();
+      _timer = null;
+    }
+  }
+
+  void clear() {
+    _timer?.cancel();
+    _timer = null;
+    _pending.clear();
+  }
+
+  bool _isOwnedByCurrentIdentity(String ownerId) {
+    final identity = identityId();
+    return identity.isNotEmpty && ownerId == identity;
   }
 }

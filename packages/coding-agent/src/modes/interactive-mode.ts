@@ -118,7 +118,7 @@ import {
 } from "../slash-commands/helpers/usage-accounts";
 import { remoteConfigPath, remoteCredentialVaultAvailable } from "../remote/store";
 import { createRemoteDesktopHost, remoteAgentSummary } from "../remote/session-host";
-import { projectRemoteMessages } from "../remote/session-projection";
+import { projectRemoteMessages, projectRemoteTodos } from "../remote/session-projection";
 import type {
 	RemoteActionAuthorization,
 	RemoteAgent,
@@ -899,6 +899,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#todoAutoClearGeneration = 0;
 	readonly #judgmentBatchProgressClearTimers = new Map<string, NodeJS.Timeout>();
 	todoPhases: TodoPhase[] = [];
+	readonly #remoteTodoListeners = new Set<() => void>();
 	/** Session owning {@link todoPhases}; HUD visibility persists here, since `viewSession` flips before `reloadTodos`. */
 	#todoPhasesOwner?: AgentViewSession;
 	#todoHudHidden = false;
@@ -4397,11 +4398,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		setActiveTodoDescriptions(descriptions);
 	}
 
+	#notifyRemoteTodoListeners(): void {
+		for (const listener of this.#remoteTodoListeners) listener();
+	}
+
 	async #loadTodoList(source: AgentViewSession = this.session): Promise<void> {
 		this.todoPhases = source.getTodoPhases();
 		this.#todoPhasesOwner = source;
 		this.#syncTodoHudState(source);
 		this.#renderTodoList();
+		if (source === this.session) this.#notifyRemoteTodoListeners();
 	}
 
 	async #getPlanFilePath(): Promise<string> {
@@ -7378,14 +7384,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					);
 					return createdSessionId;
 				},
-				getTodos: () =>
-					this.todoPhases.flatMap((phase, phaseIndex) =>
-						phase.tasks.map((task, taskIndex) => ({
-							id: `${phaseIndex}:${taskIndex}`,
-							text: `${phase.name}: ${task.content}`,
-							status: task.status,
-						})),
-					),
+				getTodos: () => projectRemoteTodos(this.session.getTodoPhases()),
 				onControlRequest: notice => this.#handleRemoteControlRequest(notice),
 				onControlStateChanged: (requests, grants) => {
 					this.#remoteControlRequests = [...requests];
@@ -7399,6 +7398,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				},
 				subscribe: listener => {
 					const unAsk = this.#extensionUiController.subscribeRemoteAsk(listener);
+					this.#remoteTodoListeners.add(listener);
 					const unAgents = AgentRegistry.global().onChange(() => {
 						this.#remoteAgentSnapshot = this.#remoteAgentSummaries();
 						listener();
@@ -7406,6 +7406,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					return () => {
 						unAsk();
 						unAgents();
+						this.#remoteTodoListeners.delete(listener);
 					};
 				},
 			});
@@ -8186,6 +8187,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#todoPhasesOwner = this.viewSession;
 		this.#syncTodoHudState(this.viewSession);
 		this.#renderTodoList();
+		if (this.#todoPhasesOwner === this.session) this.#notifyRemoteTodoListeners();
 	}
 
 	async reloadTodos(source: AgentViewSession = this.session): Promise<void> {

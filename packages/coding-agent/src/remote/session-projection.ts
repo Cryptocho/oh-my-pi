@@ -8,7 +8,8 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import { sanitizeDisplaySingleLine } from "../extensibility/inventory/display-text";
 import { shortenPath } from "../utils/render-utils";
 import * as path from "node:path";
-import type { RemoteBlock, RemoteRewindPoint } from "./protocol";
+import type { TodoPhase } from "../tools/details/todo";
+import type { RemoteBlock, RemoteRewindPoint, RemoteTodo } from "./protocol";
 
 const MAX_REMOTE_BLOCKS = 100;
 const MAX_REMOTE_IMAGE_BYTES = 32 * 1024 * 1024;
@@ -463,6 +464,8 @@ export function projectRemoteMessages(options: {
 	) => { pointId: string; navigable: boolean; reason?: string };
 	streaming?: boolean;
 	runningToolCallIds?: ReadonlySet<string>;
+	/** Calls whose available result is only an in-flight tool_execution_update. */
+	partialToolCallIds?: ReadonlySet<string>;
 	obfuscator?: SecretObfuscator;
 	taskResultMode?: "receipt";
 	before?: number;
@@ -545,7 +548,8 @@ export function projectRemoteMessages(options: {
 							projected: projectedResult,
 							preview: displayText(projectedResult, toolResults, options.obfuscator),
 						});
-						state = options.runningToolCallIds?.has(segment.call.id)
+						// A final result settles this call even if the runtime's active-ID set is stale.
+						state = options.partialToolCallIds?.has(segment.call.id)
 							? "running"
 							: result?.isError
 								? "error"
@@ -658,4 +662,16 @@ export function projectRemoteMessages(options: {
 		...(start > 0 ? { before: `${options.sessionId}:${start}` } : {}),
 		attachments: new Map([...attachments].filter(([attachmentId]) => visibleAttachmentIds.has(attachmentId))),
 	};
+}
+
+/** Project the desktop TODO HUD's phase/task model into Remote's flat wire list. */
+export function projectRemoteTodos(phases: readonly TodoPhase[]): RemoteTodo[] {
+	return phases.flatMap((phase, phaseIndex) =>
+		phase.tasks.map((task, taskIndex) => ({
+			id: `${phaseIndex}:${taskIndex}`,
+			text: task.content,
+			status: task.status,
+			phase: phase.name,
+		})),
+	);
 }

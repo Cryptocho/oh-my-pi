@@ -186,6 +186,14 @@ class RemoteAppState extends ChangeNotifier {
   int _identityNameRevision = 0;
   Future<void> _displayNameWrite = Future<void>.value();
   final Map<String, RemoteInstance> _instances = {};
+  late final NotificationOwnershipFilter _ownershipFilter =
+      NotificationOwnershipFilter(
+        ownerIdFor: (instanceId) =>
+            _instancesLoaded ? _instances[instanceId]?.ownerId : null,
+        identityId: () => identityId,
+        canDeliver: notifications.shouldShow,
+        deliver: (event) => unawaited(notifications.show(event)),
+      );
   final List<PairedDevice> _devices = [];
   int _deviceRequestGeneration = 0;
   bool devicesLoading = false;
@@ -237,6 +245,7 @@ class RemoteAppState extends ChangeNotifier {
     await _storage.delete(key: 'push.endpoint');
     await _storage.delete(key: 'notifications.push_enabled');
     await notifications.initialize();
+    _ownershipFilter.setOnlyOwnedSessions(notifications.ownSessionsOnly);
     foreground.initialize();
     await foreground.restoreRunningState();
     _linkSubscription = _appLinks.uriLinkStream.listen(_handleUri);
@@ -440,6 +449,7 @@ class RemoteAppState extends ChangeNotifier {
     _instancesLoaded = false;
     _frameSubscription = null;
     _instances.clear();
+    _ownershipFilter.clear();
     _devices.clear();
     devicesLoading = false;
     devicesError = const RemoteProtocolException(
@@ -541,6 +551,7 @@ class RemoteAppState extends ChangeNotifier {
     final oldClient = _client;
     _client = null;
     _instancesLoaded = false;
+    _ownershipFilter.clear();
     await _frameSubscription?.cancel();
     _frameSubscription = null;
     if (oldClient != null) await oldClient.close();
@@ -675,8 +686,10 @@ class RemoteAppState extends ChangeNotifier {
 
   Future<void> setNotificationsEnabled(bool value) async {
     await notifications.setEnabled(value);
+    _ownershipFilter.ownershipChanged();
     foreground.updateNotificationPreferences(
       notificationsEnabled: notifications.enabled,
+      ownSessionsOnly: notifications.ownSessionsOnly,
       categories: notifications.categories,
     );
     notifyListeners();
@@ -684,10 +697,24 @@ class RemoteAppState extends ChangeNotifier {
 
   Future<void> setNotificationCategory(String kind, bool value) async {
     await notifications.setCategory(kind, value);
+    _ownershipFilter.ownershipChanged();
     foreground.updateNotificationPreferences(
       notificationsEnabled: notifications.enabled,
+      ownSessionsOnly: notifications.ownSessionsOnly,
       categories: notifications.categories,
     );
+  }
+
+  Future<void> setOwnSessionNotificationsOnly(bool value) async {
+    _ownershipFilter.setOnlyOwnedSessions(value);
+    await notifications.setOwnSessionsOnly(value);
+    foreground.updateNotificationPreferences(
+      notificationsEnabled: notifications.enabled,
+      ownSessionsOnly: value,
+      categories: notifications.categories,
+    );
+    if (authenticated && value) unawaited(refreshInstances());
+    _ownershipFilter.ownershipChanged();
   }
 
   Future<void> setResidentNotificationsEnabled(bool value) async {
@@ -719,6 +746,7 @@ class RemoteAppState extends ChangeNotifier {
       endpoint: server,
       credential: credential!,
       notificationsEnabled: notifications.enabled,
+      ownSessionsOnly: notifications.ownSessionsOnly,
       categories: notifications.categories,
       requestPermission: requestPermission,
     );
@@ -771,6 +799,7 @@ class RemoteAppState extends ChangeNotifier {
           ..clear()
           ..addAll(online);
         _instancesLoaded = true;
+        _ownershipFilter.ownershipChanged();
       case 'instance':
         final instance = RemoteInstance.fromJson(asJsonMap(frame['instance']));
         if (instance.online && instance.instanceId.isNotEmpty) {
@@ -778,17 +807,19 @@ class RemoteAppState extends ChangeNotifier {
         } else {
           _instances.remove(instance.instanceId);
         }
+        _ownershipFilter.ownershipChanged();
       case 'instance_remove':
         final instanceId = frame['instanceId'];
-        if (instanceId is String) _instances.remove(instanceId);
+        if (instanceId is String) {
+          _instances.remove(instanceId);
+          _ownershipFilter.ownershipChanged();
+        }
       case 'notification':
         // The relay delivers each device event to only one of its WSS sockets.
         final notification = RemoteNotification.tryParse(jsonEncode(frame));
         if (notification != null) {
           _applyNotificationState(notification);
-          if (notifications.shouldShow(notification)) {
-            unawaited(notifications.show(notification));
-          }
+          _showNotification(notification);
         }
       case 'device_revoked':
         if (frame['deviceId'] == deviceId) {
@@ -815,6 +846,10 @@ class RemoteAppState extends ChangeNotifier {
   void _handleUri(Uri uri) {
     final notification = notificationFromDeepLink(uri);
     if (notification != null) openNotification(notification);
+  }
+
+  void _showNotification(RemoteNotification event) {
+    _ownershipFilter.handle(event);
   }
 
   RemoteClient _requireClient() {
@@ -858,6 +893,7 @@ class RemoteAppState extends ChangeNotifier {
     }
     if (oldClient != null) await oldClient.close();
     _instances.clear();
+    _ownershipFilter.clear();
     _devices.clear();
     _deviceRequestGeneration++;
     devicesLoading = false;

@@ -243,6 +243,7 @@ Future<ChatClient> openChat(
   final app = ChatApp();
   addTearDown(app.dispose);
   final appWidget = MaterialApp(
+    debugShowCheckedModeBanner: false,
     theme: buildRemoteTheme(),
     locale: const Locale('zh', 'CN'),
     supportedLocales: const [Locale('zh', 'CN')],
@@ -288,12 +289,7 @@ JsonMap agent(
   String title = 'experimenter',
   String status = 'running',
   String? result,
-}) => {
-  'id': id,
-  'title': title,
-  'status': status,
-  'result': ?result,
-};
+}) => {'id': id, 'title': title, 'status': status, 'result': ?result};
 
 void main() {
   testWidgets('Agent Hub renders selectable markdown in the root overlay', (
@@ -388,6 +384,169 @@ const answer = 42;
 
     expect(find.text('Agent Hub'), findsOneWidget);
     expect(find.text('当前正在生成的合成结果。'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a finished todo tool stops spinning while wait stays live', (
+    tester,
+  ) async {
+    JsonMap tool(int id, String title, String state) => {
+      ...message(id, '', kind: 'tool'),
+      'title': title,
+      'state': state,
+      'summary': title == 'todo' ? '更新进度' : '等待子任务',
+    };
+    final client = await openChat(
+      tester,
+      [tool(1, 'todo', 'running'), tool(2, 'wait', 'running')],
+      snapshot: {
+        'status': {...instance.status.toJson(), 'state': 'working'},
+      },
+    );
+    expect(find.byType(CircularProgressIndicator), findsNWidgets(2));
+    client.deliver({
+      'type': 'delta',
+      'seq': 2,
+      'blocks': [tool(1, 'todo', 'done')],
+    });
+    await tester.pump();
+    expect(find.bySemanticsLabel('todo，已完成，更新进度'), findsOneWidget);
+    expect(find.bySemanticsLabel('wait，运行中，等待子任务'), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(find.text('TODO'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('session TODO shows live phases, resets on clear and switch', (
+    tester,
+  ) async {
+    JsonMap item(int id, String phase, String status) => {
+      'id': '$id',
+      'phase': phase,
+      'text': '事项 $id',
+      'status': status,
+    };
+    final tasks = [
+      item(1, '清理', 'completed'),
+      item(2, '清理', 'abandoned'),
+      item(3, '验证', 'pending'),
+      item(4, '验证', 'in_progress'),
+    ];
+    final client = await openChat(
+      tester,
+      [message(1, '开始检查')],
+      agents: [agent('active')],
+      snapshot: {'todos': tasks},
+    );
+    final title = find.text('TODO');
+    expect(
+      tester.getTopLeft(title).dy,
+      lessThan(tester.getTopLeft(find.text('1 个子 Agent 正在运行')).dy),
+    );
+    expect(find.text('2/4'), findsOneWidget);
+    expect(find.text('事项 4'), findsOneWidget);
+    expect(find.text('事项 3'), findsNothing);
+    await tester.tap(title);
+    await tester.pump();
+    for (final label in ['清理', '2/2', '验证', '0/2', '事项 1', '事项 3']) {
+      expect(find.text(label), findsOneWidget);
+    }
+    for (final label in ['已完成', '已放弃', '待办', '进行中']) {
+      expect(find.bySemanticsLabel(RegExp(label)), findsOneWidget);
+    }
+    client.deliver({
+      'type': 'delta',
+      'seq': 2,
+      'todos': [...tasks.take(3), item(4, '验证', 'completed')],
+    });
+    await tester.pump();
+    expect(find.text('3/4'), findsOneWidget);
+    expect(find.text('1/2'), findsOneWidget);
+    await tester.tap(title);
+    await tester.pump();
+    expect(find.text('事项 3'), findsOneWidget);
+    expect(find.text('事项 4'), findsNothing);
+    await tester.tap(title);
+    await tester.pump();
+    client.deliver({'type': 'delta', 'seq': 3, 'todos': []});
+    await tester.pump();
+    expect(title, findsNothing);
+    client.deliver({'type': 'delta', 'seq': 4, 'todos': tasks});
+    await tester.pump();
+    expect(find.text('清理'), findsNothing);
+    await tester.tap(title);
+    await tester.pump();
+    client.deliver({
+      'type': 'snapshot',
+      'sessionId': 'next',
+      'seq': 1,
+      'status': {...instance.status.toJson(), 'sessionId': 'next'},
+      'rights': {'mode': 'owner'},
+      'todos': [
+        {'id': '1', 'text': '旧版: 保留原文', 'status': 'pending'},
+        {'id': '2', 'text': '下一项', 'status': 'pending'},
+      ],
+    });
+    client.deliver({'type': 'delta', 'seq': 2, 'todos': tasks});
+    await tester.pump();
+    expect(find.text('清理'), findsNothing);
+    expect(find.text('旧版: 保留原文'), findsOneWidget);
+    expect(find.text('下一项'), findsNothing);
+    await tester.tap(title);
+    await tester.pump();
+    expect(find.text('下一项'), findsOneWidget);
+  });
+
+  testWidgets('long TODO scrolls independently and leaves room for typing', (
+    tester,
+  ) async {
+    final label = '在窄屏验证输入法与中文换行' * 6;
+    await openChat(
+      tester,
+      [message(1, '最新消息')],
+      size: const Size(320, 640),
+      agents: [for (var i = 0; i < 5; i++) agent('$i', title: '子任务 $i')],
+      snapshot: {
+        'status': {...instance.status.toJson(), 'model': '示例模型'},
+        'todos': [
+          for (var i = 0; i < 40; i++)
+            {
+              'id': '$i',
+              'phase': label,
+              'text': '$i $label',
+              'status': 'pending',
+            },
+        ],
+      },
+    );
+    final title = find.text('TODO');
+    final agents = find.text('5 个子 Agent 正在运行');
+    await tester.tap(title);
+    await tester.pump();
+    await tester.drag(find.text('0 $label'), const Offset(0, -1000));
+    await tester.pumpAndSettle();
+    expect(find.text('39 $label').hitTestable(), findsOneWidget);
+    await tester.tap(agents);
+    await tester.pumpAndSettle();
+    expect(find.text('子任务 0').hitTestable(), findsOneWidget);
+    expect(find.text('最新消息').hitTestable(), findsOneWidget);
+    final composer = find.byKey(const ValueKey('session-composer'));
+    await tester.enterText(composer, '输入草稿\n第二行\n第三行');
+    tester.view.viewInsets = const FakeViewPadding(bottom: 280);
+    await tester.pumpAndSettle();
+    expect(find.text('0 $label'), findsOneWidget);
+    expect(find.text('子任务 0'), findsNothing);
+    expect(find.text('最新消息').hitTestable(), findsOneWidget);
+    await tester.enterText(composer, '保留草稿');
+    await tester.tap(title);
+    await tester.pumpAndSettle();
+    expect(find.text(label).hitTestable(), findsOneWidget);
+    await tester.tap(agents);
+    await tester.pumpAndSettle();
+    expect(find.text(label), findsNothing);
+    expect(find.text('子任务 0').hitTestable(), findsOneWidget);
+    expect(find.text('保留草稿'), findsOneWidget);
+    expect(tester.getBottomLeft(composer).dy, lessThanOrEqualTo(360));
     expect(tester.takeException(), isNull);
   });
 
@@ -543,7 +702,11 @@ const answer = 42;
           'summary': longSummary,
         },
         {
-          ...message(4, '→ read(C:/隐藏目录/x.ts:2-6) ⇒ ok · 5 lines', kind: 'tool'),
+          ...message(
+            4,
+            '→ read(C:/隐藏目录/x.ts:2-6) ⇒ ok · 5 lines',
+            kind: 'tool',
+          ),
           'title': 'read',
         },
       ], size: const Size(320, 640));

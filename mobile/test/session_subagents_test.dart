@@ -22,7 +22,7 @@ void main() {
           body: SessionSubagents(
             agents: [],
             expanded: false,
-            keyboardOpen: false,
+            maxBodyHeight: 152,
             onToggle: _noop,
             onOpenAgent: _ignoreAgent,
           ),
@@ -50,7 +50,7 @@ void main() {
               child: SessionSubagents(
                 agents: const [running],
                 expanded: expanded,
-                keyboardOpen: false,
+                maxBodyHeight: 152,
                 onToggle: () => setState(() => expanded = !expanded),
                 onOpenAgent: (agent) => opened = agent,
               ),
@@ -103,7 +103,7 @@ void main() {
                 ),
               ],
               expanded: true,
-              keyboardOpen: true,
+              maxBodyHeight: 96,
               onToggle: _noop,
               onOpenAgent: _ignoreAgent,
             ),

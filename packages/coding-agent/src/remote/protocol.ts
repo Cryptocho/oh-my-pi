@@ -1,4 +1,5 @@
 import type { RemoteReportReply, RemoteReportRequest } from "./report-provider";
+import type { TodoStatus } from "../tools/details/todo";
 
 /** OMP Remote v1 payloads used by the desktop session controller. */
 export interface RemoteActor {
@@ -87,7 +88,8 @@ export interface RemoteAgent {
 export interface RemoteTodo {
 	id: string;
 	text: string;
-	status: string;
+	status: TodoStatus;
+	phase?: string;
 }
 
 export interface RemoteGoal {

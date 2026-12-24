@@ -16,7 +16,7 @@ import type {
 } from "../src/remote/protocol";
 import type { RemoteReportReply } from "../src/remote/report-provider";
 import type { AgentSession, AgentSessionEvent } from "../src/session/agent-session";
-import { projectRemoteMessages } from "../src/remote/session-projection";
+import { projectRemoteMessages, projectRemoteTodos } from "../src/remote/session-projection";
 
 const owner: RemoteActor = {
 	connectionId: "owner-phone-connection",
@@ -100,6 +100,107 @@ function response(
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 
 describe("remote desktop controller", () => {
+	test("sends terminal tool and TODO states to a subscribed phone in deltas", async () => {
+		const longPhase = `Review ${"x".repeat(300)}`;
+		let projection: RemoteSessionProjection = {
+			blocks: [{ blockId: "todo-call", kind: "tool", title: "todo", text: "todo", state: "running" }],
+			agents: [],
+			todos: [{ id: "0:0", text: "Inspect project", phase: longPhase, status: "pending" }],
+		};
+		const listeners = new Set<() => void>();
+		const frames: RemoteDesktopFrame[] = [];
+		const host: RemoteDesktopHost = {
+			getSessionId: () => "session-1",
+			getStatus: () => status("session-1"),
+			getSnapshot: () => projection,
+			subscribe: listener => {
+				listeners.add(listener);
+				return () => listeners.delete(listener);
+			},
+			applyAction: async () => {},
+			createSession: async () => undefined,
+		};
+		const controller = new RemoteDesktopController({
+			host,
+			identityId: owner.identityId,
+			deviceId: "owner-desktop",
+			instanceId: "instance-terminal-todo",
+			send: frame => frames.push(frame),
+		});
+		controller.start();
+		request(controller, owner, { type: "subscribe", id: "todo-sub", sessionId: "session-1" });
+		const snapshot = response(frames, owner.connectionId, "snapshot");
+		const snapshotPhase = snapshot?.type === "snapshot" ? snapshot.todos[0]?.phase : undefined;
+		expect(snapshotPhase).toContain("[output truncated]");
+		expect(snapshotPhase?.length).toBeLessThan(longPhase.length);
+
+		projection = {
+			...projection,
+			blocks: [{ blockId: "todo-call", kind: "tool", title: "todo", text: "todo", state: "done" }],
+			todos: [{ id: "0:0", text: "Inspect project", phase: "Review", status: "completed" }],
+		};
+		for (const listener of listeners) listener();
+		await new Promise(resolve => setTimeout(resolve, 60));
+
+		expect(response(frames, owner.connectionId, "delta")).toMatchObject({
+			blocks: [{ blockId: "todo-call", state: "done" }],
+			todos: [{ id: "0:0", phase: "Review", status: "completed" }],
+		});
+		controller.dispose();
+	});
+
+	test("removes an evicted running tool block from phone deltas", async () => {
+		const oldTask = {
+			blockId: "old-task",
+			kind: "tool" as const,
+			title: "task",
+			text: "1 line",
+			state: "running" as const,
+		};
+		const retainedBlocks = Array.from({ length: 99 }, (_, index) => ({
+			blockId: `block-${index}`,
+			kind: "assistant" as const,
+			text: `message ${index}`,
+		}));
+		let projection: RemoteSessionProjection = {
+			blocks: [oldTask, ...retainedBlocks],
+			agents: [],
+			todos: [],
+		};
+		const listeners = new Set<() => void>();
+		const frames: RemoteDesktopFrame[] = [];
+		const host: RemoteDesktopHost = {
+			getSessionId: () => "session-1",
+			getStatus: () => status("session-1"),
+			getSnapshot: () => projection,
+			subscribe: listener => {
+				listeners.add(listener);
+				return () => listeners.delete(listener);
+			},
+			applyAction: async () => {},
+			createSession: async () => undefined,
+		};
+		const controller = new RemoteDesktopController({
+			host,
+			identityId: owner.identityId,
+			deviceId: "owner-desktop",
+			instanceId: "instance-tool-eviction",
+			send: frame => frames.push(frame),
+		});
+		controller.start();
+		request(controller, owner, { type: "subscribe", id: "eviction-sub", sessionId: "session-1" });
+
+		projection = {
+			...projection,
+			blocks: [...retainedBlocks, { blockId: "new-message", kind: "assistant", text: "next" }],
+		};
+		for (const listener of listeners) listener();
+		await new Promise(resolve => setTimeout(resolve, 60));
+
+		expect(response(frames, owner.connectionId, "delta")).toMatchObject({ remove: ["old-task"] });
+		controller.dispose();
+	});
+
 	test("keeps a new-session subscription when session change notification arrives late", async () => {
 		let sessionId = "session-1";
 		let operation:
@@ -1173,17 +1274,60 @@ describe("remote session action adapter", () => {
 				return true;
 			},
 			getAgents: () => [],
-			getTodos: () => [{ id: "todo", text: `Todo ${secret}`, status: "pending" }],
+			getTodos: () => [
+				{ id: "todo", text: `Todo ${secret}`, phase: `Phase ${secret}`, status: "completed" as const },
+			],
 		};
 		const host = createRemoteDesktopHost(session, ui);
 		const serialized = JSON.stringify({ status: host.getStatus(), snapshot: host.getSnapshot() });
 		expect(serialized).not.toContain(secret);
+		expect(host.getSnapshot().todos).toMatchObject([{ status: "completed" }]);
 		expect(host.getStatus().state).toBe("waiting");
 		expect(host.getSnapshot().ask?.unsupported).toBe(true);
 		await expect(
 			host.applyAction({ kind: "ask", askId: "ask-1", answers: { choice: secret } }, guest),
 		).rejects.toThrow("The Ask form is no longer available or its answers are invalid.");
 		expect(answerCalls).toBe(0);
+	});
+
+	test("projects live TODO phase and status changes through the host subscription", () => {
+		let todos: RemoteSessionProjection["todos"] = [
+			{ id: "0:0", text: "Inspect the diff", phase: "Review", status: "pending" },
+		];
+		const uiListeners = new Set<() => void>();
+		const session = {
+			sessionManager: {
+				getSessionId: () => "session-1",
+				getBranch: () => [],
+				getEntry: () => undefined,
+			},
+			messages: [],
+			isStreaming: false,
+			isRunActive: false,
+			obfuscator: undefined,
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getGoalModeState: () => undefined,
+			subscribe: () => () => {},
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => todos,
+			subscribe: listener => {
+				uiListeners.add(listener);
+				return () => uiListeners.delete(listener);
+			},
+		});
+		const snapshots: RemoteSessionProjection["todos"][] = [];
+		const unsubscribe = host.subscribe(() => snapshots.push(host.getSnapshot().todos));
+
+		todos = [{ id: "0:0", text: "Inspect the diff", phase: "Review", status: "completed" }];
+		for (const listener of uiListeners) listener();
+
+		expect(snapshots.at(-1)).toEqual(todos);
+		unsubscribe();
 	});
 });
 
@@ -1706,6 +1850,23 @@ describe("remote live session projection", () => {
 		});
 		expect(readBlock()).toMatchObject({ title: "browser", state: "running" });
 		expect(readBlock()?.text).toContain("browser is waiting on a page");
+		emit({
+			type: "tool_execution_end",
+			toolCallId: "browser-1",
+			toolName: "browser",
+			result: { content: [{ type: "text", text: "Browser finished." }], isError: false },
+		});
+		expect(readBlock()).toMatchObject({ title: "browser", state: "done" });
+		expect(readBlock()?.text).toContain("Browser finished.");
+		emit({
+			type: "tool_execution_update",
+			toolCallId: "browser-1",
+			toolName: "browser",
+			args: {},
+			partialResult: { content: [{ type: "text", text: "late browser progress" }], isError: false },
+		});
+		expect(readBlock()).toMatchObject({ title: "browser", state: "done" });
+		expect(readBlock()?.text).toContain("Browser finished.");
 		const ircCreatedAt = Date.now();
 		emit({
 			type: "irc_message",
@@ -1739,6 +1900,145 @@ describe("remote live session projection", () => {
 });
 
 describe("remote visible transcript projection", () => {
+	test("projects live TUI TODO phases, labels, text, and task statuses", () => {
+		expect(
+			projectRemoteTodos([
+				{
+					name: "Review",
+					tasks: [
+						{ content: "Inspect the diff", status: "in_progress" },
+						{ content: "Run tests", status: "pending" },
+					],
+				},
+				{
+					name: "Finish",
+					tasks: [
+						{ content: "Report result", status: "completed" },
+						{ content: "Drop obsolete branch", status: "abandoned" },
+					],
+				},
+			]),
+		).toEqual([
+			{ id: "0:0", text: "Inspect the diff", status: "in_progress", phase: "Review" },
+			{ id: "0:1", text: "Run tests", status: "pending", phase: "Review" },
+			{ id: "1:0", text: "Report result", status: "completed", phase: "Finish" },
+			{ id: "1:1", text: "Drop obsolete branch", status: "abandoned", phase: "Finish" },
+		]);
+	});
+
+	test("keeps completed tool calls terminal while a later call in the same turn is pending", () => {
+		const assistant = {
+			role: "assistant",
+			content: [
+				{ type: "toolCall", id: "todo-1", name: "todo", arguments: { op: "done", task: "Review" } },
+				{ type: "toolCall", id: "wait-1", name: "wait", arguments: {} },
+			],
+			timestamp: 1,
+			stopReason: "toolUse",
+		} as unknown as AgentMessage;
+		const todoResult = {
+			role: "toolResult",
+			toolCallId: "todo-1",
+			toolName: "todo",
+			content: [{ type: "text", text: "Todo completed." }],
+			isError: false,
+			timestamp: 2,
+		} as unknown as AgentMessage;
+		const projection = projectRemoteMessages({
+			sessionId: "s1",
+			messages: [assistant, todoResult],
+			streaming: true,
+			runningToolCallIds: new Set(["todo-1", "wait-1"]),
+		});
+
+		expect(projection.blocks.filter(block => block.kind === "tool").map(block => [block.title, block.state])).toEqual(
+			[
+				["todo", "done"],
+				["wait", "running"],
+			],
+		);
+		const historyPage = projectRemoteMessages({
+			sessionId: "s1",
+			messages: [assistant, todoResult],
+			streaming: true,
+			runningToolCallIds: new Set(["todo-1", "wait-1"]),
+			before: 1,
+		});
+		expect(historyPage.blocks.map(block => [block.title, block.state])).toEqual([["todo", "done"]]);
+		const partialProjection = projectRemoteMessages({
+			sessionId: "s1",
+			messages: [assistant, todoResult],
+			streaming: true,
+			runningToolCallIds: new Set(["todo-1", "wait-1"]),
+			partialToolCallIds: new Set(["todo-1"]),
+		});
+		expect(
+			partialProjection.blocks.filter(block => block.kind === "tool").map(block => [block.title, block.state]),
+		).toEqual([
+			["todo", "running"],
+			["wait", "running"],
+		]);
+	});
+
+	test("settles background task/bash receipts and earlier waits without settling the live wait", () => {
+		const assistant = {
+			role: "assistant",
+			content: [
+				{ type: "toolCall", id: "task-launch", name: "task", arguments: { task: "background work" } },
+				{ type: "toolCall", id: "bash-launch", name: "bash", arguments: { command: "npm test &" } },
+				{ type: "toolCall", id: "wait-finished", name: "wait", arguments: { i: "check previous jobs" } },
+				{ type: "toolCall", id: "wait-live", name: "wait", arguments: { i: "check again" } },
+			],
+			timestamp: 1,
+			stopReason: "toolUse",
+		} as unknown as AgentMessage;
+		const taskReceipt = {
+			role: "toolResult",
+			toolCallId: "task-launch",
+			toolName: "task",
+			content: [{ type: "text", text: "Background task launched." }],
+			details: { results: [{ id: "task-job", agent: "Scout", status: "running" }] },
+			isError: false,
+			timestamp: 2,
+		} as unknown as AgentMessage;
+		const bashReceipt = {
+			role: "toolResult",
+			toolCallId: "bash-launch",
+			toolName: "bash",
+			content: [{ type: "text", text: "Started background job bash-job." }],
+			details: { jobId: "bash-job", state: "running" },
+			isError: false,
+			timestamp: 3,
+		} as unknown as AgentMessage;
+		const completedWait = {
+			role: "toolResult",
+			toolCallId: "wait-finished",
+			toolName: "wait",
+			content: [{ type: "text", text: "16 lines of output." }],
+			details: { op: "wait", jobs: [{ id: "bash-job", status: "completed" }] },
+			isError: false,
+			timestamp: 4,
+		} as unknown as AgentMessage;
+		const projection = projectRemoteMessages({
+			sessionId: "s1",
+			messages: [assistant, taskReceipt, bashReceipt, completedWait],
+			taskResultMode: "receipt",
+			streaming: true,
+			runningToolCallIds: new Set(["task-launch", "bash-launch", "wait-finished", "wait-live"]),
+		});
+
+		expect(projection.blocks.filter(block => block.kind === "tool").map(block => [block.title, block.state])).toEqual(
+			[
+				["task", "done"],
+				["bash", "done"],
+				["wait", "done"],
+				["wait", "running"],
+			],
+		);
+		expect(projection.blocks[1]?.text).toContain("Started background job");
+		expect(projection.blocks[2]?.text).toContain("16 lines of output.");
+	});
+
 	test("keeps persisted IRC messages out of durable blocks and rewind targets", () => {
 		const messages = [
 			{

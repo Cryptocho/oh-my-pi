@@ -232,9 +232,16 @@ class _SettingsPageState extends State<SettingsPage> {
                           Icons.notifications_active_outlined,
                         ),
                         title: const Text('显示通知'),
-                        subtitle: const Text('仅显示事件类型，不显示会话正文'),
                         value: app.notifications.enabled,
                         onChanged: _working ? null : _setLocalNotifications,
+                      ),
+                      SwitchListTile(
+                        secondary: const Icon(Icons.person_outline_rounded),
+                        title: const Text('只接收我的会话'),
+                        value: app.notifications.ownSessionsOnly,
+                        onChanged: _working
+                            ? null
+                            : app.setOwnSessionNotificationsOnly,
                       ),
                       ExpansionTile(
                         title: const Text('通知类型'),

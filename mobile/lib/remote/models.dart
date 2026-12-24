@@ -532,15 +532,20 @@ class RemoteTodo {
     required this.id,
     required this.text,
     required this.status,
+    this.phase,
   });
   final String id;
   final String text;
   final String status;
+  final String? phase;
+
+  bool get closed => status == 'completed' || status == 'abandoned';
 
   factory RemoteTodo.fromJson(JsonMap json) => RemoteTodo(
     id: _string(json, 'id'),
     text: _string(json, 'text'),
     status: _string(json, 'status'),
+    phase: json['phase'] as String?,
   );
 }
 

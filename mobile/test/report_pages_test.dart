@@ -775,7 +775,7 @@ void main() {
       expect(find.textContaining('快照额度可能已变化'), findsOneWidget);
       expect(find.textContaining('已累积 2 · 可兑换 1'), findsOneWidget);
       expect(find.byType(LinearProgressIndicator), findsNWidgets(2));
-      expect(find.text('API 等价成本，不代表账单金额'), findsOneWidget);
+      expect(find.text('API 等价成本，不代表账单金额'), findsNothing);
       expect(find.text('账户 1'), findsNothing);
 
       final accounts = find.text('各账户额度 · 2');
@@ -951,7 +951,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('当前没有已定价成本，按请求数显示活动'), findsOneWidget);
+      expect(find.text('暂无已定价成本，按请求数显示活动'), findsOneWidget);
       expect(find.text('过去一年 tokens'), findsOneWidget);
       expect(find.text('\$0.00'), findsNothing);
 
@@ -1084,7 +1084,8 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('API 等价成本'), findsWidgets);
-      expect(find.textContaining('不是账单'), findsOneWidget);
+      expect(find.textContaining('不是账单'), findsNothing);
+      expect(find.textContaining('不是实际账单'), findsNothing);
       expect(find.textContaining('成本约节省 32%'), findsOneWidget);
       expect(reportCacheSavings(-.42), '成本约增加 42%');
       expect(find.byType(ReportTrendChart), findsNWidgets(3));
@@ -1233,7 +1234,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('无定价'), findsOneWidget);
-    expect(find.text('此范围内没有可公开估价的成本；未定价调用不会被当作免费。'), findsOneWidget);
+    expect(find.text('此范围内暂无已定价成本。'), findsOneWidget);
     expect(find.textContaining('40 次调用没有公开价格'), findsOneWidget);
     expect(find.text('\$0.00'), findsNothing);
   });

@@ -498,7 +498,7 @@ class _ActivitySection extends StatelessWidget {
     final costAvailable = activity.costAvailable;
     return ReportSection(
       title: '过去一年活动',
-      subtitle: costAvailable ? 'API 等价成本，不代表账单金额' : '当前没有已定价成本，按请求数显示活动',
+      subtitle: costAvailable ? null : '暂无已定价成本，按请求数显示活动',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [

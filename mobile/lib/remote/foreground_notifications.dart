@@ -53,6 +53,7 @@ class ForegroundNotificationService extends ChangeNotifier {
     required String endpoint,
     required String credential,
     required bool notificationsEnabled,
+    required bool ownSessionsOnly,
     required Map<String, bool> categories,
     bool requestPermission = false,
   }) async {
@@ -105,6 +106,7 @@ class ForegroundNotificationService extends ChangeNotifier {
       'endpoint': endpoint,
       'credential': credential,
       'notificationsEnabled': notificationsEnabled,
+      'ownSessionsOnly': ownSessionsOnly,
       'categories': categories,
     });
     return true;
@@ -150,12 +152,14 @@ class ForegroundNotificationService extends ChangeNotifier {
 
   void updateNotificationPreferences({
     required bool notificationsEnabled,
+    required bool ownSessionsOnly,
     required Map<String, bool> categories,
   }) {
     if (!enabled) return;
     FlutterForegroundTask.sendDataToTask({
       'type': 'preferences',
       'notificationsEnabled': notificationsEnabled,
+      'ownSessionsOnly': ownSessionsOnly,
       'categories': categories,
     });
   }
@@ -207,6 +211,18 @@ class _RemoteNotificationTask extends TaskHandler {
   bool _connecting = false;
   bool _stopping = false;
   bool _notificationsEnabled = true;
+  String _identityId = '';
+  bool _ownershipLoaded = false;
+  RemoteClient? _ownershipClient;
+  final Map<String, String> _instanceOwners = {};
+  late final NotificationOwnershipFilter _ownershipFilter =
+      NotificationOwnershipFilter(
+        ownerIdFor: (instanceId) => _instanceOwners[instanceId],
+        identityId: () => _identityId,
+        canDeliver: (event) =>
+            _notificationsEnabled && (_categories[event.kind] ?? false),
+        deliver: _dispatchNotification,
+      );
   String _shutdownStatus = '后台常驻接收已停止';
   Map<String, bool> _categories = {
     for (final kind in NotificationCenter.kinds) kind: true,
@@ -223,6 +239,9 @@ class _RemoteNotificationTask extends TaskHandler {
     }
     _notificationsEnabled =
         await _storage.read(key: 'notifications.enabled') != 'false';
+    _ownershipFilter.setOnlyOwnedSessions(
+      await _storage.read(key: 'notifications.own_sessions_only') == 'true',
+    );
     final categories = <String, bool>{};
     for (final kind in NotificationCenter.kinds) {
       categories[kind] =
@@ -247,10 +266,28 @@ class _RemoteNotificationTask extends TaskHandler {
   void onReceiveData(Object data) {
     if (data is! Map) return;
     if (data['type'] == 'preferences') {
+      final wasOwnSessionsOnly = _ownershipFilter.onlyOwnedSessions;
       _notificationsEnabled = data['notificationsEnabled'] is bool
           ? data['notificationsEnabled']! as bool
           : _notificationsEnabled;
+      final ownSessionsOnly = data['ownSessionsOnly'] is bool
+          ? data['ownSessionsOnly']! as bool
+          : wasOwnSessionsOnly;
       _categories = _parseCategories(data['categories'], _categories);
+      _ownershipFilter.setOnlyOwnedSessions(ownSessionsOnly);
+      _ownershipFilter.ownershipChanged();
+      if (ownSessionsOnly) {
+        if (!wasOwnSessionsOnly) {
+          _ownershipLoaded = false;
+          _instanceOwners.clear();
+        }
+        final current = _client;
+        if (!wasOwnSessionsOnly || !_ownershipLoaded) {
+          if (current != null) {
+            unawaited(_loadOwnershipSafely(current, _generation));
+          }
+        }
+      }
       return;
     }
     if (data['type'] != 'connect') return;
@@ -262,7 +299,11 @@ class _RemoteNotificationTask extends TaskHandler {
     _notificationsEnabled = data['notificationsEnabled'] is bool
         ? data['notificationsEnabled']! as bool
         : _notificationsEnabled;
+    final ownSessionsOnly = data['ownSessionsOnly'] is bool
+        ? data['ownSessionsOnly']! as bool
+        : _ownershipFilter.onlyOwnedSessions;
     _categories = _parseCategories(data['categories'], _categories);
+    _ownershipFilter.setOnlyOwnedSessions(ownSessionsOnly);
     _generation++;
     _retryTimer?.cancel();
     _attempt = 0;
@@ -300,27 +341,31 @@ class _RemoteNotificationTask extends TaskHandler {
         await next.close();
         return;
       }
+      _identityId = authenticatedDevice.response['identityId'] as String? ?? '';
+      _instanceOwners.clear();
+      _ownershipLoaded = false;
+      _ownershipClient = null;
+      _ownershipFilter.clear();
       _client = next;
       _frames = next.frames.listen(
         (frame) {
+          if (generation != _generation || !identical(_client, next)) return;
           switch (frame['type']) {
+            case 'instances':
+              _replaceInstanceOwners(frame['instances']);
+              _ownershipLoaded = true;
+              _ownershipFilter.ownershipChanged();
+            case 'instance':
+              _applyInstanceOwner(frame['instance']);
+              _ownershipFilter.ownershipChanged();
+            case 'instance_remove':
+              final instanceId = frame['instanceId'];
+              if (instanceId is String) _instanceOwners.remove(instanceId);
+              _ownershipFilter.ownershipChanged();
             case 'notification':
               final event = RemoteNotification.tryParse(jsonEncode(frame));
               if (event != null) {
-                unawaited(
-                  dispatchRemoteNotification(
-                    event,
-                    enabled: _notificationsEnabled,
-                    categories: _categories,
-                    deliver:
-                        _deliver ??
-                        (notification) =>
-                            NotificationCenter.showLocalNotification(
-                              _local,
-                              notification,
-                            ),
-                  ),
-                );
+                _ownershipFilter.handle(event);
                 FlutterForegroundTask.sendDataToMain({
                   'v': 1,
                   'type': 'notification',
@@ -338,6 +383,13 @@ class _RemoteNotificationTask extends TaskHandler {
         onError: (_) => _scheduleRetry(generation),
         onDone: () => _scheduleRetry(generation),
       );
+      if (_ownershipFilter.onlyOwnedSessions) {
+        await _loadOwnership(next, generation);
+      }
+      if (_stopping || generation != _generation) {
+        await next.close();
+        return;
+      }
       _attempt = 0;
       _setStatus('已连接 · 正在接收通知', connected: true);
     } catch (exception) {
@@ -421,6 +473,65 @@ class _RemoteNotificationTask extends TaskHandler {
     };
   }
 
+  Future<void> _loadOwnership(RemoteClient client, int generation) async {
+    if (_ownershipLoaded ||
+        !identical(_client, client) ||
+        _ownershipClient != null) {
+      return;
+    }
+    _ownershipClient = client;
+    try {
+      final response = await client.getInstances();
+      if (generation != _generation || !identical(_client, client)) return;
+      _replaceInstanceOwners(response['instances']);
+      _ownershipLoaded = true;
+      _ownershipFilter.ownershipChanged();
+    } catch (_) {
+      if (!client.isOpen) rethrow;
+    } finally {
+      if (identical(_ownershipClient, client)) _ownershipClient = null;
+    }
+  }
+
+  Future<void> _loadOwnershipSafely(RemoteClient client, int generation) async {
+    try {
+      await _loadOwnership(client, generation);
+    } catch (_) {
+      if (generation == _generation &&
+          identical(_client, client) &&
+          !_stopping) {
+        _scheduleRetry(generation);
+      }
+    }
+  }
+
+  void _replaceInstanceOwners(Object? value) {
+    _instanceOwners.clear();
+    if (value is List) {
+      for (final item in value.whereType<Map>()) {
+        _applyInstanceOwner(item);
+      }
+    }
+  }
+
+  void _applyInstanceOwner(Object? value) {
+    if (value is! Map) return;
+    final instance = RemoteInstance.fromJson(asJsonMap(value));
+    if (instance.instanceId.isEmpty) return;
+    if (instance.ownerId.isEmpty) {
+      _instanceOwners.remove(instance.instanceId);
+    } else {
+      _instanceOwners[instance.instanceId] = instance.ownerId;
+    }
+  }
+
+  void _dispatchNotification(RemoteNotification event) {
+    unawaited(
+      _deliver?.call(event) ??
+          NotificationCenter.showLocalNotification(_local, event),
+    );
+  }
+
   @override
   void onRepeatEvent(DateTime timestamp) {}
 
@@ -428,6 +539,7 @@ class _RemoteNotificationTask extends TaskHandler {
   Future<void> onDestroy(DateTime timestamp, bool isTimeout) async {
     _stopping = true;
     _retryTimer?.cancel();
+    _ownershipFilter.clear();
     await _frames?.cancel();
     await _client?.close();
     _frames = null;
