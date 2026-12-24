@@ -1,9 +1,10 @@
 import * as fs from "node:fs";
-import { fileURLToPath } from "node:url";
+import * as path from "node:path";
+import { quotePosixArgument } from "../utils/shell-quote";
 import type { RemoteLaunchAuthorization } from "./launch-protocol";
 
 export const OMP_PRIVILEGE_POLKIT_ACTION = "com.ohmypi.privilege";
-const POLKIT_POLICY_SOURCE = fileURLToPath(new URL("./polkit/com.ohmypi.privilege.policy", import.meta.url));
+const POLKIT_POLICY_RELATIVE_SOURCE = "packages/coding-agent/src/remote/polkit/com.ohmypi.privilege.policy";
 const POLKIT_POLICY_DESTINATION = "/usr/share/polkit-1/actions/com.ohmypi.privilege.policy";
 const PKACTION = "/usr/bin/pkaction";
 const PKCHECK = "/usr/bin/pkcheck";
@@ -95,20 +96,20 @@ export function authorizeLocalPrivilege(): RemoteLaunchAuthorization {
 }
 
 function missingPolicyError(): Error & { terminalMessage: string } {
+	const sourcePath = path.join(import.meta.dir, "polkit", "com.ohmypi.privilege.policy");
+	const sourceIsAvailable = fs.existsSync(sourcePath);
+	const policySource = sourceIsAvailable ? sourcePath : POLKIT_POLICY_RELATIVE_SOURCE;
 	const command =
-		`sudo install -D -o root -g root -m 0644 ${shellQuote(POLKIT_POLICY_SOURCE)} ` +
-		shellQuote(POLKIT_POLICY_DESTINATION);
+		`sudo install -D -o root -g root -m 0644 ${quotePosixArgument(policySource)} ` +
+		quotePosixArgument(POLKIT_POLICY_DESTINATION);
 	const message =
 		"The OMP privilege polkit action is not installed.\n" +
-		`Policy file in this OMP source checkout: ${POLKIT_POLICY_SOURCE}\n` +
-		"Install it once with:\n" +
+		(sourceIsAvailable
+			? `Policy file in this OMP source checkout: ${sourcePath}\nInstall it once with:\n`
+			: "From the OMP source checkout root, install it once with:\n") +
 		`  ${command}\n` +
 		"Then run `omp privilege` again. This installs only the policy; OMP does not install it or run as root.";
 	return Object.assign(new Error(message), { terminalMessage: message });
-}
-
-function shellQuote(value: string): string {
-	return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 function assertExecutable(file: string): void {
