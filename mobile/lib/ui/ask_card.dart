@@ -249,7 +249,7 @@ class _AskCardState extends State<AskCard> {
             keyboardType: _keyboardType(question.inputType),
             maxLines: question.multiline ? 4 : 1,
             decoration: InputDecoration(
-              labelText: question.label,
+              label: Text(question.label, softWrap: true),
               hintText: question.placeholder ?? '填写回答',
               isDense: true,
             ),
@@ -271,15 +271,20 @@ class _AskCardState extends State<AskCard> {
             children: [
               DropdownButtonFormField<int>(
                 initialValue: selected == -1 ? null : selected,
+                itemHeight: null,
+                isExpanded: true,
                 decoration: InputDecoration(
-                  labelText: question.label,
+                  label: Text(question.label, softWrap: true),
                   isDense: true,
                 ),
                 items: [
                   for (var index = 0; index < question.choices.length; index++)
                     DropdownMenuItem(
                       value: index,
-                      child: Text(question.choices[index].label),
+                      child: Text(
+                        question.choices[index].label,
+                        softWrap: true,
+                      ),
                     ),
                   if (question.allowOther)
                     DropdownMenuItem(

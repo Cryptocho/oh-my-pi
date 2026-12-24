@@ -1680,6 +1680,75 @@ const answer = 42;
   );
 
   testWidgets(
+    'long Ask text and choices wrap and remain answerable on a narrow session',
+    (tester) async {
+      const askTitle = '确认是否从远端项目移除已经过期的旧版构建自动化工作流';
+      const question = '现在是否要从远端项目移除已经过期的旧版构建自动化工作流？';
+      const submitChoice = '只提交并推送已暂存的配置文件删除，保留其他暂存内容';
+      const keepChoice = '保留现状，暂不提交这项配置删除';
+      final client = await openChat(
+        tester,
+        [message(0, '请回答这个 Ask')],
+        snapshot: {
+          'ask': {
+            'askId': 'ask-long-narrow',
+            'title': askTitle,
+            'questions': [
+              {
+                'id': 'decision',
+                'kind': 'single',
+                'label': question,
+                'required': true,
+                'choices': [
+                  {'value': 'submit', 'label': submitChoice},
+                  {'value': 'keep', 'label': keepChoice},
+                ],
+              },
+            ],
+          },
+        },
+      );
+
+      void expectWrappedText(String value) {
+        final finder = find.text(value);
+        expect(finder, findsOneWidget, reason: value);
+        final paragraph = tester.renderObject<RenderParagraph>(finder);
+        final boxes = paragraph.getBoxesForSelection(
+          TextSelection(baseOffset: 0, extentOffset: value.length),
+        );
+        expect(
+          boxes.any((box) => (box.top - boxes.first.top).abs() > 8),
+          isTrue,
+          reason: '"$value" should wrap instead of being clipped',
+        );
+        expect(paragraph.didExceedMaxLines, isFalse, reason: value);
+      }
+
+      expectWrappedText(askTitle);
+      expectWrappedText(question);
+      final dropdown = find.byType(DropdownButtonFormField<int>);
+      await tester.ensureVisible(dropdown);
+      await tester.tap(dropdown);
+      await tester.pumpAndSettle();
+      expectWrappedText(submitChoice);
+      await tester.tap(find.text(submitChoice));
+      await tester.pumpAndSettle();
+      expectWrappedText(submitChoice);
+      expectWrappedText(question);
+
+      final submit = find.text('提交回答');
+      await tester.ensureVisible(submit);
+      await tester.tap(submit);
+      await tester.pumpAndSettle();
+      expect(client.actions.single, {
+        'kind': 'ask',
+        'askId': 'ask-long-narrow',
+        'answers': {'decision': 'submit'},
+      });
+    },
+  );
+
+  testWidgets(
     'quick BTW opens before a delayed response and follows its exact topic',
     (tester) async {
       final client = await openChat(
