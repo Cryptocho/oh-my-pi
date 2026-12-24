@@ -1,0 +1,170 @@
+name: OMP Linux x64 release
+
+on:
+  push:
+    tags:
+      - "omp-v*"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: version
+        name: Validate release tag and version selector
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+
+          tag="${GITHUB_REF_NAME}"
+          if [[ ! "$tag" =~ ^omp-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Release tag must be exactly omp-vX.Y.Z with stable SemVer components."
+            exit 1
+          fi
+
+          selector=scripts/omp-version
+          if [[ ! -f "$selector" || "$(wc -l < "$selector")" -ne 1 ]]; then
+            echo "::error::scripts/omp-version must contain exactly one newline-terminated version line."
+            exit 1
+          fi
+          version="$(cat "$selector")"
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::scripts/omp-version must contain a stable X.Y.Z version."
+            exit 1
+          fi
+          if [[ "$tag" != "omp-v$version" ]]; then
+            echo "::error::Tag $tag does not match scripts/omp-version ($version)."
+            exit 1
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: validate
+    if: needs.validate.outputs.version != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      OMP_RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+      RUSTFLAGS: -C target-cpu=x86-64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-14
+          targets: x86_64-unknown-linux-gnu
+      - uses: mlugg/setup-zig@v1
+        with:
+          version: 0.14.1
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Install cargo-zigbuild
+        run: cargo install cargo-zigbuild --locked
+      - name: Build native addon
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo zigbuild --locked --profile ci --jobs 2 \
+            --manifest-path crates/natives/Cargo.toml \
+            --package omp-natives --lib \
+            --target x86_64-unknown-linux-gnu.2.17
+          addon_dir="$RUNNER_TEMP/omp-native-addon"
+          mkdir -p "$addon_dir"
+          cp target/x86_64-unknown-linux-gnu/ci/libpi_natives.so \
+            "$addon_dir/pi_natives.linux-x64.node"
+          bun scripts/stamp-native-version.ts "$addon_dir/pi_natives.linux-x64.node"
+      - name: Build standalone binary
+        run: bun packages/coding-agent/scripts/build-binary.ts
+        env:
+          CROSS_TARGET: linux-x64
+          OMP_NATIVE_ADDON_DIR: ${{ runner.temp }}/omp-native-addon
+      - name: Smoke-test and checksum release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary=packages/coding-agent/dist/omp-linux-x64
+          test -x "$binary"
+
+          temp_home="$(mktemp -d)"
+          trap 'rm -rf "$temp_home"' EXIT
+          version_output="$(HOME="$temp_home" "$binary" --version)"
+          [[ "$version_output" == *"$OMP_RELEASE_VERSION"* ]] || {
+            echo "::error::--version did not report $OMP_RELEASE_VERSION."
+            exit 1
+          }
+          smoke_output="$(HOME="$temp_home" "$binary" --smoke-test)"
+          [[ "$smoke_output" == *"smoke-test: ok"* ]] || {
+            echo "::error::--smoke-test did not report success."
+            exit 1
+          }
+
+          check_glibc_ceiling() {
+            local elf="$1"
+            local ceiling="$2"
+            local max_glibc
+            max_glibc="$(readelf --version-info --wide "$elf" |
+              grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' |
+              sed 's/^GLIBC_//' |
+              sort -V |
+              tail -n 1 || true)"
+            if [[ -z "$max_glibc" ]] ||
+              [[ "$(printf '%s\n%s\n' "$ceiling" "$max_glibc" | sort -V | tail -n 1)" != "$ceiling" ]]; then
+              echo "::error::$elf requires GLIBC ${max_glibc:-unknown}; expected no symbol newer than $ceiling."
+              exit 1
+            fi
+            echo "$elf maximum GLIBC symbol: $max_glibc"
+          }
+          check_glibc_ceiling "$RUNNER_TEMP/omp-native-addon/pi_natives.linux-x64.node" 2.17
+          check_glibc_ceiling "$binary" 2.35
+
+          mkdir release
+          install -m 0755 "$binary" release/omp-linux-x64
+          (cd release && sha256sum omp-linux-x64 > omp-linux-x64.sha256)
+          (cd release && sha256sum --check omp-linux-x64.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: omp-linux-x64
+          path: release/omp-linux-x64*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [validate, build]
+    if: needs.validate.outputs.version != '' && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.validate.outputs.version }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: omp-linux-x64
+          path: release
+      - name: Create GitHub release and upload assets
+        run: |
+          gh release create "$TAG" \
+            release/omp-linux-x64 \
+            release/omp-linux-x64.sha256 \
+            --repo "$GH_REPO" \
+            --title "OMP v$VERSION" \
+            --notes "Standalone Linux x64 build." \
+            --verify-tag \
+            --latest=false

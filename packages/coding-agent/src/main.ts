@@ -102,7 +102,7 @@ import { offerForeignConfigMigration, pendingForeignConfigMigration } from "./mo
 import { formatSessionContinuationNotice } from "./modes/persistence-failure";
 import { claimRpcInput } from "./modes/rpc/rpc-input";
 import type { NoticeEvent } from "./modes/rpc/wire/rpc-wire.generated";
-import { refreshDisplayVersion } from "./config/display-version";
+import { refreshDisplayVersion, standaloneReleaseVersion } from "./config/display-version";
 import { CURRENT_SETUP_VERSION } from "./config/setup-version";
 import type * as SetupWizardModule from "./modes/setup";
 import type * as StatsDashboard from "./slash-commands/helpers/stats-dashboard";
@@ -313,20 +313,25 @@ async function checkForNewVersion(currentVersion: string): Promise<string | unde
 	if (!cfgStartupCheckUpdate.get(settings) && !cfgUpdateAuto.get(settings)) {
 		return;
 	}
+	const releaseVersion = standaloneReleaseVersion();
+	const runningVersion = releaseVersion ?? currentVersion;
 	try {
 		// Checkouts update through git and a manager (Tern) updates its own omp.
 		if (isSourceCheckout() || (await managedInstallName(process.execPath))) return;
 		const channel = cfgUpdateChannel.get(settings);
-		// Naming the running version lets the build service prepare the patch `omp update` will use.
 		let version: string;
-		if (isCompiledBinary()) {
+		if (releaseVersion) {
+			const { getForkReleaseVersion } = require("./cli/update-cli") as typeof UpdateCli;
+			version = await getForkReleaseVersion({ timeoutMs: 5_000 });
+		} else if (isCompiledBinary()) {
+			// Naming the running version lets the build service prepare the patch `omp update` will use.
 			const { fetchBuild } = require("./cli/build-service") as typeof BuildService;
 			({ version } = await fetchBuild({ channel }, { timeoutMs: 5_000, fromVersion: currentVersion }));
 		} else {
 			const { getLatestRelease } = require("./cli/update-cli") as typeof UpdateCli;
 			({ version } = await getLatestRelease({ timeoutMs: 5_000, channel }));
 		}
-		return Bun.semver.order(version, currentVersion) > 0 ? version : undefined;
+		return Bun.semver.order(version, runningVersion) > 0 ? version : undefined;
 	} catch (error) {
 		// Offline or a refused (unsigned, forged) build: no notice, but leave a trace.
 		logger.warn("Update check failed", { error: error instanceof Error ? error.message : String(error) });

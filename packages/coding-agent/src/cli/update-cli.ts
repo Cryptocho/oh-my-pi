@@ -7,6 +7,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { applyBinaryPatch } from "@oh-my-pi/pi-natives";
 import {
 	$which,
@@ -41,9 +43,11 @@ import {
 	downloadBuildFile,
 	type Fetch,
 	fetchBuild,
+	currentBuildHost,
 	type UpdateChannel,
 } from "./build-service";
 import { isSourceCheckout, managedInstallName } from "./managed-install";
+import { standaloneReleaseVersion } from "../config/display-version";
 import {
 	DEFAULT_NPM_REGISTRY,
 	loadNpmRegistryResolver,
@@ -63,6 +67,47 @@ const MISE_TOOL = "github:can1357/oh-my-pi";
 const NIX_STORE_DIR = "/nix/store";
 const RELEASE_METADATA_TIMEOUT_MS = 30_000;
 const UPDATE_PROBE_TIMEOUT_MS = 10_000;
+const FORK_RELEASE_VERSION_URL = "https://raw.githubusercontent.com/Cryptocho/oh-my-pi/main/scripts/omp-version";
+const FORK_RELEASE_BASE_URL = "https://github.com/Cryptocho/oh-my-pi/releases/download";
+const FORK_RELEASE_BINARY_NAME = "omp-linux-x64";
+const MAX_FORK_RELEASE_BINARY_BYTES = 1024 * 1024 * 1024;
+const STABLE_RELEASE_VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
+
+/** Validate the checked-in fork release selector (one stable X.Y.Z line). */
+export function parseForkReleaseVersion(value: string): string {
+	const match = value.match(/^((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:\r?\n)?$/);
+	if (!match) throw new Error("The fork release selector is not a single stable X.Y.Z version");
+	return match[1]!;
+}
+
+/** Read the current fork release without GitHub's rate-limited API. */
+export async function getForkReleaseVersion(options: { fetchImpl?: Fetch; timeoutMs?: number } = {}): Promise<string> {
+	const fetchImpl = options.fetchImpl ?? fetch;
+	const timeoutMs = options.timeoutMs ?? RELEASE_METADATA_TIMEOUT_MS;
+	const response = await fetchImpl(FORK_RELEASE_VERSION_URL, {
+		redirect: "follow",
+		signal: withTimeoutSignal(timeoutMs),
+	});
+	if (!response.ok) {
+		await response.body?.cancel();
+		throw new Error(`Failed to fetch fork release version: ${response.status} ${response.statusText}`);
+	}
+	const value = await response.text();
+	if (Buffer.byteLength(value) > 128) throw new Error("Fork release selector is unexpectedly large");
+	return parseForkReleaseVersion(value);
+}
+
+/** Parse the standard `sha256sum` line for the Linux release asset. */
+export function parseForkReleaseChecksum(value: string): string {
+	const match = value.match(/^([a-fA-F0-9]{64})[ \t]+\*?omp-linux-x64(?:\r?\n)?$/);
+	if (!match) throw new Error(`Invalid ${FORK_RELEASE_BINARY_NAME}.sha256 checksum file`);
+	return match[1]!.toLowerCase();
+}
+
+function forkReleaseAssetUrl(version: string, asset: string): string {
+	if (!STABLE_RELEASE_VERSION.test(version)) throw new Error(`Invalid fork release version: ${version}`);
+	return `${FORK_RELEASE_BASE_URL}/omp-v${version}/${asset}`;
+}
 
 /**
  * Core native addon package. Bumped in lock-step with {@link PACKAGE} so the
@@ -1998,9 +2043,142 @@ async function downloadBuild(
 	console.log(chalk.dim(`Verified sha256:${build.file.sha256}`));
 }
 
+async function fetchForkReleaseChecksum(version: string, fetchImpl: Fetch): Promise<string> {
+	const url = forkReleaseAssetUrl(version, `${FORK_RELEASE_BINARY_NAME}.sha256`);
+	const response = await fetchImpl(url, {
+		redirect: "follow",
+		signal: withTimeoutSignal(RELEASE_METADATA_TIMEOUT_MS),
+	});
+	if (!response.ok) {
+		await response.body?.cancel();
+		throw new Error(`Failed to fetch fork release checksum: ${response.status} ${response.statusText}`);
+	}
+	const value = await response.text();
+	if (Buffer.byteLength(value) > 1024) throw new Error("Fork release checksum is unexpectedly large");
+	return parseForkReleaseChecksum(value);
+}
+
+/** Download and SHA-256-verify the fixed Linux fork release asset. */
+export async function downloadForkReleaseBinary(
+	version: string,
+	targetPath: string,
+	expectedSha256: string,
+	options: { fetchImpl?: Fetch; onProgress?: UpdateProgressListener } = {},
+): Promise<void> {
+	const fetchImpl = options.fetchImpl ?? fetch;
+	const url = forkReleaseAssetUrl(version, FORK_RELEASE_BINARY_NAME);
+	const timeoutMessage = `Timed out downloading ${FORK_RELEASE_BINARY_NAME} after ${BUILD_DOWNLOAD_TIMEOUT_MS / 60_000} minutes`;
+	await unlinkIfExists(targetPath);
+
+	let response: Response;
+	try {
+		response = await fetchImpl(url, { redirect: "follow", signal: withTimeoutSignal(BUILD_DOWNLOAD_TIMEOUT_MS) });
+	} catch (err) {
+		if (isTimeoutError(err)) throw new Error(timeoutMessage, { cause: err });
+		if (isUnsupportedProxyError(err)) throw new Error(unsupportedProxyMessage(), { cause: err });
+		throw err;
+	}
+	if (!response.ok || !response.body) {
+		await response.body?.cancel();
+		throw new Error(`Fork release download failed: ${response.status} ${response.statusText}`);
+	}
+
+	const declaredSize = Number(response.headers.get("content-length"));
+	const expectedSize = Number.isSafeInteger(declaredSize) && declaredSize > 0 ? declaredSize : undefined;
+	if (expectedSize !== undefined && expectedSize > MAX_FORK_RELEASE_BINARY_BYTES) {
+		await response.body.cancel();
+		throw new Error(`Fork release binary is larger than ${MAX_FORK_RELEASE_BINARY_BYTES} bytes`);
+	}
+	const hash = new Bun.SHA256();
+	let size = 0;
+	const verifier = new Transform({
+		transform(chunk, _encoding, callback) {
+			size += chunk.byteLength;
+			if (size > MAX_FORK_RELEASE_BINARY_BYTES) {
+				callback(new Error(`Fork release binary is larger than ${MAX_FORK_RELEASE_BINARY_BYTES} bytes`));
+				return;
+			}
+			hash.update(chunk);
+			if (expectedSize !== undefined) {
+				options.onProgress?.({
+					phase: "downloading",
+					version,
+					received: size,
+					total: expectedSize,
+				});
+			}
+			callback(null, chunk);
+		},
+	});
+	try {
+		await pipeline(response.body, verifier, fs.createWriteStream(targetPath, { mode: 0o600 }));
+		if (size === 0 || (expectedSize !== undefined && size !== expectedSize)) {
+			throw new Error(
+				`Fork release size mismatch: expected ${expectedSize ?? "a non-empty file"} bytes, received ${size}`,
+			);
+		}
+		const actualSha256 = hash.digest("hex");
+		if (actualSha256 !== expectedSha256) {
+			throw new Error(
+				`Fork release digest mismatch: expected sha256:${expectedSha256}, received sha256:${actualSha256}`,
+			);
+		}
+		await fs.promises.chmod(targetPath, 0o755);
+	} catch (err) {
+		await unlinkIfExists(targetPath);
+		if (isTimeoutError(err)) throw new Error(timeoutMessage, { cause: err });
+		if (isUnsupportedProxyError(err)) throw new Error(unsupportedProxyMessage(), { cause: err });
+		throw err;
+	}
+}
+
+/**
+ * Atomically replace a downloaded, verified binary and confirm its embedded
+ * identity before reporting success.
+ */
+async function installDownloadedBinaryAt(
+	targetPath: string,
+	tempPath: string,
+	backupPath: string,
+	expectedVersion: string,
+	options: { onProgress?: UpdateProgressListener; verifyInstalledVersion?: typeof verifyInstalledVersion },
+): Promise<void> {
+	try {
+		options.onProgress?.({ phase: "installing", version: expectedVersion });
+
+		// Serialize the target swap and stale-artifact sweep per target so two
+		// overlapping updates never replace the same binary concurrently or
+		// reclaim each other's live backup/temp files.
+		const verification = await withFileLock(targetPath, async () => {
+			console.log(chalk.dim("Installing update..."));
+			const result = await replaceBinaryForUpdate({
+				targetPath,
+				tempPath,
+				backupPath,
+				expectedVersion,
+				verifyInstalledVersion:
+					options.verifyInstalledVersion ?? (version => verifyBinaryAtPath(targetPath, version)),
+			});
+			// The launcher is no longer bun-managed: drop bun's metadata sidecar so
+			// the next update classifies this install as a standalone binary instead
+			// of reinstalling a package that can no longer own the launcher.
+			try {
+				await unlinkIfExists(bunShimMarkerPath(targetPath));
+			} catch {}
+			await sweepStaleUpdateArtifacts(targetPath);
+			return result;
+		});
+		await finishVerifiedUpdate({ ...verification, path: verification.path ?? targetPath }, expectedVersion);
+		console.log(chalk.dim(`Restart ${APP_NAME} to use the new version`));
+	} catch (err) {
+		await unlinkIfExists(tempPath).catch(() => {});
+		throw err;
+	}
+}
+
 /**
  * Install the answered build at `targetPath`, replacing an existing file. The
- * existing file is the patch base when it is the build the patch starts from.
+ * existing file is the patch base when the build offers a matching patch.
  */
 export async function updateViaBinaryAt(
 	targetPath: string,
@@ -2012,50 +2190,12 @@ export async function updateViaBinaryAt(
 	} = {},
 ): Promise<void> {
 	if (options.validateExistingTarget) await validateExistingUpdateTarget(targetPath);
-	// Unique per attempt so two overlapping `omp update` runs never share a temp
-	// or backup path. A fixed temp name (`<binary>.new`) let the second run's
-	// pre-download unlink delete the first run's still-downloading temp file; the
-	// first kept writing to its open fd (size + digest still passed), then chmod
-	// hit the missing path and the update aborted (issue #8434). The backup needs
-	// the same uniqueness: a stale backup from an earlier update may still be
-	// locked (the previous process image on Windows), so a fixed name would force
-	// the move-aside rename to overwrite it. pid, timestamp, and a process-local
-	// counter keep two updates started in the same millisecond from colliding.
+	// Unique paths keep concurrent updates from deleting or sharing one another's temporary files.
 	const attempt = `${Date.now()}.${process.pid}.${updateAttemptSeq++}`;
 	const tempPath = `${targetPath}.${attempt}.new`;
 	const backupPath = `${targetPath}.${attempt}.bak`;
 	await downloadBuild(build, { basePath: targetPath, patchPath: `${targetPath}.${attempt}.patch`, tempPath }, options);
-	options.onProgress?.({ phase: "installing", version: build.version });
-
-	// Serialize the target swap and stale-artifact sweep per target so two
-	// overlapping `omp update` runs never replace the same binary concurrently
-	// or reclaim each other's live backup/temp files. The download above writes
-	// to a unique temp path and is safe to overlap; only the swap is shared.
-	const verification = await withFileLock(targetPath, async () => {
-		console.log(chalk.dim("Installing update..."));
-		const result = await replaceBinaryForUpdate({
-			targetPath,
-			tempPath,
-			backupPath,
-			expectedVersion: build.version,
-			verifyInstalledVersion: options.verifyInstalledVersion ?? (version => verifyBinaryAtPath(targetPath, version)),
-		});
-		// The launcher is no longer bun-managed: drop bun's metadata sidecar so
-		// the next update classifies this install as a standalone binary instead
-		// of reinstalling a package that can no longer own the launcher (bun
-		// tolerates failing to overwrite the running `.exe`, so that reinstall
-		// would leave the install pinned to the old version). Done after the
-		// verified swap, so a rollback still restores a working bun shim, and
-		// best effort: a leftover sidecar only costs one misrouted classification.
-		try {
-			await unlinkIfExists(bunShimMarkerPath(targetPath));
-		} catch {}
-		// Reclaim backups from earlier updates whose owning process has since exited.
-		await sweepStaleUpdateArtifacts(targetPath);
-		return result;
-	});
-	await finishVerifiedUpdate({ ...verification, path: verification.path ?? targetPath }, build.version);
-	console.log(chalk.dim(`Restart ${APP_NAME} to use the new version`));
+	await installDownloadedBinaryAt(targetPath, tempPath, backupPath, build.version, options);
 }
 
 /**
@@ -2267,10 +2407,10 @@ function acquireInstallLock(): FileLockHandle {
  * moves to an older one: an update server offering one is either stale or
  * replaying an old (validly signed) release; only a channel switch downgrades.
  */
-function announceOffer(version: string, request: UpdateRequest): boolean {
-	const comparison = compareVersions(version, VERSION);
+function announceOffer(version: string, request: UpdateRequest, currentVersion = VERSION): boolean {
+	const comparison = compareVersions(version, currentVersion);
 	if (comparison < 0 && request.force && !request.isChannelSwitch) {
-		console.log(chalk.yellow(`Not downgrading to ${version}: the running ${VERSION} is newer`));
+		console.log(chalk.yellow(`Not downgrading to ${version}: the running ${currentVersion} is newer`));
 		return false;
 	}
 	if (comparison <= 0 && !request.force && !request.isChannelSwitch) {
@@ -2281,7 +2421,7 @@ function announceOffer(version: string, request: UpdateRequest): boolean {
 	if (request.isChannelSwitch) {
 		console.log(
 			chalk.yellow(
-				`Switching to ${request.channel} ${version}${comparison < 0 ? ` (downgrade from ${VERSION})` : ""}`,
+				`Switching to ${request.channel} ${version}${comparison < 0 ? ` (downgrade from ${currentVersion})` : ""}`,
 			),
 		);
 	} else if (comparison > 0) {
@@ -2290,6 +2430,78 @@ function announceOffer(version: string, request: UpdateRequest): boolean {
 		console.log(chalk.yellow(`Forcing reinstall of ${version}`));
 	}
 	return true;
+}
+
+async function validateStandaloneReleaseTarget(targetPath: string, currentVersion: string): Promise<void> {
+	const targetReal = tryRealpath(targetPath);
+	const runningReal = tryRealpath(process.execPath);
+	if (!targetReal || !runningReal || targetReal !== runningReal) {
+		throw new Error(`Refusing to update ${targetPath}: it is not the standalone binary currently running`);
+	}
+	if (!(await isNativeExecutable(targetReal))) {
+		throw new Error(`Refusing to update ${targetPath}: it is not a native OMP executable`);
+	}
+	const actual = await reportedVersionAtPath(targetReal);
+	if (actual !== currentVersion) {
+		throw new Error(
+			`Refusing to update ${targetPath}: it reports ${actual ?? "no OMP release version"}, expected ${currentVersion}`,
+		);
+	}
+}
+
+/**
+ * Update an embedded fork release from its checked-in stable version pointer.
+ * The package VERSION remains the native/worker compatibility version; only
+ * standalone release identity and self-update comparison use this version.
+ */
+async function runForkStandaloneUpdate(
+	target: UpdateTarget | undefined,
+	targetError: unknown,
+	request: UpdateRequest,
+	currentVersion: string,
+): Promise<UpdateOutcome> {
+	if (request.channel !== "stable") {
+		throw new Error("Stable fork releases do not support the canary channel; use `omp update --stable`.");
+	}
+	const host = await currentBuildHost();
+	if (host.target !== "linux-x86_64") {
+		throw new Error("Standalone fork updates are currently available only for Linux x64 glibc.");
+	}
+
+	let version: string;
+	try {
+		version = await getForkReleaseVersion();
+	} catch (err) {
+		throw updateError("Failed to check for updates", err);
+	}
+	// Fork releases have one stable line; switching away from a stale persisted
+	// canary preference must never authorize a downgrade.
+	const stableRequest = { ...request, isChannelSwitch: false };
+	if (!announceOffer(version, stableRequest, currentVersion)) return { kind: "current" };
+	if (request.check) return { kind: "available", version };
+
+	try {
+		if (!target) throw targetError ?? new Error(`Could not resolve ${APP_NAME} binary path in PATH`);
+		if (target.method !== "binary") {
+			throw new Error(`This standalone release must be run directly, not through ${target.method}`);
+		}
+		await validateStandaloneReleaseTarget(target.path, currentVersion);
+		const expectedSha256 = await fetchForkReleaseChecksum(version, fetch);
+		const attempt = `${Date.now()}.${process.pid}.${updateAttemptSeq++}`;
+		const tempPath = `${target.path}.${attempt}.new`;
+		const backupPath = `${target.path}.${attempt}.bak`;
+		console.log(chalk.dim(`Downloading ${FORK_RELEASE_BINARY_NAME}…`));
+		await downloadForkReleaseBinary(version, tempPath, expectedSha256, {
+			onProgress: stableRequest.onProgress,
+		});
+		await installDownloadedBinaryAt(target.path, tempPath, backupPath, version, {
+			onProgress: stableRequest.onProgress,
+		});
+		if (stableRequest.persistChannel) persistChannel(stableRequest.channel);
+	} catch (err) {
+		throw updateError("Update failed", err);
+	}
+	return { kind: "installed", version };
 }
 
 /**
@@ -2457,9 +2669,11 @@ export async function runUpdateCommand(opts: UpdateOptions): Promise<UpdateOutco
 	}
 	// `update.channel` picks the channel; --canary/--stable switch and persist it.
 	await Settings.init({ cwd: getProjectDir() });
-	console.log(chalk.dim(`Current version: ${VERSION}`));
+	const releaseVersion = standaloneReleaseVersion();
+	const currentVersion = releaseVersion ?? VERSION;
+	console.log(chalk.dim(`Current version: ${currentVersion}`));
 	const persistedChannel = readPersistedChannel() ?? "stable";
-	const channel = opts.channel ?? persistedChannel;
+	const channel = opts.channel ?? (releaseVersion ? "stable" : persistedChannel);
 	if (channel === "canary") console.log(chalk.dim("Current channel: canary"));
 	const request: UpdateRequest = {
 		force: opts.force,
@@ -2478,6 +2692,9 @@ export async function runUpdateCommand(opts: UpdateOptions): Promise<UpdateOutco
 			target = await resolveUpdateTarget({ allowPackageManagers: true });
 		} catch (err) {
 			targetError = err;
+		}
+		if (releaseVersion) {
+			return await runForkStandaloneUpdate(target, targetError, request, currentVersion);
 		}
 		if (target?.method === "binary") return await runBinaryUpdate(target, targetError, request);
 		if (!target && isCompiledBinary()) return await runBinaryUpdate(undefined, targetError, request);

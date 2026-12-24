@@ -71,6 +71,8 @@ async function main(): Promise<void> {
 			entrypoint: path.join(packageDir, "src", "cli.ts"),
 			outfile: outputPath,
 			native: crossBuild ?? { platform: process.platform, arch: process.arch },
+			nativeAddonDir: Bun.env.OMP_NATIVE_ADDON_DIR ? path.resolve(Bun.env.OMP_NATIVE_ADDON_DIR) : undefined,
+			releaseVersion: Bun.env.OMP_RELEASE_VERSION?.trim() || undefined,
 			target: crossBuild?.target,
 			executablePath: Bun.env.BUN_COMPILE_EXECUTABLE_PATH || undefined,
 			skipBuiltinCodesign: shouldAdhocSign,

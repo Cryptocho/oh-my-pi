@@ -30,6 +30,10 @@ export interface CodingAgentCompileOptions {
 	 * compiles without one (probe builds that never load the addon).
 	 */
 	readonly native: NativeEmbedTarget | null;
+	/** Optional directory containing the selected native addon's `.node` file. */
+	readonly nativeAddonDir?: string;
+	/** Optional standalone CLI release version compiled into the binary. */
+	readonly releaseVersion?: string;
 	/** Optional cross-compilation runtime target. */
 	readonly target?: Bun.Build.CompileTarget;
 	/** Optional unmodified Bun executable used as the standalone runtime template. */
@@ -67,12 +71,27 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			root: options.repoRoot,
 			external: [...COMPILED_EXTERNAL_DEPENDENCIES],
 			files: {
-				...(options.native ? await embeddedAddonFiles(options.native) : {}),
+				...(options.native
+					? await embeddedAddonFiles({
+							...options.native,
+							...(options.nativeAddonDir
+								? {
+										addonPath: path.join(
+											options.nativeAddonDir,
+											`pi_natives.${options.native.platform}-${options.native.arch}.node`,
+										),
+									}
+								: {}),
+						})
+					: {}),
 				...(await embeddedRelayExtensionFiles()),
 			},
 			define: {
 				"process.env.PI_COMPILED": JSON.stringify("true"),
 				"process.env.PI_DOCS_EMBED": JSON.stringify((await buildDocsIndexPayload()).payload),
+				"process.env.OMP_RELEASE_VERSION": options.releaseVersion
+					? JSON.stringify(options.releaseVersion)
+					: "undefined",
 			},
 			// Precompiled bytecode skips parsing the ~20 MB bundle at boot:
 			// `omp --version` 256 ms -> 30 ms on M4 Max (+52 MB binary).

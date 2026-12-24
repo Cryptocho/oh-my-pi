@@ -7,6 +7,7 @@ import type { BuildAnswer, BuildPatch, Fetch } from "@oh-my-pi/pi-coding-agent/c
 import * as pluginCli from "@oh-my-pi/pi-coding-agent/cli/plugin-cli";
 import * as updateCli from "@oh-my-pi/pi-coding-agent/cli/update-cli";
 import Update from "@oh-my-pi/pi-coding-agent/commands/update";
+import { standaloneReleaseVersion } from "@oh-my-pi/pi-coding-agent/config/display-version";
 import { $which, ptree, removeWithRetries } from "@oh-my-pi/pi-utils";
 import type { CliConfig } from "@oh-my-pi/pi-utils/cli";
 
@@ -168,6 +169,79 @@ describe("parseReportedVersion", () => {
 		["codex/18.0.5", undefined],
 	])("parses %p as %p", (output, expected) => {
 		expect(updateCli.parseReportedVersion(output)).toBe(expected);
+	});
+});
+
+describe("fork standalone release updates", () => {
+	it.each([
+		["0.1.0\n", "0.1.0"],
+		["2.4.8", "2.4.8"],
+	])("parses release selector %p as %p", (input, expected) => {
+		expect(updateCli.parseForkReleaseVersion(input)).toBe(expected);
+	});
+
+	it.each(["v0.1.0\n", "0.1.0\n0.1.1\n", " 0.1.0\n", "01.2.3\n", "0.1\n"])(
+		"rejects malformed release selector %p",
+		input => {
+			expect(() => updateCli.parseForkReleaseVersion(input)).toThrow();
+		},
+	);
+
+	it("reads the stable version pointer from raw main", async () => {
+		let requestedUrl = "";
+		const version = await updateCli.getForkReleaseVersion({
+			fetchImpl: async input => {
+				requestedUrl = String(input);
+				return new Response("0.1.2\n");
+			},
+		});
+		expect(version).toBe("0.1.2");
+		expect(requestedUrl).toBe("https://raw.githubusercontent.com/Cryptocho/oh-my-pi/main/scripts/omp-version");
+	});
+
+	it("accepts standard checksum lines only for omp-linux-x64", () => {
+		const digest = "a".repeat(64);
+		expect(updateCli.parseForkReleaseChecksum(`${digest}  omp-linux-x64\n`)).toBe(digest);
+		expect(updateCli.parseForkReleaseChecksum(`${digest} *omp-linux-x64`)).toBe(digest);
+		expect(() => updateCli.parseForkReleaseChecksum(`${digest}  omp-linux-arm64\n`)).toThrow();
+		expect(() => updateCli.parseForkReleaseChecksum(`${digest}  omp-linux-x64\n${digest}  other\n`)).toThrow();
+	});
+
+	it("downloads the fixed release asset, verifies its digest, and removes a mismatch", async () => {
+		const dir = await makeTempDir();
+		const targetPath = path.join(dir, "omp.new");
+		const body = new TextEncoder().encode("standalone fork release binary");
+		const sha256 = Bun.SHA256.hash(body, "hex");
+		const requested: string[] = [];
+		const fetchImpl: Fetch = async input => {
+			requested.push(String(input));
+			return new Response(body);
+		};
+
+		await updateCli.downloadForkReleaseBinary("0.1.1", targetPath, sha256, { fetchImpl });
+		expect(await fs.readFile(targetPath)).toEqual(Buffer.from(body));
+		expect(requested).toEqual(["https://github.com/Cryptocho/oh-my-pi/releases/download/omp-v0.1.1/omp-linux-x64"]);
+		expect((await fs.stat(targetPath)).mode & 0o111).not.toBe(0);
+
+		await expect(
+			updateCli.downloadForkReleaseBinary("0.1.1", targetPath, "b".repeat(64), { fetchImpl }),
+		).rejects.toThrow("digest mismatch");
+		await expect(fs.access(targetPath)).rejects.toThrow();
+	});
+
+	it("does not allow source runtime environment variables to spoof the embedded release version", () => {
+		const originalReleaseVersion = process.env.OMP_RELEASE_VERSION;
+		const originalCompiled = process.env.PI_COMPILED;
+		try {
+			process.env.OMP_RELEASE_VERSION = "99.1.2";
+			process.env.PI_COMPILED = "true";
+			expect(standaloneReleaseVersion()).toBeUndefined();
+		} finally {
+			if (originalReleaseVersion === undefined) delete process.env.OMP_RELEASE_VERSION;
+			else process.env.OMP_RELEASE_VERSION = originalReleaseVersion;
+			if (originalCompiled === undefined) delete process.env.PI_COMPILED;
+			else process.env.PI_COMPILED = originalCompiled;
+		}
 	});
 });
 

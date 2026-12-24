@@ -48,6 +48,28 @@ describe("native addon embedding", () => {
 		expect(await embed()).toEqual(first);
 	});
 
+	it("reads a staged addon without changing its module override paths", async () => {
+		const addon = "pi_natives.linux-x64.node";
+		const contents = `addon PI_NATIVES_VERSION_STAMP:18.1.1\0`;
+		const moduleDir = await nativeDirWith({});
+		const stagedDir = await nativeDirWith({ [addon]: contents });
+		const modulePath = await fs.realpath(moduleDir);
+		const files = await embeddedAddonFiles({
+			platform: "linux",
+			arch: "x64",
+			nativeDir: moduleDir,
+			addonPath: path.join(stagedDir, addon),
+			version: "18.1.1",
+		});
+
+		expect(Object.keys(files)).toEqual([
+			path.join(modulePath, `${addon}.zst`),
+			path.join(modulePath, "embedded-addon.js"),
+		]);
+		const frame = files[path.join(modulePath, `${addon}.zst`)] as Uint8Array;
+		expect(Buffer.from(await Bun.zstdDecompress(frame)).toString()).toBe(contents);
+	});
+
 	it("emits a manifest whose zstd frames the loader extracts back to the addon", async () => {
 		// A pre-stamp addon whose legacy sentinel matches the version (the loader accepts it).
 		const addon = "binary__piNativesV18_1_1\0";

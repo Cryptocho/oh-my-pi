@@ -27,6 +27,7 @@ import {
 	VERSION,
 } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
+import { standaloneReleaseVersion } from "../config/display-version";
 import { spawnDetached } from "../subprocess/detached";
 import { resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import {
@@ -153,7 +154,9 @@ export function describeAutoUpdate(state: AutoUpdateState): VersionUpdate | null
 				fraction: state.total ? (state.received ?? 0) / state.total : undefined,
 			};
 		case "done":
-			return compareVersions(version, VERSION) > 0 ? { phase: "ready", version } : null;
+			return compareVersions(version, standaloneReleaseVersion() ?? VERSION) > 0
+				? { phase: "ready", version }
+				: null;
 		case "failed":
 			return { phase: "failed", version };
 		case "current":
@@ -266,7 +269,7 @@ async function follow(
 	if (outcome?.phase === "failed") sinks.notify(outcome.version);
 }
 
-/** The final status for `outcome`; an install counts once the PATH launcher reports a version newer than this build. */
+/** The final status for `outcome`; an install counts once the launcher reports a newer release identity. */
 async function settle(outcome: UpdateOutcome): Promise<StateUpdate> {
 	switch (outcome.kind) {
 		case "current":
@@ -276,7 +279,7 @@ async function settle(outcome: UpdateOutcome): Promise<StateUpdate> {
 			return { phase: "failed", error: outcome.reason };
 		case "installed": {
 			const { actual, path: launcher } = await verifyInstalledVersion(outcome.version);
-			if (actual !== undefined && compareVersions(actual, VERSION) > 0) {
+			if (actual !== undefined && compareVersions(actual, standaloneReleaseVersion() ?? VERSION) > 0) {
 				// The installer already synced an exact verification. The worker also
 				// accepts a different newer version (e.g. a concurrent package update).
 				if (actual !== outcome.version) await syncRelayAfterVerifiedUpdate(launcher);

@@ -26,6 +26,8 @@ export interface NativeEmbedTarget {
 export interface EmbedOptions extends NativeEmbedTarget {
 	/** Directory holding the built `pi_natives.*.node` addons; defaults to this package's `native/`. */
 	readonly nativeDir?: string;
+	/** Optional built addon file to read while keeping embedding paths under `nativeDir`. */
+	readonly addonPath?: string;
 	/** Release the embedded addon must be stamped with; defaults to this package's version. */
 	readonly version?: string;
 }
@@ -48,6 +50,7 @@ export async function embeddedAddonFiles({
 	platform,
 	arch,
 	nativeDir = defaultNativeDir,
+	addonPath: builtAddonPath,
 	version = packageJson.version,
 }: EmbedOptions): Promise<Record<string, string | Uint8Array>> {
 	const platformTag = `${platform}-${arch}`;
@@ -55,7 +58,7 @@ export async function embeddedAddonFiles({
 
 	// Override keys must equal the bundler's symlink-resolved module paths.
 	const dir = await fs.realpath(nativeDir);
-	const addonPath = path.join(dir, filename);
+	const addonPath = builtAddonPath ? path.resolve(builtAddonPath) : path.join(dir, filename);
 	let bytes: Buffer;
 	try {
 		bytes = await fs.readFile(addonPath);
