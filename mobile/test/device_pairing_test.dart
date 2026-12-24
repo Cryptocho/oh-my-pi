@@ -12,6 +12,21 @@ void main() {
 
     expect(device.computerPaired, isFalse);
     expect(device.computerId, isNull);
+    expect(device.displayLabel, '开发机');
+  });
+
+  test('incomplete computer metadata does not report a false pairing', () {
+    final device = PairedDevice.fromJson({
+      'deviceId': 'desktop-a',
+      'kind': 'desktop',
+      'label': '注册时的设备名称',
+      'createdAt': 1,
+      'computer': {'label': '过期电脑名称', 'enabled': true},
+    });
+
+    expect(device.computerPaired, isFalse);
+    expect(device.computerEnabled, isFalse);
+    expect(device.displayLabel, '注册时的设备名称');
   });
 
   test(
@@ -42,8 +57,10 @@ void main() {
 
       expect(disabled.computerPaired, isTrue);
       expect(disabled.computerEnabled, isFalse);
+      expect(disabled.displayLabel, '开发机');
       expect(enabled.computerPaired, isTrue);
       expect(enabled.computerEnabled, isTrue);
+      expect(enabled.displayLabel, '笔记本');
     },
   );
 }

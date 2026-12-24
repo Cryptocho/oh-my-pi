@@ -881,6 +881,40 @@ class _SessionPageState extends State<SessionPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (_session.instanceUnavailable) {
+      return Scaffold(
+        backgroundColor: Mocha.mantle,
+        appBar: AppBar(title: const Text('实例已离线')),
+        body: SafeArea(
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.cloud_off_rounded,
+                    size: 40,
+                    color: Mocha.muted,
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    _session.error ?? '此实例已离线或退出。',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: Mocha.muted, height: 1.4),
+                  ),
+                  const SizedBox(height: 16),
+                  OutlinedButton(
+                    onPressed: () => Navigator.maybePop(context),
+                    child: const Text('返回实例列表'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
     final status = _session.status ?? widget.instance.status;
     final isWorking = status.state == InstanceState.working;
     final canAct = _session.loaded && _session.canControl && !_session.stale;

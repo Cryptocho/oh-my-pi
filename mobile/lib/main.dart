@@ -117,7 +117,6 @@ class EnrollmentPage extends StatefulWidget {
 class _EnrollmentPageState extends State<EnrollmentPage> {
   late final TextEditingController _server;
   late final TextEditingController _code;
-  late final TextEditingController _name;
   late final TextEditingController _label;
   final _formKey = GlobalKey<FormState>();
 
@@ -126,7 +125,6 @@ class _EnrollmentPageState extends State<EnrollmentPage> {
     super.initState();
     _server = TextEditingController(text: widget.app.server);
     _code = TextEditingController();
-    _name = TextEditingController(text: widget.app.displayName);
     _label = TextEditingController(text: '我的手机');
   }
 
@@ -134,7 +132,6 @@ class _EnrollmentPageState extends State<EnrollmentPage> {
   void dispose() {
     _server.dispose();
     _code.dispose();
-    _name.dispose();
     _label.dispose();
     super.dispose();
   }
@@ -145,8 +142,16 @@ class _EnrollmentPageState extends State<EnrollmentPage> {
     await widget.app.activate(
       address: _server.text,
       code: _code.text,
-      name: _name.text,
       deviceLabel: _label.text,
+      onNameRequired: _requestName,
+    );
+  }
+
+  Future<String?> _requestName() async {
+    return showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => const _CreateIdentityDialog(),
     );
   }
 
@@ -220,19 +225,6 @@ class _EnrollmentPageState extends State<EnrollmentPage> {
                       validator: (value) =>
                           value == null || value.trim().isEmpty
                           ? '请输入个人激活码'
-                          : null,
-                    ),
-                    const SizedBox(height: 14),
-                    TextFormField(
-                      controller: _name,
-                      textInputAction: TextInputAction.next,
-                      decoration: const InputDecoration(
-                        labelText: '用户名',
-                        prefixIcon: Icon(Icons.person_outline),
-                      ),
-                      validator: (value) =>
-                          value == null || value.trim().isEmpty
-                          ? '请输入显示名称'
                           : null,
                     ),
                     const SizedBox(height: 14),
@@ -312,6 +304,53 @@ class _EnrollmentPageState extends State<EnrollmentPage> {
       ),
     );
   }
+}
+
+class _CreateIdentityDialog extends StatefulWidget {
+  const _CreateIdentityDialog();
+
+  @override
+  State<_CreateIdentityDialog> createState() => _CreateIdentityDialogState();
+}
+
+class _CreateIdentityDialogState extends State<_CreateIdentityDialog> {
+  String _name = '';
+  String? _error;
+
+  void _submit() {
+    final name = _name.trim();
+    if (name.isEmpty) {
+      setState(() => _error = '请输入显示名称');
+    } else {
+      Navigator.pop(context, name);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('创建用户身份'),
+    content: TextField(
+      autofocus: true,
+      textInputAction: TextInputAction.done,
+      decoration: InputDecoration(
+        labelText: '用户名',
+        prefixIcon: const Icon(Icons.person_outline),
+        errorText: _error,
+      ),
+      onChanged: (value) => setState(() {
+        _name = value;
+        _error = null;
+      }),
+      onSubmitted: (_) => _submit(),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('取消'),
+      ),
+      FilledButton(onPressed: _submit, child: const Text('创建并连接')),
+    ],
+  );
 }
 
 class _MessageBanner extends StatelessWidget {

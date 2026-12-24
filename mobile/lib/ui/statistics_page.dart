@@ -21,7 +21,9 @@ class StatisticsPage extends StatefulWidget {
 }
 
 class _StatisticsPageState extends State<StatisticsPage> {
-  String? _sourceId;
+  String? _sourceComputerId;
+  String? _sourceInstanceId;
+  String? _reportSourceInstanceId;
   RemoteDashboardRange _range = RemoteDashboardRange.day;
   RemoteDashboardReport? _report;
   String? _error;
@@ -31,46 +33,64 @@ class _StatisticsPageState extends State<StatisticsPage> {
   @override
   void initState() {
     super.initState();
-    if (widget.active) _scheduleInitialLoad();
+    if (widget.active) _scheduleSourceReconciliation();
   }
 
   @override
   void didUpdateWidget(covariant StatisticsPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.active && _sourceId == null) _scheduleInitialLoad();
+    if (widget.active) _scheduleSourceReconciliation();
   }
 
-  void _scheduleInitialLoad() {
+  void _scheduleSourceReconciliation() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !widget.active || _sourceId != null) return;
-      final source = _onlineOwnedSources.firstOrNull;
-      if (source == null) return;
-      setState(() => _sourceId = source.instanceId);
-      unawaited(_load(source));
+      if (!mounted || !widget.active) return;
+      final source = _selectedSource ?? _onlineOwnedSources.firstOrNull;
+      if (source == null) {
+        if (_sourceComputerId != null || _report != null || _loading) {
+          _requestVersion++;
+          setState(() {
+            _sourceComputerId = null;
+            _sourceInstanceId = null;
+            _reportSourceInstanceId = null;
+            _report = null;
+            _error = null;
+            _loading = false;
+          });
+        }
+        return;
+      }
+      if (_sourceComputerId != source.computerId ||
+          _sourceInstanceId != source.instanceId) {
+        setState(() {
+          _sourceComputerId = source.computerId;
+          _sourceInstanceId = source.instanceId;
+          _reportSourceInstanceId = null;
+          _report = null;
+          _error = null;
+        });
+        unawaited(_load(source));
+      }
     });
   }
 
-  List<RemoteInstance> get _onlineOwnedSources =>
-      widget.app.instances
-          .where((item) => item.ownerId == widget.app.identityId && item.online)
-          .toList()
-        ..sort((a, b) {
-          final label = a.computerLabel.compareTo(b.computerLabel);
-          return label != 0 ? label : a.instanceId.compareTo(b.instanceId);
-        });
+  List<RemoteInstance> get _onlineOwnedSources => reportSourceComputers(
+    widget.app.instances,
+    widget.app.identityId,
+    preferredComputerId: _sourceComputerId,
+    preferredInstanceId: _sourceInstanceId,
+  );
 
-  RemoteInstance? get _selectedSource => widget.app.instances
-      .where(
-        (item) =>
-            item.instanceId == _sourceId &&
-            item.ownerId == widget.app.identityId,
-      )
+  RemoteInstance? get _selectedSource => _onlineOwnedSources
+      .where((item) => item.computerId == _sourceComputerId)
       .firstOrNull;
 
   void _selectSource(RemoteInstance source) {
     if (!source.online || source.ownerId != widget.app.identityId) return;
     setState(() {
-      _sourceId = source.instanceId;
+      _sourceComputerId = source.computerId;
+      _sourceInstanceId = source.instanceId;
+      _reportSourceInstanceId = null;
       _report = null;
       _error = null;
     });
@@ -90,6 +110,8 @@ class _StatisticsPageState extends State<StatisticsPage> {
 
   Future<void> _load(RemoteInstance source) async {
     if (!source.online || source.ownerId != widget.app.identityId) return;
+    final version = ++_requestVersion;
+    final range = _range;
     final client = widget.app.client;
     if (client?.isOpen != true) {
       setState(() {
@@ -99,8 +121,6 @@ class _StatisticsPageState extends State<StatisticsPage> {
       });
       return;
     }
-    final version = ++_requestVersion;
-    final range = _range;
     setState(() {
       _loading = true;
       _error = null;
@@ -118,6 +138,7 @@ class _StatisticsPageState extends State<StatisticsPage> {
       }
       setState(() {
         _report = report;
+        _reportSourceInstanceId = source.instanceId;
         _loading = false;
         _error = null;
       });
@@ -132,13 +153,28 @@ class _StatisticsPageState extends State<StatisticsPage> {
 
   Future<void> _refresh() async {
     await widget.app.refreshInstances();
-    final source = _selectedSource;
-    if (source == null || !source.online) {
+    final source = _selectedSource ?? _onlineOwnedSources.firstOrNull;
+    if (source == null) {
+      _requestVersion++;
       setState(() {
+        _sourceComputerId = null;
+        _sourceInstanceId = null;
+        _reportSourceInstanceId = null;
         _report = null;
+        _error = null;
         _loading = false;
       });
       return;
+    }
+    if (source.computerId != _sourceComputerId ||
+        source.instanceId != _sourceInstanceId) {
+      setState(() {
+        _sourceComputerId = source.computerId;
+        _sourceInstanceId = source.instanceId;
+        _reportSourceInstanceId = null;
+        _report = null;
+        _error = null;
+      });
     }
     await _load(source);
   }
@@ -146,7 +182,9 @@ class _StatisticsPageState extends State<StatisticsPage> {
   @override
   Widget build(BuildContext context) {
     final source = _selectedSource;
-    final report = _report;
+    final report = source?.instanceId == _reportSourceInstanceId
+        ? _report
+        : null;
     return RefreshIndicator(
       onRefresh: _refresh,
       child: CustomScrollView(
@@ -174,15 +212,14 @@ class _StatisticsPageState extends State<StatisticsPage> {
                   ReportSourceSelector(
                     instances: widget.app.instances,
                     ownerId: widget.app.identityId,
-                    selectedInstanceId: _sourceId,
+                    selectedComputerId: _sourceComputerId,
+                    preferredInstanceId: _sourceInstanceId,
                     onSelected: _selectSource,
                   ),
                   const SizedBox(height: 12),
                   _RangePicker(value: _range, onChanged: _selectRange),
                   const SizedBox(height: 12),
-                  if (source != null && !source.online)
-                    const _OfflineReport()
-                  else if (_sourceId != null && source == null)
+                  if (_sourceComputerId != null && source == null)
                     const _SourceUnavailable()
                   else if (_error != null)
                     ReportErrorCard(
@@ -927,29 +964,6 @@ class _ReportIdle extends StatelessWidget {
             child: Text(
               '选择一台在线的自有电脑，再查看其统计数据。',
               style: TextStyle(color: Mocha.muted),
-            ),
-          ),
-        ],
-      ),
-    ),
-  );
-}
-
-class _OfflineReport extends StatelessWidget {
-  const _OfflineReport();
-
-  @override
-  Widget build(BuildContext context) => const Card(
-    child: Padding(
-      padding: EdgeInsets.all(16),
-      child: Row(
-        children: [
-          Icon(Icons.cloud_off_rounded, color: Mocha.peach),
-          SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              '这台电脑当前离线。选择另一台在线电脑，或稍后刷新；不会自动切换数据来源。',
-              style: TextStyle(color: Mocha.muted, height: 1.4),
             ),
           ),
         ],

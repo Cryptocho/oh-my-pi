@@ -110,12 +110,12 @@ class RemoteClient {
 
   Future<AuthenticatedDevice> activateAndAuthenticate({
     required String code,
-    required String name,
+    String? name,
     required String label,
   }) async {
     final activation = await _requestTopLevel('activate', 'activated', {
       'code': code,
-      'name': name,
+      'name': ?name,
       'kind': 'phone',
       'label': label,
     });
@@ -141,6 +141,9 @@ class RemoteClient {
 
   Future<JsonMap> getDevices() =>
       _requestTopLevel('devices_get', 'devices', const {});
+
+  Future<JsonMap> renameIdentity(String name) =>
+      _requestTopLevel('identity_rename', 'identity_renamed', {'name': name});
 
   Future<JsonMap> confirmPairing(String code) =>
       _requestTopLevel('pair_confirm', 'paired', {'code': code});

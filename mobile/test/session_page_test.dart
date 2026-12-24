@@ -214,6 +214,10 @@ class ChatClient extends Fake implements RemoteClient {
       'payload': {'sessionId': instance.status.sessionId, ...payload},
     });
   }
+
+  void removeInstance() {
+    _frames.add({'type': 'instance_remove', 'instanceId': instance.instanceId});
+  }
 }
 
 Future<ChatClient> openChat(
@@ -274,6 +278,20 @@ JsonMap message(int id, String text, {String kind = 'assistant'}) => {
 };
 
 void main() {
+  testWidgets('clears stale session content when the instance goes offline', (
+    tester,
+  ) async {
+    final client = await openChat(tester, [message(1, '旧会话内容必须移除')]);
+    expect(find.text('旧会话内容必须移除'), findsOneWidget);
+
+    client.removeInstance();
+    await tester.pumpAndSettle();
+
+    expect(find.text('旧会话内容必须移除'), findsNothing);
+    expect(find.text('实例已离线'), findsOneWidget);
+    expect(find.text('返回实例列表'), findsOneWidget);
+  });
+
   testWidgets(
     'gallery multi-select appends to the draft and sends all images together',
     (tester) async {

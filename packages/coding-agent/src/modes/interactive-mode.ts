@@ -7223,24 +7223,33 @@ export class InteractiveMode implements InteractiveModeContext {
 						secret: true,
 					});
 					if (!code?.trim()) return;
-					const name = await this.showHookInput("此身份的用户名");
-					if (!name?.trim()) return;
 					const label = await this.showHookInput("这台电脑的名称", "OMP Desktop");
 					if (!label?.trim()) return;
 					const result = await runtime.setup({
 						address,
 						code,
-						name: name.trim(),
 						label: label.trim(),
 						allowFileFallback,
+						requestName: async () => {
+							const name = await this.showHookInput("此身份的用户名");
+							return name?.trim() || undefined;
+						},
 					});
 					const storage =
 						result.credentialStorage === "platform"
 							? "系统安全存储"
 							: `权限受限的本地文件（明文）：${remoteConfigPath(this.settings.getAgentDir())}`;
 					this.showStatus(`Remote 设备凭证已保存到${storage}。`, { key: "remote-credential" });
-					if (result.pairing) this.#showRemotePairingCode(result.pairing.code, result.pairing.expiresAt);
-					else this.showStatus("Remote 已连接并配对这台电脑。", { key: "remote" });
+					if (result.pairing && !runtime.isPaired) {
+						this.#showRemotePairingCode(result.pairing.code, result.pairing.expiresAt);
+					} else if (runtime.isPaired) {
+						this.showStatus(
+							`Remote 电脑「${runtime.computer?.label ?? "已配对"}」已配对${runtime.isEnabled ? "并启用" : "，但已停用"}。`,
+							{ key: "remote" },
+						);
+					} else {
+						this.showStatus("Remote 已激活；电脑尚未完成手机确认。", { key: "remote" });
+					}
 					return;
 				}
 				case "pair": {
@@ -7270,6 +7279,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					this.showStatus(
 						[
 							`Remote：${runtime.isConnected ? "在线" : "离线"}`,
+							...(runtime.identityName ? [`身份：${runtime.identityName}`] : []),
 							runtime.isPaired ? `电脑：${computer?.label ?? "已配对"}` : "电脑：尚未配对",
 							`访问：${runtime.isEnabled ? "已启用" : "已停用"}`,
 							...(grants.length ? [`控制权：${grants.join("；")}`] : []),
@@ -7289,7 +7299,15 @@ export class InteractiveMode implements InteractiveModeContext {
 					}
 					const selected = await this.showHookSelector(
 						"选择要撤销的设备",
-						devices.map(device => `${device.label}（${device.kind}） · ${device.deviceId}`),
+						devices.map(device => {
+							const state =
+								device.kind !== "desktop"
+									? "手机"
+									: device.computer
+										? `已配对，Remote ${device.computer.enabled ? "已启用" : "已停用"}`
+										: "等待手机确认";
+							return `${device.label}（${state}） · ${device.deviceId}`;
+						}),
 					);
 					if (!selected) return;
 					const device = devices.find(item => selected.endsWith(item.deviceId));
@@ -7446,7 +7464,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	#showRemotePairingCode(code: string, expiresAt: number): void {
 		const expiry = new Date(expiresAt).toLocaleTimeString();
-		this.showStatus(`Remote 配对码：${code} · 有效至 ${expiry}（在手机上输入）`, { key: "remote-pair" });
+		this.showStatus(`Remote 配对码：${code} · 等待手机确认（有效至 ${expiry}）`, { key: "remote-pair" });
 	}
 
 	async #handleRemoteControlRequest(notice: RemoteControlRequestNotice): Promise<void> {

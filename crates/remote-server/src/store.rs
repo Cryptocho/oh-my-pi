@@ -18,6 +18,8 @@ pub enum StoreError {
 	Invalid,
 	#[error("activation code is invalid or expired")]
 	ActivationCode,
+	#[error("a name is required for this identity")]
+	NameRequired,
 	#[error("device credential is invalid or revoked")]
 	Credential,
 	#[error("pairing challenge is invalid or expired")]
@@ -201,7 +203,16 @@ impl Store {
 		kind: DeviceKind,
 		label: &str,
 	) -> Result<(String, Device), StoreError> {
-		let name = clean_label(name).ok_or(StoreError::Invalid)?;
+		self.activate_with_optional_name(code, Some(name), kind, label)
+	}
+
+	pub fn activate_with_optional_name(
+		&self,
+		code: &str,
+		name: Option<&str>,
+		kind: DeviceKind,
+		label: &str,
+	) -> Result<(String, Device), StoreError> {
 		let label = clean_label(label).ok_or(StoreError::Invalid)?;
 		if code.is_empty() || code.len() > 128 {
 			return Err(StoreError::ActivationCode);
@@ -220,7 +231,10 @@ impl Store {
 			tx.query_row("SELECT identity_id, name FROM identities WHERE slot = ?1", [slot], |row| {
 				Ok((row.get(0)?, row.get(1)?))
 			})?;
-		let identity_name = existing_name.unwrap_or_else(|| name.clone());
+		let identity_name = match existing_name {
+			Some(name) => name,
+			None => clean_label(name.ok_or(StoreError::NameRequired)?).ok_or(StoreError::Invalid)?,
+		};
 		tx.execute("UPDATE identities SET name = ?2 WHERE slot = ?1 AND name IS NULL", params![
 			slot,
 			identity_name
@@ -287,6 +301,28 @@ impl Store {
 			label,
 			computer,
 		})
+	}
+
+	pub fn rename_identity(&self, device: &Device, name: &str) -> Result<String, StoreError> {
+		if device.kind != DeviceKind::Phone {
+			return Err(StoreError::Forbidden);
+		}
+		let name = clean_label(name).ok_or(StoreError::Invalid)?;
+		let mut connection = self.lock()?;
+		let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+		let changed = tx.execute(
+			"UPDATE identities SET name = ?1
+			 WHERE slot = ?2 AND EXISTS (
+				SELECT 1 FROM devices
+				WHERE device_id = ?3 AND slot = ?2 AND revoked_at IS NULL
+			 )",
+			params![name, device.identity_slot, device.device_id],
+		)?;
+		if changed == 0 {
+			return Err(StoreError::DeviceNotFound);
+		}
+		tx.commit()?;
+		Ok(name)
 	}
 
 	pub fn begin_pairing(
@@ -826,6 +862,89 @@ mod tests {
 			.activate(&other_slot, "Bob", DeviceKind::Phone, "Phone")
 			.expect("activate second identity");
 		assert_ne!(other_identity.identity_id, first_phone.identity_id);
+	}
+
+	#[test]
+	fn missing_name_keeps_a_valid_activation_retryable_and_existing_names_are_authoritative() {
+		let (_root, store) = store();
+		let (code, _) = store
+			.issue_activation_code(1, 60_000)
+			.expect("issue identity code");
+
+		assert!(matches!(
+			store.activate_with_optional_name("invalid-code", None, DeviceKind::Desktop, "Computer"),
+			Err(StoreError::ActivationCode)
+		));
+		assert!(matches!(
+			store.activate_with_optional_name(&code, None, DeviceKind::Desktop, "Computer"),
+			Err(StoreError::NameRequired)
+		));
+		{
+			let connection = store.lock().expect("lock test database");
+			assert_eq!(
+				connection
+					.query_row("SELECT name FROM identities WHERE slot = 1", [], |row| row
+						.get::<_, Option<String>>(0))
+					.expect("read identity name"),
+				None
+			);
+			assert_eq!(
+				connection
+					.query_row("SELECT COUNT(*) FROM devices", [], |row| row.get::<_, i64>(0))
+					.expect("count devices"),
+				0
+			);
+		}
+
+		let (_, first) = store
+			.activate_with_optional_name(&code, Some("Alice"), DeviceKind::Desktop, "First")
+			.expect("retry with name");
+		let (_, second) = store
+			.activate_with_optional_name(&code, None, DeviceKind::Desktop, "Second")
+			.expect("reuse identity without asking for its name");
+		assert_eq!(second.name, "Alice");
+		assert_eq!(second.identity_id, first.identity_id);
+	}
+
+	#[test]
+	fn identity_name_can_be_renamed_by_an_active_phone_only() {
+		let (_root, store) = store();
+		let (code, _) = store
+			.issue_activation_code(1, 60_000)
+			.expect("issue identity code");
+		let (phone_credential, phone) = store
+			.activate(&code, "Alice", DeviceKind::Phone, "Phone")
+			.expect("activate phone");
+		let (desktop_credential, desktop) = store
+			.activate_with_optional_name(&code, None, DeviceKind::Desktop, "Computer")
+			.expect("activate desktop");
+
+		assert!(matches!(store.rename_identity(&desktop, "Not allowed"), Err(StoreError::Forbidden)));
+		assert!(matches!(store.rename_identity(&phone, "  "), Err(StoreError::Invalid)));
+		assert_eq!(
+			store
+				.rename_identity(&phone, " cryptocho ")
+				.expect("rename identity"),
+			"cryptocho"
+		);
+		assert_eq!(
+			store
+				.authenticate(&phone_credential)
+				.expect("reauth phone")
+				.name,
+			"cryptocho"
+		);
+		assert_eq!(
+			store
+				.authenticate(&desktop_credential)
+				.expect("reauth desktop")
+				.name,
+			"cryptocho"
+		);
+		assert!(matches!(
+			store.rename_identity(&Device { device_id: "revoked".into(), ..phone }, "Alice"),
+			Err(StoreError::DeviceNotFound)
+		));
 	}
 
 	#[test]

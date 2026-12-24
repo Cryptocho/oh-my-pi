@@ -504,6 +504,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			streaming: session.isStreaming,
 			runningToolCallIds,
 			obfuscator: session.obfuscator,
+			taskResultMode: "receipt",
 			before,
 			limit,
 		});

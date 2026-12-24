@@ -16,9 +16,17 @@ interface RelayFrame {
 class FakeRelay {
 	readonly sockets = new Set<FakeWebSocket>();
 	readonly instances = new Map<FakeWebSocket, string>();
+	readonly activationRequests: Array<{ socket: FakeWebSocket; frame: RelayFrame }> = [];
 	registerCount = 0;
 	enabled = true;
 	pairingCode = "00123456";
+	pairBeginCount = 0;
+	identityName: string | undefined;
+	computer: { computerId: string; label: string; enabled: boolean } | undefined = {
+		computerId: "computer-1",
+		label: "Work",
+		enabled: true,
+	};
 	#connectionId = 0;
 
 	add(socket: FakeWebSocket): void {
@@ -34,6 +42,12 @@ class FakeRelay {
 		const frame = JSON.parse(raw) as RelayFrame;
 		switch (frame.type) {
 			case "activate":
+				this.activationRequests.push({ socket, frame });
+				if (!this.identityName && typeof frame.name !== "string") {
+					socket.deliver({ v: 1, type: "error", id: frame.id, code: "name_required", message: "Name required" });
+					break;
+				}
+				this.identityName ??= String(frame.name);
 				socket.deliver({
 					v: 1,
 					type: "activated",
@@ -48,11 +62,11 @@ class FakeRelay {
 					id: frame.id,
 					connectionId: `connection-${++this.#connectionId}`,
 					identityId: "owner",
-					name: "Owner",
+					name: this.identityName ?? "Owner",
 					deviceId: "desktop-device",
 					kind: "desktop",
 					label: "Desktop",
-					computer: { computerId: "computer-1", label: "Work", enabled: this.enabled },
+					...(this.computer ? { computer: { ...this.computer, enabled: this.enabled } } : {}),
 				});
 				break;
 			case "register":
@@ -63,6 +77,7 @@ class FakeRelay {
 			case "set_enabled": {
 				this.enabled = frame.enabled === true;
 				const computer = { computerId: "computer-1", label: "Work", enabled: this.enabled };
+				this.computer = computer;
 				socket.deliver({ v: 1, type: "computer", id: frame.id, computer });
 				for (const connected of this.sockets) {
 					if (connected !== socket) connected.deliver({ v: 1, type: "computer", computer });
@@ -78,6 +93,7 @@ class FakeRelay {
 				});
 				break;
 			case "pair_begin":
+				this.pairBeginCount++;
 				socket.deliver({
 					v: 1,
 					type: "pair_challenge",
@@ -91,6 +107,21 @@ class FakeRelay {
 				break;
 			default:
 				throw new Error(`Unexpected fake relay request: ${frame.type}`);
+		}
+	}
+
+	confirmPairing(): void {
+		this.computer = { computerId: "computer-1", label: "Work", enabled: true };
+		this.enabled = true;
+		for (const socket of this.sockets) {
+			socket.deliver({ v: 1, type: "paired", computer: this.computer });
+		}
+	}
+
+	renameIdentity(name: string): void {
+		this.identityName = name;
+		for (const socket of this.sockets) {
+			socket.deliver({ v: 1, type: "identity_updated", identityId: "owner", name });
 		}
 	}
 }
@@ -157,9 +188,9 @@ function host(sessionId: string): RemoteDesktopHost {
 	};
 }
 
-async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 2_000): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
-	while (!predicate()) {
+	while (!(await predicate())) {
 		if (Date.now() >= deadline) throw new Error("Timed out waiting for fake relay state.");
 		await new Promise(resolve => setTimeout(resolve, 10));
 	}
@@ -238,6 +269,124 @@ describe("remote runtime coordinates already-running instances", () => {
 			});
 			expect((await fs.stat(path.join(agentDir, "remote"))).mode & 0o777).toBe(0o700);
 			expect((await fs.stat(path.join(agentDir, "remote", "desktop.json"))).mode & 0o777).toBe(0o600);
+		} finally {
+			runtime.dispose();
+			Reflect.set(globalThis, "WebSocket", originalWebSocket);
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("asks for a new identity name only when required, waits for phone confirmation, then reuses the desktop credential", async () => {
+		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-first-pc-"));
+		const relay = new FakeRelay();
+		relay.computer = undefined;
+		useFakeWebSocket(relay);
+		let runtime = new RemoteDesktopRuntime({ agentDir, host: host("session-first-pc") });
+		try {
+			let namePromptCount = 0;
+			const result = await runtime.setup({
+				address: "127.0.0.1",
+				code: "fixture-activation-code",
+				label: "Desktop",
+				allowFileFallback: true,
+				requestName: async () => {
+					namePromptCount++;
+					return "Owner";
+				},
+			});
+			expect(result.pairing?.code).toBe("00123456");
+			expect(namePromptCount).toBe(1);
+			expect(relay.activationRequests).toHaveLength(2);
+			expect(relay.activationRequests[0]?.frame).not.toHaveProperty("name");
+			expect(relay.activationRequests[1]?.frame).toMatchObject({ name: "Owner" });
+			expect(relay.activationRequests[0]?.socket).toBe(relay.activationRequests[1]?.socket);
+			expect(runtime.isPaired).toBe(false);
+			expect(runtime.isEnabled).toBe(false);
+			expect(relay.pairBeginCount).toBe(1);
+			expect(relay.registerCount).toBe(0);
+			expect((await readRemoteConfig(agentDir))?.computer).toBeUndefined();
+
+			relay.confirmPairing();
+			await waitFor(() => runtime.isPaired && runtime.isEnabled && relay.registerCount === 1);
+			expect((await readRemoteConfig(agentDir))?.computer).toMatchObject({
+				computerId: "computer-1",
+				enabled: true,
+			});
+
+			runtime.dispose();
+			runtime = new RemoteDesktopRuntime({ agentDir, host: host("session-reused-pc") });
+			await runtime.start();
+			await waitFor(() => runtime.isConnected && relay.registerCount === 2);
+			expect(relay.activationRequests).toHaveLength(2);
+			expect(namePromptCount).toBe(1);
+			expect(relay.pairBeginCount).toBe(1);
+		} finally {
+			runtime.dispose();
+			Reflect.set(globalThis, "WebSocket", originalWebSocket);
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("uses the server's canonical name for later activations without prompting", async () => {
+		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-existing-identity-"));
+		const relay = new FakeRelay();
+		relay.identityName = "Canonical owner";
+		useFakeWebSocket(relay);
+		const runtime = new RemoteDesktopRuntime({ agentDir, host: host("session-existing-identity") });
+		try {
+			let namePromptCount = 0;
+			await runtime.setup({
+				address: "127.0.0.1",
+				code: "fixture-activation-code",
+				label: "Desktop",
+				allowFileFallback: true,
+				requestName: async () => {
+					namePromptCount++;
+					return "Wrong replacement";
+				},
+			});
+			expect(namePromptCount).toBe(0);
+			expect(relay.activationRequests).toHaveLength(1);
+			expect(relay.activationRequests[0]?.frame).not.toHaveProperty("name");
+			expect((await readRemoteConfig(agentDir))?.name).toBe("Canonical owner");
+		} finally {
+			runtime.dispose();
+			Reflect.set(globalThis, "WebSocket", originalWebSocket);
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("applies live identity updates without disconnecting the desktop controller", async () => {
+		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-identity-update-"));
+		const relay = new FakeRelay();
+		relay.identityName = "Owner";
+		useFakeWebSocket(relay);
+		const statuses: string[] = [];
+		const runtime = new RemoteDesktopRuntime({
+			agentDir,
+			host: host("session-identity-update"),
+			onStatus: message => statuses.push(message),
+		});
+		try {
+			await writeRemoteConfig(agentDir, {
+				address: "127.0.0.1",
+				identityId: "owner",
+				deviceId: "desktop-device",
+				name: "Owner",
+				label: "Desktop",
+				computer: { computerId: "computer-1", label: "Work", enabled: true },
+				enabled: true,
+				credentialStorage: "file",
+				credential: "fixture-credential",
+			});
+			await runtime.start();
+			await waitFor(() => relay.registerCount === 1);
+			relay.renameIdentity("cryptocho");
+			await waitFor(async () => (await readRemoteConfig(agentDir))?.name === "cryptocho");
+			expect(runtime.identityName).toBe("cryptocho");
+			expect(runtime.isConnected).toBe(true);
+			expect(relay.registerCount).toBe(1);
+			expect(statuses).toContain("Remote 身份名称已更新为「cryptocho」。");
 		} finally {
 			runtime.dispose();
 			Reflect.set(globalThis, "WebSocket", originalWebSocket);

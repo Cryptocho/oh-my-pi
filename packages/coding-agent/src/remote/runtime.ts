@@ -73,6 +73,10 @@ export class RemoteDesktopRuntime {
 		return this.#config?.computer;
 	}
 
+	get identityName(): string | undefined {
+		return this.#config?.name;
+	}
+
 	async start(): Promise<void> {
 		if (this.#started) return;
 		this.#started = true;
@@ -86,9 +90,10 @@ export class RemoteDesktopRuntime {
 	async setup(options: {
 		address: string;
 		code: string;
-		name: string;
+		name?: string;
 		label: string;
 		allowFileFallback?: boolean;
+		requestName?: () => Promise<string | undefined>;
 	}): Promise<{ pairing?: { code: string; expiresAt: number }; credentialStorage: RemoteCredentialStorage }> {
 		const vaultAvailable = await remoteCredentialVaultAvailable();
 		if (!vaultAvailable && !options.allowFileFallback) {
@@ -105,7 +110,22 @@ export class RemoteDesktopRuntime {
 		const client = new RemoteConnection(options.address);
 		let activated: Awaited<ReturnType<RemoteConnection["activate"]>>;
 		try {
-			activated = await client.activate(options);
+			const name = options.name?.trim() || undefined;
+			try {
+				activated = await client.activate({ code: options.code, name, label: options.label });
+			} catch (error) {
+				if (
+					!(error instanceof RemoteConnectionError) ||
+					error.code !== "name_required" ||
+					name !== undefined ||
+					!options.requestName
+				) {
+					throw error;
+				}
+				const requestedName = (await options.requestName())?.trim();
+				if (!requestedName) throw new Error("Remote setup was cancelled.");
+				activated = await client.activate({ code: options.code, name: requestedName, label: options.label });
+			}
 		} catch (error) {
 			client.close();
 			throw error;
@@ -122,7 +142,7 @@ export class RemoteDesktopRuntime {
 			name: device.name,
 			label: device.label,
 			computer: device.computer,
-			enabled: true,
+			enabled: device.computer?.enabled === true,
 			credentialStorage,
 			...(credentialStorage === "file" ? { credential } : {}),
 		};
@@ -337,6 +357,13 @@ export class RemoteDesktopRuntime {
 			if (!frame || typeof frame !== "object") return;
 			const message = frame as Record<string, unknown>;
 			if (message.type === "request") this.#controller?.receive(frame);
+			if (
+				message.type === "identity_updated" &&
+				message.identityId === this.#config?.identityId &&
+				typeof message.name === "string"
+			) {
+				this.#updateIdentityName(message.name);
+			}
 			if (message.type === "device_revoked" && message.deviceId === this.#config?.deviceId) {
 				this.#stopController();
 				if (this.#config) {
@@ -359,9 +386,17 @@ export class RemoteDesktopRuntime {
 				if (!this.#stopped && this.#config?.enabled) this.#scheduleReconnect();
 			}
 		});
+		if (device.name !== this.#config?.name) this.#updateIdentityName(device.name);
 		if (device.computer?.computerId) {
 			this.#config = { ...this.#config!, computer: device.computer };
 		}
+	}
+
+	#updateIdentityName(name: string): void {
+		if (!this.#config || this.#config.name === name) return;
+		this.#config = { ...this.#config, name };
+		void writeRemoteConfig(this.#agentDir, this.#config).catch(() => {});
+		this.#onStatus(`Remote 身份名称已更新为「${name}」。`);
 	}
 
 	async #onPaired(computer: RemoteComputer): Promise<void> {

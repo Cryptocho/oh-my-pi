@@ -247,6 +247,40 @@ impl Relay {
 		}
 	}
 
+	fn update_identity_name(&self, identity_id: &str, name: &str) {
+		let (outbounds, instance_ids) = {
+			let Ok(mut state) = self.state.lock() else {
+				return;
+			};
+			let mut outbounds = Vec::new();
+			for client in state
+				.connections
+				.values_mut()
+				.filter(|client| client.device.identity_id == identity_id)
+			{
+				name.clone_into(&mut client.device.name);
+				outbounds.push(client.outbound.clone());
+			}
+			let mut instance_ids = Vec::new();
+			for instance in state
+				.instances
+				.values_mut()
+				.filter(|instance| instance.owner_id == identity_id)
+			{
+				name.clone_into(&mut instance.owner_name);
+				instance_ids.push(instance.instance_id.clone());
+			}
+			(outbounds, instance_ids)
+		};
+		let message = json!({"v":1,"type":"identity_updated","identityId":identity_id,"name":name});
+		for outbound in outbounds {
+			outbound.send(message.clone());
+		}
+		for instance_id in instance_ids {
+			self.broadcast_instance(&instance_id);
+		}
+	}
+
 	fn remove_connection(&self, connection_id: &str) {
 		let (offline_event, unsubscribe) = {
 			let Ok(mut state) = self.state.lock() else {
@@ -1156,15 +1190,19 @@ async fn authenticate_frame(
 				.await;
 				return Ok(None);
 			};
-			let Some(name) = frame.get("name").and_then(Value::as_str) else {
-				send_error_direct(
-					socket,
-					id.as_ref(),
-					"invalid_request",
-					"Activation details are required",
-				)
-				.await;
-				return Ok(None);
+			let name = match frame.get("name") {
+				None => None,
+				Some(Value::String(name)) => Some(name.as_str()),
+				Some(_) => {
+					send_error_direct(
+						socket,
+						id.as_ref(),
+						"invalid_request",
+						"Activation name is invalid",
+					)
+					.await;
+					return Ok(None);
+				},
 			};
 			let Some(label) = frame.get("label").and_then(Value::as_str) else {
 				send_error_direct(
@@ -1190,7 +1228,10 @@ async fn authenticate_frame(
 					return Ok(None);
 				},
 			};
-			match relay.store.activate(code, name, device_kind, label) {
+			match relay
+				.store
+				.activate_with_optional_name(code, name, device_kind, label)
+			{
 				Ok((credential, device)) => {
 					let response = json!({
 						"v":1,"type":"activated","id":id,
@@ -1315,6 +1356,7 @@ fn handle_authenticated(
 		"pair_confirm" => handle_pair_confirm(relay, connection_id, remote_ip, frame, id.as_ref()),
 		"set_enabled" => handle_set_enabled(relay, connection_id, frame, id.as_ref()),
 		"devices_get" => handle_devices_get(relay, connection_id, id.as_ref()),
+		"identity_rename" => handle_identity_rename(relay, connection_id, frame, id.as_ref()),
 		"device_revoke" => handle_device_revoke(relay, connection_id, frame, id.as_ref()),
 		"push_set" => handle_push_set(relay, connection_id, frame, id.as_ref()),
 		"register" => handle_register(relay, connection_id, frame, id.as_ref()),
@@ -1460,6 +1502,37 @@ fn handle_devices_get(
 		.list_devices(&client.device)
 		.map_err(|error| (store_error_code(&error), store_error_message(&error)))?;
 	relay.enqueue(connection_id, json!({"v":1,"type":"devices","id":id,"devices":devices}));
+	Ok(())
+}
+
+fn handle_identity_rename(
+	relay: &Relay,
+	connection_id: &str,
+	frame: &Value,
+	id: Option<&Value>,
+) -> Result<(), (&'static str, &'static str)> {
+	let client = relay
+		.get_client(connection_id)
+		.ok_or(("not_authenticated", "Authenticate first"))?;
+	let name = frame
+		.get("name")
+		.and_then(Value::as_str)
+		.ok_or(("invalid_request", "Identity name is required"))?;
+	let name = relay
+		.store
+		.rename_identity(&client.device, name)
+		.map_err(|error| (store_error_code(&error), store_error_message(&error)))?;
+	relay.enqueue(
+		connection_id,
+		json!({
+			"v":1,
+			"type":"identity_renamed",
+			"id":id,
+			"identityId":client.device.identity_id,
+			"name":name
+		}),
+	);
+	relay.update_identity_name(&client.device.identity_id, &name);
 	Ok(())
 }
 
@@ -2364,6 +2437,7 @@ async fn send_direct(socket: &mut WebSocket, value: Value) -> Result<(), axum::E
 const fn store_error_code(error: &StoreError) -> &'static str {
 	match error {
 		StoreError::ActivationCode => "invalid_activation",
+		StoreError::NameRequired => "name_required",
 		StoreError::Credential => "invalid_credential",
 		StoreError::PairingCode => "invalid_pairing",
 		StoreError::Forbidden => "forbidden",
@@ -2377,6 +2451,7 @@ const fn store_error_code(error: &StoreError) -> &'static str {
 const fn store_error_message(error: &StoreError) -> &'static str {
 	match error {
 		StoreError::ActivationCode => "Activation code is invalid or expired",
+		StoreError::NameRequired => "A name is required for this identity",
 		StoreError::Credential => "Device credential is invalid or revoked",
 		StoreError::PairingCode => "Pairing challenge is invalid or expired",
 		StoreError::Forbidden => "Permission denied",
@@ -2524,6 +2599,143 @@ mod tests {
 				.expect_err("offline instance rejects detail route"),
 			"instance_offline"
 		);
+	}
+
+	#[tokio::test]
+	async fn identity_rename_updates_live_devices_and_instance_snapshots_without_disconnect() {
+		let root = tempfile::tempdir().expect("temporary store");
+		let store = Arc::new(Store::open(&root.path().join("remote.sqlite3")).expect("open store"));
+		let (code, _) = store
+			.issue_activation_code(1, 60_000)
+			.expect("issue identity code");
+		let (phone_credential, phone) = store
+			.activate(&code, "Alice", DeviceKind::Phone, "Phone")
+			.expect("activate first phone");
+		let (desktop_credential, desktop) = store
+			.activate_with_optional_name(&code, None, DeviceKind::Desktop, "Computer")
+			.expect("activate desktop");
+		let (second_phone_credential, _second_phone) = store
+			.activate_with_optional_name(&code, None, DeviceKind::Phone, "Second phone")
+			.expect("activate second phone");
+		let (pairing_code, ..) = store
+			.begin_pairing(&desktop, "Computer")
+			.expect("begin pairing");
+		store
+			.confirm_pairing(&phone, &pairing_code)
+			.expect("confirm pairing");
+		let relay = Relay::new(store.clone(), None).expect("create relay");
+		let registered_desktop = store
+			.authenticate(&desktop_credential)
+			.expect("authenticate desktop");
+		let computer_id = registered_desktop
+			.computer
+			.as_ref()
+			.expect("paired desktop")
+			.computer_id
+			.clone();
+		assert!(
+			registered_desktop
+				.computer
+				.as_ref()
+				.is_some_and(|computer| computer.enabled)
+		);
+		let mut desktop_receiver = register_test_connection(&relay, "desktop", registered_desktop);
+		let registered_phone = store
+			.authenticate(&phone_credential)
+			.expect("authenticate phone");
+		let mut phone_receiver = register_test_connection(&relay, "phone", registered_phone);
+		let registered_second_phone = store
+			.authenticate(&second_phone_credential)
+			.expect("authenticate second phone");
+		let mut second_phone_receiver =
+			register_test_connection(&relay, "second-phone", registered_second_phone);
+
+		let status = json!({
+			"sessionId":"session",
+			"project":"project",
+			"title":"Title",
+			"state":"idle"
+		});
+		relay
+			.register_instance("desktop", "instance", status)
+			.expect("register desktop instance");
+		{
+			let mut state = relay.state.lock().expect("lock relay state");
+			state
+				.connections
+				.get_mut("phone")
+				.expect("phone connection")
+				.watching_instances = true;
+			state
+				.connections
+				.get_mut("second-phone")
+				.expect("second phone connection")
+				.watching_instances = true;
+		}
+
+		let id = json!("rename-request");
+		handle_identity_rename(&relay, "phone", &json!({"name":"cryptocho"}), Some(&id))
+			.expect("rename through authenticated phone");
+
+		assert_eq!(
+			queued_json(&mut phone_receiver),
+			json!({
+				"v":1,
+				"type":"identity_renamed",
+				"id":"rename-request",
+				"identityId":phone.identity_id,
+				"name":"cryptocho"
+			})
+		);
+		assert_eq!(
+			queued_json(&mut phone_receiver),
+			json!({
+				"v":1,
+				"type":"identity_updated",
+				"identityId":phone.identity_id,
+				"name":"cryptocho"
+			})
+		);
+		assert_eq!(
+			queued_json(&mut desktop_receiver),
+			json!({
+				"v":1,
+				"type":"identity_updated",
+				"identityId":phone.identity_id,
+				"name":"cryptocho"
+			})
+		);
+		assert_eq!(
+			queued_json(&mut second_phone_receiver),
+			json!({
+				"v":1,
+				"type":"identity_updated",
+				"identityId":phone.identity_id,
+				"name":"cryptocho"
+			})
+		);
+		let instance_update = queued_json(&mut phone_receiver);
+		assert_eq!(instance_update["type"], "instance");
+		assert_eq!(instance_update["instance"]["ownerName"], "cryptocho");
+		let second_instance_update = queued_json(&mut second_phone_receiver);
+		assert_eq!(second_instance_update["instance"]["ownerName"], "cryptocho");
+
+		let state = relay.state.lock().expect("lock relay state");
+		assert_eq!(state.connections.len(), 3);
+		assert_eq!(state.connections["desktop"].device.name, "cryptocho");
+		assert_eq!(state.connections["phone"].device.name, "cryptocho");
+		assert_eq!(state.connections["second-phone"].device.name, "cryptocho");
+		assert_eq!(
+			state.connections["desktop"]
+				.device
+				.computer
+				.as_ref()
+				.map(|computer| computer.computer_id.as_str()),
+			Some(computer_id.as_str())
+		);
+		assert!(state.connections["phone"].watching_instances);
+		assert!(state.instances["instance"].online);
+		assert_eq!(state.instances["instance"].owner_name, "cryptocho");
 	}
 
 	#[tokio::test]

@@ -960,6 +960,136 @@ describe("remote session action adapter", () => {
 });
 
 describe("remote live session projection", () => {
+	test("keeps child task deliveries out of Main snapshots, history, and live updates", async () => {
+		const childReport = "CHILD_REPORT_SENTINEL_B5f2";
+		const taskCall = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "task-call", name: "task", arguments: { task: "inspect" } }],
+			timestamp: 1,
+			stopReason: "toolUse",
+		} as unknown as AgentMessage;
+		const taskToolResult = {
+			role: "toolResult",
+			toolCallId: "task-call",
+			toolName: "task",
+			content: [{ type: "text", text: childReport }],
+			details: { results: [{ id: "researcher", agent: "scout", exitCode: 0, output: childReport }] },
+			isError: false,
+			timestamp: 2,
+		} as unknown as AgentMessage;
+		const taskDelivery = {
+			role: "custom",
+			customType: "async-result",
+			content: childReport,
+			display: true,
+			details: { jobs: [{ jobId: "task-job", type: "task" }] },
+			timestamp: 3,
+		} as unknown as AgentMessage;
+		const mainReply = {
+			role: "assistant",
+			content: [{ type: "text", text: "Main's answer." }],
+			timestamp: 4,
+			stopReason: "stop",
+		} as unknown as AgentMessage;
+		let messages: AgentMessage[] = [taskCall, taskToolResult, taskDelivery, mainReply];
+		let sessionListener: ((event: AgentSessionEvent) => void) | undefined;
+		const child = {
+			id: "researcher",
+			title: "Researcher",
+			status: "idle",
+			activity: "Read the project files.",
+			result: childReport,
+		} as const;
+		const session = {
+			sessionManager: {
+				getSessionId: () => "session-1",
+				getCwd: () => "/tmp/project",
+				getHeader: () => ({ title: "Main" }),
+				getBranch: () => [],
+				getEntry: () => undefined,
+			},
+			get messages() {
+				return messages;
+			},
+			agent: {
+				state: { messages: [] },
+				peekSteeringQueue: () => [],
+				peekFollowUpQueue: () => [],
+				peekUndeliveredQueuedMessages: () => [],
+			},
+			isStreaming: false,
+			isRunActive: false,
+			obfuscator: undefined,
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getGoalModeState: () => undefined,
+			subscribe: (listener: (event: AgentSessionEvent) => void) => {
+				sessionListener = listener;
+				return () => {
+					sessionListener = undefined;
+				};
+			},
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [child],
+			getTodos: () => [],
+		});
+		const unsubscribe = host.subscribe(() => {});
+
+		const assertMainProjection = async (): Promise<void> => {
+			const snapshot = host.getSnapshot();
+			expect(snapshot.blocks.map(block => block.text).join("\n")).toContain("Main's answer.");
+			expect(snapshot.blocks.map(block => block.text).join("\n")).not.toContain(childReport);
+			expect(snapshot.agents).toEqual([child]);
+			expect(snapshot.agents[0]?.result).toBe(childReport);
+			const history = await host.getHistory?.(undefined, 50);
+			expect(history?.blocks.map(block => block.text).join("\n")).toContain("Main's answer.");
+			expect(history?.blocks.map(block => block.text).join("\n")).not.toContain(childReport);
+		};
+
+		await assertMainProjection();
+		const liveTaskDelivery = {
+			...taskDelivery,
+			content: "Live child transcript must not appear in Main chat either.",
+			timestamp: 5,
+		} as AgentMessage;
+		messages = [...messages, liveTaskDelivery];
+		sessionListener?.({ type: "message_start", message: liveTaskDelivery });
+		await assertMainProjection();
+
+		const intersessionIrc = {
+			role: "custom",
+			customType: "irc:incoming",
+			content: "IRC incoming prompt from another session.",
+			display: false,
+			details: {
+				id: "intersession-irc-1",
+				from: "other-main",
+				fromLabel: "Other Main",
+				message: "Please check the shared change.",
+				fromParent: true,
+			},
+			timestamp: 6,
+		} as unknown as AgentMessage;
+		messages = [...messages, intersessionIrc];
+		sessionListener?.({ type: "irc_message", message: intersessionIrc } as AgentSessionEvent);
+		expect(host.getSnapshot().transients).toMatchObject([
+			{
+				kind: "irc",
+				direction: "incoming",
+				originLabel: "Other Main",
+				text: "Please check the shared change.",
+			},
+		]);
+		await assertMainProjection();
+		unsubscribe();
+	});
+
 	test("keeps a stable block ID while a persisted system entry becomes rewindable", () => {
 		const message = {
 			role: "custom",
@@ -1156,6 +1286,105 @@ describe("remote visible transcript projection", () => {
 		});
 		expect(projection.blocks).toEqual([]);
 		expect(projection.rewindPoints).toEqual([]);
+	});
+
+	test("compacts Main task results and rewind previews but keeps child details and non-task jobs", () => {
+		const childReport = "CHILD_TASK_REPORT_SENTINEL_63a9";
+		const imageData = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x02]).toString("base64");
+		const taskCall = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "task-1", name: "task", arguments: { task: "inspect" } }],
+			timestamp: 2,
+			stopReason: "toolUse",
+		} as unknown as AgentMessage;
+		const taskToolResult = {
+			role: "toolResult",
+			toolCallId: "task-1",
+			toolName: "task",
+			content: [
+				{ type: "text", text: childReport },
+				{ type: "image", mimeType: "image/png", data: imageData },
+			],
+			details: {
+				results: [
+					{ id: "child-task-1", agent: "scout", exitCode: 0, output: childReport },
+					{ id: "child-task-2", agent: "reviewer", exitCode: 1, error: "partial failure", output: childReport },
+				],
+			},
+			isError: false,
+			timestamp: 3,
+		} as unknown as AgentMessage;
+		const messages = [
+			{ role: "user", content: "Main request", timestamp: 1 },
+			taskCall,
+			taskToolResult,
+			{
+				role: "custom",
+				customType: "async-result",
+				content: "Child task transcript that belongs in the agent card.",
+				display: true,
+				details: { jobs: [{ jobId: "task-job", type: "task" }] },
+				timestamp: 4,
+			},
+			{
+				role: "custom",
+				customType: "async-result",
+				content: "Non-task job result belongs in Main.",
+				display: true,
+				details: { jobs: [{ jobId: "shell-job", type: "bash" }] },
+				timestamp: 5,
+			},
+			{
+				role: "custom",
+				customType: "async-result",
+				content: "Mixed task and shell result belongs in Main.",
+				display: true,
+				details: {
+					jobs: [
+						{ jobId: "task-job-2", type: "task" },
+						{ jobId: "shell-job-2", type: "bash" },
+					],
+				},
+				timestamp: 6,
+			},
+			{
+				role: "assistant",
+				content: [{ type: "text", text: "Main's own reply." }],
+				timestamp: 7,
+				stopReason: "stop",
+			},
+		] as unknown as AgentMessage[];
+
+		const projection = projectRemoteMessages({
+			sessionId: "s1",
+			messages,
+			taskResultMode: "receipt",
+			messageEntryIds: new Map([
+				[taskCall, "task-call-entry"],
+				[taskToolResult, "task-result-entry"],
+			]),
+			rewindPointForEntry: entryId => ({ pointId: entryId ?? "unknown", navigable: true }),
+		});
+		const text = projection.blocks.map(block => block.text).join("\n");
+		expect(text).toContain("Main request");
+		expect(text).toContain("task");
+		expect(projection.blocks.some(block => block.kind === "tool")).toBe(true);
+		expect(text).toContain("[task] scout (child-task-1) done");
+		expect(text).toContain("reviewer (child-task-2) failed");
+		expect(text).toContain("Main's own reply.");
+		expect(text).not.toContain(childReport);
+		expect(projection.attachments.size).toBe(0);
+		const resultRewind = projection.rewindPoints.find(point => point.pointId === "task-result-entry");
+		expect(resultRewind?.preview).toContain("[task] scout (child-task-1) done");
+		expect(resultRewind?.preview).not.toContain(childReport);
+		expect(text).not.toContain("task-job");
+		expect(text).toContain("[async-result] shell-job");
+		expect(text).toContain("[async-result] shell-job-2");
+		expect(text).not.toContain("task-job-2");
+
+		const childDetails = projectRemoteMessages({ sessionId: "child", messages: [taskCall, taskToolResult] });
+		expect(childDetails.blocks.map(block => block.text).join("\n")).toContain(childReport);
+		expect(childDetails.attachments.size).toBe(1);
 	});
 
 	test("projects content-less compaction summaries without assuming content is an array", () => {

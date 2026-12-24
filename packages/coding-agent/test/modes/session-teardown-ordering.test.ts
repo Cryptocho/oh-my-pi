@@ -227,6 +227,7 @@ describe("session teardown ordering", () => {
 
 	it("/remote setup masks the activation code before it reaches the activation request", async () => {
 		const h = await createModeHarness({ model: createMockModel({ provider: "openai", id: "gpt-test" }) });
+		const agentDir = vi.spyOn(h.mode.settings, "getAgentDir").mockReturnValue(h.dir);
 		try {
 			await using ui = await nativeShell(h.mode.shell);
 			const addressPrompt = Promise.withResolvers<void>();
@@ -251,9 +252,10 @@ describe("session teardown ordering", () => {
 				if (title === "平台安全存储不可用") fallbackPrompt.resolve();
 				return result;
 			});
-			const runtimeSetup = vi
-				.spyOn(RemoteDesktopRuntime.prototype, "setup")
-				.mockResolvedValue({ credentialStorage: "file" });
+			const runtimeSetup = vi.spyOn(RemoteDesktopRuntime.prototype, "setup").mockImplementation(async options => {
+				await options.requestName?.();
+				return { credentialStorage: "file" };
+			});
 			const showStatus = vi.spyOn(h.mode, "showStatus");
 			const setup = executeBuiltinSlashCommand("/remote setup", { ctx: h.mode, draftDetached: true });
 			try {
@@ -276,22 +278,25 @@ describe("session teardown ordering", () => {
 				expect(JSON.stringify(ui.tree("dock"))).not.toContain(code);
 				ui.type("\r");
 				inputOpen = false;
-				await namePrompt.promise;
-				ui.type("Test owner");
-				ui.type("\r");
-				inputOpen = false;
 				await labelPrompt.promise;
 				ui.type("Test desktop");
 				ui.type("\r");
 				inputOpen = false;
+				await namePrompt.promise;
+				ui.type("Test owner");
+				ui.type("\r");
+				inputOpen = false;
 				await setup;
-				expect(runtimeSetup).toHaveBeenCalledWith({
-					address: "127.0.0.1",
-					code,
-					name: "Test owner",
-					label: "Test desktop",
-					allowFileFallback: true,
-				});
+				expect(runtimeSetup).toHaveBeenCalledWith(
+					expect.objectContaining({
+						address: "127.0.0.1",
+						code,
+						label: "Test desktop",
+						allowFileFallback: true,
+						requestName: expect.any(Function),
+					}),
+				);
+				expect(showStatus).toHaveBeenCalledWith(expect.stringContaining("电脑尚未完成手机确认"), { key: "remote" });
 				expect(showStatus).toHaveBeenCalledWith(
 					expect.stringContaining(
 						`Remote 设备凭证已保存到权限受限的本地文件（明文）：${path.join(h.mode.settings.getAgentDir(), "remote", "desktop.json")}`,
@@ -305,6 +310,7 @@ describe("session teardown ordering", () => {
 				confirmSpy.mockRestore();
 				runtimeSetup.mockRestore();
 				showStatus.mockRestore();
+				agentDir.mockRestore();
 			}
 		} finally {
 			await h.dispose();

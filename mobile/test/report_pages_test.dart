@@ -7,6 +7,7 @@ import 'package:omp_remote/remote/models.dart';
 import 'package:omp_remote/remote/remote_client.dart';
 import 'package:omp_remote/ui/home_shell.dart';
 import 'package:omp_remote/ui/report_components.dart';
+import 'package:omp_remote/ui/report_source_selector.dart';
 import 'package:omp_remote/ui/report_trend_chart.dart';
 import 'package:omp_remote/ui/statistics_page.dart';
 import 'package:omp_remote/ui/theme.dart';
@@ -31,6 +32,36 @@ const _secondComputer = RemoteInstance(
   instanceId: 'omp-b',
   computerId: 'computer-b',
   computerLabel: '工作站 B',
+  ownerId: 'owner-a',
+  ownerName: '我',
+  online: true,
+  status: InstanceStatus(
+    sessionId: 'unused',
+    project: '',
+    title: '',
+    state: InstanceState.idle,
+  ),
+);
+
+const _firstComputerSecondInstance = RemoteInstance(
+  instanceId: 'omp-a2',
+  computerId: 'computer-a',
+  computerLabel: '工作站 A',
+  ownerId: 'owner-a',
+  ownerName: '我',
+  online: true,
+  status: InstanceStatus(
+    sessionId: 'unused',
+    project: '',
+    title: '',
+    state: InstanceState.idle,
+  ),
+);
+
+const _sameNamedComputer = RemoteInstance(
+  instanceId: 'omp-c',
+  computerId: 'computer-c',
+  computerLabel: '工作站 A',
   ownerId: 'owner-a',
   ownerName: '我',
   online: true,
@@ -442,6 +473,12 @@ class _ReportApp extends RemoteAppState {
   final List<RemoteInstance> _instances;
   int refreshCount = 0;
 
+  void replaceInstances(List<RemoteInstance> instances) {
+    _instances
+      ..clear()
+      ..addAll(instances);
+  }
+
   @override
   RemoteClient get client => reportClient;
 
@@ -455,6 +492,41 @@ class _ReportApp extends RemoteAppState {
 }
 
 void main() {
+  test('report sources select one stable live instance per owned computer', () {
+    const offlineComputer = RemoteInstance(
+      instanceId: 'omp-offline',
+      computerId: 'computer-offline',
+      computerLabel: '离线工作站',
+      ownerId: 'owner-a',
+      ownerName: '我',
+      online: false,
+      status: InstanceStatus(
+        sessionId: 'unused',
+        project: '',
+        title: '',
+        state: InstanceState.idle,
+      ),
+    );
+    final sources = reportSourceComputers(
+      [
+        _otherOwner,
+        offlineComputer,
+        _firstComputerSecondInstance,
+        _firstComputer,
+        _sameNamedComputer,
+      ],
+      'owner-a',
+      preferredComputerId: 'computer-a',
+      preferredInstanceId: 'omp-a2',
+    );
+
+    expect(sources.map((source) => source.computerId).toList(), [
+      'computer-a',
+      'computer-c',
+    ]);
+    expect(sources.first.instanceId, 'omp-a2');
+  });
+
   testWidgets('top-level 用量 and 统计 tabs preserve notifications', (
     tester,
   ) async {
@@ -571,6 +643,65 @@ void main() {
     expect(client.usageRequests.last, ('computer-b', 'omp-b'));
     expect(client.usageRequests, hasLength(2));
   });
+
+  testWidgets(
+    'usage shows one source per online computer and follows instance churn',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final client = _ReportClient();
+      final app = _ReportApp(client, [
+        _otherOwner,
+        _firstComputer,
+        _firstComputerSecondInstance,
+        _sameNamedComputer,
+      ]);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: Scaffold(body: UsagePage(app: app, active: true)),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(client.usageRequests, [('computer-a', 'omp-a')]);
+
+      await tester.tap(find.byType(DropdownButtonFormField<String>));
+      await tester.pumpAndSettle();
+      expect(find.text('工作站 A · computer-a'), findsWidgets);
+      expect(find.text('工作站 A · computer-c'), findsOneWidget);
+      await tester.tap(find.text('工作站 A · computer-c'));
+      await tester.pumpAndSettle();
+      expect(client.usageRequests.last, ('computer-c', 'omp-c'));
+
+      await tester.tap(find.byType(DropdownButtonFormField<String>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('工作站 A · computer-a'));
+      await tester.pumpAndSettle();
+      expect(client.usageRequests.last, ('computer-a', 'omp-a'));
+
+      app.replaceInstances([
+        _firstComputerSecondInstance,
+        _sameNamedComputer,
+        _secondComputer,
+      ]);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: Scaffold(body: UsagePage(app: app, active: true)),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(client.usageRequests, [
+        ('computer-a', 'omp-a'),
+        ('computer-c', 'omp-c'),
+        ('computer-a', 'omp-a'),
+        ('computer-a', 'omp-a2'),
+      ]);
+    },
+  );
 
   testWidgets(
     'usage handles offline, loading, errors, refresh and empty activity',
@@ -803,6 +934,48 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('平均耗时'), findsOneWidget);
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'statistics keeps a computer selected when its live instance is replaced',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final client = _ReportClient();
+      final app = _ReportApp(client, [
+        _firstComputer,
+        _firstComputerSecondInstance,
+        _sameNamedComputer,
+      ]);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: Scaffold(body: StatisticsPage(app: app, active: true)),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(client.dashboardRequests.map((request) => request.$1).toList(), [
+        'computer-a',
+      ]);
+      expect(client.dashboardRequests.single.$2, 'omp-a');
+
+      app.replaceInstances([_firstComputerSecondInstance, _sameNamedComputer]);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: Scaffold(body: StatisticsPage(app: app, active: true)),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(client.dashboardRequests.map((request) => request.$1).toList(), [
+        'computer-a',
+        'computer-a',
+      ]);
+      expect(client.dashboardRequests.last.$2, 'omp-a2');
     },
   );
 

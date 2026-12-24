@@ -78,17 +78,91 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
+  Future<void> _editDisplayName() async {
+    var name = widget.app.displayName;
+    String? validationError;
+    final value = await showDialog<String>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('修改用户名'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('更改后会同步到此身份的其他在线设备。'),
+              const SizedBox(height: 14),
+              TextFormField(
+                initialValue: name,
+                autofocus: true,
+                textInputAction: TextInputAction.done,
+                decoration: InputDecoration(
+                  labelText: '用户名',
+                  prefixIcon: const Icon(Icons.person_outline),
+                  errorText: validationError,
+                ),
+                onChanged: (value) {
+                  name = value;
+                  if (validationError != null) {
+                    setDialogState(() => validationError = null);
+                  }
+                },
+                onFieldSubmitted: (value) {
+                  name = value;
+                  if (value.trim().isEmpty) {
+                    setDialogState(() => validationError = '请输入显示名称');
+                  } else {
+                    Navigator.pop(context, value.trim());
+                  }
+                },
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () {
+                if (name.trim().isEmpty) {
+                  setDialogState(() => validationError = '请输入显示名称');
+                } else {
+                  Navigator.pop(context, name.trim());
+                }
+              },
+              child: const Text('保存'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || value == null || value.trim() == widget.app.displayName) {
+      return;
+    }
+    setState(() => _working = true);
+    try {
+      await widget.app.renameIdentity(value);
+      await _toast('用户名已更新为「${widget.app.displayName}」');
+    } catch (error) {
+      await _toast('用户名修改失败：${_identityNameError(error)}');
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+  }
+
   Future<void> _changeServer() async {
-    final controller = TextEditingController(text: widget.app.server);
+    var address = widget.app.server;
     final value = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('服务器地址'),
-        content: TextField(
-          controller: controller,
+        content: TextFormField(
+          initialValue: address,
           autofocus: true,
           keyboardType: TextInputType.url,
           autocorrect: false,
+          onChanged: (value) => address = value,
           decoration: const InputDecoration(hintText: '203.0.113.20'),
         ),
         actions: [
@@ -97,13 +171,12 @@ class _SettingsPageState extends State<SettingsPage> {
             child: const Text('取消'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(context, controller.text),
+            onPressed: () => Navigator.pop(context, address),
             child: const Text('保存并连接'),
           ),
         ],
       ),
     );
-    controller.dispose();
     if (value == null || value.trim().isEmpty) return;
     await widget.app.connect(value, widget.app.credential!);
   }
@@ -122,7 +195,7 @@ class _SettingsPageState extends State<SettingsPage> {
       if (app.deviceId.isNotEmpty) '设备 ID · ${_shortId(app.deviceId)}',
     ].join(' · ');
     return AnimatedBuilder(
-      animation: Listenable.merge([app.notifications, app.foreground]),
+      animation: Listenable.merge([app, app.notifications, app.foreground]),
       builder: (context, _) => CustomScrollView(
         slivers: [
           const SliverAppBar(title: Text('设置'), pinned: true),
@@ -140,10 +213,16 @@ class _SettingsPageState extends State<SettingsPage> {
                           child: Icon(Icons.person_outline, color: Mocha.blue),
                         ),
                         title: Text(app.displayName),
+                        onTap: _working ? null : _editDisplayName,
                         subtitle: Text(
                           deviceDescription.isEmpty
                               ? '当前设备'
                               : deviceDescription,
+                        ),
+                        trailing: IconButton(
+                          tooltip: '修改用户名',
+                          onPressed: _working ? null : _editDisplayName,
+                          icon: const Icon(Icons.edit_outlined),
                         ),
                       ),
                       const Divider(height: 1),
@@ -348,10 +427,9 @@ class _SettingsPageState extends State<SettingsPage> {
                   ),
                 ),
                 const SizedBox(height: 18),
-                _SectionHeading(title: '已配对电脑'),
+                _SectionHeading(title: '设备'),
                 _PairingCard(app: app),
-                const SizedBox(height: 18),
-                _SectionHeading(title: '已激活设备'),
+                const SizedBox(height: 12),
                 _DevicesCard(app: app, toast: _toast),
                 const SizedBox(height: 18),
                 SizedBox(
@@ -422,28 +500,12 @@ class _PairingCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Card(
-    child: Column(
-      children: [
-        ListTile(
-          leading: const Icon(Icons.add_link_rounded, color: Mocha.blue),
-          title: const Text('输入 OMP 一次性配对码'),
-          subtitle: const Text('也可在电脑上发起配对后使用此码'),
-          trailing: const Icon(Icons.chevron_right_rounded),
-          onTap: () => _pair(context),
-        ),
-        if (app.pairedComputers.isNotEmpty) ...[
-          const Divider(height: 1),
-          for (final computer in app.pairedComputers)
-            ListTile(
-              leading: const Icon(Icons.computer_rounded),
-              title: Text(computer.label),
-              subtitle: Text(
-                '所有者 · ${computer.ownerName}\n'
-                '远程访问${computer.enabled ? '已启用' : '已关闭'}',
-              ),
-            ),
-        ],
-      ],
+    child: ListTile(
+      leading: const Icon(Icons.add_link_rounded, color: Mocha.blue),
+      title: const Text('输入 OMP 一次性配对码'),
+      subtitle: const Text('也可在电脑上发起配对后使用此码'),
+      trailing: const Icon(Icons.chevron_right_rounded),
+      onTap: () => _pair(context),
     ),
   );
 }
@@ -458,20 +520,25 @@ class _DevicesCard extends StatefulWidget {
 }
 
 class _DevicesCardState extends State<_DevicesCard> {
-  late Future<List<PairedDevice>> _future;
-  late RemoteClient? _lastAuthenticatedClient;
+  String? _revokingDeviceId;
+  RemoteClient? _lastAuthenticatedClient;
   StreamSubscription<RemoteClient?>? _connectionSubscription;
 
   @override
   void initState() {
     super.initState();
-    _lastAuthenticatedClient = widget.app.authenticated
-        ? widget.app.client
-        : null;
-    _future = widget.app.getDevices();
+    _lastAuthenticatedClient = widget.app.client;
+    widget.app.addListener(_onAppChanged);
     _connectionSubscription = widget.app.connectionEvents.listen(
       _onConnectionChanged,
     );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_refresh());
+    });
+  }
+
+  void _onAppChanged() {
+    if (mounted) setState(() {});
   }
 
   void _onConnectionChanged(RemoteClient? client) {
@@ -481,93 +548,83 @@ class _DevicesCardState extends State<_DevicesCard> {
     unawaited(_refresh());
   }
 
-  Future<void> _refresh() async {
-    final next = widget.app.getDevices();
-    setState(() {
-      _future = next;
-    });
-    try {
-      await next;
-    } catch (_) {
-      // FutureBuilder keeps the visible error and manual retry affordance.
-    }
-  }
+  Future<void> _refresh() => widget.app.refreshDevices();
 
   @override
   void dispose() {
+    widget.app.removeListener(_onAppChanged);
     unawaited(_connectionSubscription?.cancel());
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) => Card(
-    child: FutureBuilder<List<PairedDevice>>(
-      future: _future,
-      builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) {
-          return const Padding(
-            padding: EdgeInsets.all(20),
-            child: Center(child: CircularProgressIndicator()),
-          );
-        }
-        if (snapshot.hasError) {
-          return ListTile(
-            title: const Text('无法载入设备列表'),
-            subtitle: Text(_deviceListError(snapshot.error)),
-            trailing: IconButton(
-              tooltip: '重试',
-              onPressed: _refresh,
-              icon: const Icon(Icons.refresh_rounded),
-            ),
-          );
-        }
-        final devices = snapshot.data ?? const [];
-        if (devices.isEmpty) {
-          return ListTile(
-            title: const Text('没有其他已激活设备'),
-            subtitle: const Text('只有当前设备'),
-            trailing: IconButton(
-              tooltip: '刷新',
-              onPressed: _refresh,
-              icon: const Icon(Icons.refresh_rounded),
-            ),
-          );
-        }
-        return Column(
-          children: [
-            for (final device in devices)
-              ListTile(
-                leading: Icon(
-                  device.kind == 'desktop'
-                      ? Icons.computer_outlined
-                      : Icons.phone_android_outlined,
-                ),
-                title: Text(
-                  device.label.isEmpty ? device.deviceId : device.label,
-                ),
-                subtitle: Text(_deviceStateLabel(device)),
-                trailing: device.deviceId == widget.app.deviceId
-                    ? const Chip(label: Text('本机'))
-                    : IconButton(
-                        tooltip: '撤销此设备',
-                        onPressed: () => _revoke(device),
-                        icon: const Icon(
-                          Icons.remove_circle_outline,
-                          color: Mocha.red,
-                        ),
-                      ),
+  Widget build(BuildContext context) {
+    final app = widget.app;
+    final devices = app.devices;
+    return Card(
+      child: app.devicesLoading
+          ? const Padding(
+              padding: EdgeInsets.all(20),
+              child: Center(child: CircularProgressIndicator()),
+            )
+          : app.devicesError != null
+          ? ListTile(
+              title: const Text('无法载入设备列表'),
+              subtitle: Text(_deviceListError(app.devicesError)),
+              trailing: IconButton(
+                tooltip: '重试',
+                onPressed: app.devicesLoading ? null : _refresh,
+                icon: const Icon(Icons.refresh_rounded),
               ),
-          ],
-        );
-      },
-    ),
-  );
+            )
+          : devices.isEmpty
+          ? ListTile(
+              title: const Text('没有已激活设备'),
+              subtitle: const Text('设备将在激活或配对后显示在这里'),
+              trailing: IconButton(
+                tooltip: '刷新',
+                onPressed: app.devicesLoading ? null : _refresh,
+                icon: const Icon(Icons.refresh_rounded),
+              ),
+            )
+          : Column(
+              children: [
+                for (final device in devices)
+                  ListTile(
+                    leading: Icon(
+                      device.kind == 'desktop'
+                          ? Icons.computer_outlined
+                          : Icons.phone_android_outlined,
+                    ),
+                    title: Text(device.displayLabel),
+                    subtitle: Text(_deviceStateLabel(device)),
+                    trailing: device.deviceId == app.deviceId
+                        ? const Chip(label: Text('本机'))
+                        : _revokingDeviceId == device.deviceId
+                        ? const SizedBox.square(
+                            dimension: 24,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : IconButton(
+                            tooltip: '撤销此设备',
+                            onPressed: _revokingDeviceId == null
+                                ? () => _revoke(device)
+                                : null,
+                            icon: const Icon(
+                              Icons.remove_circle_outline,
+                              color: Mocha.red,
+                            ),
+                          ),
+                  ),
+              ],
+            ),
+    );
+  }
 
   String _deviceStateLabel(PairedDevice device) {
     if (device.kind != 'desktop') return '手机';
-    if (!device.computerPaired) return '电脑 · 已注册，尚未配对';
-    return '电脑 · 已配对 · 远程访问'
-        '${device.computerEnabled ? '已启用' : '已关闭'}';
+    if (!device.computerPaired) return '电脑 · 待配对';
+    return device.computerEnabled ? '电脑 · 已配对 · 远程访问已启用' : '电脑 · 已配对 · 远程访问已关闭';
   }
 
   Future<void> _revoke(PairedDevice device) async {
@@ -575,7 +632,7 @@ class _DevicesCardState extends State<_DevicesCard> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('撤销设备？'),
-        content: Text('将立即关闭「${device.label}」的访问并阻止后续通知。已查看的内容无法收回。'),
+        content: Text('将立即关闭「${device.displayLabel}」的访问并阻止后续通知。已查看的内容无法收回。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -589,12 +646,14 @@ class _DevicesCardState extends State<_DevicesCard> {
         ],
       ),
     );
-    if (accepted != true) return;
+    if (!mounted || accepted != true) return;
+    setState(() => _revokingDeviceId = device.deviceId);
     try {
       await widget.app.revokeDevice(device.deviceId);
-      await _refresh();
     } catch (error) {
       await widget.toast('$error');
+    } finally {
+      if (mounted) setState(() => _revokingDeviceId = null);
     }
   }
 }
@@ -621,6 +680,13 @@ String _shortId(String value) => value.length <= 12
 String _deviceListError(Object? error) => switch (error) {
   TimeoutException() => '服务器响应超时，连接正在恢复；请稍后重试。',
   RemoteProtocolException(:final message) => message,
+  _ => '$error',
+};
+
+String _identityNameError(Object error) => switch (error) {
+  RemoteProtocolException(:final message) => message,
+  FormatException(:final message) => message,
+  StateError(:final message) => message,
   _ => '$error',
 };
 

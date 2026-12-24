@@ -110,7 +110,7 @@ export class RemoteConnection {
 		}
 	}
 
-	async activate(options: { code: string; name: string; label: string }): Promise<{
+	async activate(options: { code: string; name?: string; label: string }): Promise<{
 		credential: string;
 		device: RemoteAuthenticatedDevice;
 	}> {
@@ -121,7 +121,7 @@ export class RemoteConnection {
 			{
 				id,
 				code: options.code,
-				name: options.name,
+				...(options.name === undefined ? {} : { name: options.name }),
 				kind: "desktop",
 				label: options.label,
 			},

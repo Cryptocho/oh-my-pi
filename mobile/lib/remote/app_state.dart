@@ -11,13 +11,16 @@ import 'foreground_notifications.dart';
 import 'notification_center.dart';
 import 'remote_client.dart';
 
+class _ActivationCancelled implements Exception {
+  const _ActivationCancelled();
+}
+
 class PairedDevice {
   const PairedDevice({
     required this.deviceId,
     required this.kind,
     required this.label,
     required this.createdAt,
-    required this.computerPaired,
     this.computerId,
     this.computerLabel,
     this.computerEnabled = false,
@@ -27,22 +30,33 @@ class PairedDevice {
   final String kind;
   final String label;
   final int createdAt;
-  final bool computerPaired;
   final String? computerId;
   final String? computerLabel;
   final bool computerEnabled;
+  bool get computerPaired => computerId?.trim().isNotEmpty == true;
+  String get displayLabel => computerPaired
+      ? computerLabel?.trim().isNotEmpty == true
+            ? computerLabel!.trim()
+            : 'OMP 电脑'
+      : label.trim().isNotEmpty
+      ? label.trim()
+      : deviceId;
 
   factory PairedDevice.fromJson(JsonMap json) {
     final computer = asJsonMap(json['computer']);
+    final computerId = computer['computerId'] as String?;
+    final validComputerId = computerId?.trim().isNotEmpty == true;
+    final computerLabel = computer['label'] as String?;
     return PairedDevice(
       deviceId: json['deviceId'] as String? ?? '',
       kind: json['kind'] as String? ?? '',
       label: json['label'] as String? ?? '',
       createdAt: json['createdAt'] as int? ?? 0,
-      computerPaired: json['computer'] is Map,
-      computerId: computer['computerId'] as String?,
-      computerLabel: computer['label'] as String?,
-      computerEnabled: computer['enabled'] is bool
+      computerId: validComputerId ? computerId : null,
+      computerLabel: validComputerId && computerLabel?.trim().isNotEmpty == true
+          ? computerLabel
+          : null,
+      computerEnabled: validComputerId && computer['enabled'] is bool
           ? computer['enabled']! as bool
           : false,
     );
@@ -131,15 +145,19 @@ class RemoteAppState extends ChangeNotifier {
   String identityId = '';
   String deviceId = '';
   String deviceLabel = '';
-  String? computerLabel;
   String? credential;
   String? error;
   String? info;
   bool connecting = false;
   bool authenticated = false;
   bool initialized = false;
+  int _identityNameRevision = 0;
+  Future<void> _displayNameWrite = Future<void>.value();
   final Map<String, RemoteInstance> _instances = {};
-  final Map<String, PairedComputer> _computers = {};
+  final List<PairedDevice> _devices = [];
+  int _deviceRequestGeneration = 0;
+  bool devicesLoading = false;
+  Object? devicesError;
   final Map<String, Map<String, String>> _pendingControlRequests = {};
   final List<RemoteNotification> _notifications = [];
   List<RemoteInstance> get instances => List.unmodifiable(
@@ -152,8 +170,7 @@ class RemoteAppState extends ChangeNotifier {
           : a.status.title.compareTo(b.status.title);
     }),
   );
-  List<PairedComputer> get pairedComputers =>
-      List.unmodifiable(_computers.values);
+  List<PairedDevice> get devices => List.unmodifiable(_devices);
   List<RemoteNotification> get recentNotifications =>
       List.unmodifiable(_notifications);
   Stream<RemoteNotification> get openEvents => _openEvents.stream;
@@ -216,8 +233,9 @@ class RemoteAppState extends ChangeNotifier {
   Future<void> activate({
     required String address,
     required String code,
-    required String name,
+    String? name,
     required String deviceLabel,
+    Future<String?> Function()? onNameRequired,
   }) async {
     await _connect(
       address: address,
@@ -225,6 +243,7 @@ class RemoteAppState extends ChangeNotifier {
       code: code,
       name: name,
       deviceLabel: deviceLabel,
+      onNameRequired: onNameRequired,
     );
   }
 
@@ -245,6 +264,7 @@ class RemoteAppState extends ChangeNotifier {
     String? name,
     String? deviceLabel,
     String? savedCredential,
+    Future<String?> Function()? onNameRequired,
   }) async {
     if (connecting) return;
     final preserveSession = authenticated && !activate;
@@ -263,25 +283,35 @@ class RemoteAppState extends ChangeNotifier {
       _client = nextClient;
       _listenToClient(nextClient);
       final device = activate
-          ? await nextClient.activateAndAuthenticate(
-              code: code!.trim(),
-              name: name!.trim(),
-              label: deviceLabel!.trim(),
+          ? await _activate(
+              nextClient,
+              code!,
+              name,
+              deviceLabel!,
+              onNameRequired,
             )
           : await nextClient.authenticate(savedCredential!);
       final response = device.response;
+      error = null;
       server = endpoint.toString();
       credential = device.credential;
-      identityId = response['identityId'] as String? ?? '';
-      displayName = response['name'] as String? ?? name ?? displayName;
+      final nextIdentityId = response['identityId'] as String? ?? '';
+      if (nextIdentityId != identityId) _identityNameRevision++;
+      identityId = nextIdentityId;
+      final serverName = response['name'] as String?;
+      if (serverName?.trim().isNotEmpty == true) {
+        _identityNameRevision++;
+        displayName = serverName!.trim();
+      } else if (name?.trim().isNotEmpty == true) {
+        displayName = name!.trim();
+      }
       deviceId = response['deviceId'] as String? ?? '';
       deviceLabel = response['label'] as String? ?? deviceLabel;
-      computerLabel = asJsonMap(response['computer'])['label'] as String?;
       authenticated = true;
       _reconnectAttempt = 0;
       _connectionEvents.add(nextClient);
       await _storage.write(key: _serverKey, value: server);
-      await _storage.write(key: _nameKey, value: displayName);
+      await _updateDisplayName(displayName);
       await _storage.write(key: _credentialKey, value: credential);
       await _storage.write(key: _identityKey, value: identityId);
       await _storage.write(key: _deviceKey, value: deviceId);
@@ -295,6 +325,10 @@ class RemoteAppState extends ChangeNotifier {
       if (_pendingOpen case final event?) {
         openNotification(event);
       }
+    } on _ActivationCancelled {
+      await _disconnect(clearCredential: false);
+      error = null;
+      info = null;
     } catch (exception) {
       error = _friendlyError(exception);
       final keepSession =
@@ -310,20 +344,53 @@ class RemoteAppState extends ChangeNotifier {
     }
   }
 
+  Future<AuthenticatedDevice> _activate(
+    RemoteClient client,
+    String code,
+    String? name,
+    String label,
+    Future<String?> Function()? onNameRequired,
+  ) async {
+    try {
+      return await client.activateAndAuthenticate(
+        code: code.trim(),
+        name: name?.trim(),
+        label: label.trim(),
+      );
+    } on RemoteProtocolException catch (exception) {
+      if (exception.code != 'name_required' || onNameRequired == null) {
+        rethrow;
+      }
+      final requestedName = await onNameRequired();
+      if (requestedName == null || requestedName.trim().isEmpty) {
+        throw const _ActivationCancelled();
+      }
+      return client.activateAndAuthenticate(
+        code: code.trim(),
+        name: requestedName.trim(),
+        label: label.trim(),
+      );
+    }
+  }
+
   Future<void> refreshInstances() async {
     final current = _client;
     if (!authenticated || current == null || !current.isOpen) return;
     try {
       await current.getInstances();
     } catch (exception) {
-      error = _friendlyError(exception);
-      notifyListeners();
+      if (identical(current, _client)) {
+        error = _friendlyError(exception);
+        notifyListeners();
+      }
     }
   }
 
   void _listenToClient(RemoteClient client) {
     _frameSubscription = client.frames.listen(
-      _onFrame,
+      (frame) {
+        if (identical(_client, client)) _onFrame(frame);
+      },
       onError: (_) => _connectionLost(client),
       onDone: () => _connectionLost(client),
     );
@@ -333,6 +400,14 @@ class RemoteAppState extends ChangeNotifier {
     if (!identical(_client, lost)) return;
     _client = null;
     _frameSubscription = null;
+    _instances.clear();
+    _devices.clear();
+    devicesLoading = false;
+    devicesError = const RemoteProtocolException(
+      'disconnected',
+      '连接中断，设备列表暂不可用。',
+    );
+    _deviceRequestGeneration++;
     error = '连接中断，正在尝试重新连接；离线期间不会发送操作';
     _connectionEvents.add(null);
     notifyListeners();
@@ -380,6 +455,11 @@ class RemoteAppState extends ChangeNotifier {
           'identity_changed',
           '服务器返回的设备身份不匹配，已停止自动连接。',
         );
+      }
+      final canonicalName = response['name'];
+      if (canonicalName is String && canonicalName.trim().isNotEmpty) {
+        _identityNameRevision++;
+        await _updateDisplayName(canonicalName.trim());
       }
       _client = nextClient;
       _listenToClient(nextClient);
@@ -432,36 +512,48 @@ class RemoteAppState extends ChangeNotifier {
   }
 
   Future<List<PairedDevice>> getDevices() async {
-    final response = await _requireClient().getDevices();
-    final devices = (response['devices'] as List? ?? const [])
-        .whereType<Map>()
-        .map((item) => PairedDevice.fromJson(asJsonMap(item)))
-        .toList();
-    _computers.clear();
-    for (final device in devices) {
-      final computerId = device.computerId;
-      final computerLabel = device.computerLabel;
-      if (!device.computerPaired ||
-          computerId == null ||
-          computerId.isEmpty ||
-          computerLabel == null ||
-          computerLabel.isEmpty) {
-        continue;
-      }
-      _computers[computerId] = PairedComputer(
-        computerId: computerId,
-        label: computerLabel,
-        ownerId: identityId,
-        ownerName: displayName,
-        enabled: device.computerEnabled,
-      );
-    }
+    final current = _requireClient();
+    final requestGeneration = ++_deviceRequestGeneration;
+    devicesLoading = true;
+    devicesError = null;
     notifyListeners();
-    return devices;
+    try {
+      final response = await current.getDevices();
+      final uniqueDevices = <String, PairedDevice>{};
+      for (final item
+          in (response['devices'] as List? ?? const []).whereType<Map>()) {
+        final device = PairedDevice.fromJson(asJsonMap(item));
+        if (device.deviceId.isNotEmpty) uniqueDevices[device.deviceId] = device;
+      }
+      final devices = uniqueDevices.values.toList();
+      if (identical(current, _client) &&
+          requestGeneration == _deviceRequestGeneration) {
+        _devices
+          ..clear()
+          ..addAll(devices);
+        devicesError = null;
+        return List.unmodifiable(devices);
+      }
+      return this.devices;
+    } catch (exception) {
+      if (identical(current, _client) &&
+          requestGeneration == _deviceRequestGeneration) {
+        _devices.clear();
+        devicesError = exception;
+      }
+      rethrow;
+    } finally {
+      if (requestGeneration == _deviceRequestGeneration) {
+        devicesLoading = false;
+        notifyListeners();
+      }
+    }
   }
 
   Future<void> revokeDevice(String deviceId) async {
     await _requireClient().revokeDevice(deviceId);
+    _devices.removeWhere((device) => device.deviceId == deviceId);
+    notifyListeners();
   }
 
   Future<PairedComputer> pairComputer(String code) async {
@@ -470,9 +562,66 @@ class RemoteAppState extends ChangeNotifier {
     if (computer.computerId.isEmpty) {
       throw const FormatException('配对结果缺少电脑标识。');
     }
-    _computers[computer.computerId] = computer;
-    notifyListeners();
+    try {
+      await getDevices();
+    } catch (_) {
+      // Pairing succeeded; a failed refresh should not report it as rejected.
+    }
     return computer;
+  }
+
+  Future<void> refreshDevices() async {
+    try {
+      await getDevices();
+    } catch (_) {
+      // The settings page keeps an explicit retry affordance.
+    }
+  }
+
+  Future<void> renameIdentity(String name) async {
+    final requestedName = name.trim();
+    if (requestedName.isEmpty) {
+      throw const FormatException('用户名不能为空。');
+    }
+    final current = _requireClient();
+    final revision = _identityNameRevision;
+    try {
+      final response = await current.renameIdentity(requestedName);
+      final responseIdentity = response['identityId'];
+      final canonicalName = response['name'];
+      if (responseIdentity != identityId ||
+          canonicalName is! String ||
+          canonicalName.trim().isEmpty) {
+        throw const RemoteProtocolException(
+          'invalid_identity_name_response',
+          '服务器返回的用户名或身份无效。',
+        );
+      }
+      if (_identityNameRevision == revision) {
+        _identityNameRevision++;
+        await _updateDisplayName(canonicalName.trim());
+        notifyListeners();
+      }
+    } catch (exception) {
+      if (_identityNameRevision != revision && displayName == requestedName) {
+        await _displayNameWrite;
+        return;
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> _updateDisplayName(String name) {
+    displayName = name;
+    final revision = _identityNameRevision;
+    final write = _displayNameWrite.then((_) async {
+      if (revision != _identityNameRevision || displayName != name) return;
+      await _storage.write(key: _nameKey, value: name);
+    });
+    _displayNameWrite = write.catchError((_) {
+      // The server remains authoritative and will restore the name on auth.
+    });
+    return _displayNameWrite;
   }
 
   Future<PushEndpointSync> _savePushEndpoint(String? endpoint) async {
@@ -570,17 +719,24 @@ class RemoteAppState extends ChangeNotifier {
   void _onFrame(JsonMap frame) {
     switch (frame['type']) {
       case 'instances':
+        final online = <String, RemoteInstance>{};
+        for (final item
+            in (frame['instances'] as List? ?? const []).whereType<Map>()) {
+          final instance = RemoteInstance.fromJson(asJsonMap(item));
+          if (instance.online && instance.instanceId.isNotEmpty) {
+            online[instance.instanceId] = instance;
+          }
+        }
         _instances
           ..clear()
-          ..addEntries(
-            ((frame['instances'] as List?) ?? const [])
-                .whereType<Map>()
-                .map((item) => RemoteInstance.fromJson(asJsonMap(item)))
-                .map((instance) => MapEntry(instance.instanceId, instance)),
-          );
+          ..addAll(online);
       case 'instance':
         final instance = RemoteInstance.fromJson(asJsonMap(frame['instance']));
-        _instances[instance.instanceId] = instance;
+        if (instance.online && instance.instanceId.isNotEmpty) {
+          _instances[instance.instanceId] = instance;
+        } else {
+          _instances.remove(instance.instanceId);
+        }
       case 'instance_remove':
         final instanceId = frame['instanceId'];
         if (instanceId is String) _instances.remove(instanceId);
@@ -597,8 +753,19 @@ class RemoteAppState extends ChangeNotifier {
           error = '此设备已被撤销，请重新激活';
           unawaited(signOut());
         }
+      case 'identity_updated':
+        final updatedIdentity = frame['identityId'];
+        final updatedName = frame['name'];
+        if (updatedIdentity == identityId &&
+            updatedName is String &&
+            updatedName.trim().isNotEmpty) {
+          _identityNameRevision++;
+          unawaited(_updateDisplayName(updatedName.trim()));
+        }
       case 'error':
-        error = '${frame['message'] ?? '连接错误'}';
+        if (frame['id'] is! String) {
+          error = '${frame['message'] ?? '连接错误'}';
+        }
     }
     notifyListeners();
   }
@@ -647,13 +814,12 @@ class RemoteAppState extends ChangeNotifier {
     deviceLabel = '';
     identityId = '';
     displayName = '';
-    computerLabel = null;
+    _identityNameRevision++;
+    await _displayNameWrite;
     await _storage.delete(key: _deviceKey);
     await _storage.delete(key: _identityKey);
     await _storage.delete(key: _deviceLabelKey);
     await _storage.delete(key: _nameKey);
-    _instances.clear();
-    _computers.clear();
     _pendingControlRequests.clear();
     notifyListeners();
   }
@@ -670,6 +836,10 @@ class RemoteAppState extends ChangeNotifier {
     }
     if (oldClient != null) await oldClient.close();
     _instances.clear();
+    _devices.clear();
+    _deviceRequestGeneration++;
+    devicesLoading = false;
+    devicesError = null;
     if (clearCredential) {
       credential = null;
       await _storage.delete(key: _credentialKey);

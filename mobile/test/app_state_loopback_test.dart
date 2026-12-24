@@ -6,6 +6,7 @@ import 'package:flutter_secure_storage/test/test_flutter_secure_storage_platform
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_secure_storage_platform_interface/flutter_secure_storage_platform_interface.dart';
 import 'package:omp_remote/remote/app_state.dart';
+import 'package:omp_remote/remote/remote_client.dart';
 
 void main() {
   test('AppState closes a timed-out socket before user retry', () async {
@@ -29,7 +30,14 @@ void main() {
     );
     final requests = <Map<String, Object?>>[];
     final sockets = <WebSocket>[];
+    final activationSockets = <WebSocket>[];
     var deviceRequestCount = 0;
+    var computerPaired = false;
+    var nameRequestCount = 0;
+    var identityHasName = false;
+    var rejectNextRename = true;
+    var canonicalIdentityName = 'Test owner';
+    var instanceSnapshot = <Map<String, Object?>>[];
     final subscription = server.listen((request) async {
       final socket = await WebSocketTransformer.upgrade(request);
       sockets.add(socket);
@@ -46,7 +54,7 @@ void main() {
                 'id': id,
                 'connectionId': 'connection-a',
                 'identityId': 'identity-a',
-                'name': 'Test owner',
+                'name': canonicalIdentityName,
                 'deviceId': 'phone-a',
                 'kind': 'phone',
                 'label': 'loopback test phone',
@@ -60,7 +68,7 @@ void main() {
                 'v': 1,
                 'type': 'instances',
                 'id': id,
-                'instances': [],
+                'instances': instanceSnapshot,
               }),
             );
           case 'devices_get':
@@ -75,14 +83,21 @@ void main() {
                     {
                       'deviceId': 'desktop-a',
                       'kind': 'desktop',
-                      'label': 'Loopback desktop',
+                      'label': 'Old device label',
                       'createdAt': 1,
+                      if (computerPaired)
+                        'computer': {
+                          'computerId': 'computer-a',
+                          'label': 'Canonical computer label',
+                          'enabled': true,
+                        },
                     },
                   ],
                 }),
               );
             }
           case 'pair_confirm':
+            computerPaired = true;
             socket.add(
               jsonEncode({
                 'v': 1,
@@ -97,6 +112,68 @@ void main() {
                 'ownerName': 'Test owner',
               }),
             );
+          case 'device_revoke':
+            socket.add(jsonEncode({'v': 1, 'type': 'ok', 'id': id}));
+          case 'activate':
+            activationSockets.add(socket);
+            if (frame['name'] == null && !identityHasName) {
+              nameRequestCount++;
+              socket.add(
+                jsonEncode({
+                  'v': 1,
+                  'type': 'error',
+                  'id': id,
+                  'code': 'name_required',
+                  'message': '请输入用户名。',
+                }),
+              );
+            } else {
+              if (frame['name'] is String) {
+                identityHasName = true;
+                canonicalIdentityName = frame['name']! as String;
+              }
+              socket.add(
+                jsonEncode({
+                  'v': 1,
+                  'type': 'activated',
+                  'id': id,
+                  'credential': 'renamed-test-credential',
+                }),
+              );
+            }
+          case 'identity_rename':
+            final name = frame['name'] as String;
+            if (rejectNextRename) {
+              rejectNextRename = false;
+              socket.add(
+                jsonEncode({
+                  'v': 1,
+                  'type': 'error',
+                  'id': id,
+                  'code': 'name_rejected',
+                  'message': '该用户名暂时不可用。',
+                }),
+              );
+            } else {
+              canonicalIdentityName = name;
+              socket.add(
+                jsonEncode({
+                  'v': 1,
+                  'type': 'identity_updated',
+                  'identityId': 'identity-a',
+                  'name': name,
+                }),
+              );
+              socket.add(
+                jsonEncode({
+                  'v': 1,
+                  'type': 'identity_renamed',
+                  'id': id,
+                  'identityId': 'identity-a',
+                  'name': name,
+                }),
+              );
+            }
         }
       });
     });
@@ -127,6 +204,7 @@ void main() {
 
       final devices = await app.getDevices();
       expect(devices.single.computerPaired, isFalse);
+      expect(devices.single.displayLabel, 'Old device label');
       final devicesRequest = requests.firstWhere(
         (frame) => frame['type'] == 'devices_get',
       );
@@ -135,7 +213,9 @@ void main() {
       expect(deviceRequestCount, 2);
       final computer = await app.pairComputer('00123456');
       expect(computer.enabled, isTrue);
-      expect(app.pairedComputers.single.computerId, 'computer-a');
+      expect(app.devices.single.computerId, 'computer-a');
+      expect(app.devices.single.displayLabel, 'Canonical computer label');
+      expect(app.devices.single.computerEnabled, isTrue);
       expect(requests.map((frame) => frame['type']), contains('devices_get'));
       expect(requests.map((frame) => frame['type']), contains('pair_confirm'));
       final pairRequest = requests.lastWhere(
@@ -143,7 +223,161 @@ void main() {
       );
       expect(pairRequest['code'], '00123456');
       expect(pairRequest['id'], isA<String>());
-      expect(sockets.length, 2);
+      await app.revokeDevice('desktop-a');
+      expect(app.devices, isEmpty);
+
+      Map<String, Object?> instanceJson(
+        String id, {
+        bool online = true,
+        String title = 'Live session',
+      }) => {
+        'instanceId': id,
+        'computerId': 'computer-$id',
+        'computerLabel': 'Computer $id',
+        'ownerId': 'identity-a',
+        'ownerName': 'Test owner',
+        'online': online,
+        'status': {
+          'sessionId': 'session-$id',
+          'project': '/project',
+          'title': title,
+          'state': 'idle',
+        },
+      };
+
+      instanceSnapshot = [
+        instanceJson('instance-a', title: 'Older duplicate'),
+        instanceJson('instance-a', title: 'Latest duplicate'),
+        instanceJson('instance-b'),
+        instanceJson('offline-c', online: false),
+      ];
+      await app.refreshInstances();
+      expect(app.instances.map((item) => item.instanceId), [
+        'instance-a',
+        'instance-b',
+      ]);
+      expect(
+        app.instances
+            .firstWhere((item) => item.instanceId == 'instance-a')
+            .status
+            .title,
+        'Latest duplicate',
+      );
+
+      final liveSocket = sockets.last;
+      liveSocket.add(
+        jsonEncode({
+          'v': 1,
+          'type': 'instance_remove',
+          'instanceId': 'instance-a',
+        }),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(app.instances.map((item) => item.instanceId), ['instance-b']);
+      liveSocket.add(
+        jsonEncode({
+          'v': 1,
+          'type': 'instance',
+          'instance': instanceJson('instance-b', online: false),
+        }),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(app.instances, isEmpty);
+      liveSocket.add(
+        jsonEncode({
+          'v': 1,
+          'type': 'instance',
+          'instance': instanceJson('instance-b'),
+        }),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(app.instances.map((item) => item.instanceId), ['instance-b']);
+
+      instanceSnapshot = [instanceJson('instance-b')];
+      await app.pauseConnection();
+      expect(app.instances.map((item) => item.instanceId), ['instance-b']);
+      canonicalIdentityName = 'Changed while disconnected';
+      await app.resumeConnection();
+      await app.refreshInstances();
+      expect(app.instances.map((item) => item.instanceId), ['instance-b']);
+      expect(app.displayName, 'Changed while disconnected');
+
+      instanceSnapshot = [];
+      final disconnected = app.connectionEvents.firstWhere(
+        (client) => client == null,
+      );
+      final restored = app.connectionEvents.firstWhere(
+        (client) => client?.isOpen == true,
+      );
+      await sockets.last.close();
+      await disconnected.timeout(const Duration(seconds: 3));
+      expect(app.instances, isEmpty);
+      await restored.timeout(const Duration(seconds: 8));
+      await app.refreshInstances();
+      expect(app.instances, isEmpty);
+      instanceSnapshot = [instanceJson('instance-b')];
+      await app.refreshInstances();
+      expect(app.instances.map((item) => item.instanceId), ['instance-b']);
+
+      var namePromptCount = 0;
+      await app.activate(
+        address: app.server,
+        code: 'validated-code',
+        deviceLabel: 'new phone',
+        onNameRequired: () async {
+          namePromptCount++;
+          return 'Cryptocho';
+        },
+      );
+      expect(nameRequestCount, 1);
+      expect(namePromptCount, 1);
+      expect(activationSockets, hasLength(2));
+      expect(
+        identical(activationSockets.first, activationSockets.last),
+        isTrue,
+      );
+      expect(
+        requests
+            .where((frame) => frame['type'] == 'activate')
+            .map((frame) => frame['name']),
+        [null, 'Cryptocho'],
+      );
+      expect(app.displayName, 'Cryptocho');
+      expect(app.authenticated, isTrue);
+
+      var existingIdentityPromptCount = 0;
+      await app.activate(
+        address: app.server,
+        code: 'existing-identity-code',
+        deviceLabel: 'another phone',
+        onNameRequired: () async {
+          existingIdentityPromptCount++;
+          return 'not used';
+        },
+      );
+      expect(existingIdentityPromptCount, 0);
+      expect(
+        requests
+            .where((frame) => frame['type'] == 'activate')
+            .map((frame) => frame['name']),
+        [null, 'Cryptocho', null],
+      );
+      expect(app.displayName, 'Cryptocho');
+
+      await expectLater(
+        app.renameIdentity('name not accepted'),
+        throwsA(isA<RemoteProtocolException>()),
+      );
+      expect(app.displayName, 'Cryptocho');
+      expect(app.authenticated, isTrue);
+      expect(app.client?.isOpen, isTrue);
+
+      await app.renameIdentity('cryptocho');
+      expect(app.displayName, 'cryptocho');
+      expect(app.authenticated, isTrue);
+      expect(app.client?.isOpen, isTrue);
+      expect(requests.last['type'], 'identity_rename');
+      expect(requests.last['name'], 'cryptocho');
     } finally {
       await app.pauseConnection();
       app.dispose();

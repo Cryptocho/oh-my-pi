@@ -52,9 +52,11 @@ class SessionController extends ChangeNotifier {
   bool hasOlder = false;
   bool loadingOlder = false;
   bool stale = false;
+  bool instanceUnavailable = false;
   bool resyncing = false;
   bool optionsRefreshing = false;
   bool _disposed = false;
+  bool _instanceWasOnline = false;
 
   bool get loaded => snapshot != null;
   bool get canControl => rights?.canControl ?? false;
@@ -70,6 +72,7 @@ class SessionController extends ChangeNotifier {
       app.pendingControlRequest(instance.instanceId, sessionId) != null;
 
   Future<void> start() async {
+    _instanceWasOnline = instance.online;
     pendingControlRequestId = app.pendingControlRequest(
       instance.instanceId,
       sessionId,
@@ -91,15 +94,28 @@ class SessionController extends ChangeNotifier {
     final current = app.instances
         .where((item) => item.instanceId == instance.instanceId)
         .firstOrNull;
-    final nextSessionId = current?.status.sessionId;
-    if (nextSessionId != null &&
-        nextSessionId.isNotEmpty &&
-        nextSessionId != sessionId) {
-      _switchSession(nextSessionId, current!.status);
+    if (current == null) {
+      if (_instanceWasOnline) _markInstanceUnavailable();
+      return;
     }
-    final currentModel = current?.status.model;
+    _instanceWasOnline = true;
+    final becameAvailable = instanceUnavailable;
+    if (becameAvailable) {
+      instanceUnavailable = false;
+      error = null;
+      stale = true;
+      status = current.status;
+      final client = app.client;
+      if (client != null && client.isOpen) unawaited(_bindClient(client));
+    }
+    final nextSessionId = current.status.sessionId;
+    if (nextSessionId.isNotEmpty &&
+        nextSessionId != sessionId) {
+      _switchSession(nextSessionId, current.status);
+    }
+    final currentModel = current.status.model;
     if (currentModel != null && currentModel != status?.model) {
-      status = current!.status;
+      status = current.status;
     }
   }
 
@@ -205,9 +221,7 @@ class SessionController extends ChangeNotifier {
   void _onFrame(JsonMap frame) {
     if (frame['type'] == 'instance_remove' &&
         frame['instanceId'] == instance.instanceId) {
-      stale = true;
-      unawaited(_cancelPendingTransfers());
-      notifyListeners();
+      _markInstanceUnavailable();
       return;
     }
     if (frame['type'] == 'error') {
@@ -286,6 +300,41 @@ class SessionController extends ChangeNotifier {
       case 'attachment':
         break;
     }
+    notifyListeners();
+  }
+
+  void _markInstanceUnavailable() {
+    if (instanceUnavailable) return;
+    instanceUnavailable = true;
+    stale = true;
+    snapshot = null;
+    rights = null;
+    status = null;
+    ask = null;
+    goal = null;
+    agents = const [];
+    todos = const [];
+    rewindPoints = const [];
+    btwTopics = const [];
+    operations = const [];
+    transients = const [];
+    compactModes = const [];
+    branchSummaryEnabled = null;
+    models = const [];
+    efforts = const [];
+    controlRequests = const [];
+    _blocks.clear();
+    _transientExpiryTimer?.cancel();
+    _transientExpiryTimer = null;
+    _actionTargets.clear();
+    actionStates.clear();
+    _failActionAcks('实例已离线，操作结果未知；没有重试。');
+    _historyRequestId = null;
+    loadingOlder = false;
+    resyncing = false;
+    hasOlder = false;
+    error = '此实例已离线或退出，会话内容已从手机移除。';
+    unawaited(_cancelPendingTransfers());
     notifyListeners();
   }
 
