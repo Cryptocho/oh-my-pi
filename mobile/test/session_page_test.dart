@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -292,6 +293,151 @@ JsonMap agent(
 }) => {'id': id, 'title': title, 'status': status, 'result': ?result};
 
 void main() {
+  setUpAll(() async {
+    final fontLoader = FontLoader('OmpTitle')
+      ..addFont(rootBundle.load('assets/fonts/OmpTitle.ttf'));
+    await fontLoader.load();
+  });
+
+  testWidgets(
+    'consecutive remote user messages show only their own usernames and hide old sender cards',
+    (tester) async {
+      await openChat(tester, [
+        {...message(0, '系统状态已同步', kind: 'system'), 'sender': 'system-monitor'},
+        {
+          ...message(1, '第一位用户的消息', kind: 'user'),
+          'sender': 'alice',
+          'title': 'User',
+        },
+        {
+          ...message(
+            2,
+            'Remote ask requested by alice (device phone)',
+            kind: 'system',
+          ),
+          'sender': 'alice',
+        },
+        {
+          ...message(3, '第二位用户的消息', kind: 'user'),
+          'sender': 'bob',
+          'title': 'User',
+        },
+        {
+          ...message(
+            4,
+            'Remote new session requested by bob (device tablet)',
+            kind: 'system',
+          ),
+          'sender': 'bob',
+        },
+      ]);
+
+      expect(find.text('系统状态已同步'), findsOneWidget);
+      expect(find.text('system-monitor'), findsOneWidget);
+      expect(find.text('alice'), findsOneWidget);
+      expect(find.text('bob'), findsOneWidget);
+      expect(find.text('第一位用户的消息'), findsOneWidget);
+      expect(find.text('第二位用户的消息'), findsOneWidget);
+      expect(find.text('alice · User'), findsNothing);
+      expect(find.text('bob · User'), findsNothing);
+      expect(
+        find.text('Remote ask requested by alice (device phone)'),
+        findsNothing,
+      );
+      expect(
+        find.text('Remote new session requested by bob (device tablet)'),
+        findsNothing,
+      );
+      expect(
+        tester.getTopLeft(find.text('alice')).dy,
+        lessThan(tester.getTopLeft(find.text('第一位用户的消息')).dy),
+      );
+      expect(
+        tester.getTopLeft(find.text('bob')).dy,
+        lessThan(tester.getTopLeft(find.text('第二位用户的消息')).dy),
+      );
+      expect(
+        tester.getBottomLeft(find.text('第二位用户的消息')).dy,
+        lessThan(tester.getBottomLeft(find.byType(CustomScrollView)).dy),
+      );
+    },
+  );
+
+  testWidgets(
+    'Markdown uses bundled Nerd glyphs without replacing emoji, CJK, or code',
+    (tester) async {
+      const monitor = '\u{f0379}';
+      const keycapOne = '1\u{fe0f}\u{20e3}';
+      const sample =
+          '**$monitor cryptocho · 来自手机**\n\n中文 😀 $keycapOne `const answer = 42;`';
+      await openChat(tester, [message(0, sample)], size: const Size(640, 844));
+
+      EditableText markdownText(bool Function(EditableText) predicate) {
+        final finder = find.byWidgetPredicate(
+          (widget) => widget is EditableText && predicate(widget),
+        );
+        expect(finder, findsOneWidget);
+        return tester.widget<EditableText>(finder);
+      }
+
+      RenderEditable renderEditable(EditableText widget) {
+        RenderEditable? found;
+        void visit(RenderObject renderObject) {
+          if (renderObject is RenderEditable) {
+            found = renderObject;
+            return;
+          }
+          renderObject.visitChildren((child) {
+            if (found == null) visit(child);
+          });
+        }
+
+        visit(tester.renderObject<RenderObject>(find.byWidget(widget)));
+        return found!;
+      }
+
+      bool hasFallbackFor(EditableText widget, String value) {
+        bool visit(InlineSpan? span, TextStyle? parentStyle) {
+          if (span is! TextSpan) return false;
+          final style = parentStyle?.merge(span.style) ?? span.style;
+          if (span.text?.contains(value) == true &&
+              style?.fontFamilyFallback?.contains('OmpTitle') == true) {
+            return true;
+          }
+          return span.children?.any((child) => visit(child, style)) ?? false;
+        }
+
+        return visit(renderEditable(widget).text, widget.style);
+      }
+
+      final symbolText = markdownText(
+        (widget) => widget.controller.text.contains('$monitor cryptocho'),
+      );
+      expect(hasFallbackFor(symbolText, monitor), isTrue);
+      expect(symbolText.style.fontFamily, isNot('OmpTitle'));
+      final ordinaryText = markdownText(
+        (widget) => widget.controller.text.startsWith('中文'),
+      );
+      expect(ordinaryText.controller.text, contains('😀 $keycapOne'));
+      expect(ordinaryText.controller.text, contains('const answer = 42;'));
+      expect(ordinaryText.style.fontFamily, isNot('OmpTitle'));
+      expect(hasFallbackFor(ordinaryText, '中文'), isTrue);
+      expect(hasFallbackFor(ordinaryText, keycapOne), isTrue);
+      expect(hasFallbackFor(ordinaryText, 'const answer = 42;'), isTrue);
+      bool hasMonospaceCode(InlineSpan? span) {
+        if (span is! TextSpan) return false;
+        if (span.text?.contains('const answer = 42;') == true &&
+            span.style?.fontFamily == 'monospace') {
+          return true;
+        }
+        return span.children?.any(hasMonospaceCode) ?? false;
+      }
+
+      expect(hasMonospaceCode(renderEditable(ordinaryText).text), isTrue);
+      await tester.pumpAndSettle();
+    },
+  );
+
   testWidgets('Chinese markdown text matches conversation colors', (
     tester,
   ) async {
@@ -1803,6 +1949,7 @@ const answer = 42;
     await tester.longPress(find.text('用户可选正文'));
     await tester.pumpAndSettle();
     expect(find.text('复制'), findsOneWidget);
+    expect(find.text('复制链接'), findsNothing);
     expect(find.text('回退到这里'), findsOneWidget);
     await tester.tap(find.text('回退到这里'));
     await tester.pumpAndSettle();
@@ -1812,6 +1959,117 @@ const answer = 42;
     await tester.pumpAndSettle();
     expect(client.actions, isEmpty);
   });
+
+  testWidgets('long press on a wrapped Markdown link copies its exact href', (
+    tester,
+  ) async {
+    const label = '下载 BibiLabo Windows x64 客户端（103.6 MiB）';
+    const firstHref = 'https://example.org/path?x=1&y=2#download';
+    const secondHref = 'https://example.org/other?x=3&y=4#again';
+    final text = '**[$label]($firstHref)** · **[$label]($secondHref)**';
+    final copied = <String>[];
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied.add((call.arguments as Map)['text']! as String);
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+
+    await openChat(tester, [message(0, text)]);
+    final editableFinder = find.byWidgetPredicate(
+      (widget) =>
+          widget is EditableText && widget.controller.text == '$label · $label',
+    );
+    expect(editableFinder, findsOneWidget);
+    RenderEditable? render;
+    void visit(RenderObject object) {
+      if (object is RenderEditable) {
+        render = object;
+        return;
+      }
+      object.visitChildren((child) {
+        if (render == null) visit(child);
+      });
+    }
+
+    visit(tester.renderObject<RenderObject>(editableFinder));
+    final linkBoxes = render!.getBoxesForSelection(
+      TextSelection(baseOffset: 0, extentOffset: label.length),
+    );
+    expect(
+      linkBoxes.length,
+      greaterThan(1),
+      reason: 'the first bold link must wrap to multiple rendered lines',
+    );
+    final secondLine = linkBoxes[1];
+    final longPressPoint = render!.localToGlobal(
+      Offset(
+        (secondLine.left + secondLine.right) / 2,
+        (secondLine.top + secondLine.bottom) / 2,
+      ),
+    );
+    await tester.longPressAt(longPressPoint);
+    await tester.pumpAndSettle();
+
+    expect(find.text('复制链接'), findsOneWidget);
+    expect(find.text('复制'), findsOneWidget);
+    expect(find.text('回退到这里'), findsOneWidget);
+    await tester.tap(find.text('复制链接'));
+    await tester.pumpAndSettle();
+    expect(copied, [firstHref]);
+    expect(copied, isNot(contains(secondHref)));
+  });
+
+  testWidgets(
+    'identical link paragraphs and nested bold preserve the selected href',
+    (tester) async {
+      const secondHref = 'https://example.org/second?x=1&y=2#download';
+      final copied = <String>[];
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied.add((call.arguments as Map)['text']! as String);
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      final client = await openChat(tester, [
+        message(
+          0,
+          '**[Download](https://example.org/first)**\n\n'
+          '[**Download**]($secondHref)',
+        ),
+      ]);
+      client.deliver({
+        'type': 'delta',
+        'seq': 2,
+        'blocks': [message(1, '后续回复')],
+      });
+      await tester.pumpAndSettle();
+      final paragraphs = find.byWidgetPredicate(
+        (widget) =>
+            widget is EditableText && widget.controller.text == 'Download',
+      );
+      expect(paragraphs, findsNWidgets(2));
+
+      await tester.longPress(paragraphs.last);
+      await tester.pumpAndSettle();
+      expect(find.text('复制链接'), findsOneWidget);
+      expect(find.text('复制'), findsOneWidget);
+      expect(find.text('回退到这里'), findsOneWidget);
+      await tester.tap(find.text('复制链接'));
+      await tester.pumpAndSettle();
+      expect(copied, [secondHref]);
+    },
+  );
 
   testWidgets('full tree picker loads and selects an exact point', (
     tester,

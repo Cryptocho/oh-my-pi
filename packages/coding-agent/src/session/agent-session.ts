@@ -11301,6 +11301,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued = await this.#queueUserMessage(expandedText, options?.images, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
+				remoteSender: options?.remoteSender,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
@@ -11382,6 +11383,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued = await this.#queueUserMessage(expandedText, imagesWithKeptVideos, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
+				remoteSender: options?.remoteSender,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
@@ -11416,6 +11418,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					content: userContent,
 					...(input.richText && { richText: input.richText }),
 					attribution: promptAttribution,
+					...(options?.remoteSender ? { remoteSender: options.remoteSender } : {}),
 					timestamp: submittedAt,
 				};
 
@@ -12506,6 +12509,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const preparing = this.#queueUserMessage(expanded.text, images, "steer", {
 			timestamp: submittedAt,
 			attribution: options?.attribution,
+			remoteSender: options?.remoteSender,
 			richText: expanded.richText,
 			audios: options?.audios,
 			rawText: text,
@@ -12573,6 +12577,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#queueUserMessage(expanded.text, images, "followUp", {
 				timestamp: submittedAt,
 				attribution: options?.attribution,
+				remoteSender: options?.remoteSender,
 				richText: expanded.richText,
 				audios: options?.audios,
 				rawText: text,
@@ -12717,6 +12722,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options?: {
 			timestamp?: number;
 			attribution?: MessageAttribution;
+			remoteSender?: string;
 			prependMessages?: readonly CustomMessage[];
 			/** Text the caller originally submitted, before slash/custom-command
 			 *  rewriting, prompt-template expansion, or `^model` mention substitution.
@@ -12844,6 +12850,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				content,
 				...(richText && { richText }),
 				attribution,
+				...(options?.remoteSender ? { remoteSender: options.remoteSender } : {}),
 				timestamp: timestamp ?? Date.now(),
 			};
 			if (this.activeVoiceCall) markDuringLiveCall(userMessage);
@@ -12868,6 +12875,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp ?? Date.now(),
 			rawText,
 			richText,
+			options?.remoteSender,
 		);
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
@@ -12892,12 +12900,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		timestamp: number,
 		rawText: string,
 		richText?: readonly RichTextPart[],
+		remoteSender?: string,
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
 		const userMessage: AgentMessage = {
 			role: "user",
 			content,
 			...(richText && { richText }),
+			...(remoteSender ? { remoteSender } : {}),
 			...(mode === "steer" && { steering: true }),
 			attribution,
 			timestamp,
@@ -13764,6 +13774,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (
 				!(await this.#queueUserMessage(text, images, queueMode, {
 					attribution: options?.attribution,
+					remoteSender: options?.remoteSender,
 					rawText: text,
 					onPromptQueued: options?.onPromptQueued,
 				}))
@@ -13785,6 +13796,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// tool-batch-aborting steer.
 		await this.prompt(text, {
 			attribution: options?.attribution,
+			remoteSender: options?.remoteSender,
 			expandPromptTemplates: false,
 			images,
 			streamingBehavior: deliveredAsAside ? "aside" : "steer",

@@ -64,6 +64,8 @@ export interface UserMessageModel {
 	readonly audioFiles?: readonly (string | undefined)[];
 	/** Agent-attributed input: muted, flat prose, no controls. */
 	readonly synthetic?: boolean;
+	/** Remote username shown at this prompt's input position. */
+	readonly sender?: string;
 	/** Delivered into the response that was streaming. */
 	readonly liveSteered?: boolean;
 	/** Magic keywords that glow in the prompt (the enabled ones); none when absent. */
@@ -286,6 +288,7 @@ export function UserMessage(props: { model: UserMessageModel }): JSXNode {
 				zoneKey: model.promptZoneKey,
 				steered: model.liveSteered === true,
 				reaction: read(model.reaction),
+				sender: model.sender,
 			})}
 			onAction={(act, event) => {
 				// An agent chip in the prompt: open that item.

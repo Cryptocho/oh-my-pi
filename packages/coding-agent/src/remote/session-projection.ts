@@ -4,7 +4,7 @@ import { formatSessionHistoryMarkdown } from "../session/session-history-format"
 import type { CustomMessage, HookMessage } from "../session/transcript/messages";
 import { obfuscateMessages, obfuscateToolArguments } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
-import { sanitizeDisplaySingleLine } from "../extensibility/inventory/display-text";
+import { sanitizeDisplayLine, sanitizeDisplaySingleLine } from "../extensibility/inventory/display-text";
 import { shortenPath } from "../utils/render-utils";
 import * as path from "node:path";
 import type { TodoPhase } from "../tools/details/todo";
@@ -84,8 +84,8 @@ function visibleMessage(message: AgentMessage): boolean {
 	if (message.role === "custom") {
 		return (
 			message.display !== false &&
-			!["irc:incoming", "irc:relay"].includes(message.customType) &&
-			(!message.excludeFromContext || message.customType === "remote:sender")
+			!message.excludeFromContext &&
+			!["irc:incoming", "irc:relay", "remote:sender"].includes(message.customType)
 		);
 	}
 	if (message.role === "bashExecution" || message.role === "pythonExecution") {
@@ -418,9 +418,6 @@ function displayText(
 	obfuscator?: SecretObfuscator,
 ): string {
 	if (message.role === "user") return userDisplayText(message);
-	if (message.role === "custom" && message.customType === "remote:sender") {
-		return typeof message.content === "string" ? message.content : "[Remote action]";
-	}
 	if (message.role === "custom" && message.excludeFromContext && message.display !== false) {
 		const content =
 			typeof message.content === "string"
@@ -632,14 +629,7 @@ export function projectRemoteMessages(options: {
 			return [{ attachmentId, mime: image.mimeType, size }];
 		});
 		if (!text && blockAttachments.length === 0) continue;
-		const sender =
-			message.role === "custom" &&
-			message.customType === "remote:sender" &&
-			typeof message.details === "object" &&
-			message.details !== null &&
-			typeof (message.details as Record<string, unknown>).name === "string"
-				? ((message.details as Record<string, unknown>).name as string)
-				: undefined;
+		const sender = message.role === "user" ? sanitizeDisplayLine(message.remoteSender ?? "") : undefined;
 		fullBlocks.push({
 			blockId,
 			kind: messageKind(message),

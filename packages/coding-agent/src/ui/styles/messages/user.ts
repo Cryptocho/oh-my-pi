@@ -40,6 +40,7 @@ interface UserTerm {
 	zoneKey?: object;
 	steered?: boolean;
 	reaction?: string;
+	sender?: string;
 }
 
 interface PromptTerm {
@@ -160,11 +161,14 @@ function paintUser(node: UiNode, cx: PaintContext): Block {
 	if (rows.length === 0) return EMPTY_BLOCK;
 	if (cx.height === 1) return { rows: [rows[firstContentRow(rows)]!] };
 	const term = termOf<UserTerm>(node);
-	if (term.steered || term.reaction !== undefined) {
+	if (term.steered || term.sender || term.reaction !== undefined) {
 		const marker = term.steered ? theme.fg("accent", "*") : "";
-		const emoji = term.reaction ?? "";
-		const gap = Math.max(0, cx.width - 2 - visibleWidth(marker) - visibleWidth(emoji));
-		rows[0] = fillRow(theme, BG, ` ${marker}${" ".repeat(gap)}${emoji}`, cx.width);
+		const reaction = term.reaction ?? "";
+		const left = [marker, term.sender ? theme.fg("muted", term.sender) : ""].filter(Boolean).join(" ");
+		const available = Math.max(0, cx.width - 3 - visibleWidth(reaction));
+		const clippedLeft = truncate(left, available);
+		const gap = Math.max(0, cx.width - 2 - 1 - visibleWidth(clippedLeft) - visibleWidth(reaction));
+		rows[0] = fillRow(theme, BG, ` ${clippedLeft}${" ".repeat(gap)}${reaction}`, cx.width);
 	}
 	// Images sit under the bubble, after the prompt mark's row: their rows keep the exact shape the
 	// image protocol needs. One under another: a `row` sizes children by visible width, and an image

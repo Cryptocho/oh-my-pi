@@ -13,6 +13,7 @@ import { type Accessor, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-t
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { AdvisorMessageDetails } from "../../advisor";
 import { legacyTextToRichText, richTextToPlainCopy } from "../../atoms";
+import { sanitizeDisplayLine } from "../../extensibility/inventory/display-text";
 import type { MessageRenderer } from "../../extensibility/extensions/render-types";
 import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "../../session/launch-completion";
 import {
@@ -159,6 +160,7 @@ function customFace(
 	options: MessageFaceOptions | undefined,
 ): MessageFace | undefined {
 	const customType = message.customType;
+	if (customType === "remote:sender") return undefined;
 	if (customType === "async-result") {
 		const renderer = env.renderer(customType);
 		const output = signal<unknown>(undefined);
@@ -346,6 +348,7 @@ function promptFace(
 	const reaction = signal<string | undefined>(undefined);
 	const synthetic = message.synthetic ?? false;
 	const liveSteered = message.liveSteered === true;
+	const sender = sanitizeDisplayLine(message.remoteSender ?? "");
 	return {
 		face: () => (
 			<UserMessage
@@ -357,6 +360,7 @@ function promptFace(
 					showImages: env.showImages,
 					synthetic,
 					liveSteered,
+					...(sender ? { sender } : {}),
 					timestamp: message.timestamp,
 					hour12: env.hour12,
 					reaction,

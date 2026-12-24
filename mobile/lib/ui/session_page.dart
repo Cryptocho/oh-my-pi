@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -1245,9 +1246,11 @@ class _SessionPageState extends State<SessionPage> {
   }
 
   Widget _buildBlocks(InstanceStatus status) {
+    // Older desktop hosts projected remote action notices as unpaired system
+    // rows. They cannot be reliably attached to a user message on mobile.
     final all = _session.blocks;
     final requests = _session.controlRequests;
-    if (all.isEmpty &&
+    if (!all.any((block) => !_isLegacyRemoteSenderNotice(block)) &&
         _session.ask == null &&
         requests.isEmpty &&
         !_session.hasOlder) {
@@ -1264,6 +1267,10 @@ class _SessionPageState extends State<SessionPage> {
     final folds = <int, ToolFold>{};
     var split = 0;
     for (var i = 0; i < all.length;) {
+      if (_isLegacyRemoteSenderNotice(all[i])) {
+        i++;
+        continue;
+      }
       if (all[i].blockId == _firstBlock) split = blocks.length;
       if (all[i].kind != 'tool') {
         blocks.add(all[i++]);
@@ -1404,6 +1411,15 @@ class _SessionPageState extends State<SessionPage> {
           ),
       ],
     );
+  }
+
+  bool _isLegacyRemoteSenderNotice(RemoteBlock block) {
+    if (block.kind != 'system' || block.sender == null) return false;
+    final text = block.text;
+    if (!text.startsWith('Remote ') || !text.endsWith(')')) return false;
+    final marker = ' requested by ${block.sender} (device ';
+    final markerIndex = text.indexOf(marker, 'Remote '.length);
+    return markerIndex > 'Remote '.length;
   }
 
   Widget _readOnlyBar() {
@@ -1569,10 +1585,12 @@ class _ChatMessage extends StatelessWidget {
     }
 
     final grouped = _sameSpeaker(previous);
-    final header = [
-      if (!grouped) ?block.sender,
-      if (block.title != block.sender) ?block.title,
-    ].join(' · ');
+    final header = isUser
+        ? block.sender ?? ''
+        : [
+            if (!grouped) ?block.sender,
+            if (block.title != block.sender) ?block.title,
+          ].join(' · ');
     final body = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: system
@@ -2041,7 +2059,7 @@ class _DiffContent extends StatelessWidget {
   }
 }
 
-class _MessageMarkdown extends StatelessWidget {
+class _MessageMarkdown extends StatefulWidget {
   const _MessageMarkdown({
     required this.text,
     this.subdued = false,
@@ -2052,42 +2070,74 @@ class _MessageMarkdown extends StatelessWidget {
   final VoidCallback? onRewind;
 
   @override
-  Widget build(BuildContext context) => MarkdownBody(
-    data: text,
-    selectable: true,
-    // The Markdown package's default toolbar expects the SDK's old
-    // MaterialLocalizations. Use the app's material_ui toolbar instead.
-    contextMenuBuilder: (_, state) => _selectableToolbar(state, onRewind),
-    imageBuilder: (_, title, alt) => Text(alt ?? title ?? '图片'),
-    builders: {'pre': _PreformattedBuilder(onRewind: onRewind)},
-    styleSheet: MarkdownStyleSheet(
-      a: const TextStyle(color: Mocha.blue),
-      p: TextStyle(
-        color: subdued ? Mocha.muted : Mocha.text,
-        height: 1.45,
-        fontSize: subdued ? 12 : 15,
+  State<_MessageMarkdown> createState() => _MessageMarkdownState();
+}
+
+class _MessageMarkdownState extends State<_MessageMarkdown> {
+  final _linkBuilder = _MarkdownLinkBuilder();
+  String? _lastText;
+  MarkdownStyleSheet? _lastStyleSheet;
+  var _resetLinks = true;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _resetLinks = true;
+  }
+
+  @override
+  void dispose() {
+    _linkBuilder.clear();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    Theme.of(context);
+    MediaQuery.textScalerOf(context);
+    // Keep the platform font primary for Latin, CJK, and emoji; use the
+    // bundled Nerd Font only when the primary face lacks a private-use glyph.
+    TextStyle withSymbolFallback(TextStyle style) =>
+        style.copyWith(fontFamilyFallback: const ['OmpTitle']);
+    final styleSheet = MarkdownStyleSheet(
+      a: withSymbolFallback(const TextStyle(color: Mocha.blue)),
+      p: withSymbolFallback(
+        TextStyle(
+          color: widget.subdued ? Mocha.muted : Mocha.text,
+          height: 1.45,
+          fontSize: widget.subdued ? 12 : 15,
+        ),
       ),
-      h1: const TextStyle(color: Mocha.text, fontSize: 21),
-      h2: const TextStyle(color: Mocha.text, fontSize: 18),
-      h3: const TextStyle(color: Mocha.text, fontSize: 16),
-      h4: const TextStyle(color: Mocha.text, fontSize: 15),
-      h5: const TextStyle(color: Mocha.text, fontSize: 14),
-      h6: const TextStyle(color: Mocha.text, fontSize: 13),
-      em: const TextStyle(fontStyle: FontStyle.italic),
-      strong: const TextStyle(fontWeight: FontWeight.bold),
-      del: const TextStyle(decoration: TextDecoration.lineThrough),
-      checkbox: TextStyle(color: subdued ? Mocha.muted : Mocha.text),
-      listBullet: TextStyle(color: subdued ? Mocha.muted : Mocha.text),
-      blockquote: TextStyle(color: subdued ? Mocha.muted : Mocha.text),
-      tableHead: const TextStyle(
-        color: Mocha.text,
-        fontWeight: FontWeight.w600,
+      h1: withSymbolFallback(const TextStyle(color: Mocha.text, fontSize: 21)),
+      h2: withSymbolFallback(const TextStyle(color: Mocha.text, fontSize: 18)),
+      h3: withSymbolFallback(const TextStyle(color: Mocha.text, fontSize: 16)),
+      h4: withSymbolFallback(const TextStyle(color: Mocha.text, fontSize: 15)),
+      h5: withSymbolFallback(const TextStyle(color: Mocha.text, fontSize: 14)),
+      h6: withSymbolFallback(const TextStyle(color: Mocha.text, fontSize: 13)),
+      em: withSymbolFallback(const TextStyle(fontStyle: FontStyle.italic)),
+      strong: withSymbolFallback(const TextStyle(fontWeight: FontWeight.bold)),
+      del: withSymbolFallback(
+        const TextStyle(decoration: TextDecoration.lineThrough),
       ),
-      tableBody: const TextStyle(color: Mocha.text),
-      code: const TextStyle(
-        color: Mocha.peach,
-        fontFamily: 'monospace',
-        fontSize: 13,
+      checkbox: withSymbolFallback(
+        TextStyle(color: widget.subdued ? Mocha.muted : Mocha.text),
+      ),
+      listBullet: withSymbolFallback(
+        TextStyle(color: widget.subdued ? Mocha.muted : Mocha.text),
+      ),
+      blockquote: withSymbolFallback(
+        TextStyle(color: widget.subdued ? Mocha.muted : Mocha.text),
+      ),
+      tableHead: withSymbolFallback(
+        const TextStyle(color: Mocha.text, fontWeight: FontWeight.w600),
+      ),
+      tableBody: withSymbolFallback(const TextStyle(color: Mocha.text)),
+      code: withSymbolFallback(
+        const TextStyle(
+          color: Mocha.peach,
+          fontFamily: 'monospace',
+          fontSize: 13,
+        ),
       ),
       codeblockDecoration: BoxDecoration(
         color: Mocha.mantle,
@@ -2098,18 +2148,166 @@ class _MessageMarkdown extends StatelessWidget {
         border: Border(left: BorderSide(color: Mocha.blue, width: 3)),
       ),
       blockquotePadding: const EdgeInsets.only(left: 12),
-    ),
-  );
+    );
+    if (_resetLinks ||
+        _lastText != widget.text ||
+        _lastStyleSheet != styleSheet) {
+      _linkBuilder.clear();
+      _resetLinks = false;
+    }
+    _lastText = widget.text;
+    _lastStyleSheet = styleSheet;
+    _linkBuilder.updateStyles(styleSheet.styles);
+    return MarkdownBody(
+      data: widget.text,
+      selectable: true,
+      // The Markdown package's default toolbar expects the SDK's old
+      // MaterialLocalizations. Use the app's material_ui toolbar instead.
+      contextMenuBuilder: (_, state) => _selectableToolbar(
+        state,
+        widget.onRewind,
+        linkHref: _linkBuilder.hrefAtSelection(
+          state.renderEditable.text,
+          state.textEditingValue.selection,
+        ),
+      ),
+      imageBuilder: (_, title, alt) => Text(alt ?? title ?? '图片'),
+      builders: {
+        'a': _linkBuilder,
+        'pre': _PreformattedBuilder(onRewind: widget.onRewind),
+      },
+      styleSheet: styleSheet,
+    );
+  }
 }
 
-Widget _selectableToolbar(EditableTextState state, VoidCallback? onRewind) {
+class _MarkdownLinkBuilder extends MarkdownElementBuilder {
+  final _recognizers = <TapGestureRecognizer>[];
+  final _hrefByRecognizer = HashMap<GestureRecognizer, String>.identity();
+  Map<String, TextStyle?> _styles = const {};
+
+  void updateStyles(Map<String, TextStyle?> styles) => _styles = styles;
+
+  void clear() {
+    for (final recognizer in _recognizers) {
+      recognizer.dispose();
+    }
+    _recognizers.clear();
+    _hrefByRecognizer.clear();
+  }
+
+  String? hrefAtSelection(InlineSpan? span, TextSelection selection) {
+    if (span == null || selection.isCollapsed) return null;
+    final hrefs = <String>{};
+    var offset = 0;
+
+    void visit(InlineSpan current) {
+      if (current is TextSpan) {
+        final start = offset;
+        offset += current.text?.length ?? 0;
+        for (final child in current.children ?? const <InlineSpan>[]) {
+          visit(child);
+        }
+        final href = _hrefByRecognizer[current.recognizer];
+        if (href != null && selection.start < offset && selection.end > start) {
+          hrefs.add(href);
+        }
+      } else {
+        offset += current.toPlainText(includePlaceholders: true).length;
+      }
+    }
+
+    visit(span);
+    return hrefs.length == 1 ? hrefs.single : null;
+  }
+
+  @override
+  Widget? visitElementAfterWithContext(
+    BuildContext context,
+    md.Element element,
+    TextStyle? preferredStyle,
+    TextStyle? parentStyle,
+  ) {
+    final recognizer = TapGestureRecognizer()..onTap = () {};
+    _recognizers.add(recognizer);
+    final href = element.attributes['href'];
+    if (href != null && href.isNotEmpty) {
+      _hrefByRecognizer[recognizer] = href;
+    }
+    final linkStyle = parentStyle?.merge(preferredStyle) ?? preferredStyle;
+    final spans = <InlineSpan>[];
+
+    void append(md.Node node, TextStyle? style) {
+      if (node is md.Text) {
+        final text = node.text.replaceAll('\n', ' ');
+        if (text.isNotEmpty) {
+          spans.add(TextSpan(text: text, style: style, recognizer: recognizer));
+        }
+        return;
+      }
+      if (node is! md.Element) return;
+      if (node.tag == 'br') {
+        spans.add(TextSpan(text: '\n', style: style, recognizer: recognizer));
+        return;
+      }
+      if (node.tag == 'img') {
+        spans.add(
+          WidgetSpan(
+            alignment: PlaceholderAlignment.baseline,
+            baseline: TextBaseline.alphabetic,
+            child: GestureDetector(
+              onTap: recognizer.onTap,
+              child: Text(
+                node.attributes['alt'] ?? node.attributes['title'] ?? '图片',
+                style: style,
+              ),
+            ),
+          ),
+        );
+        return;
+      }
+      final nestedStyle =
+          style?.merge(_styles[node.tag]) ?? _styles[node.tag] ?? style;
+      for (final child in node.children ?? const <md.Node>[]) {
+        append(child, nestedStyle);
+      }
+    }
+
+    for (final child in element.children ?? const <md.Node>[]) {
+      append(child, linkStyle);
+    }
+    return Text.rich(TextSpan(style: linkStyle, children: spans));
+  }
+}
+
+Widget _selectableToolbar(
+  EditableTextState state,
+  VoidCallback? onRewind, {
+  String? linkHref,
+}) {
   final items = [...state.contextMenuButtonItems];
-  if (onRewind != null) {
+  if (linkHref != null) {
     final copyIndex = items.indexWhere(
       (item) => item.type == ContextMenuButtonType.copy,
     );
     items.insert(
       copyIndex < 0 ? 0 : copyIndex + 1,
+      ContextMenuButtonItem(
+        type: ContextMenuButtonType.custom,
+        label: '复制链接',
+        onPressed: () async {
+          await Clipboard.setData(ClipboardData(text: linkHref));
+          state.hideToolbar();
+        },
+      ),
+    );
+  }
+  if (onRewind != null) {
+    final copyIndex = items.indexWhere(
+      (item) => item.type == ContextMenuButtonType.copy,
+    );
+    items.insert(
+      copyIndex < 0 ? 0 : copyIndex + 1 + (linkHref == null ? 0 : 1),
       ContextMenuButtonItem(
         type: ContextMenuButtonType.custom,
         label: '回退到这里',

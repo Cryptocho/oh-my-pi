@@ -1153,16 +1153,12 @@ describe("remote session action adapter", () => {
 		expect(newSessions).toBe(0);
 	});
 
-	test("invokes normal session operations and records the actual remote sender", async () => {
+	test("attaches the username to remote user inputs without creating custom sender rows", async () => {
 		const calls: Array<{ kind: string; value?: unknown }> = [];
 		const model = { provider: "openai", id: "gpt-test" };
 		let sessionId = "session-1";
 		const session = {
 			sessionManager: { getSessionId: () => sessionId },
-			sendCustomMessage: async (message: unknown) => {
-				calls.push({ kind: "attribution", value: message });
-				return false;
-			},
 			sendUserMessage: async (content: unknown, options: unknown) => {
 				calls.push({ kind: "send", value: { content, options } });
 			},
@@ -1223,29 +1219,34 @@ describe("remote session action adapter", () => {
 		expect(calls.filter(call => call.kind === "send")).toHaveLength(1);
 		expect(calls.find(call => call.kind === "send")?.value).toMatchObject({
 			content: "hello",
-			options: { attribution: "user" },
+			options: { attribution: "user", remoteSender: guest.name },
 		});
 		expect(calls.find(call => call.kind === "steer")?.value).toMatchObject({
 			text: "change direction",
 			images: [{ type: "image", mimeType: "image/png", data: expectedSteerImage }],
-			options: { attribution: "user" },
+			options: { attribution: "user", remoteSender: guest.name },
 		});
 		expect(calls.find(call => call.kind === "queue")?.value).toMatchObject({
 			text: "next",
 			images: [{ type: "image", mimeType: "image/png", data: expectedQueueImage }],
-			options: { attribution: "user" },
+			options: { attribution: "user", remoteSender: guest.name },
 		});
-		expect(calls.filter(call => call.kind === "attribution")).toHaveLength(8);
-		expect(calls[0]?.value).toMatchObject({
-			customType: "remote:sender",
-			content: `Remote send requested by ${guest.name} (device ${guest.deviceId})`,
-			excludeFromContext: true,
-		});
+		expect(calls.some(call => call.kind === "attribution")).toBe(false);
+		expect(JSON.stringify(calls)).not.toContain(guest.deviceId);
 		expect(calls.some(call => call.kind === "interrupt")).toBe(true);
 		expect(calls.some(call => call.kind === "ask")).toBe(true);
 		expect(calls.some(call => call.kind === "model")).toBe(true);
 		expect(calls.find(call => call.kind === "effort")?.value).toBe("high");
 		expect(calls.some(call => call.kind === "new_session")).toBe(true);
+
+		const rejected = {
+			isAuthorized: () => false,
+			onRevoke: () => () => {},
+		} satisfies RemoteActionAuthorization;
+		await expect(host.applyAction({ kind: "send", text: "rejected input" }, guest, rejected)).rejects.toThrow(
+			"Remote control is no longer active.",
+		);
+		expect(calls.filter(call => call.kind === "send")).toHaveLength(1);
 	});
 
 	test("redacts Ask/TODO/Goal snapshot fields and blocks answers whose choices contain secrets", async () => {
@@ -2281,6 +2282,50 @@ describe("remote visible transcript projection", () => {
 			"# Assistant-authored heading\n\nKeep this reply.",
 		]);
 		expect(projection.blocks.map(block => block.text).join("\n")).not.toContain(secret);
+	});
+
+	test("projects remote usernames on each input and suppresses legacy sender cards without pairing", () => {
+		const messages = [
+			{
+				role: "user",
+				content: "first",
+				remoteSender: "alice",
+				timestamp: 1,
+			},
+			{
+				role: "custom",
+				customType: "local-excluded",
+				content: "This excluded row must stay hidden.",
+				display: true,
+				excludeFromContext: true,
+				timestamp: 2,
+			},
+			{
+				role: "custom",
+				customType: "remote:sender",
+				content: "Remote steer requested by old-user (device phone-secret)",
+				display: true,
+				details: { name: "old-user", deviceId: "phone-secret", action: "steer" },
+				attribution: "user",
+				excludeFromContext: true,
+				timestamp: 3,
+			},
+			{
+				role: "user",
+				content: "second",
+				remoteSender: "bob",
+				timestamp: 4,
+			},
+		] as unknown as AgentMessage[];
+
+		const projection = projectRemoteMessages({ sessionId: "s1", messages });
+
+		expect(projection.blocks.map(({ kind, text, sender }) => ({ kind, text, sender }))).toEqual([
+			{ kind: "user", text: "first", sender: "alice" },
+			{ kind: "user", text: "second", sender: "bob" },
+		]);
+		expect(JSON.stringify(projection.blocks)).not.toContain("phone-secret");
+		expect(JSON.stringify(projection.blocks)).not.toContain("excluded row");
 	});
 
 	test("keeps mixed assistant prose and matched tool results in their original block order", () => {

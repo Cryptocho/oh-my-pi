@@ -11,6 +11,7 @@ import type { CustomMessageEntry, SessionTreeNode } from "../session/session-ent
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 import type { AgentRef } from "../registry/agent-registry";
 import { cfgSteeringTarget } from "../modes/settings";
+import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import type {
 	RemoteActor,
 	RemoteAgent,
@@ -1031,8 +1032,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			}
 			await applyRemoteAction(session, ui, getAsk, trackRemoteInput, action, actor, authorization);
 		},
-		createSession: async (actor, authorization) => {
-			void recordRemoteAttribution(session, actor, "new_session").catch(() => {});
+		createSession: async (_actor, authorization) => {
 			if (ui.createSession) return ui.createSession(authorization);
 			let createdSessionId: string | undefined;
 			const created = await session.newSession({
@@ -1055,7 +1055,6 @@ async function applyRemoteAction(
 	actor: RemoteActor,
 	authorization?: RemoteActionAuthorization,
 ): Promise<void> {
-	void recordRemoteAttribution(session, actor, action.kind).catch(() => {});
 	if (authorization && !authorization.isAuthorized()) throw new Error("Remote control is no longer active.");
 	if (action.kind === "ask") {
 		if (getAsk()?.unsupported || !ui.answerAsk(action.askId, action.answers))
@@ -1098,7 +1097,12 @@ async function applyRemoteAction(
 	const onPromptQueued = authorization
 		? (messages: readonly AgentMessage[]) => trackRemoteInput(messages, authorization)
 		: undefined;
-	const queueOptions = { attribution: "user" as const, ...(onPromptQueued ? { onPromptQueued } : {}) };
+	const sender = sanitizeDisplayLine(actor.name);
+	const queueOptions = {
+		attribution: "user" as const,
+		...(sender ? { remoteSender: sender } : {}),
+		...(onPromptQueued ? { onPromptQueued } : {}),
+	};
 	const images = action.images?.map(image => toImage(image));
 	if (action.kind === "steer") {
 		await session.steer(action.text, images, queueOptions);
@@ -1115,21 +1119,6 @@ async function applyRemoteAction(
 function remoteGoal(session: AgentSession): { text: string; status: string } | undefined {
 	const goal = session.getGoalModeState()?.goal;
 	return goal ? { text: goal.objective, status: goal.status } : undefined;
-}
-
-async function recordRemoteAttribution(
-	session: AgentSession,
-	actor: RemoteActor,
-	action: RemoteSessionAction["kind"],
-): Promise<void> {
-	await session.sendCustomMessage({
-		customType: "remote:sender",
-		content: `Remote ${action.replace("_", " ")} requested by ${actor.name} (device ${actor.deviceId})`,
-		display: true,
-		details: { name: actor.name, deviceId: actor.deviceId, action },
-		attribution: "user",
-		excludeFromContext: true,
-	});
 }
 
 function toImage(image: RemoteImage): ImageContent {

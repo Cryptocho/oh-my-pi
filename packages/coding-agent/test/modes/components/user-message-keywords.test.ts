@@ -64,6 +64,17 @@ describe("user message magic-keyword highlighting", () => {
 });
 
 describe("user message bubble", () => {
+	it("shows only the remote username at the associated input row", () => {
+		const raw = printRows(
+			() => UserMessage({ model: { richText: ["requested change"], sender: "cryptocho" } }),
+			80,
+		).join("\n");
+		const text = Bun.stripANSI(raw);
+		expect(text).toContain("cryptocho");
+		expect(text).not.toContain("device");
+		expect(text).not.toContain("from phone");
+	});
+
 	it("renders structured secret atoms without reparsing literal legacy markers", () => {
 		const secret = { type: "secret", id: "", ref: "opaque-token" } as const;
 		const raw = printRows(

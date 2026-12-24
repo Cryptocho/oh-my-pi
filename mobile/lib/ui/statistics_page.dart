@@ -474,17 +474,27 @@ class _SummaryGrid extends StatelessWidget {
         color: Mocha.blue,
       ),
     ];
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final width = (constraints.maxWidth - 10) / 2;
-        return Wrap(
-          spacing: 10,
-          runSpacing: 10,
-          children: [
-            for (final metric in metrics) SizedBox(width: width, child: metric),
-          ],
-        );
-      },
+    return Column(
+      children: [
+        for (var index = 0; index < metrics.length; index += 2)
+          Padding(
+            padding: EdgeInsets.only(
+              bottom: index + 2 < metrics.length ? 10 : 0,
+            ),
+            child: IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(child: metrics[index]),
+                  if (index + 1 < metrics.length) ...[
+                    const SizedBox(width: 10),
+                    Expanded(child: metrics[index + 1]),
+                  ],
+                ],
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

@@ -1668,6 +1668,8 @@ export interface ProviderInputTransformation {
 export interface UserMessage {
 	role: "user";
 	content: string | UserContentBlock[];
+	/** Remote username for local transcript rendering; never included in provider content. */
+	remoteSender?: string;
 	/** Structured prompt; projected to provider content only at the request boundary. */
 	richText?: readonly RichTextPart[];
 	/** Original sender and body of a parent-agent IRC steer, for transcript presentation only. */

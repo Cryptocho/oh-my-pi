@@ -423,6 +423,42 @@ final _unpricedDashboardReport = RemoteDashboardReport(
   truncated: false,
 );
 
+RemoteDashboardReport _metricLayoutDashboardReport() {
+  final summary = _dashboardReport.summary;
+  return RemoteDashboardReport(
+    range: '24h',
+    period: _periodFor(RemoteDashboardRange.day),
+    summary: RemoteDashboardSummary(
+      breakdown: RemoteDashboardBreakdown(
+        requests: 130,
+        successfulRequests: 126,
+        failedRequests: 4,
+        errorRate: 0,
+        inputTokens: 38000,
+        outputTokens: 12000,
+        cacheReadTokens: 9000,
+        cacheWriteTokens: 1700,
+        apiEquivalentCost: 552.77,
+        unpricedRequests: 0,
+      ),
+      cacheRate: summary.cacheRate,
+      cacheSavings: summary.cacheSavings,
+      costAvailable: true,
+      activeTimeMs: summary.activeTimeMs,
+      avgDurationMs: summary.avgDurationMs,
+      avgTtftMs: summary.avgTtftMs,
+      avgTokensPerSecond: summary.avgTokensPerSecond,
+      costBreakdown: summary.costBreakdown,
+    ),
+    series: const [],
+    models: const [],
+    providers: const [],
+    attribution: const [],
+    costSeries: const [],
+    truncated: false,
+  );
+}
+
 class _ReportClient extends Fake implements RemoteClient {
   _ReportClient({RemoteUsageReport? usage, RemoteDashboardReport? dashboard})
     : usage = usage ?? _usageReport(),
@@ -1064,6 +1100,101 @@ void main() {
 
     expect(find.textContaining('最近 30 天 0 次请求'), findsOneWidget);
   });
+
+  testWidgets(
+    'statistics metric cards align within each row at phone widths and text scales',
+    (tester) async {
+      const metricRows = [
+        ('请求', '130', 'Tokens', '60.7K'),
+        ('错误率', '0%', 'API 等价成本', '\$552.77'),
+        ('Cache 命中率', '28%', '模型请求耗时', '16.0 分钟'),
+        ('首字时间 TTFT', '390 ms', '生成速度', '31.2 tok/s'),
+      ];
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      for (final width in [320.0, 360.0, 412.0]) {
+        tester.view.physicalSize = Size(width, 780);
+        for (final textScale in [1.0, 1.3]) {
+          final app = _ReportApp(
+            _ReportClient(dashboard: _metricLayoutDashboardReport()),
+            [_firstComputer],
+          );
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: buildRemoteTheme(),
+              home: Builder(
+                builder: (context) => MediaQuery(
+                  data: MediaQuery.of(context)
+                      .copyWith(textScaler: TextScaler.linear(textScale)),
+                  child: Scaffold(body: StatisticsPage(app: app, active: true)),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          expect(find.text('4 次失败请求'), findsOneWidget);
+          for (final (leftLabel, leftValue, rightLabel, rightValue)
+              in metricRows) {
+            final leftCard = find
+                .ancestor(
+                  of: find.text(leftLabel).first,
+                  matching: find.byType(Card),
+                )
+                .first;
+            final rightCard = find
+                .ancestor(
+                  of: find.text(rightLabel).first,
+                  matching: find.byType(Card),
+                )
+                .first;
+            final leftTitle = find.descendant(
+              of: leftCard,
+              matching: find.text(leftLabel),
+            );
+            final rightTitle = find.descendant(
+              of: rightCard,
+              matching: find.text(rightLabel),
+            );
+            final leftNumber = find.descendant(
+              of: leftCard,
+              matching: find.text(leftValue),
+            );
+            final rightNumber = find.descendant(
+              of: rightCard,
+              matching: find.text(rightValue),
+            );
+            final leftCardRect = tester.getRect(leftCard);
+            final rightCardRect = tester.getRect(rightCard);
+
+            expect(leftCardRect.top, closeTo(rightCardRect.top, .01));
+            expect(leftCardRect.bottom, closeTo(rightCardRect.bottom, .01));
+            expect(rightCardRect.left, greaterThan(leftCardRect.right));
+            expect(rightCardRect.right, lessThanOrEqualTo(width));
+            expect(
+              tester.getRect(leftTitle).top,
+              closeTo(tester.getRect(rightTitle).top, .01),
+            );
+            expect(
+              tester.getRect(leftNumber).top,
+              closeTo(tester.getRect(rightNumber).top, .01),
+            );
+          }
+
+          final costCard = find
+              .ancestor(of: find.text('\$552.77'), matching: find.byType(Card))
+              .first;
+          expect(
+            find.descendant(of: costCard, matching: find.byType(Text)),
+            findsNWidgets(2),
+          );
+          expect(tester.takeException(), isNull);
+        }
+      }
+    },
+  );
 
   testWidgets(
     'statistics filters ranges, draws charts and expands safe aggregates',
