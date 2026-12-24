@@ -49,6 +49,42 @@ ${source}`,
 	}
 }
 
+async function runTerminalProbe(source: string): Promise<{ exitCode: number | null; output: string }> {
+	const root = await mkdtemp(join(tmpdir(), "omp-postmortem-terminal-probe-"));
+	const probePath = join(root, "probe.ts");
+	let output = "";
+	try {
+		await Bun.write(
+			probePath,
+			`import { postmortem } from "${postmortemModuleUrl}";
+postmortem.installProcessHandlers();
+${source}`,
+		);
+		const proc = Bun.spawn([process.execPath, probePath], {
+			cwd: process.cwd(),
+			terminal: {
+				cols: 120,
+				rows: 40,
+				data: (_terminal, data) => {
+					output += data.toString();
+				},
+			},
+			env: {
+				HOME: root,
+				OMP_AGENT_DIR: join(root, "agent"),
+				PATH: process.env.PATH ?? "/usr/bin:/bin",
+				TERM: "xterm-256color",
+				LC_ALL: "C",
+			},
+		});
+		const exitCode = await proc.exited;
+		proc.terminal?.close();
+		return { exitCode, output };
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+}
+
 /** Fails the probe with `code` and `message` on stderr when `condition` holds. */
 const failIf = (condition: string, code: number, message: string) =>
 	`if (${condition}) { console.error(${JSON.stringify(message)}); process.exit(${code}); }`;
@@ -159,6 +195,31 @@ describe("postmortem expected cleanup errors", () => {
 		for (const text of present) expect(result.stderr).toContain(text);
 		for (const text of absent) expect(result.stderr).not.toContain(text);
 	});
+
+	it.skipIf(onWindows)(
+		"prints an explicitly selected complete multiline message to an interactive terminal",
+		async () => {
+			const sourceFile =
+				"/tmp/omp source checkout/packages/coding-agent/src/remote/polkit/com.ohmypi.privilege.policy";
+			const command =
+				`sudo install -D -o root -g root -m 0644 '${sourceFile}' ` +
+				"'/usr/share/polkit-1/actions/com.ohmypi.privilege.policy'";
+			const message =
+				"The OMP privilege polkit action is not installed.\n" +
+				`Policy file in this OMP source checkout: ${sourceFile}\n` +
+				`Install it once with:\n  ${command}\n` +
+				"Then run `omp privilege` again.";
+			const result = await runTerminalProbe(
+				`const message = ${JSON.stringify(message)};
+			await postmortem.fatal(Object.assign(new Error(message), { terminalMessage: message }));`,
+			);
+
+			expect(result.exitCode).toBe(1);
+			const output = result.output.replaceAll("\r\n", "\n");
+			expect(output).toContain(message);
+			expect(output).not.toContain("postmortem-cleanup-error.test.ts:");
+		},
+	);
 
 	it("prints recovery commands for a session that fatal cleanup saved, after the async handoff", async () => {
 		const result = await runProbe(`${SAVED_HINT}

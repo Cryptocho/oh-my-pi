@@ -645,9 +645,14 @@ function formatFatalRecoveryHints(providers: Iterable<FatalRecoveryHintProvider>
 	return lines.length > 0 ? `\n[Recovery]\n${lines.join("\n")}\n` : "";
 }
 
-/** The terminal gets one cause line; the log retains the original multiline message and full stack. */
+/** Terminal errors stay concise unless they explicitly provide a user-facing multiline terminalMessage. */
 function formatTerminalFatalError(label: string, err: Error, logFile: string): string {
 	const name = escapeFatalHintText(err.name || "Error");
+	const terminalMessage = (err as Error & { terminalMessage?: unknown }).terminalMessage;
+	if (typeof terminalMessage === "string") {
+		const message = terminalMessage.split("\n").map(escapeFatalHintText).join("\n");
+		return `\n[${label}] ${name}: ${message}\nDetails: ${escapeFatalHintText(logFile)}\n`;
+	}
 	const firstLine = String(err.message || "").split(/[\r\n\u2028\u2029]/u, 1)[0] || "(no message)";
 	const message = firstLine.length > 240 ? `${firstLine.slice(0, 239)}…` : firstLine;
 	return `\n[${label}] ${name}: ${escapeFatalHintText(message)}\nDetails: ${escapeFatalHintText(logFile)}\n`;

@@ -1,8 +1,10 @@
 import * as fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import type { RemoteLaunchAuthorization } from "./launch-protocol";
 
 export const OMP_PRIVILEGE_POLKIT_ACTION = "com.ohmypi.privilege";
-const POLKIT_POLICY_SOURCE = "packages/coding-agent/src/remote/polkit/com.ohmypi.privilege.policy";
+const POLKIT_POLICY_SOURCE = fileURLToPath(new URL("./polkit/com.ohmypi.privilege.policy", import.meta.url));
+const POLKIT_POLICY_DESTINATION = "/usr/share/polkit-1/actions/com.ohmypi.privilege.policy";
 const PKACTION = "/usr/bin/pkaction";
 const PKCHECK = "/usr/bin/pkcheck";
 const POLKIT_ENV = { PATH: "/usr/bin:/bin", LC_ALL: "C" };
@@ -63,12 +65,7 @@ export function authorizeLocalPrivilege(): RemoteLaunchAuthorization {
 		if (detail && !/no action|unknown action|action.*not found/i.test(detail)) {
 			throw new Error(`Could not query the installed polkit action: ${detail}`);
 		}
-		throw new Error(
-			`The OMP privilege polkit action is not installed. From the OMP source checkout, install it once with:\n` +
-				`  sudo install -D -o root -g root -m 0644 ${POLKIT_POLICY_SOURCE} ` +
-				"/usr/share/polkit-1/actions/com.ohmypi.privilege.policy\n" +
-				"Then run `omp privilege` again. This installs only the policy; OMP does not install it or run as root.",
-		);
+		throw missingPolicyError();
 	}
 
 	const subject = localProcessSubject();
@@ -95,6 +92,23 @@ export function authorizeLocalPrivilege(): RemoteLaunchAuthorization {
 		throw new Error("Local polkit authorization was not granted; no OMP launcher was started.");
 	}
 	return { isActive: () => true };
+}
+
+function missingPolicyError(): Error & { terminalMessage: string } {
+	const command =
+		`sudo install -D -o root -g root -m 0644 ${shellQuote(POLKIT_POLICY_SOURCE)} ` +
+		shellQuote(POLKIT_POLICY_DESTINATION);
+	const message =
+		"The OMP privilege polkit action is not installed.\n" +
+		`Policy file in this OMP source checkout: ${POLKIT_POLICY_SOURCE}\n` +
+		"Install it once with:\n" +
+		`  ${command}\n` +
+		"Then run `omp privilege` again. This installs only the policy; OMP does not install it or run as root.";
+	return Object.assign(new Error(message), { terminalMessage: message });
+}
+
+function shellQuote(value: string): string {
+	return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 function assertExecutable(file: string): void {
