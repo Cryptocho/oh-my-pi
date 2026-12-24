@@ -29,6 +29,16 @@ const instance = RemoteInstance(
   ),
 );
 
+RemoteInstance instanceWithOwnerName(String ownerName) => RemoteInstance(
+  instanceId: instance.instanceId,
+  computerId: instance.computerId,
+  computerLabel: instance.computerLabel,
+  ownerId: instance.ownerId,
+  ownerName: ownerName,
+  online: instance.online,
+  status: instance.status,
+);
+
 class ChatApp extends RemoteAppState {
   ChatApp({Set<String> failingAttachments = const {}}) {
     client.failingAttachments.addAll(failingAttachments);
@@ -295,6 +305,7 @@ Future<ChatClient> openChat(
   List<JsonMap> agents = const [],
   String identityId = 'owner',
   String displayName = '',
+  RemoteInstance? displayedInstance,
   Set<String> failingAttachments = const {},
 }) async {
   tester.view.devicePixelRatio = devicePixelRatio;
@@ -317,8 +328,8 @@ Future<ChatClient> openChat(
     routes: {
       '/session': (_) => SessionPage(
         app: app,
-        instance: instance,
-        initialSessionId: instance.status.sessionId,
+        instance: displayedInstance ?? instance,
+        initialSessionId: (displayedInstance ?? instance).status.sessionId,
       ),
     },
   );
@@ -425,6 +436,54 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'local user messages show the displayed computer owner, not the viewer',
+    (tester) async {
+      await openChat(
+        tester,
+        [
+          {...message(0, '桌面输入一', kind: 'user'), 'title': 'User'},
+          {...message(1, '桌面输入二', kind: 'user'), 'title': 'User'},
+          {
+            ...message(2, '远程输入', kind: 'user'),
+            'sender': 'remote-guest',
+            'title': 'User',
+          },
+        ],
+        identityId: 'viewer',
+        displayName: '旁观者',
+        displayedInstance: instanceWithOwnerName('小林'),
+      );
+
+      expect(find.text('小林'), findsNWidgets(2));
+      expect(find.text('remote-guest'), findsOneWidget);
+      expect(find.text('旁观者'), findsNothing);
+      expect(find.text('User'), findsNothing);
+      expect(find.text('桌面输入一'), findsOneWidget);
+      expect(find.text('桌面输入二'), findsOneWidget);
+      expect(find.text('远程输入'), findsOneWidget);
+    },
+  );
+
+  testWidgets('local user without a known owner stays unlabeled', (
+    tester,
+  ) async {
+    await openChat(
+      tester,
+      [
+        {...message(0, '桌面输入', kind: 'user'), 'title': 'User'},
+      ],
+      identityId: 'viewer',
+      displayName: '旁观者',
+      displayedInstance: instanceWithOwnerName('  '),
+    );
+
+    expect(find.text('桌面输入'), findsOneWidget);
+    expect(find.text('小林'), findsNothing);
+    expect(find.text('旁观者'), findsNothing);
+    expect(find.text('User'), findsNothing);
+  });
 
   testWidgets(
     'Markdown uses bundled Nerd glyphs without replacing emoji, CJK, or code',

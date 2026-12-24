@@ -11,6 +11,11 @@ import 'models.dart';
 import 'notification_center.dart';
 import 'remote_client.dart';
 
+const _residentIcon = NotificationIcon(
+  metaDataName: 'dev.ohmypi.omp_remote.NOTIFICATION_ICON',
+  backgroundColor: NotificationCenter.iconColor,
+);
+
 @pragma('vm:entry-point')
 void startRemoteForegroundTask() {
   FlutterForegroundTask.setTaskHandler(_RemoteNotificationTask());
@@ -91,9 +96,7 @@ class ForegroundNotificationService extends ChangeNotifier {
         serviceTypes: const [ForegroundServiceTypes.remoteMessaging],
         notificationTitle: 'OMP Remote · 后台接收',
         notificationText: status,
-        notificationIcon: const NotificationIcon(
-          metaDataName: 'dev.ohmypi.omp_remote.NOTIFICATION_ICON',
-        ),
+        notificationIcon: _residentIcon,
         notificationInitialRoute: '/',
         callback: startRemoteForegroundTask,
       );
@@ -475,6 +478,8 @@ class _RemoteNotificationTask extends TaskHandler {
       FlutterForegroundTask.updateService(
         notificationTitle: 'OMP Remote · 后台接收',
         notificationText: value,
+        // Restored tasks otherwise keep the icon saved by the previous app.
+        notificationIcon: _residentIcon,
       ),
     );
   }

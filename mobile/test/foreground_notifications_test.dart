@@ -15,6 +15,10 @@ const _foregroundChannel = MethodChannel('flutter_foreground_task/methods');
 const _localNotificationChannel = MethodChannel(
   'dexterous.com/flutter/local_notifications',
 );
+const _expectedIcon = {
+  'metaDataName': 'dev.ohmypi.omp_remote.NOTIFICATION_ICON',
+  'backgroundColorRgb': '166,96,239',
+};
 
 class _FakeClient extends Fake implements RemoteClient {
   _FakeClient({
@@ -162,11 +166,11 @@ void main() {
       expect(service.enabled, isTrue);
       expect(service.status, '正在连接服务器…');
       expect(running, isTrue);
-      final startArguments = foregroundCalls
-          .firstWhere((call) => call.method == 'startService')
-          .arguments
-          .toString();
-      expect(startArguments, isNot(contains('device-secret')));
+      final start = foregroundCalls.firstWhere(
+        (call) => call.method == 'startService',
+      );
+      expect(start.arguments.toString(), isNot(contains('device-secret')));
+      expect((start.arguments as Map)['icon'], _expectedIcon);
 
       await service.stop();
       expect(service.enabled, isFalse);
@@ -253,12 +257,11 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(connectedTo, Uri.parse('wss://relay.example/v1'));
       expect(client.authenticatedCredential, 'protected-device-secret');
-      expect(
-        foregroundCalls
-            .where((call) => call.method == 'updateService')
-            .any((call) => call.arguments.toString().contains('已连接')),
-        isTrue,
-      );
+      final updates = foregroundCalls
+          .where((call) => call.method == 'updateService')
+          .map((call) => call.arguments as Map);
+      expect(updates.last['notificationContentText'], '已连接 · 正在接收通知');
+      expect(updates.map((args) => args['icon']), everyElement(_expectedIcon));
 
       client.emit({
         'v': 1,

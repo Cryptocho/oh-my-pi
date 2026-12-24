@@ -89,6 +89,11 @@ void main() {
     var shows = calls.where((call) => call.method == 'show').toList();
     expect(shows, hasLength(1));
     final args = Map<Object?, Object?>.from(shows.single.arguments as Map);
+    final details = args['platformSpecifics'] as Map;
+    expect(details['icon'], 'ic_notification');
+    expect(details['colorRed'], 166);
+    expect(details['colorGreen'], 96);
+    expect(details['colorBlue'], 239);
     final opened = RemoteNotification.tryParse(args['payload']);
     expect(opened?.instanceId, _event.instanceId);
     expect(opened?.sessionId, _event.sessionId);

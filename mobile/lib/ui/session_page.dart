@@ -1508,6 +1508,7 @@ class _SessionPageState extends State<SessionPage> {
     Widget message(int index) => _ChatMessage(
       key: ValueKey(blocks[index].blockId),
       block: blocks[index],
+      ownerName: widget.instance.ownerName,
       // Don't shrink the anchor's top margin or remove its sender when
       // the last message of an older page is by the same speaker.
       previous: index > 0 && index != split ? blocks[index - 1] : null,
@@ -1730,6 +1731,7 @@ class _ChatMessage extends StatelessWidget {
   const _ChatMessage({
     super.key,
     required this.block,
+    required this.ownerName,
     required this.previous,
     required this.next,
     required this.onRewind,
@@ -1739,12 +1741,20 @@ class _ChatMessage extends StatelessWidget {
   });
 
   final RemoteBlock block;
+  final String ownerName;
   final RemoteBlock? previous;
   final RemoteBlock? next;
   final ValueChanged<RemoteBlock> onRewind;
   final Future<void> Function(String id, [ImageDownload? loaded]) onAttachment;
   final Future<ImageDownload> Function(String id) loadAttachment;
   final ToolFold? fold;
+
+  String? _userDisplayName(RemoteBlock? message) {
+    if (message == null) return null;
+    if (message.sender != null) return message.sender;
+    final localOwner = ownerName.trim();
+    return localOwner.isEmpty ? null : localOwner;
+  }
 
   bool _sameSpeaker(RemoteBlock? other) =>
       (block.kind == 'assistant' || block.kind == 'user') &&
@@ -1780,7 +1790,7 @@ class _ChatMessage extends StatelessWidget {
 
     final grouped = _sameSpeaker(previous);
     final header = isUser
-        ? block.sender ?? ''
+        ? _userDisplayName(block) ?? ''
         : [
             if (!grouped) ?block.sender,
             if (block.title != block.sender) ?block.title,

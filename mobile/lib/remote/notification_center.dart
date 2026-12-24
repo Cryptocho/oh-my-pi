@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ui' show Color;
 
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter/foundation.dart';
@@ -13,6 +14,8 @@ class NotificationCenter extends ChangeNotifier {
   static const String channelId = 'omp_remote_events';
   static const String channelName = 'OMP Remote 通知';
   static const String channelDescription = '任务完成、等待回答及控制权状态';
+  static const iconColor = Color(0xFFA660EF);
+  static const _icon = 'ic_notification';
   static const String _enabledKey = 'notifications.enabled';
   static const String _ownSessionsOnlyKey = 'notifications.own_sessions_only';
   static const List<String> kinds = [
@@ -57,7 +60,7 @@ class NotificationCenter extends ChangeNotifier {
   }) async {
     await plugin.initialize(
       settings: const InitializationSettings(
-        android: AndroidInitializationSettings('ic_notification'),
+        android: AndroidInitializationSettings(_icon),
       ),
       onDidReceiveNotificationResponse: (response) =>
           onOpen?.call(response.payload),
@@ -156,6 +159,8 @@ class NotificationCenter extends ChangeNotifier {
           channelId,
           channelName,
           channelDescription: channelDescription,
+          icon: _icon,
+          color: iconColor,
           importance: Importance.high,
           priority: Priority.high,
           category: AndroidNotificationCategory.status,
