@@ -248,7 +248,7 @@ class ChatClient extends Fake implements RemoteClient {
         final bytes = invalidAttachments.contains(attachmentId)
             ? <int>[137, 80, 78, 71, 13, 10, 26, 10, 0, 1, 2]
             : base64Decode(
-                'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ZpUAAAAASUVORK5CYII=',
+                'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGM48B8AAoIBwJygbjkAAAAASUVORK5CYII=',
               );
         return {
           'type': 'attachment_chunk',
@@ -1371,7 +1371,23 @@ const answer = 42;
       expect(tester.getSize(find.byType(Scaffold).last), screenSize);
       final viewer = find.byType(InteractiveViewer);
       expect(viewer, findsOneWidget);
-      expect(tester.widget<Image>(find.byType(Image).last).fit, BoxFit.contain);
+      final fullImage = tester.widget<Image>(find.byType(Image).last);
+      expect(fullImage.fit, BoxFit.contain);
+      final pixels = find.descendant(
+        of: viewer,
+        matching: find.byType(RawImage),
+      );
+      for (
+        var frame = 0;
+        frame < 100 && tester.widget<RawImage>(pixels).image == null;
+        frame++
+      ) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+      }
+      expect(tester.widget<RawImage>(pixels).image, isNotNull);
       await tester.longPress(viewer);
       await tester.pumpAndSettle();
       expect(find.text('保存到手机'), findsOneWidget);
