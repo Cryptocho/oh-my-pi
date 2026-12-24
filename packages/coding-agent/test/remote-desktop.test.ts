@@ -1149,6 +1149,173 @@ describe("remote live session projection", () => {
 		});
 	});
 
+	test("preserves explicit PUA titles and uses only the terminal directory name as fallback", () => {
+		const state: { terminalTitle?: string } = {};
+		const session = {
+			sessionManager: {
+				getSessionId: () => "session-1",
+				getCwd: () => "/private/workspaces/Terminal Ω",
+				getHeader: () => (state.terminalTitle ? { title: state.terminalTitle } : undefined),
+				getBranch: () => [],
+				getEntry: () => undefined,
+				getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
+			},
+			obfuscator: undefined,
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getGoalModeState: () => undefined,
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+		});
+		expect(host.getStatus().title).toBe("Terminal Ω");
+		state.terminalTitle = "\uE0B0 Terminal";
+		expect(host.getStatus().title).toBe(state.terminalTitle);
+		expect(JSON.stringify(host.getStatus())).not.toContain("/private/workspaces/Terminal Ω");
+	});
+
+	test("retains persisted block IDs for simple assistant messages", () => {
+		const assistant = {
+			role: "assistant",
+			content: [{ type: "text", text: "A simple reply." }],
+			timestamp: 1,
+		} as unknown as AgentMessage;
+		const entry = { type: "message", id: "assistant-entry", message: assistant };
+		const session = {
+			sessionManager: {
+				getSessionId: () => "session-1",
+				getCwd: () => "/tmp/project",
+				getHeader: () => ({ title: "simple" }),
+				getBranch: () => [entry],
+				getEntry: (entryId: string) => (entryId === entry.id ? entry : undefined),
+				getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
+			},
+			messages: [assistant],
+			isStreaming: false,
+			isRunActive: false,
+			obfuscator: undefined,
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getGoalModeState: () => undefined,
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+		});
+		expect(host.getSnapshot().blocks[0]?.blockId).toBe("assistant-entry");
+	});
+
+	test("keeps mixed live block IDs through persistence and reconnect while preserving entry-specific rewinds", () => {
+		const call = { type: "toolCall", id: "read-live-1", name: "read", arguments: { path: "sample.ts" } };
+		const liveAssistant = {
+			role: "assistant",
+			content: [{ type: "text", text: "Before." }, call, { type: "text", text: "After." }],
+			timestamp: 1,
+			stopReason: "toolUse",
+		} as unknown as AgentMessage;
+		const persistedAssistant = { ...liveAssistant } as AgentMessage;
+		const result = {
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: "read",
+			content: [{ type: "text", text: "Read complete." }],
+			isError: false,
+			timestamp: 2,
+		} as unknown as AgentMessage;
+		const state: { branch: Record<string, unknown>[] } = { branch: [] };
+		let messages: AgentMessage[] = [];
+		let streaming = true;
+		let sessionListener: ((event: AgentSessionEvent) => void) | undefined;
+		const session = {
+			sessionManager: {
+				getSessionId: () => "session-1",
+				getCwd: () => "/tmp/project",
+				getHeader: () => ({ title: "mixed" }),
+				getBranch: () => state.branch,
+				getEntry: (entryId: string) => state.branch.find(entry => entry.id === entryId),
+				getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
+			},
+			get messages() {
+				return messages;
+			},
+			get isStreaming() {
+				return streaming;
+			},
+			agent: {
+				state: { messages: [] },
+				peekSteeringQueue: () => [],
+				peekFollowUpQueue: () => [],
+				peekUndeliveredQueuedMessages: () => [],
+			},
+			obfuscator: undefined,
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getGoalModeState: () => undefined,
+			subscribe: (listener: (event: AgentSessionEvent) => void) => {
+				sessionListener = listener;
+				return () => {
+					sessionListener = undefined;
+				};
+			},
+		} as unknown as AgentSession;
+		const ui = {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+		};
+		const host = createRemoteDesktopHost(session, ui);
+		const unsubscribe = host.subscribe(() => host.getSnapshot());
+		const ids = () => host.getSnapshot().blocks.map(block => block.blockId);
+		const emit = (event: AgentSessionEvent): void => sessionListener?.(event);
+
+		emit({ type: "message_update", message: liveAssistant, assistantMessageEvent: {} as never });
+		const liveIds = ["m:0", "m:0:tool:read-live-1", "m:0:text:2"];
+		expect(ids()).toEqual(liveIds);
+
+		const assistantEntry = { type: "message", id: "assistant-entry", message: persistedAssistant };
+		messages = [persistedAssistant];
+		state.branch = [assistantEntry];
+		streaming = false;
+		emit({ type: "message_end", message: persistedAssistant });
+		expect(ids()).toEqual(liveIds);
+
+		const resultEntry = { type: "message", id: "result-entry", message: result };
+		messages = [persistedAssistant, result];
+		state.branch = [assistantEntry, resultEntry];
+		emit({ type: "message_end", message: result });
+		expect(ids()).toEqual(liveIds);
+		expect(host.getSnapshot().blocks[1]).toMatchObject({ state: "done" });
+		const rewindPoints = host.getSnapshot().rewindPoints ?? [];
+		expect(rewindPoints.map(point => point.blockId)).toEqual([
+			"m:0",
+			"m:0:tool:read-live-1",
+			"m:0:tool:read-live-1",
+			"m:0:text:2",
+		]);
+		expect(new Set(rewindPoints.map(point => point.pointId)).size).toBe(4);
+		expect(rewindPoints.every(point => point.navigable)).toBe(true);
+
+		const reconnected = createRemoteDesktopHost(session, ui).getSnapshot();
+		expect(reconnected.blocks.map(block => block.blockId)).toEqual(liveIds);
+		expect(reconnected.rewindPoints?.map(point => point.blockId)).toEqual(rewindPoints.map(point => point.blockId));
+		unsubscribe();
+	});
+
 	test("streams two assistant updates and partial tool output through the actual host adapter", () => {
 		let sessionId = "session-1";
 		let messages: AgentMessage[] = [];
@@ -1428,6 +1595,192 @@ describe("remote visible transcript projection", () => {
 			"# Assistant-authored heading\n\nKeep this reply.",
 		]);
 		expect(projection.blocks.map(block => block.text).join("\n")).not.toContain(secret);
+	});
+
+	test("keeps mixed assistant prose and matched tool results in their original block order", () => {
+		const secret = "REMOTE_MIXED_SECRET_8492";
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+		const imageData = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x08]).toString("base64");
+		const assistant = {
+			role: "assistant",
+			content: [
+				{ type: "text", text: `Before the lookup, keep ${secret} redacted.` },
+				{ type: "thinking", thinking: `private reasoning ${secret}` },
+				{ type: "toolCall", id: "read-mixed-1", name: "read", arguments: { path: "sample.ts" } },
+				{ type: "text", text: "After the lookup, continue here." },
+			],
+			timestamp: 1,
+			stopReason: "toolUse",
+		} as unknown as AgentMessage;
+		const result = {
+			role: "toolResult",
+			toolCallId: "read-mixed-1",
+			toolName: "read",
+			content: [
+				{ type: "text", text: `Unique read output with ${secret}.` },
+				{ type: "image", mimeType: "image/png", data: imageData },
+			],
+			isError: false,
+			timestamp: 2,
+		} as unknown as AgentMessage;
+		const options = {
+			sessionId: "s1",
+			messages: [assistant, result],
+			messageIds: new Map([
+				[assistant, "assistant-entry"],
+				[result, "tool-result-entry"],
+			]),
+			messageEntryIds: new Map([
+				[assistant, "assistant-entry"],
+				[result, "tool-result-entry"],
+			]),
+			rewindPointForEntry: (entryId: string | undefined, blockId: string) => ({
+				pointId: `${entryId}:${blockId}`,
+				navigable: true,
+			}),
+			obfuscator,
+		};
+		const projection = projectRemoteMessages(options);
+		const [before, tool, after] = projection.blocks;
+		const projectedText = projection.blocks.map(block => block.text).join("\n");
+		expect(projection.blocks.map(block => block.kind)).toEqual(["assistant", "tool", "assistant"]);
+		expect(projection.blocks.map(block => block.blockId)).toEqual([
+			"assistant-entry",
+			"assistant-entry:tool:read-mixed-1",
+			"assistant-entry:text:3",
+		]);
+		expect(before?.text).toContain("Before the lookup");
+		expect(tool).toMatchObject({ kind: "tool", title: "read", state: "done" });
+		expect(tool?.text).toContain("Unique read output");
+		expect(after?.text).toBe("After the lookup, continue here.");
+		expect(after?.text).not.toContain("Unique read output");
+		expect(projectedText).not.toContain(secret);
+		expect(projectedText).not.toContain("private reasoning");
+		expect(projection.blocks.filter(block => block.kind === "tool")).toHaveLength(1);
+		expect(projectedText.match(/Unique read output/g)?.length).toBe(1);
+		expect(tool?.attachments).toEqual([
+			{
+				attachmentId: "s1:assistant-entry:tool:read-mixed-1:0",
+				mime: "image/png",
+				size: Buffer.from(imageData, "base64").byteLength,
+			},
+		]);
+		expect(projection.attachments.get("s1:assistant-entry:tool:read-mixed-1:0")?.data).toBe(imageData);
+		expect(projection.rewindPoints.map(point => [point.blockId, point.targetKind])).toEqual([
+			["assistant-entry", "assistant"],
+			["assistant-entry:tool:read-mixed-1", "assistant"],
+			["assistant-entry:tool:read-mixed-1", "tool"],
+			["assistant-entry:text:3", "assistant"],
+		]);
+		expect(new Set(projection.rewindPoints.map(point => point.pointId)).size).toBe(4);
+
+		const lastPage = projectRemoteMessages({ ...options, limit: 2 });
+		const firstPage = projectRemoteMessages({ ...options, before: 2, limit: 2 });
+		expect(lastPage.blocks.map(block => block.blockId)).toEqual([
+			"assistant-entry:tool:read-mixed-1",
+			"assistant-entry:text:3",
+		]);
+		expect(lastPage.before).toBe("s1:1");
+		expect(firstPage.blocks.map(block => block.blockId)).toEqual([
+			"assistant-entry",
+			"assistant-entry:tool:read-mixed-1",
+		]);
+		expect(firstPage.attachments.size).toBe(1);
+	});
+
+	test("preserves streaming IDs as mixed assistant content grows and tool state changes", () => {
+		const call = {
+			type: "toolCall",
+			id: "read-stream-1",
+			name: "read",
+			arguments: { path: "sample.ts" },
+		};
+		const project = (assistant: AgentMessage, result?: AgentMessage, running = false, streaming = true) => {
+			const messageIds = new Map<AgentMessage, string>([[assistant, "stream-entry"]]);
+			const messageEntryIds = new Map<AgentMessage, string>([[assistant, "stream-entry"]]);
+			if (result) {
+				messageIds.set(result, "stream-result");
+				messageEntryIds.set(result, "stream-result");
+			}
+			return projectRemoteMessages({
+				sessionId: "s1",
+				messages: result ? [assistant, result] : [assistant],
+				messageIds,
+				messageEntryIds,
+				rewindPointForEntry: (entryId, blockId) => ({
+					pointId: `${entryId}:${blockId}`,
+					navigable: true,
+				}),
+				streaming,
+				runningToolCallIds: running ? new Set([call.id]) : new Set(),
+			});
+		};
+		const first = {
+			role: "assistant",
+			content: [{ type: "text", text: "Before." }],
+			timestamp: 1,
+		} as unknown as AgentMessage;
+		const initial = project(first);
+		const mixed = {
+			role: "assistant",
+			content: [{ type: "text", text: "Before." }, call, { type: "text", text: "After." }],
+			timestamp: 1,
+			stopReason: "toolUse",
+		} as unknown as AgentMessage;
+		const running = project(mixed, undefined, true);
+		const result = {
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: "read",
+			content: [{ type: "text", text: "Read complete." }],
+			isError: false,
+			timestamp: 2,
+		} as unknown as AgentMessage;
+		const completed = project(mixed, result, false, false);
+		const failedResult = { ...result, isError: true } as AgentMessage;
+		const failed = project(mixed, failedResult, false, false);
+
+		expect(initial.blocks[0]?.blockId).toBe("stream-entry");
+		expect(running.blocks.map(block => block.blockId)).toEqual([
+			"stream-entry",
+			"stream-entry:tool:read-stream-1",
+			"stream-entry:text:2",
+		]);
+		expect(running.blocks[1]).toMatchObject({ state: "running" });
+		expect(completed.blocks.map(block => block.blockId)).toEqual(running.blocks.map(block => block.blockId));
+		expect(completed.blocks[1]).toMatchObject({ state: "done" });
+		expect(failed.blocks.map(block => block.blockId)).toEqual(running.blocks.map(block => block.blockId));
+		expect(failed.blocks[1]).toMatchObject({ state: "error" });
+	});
+
+	test("keeps assistant images between prose and tool cards on their own block", () => {
+		const imageData = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x09]).toString("base64");
+		const assistant = {
+			role: "assistant",
+			content: [
+				{ type: "text", text: "Before the image." },
+				{ type: "image", mimeType: "image/png", data: imageData },
+				{ type: "toolCall", id: "read-after-image", name: "read", arguments: { path: "sample.ts" } },
+				{ type: "text", text: "After the tool." },
+			],
+			timestamp: 1,
+		} as unknown as AgentMessage;
+		const projection = projectRemoteMessages({ sessionId: "s1", messages: [assistant] });
+		expect(projection.blocks.map(block => block.text)).toEqual([
+			"Before the image.",
+			"",
+			"→ read(sample.ts) ⇒ pending",
+			"After the tool.",
+		]);
+		expect(projection.blocks[1]?.attachments).toEqual([
+			{
+				attachmentId: "s1:m:0:image:1:0",
+				mime: "image/png",
+				size: Buffer.from(imageData, "base64").byteLength,
+			},
+		]);
+		expect(projection.blocks[2]?.attachments).toBeUndefined();
+		expect(projection.attachments.get("s1:m:0:image:1:0")?.data).toBe(imageData);
 	});
 
 	test("keeps pure-image attachment data without adding synthetic prose", () => {

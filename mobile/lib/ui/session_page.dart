@@ -546,6 +546,7 @@ class _SessionPageState extends State<SessionPage> {
   Future<void> _openAgentHub({String? expandAgentId}) async {
     await showModalBottomSheet<void>(
       context: context,
+      useRootNavigator: true,
       isScrollControlled: true,
       backgroundColor: Mocha.base,
       builder: (_) => _AgentHubSheet(
@@ -933,14 +934,10 @@ class _SessionPageState extends State<SessionPage> {
         leadingWidth: 48,
         titleSpacing: 0,
         scrolledUnderElevation: 0,
-        title: Tooltip(
-          message:
-              '${status.title}\n${widget.instance.ownerName} · ${widget.instance.computerLabel}',
-          child: RemoteSessionTitle(
-            instance: widget.instance,
-            status: status,
-            syncing: !_session.loaded || _session.stale,
-          ),
+        title: RemoteSessionTitle(
+          instance: widget.instance,
+          status: status,
+          syncing: !_session.loaded || _session.stale,
         ),
         actions: [
           IconButton(
@@ -2189,12 +2186,21 @@ class _AgentHubSheet extends StatelessWidget {
                                   overflow: TextOverflow.ellipsis,
                                 ),
                                 children: [
-                                  if (agent.result case final result?)
+                                  if (agent.result case final result?
+                                      when result.trim().isNotEmpty)
                                     Padding(
                                       padding: const EdgeInsets.only(
                                         bottom: 12,
                                       ),
-                                      child: _MessageMarkdown(text: result),
+                                      child: KeyedSubtree(
+                                        // ExpansionTile stores its open state
+                                        // under its PageStorageKey; keep markdown
+                                        // scroll offsets in a separate entry.
+                                        key: const PageStorageKey(
+                                          'agent-result',
+                                        ),
+                                        child: _MessageMarkdown(text: result),
+                                      ),
                                     ),
                                   const Align(
                                     alignment: Alignment.centerLeft,

@@ -2,7 +2,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../remote/app_state.dart';
 import '../remote/models.dart';
+import 'remote_status.dart';
 import 'session_page.dart';
+import 'terminal_title.dart';
 import 'theme.dart';
 
 class InstancesPage extends StatefulWidget {
@@ -206,27 +208,25 @@ class _InstanceCard extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              TerminalTitle(
+                status: status,
+                live: connectionActive && instance.online,
+              ),
+              const SizedBox(height: 7),
               Row(
                 children: [
                   Expanded(
                     child: Text(
-                      status.title.isEmpty ? '未命名会话' : status.title,
+                      status.project,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleMedium,
+                      style: const TextStyle(color: Mocha.muted),
                     ),
                   ),
                   _StateBadge(text: label, color: color),
                   const SizedBox(width: 2),
                   const Icon(Icons.chevron_right_rounded, color: Mocha.muted),
                 ],
-              ),
-              const SizedBox(height: 7),
-              Text(
-                status.project,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: Mocha.muted),
               ),
               if (progress != null) ...[
                 const SizedBox(height: 12),
@@ -246,28 +246,25 @@ class _InstanceCard extends StatelessWidget {
                 runSpacing: 7,
                 children: [
                   if (status.model case final model?)
-                    _Metadata(icon: Icons.auto_awesome_outlined, text: model),
+                    _Metadata(icon: RemoteGlyphs.model, text: model),
                   if (status.effort case final effort?)
-                    _Metadata(icon: Icons.tune_rounded, text: effort),
+                    _Metadata(icon: RemoteGlyphs.controls, text: effort),
                   if (status.elapsedMs case final elapsed?)
-                    _Metadata(
-                      icon: Icons.schedule_rounded,
-                      text: _elapsed(elapsed),
-                    ),
+                    _Metadata(icon: RemoteGlyphs.time, text: _elapsed(elapsed)),
                   if (progress != null)
                     _Metadata(
-                      icon: Icons.donut_small_rounded,
+                      icon: RemoteGlyphs.context,
                       text:
                           '${_compact(status.contextUsed ?? 0)} / ${_compact(status.contextLimit!)}',
                     ),
                   if (status.tokenRate case final rate?)
                     _Metadata(
-                      icon: Icons.speed_rounded,
+                      icon: RemoteGlyphs.throughput,
                       text: '${rate.toStringAsFixed(1)} tok/s',
                     ),
                   if ((status.subagentCount ?? 0) > 0)
                     _Metadata(
-                      icon: Icons.account_tree_outlined,
+                      icon: RemoteGlyphs.agents,
                       text: '${status.subagentCount} 个子 Agent',
                     ),
                 ],
@@ -318,7 +315,14 @@ class _Metadata extends StatelessWidget {
     children: [
       Icon(icon, size: 14, color: Mocha.muted),
       const SizedBox(width: 4),
-      Text(text, style: const TextStyle(color: Mocha.muted, fontSize: 12)),
+      Flexible(
+        child: Text(
+          text,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: terminalTypeface.copyWith(color: Mocha.muted, fontSize: 12),
+        ),
+      ),
     ],
   );
 }

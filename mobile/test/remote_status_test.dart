@@ -96,4 +96,48 @@ void main() {
     await tester.tap(stop);
     expect(stopped, isTrue);
   });
+
+  testWidgets('both lines use Nerd symbols and monospaced terminal text', (
+    tester,
+  ) async {
+    await showBand(tester, {
+      'model': 'provider/模型',
+      'effort': 'high',
+      'contextUsed': 3200,
+      'contextLimit': 8000,
+      'tokenRate': 45.2,
+      'timeSpentMs': 9000,
+      'inputTokens': 1200,
+      'outputTokens': 400,
+      'cacheRead': 3200,
+      'cacheWrite': 750,
+      'gitBranch': 'lts',
+      'cost': 1.32,
+      'subagentCount': 3,
+    }, onInterrupt: () {});
+    // packages/tui/src/theme/data/symbols.json: presets.nerd. Both cache
+    // segments share the database glyph but retain their input/output colors.
+    final icons = tester.widgetList<Icon>(find.byType(Icon));
+    expect(icons.map((icon) => icon.icon!.codePoint), [
+      0xec19,
+      0xe70f,
+      0xf0e4,
+      0xf017,
+      0xf090,
+      0xf08b,
+      0xf1c0,
+      0xf1c0,
+      0xf126,
+      0xf155,
+      0xf0c0,
+      0xf04d,
+    ]);
+    expect(icons.elementAt(6).color, isNot(icons.elementAt(7).color));
+    for (final value in ['模型 · high', '45.2 tok/s', '3.2k', 'lts', '停止']) {
+      expect(
+        tester.widget<Text>(find.text(value)).style?.fontFamily,
+        'OmpTitle',
+      );
+    }
+  });
 }

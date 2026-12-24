@@ -229,6 +229,7 @@ Future<ChatClient> openChat(
   FakeViewPadding viewInsets = const FakeViewPadding(),
   Key? captureKey,
   JsonMap snapshot = const {},
+  List<JsonMap> agents = const [],
 }) async {
   tester.view.devicePixelRatio = devicePixelRatio;
   tester.view.physicalSize = size;
@@ -264,6 +265,7 @@ Future<ChatClient> openChat(
     'blocks': blocks,
     'rights': {'mode': 'owner'},
     'status': instance.status.toJson(),
+    'agents': agents,
     ...snapshot,
   });
   await tester.pump();
@@ -277,7 +279,161 @@ JsonMap message(int id, String text, {String kind = 'assistant'}) => {
   'kind': kind,
 };
 
+JsonMap agent(
+  String id, {
+  String title = 'experimenter',
+  String status = 'running',
+  String? result,
+}) => {
+  'id': id,
+  'title': title,
+  'status': status,
+  'result': ?result,
+};
+
 void main() {
+  testWidgets('Agent Hub renders selectable markdown in the root overlay', (
+    tester,
+  ) async {
+    final result =
+        '''
+**普通结果段落**，用于确认文字可见。
+
+${List.filled(18, '这是一段较长的合成结果，用于检查 Agent Hub 内容滚动。').join()}
+
+尾部标记。
+
+```dart
+const answer = 42;
+```
+''';
+    await openChat(
+      tester,
+      const [],
+      size: const Size(1080, 2400),
+      devicePixelRatio: 3,
+      agents: [agent('long-result', result: result)],
+    );
+
+    await tester.tap(find.byTooltip('Agent Hub、TODO 与 Goal'));
+    await tester.pumpAndSettle();
+    expect(find.text('Agent Hub'), findsOneWidget);
+    await tester.tap(find.text('experimenter'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('普通结果段落'), findsOneWidget);
+    expect(find.text('dart'), findsOneWidget);
+    await tester.ensureVisible(find.textContaining('尾部标记'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('尾部标记'), findsOneWidget);
+
+    await tester.ensureVisible(find.textContaining('普通结果段落'));
+    await tester.pumpAndSettle();
+    await tester.longPress(find.textContaining('普通结果段落'));
+    await tester.pumpAndSettle();
+    expect(find.text('复制'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'empty agent results stay empty and error results remain readable',
+    (tester) async {
+      await openChat(
+        tester,
+        const [],
+        agents: [
+          agent('empty-result', title: 'empty', result: ''),
+          agent(
+            'failed-result',
+            title: 'failed',
+            status: 'error',
+            result: '**失败结果可见**',
+          ),
+        ],
+      );
+
+      await tester.tap(find.byTooltip('Agent Hub、TODO 与 Goal'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('empty'));
+      await tester.pumpAndSettle();
+      expect(find.text('失败结果可见'), findsNothing);
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.text('failed'));
+      await tester.pumpAndSettle();
+      expect(find.text('失败结果可见'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('running-subagent strip opens its agent expanded in Agent Hub', (
+    tester,
+  ) async {
+    await openChat(
+      tester,
+      const [],
+      agents: [
+        agent('active-result', title: 'running-agent', result: '当前正在生成的合成结果。'),
+      ],
+    );
+
+    await tester.tap(find.text('1 个子 Agent 正在运行'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('running-agent'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Agent Hub'), findsOneWidget);
+    expect(find.text('当前正在生成的合成结果。'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('streamed assistant and tool blocks keep their mixed order', (
+    tester,
+  ) async {
+    final client = await openChat(tester, [
+      {
+        'blockId': 'assistant-part-1',
+        'kind': 'assistant',
+        'sender': 'assistant',
+        'text': '序首片段',
+      },
+      {
+        'blockId': 'tool-stable',
+        'kind': 'tool',
+        'title': 'task',
+        'state': 'running',
+        'text': '',
+      },
+    ]);
+    client.deliver({
+      'type': 'delta',
+      'seq': 2,
+      'blocks': [
+        {
+          'blockId': 'tool-stable',
+          'kind': 'tool',
+          'title': 'task',
+          'state': 'done',
+          'text': '合成工具结果',
+        },
+        {
+          'blockId': 'assistant-part-2',
+          'kind': 'assistant',
+          'sender': 'assistant',
+          'text': '序尾片段',
+        },
+      ],
+    });
+    await tester.pumpAndSettle();
+
+    final firstY = tester.getTopLeft(find.text('序首片段')).dy;
+    final toolY = tester.getTopLeft(find.text('task')).dy;
+    final lastY = tester.getTopLeft(find.text('序尾片段')).dy;
+    expect(firstY, lessThan(toolY));
+    expect(toolY, lessThan(lastY));
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('clears stale session content when the instance goes offline', (
     tester,
   ) async {

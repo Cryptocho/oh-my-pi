@@ -34,7 +34,12 @@ flutter:
   uses-material-design: true
   assets:
     - assets/fonts/OmpSymbols-LICENSE.txt
+    - assets/fonts/OmpTitle-LICENSE.txt
   fonts:
     - family: OmpSymbols
       fonts:
         - asset: assets/fonts/OmpSymbols.ttf
+    # Keep dynamic title glyphs separate from Flutter's IconData tree shaking.
+    - family: OmpTitle
+      fonts:
+        - asset: assets/fonts/OmpTitle.ttf

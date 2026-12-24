@@ -245,7 +245,13 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		} else if (event.type === "message_update" && event.message.role === "assistant") {
 			liveAssistantMessage = event.message;
 		} else if (event.type === "message_end") {
-			if (event.message.role === "assistant") liveAssistantMessage = undefined;
+			if (event.message.role === "assistant") {
+				if (event.message.content.some(part => part.type === "toolCall")) {
+					const liveId = liveAssistantMessage ? stableMessageIds.get(liveAssistantMessage) : undefined;
+					if (liveId) stableMessageIds.set(event.message, liveId);
+				}
+				liveAssistantMessage = undefined;
+			}
 			if (event.message.role === "toolResult") {
 				partialToolResults.set(event.message.toolCallId, event.message);
 				runningToolCallIds.delete(event.message.toolCallId);
@@ -390,7 +396,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		if (!entryId || !session.sessionManager.getEntry(entryId)) {
 			return { pointId: randomUUID(), navigable: false, reason: "This message is still being written." };
 		}
-		const key = `${sessionId}\u0000${entryId}`;
+		const key = `${sessionId}\u0000${entryId}\u0000${blockId}`;
 		let pointId = pointIdsByEntry.get(key);
 		if (!pointId) {
 			pointId = randomUUID();
@@ -490,7 +496,8 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		messages.forEach((message, index) => {
 			let id = stableMessageIds.get(message);
 			if (!id) {
-				id = persistedIds.get(message) ?? `m:${index}`;
+				const hasToolCall = message.role === "assistant" && message.content.some(part => part.type === "toolCall");
+				id = hasToolCall ? `m:${index}` : (persistedIds.get(message) ?? `m:${index}`);
 				stableMessageIds.set(message, id);
 			}
 			ids.set(message, id);
@@ -550,7 +557,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		const status = {
 			sessionId,
 			project: redact(path.basename(cwd) || cwd),
-			title: redact(header?.title || "Untitled session"),
+			title: redact(header?.title || path.basename(cwd) || "Untitled session"),
 			state,
 			...(session.model ? { model: redact(formatModelStringWithRouting(session.model)) } : {}),
 			...(effort ? { effort: redact(effort) } : {}),

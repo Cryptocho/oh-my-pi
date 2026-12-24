@@ -10,12 +10,14 @@ https://github.com/microsoft/vscode-codicons
 Creative Commons Attribution 4.0 International, including warranty disclaimer:
 https://creativecommons.org/licenses/by/4.0/legalcode
 
-U+F0D57 (axis-z-rotate-clockwise), U+F095E (database-export) and U+F095D
-(database-import): Material Design Icons, Pictogrammers.
-https://github.com/Templarian/MaterialDesign (Apache License 2.0 below)
+U+E70F (windows): Devicon. Copyright (c) 2015 konpa.
+https://github.com/devicons/devicon/tree/v2.16.0 (MIT license below)
 
 All other glyphs: Font Awesome Free, Fonticons, Inc.
 https://fontawesome.com (SIL Open Font License 1.1 below)
+
+The bundled OmpTitle.ttf also contains Material Design Icons, Pictogrammers.
+https://github.com/Templarian/MaterialDesign (Apache License 2.0 below)
 
 Nerd Fonts Symbols Only
 -----------------------

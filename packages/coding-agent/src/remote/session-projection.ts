@@ -184,6 +184,44 @@ function assistantToolResultIds(messages: readonly AgentMessage[]): Set<string> 
 	);
 }
 
+type AssistantMessage = Extract<AgentMessage, { role: "assistant" }>;
+type AssistantContent = AssistantMessage["content"][number];
+type AssistantSegment =
+	| { kind: "text"; position: number; content: AssistantContent[] }
+	| { kind: "image"; position: number; content: AssistantContent[] }
+	| { kind: "tool"; position: number; call: Extract<AssistantContent, { type: "toolCall" }> };
+
+function assistantSegments(message: AssistantMessage): AssistantSegment[] {
+	const segments: AssistantSegment[] = [];
+	for (const [position, part] of message.content.entries()) {
+		if (part.type === "text" && part.text.trim()) {
+			const previous = segments.at(-1);
+			if (previous?.kind === "text") previous.content.push(part);
+			else segments.push({ kind: "text", position, content: [part] });
+		} else if (part.type === "image") {
+			const previous = segments.at(-1);
+			if (previous?.kind === "image") previous.content.push(part);
+			else segments.push({ kind: "image", position, content: [part] });
+		} else if (part.type === "toolCall") {
+			segments.push({ kind: "tool", position, call: part });
+		}
+	}
+	return segments;
+}
+
+function assistantSegmentMessage(message: AssistantMessage, content: AssistantContent[]): AssistantMessage {
+	return { ...message, content };
+}
+
+function assistantSegmentBlockId(messageId: string, segment: AssistantSegment, index: number): string {
+	// The first segment keeps the message ID. As streaming adds later segments,
+	// the existing block therefore remains stable; single-segment messages keep
+	// their historical wire ID.
+	if (index === 0) return messageId;
+	if (segment.kind === "tool") return `${messageId}:tool:${encodeURIComponent(segment.call.id)}`;
+	return `${messageId}:${segment.kind}:${segment.position}`;
+}
+
 function userDisplayText(message: Extract<AgentMessage, { role: "user" }>): string {
 	if (typeof message.content === "string") return message.content.trim();
 	return message.content
@@ -300,24 +338,113 @@ export function projectRemoteMessages(options: {
 		const message = safe[index]!;
 		if (!visibleMessage(message)) continue;
 		if (message.role === "toolResult" && consumedToolResults.has(message.toolCallId)) continue;
-		const text = displayText(message, toolResults, options.obfuscator);
 		const original = rows[index]?.original;
-		const sourceMessages = original ? [{ original, projected: safeByOriginal.get(original) ?? original }] : [];
-		if (message.role === "assistant") {
-			for (const part of message.content) {
-				if (part.type !== "toolCall") continue;
-				const resultMessage = originalToolResults.get(part.id);
-				if (resultMessage) {
-					sourceMessages.push({
-						original: resultMessage,
-						projected: safeByOriginal.get(resultMessage) ?? resultMessage,
-					});
-				}
-			}
-		}
-		const sourceImages = sourceMessages.flatMap(source => messageImages(source.projected));
 		const messageId = original ? options.messageIds?.get(original) : undefined;
 		const blockId = messageId ?? `m:${index}`;
+
+		if (message.role === "assistant") {
+			const segments = assistantSegments(message);
+			for (const [segmentIndex, segment] of segments.entries()) {
+				const segmentBlockId = assistantSegmentBlockId(blockId, segment, segmentIndex);
+				let text = "";
+				let title: string | undefined;
+				let state: RemoteBlock["state"];
+				const sourceMessages: Array<{
+					original: AgentMessage;
+					projected: AgentMessage;
+					preview: string;
+				}> = [];
+				let sourceImages: Array<{ mimeType: string; data: string }> = [];
+
+				if (segment.kind === "text" || segment.kind === "image") {
+					const projectedSegment = assistantSegmentMessage(message, segment.content);
+					text = segment.kind === "text" ? displayText(projectedSegment, new Map(), options.obfuscator) : "";
+					sourceImages = messageImages(projectedSegment);
+					if (original) {
+						sourceMessages.push({
+							original,
+							projected: projectedSegment,
+							preview: text || (sourceImages.length > 0 ? "[Image attachment]" : "[Message]"),
+						});
+					}
+					if (options.streaming === true && index === safe.length - 1 && segmentIndex === segments.length - 1) {
+						state = "running";
+					}
+				} else {
+					const callMessage = assistantSegmentMessage(message, [segment.call]);
+					const resultMessage = originalToolResults.get(segment.call.id);
+					const result = toolResults.get(segment.call.id);
+					text = displayText(callMessage, toolResults, options.obfuscator);
+					title = segment.call.name;
+					if (resultMessage) {
+						const projectedResult = safeByOriginal.get(resultMessage) ?? resultMessage;
+						sourceImages = messageImages(projectedResult);
+						if (original) {
+							sourceMessages.push({
+								original,
+								projected: callMessage,
+								preview: displayText(callMessage, new Map(), options.obfuscator),
+							});
+						}
+						sourceMessages.push({
+							original: resultMessage,
+							projected: projectedResult,
+							preview: displayText(projectedResult, toolResults, options.obfuscator),
+						});
+						state = options.runningToolCallIds?.has(segment.call.id)
+							? "running"
+							: result?.isError
+								? "error"
+								: "done";
+					} else if (
+						options.runningToolCallIds?.has(segment.call.id) ||
+						(options.streaming === true && index === safe.length - 1)
+					) {
+						state = "running";
+					}
+				}
+
+				const blockAttachments = sourceImages.flatMap((image, imageIndex) => {
+					const size = decodedBase64Length(image.data);
+					if (size === undefined) return [];
+					const attachmentId = `${options.sessionId}:${segmentBlockId}:${imageIndex}`;
+					attachments.set(attachmentId, { mime: image.mimeType, data: image.data });
+					return [{ attachmentId, mime: image.mimeType, size }];
+				});
+				if (!text && blockAttachments.length === 0) continue;
+
+				for (const source of sourceMessages) {
+					const sourceId =
+						options.messageEntryIds?.get(source.original) ?? options.messageIds?.get(source.original);
+					const point = options.rewindPointForEntry?.(sourceId, segmentBlockId);
+					if (!point) continue;
+					const contentKinds = rewindContentKinds(source.projected, source.preview);
+					fullRewindPoints.push({
+						blockId: segmentBlockId,
+						pointId: point.pointId,
+						preview: source.preview,
+						targetKind: rewindTargetKind(source.projected),
+						...(contentKinds ? { contentKinds } : {}),
+						navigable: point.navigable,
+						...(point.reason ? { reason: point.reason } : {}),
+					});
+				}
+
+				fullBlocks.push({
+					blockId: segmentBlockId,
+					kind: segment.kind === "tool" ? "tool" : "assistant",
+					text,
+					...(title ? { title } : {}),
+					...(state ? { state } : {}),
+					...(blockAttachments.length > 0 ? { attachments: blockAttachments } : {}),
+				});
+			}
+			continue;
+		}
+
+		const text = displayText(message, toolResults, options.obfuscator);
+		const sourceMessages = original ? [{ original, projected: safeByOriginal.get(original) ?? original }] : [];
+		const sourceImages = sourceMessages.flatMap(source => messageImages(source.projected));
 		for (const { original: sourceMessage, projected: safeSource } of sourceMessages) {
 			const sourceId = options.messageEntryIds?.get(sourceMessage) ?? options.messageIds?.get(sourceMessage);
 			const point = options.rewindPointForEntry?.(sourceId, blockId);
@@ -344,12 +471,6 @@ export function projectRemoteMessages(options: {
 			return [{ attachmentId, mime: image.mimeType, size }];
 		});
 		if (!text && blockAttachments.length === 0) continue;
-		const active = options.streaming === true && index === safe.length - 1 && message.role === "assistant";
-		const toolName =
-			message.role === "assistant" ? message.content.find(part => part.type === "toolCall")?.name : undefined;
-		const runningTool =
-			message.role === "assistant" &&
-			message.content.some(part => part.type === "toolCall" && options.runningToolCallIds?.has(part.id));
 		const sender =
 			message.role === "custom" &&
 			message.customType === "remote:sender" &&
@@ -362,8 +483,6 @@ export function projectRemoteMessages(options: {
 			blockId,
 			kind: messageKind(message),
 			text,
-			...(toolName ? { title: toolName } : {}),
-			...(active || runningTool ? { state: "running" as const } : {}),
 			...(message.role === "toolResult" && message.isError ? { state: "error" as const } : {}),
 			...(sender ? { sender } : {}),
 			...(blockAttachments.length > 0 ? { attachments: blockAttachments } : {}),

@@ -1,28 +1,27 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../remote/models.dart';
+import 'terminal_title.dart';
 import 'theme.dart';
 
-/// Based on the Nerd preset in packages/tui/src/theme/data/symbols.json.
-/// Use the symbol font only for icons, not for Chinese text.
+/// Nerd preset in packages/tui/src/theme/data/symbols.json. Only these
+/// static icons use the tree-shaken font, never the dynamic terminal text.
 abstract final class RemoteGlyphs {
   static const _family = 'OmpSymbols';
   static const hub = IconData(0xf0e8, fontFamily: _family);
   static const controls = IconData(0xf1de, fontFamily: _family);
   static const more = IconData(0xf142, fontFamily: _family);
-  static const _omp = IconData(0xf0d57, fontFamily: _family);
-  static const _model = IconData(0xec19, fontFamily: _family);
-  static const _context = IconData(0xf200, fontFamily: _family);
+  static const model = IconData(0xec19, fontFamily: _family);
+  static const context = IconData(0xe70f, fontFamily: _family);
   static const _input = IconData(0xf090, fontFamily: _family);
   static const _output = IconData(0xf08b, fontFamily: _family);
-  static const _read = IconData(0xf095e, fontFamily: _family);
-  static const _write = IconData(0xf095d, fontFamily: _family);
-  static const _rate = IconData(0xf0e4, fontFamily: _family);
-  static const _time = IconData(0xf017, fontFamily: _family);
+  static const _cache = IconData(0xf1c0, fontFamily: _family);
+  static const throughput = IconData(0xf0e4, fontFamily: _family);
+  static const time = IconData(0xf017, fontFamily: _family);
   static const _branch = IconData(0xf126, fontFamily: _family);
   static const _cost = IconData(0xf155, fontFamily: _family);
-  static const _agents = IconData(0xf0c0, fontFamily: _family);
-  static const _stop = IconData(0xf28d, fontFamily: _family);
+  static const agents = IconData(0xf0c0, fontFamily: _family);
+  static const _stop = IconData(0xf04d, fontFamily: _family);
 }
 
 class RemoteSessionTitle extends StatelessWidget {
@@ -50,63 +49,34 @@ class RemoteSessionTitle extends StatelessWidget {
       instance.ownerName,
       instance.computerLabel,
     ].where((name) => name.isNotEmpty).join(' / ');
-    return Row(
-      children: [
-        Stack(
-          children: [
-            const CircleAvatar(
-              radius: 18,
-              backgroundColor: Mocha.mauve,
-              child: Icon(RemoteGlyphs._omp, color: Mocha.mantle, size: 26),
-            ),
-            Positioned(
-              bottom: 0,
-              right: 0,
-              child: Container(
-                width: 11,
-                height: 11,
-                decoration: BoxDecoration(
-                  color: color,
-                  shape: BoxShape.circle,
-                  border: Border.all(color: Mocha.base, width: 2),
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(width: 8),
-        Expanded(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                status.title.isEmpty ? 'OMP 会话' : status.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              Text.rich(
+    return Tooltip(
+      richMessage: TextSpan(
+        children: [
+          TextSpan(text: status.title, style: terminalTypeface),
+          if (host.isNotEmpty) TextSpan(text: '\n$host'),
+        ],
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TerminalTitle(status: status, live: !syncing),
+          Text.rich(
+            TextSpan(
+              children: [
                 TextSpan(
-                  children: [
-                    TextSpan(
-                      text: state,
-                      style: TextStyle(color: color),
-                    ),
-                    if (host.isNotEmpty) TextSpan(text: '  ·  $host'),
-                  ],
+                  text: state,
+                  style: TextStyle(color: color),
                 ),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: Mocha.muted, fontSize: 12),
-              ),
-            ],
+                if (host.isNotEmpty) TextSpan(text: '  ·  $host'),
+              ],
+            ),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: terminalTypeface.copyWith(color: Mocha.muted, fontSize: 12),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 }
@@ -131,15 +101,15 @@ class RemoteStatusBand extends StatelessWidget {
     final primary = [
       if (model != null || effort != null)
         _Metric(
-          RemoteGlyphs._model,
+          RemoteGlyphs.model,
           Mocha.blue,
           [model?.split('/').last, effort].nonNulls.join(' · '),
           '模型：${[model, effort].nonNulls.join(' · ')}',
-          maxWidth: MediaQuery.sizeOf(context).width * .29,
+          maxWidth: 136,
         ),
       if (used != null)
         _Metric(
-          RemoteGlyphs._context,
+          RemoteGlyphs.context,
           Mocha.mauve,
           limit != null && limit > 0
               ? '${(used * 100 / limit).round()}%'
@@ -148,14 +118,14 @@ class RemoteStatusBand extends StatelessWidget {
         ),
       if (status.tokenRate case final rate?)
         _Metric(
-          RemoteGlyphs._rate,
+          RemoteGlyphs.throughput,
           Mocha.teal,
           '${rate.toStringAsFixed(1)} tok/s',
           '生成速度：每秒 ${rate.toStringAsFixed(1)} 个 token',
         ),
       if (elapsed != null)
         _Metric(
-          RemoteGlyphs._time,
+          RemoteGlyphs.time,
           Mocha.muted,
           _duration(elapsed),
           '${status.timeSpentMs == null ? '本轮用时' : '累计用时'}：${elapsed ~/ 1000} 秒',
@@ -172,10 +142,10 @@ class RemoteStatusBand extends StatelessWidget {
           '输出：$output',
         ),
       if (status.cacheRead case final read?)
-        _Metric(RemoteGlyphs._read, Mocha.peach, _compact(read), '缓存读取：$read'),
+        _Metric(RemoteGlyphs._cache, Mocha.peach, _compact(read), '缓存读取：$read'),
       if (status.cacheWrite case final write?)
         _Metric(
-          RemoteGlyphs._write,
+          RemoteGlyphs._cache,
           Mocha.teal,
           _compact(write),
           '缓存写入：$write',
@@ -196,7 +166,7 @@ class RemoteStatusBand extends StatelessWidget {
           '费用：\$$cost',
         ),
       if (status.subagentCount case final count? when count > 0)
-        _Metric(RemoteGlyphs._agents, Mocha.blue, '$count', '子 Agent：$count'),
+        _Metric(RemoteGlyphs.agents, Mocha.blue, '$count', '子 Agent：$count'),
     ];
     if (primary.isEmpty && secondary.isEmpty && onInterrupt == null) {
       return const SizedBox.shrink();
@@ -218,7 +188,7 @@ class RemoteStatusBand extends StatelessWidget {
                       if (line.isNotEmpty)
                         SingleChildScrollView(
                           scrollDirection: Axis.horizontal,
-                          child: Row(spacing: 8, children: line),
+                          child: Row(spacing: 5, children: line),
                         ),
                   ],
                 ),
@@ -228,7 +198,7 @@ class RemoteStatusBand extends StatelessWidget {
               TextButton.icon(
                 onPressed: onInterrupt,
                 icon: const Icon(RemoteGlyphs._stop, size: 16),
-                label: const Text('停止'),
+                label: const Text('停止', style: terminalTypeface),
                 style: TextButton.styleFrom(
                   foregroundColor: Mocha.red,
                   minimumSize: const Size(56, 48),
@@ -264,7 +234,7 @@ class _Metric extends StatelessWidget {
     child: Row(
       spacing: 2,
       children: [
-        Icon(icon, size: 14, color: color),
+        Icon(icon, size: 12, color: color),
         ConstrainedBox(
           constraints: BoxConstraints(maxWidth: maxWidth),
           child: Text(
@@ -272,9 +242,8 @@ class _Metric extends StatelessWidget {
             semanticsLabel: label,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              fontSize: 11.5,
-              letterSpacing: 0,
+            style: terminalTypeface.copyWith(
+              fontSize: 11,
               height: 1.6,
               color: Mocha.text,
             ),
