@@ -5,7 +5,7 @@
   "type": "module",
   "homepage": "https://omp.sh",
   "author": { "name": "Stencil Labs, Inc.", "url": "https://stencil.so" },
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSES.md",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/can1357/oh-my-pi.git",
@@ -62,7 +62,11 @@
     "src",
     "native",
     "README.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "LICENSE",
+    "LICENSE-MITNC-1.0",
+    "LICENSES.md",
+    "THIRD-PARTY-NOTICES.txt"
   ],
   "exports": {
     ".": {

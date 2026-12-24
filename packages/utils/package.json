@@ -12,7 +12,7 @@
 	"bugs": {
 		"url": "https://github.com/can1357/oh-my-pi/issues"
 	},
-	"license": "MIT",
+	"license": "SEE LICENSE IN LICENSES.md",
 	"author": { "name": "Stencil Labs, Inc.", "url": "https://stencil.so" },
 	"repository": {
 		"type": "git",
@@ -22,7 +22,10 @@
 	"files": [
 		"src",
 		"README.md",
-		"CHANGELOG.md"
+		"CHANGELOG.md",
+		"LICENSE",
+		"LICENSE-MITNC-1.0",
+		"LICENSES.md"
 	],
 	"type": "module",
 	"main": "./src/index.ts",

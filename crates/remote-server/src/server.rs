@@ -50,6 +50,8 @@ const MAX_LAUNCH_PROJECTS: usize = 64;
 const MAX_LAUNCH_OPTIONS: usize = 128;
 const MAX_LAUNCH_REGISTRATION_BYTES: usize = 48 * 1024;
 const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(45);
 const LAUNCH_REQUEST_TTL_MS: i64 = 30 * 1_000;
 const LAUNCH_RESULT_TTL_MS: i64 = 10 * 60 * 1_000;
 const MAX_ACTIVATION_ATTEMPTS: u32 = 12;
@@ -1877,7 +1879,9 @@ impl Relay {
 
 #[derive(Clone)]
 struct WsState {
-	relay: Arc<Relay>,
+	relay:              Arc<Relay>,
+	heartbeat_interval: Duration,
+	heartbeat_timeout:  Duration,
 }
 
 pub async fn serve(config: &Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -1888,7 +1892,11 @@ pub async fn serve(config: &Config) -> Result<(), Box<dyn std::error::Error + Se
 	let relay = Relay::new(store, config.push_origin_url()?)?;
 	let router = Router::new()
 		.route("/v1", get(websocket))
-		.with_state(WsState { relay: relay.clone() });
+		.with_state(WsState {
+			relay:              relay.clone(),
+			heartbeat_interval: HEARTBEAT_INTERVAL,
+			heartbeat_timeout:  HEARTBEAT_TIMEOUT,
+		});
 	let address: SocketAddr = config.listen.parse()?;
 	let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(
 		&config.certificate,
@@ -2002,10 +2010,24 @@ async fn websocket(
 		.max_message_size(MAX_FRAME_BYTES)
 		.max_frame_size(MAX_FRAME_BYTES)
 		.max_write_buffer_size(MAX_FRAME_BYTES + 64 * 1024)
-		.on_upgrade(move |socket| connection_loop(socket, state.relay, remote.ip()))
+		.on_upgrade(move |socket| {
+			connection_loop(
+				socket,
+				state.relay,
+				remote.ip(),
+				state.heartbeat_interval,
+				state.heartbeat_timeout,
+			)
+		})
 }
 
-async fn connection_loop(mut socket: WebSocket, relay: Arc<Relay>, remote_ip: IpAddr) {
+async fn connection_loop(
+	mut socket: WebSocket,
+	relay: Arc<Relay>,
+	remote_ip: IpAddr,
+	heartbeat_interval: Duration,
+	heartbeat_timeout: Duration,
+) {
 	let (sender, mut receiver) = mpsc::channel(32);
 	let cancellation = CancellationToken::new();
 	let outbound = Outbound {
@@ -2015,10 +2037,39 @@ async fn connection_loop(mut socket: WebSocket, relay: Arc<Relay>, remote_ip: Ip
 		closing: Arc::new(AtomicBool::new(false)),
 	};
 	let mut connection_id = None;
-	let mut device = None;
+	let mut device: Option<Device> = None;
+	let mut heartbeat = tokio::time::interval_at(
+		tokio::time::Instant::now() + heartbeat_interval,
+		heartbeat_interval,
+	);
+	heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+	let mut pending_ping: Option<(tokio::time::Instant, Vec<u8>)> = None;
 	loop {
 		tokio::select! {
 			() = cancellation.cancelled() => break,
+			_ = heartbeat.tick() => {
+				if device.as_ref().is_some_and(|device| device.kind == DeviceKind::Desktop) {
+					if pending_ping
+						.as_ref()
+						.is_some_and(|(sent_at, _)| sent_at.elapsed() >= heartbeat_timeout)
+					{
+						break;
+					}
+					if pending_ping.is_none() {
+						let payload = Uuid::new_v4().as_bytes().to_vec();
+						if tokio::time::timeout(
+							Duration::from_secs(10),
+							socket.send(Message::Ping(payload.clone().into())),
+						)
+						.await
+						.map_or(true, |result| result.is_err())
+						{
+							break;
+						}
+						pending_ping = Some((tokio::time::Instant::now(), payload));
+					}
+				}
+			}
 			queued = receiver.recv() => {
 				let Some(queued) = queued else { break };
 				queued.queued_bytes.fetch_sub(queued.bytes, Ordering::AcqRel);
@@ -2065,11 +2116,19 @@ async fn connection_loop(mut socket: WebSocket, relay: Arc<Relay>, remote_ip: Ip
 							break;
 						}
 					}
+					Message::Pong(payload) => {
+						if pending_ping
+							.as_ref()
+							.is_some_and(|(_, expected)| expected.as_slice() == payload.as_ref())
+						{
+							pending_ping = None;
+						}
+					}
 					Message::Close(_) => {
 						let _ = tokio::time::timeout(Duration::from_secs(10), socket.flush()).await;
 						break;
 					}
-					Message::Binary(_) | Message::Pong(_) => {
+					Message::Binary(_) => {
 						send_error_direct(&mut socket, None, "text_only", "Only UTF-8 JSON text frames are supported").await;
 					}
 				}
@@ -3842,7 +3901,296 @@ fn push_urls_for_offline(
 
 #[cfg(test)]
 mod tests {
+	use futures::{SinkExt, StreamExt};
+	use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+
 	use super::*;
+
+	type TestSocket =
+		tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+	async fn test_connect(url: &str, credential: &str) -> TestSocket {
+		let (mut socket, _) = connect_async(url).await.expect("connect websocket");
+		socket
+			.send(ClientMessage::Text(
+				json!({
+					"v": 1,
+					"type": "auth",
+					"id": "auth",
+					"credential": credential
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send auth");
+		let authenticated = test_receive_json(&mut socket).await;
+		assert_eq!(authenticated["type"], "authenticated");
+		socket
+	}
+
+	async fn test_receive_json(socket: &mut TestSocket) -> Value {
+		loop {
+			let message = tokio::time::timeout(Duration::from_secs(3), socket.next())
+				.await
+				.expect("websocket response timed out")
+				.expect("websocket closed")
+				.expect("websocket read failed");
+			match message {
+				ClientMessage::Text(text) => {
+					return serde_json::from_str(&text).expect("valid JSON frame");
+				},
+				// tungstenite queues its automatic pong; the next read flushes it.
+				ClientMessage::Ping(_) | ClientMessage::Pong(_) => {},
+				ClientMessage::Close(frame) => panic!("unexpected websocket close: {frame:?}"),
+				_ => {},
+			}
+		}
+	}
+
+	async fn test_register_instance(socket: &mut TestSocket, instance_id: &str, session_id: &str) {
+		socket
+			.send(ClientMessage::Text(
+				json!({
+					"v": 1,
+					"type": "register",
+					"id": format!("register-{instance_id}"),
+					"instanceId": instance_id,
+					"status": {
+						"sessionId": session_id,
+						"project": "/project",
+						"title": "Live session",
+						"state": "idle"
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send register");
+		let request_id = format!("register-{instance_id}");
+		loop {
+			let response = test_receive_json(socket).await;
+			if response["id"].as_str() == Some(request_id.as_str()) {
+				assert_eq!(response["type"], "ok");
+				return;
+			}
+		}
+	}
+
+	async fn test_get_instances(socket: &mut TestSocket) -> Vec<Value> {
+		socket
+			.send(ClientMessage::Text(
+				json!({
+					"v": 1,
+					"type": "instances_get",
+					"id": "instances"
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send instances_get");
+		loop {
+			let response = test_receive_json(socket).await;
+			if response["id"] == "instances" {
+				assert_eq!(response["type"], "instances");
+				return response["instances"]
+					.as_array()
+					.expect("instance array")
+					.clone();
+			}
+		}
+	}
+
+	fn test_frame_pump(
+		mut socket: TestSocket,
+	) -> (tokio::task::JoinHandle<()>, mpsc::Receiver<Value>) {
+		let (sender, receiver) = mpsc::channel(32);
+		let task = tokio::spawn(async move {
+			while let Some(Ok(message)) = socket.next().await {
+				if let ClientMessage::Text(text) = message
+					&& sender
+						.send(serde_json::from_str(&text).expect("valid JSON frame"))
+						.await
+						.is_err()
+				{
+					break;
+				}
+			}
+		});
+		(task, receiver)
+	}
+
+	async fn test_wait_instance_event(
+		receiver: &mut mpsc::Receiver<Value>,
+		instance_id: &str,
+		online: bool,
+	) {
+		tokio::time::timeout(Duration::from_secs(3), async {
+			while let Some(frame) = receiver.recv().await {
+				let instance = &frame["instance"];
+				if frame["type"] == "instance"
+					&& instance["instanceId"] == instance_id
+					&& instance["online"] == online
+				{
+					return;
+				}
+			}
+			panic!("websocket closed before instance event");
+		})
+		.await
+		.expect("instance event timed out");
+	}
+
+	#[tokio::test]
+	async fn stalled_desktop_expires_without_unpairing_phone_or_offlining_another_host() {
+		let root = tempfile::tempdir().expect("temporary store");
+		let store = Arc::new(Store::open(&root.path().join("remote.sqlite3")).expect("open store"));
+		let (code, _) = store
+			.issue_activation_code(1, 60_000)
+			.expect("issue identity code");
+		let (desktop_credential, desktop) = store
+			.activate(&code, "Alice", DeviceKind::Desktop, "Computer")
+			.expect("activate computer");
+		let (other_desktop_credential, other_desktop) = store
+			.activate(&code, "Alice", DeviceKind::Desktop, "Other computer")
+			.expect("activate other computer");
+		let (phone_credential, phone) = store
+			.activate(&code, "Alice", DeviceKind::Phone, "Phone")
+			.expect("activate phone");
+		let (pairing_code, ..) = store
+			.begin_pairing(&desktop, "Computer")
+			.expect("begin pairing");
+		store
+			.confirm_pairing(&phone, &pairing_code)
+			.expect("confirm pairing");
+		let (other_pairing_code, ..) = store
+			.begin_pairing(&other_desktop, "Other computer")
+			.expect("begin other pairing");
+		store
+			.confirm_pairing(&phone, &other_pairing_code)
+			.expect("confirm other pairing");
+
+		let relay = Relay::new(store, None).expect("create relay");
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+			.await
+			.expect("bind local relay");
+		let address = listener.local_addr().expect("local relay address");
+		let app = Router::new()
+			.route("/v1", get(websocket))
+			.with_state(WsState {
+				relay,
+				heartbeat_interval: Duration::from_millis(100),
+				heartbeat_timeout: Duration::from_millis(500),
+			});
+		let server = tokio::spawn(async move {
+			axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+				.await
+				.expect("serve local relay");
+		});
+		let url = format!("ws://{address}/v1");
+
+		let mut phone_socket = test_connect(&url, &phone_credential).await;
+		assert!(test_get_instances(&mut phone_socket).await.is_empty());
+		let (phone_pump, mut phone_frames) = test_frame_pump(phone_socket);
+
+		// Leaving this socket unread reproduces an abruptly powered-off host:
+		// it cannot answer the relay's WebSocket Ping.
+		let mut stalled_desktop = test_connect(&url, &desktop_credential).await;
+		test_register_instance(&mut stalled_desktop, "host-a", "session-a").await;
+		test_wait_instance_event(&mut phone_frames, "host-a", true).await;
+
+		let bun_script = format!(
+			r#"
+const socket = new WebSocket({});
+let registered = false;
+const fail = (code) => process.exit(code);
+socket.addEventListener("open", () => socket.send(JSON.stringify({{
+  v: 1,
+  type: "auth",
+  id: "bun-auth",
+  credential: {}
+}})));
+socket.addEventListener("message", event => {{
+  const frame = JSON.parse(event.data);
+  if (frame.type === "authenticated") {{
+    socket.send(JSON.stringify({{
+      v: 1,
+      type: "register",
+      id: "bun-register",
+      instanceId: "host-b",
+      status: {{
+        sessionId: "session-b",
+        project: "/project",
+        title: "Live session",
+        state: "idle"
+      }}
+    }}));
+  }} else if (frame.id === "bun-register") {{
+    if (frame.type !== "ok") fail(2);
+    registered = true;
+    setTimeout(() => {{
+      if (!registered || socket.readyState !== WebSocket.OPEN) fail(3);
+      process.exit(0);
+    }}, 3000);
+  }}
+}});
+socket.addEventListener("error", () => fail(4));
+socket.addEventListener("close", () => {{ if (registered) fail(5); }});
+setTimeout(() => fail(6), 5000);
+"#,
+			serde_json::to_string(&url).expect("encode websocket URL"),
+			serde_json::to_string(&other_desktop_credential).expect("encode test credential"),
+		);
+		let bun_connection = tokio::spawn(async move {
+			tokio::process::Command::new("bun")
+				.arg("--eval")
+				.arg(bun_script)
+				.output()
+				.await
+				.expect("run Bun desktop WebSocket client")
+		});
+		test_wait_instance_event(&mut phone_frames, "host-b", true).await;
+
+		test_wait_instance_event(&mut phone_frames, "host-a", false).await;
+		phone_pump.abort();
+		drop(stalled_desktop);
+
+		// A phone reconnect is still authenticated; its transient disconnect
+		// must not remove the still-live desktop session.
+		let mut reconnected_phone = test_connect(&url, &phone_credential).await;
+		let instances = test_get_instances(&mut reconnected_phone).await;
+		assert!(instances.iter().any(|instance| {
+			instance["instanceId"] == "host-a" && instance["online"].as_bool() == Some(false)
+		}));
+		assert!(instances.iter().any(|instance| {
+			instance["instanceId"] == "host-b" && instance["online"].as_bool() == Some(true)
+		}));
+
+		// The same desktop device can replace its expired session connection
+		// without taking the other host offline.
+		let mut replacement_desktop = test_connect(&url, &desktop_credential).await;
+		test_register_instance(&mut replacement_desktop, "host-a", "session-a-replaced").await;
+		let instances = test_get_instances(&mut reconnected_phone).await;
+		assert!(instances.iter().any(|instance| {
+			instance["instanceId"] == "host-a"
+				&& instance["online"].as_bool() == Some(true)
+				&& instance["status"]["sessionId"] == "session-a-replaced"
+		}));
+		assert!(instances.iter().any(|instance| {
+			instance["instanceId"] == "host-b" && instance["online"].as_bool() == Some(true)
+		}));
+
+		let bun_output = bun_connection.await.expect("Bun client task");
+		assert!(
+			bun_output.status.success(),
+			"Bun WebSocket failed while idle: stdout={:?}, stderr={:?}",
+			String::from_utf8_lossy(&bun_output.stdout),
+			String::from_utf8_lossy(&bun_output.stderr),
+		);
+		server.abort();
+	}
 
 	#[tokio::test]
 	async fn instance_disconnect_is_listed_offline_and_rejects_new_subscription() {

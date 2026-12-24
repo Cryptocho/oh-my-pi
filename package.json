@@ -2,7 +2,7 @@
 	"name": "omp",
 	"private": true,
 	"homepage": "https://omp.sh",
-	"license": "MIT",
+	"license": "SEE LICENSE IN LICENSES.md",
 	"author": { "name": "Stencil Labs, Inc.", "url": "https://stencil.so" },
 	"workspaces": {
 		"packages": [

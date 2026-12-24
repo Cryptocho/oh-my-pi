@@ -284,14 +284,14 @@ class ChatClient extends Fake implements RemoteClient {
     }
   }
 
-  void deliver(JsonMap payload) {
+  void deliver(JsonMap payload, {String? instanceId}) {
     if ((payload['type'] == 'delta' || payload['type'] == 'snapshot') &&
         payload['seq'] is int) {
       _sequence = payload['seq']! as int;
     }
     _frames.add({
       'type': 'delivery',
-      'instanceId': instance.instanceId,
+      'instanceId': instanceId ?? instance.instanceId,
       'payload': {'sessionId': instance.status.sessionId, ...payload},
     });
   }
@@ -384,6 +384,297 @@ void main() {
       ..addFont(rootBundle.load('assets/fonts/OmpTitle.ttf'));
     await fontLoader.load();
   });
+
+  testWidgets(
+    'composer text and selection survive leaving and reopening a session',
+    (tester) async {
+      final client = await openChat(tester, []);
+      final app = tester.widget<SessionPage>(find.byType(SessionPage)).app;
+      final composer = tester
+          .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+          .controller!;
+      await tester.enterText(
+        find.byKey(const ValueKey('session-composer')),
+        '你好草稿',
+      );
+      composer.selection = const TextSelection.collapsed(offset: 2);
+      await tester.pump();
+
+      client.deliver({
+        'type': 'snapshot',
+        'seq': 2,
+        'sessionId': 'session-b',
+        'status': {...instance.status.toJson(), 'sessionId': 'session-b'},
+        'blocks': const [],
+        'rights': {'mode': 'owner'},
+      });
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+            .controller!
+            .text,
+        '',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('session-composer')),
+        '另一会话草稿',
+      );
+      final secondComposer = tester
+          .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+          .controller!;
+      secondComposer.selection = const TextSelection.collapsed(offset: 3);
+      await tester.pump();
+
+      client.deliver({
+        'type': 'snapshot',
+        'seq': 3,
+        'sessionId': 'session',
+        'status': instance.status.toJson(),
+        'blocks': const [],
+        'rights': {'mode': 'owner'},
+      });
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+            .controller!
+            .value,
+        const TextEditingValue(
+          text: '你好草稿',
+          selection: TextSelection.collapsed(offset: 2),
+        ),
+      );
+      client.deliver({
+        'type': 'snapshot',
+        'seq': 4,
+        'sessionId': 'session-b',
+        'status': {...instance.status.toJson(), 'sessionId': 'session-b'},
+        'blocks': const [],
+        'rights': {'mode': 'owner'},
+      });
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+            .controller!
+            .value,
+        const TextEditingValue(
+          text: '另一会话草稿',
+          selection: TextSelection.collapsed(offset: 3),
+        ),
+      );
+      client.deliver({
+        'type': 'snapshot',
+        'seq': 5,
+        'sessionId': 'session',
+        'status': instance.status.toJson(),
+        'blocks': const [],
+        'rights': {'mode': 'owner'},
+      });
+      await tester.pumpAndSettle();
+
+      final navigator = tester.state<NavigatorState>(
+        find.byType(Navigator).first,
+      );
+      unawaited(
+        navigator.pushReplacement<void, void>(
+          MaterialPageRoute<void>(builder: (_) => const SizedBox.shrink()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      unawaited(
+        navigator.push<void>(
+          MaterialPageRoute<void>(
+            builder: (_) => SessionPage(
+              app: app,
+              instance: instance,
+              initialSessionId: 'session',
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      client.deliver({
+        'type': 'snapshot',
+        'seq': 6,
+        'sessionId': 'session',
+        'status': instance.status.toJson(),
+        'blocks': const [],
+        'rights': {'mode': 'owner'},
+      });
+      await tester.pumpAndSettle();
+
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+            .controller!
+            .value,
+        const TextEditingValue(
+          text: '你好草稿',
+          selection: TextSelection.collapsed(offset: 2),
+        ),
+      );
+    },
+  );
+
+  testWidgets('drafts are isolated by account and instance', (tester) async {
+    final client = await openChat(tester, []);
+    final app = tester.widget<SessionPage>(find.byType(SessionPage)).app;
+    const secondInstance = RemoteInstance(
+      instanceId: 'other-instance',
+      computerId: 'other-computer',
+      computerLabel: '另一台电脑',
+      ownerId: 'owner',
+      ownerName: '小林',
+      online: true,
+      status: InstanceStatus(
+        sessionId: 'session',
+        project: '/other-project',
+        title: '另一项目',
+        state: InstanceState.idle,
+      ),
+    );
+    var seq = 1;
+
+    Future<void> reopen({
+      required String identityId,
+      required RemoteInstance pageInstance,
+    }) async {
+      app.identityId = identityId;
+      final navigator = tester.state<NavigatorState>(
+        find.byType(Navigator).first,
+      );
+      unawaited(
+        navigator.pushReplacement<void, void>(
+          MaterialPageRoute<void>(builder: (_) => const SizedBox.shrink()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      unawaited(
+        navigator.push<void>(
+          MaterialPageRoute<void>(
+            builder: (_) => SessionPage(
+              app: app,
+              instance: pageInstance,
+              initialSessionId: 'session',
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      client.deliver({
+        'type': 'snapshot',
+        'seq': ++seq,
+        'sessionId': 'session',
+        'status': pageInstance.status.toJson(),
+        'blocks': const [],
+        'rights': {'mode': 'owner'},
+      }, instanceId: pageInstance.instanceId);
+      await tester.pumpAndSettle();
+    }
+
+    await tester.enterText(
+      find.byKey(const ValueKey('session-composer')),
+      '甲账号草稿',
+    );
+    await reopen(identityId: 'other-account', pageInstance: instance);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+          .controller!
+          .text,
+      '',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('session-composer')),
+      '乙账号草稿',
+    );
+    await reopen(identityId: 'other-account', pageInstance: secondInstance);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+          .controller!
+          .text,
+      '',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('session-composer')),
+      '乙账号另一设备草稿',
+    );
+    await reopen(identityId: 'other-account', pageInstance: instance);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+          .controller!
+          .text,
+      '乙账号草稿',
+    );
+    await reopen(identityId: 'owner', pageInstance: instance);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+          .controller!
+          .text,
+      '甲账号草稿',
+    );
+  });
+
+  testWidgets(
+    'successful send clears unchanged text and failure preserves it',
+    (tester) async {
+      final client = await openChat(tester, []);
+      final composerFinder = find.byKey(const ValueKey('session-composer'));
+      await tester.enterText(composerFinder, '发送成功后清空');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+      expect(client.actions.single['text'], '发送成功后清空');
+      expect(tester.widget<TextField>(composerFinder).controller!.text, '');
+
+      client.sending = Completer<void>();
+      await tester.enterText(composerFinder, '先发出的内容');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pump();
+      final composer = tester.widget<TextField>(composerFinder).controller!;
+      composer.value = const TextEditingValue(
+        text: '延迟期间的新编辑',
+        selection: TextSelection.collapsed(offset: 4),
+      );
+      client.sending!.complete();
+      await tester.pumpAndSettle();
+      expect(
+        composer.value,
+        const TextEditingValue(
+          text: '延迟期间的新编辑',
+          selection: TextSelection.collapsed(offset: 4),
+        ),
+      );
+
+      client.sending = Completer<void>();
+      await tester.enterText(composerFinder, '只移动光标后仍应清空');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pump();
+      composer.selection = const TextSelection.collapsed(offset: 2);
+      client.sending!.complete();
+      await tester.pumpAndSettle();
+      expect(composer.text, '');
+
+      client.sending = Completer<void>();
+      await tester.enterText(composerFinder, '失败时保留');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pump();
+      client.sending!.completeError(StateError('模拟发送失败'));
+      await tester.pumpAndSettle();
+      expect(composer.text, '失败时保留');
+      expect(find.textContaining('模拟发送失败'), findsOneWidget);
+    },
+  );
 
   testWidgets(
     'consecutive remote user messages show only their own usernames and hide old sender cards',
@@ -1798,7 +2089,17 @@ const answer = 42;
       });
       await tester.pump();
       expect(find.text('桌面已切换会话'), findsOneWidget);
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+            .controller!
+            .text,
+        '',
+      );
       await tester.tap(find.text('停止'));
+      await tester.pump();
+      ScaffoldMessenger.of(tester.element(find.byType(Scaffold)))
+          .hideCurrentSnackBar();
       await tester.pump();
       client.deliver({
         'type': 'delta',
@@ -1808,6 +2109,7 @@ const answer = 42;
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), '现在发送');
       await tester.pump();
+      await tester.ensureVisible(find.byTooltip('发送'));
       await tester.tap(find.byTooltip('发送'));
       await tester.pump();
       expect(client.actions.map((item) => item['kind']), [

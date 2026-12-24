@@ -47,6 +47,8 @@ enum _SessionMenuAction { btw, model, effort, compact, rewindTree, newSession }
 class _SessionPageState extends State<SessionPage> {
   static const int _maxImages = 32;
   static const int _maxTotalImageBytes = 64 * 1024 * 1024;
+  static final Expando<Map<(String, String, String), TextEditingValue>>
+  _composerDrafts = Expando('session composer drafts');
 
   late final SessionController _session;
   final TextEditingController _composer = TextEditingController();
@@ -74,6 +76,9 @@ class _SessionPageState extends State<SessionPage> {
   void initState() {
     super.initState();
     _sessionId = widget.initialSessionId;
+    _composer.value =
+        _draftsForApp()[_composerDraftKey] ?? TextEditingValue.empty;
+    _composer.addListener(_saveComposerDraft);
     _session = SessionController(
       app: widget.app,
       instance: widget.instance,
@@ -81,6 +86,30 @@ class _SessionPageState extends State<SessionPage> {
     )..addListener(_onSessionChanged);
     _scroll.addListener(_onScroll);
     unawaited(_session.start());
+  }
+
+  Map<(String, String, String), TextEditingValue> _draftsForApp() =>
+      _composerDrafts[widget.app] ??= {};
+
+  (String, String, String) get _composerDraftKey =>
+      (widget.app.identityId, widget.instance.instanceId, _sessionId);
+
+  void _saveComposerDraft() {
+    final value = _composer.value;
+    final drafts = _draftsForApp();
+    final key = _composerDraftKey;
+    if (value.text.isEmpty) {
+      drafts.remove(key);
+    } else {
+      drafts[key] = TextEditingValue(
+        text: value.text,
+        selection: value.selection,
+      );
+    }
+  }
+
+  void _clearComposerAfterSend(TextEditingValue submittedValue) {
+    if (_composer.text == submittedValue.text) _composer.clear();
   }
 
   @override
@@ -148,7 +177,8 @@ class _SessionPageState extends State<SessionPage> {
       _attachmentCache.clear();
       _attachmentLoads.clear();
       _cachedAttachmentBytes = 0;
-      _composer.clear();
+      _composer.value =
+          _draftsForApp()[_composerDraftKey] ?? TextEditingValue.empty;
       _images.clear();
       _operationStates.clear();
     }
@@ -277,8 +307,9 @@ class _SessionPageState extends State<SessionPage> {
 
   Future<void> _send(String kind) async {
     if (_sending) return;
-    final rawText = _composer.text;
-    final text = _composer.text.trim();
+    final submittedValue = _composer.value;
+    final rawText = submittedValue.text;
+    final text = rawText.trim();
     if (text.isEmpty && _images.isEmpty) return;
     final images = List<_ImageAttachment>.of(_images);
     final quickBtwQuestion = _quickBtwQuestion(rawText);
@@ -295,7 +326,7 @@ class _SessionPageState extends State<SessionPage> {
         : null;
     final btwQuestion = quickBtwQuestion ?? asideQuestion;
     if (btwQuestion != null) {
-      await _openQuickBtw(btwQuestion, images);
+      await _openQuickBtw(btwQuestion, images, submittedValue);
       return;
     }
     final client = widget.app.client;
@@ -329,7 +360,7 @@ class _SessionPageState extends State<SessionPage> {
               .toList(),
       }, imageTransferIds: transferIds);
       if (!mounted || _sessionId != targetSession) return;
-      _composer.clear();
+      _clearComposerAfterSend(submittedValue);
       setState(() {
         _images.clear();
         _transferProgress = null;
@@ -399,6 +430,7 @@ class _SessionPageState extends State<SessionPage> {
   Future<void> _openQuickBtw(
     String question,
     List<_ImageAttachment> images,
+    TextEditingValue submittedValue,
   ) async {
     final targetSession = _session.sessionId;
     setState(() => _sending = true);
@@ -413,6 +445,7 @@ class _SessionPageState extends State<SessionPage> {
           question: question,
           images: images,
           targetSession: targetSession,
+          submittedValue: submittedValue,
         ),
       ),
     );
@@ -422,6 +455,7 @@ class _SessionPageState extends State<SessionPage> {
     required String question,
     required List<_ImageAttachment> images,
     required String targetSession,
+    required TextEditingValue submittedValue,
   }) async {
     if (!mounted || _sessionId != targetSession) {
       throw StateError('会话已切换，问题和图片草稿已保留。');
@@ -451,7 +485,7 @@ class _SessionPageState extends State<SessionPage> {
         imageTransferIds: transferIds,
       );
       if (mounted && _sessionId == targetSession) {
-        _composer.clear();
+        _clearComposerAfterSend(submittedValue);
         setState(() {
           _images.clear();
           _transferProgress = null;

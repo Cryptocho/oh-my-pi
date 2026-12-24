@@ -5,7 +5,7 @@
   "description": "ArkType-compatible runtime schema validation with lazy JIT compilation",
   "homepage": "https://omp.sh",
   "author": { "name": "Stencil Labs, Inc.", "url": "https://stencil.so" },
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSES.md",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/can1357/oh-my-pi.git",
@@ -42,7 +42,10 @@
   "files": [
     "src",
     "README.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "LICENSE",
+    "LICENSE-MITNC-1.0",
+    "LICENSES.md"
   ],
   "exports": {
     ".": {
