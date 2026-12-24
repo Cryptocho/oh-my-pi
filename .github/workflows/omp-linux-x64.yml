@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "omp-v*"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -24,9 +25,15 @@ jobs:
           set -euo pipefail
           export LC_ALL=C
 
-          tag="${GITHUB_REF_NAME}"
-          if [[ ! "$tag" =~ ^omp-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::Release tag must be exactly omp-vX.Y.Z with stable SemVer components."
+          tag=""
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            tag="${GITHUB_REF_NAME}"
+            if [[ ! "$tag" =~ ^omp-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Release tag must be exactly omp-vX.Y.Z with stable SemVer components."
+              exit 1
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" != "workflow_dispatch" || "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::Manual verification must run from main."
             exit 1
           fi
 
@@ -40,7 +47,7 @@ jobs:
             echo "::error::scripts/omp-version must contain a stable X.Y.Z version."
             exit 1
           fi
-          if [[ "$tag" != "omp-v$version" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$tag" != "omp-v$version" ]]; then
             echo "::error::Tag $tag does not match scripts/omp-version ($version)."
             exit 1
           fi
@@ -68,13 +75,39 @@ jobs:
         with:
           toolchain: nightly-2026-12-14
           targets: x86_64-unknown-linux-gnu
-      - uses: mlugg/setup-zig@v1
-        with:
-          version: 0.14.1
+      - name: Install Zig 0.14.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/zig-x86_64-linux-0.14.1.tar.xz"
+          curl --fail --location --silent --show-error --retry 5 --retry-all-errors --retry-delay 2 \
+            --output "$archive" \
+            https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz
+          printf '%s  %s\n' \
+            24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c \
+            "$archive" | sha256sum --check
+          zig_dir="$RUNNER_TEMP/zig-0.14.1"
+          mkdir -p "$zig_dir"
+          tar -xJf "$archive" --directory "$zig_dir" --strip-components=1
+          rm "$archive"
+          if [[ "$("$zig_dir/zig" version)" != "0.14.1" ]]; then
+            echo "::error::Downloaded Zig archive is not version 0.14.1."
+            exit 1
+          fi
+          echo "$zig_dir" >> "$GITHUB_PATH"
       - name: Install dependencies
         run: bun install --frozen-lockfile
-      - name: Install cargo-zigbuild
-        run: cargo install cargo-zigbuild --locked
+      - name: Select pinned Cargo and install cargo-zigbuild
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_path="$(rustup which --toolchain "$RUSTUP_TOOLCHAIN" cargo)"
+          rustc_path="$(rustup which --toolchain "$RUSTUP_TOOLCHAIN" rustc)"
+          test -x "$cargo_path"
+          test -x "$rustc_path"
+          echo "$(dirname "$cargo_path")" >> "$GITHUB_PATH"
+          printf 'CARGO=%s\nRUSTC=%s\n' "$cargo_path" "$rustc_path" >> "$GITHUB_ENV"
+          RUSTC="$rustc_path" "$cargo_path" install cargo-zigbuild --locked
       - name: Build native addon
         shell: bash
         run: |
@@ -145,7 +178,7 @@ jobs:
 
   publish:
     needs: [validate, build]
-    if: needs.validate.outputs.version != '' && needs.build.result == 'success'
+    if: github.event_name == 'push' && needs.validate.outputs.version != '' && needs.build.result == 'success'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
