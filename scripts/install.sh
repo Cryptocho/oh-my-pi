@@ -12,6 +12,16 @@ fail() {
 	exit 1
 }
 
+force=no
+case "$#" in
+	0) ;;
+	1)
+		[ "$1" = --force ] || fail "unknown option: $1 (usage: install.sh [--force])"
+		force=yes
+		;;
+	*) fail 'usage: install.sh [--force]' ;;
+esac
+
 reported_version() {
 	binary=$1
 	output=$("$binary" --version 2>/dev/null) || return 1
@@ -67,7 +77,12 @@ file_sha256() {
 
 validate_existing_target() {
 	if [ -L "$target" ]; then
-		fail "refusing to replace symlink $target (source checkouts and other launchers are left untouched)"
+		[ "$force" = yes ] || fail "refusing to replace symlink $target (use --force to replace the launcher link)"
+		command -v stat >/dev/null 2>&1 || fail 'stat is required to safely replace a symlink with --force'
+		initial_link_identity=$(stat -c '%d:%i' "$target") || fail "could not identify symlink $target"
+		[ -n "$initial_link_identity" ] || fail "could not identify symlink $target"
+		initial_present=symlink
+		return 0
 	fi
 	if [ ! -e "$target" ]; then
 		return 0
@@ -76,7 +91,7 @@ validate_existing_target() {
 	is_elf "$target" || fail "refusing to replace non-ELF target: $target"
 	old_version=$(reported_version "$target") || fail "refusing to replace an unrecognized binary at $target"
 	initial_sha=$(file_sha256 "$target") || fail "could not identify existing binary: $target"
-	initial_present=yes
+	initial_present=file
 }
 
 os=$(uname -s 2>/dev/null) || fail 'could not determine operating system'
@@ -109,8 +124,8 @@ bin_dir=$HOME/.local/bin
 target=$bin_dir/omp
 initial_present=no
 initial_sha=
+initial_link_identity=
 old_version=
-
 mkdir -p "$bin_dir" || fail "could not create $bin_dir"
 validate_existing_target
 work_dir=$(mktemp -d "$bin_dir/.omp-install.XXXXXX") || fail "could not create temporary download directory in $bin_dir"
@@ -125,7 +140,7 @@ selector_lines=$(wc -l < "$work_dir/omp-version")
 [ "$selector_lines" -eq 1 ] || fail "release selector must contain exactly one newline-terminated version: $version_url"
 version=$(grep -Ex '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' "$work_dir/omp-version") || fail "release selector is not a stable X.Y.Z version: $version_url"
 tag="omp-v$version"
-if [ -n "$old_version" ] && version_is_newer "$old_version" "$version"; then
+if [ "$force" != yes ] && [ -n "$old_version" ] && version_is_newer "$old_version" "$version"; then
 	fail "installed OMP $old_version is newer than release $version; refusing to downgrade"
 fi
 
@@ -147,13 +162,21 @@ actual_version=$(reported_version "$work_dir/omp-linux-x64") || fail 'downloaded
 [ "$actual_version" = "$version" ] || fail "downloaded release reports omp/$actual_version, expected omp/$version"
 
 # Re-check the destination after network I/O so a new or changed target is never clobbered.
-if [ "$initial_present" = yes ]; then
-	[ ! -L "$target" ] && [ -f "$target" ] && [ -x "$target" ] && is_elf "$target" || fail "target changed during download; refusing to replace $target"
-	current_sha=$(file_sha256 "$target") || fail "could not recheck existing target: $target"
-	[ "$current_sha" = "$initial_sha" ] || fail "target changed during download; refusing to replace $target"
-else
-	[ ! -e "$target" ] && [ ! -L "$target" ] || fail "target appeared during download; refusing to replace $target"
-fi
+case "$initial_present" in
+	file)
+		[ ! -L "$target" ] && [ -f "$target" ] && [ -x "$target" ] && is_elf "$target" || fail "target changed during download; refusing to replace $target"
+		current_sha=$(file_sha256 "$target") || fail "could not recheck existing target: $target"
+		[ "$current_sha" = "$initial_sha" ] || fail "target changed during download; refusing to replace $target"
+		;;
+	symlink)
+		[ -L "$target" ] || fail "target changed during download; refusing to replace $target"
+		current_link_identity=$(stat -c '%d:%i' "$target") || fail "could not recheck symlink $target"
+		[ "$current_link_identity" = "$initial_link_identity" ] || fail "target changed during download; refusing to replace $target"
+		;;
+	*)
+		[ ! -e "$target" ] && [ ! -L "$target" ] || fail "target appeared during download; refusing to replace $target"
+		;;
+esac
 
 mv -fT "$work_dir/omp-linux-x64" "$target" || fail "could not atomically install $target"
 
