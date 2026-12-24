@@ -2089,6 +2089,7 @@ class _MessageMarkdown extends StatelessWidget {
       em: const TextStyle(fontStyle: FontStyle.italic),
       strong: const TextStyle(fontWeight: FontWeight.bold),
       del: const TextStyle(decoration: TextDecoration.lineThrough),
+      blockquote: TextStyle(color: subdued ? Mocha.muted : Mocha.text),
       tableHead: const TextStyle(
         color: Mocha.text,
         fontWeight: FontWeight.w600,

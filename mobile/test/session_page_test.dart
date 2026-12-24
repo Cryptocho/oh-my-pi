@@ -292,13 +292,13 @@ JsonMap agent(
 }) => {'id': id, 'title': title, 'status': status, 'result': ?result};
 
 void main() {
-  testWidgets('Chinese markdown table text matches conversation color', (
+  testWidgets('Chinese markdown text matches conversation colors', (
     tester,
   ) async {
     await openChat(tester, [
       message(
         0,
-        '普通正文\n\n| 字段 | 说明 |\n| --- | --- |\n| 状态 | 已完成 |',
+        '普通正文\n\n> 引用正文\n\n| 字段 | 说明 |\n| --- | --- |\n| 状态 | 已完成 |',
       ),
     ]);
 
@@ -312,9 +312,11 @@ void main() {
     }
 
     final paragraph = renderedText('普通正文');
+    final quote = renderedText('引用正文');
     final header = renderedText('字段');
     final cell = renderedText('状态');
     expect(paragraph.style.color, Mocha.text);
+    expect(quote.style.color, Mocha.text);
     expect(header.style.color, Mocha.text);
     expect(header.style.fontWeight, FontWeight.w600);
     expect(cell.style.color, Mocha.text);
