@@ -146,14 +146,15 @@ void main() {
   });
 
   testWidgets(
-    'ModelDial uses the Nerd intelligence glyph, not the rate gauge',
+    'ModelDial renders the Nerd brain as terminal text, not a static icon',
     (tester) async {
       await showBand(tester, {'tokenRate': 45.2, 'modelDialRate': 0.127});
 
-      final icons = tester.widgetList<Icon>(find.byType(Icon)).toList();
-      expect(icons.map((icon) => icon.icon!.codePoint), [0xf0e4, 0xee9c]);
-      expect(icons.first.icon!.fontFamily, 'OmpSymbols');
-      expect(icons.last.icon!.fontFamily, 'OmpTitle');
+      final gauge = tester.widget<Icon>(find.byType(Icon));
+      expect(gauge.icon!.codePoint, 0xf0e4);
+      expect(gauge.icon!.fontFamily, 'OmpSymbols');
+      final brain = tester.widget<Text>(find.text('\uee9c'));
+      expect(brain.style!.fontFamily, 'OmpTitle');
     },
   );
 

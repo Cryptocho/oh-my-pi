@@ -17,9 +17,6 @@ abstract final class RemoteGlyphs {
   static const _output = IconData(0xf08b, fontFamily: _family);
   static const _cache = IconData(0xf1c0, fontFamily: _family);
   static const throughput = IconData(0xf0e4, fontFamily: _family);
-  // Nerd preset icon.intelligence (symbols.json): OmpSymbols omits this glyph,
-  // but the bundled OmpTitle subset contains U+EE9C.
-  static const _intelligence = IconData(0xee9c, fontFamily: 'OmpTitle');
   static const time = IconData(0xf017, fontFamily: _family);
   static const _branch = IconData(0xf126, fontFamily: _family);
   static const _cost = IconData(0xf155, fontFamily: _family);
@@ -190,11 +187,14 @@ class RemoteStatusBand extends StatelessWidget {
         ),
       if (modelDialHealth case final health?)
         _Metric(
-          RemoteGlyphs._intelligence,
+          null,
           _modelDialColor(health),
           '${_modelDialPercent(health)}%',
           'ModelDial 满血率：${_modelDialPercent(health)}%',
           colorValue: true,
+          // Nerd icon.intelligence. Use text so Flutter preserves all of
+          // OmpTitle for dynamic terminal titles instead of shaking it to one glyph.
+          textGlyph: '\uee9c',
         ),
       if (status.subagentCount case final count? when count > 0)
         _Metric(RemoteGlyphs.agents, Mocha.blue, '$count', '子 Agent：$count'),
@@ -248,6 +248,7 @@ class _Metric extends StatelessWidget {
     this.label, {
     this.maxWidth = double.infinity,
     this.colorValue = false,
+    this.textGlyph,
   });
 
   final IconData? icon;
@@ -256,6 +257,7 @@ class _Metric extends StatelessWidget {
   final String label;
   final double maxWidth;
   final bool colorValue;
+  final String? textGlyph;
 
   @override
   Widget build(BuildContext context) => Tooltip(
@@ -266,6 +268,13 @@ class _Metric extends StatelessWidget {
       spacing: 2,
       children: [
         if (icon != null) Icon(icon!, size: 12, color: color),
+        if (textGlyph case final glyph?)
+          ExcludeSemantics(
+            child: Text(
+              glyph,
+              style: terminalTypeface.copyWith(fontSize: 12, color: color),
+            ),
+          ),
         ConstrainedBox(
           constraints: BoxConstraints(maxWidth: maxWidth),
           child: Text(
