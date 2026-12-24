@@ -15,8 +15,10 @@ Item {
         category: "Companion"
         property string character: "bailong"
     }
-    readonly property url sheet: StandardPaths.locate(StandardPaths.HomeLocation,
+    readonly property url localSheet: StandardPaths.locate(StandardPaths.HomeLocation,
         ".local/share/omp-desktop/sunroom/spritesheet-extended.png")
+    readonly property url sheet: localSheet.toString() !== "" ? localSheet
+        : "qrc:/desktop-assets/sunroom/spritesheet-extended.png"
     readonly property url cache: StandardPaths.locate(StandardPaths.HomeLocation,
         ".local/share/omp-desktop/bailong/frames-128.png")
     readonly property string current: settings.character === "bailong" && bailong.ready ? "bailong"

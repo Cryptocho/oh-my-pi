@@ -12,14 +12,15 @@ Item {
         player.dismissed = true
     }
 
-    // Personal, unmodified Codex videos from wynneceles/ai-boot-animations.
-    // No audio output is attached; neither file is part of the application.
+    // The bundled copies are the default; matching files in the user's data directory override them.
     MediaPlayer {
         id: player
 
         readonly property string directory: ".local/share/omp-desktop/boot/"
-        readonly property url intro: StandardPaths.locate(StandardPaths.HomeLocation, directory + "intro.mp4")
-        readonly property url background: StandardPaths.locate(StandardPaths.HomeLocation, directory + "loop.mp4")
+        readonly property url localIntro: StandardPaths.locate(StandardPaths.HomeLocation, directory + "intro.mp4")
+        readonly property url localBackground: StandardPaths.locate(StandardPaths.HomeLocation, directory + "loop.mp4")
+        readonly property url intro: localIntro.toString() !== "" ? localIntro : "qrc:/desktop-assets/boot/intro.mp4"
+        readonly property url background: localBackground.toString() !== "" ? localBackground : "qrc:/desktop-assets/boot/loop.mp4"
         property bool dismissed: false
         readonly property bool active: scene.showingIntro || (scene.visible && scene.foreground)
 
