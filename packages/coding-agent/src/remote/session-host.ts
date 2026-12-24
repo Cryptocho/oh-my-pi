@@ -9,6 +9,7 @@ import { isUserRequestEntry } from "../session/transcript/transcript-entry";
 import { isTranscriptEntry } from "../session/session-context";
 import type { CustomMessageEntry, SessionTreeNode } from "../session/session-entries";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
+import { sessionSpend } from "../session/session-spend";
 import type { AgentRef } from "../registry/agent-registry";
 import { cfgSteeringTarget } from "../modes/settings";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
@@ -53,6 +54,9 @@ export interface RemoteSessionUi {
 	getCompactModes?(): string[];
 	isBranchSummaryEnabled?(): boolean;
 	getGitBranch?(): string | undefined;
+	getGitStatus?(): { staged: number; unstaged: number; untracked: number } | null | undefined;
+	getModelDialRate?(): number | undefined;
+	getSubagentTreeCost?(): number;
 	getTimeSpentMs?(): number | undefined;
 	onControlRequest?: RemoteDesktopHost["onControlRequest"];
 	onControlStateChanged?: RemoteDesktopHost["onControlStateChanged"];
@@ -600,12 +604,16 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		const header = session.sessionManager.getHeader();
 		const ask = getAsk();
 		const subagentCount = ui.getSubagentCount?.() ?? getAgents().length;
-		const state = ask ? "waiting" : session.isStreaming ? "working" : session.isRunActive ? "waiting" : "idle";
+		const state = ask ? "waiting" : session.isStreaming || session.isRunActive ? "working" : "idle";
 		const context = session.getContextUsage();
 		const rate = session.tokenRate.rate();
 		const effort = session.configuredThinkingLevel();
 		const usage = session.sessionManager.getUsageStatistics();
 		const gitBranch = ui.getGitBranch?.();
+		const gitStatus = ui.getGitStatus?.();
+		const modelDialRate = ui.getModelDialRate?.();
+		const treeCost = ui.getSubagentTreeCost?.() ?? session.getSubagentTreeSpend?.().cost ?? 0;
+		const spend = sessionSpend(usage.cost, usage.subagentCost ?? 0, treeCost);
 		const timeSpentMs = ui.getTimeSpentMs?.();
 		const status = {
 			sessionId,
@@ -624,6 +632,14 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			cacheRead: usage.cacheRead,
 			cacheWrite: usage.cacheWrite,
 			cost: usage.cost,
+			sessionCost: spend.own + spend.subagents,
+			...(gitStatus !== undefined ? { gitStatus } : {}),
+			...(typeof modelDialRate === "number" &&
+			Number.isFinite(modelDialRate) &&
+			modelDialRate >= 0 &&
+			modelDialRate <= 1
+				? { modelDialRate }
+				: {}),
 			...(gitBranch ? { gitBranch: redact(gitBranch) } : {}),
 			...(timeSpentMs !== undefined ? { timeSpentMs } : {}),
 		} as const;

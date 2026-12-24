@@ -23,10 +23,16 @@ export interface RemoteInstanceStatus {
 	tokenRate?: number;
 	subagentCount?: number;
 	gitBranch?: string;
+	/** CLI status-line change counts. */
+	gitStatus?: { staged: number; unstaged: number; untracked: number } | null;
+	/** ModelDial current-window anomaly rate (0–1); full-power rate is its complement. */
+	modelDialRate?: number;
 	inputTokens?: number;
 	outputTokens?: number;
 	cacheRead?: number;
 	cacheWrite?: number;
+	/** Session-wide equivalent API cost in USD, including subagents. */
+	sessionCost?: number;
 	cost?: number;
 	timeSpentMs?: number;
 }

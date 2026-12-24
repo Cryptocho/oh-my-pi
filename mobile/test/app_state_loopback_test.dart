@@ -53,6 +53,30 @@ class _ForegroundService extends ForegroundNotificationService {
 }
 
 void main() {
+  test('session order persists through the app local storage', () async {
+    final originalStorage = FlutterSecureStoragePlatform.instance;
+    final values = <String, String>{};
+    FlutterSecureStoragePlatform.instance = TestFlutterSecureStoragePlatform(
+      values,
+    );
+    final httpClient = HttpClient();
+    final app = RemoteAppState.testing(httpClient: httpClient);
+    final restoredApp = RemoteAppState.testing(httpClient: httpClient);
+    try {
+      await app.saveInstanceOrder('computer-1', ['session-b', 'session-a']);
+      expect(values['instances.order.computer-1'], '["session-b","session-a"]');
+      expect(await restoredApp.loadInstanceOrder('computer-1'), [
+        'session-b',
+        'session-a',
+      ]);
+    } finally {
+      app.dispose();
+      restoredApp.dispose();
+      httpClient.close(force: true);
+      FlutterSecureStoragePlatform.instance = originalStorage;
+    }
+  });
+
   test('AppState closes a timed-out socket before user retry', () async {
     final originalStorage = FlutterSecureStoragePlatform.instance;
     FlutterSecureStoragePlatform.instance = TestFlutterSecureStoragePlatform(

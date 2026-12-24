@@ -7393,6 +7393,9 @@ export class InteractiveMode implements InteractiveModeContext {
 				getCompactModes: () => COMPACT_MODES.map(mode => mode.name),
 				isBranchSummaryEnabled: () => cfgBranchSummaryEnabled.get(this.settings),
 				getGitBranch: () => this.statusLine.cachedGitBranch(),
+				getGitStatus: () => this.statusLine.cachedGitStatus(),
+				getModelDialRate: () => this.statusLine.cachedModelDialRate(),
+				getSubagentTreeCost: () => this.statusLine.cachedSubagentTreeCost(),
 				getTimeSpentMs: () => this.statusLine.activeMsFor(this.session),
 				compact: (focus, mode, signal) =>
 					this.handleCompactCommand(focus, mode as CompactMode | undefined, undefined, { signal }),
@@ -7422,6 +7425,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				},
 				subscribe: listener => {
 					const unAsk = this.#extensionUiController.subscribeRemoteAsk(listener);
+					const unStatus = this.statusLine.subscribeRemoteStatus(listener);
 					this.#remoteTodoListeners.add(listener);
 					const unAgents = AgentRegistry.global().onChange(() => {
 						this.#remoteAgentSnapshot = this.#remoteAgentSummaries();
@@ -7429,6 +7433,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					});
 					return () => {
 						unAsk();
+						unStatus();
 						unAgents();
 						this.#remoteTodoListeners.delete(listener);
 					};

@@ -23,6 +23,32 @@ bool _bool(JsonMap json, String key, [bool fallback = false]) =>
 List<JsonMap> _maps(Object? value) =>
     value is List ? value.map(asJsonMap).toList(growable: false) : const [];
 
+class GitStatus {
+  const GitStatus({
+    required this.staged,
+    required this.unstaged,
+    required this.untracked,
+  });
+
+  final int staged;
+  final int unstaged;
+  final int untracked;
+
+  bool get isDirty => staged > 0 || unstaged > 0 || untracked > 0;
+
+  factory GitStatus.fromJson(JsonMap json) => GitStatus(
+    staged: _int(json, 'staged'),
+    unstaged: _int(json, 'unstaged'),
+    untracked: _int(json, 'untracked'),
+  );
+
+  JsonMap toJson() => {
+    'staged': staged,
+    'unstaged': unstaged,
+    'untracked': untracked,
+  };
+}
+
 enum InstanceState { working, waiting, idle }
 
 enum RightsMode { owner, read, control }
@@ -42,12 +68,15 @@ class InstanceStatus {
     this.steeringTarget,
     this.subagentCount,
     this.gitBranch,
+    this.gitStatus,
     this.inputTokens,
     this.outputTokens,
     this.cacheRead,
     this.cacheWrite,
     this.timeSpentMs,
     this.cost,
+    this.sessionCost,
+    this.modelDialRate,
   });
 
   final String sessionId;
@@ -63,12 +92,15 @@ class InstanceStatus {
   final String? steeringTarget;
   final int? subagentCount;
   final String? gitBranch;
+  final GitStatus? gitStatus;
   final int? inputTokens;
   final int? outputTokens;
   final int? cacheRead;
   final int? cacheWrite;
   final int? timeSpentMs;
   final double? cost;
+  final double? sessionCost;
+  final double? modelDialRate;
 
   factory InstanceStatus.fromJson(JsonMap json) => InstanceStatus(
     sessionId: _string(json, 'sessionId'),
@@ -91,6 +123,9 @@ class InstanceStatus {
     },
     subagentCount: json['subagentCount'] as int?,
     gitBranch: json['gitBranch'] as String?,
+    gitStatus: json['gitStatus'] is Map
+        ? GitStatus.fromJson(asJsonMap(json['gitStatus']))
+        : null,
     inputTokens: json['inputTokens'] is num
         ? (json['inputTokens']! as num).toInt()
         : null,
@@ -107,6 +142,8 @@ class InstanceStatus {
         ? (json['timeSpentMs']! as num).toInt()
         : null,
     cost: _double(json, 'cost'),
+    sessionCost: _double(json, 'sessionCost'),
+    modelDialRate: _double(json, 'modelDialRate'),
   );
 
   JsonMap toJson() => {
@@ -123,12 +160,15 @@ class InstanceStatus {
     if (steeringTarget != null) 'steeringTarget': steeringTarget,
     if (subagentCount != null) 'subagentCount': subagentCount,
     if (gitBranch != null) 'gitBranch': gitBranch,
+    if (gitStatus != null) 'gitStatus': gitStatus!.toJson(),
     if (inputTokens != null) 'inputTokens': inputTokens,
     if (outputTokens != null) 'outputTokens': outputTokens,
     if (cacheRead != null) 'cacheRead': cacheRead,
     if (cacheWrite != null) 'cacheWrite': cacheWrite,
     if (timeSpentMs != null) 'timeSpentMs': timeSpentMs,
     if (cost != null) 'cost': cost,
+    if (sessionCost != null) 'sessionCost': sessionCost,
+    if (modelDialRate != null) 'modelDialRate': modelDialRate,
   };
 }
 

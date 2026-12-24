@@ -151,6 +151,7 @@ class RemoteAppState extends ChangeNotifier {
   static const String _deviceLabelKey = 'remote.device_label';
   static const String _residentNotificationsKey =
       'notifications.resident_enabled';
+  static const String _instanceOrderKeyPrefix = 'instances.order.';
 
   final FlutterSecureStorage _storage;
   final HttpClient? _httpClient;
@@ -189,6 +190,8 @@ class RemoteAppState extends ChangeNotifier {
   final Map<String, RemoteInstance> _instances = {};
   final Map<String, LauncherPresence> _launchers = {};
   final Map<String, RemoteLaunchRequest> _launchRequests = {};
+  final Map<String, Future<List<String>>> _instanceOrderReads = {};
+  final Map<String, Future<void>> _instanceOrderWrites = {};
   final Map<String, String> _pendingLaunchChecks = {};
   final Map<String, Completer<RemoteLaunchRequest?>> _launchCheckWaiters = {};
   final Map<String, Timer> _launchExpiryTimers = {};
@@ -247,6 +250,41 @@ class RemoteAppState extends ChangeNotifier {
   Stream<RemoteClient?> get connectionEvents => _connectionEvents.stream;
   RemoteClient? get client => _client;
   bool get instancesLoaded => _instancesLoaded;
+
+  Future<List<String>> loadInstanceOrder(String computerId) =>
+      _instanceOrderReads.putIfAbsent(computerId, () async {
+        final encoded = await _storage.read(
+          key: '$_instanceOrderKeyPrefix$computerId',
+        );
+        if (encoded == null || encoded.isEmpty) return const <String>[];
+        try {
+          final decoded = jsonDecode(encoded);
+          if (decoded is! List) return const <String>[];
+          return decoded
+              .whereType<String>()
+              .where((instanceId) => instanceId.isNotEmpty)
+              .toSet()
+              .toList(growable: false);
+        } on FormatException {
+          return const <String>[];
+        }
+      });
+
+  Future<void> saveInstanceOrder(String computerId, List<String> instanceIds) {
+    final order = instanceIds.toSet().toList(growable: false);
+    _instanceOrderReads[computerId] = Future.value(order);
+    final previous = _instanceOrderWrites[computerId] ?? Future<void>.value();
+    final write = previous
+        .catchError((Object _) {})
+        .then(
+          (_) => _storage.write(
+            key: '$_instanceOrderKeyPrefix$computerId',
+            value: jsonEncode(order),
+          ),
+        );
+    _instanceOrderWrites[computerId] = write;
+    return write;
+  }
 
   String? pendingControlRequest(String instanceId, String sessionId) =>
       _pendingControlRequests[instanceId]?[sessionId];

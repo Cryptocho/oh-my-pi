@@ -17,6 +17,9 @@ abstract final class RemoteGlyphs {
   static const _output = IconData(0xf08b, fontFamily: _family);
   static const _cache = IconData(0xf1c0, fontFamily: _family);
   static const throughput = IconData(0xf0e4, fontFamily: _family);
+  // Nerd preset icon.intelligence (symbols.json): OmpSymbols omits this glyph,
+  // but the bundled OmpTitle subset contains U+EE9C.
+  static const _intelligence = IconData(0xee9c, fontFamily: 'OmpTitle');
   static const time = IconData(0xf017, fontFamily: _family);
   static const _branch = IconData(0xf126, fontFamily: _family);
   static const _cost = IconData(0xf155, fontFamily: _family);
@@ -98,6 +101,13 @@ class RemoteStatusBand extends StatelessWidget {
     final used = status.contextUsed;
     final limit = status.contextLimit;
     final elapsed = status.timeSpentMs ?? status.elapsedMs;
+    final gitDirty = status.gitStatus?.isDirty ?? false;
+    final sessionCost = status.sessionCost ?? status.cost;
+    final modelDialHealth = switch (status.modelDialRate) {
+      final rate? when rate.isFinite && rate >= 0 && rate <= 1 =>
+        (1 - rate) * 100,
+      _ => null,
+    };
     final primary = [
       if (model != null || effort != null)
         _Metric(
@@ -153,17 +163,38 @@ class RemoteStatusBand extends StatelessWidget {
       if (status.gitBranch case final branch? when branch.isNotEmpty)
         _Metric(
           RemoteGlyphs._branch,
-          Mocha.mauve,
+          gitDirty ? Mocha.yellow : Mocha.green,
           branch,
           'Git 分支：$branch',
           maxWidth: 136,
+          colorValue: true,
         ),
-      if (status.cost case final cost? when cost > 0)
+      if (status.gitStatus?.unstaged case final count? when count > 0)
+        _Metric(
+          null,
+          Mocha.yellow,
+          '*$count',
+          '未暂存文件：$count',
+          colorValue: true,
+        ),
+      if (status.gitStatus?.staged case final count? when count > 0)
+        _Metric(null, Mocha.green, '+$count', '已暂存文件：$count', colorValue: true),
+      if (status.gitStatus?.untracked case final count? when count > 0)
+        _Metric(null, Mocha.muted, '?$count', '未跟踪文件：$count', colorValue: true),
+      if (sessionCost case final cost? when cost > 0)
         _Metric(
           RemoteGlyphs._cost,
           Mocha.yellow,
           cost.toStringAsFixed(2),
-          '费用：\$$cost',
+          status.sessionCost == null ? '费用：\$$cost' : '会话等效 API 费用：\$$cost',
+        ),
+      if (modelDialHealth case final health?)
+        _Metric(
+          RemoteGlyphs._intelligence,
+          _modelDialColor(health),
+          '${_modelDialPercent(health)}%',
+          'ModelDial 满血率：${_modelDialPercent(health)}%',
+          colorValue: true,
         ),
       if (status.subagentCount case final count? when count > 0)
         _Metric(RemoteGlyphs.agents, Mocha.blue, '$count', '子 Agent：$count'),
@@ -186,10 +217,7 @@ class RemoteStatusBand extends StatelessWidget {
                   children: [
                     for (final line in [primary, secondary])
                       if (line.isNotEmpty)
-                        SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: Row(spacing: 5, children: line),
-                        ),
+                        Wrap(spacing: 5, runSpacing: 1, children: line),
                   ],
                 ),
               ),
@@ -219,22 +247,25 @@ class _Metric extends StatelessWidget {
     this.value,
     this.label, {
     this.maxWidth = double.infinity,
+    this.colorValue = false,
   });
 
-  final IconData icon;
+  final IconData? icon;
   final Color color;
   final String value;
   final String label;
   final double maxWidth;
+  final bool colorValue;
 
   @override
   Widget build(BuildContext context) => Tooltip(
     message: label,
     excludeFromSemantics: true,
     child: Row(
+      mainAxisSize: MainAxisSize.min,
       spacing: 2,
       children: [
-        Icon(icon, size: 12, color: color),
+        if (icon != null) Icon(icon!, size: 12, color: color),
         ConstrainedBox(
           constraints: BoxConstraints(maxWidth: maxWidth),
           child: Text(
@@ -245,13 +276,27 @@ class _Metric extends StatelessWidget {
             style: terminalTypeface.copyWith(
               fontSize: 11,
               height: 1.6,
-              color: Mocha.text,
+              color: colorValue ? color : Mocha.text,
             ),
           ),
         ),
       ],
     ),
   );
+}
+
+Color _modelDialColor(double health) {
+  final shown = (health * 10).round() / 10;
+  if (shown <= 64) return Mocha.red;
+  if (shown <= 82) return Mocha.yellow;
+  return Mocha.green;
+}
+
+String _modelDialPercent(double health) {
+  final shown = (health * 10).round() / 10;
+  return shown == shown.roundToDouble()
+      ? shown.toInt().toString()
+      : shown.toStringAsFixed(1);
 }
 
 String _compact(int count) {

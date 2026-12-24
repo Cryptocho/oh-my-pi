@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../remote/app_state.dart';
@@ -18,6 +20,83 @@ class InstancesPage extends StatefulWidget {
 
 class _InstancesPageState extends State<InstancesPage> {
   String _filter = '全部';
+  final Map<String, List<String>> _instanceOrders = {};
+  final Set<String> _loadingInstanceOrders = {};
+
+  @override
+  void didUpdateWidget(covariant InstancesPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.app != widget.app) {
+      _instanceOrders.clear();
+      _loadingInstanceOrders.clear();
+    }
+  }
+
+  void _loadInstanceOrder(String computerId) {
+    if (_instanceOrders.containsKey(computerId) ||
+        !_loadingInstanceOrders.add(computerId)) {
+      return;
+    }
+    final app = widget.app;
+    unawaited(() async {
+      try {
+        final order = await app.loadInstanceOrder(computerId);
+        if (!mounted || widget.app != app) return;
+        setState(() => _instanceOrders[computerId] = order);
+      } catch (_) {
+        if (!mounted || widget.app != app) return;
+        setState(() => _instanceOrders[computerId] = const []);
+      } finally {
+        if (mounted && widget.app == app) {
+          _loadingInstanceOrders.remove(computerId);
+        }
+      }
+    }());
+  }
+
+  List<RemoteInstance> _applyInstanceOrder(
+    List<RemoteInstance> instances,
+    List<String> order,
+  ) {
+    final byId = {
+      for (final instance in instances) instance.instanceId: instance,
+    };
+    final ordered = <RemoteInstance>[];
+    for (final instanceId in order) {
+      final instance = byId.remove(instanceId);
+      if (instance != null) ordered.add(instance);
+    }
+    for (final instance in instances) {
+      final remaining = byId.remove(instance.instanceId);
+      if (remaining != null) ordered.add(remaining);
+    }
+    return ordered;
+  }
+
+  void _reorderInstances(
+    String computerId,
+    List<RemoteInstance> instances,
+    int oldIndex,
+    int newIndex,
+  ) {
+    if (oldIndex == newIndex ||
+        oldIndex < 0 ||
+        oldIndex >= instances.length ||
+        newIndex < 0 ||
+        newIndex >= instances.length) {
+      return;
+    }
+    final reordered = [...instances];
+    final moved = reordered.removeAt(oldIndex);
+    reordered.insert(newIndex, moved);
+    final order = reordered
+        .map((instance) => instance.instanceId)
+        .toList(growable: false);
+    setState(() => _instanceOrders[computerId] = order);
+    unawaited(
+      widget.app.saveInstanceOrder(computerId, order).catchError((_) {}),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -143,6 +222,11 @@ class _InstancesPageState extends State<InstancesPage> {
             ...grouped.entries.map((entry) {
               final groupInstances = entry.value;
               final first = groupInstances.first;
+              _loadInstanceOrder(first.computerId);
+              final storedOrder = _instanceOrders[first.computerId];
+              final orderedInstances = storedOrder == null
+                  ? groupInstances
+                  : _applyInstanceOrder(groupInstances, storedOrder);
               return SliverPadding(
                 padding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
                 sliver: SliverMainAxisGroup(
@@ -150,23 +234,44 @@ class _InstancesPageState extends State<InstancesPage> {
                     SliverToBoxAdapter(
                       child: _ComputerHeading(instance: first),
                     ),
-                    SliverList.separated(
-                      itemCount: groupInstances.length,
-                      itemBuilder: (context, index) => _InstanceCard(
-                        instance: groupInstances[index],
-                        connectionActive: app.client?.isOpen == true,
-                        onTap: () => Navigator.of(context).push<void>(
-                          MaterialPageRoute(
-                            builder: (_) => SessionPage(
-                              app: app,
-                              instance: groupInstances[index],
-                              initialSessionId:
-                                  groupInstances[index].status.sessionId,
+                    SliverReorderableList(
+                      itemCount: orderedInstances.length,
+                      onReorderItem: (oldIndex, newIndex) => _reorderInstances(
+                        first.computerId,
+                        orderedInstances,
+                        oldIndex,
+                        newIndex,
+                      ),
+                      itemBuilder: (context, index) {
+                        final instance = orderedInstances[index];
+                        final card = _InstanceCard(
+                          instance: instance,
+                          connectionActive: app.client?.isOpen == true,
+                          onTap: () => Navigator.of(context).push<void>(
+                            MaterialPageRoute(
+                              builder: (_) => SessionPage(
+                                app: app,
+                                instance: instance,
+                                initialSessionId: instance.status.sessionId,
+                              ),
                             ),
                           ),
-                        ),
-                      ),
-                      separatorBuilder: (_, _) => const SizedBox(height: 10),
+                        );
+                        return Padding(
+                          key: ValueKey(instance.instanceId),
+                          padding: EdgeInsets.only(
+                            bottom: index == orderedInstances.length - 1
+                                ? 0
+                                : 10,
+                          ),
+                          child: storedOrder == null
+                              ? card
+                              : ReorderableDelayedDragStartListener(
+                                  index: index,
+                                  child: card,
+                                ),
+                        );
+                      },
                     ),
                   ],
                 ),

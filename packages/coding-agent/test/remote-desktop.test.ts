@@ -6,6 +6,7 @@ import { RemoteDesktopActionLedger, RemoteDesktopController } from "../src/remot
 import { createRemoteDesktopHost } from "../src/remote/session-host";
 import { cfgSteeringTarget } from "../src/modes/settings";
 import type {
+	RemoteAsk,
 	RemoteActionAuthorization,
 	RemoteActor,
 	RemoteDesktopFrame,
@@ -1122,6 +1123,157 @@ describe("remote desktop controller", () => {
 });
 
 describe("remote session action adapter", () => {
+	test("reports pending asks as waiting and active runs as working between streams", () => {
+		let isStreaming = false;
+		let isRunActive = false;
+		let ask: RemoteAsk | undefined;
+		const session = {
+			sessionManager: {
+				getSessionId: () => "session-1",
+				getCwd: () => "/tmp/project",
+				getHeader: () => ({ title: "Test session" }),
+				getUsageStatistics: () => ({
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					cost: 0,
+				}),
+			},
+			get isStreaming() {
+				return isStreaming;
+			},
+			get isRunActive() {
+				return isRunActive;
+			},
+			isCompacting: false,
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => ask,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+		});
+
+		expect(host.getStatus().state).toBe("idle");
+
+		isStreaming = true;
+		expect(host.getStatus().state).toBe("working");
+
+		isRunActive = true;
+		// A run remains active while waiting for background work between model streams.
+		isStreaming = false;
+		expect(host.getStatus().state).toBe("working");
+
+		isStreaming = true;
+		ask = { askId: "ask-1", questions: [] };
+		expect(host.getStatus().state).toBe("waiting");
+
+		isStreaming = false;
+		isRunActive = false;
+		ask = { askId: "ask-2", questions: [] };
+		expect(host.getStatus().state).toBe("waiting");
+
+		ask = undefined;
+		expect(host.getStatus().state).toBe("idle");
+	});
+
+	test("sends cached Git and ModelDial status and session-wide API cost", async () => {
+		let gitStatus: { staged: number; unstaged: number; untracked: number } | null | undefined;
+		let modelDialRate: number | undefined;
+		let treeReads = 0;
+		const uiListeners = new Set<() => void>();
+		const sessionListeners = new Set<(event: AgentSessionEvent) => void>();
+		const session = {
+			sessionManager: {
+				getSessionId: () => "session-status",
+				getCwd: () => "/tmp/project",
+				getHeader: () => ({ title: "Status test" }),
+				getBranch: () => [],
+				getUsageStatistics: () => ({
+					input: 1,
+					output: 2,
+					cacheRead: 3,
+					cacheWrite: 4,
+					cost: 10,
+					subagentCost: 4,
+				}),
+			},
+			messages: [],
+			getSubagentTreeSpend: () => {
+				treeReads++;
+				return { cost: 6 };
+			},
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getGoalModeState: () => undefined,
+			isStreaming: false,
+			isRunActive: false,
+			isCompacting: false,
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+			subscribe: (listener: (event: AgentSessionEvent) => void) => {
+				sessionListeners.add(listener);
+				return () => sessionListeners.delete(listener);
+			},
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+			getGitStatus: () => gitStatus,
+			getModelDialRate: () => modelDialRate,
+			getSubagentTreeCost: () => 6,
+			subscribe: listener => {
+				uiListeners.add(listener);
+				return () => uiListeners.delete(listener);
+			},
+		});
+		const frames: RemoteDesktopFrame[] = [];
+		const controller = new RemoteDesktopController({
+			host,
+			identityId: owner.identityId,
+			deviceId: "status-desktop",
+			instanceId: "instance-status",
+			send: frame => frames.push(frame),
+		});
+		controller.start();
+		acknowledgeRegistration(controller, frames);
+
+		gitStatus = { staged: 1, unstaged: 2, untracked: 3 };
+		modelDialRate = 0.25;
+		for (const listener of uiListeners) listener();
+		await new Promise(resolve => setTimeout(resolve, 60));
+
+		const firstStatus = frames.findLast(frame => frame.type === "status");
+		expect(firstStatus?.type === "status" ? firstStatus.status : undefined).toMatchObject({
+			gitStatus: { staged: 1, unstaged: 2, untracked: 3 },
+			modelDialRate: 0.25,
+			cost: 10,
+			sessionCost: 12,
+			cacheRead: 3,
+			cacheWrite: 4,
+		});
+		expect(treeReads).toBe(0);
+
+		gitStatus = null;
+		modelDialRate = undefined;
+		for (const listener of uiListeners) listener();
+		await new Promise(resolve => setTimeout(resolve, 60));
+		const latestStatus = frames.findLast(frame => frame.type === "status");
+		expect(latestStatus?.type === "status" ? latestStatus.status : undefined).toMatchObject({
+			gitStatus: null,
+			sessionCost: 12,
+		});
+		expect(latestStatus?.type === "status" ? latestStatus.status.modelDialRate : undefined).toBeUndefined();
+		controller.dispose();
+	});
+
 	test("rechecks new-session authorization at the host session boundary", async () => {
 		let sessionId = "session-1";
 		let newSessions = 0;

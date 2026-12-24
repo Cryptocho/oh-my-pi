@@ -189,6 +189,8 @@ export class SessionStatusLine implements StatusLineModel {
 	/** Whether the last git/jj read asked for the branch's pull request. */
 	#vcsReadWantsPr = false;
 	#vcsGeneration = 0;
+	/** Remote sessions follow status facts as their existing caches refresh, without requesting their own reads. */
+	readonly #remoteStatusListeners = new Set<() => void>();
 	/** The terminal reads and shows this session's checkout itself (Tern): no git/jj read and no `gh` here. */
 	#checkoutHomed = false;
 	readonly #defaultBranches = new Map<string, string>();
@@ -474,6 +476,42 @@ export class SessionStatusLine implements StatusLineModel {
 		return snapshot?.cwd === getProjectDir() ? (snapshot.branch ?? undefined) : undefined;
 	}
 
+	/** Cached Git change counts for Remote; never starts a VCS refresh on the polling path. */
+	cachedGitStatus(): VcsSnapshot["status"] | undefined {
+		const snapshot = this.#vcs.peek();
+		return snapshot?.cwd === getProjectDir() ? snapshot.status : undefined;
+	}
+
+	/** Cached subagent-tree cost from the existing registry sync, without traversing it on Remote status reads. */
+	cachedSubagentTreeCost(): number {
+		return this.#modes.peek().subagentTreeCost ?? 0;
+	}
+
+	/** Fresh ModelDial rate for the active subscription, using the same cache and age limit as the CLI. */
+	cachedModelDialRate(): number | undefined {
+		const model = this.#session.state.model ?? this.#session.model;
+		const product = modelDialProductForSubscription(
+			model?.provider,
+			model ? this.#session.modelRegistry.isUsingSubscription(model) : false,
+		);
+		if (!product) return undefined;
+		const snapshot = this.#modelDialSnapshot.peek();
+		const sampledAt = snapshot?.rateFetchedAt[product];
+		return sampledAt !== undefined && Date.now() - sampledAt <= MODELDIAL_RATE_MAX_AGE_MS
+			? snapshot?.rates[product]
+			: undefined;
+	}
+
+	/** Notify Remote when its cached status data changes; does not initiate Git or ModelDial work. */
+	subscribeRemoteStatus(listener: () => void): () => void {
+		this.#remoteStatusListeners.add(listener);
+		return () => this.#remoteStatusListeners.delete(listener);
+	}
+
+	#notifyRemoteStatus(): void {
+		for (const listener of this.#remoteStatusListeners) listener();
+	}
+
 	#meter(session: StatusSession = this.#session): ActiveMeter {
 		const file = session.sessionFile;
 		let meter = this.#meters.get(session);
@@ -570,6 +608,7 @@ export class SessionStatusLine implements StatusLineModel {
 	invalidateVcs(): void {
 		this.#vcsGeneration++;
 		this.#vcs.set(undefined);
+		this.#notifyRemoteStatus();
 		this.#vcsStale = true;
 		if (this.#lastPr) {
 			this.#lastPr = undefined;
@@ -605,6 +644,7 @@ export class SessionStatusLine implements StatusLineModel {
 		clearTimeout(this.#cacheExpiryTimer);
 		clearTimeout(this.#brandFade);
 		clearTimeout(this.#vcsTimer);
+		this.#remoteStatusListeners.clear();
 	}
 
 	/** Wake at the shown cost's next time-based tariff change (peak/off-peak), idle or not, to repaint it. */
@@ -965,7 +1005,10 @@ export class SessionStatusLine implements StatusLineModel {
 		// Invalidated while this read ran (a turn ended, the cwd moved): read again.
 		if (this.#vcsStale) this.refresh();
 		if (generation !== this.#vcsGeneration) return;
-		if (!Bun.deepEquals(this.#vcs.peek(), next)) this.#vcs.set(next);
+		if (!Bun.deepEquals(this.#vcs.peek(), next)) {
+			this.#vcs.set(next);
+			this.#notifyRemoteStatus();
+		}
 		const pr = next.pr ?? undefined;
 		if (pr?.url !== this.#lastPr?.url) {
 			this.#lastPr = pr;
@@ -1053,6 +1096,7 @@ export class SessionStatusLine implements StatusLineModel {
 					}
 				}
 				this.#modelDialSnapshot.set({ ...current, rates, rateFetchedAt });
+				this.#notifyRemoteStatus();
 				this.#scheduleModelDialExpiry();
 			},
 			Math.max(0, expiresAt - Date.now()),
@@ -1085,6 +1129,7 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#modelDialSnapshot.set(snapshot);
 			clearTimeout(this.#modelDialExpiryTimer);
 			this.#modelDialExpiryTimer = undefined;
+			this.#notifyRemoteStatus();
 		}
 		this.#scheduleModelDialExpiry();
 		const delay = snapshot

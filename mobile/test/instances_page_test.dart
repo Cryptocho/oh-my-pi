@@ -59,14 +59,18 @@ class _InstancesApp extends RemoteAppState {
     required this.testLaunchers,
     this.testInstances = const [],
     this.testRequests = const [],
-  }) : super.testing(httpClient: _UnwiredHttpClient());
+    Map<String, List<String>>? storedOrders,
+  }) : storedOrders = storedOrders ?? {},
+       super.testing(httpClient: _UnwiredHttpClient());
 
   List<LauncherPresence> testLaunchers;
-  final List<RemoteInstance> testInstances;
+  List<RemoteInstance> testInstances;
   final List<RemoteLaunchRequest> testRequests;
+  final Map<String, List<String>> storedOrders;
   final _OpenClient openClient = _OpenClient();
   Map<String, Object?>? submitted;
   (String, bool)? decision;
+  Completer<List<String>>? pendingOrderRead;
 
   @override
   RemoteClient? get client => openClient;
@@ -93,6 +97,18 @@ class _InstancesApp extends RemoteAppState {
   Future<void> refreshLaunchers() async {}
 
   @override
+  Future<List<String>> loadInstanceOrder(String computerId) =>
+      pendingOrderRead?.future ?? Future.value(storedOrders[computerId] ?? []);
+
+  @override
+  Future<void> saveInstanceOrder(
+    String computerId,
+    List<String> instanceIds,
+  ) async {
+    storedOrders[computerId] = List.of(instanceIds);
+  }
+
+  @override
   String requestLaunch({
     required String computerId,
     required String projectId,
@@ -114,14 +130,65 @@ class _InstancesApp extends RemoteAppState {
   }
 }
 
-Future<void> _pumpPage(WidgetTester tester, _InstancesApp app) async {
+Future<void> _pumpPage(
+  WidgetTester tester,
+  _InstancesApp app, {
+  Size? screenSize,
+}) async {
+  if (screenSize != null) {
+    tester.view.physicalSize = screenSize;
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+  }
   await tester.pumpWidget(
     MaterialApp(
       theme: buildRemoteTheme(),
-      home: Scaffold(body: InstancesPage(app: app)),
+      home: Scaffold(
+        body: ListenableBuilder(
+          listenable: app,
+          builder: (context, _) => InstancesPage(app: app),
+        ),
+      ),
     ),
   );
   await tester.pumpAndSettle();
+}
+
+RemoteInstance _session(
+  String id, {
+  required String project,
+  String computerId = 'computer-1',
+  String computerLabel = 'Gentoo 工作站',
+  String ownerId = 'owner-1',
+  String ownerName = '小林',
+  InstanceState state = InstanceState.idle,
+}) => RemoteInstance(
+  instanceId: id,
+  computerId: computerId,
+  computerLabel: computerLabel,
+  ownerId: ownerId,
+  ownerName: ownerName,
+  online: true,
+  status: InstanceStatus(
+    sessionId: 'session-$id',
+    project: project,
+    title: '会话 $id',
+    state: state,
+  ),
+);
+
+List<String> _visibleProjectOrder(WidgetTester tester, List<String> projects) {
+  final visible = projects
+      .where((project) => find.text(project).evaluate().isNotEmpty)
+      .toList();
+  visible.sort(
+    (a, b) => tester
+        .getTopLeft(find.text(a))
+        .dy
+        .compareTo(tester.getTopLeft(find.text(b)).dy),
+  );
+  return visible;
 }
 
 void main() {
@@ -383,4 +450,180 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    'long-press drag orders sessions per computer across filters and updates',
+    (tester) async {
+      final storedOrders = <String, List<String>>{};
+      final app = _InstancesApp(
+        testLaunchers: const [_launcher],
+        testInstances: [
+          _session('session-a', project: '/work/a'),
+          _session('session-b', project: '/work/b'),
+          _session('session-c', project: '/work/c'),
+          _session(
+            'other-owner',
+            project: '/work/other',
+            computerId: 'computer-2',
+            computerLabel: '另一台电脑',
+            ownerId: 'owner-2',
+            ownerName: '小周',
+          ),
+        ],
+        storedOrders: storedOrders,
+      )..identityId = 'owner-1';
+      addTearDown(app.dispose);
+      addTearDown(app.openClient.close);
+      await _pumpPage(tester, app, screenSize: const Size(432, 960));
+      await tester.pumpAndSettle();
+      expect(_visibleProjectOrder(tester, ['/work/a', '/work/b', '/work/c']), [
+        '/work/a',
+        '/work/b',
+        '/work/c',
+      ]);
+
+      final drag = await tester.startGesture(
+        tester.getCenter(find.text('/work/a')),
+      );
+      await tester.pump(const Duration(milliseconds: 600));
+      await drag.moveTo(
+        tester.getBottomLeft(find.byKey(const ValueKey('session-c'))) +
+            const Offset(0, 100),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      await drag.up();
+      await tester.pumpAndSettle();
+
+      expect(_visibleProjectOrder(tester, ['/work/a', '/work/b', '/work/c']), [
+        '/work/b',
+        '/work/c',
+        '/work/a',
+      ]);
+      expect(storedOrders['computer-1'], [
+        'session-b',
+        'session-c',
+        'session-a',
+      ]);
+
+      await tester.tap(find.text('我的'));
+      await tester.pumpAndSettle();
+      expect(_visibleProjectOrder(tester, ['/work/a', '/work/b', '/work/c']), [
+        '/work/b',
+        '/work/c',
+        '/work/a',
+      ]);
+
+      app.testInstances = [
+        _session('session-a', project: '/work/a'),
+        _session('session-b', project: '/work/b', state: InstanceState.waiting),
+        _session('session-c', project: '/work/c'),
+        _session('session-d', project: '/work/d'),
+        _session(
+          'other-owner',
+          project: '/work/other',
+          computerId: 'computer-2',
+          computerLabel: '另一台电脑',
+          ownerId: 'owner-2',
+          ownerName: '小周',
+        ),
+      ];
+      app.notifyListeners();
+      await tester.pumpAndSettle();
+      expect(
+        _visibleProjectOrder(tester, [
+          '/work/a',
+          '/work/b',
+          '/work/c',
+          '/work/d',
+        ]),
+        ['/work/b', '/work/c', '/work/a', '/work/d'],
+      );
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      final restoredApp = _InstancesApp(
+        testLaunchers: const [_launcher],
+        testInstances: [
+          _session('session-a', project: '/work/a'),
+          _session('session-b', project: '/work/b'),
+          _session('session-c', project: '/work/c'),
+          _session('session-d', project: '/work/d'),
+        ],
+        storedOrders: storedOrders,
+      )..identityId = 'owner-1';
+      addTearDown(restoredApp.dispose);
+      addTearDown(restoredApp.openClient.close);
+      await _pumpPage(tester, restoredApp, screenSize: const Size(432, 960));
+      await tester.pumpAndSettle();
+      expect(
+        _visibleProjectOrder(tester, [
+          '/work/a',
+          '/work/b',
+          '/work/c',
+          '/work/d',
+        ]),
+        ['/work/b', '/work/c', '/work/a', '/work/d'],
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('tapping an ordered session card still opens the session', (
+    tester,
+  ) async {
+    final app = _InstancesApp(
+      testLaunchers: const [_launcher],
+      testInstances: [_session('session-a', project: '/work/a')],
+      storedOrders: {
+        'computer-1': ['session-a'],
+      },
+    );
+    addTearDown(app.dispose);
+    addTearDown(app.openClient.close);
+    await _pumpPage(tester, app, screenSize: const Size(432, 960));
+    await tester.tap(find.text('/work/a'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+
+    final session = tester.widget<SessionPage>(find.byType(SessionPage));
+    expect(session.instance.instanceId, 'session-a');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('an ordinary vertical swipe still scrolls the session list', (
+    tester,
+  ) async {
+    final app = _InstancesApp(
+      testLaunchers: const [_launcher],
+      testInstances: [
+        for (var index = 0; index < 12; index++)
+          _session('scroll-$index', project: '/work/$index'),
+      ],
+    );
+    addTearDown(app.dispose);
+    addTearDown(app.openClient.close);
+    await _pumpPage(tester, app, screenSize: const Size(432, 960));
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, -600));
+    await tester.pumpAndSettle();
+
+    expect(find.text('/work/11'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('disposing the page while order loads completes safely', (
+    tester,
+  ) async {
+    final app = _InstancesApp(
+      testLaunchers: const [_launcher],
+      testInstances: [_session('session-a', project: '/work/a')],
+    )..pendingOrderRead = Completer<List<String>>();
+    addTearDown(app.dispose);
+    addTearDown(app.openClient.close);
+    await _pumpPage(tester, app);
+    await tester.pumpWidget(const SizedBox.shrink());
+
+    app.pendingOrderRead!.complete(const []);
+    await tester.pump();
+
+    expect(tester.takeException(), isNull);
+  });
 }
