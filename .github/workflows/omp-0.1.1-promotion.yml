@@ -67,12 +67,18 @@ jobs:
           binary=$(cut -d' ' -f1 omp-linux-x64.sha256)
           checksum=$(sha256sum omp-linux-x64.sha256 | cut -d' ' -f1)
           gh release create "$RELEASE_TAG" omp-linux-x64 omp-linux-x64.sha256 \
-            -R "$GH_REPO" --draft --verify-tag --target "$TAG_COMMIT" --latest=false --title 'OMP v0.1.1' \
+            -R "$GH_REPO" --draft --verify-tag --latest=false --title 'OMP v0.1.1' \
             --notes 'Linux x86_64（glibc）独立版，附 SHA-256 校验文件。'
+          verify_ref() {
+            local repo="repos/$GH_REPO" ref
+            ref=$(gh api "$repo/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')
+            test "$(gh api "$repo/git/tags/$ref" --jq '.object.sha')" = "$TAG_COMMIT"
+          }
           verify() {
-            gh release view "$RELEASE_TAG" -R "$GH_REPO" --json tagName,isDraft,isPrerelease,targetCommitish,assets |
-              jq -e --arg tag "$RELEASE_TAG" --arg commit "$TAG_COMMIT" --argjson draft "$1" --arg bin "sha256:$binary" --arg sum "sha256:$checksum" '
-                .tagName == $tag and .targetCommitish == $commit and .isDraft == $draft and .isPrerelease == false and
+            verify_ref
+            gh release view "$RELEASE_TAG" -R "$GH_REPO" --json tagName,isDraft,isPrerelease,assets |
+              jq -e --arg tag "$RELEASE_TAG" --argjson draft "$1" --arg bin "sha256:$binary" --arg sum "sha256:$checksum" '
+                .tagName == $tag and .isDraft == $draft and .isPrerelease == false and
                 ([.assets[].name] | sort) == ["omp-linux-x64", "omp-linux-x64.sha256"] and
                 all(.assets[]; .state == "uploaded" and .size > 0) and
                 any(.assets[]; .name == "omp-linux-x64" and .digest == $bin) and
