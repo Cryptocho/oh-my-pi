@@ -21,6 +21,7 @@ import 'remote_status.dart';
 import 'session_subagents.dart';
 import 'session_transients.dart';
 import 'theme.dart';
+import 'tool_activity.dart';
 
 class SessionPage extends StatefulWidget {
   const SessionPage({
@@ -59,6 +60,8 @@ class _SessionPageState extends State<SessionPage> {
   bool _subagentsExpanded = false;
   late String _sessionId;
   String? _firstBlock;
+  final _openTools = <String>{};
+  final _openRuns = <String>{};
   bool _userDragging = false;
   bool _followLatest = true;
 
@@ -98,11 +101,23 @@ class _SessionPageState extends State<SessionPage> {
     return false;
   }
 
-  void _onToolExpansion(bool expanded) {
-    // Expanding a result is a reading action. Don't scroll past its start.
-    if (expanded && _followLatest && _scroll.position.maxScrollExtent > 0) {
-      setState(() => _followLatest = false);
-    }
+  void _toggleTool(Set<String> open, String id) {
+    setState(() {
+      // Expanding is a reading action. Don't scroll past its start.
+      if (open.add(id)) {
+        _followLatest = false;
+        // Short results that still fit don't trigger a metrics notification.
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted &&
+              _scroll.hasClients &&
+              _scroll.position.extentAfter == 0) {
+            setState(() => _followLatest = true);
+          }
+        });
+      } else {
+        open.remove(id);
+      }
+    });
   }
 
   void _onSessionChanged() {
@@ -111,6 +126,8 @@ class _SessionPageState extends State<SessionPage> {
       _sessionId = _session.sessionId;
       _subagentsExpanded = false;
       _firstBlock = null;
+      _openTools.clear();
+      _openRuns.clear();
       _followLatest = true;
       _attachmentCache.clear();
       _attachmentLoads.clear();
@@ -1178,9 +1195,9 @@ class _SessionPageState extends State<SessionPage> {
   }
 
   Widget _buildBlocks(InstanceStatus status) {
-    final blocks = _session.blocks;
+    final all = _session.blocks;
     final requests = _session.controlRequests;
-    if (blocks.isEmpty &&
+    if (all.isEmpty &&
         _session.ask == null &&
         requests.isEmpty &&
         !_session.hasOlder) {
@@ -1190,10 +1207,58 @@ class _SessionPageState extends State<SessionPage> {
     }
     // The first snapshot block stays at offset zero. Loading history grows
     // the list up from it, while streamed replies grow down.
-    var split = blocks.indexWhere((block) => block.blockId == _firstBlock);
-    if (split < 0) {
-      split = 0;
-      _firstBlock = blocks.firstOrNull?.blockId;
+    if (!all.any((block) => block.blockId == _firstBlock)) {
+      _firstBlock = all.firstOrNull?.blockId;
+    }
+    final blocks = <RemoteBlock>[];
+    final folds = <int, ToolFold>{};
+    var split = 0;
+    for (var i = 0; i < all.length;) {
+      if (all[i].blockId == _firstBlock) split = blocks.length;
+      if (all[i].kind != 'tool') {
+        blocks.add(all[i++]);
+        continue;
+      }
+      // Keep individual rows lazy, and never fold across the scroll anchor.
+      final start = i++;
+      while (i < all.length &&
+          all[i].kind == 'tool' &&
+          all[i].blockId != _firstBlock) {
+        i++;
+      }
+      // Keep the latest three visible. A toggle must save at least two rows.
+      if (i - start < 6) {
+        blocks.addAll(all.getRange(start, i));
+        continue;
+      }
+      final id = all[start].blockId;
+      final open = _openRuns.contains(id);
+      final foldable = all
+          .getRange(start, i - 3)
+          .where(
+            (b) =>
+                (b.state == 'done' || b.state == null) &&
+                (open || !_openTools.contains(b.blockId)),
+          )
+          .toSet();
+      if (foldable.length >= 3) {
+        folds[blocks.length] = ToolFold(
+          count: i - start,
+          hidden: foldable.length,
+          expanded: open,
+          onTap: () {
+            if (open) _openTools.removeAll(foldable.map((b) => b.blockId));
+            _toggleTool(_openRuns, id);
+          },
+        );
+        if (!open) {
+          blocks.addAll(
+            all.getRange(start, i).where((b) => !foldable.contains(b)),
+          );
+          continue;
+        }
+      }
+      blocks.addAll(all.getRange(start, i));
     }
     const center = ValueKey('live');
     Widget message(int index) => _ChatMessage(
@@ -1202,11 +1267,15 @@ class _SessionPageState extends State<SessionPage> {
       // Don't shrink the anchor's top margin or remove its sender when
       // the last message of an older page is by the same speaker.
       previous: index > 0 && index != split ? blocks[index - 1] : null,
-      next: index + 1 < blocks.length ? blocks[index + 1] : null,
+      next: index + 1 < blocks.length && index + 1 != split
+          ? blocks[index + 1]
+          : null,
       onRewind: _openRewindTargets,
       onAttachment: _openAttachment,
       loadAttachment: _loadAttachment,
-      onToolExpansion: _onToolExpansion,
+      fold: folds[index],
+      toolExpanded: _openTools.contains(blocks[index].blockId),
+      onToolExpansion: () => _toggleTool(_openTools, blocks[index].blockId),
     );
     return Stack(
       children: [
@@ -1415,6 +1484,8 @@ class _ChatMessage extends StatelessWidget {
     required this.onRewind,
     required this.onAttachment,
     required this.loadAttachment,
+    required this.fold,
+    required this.toolExpanded,
     required this.onToolExpansion,
   });
 
@@ -1424,7 +1495,9 @@ class _ChatMessage extends StatelessWidget {
   final ValueChanged<RemoteBlock> onRewind;
   final Future<void> Function(String id, [ImageDownload? loaded]) onAttachment;
   final Future<ImageDownload> Function(String id) loadAttachment;
-  final ValueChanged<bool> onToolExpansion;
+  final ToolFold? fold;
+  final bool toolExpanded;
+  final VoidCallback onToolExpansion;
 
   bool _sameSpeaker(RemoteBlock? other) =>
       (block.kind == 'assistant' || block.kind == 'user') &&
@@ -1487,41 +1560,15 @@ class _ChatMessage extends StatelessWidget {
       ],
     );
     if (isTool) {
-      return GestureDetector(
+      return ToolActivity(
+        block: block,
+        first: previous?.kind != 'tool',
+        last: next?.kind != 'tool',
+        fold: fold,
+        expanded: toolExpanded,
+        onTap: onToolExpansion,
         onLongPress: () => onRewind(block),
-        behavior: HitTestBehavior.opaque,
-        child: ExpansionTile(
-          key: PageStorageKey(block.blockId),
-          onExpansionChanged: onToolExpansion,
-          tilePadding: const EdgeInsets.symmetric(horizontal: 18),
-          childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-          expandedAlignment: Alignment.centerLeft,
-          shape: const Border(),
-          collapsedShape: const Border(),
-          dense: true,
-          iconColor: Mocha.blue,
-          collapsedIconColor: Mocha.muted,
-          title: Row(
-            children: [
-              const Icon(Icons.terminal_rounded, size: 17, color: Mocha.muted),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  block.title ?? '工具',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 13, color: Mocha.muted),
-                ),
-              ),
-              if (block.state != null) _MessageState(state: block.state!),
-            ],
-          ),
-          // Nested code scrollers mustn't read the tile's saved boolean as
-          // a scroll offset when an expanded result comes back into view.
-          children: [
-            KeyedSubtree(key: const PageStorageKey('result'), child: body),
-          ],
-        ),
+        child: body,
       );
     }
 
@@ -1558,7 +1605,7 @@ class _ChatMessage extends StatelessWidget {
                 ? '系统'
                 : 'OMP',
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               decoration: BoxDecoration(
                 color: system
                     ? Mocha.base
@@ -1904,7 +1951,7 @@ class _CodePanel extends StatelessWidget {
                         },
                         textStyle: const TextStyle(
                           fontFamily: 'monospace',
-                          fontSize: 13,
+                          fontSize: 12,
                           height: 1.45,
                         ),
                       ),
@@ -1946,7 +1993,7 @@ class _DiffContent extends StatelessWidget {
         ],
         style: const TextStyle(
           fontFamily: 'monospace',
-          fontSize: 13,
+          fontSize: 12,
           height: 1.45,
         ),
       ),
@@ -1979,21 +2026,21 @@ class _MessageMarkdown extends StatelessWidget {
       p: TextStyle(
         color: subdued ? Mocha.muted : Mocha.text,
         height: 1.45,
-        fontSize: subdued ? 13 : 16,
+        fontSize: subdued ? 12 : 15,
       ),
-      h1: const TextStyle(color: Mocha.text, fontSize: 22),
-      h2: const TextStyle(color: Mocha.text, fontSize: 19),
-      h3: const TextStyle(color: Mocha.text, fontSize: 17),
-      h4: const TextStyle(color: Mocha.text, fontSize: 16),
-      h5: const TextStyle(color: Mocha.text, fontSize: 15),
-      h6: const TextStyle(color: Mocha.text, fontSize: 14),
+      h1: const TextStyle(color: Mocha.text, fontSize: 21),
+      h2: const TextStyle(color: Mocha.text, fontSize: 18),
+      h3: const TextStyle(color: Mocha.text, fontSize: 16),
+      h4: const TextStyle(color: Mocha.text, fontSize: 15),
+      h5: const TextStyle(color: Mocha.text, fontSize: 14),
+      h6: const TextStyle(color: Mocha.text, fontSize: 13),
       em: const TextStyle(fontStyle: FontStyle.italic),
       strong: const TextStyle(fontWeight: FontWeight.bold),
       del: const TextStyle(decoration: TextDecoration.lineThrough),
       code: const TextStyle(
         color: Mocha.peach,
         fontFamily: 'monospace',
-        fontSize: 14,
+        fontSize: 13,
       ),
       codeblockDecoration: BoxDecoration(
         color: Mocha.mantle,

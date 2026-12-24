@@ -1,9 +1,13 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Message, UserContentBlock } from "@oh-my-pi/pi-ai";
+import { toolCallSummary } from "../modes/view-model/overlays/agent-activity";
 import { formatSessionHistoryMarkdown } from "../session/session-history-format";
 import type { CustomMessage, HookMessage } from "../session/transcript/messages";
 import { obfuscateMessages, obfuscateToolArguments } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
+import { sanitizeDisplaySingleLine } from "../extensibility/inventory/display-text";
+import { shortenPath } from "../utils/render-utils";
+import * as path from "node:path";
 import type { RemoteBlock, RemoteRewindPoint } from "./protocol";
 
 const MAX_REMOTE_BLOCKS = 100;
@@ -171,6 +175,155 @@ function messageImages(message: AgentMessage): Array<{ mimeType: string; data: s
 	return message.content.flatMap(part =>
 		part.type === "image" ? [{ mimeType: part.mimeType, data: part.data }] : [],
 	);
+}
+
+const TOOL_SUMMARY_LIMIT = 112;
+
+function safeSummaryPath(args: Record<string, unknown>): string | undefined {
+	const value = typeof args.path === "string" && args.path.trim() ? args.path : args.file_path;
+	if (typeof value !== "string" || !value.trim()) return undefined;
+	const raw = value.trim();
+	if (raw.startsWith("agent://")) {
+		const target = raw.slice("agent://".length);
+		return target !== "." && target !== ".." && /^[a-z0-9_.-]{1,64}$/i.test(target) ? raw : undefined;
+	}
+	if (path.win32.isAbsolute(raw) && (!path.posix.isAbsolute(raw) || raw.startsWith("//"))) return undefined;
+	if (raw.includes("://") || raw.split(/[/\\]/).includes("..")) return undefined;
+	const shortened = shortenPath(raw);
+	// Absolute paths outside the current home can expose host-only details.
+	if (raw.startsWith("/") && !shortened.startsWith("~/")) return undefined;
+	return shortened;
+}
+
+function readPathSummary(args: Record<string, unknown>): string | undefined {
+	const path = safeSummaryPath(args);
+	if (!path) return undefined;
+	const offset =
+		typeof args.offset === "number" && Number.isInteger(args.offset) && args.offset >= 1 ? args.offset : undefined;
+	const limit =
+		typeof args.limit === "number" && Number.isInteger(args.limit) && args.limit > 0 ? args.limit : undefined;
+	if (offset === undefined && limit === undefined) return path;
+	const start = offset ?? 1;
+	const end = limit === undefined ? undefined : start + limit - 1;
+	return `${path}:${start}${end === undefined ? "" : `-${end}`}`;
+}
+
+function cleanToolSummary(value: string, obfuscator?: SecretObfuscator): string {
+	let cleaned = sanitizeDisplaySingleLine(value).replace(/\s+/g, " ").trim();
+	if (obfuscator?.obfuscates()) cleaned = obfuscator.obfuscate(cleaned);
+	const chars = Array.from(cleaned);
+	return chars.length > TOOL_SUMMARY_LIMIT ? `${chars.slice(0, TOOL_SUMMARY_LIMIT - 1).join("")}…` : cleaned;
+}
+
+function taskSummary(args: Record<string, unknown>): string | undefined {
+	const count = Array.isArray(args.tasks)
+		? args.tasks.length
+		: typeof args.task === "string" && args.task.trim()
+			? 1
+			: undefined;
+	if (count === undefined) return undefined;
+	const target =
+		typeof args.agent === "string" && /^[a-z0-9_.-]{1,48}$/i.test(args.agent.trim()) ? `给 ${args.agent.trim()}` : "";
+	return `委派${target}（${count} 项任务）`;
+}
+
+function todoSummary(args: Record<string, unknown>): string | undefined {
+	const operations: Record<string, string> = {
+		init: "新建待办",
+		start: "开始待办",
+		done: "完成待办",
+		rm: "移除待办",
+		drop: "放弃待办",
+		append: "添加待办",
+		view: "查看待办",
+	};
+	if (typeof args.op !== "string" || !Object.hasOwn(operations, args.op)) return undefined;
+	const count =
+		args.op === "init" && Array.isArray(args.list)
+			? args.list.reduce(
+					(total, phase) => total + (isRecord(phase) && Array.isArray(phase.items) ? phase.items.length : 0),
+					0,
+				)
+			: args.op === "append" && Array.isArray(args.items)
+				? args.items.length
+				: Array.isArray(args.task)
+					? args.task.length
+					: typeof args.task === "string"
+						? 1
+						: undefined;
+	const detail = count === undefined ? "" : `（${count} 项）`;
+	return `${operations[args.op]}${detail}`;
+}
+
+function waitSummary(result: Extract<AgentMessage, { role: "toolResult" }> | undefined): string | undefined {
+	if (!result || !isRecord(result.details) || result.details.op !== "wait") return undefined;
+	const details = result.details;
+	if (details.interrupted === true) return "等待被打断";
+	if (details.expired === true) return "等待结束，暂无结果";
+	const jobs = Array.isArray(details.jobs) ? details.jobs.filter(isRecord) : [];
+	if (jobs.length === 0) return details.hasNewOutput === true ? "等待到新输出" : undefined;
+	const counts = new Map<string, number>();
+	for (const job of jobs) {
+		if (
+			job.status === "completed" ||
+			job.status === "failed" ||
+			job.status === "cancelled" ||
+			job.status === "running"
+		) {
+			counts.set(job.status, (counts.get(job.status) ?? 0) + 1);
+		}
+	}
+	const labels = { completed: "完成", failed: "失败", cancelled: "取消", running: "进行中" };
+	const outcomes = [...counts].map(([status, count]) => `${count} 项${labels[status as keyof typeof labels]}`);
+	return outcomes.length > 0 ? `等待结果：${outcomes.join("，")}` : undefined;
+}
+
+function toolBlockSummary(
+	toolName: string,
+	argsValue: unknown,
+	result: Extract<AgentMessage, { role: "toolResult" }> | undefined,
+	obfuscator?: SecretObfuscator,
+): string | undefined {
+	const args = isRecord(argsValue) ? argsValue : {};
+	const intent = typeof args.i === "string" && args.i.trim() ? toolCallSummary(toolName, args) : undefined;
+	let summary = intent?.summaryIsToolIntent ? intent.summary : undefined;
+	if (!summary) {
+		switch (toolName) {
+			case "read":
+				summary = readPathSummary(args);
+				break;
+			case "write":
+			case "edit":
+			case "grep":
+			case "glob":
+				summary = safeSummaryPath(args);
+				break;
+			case "changes": {
+				const count = Array.isArray(args.changes) ? args.changes.length : undefined;
+				const path = safeSummaryPath(args);
+				summary = count === undefined ? path : `${count} file${count === 1 ? "" : "s"}${path ? ` in ${path}` : ""}`;
+				break;
+			}
+			case "task":
+				summary = taskSummary(args);
+				break;
+			case "todo":
+				summary = todoSummary(args);
+				break;
+			case "wait":
+				summary = waitSummary(result);
+				break;
+		}
+	}
+
+	if (result?.isError) {
+		const details = isRecord(result.details) ? result.details : undefined;
+		const exitCode = details?.exitCode;
+		if (typeof exitCode === "number" && Number.isInteger(exitCode)) {
+			summary = `${summary ? `${summary} · ` : ""}退出码 ${exitCode}`;
+		}
+	}
+	return summary ? cleanToolSummary(summary, obfuscator) || undefined : undefined;
 }
 
 function assistantToolResultIds(messages: readonly AgentMessage[]): Set<string> {
@@ -348,6 +501,7 @@ export function projectRemoteMessages(options: {
 				const segmentBlockId = assistantSegmentBlockId(blockId, segment, segmentIndex);
 				let text = "";
 				let title: string | undefined;
+				let summary: string | undefined;
 				let state: RemoteBlock["state"];
 				const sourceMessages: Array<{
 					original: AgentMessage;
@@ -402,6 +556,7 @@ export function projectRemoteMessages(options: {
 					) {
 						state = "running";
 					}
+					summary = toolBlockSummary(segment.call.name, segment.call.arguments, result, options.obfuscator);
 				}
 
 				const blockAttachments = sourceImages.flatMap((image, imageIndex) => {
@@ -435,6 +590,7 @@ export function projectRemoteMessages(options: {
 					kind: segment.kind === "tool" ? "tool" : "assistant",
 					text,
 					...(title ? { title } : {}),
+					...(summary ? { summary } : {}),
 					...(state ? { state } : {}),
 					...(blockAttachments.length > 0 ? { attachments: blockAttachments } : {}),
 				});

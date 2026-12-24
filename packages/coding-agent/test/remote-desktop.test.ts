@@ -1771,6 +1771,168 @@ describe("remote visible transcript projection", () => {
 		expect(firstPage.attachments.size).toBe(1);
 	});
 
+	test("projects concise redacted tool summaries without exposing arbitrary or child output", () => {
+		const secret = "REMOTE_TOOL_SUMMARY_SECRET_9451";
+		const childOutput = "REMOTE_CHILD_RESULT_7543";
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+		const calls = [
+			{
+				type: "toolCall",
+				id: "read-summary",
+				name: "read",
+				arguments: { path: "src/session.ts", offset: 5, limit: 3 },
+			},
+			{
+				type: "toolCall",
+				id: "write-summary",
+				name: "write",
+				arguments: { path: "src/report.md", i: `Save ${secret} report`, content: secret },
+			},
+			{
+				type: "toolCall",
+				id: "write-agent-summary",
+				name: "write",
+				arguments: { path: "agent://reviewer", content: secret },
+			},
+			{
+				type: "toolCall",
+				id: "bash-summary",
+				name: "bash",
+				arguments: { i: "检查项目", command: `bun run check --token=${secret}` },
+			},
+			{
+				type: "toolCall",
+				id: "task-summary",
+				name: "task",
+				arguments: { agent: "reviewer", task: `Inspect ${secret} without repeating it` },
+			},
+			{
+				type: "toolCall",
+				id: "todo-summary",
+				name: "todo",
+				arguments: { op: "append", items: [`Keep ${secret} private`] },
+			},
+			{
+				type: "toolCall",
+				id: "wait-summary",
+				name: "wait",
+				arguments: {},
+			},
+			{
+				type: "toolCall",
+				id: "unsafe-path-summary",
+				name: "read",
+				arguments: { path: "../../etc/shadow" },
+			},
+			{
+				type: "toolCall",
+				id: "unsafe-agent-summary",
+				name: "write",
+				arguments: { path: `agent://reviewer?token=${secret}`, content: secret },
+			},
+		];
+		const assistant = {
+			role: "assistant",
+			content: calls,
+			timestamp: 1,
+			stopReason: "toolUse",
+		} as unknown as AgentMessage;
+		const result = (toolCallId: string, toolName: string, details?: unknown, isError = false): AgentMessage =>
+			({
+				role: "toolResult",
+				toolCallId,
+				toolName,
+				content: [{ type: "text", text: childOutput }],
+				details,
+				isError,
+				timestamp: 2,
+			}) as unknown as AgentMessage;
+		const messages = [
+			assistant,
+			result("read-summary", "read"),
+			result("write-summary", "write"),
+			result("write-agent-summary", "write"),
+			result("bash-summary", "bash", { exitCode: 2 }, true),
+			result("task-summary", "task", {
+				results: [{ agent: "reviewer", status: "failed", output: childOutput }],
+			}),
+			result("todo-summary", "todo", {
+				op: "append",
+				phases: [{ name: "Plan", tasks: [{ content: secret, status: "pending" }] }],
+			}),
+			result("wait-summary", "wait", {
+				op: "wait",
+				jobs: [{ id: "private-job-id", type: "task", status: "failed", label: secret, resultText: childOutput }],
+			}),
+		] as AgentMessage[];
+		const projection = projectRemoteMessages({
+			sessionId: "s1",
+			messages,
+			obfuscator,
+			taskResultMode: "receipt",
+			runningToolCallIds: new Set(["unsafe-path-summary", "unsafe-agent-summary"]),
+		});
+		const tools = projection.blocks.filter(block => block.kind === "tool");
+		const summaries = tools.map(block => block.summary ?? "");
+		expect(tools.map(block => block.title)).toEqual([
+			"read",
+			"write",
+			"write",
+			"bash",
+			"task",
+			"todo",
+			"wait",
+			"read",
+			"write",
+		]);
+		expect(summaries[0]).toBe("src/session.ts:5-7");
+		expect(summaries[1]).toContain("Save");
+		expect(summaries[1]).not.toContain("src/report.md");
+		expect(summaries[1]).not.toContain(secret);
+		expect(summaries[2]).toBe("agent://reviewer");
+		expect(summaries[3]).toContain("检查项目");
+		expect(summaries[3]).toContain("退出码 2");
+		expect(summaries[3]).not.toContain("bun run check");
+		expect(summaries[3]).not.toContain(secret);
+		expect(summaries[4]).toBe("委派给 reviewer（1 项任务）");
+		expect(summaries[4]).not.toContain(childOutput);
+		expect(summaries[5]).toBe("添加待办（1 项）");
+		expect(summaries[6]).toBe("等待结果：1 项失败");
+		expect(summaries[6]).not.toContain(childOutput);
+		expect(summaries[7]).toBe("");
+		expect(summaries[8]).toBe("");
+		expect(summaries.join("\n")).not.toContain(secret);
+		expect(summaries.join("\n")).not.toContain(childOutput);
+		expect(summaries.join("\n")).not.toContain("private-job-id");
+	});
+
+	test("omits Windows drive and UNC paths from compact tool summaries", () => {
+		const paths = [
+			"C:/SyntheticPrivate/relative-looking.txt",
+			String.raw`C:\SyntheticPrivate\windows.txt`,
+			String.raw`\\server\share\private.txt`,
+			"//server/share/private.txt",
+		];
+		const calls = paths.map((path, index) => ({
+			type: "toolCall",
+			id: `unsafe-windows-path-${index}`,
+			name: "read",
+			arguments: { path },
+		}));
+		const assistant = {
+			role: "assistant",
+			content: calls,
+			timestamp: 1,
+			stopReason: "toolUse",
+		} as unknown as AgentMessage;
+		const projection = projectRemoteMessages({
+			sessionId: "s1",
+			messages: [assistant],
+			runningToolCallIds: new Set(calls.map(call => call.id)),
+		});
+		expect(projection.blocks.map(block => block.summary)).toEqual([undefined, undefined, undefined, undefined]);
+	});
+
 	test("preserves streaming IDs as mixed assistant content grows and tool state changes", () => {
 		const call = {
 			type: "toolCall",
@@ -1829,11 +1991,11 @@ describe("remote visible transcript projection", () => {
 			"stream-entry:tool:read-stream-1",
 			"stream-entry:text:2",
 		]);
-		expect(running.blocks[1]).toMatchObject({ state: "running" });
+		expect(running.blocks[1]).toMatchObject({ title: "read", summary: "sample.ts", state: "running" });
 		expect(completed.blocks.map(block => block.blockId)).toEqual(running.blocks.map(block => block.blockId));
-		expect(completed.blocks[1]).toMatchObject({ state: "done" });
+		expect(completed.blocks[1]).toMatchObject({ summary: "sample.ts", state: "done" });
 		expect(failed.blocks.map(block => block.blockId)).toEqual(running.blocks.map(block => block.blockId));
-		expect(failed.blocks[1]).toMatchObject({ state: "error" });
+		expect(failed.blocks[1]).toMatchObject({ summary: "sample.ts", state: "error" });
 	});
 
 	test("keeps assistant images between prose and tool cards on their own block", () => {

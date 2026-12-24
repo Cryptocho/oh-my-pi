@@ -436,6 +436,133 @@ const answer = 42;
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('a long tool run keeps prose, failures and live calls in order', (
+    tester,
+  ) async {
+    JsonMap call(int index, String state) => {
+      ...message(index, '任务结果 $index', kind: 'tool'),
+      'title': 'read',
+      if (index != 1) 'state': state,
+      'summary': 'src/任务$index.ts',
+    };
+    final client = await openChat(
+      tester,
+      [
+        message(0, '开始核对队列'),
+        for (var i = 1; i <= 14; i++)
+          call(i, switch (i) {
+            2 => 'error',
+            5 => 'running',
+            _ => 'done',
+          }),
+        message(15, '我再检查一次。'),
+        call(16, 'done'),
+      ],
+      snapshot: {
+        'rewindPoints': [
+          for (final index in [1, 2])
+            {
+              'blockId': '$index',
+              'pointId': 'point-$index',
+              'preview': '第 $index 次调用',
+              'targetKind': 'tool',
+              'navigable': true,
+            },
+        ],
+      },
+    );
+    expect(find.text('14 次工具调用'), findsOneWidget);
+    expect(find.text('再显示 9 条'), findsOneWidget);
+    expect(find.text('src/任务1.ts'), findsNothing);
+    expect(find.bySemanticsLabel('read，失败，src/任务2.ts'), findsOneWidget);
+    expect(find.bySemanticsLabel('read，运行中，src/任务5.ts'), findsOneWidget);
+    final order = [
+      '开始核对队列',
+      for (final i in [2, 5, 12, 13, 14]) 'src/任务$i.ts',
+      '我再检查一次。',
+      'src/任务16.ts',
+    ].map((text) => tester.getTopLeft(find.text(text)).dy).toList();
+    expect(order, orderedEquals([...order]..sort()));
+
+    await tester.tap(find.text('src/任务5.ts'));
+    await tester.pump();
+    client.deliver({
+      'type': 'delta',
+      'seq': 2,
+      'blocks': [call(5, 'done')],
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('任务结果 5'), findsOneWidget);
+    expect(find.byTooltip('跳到最新'), findsNothing);
+    await tester.tap(find.text('src/任务5.ts'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('再显示 10 条'));
+    await tester.pumpAndSettle();
+    expect(find.text('收起'), findsOneWidget);
+    await tester.longPress(find.text('src/任务1.ts'));
+    await tester.pumpAndSettle();
+    expect(find.text('第 1 次调用'), findsOneWidget);
+    expect(find.text('第 2 次调用'), findsNothing);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('src/任务1.ts'));
+    await tester.pumpAndSettle();
+    expect(find.text('任务结果 1'), findsOneWidget);
+    await tester.tap(find.text('收起'));
+    await tester.pumpAndSettle();
+    expect(find.text('src/任务1.ts'), findsNothing);
+    expect(find.text('src/任务2.ts'), findsOneWidget);
+  });
+
+  testWidgets(
+    'legacy tool previews use file targets or counts, not raw input',
+    (tester) async {
+      final longSummary = '检查移动端中文和超长文件路径' * 8;
+      await openChat(tester, [
+        {
+          ...message(0, '→ read(src/队列.ts:4-6) ⇒ ok · 3 lines', kind: 'tool'),
+          'title': 'read',
+        },
+        {
+          ...message(
+            1,
+            '→ todo({"task":"隐藏参数"}) ⇒ ok · 1 line\n结果正文',
+            kind: 'tool',
+          ),
+          'title': 'todo',
+        },
+        {
+          ...message(2, '→ bash(隐藏命令) ⇒ ok · 26 lines', kind: 'tool'),
+          'title': 'bash',
+        },
+        {
+          ...message(3, '→ read(x.txt) ⇒ ok · 4 lines', kind: 'tool'),
+          'title': '自定义长名称工具',
+          'summary': longSummary,
+        },
+        {
+          ...message(4, '→ read(C:/隐藏目录/x.ts:2-6) ⇒ ok · 5 lines', kind: 'tool'),
+          'title': 'read',
+        },
+      ], size: const Size(320, 640));
+      expect(find.text('src/队列.ts:4-6'), findsOneWidget);
+      expect(find.text('输出 1 行'), findsOneWidget);
+      expect(find.text('输出 5 行'), findsOneWidget);
+      expect(find.text('输出 26 行'), findsOneWidget);
+      expect(find.textContaining('隐藏'), findsNothing);
+      expect(find.textContaining('结果正文'), findsNothing);
+      expect(find.text('x.txt'), findsNothing);
+      expect(
+        tester.widget<Text>(find.text(longSummary)).overflow,
+        TextOverflow.ellipsis,
+      );
+      await tester.tap(find.text(longSummary));
+      await tester.pumpAndSettle();
+      expect(tester.widget<Text>(find.text(longSummary)).maxLines, isNull);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('clears stale session content when the instance goes offline', (
     tester,
   ) async {

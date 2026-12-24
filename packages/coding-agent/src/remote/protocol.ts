@@ -47,6 +47,7 @@ export interface RemoteBlock {
 	kind: "user" | "assistant" | "tool" | "diff" | "system";
 	text: string;
 	title?: string;
+	summary?: string;
 	state?: "running" | "done" | "error";
 	attachments?: { attachmentId: string; mime: string; size: number; name?: string }[];
 	sender?: string;

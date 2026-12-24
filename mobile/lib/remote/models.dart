@@ -209,6 +209,7 @@ class RemoteBlock {
     required this.kind,
     required this.text,
     this.title,
+    this.summary,
     this.state,
     this.sender,
     this.attachments,
@@ -218,6 +219,7 @@ class RemoteBlock {
   final String kind;
   final String text;
   final String? title;
+  final String? summary;
   final String? state;
   final String? sender;
   final List<RemoteAttachment>? attachments;
@@ -227,6 +229,7 @@ class RemoteBlock {
     kind: _string(json, 'kind'),
     text: _string(json, 'text'),
     title: json['title'] as String?,
+    summary: json['summary'] as String?,
     state: json['state'] as String?,
     sender: json['sender'] as String?,
     attachments: json['attachments'] is List
