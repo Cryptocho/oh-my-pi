@@ -1,41 +1,22 @@
-#include <QCoreApplication>
-#include <QElapsedTimer>
 #include <QEvent>
 #include <QFont>
+#include <QFontMetricsF>
 #include <QGuiApplication>
 #include <QInputDevice>
-#include <QMouseEvent>
-#include <QPointer>
 #include <QQuickItem>
-#include <QQuickWindow>
 #include <QQmlApplicationEngine>
-#include <QTimer>
 #include <QWheelEvent>
 #include <QtMath>
 
 namespace {
 
-class SmoothWheelFilter final : public QObject {
+class DiscreteWheelFilter final : public QObject {
 public:
-	explicit SmoothWheelFilter(QObject *parent = nullptr) : QObject(parent) {
-		animationTimer_.setInterval(16);
-		animationTimer_.setTimerType(Qt::PreciseTimer);
-		QObject::connect(&animationTimer_, &QTimer::timeout, this, [this] { advance(); });
-	}
+	using QObject::QObject;
 
 	bool eventFilter(QObject *watched, QEvent *event) override {
-		if (event->type() == QEvent::Wheel) {
-			return handleWheel(watched, static_cast<const QWheelEvent *>(event));
-		}
-
-		if (event->type() == QEvent::MouseButtonPress ||
-			event->type() == QEvent::KeyPress ||
-			event->type() == QEvent::WindowDeactivate ||
-			(event->type() == QEvent::Hide && target_ &&
-				(watched == target_->window() || isActiveTargetOrAncestor(watched)))) {
-			stop();
-		}
-		return false;
+		return event->type() == QEvent::Wheel &&
+			handleWheel(watched, static_cast<const QWheelEvent *>(event));
 	}
 
 private:
@@ -46,88 +27,79 @@ private:
 			meta->indexOfProperty("originY") >= 0;
 	}
 
-	static QQuickItem *deepestItemAt(QQuickItem *item, QPointF point) {
-		while (QQuickItem *child = item->childAt(point.x(), point.y())) {
-			point = child->mapFromItem(item, point);
-			item = child;
-		}
-		return item;
-	}
-
-	bool isActiveTargetOrAncestor(QObject *object) const {
-		auto *item = qobject_cast<QQuickItem *>(object);
-		if (!item || !target_) return false;
-		for (auto *current = target_.data(); current; current = current->parentItem()) {
-			if (current == item) return true;
+	static bool isTextEditor(const QQuickItem *item) {
+		for (auto *meta = item->metaObject(); meta; meta = meta->superClass()) {
+			const QByteArray name(meta->className());
+			if (name.contains("TextEdit") || name == "QQuickTextArea") return true;
 		}
 		return false;
 	}
 
-	void stop() {
-		animationTimer_.stop();
-		setWheelScrolling(false);
-		target_.clear();
-		axis_.clear();
-		direction_ = 0;
-		destination_ = 0;
-		velocity_ = 0;
+	static qreal fontStep(const QQuickItem *item, bool vertical) {
+		const QVariant value = item->property("font");
+		if (!value.canConvert<QFont>()) return 0;
+		const QFontMetricsF metrics(value.value<QFont>());
+		return vertical ? metrics.lineSpacing() : metrics.averageCharWidth();
 	}
 
-	void advance() {
-		if (!target_) {
-			stop();
-			return;
+	static QQuickItem *textEditorIn(QQuickItem *root) {
+		if (isTextEditor(root)) return root;
+		for (QQuickItem *child : root->childItems()) {
+			if (QQuickItem *editor = textEditorIn(child)) return editor;
 		}
+		return nullptr;
+	}
 
-		const qreal elapsed = qBound<qreal>(0.001, frameClock_.restart() / 1000.0, 0.05);
-		const QByteArray extent = axis_ == "contentY" ? QByteArrayLiteral("contentHeight") : QByteArrayLiteral("contentWidth");
-		const QByteArray origin = axis_ == "contentY" ? QByteArrayLiteral("originY") : QByteArrayLiteral("originX");
-		const QByteArray size = axis_ == "contentY" ? QByteArrayLiteral("height") : QByteArrayLiteral("width");
-		const qreal minimum = target_->property(origin.constData()).toReal();
-		const qreal maximum = qMax(minimum, minimum +
-			target_->property(extent.constData()).toReal() -
-			target_->property(size.constData()).toReal());
-		destination_ = qBound(minimum, destination_, maximum);
-
-		// Exact critically-damped spring step. Keep velocity across same-way
-		// wheel events instead of restarting motion for every notch.
-		constexpr qreal angularFrequency = 22.0;
-		const qreal current = target_->property(axis_.constData()).toReal();
-		const qreal error = current - destination_;
-		const qreal combined = velocity_ + angularFrequency * error;
-		const qreal decay = qExp(-angularFrequency * elapsed);
-		const qreal next = destination_ + (error + combined * elapsed) * decay;
-		velocity_ = (velocity_ - angularFrequency * combined * elapsed) * decay;
-		const qreal bounded = qBound(minimum, next, maximum);
-		if ((bounded <= minimum && velocity_ < 0) || (bounded >= maximum && velocity_ > 0))
-			velocity_ = 0;
-		target_->setProperty(axis_.constData(), bounded);
-
-		// Snap the small final remainder so a burst settles shortly after release.
-		if (qAbs(destination_ - bounded) < 8 && qAbs(velocity_) < 160) {
-			target_->setProperty(axis_.constData(), destination_);
-			stop();
+	static qreal uniformRowStep(QQuickItem *list) {
+		auto *content = list->property("contentItem").value<QQuickItem *>();
+		if (!content) return 0;
+		qreal rowHeight = 0;
+		for (QQuickItem *row : content->childItems()) {
+			if (!row->isVisible() || row->height() <= 0) continue;
+			if (rowHeight == 0) rowHeight = row->height();
+			else if (qAbs(row->height() - rowHeight) > 0.5) return 0;
 		}
+		return rowHeight > 0 ? rowHeight + list->property("spacing").toReal() : 0;
+	}
+
+	static qreal stepSize(QQuickItem *delivered, QQuickItem *scrollable, bool vertical) {
+		for (QQuickItem *item = delivered; item; item = item->parentItem()) {
+			if (isTextEditor(item)) {
+				const qreal step = fontStep(item, vertical);
+				if (step > 0) return step;
+			}
+			if (item == scrollable) break;
+		}
+		const bool listView = QByteArray(scrollable->metaObject()->className()).contains("ListView");
+		const bool chatTranscript = scrollable->metaObject()->indexOfProperty("wheelScrolling") >= 0;
+		if (vertical && listView && !chatTranscript) {
+			const qreal row = uniformRowStep(scrollable);
+			if (row > 0) return row;
+		}
+		if (QQuickItem *editor = textEditorIn(delivered)) {
+			const qreal step = fontStep(editor, vertical);
+			if (step > 0) return step;
+		}
+		if (!listView) {
+			if (QQuickItem *editor = textEditorIn(scrollable)) {
+				const qreal step = fontStep(editor, vertical);
+				if (step > 0) return step;
+			}
+		}
+		const QFontMetricsF metrics(QGuiApplication::font());
+		return vertical ? metrics.lineSpacing() : metrics.averageCharWidth();
 	}
 
 	bool handleWheel(QObject *watched, const QWheelEvent *wheel) {
 		const auto *device = wheel->pointingDevice();
 		const bool touchpad = device && device->type() == QInputDevice::DeviceType::TouchPad;
-		// Keep touchpad gestures and synthesized continuous scrolling native. On
-		// Wayland, discrete mouse wheels can also carry scroll phases; pixelDelta
-		// is not a reliable way to distinguish them from touchpads.
+		// Keep touchpad gestures and synthesized continuous scrolling native.
 		if (touchpad || wheel->source() != Qt::MouseEventNotSynthesized ||
 			wheel->modifiers() != Qt::NoModifier) {
-			stop();
 			return false;
 		}
 
-		// ScrollBegin/ScrollEnd may have no delta. Don't let those phase markers
-		// cancel an in-flight discrete-wheel animation.
 		if (wheel->angleDelta().isNull()) return false;
-
-		auto *window = qobject_cast<QQuickWindow *>(watched);
-		if (!window) return false;
 
 		const QPoint angle = wheel->angleDelta();
 		const bool vertical = qAbs(angle.y()) >= qAbs(angle.x()) && angle.y() != 0;
@@ -136,14 +108,13 @@ private:
 		const QByteArray extent = vertical ? QByteArrayLiteral("contentHeight") : QByteArrayLiteral("contentWidth");
 		const QByteArray origin = vertical ? QByteArrayLiteral("originY") : QByteArrayLiteral("originX");
 		const QByteArray size = vertical ? QByteArrayLiteral("height") : QByteArrayLiteral("width");
-		const qreal requested = -qreal(rawDelta) / 120.0 * 432.0;
 
-		QQuickItem *item = deepestItemAt(window->contentItem(), wheel->position());
-		QQuickItem *scrollable = nullptr;
-		qreal start = 0;
-		qreal destination = 0;
-		qreal minimum = 0;
-		qreal maximum = 0;
+		// Qt delivers one wheel event to the window and then bubbles it through
+		// the actual item chain. Use that chain instead of childAt(): visual
+		// overlays (for example a MouseArea with no accepted buttons) can sit
+		// above a scroll view without being the item Qt ultimately scrolls.
+		auto *item = qobject_cast<QQuickItem *>(watched);
+		if (!item) return false;
 		for (QQuickItem *candidate = item; candidate; candidate = candidate->parentItem()) {
 			if (!isFlickable(candidate) || candidate->metaObject()->indexOfProperty(axis.constData()) < 0 ||
 				candidate->metaObject()->indexOfProperty(extent.constData()) < 0 ||
@@ -151,64 +122,26 @@ private:
 				continue;
 			}
 			const qreal current = candidate->property(axis.constData()).toReal();
-			minimum = candidate->property(origin.constData()).toReal();
-			maximum = qMax(minimum, minimum +
+			const qreal minimum = candidate->property(origin.constData()).toReal();
+			const qreal maximum = qMax(minimum, minimum +
 				candidate->property(extent.constData()).toReal() -
 				candidate->property(size.constData()).toReal());
+			const qreal step = stepSize(item, candidate, vertical) * 3;
+			const qreal requested = -qreal(rawDelta) / 120.0 * step;
 			const qreal next = qBound(minimum, current + requested, maximum);
-			if (!qFuzzyCompare(next + 1, current + 1)) {
-				scrollable = candidate;
-				start = current;
-				destination = next;
-				break;
-			}
-		}
+			if (qFuzzyCompare(next + 1, current + 1)) continue;
 
-		// Leave controls and exhausted nested scrollables to Qt's normal propagation.
-		if (!scrollable) {
-			if (target_) stop();
-			return false;
-		}
-
-		const int direction = requested > 0 ? 1 : -1;
-		const bool continuing = target_ == scrollable && axis_ == axis && animationTimer_.isActive();
-		if (continuing && direction_ == direction) {
-			destination = qBound(minimum, destination_ + requested, maximum);
-		} else if (continuing) {
-			start = scrollable->property(axis.constData()).toReal();
-			destination = qBound(minimum, start + requested, maximum);
-			velocity_ = 0;
-		} else {
-			stop();
-			destination = qBound(minimum, start + requested, maximum);
-			target_ = scrollable;
-			axis_ = axis;
-			direction_ = direction;
-			velocity_ = 0;
-			destination_ = destination;
-			setWheelScrolling(true);
-			frameClock_.start();
-			animationTimer_.start();
+			// ChatPane uses this during its synchronous contentYChanged signal to
+			// disable follow mode when a wheel scroll moves away from the end.
+			const bool followsWheel = candidate->metaObject()->indexOfProperty("wheelScrolling") >= 0;
+			if (followsWheel) candidate->setProperty("wheelScrolling", true);
+			candidate->setProperty(axis.constData(), next);
+			if (followsWheel) candidate->setProperty("wheelScrolling", false);
 			return true;
 		}
-
-		destination_ = destination;
-		direction_ = direction;
-		return true;
+		// Let Qt handle exhausted nested scrollables and non-scroll controls.
+		return false;
 	}
-
-	void setWheelScrolling(bool scrolling) {
-		if (target_ && target_->metaObject()->indexOfProperty("wheelScrolling") >= 0)
-			target_->setProperty("wheelScrolling", scrolling);
-	}
-
-	QTimer animationTimer_;
-	QElapsedTimer frameClock_;
-	QPointer<QQuickItem> target_;
-	QByteArray axis_;
-	int direction_ = 0;
-	qreal destination_ = 0;
-	qreal velocity_ = 0;
 };
 
 } // namespace
@@ -219,8 +152,8 @@ int main(int argc, char *argv[])
 	QGuiApplication::setApplicationName(QStringLiteral("OMP Desktop"));
 	QGuiApplication::setOrganizationName(QStringLiteral("OMP"));
 	QGuiApplication::setFont(QFont(QStringLiteral("JetBrainsMono Nerd Font"), 10));
-	SmoothWheelFilter smoothWheel(&app);
-	app.installEventFilter(&smoothWheel);
+	DiscreteWheelFilter wheelFilter(&app);
+	app.installEventFilter(&wheelFilter);
 
 	QQmlApplicationEngine engine;
 	engine.loadFromModule(QStringLiteral("OmpDesktop"), QStringLiteral("Main"));
