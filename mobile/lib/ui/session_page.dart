@@ -786,6 +786,13 @@ class _SessionPageState extends State<SessionPage> {
       _message(node.reason ?? '此会话树节点暂不可回退。');
       return;
     }
+    if (node.targetKind == 'user') {
+      final point = _session.rewindPoints
+          .where((item) => item.pointId == node.pointId)
+          .firstOrNull;
+      if (point != null && !await _loadRewindText(point.blockId)) return;
+    }
+    if (!mounted) return;
     final plan = _rewindPlanForTreeNode(node);
     var summarize = false;
     final summaryAvailable = _session.branchSummaryEnabled == true;
@@ -877,6 +884,10 @@ class _SessionPageState extends State<SessionPage> {
   }
 
   Future<void> _confirmRewind(RemoteRewindPoint point) async {
+    if (point.targetKind == 'user' && !await _loadRewindText(point.blockId)) {
+      return;
+    }
+    if (!mounted) return;
     final plan = _rewindPlanForPoint(point);
     var summarize = false;
     final summaryAvailable = _session.branchSummaryEnabled == true;
@@ -980,6 +991,13 @@ class _SessionPageState extends State<SessionPage> {
     return _rewindPlanForPoint(points.single);
   }
 
+  Future<bool> _loadRewindText(String blockId) async {
+    final sessionId = _sessionId;
+    final revision = _session.branchRevision;
+    await _session.ensureBlockText(blockId, editableText: true);
+    return _sessionId == sessionId && _session.branchRevision == revision;
+  }
+
   _RewindComposerPlan _rewindPlanForPoint(RemoteRewindPoint point) {
     if (point.targetKind != 'user') {
       return const _RewindComposerPlan.preserve();
@@ -1010,6 +1028,9 @@ class _SessionPageState extends State<SessionPage> {
       if (widget.instance.ownerId != currentIdentityId) {
         return const _RewindComposerPlan.preserve('这条消息来自电脑所有者；保留当前草稿。');
       }
+    }
+    if (block.editableTextBytes != null) {
+      return const _RewindComposerPlan.preserve('未能载入完整原文；继续回退会保留当前草稿。');
     }
     if (block.editableText == null) {
       return const _RewindComposerPlan.preserve('这条消息含有手机输入框无法恢复的内容；保留当前草稿。');
@@ -1524,6 +1545,8 @@ class _SessionPageState extends State<SessionPage> {
       onAttachment: _openAttachment,
       loadAttachment: _loadAttachment,
       onAttachmentDecodeError: _evictAttachment,
+      loadingText: _session.isBlockTextLoading(blocks[index].blockId),
+      onRetryText: () => _session.retryBlockText(blocks[index].blockId),
       fold: folds[index],
     );
     return Stack(
@@ -1744,6 +1767,8 @@ class _ChatMessage extends StatelessWidget {
     required this.onAttachment,
     required this.loadAttachment,
     required this.onAttachmentDecodeError,
+    required this.loadingText,
+    required this.onRetryText,
     required this.fold,
   });
 
@@ -1755,6 +1780,8 @@ class _ChatMessage extends StatelessWidget {
   final Future<void> Function(String id, [ImageDownload? loaded]) onAttachment;
   final Future<ImageDownload> Function(String id) loadAttachment;
   final ValueChanged<String> onAttachmentDecodeError;
+  final bool loadingText;
+  final VoidCallback onRetryText;
   final ToolFold? fold;
 
   String? _userDisplayName(RemoteBlock? message) {
@@ -1832,6 +1859,17 @@ class _ChatMessage extends StatelessWidget {
               text: block.text,
               subdued: system,
               onRewind: () => onRewind(block),
+            ),
+        if (block.textBytes != null)
+          if (loadingText)
+            const Text(
+              '正在载入完整正文…',
+              style: TextStyle(color: Mocha.muted, fontSize: 12),
+            )
+          else
+            TextButton(
+              onPressed: onRetryText,
+              child: const Text('完整正文加载失败 · 重试'),
             ),
         ...attachments,
         if (block.state != null && block.state != 'done')

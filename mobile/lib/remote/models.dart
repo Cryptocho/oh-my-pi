@@ -402,6 +402,11 @@ class RemoteBlock {
     this.sender,
     this.senderIdentityId,
     this.editableText,
+    this.editableTextPrefix,
+    this.textBytes,
+    this.editableTextBytes,
+    this.textLengthBytes,
+    this.editableTextLengthBytes,
     this.attachmentsTruncated = false,
     this.attachments,
   });
@@ -416,26 +421,92 @@ class RemoteBlock {
   final String? sender;
   final String? senderIdentityId;
   final String? editableText;
+  final String? editableTextPrefix;
+  final int? textBytes;
+  final int? editableTextBytes;
+  final int? textLengthBytes;
+  final int? editableTextLengthBytes;
   final bool attachmentsTruncated;
   final List<RemoteAttachment>? attachments;
 
-  factory RemoteBlock.fromJson(JsonMap json) => RemoteBlock(
-    blockId: _string(json, 'blockId'),
-    kind: _string(json, 'kind'),
-    text: _string(json, 'text'),
-    title: json['title'] as String?,
-    intent: json['intent'] as String?,
-    summary: json['summary'] as String?,
-    state: json['state'] as String?,
-    sender: json['sender'] as String?,
-    senderIdentityId: json['senderIdentityId'] as String?,
-    editableText: json['editableText'] as String?,
-    attachmentsTruncated: json['attachmentsTruncated'] == true,
-    attachments: json['attachments'] is List
-        ? _maps(json['attachments'])
-              .map(RemoteAttachment.fromJson)
-              .toList(growable: false)
-        : null,
+  factory RemoteBlock.fromJson(JsonMap json) {
+    final editableTextBytes = json['editableTextBytes'] is num
+        ? (json['editableTextBytes']! as num).toInt()
+        : null;
+    final text = _string(json, 'text');
+    final editableTextValue = json['editableText'] as String?;
+    return RemoteBlock(
+      blockId: _string(json, 'blockId'),
+      kind: _string(json, 'kind'),
+      text: text,
+      title: json['title'] as String?,
+      intent: json['intent'] as String?,
+      summary: json['summary'] as String?,
+      state: json['state'] as String?,
+      sender: json['sender'] as String?,
+      senderIdentityId: json['senderIdentityId'] as String?,
+      editableText: editableTextBytes == null ? editableTextValue : null,
+      editableTextPrefix: editableTextBytes == null ? null : editableTextValue,
+      textBytes: json['textBytes'] is num
+          ? (json['textBytes']! as num).toInt()
+          : null,
+      editableTextBytes: editableTextBytes,
+      textLengthBytes: utf8.encode(text).length,
+      editableTextLengthBytes: editableTextValue == null
+          ? null
+          : utf8.encode(editableTextValue).length,
+      attachmentsTruncated: json['attachmentsTruncated'] == true,
+      attachments: json['attachments'] is List
+          ? _maps(json['attachments'])
+                .map(RemoteAttachment.fromJson)
+                .toList(growable: false)
+          : null,
+    );
+  }
+
+  RemoteBlock withText(String value, {int? totalBytes, int? valueBytes}) =>
+      RemoteBlock(
+        blockId: blockId,
+        kind: kind,
+        text: value,
+        title: title,
+        intent: intent,
+        summary: summary,
+        state: state,
+        sender: sender,
+        senderIdentityId: senderIdentityId,
+        editableText: editableText,
+        editableTextPrefix: editableTextPrefix,
+        textBytes: totalBytes,
+        editableTextBytes: editableTextBytes,
+        textLengthBytes: valueBytes ?? utf8.encode(value).length,
+        editableTextLengthBytes: editableTextLengthBytes,
+        attachmentsTruncated: attachmentsTruncated,
+        attachments: attachments,
+      );
+
+  RemoteBlock withEditableText(
+    String value, {
+    int? totalBytes,
+    int? valueBytes,
+  }) => RemoteBlock(
+    blockId: blockId,
+    kind: kind,
+    text: text,
+    title: title,
+    intent: intent,
+    summary: summary,
+    state: state,
+    sender: sender,
+    senderIdentityId: senderIdentityId,
+    editableText: totalBytes == null ? value : null,
+    editableTextPrefix: totalBytes == null ? null : value,
+    textBytes: textBytes,
+    editableTextBytes: totalBytes,
+    textLengthBytes: textLengthBytes,
+    editableTextLengthBytes: valueBytes ?? utf8.encode(value).length,
+    attachmentsTruncated: attachmentsTruncated,
+    attachments: attachments,
   );
 }
 

@@ -157,6 +157,116 @@ describe("remote desktop controller", () => {
 		controller.dispose();
 	});
 
+	test("sends complete chat text through bounded UTF-8 block-text chunks", async () => {
+		const boundaryText = "中".repeat(2_731);
+		const oversizedText = "界".repeat(1_400_000);
+		const toolText = "tool-output ".repeat(900);
+		const blockTexts = new Map([
+			["user-boundary\u0000text", boundaryText],
+			["user-boundary\u0000editableText", boundaryText],
+			["assistant-oversized\u0000text", oversizedText],
+		]);
+		const frames: RemoteDesktopFrame[] = [];
+		const host: RemoteDesktopHost = {
+			getSessionId: () => "session-1",
+			getStatus: () => status("session-1"),
+			getSnapshot: () => ({
+				blocks: [
+					{
+						blockId: "user-boundary",
+						kind: "user",
+						text: boundaryText,
+						editableText: boundaryText,
+					},
+					{ blockId: "assistant-oversized", kind: "assistant", text: oversizedText },
+					{ blockId: "tool-output", kind: "tool", text: toolText },
+				],
+				agents: [],
+				todos: [],
+			}),
+			getBlockText: (blockId, field) => blockTexts.get(`${blockId}\u0000${field}`),
+			subscribe: () => () => {},
+			applyAction: async () => {},
+			createSession: async () => undefined,
+		};
+		const controller = new RemoteDesktopController({
+			host,
+			identityId: owner.identityId,
+			deviceId: "owner-desktop",
+			instanceId: "instance-block-text",
+			send: frame => frames.push(frame),
+		});
+		controller.start();
+		acknowledgeRegistration(controller, frames);
+		request(controller, owner, { type: "subscribe", id: "block-text-sub", sessionId: "session-1" });
+
+		const snapshot = response(frames, owner.connectionId, "snapshot");
+		expect(snapshot?.type).toBe("snapshot");
+		if (snapshot?.type !== "snapshot") throw new Error("Expected snapshot");
+		const userBlock = snapshot.blocks.find(block => block.blockId === "user-boundary");
+		const oversizedBlock = snapshot.blocks.find(block => block.blockId === "assistant-oversized");
+		const toolBlock = snapshot.blocks.find(block => block.blockId === "tool-output");
+		expect(userBlock?.textBytes).toBe(Buffer.byteLength(boundaryText));
+		expect(userBlock?.text).toBe("中".repeat(2_730));
+		expect(userBlock?.text).not.toContain("[output truncated]");
+		expect(userBlock?.editableTextBytes).toBe(Buffer.byteLength(boundaryText));
+		expect(userBlock?.editableText).toBeUndefined();
+		expect(oversizedBlock?.textBytes).toBe(Buffer.byteLength(oversizedText));
+		expect(oversizedBlock?.text).toBe("界".repeat(2_730));
+		expect(toolBlock?.textBytes).toBeUndefined();
+		expect(toolBlock?.text).toContain("[output truncated]");
+		expect(Buffer.byteLength(JSON.stringify(snapshot), "utf8")).toBeLessThan(4 * 1024 * 1024);
+
+		const fetchFullText = async (
+			blockId: string,
+			field: "text" | "editableText",
+			fullText: string,
+			initialText: string,
+		): Promise<string> => {
+			let text = initialText;
+			let offset = Buffer.byteLength(text, "utf8");
+			const totalBytes = Buffer.byteLength(fullText, "utf8");
+			let requestId = 0;
+			while (offset < totalBytes) {
+				const id = `${blockId}-${field}-${requestId++}`;
+				request(controller, owner, {
+					type: "block_text",
+					id,
+					sessionId: "session-1",
+					blockId,
+					field,
+					offset,
+					limit: 64 * 1024,
+				});
+				await flush();
+				const reply = frames.findLast(
+					frame =>
+						frame.type === "deliver" &&
+						frame.to === owner.connectionId &&
+						frame.payload.type === "block_text" &&
+						frame.payload.id === id,
+				);
+				if (reply?.type !== "deliver" || reply.payload.type !== "block_text") {
+					throw new Error("Expected block-text response");
+				}
+				expect(reply.payload.offset).toBe(offset);
+				expect(reply.payload.totalBytes).toBe(totalBytes);
+				expect(Buffer.byteLength(JSON.stringify(reply), "utf8")).toBeLessThan(4 * 1024 * 1024);
+				text += reply.payload.text;
+				offset += Buffer.byteLength(reply.payload.text, "utf8");
+				expect(offset).toBeLessThanOrEqual(totalBytes);
+			}
+			return text;
+		};
+
+		expect(await fetchFullText("user-boundary", "text", boundaryText, userBlock!.text)).toBe(boundaryText);
+		expect(await fetchFullText("user-boundary", "editableText", boundaryText, "")).toBe(boundaryText);
+		expect(await fetchFullText("assistant-oversized", "text", oversizedText, oversizedBlock!.text)).toBe(
+			oversizedText,
+		);
+		controller.dispose();
+	});
+
 	test("removes an evicted running tool block from phone deltas", async () => {
 		const oldTask = {
 			blockId: "old-task",
@@ -1895,11 +2005,12 @@ describe("remote live session projection", () => {
 		expect(host.getSnapshot().blocks[0]?.blockId).toBe("assistant-entry");
 	});
 
-	test("keeps mixed live block IDs through persistence and reconnect while preserving entry-specific rewinds", () => {
+	test("keeps mixed live block IDs through persistence and reconnect while preserving entry-specific rewinds", async () => {
 		const call = { type: "toolCall", id: "read-live-1", name: "read", arguments: { path: "sample.ts" } };
+		const longText = `${"中".repeat(3_000)}\n\n历史正文结束`;
 		const liveAssistant = {
 			role: "assistant",
-			content: [{ type: "text", text: "Before." }, call, { type: "text", text: "After." }],
+			content: [{ type: "text", text: "Before." }, call, { type: "text", text: longText }],
 			timestamp: 1,
 			stopReason: "toolUse",
 		} as unknown as AgentMessage;
@@ -1992,6 +2103,9 @@ describe("remote live session projection", () => {
 		const reconnected = createRemoteDesktopHost(session, ui).getSnapshot();
 		expect(reconnected.blocks.map(block => block.blockId)).toEqual(liveIds);
 		expect(reconnected.rewindPoints?.map(point => point.blockId)).toEqual(rewindPoints.map(point => point.blockId));
+		const page = await host.getHistory?.("session-1:0:3", 1, owner);
+		expect(page?.blocks.map(block => block.blockId)).toEqual(["m:0:text:2"]);
+		expect(host.getBlockText?.("m:0:text:2", "text")).toBe(longText);
 		unsubscribe();
 	});
 
@@ -2041,20 +2155,27 @@ describe("remote live session projection", () => {
 		const readBlock = () => host.getSnapshot().blocks.at(-1);
 		const emit = (event: AgentSessionEvent): void => sessionListener?.(event);
 
+		const firstText = { type: "text", text: "first delta" };
 		const firstDelta = {
 			role: "assistant",
-			content: [{ type: "text", text: "first delta" }],
+			content: [firstText],
 			timestamp: 1,
 			stopReason: "stop",
 		} as unknown as AgentMessage;
 		emit({ type: "message_update", message: firstDelta, assistantMessageEvent: {} as never });
 		expect(readBlock()?.text).toContain("first delta");
+		expect(host.getBlockText?.("m:0", "text")).toContain("first delta");
+		firstText.text = "fixed delta";
+		emit({ type: "message_update", message: firstDelta, assistantMessageEvent: {} as never });
+		expect(readBlock()?.text).toBe("fixed delta");
+		expect(host.getBlockText?.("m:0", "text")).toBe("fixed delta");
 		const secondDelta = {
 			...firstDelta,
 			content: [{ type: "text", text: "first delta, second delta" }],
 		} as AgentMessage;
 		emit({ type: "message_update", message: secondDelta, assistantMessageEvent: {} as never });
 		expect(readBlock()?.text).toContain("first delta, second delta");
+		expect(host.getBlockText?.("m:0", "text")).toContain("first delta, second delta");
 
 		messages = [secondDelta];
 		(session as unknown as { messages: AgentMessage[] }).messages = messages;
@@ -2076,6 +2197,7 @@ describe("remote live session projection", () => {
 		});
 		expect(readBlock()).toMatchObject({ title: "browser", state: "running" });
 		expect(readBlock()?.text).toContain("browser is waiting on a page");
+		expect(host.getBlockText?.(readBlock()!.blockId, "text")).toBeUndefined();
 		emit({
 			type: "tool_execution_end",
 			toolCallId: "browser-1",
@@ -2945,6 +3067,25 @@ describe("remote visible transcript projection", () => {
 		expect(text).not.toContain("private reasoning");
 		expect(text).not.toContain("hidden custom");
 		expect(text).not.toContain("Hidden developer prompt.");
+		const messageIds = new Map<AgentMessage, string>();
+		messages.forEach((message, index) => messageIds.set(message, `entry-${index}`));
+		const privateLookup = projectRemoteMessages({
+			sessionId: "s1",
+			messages,
+			messageIds,
+			obfuscator,
+			targetBlockId: "entry-3",
+		});
+		expect(privateLookup.blocks).toEqual([]);
+		const visibleLookup = projectRemoteMessages({
+			sessionId: "s1",
+			messages,
+			messageIds,
+			obfuscator,
+			targetBlockId: "entry-0",
+		});
+		expect(visibleLookup.blocks[0]?.blockId).toBe("entry-0");
+		expect(visibleLookup.blocks[0]?.text).not.toContain(secret);
 	});
 
 	test("keeps screenshot attachments from a tool result on its merged tool block", () => {

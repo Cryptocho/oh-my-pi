@@ -64,6 +64,10 @@ export interface RemoteBlock {
 	senderIdentityId?: string;
 	/** Exact user-authored text suitable for restoring into a composer. */
 	editableText?: string;
+	/** Full UTF-8 byte length when `text` is sent as a bounded prefix. */
+	textBytes?: number;
+	/** Full UTF-8 byte length when `editableText` is sent as a bounded prefix. */
+	editableTextBytes?: number;
 	/** True when the attachment list exceeds the bounded wire projection. */
 	attachmentsTruncated?: boolean;
 }
@@ -277,6 +281,16 @@ export type RemoteRequest =
 	| { type: "subscribe"; id: string; sessionId: string; afterSeq?: number; recoverActionIds?: string[] }
 	| { type: "unsubscribe"; sessionId?: string }
 	| { type: "history"; id: string; sessionId: string; before?: string; limit?: number }
+	| {
+			type: "block_text";
+			id: string;
+			sessionId: string;
+			blockId: string;
+			field: "text" | "editableText";
+			offset: number;
+			limit: number;
+			branchRevision?: number;
+	  }
 	| { type: "attachment"; id: string; sessionId: string; attachmentId: string; offset: number }
 	| { type: "image_begin"; id: string; sessionId: string; mime: string; size: number; name?: string }
 	| { type: "image_chunk"; id: string; sessionId: string; transferId: string; offset: number; data: string }
@@ -335,6 +349,16 @@ export type RemoteSessionResponse =
 			rewindPoints?: RemoteRewindPoint[];
 			before?: string;
 			branchRevision?: number;
+	  }
+	| {
+			type: "block_text";
+			id: string;
+			sessionId: string;
+			blockId: string;
+			field: "text" | "editableText";
+			offset: number;
+			totalBytes: number;
+			text: string;
 	  }
 	| {
 			type: "attachment_chunk";
@@ -400,6 +424,7 @@ export interface RemoteControlRequestNotice {
 export interface RemoteDesktopHost {
 	getSessionId(): string | undefined;
 	getStatus(): RemoteInstanceStatus;
+	getBranchRevision?(): number | undefined;
 	getSnapshot(): RemoteSessionProjection;
 	getPrivateSnapshot?(actor: RemoteActor): Partial<Pick<RemoteSessionProjection, "btwTopics" | "operations">>;
 	getHistory?(
@@ -413,6 +438,7 @@ export interface RemoteDesktopHost {
 		branchRevision?: number;
 		stale?: boolean;
 	}>;
+	getBlockText?(blockId: string, field: "text" | "editableText"): string | undefined;
 	getAttachment?(
 		attachmentId: string,
 		offset: number,

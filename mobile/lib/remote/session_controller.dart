@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
@@ -9,6 +10,8 @@ import 'models.dart';
 import 'remote_client.dart';
 
 class SessionController extends ChangeNotifier {
+  static const _maxConcurrentBlockTextLoads = 4;
+
   SessionController({
     required this.app,
     required this.instance,
@@ -41,6 +44,9 @@ class SessionController extends ChangeNotifier {
   final Map<String, List<String>> _actionTransfers = {};
   final Map<String, String> _actionTargets = {};
   final Map<String, Completer<JsonMap>> _actionAcks = {};
+  final Map<(String, int?, String, String), Future<void>> _blockTextLoads = {};
+  final List<Completer<void>> _blockTextWaiters = [];
+  int _activeBlockTextLoads = 0;
   final Set<String> _recoveryNeeded = {};
   final Set<String> _recoveryQueryIds = {};
   final Set<String> _recoveringActionIds = {};
@@ -161,6 +167,7 @@ class SessionController extends ChangeNotifier {
     efforts = const [];
     controlRequests = const [];
     _blocks.clear();
+    _blockTextLoads.clear();
     _transientExpiryTimer?.cancel();
     _transientExpiryTimer = null;
     _actionTargets.clear();
@@ -438,6 +445,7 @@ class SessionController extends ChangeNotifier {
     efforts = const [];
     controlRequests = const [];
     _blocks.clear();
+    _blockTextLoads.clear();
     _transientExpiryTimer?.cancel();
     _transientExpiryTimer = null;
     _actionTargets.clear();
@@ -570,6 +578,9 @@ class SessionController extends ChangeNotifier {
     _blocks
       ..clear()
       ..addAll(next.blocks);
+    for (final block in _blocks) {
+      _hydrateBlockText(block);
+    }
     _scheduleTransientExpiry();
     before = next.before;
     hasOlder = next.before != null;
@@ -614,8 +625,11 @@ class SessionController extends ChangeNotifier {
         );
         if (index == -1) {
           _blocks.add(block);
+          _hydrateBlockText(block);
         } else {
-          _blocks[index] = block;
+          final merged = _mergeIncomingBlockText(_blocks[index], block);
+          _blocks[index] = merged;
+          _hydrateBlockText(merged);
         }
       }
     }
@@ -740,6 +754,59 @@ class SessionController extends ChangeNotifier {
     stale = false;
   }
 
+  RemoteBlock _mergeIncomingBlockText(
+    RemoteBlock previous,
+    RemoteBlock incoming,
+  ) {
+    final textTotalBytes = incoming.textBytes;
+    if (textTotalBytes != null) {
+      final previousBytes =
+          previous.textLengthBytes ?? utf8.encode(previous.text).length;
+      if (previousBytes <= textTotalBytes &&
+          (previous.text.startsWith(incoming.text) ||
+              incoming.text.startsWith(previous.text))) {
+        final keepPrevious = previous.text.length >= incoming.text.length;
+        final text = keepPrevious ? previous.text : incoming.text;
+        final textBytes = keepPrevious
+            ? previousBytes
+            : incoming.textLengthBytes ?? utf8.encode(text).length;
+        incoming = incoming.withText(
+          text,
+          totalBytes: textBytes >= textTotalBytes ? null : textTotalBytes,
+          valueBytes: textBytes,
+        );
+      }
+    }
+
+    final editableTextTotalBytes = incoming.editableTextBytes;
+    if (editableTextTotalBytes != null) {
+      final previousText = previous.editableText ?? previous.editableTextPrefix;
+      if (previousText != null) {
+        final previousBytes =
+            previous.editableTextLengthBytes ??
+            utf8.encode(previousText).length;
+        final incomingText = incoming.editableTextPrefix ?? '';
+        if (previousBytes <= editableTextTotalBytes &&
+            (previousText.startsWith(incomingText) ||
+                incomingText.startsWith(previousText))) {
+          final keepPrevious = previousText.length >= incomingText.length;
+          final text = keepPrevious ? previousText : incomingText;
+          final textBytes = keepPrevious
+              ? previousBytes
+              : incoming.editableTextLengthBytes ?? utf8.encode(text).length;
+          incoming = incoming.withEditableText(
+            text,
+            totalBytes: textBytes >= editableTextTotalBytes
+                ? null
+                : editableTextTotalBytes,
+            valueBytes: textBytes,
+          );
+        }
+      }
+    }
+    return incoming;
+  }
+
   Future<void> _resync() async {
     if (resyncing || _disposed) return;
     resyncing = true;
@@ -802,10 +869,8 @@ class SessionController extends ChangeNotifier {
         .map((item) => RemoteBlock.fromJson(asJsonMap(item)))
         .toList();
     final existing = _blocks.map((block) => block.blockId).toSet();
-    _blocks.insertAll(
-      0,
-      older.where((block) => !existing.contains(block.blockId)),
-    );
+    final added = older.where((block) => !existing.contains(block.blockId));
+    _blocks.insertAll(0, added);
     if (payload['rewindPoints'] is List) {
       final olderPoints = (payload['rewindPoints'] as List)
           .whereType<Map>()
@@ -822,6 +887,244 @@ class SessionController extends ChangeNotifier {
     before = payload['before'] as String?;
     hasOlder = before != null;
     loadingOlder = false;
+    for (final block in added) {
+      _hydrateBlockText(block);
+    }
+  }
+
+  void _hydrateBlockText(RemoteBlock block) {
+    if (block.textBytes != null) {
+      unawaited(ensureBlockText(block.blockId));
+    }
+    if (block.editableTextBytes != null) {
+      unawaited(ensureBlockText(block.blockId, editableText: true));
+    }
+  }
+
+  bool isBlockTextLoading(String blockId) =>
+      _blockTextLoads.containsKey((sessionId, branchRevision, blockId, 'text'));
+
+  void retryBlockText(String blockId) {
+    unawaited(ensureBlockText(blockId));
+    notifyListeners();
+  }
+
+  Future<void> ensureBlockText(String blockId, {bool editableText = false}) {
+    final field = editableText ? 'editableText' : 'text';
+    final targetSession = sessionId;
+    final targetBranchRevision = branchRevision;
+    final key = (targetSession, targetBranchRevision, blockId, field);
+    final active = _blockTextLoads[key];
+    if (active != null) return active;
+    late final Future<void> load;
+    load =
+        _loadBlockTextWithSlot(
+          blockId,
+          field,
+          targetSession,
+          targetBranchRevision,
+        ).whenComplete(() {
+          if (identical(_blockTextLoads[key], load)) {
+            _blockTextLoads.remove(key);
+            if (!_disposed &&
+                sessionId == targetSession &&
+                branchRevision == targetBranchRevision) {
+              notifyListeners();
+            }
+          }
+        });
+    _blockTextLoads[key] = load;
+    return load;
+  }
+
+  Future<void> _loadBlockTextWithSlot(
+    String blockId,
+    String field,
+    String targetSession,
+    int? targetBranchRevision,
+  ) async {
+    if (!await _acquireBlockTextSlot(targetSession, targetBranchRevision)) {
+      return;
+    }
+    try {
+      await _loadBlockText(blockId, field, targetSession, targetBranchRevision);
+    } finally {
+      _releaseBlockTextSlot();
+    }
+  }
+
+  Future<bool> _acquireBlockTextSlot(
+    String targetSession,
+    int? targetBranchRevision,
+  ) async {
+    if (_disposed ||
+        sessionId != targetSession ||
+        branchRevision != targetBranchRevision) {
+      return false;
+    }
+    if (_activeBlockTextLoads < _maxConcurrentBlockTextLoads) {
+      _activeBlockTextLoads++;
+      return true;
+    }
+    final waiter = Completer<void>();
+    _blockTextWaiters.add(waiter);
+    await waiter.future;
+    if (_disposed ||
+        sessionId != targetSession ||
+        branchRevision != targetBranchRevision) {
+      _releaseBlockTextSlot();
+      return false;
+    }
+    return true;
+  }
+
+  void _releaseBlockTextSlot() {
+    while (_blockTextWaiters.isNotEmpty) {
+      final waiter = _blockTextWaiters.removeAt(0);
+      if (waiter.isCompleted) continue;
+      waiter.complete();
+      return;
+    }
+    if (_activeBlockTextLoads > 0) _activeBlockTextLoads--;
+  }
+
+  Future<void> _loadBlockText(
+    String blockId,
+    String field,
+    String targetSession,
+    int? targetBranchRevision,
+  ) async {
+    while (!_disposed &&
+        sessionId == targetSession &&
+        branchRevision == targetBranchRevision) {
+      final index = _blocks.indexWhere((block) => block.blockId == blockId);
+      if (index < 0) return;
+      var block = _blocks[index];
+      final totalBytes = field == 'text'
+          ? block.textBytes
+          : block.editableTextBytes;
+      if (totalBytes == null) return;
+      final currentText = field == 'text'
+          ? block.text
+          : block.editableTextPrefix ?? '';
+      final offset = field == 'text'
+          ? block.textLengthBytes ?? utf8.encode(currentText).length
+          : block.editableTextLengthBytes ?? utf8.encode(currentText).length;
+      if (offset >= totalBytes) {
+        _replaceBlockText(
+          index,
+          block,
+          field,
+          currentText,
+          totalBytes: null,
+          textLengthBytes: offset,
+        );
+        return;
+      }
+      final client = app.client;
+      if (client == null || !client.isOpen) return;
+      JsonMap response;
+      try {
+        response = await client.requestRoute(
+          instance.instanceId,
+          'block_text',
+          targetSession,
+          fields: {
+            'blockId': blockId,
+            'field': field,
+            'offset': offset,
+            'limit': 64 * 1024,
+            'branchRevision': ?targetBranchRevision,
+          },
+        );
+      } catch (_) {
+        return;
+      }
+      if (_disposed ||
+          sessionId != targetSession ||
+          branchRevision != targetBranchRevision ||
+          response['type'] != 'block_text' ||
+          response['sessionId'] != targetSession ||
+          response['blockId'] != blockId ||
+          response['field'] != field ||
+          response['text'] is! String ||
+          response['offset'] is! int ||
+          response['totalBytes'] is! int) {
+        return;
+      }
+      final responseOffset = response['offset']! as int;
+      final responseTotalBytes = response['totalBytes']! as int;
+      final responseText = response['text']! as String;
+      if (responseTotalBytes < 0 ||
+          responseOffset < 0 ||
+          responseOffset > responseTotalBytes) {
+        return;
+      }
+      final latestIndex = _blocks.indexWhere(
+        (candidate) => candidate.blockId == blockId,
+      );
+      if (latestIndex < 0) return;
+      block = _blocks[latestIndex];
+      final latestText = field == 'text'
+          ? block.text
+          : block.editableTextPrefix ?? '';
+      final latestOffset = field == 'text'
+          ? block.textLengthBytes ?? utf8.encode(latestText).length
+          : block.editableTextLengthBytes ?? utf8.encode(latestText).length;
+      if (latestOffset != offset || latestText != currentText) continue;
+      final latestTotalBytes = field == 'text'
+          ? block.textBytes
+          : block.editableTextBytes;
+      if (latestTotalBytes == null ||
+          (responseOffset != offset && responseOffset != 0)) {
+        return;
+      }
+      final combined = responseOffset == 0
+          ? responseText
+          : '$latestText$responseText';
+      final responseTextBytes = utf8.encode(responseText).length;
+      final combinedBytes = responseOffset == 0
+          ? responseTextBytes
+          : responseOffset + responseTextBytes;
+      if (combinedBytes > responseTotalBytes) return;
+      // A delta may advertise more bytes while the previous chunk is in flight.
+      final expectedBytes = responseTotalBytes < latestTotalBytes
+          ? latestTotalBytes
+          : responseTotalBytes;
+      if (responseText.isEmpty && combinedBytes < expectedBytes) return;
+      final complete = combinedBytes == expectedBytes;
+      _replaceBlockText(
+        latestIndex,
+        block,
+        field,
+        combined,
+        totalBytes: complete ? null : expectedBytes,
+        textLengthBytes: combinedBytes,
+      );
+      if (complete) return;
+    }
+  }
+
+  void _replaceBlockText(
+    int index,
+    RemoteBlock block,
+    String field,
+    String text, {
+    required int? totalBytes,
+    required int textLengthBytes,
+  }) {
+    _blocks[index] = field == 'text'
+        ? block.withText(
+            text,
+            totalBytes: totalBytes,
+            valueBytes: textLengthBytes,
+          )
+        : block.withEditableText(
+            text,
+            totalBytes: totalBytes,
+            valueBytes: textLengthBytes,
+          );
+    notifyListeners();
   }
 
   Future<String> sendAction(
@@ -1300,6 +1603,7 @@ class SessionController extends ChangeNotifier {
     _failActionAcks('会话页面已关闭；操作结果未知。');
     _transientExpiryTimer?.cancel();
     _actionTransfers.clear();
+    _blockTextLoads.clear();
     app.removeListener(_onAppStateChanged);
     unawaited(_subscription?.cancel());
     unawaited(_connectionSubscription?.cancel());

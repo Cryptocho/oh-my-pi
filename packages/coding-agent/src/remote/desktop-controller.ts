@@ -81,6 +81,8 @@ const MAX_IMAGE_UPLOADS = 32;
 const IMAGE_CHUNK_BYTES = 128 * 1024;
 const IMAGE_UPLOAD_IDLE_MS = 5 * 60_000;
 const REMOTE_ASK_INPUT_TYPES = new Set(["text", "search", "tel", "email", "url", "number", "range"]);
+const REMOTE_BLOCK_TEXT_PREFIX_BYTES = 8 * 1024;
+const REMOTE_BLOCK_TEXT_CHUNK_BYTES = 64 * 1024;
 
 /** Process-lifetime idempotency state, preserved if the relay is disabled then re-enabled. */
 export class RemoteDesktopActionLedger {
@@ -350,6 +352,27 @@ function parseRequest(value: unknown): RemoteRequest | undefined {
 							: undefined,
 					}
 				: undefined;
+		case "block_text":
+			return nonEmptyString(value.sessionId) &&
+				nonEmptyString(value.blockId, 512) &&
+				(value.field === "text" || value.field === "editableText") &&
+				Number.isSafeInteger(value.offset) &&
+				(value.offset as number) >= 0 &&
+				Number.isSafeInteger(value.limit) &&
+				(value.limit as number) > 0
+				? {
+						type: "block_text",
+						id: value.id,
+						sessionId: value.sessionId,
+						blockId: value.blockId,
+						field: value.field,
+						offset: value.offset as number,
+						limit: Math.min(REMOTE_BLOCK_TEXT_CHUNK_BYTES, value.limit as number),
+						...(Number.isSafeInteger(value.branchRevision) && (value.branchRevision as number) >= 0
+							? { branchRevision: value.branchRevision as number }
+							: {}),
+					}
+				: undefined;
 		case "attachment":
 			return nonEmptyString(value.sessionId) &&
 				nonEmptyString(value.attachmentId, 512) &&
@@ -435,6 +458,11 @@ function sameJson(left: unknown, right: unknown): boolean {
 
 function truncateUtf8(value: string, maxBytes: number): string {
 	if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
+	return `${prefixUtf8(value, maxBytes)}\n[output truncated]`;
+}
+
+function prefixUtf8(value: string, maxBytes: number): string {
+	if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
 	let result = "";
 	let used = 0;
 	for (const point of value) {
@@ -443,7 +471,26 @@ function truncateUtf8(value: string, maxBytes: number): string {
 		result += point;
 		used += size;
 	}
-	return `${result}\n[output truncated]`;
+	return result;
+}
+
+function utf8ChunkAt(value: string, offset: number, maxBytes: number): string | undefined {
+	let cursor = 0;
+	let result = "";
+	let used = 0;
+	for (const point of value) {
+		const size = Buffer.byteLength(point, "utf8");
+		if (cursor < offset) {
+			if (cursor + size > offset) return undefined;
+			cursor += size;
+			continue;
+		}
+		if (used + size > maxBytes) break;
+		result += point;
+		used += size;
+		cursor += size;
+	}
+	return offset <= cursor ? result : undefined;
 }
 
 function boundedPrivateProjection(
@@ -484,18 +531,32 @@ function boundedPrivateProjection(
 }
 
 function boundedProjection(projection: RemoteSessionProjection): RemoteSessionProjection {
-	const blocks = projection.blocks.slice(-100).map(block => ({
-		...block,
-		text: truncateUtf8(block.text, 8 * 1024),
-		editableText:
-			block.editableText !== undefined && Buffer.byteLength(block.editableText, "utf8") <= 8 * 1024
-				? block.editableText
-				: undefined,
-		title: block.title?.slice(0, 512),
-		sender: block.sender?.slice(0, 256),
-		attachments: block.attachments?.slice(0, 32),
-		attachmentsTruncated: block.attachments !== undefined && block.attachments.length > 32 ? true : undefined,
-	}));
+	const blocks = projection.blocks.slice(-100).map(block => {
+		const textBytes = Buffer.byteLength(block.text, "utf8");
+		const editableTextBytes =
+			block.editableText === undefined ? undefined : Buffer.byteLength(block.editableText, "utf8");
+		const normalChatText = block.kind === "user" || block.kind === "assistant";
+		const largeEditableText = block.kind === "user" && (editableTextBytes ?? 0) > REMOTE_BLOCK_TEXT_PREFIX_BYTES;
+		return {
+			...block,
+			text:
+				normalChatText && textBytes > REMOTE_BLOCK_TEXT_PREFIX_BYTES
+					? prefixUtf8(block.text, REMOTE_BLOCK_TEXT_PREFIX_BYTES)
+					: normalChatText
+						? block.text
+						: truncateUtf8(block.text, REMOTE_BLOCK_TEXT_PREFIX_BYTES),
+			textBytes: normalChatText && textBytes > REMOTE_BLOCK_TEXT_PREFIX_BYTES ? textBytes : undefined,
+			editableText:
+				editableTextBytes !== undefined && editableTextBytes <= REMOTE_BLOCK_TEXT_PREFIX_BYTES
+					? block.editableText
+					: undefined,
+			editableTextBytes: largeEditableText ? editableTextBytes : undefined,
+			title: block.title?.slice(0, 512),
+			sender: block.sender?.slice(0, 256),
+			attachments: block.attachments?.slice(0, 32),
+			attachmentsTruncated: block.attachments !== undefined && block.attachments.length > 32 ? true : undefined,
+		};
+	});
 	const sourceAsk = projection.ask;
 	const askTooLarge =
 		sourceAsk !== undefined &&
@@ -976,6 +1037,43 @@ export class RemoteDesktopController {
 				rewindPoints: pageProjection.rewindPoints,
 				before: page.before,
 				branchRevision: page.branchRevision,
+			});
+			return;
+		}
+
+		if (request.type === "block_text") {
+			const currentBranchRevision = this.#host.getBranchRevision?.();
+			if (
+				!this.#isCurrentSession(request.sessionId) ||
+				!this.#host.getBlockText ||
+				(request.branchRevision !== undefined &&
+					currentBranchRevision !== undefined &&
+					request.branchRevision !== currentBranchRevision)
+			) {
+				this.#respondError(actor, request.id, "text_unavailable", "Message text is unavailable.");
+				return;
+			}
+			const value = this.#host.getBlockText(request.blockId, request.field);
+			if (value === undefined) {
+				this.#respondError(actor, request.id, "text_unavailable", "Message text is unavailable.");
+				return;
+			}
+			const totalBytes = Buffer.byteLength(value, "utf8");
+			const offset = request.offset <= totalBytes ? request.offset : 0;
+			const text = utf8ChunkAt(value, offset, request.limit);
+			if (text === undefined) {
+				this.#respondError(actor, request.id, "invalid_offset", "Message text offset is invalid.");
+				return;
+			}
+			this.#deliver(actor.connectionId, {
+				type: "block_text",
+				id: request.id,
+				sessionId: request.sessionId,
+				blockId: request.blockId,
+				field: request.field,
+				offset,
+				totalBytes,
+				text,
 			});
 			return;
 		}

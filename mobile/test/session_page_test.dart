@@ -59,6 +59,8 @@ class ChatClient extends Fake implements RemoteClient {
   final requests = <String, String>{};
   final attachmentRequests = <String>[];
   final imageBegins = <JsonMap>[];
+  final blockTextResponses = <String, String>{};
+  final blockTextRequests = <JsonMap>[];
   var _nextTransferId = 0;
   var _sequence = 1;
   bool autoCreateBtwTopic = false;
@@ -238,6 +240,27 @@ class ChatClient extends Fake implements RemoteClient {
     JsonMap fields = const {},
   }) async {
     switch (type) {
+      case 'block_text':
+        final blockId = fields['blockId']! as String;
+        final field = fields['field']! as String;
+        blockTextRequests.add(fields);
+        final text = blockTextResponses['$blockId\u0000$field']!;
+        final bytes = utf8.encode(text);
+        final offset = fields['offset']! as int;
+        var end = offset + (fields['limit']! as int);
+        if (end > bytes.length) end = bytes.length;
+        while (end < bytes.length && (bytes[end] & 0xc0) == 0x80) {
+          end--;
+        }
+        return {
+          'type': 'block_text',
+          'sessionId': sessionId,
+          'blockId': blockId,
+          'field': field,
+          'offset': offset,
+          'totalBytes': bytes.length,
+          'text': utf8.decode(bytes.sublist(offset, end)),
+        };
       case 'attachment':
         final attachmentId = fields['attachmentId']! as String;
         eventOrder.add('attachment:$attachmentId');
@@ -316,6 +339,7 @@ Future<ChatClient> openChat(
   RemoteInstance? displayedInstance,
   Set<String> failingAttachments = const {},
   Set<String> invalidAttachments = const {},
+  Map<String, String> blockTextResponses = const {},
 }) async {
   tester.view.devicePixelRatio = devicePixelRatio;
   tester.view.physicalSize = size;
@@ -326,6 +350,7 @@ Future<ChatClient> openChat(
     failingAttachments: failingAttachments,
     invalidAttachments: invalidAttachments,
   );
+  app.client.blockTextResponses.addAll(blockTextResponses);
   app.identityId = identityId;
   app.displayName = displayName;
   addTearDown(app.dispose);
@@ -862,6 +887,72 @@ void main() {
       await tester.pumpAndSettle();
     },
   );
+
+  testWidgets(
+    'long assistant text hydrates into one complete Markdown message',
+    (tester) async {
+      final fullText = '**开头**\n\n${'中' * 2731}\n\n**结尾标记**';
+      final bytes = utf8.encode(fullText);
+      var prefixEnd = 8 * 1024;
+      while (prefixEnd < bytes.length && (bytes[prefixEnd] & 0xc0) == 0x80) {
+        prefixEnd--;
+      }
+      final prefix = utf8.decode(bytes.sublist(0, prefixEnd));
+      final client = await openChat(
+        tester,
+        [
+          {
+            'blockId': 'long-assistant',
+            'kind': 'assistant',
+            'text': prefix,
+            'textBytes': bytes.length,
+          },
+        ],
+        blockTextResponses: {'long-assistant\u0000text': fullText},
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      final rendered = find.byWidgetPredicate(
+        (widget) =>
+            widget is EditableText && widget.controller.text.contains('中中中'),
+      );
+      expect(rendered, findsOneWidget);
+      expect(tester.widget<EditableText>(rendered).controller.text, '中' * 2731);
+      expect(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is EditableText && widget.controller.text.contains('结尾标记'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.textContaining('[output truncated]'), findsNothing);
+      expect(client.blockTextRequests, hasLength(1));
+      expect(client.blockTextRequests.single['blockId'], 'long-assistant');
+    },
+  );
+
+  testWidgets('failed full text loading stays visible and can be retried', (
+    tester,
+  ) async {
+    const prefix = '已收到的正文';
+    const fullText = '$prefix\n\n续取成功后的结尾';
+    final client = await openChat(tester, [
+      {...message(1, prefix), 'textBytes': utf8.encode(fullText).length},
+    ]);
+    await tester.pumpAndSettle();
+    final retry = find.text('完整正文加载失败 · 重试');
+    expect(retry, findsOneWidget);
+    expect(find.text(prefix), findsOneWidget);
+    expect(find.text('续取成功后的结尾'), findsNothing);
+
+    client.blockTextResponses['1\u0000text'] = fullText;
+    await tester.tap(retry);
+    await tester.pumpAndSettle();
+    expect(retry, findsNothing);
+    expect(find.text('续取成功后的结尾'), findsOneWidget);
+    expect(client.blockTextRequests, hasLength(2));
+  });
 
   testWidgets('Chinese markdown text matches conversation colors', (
     tester,
@@ -3013,6 +3104,85 @@ const answer = 42;
       expect(asJsonMap(client.actions.single)['blockId'], 'own-user');
     },
   );
+
+  testWidgets('long user rewind waits for the exact full composer text', (
+    tester,
+  ) async {
+    final displayText = 'long input\n${'中' * 3000}';
+    final editableText = '  $displayText  ';
+    String prefix(String value) {
+      final bytes = utf8.encode(value);
+      var end = 8 * 1024;
+      while (end < bytes.length && (bytes[end] & 0xc0) == 0x80) {
+        end--;
+      }
+      return utf8.decode(bytes.sublist(0, end));
+    }
+
+    final displayBytes = utf8.encode(displayText);
+    final editableBytes = utf8.encode(editableText);
+    final client = await openChat(
+      tester,
+      [
+        {
+          'blockId': 'long-user',
+          'kind': 'user',
+          'senderIdentityId': 'owner',
+          'text': prefix(displayText),
+          'textBytes': displayBytes.length,
+          'editableTextBytes': editableBytes.length,
+        },
+      ],
+      snapshot: {
+        'rewindPoints': [
+          {
+            'blockId': 'long-user',
+            'pointId': 'long-user-point',
+            'preview': 'long user input',
+            'targetKind': 'user',
+            'contentKinds': ['text'],
+            'navigable': true,
+          },
+        ],
+      },
+      blockTextResponses: {
+        'long-user\u0000text': displayText,
+        'long-user\u0000editableText': editableText,
+      },
+    );
+
+    final longMessage = find.textContaining('long input');
+    await tester.ensureVisible(longMessage);
+    await tester.pumpAndSettle();
+    final messageRect = tester.getRect(longMessage);
+    await tester.longPressAt(
+      Offset(messageRect.left + 20, messageRect.top.clamp(20.0, 780.0)),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('回退到这里'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('long user input').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认回退'));
+    await tester.pumpAndSettle();
+
+    final composer = tester.widget<TextField>(
+      find.byKey(const ValueKey('session-composer')),
+    );
+    expect(composer.controller!.text, editableText);
+    expect(client.blockTextRequests, hasLength(2));
+    expect(
+      client.blockTextRequests.map((request) => request['field']).toSet(),
+      {'text', 'editableText'},
+    );
+    expect(
+      client.blockTextRequests.every(
+        (request) => request['blockId'] == 'long-user',
+      ),
+      isTrue,
+    );
+    expect(client.actions.single['blockId'], 'long-user');
+  });
 
   testWidgets(
     'image-only rewind can edit/remove the restored images and resend them',

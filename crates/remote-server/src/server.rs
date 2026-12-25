@@ -36,6 +36,7 @@ const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_IMAGE_CHUNK_BYTES: usize = 128 * 1024;
 const MAX_IMAGE_CHUNK_BASE64_BYTES: usize = MAX_IMAGE_CHUNK_BYTES.div_ceil(3) * 4;
+const MAX_BLOCK_TEXT_CHUNK_BYTES: u64 = 64 * 1024;
 const MAX_REPORT_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_BTW_QUESTION_BYTES: usize = 64 * 1024;
 const MAX_BTW_IMAGE_REFERENCES: usize = 32;
@@ -83,6 +84,7 @@ struct State {
 enum RouteKind {
 	Session,
 	Report,
+	BlockText,
 }
 
 #[derive(Clone)]
@@ -1574,10 +1576,10 @@ impl Relay {
 			state.pending_routes.insert(key, PendingRoute {
 				instance_id: instance_id.to_owned(),
 				desktop_connection_id: instance.connection_id.clone(),
-				kind: if report.is_some() {
-					RouteKind::Report
-				} else {
-					RouteKind::Session
+				kind: match payload_type {
+					"report" => RouteKind::Report,
+					"block_text" => RouteKind::BlockText,
+					_ => RouteKind::Session,
 				},
 				report,
 			});
@@ -1666,7 +1668,16 @@ impl Relay {
 		if let Some(pending) = pending.as_ref()
 			&& (pending.instance_id != instance_id
 				|| pending.desktop_connection_id != connection_id
-				|| pending.kind == RouteKind::Report)
+				|| pending.kind == RouteKind::Report
+				|| (pending.kind == RouteKind::BlockText
+					&& !matches!(payload_type, "block_text" | "error")))
+		{
+			return Err("request_not_found");
+		}
+		if payload_type == "block_text"
+			&& pending
+				.as_ref()
+				.is_none_or(|pending| pending.kind != RouteKind::BlockText)
 		{
 			return Err("request_not_found");
 		}
@@ -1678,6 +1689,15 @@ impl Relay {
 				.is_none_or(|subscription| subscription.instance_id != instance_id)
 		{
 			return Err("target_not_subscribed");
+		}
+		if payload_type == "block_text"
+			&& recipient
+				.subscription
+				.as_ref()
+				.map(|subscription| subscription.session_id.as_str())
+				!= payload.get("sessionId").and_then(Value::as_str)
+		{
+			return Err("stale_session");
 		}
 		if matches!(payload.get("type").and_then(Value::as_str), Some("snapshot" | "subscribed"))
 			&& let Some(session_id) = payload.get("sessionId").and_then(Value::as_str)
@@ -3531,6 +3551,38 @@ fn validate_routed_request(payload: &Value) -> bool {
 			.get("transferId")
 			.and_then(Value::as_str)
 			.is_some_and(valid_identifier),
+		Some("block_text") => {
+			let Some(object) = payload.as_object() else {
+				return false;
+			};
+			let Some(offset) = payload.get("offset").and_then(Value::as_u64) else {
+				return false;
+			};
+			let Some(limit) = payload.get("limit").and_then(Value::as_u64) else {
+				return false;
+			};
+			has_only_fields(object, &[
+				"type",
+				"id",
+				"sessionId",
+				"blockId",
+				"field",
+				"offset",
+				"limit",
+				"branchRevision",
+			]) && payload
+				.get("blockId")
+				.and_then(Value::as_str)
+				.is_some_and(|block_id| !block_id.is_empty() && valid_text(block_id, 512))
+				&& matches!(payload.get("field").and_then(Value::as_str), Some("text" | "editableText"))
+				&& offset <= MAX_SAFE_INTEGER
+				&& (1..=MAX_BLOCK_TEXT_CHUNK_BYTES).contains(&limit)
+				&& payload.get("branchRevision").is_none_or(|revision| {
+					revision
+						.as_u64()
+						.is_some_and(|value| value <= MAX_SAFE_INTEGER)
+				})
+		},
 		Some("report") => validate_report_request(payload),
 		_ => true,
 	}
@@ -3574,6 +3626,43 @@ fn validate_response_payload(payload: &Value) -> bool {
 					.get("nextOffset")
 					.and_then(Value::as_u64)
 					.is_some_and(|offset| offset <= MAX_IMAGE_BYTES)
+		},
+		Some("block_text") => {
+			let Some(object) = payload.as_object() else {
+				return false;
+			};
+			let Some(offset) = payload.get("offset").and_then(Value::as_u64) else {
+				return false;
+			};
+			let Some(total_bytes) = payload.get("totalBytes").and_then(Value::as_u64) else {
+				return false;
+			};
+			let Some(text) = payload.get("text").and_then(Value::as_str) else {
+				return false;
+			};
+			has_only_fields(object, &[
+				"type",
+				"id",
+				"sessionId",
+				"blockId",
+				"field",
+				"offset",
+				"totalBytes",
+				"text",
+			]) && payload
+				.get("sessionId")
+				.and_then(Value::as_str)
+				.is_some_and(|session_id| !session_id.is_empty() && valid_text(session_id, 256))
+				&& payload
+					.get("blockId")
+					.and_then(Value::as_str)
+					.is_some_and(|block_id| !block_id.is_empty() && valid_text(block_id, 512))
+				&& matches!(payload.get("field").and_then(Value::as_str), Some("text" | "editableText"))
+				&& offset <= MAX_SAFE_INTEGER
+				&& total_bytes <= MAX_SAFE_INTEGER
+				&& offset <= total_bytes
+				&& text.len() as u64 <= MAX_BLOCK_TEXT_CHUNK_BYTES
+				&& text.len() as u64 <= total_bytes - offset
 		},
 		Some("report") => {
 			payload.as_object().is_some_and(|object| {
@@ -3699,6 +3788,7 @@ fn is_request_type(kind: &str) -> bool {
 			| "subscribe"
 			| "unsubscribe"
 			| "history"
+			| "block_text"
 			| "attachment"
 			| "image_begin"
 			| "image_chunk"
@@ -4035,6 +4125,231 @@ mod tests {
 		})
 		.await
 		.expect("instance event timed out");
+	}
+
+	#[tokio::test]
+	async fn block_text_routes_over_local_websocket_only_for_the_subscribed_session() {
+		let root = tempfile::tempdir().expect("temporary store");
+		let store = Arc::new(Store::open(&root.path().join("remote.sqlite3")).expect("open store"));
+		let (code, _) = store
+			.issue_activation_code(1, 60_000)
+			.expect("issue identity code");
+		let (desktop_credential, desktop) = store
+			.activate(&code, "Alice", DeviceKind::Desktop, "Computer")
+			.expect("activate computer");
+		let (phone_credential, phone) = store
+			.activate(&code, "Alice", DeviceKind::Phone, "Phone")
+			.expect("activate phone");
+		let (pairing_code, ..) = store
+			.begin_pairing(&desktop, "Computer")
+			.expect("begin pairing");
+		store
+			.confirm_pairing(&phone, &pairing_code)
+			.expect("pair phone");
+
+		let relay = Relay::new(store, None).expect("create relay");
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+			.await
+			.expect("bind local relay");
+		let address = listener.local_addr().expect("local relay address");
+		let app = Router::new()
+			.route("/v1", get(websocket))
+			.with_state(WsState {
+				relay,
+				heartbeat_interval: Duration::from_secs(60),
+				heartbeat_timeout: Duration::from_secs(120),
+			});
+		let server = tokio::spawn(async move {
+			axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+				.await
+				.expect("serve local relay");
+		});
+		let url = format!("ws://{address}/v1");
+		let mut desktop_socket = test_connect(&url, &desktop_credential).await;
+		let mut phone_socket = test_connect(&url, &phone_credential).await;
+		test_register_instance(&mut desktop_socket, "instance", "session").await;
+
+		let subscribe_id = Uuid::new_v4().to_string();
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"subscribe",
+						"id":subscribe_id,
+						"sessionId":"session"
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send subscribe");
+		let subscribe_route = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(subscribe_route["type"], "request");
+		assert_eq!(subscribe_route["payload"]["type"], "subscribe");
+		assert_eq!(subscribe_route["from"]["identityId"], phone.identity_id);
+		let phone_connection_id = subscribe_route["from"]["connectionId"]
+			.as_str()
+			.expect("phone connection ID");
+
+		desktop_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"deliver",
+					"id":"snapshot-delivery",
+					"to":phone_connection_id,
+					"payload":{
+						"type":"snapshot",
+						"sessionId":"session",
+						"seq":0,
+						"blocks":[],
+						"agents":[],
+						"todos":[],
+						"rights":{"mode":"owner"},
+						"status":{
+							"sessionId":"session",
+							"project":"/project",
+							"title":"Live session",
+							"state":"idle"
+						}
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("deliver snapshot");
+		let snapshot = test_receive_json(&mut phone_socket).await;
+		assert_eq!(snapshot["payload"]["type"], "snapshot");
+		assert_eq!(test_receive_json(&mut desktop_socket).await["type"], "ok");
+
+		desktop_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"deliver",
+					"id":"subscribed-delivery",
+					"to":phone_connection_id,
+					"payload":{
+						"type":"subscribed",
+						"id":subscribe_id,
+						"sessionId":"session",
+						"seq":0,
+						"rights":{"mode":"owner"}
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("deliver subscribe completion");
+		assert_eq!(test_receive_json(&mut phone_socket).await["payload"]["type"], "subscribed");
+		assert_eq!(test_receive_json(&mut desktop_socket).await["type"], "ok");
+
+		let request_id = Uuid::new_v4().to_string();
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"block_text",
+						"id":request_id,
+						"sessionId":"session",
+						"blockId":"user:42",
+						"field":"editableText",
+						"offset":8190,
+						"limit":65536,
+						"branchRevision":7
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send block text route");
+		let block_text_request = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(block_text_request["type"], "request");
+		assert_eq!(block_text_request["payload"]["type"], "block_text");
+		assert_eq!(block_text_request["payload"]["id"], request_id);
+		assert_eq!(block_text_request["payload"]["blockId"], "user:42");
+		assert_eq!(block_text_request["payload"]["field"], "editableText");
+		assert_eq!(block_text_request["payload"]["branchRevision"], 7);
+		assert_eq!(block_text_request["from"]["identityId"], phone.identity_id);
+		let chunk = "中".repeat(2730);
+		let response = json!({
+			"v":1,
+			"type":"deliver",
+			"id":"block-text-delivery",
+			"to":phone_connection_id,
+			"payload":{
+				"type":"block_text",
+				"id":request_id,
+				"sessionId":"session",
+				"blockId":"user:42",
+				"field":"editableText",
+				"offset":8190,
+				"totalBytes":16380,
+				"text":chunk
+			}
+		});
+		let mut stale_response = response.clone();
+		stale_response["payload"]["sessionId"] = json!("other-session");
+		desktop_socket
+			.send(ClientMessage::Text(stale_response.to_string().into()))
+			.await
+			.expect("attempt to deliver from wrong session");
+		assert_eq!(test_receive_json(&mut desktop_socket).await["code"], "stale_session");
+
+		desktop_socket
+			.send(ClientMessage::Text(response.to_string().into()))
+			.await
+			.expect("deliver block text chunk");
+		let delivered = test_receive_json(&mut phone_socket).await;
+		assert_eq!(delivered["type"], "delivery");
+		assert_eq!(delivered["payload"]["id"], request_id);
+		assert_eq!(delivered["payload"]["text"], chunk);
+		assert_eq!(delivered["payload"]["totalBytes"], 16380);
+		assert_eq!(test_receive_json(&mut desktop_socket).await["type"], "ok");
+
+		desktop_socket
+			.send(ClientMessage::Text(response.to_string().into()))
+			.await
+			.expect("attempt to deliver a second response");
+		assert_eq!(test_receive_json(&mut desktop_socket).await["code"], "request_not_found");
+
+		let wrong_session_id = Uuid::new_v4().to_string();
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"block_text",
+						"id":wrong_session_id,
+						"sessionId":"other-session",
+						"blockId":"user:42",
+						"field":"text",
+						"offset":0,
+						"limit":65536
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send wrong-session route");
+		let rejected = test_receive_json(&mut phone_socket).await;
+		assert_eq!(rejected["type"], "error");
+		assert_eq!(rejected["code"], "stale_session");
+
+		server.abort();
 	}
 
 	#[tokio::test]

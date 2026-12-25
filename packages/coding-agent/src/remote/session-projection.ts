@@ -12,6 +12,14 @@ import type { RemoteBlock, RemoteRewindPoint, RemoteTodo } from "./protocol";
 
 const MAX_REMOTE_BLOCKS = 100;
 const MAX_REMOTE_IMAGE_BYTES = 32 * 1024 * 1024;
+// Keep historical IDs unless a source tool/message ID exceeds the relay's limit.
+const MAX_REMOTE_ATTACHMENT_ID_BYTES = 128;
+
+function remoteAttachmentId(sessionId: string, blockId: string, imageIndex: number): string {
+	const id = `${sessionId}:${blockId}:${imageIndex}`;
+	if (Buffer.byteLength(id, "utf8") <= MAX_REMOTE_ATTACHMENT_ID_BYTES) return id;
+	return `attachment:${new Bun.CryptoHasher("sha256").update(id).digest("hex").slice(0, 32)}`;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -470,6 +478,8 @@ export function projectRemoteMessages(options: {
 	partialToolCallIds?: ReadonlySet<string>;
 	obfuscator?: SecretObfuscator;
 	taskResultMode?: "receipt";
+	onBlockProjected?: (block: RemoteBlock, source: AgentMessage) => void;
+	targetBlockId?: string;
 	before?: number;
 	limit?: number;
 }): {
@@ -572,7 +582,7 @@ export function projectRemoteMessages(options: {
 				const blockAttachments = sourceImages.flatMap((image, imageIndex) => {
 					const size = decodedBase64Length(image.data);
 					if (size === undefined) return [];
-					const attachmentId = `${options.sessionId}:${segmentBlockId}:${imageIndex}`;
+					const attachmentId = remoteAttachmentId(options.sessionId, segmentBlockId, imageIndex);
 					attachments.set(attachmentId, { mime: image.mimeType, data: image.data });
 					return [{ attachmentId, mime: image.mimeType, size }];
 				});
@@ -595,7 +605,7 @@ export function projectRemoteMessages(options: {
 					});
 				}
 
-				fullBlocks.push({
+				const block: RemoteBlock = {
 					blockId: segmentBlockId,
 					kind: segment.kind === "tool" ? "tool" : "assistant",
 					text,
@@ -604,7 +614,9 @@ export function projectRemoteMessages(options: {
 					...(summary ? { summary } : {}),
 					...(state ? { state } : {}),
 					...(blockAttachments.length > 0 ? { attachments: blockAttachments } : {}),
-				});
+				};
+				fullBlocks.push(block);
+				if (original) options.onBlockProjected?.(block, original);
 			}
 			continue;
 		}
@@ -633,7 +645,7 @@ export function projectRemoteMessages(options: {
 		const blockAttachments = sourceImages.flatMap((image, imageIndex) => {
 			const size = decodedBase64Length(image.data);
 			if (size === undefined) return [];
-			const attachmentId = `${options.sessionId}:${blockId}:${imageIndex}`;
+			const attachmentId = remoteAttachmentId(options.sessionId, blockId, imageIndex);
 			attachments.set(attachmentId, { mime: image.mimeType, data: image.data });
 			return [{ attachmentId, mime: image.mimeType, size }];
 		});
@@ -642,7 +654,7 @@ export function projectRemoteMessages(options: {
 		const senderIdentityId =
 			message.role === "user" ? message.remoteSenderIdentityId?.trim() || undefined : undefined;
 		const editableText = message.role === "user" ? editableUserText(message) : undefined;
-		fullBlocks.push({
+		const block: RemoteBlock = {
 			blockId,
 			kind: messageKind(message),
 			text,
@@ -651,20 +663,24 @@ export function projectRemoteMessages(options: {
 			...(senderIdentityId ? { senderIdentityId } : {}),
 			...(editableText !== undefined ? { editableText } : {}),
 			...(blockAttachments.length > 0 ? { attachments: blockAttachments } : {}),
-		});
+		};
+		fullBlocks.push(block);
+		if (original) options.onBlockProjected?.(block, original);
 	}
 
 	const limit = Math.max(1, Math.min(MAX_REMOTE_BLOCKS, options.limit ?? MAX_REMOTE_BLOCKS));
 	const end = options.before ?? fullBlocks.length;
 	const start = Math.max(0, end - limit);
-	const blocks = fullBlocks.slice(start, end);
+	const blocks = options.targetBlockId
+		? fullBlocks.filter(block => block.blockId === options.targetBlockId)
+		: fullBlocks.slice(start, end);
 	const visibleAttachmentIds = new Set(
 		blocks.flatMap(block => block.attachments?.map(attachment => attachment.attachmentId) ?? []),
 	);
 	return {
 		blocks,
 		rewindPoints: fullRewindPoints.filter(point => blocks.some(block => block.blockId === point.blockId)),
-		...(start > 0 ? { before: `${options.sessionId}:${start}` } : {}),
+		...(!options.targetBlockId && start > 0 ? { before: `${options.sessionId}:${start}` } : {}),
 		attachments: new Map([...attachments].filter(([attachmentId]) => visibleAttachmentIds.has(attachmentId))),
 	};
 }
