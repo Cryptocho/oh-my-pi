@@ -97,6 +97,7 @@ Item {
                 width: pane.pageWidth
                 anchors.horizontalCenter: parent ? parent.horizontalCenter : undefined
             }
+            property bool wheelScrolling: false
             property bool follow: true
             function alignEnd() {
                 if (follow && !moving && !bar.pressed)
@@ -106,7 +107,7 @@ Item {
                 follow = true
                 Qt.callLater(alignEnd)
             }
-            onContentYChanged: if (moving || bar.pressed) follow = atYEnd
+            onContentYChanged: if (moving || bar.pressed || wheelScrolling) follow = atYEnd
             onMovementEnded: follow = atYEnd
             onContentHeightChanged: Qt.callLater(alignEnd)
             onHeightChanged: Qt.callLater(alignEnd)
