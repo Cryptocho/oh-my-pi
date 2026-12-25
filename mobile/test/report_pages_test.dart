@@ -799,6 +799,109 @@ void main() {
   );
 
   testWidgets(
+    'provider checklist keeps draft through app rebuild and applies only on Done',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final app = _ReportApp(
+        _ReportClient(
+          usage: _usageReport(
+            providers: [
+              _provider,
+              _providerOption('opencode-go', 'OpenCode Go'),
+              _providerOption(
+                'minimax-token-plan-international',
+                'MiniMax Token Plan (International)',
+              ),
+            ],
+          ),
+        ),
+        [_firstComputer],
+      );
+      var pageGeneration = 0;
+      void Function() recreateUsagePage = () {};
+
+      await tester.pumpWidget(
+        AnimatedBuilder(
+          animation: app,
+          builder: (context, _) => MaterialApp(
+            theme: buildRemoteTheme(),
+            home: StatefulBuilder(
+              builder: (context, setPageState) {
+                recreateUsagePage = () => setPageState(() => pageGeneration++);
+                return Scaffold(
+                  body: UsagePage(
+                    key: ValueKey(pageGeneration),
+                    app: app,
+                    active: true,
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final openCodeRow = find.widgetWithText(CheckboxListTile, 'OpenCode Go');
+      final miniMaxRow = find.widgetWithText(
+        CheckboxListTile,
+        'MiniMax Token Plan (International)',
+      );
+      bool isChecked(Finder row) => tester.widget<CheckboxListTile>(row).value!;
+
+      await tester.tap(find.byTooltip('选择显示的提供商'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(of: openCodeRow, matching: find.byType(Checkbox)),
+      );
+      await tester.pump();
+      expect(isChecked(openCodeRow), isTrue);
+      await tester.tap(find.text('MiniMax Token Plan (International)'));
+      await tester.pump();
+      expect(isChecked(miniMaxRow), isTrue);
+
+      app.notifyListeners();
+      await tester.pumpAndSettle();
+      expect(isChecked(openCodeRow), isTrue);
+      expect(isChecked(miniMaxRow), isTrue);
+
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(find.text('OpenCode Go'), findsNothing);
+      expect(find.text('MiniMax Token Plan (International)'), findsNothing);
+
+      await tester.tap(find.byTooltip('选择显示的提供商'));
+      await tester.pumpAndSettle();
+      expect(isChecked(openCodeRow), isFalse);
+      expect(isChecked(miniMaxRow), isFalse);
+      await tester.tap(
+        find.descendant(of: openCodeRow, matching: find.byType(Checkbox)),
+      );
+      await tester.tap(find.text('MiniMax Token Plan (International)'));
+      await tester.pumpAndSettle();
+      app.notifyListeners();
+      await tester.pumpAndSettle();
+      expect(isChecked(openCodeRow), isTrue);
+      expect(isChecked(miniMaxRow), isTrue);
+
+      await tester.tap(find.text('完成'));
+      await tester.pumpAndSettle();
+      expect(find.text('OpenCode Go'), findsOneWidget);
+      expect(find.text('MiniMax Token Plan (International)'), findsOneWidget);
+
+      recreateUsagePage();
+      await tester.pumpAndSettle();
+      expect(find.text('OpenCode Go'), findsOneWidget);
+      expect(find.text('MiniMax Token Plan (International)'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
     'usage shows quota resets, separate anonymous accounts and activity',
     (tester) async {
       tester.view.physicalSize = const Size(360, 780);

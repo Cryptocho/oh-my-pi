@@ -118,10 +118,10 @@ class _UsagePageState extends State<UsagePage> {
         if (provider.provider.isNotEmpty) provider.provider,
     };
     final initial = _selectedProviderIds ?? available;
+    var selected = {...initial};
     final result = await showDialog<Set<String>>(
       context: context,
       builder: (context) {
-        var selected = {...initial};
         return StatefulBuilder(
           builder: (context, setDialogState) => AlertDialog(
             title: const Text('显示提供商配额'),
