@@ -1,4 +1,5 @@
 #include "workspace.h"
+#include "remote-client.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -10,6 +11,7 @@
 #include <QProcess>
 #include <QQueue>
 #include <QRegularExpression>
+#include <QTimer>
 #include <QUuid>
 #include <QStringList>
 #include <QVariantList>
@@ -25,12 +27,14 @@ enum SessionRole {
 	SessionTitleRole = Qt::UserRole + 1,
 	SessionFolderRole,
 	SessionStatusRole,
+	SessionOpenRole,
 };
 
 struct SessionRow {
 	QString title;
 	QString folder;
 	QString status;
+	bool controlOpen = false;
 };
 
 class SessionListModel final : public QAbstractListModel {
@@ -48,12 +52,14 @@ public:
 			case SessionTitleRole: return row.title;
 			case SessionFolderRole: return row.folder;
 			case SessionStatusRole: return row.status;
+			case SessionOpenRole: return row.controlOpen;
 			default: return {};
 		}
 	}
 
 	QHash<int, QByteArray> roleNames() const override {
-		return {{SessionTitleRole, "title"}, {SessionFolderRole, "folder"}, {SessionStatusRole, "status"}};
+		return {{SessionTitleRole, "title"}, {SessionFolderRole, "folder"}, {SessionStatusRole, "status"},
+			{SessionOpenRole, "controlOpen"}};
 	}
 
 	void append(const SessionRow &row) {
@@ -66,7 +72,8 @@ public:
 	void update(int index, const SessionRow &row) {
 		if (index < 0 || index >= rows_.size()) return;
 		rows_[index] = row;
-		emit dataChanged(this->index(index, 0), this->index(index, 0), {SessionTitleRole, SessionFolderRole, SessionStatusRole});
+		emit dataChanged(this->index(index, 0), this->index(index, 0),
+			{SessionTitleRole, SessionFolderRole, SessionStatusRole, SessionOpenRole});
 	}
 
 private:
@@ -541,11 +548,16 @@ struct WorkspaceData {
 		QString command;
 		QString draftText;
 		quint64 order = 0;
+		QString report;
+		quint64 generation = 0;
+		QString sessionId;
+		QString range;
 	};
 
 	struct Session {
 		QString title;
 		QString cwd;
+		QString sessionId;
 		QString status = QStringLiteral("starting");
 		QString modelName;
 		QString draft;
@@ -556,9 +568,29 @@ struct WorkspaceData {
 		bool protocolV2 = false;
 		bool loadingHistory = false;
 		bool failureReported = false;
+		bool controlOpen = false;
+		bool controlOpenKnown = false;
+		bool controlOpenChanging = false;
+		bool controlRequestsLoading = false;
+		bool desktopStatusLoading = false;
+		bool desktopStatusRefreshQueued = false;
+		quint64 desktopStatusGeneration = 0;
+		QVariantMap desktopStatus;
+		QString desktopStatusError;
+		QString controlRequestError;
+		QVariantList controlRequests;
+		QVariantMap usageReport;
+		QVariantMap statisticsReport;
+		bool usageReportLoading = false;
+		bool statisticsReportLoading = false;
+		quint64 usageReportGeneration = 0;
+		quint64 statisticsReportGeneration = 0;
+		QString usageReportError;
+		QString statisticsReportError;
 		QString stderrText;
 		QByteArray stdoutBuffer;
 		QProcess *process = nullptr;
+		QTimer *desktopStatusTimer = nullptr;
 		MessageListModel *messages = nullptr;
 		QHash<QString, PendingCommand> pending;
 		QQueue<QJsonObject> outgoing;
@@ -572,9 +604,10 @@ struct WorkspaceData {
 	};
 
 	explicit WorkspaceData(Workspace *workspace)
-		: owner(workspace), sessionModel(new SessionListModel(workspace)) {}
+		: owner(workspace), remote(new RemoteClient(workspace)), sessionModel(new SessionListModel(workspace)) {}
 
 	Workspace *owner;
+	RemoteClient *remote;
 	SessionListModel *sessionModel;
 	std::vector<std::unique_ptr<Session>> sessionList;
 	int current = -1;
@@ -590,7 +623,7 @@ struct WorkspaceData {
 	void updateRow(int index) {
 		if (index < 0 || static_cast<size_t>(index) >= sessionList.size()) return;
 		const Session &session = *sessionList[static_cast<size_t>(index)];
-		sessionModel->update(index, {session.title, session.cwd, session.status});
+		sessionModel->update(index, {session.title, session.cwd, session.status, session.controlOpen});
 	}
 
 	void setStatus(Session &session, const QString &status) {
@@ -599,6 +632,14 @@ struct WorkspaceData {
 		const int index = indexOf(session);
 		updateRow(index);
 		if (current == index) emit owner->statusChanged();
+		scheduleDesktopStatus(session);
+	}
+
+	void setControlOpen(Session &session, bool open) {
+		if (session.controlOpenKnown && session.controlOpen == open) return;
+		session.controlOpen = open;
+		session.controlOpenKnown = true;
+		updateRow(indexOf(session));
 	}
 
 	void setTitle(Session &session, const QString &title, bool lockTitle) {
@@ -640,6 +681,7 @@ struct WorkspaceData {
 		if (session.busy == busy) return;
 		session.busy = busy;
 		if (indexOf(session) == current) emit owner->busyChanged();
+		scheduleDesktopStatus(session);
 	}
 
 	void setDraft(Session &session, const QString &draft) {
@@ -744,6 +786,89 @@ void enqueueUnsupportedUiRequest(Session &session, const QString &id, const QStr
 			return false;
 		}
 		return true;
+	}
+
+	void requestControlOpen(Session &session) {
+		if (!session.ready || session.sessionId.isEmpty()) return;
+		const QString id = newId();
+		session.pending.insert(id,
+			{QStringLiteral("get_control_open"), {}, ++nextRequest, {}, 0, session.sessionId});
+		if (!writeFrame(session, {{"type", "get_control_open"}, {"id", id}, {"sessionId", session.sessionId}})) {
+			session.pending.remove(id);
+			session.controlOpenKnown = false;
+			if (indexOf(session) == current) emit owner->controlOpenChanged();
+		}
+	}
+
+	void requestControlRequests(Session &session) {
+		if (!session.ready || session.sessionId.isEmpty() || session.controlRequestsLoading) return;
+		session.controlRequestsLoading = true;
+		session.controlRequestError.clear();
+		const QString id = newId();
+		session.pending.insert(id,
+			{QStringLiteral("get_control_requests"), {}, ++nextRequest, {}, 0, session.sessionId});
+		if (!writeFrame(session,
+				{{"type", "get_control_requests"}, {"id", id}, {"sessionId", session.sessionId}})) {
+			session.pending.remove(id);
+			session.controlRequestsLoading = false;
+			session.controlRequestError = QStringLiteral("无法读取控制请求");
+		}
+		if (indexOf(session) == current) emit owner->controlRequestsChanged();
+	}
+
+	void requestDesktopStatus(Session &session) {
+		if (!session.ready) return;
+		if (session.desktopStatusLoading) {
+			session.desktopStatusRefreshQueued = true;
+			return;
+		}
+		session.desktopStatusLoading = true;
+		session.desktopStatusError.clear();
+		const quint64 generation = ++session.desktopStatusGeneration;
+		const QString id = newId();
+		session.pending.insert(id,
+			{QStringLiteral("get_desktop_status"), {}, ++nextRequest, {}, generation, session.sessionId});
+		if (!writeFrame(session, {{"type", "get_desktop_status"}, {"id", id}})) {
+			session.pending.remove(id);
+			session.desktopStatusLoading = false;
+			session.desktopStatusError = QStringLiteral("无法读取状态栏数据");
+		}
+		if (indexOf(session) == current) emit owner->desktopStatusChanged();
+	}
+
+	void scheduleDesktopStatus(Session &session) {
+		if (session.ready && session.desktopStatusTimer) session.desktopStatusTimer->start(180);
+	}
+
+	void requestDesktopReport(Session &session, const QString &report, const QString &range, bool refresh) {
+		if (!session.ready || (report != QLatin1String("usage") && report != QLatin1String("statistics")))
+			return;
+		quint64 generation = 0;
+		if (report == QLatin1String("usage")) {
+			generation = ++session.usageReportGeneration;
+			session.usageReportLoading = true;
+			session.usageReportError.clear();
+		} else {
+			generation = ++session.statisticsReportGeneration;
+			session.statisticsReportLoading = true;
+			session.statisticsReportError.clear();
+		}
+		const QString id = newId();
+		session.pending.insert(id,
+			{QStringLiteral("get_desktop_report"), {}, ++nextRequest, report, generation, session.sessionId, range});
+		QJsonObject frame{{"type", "get_desktop_report"}, {"id", id}, {"report", report}, {"refresh", refresh}};
+		if (!range.isEmpty()) frame.insert(QStringLiteral("range"), range);
+		if (!writeFrame(session, frame)) {
+			session.pending.remove(id);
+			if (report == QLatin1String("usage")) {
+				session.usageReportLoading = false;
+				session.usageReportError = QStringLiteral("无法读取用量报告");
+			} else {
+				session.statisticsReportLoading = false;
+				session.statisticsReportError = QStringLiteral("无法读取统计报告");
+			}
+		}
+		if (indexOf(session) == current) emit owner->reportChanged();
 	}
 
 	void restoreLatestDraft(Session &session) {
@@ -897,6 +1022,64 @@ void enqueueUnsupportedUiRequest(Session &session, const QString &id, const QStr
 		}
 		if (!frame.value("success").toBool()) {
 			QString error = frame.value("error").toString(QStringLiteral("RPC command failed"));
+			const bool isCurrent = indexOf(session) == current;
+			if (pending.command == QLatin1String("get_desktop_status")) {
+				if (pending.generation == session.desktopStatusGeneration &&
+					pending.sessionId == session.sessionId) {
+					session.desktopStatusLoading = false;
+					session.desktopStatusError = error;
+					if (isCurrent) emit owner->desktopStatusChanged();
+					if (session.desktopStatusRefreshQueued) {
+						session.desktopStatusRefreshQueued = false;
+						scheduleDesktopStatus(session);
+					}
+				}
+				return;
+			}
+			if (pending.command == QLatin1String("get_desktop_report")) {
+				if (pending.sessionId == session.sessionId) {
+					if (pending.report == QLatin1String("usage") &&
+						pending.generation == session.usageReportGeneration) {
+						session.usageReportLoading = false;
+						session.usageReportError = error;
+					} else if (pending.report == QLatin1String("statistics") &&
+						pending.generation == session.statisticsReportGeneration) {
+						session.statisticsReportLoading = false;
+						session.statisticsReportError = error;
+					}
+					if (isCurrent) emit owner->reportChanged();
+				}
+				return;
+			}
+			if (pending.command == QLatin1String("get_control_open")) {
+				if (pending.sessionId == session.sessionId) {
+					session.controlOpenKnown = false;
+					if (isCurrent) emit owner->controlOpenChanged();
+				}
+				return;
+			}
+			if (pending.command == QLatin1String("get_control_requests")) {
+				if (pending.sessionId == session.sessionId) {
+					session.controlRequestsLoading = false;
+					session.controlRequestError = error;
+					if (isCurrent) emit owner->controlRequestsChanged();
+				}
+				return;
+			}
+			if (pending.command == QLatin1String("decide_control_request")) {
+				if (pending.sessionId == session.sessionId) {
+					session.controlRequestError = error;
+					if (isCurrent) emit owner->controlRequestsChanged();
+				}
+				return;
+			}
+			if (pending.command == QLatin1String("set_control_open")) {
+				if (pending.sessionId == session.sessionId) {
+					session.controlOpenChanging = false;
+					if (isCurrent) emit owner->controlOpenChanged();
+				}
+				return;
+			}
 			if (pending.command == QLatin1String("get_messages_page")) {
 				error += QStringLiteral("\nDesktop RPC frame limit: %1 MiB.")
 					.arg(session.protocolV2 ? 64 : 1);
@@ -912,8 +1095,90 @@ void enqueueUnsupportedUiRequest(Session &session, const QString &id, const QStr
 		}
 
 		const QJsonObject data = frame.value("data").toObject();
+		if (pending.command == QLatin1String("get_desktop_status")) {
+			if (pending.generation != session.desktopStatusGeneration ||
+				pending.sessionId != session.sessionId)
+				return;
+			session.desktopStatus = data.toVariantMap();
+			session.desktopStatusLoading = false;
+			session.desktopStatusError.clear();
+			if (indexOf(session) == current) emit owner->desktopStatusChanged();
+			if (session.desktopStatusRefreshQueued) {
+				session.desktopStatusRefreshQueued = false;
+				scheduleDesktopStatus(session);
+			}
+			return;
+		}
+		if (pending.command == QLatin1String("get_desktop_report")) {
+			if (pending.sessionId != session.sessionId) return;
+			if (pending.report == QLatin1String("usage") &&
+				pending.generation == session.usageReportGeneration) {
+				session.usageReport = data.toVariantMap();
+				session.usageReportLoading = false;
+				session.usageReportError.clear();
+			} else if (pending.report == QLatin1String("statistics") &&
+				pending.generation == session.statisticsReportGeneration) {
+				session.statisticsReport = data.toVariantMap();
+				session.statisticsReportLoading = false;
+				session.statisticsReportError.clear();
+			} else {
+				return;
+			}
+			if (indexOf(session) == current) emit owner->reportChanged();
+			return;
+		}
+		if (pending.command == QLatin1String("get_control_open") ||
+			pending.command == QLatin1String("set_control_open")) {
+			const QString responseSessionId = data.value("sessionId").toString();
+			if (pending.sessionId != session.sessionId || responseSessionId != pending.sessionId)
+				return;
+			if (pending.command == QLatin1String("set_control_open"))
+				session.controlOpenChanging = false;
+			setControlOpen(session, data.value("open").toBool());
+			if (indexOf(session) == current) emit owner->controlOpenChanged();
+			return;
+		}
+		if (pending.command == QLatin1String("get_control_requests")) {
+			if (pending.sessionId != session.sessionId ||
+				data.value("sessionId").toString() != pending.sessionId)
+				return;
+			session.controlRequests = data.value("requests").toArray().toVariantList();
+			session.controlRequestsLoading = false;
+			session.controlRequestError.clear();
+			if (indexOf(session) == current) emit owner->controlRequestsChanged();
+			return;
+		}
+		if (pending.command == QLatin1String("decide_control_request")) {
+			if (pending.sessionId != session.sessionId) return;
+			session.controlRequestError = data.value("applied").toBool()
+				? QString() : QStringLiteral("控制请求已过期或已处理");
+			requestControlRequests(session);
+			if (indexOf(session) == current) emit owner->controlRequestsChanged();
+			return;
+		}
 		if (pending.command == QLatin1String("get_state")) {
 			const QJsonObject model = data.value("model").toObject();
+			const QString responseSessionId = data.value("sessionId").toString();
+			if (!responseSessionId.isEmpty() && session.sessionId != responseSessionId) {
+				session.sessionId = responseSessionId;
+				session.controlOpenKnown = false;
+				session.controlRequests.clear();
+				session.controlRequestsLoading = false;
+				session.controlRequestError.clear();
+				session.desktopStatusLoading = false;
+				session.desktopStatusRefreshQueued = false;
+				++session.desktopStatusGeneration;
+				session.usageReportLoading = false;
+				session.statisticsReportLoading = false;
+				++session.usageReportGeneration;
+				++session.statisticsReportGeneration;
+				updateRow(indexOf(session));
+				if (indexOf(session) == current) {
+					emit owner->controlOpenChanged();
+					emit owner->controlRequestsChanged();
+					emit owner->reportChanged();
+				}
+			}
 			session.modelName = model.value("name").toString();
 			if (session.modelName.isEmpty()) session.modelName = model.value("id").toString();
 			if (session.modelName.isEmpty()) session.modelName = model.value("provider").toString();
@@ -921,6 +1186,9 @@ void enqueueUnsupportedUiRequest(Session &session, const QString &id, const QStr
 			if (!sessionName.isEmpty()) setTitle(session, sessionName, true);
 			const int index = indexOf(session);
 			if (index == current) emit owner->modelNameChanged();
+			requestControlOpen(session);
+			requestControlRequests(session);
+			scheduleDesktopStatus(session);
 			return;
 		}
 		if (pending.command == QLatin1String("get_messages_page")) {
@@ -944,6 +1212,7 @@ void enqueueUnsupportedUiRequest(Session &session, const QString &id, const QStr
 		const QString id = frame.value("messageId").toString();
 		if (id.isEmpty()) return;
 		upsertMessage(session, message, id);
+		scheduleDesktopStatus(session);
 	}
 
 	void handleUiRequest(Session &session, const QJsonObject &frame) {
@@ -1159,6 +1428,24 @@ void enqueueUnsupportedUiRequest(Session &session, const QString &id, const QStr
 			handleUiRequest(session, frame);
 			return;
 		}
+		if (type == QLatin1String("control_open_state")) {
+			const QString sessionId = frame.value("sessionId").toString();
+			if (!sessionId.isEmpty() && sessionId == session.sessionId) {
+				setControlOpen(session, frame.value("open").toBool());
+				if (indexOf(session) == current) emit owner->controlOpenChanged();
+			}
+			return;
+		}
+		if (type == QLatin1String("control_requests_update")) {
+			const QString sessionId = frame.value("sessionId").toString();
+			if (!sessionId.isEmpty() && sessionId == session.sessionId) {
+				session.controlRequests = frame.value("requests").toArray().toVariantList();
+				session.controlRequestsLoading = false;
+				session.controlRequestError.clear();
+				if (indexOf(session) == current) emit owner->controlRequestsChanged();
+			}
+			return;
+		}
 		if (type == QLatin1String("rpc_frame_error")) {
 			appendMessage(session, QStringLiteral("system"), frame.value("error").toString(QStringLiteral("RPC frame could not be delivered.")),
 				QStringLiteral("Protocol limit"));
@@ -1205,6 +1492,7 @@ void enqueueUnsupportedUiRequest(Session &session, const QString &id, const QStr
 			QString label = name;
 			if (frame.value("isError").toBool()) label += QStringLiteral(" · error");
 			session.messages->upsert(id, QStringLiteral("tool"), body, label);
+			scheduleDesktopStatus(session);
 			return;
 		}
 		if (type == QLatin1String("notify")) {
@@ -1253,15 +1541,20 @@ void enqueueUnsupportedUiRequest(Session &session, const QString &id, const QStr
 
 		auto session = std::make_unique<Session>();
 		session->cwd = path;
+		if (fresh) session->sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces).toLower();
 		QFileInfo pathInfo(path);
 		session->title = pathInfo.fileName();
 		if (session->title.isEmpty()) session->title = path;
 		session->messages = new MessageListModel(owner);
 		session->process = new QProcess(owner);
+		session->desktopStatusTimer = new QTimer(owner);
+		session->desktopStatusTimer->setSingleShot(true);
 		Session *raw = session.get();
+		QObject::connect(raw->desktopStatusTimer, &QTimer::timeout, owner,
+			[this, raw] { requestDesktopStatus(*raw); });
 		const int index = static_cast<int>(sessionList.size());
 		sessionList.push_back(std::move(session));
-		sessionModel->append({raw->title, raw->cwd, raw->status});
+		sessionModel->append({raw->title, raw->cwd, raw->status, raw->controlOpen});
 
 		if (!pathInfo.exists() || !pathInfo.isDir()) {
 			failSession(*raw, QStringLiteral("Working directory does not exist: %1").arg(path));
@@ -1290,8 +1583,7 @@ void enqueueUnsupportedUiRequest(Session &session, const QString &id, const QStr
 
 		QStringList arguments{QStringLiteral("--mode"), QStringLiteral("rpc-ui")};
 		if (fresh) {
-			arguments << QStringLiteral("--session-id")
-					  << QUuid::createUuid().toString(QUuid::WithoutBraces).toLower();
+			arguments << QStringLiteral("--session-id") << raw->sessionId;
 		}
 		process->start(QStringLiteral("omp"), arguments);
 		if (current < 0) {
@@ -1304,6 +1596,10 @@ void enqueueUnsupportedUiRequest(Session &session, const QString &id, const QStr
 			emit owner->messagesChanged();
 			emit owner->draftChanged();
 			emit owner->questionChanged();
+			emit owner->desktopStatusChanged();
+			emit owner->controlOpenChanged();
+			emit owner->controlRequestsChanged();
+			emit owner->reportChanged();
 		}
 	}
 };
@@ -1315,11 +1611,13 @@ using WorkspacePrivate::UiFieldMapping;
 using WorkspacePrivate::WorkspaceData;
 
 Workspace::Workspace(QObject *parent) : QObject(parent), data_(std::make_unique<WorkspaceData>(this)) {
+	data_->remote->start();
 	data_->createSession(QDir::currentPath());
 }
 
 Workspace::~Workspace() {
 	if (!data_) return;
+	data_->remote->stop();
 	data_->shuttingDown = true;
 	for (const auto &session : data_->sessionList) {
 		if (session->process && session->process->state() == QProcess::Running) {
@@ -1345,6 +1643,22 @@ bool Workspace::busy() const { const auto *session = data_->active(); return ses
 QAbstractItemModel *Workspace::messages() const { const auto *session = data_->active(); return session ? session->messages : nullptr; }
 QString Workspace::draft() const { const auto *session = data_->active(); return session ? session->draft : QString(); }
 QVariantMap Workspace::question() const { const auto *session = data_->active(); return session ? session->question : QVariantMap(); }
+RemoteClient *Workspace::remote() const { return data_->remote; }
+QVariantMap Workspace::desktopStatus() const { const auto *session = data_->active(); return session ? session->desktopStatus : QVariantMap(); }
+bool Workspace::desktopStatusLoading() const { const auto *session = data_->active(); return session && session->desktopStatusLoading; }
+QString Workspace::desktopStatusError() const { const auto *session = data_->active(); return session ? session->desktopStatusError : QString(); }
+bool Workspace::controlOpen() const { const auto *session = data_->active(); return session && session->controlOpen; }
+bool Workspace::controlOpenKnown() const { const auto *session = data_->active(); return session && session->controlOpenKnown; }
+bool Workspace::controlOpenChanging() const { const auto *session = data_->active(); return session && session->controlOpenChanging; }
+QVariantList Workspace::controlRequests() const { const auto *session = data_->active(); return session ? session->controlRequests : QVariantList(); }
+bool Workspace::controlRequestsLoading() const { const auto *session = data_->active(); return session && session->controlRequestsLoading; }
+QString Workspace::controlRequestError() const { const auto *session = data_->active(); return session ? session->controlRequestError : QString(); }
+QVariantMap Workspace::usageReport() const { const auto *session = data_->active(); return session ? session->usageReport : QVariantMap(); }
+QVariantMap Workspace::statisticsReport() const { const auto *session = data_->active(); return session ? session->statisticsReport : QVariantMap(); }
+bool Workspace::usageReportLoading() const { const auto *session = data_->active(); return session && session->usageReportLoading; }
+bool Workspace::statisticsReportLoading() const { const auto *session = data_->active(); return session && session->statisticsReportLoading; }
+QString Workspace::usageReportError() const { const auto *session = data_->active(); return session ? session->usageReportError : QString(); }
+QString Workspace::statisticsReportError() const { const auto *session = data_->active(); return session ? session->statisticsReportError : QString(); }
 
 void Workspace::setDraft(const QString &draft) {
 	if (auto *session = data_->active()) data_->setDraft(*session, draft);
@@ -1361,12 +1675,75 @@ void Workspace::selectSession(int index) {
 	emit messagesChanged();
 	emit draftChanged();
 	emit questionChanged();
+	emit desktopStatusChanged();
+	emit controlOpenChanged();
+	emit controlRequestsChanged();
+	emit reportChanged();
+	if (auto *session = data_->active()) {
+		if (!session->controlOpenKnown) data_->requestControlOpen(*session);
+		data_->requestControlRequests(*session);
+		data_->scheduleDesktopStatus(*session);
+	}
 }
 
 void Workspace::newSession(const QString &directory) {
 	data_->createSession(directory, true);
 	const int index = static_cast<int>(data_->sessionList.size()) - 1;
 	if (index != data_->current) selectSession(index);
+}
+
+void Workspace::refreshDesktopStatus() {
+	auto *session = data_->active();
+	if (!session) return;
+	if (session->desktopStatusTimer) session->desktopStatusTimer->stop();
+	data_->requestDesktopStatus(*session);
+}
+
+void Workspace::setControlOpen(bool open) {
+	auto *session = data_->active();
+	if (!session || !session->ready || session->sessionId.isEmpty() || session->controlOpenChanging)
+		return;
+	if (session->controlOpenKnown && session->controlOpen == open) return;
+	session->controlOpenChanging = true;
+	emit controlOpenChanged();
+	const QString id = data_->newId();
+	session->pending.insert(id,
+		{QStringLiteral("set_control_open"), {}, ++data_->nextRequest, {}, 0, session->sessionId});
+	if (!data_->writeFrame(*session,
+			{{"type", "set_control_open"}, {"id", id}, {"sessionId", session->sessionId}, {"open", open}})) {
+		session->pending.remove(id);
+		session->controlOpenChanging = false;
+		emit controlOpenChanged();
+	}
+}
+
+void Workspace::refreshControlRequests() {
+	if (auto *session = data_->active()) data_->requestControlRequests(*session);
+}
+
+void Workspace::decideControlRequest(const QString &requestId, const QString &decision) {
+	auto *session = data_->active();
+	if (!session || !session->ready || session->sessionId.isEmpty() || requestId.isEmpty() ||
+		(decision != QLatin1String("allow_10m") && decision != QLatin1String("allow_session") &&
+			decision != QLatin1String("deny")))
+		return;
+	session->controlRequestError.clear();
+	const QString id = data_->newId();
+	session->pending.insert(id,
+		{QStringLiteral("decide_control_request"), {}, ++data_->nextRequest, {}, 0,
+			session->sessionId, requestId});
+	if (!data_->writeFrame(*session, {{"type", "decide_control_request"}, {"id", id},
+			{"sessionId", session->sessionId}, {"requestId", requestId}, {"decision", decision}})) {
+		session->pending.remove(id);
+		session->controlRequestError = QStringLiteral("无法处理控制请求");
+	}
+	emit controlRequestsChanged();
+}
+
+void Workspace::loadDesktopReport(const QString &report, const QString &range, bool refresh) {
+	auto *session = data_->active();
+	if (!session) return;
+	data_->requestDesktopReport(*session, report, range, refresh);
 }
 
 void Workspace::send(const QString &message) {

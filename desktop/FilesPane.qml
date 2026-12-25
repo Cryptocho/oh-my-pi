@@ -298,10 +298,10 @@ Item {
                         rightMargin: 12
                     }
                     spacing: 9
-                    Glyph {
+                    NerdIcon {
                         anchors.verticalCenter: parent.verticalCenter
-                        width: 15
-                        symbol: "files"
+                        pixelSize: 15
+                        codepoint: 0xf15b
                         ink: files.selectedPath.length > 0 && files.fileError.length === 0 ? "#91baff" : "#748099"
                     }
                     Text {
@@ -486,10 +486,10 @@ Item {
                     width: Math.min(parent.width - 48, 420)
                     spacing: 11
                     visible: !codeViewport.visible
-                    Glyph {
+                    NerdIcon {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        width: 30
-                        symbol: files.fileError.length > 0 ? "files" : "folder"
+                        pixelSize: 28
+                        codepoint: files.fileError.length > 0 ? 0xf15b : 0xf07c
                         ink: "#52617b"
                     }
                     Text {

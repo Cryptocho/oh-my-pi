@@ -85,10 +85,10 @@ Item {
         width: row.user ? Math.min(parent.width * 0.86, message.implicitWidth + 32) : parent.width
         height: row.tool ? 40 + (row.expanded ? message.height + 16 : 0)
                          : message.height + (row.user ? 22 : 0)
-        color: row.user ? "#24293a" : row.tool ? "#cf151821" : "transparent"
-        radius: row.tool ? 9 : 13
+        color: row.user ? "#24293a" : row.tool ? "#15171d" : "transparent"
+        radius: row.tool ? 6 : 13
         bottomRightRadius: row.user ? 4 : radius
-        border.color: row.user ? "#363e56" : row.tool ? "#292f3e" : "transparent"
+        border.color: row.user ? "#363e56" : row.tool ? "#242630" : "transparent"
 
         AbstractButton {
             id: toggle
@@ -108,13 +108,13 @@ Item {
             contentItem: RowLayout {
                 spacing: 10
                 anchors { fill: parent; leftMargin: 14; rightMargin: 12 }
-                Glyph { symbol: "terminal"; ink: "#8cb7ff"; implicitWidth: 16 }
+                NerdIcon { codepoint: 0xf120; ink: "#92a9ca"; pixelSize: 15; Layout.preferredWidth: 16 }
                 Text {
                     text: row.label || "工具"
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
                     Layout.maximumWidth: row.width * 0.48
-                    color: "#acd0ff"
+                    color: "#a9b8d0"
                 }
                 Text {
                     Layout.fillWidth: true
@@ -123,9 +123,11 @@ Item {
                     elide: Text.ElideRight
                     color: "#959fb5"
                 }
-                Glyph {
-                    symbol: "right"
-                    implicitWidth: 15
+                NerdIcon {
+                    codepoint: 0xf105
+                    pixelSize: 15
+                    ink: "#7f8ba0"
+                    Layout.preferredWidth: 15
                     rotation: row.expanded ? 90 : 0
                     Behavior on rotation { NumberAnimation { duration: 110 } }
                 }

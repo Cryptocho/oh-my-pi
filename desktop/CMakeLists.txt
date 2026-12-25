@@ -9,6 +9,7 @@ find_package(Qt6 6.12 REQUIRED COMPONENTS
 	QuickLayouts
 	QuickShapes
 	Multimedia
+	Widgets
 )
 
 qt_standard_project_setup(REQUIRES 6.12)
@@ -31,7 +32,23 @@ qt_add_qml_module(omp-desktop
 		FilesPane.qml
 		Dragon.qml
 		RoundDragon.qml
+		UsagePage.qml
+		StatisticsPage.qml
+		ReportSection.qml
+		ReportMetricCard.qml
+		ReportTrendChart.qml
+		StatusBar.qml
+		InstancesPage.qml
+		SettingsPage.qml
+		RemoteChatPane.qml
+		NerdIcon.qml
+		RemoteAskForm.qml
+		ComposerScene.qml
 	SOURCES
+		tray-controller.h
+		tray-controller.cpp
+		remote-client.h
+		remote-client.cpp
 		workspace.h
 		workspace.cpp
 		file-browser.h
@@ -47,6 +64,15 @@ qt_add_resources(omp-desktop desktop_assets
 		"${CMAKE_CURRENT_SOURCE_DIR}/assets/sunroom/spritesheet-extended.png"
 )
 
+qt_add_resources(omp-desktop desktop_status_font
+	PREFIX "/qt/qml/OmpDesktop"
+	BASE "${CMAKE_CURRENT_SOURCE_DIR}/../mobile/assets/fonts"
+	FILES
+		"${CMAKE_CURRENT_SOURCE_DIR}/../mobile/assets/fonts/OmpTitle.ttf"
+		"${CMAKE_CURRENT_SOURCE_DIR}/../mobile/assets/fonts/OmpTitle-LICENSE.txt"
+		"${CMAKE_CURRENT_SOURCE_DIR}/../mobile/assets/fonts/OmpSymbols-LICENSE.txt"
+)
+
 target_link_libraries(omp-desktop
 	PRIVATE
 		Qt6::Quick
@@ -55,4 +81,5 @@ target_link_libraries(omp-desktop
 		Qt6::QuickLayouts
 		Qt6::QuickShapes
 		Qt6::Multimedia
+		Qt6::Widgets
 )

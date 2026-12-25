@@ -1,3 +1,4 @@
+#include <QApplication>
 #include <QEvent>
 #include <QFont>
 #include <QFontMetricsF>
@@ -7,7 +8,9 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QQmlApplicationEngine>
+#include <QQmlContext>
 #include <QStringList>
+#include <QSystemTrayIcon>
 #include <QTimer>
 #include <QVector>
 #include <QWheelEvent>
@@ -15,6 +18,8 @@
 
 #include <algorithm>
 #include <cstdio>
+
+#include "tray-controller.h"
 
 namespace {
 
@@ -374,18 +379,28 @@ private:
 
 int main(int argc, char *argv[])
 {
-	QGuiApplication app(argc, argv);
-	QGuiApplication::setApplicationName(QStringLiteral("OMP Desktop"));
-	QGuiApplication::setOrganizationName(QStringLiteral("OMP"));
-	QGuiApplication::setFont(QFont(QStringLiteral("JetBrainsMono Nerd Font"), 10));
+	QApplication app(argc, argv);
+	QApplication::setApplicationName(QStringLiteral("OMP Desktop"));
+	QApplication::setOrganizationName(QStringLiteral("OMP"));
+	QApplication::setFont(QFont(QStringLiteral("JetBrainsMono Nerd Font"), 10));
+	app.setQuitOnLastWindowClosed(false);
+
+	DesktopTrayController desktopApp(QSystemTrayIcon::isSystemTrayAvailable(), &app);
 	DiscreteWheelFilter wheelFilter(&app);
 	app.installEventFilter(&wheelFilter);
 
 	QQmlApplicationEngine engine;
+	engine.rootContext()->setContextProperty(QStringLiteral("desktopApp"), &desktopApp);
 	engine.loadFromModule(QStringLiteral("OmpDesktop"), QStringLiteral("Main"));
 	if (engine.rootObjects().isEmpty()) {
 		return 1;
 	}
+
+	auto *window = qobject_cast<QWindow *>(engine.rootObjects().constFirst());
+	if (!window) {
+		return 1;
+	}
+	desktopApp.attachWindow(window);
 
 	return app.exec();
 }

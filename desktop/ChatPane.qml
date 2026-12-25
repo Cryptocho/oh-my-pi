@@ -46,10 +46,84 @@ Item {
         id: history
         anchors { left: parent.left; right: parent.right; top: parent.top; bottom: pet.top }
         Column {
+            id: controlRequests
+            anchors { top: parent.top; horizontalCenter: parent.horizontalCenter; topMargin: 9 }
+            width: pane.pageWidth
+            spacing: 7
+            visible: pane.workspace.controlRequests.length > 0 || pane.workspace.controlRequestError.length > 0
+            Repeater {
+                model: controlRequests.visible ? pane.workspace.controlRequests : []
+                delegate: Rectangle {
+                    id: requestCard
+                    required property var modelData
+                    width: controlRequests.width
+                    height: 62
+                    radius: 9
+                    color: "#242031"
+                    border.color: "#594865"
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 8
+                        spacing: 7
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Text {
+                                Layout.fillWidth: true
+                                text: "控制请求 · " + (requestCard.modelData.deviceLabel || "已授权设备")
+                                color: "#e7d5f1"
+                                font.pixelSize: 10
+                                elide: Text.ElideRight
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: typeof requestCard.modelData.action === "string"
+                                    ? requestCard.modelData.action : "请求控制此会话"
+                                color: "#a995b4"
+                                font.pixelSize: 9
+                                elide: Text.ElideRight
+                            }
+                        }
+                        DeskButton {
+                            text: "10 分钟"
+                            fill: "#1e302b"
+                            outline: "#315744"
+                            ink: "#a6e3a1"
+                            enabled: !pane.workspace.controlRequestsLoading
+                            onClicked: pane.workspace.decideControlRequest(requestCard.modelData.requestId || "", "allow_10m")
+                        }
+                        DeskButton {
+                            text: "本会话"
+                            fill: "#1e302b"
+                            outline: "#315744"
+                            ink: "#a6e3a1"
+                            enabled: !pane.workspace.controlRequestsLoading
+                            onClicked: pane.workspace.decideControlRequest(requestCard.modelData.requestId || "", "allow_session")
+                        }
+                        DeskButton {
+                            text: "拒绝"
+                            fill: "#2b1c28"
+                            outline: "#58333d"
+                            ink: "#f2b8c6"
+                            enabled: !pane.workspace.controlRequestsLoading
+                            onClicked: pane.workspace.decideControlRequest(requestCard.modelData.requestId || "", "deny")
+                        }
+                    }
+                }
+            }
+            Text {
+                visible: pane.workspace.controlRequestError.length > 0
+                text: pane.workspace.controlRequestError
+                color: "#f2b8c6"
+                font.pixelSize: 9
+            }
+        }
+        Column {
             visible: !transcript.count && !pane.asking && history.height > 220
             anchors.centerIn: parent
-            spacing: 14
-            Glyph { anchors.horizontalCenter: parent.horizontalCenter; width: 54; symbol: "prism" }
+            spacing: 8
+            NerdIcon { anchors.horizontalCenter: parent.horizontalCenter; codepoint: 0xf075; pixelSize: 48 }
             Text {
                 anchors.horizontalCenter: parent.horizontalCenter
                 text: "开始新对话"
@@ -71,14 +145,14 @@ Item {
                 spacing: 10
                 DeskButton {
                     text: "浏览文件"
-                    symbol: "files"
+                    iconCodepoint: 0xf15b
                     fill: "#a41b202e"
                     outline: "#30394e"
                     onClicked: pane.browse()
                 }
                 DeskButton {
                     text: "选择其他目录"
-                    symbol: "folder"
+                    iconCodepoint: 0xf07c
                     hint: "在所选目录新建会话"
                     fill: "#a41b202e"
                     outline: "#30394e"
@@ -88,8 +162,8 @@ Item {
         }
         ListView {
             id: transcript
-            anchors.fill: parent
-            topMargin: 26
+            anchors { left: parent.left; right: parent.right; bottom: parent.bottom; top: controlRequests.visible ? controlRequests.bottom : parent.top }
+            topMargin: 16
             clip: true
             model: pane.workspace.messages
             boundsBehavior: Flickable.StopAtBounds
@@ -121,7 +195,7 @@ Item {
             visible: !transcript.follow && !transcript.atYEnd
             fill: "#222b3b"
             outline: "#3e506d"
-            symbol: "down"
+            iconCodepoint: 0xf078
             hint: "回到底部"
             onClicked: transcript.jumpToEnd()
         }
@@ -129,7 +203,8 @@ Item {
 
     Dragon {
         id: pet
-        anchors { left: dock.left; right: dock.right; bottom: dock.top }
+        anchors { left: dock.left; bottom: dock.top }
+        width: dock.width * 0.42
         height: 60
         busy: pane.workspace.busy
     }
@@ -138,10 +213,14 @@ Item {
         anchors { bottom: parent.bottom; horizontalCenter: parent.horizontalCenter; bottomMargin: 24 }
         width: pane.pageWidth
         height: pane.asking ? questions.implicitHeight + 34 : editor.height + 74
-        color: "#161922"
+        color: "#16171d"
         radius: 16
-        border.color: composer.activeFocus || questions.activeFocus ? "#49648c" : "#32394a"
-        Behavior on border.color { ColorAnimation { duration: 150 } }
+        clip: false
+        ComposerScene {
+            anchors.fill: parent
+            busy: pane.workspace.busy
+            focused: composer.activeFocus || questions.activeFocus
+        }
         ScrollView {
             id: editor
             visible: !pane.asking
@@ -180,14 +259,14 @@ Item {
         RowLayout {
             visible: !pane.asking
             anchors { left: parent.left; leftMargin: 16; right: parent.right; rightMargin: 13; bottom: parent.bottom; bottomMargin: 12 }
-            spacing: 14
+            spacing: 8
             Rectangle {
                 Layout.preferredWidth: modelName.implicitWidth + 42
                 Layout.maximumWidth: dock.width - 250
                 implicitHeight: 28
                 radius: 9
-                color: "#202635"
-                border.color: "#2d3549"
+                color: "#202126"
+                border.color: "#353640"
                 Glyph { anchors.verticalCenter: parent.verticalCenter; x: 9; width: 15; symbol: "prism" }
                 Text {
                     id: modelName
@@ -199,20 +278,32 @@ Item {
                     elide: Text.ElideMiddle
                 }
             }
-            Item { Layout.fillWidth: true }
-            Text {
-                text: pane.workspace.busy ? "Esc 停止" : "Enter 发送 · Shift+Enter 换行"
-                color: "#8792ab"
-                font.pointSize: 9
+            StatusBar {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 30
+                Layout.preferredHeight: 30
+                Layout.minimumHeight: 30
+                Layout.maximumHeight: 30
+                snapshot: pane.workspace.desktopStatus
+                sessionState: pane.workspace.status
             }
             DeskButton {
                 id: submit
+                circular: true
+                Layout.preferredWidth: 30
+                Layout.minimumWidth: 30
+                Layout.maximumWidth: 30
+                Layout.preferredHeight: 30
+                Layout.minimumHeight: 30
+                Layout.maximumHeight: 30
+                text: ""
                 enabled: pane.workspace.busy || (composer.text.trim().length > 0 && pane.workspace.status === "ready")
-                symbol: pane.workspace.busy ? "stop" : "up"
+                iconCodepoint: pane.workspace.busy ? 0xf04d : 0xf062
                 hint: pane.workspace.busy ? "停止" : "发送"
-                symbolSize: 21
-                fill: pane.workspace.busy ? "#ffc1c8" : "#97bdff"
-                ink: "#111a2a"
+                symbolSize: 13
+                fill: "#1b1d25"
+                outline: pane.workspace.busy ? "#a59cff" : "#8db8ff"
+                ink: "#eef1ff"
                 onClicked: pane.workspace.busy ? pane.workspace.abort() : pane.send()
             }
         }

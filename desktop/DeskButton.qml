@@ -5,6 +5,8 @@ import QtQuick.Layouts
 AbstractButton {
     id: button
     property string symbol
+    property int iconCodepoint: 0
+    property bool circular: false
     property string hint
     property color ink: "#d2d9e9"
     property color fill: "transparent"
@@ -25,9 +27,10 @@ AbstractButton {
     HoverHandler { cursorShape: Qt.PointingHandCursor }
 
     background: Rectangle {
-        radius: 8
+        radius: button.circular ? Math.min(width, height) / 2 : 8
         color: button.fill
         border.color: button.visualFocus ? "#93c3ff" : button.outline
+        border.width: button.circular ? 1.5 : 1
         Rectangle {
             anchors.fill: parent
             radius: parent.radius
@@ -44,10 +47,18 @@ AbstractButton {
             width: Math.min(implicitWidth, parent.width)
             spacing: 7
             Glyph {
-                visible: button.symbol.length > 0
+                visible: button.symbol.length > 0 && button.iconCodepoint === 0
                 symbol: button.symbol
                 ink: button.ink
                 implicitWidth: button.symbolSize
+            }
+            NerdIcon {
+                visible: button.iconCodepoint > 0
+                codepoint: button.iconCodepoint
+                ink: button.ink
+                pixelSize: button.symbolSize
+                Layout.preferredWidth: button.symbolSize
+                Layout.preferredHeight: button.symbolSize
             }
             Text {
                 visible: button.text.length > 0
