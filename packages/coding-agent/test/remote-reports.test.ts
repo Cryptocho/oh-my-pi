@@ -131,7 +131,6 @@ function localDayBefore(day: string, days: number): string {
 
 function provider(
 	options: {
-		identityId?: string;
 		computerId?: string;
 		instanceId?: string;
 		stats?: RemoteReportStatsSource;
@@ -140,7 +139,6 @@ function provider(
 	} = {},
 ): RemoteReportProvider {
 	return new RemoteReportProvider({
-		identityId: options.identityId ?? OWNER,
 		computerId: options.computerId ?? COMPUTER,
 		instanceId: options.instanceId ?? INSTANCE,
 		...(options.stats ? { stats: options.stats } : {}),
@@ -377,27 +375,25 @@ describe("RemoteReportProvider", () => {
 		expect(usage.data.activity.totalCost).toBe(0);
 	});
 
-	test("does not query or disclose reports for another identity", async () => {
+	test("lets an authenticated non-owner read an online computer report without exposing actor identifiers", async () => {
 		let dataReads = 0;
 		const source: RemoteReportStatsSource = {
 			async loadDashboard() {
-				dataReads++;
-				throw new Error("must not reach report data");
+				throw new Error("not used by usage report");
 			},
 			async loadActivity() {
 				dataReads++;
-				throw new Error("must not reach report data");
+				return [];
 			},
 		};
-		const reports = provider({ stats: source });
-		const reply = await reports.handle(request(), { ...actor, identityId: "other-owner" });
-		expect(reply).toEqual({
-			type: "error",
-			id: "request-1",
-			code: "not_owner",
-			message: "Reports are available only to the computer owner.",
-		});
-		expect(dataReads).toBe(0);
+		const reports = provider({ stats: source, usageSnapshots: async () => [] });
+		const reply = await reports.handle(request({ report: "usage" }), { ...actor, identityId: "other-user" });
+		expect(reply.type).toBe("report");
+		if (reply.type !== "report" || reply.report !== "usage") throw new Error("Expected usage report");
+		expect(dataReads).toBe(1);
+		expect(JSON.stringify(reply)).not.toContain("other-user");
+		expect(JSON.stringify(reply)).not.toContain(actor.deviceId);
+		expect(JSON.stringify(reply)).not.toContain(actor.connectionId);
 	});
 
 	test("rejects a different computer or instance before reading local data", async () => {

@@ -382,7 +382,7 @@ describe("remote desktop controller", () => {
 		controller.dispose();
 	});
 
-	test("routes owner reports without a session subscription and returns only to the requester", async () => {
+	test("routes owner and non-owner reports without granting session control", async () => {
 		const frames: RemoteDesktopFrame[] = [];
 		const listeners = new Set<() => void>();
 		const calls: Array<{ id: string; refresh?: boolean; actor: RemoteActor }> = [];
@@ -431,7 +431,7 @@ describe("remote desktop controller", () => {
 						...(payload.refresh !== undefined ? { refresh: payload.refresh } : {}),
 						actor,
 					});
-					return report;
+					return { ...report, id: payload.id };
 				},
 			},
 			send: frame => frames.push(frame),
@@ -440,7 +440,7 @@ describe("remote desktop controller", () => {
 		acknowledgeRegistration(controller, frames);
 		request(controller, guest, {
 			type: "report",
-			id: "usage-1",
+			id: "guest-usage-1",
 			computerId: "computer-1",
 			instanceId: "instance-report",
 			report: "usage",
@@ -453,12 +453,30 @@ describe("remote desktop controller", () => {
 			report: "usage",
 			refresh: true,
 		});
+		request(controller, guest, {
+			type: "action",
+			id: "guest-control-1",
+			sessionId: "session-1",
+			action: { kind: "send", text: "not allowed" },
+		});
 		await flush();
 
-		expect(calls).toEqual([{ id: "usage-1", refresh: true, actor: owner }]);
+		expect(calls).toEqual([
+			{ id: "guest-usage-1", actor: guest },
+			{ id: "usage-1", refresh: true, actor: owner },
+		]);
 		expect(response(frames, owner.connectionId, "report")).toEqual(report);
-		expect(response(frames, guest.connectionId, "error")).toMatchObject({ code: "not_owner" });
-		expect(frames.filter(frame => frame.type === "deliver" && frame.payload.type === "report")).toHaveLength(1);
+		expect(response(frames, guest.connectionId, "report")).toEqual({ ...report, id: "guest-usage-1" });
+		expect(response(frames, guest.connectionId, "error")).toMatchObject({
+			id: "guest-control-1",
+			code: "not_subscribed",
+		});
+		expect(frames.filter(frame => frame.type === "deliver" && frame.payload.type === "report")).toHaveLength(2);
+		expect(
+			frames.some(
+				frame => frame.type === "deliver" && frame.to === guest.connectionId && frame.payload.type === "ack",
+			),
+		).toBe(false);
 		controller.dispose();
 	});
 

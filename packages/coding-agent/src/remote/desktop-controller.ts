@@ -809,15 +809,6 @@ export class RemoteDesktopController {
 		}
 
 		if (request.type === "report") {
-			if (!this.#isOwner(actor)) {
-				this.#deliver(actor.connectionId, {
-					type: "error",
-					id: request.id,
-					code: "not_owner",
-					message: "Reports are available only to this computer's owner.",
-				});
-				return;
-			}
 			if (request.instanceId !== this.#instanceId) {
 				this.#deliver(actor.connectionId, {
 					type: "error",

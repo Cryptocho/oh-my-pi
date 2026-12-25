@@ -242,7 +242,6 @@ export interface RemoteReportStatsSource {
 }
 
 export interface RemoteReportProviderOptions {
-	identityId: string;
 	computerId: string;
 	instanceId: string;
 	stats?: RemoteReportStatsSource;
@@ -267,7 +266,6 @@ const ALLOWED_RANGES = new Set<DashboardReportRange>(["1h", "24h", "2d", "3d", "
  * snapshots. It never reads provider credentials, transcripts, or request detail.
  */
 export class RemoteReportProvider implements RemoteReportHandler {
-	readonly #identityId: string;
 	readonly #computerId: string;
 	readonly #instanceId: string;
 	readonly #stats: RemoteReportStatsSource;
@@ -275,7 +273,6 @@ export class RemoteReportProvider implements RemoteReportHandler {
 	readonly #liveUsage: RemoteLiveUsageSource | undefined;
 
 	constructor(options: RemoteReportProviderOptions) {
-		this.#identityId = options.identityId;
 		this.#computerId = options.computerId;
 		this.#instanceId = options.instanceId;
 		this.#stats = options.stats ?? localStatsSource;
@@ -309,14 +306,14 @@ export class RemoteReportProvider implements RemoteReportHandler {
 			typeof actor.identityId !== "string" ||
 			typeof actor.deviceId !== "string" ||
 			typeof actor.connectionId !== "string" ||
+			actor.identityId.length === 0 ||
+			actor.deviceId.length === 0 ||
+			actor.connectionId.length === 0 ||
 			actor.identityId.length > 128 ||
 			actor.deviceId.length > 128 ||
 			actor.connectionId.length > 128
 		) {
 			return reportError(request.id, "invalid_payload", "Invalid authenticated actor.");
-		}
-		if (actor.identityId !== this.#identityId) {
-			return reportError(request.id, "not_owner", "Reports are available only to the computer owner.");
 		}
 		if (request.computerId !== this.#computerId) {
 			return reportError(request.id, "wrong_computer", "The selected computer is unavailable.");

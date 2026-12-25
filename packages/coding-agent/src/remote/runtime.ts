@@ -519,7 +519,6 @@ export class RemoteDesktopRuntime {
 					handle: async (request, actor) => {
 						const { RemoteReportProvider } = await import("./report-provider");
 						return new RemoteReportProvider({
-							identityId: this.#config!.identityId,
 							computerId: this.#config!.computer!.computerId,
 							instanceId: this.#instanceId,
 						}).handle(request, actor);

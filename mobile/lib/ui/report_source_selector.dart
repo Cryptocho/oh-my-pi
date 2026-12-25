@@ -5,19 +5,26 @@ import 'theme.dart';
 
 List<RemoteInstance> reportSourceComputers(
   List<RemoteInstance> instances,
-  String ownerId, {
+  String identityId, {
   String? preferredComputerId,
   String? preferredInstanceId,
 }) {
   final byComputer = <String, List<RemoteInstance>>{};
   for (final instance in instances) {
-    if (instance.ownerId != ownerId || !instance.online) continue;
+    if (!instance.online) continue;
     byComputer.putIfAbsent(instance.computerId, () => []).add(instance);
   }
 
   final sources = byComputer.entries.map((entry) {
     final candidates = entry.value
-      ..sort((a, b) => a.instanceId.compareTo(b.instanceId));
+      ..sort((a, b) {
+        final ownership = (a.ownerId == identityId ? 0 : 1).compareTo(
+          b.ownerId == identityId ? 0 : 1,
+        );
+        return ownership != 0
+            ? ownership
+            : a.instanceId.compareTo(b.instanceId);
+      });
     if (entry.key == preferredComputerId) {
       final preferred = candidates
           .where((item) => item.instanceId == preferredInstanceId)
@@ -27,8 +34,13 @@ List<RemoteInstance> reportSourceComputers(
     return candidates.first;
   }).toList();
   sources.sort((a, b) {
+    final ownership = (a.ownerId == identityId ? 0 : 1).compareTo(
+      b.ownerId == identityId ? 0 : 1,
+    );
+    if (ownership != 0) return ownership;
     final label = a.computerLabel.compareTo(b.computerLabel);
-    return label != 0 ? label : a.computerId.compareTo(b.computerId);
+    if (label != 0) return label;
+    return a.computerId.compareTo(b.computerId);
   });
   return sources;
 }
@@ -36,7 +48,7 @@ List<RemoteInstance> reportSourceComputers(
 class ReportSourceSelector extends StatelessWidget {
   const ReportSourceSelector({
     required this.instances,
-    required this.ownerId,
+    required this.identityId,
     required this.selectedComputerId,
     required this.onSelected,
     this.preferredInstanceId,
@@ -44,7 +56,7 @@ class ReportSourceSelector extends StatelessWidget {
   });
 
   final List<RemoteInstance> instances;
-  final String ownerId;
+  final String identityId;
   final String? selectedComputerId;
   final String? preferredInstanceId;
   final ValueChanged<RemoteInstance> onSelected;
@@ -53,7 +65,7 @@ class ReportSourceSelector extends StatelessWidget {
   Widget build(BuildContext context) {
     final choices = reportSourceComputers(
       instances,
-      ownerId,
+      identityId,
       preferredComputerId: selectedComputerId,
       preferredInstanceId: preferredInstanceId,
     );
@@ -72,7 +84,7 @@ class ReportSourceSelector extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      '没有在线的自有电脑',
+                      '没有在线电脑',
                       style: const TextStyle(
                         color: Mocha.text,
                         fontWeight: FontWeight.w600,
@@ -80,7 +92,7 @@ class ReportSourceSelector extends StatelessWidget {
                     ),
                     const SizedBox(height: 5),
                     Text(
-                      '连接一台自己的电脑后即可查看报表。',
+                      '连接一台在线电脑后即可查看报表。',
                       style: const TextStyle(color: Mocha.muted, height: 1.4),
                     ),
                   ],
@@ -92,31 +104,17 @@ class ReportSourceSelector extends StatelessWidget {
       );
     }
 
+    final itemLabels = <String, String>{};
     final labelCounts = <String, int>{};
     for (final item in choices) {
-      labelCounts.update(
-        item.computerLabel,
-        (count) => count + 1,
-        ifAbsent: () => 1,
-      );
-    }
-    final itemLabels = <String, String>{};
-    for (final item in choices) {
       var label = item.computerLabel;
-      if (labelCounts[label]! > 1) {
-        var length = item.computerId.length < 8 ? item.computerId.length : 8;
-        while (length < item.computerId.length &&
-            choices.any(
-              (other) =>
-                  other.computerId != item.computerId &&
-                  other.computerLabel == item.computerLabel &&
-                  other.computerId.startsWith(
-                    item.computerId.substring(0, length),
-                  ),
-            )) {
-          length++;
-        }
-        label = '$label · ${item.computerId.substring(0, length)}';
+      if (item.ownerId != identityId) {
+        label = '$label · 其他用户';
+      }
+      final occurrence = (labelCounts[label] ?? 0) + 1;
+      labelCounts[label] = occurrence;
+      if (occurrence > 1) {
+        label = '$label · $occurrence';
       }
       itemLabels[item.computerId] = label;
     }

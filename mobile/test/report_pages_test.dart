@@ -90,6 +90,21 @@ const _otherOwner = RemoteInstance(
   ),
 );
 
+const _sameLabelOtherOwner = RemoteInstance(
+  instanceId: 'omp-other-same-name',
+  computerId: 'computer-other-same-name',
+  computerLabel: '工作站 A',
+  ownerId: 'owner-b',
+  ownerName: '他人',
+  online: true,
+  status: InstanceStatus(
+    sessionId: 'unused',
+    project: '',
+    title: '',
+    state: InstanceState.idle,
+  ),
+);
+
 final _quotaReset = DateTime(2026, 12, 25, 8).millisecondsSinceEpoch;
 
 String _localDay(DateTime date) =>
@@ -551,13 +566,13 @@ void main() {
     FlutterSecureStoragePlatform.instance = originalStorage;
   });
 
-  test('report sources select one stable live instance per owned computer', () {
+  test('report sources select one stable online instance per computer', () {
     const offlineComputer = RemoteInstance(
       instanceId: 'omp-offline',
       computerId: 'computer-offline',
       computerLabel: '离线工作站',
-      ownerId: 'owner-a',
-      ownerName: '我',
+      ownerId: 'owner-b',
+      ownerName: '他人',
       online: false,
       status: InstanceStatus(
         sessionId: 'unused',
@@ -573,6 +588,7 @@ void main() {
         _firstComputerSecondInstance,
         _firstComputer,
         _sameNamedComputer,
+        _sameLabelOtherOwner,
       ],
       'owner-a',
       preferredComputerId: 'computer-a',
@@ -582,6 +598,8 @@ void main() {
     expect(sources.map((source) => source.computerId).toList(), [
       'computer-a',
       'computer-c',
+      'computer-other',
+      'computer-other-same-name',
     ]);
     expect(sources.first.instanceId, 'omp-a2');
   });
@@ -826,37 +844,45 @@ void main() {
     },
   );
 
-  testWidgets('usage switches only to an explicitly selected owned computer', (
-    tester,
-  ) async {
-    tester.view.physicalSize = const Size(360, 780);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+  testWidgets(
+    'usage switches to another identity’s online computer without exposing IDs',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
 
-    final client = _ReportClient();
-    final app = _ReportApp(client, [
-      _otherOwner,
-      _firstComputer,
-      _secondComputer,
-    ]);
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: buildRemoteTheme(),
-        home: Scaffold(body: UsagePage(app: app, active: true)),
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(client.usageRequests.single, ('computer-a', 'omp-a'));
-    expect(find.text('他人的电脑'), findsNothing);
+      final client = _ReportClient();
+      final app = _ReportApp(client, [
+        _otherOwner,
+        _firstComputer,
+        _secondComputer,
+      ]);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: Scaffold(body: UsagePage(app: app, active: true)),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(client.usageRequests.single, ('computer-a', 'omp-a'));
 
-    await tester.tap(find.byType(DropdownButtonFormField<String>));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('工作站 B'));
-    await tester.pumpAndSettle();
-    expect(client.usageRequests.last, ('computer-b', 'omp-b'));
-    expect(client.usageRequests, hasLength(2));
-  });
+      await tester.tap(find.byType(DropdownButtonFormField<String>));
+      await tester.pumpAndSettle();
+      expect(find.text('他人的电脑 · 其他用户'), findsOneWidget);
+      expect(find.textContaining('computer-other'), findsNothing);
+      await tester.tap(find.text('他人的电脑 · 其他用户'));
+      await tester.pumpAndSettle();
+      expect(client.usageRequests.last, ('computer-other', 'omp-other'));
+
+      await tester.tap(find.byType(DropdownButtonFormField<String>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('工作站 B'));
+      await tester.pumpAndSettle();
+      expect(client.usageRequests.last, ('computer-b', 'omp-b'));
+      expect(client.usageRequests, hasLength(3));
+    },
+  );
 
   testWidgets(
     'usage shows one source per online computer and follows instance churn',
@@ -869,6 +895,7 @@ void main() {
       final client = _ReportClient();
       final app = _ReportApp(client, [
         _otherOwner,
+        _sameLabelOtherOwner,
         _firstComputer,
         _firstComputerSecondInstance,
         _sameNamedComputer,
@@ -884,15 +911,17 @@ void main() {
 
       await tester.tap(find.byType(DropdownButtonFormField<String>));
       await tester.pumpAndSettle();
-      expect(find.text('工作站 A · computer-a'), findsWidgets);
-      expect(find.text('工作站 A · computer-c'), findsOneWidget);
-      await tester.tap(find.text('工作站 A · computer-c'));
+      expect(find.text('工作站 A'), findsWidgets);
+      expect(find.text('工作站 A · 2'), findsOneWidget);
+      expect(find.text('工作站 A · 其他用户'), findsOneWidget);
+      expect(find.textContaining('computer-'), findsNothing);
+      await tester.tap(find.text('工作站 A · 2'));
       await tester.pumpAndSettle();
       expect(client.usageRequests.last, ('computer-c', 'omp-c'));
 
       await tester.tap(find.byType(DropdownButtonFormField<String>));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('工作站 A · computer-a'));
+      await tester.tap(find.text('工作站 A'));
       await tester.pumpAndSettle();
       expect(client.usageRequests.last, ('computer-a', 'omp-a'));
 
@@ -940,7 +969,7 @@ void main() {
         ),
       );
       final offlineClient = _ReportClient();
-      final offlineApp = _ReportApp(offlineClient, [offline, _otherOwner]);
+      final offlineApp = _ReportApp(offlineClient, [offline]);
       await tester.pumpWidget(
         MaterialApp(
           theme: buildRemoteTheme(),
@@ -954,7 +983,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('没有在线的自有电脑'), findsOneWidget);
+      expect(find.text('没有在线电脑'), findsOneWidget);
       expect(offlineClient.usageRequests, isEmpty);
 
       final noPriceApp = _ReportApp(
@@ -1289,6 +1318,40 @@ void main() {
     },
   );
 
+  testWidgets(
+    'statistics can fetch another identity’s online computer without control',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final client = _ReportClient();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: Scaffold(
+            body: StatisticsPage(
+              app: _ReportApp(client, [_firstComputer, _otherOwner]),
+              active: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(client.dashboardRequests.single.$1, 'computer-a');
+
+      await tester.tap(find.byType(DropdownButtonFormField<String>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('他人的电脑 · 其他用户'));
+      await tester.pumpAndSettle();
+
+      expect(client.dashboardRequests.last.$1, 'computer-other');
+      expect(client.dashboardRequests.last.$2, 'omp-other');
+      expect(find.textContaining('computer-other'), findsNothing);
+    },
+  );
+
   testWidgets('statistics has empty/offline and error states', (tester) async {
     tester.view.physicalSize = const Size(360, 780);
     tester.view.devicePixelRatio = 1;
@@ -1322,7 +1385,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('没有在线的自有电脑'), findsOneWidget);
+    expect(find.text('没有在线电脑'), findsOneWidget);
     expect(offlineClient.dashboardRequests, isEmpty);
 
     final errorClient = _ReportClient()

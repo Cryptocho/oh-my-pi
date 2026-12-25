@@ -196,7 +196,7 @@ class _UsagePageState extends State<UsagePage> {
   void _scheduleSourceReconciliation() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !widget.active) return;
-      final source = _selectedSource ?? _onlineOwnedSources.firstOrNull;
+      final source = _selectedSource ?? _onlineReportSources.firstOrNull;
       if (source == null) {
         if (_sourceComputerId != null || _report != null || _loading) {
           _requestVersion++;
@@ -225,19 +225,19 @@ class _UsagePageState extends State<UsagePage> {
     });
   }
 
-  List<RemoteInstance> get _onlineOwnedSources => reportSourceComputers(
+  List<RemoteInstance> get _onlineReportSources => reportSourceComputers(
     widget.app.instances,
     widget.app.identityId,
     preferredComputerId: _sourceComputerId,
     preferredInstanceId: _sourceInstanceId,
   );
 
-  RemoteInstance? get _selectedSource => _onlineOwnedSources
+  RemoteInstance? get _selectedSource => _onlineReportSources
       .where((item) => item.computerId == _sourceComputerId)
       .firstOrNull;
 
   void _selectSource(RemoteInstance source) {
-    if (!source.online || source.ownerId != widget.app.identityId) return;
+    if (!source.online) return;
     setState(() {
       _sourceComputerId = source.computerId;
       _sourceInstanceId = source.instanceId;
@@ -249,7 +249,7 @@ class _UsagePageState extends State<UsagePage> {
   }
 
   Future<void> _load(RemoteInstance source, {bool refresh = false}) async {
-    if (!source.online || source.ownerId != widget.app.identityId) return;
+    if (!source.online) return;
     final version = ++_requestVersion;
     final client = widget.app.client;
     if (client?.isOpen != true) {
@@ -293,7 +293,7 @@ class _UsagePageState extends State<UsagePage> {
 
   Future<void> _refresh() async {
     await widget.app.refreshInstances();
-    final source = _selectedSource ?? _onlineOwnedSources.firstOrNull;
+    final source = _selectedSource ?? _onlineReportSources.firstOrNull;
     if (source == null) {
       _requestVersion++;
       setState(() {
@@ -372,7 +372,7 @@ class _UsagePageState extends State<UsagePage> {
                 children: [
                   ReportSourceSelector(
                     instances: widget.app.instances,
-                    ownerId: widget.app.identityId,
+                    identityId: widget.app.identityId,
                     selectedComputerId: _sourceComputerId,
                     preferredInstanceId: _sourceInstanceId,
                     onSelected: _selectSource,
@@ -391,7 +391,7 @@ class _UsagePageState extends State<UsagePage> {
                     )
                   else if (_loading && report == null)
                     const _ReportLoading()
-                  else if (report == null && _onlineOwnedSources.isNotEmpty)
+                  else if (report == null && _onlineReportSources.isNotEmpty)
                     const _ReportIdle()
                   else if (report != null) ...[
                     _SnapshotHeader(

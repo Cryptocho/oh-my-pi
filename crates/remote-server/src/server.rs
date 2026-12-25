@@ -1499,9 +1499,6 @@ impl Relay {
 			return Err("instance_offline");
 		}
 		let report = if payload_type == "report" {
-			if instance.owner_id != client.device.identity_id {
-				return Err("not_owner");
-			}
 			let computer_id = payload
 				.get("computerId")
 				.and_then(Value::as_str)
@@ -1632,9 +1629,6 @@ impl Relay {
 			if pending.kind == RouteKind::Report {
 				if recipient.device.kind != DeviceKind::Phone {
 					return Err("phone_required");
-				}
-				if recipient.device.identity_id != instance.owner_id {
-					return Err("not_owner");
 				}
 				if payload.get("sessionId").is_some() {
 					return Err("invalid_payload");
@@ -4425,7 +4419,7 @@ setTimeout(() => fail(6), 5000);
 	}
 
 	#[tokio::test]
-	async fn reports_are_owner_only_and_private_without_a_session_subscription() {
+	async fn reports_are_read_only_and_private_without_a_session_subscription() {
 		let root = tempfile::tempdir().expect("temporary store");
 		let store = Arc::new(Store::open(&root.path().join("remote.sqlite3")).expect("open store"));
 		let (code, _) = store
@@ -4464,6 +4458,7 @@ setTimeout(() => fail(6), 5000);
 		let other_phone = store
 			.authenticate(&other_phone_credential)
 			.expect("authenticate other phone");
+		let other_identity = other_phone.identity_id.clone();
 		assert_ne!(other_phone.identity_id, desktop.identity_id);
 		let computer_id = desktop
 			.computer
@@ -4629,7 +4624,7 @@ setTimeout(() => fail(6), 5000);
 			"request_not_found"
 		);
 
-		let not_owner_id = Uuid::new_v4().to_string();
+		let other_identity_id = Uuid::new_v4().to_string();
 		handle_send(
 			&relay,
 			"other-phone",
@@ -4637,17 +4632,63 @@ setTimeout(() => fail(6), 5000);
 				"instanceId":"instance",
 				"payload":{
 					"type":"report",
-					"id":not_owner_id,
+					"id":other_identity_id,
 					"computerId":computer_id,
 					"instanceId":"instance",
 					"report":"usage"
 				}
 			}),
 		)
-		.expect("reject report from another identity");
-		let error = queued_json(&mut other_receiver);
-		assert_eq!(error["id"], not_owner_id);
-		assert_eq!(error["code"], "not_owner");
+		.expect("route read-only report from another identity");
+		let routed_other = queued_json(&mut desktop_receiver);
+		assert_eq!(routed_other["type"], "request");
+		assert_eq!(routed_other["from"]["identityId"], other_identity);
+		assert_eq!(routed_other["payload"]["type"], "report");
+		assert!(routed_other["payload"].get("sessionId").is_none());
+		assert!(
+			relay
+				.get_client("other-phone")
+				.expect("other phone connection")
+				.subscription
+				.is_none()
+		);
+		let other_response = json!({
+			"type":"report",
+			"id":other_identity_id,
+			"instanceId":"instance",
+			"report":"usage",
+			"data":{"providers":[]}
+		});
+		assert_eq!(
+			relay
+				.deliver("desktop", "owner-phone", other_response.clone())
+				.expect_err("a private report cannot move to another phone"),
+			"request_not_found"
+		);
+		handle_deliver(
+			&relay,
+			"desktop",
+			&json!({"to":"other-phone","payload":other_response}),
+			Some(&desktop_delivery_id),
+		)
+		.expect("return read-only report only to the requesting identity");
+		assert_eq!(queued_json(&mut other_receiver)["payload"]["id"], other_identity_id);
+		assert_eq!(queued_json(&mut desktop_receiver)["type"], "ok");
+		assert_eq!(
+			relay
+				.route_request(
+					"other-phone",
+					"instance",
+					json!({
+						"type":"action",
+						"id":Uuid::new_v4().to_string(),
+						"sessionId":"session",
+						"action":{"kind":"send","text":"not forwarded"}
+					})
+				)
+				.expect_err("report access does not grant session control"),
+			"not_subscribed"
+		);
 		assert!(desktop_receiver.try_recv().is_err());
 
 		let wrong_computer_id = Uuid::new_v4().to_string();
@@ -4770,6 +4811,25 @@ setTimeout(() => fail(6), 5000);
 		let oversized_error = queued_json(&mut reconnected_receiver);
 		assert_eq!(oversized_error["payload"]["code"], "report_too_large");
 		assert_eq!(oversized_error["payload"]["id"], too_large_id);
+
+		relay.remove_connection("desktop");
+		let offline_report_id = Uuid::new_v4().to_string();
+		assert_eq!(
+			relay
+				.route_request(
+					"owner-phone-reconnected",
+					"instance",
+					json!({
+						"type":"report",
+						"id":offline_report_id,
+						"computerId":computer_id,
+						"instanceId":"instance",
+						"report":"usage"
+					})
+				)
+				.expect_err("offline computers cannot serve reports"),
+			"instance_offline"
+		);
 	}
 
 	#[test]

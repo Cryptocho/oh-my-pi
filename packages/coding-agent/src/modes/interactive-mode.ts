@@ -7447,7 +7447,6 @@ export class InteractiveMode implements InteractiveModeContext {
 						const { RemoteReportProvider } = await import("../remote/report-provider");
 						const authStorage = this.session.modelRegistry.authStorage;
 						const provider = new RemoteReportProvider({
-							identityId: actor.identityId,
 							computerId: request.computerId,
 							instanceId: request.instanceId,
 							liveUsage: {
