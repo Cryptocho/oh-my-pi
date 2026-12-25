@@ -705,7 +705,7 @@ impl Relay {
 			.connections
 			.get_mut(connection_id)
 			.ok_or("not_authenticated")?;
-		if client.device.kind != DeviceKind::Phone {
+		if !can_view_instances(client.device.kind) {
 			return Err("phone_required");
 		}
 		client.watching_instances = true;
@@ -1484,7 +1484,7 @@ impl Relay {
 			.get(connection_id)
 			.cloned()
 			.ok_or("not_authenticated")?;
-		if client.device.kind != DeviceKind::Phone {
+		if !can_view_instances(client.device.kind) {
 			return Err("phone_required");
 		}
 		if payload_type == "report"
@@ -1629,7 +1629,7 @@ impl Relay {
 			}
 			let recipient = state.connections.get(to).ok_or("target_offline")?;
 			if pending.kind == RouteKind::Report {
-				if recipient.device.kind != DeviceKind::Phone {
+				if !can_view_instances(recipient.device.kind) {
 					return Err("phone_required");
 				}
 				if payload.get("sessionId").is_some() {
@@ -1682,7 +1682,7 @@ impl Relay {
 			return Err("request_not_found");
 		}
 		let recipient = state.connections.get(to).ok_or("target_offline")?;
-		if recipient.device.kind != DeviceKind::Phone
+		if !can_view_instances(recipient.device.kind)
 			|| recipient
 				.subscription
 				.as_ref()
@@ -3583,6 +3583,17 @@ fn validate_routed_request(payload: &Value) -> bool {
 						.is_some_and(|value| value <= MAX_SAFE_INTEGER)
 				})
 		},
+		Some("control_open") => {
+			let Some(object) = payload.as_object() else {
+				return false;
+			};
+			has_only_fields(object, &["type", "id", "sessionId", "open"])
+				&& payload
+					.get("sessionId")
+					.and_then(Value::as_str)
+					.is_some_and(|session_id| !session_id.is_empty() && valid_text(session_id, 512))
+				&& payload.get("open").is_some_and(Value::is_boolean)
+		},
 		Some("report") => validate_report_request(payload),
 		_ => true,
 	}
@@ -3738,6 +3749,10 @@ fn valid_identifier(value: &str) -> bool {
 	!value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
 }
 
+fn can_view_instances(kind: DeviceKind) -> bool {
+	matches!(kind, DeviceKind::Phone | DeviceKind::Desktop)
+}
+
 fn valid_text(value: &str, max_bytes: usize) -> bool {
 	value.len() <= max_bytes && !value.chars().any(char::is_control)
 }
@@ -3794,6 +3809,7 @@ fn is_request_type(kind: &str) -> bool {
 			| "image_chunk"
 			| "image_cancel"
 			| "control_request"
+			| "control_open"
 			| "control_decide"
 			| "control_revoke"
 			| "action"
@@ -3985,7 +4001,15 @@ fn push_urls_for_offline(
 
 #[cfg(test)]
 mod tests {
+	#[cfg(unix)]
+	use std::os::unix::fs::PermissionsExt;
+	use std::process::Stdio;
+
 	use futures::{SinkExt, StreamExt};
+	use tokio::{
+		io::{AsyncBufReadExt, BufReader},
+		process::{ChildStdout, Command},
+	};
 	use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
 
 	use super::*;
@@ -4104,6 +4128,35 @@ mod tests {
 			}
 		});
 		(task, receiver)
+	}
+
+	async fn test_bun_step(reader: &mut BufReader<ChildStdout>) -> Value {
+		let mut line = String::new();
+		let bytes = tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line))
+			.await
+			.expect("Bun integration step timed out")
+			.expect("read Bun integration output");
+		assert!(bytes > 0, "Bun integration client exited before its next step");
+		serde_json::from_str(&line).expect("Bun integration step is valid JSON")
+	}
+
+	async fn test_host_deliver(socket: &mut TestSocket, to: &str, id: &str, payload: Value) {
+		socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"deliver",
+					"id":id,
+					"to":to,
+					"payload":payload
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send host response");
+		let ack = test_receive_json(socket).await;
+		assert_eq!(ack["type"], "ok", "relay rejected host response: {ack}");
 	}
 
 	async fn test_wait_instance_event(
@@ -4514,6 +4567,9 @@ setTimeout(() => fail(6), 5000);
 		let (phone_credential, phone) = store
 			.activate(&code, "Alice", DeviceKind::Phone, "Phone")
 			.expect("activate phone");
+		let (viewer_credential, _) = store
+			.activate(&code, "Alice", DeviceKind::Desktop, "Viewer desktop")
+			.expect("activate desktop viewer");
 		let (pairing_code, ..) = store
 			.begin_pairing(&desktop, "Computer")
 			.expect("begin pairing");
@@ -4526,6 +4582,10 @@ setTimeout(() => fail(6), 5000);
 		let phone = store
 			.authenticate(&phone_credential)
 			.expect("authenticate phone");
+		let viewer = store
+			.authenticate(&viewer_credential)
+			.expect("authenticate desktop viewer");
+		assert!(viewer.computer.is_none(), "a desktop viewer need not be a paired host");
 		let relay = Relay::new(store, None).expect("create relay");
 		let (desktop_sender, _desktop_receiver) = mpsc::channel(8);
 		let desktop_cancel = CancellationToken::new();
@@ -4562,6 +4622,23 @@ setTimeout(() => fail(6), 5000);
 			watching_instances:  false,
 			watching_launchers:  false,
 		},));
+		let (viewer_sender, _viewer_receiver) = mpsc::channel(8);
+		let viewer_cancel = CancellationToken::new();
+		assert!(relay.register_connection("viewer-connection", Client {
+			device:              viewer,
+			outbound:            Outbound {
+				sender:       viewer_sender,
+				queued_bytes: Arc::new(AtomicUsize::new(0)),
+				cancellation: viewer_cancel.clone(),
+				closing:      Arc::new(AtomicBool::new(false)),
+			},
+			cancellation:        viewer_cancel,
+			registered_instance: None,
+			registered_launcher: false,
+			subscription:        None,
+			watching_instances:  false,
+			watching_launchers:  false,
+		},));
 		let status = json!({
 			"sessionId":"session",
 			"project":"project",
@@ -4576,6 +4653,23 @@ setTimeout(() => fail(6), 5000);
 				.instance_snapshot("phone-connection")
 				.expect("online list")[0]["online"],
 			true
+		);
+		assert_eq!(
+			relay
+				.instance_snapshot("viewer-connection")
+				.expect("desktop viewer instance list")[0]["online"],
+			true
+		);
+		assert_eq!(
+			relay
+				.route_request(
+					"viewer-connection",
+					"instance",
+					json!({"type":"subscribe","sessionId":"session","id":"desktop-subscribe"})
+				)
+				.expect("desktop viewer can subscribe")
+				.0,
+			desktop_connection
 		);
 		relay.remove_connection(desktop_connection);
 		assert_eq!(
@@ -4594,6 +4688,244 @@ setTimeout(() => fail(6), 5000);
 				.expect_err("offline instance rejects detail route"),
 			"instance_offline"
 		);
+	}
+
+	#[tokio::test]
+	async fn desktop_remote_backend_uses_a_local_relay_for_instances_actions_and_open_control() {
+		let root = tempfile::tempdir().expect("temporary store");
+		let store = Arc::new(Store::open(&root.path().join("remote.sqlite3")).expect("open store"));
+		let (activation_code, _) = store
+			.issue_activation_code(1, 60_000)
+			.expect("issue local activation code");
+		let (host_credential, host_device) = store
+			.activate(&activation_code, "Alice", DeviceKind::Desktop, "Host computer")
+			.expect("activate host computer");
+		let (_, owner_phone) = store
+			.activate(&activation_code, "Alice", DeviceKind::Phone, "Owner phone")
+			.expect("activate owner phone");
+		let (pairing_code, ..) = store
+			.begin_pairing(&host_device, "Host computer")
+			.expect("begin host pairing");
+		store
+			.confirm_pairing(&owner_phone, &pairing_code)
+			.expect("authorize host computer");
+
+		let relay = Relay::new(store, None).expect("create local relay");
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+			.await
+			.expect("bind local relay");
+		let address = listener.local_addr().expect("local relay address");
+		let app = Router::new()
+			.route("/v1", get(websocket))
+			.with_state(WsState {
+				relay,
+				heartbeat_interval: Duration::from_secs(60),
+				heartbeat_timeout: Duration::from_secs(120),
+			});
+		let server = tokio::spawn(async move {
+			axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+				.await
+				.expect("serve local relay");
+		});
+		let url = format!("ws://{address}/v1");
+		let mut host_socket = test_connect(&url, &host_credential).await;
+		test_register_instance(&mut host_socket, "local-instance", "local-session").await;
+
+		let backend_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+			.join("../../packages/coding-agent/src/desktop-remote/backend.ts")
+			.canonicalize()
+			.expect("desktop viewer backend exists");
+		let backend_uri = Url::from_file_path(backend_path).expect("desktop backend file URL");
+		let bun_root = root.path().join("bun");
+		let home = bun_root.join("home");
+		let config = bun_root.join("config");
+		let runtime = bun_root.join("runtime");
+		let temp = bun_root.join("tmp");
+		for directory in [&home, &config, &runtime, &temp] {
+			std::fs::create_dir_all(directory).expect("create isolated Bun directory");
+			#[cfg(unix)]
+			std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+				.expect("restrict isolated Bun directory");
+		}
+		let script = include_str!("../tests/fixtures/desktop-remote-client.ts");
+		let mut driver = Command::new("bun");
+		driver
+			.arg("--eval")
+			.arg(script)
+			.env_clear()
+			.env("PATH", std::env::var("PATH").unwrap_or_default())
+			.env("HOME", &home)
+			.env("XDG_CONFIG_HOME", &config)
+			.env("XDG_RUNTIME_DIR", &runtime)
+			.env("TMPDIR", &temp)
+			.env("CI", "1")
+			.env("LANG", "C.UTF-8")
+			.env("QT_QPA_PLATFORM", "offscreen")
+			.env("OMP_REMOTE_TEST_CODE", activation_code)
+			.env("OMP_REMOTE_TEST_URL", &url)
+			.env("OMP_REMOTE_BACKEND", backend_uri.as_str())
+			.stdin(Stdio::null())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::inherit())
+			.kill_on_drop(true);
+		let mut driver = driver
+			.spawn()
+			.expect("launch isolated desktop viewer test driver");
+		let mut script_output =
+			BufReader::new(driver.stdout.take().expect("desktop viewer test stdout"));
+
+		let ready = test_bun_step(&mut script_output).await;
+		assert_eq!(
+			ready["step"], "ready_subscribe",
+			"Bun integration setup failed: {}",
+			ready["message"]
+		);
+		assert_eq!(ready["sessionId"], "local-session");
+		assert_eq!(ready["instanceId"], "local-instance");
+		let subscribe = test_receive_json(&mut host_socket).await;
+		assert_eq!(subscribe["type"], "request");
+		assert_eq!(subscribe["payload"]["type"], "subscribe");
+		assert_eq!(subscribe["payload"]["sessionId"], "local-session");
+		let viewer_connection_id = subscribe["from"]["connectionId"]
+			.as_str()
+			.expect("desktop viewer connection ID");
+		let subscribe_id = subscribe["payload"]["id"]
+			.as_str()
+			.expect("subscribe request ID");
+		let status = json!({
+			"sessionId":"local-session",
+			"project":"/local/project",
+			"title":"Local relay integration",
+			"state":"idle"
+		});
+		test_host_deliver(
+			&mut host_socket,
+			viewer_connection_id,
+			"snapshot-delivery",
+			json!({
+				"type":"snapshot",
+				"sessionId":"local-session",
+				"seq":0,
+				"blocks":[],
+				"agents":[],
+				"todos":[],
+				"rights":{"mode":"owner"},
+				"status":status,
+				"controlOpen":false
+			}),
+		)
+		.await;
+		test_host_deliver(
+			&mut host_socket,
+			viewer_connection_id,
+			"subscribed-delivery",
+			json!({
+				"type":"subscribed",
+				"id":subscribe_id,
+				"sessionId":"local-session",
+				"seq":0,
+				"rights":{"mode":"owner"}
+			}),
+		)
+		.await;
+		let mut subscribed_result = test_bun_step(&mut script_output).await;
+		while subscribed_result["step"] == "session_event" {
+			subscribed_result = test_bun_step(&mut script_output).await;
+		}
+		assert_eq!(
+			subscribed_result["step"], "subscribed",
+			"desktop subscribe failed: {}",
+			subscribed_result["message"]
+		);
+		assert_eq!(test_bun_step(&mut script_output).await["step"], "sending_action");
+
+		let action = test_receive_json(&mut host_socket).await;
+		assert_eq!(action["type"], "request");
+		assert_eq!(action["payload"]["type"], "action");
+		assert_eq!(action["payload"]["action"]["kind"], "send");
+		assert_eq!(action["payload"]["action"]["text"], "local relay integration prompt");
+		let action_id = action["payload"]["id"].as_str().expect("action request ID");
+		test_host_deliver(
+			&mut host_socket,
+			viewer_connection_id,
+			"action-ack",
+			json!({"type":"ack","id":action_id,"accepted":true}),
+		)
+		.await;
+		let mut action_result = test_bun_step(&mut script_output).await;
+		while action_result["step"] == "session_event" {
+			action_result = test_bun_step(&mut script_output).await;
+		}
+		assert_eq!(
+			action_result["step"], "action_result",
+			"desktop action failed: {}",
+			action_result["message"]
+		);
+
+		let open_request = test_receive_json(&mut host_socket).await;
+		assert_eq!(open_request["type"], "request");
+		assert_eq!(open_request["payload"]["type"], "control_open");
+		assert_eq!(open_request["payload"]["sessionId"], "local-session");
+		assert_eq!(open_request["payload"]["open"], true);
+		let open_id = open_request["payload"]["id"]
+			.as_str()
+			.expect("open request ID");
+		test_host_deliver(
+			&mut host_socket,
+			viewer_connection_id,
+			"open-ack",
+			json!({"type":"ack","id":open_id,"accepted":true}),
+		)
+		.await;
+		test_host_deliver(
+			&mut host_socket,
+			viewer_connection_id,
+			"open-state",
+			json!({"type":"control_state","sessionId":"local-session","open":true}),
+		)
+		.await;
+		let mut open_result = test_bun_step(&mut script_output).await;
+		while open_result["step"] == "session_event" {
+			open_result = test_bun_step(&mut script_output).await;
+		}
+		assert_eq!(open_result["step"], "control_open_result");
+		assert_eq!(open_result["open"], true);
+
+		let close_request = test_receive_json(&mut host_socket).await;
+		assert_eq!(close_request["type"], "request");
+		assert_eq!(close_request["payload"]["type"], "control_open");
+		assert_eq!(close_request["payload"]["sessionId"], "local-session");
+		assert_eq!(close_request["payload"]["open"], false);
+		let close_id = close_request["payload"]["id"]
+			.as_str()
+			.expect("close request ID");
+		test_host_deliver(
+			&mut host_socket,
+			viewer_connection_id,
+			"close-ack",
+			json!({"type":"ack","id":close_id,"accepted":true}),
+		)
+		.await;
+		test_host_deliver(
+			&mut host_socket,
+			viewer_connection_id,
+			"close-state",
+			json!({"type":"control_state","sessionId":"local-session","open":false}),
+		)
+		.await;
+		let mut close_result = test_bun_step(&mut script_output).await;
+		while close_result["step"] == "session_event" {
+			close_result = test_bun_step(&mut script_output).await;
+		}
+		assert_eq!(close_result["step"], "control_open_result");
+		assert_eq!(close_result["open"], false);
+		assert_eq!(test_bun_step(&mut script_output).await["step"], "done");
+		let exit = driver
+			.wait()
+			.await
+			.expect("wait for desktop viewer test driver");
+		assert!(exit.success(), "Bun desktop viewer integration failed: {exit}");
+		server.abort();
 	}
 
 	#[tokio::test]
@@ -5350,6 +5682,46 @@ setTimeout(() => fail(6), 5000);
 			"report":"usage",
 			"data":[]
 		})));
+	}
+
+	#[test]
+	fn open_control_requests_require_a_boolean_and_the_exact_wire_shape() {
+		let base = json!({
+			"type":"control_open",
+			"id":"request-1",
+			"sessionId":"session-1",
+			"open":true
+		});
+		assert!(is_request_type("control_open"));
+		assert!(validate_routed_request(&base));
+		let mut closed = base.clone();
+		closed["open"] = Value::Bool(false);
+		assert!(validate_routed_request(&closed));
+		for invalid in [
+			json!({
+				"type":"control_open",
+				"id":"request-1",
+				"sessionId":"session-1",
+				"open":"true"
+			}),
+			json!({
+				"type":"control_open",
+				"id":"request-1",
+				"sessionId":"session-1",
+				"open":true,
+				"identityId":"caller-controlled"
+			}),
+			json!({
+				"type":"control_open",
+				"id":"request-1",
+				"open":true
+			}),
+		] {
+			assert!(
+				!validate_routed_request(&invalid),
+				"invalid control payload should fail: {invalid}"
+			);
+		}
 	}
 
 	#[test]

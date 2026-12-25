@@ -55,6 +55,36 @@ void main() {
     expect(find.text('停止'), findsNothing);
   });
 
+  testWidgets('total token metric sums known counters and preserves zero', (
+    tester,
+  ) async {
+    final zero = InstanceStatus.fromJson({'inputTokens': 0});
+    expect(zero.inputTokens, 0);
+    expect(zero.toJson()['inputTokens'], 0);
+    await showBand(tester, zero.toJson());
+    expect(find.text('0'), findsOneWidget);
+    expect(find.bySemanticsLabel('Token 总量：0'), findsOneWidget);
+
+    await showBand(tester, {'cacheRead': 3200});
+    expect(find.text('3.2K'), findsOneWidget);
+    expect(find.bySemanticsLabel('Token 总量：3200'), findsOneWidget);
+
+    final allCounters = InstanceStatus.fromJson({
+      'inputTokens': 2500000000,
+      'outputTokens': 30000000,
+      'cacheRead': 38000000,
+      'cacheWrite': 800000,
+    });
+    const total = 2568800000;
+    expect(allCounters.toJson()['inputTokens'], 2500000000);
+    expect(allCounters.toJson()['outputTokens'], 30000000);
+    expect(allCounters.toJson()['cacheRead'], 38000000);
+    expect(allCounters.toJson()['cacheWrite'], 800000);
+    await showBand(tester, allCounters.toJson());
+    expect(find.text('2.57B'), findsOneWidget);
+    expect(find.bySemanticsLabel('Token 总量：$total'), findsOneWidget);
+  });
+
   testWidgets(
     'compact numbers retain exact values and session time takes precedence',
     (tester) async {
@@ -74,13 +104,13 @@ void main() {
       expect(find.text('26%'), findsOneWidget);
       expect(find.bySemanticsLabel('上下文：32640 / 128000'), findsOneWidget);
       expect(find.text('81.3 tok/s'), findsOneWidget);
-      expect(find.text('1.2M'), findsOneWidget);
+      expect(find.text('1.25M'), findsOneWidget);
       expect(find.text('1h 2m'), findsOneWidget);
       expect(find.text('7s'), findsNothing);
       expect(find.text('1.32'), findsOneWidget);
-      await tester.longPress(find.text('1.2M'));
+      await tester.longPress(find.text('1.25M'));
       await tester.pumpAndSettle();
-      expect(find.text('缓存读取：1246000', findRichText: true), findsOneWidget);
+      expect(find.text('Token 总量：1246000', findRichText: true), findsOneWidget);
     },
   );
 
@@ -104,6 +134,8 @@ void main() {
     });
     expect(status.sessionCost, 5.67);
     expect(status.modelDialRate, 0.127);
+    expect(status.cacheWrite, 750);
+    expect(status.toJson()['cacheWrite'], 750);
 
     await tester.pumpWidget(
       MaterialApp(
@@ -119,8 +151,8 @@ void main() {
     expect(find.text('1.23'), findsNothing);
     expect(find.text('87.3%'), findsOneWidget);
     expect(find.bySemanticsLabel('ModelDial 满血率：87.3%'), findsOneWidget);
-    expect(find.text('3.2k'), findsOneWidget);
-    expect(find.text('750'), findsOneWidget);
+    expect(find.text('3.95K'), findsOneWidget);
+    expect(find.bySemanticsLabel('缓存写入：750'), findsNothing);
 
     Color textColor(String value) =>
         tester.widget<Text>(find.text(value)).style!.color!;
@@ -201,10 +233,7 @@ void main() {
           '26%',
           '81.3 tok/s',
           '1h 2m',
-          '32.4k',
-          '10.8k',
-          '1.2M',
-          '1.2k',
+          '1.29M',
           'feature/a-very-long-branch-name',
           '*2',
           '+3',
@@ -249,6 +278,10 @@ void main() {
       InstanceStatus.fromJson({
         'state': 'working',
         'gitStatus': {'staged': 1, 'unstaged': 0, 'untracked': 0},
+        'inputTokens': 1000,
+        'outputTokens': 200,
+        'cacheRead': 3000,
+        'cacheWrite': 400,
         'sessionCost': 1.25,
         'modelDialRate': 0.1,
       }),
@@ -269,12 +302,14 @@ void main() {
     );
     expect(find.text('+1'), findsOneWidget);
     expect(find.text('90%'), findsOneWidget);
+    expect(find.text('4.6K'), findsOneWidget);
     expect(find.text('1.25'), findsOneWidget);
     expect(find.text('停止'), findsOneWidget);
 
     status.value = InstanceStatus.fromJson({
       'state': 'idle',
       'gitStatus': {'staged': 0, 'unstaged': 2, 'untracked': 3},
+      'outputTokens': 750,
       'sessionCost': 2.5,
       'modelDialRate': 0.2,
     });
@@ -283,6 +318,8 @@ void main() {
     expect(find.text('*2'), findsOneWidget);
     expect(find.text('?3'), findsOneWidget);
     expect(find.text('80%'), findsOneWidget);
+    expect(find.text('4.6K'), findsNothing);
+    expect(find.text('750'), findsOneWidget);
     expect(find.text('1.25'), findsNothing);
     expect(find.text('2.50'), findsOneWidget);
     expect(find.text('停止'), findsNothing);
@@ -307,7 +344,7 @@ void main() {
     final center = tester.getCenter(stop);
     final branch = find.text('feature/很长的中文分支名');
     final before = tester.getTopLeft(branch).dx;
-    await tester.drag(find.text('32.4k'), const Offset(-180, 0));
+    await tester.drag(find.text('1.28M'), const Offset(-180, 0));
     await tester.pumpAndSettle();
     expect(tester.getTopLeft(branch).dx, before);
     expect(tester.getCenter(stop), center);
@@ -316,7 +353,7 @@ void main() {
     expect(stopped, isTrue);
   });
 
-  testWidgets('both lines use Nerd symbols and monospaced terminal text', (
+  testWidgets('statusline uses Nerd symbols and monospaced terminal text', (
     tester,
   ) async {
     await showBand(tester, {
@@ -334,25 +371,24 @@ void main() {
       'cost': 1.32,
       'subagentCount': 3,
     }, onInterrupt: () {});
-    // packages/tui/src/theme/data/symbols.json: presets.nerd. Both cache
-    // segments share the database glyph but retain their input/output colors.
+    // packages/tui/src/theme/data/symbols.json: presets.nerd.
     final icons = tester.widgetList<Icon>(find.byType(Icon));
     expect(icons.map((icon) => icon.icon!.codePoint), [
       0xec19,
       0xe70f,
       0xf0e4,
       0xf017,
-      0xf090,
-      0xf08b,
-      0xf1c0,
-      0xf1c0,
       0xf126,
       0xf155,
       0xf0c0,
       0xf04d,
     ]);
-    expect(icons.elementAt(6).color, isNot(icons.elementAt(7).color));
-    for (final value in ['模型 · high', '45.2 tok/s', '3.2k', 'lts', '停止']) {
+    expect(
+      tester.widget<Text>(find.text('\ue26b')).style!.fontFamily,
+      'OmpTitle',
+    );
+    expect(find.text('5.55K'), findsOneWidget);
+    for (final value in ['模型 · high', '45.2 tok/s', '5.55K', 'lts', '停止']) {
       expect(
         tester.widget<Text>(find.text(value)).style?.fontFamily,
         'OmpTitle',

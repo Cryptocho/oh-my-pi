@@ -57,6 +57,7 @@ class ChatClient extends Fake implements RemoteClient {
   final _frames = StreamController<JsonMap>.broadcast(sync: true);
   final actions = <JsonMap>[];
   final requests = <String, String>{};
+  final routeRequests = <JsonMap>[];
   final attachmentRequests = <String>[];
   final imageBegins = <JsonMap>[];
   final blockTextResponses = <String, String>{};
@@ -68,6 +69,7 @@ class ChatClient extends Fake implements RemoteClient {
   bool autoLoadRewindTree = false;
   bool rejectRewindAction = false;
   bool failRewindOperation = false;
+  bool rejectControlOpen = false;
   final Set<String> failingAttachments = {};
   final Set<String> invalidAttachments = {};
   int branchRevision = 1;
@@ -239,7 +241,17 @@ class ChatClient extends Fake implements RemoteClient {
     String sessionId, {
     JsonMap fields = const {},
   }) async {
+    routeRequests.add({'type': type, 'sessionId': sessionId, ...fields});
     switch (type) {
+      case 'control_open':
+        if (rejectControlOpen) {
+          return {
+            'type': 'error',
+            'code': 'unsupported',
+            'message': '当前桌面版本不支持开放会话控制。',
+          };
+        }
+        return {'type': 'ack', 'accepted': true};
       case 'block_text':
         final blockId = fields['blockId']! as String;
         final field = fields['field']! as String;
@@ -2208,6 +2220,188 @@ const answer = 42;
         'interrupt',
         'send',
       ]);
+    },
+  );
+
+  testWidgets('owners can open and close the current session control', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [message(0, '当前会话')],
+      snapshot: {'controlOpen': false},
+    );
+
+    expect(find.text('对方申请控制权时需要你批准'), findsOneWidget);
+    await tester.tap(find.text('开放会话'));
+    await tester.pumpAndSettle();
+    expect(client.routeRequests.single, {
+      'type': 'control_open',
+      'sessionId': 'session',
+      'open': true,
+    });
+    expect(find.text('对方可直接接手此会话'), findsOneWidget);
+    expect(find.text('停止开放'), findsOneWidget);
+
+    client.deliver({'type': 'control_state', 'open': false});
+    await tester.pump();
+    expect(find.text('对方申请控制权时需要你批准'), findsOneWidget);
+    await tester.tap(find.text('开放会话'));
+    await tester.pumpAndSettle();
+    expect(client.routeRequests.last['open'], true);
+    await tester.tap(find.text('停止开放'));
+    await tester.pumpAndSettle();
+    expect(client.routeRequests.last, {
+      'type': 'control_open',
+      'sessionId': 'session',
+      'open': false,
+    });
+    expect(find.text('对方申请控制权时需要你批准'), findsOneWidget);
+  });
+
+  testWidgets(
+    'owners can still revoke a manual grant while control is closed',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [],
+        snapshot: {
+          'controlOpen': false,
+          'rights': {
+            'mode': 'owner',
+            'grant': {
+              'grantId': 'manual-grant',
+              'deviceId': 'phone',
+              'name': '小林',
+            },
+          },
+        },
+      );
+
+      expect(find.text('对方申请控制权时需要你批准'), findsOneWidget);
+      expect(find.textContaining('小林 正在控制此会话'), findsOneWidget);
+      await tester.tap(find.text('收回'));
+      await tester.pump();
+      expect(client.requests, contains('control_revoke'));
+    },
+  );
+
+  testWidgets('an old desktop open-state error preserves manual control', (
+    tester,
+  ) async {
+    final client = await openChat(tester, []);
+    client.rejectControlOpen = true;
+
+    await tester.tap(find.text('开放会话'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('当前桌面版本不支持开放会话控制。'), findsOneWidget);
+    expect(find.text('对方申请控制权时需要你批准'), findsOneWidget);
+    expect(find.text('停止开放'), findsNothing);
+  });
+
+  testWidgets('open state is untrusted until a resync snapshot confirms it', (
+    tester,
+  ) async {
+    final client = await openChat(tester, [], snapshot: {'controlOpen': true});
+
+    expect(find.text('停止开放'), findsOneWidget);
+    client.deliver({'type': 'delta', 'seq': 3});
+    await tester.pump();
+    expect(find.text('开放状态正在同步'), findsOneWidget);
+    expect(find.text('同步中…'), findsOneWidget);
+
+    client.deliver({
+      'type': 'snapshot',
+      'seq': 4,
+      'blocks': [],
+      'rights': {'mode': 'owner'},
+      'controlOpen': false,
+      'status': instance.status.toJson(),
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('对方申请控制权时需要你批准'), findsOneWidget);
+    expect(find.text('停止开放'), findsNothing);
+  });
+
+  testWidgets(
+    'legacy subscribe without an open-state snapshot keeps manual requests available',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [],
+        snapshot: {
+          'rights': {'mode': 'read'},
+          'controlOpen': true,
+        },
+      );
+
+      client.deliver({'type': 'delta', 'seq': 3});
+      await tester.pump();
+      client.deliver({
+        'type': 'subscribed',
+        'seq': 3,
+        'rights': {'mode': 'read'},
+      });
+      await tester.pumpAndSettle();
+
+      expect(find.text('旁观模式'), findsOneWidget);
+      expect(find.text('申请控制权'), findsOneWidget);
+      await tester.tap(find.text('申请控制权'));
+      await tester.pump();
+      expect(client.requests, contains('control_request'));
+      expect(find.text('等待批准'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'watchers can take over an open session and closed sessions keep approval',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [],
+        snapshot: {
+          'rights': {'mode': 'read'},
+          'controlOpen': true,
+        },
+      );
+
+      expect(find.text('所有者已开放此会话'), findsOneWidget);
+      await tester.tap(find.text('接手'));
+      await tester.pump();
+      expect(client.requests, contains('control_request'));
+      client.deliver({
+        'type': 'rights',
+        'rights': {
+          'mode': 'control',
+          'grant': {
+            'grantId': 'open-grant',
+            'deviceId': 'phone',
+            'name': '小林',
+            'source': 'open',
+          },
+        },
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('你通过开放会话获得控制权'), findsOneWidget);
+      await tester.tap(find.byTooltip('更多会话操作'));
+      await tester.pumpAndSettle();
+      final newSessionItem = find.ancestor(
+        of: find.text('在当前项目新建会话'),
+        matching: find.byWidgetPredicate((widget) => widget is PopupMenuItem),
+      );
+      expect(newSessionItem, findsOneWidget);
+      expect((tester.widget(newSessionItem) as PopupMenuItem).enabled, isFalse);
+      expect(find.text('开放模式仅限当前会话'), findsOneWidget);
+
+      client.deliver({
+        'type': 'rights',
+        'rights': {'mode': 'read'},
+      });
+      client.deliver({'type': 'control_state', 'open': false});
+      await tester.pumpAndSettle();
+      expect(find.text('申请控制权'), findsOneWidget);
+      expect(find.text('接手'), findsNothing);
     },
   );
 

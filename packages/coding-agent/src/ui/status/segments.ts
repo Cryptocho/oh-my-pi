@@ -48,10 +48,29 @@ export function effectiveStatusSettings(settings: StatusLineSettings): Effective
 	for (const source of [preset.segmentOptions, settings.segmentOptions] as Record<string, object>[]) {
 		for (const id in source) options[id] = { ...options[id], ...source[id] };
 	}
+	const leftSegments = custom ? (settings.leftSegments ?? preset.leftSegments) : preset.leftSegments;
+	const rightSegments = custom ? (settings.rightSegments ?? preset.rightSegments) : preset.rightSegments;
+	const legacyTokenCounters = new Set<StatusLineSegmentId>(["token_in", "token_out", "cache_read", "cache_write"]);
+	const allConfiguredSegments = [...leftSegments, ...rightSegments];
+	// Older custom layouts commonly listed all four counters. Replace that complete
+	// group in-place without expanding intentionally partial layouts.
+	const hasAllLegacyTokenCounters = [...legacyTokenCounters].every(id => allConfiguredSegments.includes(id));
+	const alreadyHasTotal = allConfiguredSegments.includes("token_total");
+	let inserted = false;
+	const collapseLegacyCounters = (segments: StatusLineSegmentId[]): StatusLineSegmentId[] => {
+		if (!hasAllLegacyTokenCounters) return segments;
+		return segments.flatMap(id => {
+			if (!legacyTokenCounters.has(id)) return [id];
+			if (alreadyHasTotal) return [];
+			if (inserted) return [];
+			inserted = true;
+			return ["token_total"];
+		});
+	};
 	return {
 		...settings,
-		leftSegments: custom ? (settings.leftSegments ?? preset.leftSegments) : preset.leftSegments,
-		rightSegments: custom ? (settings.rightSegments ?? preset.rightSegments) : preset.rightSegments,
+		leftSegments: collapseLegacyCounters(leftSegments),
+		rightSegments: collapseLegacyCounters(rightSegments),
 		separator: settings.separator ?? preset.separator,
 		segmentOptions: options as StatusLineSegmentOptions,
 	};
@@ -461,9 +480,15 @@ function prSeg(input: SegInput): SegView | null {
 	);
 }
 
-function statSeg(input: SegInput, value: number, icon: string, color: string): SegView | null {
+function statSeg(
+	input: SegInput,
+	value: number,
+	icon: string,
+	color: string,
+	format: (value: number) => string = formatNumber,
+): SegView | null {
 	if (!value) return null;
-	const text = formatNumber(value);
+	const text = format(value);
 	return view(
 		input,
 		[span(text, color)],
@@ -473,6 +498,25 @@ function statSeg(input: SegInput, value: number, icon: string, color: string): S
 		],
 		icon,
 	);
+}
+
+/** Compact aggregate token readout with up to two decimals (for example, `12.34K` or `2.57B`). */
+function formatTokenTotal(value: number): string {
+	if (value < 1_000) return formatNumber(value);
+
+	const suffixes = ["", "K", "M", "B"] as const;
+	let unit = Math.min(3, Math.floor(Math.log10(value) / 3));
+	let scale = 10 ** (unit * 3);
+	let scaled = value / scale;
+	let rounded = Number(scaled.toFixed(2));
+	// Promote rounded boundaries instead of displaying `1000K`.
+	if (rounded >= 1_000 && unit < suffixes.length - 1) {
+		unit++;
+		scale *= 1_000;
+		scaled = value / scale;
+		rounded = Number(scaled.toFixed(2));
+	}
+	return `${rounded}${suffixes[unit]}`;
 }
 
 /** The session's own spend and its subagent tree's since it was forked, as the cost segment bills them. */
@@ -770,13 +814,8 @@ export function segmentView(
 		case "token_out":
 			return statSeg(input, usage.output, "output", "statusLineOutput");
 		case "token_total": {
-			const total =
-				usage.input +
-				usage.output +
-				usage.cacheWrite +
-				(usage.orchestrationInput ?? 0) +
-				(usage.orchestrationOutput ?? 0);
-			return statSeg(input, total, "tokens", "statusLineSpend");
+			const total = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+			return statSeg(input, total, "tokens", "statusLineSpend", formatTokenTotal);
 		}
 		case "token_rate": {
 			const rate = facts.tokensPerSecond;

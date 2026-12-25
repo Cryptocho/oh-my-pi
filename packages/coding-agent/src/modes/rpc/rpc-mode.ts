@@ -116,6 +116,27 @@ import {
 	watchAndReportPromptResult,
 } from "./rpc-prompt-results";
 import { RpcSessionEventForwarder } from "./rpc-session-events";
+import { SessionStatusLine } from "../interactive/status-line";
+import {
+	createRpcDesktopReportProvider,
+	decideRpcDesktopControlRequest,
+	getRpcDesktopControlRequests,
+	getRpcDesktopControlOpen,
+	getRpcDesktopStatus,
+	getRpcDesktopStatisticsReport,
+	getRpcDesktopUsageReport,
+	rpcRemoteAskFromForm,
+	rpcRemoteAskFromQuestions,
+	rpcRemoteAskResponse,
+	rpcControlRequestsUpdate,
+	RpcRemoteAskBridgeController,
+	RpcDesktopControlRequestError,
+	RpcDesktopControlOpenError,
+	RpcDesktopReportError,
+	setRpcDesktopControlOpen,
+	type RpcDesktopControlRequests,
+	type RpcDesktopControlOpen,
+} from "./rpc-desktop";
 import { RpcSessionSettleWatcher, watchedScheduledTurnProbe } from "./rpc-session-settle";
 import {
 	RpcSubagentRegistry,
@@ -123,6 +144,7 @@ import {
 	resolveOwnedLiveSubagent,
 	resolveOwnedRunningSubagent,
 } from "./rpc-subagents";
+import type { RemoteControlRequest } from "../../remote/protocol";
 import type {
 	RpcAbortAndRestoreQueueResult,
 	RpcCommand,
@@ -137,6 +159,8 @@ import type {
 	RpcHostUriCancelRequest,
 	RpcHostUriRequest,
 	RpcHostUriResult,
+	RpcControlOpenStateFrame,
+	RpcRemoteAskBridge,
 	RpcOpenSessionResult,
 	RpcRemoveQueuedMessageResult,
 	RpcResponse,
@@ -233,6 +257,17 @@ export type PendingExtensionRequest = {
 	resolve: (response: RpcExtensionUIResponse) => void;
 	reject: (error: Error) => void;
 };
+
+/** Observer hooks for an active ask/form dialog, used by the session-bound Remote host bridge. */
+export interface RpcDialogLifecycle {
+	onPending(
+		id: string,
+		resolve: (response: RpcExtensionUIResponse) => boolean,
+		cancel: () => void,
+		dismiss: () => boolean,
+	): void;
+	onSettled(id: string): void;
+}
 
 /** Pending extension UI request map that can fail closed when the RPC client disconnects. */
 export class RpcPendingExtensionRequests extends Map<string, PendingExtensionRequest> {
@@ -1337,6 +1372,7 @@ export async function requestRpcAskDialog(
 	output: RpcOutput,
 	questions: ExtensionAskDialogQuestion[],
 	dialogOptions?: ExtensionUIDialogOptions,
+	lifecycle?: RpcDialogLifecycle,
 ): Promise<ExtensionAskDialogResult | undefined> {
 	let timedOut = false;
 	const opts: ExtensionUIDialogOptions = {
@@ -1353,6 +1389,7 @@ export async function requestRpcAskDialog(
 		undefined,
 		{ method: "ask", questions, timeout: dialogOptions?.timeout },
 		response => parseAskDialogResponse(response, questions, opts),
+		lifecycle,
 	);
 	return timedOut ? timedOutAskDialogResult(questions) : result;
 }
@@ -1504,6 +1541,7 @@ export async function requestRpcFormDialog(
 	maxFrameBytes: number,
 	html: string,
 	dialogOptions?: ExtensionUIDialogOptions,
+	lifecycle?: RpcDialogLifecycle,
 ): Promise<ExtensionFormDialogResult | undefined> {
 	// Protocol v1 shrinks an oversized frame and cuts the HTML, so the host could not answer the controls past the cut.
 	const request = { method: "form", html, timeout: dialogOptions?.timeout };
@@ -1524,8 +1562,14 @@ export async function requestRpcFormDialog(
 			dialogOptions?.onTimeout?.();
 		},
 	};
-	const result = await requestRpcDialog(pendingRequests, output, opts, undefined, request, response =>
-		parseFormDialogResponse(response, form, opts),
+	const result = await requestRpcDialog(
+		pendingRequests,
+		output,
+		opts,
+		undefined,
+		request,
+		response => parseFormDialogResponse(response, form, opts),
+		lifecycle,
 	);
 	return timedOut ? { data: defaultFormData(form), timedOut: true } : result;
 }
@@ -1573,6 +1617,7 @@ export function requestRpcEditor(
 	dialogOptions?.signal?.addEventListener("abort", onAbort, { once: true });
 	pendingRequests.set(id, {
 		resolve: response => {
+			if (settled) return;
 			if ("cancelled" in response && response.cancelled) {
 				finish(undefined);
 			} else if ("value" in response) {
@@ -1602,17 +1647,26 @@ export function requestRpcDialog<T>(
 	defaultValue: T,
 	request: Record<string, unknown>,
 	parseResponse: (response: RpcExtensionUIResponse) => T,
+	lifecycle?: RpcDialogLifecycle,
 ): Promise<T> {
 	if (opts?.signal?.aborted) return Promise.resolve(defaultValue);
 
 	const id = Snowflake.next() as string;
 	const { promise, resolve, reject } = Promise.withResolvers<T>();
 	let timeoutId: NodeJS.Timeout | undefined;
+	let settled = false;
 
 	const cleanup = () => {
+		if (settled) return;
+		settled = true;
 		clearTimeout(timeoutId);
 		opts?.signal?.removeEventListener("abort", onAbort);
 		pendingRequests.delete(id);
+		try {
+			lifecycle?.onSettled(id);
+		} catch {
+			// A host listener must not break the pending dialog's terminal path.
+		}
 	};
 	// Tells the host to close a dialog omp has already settled, so a late answer
 	// cannot look actionable after abort or timeout.
@@ -1623,8 +1677,13 @@ export function requestRpcDialog<T>(
 			method: "cancel",
 			targetId: id,
 		} as RpcExtensionUIRequest);
-	const onAbort = () => {
+	const dismissHostDialog = (): boolean => {
+		if (settled) return false;
 		cancelHostDialog();
+		return true;
+	};
+	const onAbort = () => {
+		if (!dismissHostDialog()) return;
 		cleanup();
 		resolve(defaultValue);
 	};
@@ -1641,6 +1700,7 @@ export function requestRpcDialog<T>(
 
 	pendingRequests.set(id, {
 		resolve: response => {
+			if (settled) return;
 			cleanup();
 			try {
 				resolve(parseResponse(response));
@@ -1648,9 +1708,24 @@ export function requestRpcDialog<T>(
 				reject(err);
 			}
 		},
-		reject,
+		reject: error => {
+			if (settled) return;
+			cleanup();
+			reject(error);
+		},
 	});
 	output({ type: "extension_ui_request", id, ...request } as RpcExtensionUIRequest);
+	lifecycle?.onPending(
+		id,
+		response => {
+			const pending = pendingRequests.get(id);
+			if (!pending || settled) return false;
+			pending.resolve(response);
+			return true;
+		},
+		onAbort,
+		dismissHostDialog,
+	);
 	return promise;
 }
 /**
@@ -1719,6 +1794,12 @@ export interface RpcModeOptions {
 	createDictationController?: RpcDictationControllerFactory;
 	/** The session's MCP manager, so `/mcp` builtins resolve and reconnect live servers. */
 	mcpManager?: MCPManager;
+	/** Owner-local open-control state for this session. */
+	controlOpen?: RpcDesktopControlOpen;
+	/** Owner-local manual control requests, already scoped by the host to a session. */
+	controlRequests?: RpcDesktopControlRequests;
+	/** Exposes the active RPC Ask/Form request to the co-resident RemoteSessionHost. */
+	setRemoteAskBridge?: (bridge: RpcRemoteAskBridge) => void;
 }
 
 /**
@@ -1734,6 +1815,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		input = claimRpcInput(),
 		createLiveSession,
 		createDictationController,
+		controlOpen,
+		controlRequests,
+		setRemoteAskBridge,
 	} = options;
 	// Signal to RPC clients that the server is ready to accept commands
 	// Suppress terminal notifications: they write \x07 (BEL) or OSC sequences directly to
@@ -1861,7 +1945,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 	};
 	let sessionChangesInProgress = 0;
+	let cancelStaleRemoteAsk = (): void => {};
 	const withSessionChange = async <T>(change: () => Promise<T>): Promise<T> => {
+		const previousSessionId = session.sessionManager.getSessionId();
 		sessionChangesInProgress++;
 		// The whole change is one unit of settlement: every prompt_result it causes comes before session_settled.
 		const releaseSettle = settleWatcher.hold();
@@ -1869,10 +1955,79 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			return await change();
 		} finally {
 			sessionChangesInProgress--;
+			if (session.sessionManager.getSessionId() !== previousSessionId) cancelStaleRemoteAsk();
 			releaseSettle();
 		}
 	};
 	const subagentRegistry = subagentEventBus ? new RpcSubagentRegistry(subagentEventBus, output) : undefined;
+	let desktopStatusLine: SessionStatusLine | undefined;
+	const desktopReports = createRpcDesktopReportProvider(session);
+	const unsubscribeDesktopRunState = setToolUIContext
+		? session.subscribeRunState(state => {
+				cancelStaleRemoteAsk();
+				if (state === "idle") desktopStatusLine?.markActivityEnd();
+				else desktopStatusLine?.markActivityStart();
+			})
+		: undefined;
+
+	let controlOpenRevision = 0;
+	const unsubscribeControlOpen = controlOpen?.subscribe((sessionId, open) => {
+		if (sessionId !== session.sessionManager.getSessionId()) return;
+		controlOpenRevision++;
+		output({ type: "control_open_state", sessionId, open } satisfies RpcControlOpenStateFrame);
+	});
+	if (controlOpen) {
+		const sessionId = session.sessionManager.getSessionId();
+		const initialRevision = controlOpenRevision;
+		void Promise.resolve()
+			.then(() => controlOpen.get(sessionId))
+			.then(open => {
+				if (
+					open !== undefined &&
+					controlOpenRevision === initialRevision &&
+					session.sessionManager.getSessionId() === sessionId
+				) {
+					output({ type: "control_open_state", sessionId, open } satisfies RpcControlOpenStateFrame);
+				}
+			})
+			.catch(() => {
+				// No owner controller is normal for sessions that are not attached to desktop remote hosting.
+			});
+	}
+	let controlRequestsRevision = 0;
+	const emitControlRequestsUpdate = (sessionId: string, requests: readonly RemoteControlRequest[]): void => {
+		if (sessionId !== session.sessionManager.getSessionId()) return;
+		output(rpcControlRequestsUpdate(sessionId, requests));
+	};
+	const unsubscribeControlRequests = controlRequests?.subscribe((sessionId, requests) => {
+		if (sessionId !== session.sessionManager.getSessionId()) return;
+		controlRequestsRevision++;
+		emitControlRequestsUpdate(sessionId, requests);
+	});
+	if (controlRequests) {
+		const sessionId = session.sessionManager.getSessionId();
+		const initialRevision = controlRequestsRevision;
+		void Promise.resolve()
+			.then(() => controlRequests.get(sessionId))
+			.then(requests => {
+				if (
+					requests !== undefined &&
+					controlRequestsRevision === initialRevision &&
+					session.sessionManager.getSessionId() === sessionId
+				) {
+					emitControlRequestsUpdate(sessionId, requests);
+				}
+			})
+			.catch(() => {
+				// An unavailable Remote runtime has no initial pending-request snapshot.
+			});
+	}
+	const disposeDesktopBackend = (): void => {
+		unsubscribeControlOpen?.();
+		unsubscribeControlRequests?.();
+		unsubscribeDesktopRunState?.();
+		desktopStatusLine?.dispose();
+	};
 
 	// Shutdown request flag (wrapped in object to allow mutation with const)
 	const shutdownState = { requested: false };
@@ -1882,6 +2037,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	 */
 	class RpcExtensionUIContext implements ExtensionUIContext {
 		readonly supportsEditor = true;
+		readonly #remoteAskBridge = new RpcRemoteAskBridgeController(() => session.sessionManager.getSessionId());
 		/** Set by `set_ask_dialog`; extension ask dialogs use select/editor until the host opts in. */
 		askDialogEnabled = false;
 
@@ -1890,21 +2046,81 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			private output: (obj: RpcResponse | RpcExtensionUIRequest | object) => void,
 		) {}
 
+		remoteAskBridge(): RpcRemoteAskBridge {
+			return this.#remoteAskBridge.asBridge();
+		}
+
+		cancelStaleRemoteAsk(): void {
+			this.#remoteAskBridge.cancelIfStale();
+		}
+
 		get askDialog(): ExtensionUIContext["askDialog"] {
 			if (!this.askDialogEnabled) return undefined;
 			return (questions, dialogOptions) =>
-				requestRpcAskDialog(this.pendingRequests, this.output, questions, dialogOptions);
+				requestRpcAskDialog(this.pendingRequests, this.output, questions, dialogOptions, {
+					onPending: (id, resolve, cancel, dismiss) => {
+						const ask = rpcRemoteAskFromQuestions(id, questions);
+						this.#remoteAskBridge.activate({
+							sessionId: session.sessionManager.getSessionId(),
+							ask,
+							answer: answers => {
+								const response = rpcRemoteAskResponse(ask, answers);
+								if (!response) return false;
+								try {
+									if (parseAskDialogResponse(response, questions, dialogOptions ?? {}) === undefined) {
+										return false;
+									}
+								} catch {
+									return false;
+								}
+								if (!dismiss()) return false;
+								return resolve(response);
+							},
+							cancel,
+						});
+					},
+					onSettled: id => this.#remoteAskBridge.finish(id),
+				});
 		}
 
 		get formDialog(): ExtensionUIContext["formDialog"] {
-			return (html, dialogOptions) =>
-				requestRpcFormDialog(
+			return (html, dialogOptions) => {
+				const form = parseHtmlForm(html);
+				return requestRpcFormDialog(
 					this.pendingRequests,
 					this.output,
 					frameEncoder.maxIntactFrameBytes,
 					html,
 					dialogOptions,
+					{
+						onPending: (id, resolve, cancel, dismiss) => {
+							const ask = rpcRemoteAskFromForm(form, id);
+							this.#remoteAskBridge.activate({
+								sessionId: session.sessionManager.getSessionId(),
+								ask,
+								answer: answers => {
+									const response: RpcExtensionUIResponse = {
+										type: "extension_ui_response",
+										id,
+										data: answers,
+									};
+									try {
+										if (parseFormDialogResponse(response, form, dialogOptions ?? {}) === undefined) {
+											return false;
+										}
+									} catch {
+										return false;
+									}
+									if (!dismiss()) return false;
+									return resolve(response);
+								},
+								cancel,
+							});
+						},
+						onSettled: id => this.#remoteAskBridge.finish(id),
+					},
 				);
+			};
 		}
 
 		select(
@@ -2088,6 +2304,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// A single shared instance routes all responses received on stdin to the
 	// correct waiting promise regardless of which code path created the request.
 	const rpcUiContext = new RpcExtensionUIContext(pendingExtensionRequests, output);
+	cancelStaleRemoteAsk = () => rpcUiContext.cancelStaleRemoteAsk();
+	setRemoteAskBridge?.(rpcUiContext.remoteAskBridge());
 	setToolUIContext?.(rpcUiContext, true);
 	const setAskDialog = (command: RpcCommand & { type: "set_ask_dialog" }): RpcResponse => {
 		rpcUiContext.askDialogEnabled = command.enabled === true;
@@ -2214,12 +2432,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// Close the realtime call (microphone, socket) before the session it delegates into.
 			dictationBridge.dispose();
 			await liveBridge.stop();
+			disposeDesktopBackend();
 			await session.dispose();
 			// Releasing the session's leases starts private unit shutdown, but
 			// process.exit() cannot await the host's registered exit callback.
 			await disposeLocalMcpHost();
 		} catch (error) {
 			if (!persistenceFailure || error !== persistenceFailure) throw error;
+			disposeDesktopBackend();
 			await disposeLocalMcpHost();
 			// The notice frame this failure queued must reach the client before the
 			// process ends (review 3983906393).
@@ -2780,6 +3000,134 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					goal: session.getGoalModeState() ?? null,
 				};
 				return success(id, "get_state", state);
+			}
+
+			case "get_desktop_status": {
+				if (setToolUIContext) {
+					desktopStatusLine ??= new SessionStatusLine(session);
+					if (session.isStreaming) desktopStatusLine.markActivityStart();
+					const goal = session.getGoalModeState()?.goal;
+					desktopStatusLine.reloadSettings();
+					desktopStatusLine.setModes({
+						plan: session.getPlanModeState()?.enabled === true,
+						goal: goal ? { enabled: true, paused: goal.status === "paused" } : undefined,
+					});
+					desktopStatusLine.setRunningSubagents(
+						(subagentRegistry?.getSubagents() ?? [])
+							.filter(subagent => subagent.status === "running")
+							.map(subagent => subagent.id),
+					);
+					desktopStatusLine.refresh();
+				}
+				return success(id, "get_desktop_status", getRpcDesktopStatus(desktopStatusLine));
+			}
+
+			case "get_desktop_report": {
+				try {
+					if (command.report === "usage") {
+						const data = await getRpcDesktopUsageReport(desktopReports, command.refresh);
+						return success(id, "get_desktop_report", data);
+					}
+					if (command.report === "statistics") {
+						const data = await getRpcDesktopStatisticsReport(desktopReports, command.range);
+						return success(id, "get_desktop_report", data);
+					}
+					return error(id, "get_desktop_report", "Unknown desktop report.", "invalid_payload");
+				} catch (cause) {
+					const failure = toError(cause);
+					return error(
+						id,
+						"get_desktop_report",
+						failure.message,
+						cause instanceof RpcDesktopReportError ? cause.code : "report_unavailable",
+					);
+				}
+			}
+
+			case "get_control_open":
+			case "set_control_open": {
+				const commandType = command.type;
+				if (typeof command.sessionId !== "string" || command.sessionId.length === 0) {
+					return error(id, commandType, "sessionId is required.", "invalid_payload");
+				}
+				if (command.type === "set_control_open" && typeof command.open !== "boolean") {
+					return error(id, commandType, "open must be a boolean.", "invalid_payload");
+				}
+				try {
+					const currentSessionId = () => session.sessionManager.getSessionId();
+					const data =
+						command.type === "get_control_open"
+							? await getRpcDesktopControlOpen(controlOpen, command.sessionId, currentSessionId)
+							: await setRpcDesktopControlOpen(controlOpen, command.sessionId, command.open, currentSessionId);
+					return success(id, commandType, data);
+				} catch (cause) {
+					return error(
+						id,
+						commandType,
+						toError(cause).message,
+						cause instanceof RpcDesktopControlOpenError ? cause.code : "control_unavailable",
+					);
+				}
+			}
+
+			case "get_control_requests": {
+				if (typeof command.sessionId !== "string" || command.sessionId.length === 0) {
+					return error(id, "get_control_requests", "sessionId is required.", "invalid_payload");
+				}
+				try {
+					return success(
+						id,
+						"get_control_requests",
+						getRpcDesktopControlRequests(controlRequests, command.sessionId, () =>
+							session.sessionManager.getSessionId(),
+						),
+					);
+				} catch (cause) {
+					return error(
+						id,
+						"get_control_requests",
+						toError(cause).message,
+						cause instanceof RpcDesktopControlRequestError ? cause.code : "control_unavailable",
+					);
+				}
+			}
+
+			case "decide_control_request": {
+				if (
+					typeof command.sessionId !== "string" ||
+					command.sessionId.length === 0 ||
+					typeof command.requestId !== "string" ||
+					command.requestId.length === 0
+				) {
+					return error(id, "decide_control_request", "sessionId and requestId are required.", "invalid_payload");
+				}
+				if (
+					command.decision !== "allow_10m" &&
+					command.decision !== "allow_session" &&
+					command.decision !== "deny"
+				) {
+					return error(id, "decide_control_request", "Unknown control request decision.", "invalid_payload");
+				}
+				try {
+					return success(
+						id,
+						"decide_control_request",
+						decideRpcDesktopControlRequest(
+							controlRequests,
+							command.sessionId,
+							command.requestId,
+							command.decision,
+							() => session.sessionManager.getSessionId(),
+						),
+					);
+				} catch (cause) {
+					return error(
+						id,
+						"decide_control_request",
+						toError(cause).message,
+						cause instanceof RpcDesktopControlRequestError ? cause.code : "control_unavailable",
+					);
+				}
 			}
 
 			case "set_fast_mode": {

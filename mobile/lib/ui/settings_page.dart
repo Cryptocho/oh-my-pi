@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 
 import '../remote/app_state.dart';
 import '../remote/remote_client.dart';
@@ -16,6 +17,7 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
+  final Future<PackageInfo> _packageInfo = PackageInfo.fromPlatform();
   bool _working = false;
 
   Future<void> _setLocalNotifications(bool value) async {
@@ -298,6 +300,26 @@ class _SettingsPageState extends State<SettingsPage> {
                 _PairingCard(app: app),
                 const SizedBox(height: 12),
                 _DevicesCard(app: app, toast: _toast),
+                const SizedBox(height: 18),
+                Card(
+                  child: FutureBuilder<PackageInfo>(
+                    future: _packageInfo,
+                    builder: (context, snapshot) {
+                      final info = snapshot.data;
+                      var subtitle = '正在读取版本信息';
+                      if (snapshot.hasError) {
+                        subtitle = '版本信息不可用';
+                      } else if (info != null) {
+                        subtitle = '${info.version} · 构建号 ${info.buildNumber}';
+                      }
+                      return ListTile(
+                        leading: const Icon(Icons.info_outline_rounded),
+                        title: const Text('版本'),
+                        subtitle: Text(subtitle),
+                      );
+                    },
+                  ),
+                ),
                 const SizedBox(height: 18),
                 SizedBox(
                   height: 50,

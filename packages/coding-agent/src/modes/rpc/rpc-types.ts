@@ -37,6 +37,10 @@ import type { RpcMessagesPage } from "./rpc-messages";
 import type { GoalModeState } from "../../goals/state";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
 import type { BtwHistoryRecord } from "../../session/btw-history";
+import type { StatusFacts } from "../../ui/status/facts";
+import type { EffectiveStatusSettings } from "../../ui/status/segments";
+import type { DashboardReportRange, RemoteDashboardReport, RemoteUsageReport } from "../../remote/report-provider";
+import type { RemoteAsk } from "../../remote/protocol";
 
 // ============================================================================
 // RPC Commands (stdin)
@@ -76,6 +80,29 @@ export type RpcCommand =
 
 	// State
 	| { id?: string; type: "get_state" }
+	| { id?: string; type: "get_desktop_status" }
+	| {
+			id?: string;
+			type: "get_desktop_report";
+			report: "usage";
+			refresh?: boolean;
+	  }
+	| {
+			id?: string;
+			type: "get_desktop_report";
+			report: "statistics";
+			range?: DashboardReportRange;
+	  }
+	| { id?: string; type: "get_control_open"; sessionId: string }
+	| { id?: string; type: "set_control_open"; sessionId: string; open: boolean }
+	| { id?: string; type: "get_control_requests"; sessionId: string }
+	| {
+			id?: string;
+			type: "decide_control_request";
+			sessionId: string;
+			requestId: string;
+			decision: RpcControlDecision;
+	  }
 	| { id?: string; type: "set_fast_mode"; enabled: boolean }
 	| { id?: string; type: "set_slow_mode"; enabled: boolean }
 	| {
@@ -266,6 +293,44 @@ export interface RpcSessionState {
 	contextUsage?: ContextUsage;
 	/** Current goal-mode state; `null` when the session has no goal. */
 	goal: GoalModeState | null;
+}
+
+/** Effective statusLine settings and live facts for native desktop presentation. */
+export type RpcDesktopStatusSnapshot =
+	| { available: false }
+	| { available: true; settings: EffectiveStatusSettings; facts: StatusFacts };
+
+/** Owner-side authoritative per-session open-control state update. */
+export interface RpcControlOpenStateFrame {
+	type: "control_open_state";
+	sessionId: string;
+	open: boolean;
+}
+
+export type RpcControlDecision = "allow_10m" | "allow_session" | "deny";
+
+export interface RpcControlRequest {
+	requestId: string;
+	deviceId: string;
+	deviceLabel: string;
+	action: string;
+	expiresAt: number;
+}
+
+export interface RpcControlRequestsState {
+	sessionId: string;
+	requests: RpcControlRequest[];
+}
+
+export interface RpcControlRequestsUpdateFrame extends RpcControlRequestsState {
+	type: "control_requests_update";
+}
+
+/** Active RPC Ask/Form bridged into the local RemoteSessionHost. */
+export interface RpcRemoteAskBridge {
+	getAsk(): RemoteAsk | undefined;
+	answerAsk(askId: string, answers: Record<string, string | string[]>): boolean;
+	subscribe(listener: () => void): () => void;
 }
 
 export interface RpcAvailableSlashCommand {
@@ -516,6 +581,42 @@ export type RpcResponse =
 
 	// State
 	| { id?: string; type: "response"; command: "get_state"; success: true; data: RpcSessionState }
+	| { id?: string; type: "response"; command: "get_desktop_status"; success: true; data: RpcDesktopStatusSnapshot }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_desktop_report";
+			success: true;
+			data: RemoteUsageReport | RemoteDashboardReport;
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_control_open";
+			success: true;
+			data: { sessionId: string; open: boolean };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "set_control_open";
+			success: true;
+			data: { sessionId: string; open: boolean };
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_control_requests";
+			success: true;
+			data: RpcControlRequestsState;
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "decide_control_request";
+			success: true;
+			data: { sessionId: string; requestId: string; applied: boolean };
+	  }
 	| {
 			id?: string;
 			type: "response";

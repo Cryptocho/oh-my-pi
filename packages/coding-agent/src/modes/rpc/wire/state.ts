@@ -15,6 +15,45 @@ export const stateDefs = {
 	StreamingBehavior: "'steer' | 'followUp'",
 	QueuedMessageQueue: "'steering' | 'followUp'",
 	CacheWarmingMode: "'off' | 'streaming' | 'idle'",
+	DashboardReportRange: "'1h' | '24h' | '2d' | '3d' | '7d' | '30d' | '90d' | 'all'",
+	DesktopReportParams: "DesktopUsageReportParams | DesktopStatisticsReportParams",
+	DesktopUsageReportParams: doc(
+		{ report: "'usage'", "refresh?": "boolean" },
+		"The local usage report; refresh explicitly asks providers for fresh quota data.",
+	),
+	DesktopStatisticsReportParams: doc(
+		{ report: "'statistics'", "range?": "DashboardReportRange" },
+		"Local statistics report; defaults to 24h.",
+	),
+	DesktopReportData: doc(
+		JSON_OBJECT,
+		"Usage report or statistics report, using the corresponding RemoteUsageReport or RemoteDashboardReport JSON shape.",
+	),
+	DesktopStatusSnapshot: doc(
+		{
+			available: "boolean",
+			"settings?": doc(JSON_OBJECT, "Effective statusLine preset, configured segments and options."),
+			"facts?": doc(JSON_OBJECT, "Current structured statusLine facts."),
+		},
+		"Structured statusLine snapshot for native desktop presentation; settings and facts are absent when unavailable.",
+	),
+	ControlOpenState: doc(
+		{ sessionId: "string", open: "boolean" },
+		"The authoritative open-control state of the requested current session.",
+	),
+	ControlDecision: "'allow_10m' | 'allow_session' | 'deny'",
+	ControlRequest: doc(
+		{ requestId: "string", deviceId: "string", deviceLabel: "string", action: "string", expiresAt: "number" },
+		"One pending manual control request from an authenticated device.",
+	),
+	ControlRequestsState: doc(
+		{ sessionId: "string", requests: "ControlRequest[]" },
+		"Current pending manual control requests for one local session.",
+	),
+	ControlDecisionResult: doc(
+		{ sessionId: "string", requestId: "string", applied: "boolean" },
+		"Whether the requested allow or deny decision was applied to a pending request.",
+	),
 	MessageUpdates: doc(
 		"'full' | 'delta'",
 		"`set_event_filter` projection: `delta` replaces the accumulated snapshots with the block a start/end event touches.",

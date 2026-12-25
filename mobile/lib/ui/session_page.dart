@@ -629,15 +629,14 @@ class _SessionPageState extends State<SessionPage> {
     _SessionMenuAction action,
     String label,
     IconData icon,
-    bool canAct,
-  ) {
+    bool canAct, {
+    String? actionDisabledReason,
+  }) {
     final disabledReason = !_session.loaded
         ? '等待同步'
         : _session.stale
         ? '正在同步'
-        : _session.canControl
-        ? null
-        : '旁观模式';
+        : actionDisabledReason ?? (_session.canControl ? null : '旁观模式');
     return PopupMenuItem(
       value: action,
       enabled: canAct,
@@ -1343,7 +1342,10 @@ class _SessionPageState extends State<SessionPage> {
                 _SessionMenuAction.newSession,
                 '在当前项目新建会话',
                 Icons.add_comment_outlined,
-                canAct,
+                canAct && _session.rights?.grant?.source != 'open',
+                actionDisabledReason: _session.rights?.grant?.source == 'open'
+                    ? '开放模式仅限当前会话'
+                    : null,
               ),
             ],
             onSelected: (action) => unawaited(_handleSessionMenuAction(action)),
@@ -1359,12 +1361,22 @@ class _SessionPageState extends State<SessionPage> {
                 icon: Icons.sync_problem_rounded,
                 color: Mocha.yellow,
                 text: '连接中断或事件序号不连续；正在重新同步。控制已停用。',
-              )
-            else if (_session.rights?.grant case final grant?)
-              _GrantBar(
-                grant: grant,
-                onRevoke: _session.isOwner ? _revokeGrant : null,
               ),
+            if (_session.isOwner && _session.loaded)
+              _ControlOpenBar(
+                open: _session.controlOpen,
+                stateKnown: !_session.stale && _session.controlOpenKnown,
+                pending: _session.controlOpenPending,
+                onToggle: _session.stale || !_session.controlOpenKnown
+                    ? null
+                    : _toggleControlOpen,
+              ),
+            if (_session.rights?.grant case final grant?)
+              if (!_session.stale)
+                _GrantBar(
+                  grant: grant,
+                  onRevoke: _session.isOwner ? _revokeGrant : null,
+                ),
             Expanded(
               child: _withTaskStrips([
                 Expanded(
@@ -1650,21 +1662,40 @@ class _SessionPageState extends State<SessionPage> {
     if (_session.loaded &&
         _session.rights?.mode == RightsMode.read &&
         !_session.stale) {
+      final open = _session.controlOpenKnown && _session.controlOpen;
+      final stateKnown = _session.controlOpenKnown;
       return ColoredBox(
         color: Mocha.base,
         child: Row(
           children: [
             const SizedBox(width: 14),
-            const Icon(Icons.visibility_outlined, size: 18, color: Mocha.muted),
+            Icon(
+              open ? Icons.lock_open_rounded : Icons.visibility_outlined,
+              size: 18,
+              color: open ? Mocha.green : Mocha.muted,
+            ),
             const SizedBox(width: 7),
-            const Expanded(
-              child: Text('旁观模式', style: TextStyle(color: Mocha.muted)),
+            Expanded(
+              child: Text(
+                !stateKnown
+                    ? '开放状态正在同步'
+                    : open
+                    ? '所有者已开放此会话'
+                    : '旁观模式',
+                style: TextStyle(color: open ? Mocha.green : Mocha.muted),
+              ),
             ),
             TextButton(
-              onPressed: _session.controlRequestPending
+              onPressed: !stateKnown || _session.controlRequestPending
                   ? null
                   : _requestControl,
-              child: Text(_session.controlRequestPending ? '等待批准' : '申请控制权'),
+              child: Text(
+                !stateKnown
+                    ? '同步中…'
+                    : _session.controlRequestPending
+                    ? (open ? '正在接手…' : '等待批准')
+                    : (open ? '接手' : '申请控制权'),
+              ),
             ),
             const SizedBox(width: 6),
           ],
@@ -1672,6 +1703,14 @@ class _SessionPageState extends State<SessionPage> {
       );
     }
     return const SizedBox.shrink();
+  }
+
+  Future<void> _toggleControlOpen() async {
+    try {
+      await _session.setControlOpen(!_session.controlOpen);
+    } catch (error) {
+      _message(error is RemoteProtocolException ? error.message : '$error');
+    }
   }
 
   Future<void> _revokeGrant() async {
@@ -1713,9 +1752,13 @@ class _GrantBar extends StatelessWidget {
         const SizedBox(width: 6),
         Expanded(
           child: Text(
-            onRevoke != null
-                ? '${grant.name} 正在控制此会话${_grantExpiry(grant.expiresAt)}'
-                : '你已获得控制权${_grantExpiry(grant.expiresAt)}',
+            grant.source == 'open'
+                ? (onRevoke != null
+                      ? '${grant.name} 通过开放会话控制此会话'
+                      : '你通过开放会话获得控制权')
+                : (onRevoke != null
+                      ? '${grant.name} 正在控制此会话${_grantExpiry(grant.expiresAt)}'
+                      : '你已获得控制权${_grantExpiry(grant.expiresAt)}'),
             style: const TextStyle(color: Mocha.mauve, fontSize: 12),
           ),
         ),
@@ -1724,6 +1767,63 @@ class _GrantBar extends StatelessWidget {
       ],
     ),
   );
+}
+
+class _ControlOpenBar extends StatelessWidget {
+  const _ControlOpenBar({
+    required this.open,
+    required this.stateKnown,
+    required this.pending,
+    required this.onToggle,
+  });
+
+  final bool open;
+  final bool stateKnown;
+  final bool pending;
+  final VoidCallback? onToggle;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = !stateKnown
+        ? Mocha.muted
+        : open
+        ? Mocha.green
+        : Mocha.muted;
+    final status = !stateKnown
+        ? '开放状态正在同步'
+        : open
+        ? '对方可直接接手此会话'
+        : '对方申请控制权时需要你批准';
+    final label = !stateKnown
+        ? '同步中…'
+        : pending
+        ? (open ? '正在关闭…' : '正在开放…')
+        : open
+        ? '停止开放'
+        : '开放会话';
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
+      child: Row(
+        children: [
+          Icon(
+            stateKnown && open
+                ? Icons.lock_open_rounded
+                : Icons.lock_outline_rounded,
+            size: 16,
+            color: color,
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(status, style: TextStyle(color: color, fontSize: 12)),
+          ),
+          TextButton(
+            onPressed: pending || !stateKnown ? null : onToggle,
+            child: Text(label),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class _SessionNotice extends StatelessWidget {

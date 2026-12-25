@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { RemoteDesktopHost } from "./protocol";
+import type { RemoteControlRequest, RemoteDesktopHost } from "./protocol";
 import type { RemoteReportHandler } from "./report-provider";
 import {
 	RemoteConnection,
@@ -89,6 +89,21 @@ export class RemoteDesktopRuntime {
 
 	get identityName(): string | undefined {
 		return this.#config?.name;
+	}
+
+	getControlOpen(sessionId: string): boolean | undefined {
+		if (this.#host.getSessionId() !== sessionId) return undefined;
+		return this.#controller?.getControlOpen(sessionId);
+	}
+
+	setControlOpen(sessionId: string, open: boolean): boolean | undefined {
+		if (this.#host.getSessionId() !== sessionId) return undefined;
+		return this.#controller?.setControlOpen(sessionId, open);
+	}
+
+	getControlRequests(sessionId: string): RemoteControlRequest[] | undefined {
+		if (this.#host.getSessionId() !== sessionId) return undefined;
+		return this.#controller?.getControlRequests(sessionId);
 	}
 
 	/** Resolve only after the relay acknowledges this exact live session's instance registration. */
@@ -308,6 +323,16 @@ export class RemoteDesktopRuntime {
 
 	decideControlRequest(requestId: string, decision: "allow_10m" | "allow_session" | "deny"): boolean {
 		return this.#controller?.decideControlRequest(requestId, decision) ?? false;
+	}
+
+	decideControlRequestForSession(
+		sessionId: string,
+		requestId: string,
+		decision: "allow_10m" | "allow_session" | "deny",
+	): boolean | undefined {
+		if (this.#host.getSessionId() !== sessionId) return undefined;
+		if (!this.#controller) return undefined;
+		return this.#controller.decideControlRequest(requestId, decision, sessionId);
 	}
 
 	revokeGrant(grantId: string): boolean {

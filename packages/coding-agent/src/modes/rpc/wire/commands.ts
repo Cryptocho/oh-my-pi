@@ -100,6 +100,41 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 
 	{ name: "get_state", doc: "Snapshot the session state.", result: "SessionState" },
 	{
+		name: "get_desktop_status",
+		doc: "Snapshot effective statusLine settings and live fields for native desktop presentation.",
+		result: "DesktopStatusSnapshot",
+	},
+	{
+		name: "get_desktop_report",
+		doc: "Read the local usage or statistics report with the same data shape as remote reports.",
+		params: "DesktopReportParams",
+		result: "DesktopReportData",
+	},
+	{
+		name: "get_control_open",
+		doc: "Read whether the current session is open for eligible devices to take control; fails if the session is stale or no owner controller is attached.",
+		params: { sessionId: "string" },
+		result: "ControlOpenState",
+	},
+	{
+		name: "set_control_open",
+		doc: "Set whether the current session is open for eligible devices to take control; fails if the session is stale or no owner controller is attached.",
+		params: { sessionId: "string", open: "boolean" },
+		result: "ControlOpenState",
+	},
+	{
+		name: "get_control_requests",
+		doc: "Read pending manual control requests for the current session; fails if the session is stale or owner runtime is unavailable.",
+		params: { sessionId: "string" },
+		result: "ControlRequestsState",
+	},
+	{
+		name: "decide_control_request",
+		doc: "Approve or deny one pending control request for the current session; applied is false when that request is no longer pending.",
+		params: { sessionId: "string", requestId: "string", decision: "ControlDecision" },
+		result: "ControlDecisionResult",
+	},
+	{
 		name: "set_fast_mode",
 		doc: "Enable or disable fast mode for the session.",
 		params: { enabled: "boolean" },

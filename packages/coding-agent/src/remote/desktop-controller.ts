@@ -35,6 +35,7 @@ interface ActiveGrant {
 	actor: RemoteActor;
 	grant: RemoteGrant;
 	sessionId: string;
+	openMode: boolean;
 	timer?: ReturnType<typeof setTimeout>;
 	pendingActions: Set<() => void>;
 }
@@ -426,6 +427,10 @@ function parseRequest(value: unknown): RemoteRequest | undefined {
 			return nonEmptyString(value.sessionId) && nonEmptyString(value.action, 128)
 				? { type: "control_request", id: value.id, sessionId: value.sessionId, action: value.action }
 				: undefined;
+		case "control_open":
+			return nonEmptyString(value.sessionId) && typeof value.open === "boolean"
+				? { type: "control_open", id: value.id, sessionId: value.sessionId, open: value.open }
+				: undefined;
 		case "control_decide":
 			return nonEmptyString(value.sessionId) &&
 				nonEmptyString(value.requestId) &&
@@ -657,6 +662,7 @@ export class RemoteDesktopController {
 	#reservedUploadBytes = 0;
 	#unsubscribeHost: (() => void) | undefined;
 	#sessionId: string | undefined;
+	#controlOpen = false;
 	#lastStatus: RemoteInstanceStatus | undefined;
 	#lastAskId: string | undefined;
 	#registrationId: string | undefined;
@@ -691,6 +697,24 @@ export class RemoteDesktopController {
 
 	get isRegistered(): boolean {
 		return this.#registered && this.#transportReady && !this.#disposed;
+	}
+
+	getControlOpen(sessionId: string): boolean | undefined {
+		return this.#isCurrentSession(sessionId) ? this.#controlOpen : undefined;
+	}
+
+	getControlRequests(sessionId: string): RemoteControlRequest[] | undefined {
+		if (!this.#isCurrentSession(sessionId)) return undefined;
+		return [...this.#requests.values()]
+			.filter(pending => pending.sessionId === sessionId)
+			.map(pending => pending.request);
+	}
+
+	/** Change this live session's owner-controlled open state from the local RPC host. */
+	setControlOpen(sessionId: string, open: boolean): boolean | undefined {
+		if (!this.#isCurrentSession(sessionId)) return undefined;
+		this.#setControlOpen(open);
+		return this.#controlOpen;
 	}
 
 	start(): void {
@@ -790,9 +814,19 @@ export class RemoteDesktopController {
 	}
 
 	/** Resolve an approval from the owner's desktop UI. */
-	decideControlRequest(requestId: string, decision: "allow_10m" | "allow_session" | "deny"): boolean {
+	decideControlRequest(
+		requestId: string,
+		decision: "allow_10m" | "allow_session" | "deny",
+		sessionId?: string,
+	): boolean {
 		const pending = this.#requests.get(requestId);
-		if (!pending || !this.#isCurrentSession(pending.sessionId)) return false;
+		if (
+			!pending ||
+			(sessionId !== undefined && pending.sessionId !== sessionId) ||
+			!this.#isCurrentSession(pending.sessionId)
+		) {
+			return false;
+		}
 		this.#resolveControlRequest(pending, decision);
 		return true;
 	}
@@ -846,6 +880,7 @@ export class RemoteDesktopController {
 		if (frame.type === "ok") {
 			this.#registered = true;
 			if (sessionId) this.#onRegistrationResult?.(sessionId);
+			if (sessionId) this.#host.onControlOpenChanged?.(sessionId, this.#controlOpen);
 			this.#notifyControlStateChanged();
 			this.#flushHostState();
 			return true;
@@ -960,6 +995,7 @@ export class RemoteDesktopController {
 				...projection,
 				rights,
 				status,
+				controlOpen: this.#controlOpen,
 				controlRequests: this.#isOwner(actor)
 					? [...this.#requests.values()].map(pending => pending.request)
 					: undefined,
@@ -1144,6 +1180,20 @@ export class RemoteDesktopController {
 
 		if (request.type === "image_chunk") {
 			this.#appendImageChunk(actor, request);
+			return;
+		}
+
+		if (request.type === "control_open") {
+			if (!this.#isOwner(actor)) {
+				this.#respondAck(actor, request.id, { accepted: false, code: "owner_only" });
+				return;
+			}
+			if (!this.#isCurrentSession(request.sessionId)) {
+				this.#respondAck(actor, request.id, { accepted: false, code: "session_changed" });
+				return;
+			}
+			this.#setControlOpen(request.open);
+			this.#respondAck(actor, request.id, { accepted: true });
 			return;
 		}
 
@@ -1350,6 +1400,25 @@ export class RemoteDesktopController {
 			this.#respondAck(actor, request.id, { accepted: false, code: "request_pending" });
 			return;
 		}
+		if (this.#controlOpen) {
+			const controlRequest: RemoteControlRequest = {
+				requestId: request.id,
+				deviceId: actor.deviceId,
+				name: actor.name,
+				action: request.action,
+				expiresAt: Date.now() + CONTROL_REQUEST_TTL_MS,
+			};
+			const pending: PendingControlRequest = {
+				actor,
+				request: controlRequest,
+				sessionId: request.sessionId,
+				timer: setTimeout(() => this.#expireControlRequest(request.id), CONTROL_REQUEST_TTL_MS),
+			};
+			this.#requests.set(request.id, pending);
+			this.#respondAck(actor, request.id, { accepted: true });
+			this.#resolveControlRequest(pending, "allow_session", "open");
+			return;
+		}
 		if (this.#requests.size >= MAX_CONTROL_REQUESTS) {
 			this.#respondAck(actor, request.id, { accepted: false, code: "too_many_requests" });
 			return;
@@ -1425,6 +1494,13 @@ export class RemoteDesktopController {
 		if (!grant)
 			return { accepted: false, code: "read_only", message: "Control has not been approved for this device." };
 		if (action.kind === "new_session") {
+			if ("openMode" in grant && grant.openMode) {
+				return {
+					accepted: false,
+					code: "explicit_grant_required",
+					message: "Starting a new session requires explicit owner approval.",
+				};
+			}
 			if (this.#pendingNewSession) {
 				return { accepted: false, code: "new_session_in_progress", message: "A new session is already starting." };
 			}
@@ -1546,7 +1622,11 @@ export class RemoteDesktopController {
 		return { action: { ...action, images } };
 	}
 
-	#resolveControlRequest(pending: PendingControlRequest, decision: "allow_10m" | "allow_session" | "deny"): void {
+	#resolveControlRequest(
+		pending: PendingControlRequest,
+		decision: "allow_10m" | "allow_session" | "deny",
+		source?: "open",
+	): void {
 		const { request, actor } = pending;
 		if (!this.#requests.delete(request.requestId)) return;
 		clearTimeout(pending.timer);
@@ -1566,8 +1646,20 @@ export class RemoteDesktopController {
 				}
 			}
 			const expiresAt = controlDecision === "allow_10m" ? Date.now() + 10 * 60_000 : undefined;
-			const grant: RemoteGrant = { grantId: randomUUID(), deviceId: actor.deviceId, name: actor.name, expiresAt };
-			const active: ActiveGrant = { actor, grant, sessionId: pending.sessionId, pendingActions: new Set() };
+			const grant: RemoteGrant = {
+				grantId: randomUUID(),
+				deviceId: actor.deviceId,
+				name: actor.name,
+				expiresAt,
+				...(source ? { source } : {}),
+			};
+			const active: ActiveGrant = {
+				actor,
+				grant,
+				sessionId: pending.sessionId,
+				openMode: source === "open",
+				pendingActions: new Set(),
+			};
 			if (expiresAt) {
 				active.timer = setTimeout(() => this.#revokeGrant(active, "expired"), Math.max(0, expiresAt - Date.now()));
 			}
@@ -1618,6 +1710,31 @@ export class RemoteDesktopController {
 		this.#notifyControlStateChanged();
 	}
 
+	#setControlOpen(open: boolean): void {
+		const sessionId = this.#host.getSessionId();
+		if (!sessionId || sessionId !== this.#sessionId || this.#controlOpen === open) return;
+		this.#controlOpen = open;
+		if (open) {
+			for (const pending of [...this.#requests.values()]) {
+				if (pending.sessionId === sessionId) this.#resolveControlRequest(pending, "allow_session", "open");
+			}
+		} else {
+			for (const grant of [...this.#grants.values()]) {
+				if (grant.sessionId === sessionId && grant.openMode) this.#revokeGrant(grant, "revoked");
+			}
+		}
+		this.#publishControlState(sessionId, open);
+	}
+
+	#publishControlState(sessionId: string, open: boolean): void {
+		this.#host.onControlOpenChanged?.(sessionId, open);
+		for (const [connectionId, subscription] of this.#subscriptions) {
+			if (subscription.sessionId === sessionId) {
+				this.#deliver(connectionId, { type: "control_state", sessionId, open });
+			}
+		}
+	}
+
 	#revokeGrant(grant: ActiveGrant, reason: "revoked" | "expired" | "session_changed"): void {
 		if (!this.#grants.delete(grant.grant.grantId)) return;
 		if (grant.timer) clearTimeout(grant.timer);
@@ -1665,15 +1782,30 @@ export class RemoteDesktopController {
 			if (this.#syncTimer) clearTimeout(this.#syncTimer);
 			this.#syncTimer = undefined;
 			this.#clearUploads();
+			const wasOpen = this.#controlOpen;
+			this.#controlOpen = false;
+			if (wasOpen && previousSessionId) this.#publishControlState(previousSessionId, false);
 			this.#sessionId = nextSessionId;
 			this.#lastStatus = nextSessionId ? this.#host.getStatus() : undefined;
 			this.#lastAskId = nextSessionId ? this.#host.getSnapshot().ask?.askId : undefined;
 			this.#cancelOwnerActions(nextSessionId);
 			for (const grant of this.#grants.values()) {
-				if (preserveForRemoteNew && grant.grant.grantId === pendingNewSession?.grantId) continue;
+				if (!grant.openMode && preserveForRemoteNew && grant.grant.grantId === pendingNewSession?.grantId) {
+					continue;
+				}
 				this.#revokeGrant(grant, "session_changed");
 			}
-			for (const pending of this.#requests.values()) clearTimeout(pending.timer);
+			for (const [requestId, pending] of this.#requests) {
+				clearTimeout(pending.timer);
+				this.#rememberControlRequestResult(requestId, pending.actor, "expired");
+				this.#deliver(pending.actor.connectionId, {
+					type: "control_decision",
+					sessionId: pending.sessionId,
+					requestId,
+					decision: "expired",
+				});
+				this.#broadcastControlDecision(pending.sessionId, requestId, "expired");
+			}
 			this.#requests.clear();
 			if (preserveForRemoteNew && nextSessionId) {
 				const status = this.#host.getStatus();
@@ -1695,6 +1827,7 @@ export class RemoteDesktopController {
 						...projection,
 						status,
 						rights: this.#rightsFor(subscription.actor, nextSessionId),
+						controlOpen: this.#controlOpen,
 					});
 				}
 			} else {
@@ -1717,6 +1850,7 @@ export class RemoteDesktopController {
 							...projection,
 							status,
 							rights: this.#rightsFor(subscription.actor, nextSessionId),
+							controlOpen: this.#controlOpen,
 							controlRequests: this.#isOwner(subscription.actor)
 								? [...this.#requests.values()].map(pending => pending.request)
 								: undefined,
@@ -1794,6 +1928,7 @@ export class RemoteDesktopController {
 					...nextProjection,
 					status: nextStatus,
 					rights: this.#rightsFor(subscription.actor, currentSessionId),
+					controlOpen: this.#controlOpen,
 					controlRequests: this.#isOwner(subscription.actor)
 						? [...this.#requests.values()].map(pending => pending.request)
 						: undefined,
@@ -1837,6 +1972,7 @@ export class RemoteDesktopController {
 				...subscription.projection,
 				status: subscription.status,
 				rights: this.#rightsFor(subscription.actor, sessionId),
+				controlOpen: this.#controlOpen,
 			});
 		}
 		this.#updateSubscriptionRights();

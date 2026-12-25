@@ -2648,11 +2648,135 @@ export async function runRootCommand(
 			const { runRpcMode } = await import("./modes/rpc/rpc-mode");
 			stopStartupWatchdog();
 			logger.endTiming();
+			let controlOpen:
+				| {
+						get(sessionId: string): boolean;
+						set(sessionId: string, open: boolean): boolean;
+						subscribe(listener: (sessionId: string, open: boolean) => void): () => void;
+				  }
+				| undefined;
+			let controlRequests:
+				| {
+						get(sessionId: string): import("./remote/protocol").RemoteControlRequest[];
+						decide(
+							sessionId: string,
+							requestId: string,
+							decision: "allow_10m" | "allow_session" | "deny",
+						): boolean;
+						subscribe(
+							listener: (
+								sessionId: string,
+								requests: readonly import("./remote/protocol").RemoteControlRequest[],
+							) => void,
+						): () => void;
+				  }
+				| undefined;
+			type RemoteAskBridge = {
+				getAsk(): import("./remote/protocol").RemoteAsk | undefined;
+				answerAsk(askId: string, answers: Record<string, string | string[]>): boolean;
+				subscribe(listener: () => void): () => void;
+			};
+			let setRemoteAskBridge: ((bridge: RemoteAskBridge) => void) | undefined;
+			if (mode === "rpc-ui") {
+				const [{ RemoteDesktopRuntime }, { createRemoteDesktopHost }, { projectRemoteTodos }] = await Promise.all([
+					import("./remote/runtime"),
+					import("./remote/session-host"),
+					import("./remote/session-projection"),
+				]);
+				const controlOpenListeners = new Set<(sessionId: string, open: boolean) => void>();
+				const controlRequestListeners = new Set<
+					(sessionId: string, requests: readonly import("./remote/protocol").RemoteControlRequest[]) => void
+				>();
+				const remoteAskListeners = new Set<() => void>();
+				let remoteAskBridge: RemoteAskBridge | undefined;
+				let unsubscribeRemoteAskBridge: (() => void) | undefined;
+				const host = createRemoteDesktopHost(session, {
+					getAsk: () => remoteAskBridge?.getAsk(),
+					answerAsk: (askId, answers) => remoteAskBridge?.answerAsk(askId, answers) ?? false,
+					getAgents: () => [],
+					getTodos: () => projectRemoteTodos(session.getTodoPhases()),
+					onControlStateChanged: requests => {
+						const sessionId = session.sessionManager.getSessionId();
+						if (sessionId) for (const listener of controlRequestListeners) listener(sessionId, requests);
+					},
+					onControlOpenChanged: (sessionId, open) => {
+						for (const listener of controlOpenListeners) listener(sessionId, open);
+					},
+					subscribe: listener => {
+						remoteAskListeners.add(listener);
+						return () => remoteAskListeners.delete(listener);
+					},
+				});
+				setRemoteAskBridge = bridge => {
+					unsubscribeRemoteAskBridge?.();
+					remoteAskBridge = bridge;
+					unsubscribeRemoteAskBridge = bridge.subscribe(() => {
+						for (const listener of remoteAskListeners) listener();
+					});
+					for (const listener of remoteAskListeners) listener();
+				};
+				const runtime = new RemoteDesktopRuntime({
+					agentDir: settingsInstance.getAgentDir(),
+					host,
+				});
+				postmortem.register(
+					"rpc-ui-remote-runtime",
+					() => {
+						unsubscribeRemoteAskBridge?.();
+						runtime.dispose();
+					},
+					{ exitOnly: true },
+				);
+				try {
+					await runtime.start();
+					controlOpen = {
+						get(sessionId) {
+							const open = runtime.getControlOpen(sessionId);
+							if (open === undefined) throw new Error("Remote control state is unavailable for this session.");
+							return open;
+						},
+						set(sessionId, open) {
+							const result = runtime.setControlOpen(sessionId, open);
+							if (result === undefined) throw new Error("Remote owner control is unavailable for this session.");
+							return result;
+						},
+						subscribe(listener) {
+							controlOpenListeners.add(listener);
+							return () => controlOpenListeners.delete(listener);
+						},
+					};
+					controlRequests = {
+						get(sessionId) {
+							const requests = runtime.getControlRequests(sessionId);
+							if (requests === undefined) {
+								throw new Error("Remote control requests are unavailable for this session.");
+							}
+							return requests;
+						},
+						decide(sessionId, requestId, decision) {
+							const result = runtime.decideControlRequestForSession(sessionId, requestId, decision);
+							if (result === undefined)
+								throw new Error("Remote control approval is unavailable for this session.");
+							return result;
+						},
+						subscribe(listener) {
+							controlRequestListeners.add(listener);
+							return () => controlRequestListeners.delete(listener);
+						},
+					};
+				} catch (error) {
+					runtime.dispose();
+					logger.warn("RPC UI Remote host could not start", { error: String(error) });
+				}
+			}
 			await runRpcMode(session, {
 				setToolUIContext: mode === "rpc-ui" ? setToolUIContext : undefined,
 				headless: parsedArgs.noUi === true,
 				subagentEventBus,
 				mcpManager,
+				controlOpen,
+				controlRequests,
+				setRemoteAskBridge,
 				input: rpcInput,
 			});
 		} else if (isInteractive) {

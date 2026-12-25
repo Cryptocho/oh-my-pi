@@ -55,6 +55,14 @@ export const frameDefs = {
 		{ type: "'session_settled'" },
 		"The session went quiet: the last run yielded and no background work can wake it.",
 	),
+	ControlOpenStateEvent: doc(
+		{ type: "'control_open_state'", sessionId: "string", open: "boolean" },
+		"Authoritative open-control state for the current local session, sent at startup and on changes.",
+	),
+	ControlRequestsUpdateEvent: doc(
+		{ type: "'control_requests_update'", sessionId: "string", requests: "ControlRequest[]" },
+		"Authoritative snapshot of pending manual control requests for the current local session.",
+	),
 	ExtensionError: { type: "'extension_error'", extensionPath: "string", event: "string", error: "string" },
 	AvailableCommandsUpdateEvent: doc(
 		{ type: "'available_commands_update'", commands: "AvailableSlashCommand[]" },

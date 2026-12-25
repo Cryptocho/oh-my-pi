@@ -61,6 +61,7 @@ export interface RemoteSessionUi {
 	getTimeSpentMs?(): number | undefined;
 	onControlRequest?: RemoteDesktopHost["onControlRequest"];
 	onControlStateChanged?: RemoteDesktopHost["onControlStateChanged"];
+	onControlOpenChanged?: RemoteDesktopHost["onControlOpenChanged"];
 	subscribe?(listener: () => void): () => void;
 	createSession?(authorization?: RemoteActionAuthorization): Promise<string | undefined>;
 }
@@ -1120,6 +1121,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		},
 		onControlRequest: ui.onControlRequest,
 		onControlStateChanged: ui.onControlStateChanged,
+		onControlOpenChanged: ui.onControlOpenChanged,
 	};
 }
 

@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../remote/models.dart';
+import 'report_components.dart';
 import 'terminal_title.dart';
 import 'theme.dart';
 
@@ -13,9 +14,6 @@ abstract final class RemoteGlyphs {
   static const more = IconData(0xf142, fontFamily: _family);
   static const model = IconData(0xec19, fontFamily: _family);
   static const context = IconData(0xe70f, fontFamily: _family);
-  static const _input = IconData(0xf090, fontFamily: _family);
-  static const _output = IconData(0xf08b, fontFamily: _family);
-  static const _cache = IconData(0xf1c0, fontFamily: _family);
   static const throughput = IconData(0xf0e4, fontFamily: _family);
   static const time = IconData(0xf017, fontFamily: _family);
   static const _branch = IconData(0xf126, fontFamily: _family);
@@ -100,6 +98,16 @@ class RemoteStatusBand extends StatelessWidget {
     final elapsed = status.timeSpentMs ?? status.elapsedMs;
     final gitDirty = status.gitStatus?.isDirty ?? false;
     final sessionCost = status.sessionCost ?? status.cost;
+    final tokenCounts = [
+      status.inputTokens,
+      status.outputTokens,
+      status.cacheRead,
+      status.cacheWrite,
+    ];
+    final totalTokens = tokenCounts.nonNulls.fold<int>(
+      0,
+      (total, count) => total + count,
+    );
     final modelDialHealth = switch (status.modelDialRate) {
       final rate? when rate.isFinite && rate >= 0 && rate <= 1 =>
         (1 - rate) * 100,
@@ -139,23 +147,14 @@ class RemoteStatusBand extends StatelessWidget {
         ),
     ];
     final secondary = [
-      if (status.inputTokens case final input?)
-        _Metric(RemoteGlyphs._input, Mocha.peach, _compact(input), '输入：$input'),
-      if (status.outputTokens case final output?)
+      if (tokenCounts.any((count) => count != null))
         _Metric(
-          RemoteGlyphs._output,
-          Mocha.teal,
-          _compact(output),
-          '输出：$output',
-        ),
-      if (status.cacheRead case final read?)
-        _Metric(RemoteGlyphs._cache, Mocha.peach, _compact(read), '缓存读取：$read'),
-      if (status.cacheWrite case final write?)
-        _Metric(
-          RemoteGlyphs._cache,
-          Mocha.teal,
-          _compact(write),
-          '缓存写入：$write',
+          null,
+          Mocha.mauve,
+          reportTokens(totalTokens),
+          'Token 总量：$totalTokens',
+          colorValue: true,
+          textGlyph: '\ue26b',
         ),
       if (status.gitBranch case final branch? when branch.isNotEmpty)
         _Metric(

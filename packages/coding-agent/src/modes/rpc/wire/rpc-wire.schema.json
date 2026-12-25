@@ -175,6 +175,72 @@
 				"clientOmit": []
 			},
 			{
+				"name": "get_desktop_status",
+				"doc": "Snapshot effective statusLine settings and live fields for native desktop presentation.",
+				"params": null,
+				"result": "DesktopStatusSnapshot",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "get_desktop_report",
+				"doc": "Read the local usage or statistics report with the same data shape as remote reports.",
+				"params": "DesktopReportParams",
+				"result": "DesktopReportData",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "get_control_open",
+				"doc": "Read whether the current session is open for eligible devices to take control; fails if the session is stale or no owner controller is attached.",
+				"params": "GetControlOpenParams",
+				"result": "ControlOpenState",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "set_control_open",
+				"doc": "Set whether the current session is open for eligible devices to take control; fails if the session is stale or no owner controller is attached.",
+				"params": "SetControlOpenParams",
+				"result": "ControlOpenState",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "get_control_requests",
+				"doc": "Read pending manual control requests for the current session; fails if the session is stale or owner runtime is unavailable.",
+				"params": "GetControlRequestsParams",
+				"result": "ControlRequestsState",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "decide_control_request",
+				"doc": "Approve or deny one pending control request for the current session; applied is false when that request is no longer pending.",
+				"params": "DecideControlRequestParams",
+				"result": "ControlDecisionResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "set_fast_mode",
 				"doc": "Enable or disable fast mode for the session.",
 				"params": "SetFastModeParams",
@@ -2385,6 +2451,180 @@
 				"idle"
 			],
 			"type": "string"
+		},
+		"DashboardReportRange": {
+			"enum": [
+				"1h",
+				"24h",
+				"2d",
+				"3d",
+				"7d",
+				"30d",
+				"90d",
+				"all"
+			],
+			"type": "string"
+		},
+		"DesktopReportParams": {
+			"anyOf": [
+				{
+					"$ref": "#/$defs/DesktopUsageReportParams"
+				},
+				{
+					"$ref": "#/$defs/DesktopStatisticsReportParams"
+				}
+			]
+		},
+		"DesktopUsageReportParams": {
+			"type": "object",
+			"properties": {
+				"report": {
+					"const": "usage"
+				},
+				"refresh": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"report"
+			],
+			"description": "The local usage report; refresh explicitly asks providers for fresh quota data."
+		},
+		"DesktopStatisticsReportParams": {
+			"type": "object",
+			"properties": {
+				"report": {
+					"const": "statistics"
+				},
+				"range": {
+					"$ref": "#/$defs/DashboardReportRange"
+				}
+			},
+			"required": [
+				"report"
+			],
+			"description": "Local statistics report; defaults to 24h."
+		},
+		"DesktopReportData": {
+			"type": "object",
+			"properties": {},
+			"additionalProperties": {},
+			"description": "Usage report or statistics report, using the corresponding RemoteUsageReport or RemoteDashboardReport JSON shape."
+		},
+		"DesktopStatusSnapshot": {
+			"type": "object",
+			"properties": {
+				"available": {
+					"type": "boolean"
+				},
+				"settings": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {},
+					"description": "Effective statusLine preset, configured segments and options."
+				},
+				"facts": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {},
+					"description": "Current structured statusLine facts."
+				}
+			},
+			"required": [
+				"available"
+			],
+			"description": "Structured statusLine snapshot for native desktop presentation; settings and facts are absent when unavailable."
+		},
+		"ControlOpenState": {
+			"type": "object",
+			"properties": {
+				"sessionId": {
+					"type": "string"
+				},
+				"open": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"sessionId",
+				"open"
+			],
+			"description": "The authoritative open-control state of the requested current session."
+		},
+		"ControlDecision": {
+			"enum": [
+				"allow_10m",
+				"allow_session",
+				"deny"
+			],
+			"type": "string"
+		},
+		"ControlRequest": {
+			"type": "object",
+			"properties": {
+				"requestId": {
+					"type": "string"
+				},
+				"deviceId": {
+					"type": "string"
+				},
+				"deviceLabel": {
+					"type": "string"
+				},
+				"action": {
+					"type": "string"
+				},
+				"expiresAt": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"requestId",
+				"deviceId",
+				"deviceLabel",
+				"action",
+				"expiresAt"
+			],
+			"description": "One pending manual control request from an authenticated device."
+		},
+		"ControlRequestsState": {
+			"type": "object",
+			"properties": {
+				"sessionId": {
+					"type": "string"
+				},
+				"requests": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ControlRequest"
+					}
+				}
+			},
+			"required": [
+				"sessionId",
+				"requests"
+			],
+			"description": "Current pending manual control requests for one local session."
+		},
+		"ControlDecisionResult": {
+			"type": "object",
+			"properties": {
+				"sessionId": {
+					"type": "string"
+				},
+				"requestId": {
+					"type": "string"
+				},
+				"applied": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"sessionId",
+				"requestId",
+				"applied"
+			],
+			"description": "Whether the requested allow or deny decision was applied to a pending request."
 		},
 		"MessageUpdates": {
 			"enum": [
@@ -5136,6 +5376,49 @@
 			],
 			"description": "The session went quiet: the last run yielded and no background work can wake it."
 		},
+		"ControlOpenStateEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "control_open_state"
+				},
+				"sessionId": {
+					"type": "string"
+				},
+				"open": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"type",
+				"sessionId",
+				"open"
+			],
+			"description": "Authoritative open-control state for the current local session, sent at startup and on changes."
+		},
+		"ControlRequestsUpdateEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "control_requests_update"
+				},
+				"sessionId": {
+					"type": "string"
+				},
+				"requests": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ControlRequest"
+					}
+				}
+			},
+			"required": [
+				"type",
+				"sessionId",
+				"requests"
+			],
+			"description": "Authoritative snapshot of pending manual control requests for the current local session."
+		},
 		"ExtensionError": {
 			"type": "object",
 			"properties": {
@@ -6640,6 +6923,12 @@
 					"$ref": "#/$defs/SessionSettledEvent"
 				},
 				{
+					"$ref": "#/$defs/ControlOpenStateEvent"
+				},
+				{
+					"$ref": "#/$defs/ControlRequestsUpdateEvent"
+				},
+				{
 					"$ref": "#/$defs/ExtensionError"
 				},
 				{
@@ -6888,6 +7177,62 @@
 					"type": "string"
 				}
 			}
+		},
+		"GetControlOpenParams": {
+			"type": "object",
+			"properties": {
+				"sessionId": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"sessionId"
+			]
+		},
+		"SetControlOpenParams": {
+			"type": "object",
+			"properties": {
+				"sessionId": {
+					"type": "string"
+				},
+				"open": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"sessionId",
+				"open"
+			]
+		},
+		"GetControlRequestsParams": {
+			"type": "object",
+			"properties": {
+				"sessionId": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"sessionId"
+			]
+		},
+		"DecideControlRequestParams": {
+			"type": "object",
+			"properties": {
+				"sessionId": {
+					"type": "string"
+				},
+				"requestId": {
+					"type": "string"
+				},
+				"decision": {
+					"$ref": "#/$defs/ControlDecision"
+				}
+			},
+			"required": [
+				"sessionId",
+				"requestId",
+				"decision"
+			]
 		},
 		"SetFastModeParams": {
 			"type": "object",

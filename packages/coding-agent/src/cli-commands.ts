@@ -113,6 +113,11 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.debugHelp,
 	},
 	{
+		name: "__desktop-remote",
+		load: () => import("./commands/desktop-remote").then(m => m.default),
+		help: { hidden: true },
+	},
+	{
 		name: "dry-balance",
 		load: () => import("./commands/dry-balance").then(m => m.default),
 		help: commandHelp.dryBalanceHelp,

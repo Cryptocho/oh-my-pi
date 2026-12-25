@@ -43,6 +43,8 @@ function controllerFixture(ledger?: RemoteDesktopActionLedger, instanceId = "ins
 	const frames: RemoteDesktopFrame[] = [];
 	const actions: Array<{ action: unknown; actor: RemoteActor }> = [];
 	const requests: Array<{ requestId: string; actor: RemoteActor }> = [];
+	const openStates: Array<{ sessionId: string; open: boolean }> = [];
+	const controlRequestStates: Array<{ sessionId: string; requests: string[] }> = [];
 	const host: RemoteDesktopHost = {
 		getSessionId: () => sessionId,
 		getStatus: () => status(sessionId),
@@ -60,6 +62,13 @@ function controllerFixture(ledger?: RemoteDesktopActionLedger, instanceId = "ins
 			return sessionId;
 		},
 		onControlRequest: ({ request, actor }) => requests.push({ requestId: request.requestId, actor }),
+		onControlStateChanged: current => {
+			controlRequestStates.push({
+				sessionId,
+				requests: current.map(request => request.requestId),
+			});
+		},
+		onControlOpenChanged: (sessionId, open) => openStates.push({ sessionId, open }),
 	};
 	const controller = new RemoteDesktopController({
 		host,
@@ -77,6 +86,8 @@ function controllerFixture(ledger?: RemoteDesktopActionLedger, instanceId = "ins
 		frames,
 		actions,
 		requests,
+		openStates,
+		controlRequestStates,
 		setSessionId: (id: string) => (sessionId = id),
 		emit: () => {
 			for (const listener of listeners) listener();
@@ -670,6 +681,8 @@ describe("remote desktop controller", () => {
 			action: "send",
 		});
 		expect(fixture.requests).toEqual([{ requestId: "request-1", actor: guest }]);
+		expect(fixture.controller.getControlRequests("session-1")).toMatchObject([{ requestId: "request-1" }]);
+		expect(fixture.controller.getControlRequests("session-2")).toBeUndefined();
 		expect(response(fixture.frames, owner.connectionId, "control_request")).toMatchObject({
 			request: { requestId: "request-1", deviceId: guest.deviceId },
 		});
@@ -704,6 +717,208 @@ describe("remote desktop controller", () => {
 			id: "blocked-again",
 			accepted: false,
 			code: "read_only",
+		});
+	});
+
+	test("open-session access is owner-scoped, revocable, and does not replace explicit /new approval", async () => {
+		const fixture = controllerFixture();
+		request(fixture.controller, owner, { type: "subscribe", id: "owner-sub", sessionId: "session-1" });
+		request(fixture.controller, guest, { type: "subscribe", id: "guest-sub", sessionId: "session-1" });
+		expect(response(fixture.frames, guest.connectionId, "snapshot")).toMatchObject({
+			sessionId: "session-1",
+			controlOpen: false,
+		});
+
+		request(fixture.controller, guest, {
+			type: "control_open",
+			id: "guest-open",
+			sessionId: "session-1",
+			open: true,
+		});
+		expect(response(fixture.frames, guest.connectionId, "ack")).toMatchObject({
+			id: "guest-open",
+			accepted: false,
+			code: "owner_only",
+		});
+
+		request(fixture.controller, owner, {
+			type: "control_open",
+			id: "owner-open",
+			sessionId: "session-1",
+			open: true,
+		});
+		expect(response(fixture.frames, owner.connectionId, "ack")).toMatchObject({
+			id: "owner-open",
+			accepted: true,
+		});
+		expect(response(fixture.frames, guest.connectionId, "control_state")).toMatchObject({
+			sessionId: "session-1",
+			open: true,
+		});
+		expect(fixture.openStates).toEqual([
+			{ sessionId: "session-1", open: false },
+			{ sessionId: "session-1", open: true },
+		]);
+
+		request(fixture.controller, guest, {
+			type: "control_request",
+			id: "open-takeover",
+			sessionId: "session-1",
+			action: "send",
+		});
+		expect(response(fixture.frames, guest.connectionId, "control_decision")).toMatchObject({
+			requestId: "open-takeover",
+			decision: "allow_session",
+		});
+		const openRights = response(fixture.frames, guest.connectionId, "rights");
+		expect(openRights).toMatchObject({
+			rights: { mode: "control", grant: { source: "open", deviceId: guest.deviceId } },
+		});
+		expect(response(fixture.frames, owner.connectionId, "control_request")).toBeUndefined();
+
+		request(fixture.controller, guest, {
+			type: "action",
+			id: "open-new-session",
+			sessionId: "session-1",
+			action: { kind: "new_session" },
+		});
+		await flush();
+		expect(response(fixture.frames, guest.connectionId, "ack")).toMatchObject({
+			id: "open-new-session",
+			accepted: false,
+			code: "explicit_grant_required",
+		});
+		expect(fixture.host.getSessionId()).toBe("session-1");
+
+		request(fixture.controller, owner, {
+			type: "control_open",
+			id: "owner-close",
+			sessionId: "session-1",
+			open: false,
+		});
+		expect(response(fixture.frames, guest.connectionId, "control_state")).toMatchObject({
+			sessionId: "session-1",
+			open: false,
+		});
+		expect(fixture.openStates).toEqual([
+			{ sessionId: "session-1", open: false },
+			{ sessionId: "session-1", open: true },
+			{ sessionId: "session-1", open: false },
+		]);
+		expect(response(fixture.frames, guest.connectionId, "rights")).toMatchObject({
+			rights: { mode: "read" },
+		});
+
+		request(fixture.controller, guest, {
+			type: "control_request",
+			id: "manual-fallback",
+			sessionId: "session-1",
+			action: "new_session",
+		});
+		expect(response(fixture.frames, owner.connectionId, "control_request")).toMatchObject({
+			request: { requestId: "manual-fallback" },
+		});
+		expect(fixture.controlRequestStates.at(-1)).toEqual({
+			sessionId: "session-1",
+			requests: ["manual-fallback"],
+		});
+		expect(fixture.controller.decideControlRequest("manual-fallback", "allow_session", "session-2")).toBe(false);
+		expect(fixture.controller.decideControlRequest("manual-fallback", "allow_session")).toBe(true);
+		expect(fixture.controller.getControlRequests("session-1")).toEqual([]);
+		expect(fixture.controlRequestStates.at(-1)).toEqual({ sessionId: "session-1", requests: [] });
+		const manualRights = response(fixture.frames, guest.connectionId, "rights");
+		expect(manualRights).toMatchObject({ rights: { mode: "control" } });
+		expect(
+			manualRights?.type === "rights" && manualRights.rights.mode === "control"
+				? manualRights.rights.grant.source
+				: "not-control",
+		).toBeUndefined();
+
+		request(fixture.controller, owner, {
+			type: "control_open",
+			id: "owner-reopen",
+			sessionId: "session-1",
+			open: true,
+		});
+		request(fixture.controller, owner, {
+			type: "control_open",
+			id: "owner-reclose",
+			sessionId: "session-1",
+			open: false,
+		});
+		const rightsAfterManualClose = response(fixture.frames, guest.connectionId, "rights");
+		expect(rightsAfterManualClose).toMatchObject({ rights: { mode: "control" } });
+		expect(
+			rightsAfterManualClose?.type === "rights" && rightsAfterManualClose.rights.mode === "control"
+				? rightsAfterManualClose.rights.grant.source
+				: "not-control",
+		).toBeUndefined();
+	});
+
+	test("open control expires on session change and stale manual requests resolve expired", () => {
+		const fixture = controllerFixture();
+		request(fixture.controller, owner, { type: "subscribe", id: "owner-sub", sessionId: "session-1" });
+		request(fixture.controller, guest, { type: "subscribe", id: "guest-sub", sessionId: "session-1" });
+		request(fixture.controller, guest, {
+			type: "control_request",
+			id: "pending-before-open",
+			sessionId: "session-1",
+			action: "send",
+		});
+		request(fixture.controller, owner, {
+			type: "control_open",
+			id: "open-pending",
+			sessionId: "session-1",
+			open: true,
+		});
+		expect(response(fixture.frames, guest.connectionId, "control_decision")).toMatchObject({
+			requestId: "pending-before-open",
+			decision: "allow_session",
+		});
+		expect(response(fixture.frames, guest.connectionId, "rights")).toMatchObject({
+			rights: { mode: "control", grant: { source: "open" } },
+		});
+
+		request(fixture.controller, owner, {
+			type: "control_open",
+			id: "close-before-change",
+			sessionId: "session-1",
+			open: false,
+		});
+		request(fixture.controller, guest, {
+			type: "control_request",
+			id: "stale-pending",
+			sessionId: "session-1",
+			action: "send",
+		});
+		fixture.setSessionId("session-2");
+		fixture.emit();
+		expect(fixture.controller.getControlOpen("session-1")).toBeUndefined();
+		expect(fixture.controller.getControlOpen("session-2")).toBe(false);
+		expect(response(fixture.frames, guest.connectionId, "control_decision")).toMatchObject({
+			requestId: "stale-pending",
+			decision: "expired",
+		});
+		request(fixture.controller, guest, { type: "subscribe", id: "guest-sub-2", sessionId: "session-2" });
+		expect(response(fixture.frames, guest.connectionId, "snapshot")).toMatchObject({
+			sessionId: "session-2",
+			controlOpen: false,
+			rights: { mode: "read" },
+		});
+		request(fixture.controller, guest, {
+			type: "control_request",
+			id: "stale-pending",
+			sessionId: "session-2",
+			action: "send",
+		});
+		expect(response(fixture.frames, guest.connectionId, "ack")).toMatchObject({
+			id: "stale-pending",
+			accepted: true,
+		});
+		expect(response(fixture.frames, guest.connectionId, "control_decision")).toMatchObject({
+			sessionId: "session-2",
+			requestId: "stale-pending",
+			decision: "expired",
 		});
 	});
 

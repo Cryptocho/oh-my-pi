@@ -164,10 +164,25 @@ String reportCount(num value) {
 }
 
 String reportTokens(num value) {
-  final amount = value.toDouble();
-  if (amount >= 1000000) return '${(amount / 1000000).toStringAsFixed(1)}M';
-  if (amount >= 10000) return '${(amount / 1000).toStringAsFixed(1)}K';
-  return reportCount(value);
+  var amount = value.toDouble();
+  if (amount < 1000) {
+    if (value.round() < 1000) return reportCount(value);
+    amount = value.roundToDouble();
+  }
+
+  const units = ['', 'K', 'M', 'B'];
+  var unit = 0;
+  while (amount >= 1000 && unit < units.length - 1) {
+    amount /= 1000;
+    unit++;
+  }
+  var rounded = double.parse(amount.toStringAsFixed(2));
+  if (rounded >= 1000 && unit < units.length - 1) {
+    rounded /= 1000;
+    unit++;
+  }
+  final number = rounded.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
+  return '$number${units[unit]}';
 }
 
 String reportCost(num value) => '\$${value.toStringAsFixed(2)}';
@@ -189,6 +204,9 @@ String reportDuration(num milliseconds) {
   final minutes = seconds / 60;
   return '${minutes.toStringAsFixed(1)} 分钟';
 }
+
+String reportTotalDuration(num milliseconds) =>
+    '${(milliseconds / 3600000).toStringAsFixed(2)} 小时';
 
 String reportDateTime(int timestamp) {
   final date = DateTime.fromMillisecondsSinceEpoch(timestamp).toLocal();

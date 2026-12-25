@@ -1,7 +1,7 @@
 name: omp_remote
 description: "OMP Remote Android companion"
 publish_to: 'none'
-version: 0.1.0+1
+version: 0.2.5+8
 
 environment:
   sdk: ^3.14.4
@@ -19,6 +19,7 @@ dependencies:
   image_picker: ^1.2.1
   markdown: ^7.4.0
   uuid: ^4.7.0
+  package_info_plus: ^10.2.2
 dev_dependencies:
   flutter_secure_storage_platform_interface: ^2.1.1
   flutter_test:

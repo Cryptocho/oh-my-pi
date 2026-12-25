@@ -42,6 +42,8 @@ export interface RemoteGrant {
 	deviceId: string;
 	name: string;
 	expiresAt?: number;
+	/** Only present when access was granted by the owner's open-session setting. */
+	source?: "open";
 }
 
 export type RemoteRights =
@@ -296,6 +298,7 @@ export type RemoteRequest =
 	| { type: "image_chunk"; id: string; sessionId: string; transferId: string; offset: number; data: string }
 	| { type: "image_cancel"; id: string; sessionId: string; transferId: string }
 	| { type: "control_request"; id: string; sessionId: string; action: string }
+	| { type: "control_open"; id: string; sessionId: string; open: boolean }
 	| {
 			type: "control_decide";
 			id: string;
@@ -320,6 +323,7 @@ export type RemoteSessionResponse =
 			rights: RemoteRights;
 			status: RemoteInstanceStatus;
 			ask?: RemoteAsk;
+			controlOpen?: boolean;
 			agents: RemoteAgent[];
 			todos: RemoteTodo[];
 			goal?: RemoteGoal;
@@ -393,6 +397,7 @@ export type RemoteSessionResponse =
 			removeTransients?: string[];
 	  }
 	| { type: "rights"; sessionId: string; rights: RemoteRights }
+	| { type: "control_state"; sessionId: string; open: boolean }
 	| { type: "control_request"; sessionId: string; request: RemoteControlRequest }
 	| {
 			type: "control_decision";
@@ -453,6 +458,7 @@ export interface RemoteDesktopHost {
 	createSession(actor: RemoteActor, authorization?: RemoteActionAuthorization): Promise<string | undefined>;
 	onControlRequest?(notice: RemoteControlRequestNotice): void;
 	onControlStateChanged?(requests: readonly RemoteControlRequest[], grants: readonly RemoteGrant[]): void;
+	onControlOpenChanged?(sessionId: string, open: boolean): void;
 }
 
 /** Local-only authorization lease, rechecked while a remote input is being queued. */

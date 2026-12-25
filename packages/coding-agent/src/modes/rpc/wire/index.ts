@@ -66,6 +66,8 @@ const notificationDefs = {
 			"ReadyEvent",
 			"PromptResultEvent",
 			"SessionSettledEvent",
+			"ControlOpenStateEvent",
+			"ControlRequestsUpdateEvent",
 			"ExtensionError",
 			"ExtensionUiRequest",
 			"AvailableCommandsUpdateEvent",

@@ -459,7 +459,7 @@ RemoteDashboardReport _metricLayoutDashboardReport() {
       cacheRate: summary.cacheRate,
       cacheSavings: summary.cacheSavings,
       costAvailable: true,
-      activeTimeMs: summary.activeTimeMs,
+      activeTimeMs: 248148000,
       avgDurationMs: summary.avgDurationMs,
       avgTtftMs: summary.avgTtftMs,
       avgTokensPerSecond: summary.avgTokensPerSecond,
@@ -566,6 +566,26 @@ void main() {
     FlutterSecureStoragePlatform.instance = originalStorage;
   });
 
+  test('token counts use decimal K/M/B units with boundary promotion', () {
+    expect(reportTokens(0), '0');
+    expect(reportTokens(999), '999');
+    expect(reportTokens(1000), '1K');
+    expect(reportTokens(1200), '1.2K');
+    expect(reportTokens(1234), '1.23K');
+    expect(reportTokens(1234567), '1.23M');
+    expect(reportTokens(999999), '1M');
+    expect(reportTokens(999999999), '1B');
+    expect(reportTokens(2568800000), '2.57B');
+  });
+
+  test(
+    'total model request duration uses hours; average duration stays seconds',
+    () {
+      expect(reportTotalDuration(248148000), '68.93 小时');
+      expect(reportDuration(2400), '2.4 秒');
+    },
+  );
+
   test('report sources select one stable online instance per computer', () {
     const offlineComputer = RemoteInstance(
       instanceId: 'omp-offline',
@@ -632,11 +652,13 @@ void main() {
     await tester.tap(find.text('用量'));
     await tester.pumpAndSettle();
     expect(find.text('过去一年活动'), findsOneWidget);
+    expect(find.text('1.23M tokens'), findsOneWidget);
     expect(app.reportClient.usageRequests, hasLength(1));
 
     await tester.tap(find.text('统计'));
     await tester.pumpAndSettle();
     expect(find.text('请求活动'), findsOneWidget);
+    expect(find.textContaining('25.7K tokens'), findsOneWidget);
     expect(app.reportClient.dashboardRequests, hasLength(1));
   });
 
@@ -1239,7 +1261,7 @@ void main() {
       const metricRows = [
         ('请求', '130', 'Tokens', '60.7K'),
         ('错误率', '0%', 'API 等价成本', '\$552.77'),
-        ('Cache 命中率', '28%', '模型请求耗时', '16.0 分钟'),
+        ('Cache 命中率', '28%', '模型请求耗时', '68.93 小时'),
         ('首字时间 TTFT', '390 ms', '生成速度', '31.2 tok/s'),
       ];
       tester.view.devicePixelRatio = 1;
@@ -1268,6 +1290,7 @@ void main() {
           await tester.pumpAndSettle();
 
           expect(find.text('4 次失败请求'), findsOneWidget);
+          expect(find.text('平均请求 2.4 秒'), findsOneWidget);
           for (final (leftLabel, leftValue, rightLabel, rightValue)
               in metricRows) {
             final leftCard = find
@@ -1375,6 +1398,10 @@ void main() {
       await tester.tap(model);
       await tester.pumpAndSettle();
       expect(find.textContaining('平均耗时'), findsOneWidget);
+      expect(find.textContaining('输入 tokens  38K'), findsOneWidget);
+      expect(find.textContaining('输出 tokens  12K'), findsOneWidget);
+      expect(find.textContaining('缓存读取  9K'), findsOneWidget);
+      expect(find.textContaining('缓存写入  1.7K'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

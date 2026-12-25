@@ -39,10 +39,8 @@ export const STATUS_LINE_PRESETS: Record<StatusLinePreset, PresetDef> = {
 		rightSegments: [
 			"session_name",
 			"cache_hit",
-			"token_in",
-			"token_out",
+			"token_total",
 			"token_rate",
-			"cache_read",
 			"cache",
 			"usage",
 			"cost",
@@ -64,10 +62,7 @@ export const STATUS_LINE_PRESETS: Record<StatusLinePreset, PresetDef> = {
 		leftSegments: ["pi", "vim", "hostname", "model", "mode", "path", "git", "pr", "session", "subagents"],
 		rightSegments: [
 			"session_name",
-			"token_in",
-			"token_out",
-			"cache_read",
-			"cache_write",
+			"token_total",
 			"token_rate",
 			"cache",
 			"usage",

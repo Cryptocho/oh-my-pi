@@ -30,6 +30,8 @@ import type {
 	RpcBtwHistoryRecord,
 	RpcBtwRecordFrame,
 	RpcCommand,
+	RpcControlOpenStateFrame,
+	RpcControlRequestsUpdateFrame,
 	RpcDictationEndFrame,
 	RpcDictationStateFrame,
 	RpcDictationTranscriptFrame,
@@ -205,6 +207,8 @@ export type Frames = Assert<
 		promptResult: Outbound<RpcPromptResultFrame, Wire.PromptResultEvent>;
 		promptError: Outbound<RpcPromptError, Wire.PromptError>;
 		sessionSettled: Outbound<RpcSessionSettledFrame, Wire.SessionSettledEvent>;
+		controlOpenState: Outbound<RpcControlOpenStateFrame, Wire.ControlOpenStateEvent>;
+		controlRequestsUpdate: Outbound<RpcControlRequestsUpdateFrame, Wire.ControlRequestsUpdateEvent>;
 		availableCommands: Outbound<RpcAvailableCommandsUpdateFrame, Wire.AvailableCommandsUpdateEvent>;
 		subagentLifecycle: Outbound<RpcSubagentLifecycleFrame, Wire.SubagentLifecycleEvent>;
 		subagentLifecyclePayload: Outbound<RpcSubagentLifecycleFrame["payload"], Wire.SubagentLifecyclePayload>;

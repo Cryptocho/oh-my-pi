@@ -182,6 +182,19 @@ void main() {
                     }),
                   );
                 }
+              } else if (payload['type'] == 'control_open') {
+                socket.add(
+                  jsonEncode({
+                    'v': 1,
+                    'type': 'delivery',
+                    'instanceId': frame['instanceId'],
+                    'payload': {
+                      'type': 'ack',
+                      'id': payload['id'],
+                      'accepted': true,
+                    },
+                  }),
+                );
               }
             case 'pair_confirm':
               socket.add(
@@ -288,6 +301,23 @@ void main() {
         'kind': 'queue',
         'text': '请继续',
       });
+
+      final openFrame = incoming.stream.firstWhere((frame) {
+        final payload = asJsonMap(frame['payload']);
+        return frame['type'] == 'send' && payload['type'] == 'control_open';
+      });
+      final openAck = client.requestRoute(
+        'instance-a',
+        'control_open',
+        'session-a',
+        fields: {'open': true},
+      );
+      final openRequest = await openFrame;
+      final openPayload = asJsonMap(openRequest['payload']);
+      expect(openRequest['instanceId'], 'instance-a');
+      expect(openPayload['sessionId'], 'session-a');
+      expect(openPayload['open'], isTrue);
+      expect((await openAck)['accepted'], isTrue);
 
       final usageFrame = incoming.stream.firstWhere(
         (frame) =>

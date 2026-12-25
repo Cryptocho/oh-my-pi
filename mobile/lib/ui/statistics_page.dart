@@ -450,7 +450,7 @@ class _SummaryGrid extends StatelessWidget {
       ),
       ReportMetricCard(
         label: '模型请求耗时',
-        value: reportDuration(totals.activeTimeMs),
+        value: reportTotalDuration(totals.activeTimeMs),
         detail: totals.avgDurationMs == null
             ? '平均请求耗时暂无数据'
             : '平均请求 ${reportDuration(totals.avgDurationMs!)}',

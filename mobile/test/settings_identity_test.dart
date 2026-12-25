@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:omp_remote/main.dart' show EnrollmentPage;
 import 'package:omp_remote/remote/app_state.dart';
 import 'package:omp_remote/remote/remote_client.dart';
@@ -103,6 +104,39 @@ class _EnrollmentApp extends RemoteAppState {
 }
 
 void main() {
+  testWidgets('settings shows the installed app version and build number', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(900, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    PackageInfo.setMockInitialValues(
+      appName: 'OMP Remote',
+      packageName: 'dev.ohmypi.omp_remote',
+      version: '0.2.4',
+      buildNumber: '7',
+      buildSignature: '',
+    );
+    final app = _SettingsApp();
+    addTearDown(app.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(body: SettingsPage(app: app)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.text('版本'),
+      300,
+      scrollable: find.byType(Scrollable).first,
+    );
+
+    expect(find.text('版本'), findsOneWidget);
+    expect(find.text('0.2.4 · 构建号 7'), findsOneWidget);
+  });
+
   testWidgets('asks for an identity name only after the server requires it', (
     tester,
   ) async {

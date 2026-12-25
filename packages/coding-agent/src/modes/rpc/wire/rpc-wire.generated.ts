@@ -406,6 +406,64 @@ export type QueuedMessageQueue = "steering" | "followUp";
 
 export type CacheWarmingMode = "off" | "streaming" | "idle";
 
+export type DashboardReportRange = "1h" | "24h" | "2d" | "3d" | "7d" | "30d" | "90d" | "all";
+
+export type DesktopReportParams = DesktopUsageReportParams | DesktopStatisticsReportParams;
+
+/** The local usage report; refresh explicitly asks providers for fresh quota data. */
+export interface DesktopUsageReportParams {
+	report: "usage";
+	refresh?: boolean;
+}
+
+/** Local statistics report; defaults to 24h. */
+export interface DesktopStatisticsReportParams {
+	report: "statistics";
+	range?: DashboardReportRange;
+}
+
+/** Usage report or statistics report, using the corresponding RemoteUsageReport or RemoteDashboardReport JSON shape. */
+export type DesktopReportData = Record<string, unknown>;
+
+/** Structured statusLine snapshot for native desktop presentation; settings and facts are absent when unavailable. */
+export interface DesktopStatusSnapshot {
+	available: boolean;
+	/** Effective statusLine preset, configured segments and options. */
+	settings?: Record<string, unknown>;
+	/** Current structured statusLine facts. */
+	facts?: Record<string, unknown>;
+}
+
+/** The authoritative open-control state of the requested current session. */
+export interface ControlOpenState {
+	sessionId: string;
+	open: boolean;
+}
+
+export type ControlDecision = "allow_10m" | "allow_session" | "deny";
+
+/** One pending manual control request from an authenticated device. */
+export interface ControlRequest {
+	requestId: string;
+	deviceId: string;
+	deviceLabel: string;
+	action: string;
+	expiresAt: number;
+}
+
+/** Current pending manual control requests for one local session. */
+export interface ControlRequestsState {
+	sessionId: string;
+	requests: ControlRequest[];
+}
+
+/** Whether the requested allow or deny decision was applied to a pending request. */
+export interface ControlDecisionResult {
+	sessionId: string;
+	requestId: string;
+	applied: boolean;
+}
+
 /** `set_event_filter` projection: `delta` replaces the accumulated snapshots with the block a start/end event touches. */
 export type MessageUpdates = "full" | "delta";
 
@@ -1265,6 +1323,20 @@ export interface SessionSettledEvent {
 	type: "session_settled";
 }
 
+/** Authoritative open-control state for the current local session, sent at startup and on changes. */
+export interface ControlOpenStateEvent {
+	type: "control_open_state";
+	sessionId: string;
+	open: boolean;
+}
+
+/** Authoritative snapshot of pending manual control requests for the current local session. */
+export interface ControlRequestsUpdateEvent {
+	type: "control_requests_update";
+	sessionId: string;
+	requests: ControlRequest[];
+}
+
 export interface ExtensionError {
 	type: "extension_error";
 	extensionPath: string;
@@ -1737,7 +1809,7 @@ export interface HostUriSchemeDefinition {
 }
 
 /** Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`. */
-export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent;
+export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ControlOpenStateEvent | ControlRequestsUpdateEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent;
 
 /** Any frame the server writes to stdout (after reassembling `rpc_chunk` sequences), discriminated by `type`. */
 export type RpcServerFrame = RpcResponse | RpcHostRequest | RpcNotification;
@@ -1802,6 +1874,25 @@ export interface OpenSessionParams {
 	sessionId?: string;
 	provider?: string;
 	modelId?: string;
+}
+
+export interface GetControlOpenParams {
+	sessionId: string;
+}
+
+export interface SetControlOpenParams {
+	sessionId: string;
+	open: boolean;
+}
+
+export interface GetControlRequestsParams {
+	sessionId: string;
+}
+
+export interface DecideControlRequestParams {
+	sessionId: string;
+	requestId: string;
+	decision: ControlDecision;
 }
 
 export interface SetFastModeParams {
@@ -2162,6 +2253,12 @@ export interface RpcWireCommands {
 	clear_context: { params: undefined; result: ClearContextResult };
 	open_session: { params: OpenSessionParams; result: OpenSessionResult };
 	get_state: { params: undefined; result: SessionState };
+	get_desktop_status: { params: undefined; result: DesktopStatusSnapshot };
+	get_desktop_report: { params: DesktopReportParams; result: DesktopReportData };
+	get_control_open: { params: GetControlOpenParams; result: ControlOpenState };
+	set_control_open: { params: SetControlOpenParams; result: ControlOpenState };
+	get_control_requests: { params: GetControlRequestsParams; result: ControlRequestsState };
+	decide_control_request: { params: DecideControlRequestParams; result: ControlDecisionResult };
 	set_fast_mode: { params: SetFastModeParams; result: FastModeResult };
 	set_slow_mode: { params: SetSlowModeParams; result: SetSlowModeResult };
 	goal: { params: GoalParams; result: GoalResult };

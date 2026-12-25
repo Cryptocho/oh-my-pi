@@ -111,9 +111,11 @@ void main() {
       'models': ['model-a'],
       'efforts': ['high'],
       'controlRequests': [],
+      'controlOpen': true,
     });
 
     expect(snapshot.seq, 3);
+    expect(snapshot.controlOpen, isTrue);
     expect(snapshot.rights.mode, RightsMode.read);
     expect(snapshot.status.state, InstanceState.waiting);
     expect(snapshot.status.model, isNull);
@@ -121,6 +123,28 @@ void main() {
     expect(snapshot.blocks.single.intent, 'Inspect the current changes');
     expect(snapshot.models, ['model-a']);
     expect(snapshot.efforts, ['high']);
+  });
+
+  test('legacy snapshots default to a closed control state', () {
+    final snapshot = RemoteSnapshot.fromJson({
+      'sessionId': 's',
+      'seq': 1,
+      'blocks': [],
+      'rights': {'mode': 'read'},
+      'status': {
+        'sessionId': 's',
+        'project': '/workspace/project',
+        'title': '会话',
+        'state': 'idle',
+      },
+      'agents': [],
+      'todos': [],
+      'models': [],
+      'efforts': [],
+      'controlRequests': [],
+    });
+
+    expect(snapshot.controlOpen, isFalse);
   });
 
   test(
@@ -274,6 +298,20 @@ void main() {
     expect(rights.mode, RightsMode.read);
     expect(rights.canControl, isFalse);
     expect(rights.grant, isNull);
+  });
+
+  test('preserves open-mode grant source for the control status bar', () {
+    final rights = Rights.fromJson({
+      'mode': 'control',
+      'grant': {
+        'grantId': 'open-grant',
+        'deviceId': 'phone',
+        'name': 'Alice',
+        'source': 'open',
+      },
+    });
+
+    expect(rights.grant?.source, 'open');
   });
 
   test('preserves unsupported Ask flag for the desktop-only warning', () {

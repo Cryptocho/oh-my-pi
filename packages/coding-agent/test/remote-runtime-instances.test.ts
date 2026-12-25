@@ -410,6 +410,117 @@ describe("remote runtime coordinates already-running instances", () => {
 		}
 	});
 
+	test("registers an already-running session when remote host config is created after startup", async () => {
+		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-config-created-"));
+		const relay = new FakeRelay();
+		relay.identityName = "Owner";
+		useFakeWebSocket(relay);
+		const runtime = new RemoteDesktopRuntime({ agentDir, host: host("session-already-running") });
+		try {
+			await runtime.start();
+			expect(runtime.isConnected).toBe(false);
+			await writeRemoteConfig(agentDir, {
+				address: "127.0.0.1",
+				identityId: "owner",
+				deviceId: "desktop-device",
+				name: "Owner",
+				label: "Desktop",
+				computer: { computerId: "computer-1", label: "Work", enabled: true },
+				enabled: true,
+				credentialStorage: "file",
+				credential: "fixture-credential",
+			});
+			await waitFor(() => relay.registerCount === 1 && runtime.isConnected);
+			expect(runtime.getControlOpen("session-already-running")).toBe(false);
+			expect(runtime.getControlRequests("session-already-running")).toEqual([]);
+		} finally {
+			runtime.dispose();
+			Reflect.set(globalThis, "WebSocket", originalWebSocket);
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("exposes current-session open control state through an already-running host runtime", async () => {
+		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-session-open-"));
+		const relay = new FakeRelay();
+		relay.identityName = "Owner";
+		useFakeWebSocket(relay);
+		const states: Array<{ sessionId: string; open: boolean }> = [];
+		const requestStates: string[][] = [];
+		const runtime = new RemoteDesktopRuntime({
+			agentDir,
+			host: {
+				...host("session-open"),
+				onControlOpenChanged: (sessionId, open) => states.push({ sessionId, open }),
+				onControlStateChanged: requests => requestStates.push(requests.map(request => request.requestId)),
+			},
+		});
+		try {
+			await writeRemoteConfig(agentDir, {
+				address: "127.0.0.1",
+				identityId: "owner",
+				deviceId: "desktop-device",
+				name: "Owner",
+				label: "Desktop",
+				computer: { computerId: "computer-1", label: "Work", enabled: true },
+				enabled: true,
+				credentialStorage: "file",
+				credential: "fixture-credential",
+			});
+			await runtime.start();
+			await waitFor(() => relay.registerCount === 1);
+
+			expect(runtime.getControlOpen("session-open")).toBe(false);
+			expect(runtime.getControlRequests("session-open")).toEqual([]);
+			expect(runtime.getControlOpen("other-session")).toBeUndefined();
+			expect(runtime.setControlOpen("other-session", true)).toBeUndefined();
+			const hostSocket = [...relay.sockets][0];
+			expect(hostSocket).toBeDefined();
+			const guest = {
+				connectionId: "guest-connection",
+				identityId: "guest",
+				deviceId: "guest-device",
+				name: "Guest",
+			};
+			hostSocket!.deliver({
+				v: 1,
+				type: "request",
+				from: guest,
+				payload: { type: "subscribe", id: "guest-subscribe", sessionId: "session-open" },
+			});
+			hostSocket!.deliver({
+				v: 1,
+				type: "request",
+				from: guest,
+				payload: {
+					type: "control_request",
+					id: "manual-request",
+					sessionId: "session-open",
+					action: "send",
+				},
+			});
+			await waitFor(() => runtime.getControlRequests("session-open")?.length === 1);
+			expect(runtime.getControlRequests("session-open")).toMatchObject([{ requestId: "manual-request" }]);
+			expect(requestStates.at(-1)).toEqual(["manual-request"]);
+			expect(
+				runtime.decideControlRequestForSession("other-session", "manual-request", "allow_session"),
+			).toBeUndefined();
+			expect(runtime.decideControlRequestForSession("session-open", "manual-request", "allow_session")).toBe(true);
+			expect(runtime.getControlRequests("session-open")).toEqual([]);
+			expect(requestStates.at(-1)).toEqual([]);
+			expect(runtime.setControlOpen("session-open", true)).toBe(true);
+			expect(runtime.getControlOpen("session-open")).toBe(true);
+			expect(states).toEqual([
+				{ sessionId: "session-open", open: false },
+				{ sessionId: "session-open", open: true },
+			]);
+		} finally {
+			runtime.dispose();
+			Reflect.set(globalThis, "WebSocket", originalWebSocket);
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
 	test("waits for the relay registration ACK for the exact managed session", async () => {
 		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-registration-ack-"));
 		const relay = new FakeRelay();

@@ -355,18 +355,21 @@ class Grant {
     required this.deviceId,
     required this.name,
     this.expiresAt,
+    this.source,
   });
 
   final String grantId;
   final String deviceId;
   final String name;
   final int? expiresAt;
+  final String? source;
 
   factory Grant.fromJson(JsonMap json) => Grant(
     grantId: _string(json, 'grantId'),
     deviceId: _string(json, 'deviceId'),
     name: _string(json, 'name'),
     expiresAt: json['expiresAt'] as int?,
+    source: json['source'] == 'open' ? 'open' : null,
   );
 }
 
@@ -1059,6 +1062,7 @@ class RemoteSnapshot {
     required this.models,
     required this.efforts,
     required this.controlRequests,
+    this.controlOpen = false,
     this.before,
     this.ask,
     this.goal,
@@ -1081,6 +1085,7 @@ class RemoteSnapshot {
   final List<String> models;
   final List<String> efforts;
   final List<ControlRequest> controlRequests;
+  final bool controlOpen;
   final String? before;
   final RemoteAsk? ask;
   final RemoteGoal? goal;
@@ -1107,6 +1112,7 @@ class RemoteSnapshot {
     controlRequests: _maps(json['controlRequests'])
         .map(ControlRequest.fromJson)
         .toList(),
+    controlOpen: _bool(json, 'controlOpen'),
     before: json['before'] as String?,
     ask: json['ask'] is Map ? RemoteAsk.fromJson(asJsonMap(json['ask'])) : null,
     goal: json['goal'] is Map

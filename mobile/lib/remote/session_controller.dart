@@ -38,6 +38,9 @@ class SessionController extends ChangeNotifier {
   List<String> models = const [];
   List<String> efforts = const [];
   List<ControlRequest> controlRequests = const [];
+  bool controlOpen = false;
+  bool controlOpenKnown = false;
+  bool controlOpenPending = false;
   final List<RemoteBlock> _blocks = [];
   List<RemoteBlock> get blocks => List.unmodifiable(_blocks);
   final Map<String, String> actionStates = {};
@@ -166,6 +169,9 @@ class SessionController extends ChangeNotifier {
     models = const [];
     efforts = const [];
     controlRequests = const [];
+    controlOpen = false;
+    controlOpenKnown = false;
+    controlOpenPending = false;
     _blocks.clear();
     _blockTextLoads.clear();
     _transientExpiryTimer?.cancel();
@@ -201,6 +207,9 @@ class SessionController extends ChangeNotifier {
     if (!identical(_boundClient, client)) {
       if (_boundClient != null) _recoveryNeeded.addAll(_actionTargets.keys);
       _boundClient = client;
+      controlOpenKnown = false;
+      if (loaded) stale = true;
+      notifyListeners();
       _clearRecoveryQuery();
       _recoveringActionIds.clear();
     }
@@ -213,6 +222,7 @@ class SessionController extends ChangeNotifier {
     _subscription = null;
     if (client == null || !client.isOpen) {
       _recoveryNeeded.addAll(_actionTargets.keys);
+      controlOpenKnown = false;
       _clearRecoveryQuery();
       _recoveringActionIds.clear();
       for (final id in _actionTargets.keys) {
@@ -233,10 +243,20 @@ class SessionController extends ChangeNotifier {
     _subscription = client.frames.listen(
       (frame) => _onFrame(frame, source: client),
       onDone: () {
+        if (!identical(client, app.client) ||
+            !identical(client, _boundClient)) {
+          return;
+        }
+        controlOpenKnown = false;
         stale = true;
         notifyListeners();
       },
       onError: (_) {
+        if (!identical(client, app.client) ||
+            !identical(client, _boundClient)) {
+          return;
+        }
+        controlOpenKnown = false;
         stale = true;
         notifyListeners();
       },
@@ -361,6 +381,10 @@ class SessionController extends ChangeNotifier {
           }
           seq = payload['seq'] as int? ?? seq;
           rights = Rights.fromJson(asJsonMap(payload['rights']));
+          if (!controlOpenKnown) {
+            controlOpen = false;
+            controlOpenKnown = true;
+          }
           stale = false;
           resyncing = false;
           if (rights?.mode == RightsMode.control) {
@@ -378,6 +402,12 @@ class SessionController extends ChangeNotifier {
           } else {
             unawaited(_cancelPendingTransfers());
           }
+        }
+      case 'control_state':
+        final open = payload['open'];
+        if (payload['sessionId'] == sessionId && open is bool) {
+          controlOpen = open;
+          controlOpenKnown = true;
         }
       case 'ack':
         final id = payload['id'];
@@ -444,6 +474,9 @@ class SessionController extends ChangeNotifier {
     models = const [];
     efforts = const [];
     controlRequests = const [];
+    controlOpen = false;
+    controlOpenKnown = false;
+    controlOpenPending = false;
     _blocks.clear();
     _blockTextLoads.clear();
     _transientExpiryTimer?.cancel();
@@ -553,6 +586,8 @@ class SessionController extends ChangeNotifier {
     branchRevision = next.branchRevision;
     status = next.status;
     rights = next.rights;
+    controlOpen = next.controlOpen;
+    controlOpenKnown = true;
     if (rights?.mode == RightsMode.control) {
       pendingControlRequestId = null;
       app.setPendingControlRequest(instance.instanceId, sessionId, null);
@@ -811,6 +846,7 @@ class SessionController extends ChangeNotifier {
     if (resyncing || _disposed) return;
     resyncing = true;
     stale = true;
+    controlOpenKnown = false;
     notifyListeners();
     try {
       await app.client?.subscribe(instance.instanceId, sessionId);
@@ -1135,6 +1171,9 @@ class SessionController extends ChangeNotifier {
   }) async {
     if (!canControl || stale || !loaded) {
       throw StateError('当前会话为只读或正在同步，请稍后再试。');
+    }
+    if (action['kind'] == 'new_session' && rights?.grant?.source == 'open') {
+      throw StateError('开放会话授予的控制权仅适用于当前会话。');
     }
     final client = app.client;
     if (client == null || !client.isOpen) {
@@ -1513,6 +1552,51 @@ class SessionController extends ChangeNotifier {
       app.setPendingControlRequest(instance.instanceId, sessionId, null);
       notifyListeners();
       rethrow;
+    }
+  }
+
+  Future<void> setControlOpen(bool open) async {
+    if (stale || !loaded || !isOwner || !controlOpenKnown) {
+      throw StateError('会话状态尚未确认，暂时不能更改开放状态。');
+    }
+    if (controlOpenPending) {
+      throw StateError('开放状态正在更新，请稍后再试。');
+    }
+    if (controlOpen == open) return;
+    final client = app.client;
+    if (client == null || !client.isOpen) {
+      throw StateError('连接已断开，请重新连接后再试。');
+    }
+    final targetSession = sessionId;
+    controlOpenPending = true;
+    notifyListeners();
+    try {
+      final response = await client.requestRoute(
+        instance.instanceId,
+        'control_open',
+        targetSession,
+        fields: {'open': open},
+      );
+      if (response['type'] == 'error') {
+        throw RemoteProtocolException(
+          '${response['code'] ?? 'control_open_failed'}',
+          '${response['message'] ?? '无法更改会话开放状态。'}',
+        );
+      }
+      if (response['type'] != 'ack' || response['accepted'] != true) {
+        final message = response['message'];
+        throw StateError(message is String ? message : '桌面未接受会话开放状态更改。');
+      }
+      if (_disposed || sessionId != targetSession) {
+        throw StateError('会话已切换，开放状态未更新。');
+      }
+      controlOpen = open;
+      controlOpenKnown = true;
+    } finally {
+      if (!_disposed && sessionId == targetSession) {
+        controlOpenPending = false;
+        notifyListeners();
+      }
     }
   }
 
