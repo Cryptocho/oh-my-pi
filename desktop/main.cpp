@@ -280,8 +280,16 @@ private:
 	bool handleWheel(QObject *watched, const QWheelEvent *wheel) {
 		TraceEntry *trace = traceFor(wheel);
 		const auto *device = wheel->pointingDevice();
-		const bool touchpad = device && device->type() == QInputDevice::DeviceType::TouchPad;
-		// Keep touchpad gestures and synthesized continuous scrolling native.
+		const QPoint angle = wheel->angleDelta();
+		const bool discretePhysicalWheel = wheel->source() == Qt::MouseEventNotSynthesized &&
+			wheel->phase() == Qt::NoScrollPhase && !angle.isNull() &&
+			angle.x() % QWheelEvent::DefaultDeltasPerStep == 0 &&
+			angle.y() % QWheelEvent::DefaultDeltasPerStep == 0;
+		const bool touchpad = device && device->type() == QInputDevice::DeviceType::TouchPad &&
+			!discretePhysicalWheel;
+		// Wayland can label a physical mouse wheel as TouchPad; keep only its
+		// unphased, full-angle notches on the discrete path. Native touchpad
+		// gestures (including phased, smooth, and pixel-only events) bypass it.
 		if (touchpad) {
 			traceResult(trace, QStringLiteral("touchpad"));
 			return false;
@@ -300,7 +308,6 @@ private:
 			return false;
 		}
 
-		const QPoint angle = wheel->angleDelta();
 		const bool vertical = qAbs(angle.y()) >= qAbs(angle.x()) && angle.y() != 0;
 		const int rawDelta = vertical ? angle.y() : angle.x();
 		const QByteArray axis = vertical ? QByteArrayLiteral("contentY") : QByteArrayLiteral("contentX");
