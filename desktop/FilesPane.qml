@@ -16,6 +16,84 @@ Item {
         const parts = clean.split(/[\\/]/)
         return parts[parts.length - 1] || directory
     }
+    property bool markdownPreview: false
+
+    Connections {
+        target: files
+        function onFileChanged() {
+            if (!files.isMarkdownFile)
+                root.markdownPreview = false
+        }
+    }
+
+    function fileSymbol(name: string, isDirectory: bool, expanded: bool): string {
+        if (isDirectory)
+            return expanded ? "\uf07c" : "\uf07b"
+        const suffix = name.includes(".") ? name.substring(name.lastIndexOf(".") + 1).toLowerCase() : ""
+        switch (suffix) {
+        case "dart": return "\ue798"
+        case "js":
+        case "jsx":
+        case "mjs":
+        case "cjs": return "\ue74e"
+        case "ts":
+        case "tsx": return "\ue628"
+        case "py":
+        case "pyw": return "\ue73c"
+        case "rs": return "\ue7a8"
+        case "c":
+        case "cc":
+        case "cpp":
+        case "cxx":
+        case "h":
+        case "hh":
+        case "hpp":
+        case "hxx": return "\ue61d"
+        case "go": return "\ue626"
+        case "json":
+        case "jsonc": return "\ue60b"
+        case "md":
+        case "markdown":
+        case "mdown":
+        case "mkd": return "\ue73e"
+        case "qml": return "\ue6b2"
+        default: return "\uf15b"
+        }
+    }
+
+    function fileColor(name: string, isDirectory: bool): color {
+        if (isDirectory)
+            return "#94b6e8"
+        const suffix = name.includes(".") ? name.substring(name.lastIndexOf(".") + 1).toLowerCase() : ""
+        switch (suffix) {
+        case "dart": return "#57c6ea"
+        case "js":
+        case "jsx":
+        case "mjs":
+        case "cjs": return "#e8d267"
+        case "ts":
+        case "tsx": return "#639ee5"
+        case "py":
+        case "pyw": return "#74a8d7"
+        case "rs": return "#d7936a"
+        case "c":
+        case "cc":
+        case "cpp":
+        case "cxx":
+        case "h":
+        case "hh":
+        case "hpp":
+        case "hxx": return "#9e9bdf"
+        case "go": return "#66c6d8"
+        case "json":
+        case "jsonc": return "#d8b65e"
+        case "md":
+        case "markdown":
+        case "mdown":
+        case "mkd": return "#91a8df"
+        default: return "#8c98ad"
+        }
+    }
 
     function lineNumbers(count: int): string {
         const lines = []
@@ -142,14 +220,22 @@ Item {
                         spacing: 5
 
                         Text {
-                            width: 13
+                            width: 9
                             horizontalAlignment: Text.AlignHCenter
-                            text: treeRow.isMessage ? "·" : treeRow.isDirectory ? (treeRow.expanded ? "⌄" : "›") : "•"
+                            text: treeRow.isDirectory ? (treeRow.expanded ? "⌄" : "›") : ""
                             font: root.inheritedFont
-                            color: treeRow.isMessage ? "#68738a" : treeRow.isDirectory ? "#8faedb" : "#707b92"
+                            color: "#8faedb"
                         }
                         Text {
-                            width: Math.max(20, parent.width - 18)
+                            width: 15
+                            horizontalAlignment: Text.AlignHCenter
+                            text: treeRow.isMessage ? "·" : root.fileSymbol(treeRow.name, treeRow.isDirectory, treeRow.expanded)
+                            font.family: "Symbols Nerd Font"
+                            font.pointSize: root.inheritedFont.pointSize
+                            color: treeRow.isMessage ? "#68738a" : root.fileColor(treeRow.name, treeRow.isDirectory)
+                        }
+                        Text {
+                            width: Math.max(20, parent.width - 34)
                             text: treeRow.name
                             textFormat: Text.PlainText
                             font: root.inheritedFont
@@ -206,7 +292,7 @@ Item {
                 Row {
                     anchors {
                         left: parent.left
-                        right: readOnlyLabel.left
+                        right: markdownToggle.visible ? markdownToggle.left : readOnlyLabel.left
                         verticalCenter: parent.verticalCenter
                         leftMargin: 17
                         rightMargin: 12
@@ -226,6 +312,37 @@ Item {
                         color: files.selectedPath.length > 0 && files.fileError.length === 0 ? "#d3dcf0" : "#8590a6"
                         elide: Text.ElideMiddle
                         verticalAlignment: Text.AlignVCenter
+                    }
+                }
+
+                Rectangle {
+                    id: markdownToggle
+                    anchors {
+                        right: readOnlyLabel.left
+                        rightMargin: 13
+                        verticalCenter: parent.verticalCenter
+                    }
+                    width: 50
+                    height: 27
+                    radius: 6
+                    visible: files.isMarkdownFile && codeViewport.visible
+                    color: markdownToggleHover.hovered ? "#283449" : "#1c2432"
+                    border.color: "#35435b"
+                    border.width: 1
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: root.markdownPreview ? "源码" : "预览"
+                        font: root.inheritedFont
+                        color: "#c7d7f2"
+                    }
+
+                    HoverHandler {
+                        id: markdownToggleHover
+                        cursorShape: Qt.PointingHandCursor
+                    }
+                    TapHandler {
+                        onTapped: root.markdownPreview = !root.markdownPreview
                     }
                 }
 
@@ -263,14 +380,16 @@ Item {
                     Row {
                         id: codeRow
                         spacing: 0
-                        width: lineGutter.width + code.width
-                        height: Math.max(codeViewport.height, code.contentHeight)
+                        readonly property bool markdownVisible: root.markdownPreview && files.isMarkdownFile
+                        width: lineGutter.width + (markdownVisible ? markdownRender.width : code.width)
+                        height: Math.max(codeViewport.height, markdownVisible ? markdownRender.contentHeight : code.contentHeight)
 
                         Rectangle {
                             id: lineGutter
-                            width: Math.max(53, String(files.lineCount).length * 9 + 20)
+                            width: codeRow.markdownVisible ? 0 : Math.max(53, String(files.lineCount).length * 9 + 20)
                             height: codeRow.height
                             color: "#11141d"
+                            visible: !codeRow.markdownVisible
                             TextEdit {
                                 anchors {
                                     fill: parent
@@ -287,7 +406,7 @@ Item {
                                 textMargin: 0
                                 padding: 0
                                 color: "#606b81"
-                                font: root.inheritedFont
+                                font: files.codeFont
                                 horizontalAlignment: TextEdit.AlignRight
                             }
                         }
@@ -296,6 +415,7 @@ Item {
                             id: code
                             width: Math.max(codeViewport.width - lineGutter.width, contentWidth)
                             height: Math.max(codeViewport.height, contentHeight)
+                            visible: !codeRow.markdownVisible
                             text: files.fileContent
                             textFormat: TextEdit.PlainText
                             wrapMode: TextEdit.NoWrap
@@ -309,7 +429,28 @@ Item {
                             color: "#cbd3e2"
                             selectionColor: "#344a70"
                             selectedTextColor: "#f5f7ff"
-                            font: root.inheritedFont
+                            font: files.codeFont
+                        }
+
+                        TextEdit {
+                            id: markdownRender
+                            width: Math.max(codeViewport.width, contentWidth)
+                            height: Math.max(codeViewport.height, contentHeight)
+                            visible: codeRow.markdownVisible
+                            text: files.markdownPreviewHtml
+                            textFormat: TextEdit.RichText
+                            wrapMode: TextEdit.Wrap
+                            readOnly: true
+                            selectByMouse: true
+                            persistentSelection: true
+                            activeFocusOnPress: true
+                            cursorVisible: false
+                            textMargin: 0
+                            padding: 20
+                            color: "#cbd3e2"
+                            selectionColor: "#344a70"
+                            selectedTextColor: "#f5f7ff"
+                            font: files.codeFont
                         }
                     }
 

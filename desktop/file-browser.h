@@ -1,21 +1,23 @@
 #pragma once
 
 #include <QAbstractListModel>
+#include <QFont>
 #include <QQuickTextDocument>
-#include <QRegularExpression>
 #include <QSyntaxHighlighter>
-#include <QTextCharFormat>
 #include <QVector>
 #include <QtQml/qqmlregistration.h>
 
 class FileBrowserModel : public QAbstractListModel {
 	Q_OBJECT
 	QML_ELEMENT
+	Q_PROPERTY(QFont codeFont READ codeFont CONSTANT)
 	Q_PROPERTY(QString rootPath READ rootPath WRITE setRootPath NOTIFY rootPathChanged)
 	Q_PROPERTY(QString selectedPath READ selectedPath NOTIFY fileChanged)
 	Q_PROPERTY(QString selectedRelativePath READ selectedRelativePath NOTIFY fileChanged)
 	Q_PROPERTY(QString selectedFileName READ selectedFileName NOTIFY fileChanged)
 	Q_PROPERTY(QString fileContent READ fileContent NOTIFY fileChanged)
+	Q_PROPERTY(QString markdownPreviewHtml READ markdownPreviewHtml NOTIFY fileChanged)
+	Q_PROPERTY(bool isMarkdownFile READ isMarkdownFile NOTIFY fileChanged)
 	Q_PROPERTY(QString fileError READ fileError NOTIFY fileChanged)
 	Q_PROPERTY(int lineCount READ lineCount NOTIFY fileChanged)
 
@@ -32,12 +34,15 @@ public:
 	};
 
 	QString rootPath() const;
+	QFont codeFont() const;
 	void setRootPath(const QString& path);
 
 	QString selectedPath() const;
 	QString selectedRelativePath() const;
 	QString selectedFileName() const;
 	QString fileContent() const;
+	QString markdownPreviewHtml() const;
+	bool isMarkdownFile() const;
 	QString fileError() const;
 	int lineCount() const;
 
@@ -72,6 +77,8 @@ private:
 	QString selectedRelativePath_;
 	QString selectedFileName_;
 	QString fileContent_;
+	QString markdownPreviewHtml_;
+	bool isMarkdownFile_ = false;
 	QString fileError_;
 	int lineCount_ = 0;
 	QVector<Entry> entries_;
@@ -99,14 +106,6 @@ protected:
 	void highlightBlock(const QString& text) override;
 
 private:
-	struct Rule {
-		QRegularExpression pattern;
-		QTextCharFormat format;
-	};
-
-	void rebuildRules();
-
 	QQuickTextDocument* textDocument_ = nullptr;
 	QString sourceName_;
-	QVector<Rule> rules_;
 };

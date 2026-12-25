@@ -1,13 +1,15 @@
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QEvent>
 #include <QFont>
 #include <QGuiApplication>
+#include <QInputDevice>
 #include <QMouseEvent>
 #include <QPointer>
-#include <QPropertyAnimation>
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QQmlApplicationEngine>
+#include <QTimer>
 #include <QWheelEvent>
 #include <QtMath>
 
@@ -15,15 +17,10 @@ namespace {
 
 class SmoothWheelFilter final : public QObject {
 public:
-	explicit SmoothWheelFilter(QObject *parent = nullptr) : QObject(parent), animation_(this) {
-		animation_.setEasingCurve(QEasingCurve::OutCubic);
-		QObject::connect(&animation_, &QPropertyAnimation::finished, this, [this] {
-			setWheelScrolling(false);
-			target_.clear();
-			axis_.clear();
-			direction_ = 0;
-			burstCount_ = 0;
-		});
+	explicit SmoothWheelFilter(QObject *parent = nullptr) : QObject(parent) {
+		animationTimer_.setInterval(16);
+		animationTimer_.setTimerType(Qt::PreciseTimer);
+		QObject::connect(&animationTimer_, &QTimer::timeout, this, [this] { advance(); });
 	}
 
 	bool eventFilter(QObject *watched, QEvent *event) override {
@@ -67,21 +64,67 @@ private:
 	}
 
 	void stop() {
-		animation_.stop();
+		animationTimer_.stop();
 		setWheelScrolling(false);
 		target_.clear();
 		axis_.clear();
 		direction_ = 0;
-		burstCount_ = 0;
+		destination_ = 0;
+		velocity_ = 0;
+	}
+
+	void advance() {
+		if (!target_) {
+			stop();
+			return;
+		}
+
+		const qreal elapsed = qBound<qreal>(0.001, frameClock_.restart() / 1000.0, 0.05);
+		const QByteArray extent = axis_ == "contentY" ? QByteArrayLiteral("contentHeight") : QByteArrayLiteral("contentWidth");
+		const QByteArray origin = axis_ == "contentY" ? QByteArrayLiteral("originY") : QByteArrayLiteral("originX");
+		const QByteArray size = axis_ == "contentY" ? QByteArrayLiteral("height") : QByteArrayLiteral("width");
+		const qreal minimum = target_->property(origin.constData()).toReal();
+		const qreal maximum = qMax(minimum, minimum +
+			target_->property(extent.constData()).toReal() -
+			target_->property(size.constData()).toReal());
+		destination_ = qBound(minimum, destination_, maximum);
+
+		// Exact critically-damped spring step. Keep velocity across same-way
+		// wheel events instead of restarting motion for every notch.
+		constexpr qreal angularFrequency = 22.0;
+		const qreal current = target_->property(axis_.constData()).toReal();
+		const qreal error = current - destination_;
+		const qreal combined = velocity_ + angularFrequency * error;
+		const qreal decay = qExp(-angularFrequency * elapsed);
+		const qreal next = destination_ + (error + combined * elapsed) * decay;
+		velocity_ = (velocity_ - angularFrequency * combined * elapsed) * decay;
+		const qreal bounded = qBound(minimum, next, maximum);
+		if ((bounded <= minimum && velocity_ < 0) || (bounded >= maximum && velocity_ > 0))
+			velocity_ = 0;
+		target_->setProperty(axis_.constData(), bounded);
+
+		// Snap the small final remainder so a burst settles shortly after release.
+		if (qAbs(destination_ - bounded) < 8 && qAbs(velocity_) < 160) {
+			target_->setProperty(axis_.constData(), destination_);
+			stop();
+		}
 	}
 
 	bool handleWheel(QObject *watched, const QWheelEvent *wheel) {
-		// Pixel-delta, phased, and modified wheel input stays entirely native.
-		if (!wheel->pixelDelta().isNull() || wheel->angleDelta().isNull() ||
-			wheel->modifiers() != Qt::NoModifier || wheel->phase() != Qt::NoScrollPhase) {
+		const auto *device = wheel->pointingDevice();
+		const bool touchpad = device && device->type() == QInputDevice::DeviceType::TouchPad;
+		// Keep touchpad gestures and synthesized continuous scrolling native. On
+		// Wayland, discrete mouse wheels can also carry scroll phases; pixelDelta
+		// is not a reliable way to distinguish them from touchpads.
+		if (touchpad || wheel->source() != Qt::MouseEventNotSynthesized ||
+			wheel->modifiers() != Qt::NoModifier) {
 			stop();
 			return false;
 		}
+
+		// ScrollBegin/ScrollEnd may have no delta. Don't let those phase markers
+		// cancel an in-flight discrete-wheel animation.
+		if (wheel->angleDelta().isNull()) return false;
 
 		auto *window = qobject_cast<QQuickWindow *>(watched);
 		if (!window) return false;
@@ -128,29 +171,29 @@ private:
 		}
 
 		const int direction = requested > 0 ? 1 : -1;
-		const bool continuing = target_ == scrollable && axis_ == axis &&
-			direction_ == direction && animation_.state() == QAbstractAnimation::Running;
-		if (continuing) {
+		const bool continuing = target_ == scrollable && axis_ == axis && animationTimer_.isActive();
+		if (continuing && direction_ == direction) {
+			destination = qBound(minimum, destination_ + requested, maximum);
+		} else if (continuing) {
 			start = scrollable->property(axis.constData()).toReal();
-			destination = qBound(minimum, animation_.endValue().toReal() + requested, maximum);
-			++burstCount_;
+			destination = qBound(minimum, start + requested, maximum);
+			velocity_ = 0;
 		} else {
 			stop();
-			burstCount_ = 1;
+			destination = qBound(minimum, start + requested, maximum);
+			target_ = scrollable;
+			axis_ = axis;
+			direction_ = direction;
+			velocity_ = 0;
+			destination_ = destination;
+			setWheelScrolling(true);
+			frameClock_.start();
+			animationTimer_.start();
+			return true;
 		}
 
-		// Stop before retargeting; Qt's property animation must not be reconfigured live.
-		animation_.stop();
-		target_ = scrollable;
-		axis_ = axis;
+		destination_ = destination;
 		direction_ = direction;
-		setWheelScrolling(true);
-		animation_.setTargetObject(scrollable);
-		animation_.setPropertyName(axis);
-		animation_.setStartValue(start);
-		animation_.setEndValue(destination);
-		animation_.setDuration(qMin(250, 145 + (burstCount_ - 1) * 18));
-		animation_.start();
 		return true;
 	}
 
@@ -159,11 +202,13 @@ private:
 			target_->setProperty("wheelScrolling", scrolling);
 	}
 
-	QPropertyAnimation animation_;
+	QTimer animationTimer_;
+	QElapsedTimer frameClock_;
 	QPointer<QQuickItem> target_;
 	QByteArray axis_;
 	int direction_ = 0;
-	int burstCount_ = 0;
+	qreal destination_ = 0;
+	qreal velocity_ = 0;
 };
 
 } // namespace
