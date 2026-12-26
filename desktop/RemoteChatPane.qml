@@ -210,6 +210,7 @@ Item {
         width: dock.width * 0.42
         height: 60
         busy: pane.remoteClient.busy
+        waiting: pane.remoteClient.status === "waiting" || !!pane.session.ask
     }
     Rectangle {
         id: dock
@@ -264,8 +265,10 @@ Item {
                 textFormat: TextEdit.PlainText
                 wrapMode: TextEdit.Wrap
                 text: pane.remoteClient.draft
+                onTextEdited: pet.wake()
                 onTextChanged: if (pane.remoteClient.draft !== text) pane.remoteClient.draft = text
                 Keys.onPressed: event => {
+                    pet.wake()
                     if (inputMethodComposing || (event.modifiers & Qt.ShiftModifier)) return
                     if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                         event.accepted = true

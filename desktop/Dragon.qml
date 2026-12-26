@@ -8,7 +8,13 @@ Item {
     id: strip
 
     property bool busy: false
+    property bool waiting: false
     implicitHeight: 60
+
+    function wake() {
+        if (current === "white-dragon")
+            whiteDragon.wake()
+    }
 
     Settings {
         id: settings
@@ -22,7 +28,8 @@ Item {
     readonly property url cache: StandardPaths.locate(StandardPaths.HomeLocation,
         ".local/share/omp-desktop/bailong/frames-128.png")
     readonly property string current: settings.character === "bailong" && bailong.ready ? "bailong"
-        : settings.character === "sunroom" && sprite.ready ? "sunroom" : "round"
+        : settings.character === "sunroom" && sprite.ready ? "sunroom"
+        : settings.character === "white-dragon" ? "white-dragon" : "round"
 
     // Locally decoded VP9 alpha frames, 24 fps: idle (96), move01left/right (121 each).
     component Bailong: Item {
@@ -92,18 +99,23 @@ Item {
         readonly property real track: strip.width >= 2 * width ? strip.width - width - 16 : 0
         property real position: 1
         property int direction: -1
-        x: (strip.width - width - track) / 2 + position * track
+        x: strip.current === "white-dragon" ? (strip.width - width) / 2
+            : (strip.width - width - track) / 2 + position * track
         transformOrigin: Item.Bottom
-        scale: Math.max(0, Math.min(1, strip.width / width))
+        scale: strip.current === "white-dragon" ? 1 : Math.max(0, Math.min(1, strip.width / width))
 
         // Short exploratory trots between rests; continuous laps during inference.
         property bool strolling: false
-        property real speed: strip.busy ? 116 : strolling ? 66 : 0
-        Behavior on speed { NumberAnimation { duration: 220 } }
+        property real speed: strip.current === "white-dragon" ? 0 : strip.busy ? 116 : strolling ? 66 : 0
+        Behavior on speed {
+            enabled: strip.current !== "white-dragon"
+            NumberAnimation { duration: 220 }
+        }
         property real phase: 0
         FrameAnimation {
             id: motion
-            running: pet.visible && pet.speed > 0 && !button.hovered && !chooser.visible
+            running: pet.visible && strip.current !== "white-dragon" && pet.speed > 0
+                && !button.hovered && !chooser.visible
             onTriggered: {
                 const distance = pet.speed * Math.min(frameTime, 0.05)
                 pet.phase = (pet.phase + distance * Math.PI / 21) % (2 * Math.PI)
@@ -115,7 +127,7 @@ Item {
             }
         }
         SequentialAnimation {
-            running: pet.visible && !strip.busy
+            running: pet.visible && strip.current !== "white-dragon" && !strip.busy
             loops: Animation.Infinite
             PauseAnimation { duration: 7800 }
             PropertyAction { target: pet; property: "strolling"; value: true }
@@ -145,6 +157,13 @@ Item {
             height: 66
             direction: motion.running ? pet.direction : 0
         }
+        WhiteDragonPet {
+            id: whiteDragon
+            visible: strip.current === "white-dragon"
+            anchors.centerIn: parent
+            busy: strip.busy
+            waiting: strip.waiting
+        }
         AbstractButton {
             id: button
             objectName: "petButton"
@@ -155,7 +174,11 @@ Item {
             focusPolicy: Qt.TabFocus
             hoverEnabled: true
             HoverHandler { cursorShape: Qt.PointingHandCursor }
-            onClicked: chooser.open()
+            onHoveredChanged: if (hovered && strip.current === "white-dragon") whiteDragon.wake()
+            onClicked: {
+                strip.wake()
+                chooser.open()
+            }
             ToolTip.visible: (hovered || visualFocus) && !chooser.visible
             ToolTip.delay: 600
             ToolTip.text: text
@@ -166,7 +189,7 @@ Item {
         id: choice
         required property string character
         readonly property bool selected: strip.current === character
-        width: (parent.width - 24) / 3
+        width: (parent.width - 36) / 4
         height: 150
         hoverEnabled: true
         HoverHandler { cursorShape: choice.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
@@ -207,13 +230,16 @@ Item {
         id: chooser
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(564, parent.width - 32)
+        width: Math.min(676, parent.width - 32)
         height: 264
         padding: 20
         modal: true
         focus: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-        onOpened: (first.selected ? first : little.selected ? little : round).forceActiveFocus(Qt.PopupFocusReason)
+        onOpened: (first.selected ? first
+            : round.selected ? round
+            : little.selected ? little
+            : whiteDragonChoice).forceActiveFocus(Qt.PopupFocusReason)
         Overlay.modal: Rectangle { color: "#80050810" }
         background: Rectangle {
             radius: 20
@@ -272,6 +298,24 @@ Item {
                 enabled: sprite.ready
                 KeyNavigation.left: round
                 Sunroom { anchors.horizontalCenter: parent.horizontalCenter; y: 9; height: 100; row: 3 }
+            }
+            Choice {
+                id: whiteDragonChoice
+                objectName: "whiteDragonPixel"
+                text: "白龙娘 · 像素"
+                character: "white-dragon"
+                enabled: whiteDragonPreview.ready
+                KeyNavigation.left: little
+                WhiteDragonPet {
+                    id: whiteDragonPreview
+                    visible: chooser.visible
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    y: 30
+                    width: 72
+                    height: 60
+                    busy: strip.busy
+                    waiting: strip.waiting
+                }
             }
         }
         Text {

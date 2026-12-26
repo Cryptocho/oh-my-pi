@@ -207,6 +207,7 @@ Item {
         width: dock.width * 0.42
         height: 60
         busy: pane.workspace.busy
+        waiting: pane.asking
     }
     Rectangle {
         id: dock
@@ -241,8 +242,10 @@ Item {
                 textFormat: TextEdit.PlainText
                 wrapMode: TextEdit.Wrap
                 text: pane.workspace.draft
+                onTextEdited: pet.wake()
                 onTextChanged: if (pane.workspace.draft !== text) pane.workspace.draft = text
                 Keys.onPressed: event => {
+                    pet.wake()
                     if (inputMethodComposing || (event.modifiers & Qt.ShiftModifier))
                         return
                     if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {

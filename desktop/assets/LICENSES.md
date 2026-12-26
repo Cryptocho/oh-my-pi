@@ -22,3 +22,7 @@ These files are not covered by the repository's root MIT license. Their licenses
 ## Optional GPT 白龙娘
 
 The **GPT 白龙娘** companion is not bundled. Its source is [jingh12312-rgb/bailong-desktop-pet](https://github.com/jingh12312-rgb/bailong-desktop-pet); install the optional personal assets with `./desktop/install-bailong.sh`. The installer places them in the user's data directory, not in this application bundle. Consult that project for its asset terms.
+
+## Pixel 白龙娘
+
+`white-dragon/{sit,sleep,work}.png` are non-commercial, AI-assisted pixel reinterpretations of ZipZipPipe's [白龙娘立绘：指尖上的蓝色小云团](https://xn--pssy23gqgbz2d718b.com/works/gpt202610170006.html). The source portrait is not bundled; see the [Model Muses author terms](https://github.com/saya-ch/model-muses/blob/master/LICENSE). No separate permissive license is granted for these adaptations.

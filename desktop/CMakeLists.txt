@@ -32,6 +32,7 @@ qt_add_qml_module(omp-desktop
 		FilesPane.qml
 		Dragon.qml
 		RoundDragon.qml
+		WhiteDragonPet.qml
 		UsagePage.qml
 		StatisticsPage.qml
 		ReportSection.qml
@@ -62,6 +63,9 @@ qt_add_resources(omp-desktop desktop_assets
 		"${CMAKE_CURRENT_SOURCE_DIR}/assets/boot/intro.mp4"
 		"${CMAKE_CURRENT_SOURCE_DIR}/assets/boot/loop.mp4"
 		"${CMAKE_CURRENT_SOURCE_DIR}/assets/sunroom/spritesheet-extended.png"
+		"${CMAKE_CURRENT_SOURCE_DIR}/assets/white-dragon/sit.png"
+		"${CMAKE_CURRENT_SOURCE_DIR}/assets/white-dragon/sleep.png"
+		"${CMAKE_CURRENT_SOURCE_DIR}/assets/white-dragon/work.png"
 )
 
 qt_add_resources(omp-desktop desktop_status_font
