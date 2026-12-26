@@ -431,11 +431,14 @@ export interface SessionConnection {
 export interface SessionManager {
 	list(): readonly SessionDescriptor[];
 	recent(): readonly SessionDescriptor[];
+	archived(): readonly SessionDescriptor[];
+	archive(descriptor: SessionDescriptor): boolean;
+	restore(descriptor: SessionDescriptor): boolean;
 	get(id: SessionId): SessionConnection | undefined;
 	activeId(): SessionId | null;
 	select(id: SessionId | null): Promise<void>;
 	subscribe(listener: () => void): () => void;
-	register(connection: SessionConnection): () => void;
+	register(connection: SessionConnection, requestedSessionId?: string): () => void;
 	openLocal(
 		project: ProjectRef,
 		options?: { sessionId?: string; provider?: string; modelId?: string },

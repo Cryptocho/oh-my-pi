@@ -144,6 +144,14 @@ export interface DesktopAppBridge {
 	openExternal(url: string): Promise<void>;
 }
 
+export interface WindowControlsBridge {
+	isMaximized(): Promise<boolean>;
+	onMaximizedChange(handler: (maximized: boolean) => void): () => void;
+	minimize(): Promise<void>;
+	toggleMaximize(): Promise<void>;
+	close(): Promise<void>;
+}
+
 export interface ProjectBridge {
 	choose(): Promise<ProjectRef | null>;
 	list(): Promise<ProjectRef[]>;
@@ -169,6 +177,7 @@ export interface DesktopBridge {
 	local: LocalBridge;
 	remote: RemoteBridge;
 	app: DesktopAppBridge;
+	windowControls?: WindowControlsBridge | null;
 }
 
 declare global {

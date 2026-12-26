@@ -206,12 +206,8 @@ function createWindow(): void {
 		show: false,
 		...(process.platform === "linux"
 			? {
-					titleBarStyle: "hidden" as const,
-					titleBarOverlay: {
-						color: "#1e2030",
-						symbolColor: "#cdd6f4",
-						height: 38,
-					},
+					frame: false,
+					backgroundColor: "#1e2030",
 				}
 			: {}),
 		webPreferences: {
@@ -260,6 +256,8 @@ function createWindow(): void {
 		if (hasVisibleTray()) window.hide();
 		else window.minimize();
 	});
+	window.on("maximize", () => publishMaximizedState(window));
+	window.on("unmaximize", () => publishMaximizedState(window));
 	window.webContents.on("did-start-loading", () => {
 		projectLaunchSubscribed = false;
 	});
@@ -553,11 +551,40 @@ function registerIpcHandlers(): void {
 		assertTrustedRenderer(event);
 		app.quit();
 	});
+	ipcMain.handle("window-controls:is-maximized", event => {
+		assertTrustedRenderer(event);
+		return mainWindow!.isMaximized();
+	});
+	ipcMain.handle("window-controls:action", (event, rawAction: unknown) => {
+		assertTrustedRenderer(event);
+		if (process.platform !== "linux") throw new Error("Window controls are only available on Linux.");
+		if (typeof rawAction !== "string") throw new Error("Invalid window action.");
+		switch (rawAction) {
+			case "minimize":
+				mainWindow!.minimize();
+				return;
+			case "toggle-maximize":
+				if (mainWindow!.isMaximized()) mainWindow!.unmaximize();
+				else mainWindow!.maximize();
+				return;
+			case "close":
+				mainWindow!.close();
+				return;
+			default:
+				throw new Error("Invalid window action.");
+		}
+	});
 	ipcMain.handle("app:open-external", async (event, rawUrl: unknown) => {
 		assertTrustedRenderer(event);
 		const url = requireString(rawUrl, "url", 4096);
 		await openExternalUrl(url);
 	});
+}
+
+function publishMaximizedState(window: BrowserWindow): void {
+	if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+		window.webContents.send("window-controls:maximized-changed", window.isMaximized());
+	}
 }
 
 async function loadProjectStore(): Promise<void> {

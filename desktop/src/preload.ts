@@ -8,11 +8,33 @@ import type {
 	ProjectFileTarget,
 	ProjectRef,
 	RpcDesktopFrame,
+	WindowControlsBridge,
 } from "./bridge";
 
 type FrameHandler = (frame: RpcDesktopFrame) => void;
 const localListeners = new Map<string, Set<FrameHandler>>();
 let launchProjectSubscribed = false;
+
+const windowControls: WindowControlsBridge | null =
+	process.platform === "linux"
+		? {
+				isMaximized: async () => {
+					const value: unknown = await ipcRenderer.invoke("window-controls:is-maximized");
+					if (typeof value !== "boolean") throw new Error("Invalid window state.");
+					return value;
+				},
+				onMaximizedChange: handler => {
+					const listener = (_event: Electron.IpcRendererEvent, value: unknown) => {
+						if (typeof value === "boolean") handler(value);
+					};
+					ipcRenderer.on("window-controls:maximized-changed", listener);
+					return () => ipcRenderer.removeListener("window-controls:maximized-changed", listener);
+				},
+				minimize: () => ipcRenderer.invoke("window-controls:action", "minimize"),
+				toggleMaximize: () => ipcRenderer.invoke("window-controls:action", "toggle-maximize"),
+				close: () => ipcRenderer.invoke("window-controls:action", "close"),
+			}
+		: null;
 
 ipcRenderer.on("local:frame", (_event, connectionId: unknown, frame: unknown) => {
 	if (typeof connectionId !== "string" || !isRecord(frame) || typeof frame.type !== "string") return;
@@ -98,6 +120,7 @@ const bridge: DesktopBridge = {
 		quit: () => ipcRenderer.invoke("app:quit"),
 		openExternal: url => ipcRenderer.invoke("app:open-external", url),
 	},
+	windowControls,
 };
 
 contextBridge.exposeInMainWorld("omp", bridge);

@@ -2,7 +2,6 @@
 set -eu
 caller_dir=$(pwd -P)
 desktop_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-repo_root=$(CDPATH= cd -- "$desktop_dir/.." && pwd -P)
 
 if [ "$#" -gt 1 ]; then
 	echo "Usage: ./desktop/omp-desktop [project-directory]" >&2
@@ -15,8 +14,6 @@ if [ "$#" -eq 1 ]; then
 		/*) project_dir=$1 ;;
 		*) project_dir=$caller_dir/$1 ;;
 	esac
-elif [ "$caller_dir" = "$repo_root" ]; then
-	project_dir=$repo_root
 fi
 
 cd "$desktop_dir"

@@ -92,36 +92,25 @@ function App() {
 		[api],
 	);
 
-	const startDefaultSession = useCallback(async () => {
+	const openLaunchProject = useCallback(async () => {
 		setStartupError("");
 		try {
 			const launchProject = await api.projects.getLaunchProject();
-			if (launchProject) {
-				const recent = api.sessions.recent().find(item => item.projectId === launchProject.id);
-				const connection = await api.sessions.openLocal(
-					launchProject,
-					recent ? { sessionId: recent.sessionId } : undefined,
-				);
-				activateLocal(connection);
-				return;
-			}
-			const recent = api.sessions.recent()[0];
-			if (recent) {
-				activateLocal(await api.sessions.openRecent(recent));
-				return;
-			}
-			const projects = await api.projects.list();
-			const project = projects[0];
-			if (!project) return;
-			activateLocal(await api.sessions.openLocal(project));
+			if (!launchProject) return;
+			const recent = api.sessions.recent().find(item => item.projectId === launchProject.id);
+			const connection = await api.sessions.openLocal(
+				launchProject,
+				recent ? { sessionId: recent.sessionId } : undefined,
+			);
+			activateLocal(connection);
 		} catch (error) {
 			setStartupError(error instanceof Error ? error.message : String(error));
 		}
 	}, [api, activateLocal]);
 
 	useEffect(() => {
-		void startDefaultSession();
-	}, [startDefaultSession]);
+		void openLaunchProject();
+	}, [openLaunchProject]);
 
 	const openProject = useCallback(
 		async (project: ProjectRef) => {
@@ -228,7 +217,7 @@ function App() {
 			onOpenSession={openRecent}
 			onCloseSession={closeSession}
 			startupError={startupError}
-			onRetryStartup={() => void startDefaultSession()}
+			onRetryStartup={() => void openLaunchProject()}
 		/>
 	);
 }

@@ -29,6 +29,7 @@ const glyphs = {
 	settings: "\ueaf8",
 	power: "\uf011",
 	tray: "\ueb09",
+	archive: "\uf187",
 	eye: "\uea70",
 	"external-link": "\ueb14",
 	copy: "\uebcc",

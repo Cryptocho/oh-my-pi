@@ -17,6 +17,7 @@ interface RecentLocalSession {
 }
 
 const RECENT_SESSIONS_KEY = "omp.desktop.recent-sessions.v1";
+const ARCHIVED_SESSIONS_KEY = "omp.desktop.archived-sessions.v1";
 const MAX_RECENT_SESSIONS = 24;
 
 function localTupleKey(projectId: string, sessionId: string): string {
@@ -47,8 +48,10 @@ export class RendererSessionManager {
 	#listeners = new Set<() => void>();
 	#opening = new Map<string, Promise<SessionConnection>>();
 	#recent: RecentLocalSession[];
+	#archived: RecentLocalSession[];
 	#listSnapshot: readonly SessionDescriptor[] = [];
 	#recentSnapshot: readonly SessionDescriptor[] = [];
+	#archivedSnapshot: readonly SessionDescriptor[] = [];
 	#activeId: SessionId | null = null;
 
 	constructor(
@@ -56,7 +59,11 @@ export class RendererSessionManager {
 		readonly transcript: TranscriptStore,
 		readonly storage: Storage | null = window.localStorage,
 	) {
-		this.#recent = this.#readRecent();
+		this.#archived = this.#readStored(ARCHIVED_SESSIONS_KEY);
+		const archivedKeys = new Set(this.#archived.map(item => localTupleKey(item.projectId, item.sessionId)));
+		this.#recent = this.#readStored(RECENT_SESSIONS_KEY).filter(
+			item => !archivedKeys.has(localTupleKey(item.projectId, item.sessionId)),
+		);
 		this.#refreshSnapshots();
 	}
 
@@ -66,6 +73,50 @@ export class RendererSessionManager {
 
 	recent(): readonly SessionDescriptor[] {
 		return this.#recentSnapshot;
+	}
+
+	archived(): readonly SessionDescriptor[] {
+		return this.#archivedSnapshot;
+	}
+
+	archive(descriptor: SessionDescriptor): boolean {
+		const item = this.#recent.find(
+			recent =>
+				descriptor.kind === "local" &&
+				recent.projectId === descriptor.projectId &&
+				recent.sessionId === descriptor.sessionId,
+		);
+		if (!item || this.#isLive(item)) return false;
+		const key = localTupleKey(item.projectId, item.sessionId);
+		if (this.#archived.some(entry => localTupleKey(entry.projectId, entry.sessionId) === key)) return false;
+		const archived = [item, ...this.#archived];
+		if (!this.#writeStored(ARCHIVED_SESSIONS_KEY, archived)) return false;
+		this.#archived = archived;
+		this.#recent = this.#recent.filter(entry => localTupleKey(entry.projectId, entry.sessionId) !== key);
+		this.#writeStored(RECENT_SESSIONS_KEY, this.#recent);
+		this.#refreshSnapshots();
+		this.#notify();
+		return true;
+	}
+
+	restore(descriptor: SessionDescriptor): boolean {
+		const item = this.#archived.find(
+			archived =>
+				descriptor.kind === "local" &&
+				archived.projectId === descriptor.projectId &&
+				archived.sessionId === descriptor.sessionId,
+		);
+		if (!item || this.#isLive(item)) return false;
+		const key = localTupleKey(item.projectId, item.sessionId);
+		const nextRecent = [item, ...this.#recent.filter(entry => localTupleKey(entry.projectId, entry.sessionId) !== key)];
+		const nextArchived = this.#archived.filter(entry => localTupleKey(entry.projectId, entry.sessionId) !== key);
+		if (!this.#writeStored(RECENT_SESSIONS_KEY, nextRecent)) return false;
+		if (!this.#writeStored(ARCHIVED_SESSIONS_KEY, nextArchived)) return false;
+		this.#recent = nextRecent;
+		this.#archived = nextArchived;
+		this.#refreshSnapshots();
+		this.#notify();
+		return true;
 	}
 
 	get(id: SessionId): SessionConnection | undefined {
@@ -97,7 +148,7 @@ export class RendererSessionManager {
 		return () => this.#listeners.delete(listener);
 	}
 
-	register(connection: SessionConnection): () => void {
+	register(connection: SessionConnection, requestedSessionId?: string): () => void {
 		if (connection.transcript !== this.transcript) {
 			void connection.close();
 			throw new Error("Session connection must use the renderer's shared TranscriptStore");
@@ -111,18 +162,29 @@ export class RendererSessionManager {
 		if (existing) return () => this.close(existing.descriptor.id);
 
 		const id = connection.descriptor.id;
+		let lastLocalMarker: string | undefined;
 		this.#connections.set(id, connection);
 		this.#connectionUnsubscribers.set(
 			id,
 			connection.subscribe(event => {
-				if (event.type !== "snapshot" && event.type !== "connection") return;
-				if (event.type === "snapshot" && connection.descriptor.kind === "local")
-					this.#rememberLocal(connection.descriptor);
-				this.#refreshSnapshots();
+				if (event.type === "snapshot") {
+					if (connection.descriptor.kind === "local") {
+						const marker = JSON.stringify([
+							connection.descriptor.projectId,
+							connection.descriptor.sessionId,
+							connection.descriptor.title,
+						]);
+						if (lastLocalMarker !== marker) {
+							lastLocalMarker = marker;
+							this.#rememberLocal(connection.descriptor, requestedSessionId);
+							this.#refreshSnapshots();
+						}
+					} else this.#refreshSnapshots();
+				} else if (event.type === "connection") this.#refreshSnapshots();
+				else return;
 				this.#notify();
 			}),
 		);
-		if (connection.descriptor.kind === "local") this.#rememberLocal(connection.descriptor);
 		this.#refreshSnapshots();
 		this.#notify();
 		return () => {
@@ -162,7 +224,7 @@ export class RendererSessionManager {
 		if (!projectId) throw new Error("Recent session has no project identifier");
 		const projects = await this.bridge.projects.list();
 		const project = projects.find(candidate => candidate.id === projectId);
-		if (!project) throw new Error("Project access is no longer available; open the project directory again");
+		if (!project) throw new Error("项目目录已不可用，请重新打开该项目目录。");
 		return this.openLocal(project, { sessionId: descriptor.sessionId });
 	}
 
@@ -207,7 +269,7 @@ export class RendererSessionManager {
 		options: { sessionId?: string; provider?: string; modelId?: string },
 	): Promise<SessionConnection> {
 		const connection = new LocalRpcSession(this.bridge, project, options, this.transcript);
-		this.register(connection);
+		this.register(connection, options.sessionId);
 		this.#setActive(connection.descriptor.id);
 		return connection;
 	}
@@ -234,37 +296,55 @@ export class RendererSessionManager {
 		}
 	}
 
-	#rememberLocal(descriptor: SessionDescriptor): void {
+	#rememberLocal(descriptor: SessionDescriptor, requestedSessionId?: string): void {
 		if (descriptor.kind !== "local" || !descriptor.projectId || !descriptor.sessionId) return;
 		const next: RecentLocalSession = {
 			projectId: descriptor.projectId,
 			sessionId: descriptor.sessionId,
 			title: descriptor.title,
 		};
-		this.#recent = [
-			next,
-			...this.#recent.filter(item => localTupleKey(item.projectId, item.sessionId) !== localTupleKey(next.projectId, next.sessionId)),
-		].slice(0, MAX_RECENT_SESSIONS);
-		this.#persistRecent();
-		this.#refreshSnapshots();
+		const canonicalKey = localTupleKey(next.projectId, next.sessionId);
+		const requestedKey =
+			requestedSessionId && requestedSessionId !== descriptor.sessionId
+				? localTupleKey(next.projectId, requestedSessionId)
+				: undefined;
+		const requestedIndex = requestedKey
+			? this.#recent.findIndex(item => localTupleKey(item.projectId, item.sessionId) === requestedKey)
+			: -1;
+		const canonicalIndex = this.#recent.findIndex(item => localTupleKey(item.projectId, item.sessionId) === canonicalKey);
+		if (requestedIndex >= 0 || canonicalIndex !== 0 || this.#recent[0]?.title !== next.title) {
+			this.#recent = [
+				next,
+				...this.#recent.filter(
+					(item, index) =>
+						index !== requestedIndex && localTupleKey(item.projectId, item.sessionId) !== canonicalKey,
+				),
+			].slice(0, MAX_RECENT_SESSIONS);
+			this.#writeStored(RECENT_SESSIONS_KEY, this.#recent);
+		}
 	}
 
-	#readRecent(): RecentLocalSession[] {
+	#readStored(key: string): RecentLocalSession[] {
 		if (!this.storage) return [];
 		try {
-			const raw: unknown = JSON.parse(this.storage.getItem(RECENT_SESSIONS_KEY) ?? "[]");
+			const raw: unknown = JSON.parse(this.storage.getItem(key) ?? "[]");
 			if (!Array.isArray(raw)) return [];
 			const result: RecentLocalSession[] = [];
+			const seen = new Set<string>();
 			for (const entry of raw) {
 				if (
 					!isRecord(entry) ||
 					typeof entry.projectId !== "string" ||
+					!entry.projectId ||
 					typeof entry.sessionId !== "string" ||
+					!entry.sessionId ||
 					typeof entry.title !== "string"
 				)
 					continue;
+				const key = localTupleKey(entry.projectId, entry.sessionId);
+				if (seen.has(key)) continue;
+				seen.add(key);
 				result.push({ projectId: entry.projectId, sessionId: entry.sessionId, title: entry.title });
-				if (result.length === MAX_RECENT_SESSIONS) break;
 			}
 			return result;
 		} catch {
@@ -272,28 +352,42 @@ export class RendererSessionManager {
 		}
 	}
 
-	#persistRecent(): void {
+	#writeStored(key: string, entries: RecentLocalSession[]): boolean {
 		try {
-			this.storage?.setItem(RECENT_SESSIONS_KEY, JSON.stringify(this.#recent));
+			this.storage?.setItem(key, JSON.stringify(entries));
+			return true;
 		} catch {
-			// The live session still works when local storage is unavailable or full.
+			return false;
 		}
 	}
 
 	#refreshSnapshots(): void {
 		this.#listSnapshot = [...this.#connections.values()].map(connection => connection.descriptor);
 		this.#recentSnapshot = this.#recent
-			.filter(item => ![...this.#connections.values()].some(connection =>
-				descriptorTupleKey(connection.descriptor) === localTupleKey(item.projectId, item.sessionId),
-			))
-			.map(item => ({
-				id: `local:${item.projectId}:${item.sessionId}`,
-				kind: "local" as const,
-				title: item.title,
-				sessionId: item.sessionId,
-				projectId: item.projectId,
-				connected: false,
-			}));
+			.filter(item => !this.#isArchived(item) && !this.#isLive(item))
+			.map(item => this.#asDescriptor(item));
+		this.#archivedSnapshot = this.#archived.filter(item => !this.#isLive(item)).map(item => this.#asDescriptor(item));
+	}
+
+	#asDescriptor(item: RecentLocalSession): SessionDescriptor {
+		return {
+			id: `local:${item.projectId}:${item.sessionId}`,
+			kind: "local",
+			title: item.title,
+			sessionId: item.sessionId,
+			projectId: item.projectId,
+			connected: false,
+		};
+	}
+
+	#isArchived(item: RecentLocalSession): boolean {
+		const key = localTupleKey(item.projectId, item.sessionId);
+		return this.#archived.some(entry => localTupleKey(entry.projectId, entry.sessionId) === key);
+	}
+
+	#isLive(item: RecentLocalSession): boolean {
+		const key = localTupleKey(item.projectId, item.sessionId);
+		return [...this.#connections.values()].some(connection => descriptorTupleKey(connection.descriptor) === key);
 	}
 
 	#notify(): void {

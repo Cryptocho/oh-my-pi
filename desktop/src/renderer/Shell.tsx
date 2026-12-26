@@ -18,6 +18,7 @@ import { revealInsertion, useIndicator, useMotionEnvironment, useReveal, useSide
 import { Brand } from "./Brand";
 import { Composer } from "./Composer";
 import { Icon, type IconName } from "./Icon";
+import { WindowControls } from "./WindowControls";
 import { GitControl, QuotaControl } from "./Metrics";
 import { InstancesPanel, SettingsPanel, StatisticsPanel, UsagePanel } from "./panels";
 import {
@@ -151,13 +152,19 @@ function SessionRow({
 	active,
 	select,
 	close,
+	archive,
+	restore,
+	showSessionId,
 }: {
 	descriptor: SessionDescriptor;
 	currentProjectId?: string;
 	connection?: SessionConnection;
 	active: boolean;
-	select: () => void;
+	select?: () => void;
 	close?: () => void;
+	archive?: () => void;
+	restore?: () => void;
+	showSessionId?: boolean;
 }) {
 	const phase = useSession(connection, snapshot =>
 		!connection
@@ -169,6 +176,7 @@ function SessionRow({
 	const state = phase === "idle" ? "" : workLabels[phase];
 	const icon = !connection ? "history" : descriptor.kind === "remote" ? "remote" : "chat";
 	const title = descriptor.title.trim() || "新会话";
+	const shortSessionId = showSessionId && descriptor.kind === "local" ? descriptor.sessionId.slice(-6) : undefined;
 	const caption = [
 		descriptor.project?.label === title || (currentProjectId && descriptor.projectId === currentProjectId)
 			? undefined
@@ -184,9 +192,20 @@ function SessionRow({
 			<button
 				className="desk-session-main"
 				type="button"
+				aria-label={
+					restore
+						? `恢复到最近会话：${title}（${descriptor.sessionId.slice(-6)}）`
+						: shortSessionId
+							? `${title}（${descriptor.sessionId.slice(-6)}）`
+							: undefined
+				}
 				aria-current={active ? "page" : undefined}
-				onClick={select}
-				title={title}
+				onClick={restore ?? select}
+				title={
+					restore
+						? `恢复到最近会话 · ID ${descriptor.sessionId.slice(-6)}`
+						: [title, shortSessionId ? `ID ${shortSessionId}` : undefined, caption].filter(Boolean).join(" · ")
+				}
 			>
 				{isLive(phase) ? (
 					<i className="work-beacon" data-live="true" />
@@ -194,13 +213,45 @@ function SessionRow({
 					<Icon name={phase === "offline" ? "alert" : state ? "question" : icon} size={15} />
 				)}
 				<span>
-					<span>{title}</span>
+					<span className="desk-session-title">
+						{title}
+						{shortSessionId && <small className="desk-session-id"> · ID {shortSessionId}</small>}
+					</span>
 					{caption && <small>{caption}</small>}
 				</span>
 			</button>
 			{close && (
-				<button type="button" className="ui-icon-btn" aria-label={`关闭 ${title}`} title="关闭会话" onClick={close}>
+				<button
+					type="button"
+					className="ui-icon-btn"
+					aria-label={`关闭 ${title}`}
+					title="关闭活动会话；保留在最近会话"
+					onClick={close}
+				>
 					<Icon name="x" size={14} />
+				</button>
+			)}
+			{archive && (
+				<button
+					type="button"
+					className="ui-icon-btn"
+					aria-label={`归档 ${title}`}
+					title="归档 · 仅从桌面隐藏"
+					onClick={archive}
+				>
+					<Icon name="archive" size={14} />
+				</button>
+			)}
+			{restore && (
+				<button
+					type="button"
+					className="desk-session-action"
+					aria-label={`恢复到最近会话：${title}（${descriptor.sessionId.slice(-6)}）`}
+					title="恢复到最近会话"
+					onClick={restore}
+				>
+					<Icon name="refresh" size={12} />
+					恢复
 				</button>
 			)}
 		</div>
@@ -223,6 +274,7 @@ function Sidebar({
 	activePath,
 	onOpenFile,
 	snapshot,
+	report,
 }: ShellProps & {
 	mode: "sessions" | "project";
 	onModeChange: (mode: "sessions" | "project") => void;
@@ -230,14 +282,28 @@ function Sidebar({
 	activePath?: string;
 	onOpenFile: (target: ThreadFileTarget, projectId: string) => void;
 	snapshot: SessionSnapshot | null;
+	report: (message: string) => void;
 }) {
 	const [search, setSearch] = useState<string>();
+	const [archivedVisible, setArchivedVisible] = useState(false);
 	const [closing, setClosing] = useState<SessionDescriptor>();
 	const query = search?.trim().toLowerCase();
 	const filter = (descriptor: SessionDescriptor) =>
 		!query || `${descriptor.title} ${descriptor.project?.label ?? ""}`.toLowerCase().includes(query);
-	const live = api.sessions.list().filter(filter);
-	const recent = api.sessions.recent().filter(filter);
+	const liveRecords = api.sessions.list();
+	const recentRecords = api.sessions.recent();
+	const archivedRecords = api.sessions.archived();
+	const live = liveRecords.filter(filter);
+	const recent = recentRecords.filter(filter);
+	const archived = search === undefined ? archivedRecords : [];
+	const archivedCount = archivedRecords.length;
+	const showArchived = search === undefined && archivedVisible && archivedCount > 0;
+	const titleCounts = new Map<string, number>();
+	for (const item of [...liveRecords, ...recentRecords, ...archivedRecords]) {
+		const title = item.title.trim() || "新会话";
+		titleCounts.set(title, (titleCounts.get(title) ?? 0) + 1);
+	}
+	const showSessionId = (item: SessionDescriptor) => (titleCounts.get(item.title.trim() || "新会话") ?? 0) > 1;
 	const currentProjectId = activeSessionId ? api.sessions.get(activeSessionId)?.descriptor.projectId : undefined;
 	const modeInk = useIndicator<HTMLDivElement>(mode, ".desk-mode-ink");
 	const sessionInk = useIndicator<HTMLDivElement>(activeSessionId, ".desk-session-mark", true);
@@ -371,17 +437,56 @@ function Sidebar({
 								/>
 							);
 						})}
-						{recent.length > 0 && <div className="desk-list-head">最近会话</div>}
+						{(recent.length > 0 || (archivedCount > 0 && search === undefined)) && (
+							<div className="desk-list-head">
+								<span>最近会话</span>
+								{archivedCount > 0 && search === undefined && (
+									<button
+										className="desk-history-toggle"
+										type="button"
+										aria-expanded={showArchived}
+										onClick={() => setArchivedVisible(value => !value)}
+									>
+										<Icon name="history" size={13} />
+										已归档 {archivedCount}
+									</button>
+								)}
+							</div>
+						)}
 						{recent.map(descriptor => (
 							<SessionRow
 								key={descriptor.id}
 								descriptor={descriptor}
 								currentProjectId={currentProjectId}
 								active={false}
+								showSessionId={showSessionId(descriptor)}
 								select={() => onOpenSession(descriptor)}
+								archive={() => {
+									if (!api.sessions.archive(descriptor))
+										report("归档未成功：会话已打开或记录状态已变化。活动会话不会被归档或关闭。");
+								}}
 							/>
 						))}
-						{!live.length && !recent.length && (
+						{showArchived && (
+							<>
+								<div className="desk-list-head desk-archived-head">已归档</div>
+								{archived.map(descriptor => (
+									<SessionRow
+										key={descriptor.id}
+										descriptor={descriptor}
+										currentProjectId={currentProjectId}
+										active={false}
+										showSessionId={showSessionId(descriptor)}
+										restore={() => {
+											if (!api.sessions.restore(descriptor))
+												report("恢复未保存；归档记录仍保留，请检查存储空间后重试。");
+										}}
+									/>
+								))}
+								{archived.length === 0 && <div className="desk-none">没有已归档会话</div>}
+							</>
+						)}
+						{!live.length && !recent.length && (!showArchived || !archived.length) && (
 							<div className="desk-none">{query ? "没有匹配的会话" : "还没有打开的会话"}</div>
 						)}
 					</div>
@@ -972,7 +1077,6 @@ export function Shell(props: ShellProps) {
 			ref={workbench}
 			className="desk"
 			data-sidebar-collapsed={sidebarCollapsed}
-			data-titlebar-overlay={/\bLinux\b/.test(navigator.userAgent)}
 			style={{ "--sidebar-width": sidebarCollapsed ? "58px" : `${sidebarWidth}px` } as CSSProperties}
 		>
 			<Sidebar
@@ -983,6 +1087,7 @@ export function Shell(props: ShellProps) {
 				project={browseProject}
 				activePath={activeSourcePath}
 				onOpenFile={onTreeOpenFile}
+				report={setNotice}
 				onRouteChange={target => {
 					if (target.kind === "files") setSidebarMode("project");
 					props.onRouteChange(target);
@@ -1097,6 +1202,7 @@ export function Shell(props: ShellProps) {
 							report={setNotice}
 						/>
 					)}
+					<WindowControls />
 				</header>
 				{activeSessionId && props.startupError && (
 					<div className="desk-notice" role="status">
