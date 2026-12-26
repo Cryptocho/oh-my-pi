@@ -10,7 +10,7 @@
 	isolation: isolate;
 }
 
-.desk[data-folded="false"]:has(> .desk-sidebar) {
+.desk[data-folded="false"][data-file-context="false"]:has(> .desk-sidebar) {
 	--left: var(--nav-size);
 }
 
@@ -25,6 +25,49 @@
 		--gutter: clamp(14px, 1.5vw, 28px);
 		--right: clamp(420px, 34vw, 748px);
 	}
+}
+
+/* While reading source, mirror the right pane with the project and its active directory. */
+.desk[data-file-context="true"] {
+	--right: clamp(560px, (100vw - var(--content)) / 2 - 64px, 748px);
+	--left: var(--right);
+}
+
+.desk-context {
+	display: flex;
+	flex-direction: column;
+	width: min(492px, var(--left));
+	flex: none;
+	min-height: 0;
+	border-right: 1px solid var(--line);
+	background: #1b1e2e;
+	animation: desk-reveal 140ms ease-out;
+}
+
+.desk-sidebar + .desk-context {
+	width: calc(var(--left) - var(--nav-size));
+}
+
+.desk[data-file-context="true"]:not(:has(> .desk-sidebar)) {
+	--left: 492px;
+}
+
+.desk-context > .panel-file-list {
+	flex: 1;
+	border-right: 0;
+	background: transparent;
+}
+
+.desk-context > .work-panel {
+	flex: 0 1 44%;
+	min-height: 0;
+	border-left: none;
+	border-top: 1px solid var(--line);
+	background: transparent;
+}
+
+.desk-context .panel-file-entry[aria-current="true"] {
+	box-shadow: inset 2px 0 var(--accent);
 }
 
 /* Keep the reading line on the window centre while both margins can accommodate the docks. */
@@ -90,6 +133,15 @@
 
 .desk-main {
 	position: relative;
+}
+
+.desk-main[data-start="true"] > .desk-page {
+	display: none;
+}
+
+.desk-main[data-start="true"] > .composer {
+	--content: 810px;
+	margin-block: auto;
 }
 
 .desk-page {
@@ -164,7 +216,6 @@
 .desk-sidebar header,
 .desk-bar,
 .desk-origin,
-.desk-branch,
 .desk-access,
 .desk-create,
 .desk-create button,
@@ -307,6 +358,7 @@
 	width: 3px;
 	border-radius: 3px;
 	background: var(--accent);
+	animation: desk-reveal 130ms ease-out;
 }
 
 .desk-session-main {
@@ -346,7 +398,7 @@
 
 .desk-session-main > span:last-child > *,
 .desk-bar > strong,
-.desk-bar span > span:not(.ui-icon) {
+.desk-origin > span:not(.ui-icon) {
 	display: block;
 	text-overflow: ellipsis;
 	overflow: hidden;
@@ -412,19 +464,36 @@
 	font-weight: 550;
 }
 
-.desk-origin,
-.desk-branch {
+.desk-origin {
 	font-size: 14px;
 	max-width: 25%;
 	min-width: 0;
 	color: var(--muted);
 }
 
-.desk-branch {
-	font: 13px var(--mono);
+.desk-commands {
+	display: inline-flex;
+	align-items: center;
+	flex: none;
+	gap: 7px;
+	min-height: 30px;
+	padding: 2px 5px 2px 8px;
+	border-radius: 6px;
+	font-size: 13px;
 	color: var(--muted);
-	padding-left: 5px;
-	gap: 5px;
+}
+
+.desk-commands kbd {
+	background: var(--surface);
+	border: 1px solid #444d68;
+	border-radius: 4px;
+	padding: 1px 5px;
+	font: 12px/16px var(--font);
+}
+
+.desk-commands:is(:hover, [aria-expanded="true"]) {
+	color: var(--text);
+	background: var(--hover);
 }
 
 .desk-access {
@@ -532,8 +601,8 @@
 	box-shadow: var(--shadow);
 }
 
-@media (max-width: 650px) {
-	.desk-branch,
+@media (max-width: 1100px) {
+	.desk-commands kbd,
 	.desk-access > span:not(.ui-icon) {
 		display: none;
 	}

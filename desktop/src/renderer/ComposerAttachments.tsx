@@ -170,7 +170,7 @@ export function FileSuggestions({
 					<Icon name={file.kind === "directory" ? "folder" : "file"} size={15} />
 					<span>
 						<b>{file.name}</b>
-						<small>{file.relativePath}</small>
+						{file.relativePath !== file.name && <small>{file.relativePath}</small>}
 					</span>
 				</button>
 			))}
@@ -196,9 +196,7 @@ export function FileSuggestions({
 					</button>
 				</div>
 			)}
-			{truncated && results.length > 0 && (
-				<p className="file-popup-note">结果已截取，继续输入可缩小范围。</p>
-			)}
+			{truncated && results.length > 0 && <p className="file-popup-note">结果已截取，继续输入可缩小范围。</p>}
 		</div>
 	);
 }

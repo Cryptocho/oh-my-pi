@@ -146,6 +146,20 @@ kbd {
 	}
 }
 
+@keyframes desk-reveal {
+	from {
+		opacity: .35;
+		transform: translateY(3px);
+	}
+}
+
+.desk-hidden *,
+.desk-hidden *::before,
+.desk-hidden *::after {
+	animation-play-state: paused !important;
+	transition: none !important;
+}
+
 .ui-btn,
 .ui-icon-btn {
 	display: inline-flex;

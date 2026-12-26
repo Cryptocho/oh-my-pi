@@ -5,8 +5,10 @@ import { Activity, ActivitySummary, activityFor } from "./Activity";
 import { Brand } from "./Brand";
 import { Composer } from "./Composer";
 import { Icon, type IconName } from "./Icon";
+import { GitControl, QuotaControl } from "./Metrics";
 import { FilesPanel, InstancesPanel, SettingsPanel, StatisticsPanel, UsagePanel } from "./panels";
 import { FilePreview, type PreviewTarget, previewTarget, type ReferenceFile } from "./panels/FilePreview";
+import { ProjectFiles } from "./panels/FilesPanel";
 import { Questions } from "./Questions";
 import { CommandPalette } from "./commands/CommandPalette";
 import { CommandResult } from "./commands/CommandResult";
@@ -102,12 +104,14 @@ function StartingSession({ connection }: { connection: SessionConnection }) {
 
 function SessionRow({
 	descriptor,
+	currentProjectId,
 	connection,
 	active,
 	select,
 	close,
 }: {
 	descriptor: SessionDescriptor;
+	currentProjectId?: string;
 	connection?: SessionConnection;
 	active: boolean;
 	select: () => void;
@@ -125,7 +129,9 @@ function SessionRow({
 	const icon = !connection ? "history" : descriptor.kind === "remote" ? "remote" : "chat";
 	const title = descriptor.title.trim() || "新会话";
 	const caption = [
-		descriptor.project?.label === title ? undefined : descriptor.project?.label,
+		descriptor.project?.label === title || (currentProjectId && descriptor.projectId === currentProjectId)
+			? undefined
+			: descriptor.project?.label,
 		!descriptor.connected && connection && state !== "等待回答" ? "未连接" : state,
 	]
 		.filter(Boolean)
@@ -170,7 +176,8 @@ function Sidebar({
 	onSelectSession,
 	hide,
 	inert,
-}: ShellProps & { hide: () => void; inert: boolean }) {
+	snapshot,
+}: ShellProps & { hide: () => void; inert: boolean; snapshot: SessionSnapshot | null }) {
 	const [search, setSearch] = useState<string>();
 	const [closing, setClosing] = useState<SessionDescriptor>();
 	const query = search?.trim().toLowerCase();
@@ -178,6 +185,7 @@ function Sidebar({
 		!query || `${descriptor.title} ${descriptor.project?.label ?? ""}`.toLowerCase().includes(query);
 	const live = api.sessions.list().filter(filter);
 	const recent = api.sessions.recent().filter(filter);
+	const currentProjectId = activeSessionId ? api.sessions.get(activeSessionId)?.descriptor.projectId : undefined;
 	return (
 		<aside className="desk-sidebar" aria-label="工作区" inert={inert}>
 			<header>
@@ -250,6 +258,7 @@ function Sidebar({
 						<SessionRow
 							key={descriptor.id}
 							descriptor={descriptor}
+							currentProjectId={currentProjectId}
 							connection={connection}
 							active={route.kind === "chat" && descriptor.id === activeSessionId}
 							select={() => onSelectSession(descriptor.id)}
@@ -271,6 +280,7 @@ function Sidebar({
 					<SessionRow
 						key={descriptor.id}
 						descriptor={descriptor}
+						currentProjectId={currentProjectId}
 						active={false}
 						select={() => onOpenSession(descriptor)}
 					/>
@@ -279,6 +289,9 @@ function Sidebar({
 					<div className="desk-none">{query ? "没有匹配的会话" : "还没有打开的会话"}</div>
 				)}
 			</div>
+			{snapshot?.kind === "local" && snapshot.desktopStatus.available && snapshot.desktopStatus.facts.quota && (
+				<QuotaControl key={activeSessionId} quota={snapshot.desktopStatus.facts.quota} />
+			)}
 			<nav>
 				{routes.slice(1).map(({ kind, title, icon }) => (
 					<button
@@ -324,10 +337,12 @@ export function Shell(props: ShellProps) {
 	const fileOverlay = useWidth("(max-width: 999px)");
 	const foldNavigation = useWidth("(max-width: 1360px)");
 	const wide = useWidth("(min-width: 1440px)");
+	const spacious = useWidth("(min-width: 2200px)");
 	const editor = useRef<HTMLTextAreaElement>(null);
 	const [inspection, setInspection] = useState<{
 		owner: SessionConnection;
 		target: PreviewTarget;
+		relativePath?: string;
 		keepActivity: boolean;
 	}>();
 	const [sidebar, setSidebar] = useState(true);
@@ -345,11 +360,34 @@ export function Shell(props: ShellProps) {
 	const file = chat && inspection && inspection.owner === connection && projectId ? inspection.target : undefined;
 	const narrow = compact || (!!file && foldNavigation);
 	const snapshot = useSession(connection, value => value);
+	const noMessages = useSyncExternalStore(
+		useCallback(
+			(notify: () => void) =>
+				activeSessionId ? api.transcript.subscribeMessageIds(activeSessionId, notify) : () => {},
+			[api, activeSessionId],
+		),
+		() =>
+			!!activeSessionId &&
+			!api.transcript.getMessageIds(activeSessionId).length &&
+			!api.transcript.hasOlder(activeSessionId),
+	);
 	const pendingAskCount = snapshot?.asks.length ?? connection?.getPendingAsks?.().length ?? 0;
 	const view = useMemo(() => (snapshot ? activityFor(snapshot) : null), [snapshot]);
 	const hasActivity = chat && !!view && !!(view.total || view.agents.length);
 	const showActivity = hasActivity && (activity ?? (wide && (!file || !!inspection?.keepActivity)));
 	const showSidebar = !(file && fileOverlay) && (narrow ? openDrawer : sidebar);
+	const fileContext = file && spacious && descriptor?.kind === "local" ? descriptor.project : undefined;
+	const fresh =
+		chat &&
+		snapshot?.kind === "local" &&
+		descriptor?.connected &&
+		noMessages &&
+		!snapshot.state.messageCount &&
+		!pendingAskCount &&
+		!snapshot.controlRequests?.length &&
+		!running(snapshot) &&
+		!hasActivity &&
+		!file;
 	const toggleSidebar = narrow ? setOpenDrawer : setSidebar;
 	const drawer =
 		showActivity && !wide
@@ -361,7 +399,6 @@ export function Shell(props: ShellProps) {
 					: undefined;
 	const facts =
 		snapshot?.kind === "local" && snapshot.desktopStatus.available ? snapshot.desktopStatus.facts : undefined;
-	const branch = snapshot?.kind === "remote" ? snapshot.status.gitBranch : facts?.git?.branch;
 	const title = chat
 		? descriptor
 			? descriptor.title || "新会话"
@@ -379,6 +416,7 @@ export function Shell(props: ShellProps) {
 		setCommandPaletteOpen(true);
 	};
 	const recentSessions = api.sessions.recent().filter(item => item.kind === "local");
+	const previous = fresh && projectId ? recentSessions.find(item => item.projectId === projectId) : undefined;
 	const commandAvailability: DesktopCommandAvailability = {
 		...(snapshot ? { sessionKind: snapshot.kind } : {}),
 		connected: descriptor?.connected ?? false,
@@ -474,6 +512,9 @@ export function Shell(props: ShellProps) {
 		},
 		[connection, projectId, showActivity],
 	);
+	const resolvedFile = useCallback((openId: string, relativePath: string) => {
+		setInspection(current => (current?.target.openId === openId ? { ...current, relativePath } : current));
+	}, []);
 	const openLink = useCallback(
 		(href: string) => {
 			void api.app.openExternal(href).catch(() => setNotice("无法打开此链接。"));
@@ -517,6 +558,12 @@ export function Shell(props: ShellProps) {
 	};
 
 	useEffect(() => api.sessions.subscribe(() => refresh(value => value + 1)), [api]);
+	useEffect(() => {
+		const sync = () => document.documentElement.classList.toggle("desk-hidden", document.hidden);
+		sync();
+		document.addEventListener("visibilitychange", sync);
+		return () => document.removeEventListener("visibilitychange", sync);
+	}, []);
 	useEffect(() => setInspection(undefined), [connection, chat]);
 	useEffect(() => setOpenDrawer(false), [narrow]);
 	useEffect(() => {
@@ -630,12 +677,16 @@ export function Shell(props: ShellProps) {
 		}
 	}
 
+	const activityPanel = showActivity && view && (
+		<Activity key={activeSessionId} view={view} onToggle={() => setActivity(false)} />
+	);
 	return (
-		<div className="desk" data-inspecting={!!file} data-folded={narrow}>
+		<div className="desk" data-inspecting={!!file} data-folded={narrow} data-file-context={!!fileContext}>
 			{showSidebar && narrow && <button type="button" aria-label="收起侧栏" className="desk-scrim" onClick={nav} />}
 			{showSidebar && (
 				<Sidebar
 					{...props}
+					snapshot={snapshot}
 					inert={showActivity && !wide}
 					hide={() => toggleSidebar(false)}
 					onRouteChange={target => {
@@ -664,7 +715,20 @@ export function Shell(props: ShellProps) {
 					}}
 				/>
 			)}
-			<main className="desk-main" inert={!!drawer}>
+			{fileContext && (
+				<aside className="desk-context" aria-label="当前文件工作区">
+					<ProjectFiles
+						key={fileContext.id}
+						api={api}
+						project={fileContext}
+						activePath={inspection?.relativePath}
+						onOpenFile={openFile}
+						followFile
+					/>
+					{activityPanel}
+				</aside>
+			)}
+			<main className="desk-main" data-start={!!fresh} inert={!!drawer}>
 				<header className="desk-bar">
 					{!showSidebar && (
 						<button
@@ -700,22 +764,21 @@ export function Shell(props: ShellProps) {
 						</span>
 					)}
 					<strong title={title}>{title}</strong>
-					{chat && branch && (
-						<span className="desk-branch" title={branch}>
-							<Icon name="branch" size={14} />
-							<span>{branch}</span>
-						</span>
-					)}
+					{chat && snapshot && <GitControl key={`git:${activeSessionId}`} snapshot={snapshot} />}
 					<div className="desk-spacer" />
+					{!showSidebar && facts?.quota && (
+						<QuotaControl key={`quota:${activeSessionId}`} quota={facts.quota} compact />
+					)}
 					<button
 						type="button"
-						className="ui-icon-btn"
+						className="desk-commands"
 						title="命令面板 · Ctrl/Cmd+K"
 						aria-label="打开命令面板"
 						aria-expanded={commandPaletteOpen}
 						onClick={openCommands}
 					>
-						<Icon name="command" size={16} />
+						<Icon name="search" size={15} />
+						命令<kbd>Ctrl K</kbd>
 					</button>
 					{chat && snapshot && connection && (
 						<Access
@@ -772,7 +835,7 @@ export function Shell(props: ShellProps) {
 						panel()
 					) : connection && connection.descriptor.kind === "local" && !snapshot ? (
 						<StartingSession key={activeSessionId} connection={connection} />
-					) : activeSessionId ? (
+					) : fresh ? null : activeSessionId ? (
 						<Thread
 							sessionId={activeSessionId}
 							transcript={api.transcript}
@@ -820,6 +883,8 @@ export function Shell(props: ShellProps) {
 						key={activeSessionId}
 						connection={connection}
 						snapshot={snapshot}
+						start={!!fresh}
+						resume={previous ? { title: previous.title, open: () => props.onOpenSession(previous) } : undefined}
 						running={running(snapshot)}
 						drafts={api.drafts}
 						projects={api.projects}
@@ -856,15 +921,14 @@ export function Shell(props: ShellProps) {
 								api={api}
 								projectId={projectId}
 								target={file}
+								onResolved={resolvedFile}
 								onOpenFile={openFile}
 								onReference={referenceFile}
 								onClose={closeFile}
 							/>
 						</div>
 					)}
-					{showActivity && view && (
-						<Activity key={activeSessionId} view={view} onToggle={() => setActivity(false)} />
-					)}
+					{!fileContext && activityPanel}
 				</div>
 			)}
 		</div>

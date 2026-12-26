@@ -2,6 +2,14 @@ import { describe, expect, it } from "bun:test";
 import { fileReferencePrefix, findAtMention } from "./composer-input";
 
 describe("composer input attachments", () => {
+	it("keeps the file button search active while typing without consuming the existing draft suffix", () => {
+		const initial = { start: 2, end: 2, query: "", suffixLength: 2 };
+		const typed = findAtMention("查看文件预览细节", 6, initial);
+		expect(typed).toEqual({ ...initial, end: 6, query: "文件预览" });
+		expect(findAtMention("查看文件预览细节", 8, typed)).toBeNull();
+		expect(findAtMention("查看文件\n细节", 5, typed)).toBeNull();
+	});
+
 	it("searches a Unicode and spaced @path query without consuming text after the caret", () => {
 		const text = "帮我看看 @src/你好 world.ts 后面的说明";
 		const caret = text.indexOf(" 后面的");

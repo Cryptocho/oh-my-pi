@@ -29,7 +29,7 @@
 	width: min(100%, 610px);
 	bottom: calc(100% - 1px);
 	/* Reserve 47px for the border, inset and key hints; don't cut the last row in half. */
-	max-height: calc(round(down, min(40vh, 400px) - 47px, 34px) + 47px);
+	max-height: calc(round(down, min(40vh, 400px, var(--popup-room, 400px)) - 47px, 34px) + 47px);
 }
 
 .command-search,

@@ -1,153 +1,322 @@
-import { sessionSpend, spendSinceFork } from "../../../packages/coding-agent/src/session/session-spend";
+import { type ReactNode, useEffect, useRef, useState } from "react";
+import type { StatusQuota } from "../../../packages/coding-agent/src/ui/status/facts";
 import { Icon, type IconName } from "./Icon";
 import { formatCompactCount, formatCost } from "./panels/format";
 import type { SessionSnapshot } from "./session";
+import { quotaWindows, type SessionMetrics, workDuration } from "./session-metrics";
+import "./metrics.css";
 
-interface Metric {
-	icon: IconName;
+function Disclosure({
+	className,
+	label,
+	trigger,
+	children,
+}: {
+	className: string;
 	label: string;
-	value: string;
-	detail?: string;
-	secondary?: boolean;
+	trigger: ReactNode;
+	children: ReactNode;
+}) {
+	const [open, setOpen] = useState(false);
+	const root = useRef<HTMLDivElement>(null);
+	useEffect(() => {
+		if (!open) return;
+		function dismiss(event: Event) {
+			if (event.target instanceof Node && !root.current?.contains(event.target)) setOpen(false);
+		}
+		function escape(event: KeyboardEvent) {
+			if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
+			event.preventDefault();
+			setOpen(false);
+			root.current?.querySelector("button")?.focus();
+		}
+		document.addEventListener("pointerdown", dismiss);
+		document.addEventListener("focusin", dismiss);
+		document.addEventListener("keydown", escape);
+		return () => {
+			document.removeEventListener("pointerdown", dismiss);
+			document.removeEventListener("focusin", dismiss);
+			document.removeEventListener("keydown", escape);
+		};
+	}, [open]);
+	return (
+		<div className={`meter-control ${className}`} ref={root}>
+			<button
+				type="button"
+				className="meter-toggle"
+				aria-label={label}
+				title={label}
+				aria-expanded={open}
+				onClick={() => setOpen(!open)}
+			>
+				{trigger}
+			</button>
+			{open && (
+				<section className="meter-details" aria-label={label}>
+					{children}
+				</section>
+			)}
+		</div>
+	);
 }
 
-function collectMetrics(snapshot: SessionSnapshot) {
+export function GitControl({ snapshot }: { snapshot: SessionSnapshot }) {
 	const facts =
 		snapshot.kind === "local" && snapshot.desktopStatus.available ? snapshot.desktopStatus.facts : undefined;
-	const local = snapshot.kind === "local" ? snapshot.state : undefined;
-	const remote = snapshot.kind === "remote" ? snapshot.status : undefined;
-	const metrics: Metric[] = [];
-	const usage = facts?.usage;
-	if (usage || remote?.inputTokens !== undefined) {
-		const total = usage
-			? usage.input + usage.output + usage.cacheRead + usage.cacheWrite
-			: (remote?.inputTokens ?? 0) +
-				(remote?.outputTokens ?? 0) +
-				(remote?.cacheRead ?? 0) +
-				(remote?.cacheWrite ?? 0);
-		metrics.push({
-			icon: "tokens",
-			label: "总 Token",
-			value: `${formatCompactCount(total)} tok`,
-			detail: total.toLocaleString("zh-CN"),
-		});
-	}
-	const used = facts?.context.tokens ?? local?.contextUsage?.tokens ?? remote?.contextUsed;
-	const max = facts?.context.window ?? local?.contextUsage?.contextWindow ?? remote?.contextLimit;
-	if (max && used !== undefined) {
-		const percent = Math.round((used / max) * 100);
-		metrics.push({
-			icon: "context",
-			label: "上下文",
-			value: `${percent}%`,
-			detail: `${formatCompactCount(used)} / ${formatCompactCount(max)} · ${percent}%`,
-		});
-	}
-	const speed = facts?.tokensPerSecond ?? local?.tokensPerSecond ?? remote?.tokenRate;
-	if (speed != null && speed > 0)
-		metrics.push({ icon: "speed", label: "生成速度", value: `${Math.round(speed)} tok/s` });
-	const quota = facts?.quota;
-	if (quota) {
-		for (const [label, window] of [
-			["5h", quota.fiveHour],
-			["1d", quota.daily],
-			["7d", quota.sevenDay],
-			["月", quota.monthly],
-		] as const) {
-			if (!window) continue;
-			const value = `${Math.round(window.percent)}%`;
-			const remaining =
-				"resetHours" in window
-					? `${window.resetHours} 小时`
-					: "resetMinutes" in window
-						? `${window.resetMinutes} 分钟`
-						: "";
-			metrics.push({
-				icon: "quota",
-				label: `${label} 额度已用`,
-				value: `${label} ${value}`,
-				detail: remaining ? `${value} · ${remaining}后重置` : value,
-			});
-		}
-	}
-	const signal = facts?.fingerprintSignalRate ?? remote?.modelDialRate;
-	if (signal != null)
-		metrics.push({
-			icon: "brain",
-			label: "ModelDial 满血率",
-			value: `${Math.round((1 - signal) * 100)}%`,
-			secondary: true,
-		});
-	let cost = remote?.sessionCost ?? remote?.cost;
-	if (usage) {
-		const spend = spendSinceFork(
-			sessionSpend(usage.cost, usage.subagentCost ?? 0, facts?.subagentTreeCost ?? 0),
-			facts?.forkBaseline,
+	const branch = snapshot.kind === "remote" ? snapshot.status.gitBranch : facts?.git?.branch;
+	const status = snapshot.kind === "remote" ? snapshot.status.gitStatus : facts?.git?.status;
+	if (!branch && !status) return null;
+	const changes = status && status.staged + status.unstaged + status.untracked;
+	return (
+		<Disclosure
+			className="git-control"
+			label="Git 工作区详情"
+			trigger={
+				<>
+					<Icon name="branch" size={15} />
+					<code>{branch || "Git"}</code>
+					{changes != null && (
+						<small>
+							<Icon name="diff" size={13} />
+							{changes}
+						</small>
+					)}
+				</>
+			}
+		>
+			<strong>
+				<Icon name="branch" />
+				{branch || "Git 工作区"}
+			</strong>
+			{status ? (
+				<dl>
+					<dt>已暂存</dt>
+					<dd>{status.staged}</dd>
+					<dt>未暂存</dt>
+					<dd>{status.unstaged}</dd>
+					<dt>未跟踪</dt>
+					<dd>{status.untracked}</dd>
+				</dl>
+			) : (
+				<p>未报告工作区变更</p>
+			)}
+		</Disclosure>
+	);
+}
+
+export function QuotaControl({ quota, compact = false }: { quota: StatusQuota; compact?: boolean }) {
+	const [expanded, setExpanded] = useState(false);
+	const windows = quotaWindows(quota);
+	const first = windows[0];
+	if (!first) return null;
+	if (compact)
+		return (
+			<Disclosure
+				className="quota-control"
+				label="配额用量与重置时间"
+				trigger={
+					<>
+						<Icon name="quota" />
+						{first.label} 已用 {first.percent}%
+					</>
+				}
+			>
+				<strong>
+					<Icon name="quota" />
+					配额已用{quota.tier && <small>{quota.tier}</small>}
+				</strong>
+				{windows.map(item => (
+					<div className="quota-window" key={item.label}>
+						<b>{item.label}</b>
+						<small>{item.reset ?? "未报告重置时间"}</small>
+						<b>{item.percent}%</b>
+						<progress value={item.percent} max={100} />
+					</div>
+				))}
+			</Disclosure>
 		);
-		cost = spend.own + spend.subagents;
-	}
-	if (cost != null) metrics.push({ icon: "cost", label: "会话等效费用", value: formatCost(cost), secondary: true });
-	const time = facts?.activeMs ?? remote?.timeSpentMs;
-	if (time) {
-		const seconds = Math.floor(time / 1000);
-		metrics.push({
-			icon: "clock",
-			label: "工作时长",
-			value: seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`,
-			secondary: true,
-		});
-	}
-	const git = facts?.git?.status ?? remote?.gitStatus;
-	if (git)
-		metrics.push({
-			icon: "diff",
-			label: "Git 文件",
-			value: `${git.staged + git.unstaged + git.untracked}`,
-			detail: `${git.staged} 已暂存 · ${git.unstaged} 未暂存 · ${git.untracked} 未跟踪`,
-			secondary: true,
-		});
-	return metrics;
+	return (
+		<div className="quota-control">
+			<button
+				className="meter-toggle"
+				type="button"
+				aria-expanded={expanded}
+				aria-label="配额用量与重置时间"
+				title={expanded ? "收起配额详情" : "查看配额重置时间"}
+				onClick={() => setExpanded(!expanded)}
+				onKeyDown={event => {
+					if (event.key === "Escape" && expanded) {
+						event.preventDefault();
+						setExpanded(false);
+					}
+				}}
+			>
+				<span className="quota-title">
+					<Icon name="quota" />
+					配额已用
+					{expanded && quota.tier && <small>{quota.tier}</small>}
+					<Icon name={expanded ? "chevron-down" : "chevron-up"} size={13} />
+				</span>
+				{(expanded ? windows : windows.slice(0, 2)).map(item => (
+					<span key={item.label} className="quota-sample">
+						<b>{item.label}</b>
+						<progress value={item.percent} max={100} />
+						{item.percent}%{expanded && <small>{item.reset ?? "未报告重置时间"}</small>}
+					</span>
+				))}
+			</button>
+		</div>
+	);
+}
+
+function Ring({ value }: { value: number }) {
+	return (
+		<svg
+			viewBox="0 0 24 24"
+			width="19"
+			height="19"
+			className="usage-ring"
+			aria-hidden="true"
+			fill="none"
+			strokeWidth={3}
+		>
+			<circle cx="12" cy="12" r="9.5" stroke="currentColor" opacity=".24" />
+			<circle
+				cx="12"
+				cy="12"
+				r="9.5"
+				pathLength={100}
+				stroke="currentColor"
+				strokeLinecap="round"
+				strokeDasharray="100"
+				strokeDashoffset={100 - Math.min(100, Math.max(0, value))}
+			/>
+		</svg>
+	);
 }
 
 export function Metrics({
-	snapshot,
+	metrics,
 	expanded,
 	onToggle,
 }: {
-	snapshot: SessionSnapshot;
+	metrics: SessionMetrics;
 	expanded: boolean;
 	onToggle: () => void;
 }) {
-	const metrics = collectMetrics(snapshot);
-	if (!metrics.length) return null;
+	const { context, cost, total, fullPower, activeMs } = metrics;
+	if (!context && total == null && cost == null && fullPower == null && !activeMs) return null;
+	const warn = context && context.percent >= (context.compactAt ?? 90);
 	return (
 		<>
 			<button
 				type="button"
-				className="composer-metrics"
+				className={`context-button${warn ? " is-high" : ""}`}
 				aria-label="会话用量详情"
 				aria-expanded={expanded}
+				title={context ? `上下文占用 ${context.percent}% · 会话用量详情` : "会话用量详情"}
 				onClick={onToggle}
 			>
-				{metrics.map(({ icon, label, value, detail, secondary }) => (
-					<span className={secondary ? "is-secondary" : ""} title={`${label}：${detail ?? value}`} key={label}>
-						<Icon className={`metric-${icon}`} name={icon} size={15} />
-						{value}
-					</span>
-				))}
-				<Icon name={expanded ? "chevron-down" : "chevron-up"} size={14} />
+				{context ? (
+					<>
+						<Ring value={context.percent} />
+						{context.percent}%
+					</>
+				) : (
+					<>
+						<Icon name="chart" size={15} />
+						用量
+					</>
+				)}
 			</button>
 			{expanded && (
-				<div className="composer-popup metrics-detail">
-					{metrics.map(({ icon, label, value, detail }) => (
-						<div key={label}>
-							<Icon className={`metric-${icon}`} name={icon} size={15} />
-							<span>{label}</span>
-							<b>{detail ?? value}</b>
+				<section className="composer-popup meter-details metrics-detail" aria-label="会话用量">
+					{context && (
+						<div className="context-detail">
+							<Ring value={context.percent} />
+							<div>
+								<strong>上下文占用</strong>
+								<small>
+									{formatCompactCount(context.used)} / {formatCompactCount(context.limit)} Token
+								</small>
+							</div>
+							<b>{context.percent}%</b>
 						</div>
-					))}
-				</div>
+					)}
+					{context?.compactAt != null && <p>自动压缩阈值 {Math.round(context.compactAt)}%</p>}
+					<dl>
+						{total != null && (
+							<>
+								<dt>
+									<Icon name="tokens" size={15} />总 Token
+								</dt>
+								<dd title={total.toLocaleString("zh-CN")}>{formatCompactCount(total)}</dd>
+							</>
+						)}
+						{cost != null && (
+							<>
+								<dt>
+									<Icon name="cost" size={15} />
+									会话等效费用
+								</dt>
+								<dd>{formatCost(cost)}</dd>
+							</>
+						)}
+						{activeMs != null && (
+							<>
+								<dt>
+									<Icon name="clock" size={15} />
+									累计工作时长
+								</dt>
+								<dd>{workDuration(activeMs)}</dd>
+							</>
+						)}
+						{fullPower != null && (
+							<>
+								<dt>
+									<Icon name="brain" size={15} />
+									ModelDial 满血率
+								</dt>
+								<dd>{fullPower}%</dd>
+							</>
+						)}
+					</dl>
+				</section>
 			)}
 		</>
+	);
+}
+
+export function WorkStatus({
+	snapshot,
+	metrics,
+	running,
+	compact,
+}: {
+	snapshot: SessionSnapshot;
+	metrics: SessionMetrics;
+	running: boolean;
+	compact: boolean;
+}) {
+	const waiting = snapshot.asks.length > 0;
+	const local = snapshot.kind === "local" ? snapshot.state : undefined;
+	let icon: IconName = "loader";
+	let label = "正在工作";
+	if (waiting) {
+		icon = "question";
+		label = "等待回答";
+	} else if (!running) {
+		if (compact || !metrics.activeMs) return null;
+		icon = "clock";
+		label = `累计工作 ${workDuration(metrics.activeMs)}`;
+	} else if (local?.isCompacting) label = "正在压缩上下文";
+	else if (metrics.speed) label = `${metrics.speed} tok/s`;
+	else if (local?.hasPendingAsyncWork && !local.isStreaming) label = "后台任务运行中";
+	else if (compact) return null;
+	return (
+		<span className={`composer-work ${icon === "clock" ? "is-settled" : ""}`} key={icon}>
+			<Icon name={metrics.speed && icon === "loader" ? "speed" : icon} size={15} />
+			{label}
+		</span>
 	);
 }

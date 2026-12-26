@@ -116,8 +116,75 @@ function ProjectBrowser({
 	project: ProjectRef;
 	onReference?: ReferenceFile;
 }) {
-	const [directory, setDirectory] = useState("");
+	const browser = useRef<HTMLDivElement>(null);
 	const [target, setTarget] = useState<PreviewTarget>();
+	function openFile(file: ThreadFileTarget) {
+		setTarget(previewTarget(file));
+	}
+
+	function closePreview() {
+		setTarget(undefined);
+		browser.current?.querySelector<HTMLButtonElement>(".panel-file-entry[aria-current=true]")?.focus();
+	}
+
+	return (
+		<div
+			className="panel-file-browser"
+			ref={browser}
+			onKeyDown={event => {
+				if (event.key === "Escape" && target && !event.nativeEvent.isComposing) {
+					event.preventDefault();
+					closePreview();
+				}
+			}}
+		>
+			<ProjectFiles
+				api={api}
+				project={project}
+				activePath={target?.path}
+				onOpenFile={openFile}
+				onNavigate={() => setTarget(undefined)}
+			/>
+			{target ? (
+				<FilePreview
+					api={api}
+					projectId={project.id}
+					target={target}
+					onOpenFile={openFile}
+					onReference={onReference}
+					onClose={closePreview}
+				/>
+			) : (
+				<div className="file-placeholder">
+					<Icon name="file-code" size={28} />
+					{onReference ? "选择文件以预览，选中原文可引用到当前会话" : "选择文件以预览"}
+				</div>
+			)}
+		</div>
+	);
+}
+
+export function ProjectFiles({
+	api,
+	project,
+	activePath,
+	followFile,
+	onOpenFile,
+	onNavigate,
+}: {
+	api: RendererAPI;
+	project: ProjectRef;
+	activePath?: string;
+	followFile?: boolean;
+	onOpenFile: (file: ThreadFileTarget) => void;
+	onNavigate?: () => void;
+}) {
+	const parent = followFile && activePath ? activePath.split("/").slice(0, -1).join("/") : "";
+	const [directory, changeDirectory] = useState(parent);
+	function setDirectory(path: string) {
+		if (path !== directory) onNavigate?.();
+		changeDirectory(path);
+	}
 	const [entries, setEntries] = useState<ProjectFileEntry[]>([]);
 	const [nextOffset, setNextOffset] = useState<number | null>(null);
 	const [listing, setListing] = useState(false);
@@ -152,125 +219,94 @@ function ProjectBrowser({
 	useEffect(() => {
 		setEntries([]);
 		setNextOffset(null);
-		setTarget(undefined);
 		void loadPage(0);
 		return () => {
 			listRequest.current++;
 		};
 	}, [loadPage]);
 
-	function openFile(file: ThreadFileTarget) {
-		setTarget(previewTarget(file));
-	}
-
-	function closePreview() {
-		setTarget(undefined);
-		list.current?.querySelector<HTMLButtonElement>("[aria-current=true]")?.focus();
-	}
-
+	useEffect(() => {
+		if (followFile && activePath) changeDirectory(parent);
+	}, [activePath, parent, followFile]);
+	useEffect(() => {
+		if (followFile) list.current?.querySelector("[aria-current=true]")?.scrollIntoView({ block: "nearest" });
+	}, [activePath, entries, followFile]);
 	return (
-		<div
-			className="panel-file-browser"
-			onKeyDown={event => {
-				if (event.key === "Escape" && target && !event.nativeEvent.isComposing) {
-					event.preventDefault();
-					closePreview();
-				}
-			}}
-		>
-			<section className="panel-file-list" aria-label="项目文件">
-				<nav className="panel-file-breadcrumbs" aria-label="路径">
-					<button type="button" onClick={() => setDirectory("")} title={project.label} aria-label="项目根目录">
-						<Icon name="home" size={15} />
+		<section className="panel-file-list" aria-label="项目文件">
+			<nav className="panel-file-breadcrumbs" aria-label="路径">
+				<button type="button" onClick={() => setDirectory("")} title={project.label} aria-label="项目根目录">
+					<Icon name="home" size={15} />
+				</button>
+				{breadcrumbs.length ? (
+					breadcrumbs.map((part, index) => (
+						<span className="panel-breadcrumb-part" key={index}>
+							<Icon name="chevron-right" size={12} />
+							<button type="button" onClick={() => setDirectory(breadcrumbs.slice(0, index + 1).join("/"))}>
+								{part}
+							</button>
+						</span>
+					))
+				) : (
+					<span>项目根目录</span>
+				)}
+			</nav>
+			<div className="panel-file-entries" ref={list}>
+				{directory && (
+					<button
+						className="panel-file-entry"
+						type="button"
+						onClick={() => setDirectory(breadcrumbs.slice(0, -1).join("/"))}
+					>
+						<Icon name="chevron-left" size={15} />
+						<span>返回上级</span>
 					</button>
-					{breadcrumbs.length ? (
-						breadcrumbs.map((part, index) => (
-							<span className="panel-breadcrumb-part" key={index}>
-								<Icon name="chevron-right" size={12} />
-								<button type="button" onClick={() => setDirectory(breadcrumbs.slice(0, index + 1).join("/"))}>
-									{part}
-								</button>
-							</span>
-						))
-					) : (
-						<span>项目根目录</span>
-					)}
-				</nav>
-				<div className="panel-file-entries" ref={list}>
-					{directory && (
+				)}
+				{entries.map(entry => {
+					const language = sourceLanguageForPath(entry.name);
+					const icon =
+						entry.kind === "directory"
+							? "folder"
+							: language === "markdown"
+								? "file-markdown"
+								: language
+									? "file-code"
+									: "file";
+					return (
 						<button
 							className="panel-file-entry"
+							key={entry.relativePath}
 							type="button"
-							onClick={() => setDirectory(breadcrumbs.slice(0, -1).join("/"))}
+							title={entry.name}
+							aria-current={entry.relativePath === activePath}
+							onClick={() =>
+								entry.kind === "directory"
+									? setDirectory(entry.relativePath)
+									: onOpenFile({ path: entry.relativePath })
+							}
 						>
-							<Icon name="chevron-left" size={15} />
-							<span>返回上级</span>
+							<Icon name={icon} size={15} />
+							<span>{entry.name}</span>
+							{entry.kind === "file" && entry.sizeBytes != null && <small>{formatBytes(entry.sizeBytes)}</small>}
 						</button>
-					)}
-					{entries.map(entry => {
-						const language = sourceLanguageForPath(entry.name);
-						const icon =
-							entry.kind === "directory"
-								? "folder"
-								: language === "markdown"
-									? "file-markdown"
-									: language
-										? "file-code"
-										: "file";
-						return (
-							<button
-								className="panel-file-entry"
-								key={entry.relativePath}
-								type="button"
-								title={entry.name}
-								aria-current={entry.relativePath === target?.path}
-								onClick={() =>
-									entry.kind === "directory"
-										? setDirectory(entry.relativePath)
-										: openFile({ path: entry.relativePath })
-								}
-							>
-								<Icon name={icon} size={15} />
-								<span>{entry.name}</span>
-								{entry.kind === "file" && entry.sizeBytes != null && (
-									<small>{formatBytes(entry.sizeBytes)}</small>
-								)}
-							</button>
-						);
-					})}
-					{listing && !entries.length && <div className="file-placeholder">正在载入目录…</div>}
-					{error && (
-						<div className="file-placeholder panel-text-error" role="alert">
-							{error}
-						</div>
-					)}
-					{!listing && !error && !entries.length && <div className="file-placeholder">此目录为空。</div>}
-				</div>
-				<div className="panel-files-controls">
-					<span>{entries.length} 项</span>
-					{nextOffset != null && (
-						<button className="ui-btn" type="button" onClick={() => void loadPage(nextOffset)} disabled={listing}>
-							{listing ? "载入中…" : "加载更多"}
-						</button>
-					)}
-				</div>
-			</section>
-			{target ? (
-				<FilePreview
-					api={api}
-					projectId={project.id}
-					target={target}
-					onOpenFile={openFile}
-					onReference={onReference}
-					onClose={closePreview}
-				/>
-			) : (
-				<div className="file-placeholder">
-					<Icon name="file-code" size={28} />
-					{onReference ? "选择文件以预览，选中原文可引用到当前会话" : "选择文件以预览"}
-				</div>
-			)}
-		</div>
+					);
+				})}
+				{listing && !entries.length && <div className="file-placeholder">正在载入目录…</div>}
+				{error && (
+					<div className="file-placeholder panel-text-error" role="alert">
+						{error}
+					</div>
+				)}
+				{!listing && !error && !entries.length && <div className="file-placeholder">此目录为空。</div>}
+			</div>
+			<div className="panel-files-controls">
+				<span>{entries.length} 项</span>
+				{nextOffset != null && (
+					<button className="ui-btn" type="button" onClick={() => void loadPage(nextOffset)} disabled={listing}>
+						{listing ? "载入中…" : "加载更多"}
+					</button>
+				)}
+			</div>
+		</section>
 	);
 }
 

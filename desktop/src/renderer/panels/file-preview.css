@@ -49,6 +49,24 @@
 	font: 550 14px/19px var(--font);
 }
 
+.file-location > div,
+.file-quote [role="status"] {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.file-location small {
+	flex: none;
+	font: 12px var(--font);
+	color: var(--accent);
+}
+
+.file-preview .file-quote:has([role="status"]) {
+	opacity: 1;
+	color: var(--green);
+}
+
 .file-preview > footer {
 	justify-content: flex-end;
 	min-height: 41px;
@@ -182,6 +200,11 @@
 
 .source-sheet .source-band {
 	background: #2c3959;
+	animation: source-locate 750ms ease-out;
+}
+
+@keyframes source-locate {
+	from { background-color: #435983; }
 }
 
 .source-sheet .source-band .hljs-comment {

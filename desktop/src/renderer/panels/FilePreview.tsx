@@ -34,6 +34,7 @@ interface PreviewProps {
 	target: PreviewTarget;
 	onOpenFile: (target: ThreadFileTarget) => void;
 	onReference?: ReferenceFile;
+	onResolved?: (openId: string, relativePath: string) => void;
 	onClose: () => void;
 }
 
@@ -182,7 +183,7 @@ export function FilePreview(props: PreviewProps) {
 	return <PreviewRequest key={props.target.openId} {...props} />;
 }
 
-function PreviewRequest({ api, projectId, target, onOpenFile, onReference, onClose }: PreviewProps) {
+function PreviewRequest({ api, projectId, target, onOpenFile, onResolved, onReference, onClose }: PreviewProps) {
 	const body = useRef<HTMLElement>(null);
 	const [loaded, setLoaded] = useState<LoadedFile>();
 	const [error, setError] = useState("");
@@ -190,6 +191,13 @@ function PreviewRequest({ api, projectId, target, onOpenFile, onReference, onClo
 	const [renderMarkdown, setRenderMarkdown] = useState(!target.line);
 	const [pageIndex, setPageIndex] = useState(0);
 	const [selection, setSelection] = useState<SourceSelection>();
+	const [quoted, setQuoted] = useState<SourceSelection>();
+
+	useEffect(() => {
+		if (!quoted) return;
+		const timer = window.setTimeout(() => setQuoted(undefined), 2400);
+		return () => window.clearTimeout(timer);
+	}, [quoted]);
 
 	useLayoutEffect(() => {
 		if (body.current) setWrap(body.current.clientWidth < 640);
@@ -206,6 +214,7 @@ function PreviewRequest({ api, projectId, target, onOpenFile, onReference, onClo
 				target.endLine,
 			);
 			if (!current) return;
+			onResolved?.(target.openId, file.relativePath);
 			const preview = await api.projects.readFile(file.projectId, file.relativePath, file.line);
 			if (!current) return;
 			setLoaded({ file, preview });
@@ -216,7 +225,7 @@ function PreviewRequest({ api, projectId, target, onOpenFile, onReference, onClo
 		return () => {
 			current = false;
 		};
-	}, [api, projectId, target]);
+	}, [api, projectId, target, onResolved]);
 
 	const path = loaded?.file.relativePath ?? target.path;
 	const name = loaded?.preview.name ?? path.split("/").at(-1);
@@ -250,6 +259,7 @@ function PreviewRequest({ api, projectId, target, onOpenFile, onReference, onClo
 		if (!loaded || !onReference) return;
 		try {
 			onReference({ projectId, relativePath: loaded.file.relativePath, ...snippet });
+			setQuoted(snippet);
 			setError("");
 		} catch (cause) {
 			setError(errorMessage(cause));
@@ -258,6 +268,7 @@ function PreviewRequest({ api, projectId, target, onOpenFile, onReference, onClo
 
 	function changePage(offset: number) {
 		setSelection(undefined);
+		setQuoted(undefined);
 		setPageIndex(pageIndex + offset);
 	}
 
@@ -266,7 +277,10 @@ function PreviewRequest({ api, projectId, target, onOpenFile, onReference, onClo
 			<header>
 				<Icon name={language === "markdown" ? "file-markdown" : language ? "file-code" : "file"} size={18} />
 				<div className="file-location" title={path}>
-					<strong>{name}</strong>
+					<div>
+						<strong>{name}</strong>
+						{addressed && <small>定位 {lineLabel(addressed, loaded?.file.endLine)}</small>}
+					</div>
 					<span>{directory || "项目根目录"}</span>
 				</div>
 				{page && !markdown && (
@@ -385,12 +399,29 @@ function PreviewRequest({ api, projectId, target, onOpenFile, onReference, onClo
 								<button
 									className="ui-btn file-quote"
 									type="button"
-									disabled={!quote}
-									title={quote ? "将此段原文和行号加入草稿" : "在原文中选择要引用的内容"}
+									disabled={!quote || (!!quoted && !selection)}
+									title={
+										selection
+											? "将选中的原文和行号加入草稿"
+											: location
+												? "引用文件链接定位的原始行范围"
+												: "在原文中选择要引用的内容"
+									}
 									onMouseDown={event => event.preventDefault()}
 									onClick={() => attach(quote)}
 								>
-									{quote ? `引用${lineLabel(quote.line, quote.endLine)}` : "引用选区"}
+									{selection ? (
+										`引用选区 ${lineLabel(selection.line, selection.endLine)}`
+									) : quoted ? (
+										<span role="status">
+											<Icon name="check" size={14} />
+											已引用{lineLabel(quoted.line, quoted.endLine)}
+										</span>
+									) : location ? (
+										"引用定位行"
+									) : (
+										"引用选区"
+									)}
 								</button>
 							)}
 						</>

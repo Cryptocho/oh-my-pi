@@ -4,11 +4,17 @@ export interface AtMentionRange {
 	start: number;
 	end: number;
 	query: string;
+	/** The reference button starts a search without inserting a literal @ into the draft. */
+	suffixLength?: number;
 }
 
 /** The @ completion owns only the current line prefix immediately before the caret. */
-export function findAtMention(text: string, caret: number): AtMentionRange | null {
+export function findAtMention(text: string, caret: number, previous?: AtMentionRange | null): AtMentionRange | null {
 	const end = Math.max(0, Math.min(text.length, caret));
+	if (previous?.suffixLength != null && end === text.length - previous.suffixLength && end >= previous.start) {
+		const query = text.slice(previous.start, end);
+		if (!query.includes("\n")) return { ...previous, query, end };
+	}
 	const lineStart = text.lastIndexOf("\n", Math.max(0, end - 1)) + 1;
 	let start = text.lastIndexOf("@", end - 1);
 	while (start >= lineStart) {

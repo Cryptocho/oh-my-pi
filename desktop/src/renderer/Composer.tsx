@@ -5,27 +5,20 @@ import {
 	type ReactNode,
 	type RefObject,
 	useEffect,
+	useLayoutEffect,
 	useRef,
 	useState,
 } from "react";
 import type { ImportedDesktopFile, ProjectBridge, ProjectFileSearchResult } from "../bridge";
+import { Brand } from "./Brand";
 import { Icon } from "./Icon";
-import { Metrics } from "./Metrics";
+import { Metrics, WorkStatus } from "./Metrics";
+import { sessionMetrics } from "./session-metrics";
 import { Questions } from "./Questions";
 import { AttachmentTray, FileSuggestions, type ComposerOpenFile } from "./ComposerAttachments";
 import { draftImagesToContent, fileReferenceToken, formatDraftMessage } from "./session";
-import type {
-	DraftSnapshot,
-	DraftStore,
-	SessionCommandAPI,
-	SessionConnection,
-	SessionSnapshot,
-} from "./session";
-import {
-	type AtMentionRange,
-	fileReferencePrefix,
-	findAtMention,
-} from "./composer-input";
+import type { DraftSnapshot, DraftStore, SessionCommandAPI, SessionConnection, SessionSnapshot } from "./session";
+import { type AtMentionRange, fileReferencePrefix, findAtMention } from "./composer-input";
 import type { CommandDeckProps, DesktopCommand } from "./commands/catalog";
 import {
 	commandArguments,
@@ -54,6 +47,8 @@ const effortLabels: Record<string, string> = {
 interface ComposerProps {
 	connection: SessionConnection;
 	snapshot: SessionSnapshot;
+	start: boolean;
+	resume?: { title: string; open: () => void };
 	drafts: DraftStore;
 	projects: ProjectBridge;
 	editorRef: RefObject<HTMLTextAreaElement | null>;
@@ -208,6 +203,8 @@ function addImportedFiles(
 export function Composer({
 	connection,
 	snapshot,
+	start,
+	resume,
 	drafts,
 	projects,
 	editorRef,
@@ -266,6 +263,7 @@ export function Composer({
 	const images = activeDraftState.images;
 	const textFiles = activeDraftState.textFiles;
 	const dragon = modelFamily === "gpt" || modelFamily === "chatgpt";
+	const metrics = sessionMetrics(snapshot);
 	const model = local
 		? snapshot.state.model?.name || snapshot.state.model?.id
 		: snapshot.status.model?.split("/").at(-1);
@@ -302,6 +300,26 @@ export function Composer({
 		!attachmentBusy &&
 		(!!draft.trim() || hasAttachments) &&
 		(slash ? !!command && !unavailableReason && !hasAttachments : !needsModel);
+
+	const popupVisible = !!activeMention || !!popup;
+	useLayoutEffect(() => {
+		const root = box.current;
+		const frame = root?.querySelector(".composer-frame");
+		if (!root || !frame || !popupVisible) return;
+		// A centred composer leaves less space for popups as a multi-line draft grows.
+		const place = () => {
+			const top = (start ? frame : root).getBoundingClientRect().top;
+			root.style.setProperty("--popup-room", `${Math.max(0, Math.floor(top) - 16)}px`);
+		};
+		place();
+		const observer = new ResizeObserver(place);
+		observer.observe(root);
+		window.addEventListener("resize", place);
+		return () => {
+			observer.disconnect();
+			window.removeEventListener("resize", place);
+		};
+	}, [start, popupVisible]);
 
 	useEffect(() => {
 		box.current?.querySelector(`#composer-file-option-${fileIndex}`)?.scrollIntoView({ block: "nearest" });
@@ -423,7 +441,7 @@ export function Composer({
 		drafts.setText(id, text);
 		setDraftStateId(id);
 		setDraftState(drafts.getSnapshot(id));
-		setMentionRange(findAtMention(text, caret));
+		setMentionRange(findAtMention(text, caret, activeMention));
 		history.current = null;
 		menu.reset();
 		setPopup(
@@ -437,6 +455,15 @@ export function Composer({
 		editorRef.current?.focus();
 		const prefix = "source" in item ? "/" : `/${slash?.name} `;
 		update(`${prefix}${item.name} `);
+	}
+	function startReference() {
+		const editor = editorRef.current;
+		if (!editor || readOnly || composing.current) return;
+		const at = editor.selectionEnd;
+		editor.focus();
+		editor.setSelectionRange(at, at);
+		setPopup(undefined);
+		setMentionRange(findAtMention(draft, at) ?? { start: at, end: at, query: "", suffixLength: draft.length - at });
 	}
 	async function action(run: () => Promise<unknown>) {
 		setPopup(undefined);
@@ -517,7 +544,8 @@ export function Composer({
 		const originalText = drafts.get(id);
 		try {
 			if (result.kind === "directory") {
-				const prefix = fileReferencePrefix(result.relativePath);
+				const prefix =
+					range.suffixLength != null ? `${result.relativePath}/` : fileReferencePrefix(result.relativePath);
 				if (!prefix) {
 					report("此文件夹名含无法安全搜索的引号或换行符。");
 					return;
@@ -667,6 +695,8 @@ export function Composer({
 		) {
 			event.preventDefault();
 			void chooseFile(shownFileResults[fileIndex]!);
+		} else if (activeMention?.suffixLength != null && event.key === "Enter" && !event.shiftKey) {
+			event.preventDefault();
 		} else if (menu.navigate(event)) {
 			return;
 		} else if (
@@ -719,6 +749,7 @@ export function Composer({
 		<div
 			ref={box}
 			className="composer"
+			data-working={running && !ask}
 			onDragEnter={handleDragEnter}
 			onDragOver={handleDragOver}
 			onDragLeave={handleDragLeave}
@@ -736,18 +767,22 @@ export function Composer({
 				}
 			}}
 		>
-			{(activity || dragon || running) && (
+			{start || activity || dragon || running || ask || metrics.activeMs ? (
 				<div className="composer-edge">
-					{activity ??
-						(running && !ask && (
-							<span className="composer-running">
-								<Icon name="loader" size={14} />
-								{local && snapshot.state.isCompacting ? "正在压缩上下文" : "正在工作"}
-							</span>
-						))}
+					{start ? (
+						<div className="composer-intro">
+							<Brand size={34} />
+							<h1>从哪里开始？</h1>
+						</div>
+					) : (
+						<>
+							{activity}
+							<WorkStatus snapshot={snapshot} metrics={metrics} running={running} compact={!!activity} />
+						</>
+					)}
 					{dragon && <Dragon running={running} asking={!!ask} draft={draft} />}
 				</div>
-			)}
+			) : null}
 			<div className={`composer-frame${draggingFiles ? " composer-dragging" : ""}`}>
 				{ask ? (
 					<Questions key={"askId" in ask ? ask.askId : ask.id} ask={ask} commands={commands} readOnly={readOnly} />
@@ -806,15 +841,17 @@ export function Composer({
 											? "可以先写草稿，选择模型后发送…"
 											: running
 												? "继续引导，或用 Alt + Enter 排队…"
-												: local
-													? "输入消息，或键入 / 选择命令…"
-													: "发送到远程会话，或键入 / 选择命令…"
+												: start
+													? "描述任务，或直接拖入文件和图片…"
+													: local
+														? "输入消息，或键入 / 选择命令…"
+														: "发送到远程会话，或键入 / 选择命令…"
 							}
 							readOnly={readOnly}
 							onChange={event => update(event.target.value, event.target.selectionStart)}
 							onSelect={event => {
 								const input = event.currentTarget;
-								setMentionRange(findAtMention(input.value, input.selectionStart));
+								setMentionRange(findAtMention(input.value, input.selectionStart, activeMention));
 							}}
 							onKeyDown={keys}
 							onPaste={paste}
@@ -855,27 +892,27 @@ export function Composer({
 								type="button"
 								className="ui-icon-btn composer-attach"
 								disabled={readOnly || !!ask || !descriptor.connected || attachmentBusy}
-								title={
-									attachmentBusy ? "正在读取附件…" : "添加文件或图片 · 外部文本附件总量上限 64 KiB"
-								}
+								title={attachmentBusy ? "正在读取附件…" : "添加文件或图片 · 外部文本附件总量上限 64 KiB"}
 								aria-label="添加文件或图片"
 								onClick={() => void chooseFiles()}
 							>
 								<Icon name={attachmentBusy ? "loader" : "plus"} />
 							</button>
-							<button
-								className="ui-icon-btn"
-								type="button"
-								title="命令面板 · Ctrl+K"
-								aria-label="斜杠命令"
-								aria-haspopup="dialog"
-								onClick={() => {
-									setPopup(undefined);
-									onOpenCommands();
-								}}
-							>
-								<Icon name="command" />
-							</button>
+							{!start && (
+								<button
+									className="ui-icon-btn"
+									type="button"
+									title="命令面板 · Ctrl+K"
+									aria-label="斜杠命令"
+									aria-haspopup="dialog"
+									onClick={() => {
+										setPopup(undefined);
+										onOpenCommands();
+									}}
+								>
+									<Icon name="command" />
+								</button>
+							)}
 							<button
 								type="button"
 								className="composer-pick"
@@ -904,10 +941,13 @@ export function Composer({
 									<Icon name="chevron-down" size={13} />
 								</button>
 							)}
-							{fastModeActive && (
-								<Icon name="fast" title="快速模式" className="composer-fast" />
-							)}
+							{fastModeActive && <Icon name="fast" title="快速模式" className="composer-fast" />}
 							<span className="composer-spacer" />
+							<Metrics
+								metrics={metrics}
+								expanded={popup === "metrics"}
+								onToggle={() => setPopup(popup === "metrics" ? undefined : "metrics")}
+							/>
 							{running && !readOnly && !slash && (
 								<button
 									type="button"
@@ -956,13 +996,6 @@ export function Composer({
 								onRetry={() => setSearchRetry(value => value + 1)}
 							/>
 						)}
-						<div className="composer-inside-status">
-							<Metrics
-								snapshot={snapshot}
-								expanded={popup === "metrics"}
-								onToggle={() => setPopup(popup === "metrics" ? undefined : "metrics")}
-							/>
-						</div>
 						{command && hasAttachments && (
 							<div className="composer-attach-warning" role="status">
 								附件不会随斜杠命令发送。
@@ -987,9 +1020,30 @@ export function Composer({
 					</div>
 				)}
 			</div>
-			<div className="composer-status">
-				{!readOnly && !ask && <span className="composer-hint">Shift + Enter 换行</span>}
-			</div>
+			{start && (
+				<div className="composer-start-actions">
+					{projectId && (
+						<button type="button" onClick={startReference}>
+							<kbd>@</kbd>引用文件
+						</button>
+					)}
+					<button type="button" aria-label="斜杠命令" title="命令面板 · Ctrl+K" onClick={onOpenCommands}>
+						<kbd>/</kbd>查找命令
+					</button>
+					{resume && (
+						<button
+							type="button"
+							className="composer-resume"
+							title={`继续上次会话：${resume.title}`}
+							onClick={resume.open}
+						>
+							<Icon name="history" size={15} />
+							继续上次<span>{resume.title}</span>
+							<Icon name="chevron-right" size={13} />
+						</button>
+					)}
+				</div>
+			)}
 			{popup === "model" && (
 				<Models
 					snapshot={snapshot}
