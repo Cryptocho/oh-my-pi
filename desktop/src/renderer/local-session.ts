@@ -21,6 +21,7 @@ import type {
 	RpcSubagentSnapshot,
 	RpcProjectedSessionEventFrame,
 } from "../../../packages/coding-agent/src/modes/rpc/rpc-types";
+import type { RpcGoalCommand, RpcGoalResult } from "../../../packages/coding-agent/src/modes/rpc/rpc-goal";
 import type { RpcMessagesPage } from "../../../packages/coding-agent/src/modes/rpc/rpc-messages";
 import type { RemoteBlock } from "../../../packages/coding-agent/src/remote/protocol";
 import type {
@@ -57,6 +58,14 @@ type MessageLifecycleFrame = Extract<
 
 interface PendingRpcRequest {
 	resolve(response: RpcResponse): void;
+	reject(error: Error): void;
+	timer: number | NodeJS.Timeout;
+}
+
+interface PendingSlashCommand {
+	name: string;
+	output: string[];
+	resolve(output: string): void;
 	reject(error: Error): void;
 	timer: number | NodeJS.Timeout;
 }
@@ -131,6 +140,8 @@ export class LocalRpcSession implements SessionConnection {
 	#unsubscribeFrame: (() => void) | undefined;
 	#listeners = new Set<(event: SessionEvent) => void>();
 	#pending = new Map<string, PendingRpcRequest>();
+	#pendingSlashCommands = new Map<string, PendingSlashCommand>();
+	#activeSlashCommandId: string | undefined;
 	#requestSequence = 0;
 	#frameSequence = 0;
 	#lastMessageSnapshotBoundary: number | undefined;
@@ -175,11 +186,21 @@ export class LocalRpcSession implements SessionConnection {
 			resume: () => this.#sendCommand({ type: "resume" }),
 			setModel: (provider, modelId) => this.#data<Model>({ type: "set_model", provider, modelId }),
 			setThinkingLevel: level => this.#sendCommand({ type: "set_thinking_level", level }),
+			clearContext: () => this.#clearContext(),
+			setFastMode: enabled => this.#setFastMode(enabled),
+			setSlowMode: enabled => this.#setSlowMode(enabled),
+			getLastAssistantText: () =>
+				this.#data<{ text: string | null }>({ type: "get_last_assistant_text" }).then(data => data.text),
+			goal: async (command: RpcGoalCommand) => {
+				const result = await this.#data<RpcGoalResult>({ type: "goal", ...command });
+				await this.#refreshState();
+				return result;
+			},
 			answerAsk: (askId, answers) => this.#answerAsk(askId, answers),
 			respondUI: response => this.#respondUI(response),
 			runCommand: (name, args) => {
 				if (name.toLowerCase() === "globalfast") return this.#runGlobalFast(args);
-				return this.#prompt(args ? `/${name} ${args}` : `/${name}`);
+				return this.#runSlashCommand(name, args);
 			},
 			setControlOpen: open =>
 				this.#sendCommand({ type: "set_control_open", sessionId: this.descriptor.sessionId, open }),
@@ -243,6 +264,7 @@ export class LocalRpcSession implements SessionConnection {
 			pending.reject(new Error("Session closed"));
 		}
 		this.#pending.clear();
+		this.#failPendingSlashCommands(new Error("Session closed"));
 		this.transcript.clear(this.descriptor.id);
 		this.#snapshot = null;
 		this.#listeners.clear();
@@ -457,6 +479,7 @@ export class LocalRpcSession implements SessionConnection {
 				pending.reject(new Error(message));
 			}
 			this.#pending.clear();
+			this.#failPendingSlashCommands(new Error(message));
 			this.#emit({ type: "connection", connected: false, error: message });
 			return;
 		}
@@ -570,8 +593,17 @@ export class LocalRpcSession implements SessionConnection {
 				this.#scheduleStateRefresh();
 				return;
 			case "prompt_result":
+				if (this.#settleSlashCommand(frame)) return;
 				this.#emit({ type: "prompt.result", result: frame });
 				return;
+			case "command_output": {
+				const pending = this.#activeSlashCommandId
+					? this.#pendingSlashCommands.get(this.#activeSlashCommandId)
+					: undefined;
+				pending?.output.push(frame.text);
+				this.#emit({ type: "command.output", text: frame.text });
+				return;
+			}
 			case "host_tool_cancel":
 				this.#emit({ type: "host.tool.cancel", request: frame });
 				return;
@@ -853,6 +885,115 @@ export class LocalRpcSession implements SessionConnection {
 		return result.enabled ? "全局快速模式已启用。" : "全局快速模式已关闭。";
 	}
 
+	async #runSlashCommand(name: string, args?: string): Promise<string> {
+		const normalized = name.toLowerCase();
+		const available = this.#snapshot?.commands.some(
+			command =>
+				command.name.toLowerCase() === normalized ||
+				command.aliases?.some(alias => alias.toLowerCase() === normalized),
+		);
+		if (!available) throw new Error(`当前会话没有可运行的斜杠命令：/${name}`);
+		if (this.#pendingSlashCommands.size > 0) throw new Error("请等待当前斜杠命令完成。");
+
+		const id = this.#nextRequestId();
+		const result = Promise.withResolvers<string>();
+		const settled = result.promise.then(
+			output => ({ output }),
+			error => ({ error: error instanceof Error ? error : new Error(String(error)) }),
+		);
+		const pending: PendingSlashCommand = {
+			name,
+			output: [],
+			resolve: result.resolve,
+			reject: result.reject,
+			timer: setTimeout(() => {
+				this.#finishSlashCommand(id);
+				result.reject(new Error(`等待 /${name} 的 RPC 结果超时。`));
+			}, 120_000),
+		};
+		this.#pendingSlashCommands.set(id, pending);
+		this.#activeSlashCommandId = id;
+
+		const message = `/${name}${args?.trim() ? ` ${args.trim()}` : ""}`;
+		try {
+			const response = await this.#request({ type: "prompt", message }, id);
+			if (response.success === false)
+				throw new RpcSessionCommandError(response.error, response.command, response.code);
+			if (response.command === "prompt" && "data" in response && response.data?.agentInvoked === false) {
+				this.#finishSlashCommand(id);
+				return pending.output.join("\n").trim();
+			}
+			const outcome = await settled;
+			if ("error" in outcome) throw outcome.error;
+			return outcome.output;
+		} catch (error) {
+			this.#finishSlashCommand(id);
+			throw error;
+		}
+	}
+
+	#settleSlashCommand(frame: Extract<RpcDesktopFrame, { type: "prompt_result" }>): boolean {
+		if (!frame.id) return false;
+		const pending = this.#pendingSlashCommands.get(frame.id);
+		if (!pending) return false;
+		this.#finishSlashCommand(frame.id);
+		if (frame.status === "error") {
+			pending.reject(new Error(frame.error?.message ?? `/${pending.name} 执行失败。`));
+		} else if (frame.status === "aborted") {
+			pending.reject(new Error(`/${pending.name} 已中止。`));
+		} else {
+			pending.resolve(pending.output.join("\n").trim());
+		}
+		return true;
+	}
+
+	#finishSlashCommand(id: string): void {
+		const pending = this.#pendingSlashCommands.get(id);
+		if (!pending) return;
+		clearTimeout(pending.timer);
+		this.#pendingSlashCommands.delete(id);
+		if (this.#activeSlashCommandId === id) this.#activeSlashCommandId = undefined;
+	}
+
+	#failPendingSlashCommands(error: Error): void {
+		for (const [id, pending] of this.#pendingSlashCommands) {
+			this.#finishSlashCommand(id);
+			pending.reject(error);
+		}
+	}
+
+	async #clearContext(): Promise<number> {
+		const result = await this.#data<{ droppedCount: number }>({ type: "clear_context" });
+		const messages = await this.#loadMessageHistory();
+		this.transcript.replace(
+			this.descriptor.id,
+			messages.map((message, index) => ({
+				id: messageIdentity(message, `${this.#connectionId}:${index}`),
+				source: "local" as const,
+				message: visibleMessage(message),
+				status: "history" as const,
+			})),
+		);
+		await this.#refreshState();
+		return result.droppedCount;
+	}
+
+	async #setFastMode(enabled: boolean): Promise<boolean> {
+		const result = await this.#data<{ enabled: boolean }>({ type: "set_fast_mode", enabled });
+		await this.#refreshState();
+		return result.enabled;
+	}
+
+	async #setSlowMode(enabled: boolean): Promise<boolean> {
+		const result = await this.#data<{ enabled: boolean }>({ type: "set_slow_mode", enabled });
+		await this.#refreshState();
+		return result.enabled;
+	}
+
+	#nextRequestId(): string {
+		return `renderer-${++this.#requestSequence}`;
+	}
+
 	async #data<T>(command: RpcCommandBody): Promise<T> {
 		return responseData<T>(await this.#request(command));
 	}
@@ -864,9 +1005,9 @@ export class LocalRpcSession implements SessionConnection {
 		}
 	}
 
-	#request(command: RpcCommandBody): Promise<RpcResponse> {
+	#request(command: RpcCommandBody, requestId?: string): Promise<RpcResponse> {
 		if (!this.#connectionId || this.#closed) return Promise.reject(new Error("Session is not connected"));
-		const id = `renderer-${++this.#requestSequence}`;
+		const id = requestId ?? this.#nextRequestId();
 		const { promise, resolve, reject } = Promise.withResolvers<RpcResponse>();
 		const timer = setTimeout(() => {
 			this.#pending.delete(id);

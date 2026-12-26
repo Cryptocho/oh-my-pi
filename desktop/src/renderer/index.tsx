@@ -223,9 +223,9 @@ function App() {
 			onRouteChange={setRoute}
 			activeSessionId={activeConnection?.descriptor.id ?? null}
 			onSelectSession={id => void selectSession(id)}
-			onNewSession={() => void newSession()}
-			onOpenDirectory={() => void openDirectory()}
-			onOpenSession={descriptor => void openRecent(descriptor)}
+			onNewSession={newSession}
+			onOpenDirectory={openDirectory}
+			onOpenSession={openRecent}
 			onCloseSession={closeSession}
 			startupError={startupError}
 			onRetryStartup={() => void startDefaultSession()}

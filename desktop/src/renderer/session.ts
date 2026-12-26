@@ -28,6 +28,7 @@ import type {
 	RpcSessionState,
 	RpcSubagentSnapshot,
 } from "../../../packages/coding-agent/src/modes/rpc/rpc-types";
+import type { RpcGoalCommand, RpcGoalResult } from "../../../packages/coding-agent/src/modes/rpc/rpc-goal";
 import type { TodoPhase } from "../../../packages/coding-agent/src/tools/details/todo";
 import type {
 	DesktopAppBridge,
@@ -123,6 +124,7 @@ export type SessionSnapshot = LocalSessionSnapshot | RemoteSessionSnapshot;
 
 export type SessionEvent =
 	| { type: "snapshot"; snapshot: SessionSnapshot }
+	| { type: "command.output"; text: string }
 	| { type: "transcript.append"; entries: TranscriptMessage[] }
 	| { type: "transcript.update"; entry: TranscriptMessage }
 	| { type: "transcript.reset"; entries: TranscriptMessage[] }
@@ -384,6 +386,11 @@ export interface SessionCommandAPI {
 	resume(): Promise<void>;
 	setModel(provider: string, modelId: string): Promise<Model | void>;
 	setThinkingLevel(level: ThinkingLevel | "auto" | "inherit"): Promise<void>;
+	clearContext?(): Promise<number>;
+	setFastMode?(enabled: boolean): Promise<boolean>;
+	setSlowMode?(enabled: boolean): Promise<boolean>;
+	getLastAssistantText?(): Promise<string | null>;
+	goal?(command: RpcGoalCommand): Promise<RpcGoalResult>;
 	answerAsk(askId: string, answers: Record<string, string | string[]>): Promise<void>;
 	respondUI(response: RpcExtensionUIResponse): Promise<void>;
 	runCommand(name: string, args?: string): Promise<string>;

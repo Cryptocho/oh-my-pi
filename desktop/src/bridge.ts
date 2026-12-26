@@ -115,6 +115,7 @@ export type RpcDesktopFrame =
 	| RpcControlOpenStateFrame
 	| RpcControlRequestsUpdateFrame
 	| RpcAvailableCommandsUpdateFrame
+	| { type: "command_output"; text: string }
 	| { type: "process_error"; message: string; code?: string }
 	| { type: "process_exit"; exitCode: number | null; signal: string | null };
 

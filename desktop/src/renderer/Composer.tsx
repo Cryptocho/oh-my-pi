@@ -26,7 +26,16 @@ import {
 	fileReferencePrefix,
 	findAtMention,
 } from "./composer-input";
-import { globalFastCommandArgs } from "./global-fast-command";
+import type { CommandDeckProps, DesktopCommand } from "./commands/catalog";
+import {
+	commandArguments,
+	type CommandOption,
+	inlineSuggestions,
+	isSessionPicker,
+	slashInput,
+} from "./commands/command-search";
+import { CommandHint, CommandList, useCommandList } from "./commands/CommandList";
+import { CommandPalette } from "./commands/CommandPalette";
 import "./composer.css";
 
 const effortLabels: Record<string, string> = {
@@ -48,6 +57,10 @@ interface ComposerProps {
 	drafts: DraftStore;
 	projects: ProjectBridge;
 	editorRef: RefObject<HTMLTextAreaElement | null>;
+	commandDeck: CommandDeckProps;
+	onOpenCommands: () => void;
+	openPicker?: "model" | "effort";
+	onPickerOpened: () => void;
 	onOpenFile?: ComposerOpenFile;
 	isInspecting: boolean;
 	running: boolean;
@@ -198,6 +211,10 @@ export function Composer({
 	drafts,
 	projects,
 	editorRef,
+	commandDeck,
+	onOpenCommands,
+	openPicker,
+	onPickerOpened,
 	onOpenFile,
 	isInspecting,
 	running,
@@ -217,7 +234,7 @@ export function Composer({
 	const [attachmentBusy, setAttachmentBusy] = useState(false);
 	const [draggingFiles, setDraggingFiles] = useState(false);
 	const [popup, setPopup] = useState<Popup>();
-	const [index, setIndex] = useState(0);
+	const [review, setReview] = useState<{ command: DesktopCommand; args: string; sent: DraftSnapshot }>();
 	const [mention, setMention] = useState(() => findAtMention(drafts.get(id), drafts.get(id).length));
 	const [fileResults, setFileResults] = useState<ProjectFileSearchResult[]>([]);
 	const [fileSearchLoading, setFileSearchLoading] = useState(false);
@@ -266,42 +283,57 @@ export function Composer({
 	const fastModeActive = local ? snapshot.state.fastModeActive : snapshot.fastModeActive === true;
 	const efforts = local ? (snapshot.state.thinkingLevels ?? snapshot.thinkingLevels) : (snapshot.efforts ?? []);
 	const queue = local ? snapshot.state.queuedMessages : undefined;
-	const command = popup === "command" && local ? (draft.startsWith("/") ? draft.slice(1).toLowerCase() : "") : null;
-	const suggestions =
-		command != null && local
-			? snapshot.commands.filter(item => item.name.toLowerCase().startsWith(command)).slice(0, 60)
-			: [];
-	const choice = suggestions[index];
 	const hasAttachments = references.length > 0 || images.length > 0 || textFiles.length > 0;
-	const slashMessage = local && draft.trim().match(/^\/(\S+)(?:\s+([\s\S]+))?$/);
+	const slash = slashInput(commandDeck.commands, draft, running);
+	const command = slash?.command;
+	const unavailableReason = command?.disabled ?? slash?.blocked;
+	const suggestions =
+		slash && popup === "command" && !activeMention && !ask && !readOnly
+			? inlineSuggestions(commandDeck.commands, draft, slash)
+			: undefined;
+	const menu = useCommandList(suggestions?.options ?? [], !!suggestions?.selectFirst);
+	const { choice } = menu;
+	const selectedCommand = choice && "source" in choice ? choice : suggestions?.parent;
+	const completing = choice && choice !== command && choice !== suggestions?.current;
 	const canSend =
 		!readOnly &&
+		!ask &&
 		!busy &&
 		!attachmentBusy &&
 		(!!draft.trim() || hasAttachments) &&
-		(!needsModel || draft.trimStart().startsWith("/")) &&
-		!(slashMessage && hasAttachments);
+		(slash ? !!command && !unavailableReason && !hasAttachments : !needsModel);
 
-	useEffect(() => {
-		if (popup === "command")
-			box.current?.querySelector(".composer-list [aria-selected=true]")?.scrollIntoView({ block: "nearest" });
-	}, [popup, index]);
 	useEffect(() => {
 		box.current?.querySelector(`#composer-file-option-${fileIndex}`)?.scrollIntoView({ block: "nearest" });
 	}, [fileIndex, shownFileResults.length]);
 	useEffect(() => {
 		setPopup(undefined);
 		if (ask || readOnly) {
+			setReview(undefined);
 			setMentionRange(null);
 			setDraggingFiles(false);
 		}
 		if (!ask && !readOnly) editorRef.current?.focus();
 	}, [!!ask, readOnly]);
 	useEffect(() => {
+		if (!openPicker) return;
+		if (!ask && !readOnly) {
+			setMentionRange(null);
+			setPopup(openPicker);
+		}
+		onPickerOpened();
+	}, [openPicker, onPickerOpened, ask, readOnly]);
+	useEffect(() => {
+		if (popup !== "effort") return;
+		const list = box.current?.querySelector(".effort-popup");
+		(list?.querySelector<HTMLButtonElement>('[aria-pressed="true"]') ?? list?.querySelector("button"))?.focus();
+	}, [popup]);
+	useEffect(() => {
 		const state = drafts.getSnapshot(id);
 		lastDraftText.current = state.text;
 		setDraftStateId(id);
 		setDraftState(state);
+		setReview(undefined);
 		setMention(findAtMention(state.text, state.text.length));
 		history.current = null;
 		setBusy(false);
@@ -314,8 +346,10 @@ export function Composer({
 				const changedText = lastDraftText.current !== state.text;
 				lastDraftText.current = state.text;
 				setDraftState(state);
+				setReview(undefined);
 				if (changedText) {
 					history.current = null;
+					setPopup(current => (current === "command" ? undefined : current));
 					setMentionRange(findAtMention(state.text, editorRef.current?.selectionStart ?? state.text.length));
 				}
 			}),
@@ -391,12 +425,18 @@ export function Composer({
 		setDraftState(drafts.getSnapshot(id));
 		setMentionRange(findAtMention(text, caret));
 		history.current = null;
-		setIndex(0);
-		setPopup(local && /^\/[^\s]*$/.test(text) ? "command" : undefined);
+		menu.reset();
+		setPopup(
+			text.startsWith("/") && !text.includes("\n") && slashInput(commandDeck.commands, text, running)
+				? "command"
+				: undefined,
+		);
 	}
-	function insertCommand(name: string) {
+	function insertCommand(item: CommandOption) {
+		if ("source" in item && item.disabled) return;
 		editorRef.current?.focus();
-		update(`/${name} ${draft.startsWith("/") ? "" : draft}`);
+		const prefix = "source" in item ? "/" : `/${slash?.name} `;
+		update(`${prefix}${item.name} `);
 	}
 	async function action(run: () => Promise<unknown>) {
 		setPopup(undefined);
@@ -569,40 +609,42 @@ export function Composer({
 	async function send(followUp = false) {
 		if (!canSend || composing.current) return;
 		const sent = drafts.getSnapshot(id);
-		const sourceText = sent.text.trim();
-		const slash = local && sourceText.match(/^\/(\S+)(?:\s+([\s\S]+))?$/);
-		const remoteGlobalFastArgs = !local ? globalFastCommandArgs(sourceText) : null;
-		const imagesToSend = draftImagesToContent(sent.images);
-		if (
-			(slash || remoteGlobalFastArgs !== null) &&
-			(sent.references.length > 0 || sent.textFiles.length > 0 || imagesToSend.length > 0)
-		) {
-			report("斜杠命令不能与附件一起发送，请先移除附件。");
-			return;
+		if (sent.text !== draft) return;
+		if (slash) {
+			if (!command || sent.references.length || sent.textFiles.length || sent.images.length) return;
+			setPopup(undefined);
+			if (
+				command.confirm ||
+				isSessionPicker(command) ||
+				sent.text.includes("\n") ||
+				commandArguments(command, slash.args).missing
+			) {
+				setReview({ command, args: slash.args, sent });
+				return;
+			}
 		}
 		const version = ++sendVersion.current;
 		setBusy(true);
 		try {
-			const mode = running ? (followUp ? "followUp" : "steer") : "prompt";
-			const message = await formatDraftMessage(
-				sent,
-				projectId
-					? {
-							projectId,
-							mode,
-							readFile: (targetProjectId, path, line) => projects.readFile(targetProjectId, path, line),
-						}
-					: undefined,
-			);
-			if (remoteGlobalFastArgs !== null) {
-				const result = await commands.runCommand("globalfast", remoteGlobalFastArgs);
-				if (result) report(result);
-			} else if (slash && slash[1]) {
-				const result = await commands.runCommand(slash[1], slash[2]);
-				if (slash[1].toLowerCase() === "globalfast" && result) report(result);
-			} else if (running && followUp) await commands.followUp(message, imagesToSend);
-			else if (running) await commands.steer(message, imagesToSend);
-			else await commands.prompt(message, undefined, imagesToSend);
+			if (command && slash) {
+				await commandDeck.onRun(command.name, slash.args);
+			} else {
+				const mode = running ? (followUp ? "followUp" : "steer") : "prompt";
+				const imagesToSend = draftImagesToContent(sent.images);
+				const message = await formatDraftMessage(
+					sent,
+					projectId
+						? {
+								projectId,
+								mode,
+								readFile: (targetProjectId, path, line) => projects.readFile(targetProjectId, path, line),
+							}
+						: undefined,
+				);
+				if (running && followUp) await commands.followUp(message, imagesToSend);
+				else if (running) await commands.steer(message, imagesToSend);
+				else await commands.prompt(message, undefined, imagesToSend);
+			}
 			drafts.clearSent(id, sent);
 		} catch (error) {
 			report(error instanceof Error ? error.message : String(error));
@@ -625,18 +667,18 @@ export function Composer({
 		) {
 			event.preventDefault();
 			void chooseFile(shownFileResults[fileIndex]!);
-		} else if (choice && (up || down)) {
-			event.preventDefault();
-			setIndex((index + (up ? -1 : 1) + suggestions.length) % suggestions.length);
+		} else if (menu.navigate(event)) {
+			return;
 		} else if (
-			choice &&
-			(event.key === "Tab" || (event.key === "Enter" && !event.shiftKey && draft !== `/${choice.name}`))
+			!event.shiftKey &&
+			!event.altKey &&
+			((event.key === "Tab" && menu.list.options.length) || (event.key === "Enter" && completing))
 		) {
 			event.preventDefault();
-			insertCommand(choice.name);
+			insertCommand(choice ?? menu.list.options[0]!);
 		} else if (event.key === "Enter" && !event.shiftKey) {
 			event.preventDefault();
-			void send(event.altKey);
+			if (!event.repeat) void send(event.altKey);
 		} else if (event.key === "Escape" && !popup && !activeMention && !isInspecting && running) {
 			event.preventDefault();
 			void action(() => commands.abort());
@@ -662,8 +704,12 @@ export function Composer({
 	}
 	const sendLabel = attachmentBusy
 		? "正在读取附件…"
-		: slashMessage && hasAttachments
-			? "请先移除附件，再运行斜杠命令"
+		: slash
+			? !command
+				? "请选择命令或引用为文字"
+				: hasAttachments
+					? "请先移除附件，再运行斜杠命令"
+					: unavailableReason || `运行 /${command.name} · Enter`
 			: needsModel && !canSend
 				? "请选择可用模型后发送"
 				: running
@@ -678,11 +724,12 @@ export function Composer({
 			onDragLeave={handleDragLeave}
 			onDrop={handleDrop}
 			onKeyDown={event => {
-				if (event.key === "Escape" && activeMention && !event.nativeEvent.isComposing) {
+				if (event.nativeEvent.isComposing || event.keyCode === 229 || composing.current) return;
+				if (event.key === "Escape" && activeMention) {
 					event.stopPropagation();
 					setMentionRange(null);
 					editorRef.current?.focus();
-				} else if (event.key === "Escape" && popup && !event.nativeEvent.isComposing) {
+				} else if (event.key === "Escape" && popup) {
 					event.stopPropagation();
 					setPopup(undefined);
 					editorRef.current?.focus();
@@ -739,14 +786,16 @@ export function Composer({
 							value={draft}
 							rows={1}
 							aria-label="输入消息"
-							aria-autocomplete={projectId ? "list" : "none"}
-							aria-controls={activeMention && projectId ? "composer-file-suggestions" : undefined}
-							aria-expanded={!!activeMention && !!projectId}
-							aria-activedescendant={
-								activeMention && projectId && shownFileResults[fileIndex]
-									? `composer-file-option-${fileIndex}`
-									: undefined
-							}
+							aria-autocomplete="list"
+							{...(activeMention && projectId
+								? {
+										"aria-controls": "composer-file-suggestions",
+										"aria-expanded": true,
+										"aria-activedescendant": shownFileResults[fileIndex]
+											? `composer-file-option-${fileIndex}`
+											: undefined,
+									}
+								: menu.inputProps)}
 							spellCheck={false}
 							placeholder={
 								!descriptor.connected
@@ -759,7 +808,7 @@ export function Composer({
 												? "继续引导，或用 Alt + Enter 排队…"
 												: local
 													? "输入消息，或键入 / 选择命令…"
-													: "发送到远程会话…"
+													: "发送到远程会话，或键入 / 选择命令…"
 							}
 							readOnly={readOnly}
 							onChange={event => update(event.target.value, event.target.selectionStart)}
@@ -780,6 +829,27 @@ export function Composer({
 							}}
 							onBlur={() => setMentionRange(null)}
 						/>
+						{!readOnly && slash && !command && !suggestions && (
+							<div className="composer-slash-mode" role="status">
+								<Icon name="command" size={15} />
+								没有匹配的命令
+								<button
+									type="button"
+									title="将草稿转换成可编辑的引用，不会立即发送"
+									onClick={() => {
+										update(draft.replace(/^/gmu, "> "));
+										editorRef.current?.focus();
+									}}
+								>
+									引用为文字
+								</button>
+							</div>
+						)}
+						{!readOnly && unavailableReason && !suggestions && (
+							<div className="composer-slash-mode" role="status">
+								{unavailableReason}
+							</div>
+						)}
 						<div className="composer-toolbar">
 							<button
 								type="button"
@@ -793,22 +863,19 @@ export function Composer({
 							>
 								<Icon name={attachmentBusy ? "loader" : "plus"} />
 							</button>
-							{local && (
-								<button
-									className="ui-icon-btn"
-									type="button"
-									disabled={readOnly || !snapshot.commands.length}
-									title="斜杠命令"
-									aria-label="斜杠命令"
-									onClick={() => {
-										editorRef.current?.focus();
-										if (!draft) update("/");
-										else setPopup(popup === "command" ? undefined : "command");
-									}}
-								>
-									<Icon name="command" />
-								</button>
-							)}
+							<button
+								className="ui-icon-btn"
+								type="button"
+								title="命令面板 · Ctrl+K"
+								aria-label="斜杠命令"
+								aria-haspopup="dialog"
+								onClick={() => {
+									setPopup(undefined);
+									onOpenCommands();
+								}}
+							>
+								<Icon name="command" />
+							</button>
 							<button
 								type="button"
 								className="composer-pick"
@@ -841,7 +908,7 @@ export function Composer({
 								<Icon name="fast" title="快速模式" className="composer-fast" />
 							)}
 							<span className="composer-spacer" />
-							{running && !readOnly && (
+							{running && !readOnly && !slash && (
 								<button
 									type="button"
 									className="ui-icon-btn"
@@ -868,12 +935,12 @@ export function Composer({
 								<button
 									type="button"
 									className="composer-send"
-									aria-label="发送"
+									aria-label={command ? "运行命令" : "发送"}
 									title={sendLabel}
 									disabled={!canSend}
 									onClick={() => void send()}
 								>
-									<Icon name={busy ? "loader" : "arrow-up"} size={18} />
+									<Icon name={busy ? "loader" : command ? "command" : "arrow-up"} size={18} />
 								</button>
 							)}
 						</div>
@@ -896,7 +963,7 @@ export function Composer({
 								onToggle={() => setPopup(popup === "metrics" ? undefined : "metrics")}
 							/>
 						</div>
-						{slashMessage && hasAttachments && (
+						{command && hasAttachments && (
 							<div className="composer-attach-warning" role="status">
 								附件不会随斜杠命令发送。
 								<button
@@ -930,7 +997,17 @@ export function Composer({
 				/>
 			)}
 			{popup === "effort" && (
-				<div className="composer-popup composer-list effort-popup">
+				<div
+					className="composer-popup composer-list effort-popup"
+					onKeyDown={event => {
+						if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+						event.preventDefault();
+						const buttons = Array.from(event.currentTarget.querySelectorAll("button"));
+						const position = buttons.findIndex(button => button === event.target);
+						const next = position + (event.key === "ArrowUp" ? -1 : 1);
+						buttons[(next + buttons.length) % buttons.length]?.focus();
+					}}
+				>
 					{efforts.map(level => (
 						<button
 							type="button"
@@ -949,22 +1026,43 @@ export function Composer({
 					))}
 				</div>
 			)}
-			{suggestions.length > 0 && (
-				<div className="composer-popup composer-list" role="listbox" aria-label="命令">
-					{suggestions.map((item, i) => (
-						<button
-							type="button"
-							role="option"
-							key={item.name}
-							aria-selected={index === i}
-							onMouseDown={event => event.preventDefault()}
-							onClick={() => insertCommand(item.name)}
-						>
-							<b>/{item.name}</b>
-							<span>{item.description}</span>
-						</button>
-					))}
+			{suggestions && selectedCommand && (
+				<div className="composer-popup command-inline">
+					<CommandList {...menu.list} onChoose={insertCommand} />
+					<footer className="command-footer">
+						<CommandHint
+							command={selectedCommand}
+							hint={suggestions.parent ? suggestions.hint : selectedCommand.input?.hint}
+						/>
+						{!selectedCommand.disabled && (
+							<span className="command-keys">
+								{menu.list.options.length > 0 && (
+									<>
+										<kbd>Tab</kbd> 补全
+									</>
+								)}
+								<kbd>Enter</kbd>{" "}
+								{completing
+									? "选择"
+									: selectedCommand.confirm || isSessionPicker(selectedCommand) || suggestions.missing
+										? "打开"
+										: "执行"}
+							</span>
+						)}
+					</footer>
 				</div>
+			)}
+			{review && !ask && !readOnly && (
+				<CommandPalette
+					commands={commandDeck.commands}
+					running={running}
+					initial={review}
+					onClose={() => setReview(undefined)}
+					onRun={async (name, args, confirmed) => {
+						await commandDeck.onRun(name, args, confirmed);
+						drafts.clearSent(id, review.sent);
+					}}
+				/>
 			)}
 		</div>
 	);

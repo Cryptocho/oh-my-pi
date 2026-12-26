@@ -8,6 +8,10 @@ import { Icon, type IconName } from "./Icon";
 import { FilesPanel, InstancesPanel, SettingsPanel, StatisticsPanel, UsagePanel } from "./panels";
 import { FilePreview, type PreviewTarget, previewTarget, type ReferenceFile } from "./panels/FilePreview";
 import { Questions } from "./Questions";
+import { CommandPalette } from "./commands/CommandPalette";
+import { CommandResult } from "./commands/CommandResult";
+import { buildCommandCatalog, type CommandDeckProps, type DesktopCommandAvailability } from "./commands/catalog";
+import { runDesktopCommand } from "./commands/execute";
 import type {
 	AppRoute,
 	RendererAPI,
@@ -26,9 +30,9 @@ export interface ShellProps {
 	onRouteChange: (route: AppRoute) => void;
 	activeSessionId: SessionId | null;
 	onSelectSession: (id: SessionId) => void;
-	onNewSession: (cwd?: string) => void;
-	onOpenDirectory: () => void;
-	onOpenSession: (descriptor: SessionDescriptor) => void;
+	onNewSession: (cwd?: string) => void | Promise<void>;
+	onOpenDirectory: () => void | Promise<void>;
+	onOpenSession: (descriptor: SessionDescriptor) => void | Promise<void>;
 	onCloseSession: (id: SessionId) => void;
 	startupError?: string;
 	onRetryStartup?: () => void;
@@ -330,6 +334,9 @@ export function Shell(props: ShellProps) {
 	const [openDrawer, setOpenDrawer] = useState(false);
 	const [activity, setActivity] = useState<boolean>();
 	const [notice, setNotice] = useState("");
+	const [commandOutput, setCommandOutput] = useState("");
+	const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+	const [pickerRequest, setPickerRequest] = useState<{ sessionId: SessionId; picker: "model" | "effort" }>();
 	const [, refresh] = useState(0);
 	const chat = route.kind === "chat";
 	const connection = activeSessionId ? api.sessions.get(activeSessionId) : undefined;
@@ -338,6 +345,7 @@ export function Shell(props: ShellProps) {
 	const file = chat && inspection && inspection.owner === connection && projectId ? inspection.target : undefined;
 	const narrow = compact || (!!file && foldNavigation);
 	const snapshot = useSession(connection, value => value);
+	const pendingAskCount = snapshot?.asks.length ?? connection?.getPendingAsks?.().length ?? 0;
 	const view = useMemo(() => (snapshot ? activityFor(snapshot) : null), [snapshot]);
 	const hasActivity = chat && !!view && !!(view.total || view.agents.length);
 	const showActivity = hasActivity && (activity ?? (wide && (!file || !!inspection?.keepActivity)));
@@ -361,6 +369,84 @@ export function Shell(props: ShellProps) {
 		: routes.find(item => item.kind === route.kind)?.title;
 	const nav = () => {
 		if (narrow) setOpenDrawer(false);
+	};
+	const openCommands = () => {
+		if (pendingAskCount) {
+			setNotice("请先完成当前审批或问题，再运行命令。");
+			return;
+		}
+		nav();
+		setCommandPaletteOpen(true);
+	};
+	const recentSessions = api.sessions.recent().filter(item => item.kind === "local");
+	const commandAvailability: DesktopCommandAvailability = {
+		...(snapshot ? { sessionKind: snapshot.kind } : {}),
+		connected: descriptor?.connected ?? false,
+		readOnly: snapshot?.kind === "remote" && snapshot.rights.mode === "read",
+		running: running(snapshot),
+		fastModeEnabled: snapshot?.kind === "local" ? snapshot.state.fastModeEnabled : undefined,
+		fastModeSupported: snapshot?.kind === "local" ? snapshot.state.fastModeSupported : undefined,
+		slowModeSupported: snapshot?.kind === "local" ? snapshot.state.slowModeSupported : undefined,
+		modelsAvailable:
+			snapshot?.kind === "local"
+				? snapshot.models.length > 0
+				: snapshot?.kind === "remote"
+					? (snapshot.models?.length ?? 0) > 0
+					: false,
+		effortsAvailable:
+			snapshot?.kind === "local"
+				? (snapshot.state.thinkingLevels ?? snapshot.thinkingLevels).length > 0
+				: snapshot?.kind === "remote"
+					? (snapshot.efforts?.length ?? 0) > 0
+					: false,
+		hasProject: !!projectId,
+		hasAssistantMessage:
+			!!activeSessionId &&
+			api.transcript.getMessageIds(activeSessionId).some(messageId => {
+				const message = api.transcript.getMessage(activeSessionId, messageId)?.message;
+				return message !== undefined && "role" in message && message.role === "assistant";
+			}),
+		recentSessions: recentSessions.map(item => ({
+			id: item.id,
+			title: item.title,
+			project: item.project?.label,
+		})),
+	};
+	const commandCatalog = buildCommandCatalog(snapshot?.kind === "local" ? snapshot.commands : [], commandAvailability);
+	const commandDeck: CommandDeckProps = {
+		commands: commandCatalog,
+		running: running(snapshot),
+		onRun: async (name, args, confirmed) => {
+			setCommandOutput("");
+			await runDesktopCommand(name, args, {
+				catalog: commandCatalog,
+				commands: connection?.commands,
+				snapshot,
+				recentSessions,
+				onRouteChange: routeChange => {
+					nav();
+					props.onRouteChange(routeChange);
+				},
+				confirmed,
+				onNewSession: props.onNewSession,
+				onOpenDirectory: props.onOpenDirectory,
+				onOpenSession: props.onOpenSession,
+				onOpenPicker: picker => {
+					if (!activeSessionId) throw new Error("当前没有可操作的活动会话。");
+					setPickerRequest({ sessionId: activeSessionId, picker });
+					props.onRouteChange({ kind: "chat" });
+				},
+				report: setCommandOutput,
+				writeClipboard: async text => {
+					try {
+						await navigator.clipboard.writeText(text);
+					} catch {
+						throw new Error("无法访问系统剪贴板。");
+					}
+				},
+			});
+		},
+		onClose: () => setCommandPaletteOpen(false),
 	};
 
 	const focusDraft = useCallback(
@@ -433,7 +519,18 @@ export function Shell(props: ShellProps) {
 	useEffect(() => api.sessions.subscribe(() => refresh(value => value + 1)), [api]);
 	useEffect(() => setInspection(undefined), [connection, chat]);
 	useEffect(() => setOpenDrawer(false), [narrow]);
+	useEffect(() => {
+		if (chat) setOpenDrawer(false);
+	}, [chat]);
 	useEffect(() => setActivity(undefined), [wide, activeSessionId]);
+	useEffect(() => {
+		setCommandPaletteOpen(false);
+		setPickerRequest(undefined);
+		setCommandOutput("");
+	}, [activeSessionId]);
+	useEffect(() => {
+		if (pendingAskCount) setCommandPaletteOpen(false);
+	}, [pendingAskCount]);
 	useEffect(() => {
 		if (!drawer) return;
 		document.querySelector<HTMLButtonElement>(`${drawer} > header button`)?.focus();
@@ -445,7 +542,10 @@ export function Shell(props: ShellProps) {
 		setNotice("");
 		return connection?.subscribe(event => {
 			if (event.type === "connection" && event.error) setNotice(event.error);
-			if (event.type === "prompt.result" && event.result.error) {
+			if (event.type === "command.output") {
+				setCommandOutput(current => (current ? `${current}\n${event.text}` : event.text));
+			}
+			if (event.type === "prompt.result" && event.result.error && !commandPaletteOpen) {
 				const { httpStatus, message } = event.result.error;
 				setNotice(
 					httpStatus === 401 && connection.descriptor.kind === "local"
@@ -455,11 +555,11 @@ export function Shell(props: ShellProps) {
 			}
 			if (event.type === "extension.request" && event.request.method === "notify") setNotice(event.request.message);
 		});
-	}, [connection]);
+	}, [connection, commandPaletteOpen]);
 	useEffect(() => {
 		function shortcut(event: globalThis.KeyboardEvent) {
 			if (
-				(event.key !== "Escape" && !event.ctrlKey) ||
+				(event.key !== "Escape" && !event.ctrlKey && !event.metaKey) ||
 				event.isComposing ||
 				event.keyCode === 229 ||
 				event.defaultPrevented ||
@@ -471,6 +571,11 @@ export function Shell(props: ShellProps) {
 				else if (narrow && showSidebar) setOpenDrawer(false);
 				else if (file) closeFile();
 				else if (route.kind === "files") onRouteChange({ kind: "chat" });
+				return;
+			}
+			if (event.key.toLowerCase() === "k" && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
+				event.preventDefault();
+				openCommands();
 				return;
 			}
 			if (!event.ctrlKey || event.altKey || event.shiftKey) return;
@@ -505,6 +610,7 @@ export function Shell(props: ShellProps) {
 		closeFile,
 		route,
 		onRouteChange,
+		openCommands,
 	]);
 
 	function panel() {
@@ -601,6 +707,16 @@ export function Shell(props: ShellProps) {
 						</span>
 					)}
 					<div className="desk-spacer" />
+					<button
+						type="button"
+						className="ui-icon-btn"
+						title="命令面板 · Ctrl/Cmd+K"
+						aria-label="打开命令面板"
+						aria-expanded={commandPaletteOpen}
+						onClick={openCommands}
+					>
+						<Icon name="command" size={16} />
+					</button>
 					{chat && snapshot && connection && (
 						<Access
 							key={activeSessionId}
@@ -642,6 +758,7 @@ export function Shell(props: ShellProps) {
 						</button>
 					</div>
 				)}
+				<CommandResult text={commandOutput} onClose={() => setCommandOutput("")} />
 				{chat && snapshot && connection && (
 					<Requests
 						snapshot={snapshot}
@@ -710,6 +827,12 @@ export function Shell(props: ShellProps) {
 						isInspecting={!!file}
 						onOpenFile={openFile}
 						report={setNotice}
+						commandDeck={commandDeck}
+						onOpenCommands={openCommands}
+						openPicker={pickerRequest?.sessionId === activeSessionId ? pickerRequest.picker : undefined}
+						onPickerOpened={() =>
+							setPickerRequest(current => (current?.sessionId === activeSessionId ? undefined : current))
+						}
 						activity={
 							hasActivity && !showActivity && view ? (
 								<ActivitySummary view={view} onToggle={() => setActivity(true)} />
@@ -718,6 +841,7 @@ export function Shell(props: ShellProps) {
 					/>
 				)}
 			</main>
+			{commandPaletteOpen && !pendingAskCount && <CommandPalette key={activeSessionId ?? "none"} {...commandDeck} />}
 			{showActivity && !wide && (
 				<button type="button" aria-label="收起活动" className="desk-scrim" onClick={() => setActivity(false)} />
 			)}

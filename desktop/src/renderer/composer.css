@@ -404,7 +404,8 @@
 	display: none;
 }
 
-.composer-attach-warning {
+.composer-attach-warning,
+.composer-slash-mode {
 	display: flex;
 	align-items: center;
 	gap: 8px;
@@ -413,14 +414,21 @@
 	font-size: 12px;
 }
 
-.composer-attach-warning button {
+.composer-slash-mode {
+	padding-top: 0;
+	font-size: 13px;
+}
+
+.composer-attach-warning button,
+.composer-slash-mode button {
 	padding: 3px 7px;
 	border-radius: 5px;
 	color: #d9e3f8;
 	background: #333b50;
 }
 
-.composer-attach-warning button:hover {
+.composer-attach-warning button:hover,
+.composer-slash-mode button:hover {
 	background: #424d66;
 }
 

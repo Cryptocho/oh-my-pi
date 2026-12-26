@@ -69,7 +69,12 @@ function assistantMessage(timestamp: number, content: AssistantMessage["content"
 	};
 }
 
-function createBridge(waitForStartupAsk = false, busyFirstPage = false) {
+function createBridge(
+	waitForStartupAsk = false,
+	busyFirstPage = false,
+	slashError = false,
+	slashAckOnly = false,
+) {
 	const handlers = new Set<(frame: RpcDesktopFrame) => void>();
 	const sent: Array<RpcCommand | RpcHostFrame> = [];
 	const negotiationBarrier = Promise.withResolvers<void>();
@@ -77,6 +82,7 @@ function createBridge(waitForStartupAsk = false, busyFirstPage = false) {
 	const askDelivered = Promise.withResolvers<void>();
 	const sessionId = "session-local-1";
 	let pageBusySent = false;
+	let agentPromptId: string | undefined;
 	const historyMessage: AgentMessage = {
 		role: "user",
 		content: "Existing local history",
@@ -205,7 +211,13 @@ function createBridge(waitForStartupAsk = false, busyFirstPage = false) {
 						respond(command, state(sessionId));
 						return;
 					case "get_available_commands":
-						respond(command, { commands: [] });
+						respond(command, {
+							commands: [
+								{ name: "fast", source: "builtin" },
+								{ name: "model", aliases: ["models"], source: "builtin" },
+								{ name: "skill", source: "skill" },
+							],
+						});
 						return;
 					case "get_available_models":
 						respond(command, { models: [] as Model[] });
@@ -230,6 +242,34 @@ function createBridge(waitForStartupAsk = false, busyFirstPage = false) {
 						return;
 					case "set_global_fast_mode":
 						respond(command, { enabled: command.enabled, revision: 2 });
+						return;
+					case "set_fast_mode":
+						respond(command, { enabled: command.enabled, active: command.enabled });
+						return;
+					case "set_slow_mode":
+						respond(command, { enabled: command.enabled });
+						return;
+					case "clear_context":
+						respond(command, { droppedCount: 3 });
+						return;
+					case "prompt":
+						if (command.message === "/skill run") {
+							agentPromptId = command.id;
+							respond(command, { agentInvoked: true });
+							return;
+						}
+						emit({ type: "command_output", text: "fast 模式已开启" });
+						if (!slashAckOnly) {
+							emit({
+								type: "prompt_result",
+								id: command.id,
+								agentInvoked: false,
+								status: slashError ? "error" : "completed",
+								...(slashError ? { error: { message: "命令参数错误", retryable: false } } : {}),
+								sessionSettled: true,
+							});
+						}
+						respond(command, slashAckOnly ? { agentInvoked: false } : undefined);
 						return;
 					case "get_messages_page":
 						if (busyFirstPage && !pageBusySent) {
@@ -261,7 +301,14 @@ function createBridge(waitForStartupAsk = false, busyFirstPage = false) {
 	const project: ProjectRef = { id: "project-opaque-1", label: "项目一" };
 	const transcript = new TranscriptStore();
 	const connection = new LocalRpcSession(bridge, project, { sessionId }, transcript);
-	return { connection, emit, sent, askDelivered, sessionId };
+	const finishAgentPrompt = () => {
+		if (!agentPromptId) return;
+		const id = agentPromptId;
+		agentPromptId = undefined;
+		emit({ type: "command_output", text: "skill 执行完成" });
+		emit({ type: "prompt_result", id, agentInvoked: true, status: "completed", sessionSettled: true });
+	};
+	return { connection, emit, sent, askDelivered, sessionId, finishAgentPrompt };
 }
 
 describe("LocalRpcSession RPC wire projection", () => {
@@ -306,10 +353,16 @@ describe("LocalRpcSession RPC wire projection", () => {
 	it("routes /globalfast through the global RPC and preserves /fast prompt routing", async () => {
 		const fake = createBridge();
 		await fake.connection.loadInitial();
+		const output: string[] = [];
+		const promptResults: string[] = [];
+		fake.connection.subscribe(event => {
+			if (event.type === "command.output") output.push(event.text);
+			if (event.type === "prompt.result") promptResults.push(event.result.status);
+		});
 
 		await expect(fake.connection.commands.runCommand("globalfast")).resolves.toBe("全局快速模式已启用。");
 		await expect(fake.connection.commands.runCommand("globalfast", "off")).resolves.toBe("全局快速模式已关闭。");
-		await fake.connection.commands.runCommand("fast", "on");
+		await expect(fake.connection.commands.runCommand("fast", "on")).resolves.toBe("fast 模式已开启");
 
 		expect(fake.sent.filter(command => command.type === "get_global_fast_mode")).toHaveLength(1);
 		expect(fake.sent.filter(command => command.type === "set_global_fast_mode")).toEqual([
@@ -317,6 +370,54 @@ describe("LocalRpcSession RPC wire projection", () => {
 			expect.objectContaining({ enabled: false }),
 		]);
 		expect(fake.sent).toContainEqual(expect.objectContaining({ type: "prompt", message: "/fast on" }));
+		expect(output).toEqual(["fast 模式已开启"]);
+		expect(promptResults).toEqual([]);
+	});
+
+	it("completes a local slash command from the ACK without waiting for prompt_result", async () => {
+		const fake = createBridge(false, false, false, true);
+		await fake.connection.loadInitial();
+
+		await expect(fake.connection.commands.runCommand("fast", "on")).resolves.toBe("fast 模式已开启");
+	});
+
+	it("waits for prompt_result when the RPC ACK says a slash command invoked the agent", async () => {
+		const fake = createBridge();
+		await fake.connection.loadInitial();
+		let settled = false;
+		const running = fake.connection.commands.runCommand("skill", "run").then(output => {
+			settled = true;
+			return output;
+		});
+		await Promise.resolve();
+		expect(settled).toBe(false);
+
+		fake.finishAgentPrompt();
+		await expect(running).resolves.toBe("skill 执行完成");
+	});
+
+	it("rejects commands absent from the current callable catalog and surfaces command errors", async () => {
+		const fake = createBridge(false, false, true);
+		await fake.connection.loadInitial();
+		const sentBefore = fake.sent.length;
+
+		await expect(fake.connection.commands.runCommand("quit")).rejects.toThrow("没有可运行的斜杠命令");
+		expect(fake.sent).toHaveLength(sentBefore);
+		await expect(fake.connection.commands.runCommand("fast", "invalid")).rejects.toThrow("命令参数错误");
+	});
+
+	it("uses structured RPC actions for clear, fast, and slow state changes", async () => {
+		const fake = createBridge();
+		await fake.connection.loadInitial();
+
+		await expect(fake.connection.commands.clearContext?.()).resolves.toBe(3);
+		await expect(fake.connection.commands.setFastMode?.(true)).resolves.toBe(true);
+		await expect(fake.connection.commands.setSlowMode?.(true)).resolves.toBe(true);
+
+		expect(fake.sent).toContainEqual(expect.objectContaining({ type: "clear_context" }));
+		expect(fake.sent).toContainEqual(expect.objectContaining({ type: "set_fast_mode", enabled: true }));
+		expect(fake.sent).toContainEqual(expect.objectContaining({ type: "set_slow_mode", enabled: true }));
+		expect(fake.sent.every(command => command.type !== "prompt")).toBe(true);
 	});
 
 	it("rejects unsupported /globalfast arguments without sending a prompt", async () => {
