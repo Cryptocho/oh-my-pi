@@ -25,6 +25,7 @@ import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controll
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import { projectRpcUiAgents } from "@oh-my-pi/pi-coding-agent/remote/rpc-ui-projection";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AsyncResultEntry } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
@@ -230,6 +231,8 @@ describe("ExtensionContext.startAgent", () => {
 		expect(id).toBe("Reviewer");
 		const ref = AgentRegistry.global().get(id)!;
 		expect(ref).toMatchObject({ kind: "sub", parentId: "Main", session: null, status: "running" });
+		expect(ref.history?.rootSessionId).toBe(session!.sessionManager.getSessionId());
+		expect(projectRpcUiAgents(session!).map(agent => agent.id)).toContain(id);
 		expect(fs.existsSync(ref.sessionFile!)).toBe(true);
 		expect(path.dirname(ref.sessionFile!)).toBe(session!.sessionManager.getSessionFile()!.slice(0, -6));
 		expect(session!.asyncJobManager!.getJob(jobId)).toMatchObject({ type: "task", agentId: id, ownerId: "Main" });

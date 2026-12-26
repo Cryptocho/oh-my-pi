@@ -116,6 +116,7 @@ import {
 import type { SubmittedUserInput } from "./modes/types";
 import { createWarpEventBridgeExtension } from "./modes/warp-events";
 import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "./registry/agent-lifecycle";
+import { projectRpcUiAgents, subscribeRpcUiAgentChanges } from "./remote/rpc-ui-projection";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, createAgentSession } from "./sdk";
 import type { AgentSession } from "./session/agent-session";
 import type { ManagedInstanceState } from "./remote/attach-manager";
@@ -2677,6 +2678,7 @@ export async function runRootCommand(
 				subscribe(listener: () => void): () => void;
 			};
 			let setRemoteAskBridge: ((bridge: RemoteAskBridge) => void) | undefined;
+			let notifyRemoteTodoChanged: (() => void) | undefined;
 			if (mode === "rpc-ui") {
 				const [{ RemoteDesktopRuntime }, { createRemoteDesktopHost }, { projectRemoteTodos }] = await Promise.all([
 					import("./remote/runtime"),
@@ -2687,13 +2689,16 @@ export async function runRootCommand(
 				const controlRequestListeners = new Set<
 					(sessionId: string, requests: readonly import("./remote/protocol").RemoteControlRequest[]) => void
 				>();
-				const remoteAskListeners = new Set<() => void>();
+				const remoteSessionListeners = new Set<() => void>();
+				notifyRemoteTodoChanged = () => {
+					for (const listener of remoteSessionListeners) listener();
+				};
 				let remoteAskBridge: RemoteAskBridge | undefined;
 				let unsubscribeRemoteAskBridge: (() => void) | undefined;
 				const host = createRemoteDesktopHost(session, {
 					getAsk: () => remoteAskBridge?.getAsk(),
 					answerAsk: (askId, answers) => remoteAskBridge?.answerAsk(askId, answers) ?? false,
-					getAgents: () => [],
+					getAgents: () => projectRpcUiAgents(session),
 					getTodos: () => projectRemoteTodos(session.getTodoPhases()),
 					onControlStateChanged: requests => {
 						const sessionId = session.sessionManager.getSessionId();
@@ -2703,17 +2708,21 @@ export async function runRootCommand(
 						for (const listener of controlOpenListeners) listener(sessionId, open);
 					},
 					subscribe: listener => {
-						remoteAskListeners.add(listener);
-						return () => remoteAskListeners.delete(listener);
+						remoteSessionListeners.add(listener);
+						const unsubscribeAgents = subscribeRpcUiAgentChanges(session, subagentEventBus, listener);
+						return () => {
+							unsubscribeAgents();
+							remoteSessionListeners.delete(listener);
+						};
 					},
 				});
 				setRemoteAskBridge = bridge => {
 					unsubscribeRemoteAskBridge?.();
 					remoteAskBridge = bridge;
 					unsubscribeRemoteAskBridge = bridge.subscribe(() => {
-						for (const listener of remoteAskListeners) listener();
+						for (const listener of remoteSessionListeners) listener();
 					});
-					for (const listener of remoteAskListeners) listener();
+					for (const listener of remoteSessionListeners) listener();
 				};
 				const runtime = new RemoteDesktopRuntime({
 					agentDir: settingsInstance.getAgentDir(),
@@ -2777,6 +2786,7 @@ export async function runRootCommand(
 				controlOpen,
 				controlRequests,
 				setRemoteAskBridge,
+				onTodoChanged: notifyRemoteTodoChanged,
 				input: rpcInput,
 			});
 		} else if (isInteractive) {

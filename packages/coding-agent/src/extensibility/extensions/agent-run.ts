@@ -18,7 +18,7 @@ import type { AsyncJobManagerApi, AsyncJobRun } from "../../async/job-manager";
 import type { IrcBusApi, IrcReceiver } from "../../irc/bus";
 import { OPERATOR_SENDER_ID } from "../../irc/irc-types";
 import type { AgentLifecycleApi } from "../../registry/agent-lifecycle";
-import type { AgentRegistryApi } from "../../registry/agent-registry";
+import { MAIN_AGENT_ID, type AgentRegistryApi } from "../../registry/agent-registry";
 import { EXTENSION_AGENT_ENTRY } from "../../registry/persisted-agents";
 import { SessionManager } from "../../session/session-manager";
 import { customSessionStorage } from "../../session/session-storage";
@@ -64,7 +64,7 @@ export interface ExtensionAgentAccess {
 export interface ExtensionAgentHost extends ExtensionJobHost, ExtensionAgentAccess {
 	manager: Pick<AsyncJobManagerApi, "register" | "cancel" | "getJob" | "onJobSettled">;
 	/** The owner's session: its file places the transcript, its backend stores it, and it saves capped-result artifacts. */
-	sessionManager: Pick<SessionManager, "saveArtifact" | "getSessionFile" | "getStorage">;
+	sessionManager: Pick<SessionManager, "saveArtifact" | "getSessionId" | "getSessionFile" | "getStorage">;
 	cwd: string;
 	/** Run `close` when the owner's session shuts down; returns the unregister. */
 	onTeardown(close: () => Promise<void>): () => void;
@@ -103,6 +103,9 @@ export async function startExtensionAgent(
 	await host.outputManager.reserve(registry.list().map(ref => ref.id));
 	const id = await host.outputManager.allocate(spec.name);
 	const ownerSessionFile = host.sessionManager.getSessionFile();
+	const rootSessionId =
+		registry.get(ownerId)?.history?.rootSessionId ??
+		(ownerId === MAIN_AGENT_ID ? host.sessionManager.getSessionId() : undefined);
 	// Where a spawned subagent's transcript goes: the owner's session folder.
 	const sessionFile = ownerSessionFile ? path.join(ownerSessionFile.slice(0, -6), `${id}.jsonl`) : null;
 	const storage = host.sessionManager.getStorage();
@@ -146,7 +149,7 @@ export async function startExtensionAgent(
 			sessionStorage: sessionFile ? customSessionStorage(storage) : undefined,
 			status: "running",
 			activity: description,
-			history: { agent, resolvedModel: model },
+			history: { agent, resolvedModel: model, ...(rootSessionId !== undefined ? { rootSessionId } : {}) },
 			runsElsewhere: true,
 		},
 		null,

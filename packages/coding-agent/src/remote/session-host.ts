@@ -10,7 +10,6 @@ import { isTranscriptEntry } from "../session/session-context";
 import type { CustomMessageEntry, SessionTreeNode } from "../session/session-entries";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 import { sessionSpend } from "../session/session-spend";
-import type { AgentRef } from "../registry/agent-registry";
 import { cfgSteeringTarget } from "../modes/settings";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import type {
@@ -30,6 +29,8 @@ import type {
 	RemoteTodo,
 } from "./protocol";
 import { projectRemoteMessages } from "./session-projection";
+
+export { remoteAgentSummary } from "./rpc-ui-projection";
 
 export interface RemoteSessionUi {
 	getAsk(): RemoteAsk | undefined;
@@ -1205,14 +1206,4 @@ function toImage(image: RemoteImage): ImageContent {
 	const data = Buffer.from(image.bytes).toString("base64");
 	image.bytes.fill(0);
 	return { type: "image", mimeType: image.mime, data };
-}
-
-/** The history projection is shared with agent status so no raw child path is sent. */
-export function remoteAgentSummary(ref: AgentRef): RemoteAgent {
-	return {
-		id: ref.id,
-		title: ref.displayName,
-		status: ref.status,
-		...(ref.status === "running" && ref.activity ? { activity: ref.activity } : {}),
-	};
 }

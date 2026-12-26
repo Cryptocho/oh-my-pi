@@ -1800,6 +1800,8 @@ export interface RpcModeOptions {
 	controlRequests?: RpcDesktopControlRequests;
 	/** Exposes the active RPC Ask/Form request to the co-resident RemoteSessionHost. */
 	setRemoteAskBridge?: (bridge: RpcRemoteAskBridge) => void;
+	/** Notifies the co-resident RemoteSessionHost after a direct `set_todos` RPC command. */
+	onTodoChanged?: () => void;
 }
 
 /**
@@ -1818,6 +1820,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		controlOpen,
 		controlRequests,
 		setRemoteAskBridge,
+		onTodoChanged,
 	} = options;
 	// Signal to RPC clients that the server is ready to accept commands
 	// Suppress terminal notifications: they write \x07 (BEL) or OSC sequences directly to
@@ -3194,6 +3197,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "set_todos": {
 				session.commitTodoPhases(command.phases);
+				onTodoChanged?.();
 				const phases = session.getTodoPhases();
 				return success(id, "set_todos", { todoPhases: phases });
 			}

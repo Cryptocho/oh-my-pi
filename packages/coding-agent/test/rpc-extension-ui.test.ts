@@ -143,6 +143,41 @@ function rpcClient(child: Child, onUiRequest: (frame: Frame) => object | undefin
 }
 
 describe("RPC extension UI over a live process", () => {
+	it("notifies the co-resident Remote host after a direct set_todos RPC write", async () => {
+		await using temp = await TempDir.create("rpc-todo-notification-");
+		const child = await spawnRuntime(
+			temp,
+			"",
+			`{
+  onTodoChanged() {
+    process.stderr.write("todo-bridge-changed");
+  },
+}`,
+		);
+		const stderr = new Response(child.stderr).text();
+		let result: Frame | undefined;
+		try {
+			await sendFrame(child, {
+				id: "todo-write",
+				type: "set_todos",
+				phases: [{ name: "Build", tasks: [{ content: "Implement", status: "pending" }] }],
+			});
+			child.stdin.end();
+			for await (const frame of readJsonl<unknown>(child.stdout)) {
+				if (isRecord(frame) && frame.type === "response" && frame.id === "todo-write") result = frame;
+			}
+			await child.exited;
+		} finally {
+			child.stdin.end();
+		}
+		expect(result).toMatchObject({
+			command: "set_todos",
+			success: true,
+			data: { todoPhases: [{ name: "Build", tasks: [{ content: "Implement", status: "pending" }] }] },
+		});
+		expect(await stderr).toContain("todo-bridge-changed");
+	}, 30_000);
+
 	it("keeps extension dialogs headless while tool selections round-trip", async () => {
 		await using temp = await TempDir.create("rpc-headless-tool-ui-");
 		const child = await spawnRuntime(
