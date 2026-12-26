@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { resolveUsedFraction, type UsageReport } from "@oh-my-pi/pi-ai";
+import { resolveUsedFraction, type ResetCreditTarget, type UsageReport } from "@oh-my-pi/pi-ai";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { codexWeeklyChatWindow, resetAccountLockKey, soonestAvailableCodexCredit } from "./codex-auto-reset";
@@ -26,6 +26,7 @@ interface PersistedGlobalFastState extends GlobalFastModeState {
 	autoEnabled: boolean | null;
 	usageFetchedAt: number | null;
 	updatedAt: number;
+	manualAtMs: number;
 	weeklySnapshot: CodexWeeklySnapshot | null;
 	pendingWeeklyReset: CodexWeeklyResetMarker | null;
 	lastWeeklyReset: CodexWeeklyResetMarker | null;
@@ -52,6 +53,7 @@ const EMPTY_STATE: PersistedGlobalFastState = {
 	autoEnabled: null,
 	usageFetchedAt: null,
 	updatedAt: 0,
+	manualAtMs: 0,
 	weeklySnapshot: null,
 	pendingWeeklyReset: null,
 	lastWeeklyReset: null,
@@ -119,6 +121,8 @@ function parseState(value: unknown): PersistedGlobalFastState | undefined {
 		(value.autoEnabled !== null && typeof value.autoEnabled !== "boolean") ||
 		(value.usageFetchedAt !== null &&
 			(typeof value.usageFetchedAt !== "number" || !Number.isFinite(value.usageFetchedAt))) ||
+		(value.manualAtMs !== undefined &&
+			(typeof value.manualAtMs !== "number" || !Number.isFinite(value.manualAtMs))) ||
 		weeklySnapshot === undefined ||
 		pendingWeeklyReset === undefined ||
 		lastWeeklyReset === undefined ||
@@ -135,6 +139,7 @@ function parseState(value: unknown): PersistedGlobalFastState | undefined {
 		autoEnabled: value.autoEnabled,
 		usageFetchedAt: value.usageFetchedAt,
 		updatedAt: value.updatedAt,
+		manualAtMs: typeof value.manualAtMs === "number" ? value.manualAtMs : 0,
 		weeklySnapshot,
 		pendingWeeklyReset,
 		lastWeeklyReset,
@@ -157,11 +162,23 @@ function privateAccountKey(accountKey: string): string {
 	return createHash("sha256").update(accountKey).digest("hex");
 }
 
+function globalFastAccountKey(
+	identity: Pick<ResetCreditTarget, "provider" | "accountId" | "email" | "orgId">,
+): string | undefined {
+	// Global Fast follows the stable upstream account, not an optional workspace
+	// decoration. Email-only identities keep the organization scope when known,
+	// and do not match an organization-scoped report when it is unknown.
+	const accountId = identity.accountId?.trim();
+	return accountId
+		? resetAccountLockKey({ provider: identity.provider, accountId })
+		: resetAccountLockKey({ provider: identity.provider, email: identity.email, orgId: identity.orgId });
+}
+
 function weeklySnapshotFromReport(report: UsageReport): CodexWeeklySnapshot | undefined {
 	const weekly = codexWeeklyChatWindow(report);
 	if (!weekly) return undefined;
 	const accountKey =
-		resetAccountLockKey({ provider: report.provider, ...usageReportIdentity(report) }) ?? "openai-codex|unknown";
+		globalFastAccountKey({ provider: report.provider, ...usageReportIdentity(report) }) ?? "openai-codex|unknown";
 	const usedFraction = resolveUsedFraction(weekly.limit);
 	const resetsAt = weekly.resetsAt;
 	return {
@@ -174,14 +191,27 @@ function weeklySnapshotFromReport(report: UsageReport): CodexWeeklySnapshot | un
 
 function weeklyQuotaResetDetected(previous: CodexWeeklySnapshot | null, current: CodexWeeklySnapshot): boolean {
 	if (!previous || previous.accountKey !== current.accountKey || current.fetchedAt <= previous.fetchedAt) return false;
-	const resetBoundaryAdvanced =
-		previous.resetsAt !== null && current.resetsAt !== null && current.resetsAt - previous.resetsAt > 60_000;
+	const resetBoundaryAdvanced = weeklyResetBoundaryAdvancedAt(previous, current) !== undefined;
 	const usageReset =
 		previous.usedFraction !== null &&
 		current.usedFraction !== null &&
 		previous.usedFraction >= 0.2 &&
 		current.usedFraction <= 0.05;
 	return resetBoundaryAdvanced || usageReset;
+}
+
+function weeklyResetBoundaryAdvancedAt(
+	previous: CodexWeeklySnapshot | null,
+	current: CodexWeeklySnapshot,
+): number | undefined {
+	if (
+		!previous ||
+		previous.accountKey !== current.accountKey ||
+		previous.resetsAt === null ||
+		current.resetsAt === null
+	)
+		return undefined;
+	return current.resetsAt - previous.resetsAt > 60_000 ? previous.resetsAt : undefined;
 }
 
 /**
@@ -283,36 +313,46 @@ export class GlobalFastCoordinator {
 
 	async setGlobalFastMode(enabled: boolean): Promise<GlobalFastModeState> {
 		await this.initialize();
-		const state = await this.#writeLocked(current => ({
-			...current,
-			enabled,
-			revision: current.revision + 1,
-			source: "manual",
-			updatedAt: Date.now(),
-		}));
+		const state = await this.#writeLocked(current => {
+			const nowMs = Date.now();
+			return {
+				...current,
+				enabled,
+				revision: current.revision + 1,
+				source: "manual",
+				updatedAt: nowMs,
+				manualAtMs: nowMs,
+			};
+		});
 		this.#accept(state);
 		return this.snapshot;
 	}
 
 	async toggleGlobalFastMode(): Promise<GlobalFastModeState> {
 		await this.initialize();
-		const state = await this.#writeLocked(current => ({
-			...current,
-			enabled: !current.enabled,
-			revision: current.revision + 1,
-			source: "manual",
-			updatedAt: Date.now(),
-		}));
+		const state = await this.#writeLocked(current => {
+			const nowMs = Date.now();
+			return {
+				...current,
+				enabled: !current.enabled,
+				revision: current.revision + 1,
+				source: "manual",
+				updatedAt: nowMs,
+				manualAtMs: nowMs,
+			};
+		});
 		this.#accept(state);
 		return this.snapshot;
 	}
 
 	/** Record a successful Codex reset until a fresh weekly report confirms its effect. */
 	async noteCodexResetMarker(
-		accountKey: string,
+		target: Pick<ResetCreditTarget, "provider" | "accountId" | "email" | "orgId">,
 		markerAtMs: number,
 		previousUsedFraction?: number,
 	): Promise<GlobalFastModeState> {
+		if (target.provider !== "openai-codex") return this.snapshot;
+		const accountKey = globalFastAccountKey(target);
 		if (!accountKey || !Number.isFinite(markerAtMs)) return this.snapshot;
 		await this.initialize();
 		const privateKey = privateAccountKey(accountKey);
@@ -429,6 +469,10 @@ export class GlobalFastCoordinator {
 				(current.weeklySnapshot === null ||
 					freshWeekly.accountKey !== current.weeklySnapshot.accountKey ||
 					freshWeekly.fetchedAt > current.weeklySnapshot.fetchedAt);
+			const boundaryResetAtMs =
+				freshWeekly !== undefined && snapshotIsNew
+					? weeklyResetBoundaryAdvancedAt(current.weeklySnapshot, freshWeekly)
+					: undefined;
 			const observedReset =
 				freshWeekly !== undefined && snapshotIsNew && weeklyQuotaResetDetected(current.weeklySnapshot, freshWeekly);
 			const pendingReport =
@@ -448,7 +492,11 @@ export class GlobalFastCoordinator {
 				freshWeekly !== undefined &&
 				current.pendingWeeklyReset?.accountKey === freshWeekly.accountKey &&
 				freshWeekly.fetchedAt <= current.pendingWeeklyReset.atMs;
-			const suppressGlobalDecision = resetDetected || pendingOlderReport;
+			const resetAtMs = markerShowsReset ? current.pendingWeeklyReset?.atMs : (boundaryResetAtMs ?? reportFetchedAt);
+			const manualOverrideAfterReset =
+				resetDetected && current.source === "manual" && resetAtMs !== undefined && current.manualAtMs >= resetAtMs;
+			const manualStateNewerThanReport = current.source === "manual" && current.manualAtMs >= reportFetchedAt;
+			const suppressGlobalDecision = resetDetected || pendingOlderReport || manualStateNewerThanReport;
 			const nextAutoDecision = pendingOlderReport ? (current.autoEnabled ?? decision) : decision;
 			const changed = current.autoEnabled !== nextAutoDecision;
 			const applyAutoDecision = changed && !suppressGlobalDecision;
@@ -456,7 +504,7 @@ export class GlobalFastCoordinator {
 			if (!changed && !refreshed && !snapshotIsNew && !pendingReport && !resetDetected) {
 				return current;
 			}
-			const forceResetOff = resetDetected;
+			const forceResetOff = resetDetected && !manualOverrideAfterReset;
 			return {
 				...current,
 				...(applyAutoDecision || forceResetOff

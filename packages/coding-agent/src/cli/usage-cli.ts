@@ -1692,7 +1692,7 @@ async function runUsageResetCommand(
 		if (provider === "openai-codex") {
 			try {
 				const coordinator = getGlobalFastCoordinator(settings.getAgentDir());
-				await coordinator.noteCodexResetMarker(lockKey, Date.now());
+				await coordinator.noteCodexResetMarker(target, Date.now());
 				if (authStorage.usage.reports) {
 					const reports = await authStorage.usage.reports({
 						provider,

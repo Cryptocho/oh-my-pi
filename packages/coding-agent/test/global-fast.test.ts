@@ -8,7 +8,7 @@ import { BUILTIN_MODE_SLASH_COMMANDS } from "../src/slash-commands/builtin-modes
 import type { SlashCommandRuntime } from "../src/slash-commands/types";
 
 const tempDirs: string[] = [];
-const CODEX_ACCOUNT_KEY = "openai-codex|-|codex-account";
+const CODEX_RESET_TARGET = { provider: "openai-codex", accountId: "codex-account" } as const;
 
 afterEach(async () => {
 	await Promise.all(tempDirs.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
@@ -20,7 +20,14 @@ function usageReport(
 	fetchedAt: number,
 	credits: UsageResetCreditDetail[] = [],
 	includeWeekly = true,
-	options: { primaryUsedPercent?: number; primaryResetsAtMs?: number; weeklyResetsAtMs?: number } = {},
+	options: {
+		primaryUsedPercent?: number;
+		primaryResetsAtMs?: number;
+		weeklyResetsAtMs?: number;
+		accountId?: string | null;
+		email?: string;
+		orgId?: string;
+	} = {},
 ): UsageReport {
 	const resetAt = (at: number) => String(Math.trunc(at / 1000));
 	const report = parseCodexRateLimitHeaders(
@@ -43,7 +50,12 @@ function usageReport(
 	if (!report) throw new Error("Expected normalized Codex rate-limit headers");
 	return {
 		...report,
-		metadata: { ...report.metadata, accountId: "codex-account" },
+		metadata: {
+			...report.metadata,
+			accountId: options.accountId === null ? undefined : (options.accountId ?? "codex-account"),
+			...(options.email ? { email: options.email } : {}),
+			...(options.orgId ? { orgId: options.orgId } : {}),
+		},
 		resetCredits: { availableCount: credits.length, credits },
 	};
 }
@@ -204,7 +216,7 @@ describe("Codex global Fast policy", () => {
 		);
 		await coordinator.setGlobalFastMode(true);
 		const manualRevision = coordinator.snapshot.revision;
-		await coordinator.noteCodexResetMarker(CODEX_ACCOUNT_KEY, now + 30_000, 0.8);
+		await coordinator.noteCodexResetMarker(CODEX_RESET_TARGET, now + 30_000, 0.8);
 
 		await coordinator.observeUsageReports(
 			[
@@ -233,7 +245,7 @@ describe("Codex global Fast policy", () => {
 		const manualRevision = coordinator.snapshot.revision;
 
 		const markerAt = now + 30_000;
-		await coordinator.noteCodexResetMarker(CODEX_ACCOUNT_KEY, markerAt, 0.1);
+		await coordinator.noteCodexResetMarker(CODEX_RESET_TARGET, markerAt, 0.1);
 		const credit = {
 			id: "expires-soon",
 			status: "available" as const,
@@ -331,8 +343,8 @@ describe("Codex global Fast policy", () => {
 		await first.setGlobalFastMode(true);
 		const manualRevision = first.snapshot.revision;
 		const [firstState, secondState] = await Promise.all([
-			first.noteCodexResetMarker(CODEX_ACCOUNT_KEY, markerAt, 0.1),
-			second.noteCodexResetMarker(CODEX_ACCOUNT_KEY, markerAt, 0.1),
+			first.noteCodexResetMarker(CODEX_RESET_TARGET, markerAt, 0.1),
+			second.noteCodexResetMarker(CODEX_RESET_TARGET, markerAt, 0.1),
 		]);
 		expect(firstState).toMatchObject({ enabled: true, revision: manualRevision, source: "manual" });
 		expect(secondState).toMatchObject({ enabled: true, revision: manualRevision, source: "manual" });
@@ -345,6 +357,12 @@ describe("Codex global Fast policy", () => {
 			remainingCount: 1,
 			expiresAt: new Date(markerAt + 12 * 3_600_000).toISOString(),
 		};
+		const sameTimeReport = usageReport(0, 168, markerAt, [credit], true, {
+			weeklyResetsAtMs: beforeResetFetchedAt + 168 * 3_600_000,
+		});
+		await second.observeUsageReports([sameTimeReport], markerAt);
+		expect(second.snapshot).toMatchObject({ enabled: true, revision: manualRevision, source: "manual" });
+
 		const report = usageReport(0, 168, reportFetchedAt, [credit], true, {
 			weeklyResetsAtMs: beforeResetFetchedAt + 168 * 3_600_000,
 		});
@@ -373,6 +391,260 @@ describe("Codex global Fast policy", () => {
 			laterFetchedAt,
 		);
 		expect(second.snapshot.enabled).toBe(true);
+	});
+
+	test("matches a successful reset by accountId when org metadata differs", async () => {
+		const agentDir = await tempAgentDir();
+		const coordinator = new GlobalFastCoordinator(agentDir);
+		const markerAt = 1_800_000_000_000;
+		const resetAt = markerAt + 168 * 3_600_000;
+		await coordinator.observeUsageReports(
+			[
+				usageReport(10, 168, markerAt - 60_000, [], true, {
+					accountId: "acct-stable",
+					email: "shared@example.test",
+					orgId: "report-org",
+					weeklyResetsAtMs: resetAt,
+				}),
+			],
+			markerAt - 60_000,
+		);
+		await coordinator.setGlobalFastMode(true);
+		const manualRevision = coordinator.snapshot.revision;
+
+		await coordinator.noteCodexResetMarker(
+			{
+				provider: "openai-codex",
+				accountId: "acct-stable",
+				email: "shared@example.test",
+				orgId: "target-org",
+			},
+			markerAt,
+		);
+		await coordinator.observeUsageReports(
+			[
+				usageReport(0, 168, markerAt + 60_000, [], true, {
+					accountId: "acct-stable",
+					email: "shared@example.test",
+					orgId: "new-report-org",
+					weeklyResetsAtMs: resetAt,
+				}),
+			],
+			markerAt + 60_000,
+		);
+
+		expect(coordinator.snapshot).toMatchObject({
+			enabled: false,
+			revision: manualRevision + 1,
+			source: "reset",
+		});
+	});
+
+	test("does not confirm a reset for a different accountId with the same email", async () => {
+		const agentDir = await tempAgentDir();
+		const coordinator = new GlobalFastCoordinator(agentDir);
+		const markerAt = 1_800_000_000_000;
+		const resetAt = markerAt + 168 * 3_600_000;
+		await coordinator.observeUsageReports(
+			[
+				usageReport(10, 168, markerAt - 60_000, [], true, {
+					accountId: "acct-first",
+					email: "shared@example.test",
+					orgId: "same-org",
+					weeklyResetsAtMs: resetAt,
+				}),
+			],
+			markerAt - 60_000,
+		);
+		await coordinator.setGlobalFastMode(true);
+		const manualRevision = coordinator.snapshot.revision;
+
+		await coordinator.noteCodexResetMarker(
+			{
+				provider: "openai-codex",
+				accountId: "acct-second",
+				email: "shared@example.test",
+				orgId: "same-org",
+			},
+			markerAt,
+		);
+		await coordinator.observeUsageReports(
+			[
+				usageReport(0, 168, markerAt + 60_000, [], true, {
+					accountId: "acct-first",
+					email: "shared@example.test",
+					orgId: "same-org",
+					weeklyResetsAtMs: resetAt,
+				}),
+			],
+			markerAt + 60_000,
+		);
+
+		expect(coordinator.snapshot).toMatchObject({
+			enabled: true,
+			revision: manualRevision,
+			source: "manual",
+		});
+	});
+
+	test("does not infer a weekly rollover when the latest report switches accountId", async () => {
+		const agentDir = await tempAgentDir();
+		const coordinator = new GlobalFastCoordinator(agentDir);
+		const now = 1_800_000_000_000;
+		const resetAt = now + 168 * 3_600_000;
+		await coordinator.observeUsageReports(
+			[
+				usageReport(10, 168, now, [], true, {
+					accountId: "acct-first",
+					email: "shared@example.test",
+					orgId: "first-org",
+					weeklyResetsAtMs: resetAt,
+				}),
+			],
+			now,
+		);
+		await coordinator.setGlobalFastMode(true);
+		const manualRevision = coordinator.snapshot.revision;
+
+		await coordinator.observeUsageReports(
+			[
+				usageReport(0, 168, now + 60_000, [], true, {
+					accountId: "acct-second",
+					email: "shared@example.test",
+					orgId: "second-org",
+					weeklyResetsAtMs: resetAt + 168 * 3_600_000,
+				}),
+			],
+			now + 60_000,
+		);
+
+		expect(coordinator.snapshot).toMatchObject({
+			enabled: true,
+			revision: manualRevision,
+			source: "manual",
+		});
+	});
+
+	test("does not pair email-only reset evidence with a report from an unknown workspace", async () => {
+		const agentDir = await tempAgentDir();
+		const coordinator = new GlobalFastCoordinator(agentDir);
+		const markerAt = 1_800_000_000_000;
+		const resetAt = markerAt + 168 * 3_600_000;
+		await coordinator.observeUsageReports(
+			[
+				usageReport(10, 168, markerAt - 60_000, [], true, {
+					accountId: null,
+					email: "shared@example.test",
+					orgId: "report-org",
+					weeklyResetsAtMs: resetAt,
+				}),
+			],
+			markerAt - 60_000,
+		);
+		await coordinator.setGlobalFastMode(true);
+		const manualRevision = coordinator.snapshot.revision;
+
+		await coordinator.noteCodexResetMarker({ provider: "openai-codex", email: "shared@example.test" }, markerAt);
+		await coordinator.observeUsageReports(
+			[
+				usageReport(0, 168, markerAt + 60_000, [], true, {
+					accountId: null,
+					email: "shared@example.test",
+					orgId: "report-org",
+					weeklyResetsAtMs: resetAt,
+				}),
+			],
+			markerAt + 60_000,
+		);
+
+		expect(coordinator.snapshot).toMatchObject({
+			enabled: true,
+			revision: manualRevision,
+			source: "manual",
+		});
+	});
+
+	test("a delayed usage report cannot override a later manual global choice", async () => {
+		const agentDir = await tempAgentDir();
+		const coordinator = new GlobalFastCoordinator(agentDir);
+		const initialFetchedAt = Date.now() - 60_000;
+		await coordinator.observeUsageReports(
+			[
+				usageReport(10, 168, initialFetchedAt, [], true, {
+					weeklyResetsAtMs: initialFetchedAt + 168 * 3_600_000,
+				}),
+			],
+			initialFetchedAt,
+		);
+
+		const delayedFetchedAt = Date.now();
+		const delayedCredit = {
+			id: "delayed-report-credit",
+			status: "available" as const,
+			usable: true,
+			remainingCount: 1,
+			expiresAt: new Date(delayedFetchedAt + 12 * 3_600_000).toISOString(),
+		};
+		const delayedReport = usageReport(0, 168, delayedFetchedAt, [delayedCredit], true, {
+			weeklyResetsAtMs: initialFetchedAt + 168 * 3_600_000,
+		});
+		await coordinator.setGlobalFastMode(false);
+		const manualRevision = coordinator.snapshot.revision;
+		await coordinator.observeUsageReports([delayedReport], Date.now());
+		expect(coordinator.snapshot).toMatchObject({
+			enabled: false,
+			revision: manualRevision,
+			source: "manual",
+		});
+
+		const laterFetchedAt = Date.now() + 1_000;
+		await coordinator.observeUsageReports(
+			[
+				usageReport(0, 168, laterFetchedAt, [delayedCredit], true, {
+					weeklyResetsAtMs: initialFetchedAt + 168 * 3_600_000,
+				}),
+			],
+			laterFetchedAt,
+		);
+		expect(coordinator.snapshot).toMatchObject({
+			enabled: false,
+			revision: manualRevision,
+			source: "manual",
+		});
+	});
+
+	test("a manual choice made after a successful reset marker survives its delayed confirmation report", async () => {
+		const agentDir = await tempAgentDir();
+		const coordinator = new GlobalFastCoordinator(agentDir);
+		const markerAt = Date.now() - 60_000;
+		const resetAt = markerAt + 168 * 3_600_000;
+		await coordinator.observeUsageReports(
+			[
+				usageReport(10, 168, markerAt - 60_000, [], true, {
+					weeklyResetsAtMs: resetAt,
+				}),
+			],
+			markerAt - 60_000,
+		);
+
+		await coordinator.noteCodexResetMarker(CODEX_RESET_TARGET, markerAt, 0.1);
+		await coordinator.setGlobalFastMode(true);
+		const manualRevision = coordinator.snapshot.revision;
+		const fetchedAt = Date.now() + 1_000;
+		await coordinator.observeUsageReports(
+			[
+				usageReport(0, 168, fetchedAt, [], true, {
+					weeklyResetsAtMs: resetAt,
+				}),
+			],
+			fetchedAt,
+		);
+
+		expect(coordinator.snapshot).toMatchObject({
+			enabled: true,
+			revision: manualRevision,
+			source: "manual",
+		});
 	});
 });
 

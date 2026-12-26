@@ -18620,13 +18620,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			cleared: outcome.cleared,
 		});
 		if (target.provider === "openai-codex" && outcome.code === "reset") {
-			const accountKey = resetAccountLockKey(target);
-			if (accountKey) {
-				try {
-					await this.#globalFastCoordinator?.noteCodexResetMarker(accountKey, Date.now());
-				} catch (error) {
-					logger.warn("Could not persist manual Codex reset marker for Global Fast", { error: String(error) });
-				}
+			try {
+				await this.#globalFastCoordinator?.noteCodexResetMarker(target, Date.now());
+			} catch (error) {
+				logger.warn("Could not persist manual Codex reset marker for Global Fast", { error: String(error) });
 			}
 			void this.fetchUsageReports(AbortSignal.timeout(30_000), true).catch(error => {
 				logger.debug("Manual Codex reset usage refresh failed", { error: String(error) });
@@ -18884,12 +18881,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const providerLabel = provider === "anthropic" ? "Claude" : "Codex";
 		const source = provider === "anthropic" ? "claude-auto-reset" : "codex-auto-reset";
 		const noteResetMarker = async (
-			accountKey: string,
+			target: ResetCreditTarget,
 			markerAtMs: number,
 			previousUsedFraction: number | undefined,
 		): Promise<void> => {
 			try {
-				await this.#globalFastCoordinator?.noteCodexResetMarker(accountKey, markerAtMs, previousUsedFraction);
+				await this.#globalFastCoordinator?.noteCodexResetMarker(target, markerAtMs, previousUsedFraction);
 			} catch (error) {
 				logger.warn("Could not persist Codex reset marker for Global Fast", { error: String(error) });
 			}
@@ -18978,7 +18975,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!outcome) {
 				if (sharedReset && provider === "openai-codex" && lockKey && resetMarkerAtMs !== undefined) {
 					await noteResetMarker(
-						lockKey,
+						action.target,
 						resetMarkerAtMs,
 						"weeklyUsedFraction" in action ? action.weeklyUsedFraction : undefined,
 					);
@@ -19010,7 +19007,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				case "reset": {
 					if (provider === "openai-codex" && lockKey && resetMarkerAtMs !== undefined) {
 						await noteResetMarker(
-							lockKey,
+							action.target,
 							resetMarkerAtMs,
 							"weeklyUsedFraction" in action ? action.weeklyUsedFraction : undefined,
 						);
