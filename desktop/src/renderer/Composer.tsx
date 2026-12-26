@@ -11,7 +11,7 @@ import {
 import type { ImportedDesktopFile, ProjectBridge, ProjectFileSearchResult } from "../bridge";
 import { Brand } from "./Brand";
 import { Activity, ActivitySummary, type ActivityView } from "./Activity";
-import { revealInsertion, useFirstSend, useReveal } from "./motion";
+import { revealInsertion, useFirstSend, useReveal, useWorkFeedback } from "./motion";
 import { isLive, type WorkPhase } from "./work-state";
 import { Icon } from "./Icon";
 import { Metrics, WorkStatus } from "./Metrics";
@@ -276,6 +276,12 @@ export function Composer({
 	const textFiles = activeDraftState.textFiles;
 	const dragon = modelFamily === "gpt" || modelFamily === "chatgpt";
 	const metrics = sessionMetrics(snapshot);
+	useWorkFeedback(box, descriptor.connected, {
+		view: activity?.view,
+		context: metrics.context,
+		compacting: local && snapshot.state.isCompacting,
+		compactions: local ? (snapshot.completedCompactions ?? 0) : 0,
+	});
 	const status = <WorkStatus snapshot={snapshot} metrics={metrics} phase={phase} compact={!!activity} />;
 	const model = local
 		? snapshot.state.model?.name || snapshot.state.model?.id

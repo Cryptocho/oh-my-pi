@@ -40,7 +40,7 @@ import type {
 	ToolActivity,
 } from "./session";
 import { parseGlobalFastArgument } from "./global-fast-command";
-import { agentStep } from "./work-state";
+import { agentModel, agentStep } from "./work-state";
 
 type RpcCommandBody = RpcCommand extends infer Command
 	? Command extends { id?: string }
@@ -210,8 +210,11 @@ export class LocalRpcSession implements SessionConnection {
 					requestId,
 					decision,
 				}).then(result => result.applied),
-			setTodos: (phases: TodoPhase[]) =>
-				this.#data<{ todoPhases: TodoPhase[] }>({ type: "set_todos", phases }).then(data => data.todoPhases),
+			setTodos: async (phases: TodoPhase[]) => {
+				const { todoPhases } = await this.#data<{ todoPhases: TodoPhase[] }>({ type: "set_todos", phases });
+				this.#patchState({ todoPhases });
+				return todoPhases;
+			},
 			cancelSubagent: subagentId =>
 				this.#data<{ cancelled: boolean }>({ type: "cancel_subagent", subagentId }).then(() => undefined),
 			steerSubagent: (subagentId, message) => this.#sendCommand({ type: "steer_subagent", subagentId, message }),
@@ -505,6 +508,11 @@ export class LocalRpcSession implements SessionConnection {
 			case "available_commands_update":
 				command = "get_available_commands";
 				break;
+			case "goal_updated":
+			case "manual_compaction_start":
+			case "auto_compaction_start":
+			case "manual_compaction_end":
+			case "auto_compaction_end":
 			case "fast_mode_changed":
 				command = "get_state";
 				break;
@@ -572,12 +580,45 @@ export class LocalRpcSession implements SessionConnection {
 			case "subagent_progress":
 				this.#updateAgent(frame);
 				return;
+			case "goal_updated": {
+				const snapshot = this.#snapshot;
+				if (!snapshot) return;
+				const goal = frame.goal;
+				const previous = snapshot.state.goal?.goal ?? snapshot.recentGoal;
+				if (
+					goal &&
+					goal.id === previous?.id &&
+					goal.status === previous.status &&
+					goal.objective === previous.objective
+				)
+					return;
+				if (!goal && !previous) return;
+				const last = goal ?? previous;
+				const terminal = last?.status === "complete" || last?.status === "dropped";
+				this.#replaceSnapshot({
+					state: { ...snapshot.state, goal: frame.state ?? null },
+					recentGoal: terminal ? last : frame.state ? undefined : (goal ?? undefined),
+				});
+				return;
+			}
+			case "manual_compaction_start":
+			case "auto_compaction_start":
+				this.#patchState({ isCompacting: true });
+				return;
+			case "manual_compaction_end":
+			case "auto_compaction_end": {
+				const snapshot = this.#snapshot;
+				if (!snapshot) return;
+				const committed = frame.result && !frame.aborted && !frame.skipped && !frame.errorMessage;
+				this.#replaceSnapshot({
+					state: { ...snapshot.state, isCompacting: false },
+					completedCompactions: (snapshot.completedCompactions ?? 0) + (committed ? 1 : 0),
+				});
+				this.#scheduleStateRefresh();
+				return;
+			}
 			case "agent_start":
-				if (this.#snapshot)
-					this.#replaceSnapshot({
-						state: { ...this.#snapshot.state, isStreaming: true },
-						recentAgents: undefined,
-					});
+				this.#patchState({ isStreaming: true });
 				return;
 			case "agent_end":
 			case "session_settled":
@@ -621,6 +662,14 @@ export class LocalRpcSession implements SessionConnection {
 	}
 
 	#applyMessageFrame(frame: MessageLifecycleFrame): void {
+		// A background delivery or goal continuation can start another run before the
+		// last agent's result has even been painted. Keep receipts until real input.
+		if (frame.type !== "message_update" && frame.message.role === "user" && !frame.message.synthetic) {
+			const goal = this.#snapshot?.recentGoal;
+			const terminal = goal?.status === "complete" || goal?.status === "dropped";
+			if (this.#snapshot?.recentAgents?.length || terminal)
+				this.#replaceSnapshot({ recentAgents: undefined, recentGoal: terminal ? undefined : goal });
+		}
 		switch (frame.type) {
 			case "message_start": {
 				const id = this.#rememberMessageId(frame.messageId, frame.message);
@@ -1100,7 +1149,7 @@ export class LocalRpcSession implements SessionConnection {
 			const activity =
 				progress?.currentToolIntent ?? progress?.lastIntent ?? progress?.stage ?? frame.payload.description;
 			const recent = (snapshot.recentAgents ?? []).filter(agent => agent.id !== id);
-			recent.unshift({ id, status: frame.payload.status, activity });
+			recent.unshift({ id, status: frame.payload.status, activity, ...agentModel(snapshot.models, progress) });
 			this.#replaceSnapshot({
 				subagents: snapshot.subagents.filter(agent => agent.id !== id),
 				recentAgents: recent.slice(0, 3),

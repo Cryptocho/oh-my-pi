@@ -6,7 +6,7 @@ import type { RpcCommand, RpcResponse, RpcSessionState } from "../../../packages
 import { LocalRpcSession } from "./local-session";
 import { RendererSessionManager } from "./session-manager";
 import { TranscriptStore } from "./session";
-import { agentStep, workPhase } from "./work-state";
+import { agentModel, agentStep, workChanges, workPhase, type WorkFrame } from "./work-state";
 import { activityFor } from "./Activity";
 
 function state(sessionId: string): RpcSessionState {
@@ -72,6 +72,7 @@ function createBridge(
 ) {
 	const handlers = new Set<(frame: RpcDesktopFrame) => void>();
 	const sent: Array<RpcCommand | RpcHostFrame> = [];
+	const models: Pick<Model, "provider" | "id" | "int">[] = [];
 	const negotiationBarrier = Promise.withResolvers<void>();
 	let openAsk: () => void = () => undefined;
 	const askDelivered = Promise.withResolvers<void>();
@@ -217,7 +218,7 @@ function createBridge(
 						});
 						return;
 					case "get_available_models":
-						respond(command, { models: [] as Model[] });
+						respond(command, { models });
 						return;
 					case "get_available_thinking_levels":
 						respond(command, { levels: [] });
@@ -227,6 +228,9 @@ function createBridge(
 						return;
 					case "get_subagents":
 						respond(command, { subagents: [] });
+						return;
+					case "set_todos":
+						respond(command, { todoPhases: command.phases });
 						return;
 					case "get_control_open":
 						respond(command, { sessionId, open: false });
@@ -304,7 +308,7 @@ function createBridge(
 		emit({ type: "command_output", text: "skill 执行完成" });
 		emit({ type: "prompt_result", id, agentInvoked: true, status: "completed", sessionSettled: true });
 	};
-	return { bridge, connection, emit, sent, askDelivered, project, sessionId, transcript, finishAgentPrompt };
+	return { bridge, connection, emit, sent, models, askDelivered, project, sessionId, transcript, finishAgentPrompt };
 }
 
 describe("LocalRpcSession RPC wire projection", () => {
@@ -345,15 +349,29 @@ describe("LocalRpcSession RPC wire projection", () => {
 
 	it("projects lifecycle results even after RPC drops finished agents and ignores token-only snapshots", async () => {
 		const fake = createBridge();
+		fake.models.push(
+			{ provider: "alternative", id: "catalog/test", int: 20 },
+			{ provider: "primary", id: "catalog/test", int: 54.6 },
+		);
 		await fake.connection.loadInitial();
 		const child = { id: "Reader", index: 0, agent: "task", agentSource: "bundled" as const };
+		const sample = (): WorkFrame => ({
+			view: activityFor(fake.connection.getSnapshot()!, true)!,
+			compacting: false,
+			compactions: 0,
+		});
+		const initial = sample();
 		fake.emit({ type: "subagent_lifecycle", payload: { ...child, status: "started" } });
+		const spawned = sample();
+		expect(workChanges(initial, spawned)[0]?.event).toBe("spawn");
 		const progress = {
 			...child,
 			status: "running" as const,
 			task: "看文件",
 			currentTool: "read",
 			currentToolIntent: "看原文",
+			resolvedModelIdentity: "primary/catalog/test",
+			resolvedModel: "primary/catalog/test:high",
 			recentOutput: [],
 			recentTools: [],
 			requests: 1,
@@ -362,10 +380,27 @@ describe("LocalRpcSession RPC wire projection", () => {
 			cost: 0,
 			durationMs: 500,
 		};
+		fake.emit({
+			type: "subagent_progress",
+			payload: {
+				...child,
+				task: progress.task,
+				progress: { ...progress, currentTool: undefined, streaming: { kind: "text" } },
+			},
+		});
+		expect(workChanges(spawned, sample())[0]?.event).toBe("generate");
 		fake.emit({ type: "subagent_progress", payload: { ...child, task: progress.task, progress } });
 		const active = fake.connection.getSnapshot();
 		if (active?.kind !== "local") throw new Error("Expected local activity");
 		expect(agentStep(active.subagents[0]?.progress)).toBe("read · 看原文");
+		expect(activityFor(active, true)?.agents[0]).toMatchObject({ model: "primary/catalog/test", intelligence: 55 });
+		expect(
+			agentModel(fake.models, { ...progress, resolvedModelIdentity: "another/catalog/test" }).intelligence,
+		).toBeUndefined();
+		expect(
+			agentModel([{ provider: "primary", id: "catalog/test", int: NaN }], progress).intelligence,
+		).toBeUndefined();
+		expect(agentModel([{ provider: "primary", id: "catalog/test", int: 0 }], progress).intelligence).toBe(0);
 		expect(workPhase(active, true)).toBe("background");
 		expect(workPhase({ ...active, asks: [{ askId: "approval", questions: [] }] }, true)).toBe("waiting");
 		fake.emit({
@@ -387,15 +422,22 @@ describe("LocalRpcSession RPC wire projection", () => {
 			},
 		});
 		expect(fake.connection.getSnapshot()).toBe(inParallel);
+		const beforeResult = sample();
 		fake.emit({ type: "subagent_lifecycle", payload: { ...child, status: "completed" } });
+		const finished = sample();
+		expect(workChanges(beforeResult, finished)[0]?.event).toBe("complete");
+		expect(workChanges(finished, sample())).toEqual([]);
 		expect(fake.connection.getSnapshot()).toMatchObject({
 			subagents: [],
-			recentAgents: [{ id: "Reader", status: "completed", activity: "看原文" }],
+			recentAgents: [
+				{ id: "Reader", status: "completed", activity: "看原文", model: "primary/catalog/test", intelligence: 55 },
+			],
 		});
 		fake.emit({ type: "subagent_lifecycle", payload: { ...child, status: "started" } });
 		expect(fake.connection.getSnapshot()).toMatchObject({ recentAgents: [] });
 		fake.emit({ type: "subagent_lifecycle", payload: { ...child, status: "failed" } });
 		fake.emit({ type: "subagent_lifecycle", payload: { ...child, id: "Worker", status: "aborted" } });
+		expect(workChanges(beforeResult, sample()).map(change => change.event)).toEqual(["aborted", "failed"]);
 		expect(fake.connection.getSnapshot()).toMatchObject({
 			recentAgents: [
 				{ id: "Worker", status: "aborted" },
@@ -403,8 +445,138 @@ describe("LocalRpcSession RPC wire projection", () => {
 			],
 		});
 		fake.emit({ type: "agent_start" });
+		fake.emit({
+			type: "message_start",
+			messageId: "synthetic",
+			message: { role: "user", synthetic: true, content: "continue", timestamp: 88 },
+		});
+		expect(fake.connection.getSnapshot()).toMatchObject({
+			recentAgents: [
+				{ id: "Worker", status: "aborted" },
+				{ id: "Reader", status: "failed" },
+			],
+		});
+		fake.emit({
+			type: "message_start",
+			messageId: "real",
+			message: { role: "user", content: "下一轮", timestamp: 89 },
+		});
 		expect(fake.connection.getSnapshot()).toMatchObject({ recentAgents: undefined });
 		expect(fake.sent.filter(command => command.type === "get_subagents")).toHaveLength(1);
+	});
+
+	it("keeps Goal completion through an immediate clear, without announcing token accounting or removal as success", async () => {
+		const { connection, emit } = createBridge();
+		await connection.loadInitial();
+		const sample = (): WorkFrame => ({
+			view: activityFor(connection.getSnapshot()!, true)!,
+			compacting: false,
+			compactions: 0,
+		});
+		const update = (status: "active" | "paused" | "complete" | "budget-limited" | "dropped", tokensUsed = 0) => {
+			const goal = {
+				id: "objective",
+				objective: "核对布局",
+				status,
+				tokensUsed,
+				timeUsedSeconds: 1,
+				createdAt: 1,
+				updatedAt: 2,
+			};
+			emit({
+				type: "goal_updated",
+				goal,
+				state: { enabled: status === "active", mode: status === "complete" ? "exiting" : "active", goal },
+			});
+		};
+		const before = sample();
+		update("active");
+		const started = sample();
+		expect(workChanges(before, started)).toEqual([{ target: "goal", event: "create" }]);
+		const first = connection.getSnapshot();
+		update("active", 200);
+		expect(connection.getSnapshot()).toBe(first);
+		update("paused");
+		const paused = sample();
+		expect(workChanges(started, paused)[0]?.event).toBe("paused");
+		update("active");
+		const resumed = sample();
+		expect(workChanges(paused, resumed)[0]?.event).toBe("resume");
+		update("complete");
+		emit({ type: "goal_updated", goal: null });
+		const finished = sample();
+		expect(workChanges(resumed, finished)[0]?.event).toBe("complete");
+		expect(workChanges(finished, sample())).toEqual([]);
+		update("budget-limited");
+		const limited = sample();
+		expect(workChanges(finished, limited)[0]?.event).toBe("budget-limited");
+		update("dropped");
+		emit({ type: "goal_updated", goal: null });
+		expect(workChanges(limited, sample())[0]?.event).toBe("dropped");
+	});
+
+	it("distinguishes creating and updating TODOs, completing one step or all, and abandoning a step", async () => {
+		const { connection } = createBridge();
+		await connection.loadInitial();
+		const frame = (): WorkFrame => ({
+			view: activityFor(connection.getSnapshot()!, true)!,
+			compacting: false,
+			compactions: 0,
+		});
+		const tasks = [
+			{ content: "导入", status: "pending" as const },
+			{ content: "验证", status: "pending" as const },
+		];
+		const empty = frame();
+		await connection.commands.setTodos!([{ name: "工作", tasks }]);
+		const created = frame();
+		expect(workChanges(empty, created)[0]?.event).toBe("create");
+		await connection.commands.setTodos!([
+			{ name: "工作", tasks: [{ ...tasks[0]!, status: "in_progress" }, tasks[1]!] },
+		]);
+		const active = frame();
+		expect(workChanges(created, active)[0]?.event).toBe("update");
+		await connection.commands.setTodos!([
+			{ name: "工作", tasks: [{ ...tasks[0]!, status: "completed" }, tasks[1]!] },
+		]);
+		const step = frame();
+		expect(workChanges(active, step)[0]?.event).toBe("step");
+		await connection.commands.setTodos!([
+			{ name: "工作", tasks: tasks.map(task => ({ ...task, status: "completed" })) },
+		]);
+		expect(workChanges(step, frame())[0]?.event).toBe("complete");
+		await connection.commands.setTodos!([
+			{
+				name: "工作",
+				tasks: [
+					{ ...tasks[0]!, status: "completed" },
+					{ ...tasks[1]!, status: "abandoned" },
+				],
+			},
+		]);
+		expect(workChanges(step, frame())[0]?.event).toBe("update");
+	});
+
+	it("only counts committed compactions and ignores nominal changes from a model window switch", async () => {
+		const { connection, emit } = createBridge();
+		await connection.loadInitial();
+		const before = { compacting: false, compactions: 0, context: { used: 100, limit: 1000, percent: 10 } };
+		expect(workChanges(before, { ...before, context: { used: 100, limit: 500, percent: 20 } })).toEqual([]);
+		expect(workChanges(before, { ...before, context: { used: 200, limit: 1000, percent: 20 } })[0]?.event).toBe(
+			"grow",
+		);
+		emit({ type: "manual_compaction_start" });
+		expect(connection.getSnapshot()).toMatchObject({ state: { isCompacting: true } });
+		emit({ type: "manual_compaction_end", aborted: true });
+		expect(connection.getSnapshot()).toMatchObject({ state: { isCompacting: false }, completedCompactions: 0 });
+		emit({ type: "manual_compaction_start" });
+		emit({
+			type: "manual_compaction_end",
+			aborted: false,
+			result: { summary: "摘要", firstKeptEntryId: "next", tokensBefore: 200 },
+		});
+		expect(connection.getSnapshot()).toMatchObject({ completedCompactions: 1 });
+		expect(workChanges(before, { ...before, compactions: 1 })[0]?.event).toBe("compacted");
 	});
 
 	it("keeps work live during a control request, but hides stale worker counts on process exit", async () => {

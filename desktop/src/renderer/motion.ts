@@ -1,6 +1,7 @@
 import { animate } from "motion/mini";
 import { useAnimate } from "motion/react-mini";
 import { type RefObject, useLayoutEffect, useRef } from "react";
+import { type WorkFrame, workChanges } from "./work-state";
 
 const ease = [0.2, 0.8, 0.2, 1] as const;
 const reduced = "(prefers-reduced-motion: reduce)";
@@ -30,6 +31,53 @@ export function useMotionEnvironment() {
 			media.removeEventListener("change", sync);
 		};
 	}, []);
+}
+
+/** The composer stays mounted behind source tabs, so each visible event is consumed only once. */
+export function useWorkFeedback(
+	box: RefObject<HTMLDivElement | null>,
+	connected: boolean,
+	{ view, context, compacting, compactions }: WorkFrame,
+) {
+	const last = useRef<WorkFrame | undefined>(undefined);
+	useLayoutEffect(() => {
+		const previous = last.current;
+		const current = { view, context, compacting, compactions };
+		last.current = connected ? current : undefined;
+		const root = box.current;
+		if (!connected || !previous || !root || !enabled()) return;
+		const source = root.closest(".desk-composer-slot")?.hasAttribute("hidden");
+		for (const change of workChanges(previous, current)) {
+			const target = change.agent
+				? `.work-agent-line[data-agent="${CSS.escape(change.agent)}"]`
+				: change.target === "context"
+					? ".context-button"
+					: `.work-summary .work-${change.target}`;
+			const host = source
+				? root.closest(".desk-main")?.querySelector<HTMLElement>(".desk-conversation-tab")
+				: (root.querySelector<HTMLElement>(target) ??
+					(change.agent ? root.querySelector<HTMLElement>(".work-team") : null));
+			if (!host || host.dataset.feedback === change.event) continue;
+			const icon = host.querySelector(":scope > .work-beacon, :scope > .ui-icon, :scope > .usage-ring");
+			if (!icon) continue;
+			const { event } = change;
+			const stop = event === "aborted" || event === "dropped" || event === "paused" || event === "budget-limited";
+			host.dataset.feedback = event;
+			const scale =
+				event === "complete"
+					? [0.7, 1.4, 1]
+					: event === "compacted"
+						? [1.35, 0.68, 1]
+						: stop
+							? [1.15, 0.82, 1]
+							: [0.83, 1.2, 1];
+			const translate =
+				event === "failed" ? ["-3px 0", "3px 0", "-2px 0", "none"] : stop ? ["0 -4px", "none"] : ["0 3px", "none"];
+			animate(icon, { scale, translate }, { ease, duration: 0.5 }).finished.then(() => {
+				if (host.dataset.feedback === event) delete host.dataset.feedback;
+			});
+		}
+	}, [box, connected, view, context?.percent, context?.limit, compacting, compactions]);
 }
 
 /** Only the containing surface enters, never individual rows of text or code. */

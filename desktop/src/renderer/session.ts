@@ -30,6 +30,7 @@ import type {
 } from "../../../packages/coding-agent/src/modes/rpc/rpc-types";
 import type { RpcGoalCommand, RpcGoalResult } from "../../../packages/coding-agent/src/modes/rpc/rpc-goal";
 import type { TodoPhase } from "../../../packages/coding-agent/src/tools/details/todo";
+import type { Goal } from "../../../packages/coding-agent/src/tools/details/goal";
 import type { SubagentRunEnd } from "../../../packages/coding-agent/src/task/session-observer-registry";
 import type { DesktopAppBridge, ProjectBridge, ProjectRef, RpcDesktopFrame } from "../bridge";
 import type { DraftStore } from "./draft-store";
@@ -96,7 +97,16 @@ export interface LocalSessionSnapshot {
 	subagents: RpcSubagentSnapshot[];
 	/** Current turn only. No arguments, streaming output or completed task payloads. */
 	activeTools?: readonly { id: string; name: string; intent?: string }[];
-	recentAgents?: readonly { id: string; status: SubagentRunEnd; activity?: string }[];
+	recentAgents?: readonly {
+		id: string;
+		status: SubagentRunEnd;
+		activity?: string;
+		model?: string;
+		intelligence?: number;
+	}[];
+	/** A just-completed or removed goal can leave get_state before the next paint. */
+	recentGoal?: Goal;
+	completedCompactions?: number;
 	desktopStatus: RpcDesktopStatusSnapshot;
 	models: Model[];
 	thinkingLevels: ThinkingLevel[];

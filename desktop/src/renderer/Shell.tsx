@@ -506,7 +506,7 @@ export function Shell(props: ShellProps) {
 	const hasPendingDecision = pendingAskCount > 0 && phase !== "offline";
 	const connected = !!descriptor?.connected;
 	const view = useMemo(() => (snapshot ? activityFor(snapshot, connected) : null), [snapshot, connected]);
-	const hasActivity = chat && !!view && !!(view.total || view.agents.length);
+	const hasActivity = chat && !!view && !!(view.total || view.agents.length || view.goal);
 	const sourceKey = activeSessionId ?? "workspace";
 	const currentTabs = sourceTabs[sourceKey] ?? EMPTY_SOURCE_TABS;
 	const effectiveTabId = previousSessionId.current === activeSessionId ? currentTabs.activeId : null;

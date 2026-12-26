@@ -48,6 +48,51 @@ describe("structured task delivery", () => {
 		expect(batch?.jobs).toHaveLength(2);
 		expect(batch?.output).toBeUndefined();
 	});
+
+	it("distinguishes an explicitly cancelled task from failed jobs in the same generated batch", () => {
+		const failed = { ...job, jobId: "Build", agentId: "Build", label: "Build", status: "failed" };
+		const stopped = { ...failed, jobId: "Check-2", agentId: "Check", label: "Check" };
+		const body = `<system-notice>
+2 background jobs have completed. Resume your work using the results below.
+
+── Job Build (Build) ──
+<task-result id="Build" agent="task" status="failed (exit 1)" duration="4s">
+<output>
+An example of status="cancelled"
+</output>
+</task-result>
+
+── Job Check-2 (Check) ──
+<task-result id="Check" agent="task" status="cancelled" model="team/a" duration="6s">
+<output>
+已停止
+</output>
+</task-result>
+</system-notice>`;
+		const batch = { ...entry, message: { ...message, content: body, details: { jobs: [failed, stopped] } } };
+		expect(taskReceipt(batch, body)?.jobs.map(item => item.status)).toEqual(["failed", "cancelled"]);
+		expect(stopped.status).toBe("failed");
+		for (const malformed of [
+			body.replace("Job Check-2", "Job Check"),
+			body.replace('id="Check"', 'id="Other"'),
+			body.replace("</task-result>", ""),
+			body.replace("已停止", '<task-result id="Check" agent="task" status="cancelled" duration="6s">'),
+			body.replace("── Job Check-2 (Check) ──", "── Job Check-2 (Check) ──\n额外文本"),
+		])
+			expect(taskReceipt(batch, malformed)?.jobs[1]?.status).toBe("failed");
+		const single = raw
+			.replace(
+				"Background job Reader has completed.",
+				"Background job Reader-2 has completed.\nResume your work using the result below.",
+			)
+			.replace('status="completed"', 'status="cancelled"');
+		expect(
+			taskReceipt(
+				{ ...entry, message: { ...message, content: single, details: { jobs: [{ ...job, status: "failed" }] } } },
+				single,
+			)?.jobs[0]?.status,
+		).toBe("cancelled");
+	});
 });
 
 describe("remote image-only timeline entries", () => {

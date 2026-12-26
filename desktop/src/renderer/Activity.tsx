@@ -1,8 +1,9 @@
-import { type ReactNode, useState } from "react";
+import { type CSSProperties, type ReactNode, useState } from "react";
+import type { Goal } from "../../../packages/coding-agent/src/tools/details/goal";
 import type { TodoItem, TodoPhase } from "../../../packages/coding-agent/src/tools/details/todo";
 import { Icon, type IconName } from "./Icon";
 import type { LocalSessionSnapshot, SessionSnapshot } from "./session";
-import { agentStep, isLive, type WorkPhase } from "./work-state";
+import { agentModel, agentStep, isLive, type WorkPhase } from "./work-state";
 import { useReveal } from "./motion";
 import "./activity.css";
 
@@ -20,22 +21,79 @@ interface AgentLine {
 	id: string;
 	status: keyof typeof statusText;
 	model?: string;
+	intelligence?: number;
 	task?: string;
 	activity?: string;
 	result?: string;
 	progress?: LocalSessionSnapshot["subagents"][number]["progress"];
 }
 
-function agentLine(agent: LocalSessionSnapshot["subagents"][number]): AgentLine {
+function agentLine(
+	agent: LocalSessionSnapshot["subagents"][number],
+	models: LocalSessionSnapshot["models"],
+): AgentLine {
 	const p = agent.progress;
 	return {
 		id: agent.id,
 		status: agent.status,
-		model: p?.resolvedModelIdentity ?? p?.resolvedModel,
+		...agentModel(models, p),
 		task: agent.description || p?.description || agent.task || agent.assignment || p?.task,
 		activity: agentStep(p),
 		progress: p,
 	};
+}
+
+function identity(line: AgentLine) {
+	const score = line.intelligence;
+	// One continuous cool-to-warm scale. A worker's colour doesn't change as peers come and go.
+	const hue = score == null ? undefined : Math.min(390, Math.max(175, 60 + score * 4.5));
+	return {
+		"data-agent": line.id,
+		"data-status": line.status,
+		"data-intelligence": score,
+		style: hue == null ? undefined : ({ "--agent-color": `oklch(82% .12 ${hue})` } as CSSProperties),
+		title: [
+			line.id,
+			statusText[line.status],
+			line.model,
+			score == null ? undefined : `Intelligence Index ${score}`,
+			line.activity,
+			line.task,
+		]
+			.filter(Boolean)
+			.join(" · "),
+	};
+}
+
+const goalLabels: Record<Goal["status"], string> = {
+	active: "目标进行中",
+	paused: "目标已暂停",
+	complete: "目标已完成",
+	"budget-limited": "目标预算已用尽",
+	dropped: "目标已移除",
+};
+
+function GoalStatus({ goal }: { goal: Goal }) {
+	const status = goal.status;
+	return (
+		<span className="work-goal" data-status={status} title={`${goalLabels[status]} · ${goal.objective}`}>
+			<Icon
+				name={
+					status === "active"
+						? "context"
+						: status === "paused"
+							? "pause"
+							: status === "complete"
+								? "check"
+								: status === "dropped"
+									? "ban"
+									: "alert"
+				}
+				size={15}
+			/>
+			<b>{goalLabels[status]}</b>
+		</span>
+	);
 }
 
 function closed(task: TodoItem) {
@@ -48,7 +106,7 @@ export function activityFor(snapshot: SessionSnapshot, connected: boolean) {
 	let agents: AgentLine[];
 	if (snapshot.kind === "local") {
 		phases = snapshot.state.todoPhases.filter(phase => phase.tasks.length > 0);
-		agents = snapshot.subagents.map(agentLine);
+		agents = snapshot.subagents.map(agent => agentLine(agent, snapshot.models));
 		if (snapshot.recentAgents) agents.push(...snapshot.recentAgents);
 	} else {
 		const groups = new Map<string, TodoPhase>();
@@ -65,7 +123,17 @@ export function activityFor(snapshot: SessionSnapshot, connected: boolean) {
 	const next = tasks.find(task => task.status === "in_progress") ?? tasks.find(task => !closed(task));
 	const active = phases.find(phase => next && phase.tasks.includes(next));
 	const running = agents.filter(agent => agent.status === "running");
-	return { phases, agents, active, next, running, done: tasks.filter(closed).length, total: tasks.length };
+	const goal = snapshot.kind === "local" ? (snapshot.state.goal?.goal ?? snapshot.recentGoal) : undefined;
+	return {
+		phases,
+		agents,
+		active,
+		next,
+		running,
+		goal,
+		done: tasks.filter(task => task.status === "completed").length,
+		total: tasks.length,
+	};
 }
 
 export interface ActivityView {
@@ -74,6 +142,7 @@ export interface ActivityView {
 	active?: TodoPhase;
 	next?: TodoItem;
 	running: AgentLine[];
+	goal?: Goal;
 	done: number;
 	total: number;
 }
@@ -86,17 +155,10 @@ interface ActivityProps {
 }
 
 function AgentSignal({ line, live }: { line: AgentLine; live: boolean }) {
-	const ref = useReveal<HTMLSpanElement>(line.status, "0 3px");
 	const running = line.status === "running";
 	const detail = running ? line.activity || line.task || statusText.running : statusText[line.status];
 	return (
-		<span
-			ref={ref}
-			className="work-agent-line"
-			data-agent={line.id}
-			data-status={line.status}
-			title={[line.id, statusText[line.status], line.activity, line.task].filter(Boolean).join(" · ")}
-		>
+		<span className="work-agent-line" {...identity(line)}>
 			{running ? (
 				<i className="work-beacon" data-live={live} />
 			) : (
@@ -126,7 +188,7 @@ export function ActivitySummary({
 	phase,
 	children,
 }: ActivityProps & { children: ReactNode }) {
-	const { total, done, active, next, agents, running } = view;
+	const { total, done, active, next, agents, running, goal } = view;
 	const other = agents.filter(line => line.status !== "running");
 	const visible = [...running.slice(0, other.length ? 2 : 3), ...other].slice(0, 3);
 	return (
@@ -139,21 +201,25 @@ export function ActivitySummary({
 		>
 			<span className="work-summary-line">
 				{children}
+				{goal && <GoalStatus goal={goal} />}
 				{total > 0 && (
-					<span className="work-todo">
-						<Icon name="todo" />
+					<span className="work-todo" data-state={done === total ? "complete" : next ? "active" : "closed"}>
+						<Icon name={done === total ? "check" : "todo"} />
 						<b>
 							TODO {done}/{total}
 						</b>
 						<span className="work-summary-next">
-							{[active?.name, next?.content ?? "已结束"].filter(Boolean).join(" · ")}
+							{[active?.name, next?.content ?? (done === total ? "全部完成" : "已结束")]
+								.filter(Boolean)
+								.join(" · ")}
 						</span>
 					</span>
 				)}
 				{running.length > 0 && (
-					<span className="work-team">
+					<span className="work-team" title={`${running.length} 个子 Agent 运行中`}>
 						<Icon name="agents" size={14} />
-						运行中 {running.length}
+						<span>运行中</span>
+						{running.length}
 					</span>
 				)}
 				<Icon name="chevron-right" />
@@ -264,7 +330,7 @@ function Agents({ view }: { view: ActivityView }) {
 				const focused = focus === line.id;
 				const effort = line.progress?.resolvedThinkingLevel;
 				return (
-					<div className={`work-agent is-${line.status}`} key={line.id}>
+					<div className={`work-agent is-${line.status}`} key={line.id} {...identity(line)}>
 						<button type="button" aria-expanded={focused} onClick={() => setFocus(focused ? undefined : line.id)}>
 							<div className="work-agent-name">
 								<Icon name="dot" size={12} />
@@ -276,6 +342,7 @@ function Agents({ view }: { view: ActivityView }) {
 								<div className="work-model" title={line.model}>
 									{line.model}
 									{effort && ` · ${effort}`}
+									{line.intelligence != null && ` · 智能指数 ${line.intelligence}`}
 								</div>
 							)}
 							{line.task && line.task !== line.id && <div className="work-intent">{line.task}</div>}
@@ -323,6 +390,12 @@ export function Activity({ view, onToggle, phase }: ActivityProps) {
 				</button>
 			</header>
 			<div className="work-scroll">
+				{view.goal && (
+					<section className="work-objective">
+						<GoalStatus goal={view.goal} />
+						<p>{view.goal.objective}</p>
+					</section>
+				)}
 				{view.total > 0 && <Checklist view={view} />}
 				{view.agents.length > 0 && <Agents view={view} />}
 			</div>
