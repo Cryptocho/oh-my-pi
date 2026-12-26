@@ -1,4 +1,6 @@
 .composer {
+	--dragon-width: 78px;
+	--dragon-inset: 12px;
 	flex: none;
 	position: relative;
 	z-index: 2;
@@ -72,13 +74,14 @@
 	text-overflow: ellipsis;
 }
 
-[data-start="true"] .composer-edge {
-	padding-right: 18px;
+[data-start="true"] .composer {
+	--dragon-width: 96px;
+	--dragon-inset: 18px;
 }
 
 [data-start="true"] .composer-dragon {
-	width: 72px;
-	height: 60px;
+	/* The welcome scene has room above the rim; keep the centered input in place. */
+	margin-block-start: -20px;
 }
 
 [data-start="true"] :is(.composer-input, .composer-insert-mark) {
@@ -130,12 +133,12 @@
 	align-items: end;
 	gap: 8px;
 	min-height: 30px;
-	padding: 0 12px 0 4px;
+	padding: 0 var(--dragon-inset) 0 4px;
 }
 
 .composer-dragon {
-	width: 60px;
-	height: 50px;
+	width: var(--dragon-width);
+	aspect-ratio: 6 / 5;
 	margin: 0 0 -2px auto;
 	flex: none;
 	position: relative;
@@ -717,6 +720,7 @@
 
 @media (max-height: 740px) {
 	.composer {
+		--dragon-width: 54px;
 		padding-block: 3px;
 	}
 	.composer-input {
@@ -724,8 +728,10 @@
 		padding-top: 7px;
 		max-height: 21vh;
 	}
-	.composer-dragon {
-		width: 54px;
-		height: 45px;
+	[data-start="true"] .composer {
+		--dragon-width: 72px;
+	}
+	[data-start="true"] .composer-dragon {
+		margin-block-start: 0;
 	}
 }

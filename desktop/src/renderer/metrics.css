@@ -178,6 +178,11 @@
 	overflow-y: auto;
 	padding: 14px 16px;
 }
+.composer:has(.composer-dragon) .metrics-detail {
+	--metrics-inset: max(87px, var(--dragon-width) + var(--dragon-inset) + 8px);
+	right: var(--metrics-inset);
+	width: min(310px, 100% - var(--metrics-inset));
+}
 .metrics-detail > * { flex: none; }
 .context-detail {
 	display: flex;
