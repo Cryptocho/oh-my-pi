@@ -14,6 +14,7 @@ import { CodeFence } from "./CodeFence";
 import { HeightIndex } from "./height-index";
 import { MarkdownDocument } from "./markdown-client";
 import type { MarkdownBlock } from "./markdown-render";
+import { parseThreadFileTarget, type ThreadFileTarget } from "./file-links";
 
 export interface MarkdownBodyHandle {
 	append(delta: string): void;
@@ -25,6 +26,7 @@ export interface MarkdownBodyProps {
 	source: string;
 	streaming?: boolean;
 	onOpenLink?: (href: string) => void;
+	onOpenFile?: (target: ThreadFileTarget) => void;
 	scrollRoot?: HTMLElement | null;
 }
 
@@ -85,7 +87,12 @@ function BlockView({
 	return (
 		<div className="thread-markdown-item" ref={ref} style={{ top }}>
 			{block.kind === "code" ? (
-				<CodeFence code={block.code} language={block.language} highlighted={block.highlighted} lines={block.lines} />
+				<CodeFence
+					code={block.code}
+					language={block.language}
+					highlighted={block.highlighted}
+					lines={block.lines}
+				/>
 			) : (
 				<div className="thread-markdown-html" dangerouslySetInnerHTML={{ __html: block.html }} />
 			)}
@@ -98,6 +105,7 @@ export function MarkdownBody({
 	source,
 	streaming = false,
 	onOpenLink,
+	onOpenFile,
 	scrollRoot: providedRoot,
 }: MarkdownBodyProps & { ref?: Ref<MarkdownBodyHandle> }) {
 	const [document, setDocument] = useState<MarkdownDocument | null>(null);
@@ -212,7 +220,8 @@ export function MarkdownBody({
 			if (!heights.update(index, height)) return;
 			const root = scrollRoot;
 			const body = bodyRef.current;
-			const bodyTop = root && body ? body.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop : 0;
+			const bodyTop =
+				root && body ? body.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop : 0;
 			if (root && body && index < heights.indexAt(Math.max(0, root.scrollTop - bodyTop))) {
 				root.scrollTop += height - previous;
 			}
@@ -237,9 +246,11 @@ export function MarkdownBody({
 			const href = anchor?.getAttribute("href");
 			if (!href) return;
 			event.preventDefault();
-			onOpenLink?.(href);
+			const fileTarget = parseThreadFileTarget(href);
+			if (fileTarget) onOpenFile?.(fileTarget);
+			else if (/^https?:\/\//i.test(href)) onOpenLink?.(href);
 		},
-		[onOpenLink],
+		[onOpenFile, onOpenLink],
 	);
 
 	return (

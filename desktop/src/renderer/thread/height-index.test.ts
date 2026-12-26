@@ -19,10 +19,26 @@ describe("Thread variable-height index", () => {
 
 	it("resolves offsets in a 10,000-row transcript without storing a full rendered list", () => {
 		const index = new HeightIndex();
-		index.sync(Array.from({ length: 10_000 }, (_, row) => `row-${row}`), () => 72);
+		index.sync(
+			Array.from({ length: 10_000 }, (_, row) => `row-${row}`),
+			() => 72,
+		);
 		index.update(8_200, 1_240);
 		expect(index.offset(8_201)).toBe(8_200 * 72 + 1_240);
 		expect(index.indexAt(8_200 * 72 + 900)).toBe(8_200);
 		expect(index.total).toBe(9_999 * 72 + 1_240);
+	});
+
+	it("retains the measured height needed to restore an anchor deep inside a long reply", () => {
+		const index = new HeightIndex();
+		index.sync(["before", "long-reply", "after"], () => 90);
+		index.update(1, 8_400);
+		const savedOffset = index.offset(1) + 5_000;
+
+		index.sync(["before", "long-reply", "after"], () => 3_600);
+
+		expect(index.height(1)).toBe(8_400);
+		expect(index.indexAt(savedOffset)).toBe(1);
+		expect(index.offset(1) + 5_000).toBe(savedOffset);
 	});
 });

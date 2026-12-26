@@ -1,6 +1,7 @@
 import {
 	app,
 	BrowserWindow,
+	clipboard,
 	dialog,
 	ipcMain,
 	Menu,
@@ -16,14 +17,24 @@ import { StringDecoder } from "node:string_decoder";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type {
+	ImportedDesktopFile,
 	LocalSessionOptions,
 	ProjectFileEntry,
 	ProjectFilePage,
 	ProjectFilePreview,
+	ProjectFileSearchPage,
+	ProjectFileTarget,
 	ProjectRef,
 	RpcDesktopFrame,
 	RpcHostFrame,
 } from "./bridge";
+import {
+	importClipboardImage,
+	importSelectedFiles,
+	readProjectFile,
+	resolveProjectTarget,
+	searchProjectFiles,
+} from "./native/project-files";
 import type { RpcCommand } from "../../packages/coding-agent/src/modes/rpc/rpc-types";
 
 const fsConstants = nodeFs.constants;
@@ -32,10 +43,17 @@ const MAX_RPC_FRAME_BYTES = 64 * 1024 * 1024;
 const RPC_CHUNK_BYTES = 256 * 1024;
 const MAX_REMOTE_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_PROJECT_PAGE = 200;
-const MAX_FILE_PREVIEW_BYTES = 1024 * 1024;
 const MAX_STORED_PROJECTS = 32;
 const RPC_REQUEST_TIMEOUT_MS = 120_000;
 const REMOTE_REQUEST_TIMEOUT_MS = 120_000;
+const CLIPBOARD_IMAGE_MIME_TYPES = [
+	"image/png",
+	"image/jpeg",
+	"image/gif",
+	"image/webp",
+	"image/bmp",
+] as const;
+type ClipboardImageMimeType = (typeof CLIPBOARD_IMAGE_MIME_TYPES)[number];
 const CSP = [
 	"default-src 'self'",
 	"script-src 'self'",
@@ -355,14 +373,85 @@ function registerIpcHandlers(): void {
 		pendingProjectLaunches.length = 0;
 	});
 
+	ipcMain.handle(
+		"projects:resolve-target",
+		async (event, projectId: unknown, rawPath: unknown, line: unknown, column: unknown, endLine: unknown) => {
+			assertTrustedRenderer(event);
+			const project = await requireProject(projectId);
+			return resolveProjectTarget(
+				project.id,
+				project.rootPath,
+				requireString(rawPath, "path", 4096),
+				normalizeOptionalLine(line, "行号"),
+				normalizeOptionalLine(column, "列号"),
+				normalizeOptionalLine(endLine, "结束行号"),
+			) satisfies Promise<ProjectFileTarget>;
+		},
+	);
+
+	ipcMain.handle("projects:search-files", async (event, projectId: unknown, query: unknown, limit: unknown) => {
+		assertTrustedRenderer(event);
+		const project = await requireProject(projectId);
+		if (typeof query !== "string" || query.length > 256) {
+			throw new Error("文件搜索最多支持 256 个字符，请缩短关键词。");
+		}
+		return searchProjectFiles(
+			project.rootPath,
+			query,
+			limit === undefined ? undefined : normalizeSearchLimit(limit),
+		) satisfies Promise<ProjectFileSearchPage>;
+	});
+
+	ipcMain.handle("projects:choose-files", async (event, rawProjectId: unknown) => {
+		assertTrustedRenderer(event);
+		const projectId = normalizeOptionalProjectId(rawProjectId);
+		const project = projectId ? await requireProject(projectId) : undefined;
+		const options: Electron.OpenDialogOptions = {
+			title: "选择要引用或导入的文件",
+			defaultPath: project?.rootPath ?? app.getPath("documents"),
+			properties: ["openFile", "multiSelections"],
+		};
+		const result = mainWindow
+			? await dialog.showOpenDialog(mainWindow, options)
+			: await dialog.showOpenDialog(options);
+		if (result.canceled) return [] satisfies ImportedDesktopFile[];
+		return importSelectedFiles(project?.id, project?.rootPath, result.filePaths);
+	});
+
+	ipcMain.handle("projects:import-dropped", async (event, rawProjectId: unknown, rawPaths: unknown) => {
+		assertTrustedRenderer(event);
+		const projectId = normalizeOptionalProjectId(rawProjectId);
+		const project = projectId ? await requireProject(projectId) : undefined;
+		if (!Array.isArray(rawPaths) || rawPaths.length > 12) {
+			throw new Error("一次最多导入 12 个文件，请减少选择后重试。");
+		}
+		const selectedPaths = rawPaths.map((value, index) => requireString(value, `files[${index}]`, 4096));
+		return importSelectedFiles(project?.id, project?.rootPath, selectedPaths);
+	});
+
+	ipcMain.handle("projects:import-clipboard-image", async (event, rawProjectId: unknown) => {
+		assertTrustedRenderer(event);
+		const projectId = normalizeOptionalProjectId(rawProjectId);
+		if (projectId) await requireProject(projectId);
+		const items = await clipboard.read();
+		for (const item of items) {
+			const imageType = item.types.find(isClipboardImageMimeType);
+			if (!imageType) continue;
+			return importClipboardImage(await item.getType(imageType));
+		}
+		return null;
+	});
+
 	ipcMain.handle("projects:list-files", async (event, projectId: unknown, relativePath: unknown, offset: unknown) => {
 		assertTrustedRenderer(event);
 		const project = await requireProject(projectId);
 		const normalizedPath = normalizeRelativePath(relativePath);
 		const pageOffset = normalizeOffset(offset);
 		const directoryPath = await resolveProjectPath(project, normalizedPath);
-		const directoryStats = await fs.stat(directoryPath);
-		if (!directoryStats.isDirectory()) throw new Error("所选路径不是目录。");
+		const directoryStats = await fs.lstat(directoryPath);
+		if (directoryStats.isSymbolicLink() || !directoryStats.isDirectory()) {
+			throw new Error("所选路径不是项目内的普通目录。");
+		}
 
 		const directoryEntries = await fs.readdir(directoryPath, { withFileTypes: true });
 		const visible = directoryEntries
@@ -385,31 +474,17 @@ function registerIpcHandlers(): void {
 		return { entries, nextOffset } satisfies ProjectFilePage;
 	});
 
-	ipcMain.handle("projects:read-file", async (event, projectId: unknown, relativePath: unknown) => {
+	ipcMain.handle("projects:read-file", async (event, projectId: unknown, relativePath: unknown, line: unknown) => {
 		assertTrustedRenderer(event);
 		const project = await requireProject(projectId);
 		const normalizedPath = normalizeRelativePath(relativePath);
 		if (!normalizedPath) throw new Error("请选择要预览的文件。");
-		const filePath = await resolveProjectPath(project, normalizedPath);
-		const stats = await fs.lstat(filePath);
-		if (stats.isSymbolicLink() || !stats.isFile()) throw new Error("只能预览普通文件。");
-		const file = await fs.open(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-		try {
-			const openedStats = await file.stat();
-			const bytesToRead = Math.min(openedStats.size, MAX_FILE_PREVIEW_BYTES);
-			const bytes = Buffer.alloc(bytesToRead);
-			const { bytesRead } = await file.read(bytes, 0, bytesToRead, 0);
-			const preview = bytes.subarray(0, bytesRead);
-			if (preview.includes(0)) throw new Error("该文件包含二进制数据，无法作为文本预览。");
-			return {
-				name: path.posix.basename(normalizedPath),
-				content: preview.toString("utf8"),
-				truncated: openedStats.size > bytesRead,
-				sizeBytes: openedStats.size,
-			} satisfies ProjectFilePreview;
-		} finally {
-			await file.close();
-		}
+		return readProjectFile(
+			project.id,
+			project.rootPath,
+			normalizedPath,
+			normalizeOptionalLine(line, "行号"),
+		) satisfies Promise<ProjectFilePreview>;
 	});
 
 	ipcMain.handle("local:start", async (event, rawOptions: unknown) => {
@@ -576,12 +651,39 @@ function normalizeOffset(value: unknown): number {
 	return value;
 }
 
+function normalizeOptionalLine(value: unknown, label: string): number | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+		throw new Error(`文件链接${label}无效。`);
+	}
+	return value;
+}
+
+function normalizeSearchLimit(value: unknown): number {
+	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+		throw new Error("文件搜索结果数量无效。");
+	}
+	return Math.min(value, 50);
+}
+
+function normalizeOptionalProjectId(value: unknown): string | undefined {
+	if (value === undefined) return undefined;
+	return requireString(value, "projectId", 128);
+}
+
+function isClipboardImageMimeType(value: string): value is ClipboardImageMimeType {
+	return CLIPBOARD_IMAGE_MIME_TYPES.some(type => type === value);
+}
+
 async function resolveProjectPath(project: StoredProject, relativePath: string): Promise<string> {
-	const candidate = path.resolve(project.rootPath, ...relativePath.split("/").filter(Boolean));
-	if (!isPathInside(project.rootPath, candidate)) throw new Error("文件路径不能跳出项目目录。");
-	const realPath = await fs.realpath(candidate);
-	if (!isPathInside(project.rootPath, realPath)) throw new Error("符号链接不能指向项目目录之外。");
-	return realPath;
+	let directoryPath = project.rootPath;
+	for (const part of relativePath.split("/").filter(Boolean)) {
+		directoryPath = path.join(directoryPath, part);
+		const stats = await fs.lstat(directoryPath);
+		if (stats.isSymbolicLink()) throw new Error("文件路径不能通过符号链接访问。");
+		if (!stats.isDirectory()) throw new Error("所选路径不是项目内的普通目录。");
+	}
+	return directoryPath;
 }
 
 function isPathInside(root: string, candidate: string): boolean {

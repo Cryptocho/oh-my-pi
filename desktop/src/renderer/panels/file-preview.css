@@ -1,0 +1,240 @@
+.file-preview {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+	min-height: 0;
+	flex: 1;
+	container-type: inline-size;
+	background: var(--code);
+}
+
+.file-preview > header,
+.file-preview > footer,
+.file-pagination {
+	flex: none;
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	color: var(--muted);
+	background: #222638;
+}
+
+.file-preview > header {
+	padding: 2px 8px 2px 12px;
+	min-height: var(--bar-height);
+	border-bottom: 1px solid var(--line);
+}
+
+.file-preview > header > .ui-icon {
+	color: var(--accent);
+	margin-right: 3px;
+}
+
+.file-location {
+	flex: 1;
+	min-width: 0;
+	font: 12px/16px var(--mono);
+}
+
+.file-location strong,
+.file-location span {
+	display: block;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.file-location strong {
+	color: var(--text);
+	font: 550 14px/19px var(--font);
+}
+
+.file-preview > footer {
+	justify-content: flex-end;
+	min-height: 41px;
+	padding: 5px 10px;
+	font-size: 12px;
+	border-top: 1px solid var(--line);
+	flex-wrap: wrap;
+}
+
+.file-size,
+.file-pagination {
+	margin-right: auto;
+	font-family: var(--mono);
+	white-space: nowrap;
+}
+
+.file-pagination { gap: 3px; }
+
+.file-preview .ui-btn {
+	padding: 4px 9px;
+	font-size: 13px;
+	color: var(--text);
+}
+
+.file-preview .file-quote:enabled {
+	background: #334971;
+	color: #dceaff;
+}
+
+.file-preview .file-quote:enabled:hover {
+	background: #435f8e;
+	color: #f4f8ff;
+}
+
+.file-preview .source-wrap {
+	background: transparent;
+	color: var(--muted);
+}
+
+.file-preview .source-wrap[aria-pressed="true"] {
+	background: var(--selected);
+	color: #c9deff;
+}
+
+.file-warning {
+	flex: none;
+	max-height: 17vh;
+	overflow: auto;
+	overflow-wrap: anywhere;
+	background: #302923;
+	color: var(--yellow);
+	font-size: 13px;
+	padding: 7px 14px;
+}
+
+.file-placeholder {
+	display: grid;
+	flex: 1;
+	place-content: center;
+	justify-items: center;
+	gap: 13px;
+	color: var(--muted);
+	text-align: center;
+	padding: 20px;
+}
+
+.source-scroll,
+.file-markdown {
+	min-height: 0;
+	flex: 1;
+	overflow: auto;
+	overscroll-behavior: contain;
+	scrollbar-gutter: stable;
+	outline-offset: -2px;
+}
+
+.file-markdown {
+	padding: 12px clamp(12px, 3cqi, 24px);
+	overflow-wrap: anywhere;
+}
+
+.source-scroll {
+	font: 15px/21px var(--mono);
+	padding-block: 7px;
+	background: var(--code);
+}
+
+.source-scroll .source-sheet {
+	display: grid;
+	grid-template-columns: max-content minmax(0, 1fr);
+	min-width: 100%;
+	width: max-content;
+	margin: 0;
+	border: none;
+	border-radius: 0;
+	background: none;
+	overflow: visible;
+	font: inherit;
+	font-variant-ligatures: none;
+}
+
+.source-scroll[data-wrap="true"] .source-sheet {
+	width: 100%;
+}
+
+.source-sheet pre,
+.source-numbers {
+	display: grid;
+	grid-template-rows: subgrid;
+	grid-row: 1 / -1;
+}
+
+.source-sheet pre {
+	grid-column: 2;
+	margin: 0;
+	tab-size: 4;
+	font: inherit;
+	color: var(--text);
+	user-select: text;
+}
+
+.source-sheet code {
+	padding-inline: 11px 14px;
+	min-height: 1lh;
+}
+
+.source-scroll[data-wrap="true"] code {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+.source-sheet .source-band {
+	background: #2c3959;
+}
+
+.source-sheet .source-band .hljs-comment {
+	color: #c6d1eb;
+}
+
+.source-numbers {
+	grid-column: 1;
+	position: sticky;
+	left: 0;
+	z-index: 1;
+	text-align: right;
+	color: var(--dim);
+	border-right: 1px solid #32384c;
+	background: #1a1d2c;
+	user-select: none;
+}
+
+.source-numbers button {
+	display: flex;
+	justify-content: flex-end;
+	align-items: flex-start;
+	padding-inline: 11px 9px;
+	min-width: 5ch;
+	font-size: 13px;
+	outline-offset: -2px;
+}
+
+.source-numbers button:hover {
+	background: var(--selected);
+	color: white;
+}
+
+.source-numbers .is-addressed {
+	color: #d3e3ff;
+	box-shadow: inset 3px 0 var(--accent);
+	background: #344971;
+}
+
+@container (width < 520px) {
+	.source-scroll {
+		font-size: 14px;
+		line-height: 20px;
+	}
+	.file-preview > header,
+	.file-preview > footer {
+		padding-inline: 8px;
+		gap: 5px;
+	}
+	.file-preview .ui-btn {
+		padding-inline: 8px;
+		gap: 4px;
+	}
+	.source-numbers button { padding-inline: 9px 7px; }
+	.source-sheet code { padding-inline: 8px 10px; }
+}

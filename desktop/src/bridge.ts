@@ -46,7 +46,49 @@ export interface ProjectFilePreview {
 	content: string;
 	truncated: boolean;
 	sizeBytes: number;
+	startLine?: number;
+	targetLine?: number;
 }
+
+export interface ProjectFileTarget {
+	projectId: string;
+	relativePath: string;
+	line?: number;
+	column?: number;
+	endLine?: number;
+}
+
+export interface ProjectFileSearchResult {
+	name: string;
+	relativePath: string;
+	kind: "file" | "directory";
+}
+
+export interface ProjectFileSearchPage {
+	results: ProjectFileSearchResult[];
+	truncated: boolean;
+}
+
+export type ImportedDesktopFile =
+	| {
+			kind: "reference";
+			target: ProjectFileTarget;
+			name: string;
+			sizeBytes: number;
+	  }
+	| {
+			kind: "text";
+			name: string;
+			content: string;
+			sizeBytes: number;
+	  }
+	| {
+			kind: "image";
+			name: string;
+			mimeType: string;
+			bytes: Uint8Array;
+			sizeBytes: number;
+	  };
 
 export type RpcHostFrame =
 	| RpcHostToolResult
@@ -106,8 +148,19 @@ export interface ProjectBridge {
 	list(): Promise<ProjectRef[]>;
 	getLaunchProject(): Promise<ProjectRef | null>;
 	onLaunchRequested(handler: (project: ProjectRef) => void): () => void;
+	resolveTarget(
+		projectId: string,
+		path: string,
+		line?: number,
+		column?: number,
+		endLine?: number,
+	): Promise<ProjectFileTarget>;
+	searchFiles(projectId: string, query: string, limit?: number): Promise<ProjectFileSearchPage>;
+	chooseFiles(projectId?: string): Promise<ImportedDesktopFile[]>;
+	importDropped(projectId: string | undefined, files: File[]): Promise<ImportedDesktopFile[]>;
+	importClipboardImage(projectId?: string): Promise<ImportedDesktopFile | null>;
 	listFiles(projectId: string, relativePath: string, offset?: number): Promise<ProjectFilePage>;
-	readFile(projectId: string, relativePath: string): Promise<ProjectFilePreview>;
+	readFile(projectId: string, relativePath: string, line?: number): Promise<ProjectFilePreview>;
 }
 
 export interface DesktopBridge {

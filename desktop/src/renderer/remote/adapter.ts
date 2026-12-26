@@ -1,4 +1,5 @@
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { RemoteBridge } from "../../bridge";
 import { splitUpstreamRouting } from "../../../../packages/coding-agent/src/config/model-selector";
 import type {
@@ -398,18 +399,34 @@ export class RemoteDataAdapter {
 	}
 
 	#commands(record: RemoteConnectionRecord): SessionCommandAPI {
-		const send = async (action: RemoteAction): Promise<string> => {
+		const send = async (action: RemoteAction, images?: readonly ImageContent[]): Promise<string> => {
+			this.#assertActive(record, record.generation);
+			if (!record.snapshot || record.snapshot.rights.mode === "read") {
+				throw new RemoteAdapterError("当前远程会话为只读；请先获得控制权再发送。", "read_only");
+			}
+			if (images && images.length > 0) {
+				throw new RemoteAdapterError(
+					"桌面远程会话暂不支持图片附件传输；图片草稿已保留。",
+					"unsupported_action",
+				);
+			}
 			const response = objectValue(await this.#callForSession(record, "send", { action }));
 			return typeof response.id === "string" ? response.id : "";
 		};
 		return {
-			prompt: (message, behavior) =>
-			send({ kind: behavior === "steer" ? "steer" : behavior === "followUp" ? "queue" : "send", text: message }),
-			steer: async message => {
-				await send({ kind: "steer", text: message });
+			prompt: (message, behavior, images) =>
+				send(
+					{
+						kind: behavior === "steer" ? "steer" : behavior === "followUp" ? "queue" : "send",
+						text: message,
+					},
+					images,
+				),
+			steer: async (message, images) => {
+				await send({ kind: "steer", text: message }, images);
 			},
-			followUp: async message => {
-				await send({ kind: "queue", text: message });
+			followUp: async (message, images) => {
+				await send({ kind: "queue", text: message }, images);
 			},
 			abort: async () => {
 				await send({ kind: "interrupt" });

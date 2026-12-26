@@ -1,0 +1,80 @@
+.thread-user-message-long {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+}
+
+.thread-user-message-body {
+	min-width: 0;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+.thread-user-message-references {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 5px;
+	min-width: 0;
+	margin-top: 5px;
+	padding-top: 5px;
+	border-top: 1px solid var(--line);
+}
+
+.thread-user-message-references-label,
+.thread-user-message-more {
+	flex: none;
+	color: var(--muted);
+	font-size: 11px;
+}
+
+.thread-user-message-references .thread-file-link {
+	display: inline-flex;
+	align-items: center;
+	min-height: 28px;
+	max-width: 100%;
+	padding: 4px 8px;
+	border: 1px solid var(--line);
+	border-radius: 7px;
+	background: var(--raised);
+	font-size: 12px;
+	line-height: 1.2;
+	overflow-wrap: anywhere;
+}
+
+.thread-user-message-controls {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px;
+	min-width: 0;
+	margin-top: 5px;
+	padding-top: 5px;
+	border-top: 1px solid var(--line);
+}
+
+.thread-user-message-summary {
+	flex: 1 1 150px;
+	min-width: 0;
+	color: var(--muted);
+	font-size: 11px;
+}
+
+.thread-user-message-control {
+	display: inline-flex;
+	flex: none;
+	align-items: center;
+	justify-content: center;
+	min-height: 28px;
+	padding: 4px 8px;
+	border: 1px solid var(--line);
+	border-radius: 7px;
+	background: var(--raised);
+	color: var(--text);
+	font-size: 12px;
+}
+
+.thread-user-message-control:hover {
+	border-color: var(--accent);
+	color: var(--accent);
+}

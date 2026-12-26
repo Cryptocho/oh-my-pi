@@ -5,17 +5,23 @@ import { Icon } from "../Icon";
 import { HeightIndex } from "./height-index";
 import { isVisibleTimelineEntry, MessageRow, type TimelineRow } from "./MessageRow";
 import { assistantTextParts, assistantToolCalls, isToolEntry, roughEntryLength, visibleRole } from "./message-utils";
+import type { ThreadFileTarget } from "./file-links";
 
 const OVERSCAN_PX = 820;
 const HISTORY_EDGE_PX = 180;
 const LATEST_EDGE_PX = 96;
-const LIST_TOP = 48;
+
+const sessionHeightIndexes = new Map<string, HeightIndex>();
 
 export interface ThreadProps {
 	sessionId: string;
 	transcript: TranscriptStore;
 	onOpenLink?: (href: string) => void;
+	onOpenFile?: (target: ThreadFileTarget) => void;
+	onQuote?: (text: string) => void;
 }
+
+const sessionAnchors = new Map<string, { key: string; offset: number; pinned: boolean }>();
 
 function buildTimelineRows(sessionId: string, ids: readonly string[], transcript: TranscriptStore): TimelineRow[] {
 	const rows: TimelineRow[] = [];
@@ -107,23 +113,43 @@ function useMessageIds(sessionId: string, transcript: TranscriptStore): readonly
 	return ids;
 }
 
-export function Thread({ sessionId, transcript, onOpenLink }: ThreadProps) {
-	return <ThreadSession key={sessionId} sessionId={sessionId} transcript={transcript} onOpenLink={onOpenLink} />;
+export function Thread({ sessionId, transcript, onOpenLink, onOpenFile, onQuote }: ThreadProps) {
+	return (
+		<ThreadSession
+			key={sessionId}
+			sessionId={sessionId}
+			transcript={transcript}
+			onOpenLink={onOpenLink}
+			onOpenFile={onOpenFile}
+			onQuote={onQuote}
+		/>
+	);
 }
 
 function ThreadSession({
 	sessionId,
 	transcript,
 	onOpenLink,
-}: Required<Pick<ThreadProps, "sessionId" | "transcript">> & Pick<ThreadProps, "onOpenLink">) {
+	onOpenFile,
+	onQuote,
+}: Required<Pick<ThreadProps, "sessionId" | "transcript">> &
+	Pick<ThreadProps, "onOpenLink" | "onOpenFile" | "onQuote">) {
 	const ids = useMessageIds(sessionId, transcript);
 	const rows = useMemo(() => buildTimelineRows(sessionId, ids, transcript), [ids, sessionId, transcript]);
 	const rowByKey = useMemo(() => new Map(rows.map(row => [row.key, row])), [rows]);
-	const heightIndex = useMemo(() => new HeightIndex(), [sessionId]);
+	const heightIndex = useMemo(() => {
+		const previous = sessionHeightIndexes.get(sessionId);
+		if (previous) return previous;
+		const created = new HeightIndex();
+		sessionHeightIndexes.set(sessionId, created);
+		return created;
+	}, [sessionId]);
 	const scrollRef = useRef<HTMLDivElement>(null);
 	const rowsRef = useRef<readonly TimelineRow[]>([]);
 	const anchorRef = useRef<{ key: string; offset: number } | undefined>(undefined);
 	const pinnedRef = useRef(true);
+	const userScrollIntentRef = useRef(0);
+	const anchorScrollIntentRef = useRef(0);
 	const initializedRef = useRef(false);
 	const loadBusyRef = useRef(false);
 	const bottomFrameRef = useRef(0);
@@ -133,6 +159,9 @@ function ThreadSession({
 	const [historyVersion, setHistoryVersion] = useState(0);
 	const [historyLoading, setHistoryLoading] = useState(false);
 	const [historyError, setHistoryError] = useState("");
+	const showHistory = transcript.hasOlder(sessionId) || historyLoading || !!historyError;
+	const listTop = showHistory ? 48 : 12;
+	const committedTop = useRef(listTop);
 	const [showLatest, setShowLatest] = useState(false);
 	const attachViewport = useCallback((node: HTMLDivElement | null) => {
 		scrollRef.current = node;
@@ -141,36 +170,61 @@ function ThreadSession({
 
 	const rowIndexByKey = useMemo(() => new Map(rows.map((row, index) => [row.key, index])), [rows]);
 	const rowKeys = useMemo(() => rows.map(row => row.key), [rows]);
-	useMemo(() => heightIndex.sync(rowKeys, key => {
-		const row = rowByKey.get(key);
-		return row ? estimateRowHeight(row, sessionId, transcript) : 96;
-	}), [heightIndex, rowByKey, rowKeys, sessionId, transcript]);
+	useMemo(
+		() =>
+			heightIndex.sync(rowKeys, key => {
+				const row = rowByKey.get(key);
+				return row ? estimateRowHeight(row, sessionId, transcript) : 96;
+			}),
+		[heightIndex, rowByKey, rowKeys, sessionId, transcript],
+	);
 
 	const saveAnchor = useCallback(() => {
 		const root = scrollRef.current;
-		if (!root || rowsRef.current.length === 0) return;
-		const index = heightIndex.indexAt(Math.max(0, root.scrollTop - LIST_TOP));
+		if (!root || rowsRef.current.length === 0 || userScrollIntentRef.current !== anchorScrollIntentRef.current)
+			return;
+		if (root.clientHeight > 0) {
+			pinnedRef.current = root.scrollHeight - root.scrollTop - root.clientHeight <= LATEST_EDGE_PX;
+		}
+		const index = heightIndex.indexAt(Math.max(0, root.scrollTop - committedTop.current));
 		const row = rowsRef.current[index];
-		if (row) anchorRef.current = { key: row.key, offset: root.scrollTop - LIST_TOP - heightIndex.offset(index) };
-	}, [heightIndex]);
+		if (row) {
+			const anchor = { key: row.key, offset: root.scrollTop - committedTop.current - heightIndex.offset(index) };
+			anchorRef.current = anchor;
+			sessionAnchors.set(sessionId, { ...anchor, pinned: pinnedRef.current });
+		}
+	}, [anchorScrollIntentRef, heightIndex, sessionId, userScrollIntentRef]);
+
+	useLayoutEffect(
+		() => () => {
+			anchorScrollIntentRef.current = userScrollIntentRef.current;
+			saveAnchor();
+		},
+		[saveAnchor],
+	);
 
 	const recalculateRange = useCallback(() => {
 		const root = scrollRef.current;
 		if (!root) return;
 		const count = rowsRef.current.length;
-		const start = heightIndex.indexAt(Math.max(0, root.scrollTop - LIST_TOP - OVERSCAN_PX));
-		const end = Math.min(count, heightIndex.indexAt(root.scrollTop + root.clientHeight - LIST_TOP + OVERSCAN_PX) + 2);
+		const start = heightIndex.indexAt(Math.max(0, root.scrollTop - committedTop.current - OVERSCAN_PX));
+		const end = Math.min(
+			count,
+			heightIndex.indexAt(root.scrollTop + root.clientHeight - committedTop.current + OVERSCAN_PX) + 2,
+		);
 		setRange(previous => (previous.start === start && previous.end === end ? previous : { start, end }));
 	}, [heightIndex]);
 
 	const followLatest = useCallback(() => {
 		const root = scrollRef.current;
 		if (!root) return;
+		const userScrollIntent = userScrollIntentRef.current;
 		pinnedRef.current = true;
 		setShowLatest(false);
 		if (bottomFrameRef.current) cancelAnimationFrame(bottomFrameRef.current);
 		bottomFrameRef.current = requestAnimationFrame(() => {
 			bottomFrameRef.current = 0;
+			if (userScrollIntentRef.current !== userScrollIntent) return;
 			const current = scrollRef.current;
 			if (!current) return;
 			current.scrollTop = current.scrollHeight;
@@ -199,13 +253,33 @@ function ThreadSession({
 		const root = scrollRef.current;
 		if (!root) return;
 		const previousRows = rowsRef.current;
-		const changed = previousRows.length !== rows.length || previousRows.some((row, index) => row.key !== rows[index]?.key);
+		// Finishing the last history page also removes the button above the first row.
+		// Restore against the new origin even if no additional visible rows were added.
+		const changed =
+			committedTop.current !== listTop ||
+			previousRows.length !== rows.length ||
+			previousRows.some((row, index) => row.key !== rows[index]?.key);
+		committedTop.current = listTop;
 		rowsRef.current = rows;
+		if (initializedRef.current && userScrollIntentRef.current !== anchorScrollIntentRef.current) {
+			recalculateRange();
+			return;
+		}
 		if (changed) {
 			if (!initializedRef.current) {
 				initializedRef.current = true;
-				pinnedRef.current = true;
-				root.scrollTop = root.scrollHeight;
+				const saved = sessionAnchors.get(sessionId);
+				const savedIndex = saved ? rows.findIndex(row => row.key === saved.key) : -1;
+				if (saved && savedIndex >= 0) {
+					anchorRef.current = { key: saved.key, offset: saved.offset };
+					pinnedRef.current = saved.pinned;
+					root.scrollTop = saved.pinned
+						? root.scrollHeight
+						: listTop + heightIndex.offset(savedIndex) + saved.offset;
+				} else {
+					pinnedRef.current = true;
+					root.scrollTop = root.scrollHeight;
+				}
 				saveAnchor();
 			} else if (pinnedRef.current) {
 				root.scrollTop = root.scrollHeight;
@@ -213,7 +287,7 @@ function ThreadSession({
 			} else {
 				const anchor = anchorRef.current;
 				const index = anchor ? rows.findIndex(row => row.key === anchor.key) : -1;
-				if (index >= 0 && anchor) root.scrollTop = LIST_TOP + heightIndex.offset(index) + anchor.offset;
+				if (index >= 0 && anchor) root.scrollTop = listTop + heightIndex.offset(index) + anchor.offset;
 				saveAnchor();
 			}
 		} else if (layoutVersion > 0 && pinnedRef.current) {
@@ -221,31 +295,104 @@ function ThreadSession({
 			saveAnchor();
 		}
 		recalculateRange();
-	}, [heightIndex, layoutVersion, recalculateRange, rows, saveAnchor]);
+	}, [heightIndex, layoutVersion, listTop, recalculateRange, rows, saveAnchor, sessionId]);
 
 	useEffect(() => {
 		const root = scrollRoot;
 		if (!root) return;
 		let frame = 0;
+		const trackUserScrollIntent = () => {
+			const previousTop = root.scrollTop;
+			const intent = ++userScrollIntentRef.current;
+			const wasPinned = pinnedRef.current;
+			requestAnimationFrame(() => {
+				if (userScrollIntentRef.current !== intent || root.scrollTop !== previousTop) return;
+				anchorScrollIntentRef.current = intent;
+				if (wasPinned && pinnedRef.current) followLatest();
+				else saveAnchor();
+			});
+		};
+		const onWheel = (event: WheelEvent) => {
+			if (event.target instanceof Element && event.target.closest(".thread-code-body, .thread-tool-detail pre"))
+				return;
+			trackUserScrollIntent();
+		};
+		const onTouchMove = (event: TouchEvent) => {
+			if (event.target instanceof Element && event.target.closest(".thread-code-body, .thread-tool-detail pre"))
+				return;
+			trackUserScrollIntent();
+		};
+		let scrollPointerId: number | undefined;
+		const onPointerDown = (event: PointerEvent) => {
+			if (event.target !== root) return;
+			scrollPointerId = event.pointerId;
+			trackUserScrollIntent();
+		};
+		const onPointerMove = (event: PointerEvent) => {
+			if (event.pointerId === scrollPointerId) trackUserScrollIntent();
+		};
+		const onPointerUp = (event: PointerEvent) => {
+			if (event.pointerId === scrollPointerId) scrollPointerId = undefined;
+		};
 		const onScroll = () => {
+			if (userScrollIntentRef.current !== anchorScrollIntentRef.current) {
+				const distanceFromLatest = root.scrollHeight - root.scrollTop - root.clientHeight;
+				const pinned = root.clientHeight === 0 ? pinnedRef.current : distanceFromLatest <= LATEST_EDGE_PX;
+				pinnedRef.current = pinned;
+				setShowLatest(!pinned);
+			}
 			if (frame) return;
 			frame = requestAnimationFrame(() => {
 				frame = 0;
+				anchorScrollIntentRef.current = userScrollIntentRef.current;
 				const distanceFromLatest = root.scrollHeight - root.scrollTop - root.clientHeight;
-				const pinned = distanceFromLatest <= LATEST_EDGE_PX;
+				const pinned = root.clientHeight === 0 ? pinnedRef.current : distanceFromLatest <= LATEST_EDGE_PX;
 				pinnedRef.current = pinned;
 				setShowLatest(!pinned);
 				saveAnchor();
 				recalculateRange();
-				if (root.scrollTop < HISTORY_EDGE_PX && transcript.hasOlder(sessionId) && !loadBusyRef.current) void loadOlder();
+				if (root.scrollTop < HISTORY_EDGE_PX && transcript.hasOlder(sessionId) && !loadBusyRef.current)
+					void loadOlder();
 			});
 		};
+		root.addEventListener("wheel", onWheel, { passive: true });
+		root.addEventListener("touchmove", onTouchMove, { passive: true });
+		root.addEventListener("pointerdown", onPointerDown, { passive: true });
+		root.addEventListener("pointermove", onPointerMove, { passive: true });
+		root.addEventListener("pointerup", onPointerUp, { passive: true });
+		root.addEventListener("pointercancel", onPointerUp, { passive: true });
 		root.addEventListener("scroll", onScroll, { passive: true });
 		return () => {
+			root.removeEventListener("wheel", onWheel);
+			root.removeEventListener("touchmove", onTouchMove);
+			root.removeEventListener("pointerdown", onPointerDown);
+			root.removeEventListener("pointermove", onPointerMove);
+			root.removeEventListener("pointerup", onPointerUp);
+			root.removeEventListener("pointercancel", onPointerUp);
 			root.removeEventListener("scroll", onScroll);
 			if (frame) cancelAnimationFrame(frame);
 		};
-	}, [loadOlder, recalculateRange, saveAnchor, scrollRoot, sessionId, transcript]);
+	}, [
+		anchorScrollIntentRef,
+		followLatest,
+		loadOlder,
+		recalculateRange,
+		saveAnchor,
+		scrollRoot,
+		sessionId,
+		transcript,
+		userScrollIntentRef,
+	]);
+
+	useEffect(() => {
+		if (!scrollRoot) return;
+		const observer = new ResizeObserver(() => {
+			if (pinnedRef.current) followLatest();
+			else recalculateRange();
+		});
+		observer.observe(scrollRoot);
+		return () => observer.disconnect();
+	}, [followLatest, recalculateRange, scrollRoot]);
 
 	const measureRow = useCallback(
 		(key: string, height: number) => {
@@ -255,7 +402,7 @@ function ThreadSession({
 			if (!heightIndex.update(index, height)) return;
 			const root = scrollRef.current;
 			const anchor = anchorRef.current;
-			if (root && anchor) {
+			if (root && anchor && userScrollIntentRef.current === anchorScrollIntentRef.current) {
 				const anchorIndex = rowIndexByKey.get(anchor.key);
 				if (anchorIndex !== undefined && index < anchorIndex) root.scrollTop += height - previous;
 			}
@@ -267,15 +414,15 @@ function ThreadSession({
 	const jumpLatest = useCallback(() => {
 		pinnedRef.current = true;
 		setShowLatest(false);
+		if (anchorRef.current) sessionAnchors.set(sessionId, { ...anchorRef.current, pinned: true });
 		transcript.jumpLatest(sessionId);
 		followLatest();
 	}, [followLatest, sessionId, transcript]);
 
-	const hasOlder = transcript.hasOlder(sessionId);
 	const first = rows.length <= 56 ? 0 : Math.max(0, range.start);
 	const last = rows.length <= 56 ? rows.length : Math.min(rows.length, Math.max(range.end, first));
 	const visibleRows = rows.slice(first, last);
-	const listHeight = LIST_TOP + heightIndex.total;
+	const listHeight = listTop + heightIndex.total;
 
 	useEffect(() => {
 		if (rows.length === 0 && transcript.hasOlder(sessionId) && !loadBusyRef.current) void loadOlder();
@@ -286,14 +433,20 @@ function ThreadSession({
 			<div className="thread-scroll">
 				<div ref={attachViewport} className="thread-viewport">
 					<div className="thread-list" style={{ height: listHeight }}>
-						{(hasOlder || historyLoading || historyError) && (
+						{showHistory && (
 							<div className="thread-history-control" style={{ top: 8 }}>
 								{historyError ? (
-									<button className="ui-btn" onClick={() => void loadOlder()}>{historyError} · 重试</button>
+									<button className="ui-btn" onClick={() => void loadOlder()}>
+										{historyError} · 重试
+									</button>
 								) : historyLoading ? (
-									<span className="thread-history-loading"><Icon name="loader" size={13} /> 正在加载更早的消息</span>
+									<span className="thread-history-loading">
+										<Icon name="loader" size={13} /> 正在加载更早的消息
+									</span>
 								) : (
-									<button className="thread-history-button" onClick={() => void loadOlder()}>加载更早的消息</button>
+									<button className="thread-history-button" onClick={() => void loadOlder()}>
+										加载更早的消息
+									</button>
 								)}
 							</div>
 						)}
@@ -304,15 +457,22 @@ function ThreadSession({
 								<span>消息和实时活动会显示在这里。</span>
 							</div>
 						) : (
-							<div className="thread-space">
+							<div className="thread-space" style={{ height: listHeight }}>
 								{visibleRows.map((row, offset) => (
-									<div key={row.key} className="thread-positioned-row" style={{ top: LIST_TOP + heightIndex.offset(first + offset) }}>
+									<div
+										key={row.key}
+										className="thread-positioned-row"
+										style={{ top: listTop + heightIndex.offset(first + offset) }}
+									>
 										<MessageRow
 											row={row}
+											isLatest={first + offset === rows.length - 1}
 											sessionId={sessionId}
 											transcript={transcript}
 											scrollRoot={scrollRoot}
 											onOpenLink={onOpenLink}
+											onOpenFile={onOpenFile}
+											onQuote={onQuote}
 											onMeasure={measureRow}
 										/>
 									</div>

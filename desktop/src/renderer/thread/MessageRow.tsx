@@ -1,10 +1,20 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { ToolCall } from "@oh-my-pi/pi-ai";
+import type { ImageContent, ToolCall } from "@oh-my-pi/pi-ai";
 import type { RemoteBlock } from "../../../../packages/coding-agent/src/remote/protocol";
 import type { ToolActivity, TranscriptMessage, TranscriptStore } from "../session";
 import { Icon } from "../Icon";
 import { MarkdownBody, type MarkdownBodyHandle } from "./MarkdownBody";
+import { ImagePreview } from "./ImagePreview";
+import {
+	findThreadFileLinks,
+	parseThreadFileTarget,
+	threadFileHref,
+	type ThreadFileMatch,
+	type ThreadFileTarget,
+} from "./file-links";
+import { findExplicitUserFileReferences, prepareUserMessagePreview, type UserMessagePreview } from "./user-message";
+import "./user-message-preview.css";
 import {
 	assistantTextParts,
 	assistantToolCallParts,
@@ -49,7 +59,11 @@ function useLiveEntry(
 	return entry;
 }
 
-function assistantCallResults(call: ToolCall, resultIds: readonly string[], results: ReadonlyMap<string, TranscriptMessage | undefined>): string | undefined {
+function assistantCallResults(
+	call: ToolCall,
+	resultIds: readonly string[],
+	results: ReadonlyMap<string, TranscriptMessage | undefined>,
+): string | undefined {
 	for (const id of resultIds) {
 		const result = results.get(id);
 		if (!result || result.source !== "local") continue;
@@ -67,6 +81,228 @@ function iconForTool(name: string): "terminal" | "search" | "file" | "edit" | "w
 	return "wrench";
 }
 
+function FilePathLink({
+	label,
+	target,
+	onOpenFile,
+}: {
+	label: string;
+	target: ThreadFileTarget;
+	onOpenFile?: (target: ThreadFileTarget) => void;
+}) {
+	return (
+		<a
+			className="thread-file-link"
+			href={threadFileHref(target)}
+			onClick={event => {
+				event.preventDefault();
+				event.stopPropagation();
+				onOpenFile?.(target);
+			}}
+		>
+			{label}
+		</a>
+	);
+}
+
+function FileOpenAction({ path, onOpenFile }: { path?: string; onOpenFile?: (target: ThreadFileTarget) => void }) {
+	const target = path ? parseThreadFileTarget(path) : undefined;
+	if (!path || !target || !onOpenFile) return null;
+	return (
+		<a
+			className="thread-tool-file-link"
+			href={threadFileHref(target)}
+			title={path}
+			aria-label={`在当前项目打开 ${path}`}
+			onClick={event => {
+				event.preventDefault();
+				event.stopPropagation();
+				onOpenFile(target);
+			}}
+		>
+			<Icon name="file" size={13} />
+		</a>
+	);
+}
+
+function FileLinkedText({
+	text,
+	onOpenFile,
+	directPath,
+}: {
+	text: string;
+	onOpenFile?: (target: ThreadFileTarget) => void;
+	directPath?: string;
+}) {
+	const directTarget = directPath ? parseThreadFileTarget(directPath) : undefined;
+	if (onOpenFile && directPath && directTarget) {
+		const start = text.lastIndexOf(directPath);
+		if (start < 0)
+			return (
+				<>
+					{text} · <FilePathLink label={directPath} target={directTarget} onOpenFile={onOpenFile} />
+				</>
+			);
+		return (
+			<>
+				{text.slice(0, start)}
+				<FilePathLink label={directPath} target={directTarget} onOpenFile={onOpenFile} />
+				{text.slice(start + directPath.length)}
+			</>
+		);
+	}
+	const matches = onOpenFile ? findThreadFileLinks(text) : [];
+	if (matches.length === 0) return text;
+	const parts: ReactNode[] = [];
+	let offset = 0;
+	for (const match of matches) {
+		if (match.start > offset) parts.push(text.slice(offset, match.start));
+		const label = text.slice(match.start, match.end);
+		parts.push(
+			<FilePathLink
+				key={`${match.start}-${match.end}`}
+				label={label}
+				target={match.target}
+				onOpenFile={onOpenFile}
+			/>,
+		);
+		offset = match.end;
+	}
+	if (offset < text.length) parts.push(text.slice(offset));
+	return parts;
+}
+
+function UserMessageText({ text, onOpenFile }: { text: string; onOpenFile?: (target: ThreadFileTarget) => void }) {
+	const matches = onOpenFile ? findExplicitUserFileReferences(text) : [];
+	if (matches.length === 0) return text;
+	const parts: ReactNode[] = [];
+	let offset = 0;
+	for (const match of matches) {
+		if (match.start > offset) parts.push(text.slice(offset, match.start));
+		parts.push(
+			<FilePathLink
+				key={`${match.start}-${match.end}`}
+				label={text.slice(match.start, match.end)}
+				target={match.target}
+				onOpenFile={onOpenFile}
+			/>,
+		);
+		offset = match.end;
+	}
+	if (offset < text.length) parts.push(text.slice(offset));
+	return parts;
+}
+
+function toolFilePath(args: unknown): string | undefined {
+	if (typeof args !== "object" || args === null || Array.isArray(args)) return undefined;
+	const record = args as Record<string, unknown>;
+	return typeof record.path === "string"
+		? record.path
+		: typeof record.file_path === "string"
+			? record.file_path
+			: undefined;
+}
+
+function imageParts(entry: TranscriptMessage): ImageContent[] {
+	if (entry.source !== "local") return [];
+	const message = entry.message as AgentMessage;
+	if (message.role !== "user" && message.role !== "assistant") return [];
+	if (typeof message.content === "string") return [];
+	return message.content.filter(
+		(block): block is ImageContent =>
+			block.type === "image" && /^image\/(?:avif|gif|jpeg|png|webp)$/i.test(block.mimeType) && block.data.length > 0,
+	);
+}
+
+function ImageAttachments({ images }: { images: readonly ImageContent[] }) {
+	if (images.length === 0) return null;
+	return (
+		<div className="thread-image-grid">
+			{images.map((image, index) => (
+				<ImagePreview
+					key={`${image.mimeType}-${index}`}
+					src={`data:${image.mimeType};base64,${image.data}`}
+					alt={`图片附件 ${index + 1}`}
+				/>
+			))}
+		</div>
+	);
+}
+
+function UserMessageContent({
+	text,
+	preview,
+	onOpenFile,
+	onCopy,
+	copied,
+}: {
+	text: string;
+	preview: UserMessagePreview;
+	onOpenFile?: (target: ThreadFileTarget) => void;
+	onCopy: () => void;
+	copied: boolean;
+}) {
+	const [expanded, setExpanded] = useState(false);
+	if (!preview.collapsed) {
+		return (
+			<div className="thread-user-text">
+				<UserMessageText text={text} onOpenFile={onOpenFile} />
+			</div>
+		);
+	}
+
+	const references: ThreadFileMatch[] = [];
+	const seen = new Set<string>();
+	if (onOpenFile) {
+		for (const match of findExplicitUserFileReferences(text)) {
+			const key = `${match.target.path}\u0000${match.target.line ?? ""}\u0000${match.target.column ?? ""}\u0000${match.target.endLine ?? ""}`;
+			if (seen.has(key)) continue;
+			seen.add(key);
+			references.push(match);
+		}
+	}
+	const shownReferences = references.slice(0, 3);
+
+	return (
+		<div className="thread-user-text thread-user-message-long">
+			<div className="thread-user-message-body">
+				<UserMessageText text={expanded ? text : preview.preview} onOpenFile={onOpenFile} />
+			</div>
+			{!expanded && shownReferences.length > 0 && (
+				<div className="thread-user-message-references" aria-label="消息中的文件定位">
+					<span className="thread-user-message-references-label">文件定位</span>
+					{shownReferences.map(match => (
+						<FilePathLink
+							key={`${match.start}-${match.end}`}
+							label={text.slice(match.start, match.end)}
+							target={match.target}
+							onOpenFile={onOpenFile}
+						/>
+					))}
+					{references.length > shownReferences.length && (
+						<span className="thread-user-message-more">+{references.length - shownReferences.length}</span>
+					)}
+				</div>
+			)}
+			<div className="thread-user-message-controls">
+				<span className="thread-user-message-summary">
+					完整消息 · {preview.lineCount} 行 · {preview.characterCount} 字符
+				</span>
+				<button
+					className="thread-user-message-control"
+					onClick={() => setExpanded(value => !value)}
+					aria-expanded={expanded}
+				>
+					{expanded ? "收起" : "展开全文"}
+				</button>
+				<button className="thread-user-message-control" onClick={onCopy}>
+					{copied ? "已复制" : "复制全文"}
+				</button>
+			</div>
+		</div>
+	);
+}
+
 interface ToolAction {
 	contentIndex: number;
 	call?: ToolCall;
@@ -79,28 +315,36 @@ function ToolGroup({
 	resultIds,
 	sessionId,
 	transcript,
+	onOpenFile,
 }: {
 	assistantIds: readonly string[];
 	resultIds: readonly string[];
 	sessionId: string;
 	transcript: TranscriptStore;
+	onOpenFile?: (target: ThreadFileTarget) => void;
 }) {
 	const [expanded, setExpanded] = useState(false);
 	const assistantKey = assistantIds.join("\u0000");
 	const resultKey = resultIds.join("\u0000");
-	const [assistantEntries, setAssistantEntries] = useState(() => new Map(assistantIds.map(id => [id, transcript.getMessage(sessionId, id)])));
-	const [resultEntries, setResultEntries] = useState(() => new Map(resultIds.map(id => [id, transcript.getMessage(sessionId, id)])));
+	const [assistantEntries, setAssistantEntries] = useState(
+		() => new Map(assistantIds.map(id => [id, transcript.getMessage(sessionId, id)])),
+	);
+	const [resultEntries, setResultEntries] = useState(
+		() => new Map(resultIds.map(id => [id, transcript.getMessage(sessionId, id)])),
+	);
 	const partialArguments = useRef(new Map<string, Map<number, string[]>>());
 	useLayoutEffect(() => {
 		const entries = new Map(resultIds.map(id => [id, transcript.getMessage(sessionId, id)]));
 		setResultEntries(entries);
-		const unsubs = resultIds.map(id => transcript.subscribeMessage(sessionId, id, next => {
-			setResultEntries(current => {
-				const updated = new Map(current);
-				updated.set(id, next);
-				return updated;
-			});
-		}));
+		const unsubs = resultIds.map(id =>
+			transcript.subscribeMessage(sessionId, id, next => {
+				setResultEntries(current => {
+					const updated = new Map(current);
+					updated.set(id, next);
+					return updated;
+				});
+			}),
+		);
 		return () => unsubs.forEach(unsub => unsub());
 	}, [resultKey, resultIds, sessionId, transcript]);
 	useLayoutEffect(() => {
@@ -165,7 +409,10 @@ function ToolGroup({
 		return mapped;
 	});
 	const calls = actions.filter((action): action is ToolAction & { call: ToolCall } => action.call !== undefined);
-	const orphanActivities = actions.filter((action): action is ToolAction & { call?: undefined; activity: ToolActivity } => action.call === undefined && action.activity !== undefined);
+	const orphanActivities = actions.filter(
+		(action): action is ToolAction & { call?: undefined; activity: ToolActivity } =>
+			action.call === undefined && action.activity !== undefined,
+	);
 	const orphanPartials = actions.filter(
 		(action): action is ToolAction & { call?: undefined; activity?: undefined; partialArguments: string[] } =>
 			action.call === undefined && action.activity === undefined && action.partialArguments !== undefined,
@@ -176,7 +423,18 @@ function ToolGroup({
 	const callRows = calls.map(({ call, activity, partialArguments: partial }) => {
 		const resultId = assistantCallResults(call, resultIds, resultEntries);
 		if (resultId) matched.add(resultId);
-		return <ToolCallRow key={call.id} call={call} activity={activity} partialArguments={partial} resultId={resultId} sessionId={sessionId} transcript={transcript} />;
+		return (
+			<ToolCallRow
+				key={call.id}
+				call={call}
+				activity={activity}
+				partialArguments={partial}
+				resultId={resultId}
+				sessionId={sessionId}
+				transcript={transcript}
+				onOpenFile={onOpenFile}
+			/>
+		);
 	});
 	const remaining = resultIds.filter(id => !matched.has(id));
 	const categories = new Map<string, { icon: "terminal" | "search" | "file" | "edit" | "wrench"; count: number }>();
@@ -203,53 +461,101 @@ function ToolGroup({
 			remoteResult,
 		};
 	});
-	const failures = matchedResults.filter(({ activity, entry, remoteResult }) =>
-		activity?.state === "error" || localToolError(entry) === true || remoteResult?.state === "error" || remoteResult?.state === "timeout",
-	).length +
+	const failures =
+		matchedResults.filter(
+			({ activity, entry, remoteResult }) =>
+				activity?.state === "error" ||
+				localToolError(entry) === true ||
+				remoteResult?.state === "error" ||
+				remoteResult?.state === "timeout",
+		).length +
 		orphanActivities.filter(({ activity }) => activity.state === "error").length +
 		remaining.filter(id => {
 			const result = localToolResult(resultEntries.get(id));
 			const remote = remoteTool(resultEntries.get(id));
 			return result?.error || remote?.state === "error" || remote?.state === "timeout";
 		}).length;
-	const running = matchedResults.filter(({ activity, entry, remoteResult }) =>
-		remoteResult?.state === "running" ||
-		(!entry && activity?.state !== "complete" && activity?.state !== "error") ||
-		(Boolean(entry && !remoteResult && localToolError(entry) === undefined) && activity?.state !== "complete" && activity?.state !== "error"),
-	).length +
+	const running =
+		matchedResults.filter(
+			({ activity, entry, remoteResult }) =>
+				remoteResult?.state === "running" ||
+				(!entry && activity?.state !== "complete" && activity?.state !== "error") ||
+				(Boolean(entry && !remoteResult && localToolError(entry) === undefined) &&
+					activity?.state !== "complete" &&
+					activity?.state !== "error"),
+		).length +
 		orphanActivities.filter(({ activity }) => activity.state === "running").length +
 		orphanPartials.length +
 		remaining.filter(id => remoteTool(resultEntries.get(id))?.state === "running").length;
 	const operationCount = actions.length + remaining.length;
-	const currentCall = [...calls].reverse().find(({ activity }) => activity?.state === "running" || activity === undefined) ?? calls.at(-1);
+	const currentCall =
+		[...calls].reverse().find(({ activity }) => activity?.state === "running" || activity === undefined) ??
+		calls.at(-1);
 	const currentCallIntent = currentCall ? currentCall.activity?.intent || toolIntent(currentCall.call) : undefined;
 	const currentActivity = orphanActivities.at(-1);
-	const currentResult = remaining.map(id => remoteTool(resultEntries.get(id))).filter((result): result is NonNullable<typeof result> => result !== undefined).at(-1);
-	const currentLocalResult = remaining.map(id => localToolName(resultEntries.get(id))).filter((name): name is string => name !== undefined).at(-1);
-	const currentIntent = currentCallIntent || currentActivity?.activity.intent || (orphanPartials.length > 0 ? "工具参数生成中" : "") || currentResult?.intent || currentResult?.summary || currentLocalResult || "";
+	const currentResult = remaining
+		.map(id => remoteTool(resultEntries.get(id)))
+		.filter((result): result is NonNullable<typeof result> => result !== undefined)
+		.at(-1);
+	const currentLocalResult = remaining
+		.map(id => localToolName(resultEntries.get(id)))
+		.filter((name): name is string => name !== undefined)
+		.at(-1);
+	const currentIntent =
+		currentCallIntent ||
+		currentActivity?.activity.intent ||
+		(orphanPartials.length > 0 ? "工具参数生成中" : "") ||
+		currentResult?.intent ||
+		currentResult?.summary ||
+		currentLocalResult ||
+		"";
+	const currentFilePath = currentCall
+		? (toolFilePath(currentCall.activity?.args) ?? toolFilePath(currentCall.call.arguments))
+		: currentActivity
+			? toolFilePath(currentActivity.activity.args)
+			: undefined;
 	return (
 		<div className={`thread-tool-group${failures > 0 ? " has-errors" : ""}`} aria-label="工具活动">
-			<button className="thread-tool-group-summary" onClick={() => setExpanded(value => !value)} aria-expanded={expanded}>
-				<Icon name="wrench" size={14} />
-				<strong>{operationCount} 项操作</strong>
-				<span className="thread-tool-category-counts">
-					{[...categories.values()].map(category => (
-						<span key={category.icon}><Icon name={category.icon} size={12} /> {category.count}</span>
-					))}
-				</span>
-				<span className="thread-tool-group-intent">{currentIntent}</span>
-				<span className={`thread-tool-group-state${failures ? " is-error" : running ? " is-running" : ""}`}>
-					{failures > 0 ? `${failures} 项失败` : running > 0 ? `${running} 项运行中` : "全部完成"}
-				</span>
-				<Icon name={expanded ? "chevron-down" : "chevron-right"} size={13} />
-			</button>
+			<div className="thread-tool-group-header">
+				<button
+					className="thread-tool-group-summary"
+					onClick={() => setExpanded(value => !value)}
+					aria-expanded={expanded}
+				>
+					<Icon name="wrench" size={14} />
+					<strong>{operationCount} 项操作</strong>
+					<span className="thread-tool-category-counts">
+						{[...categories.values()].map(category => (
+							<span key={category.icon}>
+								<Icon name={category.icon} size={12} /> {category.count}
+							</span>
+						))}
+					</span>
+					<span className="thread-tool-group-intent">{currentIntent}</span>
+					<span className={`thread-tool-group-state${failures ? " is-error" : running ? " is-running" : ""}`}>
+						{failures > 0 ? `${failures} 项失败` : running > 0 ? `${running} 项运行中` : "全部完成"}
+					</span>
+					<Icon name={expanded ? "chevron-down" : "chevron-right"} size={13} />
+				</button>
+				<FileOpenAction path={currentFilePath} onOpenFile={onOpenFile} />
+			</div>
 			{expanded && (
 				<div className="thread-tool-list">
 					{callRows}
-					{orphanActivities.map(({ activity }) => <ToolActivityRow key={activity.toolCallId} activity={activity} />)}
-					{orphanPartials.map(({ contentIndex, partialArguments: chunks }) => <PartialToolCallRow key={contentIndex} chunks={chunks} />)}
+					{orphanActivities.map(({ activity }) => (
+						<ToolActivityRow key={activity.toolCallId} activity={activity} onOpenFile={onOpenFile} />
+					))}
+					{orphanPartials.map(({ contentIndex, partialArguments: chunks }) => (
+						<PartialToolCallRow key={contentIndex} chunks={chunks} />
+					))}
 					{remaining.map(id => (
-						<ToolResultRow key={id} messageId={id} sessionId={sessionId} transcript={transcript} />
+						<ToolResultRow
+							key={id}
+							messageId={id}
+							sessionId={sessionId}
+							transcript={transcript}
+							onOpenFile={onOpenFile}
+						/>
 					))}
 				</div>
 			)}
@@ -264,6 +570,7 @@ function ToolCallRow({
 	resultId,
 	sessionId,
 	transcript,
+	onOpenFile,
 }: {
 	call: ToolCall;
 	activity?: ToolActivity;
@@ -271,41 +578,83 @@ function ToolCallRow({
 	resultId?: string;
 	sessionId: string;
 	transcript: TranscriptStore;
+	onOpenFile?: (target: ThreadFileTarget) => void;
 }) {
 	const [expanded, setExpanded] = useState(false);
 	const update = useCallback((_entry: TranscriptMessage) => {}, []);
 	const subscribedResult = useLiveEntry(sessionId, resultId ?? "", transcript, update);
 	const resultEntry = resultId ? subscribedResult : undefined;
 	const result = localToolResult(resultEntry) ?? remoteTool(resultEntry);
-	const error = activity?.state === "error" || (result ? ("error" in result ? result.error : result.state === "error" || result.state === "timeout") : false);
-	const running = (!result || ("state" in result && result.state === "running")) && activity?.state !== "complete" && activity?.state !== "error";
+	const error =
+		activity?.state === "error" ||
+		(result ? ("error" in result ? result.error : result.state === "error" || result.state === "timeout") : false);
+	const running =
+		(!result || ("state" in result && result.state === "running")) &&
+		activity?.state !== "complete" &&
+		activity?.state !== "error";
 	const iconName = iconForTool(call.name);
 	const partialJson = expanded ? partialArguments?.join("") : undefined;
+	const filePath = toolFilePath(activity?.args) ?? toolFilePath(call.arguments);
+	const intent = activity?.intent || toolIntent(call);
 
 	return (
 		<div className={`thread-tool${error ? " is-error" : running ? " is-running" : " is-done"}`}>
-			<button className="thread-tool-summary" onClick={() => setExpanded(value => !value)} aria-expanded={expanded}>
-				<Icon name={iconName} size={14} />
-				<span className="thread-tool-intent">{activity?.intent || toolIntent(call)}</span>
-				{error ? <Icon name="x" size={13} title="失败" /> : running ? <Icon name="loader" size={13} title="运行中" /> : null}
-				<Icon name={expanded ? "chevron-down" : "chevron-right"} size={13} />
-			</button>
+			<div className="thread-tool-header">
+				<button
+					className="thread-tool-summary"
+					onClick={() => setExpanded(value => !value)}
+					aria-expanded={expanded}
+				>
+					<Icon name={iconName} size={14} />
+					<span className="thread-tool-intent">{intent}</span>
+					{error ? (
+						<Icon name="x" size={13} title="失败" />
+					) : running ? (
+						<Icon name="loader" size={13} title="运行中" />
+					) : null}
+					<Icon name={expanded ? "chevron-down" : "chevron-right"} size={13} />
+				</button>
+				<FileOpenAction path={filePath} onOpenFile={onOpenFile} />
+			</div>
 			{expanded && (
 				<div className="thread-tool-detail">
 					<div className="thread-tool-detail-label">{partialArguments?.length ? "参数（生成中）" : "参数"}</div>
 					<pre>
-						{partialJson !== undefined
-							? `${partialJson.slice(0, 24_000)}${partialJson.length > 24_000 ? "\n… 参数已截断" : ""}`
-							: safeJson(activity?.args ?? call.arguments) || "无参数"}
+						{partialJson !== undefined ? (
+							<FileLinkedText
+								text={`${partialJson.slice(0, 24_000)}${partialJson.length > 24_000 ? "\n… 参数已截断" : ""}`}
+								directPath={filePath}
+								onOpenFile={onOpenFile}
+							/>
+						) : (
+							<FileLinkedText
+								text={safeJson(activity?.args ?? call.arguments) || "无参数"}
+								directPath={filePath}
+								onOpenFile={onOpenFile}
+							/>
+						)}
 					</pre>
 					{result && "text" in result && result.text && (
 						<>
 							<div className="thread-tool-detail-label">输出</div>
-							<pre>{result.text.slice(0, 24_000)}{result.text.length > 24_000 ? "\n… 输出已截断" : ""}</pre>
+							<pre>
+								<FileLinkedText
+									text={`${result.text.slice(0, 24_000)}${result.text.length > 24_000 ? "\n… 输出已截断" : ""}`}
+									onOpenFile={onOpenFile}
+								/>
+							</pre>
 						</>
 					)}
-					{result && "summary" in result && result.summary && <p className="thread-tool-summary-text">{result.summary}</p>}
-					{activity?.partialResult !== undefined && <pre>{safeJson(activity.partialResult)}</pre>}
+					{result && "summary" in result && result.summary && (
+						<p className="thread-tool-summary-text">
+							<FileLinkedText text={result.summary} onOpenFile={onOpenFile} />
+						</p>
+					)}
+					{activity?.partialResult !== undefined && (
+						<pre>
+							<FileLinkedText text={safeJson(activity.partialResult)} onOpenFile={onOpenFile} />
+						</pre>
+					)}
 				</div>
 			)}
 		</div>
@@ -326,26 +675,66 @@ function PartialToolCallRow({ chunks }: { chunks: string[] }) {
 			{expanded && (
 				<div className="thread-tool-detail">
 					<div className="thread-tool-detail-label">参数片段</div>
-					<pre>{partialJson.slice(0, 24_000)}{partialJson.length > 24_000 ? "\n… 参数已截断" : ""}</pre>
+					<pre>
+						{partialJson.slice(0, 24_000)}
+						{partialJson.length > 24_000 ? "\n… 参数已截断" : ""}
+					</pre>
 				</div>
 			)}
 		</div>
 	);
 }
 
-function ToolActivityRow({ activity }: { activity: ToolActivity }) {
+function ToolActivityRow({
+	activity,
+	onOpenFile,
+}: {
+	activity: ToolActivity;
+	onOpenFile?: (target: ThreadFileTarget) => void;
+}) {
 	const failed = activity.state === "error";
 	const running = activity.state === "running";
 	const [expanded, setExpanded] = useState(false);
+	const filePath = toolFilePath(activity.args);
 	return (
 		<div className={`thread-tool${failed ? " is-error" : running ? " is-running" : " is-done"}`}>
-			<button className="thread-tool-summary" onClick={() => setExpanded(value => !value)} aria-expanded={expanded}>
-				<Icon name={iconForTool(activity.toolName)} size={14} />
-				<span className="thread-tool-intent">{activity.intent || activity.toolName}</span>
-				{failed ? <Icon name="x" size={13} title="失败" /> : running ? <Icon name="loader" size={13} title="运行中" /> : null}
-				<Icon name={expanded ? "chevron-down" : "chevron-right"} size={13} />
-			</button>
-			{expanded && <div className="thread-tool-detail"><div className="thread-tool-detail-label">参数</div><pre>{safeJson(activity.args) || "无参数"}</pre>{activity.partialResult !== undefined && <><div className="thread-tool-detail-label">部分结果</div><pre>{safeJson(activity.partialResult)}</pre></>}</div>}
+			<div className="thread-tool-header">
+				<button
+					className="thread-tool-summary"
+					onClick={() => setExpanded(value => !value)}
+					aria-expanded={expanded}
+				>
+					<Icon name={iconForTool(activity.toolName)} size={14} />
+					<span className="thread-tool-intent">{activity.intent || activity.toolName}</span>
+					{failed ? (
+						<Icon name="x" size={13} title="失败" />
+					) : running ? (
+						<Icon name="loader" size={13} title="运行中" />
+					) : null}
+					<Icon name={expanded ? "chevron-down" : "chevron-right"} size={13} />
+				</button>
+				<FileOpenAction path={filePath} onOpenFile={onOpenFile} />
+			</div>
+			{expanded && (
+				<div className="thread-tool-detail">
+					<div className="thread-tool-detail-label">参数</div>
+					<pre>
+						<FileLinkedText
+							text={safeJson(activity.args) || "无参数"}
+							directPath={filePath}
+							onOpenFile={onOpenFile}
+						/>
+					</pre>
+					{activity.partialResult !== undefined && (
+						<>
+							<div className="thread-tool-detail-label">部分结果</div>
+							<pre>
+								<FileLinkedText text={safeJson(activity.partialResult)} onOpenFile={onOpenFile} />
+							</pre>
+						</>
+					)}
+				</div>
+			)}
 		</div>
 	);
 }
@@ -354,10 +743,12 @@ function ToolResultRow({
 	messageId,
 	sessionId,
 	transcript,
+	onOpenFile,
 }: {
 	messageId: string;
 	sessionId: string;
 	transcript: TranscriptStore;
+	onOpenFile?: (target: ThreadFileTarget) => void;
 }) {
 	const [entry, setEntry] = useState(() => transcript.getMessage(sessionId, messageId));
 	const [expanded, setExpanded] = useState(false);
@@ -378,15 +769,32 @@ function ToolResultRow({
 				<Icon name="wrench" size={14} />
 				<span className="thread-tool-intent">{remote?.intent || title}</span>
 				<span className="thread-tool-state">
-					{failed ? <Icon name="x" size={13} /> : running ? <Icon name="loader" size={13} /> : <Icon name="check" size={13} />}
+					{failed ? (
+						<Icon name="x" size={13} />
+					) : running ? (
+						<Icon name="loader" size={13} />
+					) : (
+						<Icon name="check" size={13} />
+					)}
 					{failed ? "失败" : running ? "运行中" : "完成"}
 				</span>
 				<Icon name={expanded ? "chevron-down" : "chevron-right"} size={13} />
 			</button>
 			{expanded && (
 				<div className="thread-tool-detail">
-					{remote?.intent && <p className="thread-tool-summary-text">{remote.intent}</p>}
-					{output && <pre>{output.slice(0, 24_000)}{output.length > 24_000 ? "\n… 输出已截断" : ""}</pre>}
+					{remote?.intent && (
+						<p className="thread-tool-summary-text">
+							<FileLinkedText text={remote.intent} onOpenFile={onOpenFile} />
+						</p>
+					)}
+					{output && (
+						<pre>
+							<FileLinkedText
+								text={`${output.slice(0, 24_000)}${output.length > 24_000 ? "\n… 输出已截断" : ""}`}
+								onOpenFile={onOpenFile}
+							/>
+						</pre>
+					)}
 				</div>
 			)}
 		</div>
@@ -398,6 +806,7 @@ function AssistantText({
 	source,
 	streaming,
 	onOpenLink,
+	onOpenFile,
 	scrollRoot,
 	onHandle,
 }: {
@@ -405,11 +814,21 @@ function AssistantText({
 	source: string;
 	streaming: boolean;
 	onOpenLink?: (href: string) => void;
+	onOpenFile?: (target: ThreadFileTarget) => void;
 	scrollRoot: HTMLElement | null;
 	onHandle: (index: number, handle: MarkdownBodyHandle | null) => void;
 }) {
 	const setRef = useCallback((handle: MarkdownBodyHandle | null) => onHandle(index, handle), [index, onHandle]);
-	return <MarkdownBody ref={setRef} source={source} streaming={streaming} onOpenLink={onOpenLink} scrollRoot={scrollRoot} />;
+	return (
+		<MarkdownBody
+			ref={setRef}
+			source={source}
+			streaming={streaming}
+			onOpenLink={onOpenLink}
+			onOpenFile={onOpenFile}
+			scrollRoot={scrollRoot}
+		/>
+	);
 }
 
 function MessageCard({
@@ -418,15 +837,24 @@ function MessageCard({
 	transcript,
 	scrollRoot,
 	onOpenLink,
+	onOpenFile,
+	onQuote,
+	keepActionsVisible,
 }: {
 	messageId: string;
 	sessionId: string;
 	transcript: TranscriptStore;
 	scrollRoot: HTMLElement | null;
 	onOpenLink?: (href: string) => void;
+	onOpenFile?: (target: ThreadFileTarget) => void;
+	onQuote?: (text: string) => void;
+	keepActionsVisible?: boolean;
 }) {
+	const messageRef = useRef<HTMLDivElement>(null);
 	const markdownHandles = useRef(new Map<number, MarkdownBodyHandle>());
 	const pendingTextDeltas = useRef(new Map<number, string[]>());
+	const [selectedText, setSelectedText] = useState("");
+	const [copied, setCopied] = useState(false);
 	const [sourceByIndex, setSourceByIndex] = useState(() => {
 		const entry = transcript.getMessage(sessionId, messageId);
 		return new Map(assistantTextParts(entry).map(part => [part.index, part.text]));
@@ -437,7 +865,9 @@ function MessageCard({
 		if (startIndex !== undefined) {
 			pendingTextDeltas.current.delete(startIndex);
 			markdownHandles.current.get(startIndex)?.replace("", entry.status === "streaming");
-			setSourceByIndex(previous => previous.get(startIndex) === "" ? previous : new Map(previous).set(startIndex, ""));
+			setSourceByIndex(previous =>
+				previous.get(startIndex) === "" ? previous : new Map(previous).set(startIndex, ""),
+			);
 		} else if (finalBlock !== undefined) {
 			pendingTextDeltas.current.delete(finalBlock.contentIndex);
 			setSourceByIndex(previous => new Map(previous).set(finalBlock.contentIndex, finalBlock.text));
@@ -449,14 +879,15 @@ function MessageCard({
 				const pending = pendingTextDeltas.current.get(index) ?? [];
 				pending.push(entry.textDelta);
 				pendingTextDeltas.current.set(index, pending);
-				setSourceByIndex(previous => previous.has(index) ? previous : new Map(previous).set(index, ""));
+				setSourceByIndex(previous => (previous.has(index) ? previous : new Map(previous).set(index, "")));
 			}
 		} else if (entry.source === "local" && entry.status === "complete") {
 			const finalSources = assistantTextParts(entry);
 			pendingTextDeltas.current.clear();
 			setSourceByIndex(previous => {
 				const next = new Map(finalSources.map(part => [part.index, part.text]));
-				if (previous.size === next.size && [...next].every(([index, text]) => previous.get(index) === text)) return previous;
+				if (previous.size === next.size && [...next].every(([index, text]) => previous.get(index) === text))
+					return previous;
 				return next;
 			});
 		} else if (entry.source === "remote") {
@@ -487,80 +918,181 @@ function MessageCard({
 	if (role === "hidden") return null;
 	const remoteBlock = entry.source === "remote" ? (entry.message as RemoteBlock) : undefined;
 	const textParts = assistantTextParts(entry);
-	const extraIndexes = [...sourceByIndex.keys()].filter(index => !textParts.some(part => part.index === index)).sort((a, b) => a - b);
+	const extraIndexes = [...sourceByIndex.keys()]
+		.filter(index => !textParts.some(part => part.index === index))
+		.sort((a, b) => a - b);
 	const calls = assistantToolCalls(entry);
 	const textIndexes = [...new Set([...textParts.map(part => part.index), ...extraIndexes])].sort((a, b) => a - b);
 	const userText = role === "user" ? visibleText(entry) : "";
+	const userPreview = role === "user" ? prepareUserMessagePreview(userText) : undefined;
 	const systemText = role === "system" ? visibleText(entry) : "";
 	const localMessage = entry.source === "local" ? (entry.message as AgentMessage) : undefined;
-	const errorText = localMessage?.role === "assistant" && localMessage.stopReason === "error" ? localMessage.errorMessage : undefined;
-	if (role === "assistant" && textIndexes.length === 0 && calls.length === 0 && entry.status !== "streaming" && !errorText) return null;
+	const errorText =
+		localMessage?.role === "assistant" && localMessage.stopReason === "error" ? localMessage.errorMessage : undefined;
+	const images = imageParts(entry);
+	const copyText = visibleText(entry);
+	const fileCallback = entry.source === "local" ? onOpenFile : undefined;
+	const showOuterCopy = !(role === "user" && userPreview?.collapsed);
+	if (
+		role === "assistant" &&
+		textIndexes.length === 0 &&
+		calls.length === 0 &&
+		images.length === 0 &&
+		entry.status !== "streaming" &&
+		!errorText
+	)
+		return null;
+
+	const captureSelection = () => {
+		const root = messageRef.current;
+		const selection = window.getSelection();
+		const text = selection?.toString().trim() ?? "";
+		if (
+			!root ||
+			!text ||
+			!selection?.anchorNode ||
+			!selection.focusNode ||
+			!root.contains(selection.anchorNode) ||
+			!root.contains(selection.focusNode)
+		) {
+			setSelectedText("");
+			return;
+		}
+		setSelectedText(text);
+	};
+
+	const copyMessage = async () => {
+		try {
+			await navigator.clipboard.writeText(copyText);
+			setCopied(true);
+			window.setTimeout(() => setCopied(false), 1400);
+		} catch {
+			setCopied(false);
+		}
+	};
+	const quoteText = (selectedText || copyText).trim();
 
 	return (
-		<div className={`thread-message thread-message-${role}${entry.status === "streaming" ? " is-streaming" : ""}`}>
+		<div
+			className={`thread-message thread-message-${role}${entry.status === "streaming" ? " is-streaming" : ""}${selectedText ? " has-selected-quote" : ""}${keepActionsVisible && role === "assistant" && entry.status !== "streaming" ? " is-latest-answer" : ""}`}
+			ref={messageRef}
+			onMouseUp={captureSelection}
+		>
 			{role === "user" ? (
-				<div className="thread-user-bubble" dir="auto">
-					{remoteBlock?.sender && <div className="thread-sender">{remoteBlock.sender}</div>}
-					<div className="thread-user-text">{userText}</div>
-				</div>
+				<>
+					{(userText || remoteBlock?.sender) && (
+						<div className="thread-user-bubble" dir="auto">
+							{remoteBlock?.sender && <div className="thread-sender">{remoteBlock.sender}</div>}
+							{userText && userPreview && (
+								<UserMessageContent
+									text={userText}
+									preview={userPreview}
+									onOpenFile={fileCallback}
+									onCopy={() => void copyMessage()}
+									copied={copied}
+								/>
+							)}
+						</div>
+					)}
+					<ImageAttachments images={images} />
+				</>
 			) : role === "assistant" ? (
 				<div className="thread-assistant-body">
 					{textIndexes.map(index => (
-							<AssistantText
-								key={`text-${index}`}
-								index={index}
-								source={sourceByIndex.get(index) ?? textParts.find(part => part.index === index)?.text ?? ""}
-								streaming={entry.status === "streaming"}
-								onOpenLink={onOpenLink}
-								scrollRoot={scrollRoot}
-								onHandle={bindMarkdown}
-							/>
-						))}
-					{errorText && <div className="thread-error" role="alert">{errorText}</div>}
+						<AssistantText
+							key={`text-${index}`}
+							index={index}
+							source={sourceByIndex.get(index) ?? textParts.find(part => part.index === index)?.text ?? ""}
+							streaming={entry.status === "streaming"}
+							onOpenLink={onOpenLink}
+							onOpenFile={fileCallback}
+							scrollRoot={scrollRoot}
+							onHandle={bindMarkdown}
+						/>
+					))}
+					{errorText && (
+						<div className="thread-error" role="alert">
+							{errorText}
+						</div>
+					)}
+					<ImageAttachments images={images} />
 					{entry.status === "streaming" && textIndexes.length === 0 && calls.length === 0 && (
-						<div className="thread-thinking"><Icon name="loader" size={14} /> 正在思考</div>
+						<div className="thread-thinking">
+							<Icon name="loader" size={14} /> 正在思考
+						</div>
 					)}
 				</div>
-			) : role === "tool" ? (
-				null
-			) : (
+			) : role === "tool" ? null : (
 				<div className="thread-system-note">
 					<div className="thread-system-text">{systemText}</div>
 				</div>
 			)}
+			{(role === "user" || (role === "assistant" && calls.length === 0)) &&
+				copyText.trim() &&
+				(showOuterCopy || onQuote) && (
+					<div className="thread-message-actions">
+						{showOuterCopy && (
+							<button
+								className="thread-message-action"
+								onClick={() => void copyMessage()}
+								aria-label={copied ? "已复制消息" : "复制消息"}
+							>
+								<Icon name={copied ? "check" : "copy"} size={13} />
+								{copied ? "已复制" : "复制"}
+							</button>
+						)}
+						{onQuote && (
+							<button
+								className="thread-message-action"
+								onMouseDown={event => event.preventDefault()}
+								onClick={() => onQuote(quoteText)}
+								aria-label={selectedText ? "引用选中内容" : "引用整条消息"}
+							>
+								<Icon name="chat" size={13} />
+								{selectedText ? "引用选中" : "引用"}
+							</button>
+						)}
+					</div>
+				)}
 		</div>
 	);
 }
 
 export function MessageRow({
 	row,
+	isLatest = false,
 	sessionId,
 	transcript,
 	scrollRoot,
 	onOpenLink,
+	onOpenFile,
+	onQuote,
 	onMeasure,
 }: {
 	row: TimelineRow;
+	isLatest?: boolean;
 	sessionId: string;
 	transcript: TranscriptStore;
 	scrollRoot: HTMLElement | null;
 	onOpenLink?: (href: string) => void;
+	onOpenFile?: (target: ThreadFileTarget) => void;
+	onQuote?: (text: string) => void;
 	onMeasure: (key: string, height: number) => void;
 }) {
 	const ref = useRef<HTMLDivElement>(null);
 	useLayoutEffect(() => {
 		const element = ref.current;
 		if (!element) return;
-		const observer = new ResizeObserver(entries => {
-			const height = entries[0]?.contentRect.height ?? element.getBoundingClientRect().height;
-			onMeasure(row.key, height);
+		const observer = new ResizeObserver(() => {
+			onMeasure(row.key, element.getBoundingClientRect().height);
 		});
 		observer.observe(element);
 		onMeasure(row.key, element.getBoundingClientRect().height);
 		return () => observer.disconnect();
 	}, [onMeasure, row.key]);
 	const primaryEntry = row.messageId ? transcript.getMessage(sessionId, row.messageId) : undefined;
-	const firstAssistant = row.assistantIds.length > 0 ? transcript.getMessage(sessionId, row.assistantIds[0]!) : undefined;
+	const firstAssistant =
+		row.assistantIds.length > 0 ? transcript.getMessage(sessionId, row.assistantIds[0]!) : undefined;
 	const firstTool = row.toolResultIds.length > 0 ? transcript.getMessage(sessionId, row.toolResultIds[0]!) : undefined;
 	const entry = primaryEntry ?? firstAssistant ?? firstTool;
 	const role = entry ? visibleRole(entry) : "hidden";
@@ -573,6 +1105,9 @@ export function MessageRow({
 					transcript={transcript}
 					scrollRoot={scrollRoot}
 					onOpenLink={onOpenLink}
+					onOpenFile={onOpenFile}
+					onQuote={onQuote}
+					keepActionsVisible={isLatest}
 				/>
 			)}
 			{row.assistantIds.map(id => (
@@ -583,10 +1118,19 @@ export function MessageRow({
 					transcript={transcript}
 					scrollRoot={scrollRoot}
 					onOpenLink={onOpenLink}
+					onOpenFile={onOpenFile}
+					onQuote={onQuote}
+					keepActionsVisible={isLatest}
 				/>
 			))}
 			{(row.assistantIds.length > 0 || row.toolResultIds.length > 0) && (
-				<ToolGroup assistantIds={row.assistantIds} resultIds={row.toolResultIds} sessionId={sessionId} transcript={transcript} />
+				<ToolGroup
+					assistantIds={row.assistantIds}
+					resultIds={row.toolResultIds}
+					sessionId={sessionId}
+					transcript={transcript}
+					onOpenFile={entry?.source === "local" ? onOpenFile : undefined}
+				/>
 			)}
 		</div>
 	);

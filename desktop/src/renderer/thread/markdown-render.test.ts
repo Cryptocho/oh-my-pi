@@ -1,26 +1,29 @@
 import { describe, expect, it } from "bun:test";
 import { IncrementalMarkdown, parseMarkdownBlocks } from "./markdown-render";
 import type { MarkdownBlock } from "./markdown-render";
+import { parseThreadFileTarget } from "./file-links";
 
 function rendered(blocks: MarkdownBlock[]): string {
-	return blocks.map(block => block.kind === "html" ? block.html : block.highlighted).join("\n");
+	return blocks.map(block => (block.kind === "html" ? block.html : block.highlighted)).join("\n");
 }
 
 describe("thread Markdown worker renderer", () => {
 	it("renders GFM tables and disabled task checkboxes while keeping HTML, links, and images inert", () => {
-		const blocks = parseMarkdownBlocks([
-			"| 名称 | 状态 |",
-			"| --- | --- |",
-			"| worker | running |",
-			"",
-			"- [ ] 待办",
-			"",
-			"<img src=x onerror=alert(1)>",
-			"",
-			"[危险](javascript:alert(1))",
-			"",
-			"![远程图片](https://example.invalid/image.png)",
-		].join("\n"));
+		const blocks = parseMarkdownBlocks(
+			[
+				"| 名称 | 状态 |",
+				"| --- | --- |",
+				"| worker | running |",
+				"",
+				"- [ ] 待办",
+				"",
+				"<img src=x onerror=alert(1)>",
+				"",
+				"[危险](javascript:alert(1))",
+				"",
+				"![远程图片](https://example.invalid/image.png)",
+			].join("\n"),
+		);
 		const html = rendered(blocks);
 
 		expect(html).toContain("<table>");
@@ -72,6 +75,57 @@ describe("thread Markdown worker renderer", () => {
 		if (!block || block.kind !== "code") return;
 		expect(block.language).toBe("ts");
 		expect(block.highlighted).toContain("hljs");
+	});
+
+	it("links plain, inline-code, and explicit project paths without touching fenced code or unsafe schemes", () => {
+		const blocks = parseMarkdownBlocks(
+			[
+				"Read file.ts:42 and `src/a.ts:42:3`; see [a spaced file](<src/%E6%BA%90%20file.ts#L7-L9>).",
+				"",
+				"[web](https://example.invalid/docs) [local](file:///workspace/project/src/a.ts#L8-L10) [bad](javascript:alert(1))",
+				"",
+				"```text",
+				"src/not-a-link.ts:42",
+				"```",
+			].join("\n"),
+		);
+		const html = rendered(blocks);
+
+		expect(html).toContain('class="thread-file-link" href="file.ts:42"');
+		expect(html).toContain('class="thread-file-link" href="src/a.ts:42:3"');
+		expect(html).toContain('href="src/%E6%BA%90%20file.ts#L7-L9"');
+		expect(html).toContain('href="https://example.invalid/docs"');
+		expect(html).toContain('href="file:///workspace/project/src/a.ts#L8-L10"');
+		expect(html).not.toContain('href="javascript:');
+		expect(html).toContain("src/not-a-link.ts:42");
+		expect(html).not.toContain('class="thread-file-link" href="src%2Fnot-a-link.ts');
+	});
+
+	it("keeps numeric, domain, and label-like inline code inert while honoring explicit extensionless links", () => {
+		const html = rendered(
+			parseMarkdownBlocks(
+				"Values `1.2.3`, `98.6`, `GPT-6.3`, `example.com`, and `A/B`; open [README](README) or [Makefile](Makefile).",
+			),
+		);
+
+		expect(html.match(/class="thread-file-link"/g)).toHaveLength(2);
+		expect(html).toContain("<code>1.2.3</code>");
+		expect(html).toContain("<code>A/B</code>");
+		expect(html).toContain('href="README" class="thread-file-link"');
+		expect(html).toContain('href="Makefile" class="thread-file-link"');
+	});
+
+	it("keeps bare and inline-code #L ranges intact through generated href parsing", () => {
+		const html = rendered(parseMarkdownBlocks("Open src/app.ts#L42-L49 or `src/app.ts#L42-L49`."));
+		const hrefs = [...html.matchAll(/<a class="thread-file-link" href="([^"]+)"/gu)].flatMap(match =>
+			match[1] ? [match[1]] : [],
+		);
+
+		expect(hrefs).toEqual(["src/app.ts#L42-L49", "src/app.ts#L42-L49"]);
+		expect(hrefs.map(parseThreadFileTarget)).toEqual([
+			{ path: "src/app.ts", line: 42, endLine: 49 },
+			{ path: "src/app.ts", line: 42, endLine: 49 },
+		]);
 	});
 
 	it("resets snapshot text at text_start, then reconciles deltas and the authoritative final block", () => {

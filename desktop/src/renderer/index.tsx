@@ -2,7 +2,6 @@ import { createRoot } from "react-dom/client";
 import { useCallback, useEffect, useState } from "react";
 import { desktopBridge, type ProjectRef } from "../bridge";
 import { RemoteDataAdapter } from "./remote/adapter";
-import { Thread } from "./thread";
 import {
 	DraftStore,
 	type AppRoute,
@@ -11,16 +10,10 @@ import {
 	type RemoteSessionTuple,
 	type ReportSource,
 	type SessionConnection,
+	type SessionDescriptor,
 	TranscriptStore,
 } from "./session";
 import { RendererSessionManager } from "./session-manager";
-import {
-	FilesPanel,
-	InstancesPanel,
-	SettingsPanel,
-	StatisticsPanel,
-	UsagePanel,
-} from "./panels";
 import { Shell } from "./Shell";
 
 function createRendererAPI(onSessionOpened: () => void): RendererAPI {
@@ -33,15 +26,7 @@ function createRendererAPI(onSessionOpened: () => void): RendererAPI {
 		sessions,
 		transcript,
 		drafts,
-		projects: {
-			choose: () => desktopBridge.projects.choose(),
-			list: () => desktopBridge.projects.list(),
-			getLaunchProject: () => desktopBridge.projects.getLaunchProject(),
-			onLaunchRequested: handler => desktopBridge.projects.onLaunchRequested(handler),
-			listFiles: (projectId, relativePath, offset) =>
-				desktopBridge.projects.listFiles(projectId, relativePath, offset),
-			readFile: (projectId, relativePath) => desktopBridge.projects.readFile(projectId, relativePath),
-		},
+		projects: desktopBridge.projects,
 		app: {
 			quit: () => desktopBridge.app.quit(),
 			openExternal: url => desktopBridge.app.openExternal(url),
@@ -84,10 +69,10 @@ function App() {
 
 	useEffect(() => {
 		const activeId = api.sessions.activeId();
-		setActiveConnection(activeId ? api.sessions.get(activeId) ?? null : null);
+		setActiveConnection(activeId ? (api.sessions.get(activeId) ?? null) : null);
 		return api.sessions.subscribe(() => {
 			const id = api.sessions.activeId();
-			setActiveConnection(id ? api.sessions.get(id) ?? null : null);
+			setActiveConnection(id ? (api.sessions.get(id) ?? null) : null);
 		});
 	}, [api]);
 
@@ -161,8 +146,7 @@ function App() {
 							.map(descriptor => api.sessions.get(descriptor.id))
 							.find(
 								connection =>
-									connection?.descriptor.kind === "local" &&
-									connection.descriptor.projectId === project.id,
+									connection?.descriptor.kind === "local" && connection.descriptor.projectId === project.id,
 							);
 			if (existing) {
 				setStartupError("");
@@ -202,7 +186,7 @@ function App() {
 	}, [activeConnection, openDirectory, openProject]);
 
 	const openRecent = useCallback(
-		async (descriptor: Parameters<RendererAPI["sessions"]["openRecent"]>[0]) => {
+		async (descriptor: SessionDescriptor) => {
 			try {
 				activateLocal(await api.sessions.openRecent(descriptor));
 			} catch (error) {
@@ -232,30 +216,12 @@ function App() {
 		[api],
 	);
 
-	const panel = (() => {
-		switch (route.kind) {
-			case "files":
-				return <FilesPanel api={api} />;
-			case "instances":
-				return <InstancesPanel api={api} />;
-			case "settings":
-				return <SettingsPanel api={api} />;
-			case "statistics":
-				return <StatisticsPanel api={api} />;
-			case "usage":
-				return <UsagePanel api={api} />;
-			case "chat":
-				return null;
-		}
-	})();
-	const activeId = activeConnection?.descriptor.id ?? null;
-
 	return (
 		<Shell
 			api={api}
 			route={route}
 			onRouteChange={setRoute}
-			activeSessionId={activeId}
+			activeSessionId={activeConnection?.descriptor.id ?? null}
 			onSelectSession={id => void selectSession(id)}
 			onNewSession={() => void newSession()}
 			onOpenDirectory={() => void openDirectory()}
@@ -263,16 +229,7 @@ function App() {
 			onCloseSession={closeSession}
 			startupError={startupError}
 			onRetryStartup={() => void startDefaultSession()}
-			panel={panel}
-		>
-			{activeConnection ? (
-				<Thread
-					sessionId={activeConnection.descriptor.id}
-					transcript={api.transcript}
-					onOpenLink={href => void api.app.openExternal(href)}
-				/>
-			) : null}
-		</Shell>
+		/>
 	);
 }
 

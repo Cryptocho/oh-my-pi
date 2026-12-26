@@ -19,7 +19,7 @@ export class HeightIndex {
 			const key = keys[index]!;
 			const height = this.#heights.get(key) ?? Math.max(1, estimate(key, index));
 			this.#heights.set(key, height);
-			let cursor = index + 1;
+			const cursor = index + 1;
 			this.#tree[cursor] = (this.#tree[cursor] ?? 0) + height;
 			const parent = cursor + (cursor & -cursor);
 			if (parent < this.#tree.length) this.#tree[parent] = (this.#tree[parent] ?? 0) + (this.#tree[cursor] ?? 0);

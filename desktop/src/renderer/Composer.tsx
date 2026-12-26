@@ -1,8 +1,31 @@
-import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
+import {
+	type ClipboardEvent,
+	type DragEvent,
+	type KeyboardEvent,
+	type ReactNode,
+	type RefObject,
+	useEffect,
+	useRef,
+	useState,
+} from "react";
+import type { ImportedDesktopFile, ProjectBridge, ProjectFileSearchResult } from "../bridge";
 import { Icon } from "./Icon";
 import { Metrics } from "./Metrics";
 import { Questions } from "./Questions";
-import type { DraftStore, SessionCommandAPI, SessionConnection, SessionSnapshot } from "./session";
+import { AttachmentTray, FileSuggestions, type ComposerOpenFile } from "./ComposerAttachments";
+import { draftImagesToContent, fileReferenceToken, formatDraftMessage } from "./session";
+import type {
+	DraftSnapshot,
+	DraftStore,
+	SessionCommandAPI,
+	SessionConnection,
+	SessionSnapshot,
+} from "./session";
+import {
+	type AtMentionRange,
+	fileReferencePrefix,
+	findAtMention,
+} from "./composer-input";
 import "./composer.css";
 
 const effortLabels: Record<string, string> = {
@@ -22,6 +45,10 @@ interface ComposerProps {
 	connection: SessionConnection;
 	snapshot: SessionSnapshot;
 	drafts: DraftStore;
+	projects: ProjectBridge;
+	editorRef: RefObject<HTMLTextAreaElement | null>;
+	onOpenFile?: ComposerOpenFile;
+	isInspecting: boolean;
 	running: boolean;
 	activity?: ReactNode;
 	report: (message: string) => void;
@@ -134,20 +161,92 @@ function inputHistory(connection: SessionConnection) {
 
 type Popup = "model" | "effort" | "metrics" | "command";
 
-export function Composer({ connection, snapshot, drafts, running, activity, report }: ComposerProps) {
+function addImportedFiles(
+	drafts: DraftStore,
+	sessionId: string,
+	projectId: string | undefined,
+	files: ImportedDesktopFile[],
+): void {
+	const textFiles = files.filter(
+		(file): file is Extract<ImportedDesktopFile, { kind: "text" }> => file.kind === "text",
+	);
+	if (textFiles.length > 0) {
+		drafts.addTextFiles(
+			sessionId,
+			textFiles.map(file => ({ name: file.name, content: file.content, sizeBytes: file.sizeBytes })),
+		);
+	}
+	for (const file of files) {
+		if (file.kind === "reference") {
+			if (!projectId) throw new Error("远程会话不能引用本机项目路径，请选择或拖入文件内容。");
+			drafts.addReference(sessionId, file.target);
+		} else if (file.kind === "image") {
+			drafts.addImage(sessionId, {
+				id: crypto.randomUUID(),
+				name: file.name,
+				mimeType: file.mimeType,
+				bytes: file.bytes,
+			});
+		}
+	}
+}
+
+export function Composer({
+	connection,
+	snapshot,
+	drafts,
+	projects,
+	editorRef,
+	onOpenFile,
+	isInspecting,
+	running,
+	activity,
+	report,
+}: ComposerProps) {
 	const { descriptor, commands } = connection;
 	const { id, modelFamily } = descriptor;
 	const local = snapshot.kind === "local";
 	const ask = snapshot.asks[0];
 	const readOnly = !descriptor.connected || (!local && snapshot.rights.mode === "read");
-	const editor = useRef<HTMLTextAreaElement>(null);
+	const projectId = local ? descriptor.projectId : undefined;
 	const box = useRef<HTMLDivElement>(null);
-	const [draft, setDraft] = useState(() => drafts.get(id));
+	const [draftState, setDraftState] = useState<DraftSnapshot>(() => drafts.getSnapshot(id));
+	const [draftStateId, setDraftStateId] = useState(id);
 	const [busy, setBusy] = useState(false);
+	const [attachmentBusy, setAttachmentBusy] = useState(false);
+	const [draggingFiles, setDraggingFiles] = useState(false);
 	const [popup, setPopup] = useState<Popup>();
 	const [index, setIndex] = useState(0);
+	const [mention, setMention] = useState(() => findAtMention(drafts.get(id), drafts.get(id).length));
+	const [fileResults, setFileResults] = useState<ProjectFileSearchResult[]>([]);
+	const [fileSearchLoading, setFileSearchLoading] = useState(false);
+	const [fileSearchTruncated, setFileSearchTruncated] = useState(false);
+	const [fileSearchError, setFileSearchError] = useState<string>();
+	const [fileIndex, setFileIndex] = useState(0);
+	const [searchRetry, setSearchRetry] = useState(0);
+	const [fileSearchKey, setFileSearchKey] = useState("");
 	const history = useRef<{ items: string[]; index: number } | null>(null);
+	const searchVersion = useRef(0);
+	const sendVersion = useRef(0);
+	const attachmentVersion = useRef(0);
+	const lastDraftText = useRef(draftState.text);
+	const currentSessionId = useRef(id);
 	const composing = useRef(false);
+	currentSessionId.current = id;
+	const activeDraftState = draftStateId === id ? draftState : drafts.getSnapshot(id);
+	const mentionCandidate =
+		draftStateId === id ? mention : findAtMention(activeDraftState.text, activeDraftState.text.length);
+	const activeMention = projectId && !readOnly && !ask ? mentionCandidate : null;
+	const activeSearchKey =
+		activeMention && projectId ? JSON.stringify([id, projectId, activeMention.start, activeMention.query]) : "";
+	const shownFileResults = fileSearchKey === activeSearchKey ? fileResults : [];
+	const shownSearchLoading = fileSearchKey === activeSearchKey && fileSearchLoading;
+	const shownSearchTruncated = fileSearchKey === activeSearchKey && fileSearchTruncated;
+	const shownSearchError = fileSearchKey === activeSearchKey ? fileSearchError : undefined;
+	const draft = activeDraftState.text;
+	const references = activeDraftState.references;
+	const images = activeDraftState.images;
+	const textFiles = activeDraftState.textFiles;
 	const dragon = modelFamily === "gpt" || modelFamily === "chatgpt";
 	const model = local
 		? snapshot.state.model?.name || snapshot.state.model?.id
@@ -171,69 +270,333 @@ export function Composer({ connection, snapshot, drafts, running, activity, repo
 			? snapshot.commands.filter(item => item.name.toLowerCase().startsWith(command)).slice(0, 60)
 			: [];
 	const choice = suggestions[index];
-	const canSend = !readOnly && !busy && !!draft.trim() && (!needsModel || draft.trimStart().startsWith("/"));
+	const hasAttachments = references.length > 0 || images.length > 0 || textFiles.length > 0;
+	const slashMessage = local && draft.trim().match(/^\/(\S+)(?:\s+([\s\S]+))?$/);
+	const canSend =
+		!readOnly &&
+		!busy &&
+		!attachmentBusy &&
+		(!!draft.trim() || hasAttachments) &&
+		(!needsModel || draft.trimStart().startsWith("/")) &&
+		!(slashMessage && hasAttachments);
 
-	useEffect(() => {
-		if (!popup) return;
-		function dismiss(event: PointerEvent) {
-			if (event.target instanceof Node && !box.current?.contains(event.target)) setPopup(undefined);
-		}
-		document.addEventListener("pointerdown", dismiss);
-		return () => document.removeEventListener("pointerdown", dismiss);
-	}, [popup]);
 	useEffect(() => {
 		if (popup === "command")
 			box.current?.querySelector(".composer-list [aria-selected=true]")?.scrollIntoView({ block: "nearest" });
 	}, [popup, index]);
 	useEffect(() => {
+		box.current?.querySelector(`#composer-file-option-${fileIndex}`)?.scrollIntoView({ block: "nearest" });
+	}, [fileIndex, shownFileResults.length]);
+	useEffect(() => {
 		setPopup(undefined);
-		if (!ask && !readOnly) editor.current?.focus();
+		if (ask || readOnly) {
+			setMentionRange(null);
+			setDraggingFiles(false);
+		}
+		if (!ask && !readOnly) editorRef.current?.focus();
 	}, [!!ask, readOnly]);
+	useEffect(() => {
+		const state = drafts.getSnapshot(id);
+		lastDraftText.current = state.text;
+		setDraftStateId(id);
+		setDraftState(state);
+		setMention(findAtMention(state.text, state.text.length));
+		history.current = null;
+		setBusy(false);
+		setAttachmentBusy(false);
+		setDraggingFiles(false);
+	}, [drafts, id]);
+	useEffect(
+		() =>
+			drafts.subscribe(id, state => {
+				const changedText = lastDraftText.current !== state.text;
+				lastDraftText.current = state.text;
+				setDraftState(state);
+				if (changedText) {
+					history.current = null;
+					setMentionRange(findAtMention(state.text, editorRef.current?.selectionStart ?? state.text.length));
+				}
+			}),
+		[drafts, editorRef, id],
+	);
 	useEffect(
 		() =>
 			connection.subscribe(event => {
 				if (event.type !== "extension.request" || event.request.method !== "set_editor_text") return;
-				drafts.set(id, event.request.text);
-				setDraft(event.request.text);
+				update(event.request.text);
+				editorRef.current?.focus();
 			}),
 		[connection, drafts, id],
 	);
+	useEffect(() => {
+		const version = ++searchVersion.current;
+		if (!activeMention || !projectId || readOnly || ask) {
+			setFileSearchKey("");
+			setFileResults([]);
+			setFileSearchLoading(false);
+			setFileSearchTruncated(false);
+			setFileSearchError(undefined);
+			return;
+		}
+		const searchKey = JSON.stringify([id, projectId, activeMention.start, activeMention.query]);
+		setFileSearchKey(searchKey);
+		setFileResults([]);
+		setFileSearchLoading(true);
+		setFileSearchTruncated(false);
+		setFileSearchError(undefined);
+		const timer = window.setTimeout(() => {
+			void projects
+				.searchFiles(projectId, activeMention.query)
+				.then(page => {
+					if (searchVersion.current !== version) return;
+					setFileSearchKey(searchKey);
+					setFileResults(page.results);
+					setFileSearchTruncated(page.truncated);
+					setFileSearchError(undefined);
+				})
+				.catch(error => {
+					if (searchVersion.current !== version) return;
+					setFileSearchKey(searchKey);
+					setFileResults([]);
+					setFileSearchError(error instanceof Error ? error.message : "项目文件搜索失败。");
+				})
+				.finally(() => {
+					if (searchVersion.current === version) setFileSearchLoading(false);
+				});
+		}, 100);
+		return () => window.clearTimeout(timer);
+	}, [ask, activeMention?.query, activeMention?.start, id, projectId, projects, readOnly, searchRetry]);
+	useEffect(() => {
+		if (!popup && !activeMention) return;
+		function dismiss(event: PointerEvent) {
+			if (event.target instanceof Node && !box.current?.contains(event.target)) {
+				setPopup(undefined);
+				setMentionRange(null);
+			}
+		}
+		document.addEventListener("pointerdown", dismiss);
+		return () => document.removeEventListener("pointerdown", dismiss);
+	}, [popup, activeMention]);
 
-	function update(text: string) {
-		setDraft(text);
-		drafts.set(id, text);
+	function setMentionRange(range: AtMentionRange | null) {
+		setMention(range);
+		setFileIndex(0);
+	}
+	function update(text: string, caret = text.length) {
+		lastDraftText.current = text;
+		drafts.setText(id, text);
+		setDraftStateId(id);
+		setDraftState(drafts.getSnapshot(id));
+		setMentionRange(findAtMention(text, caret));
 		history.current = null;
 		setIndex(0);
 		setPopup(local && /^\/[^\s]*$/.test(text) ? "command" : undefined);
 	}
 	function insertCommand(name: string) {
-		editor.current?.focus();
+		editorRef.current?.focus();
 		update(`/${name} ${draft.startsWith("/") ? "" : draft}`);
 	}
 	async function action(run: () => Promise<unknown>) {
 		setPopup(undefined);
-		editor.current?.focus();
+		editorRef.current?.focus();
 		try {
 			await run();
 		} catch (error) {
 			report(error instanceof Error ? error.message : String(error));
 		}
 	}
+	async function importFiles(files: File[]) {
+		if (!files.length || attachmentBusy) return;
+		const sessionId = id;
+		const version = ++attachmentVersion.current;
+		setAttachmentBusy(true);
+		try {
+			const imported = await projects.importDropped(projectId, files);
+			addImportedFiles(drafts, sessionId, projectId, imported);
+			if (currentSessionId.current === sessionId) {
+				editorRef.current?.focus();
+			}
+		} catch (error) {
+			if (currentSessionId.current === sessionId) {
+				report(error instanceof Error ? error.message : "读取所选文件失败。");
+				editorRef.current?.focus();
+			}
+		} finally {
+			if (attachmentVersion.current === version && currentSessionId.current === sessionId) setAttachmentBusy(false);
+		}
+	}
+	async function chooseFiles() {
+		if (readOnly || ask || attachmentBusy) return;
+		const sessionId = id;
+		const version = ++attachmentVersion.current;
+		setAttachmentBusy(true);
+		try {
+			const imported = await projects.chooseFiles(projectId);
+			if (!imported.length) {
+				if (currentSessionId.current === sessionId) editorRef.current?.focus();
+				return;
+			}
+			addImportedFiles(drafts, sessionId, projectId, imported);
+			if (currentSessionId.current === sessionId) {
+				editorRef.current?.focus();
+			}
+		} catch (error) {
+			if (currentSessionId.current === sessionId) {
+				report(error instanceof Error ? error.message : "读取所选文件失败。");
+				editorRef.current?.focus();
+			}
+		} finally {
+			if (attachmentVersion.current === version && currentSessionId.current === sessionId) setAttachmentBusy(false);
+		}
+	}
+	async function importClipboardImage() {
+		if (readOnly || ask || attachmentBusy) return;
+		const sessionId = id;
+		const version = ++attachmentVersion.current;
+		setAttachmentBusy(true);
+		try {
+			const image = await projects.importClipboardImage(projectId);
+			if (image?.kind === "image") addImportedFiles(drafts, sessionId, projectId, [image]);
+			else if (image) throw new Error("剪贴板返回了不支持的附件类型。");
+			if (image && currentSessionId.current === sessionId) editorRef.current?.focus();
+		} catch (error) {
+			if (currentSessionId.current === sessionId) {
+				report(error instanceof Error ? error.message : "读取剪贴板图片失败。");
+				editorRef.current?.focus();
+			}
+		} finally {
+			if (attachmentVersion.current === version && currentSessionId.current === sessionId) setAttachmentBusy(false);
+		}
+	}
+	async function chooseFile(result: ProjectFileSearchResult) {
+		const range = activeMention;
+		if (!range || !projectId) return;
+		setMentionRange(null);
+		const originalText = drafts.get(id);
+		try {
+			if (result.kind === "directory") {
+				const prefix = fileReferencePrefix(result.relativePath);
+				if (!prefix) {
+					report("此文件夹名含无法安全搜索的引号或换行符。");
+					return;
+				}
+				const nextText = `${originalText.slice(0, range.start)}${prefix}${originalText.slice(range.end)}`;
+				update(nextText, range.start + prefix.length);
+				requestAnimationFrame(() => {
+					const editor = editorRef.current;
+					if (editor) {
+						editor.focus();
+						editor.setSelectionRange(range.start + prefix.length, range.start + prefix.length);
+					}
+				});
+				return;
+			}
+			const target = await projects.resolveTarget(projectId, result.relativePath);
+			if (
+				currentSessionId.current !== id ||
+				drafts.get(id) !== originalText ||
+				editorRef.current?.selectionStart !== range.end
+			)
+				return;
+			if (!fileReferenceToken(target.relativePath)) {
+				report("此文件名含无法安全引用的引号或换行符，未添加引用。");
+				return;
+			}
+			drafts.addReference(id, target, { replaceRange: { start: range.start, end: range.end } });
+			setMentionRange(null);
+			requestAnimationFrame(() => {
+				const editor = editorRef.current;
+				if (editor) {
+					editor.focus();
+					editor.setSelectionRange(range.start, range.start);
+				}
+			});
+		} catch (error) {
+			report(error instanceof Error ? error.message : "无法引用所选文件。");
+		}
+	}
+	function handleDragEnter(event: DragEvent<HTMLDivElement>) {
+		if (!Array.from(event.dataTransfer.types).includes("Files")) return;
+		event.preventDefault();
+		if (readOnly || ask) return;
+		setDraggingFiles(true);
+	}
+	function handleDragOver(event: DragEvent<HTMLDivElement>) {
+		if (!Array.from(event.dataTransfer.types).includes("Files")) return;
+		event.preventDefault();
+		event.dataTransfer.dropEffect = !readOnly && !ask ? "copy" : "none";
+	}
+	function handleDragLeave(event: DragEvent<HTMLDivElement>) {
+		if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+		setDraggingFiles(false);
+	}
+	function handleDrop(event: DragEvent<HTMLDivElement>) {
+		if (!Array.from(event.dataTransfer.types).includes("Files")) return;
+		event.preventDefault();
+		event.stopPropagation();
+		setDraggingFiles(false);
+		if (readOnly) {
+			report("当前会话只读，未添加本机文件。");
+			return;
+		}
+		if (ask) {
+			report("请先完成当前审批或问题，再添加附件。");
+			return;
+		}
+		if (attachmentBusy) {
+			report("附件仍在读取中，请稍后重新拖入。");
+			return;
+		}
+		void importFiles(Array.from(event.dataTransfer.files));
+	}
+	function paste(event: ClipboardEvent<HTMLTextAreaElement>) {
+		if (readOnly || ask) return;
+		const clipboard = event.clipboardData;
+		const hasPlainText = clipboard.getData("text/plain").length > 0;
+		const hasImage =
+			Array.from(clipboard.types).some(type => type.startsWith("image/")) ||
+			Array.from(clipboard.files).some(file => file.type.startsWith("image/"));
+		if (hasPlainText && !hasImage) return;
+		if (attachmentBusy) {
+			report("附件仍在读取中，请稍后再粘贴图片。");
+			return;
+		}
+		if (!hasPlainText) event.preventDefault();
+		void importClipboardImage();
+	}
 	async function send(followUp = false) {
 		if (!canSend || composing.current) return;
+		const sent = drafts.getSnapshot(id);
+		const sourceText = sent.text.trim();
+		const slash = local && sourceText.match(/^\/(\S+)(?:\s+([\s\S]+))?$/);
+		const imagesToSend = draftImagesToContent(sent.images);
+		if (slash && (sent.references.length > 0 || sent.textFiles.length > 0 || imagesToSend.length > 0)) {
+			report("斜杠命令不能与附件一起发送，请先移除附件。");
+			return;
+		}
+		const version = ++sendVersion.current;
 		setBusy(true);
-		const message = draft.trim();
-		const slash = local && message.match(/^\/(\S+)(?:\s+([\s\S]+))?$/);
 		try {
+			const mode = running ? (followUp ? "followUp" : "steer") : "prompt";
+			const message = await formatDraftMessage(
+				sent,
+				projectId
+					? {
+							projectId,
+							mode,
+							readFile: (targetProjectId, path, line) => projects.readFile(targetProjectId, path, line),
+						}
+					: undefined,
+			);
 			if (slash && slash[1]) await commands.runCommand(slash[1], slash[2]);
-			else if (running && followUp) await commands.followUp(message);
-			else if (running) await commands.steer(message);
-			else await commands.prompt(message);
-			if (drafts.get(id) === draft) update("");
+			else if (running && followUp) await commands.followUp(message, imagesToSend);
+			else if (running) await commands.steer(message, imagesToSend);
+			else await commands.prompt(message, undefined, imagesToSend);
+			drafts.clearSent(id, sent);
 		} catch (error) {
 			report(error instanceof Error ? error.message : String(error));
 		} finally {
-			setBusy(false);
+			if (sendVersion.current === version && currentSessionId.current === id) setBusy(false);
 		}
 	}
 	function keys(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -241,7 +604,17 @@ export function Composer({ connection, snapshot, drafts, running, activity, repo
 		const input = event.currentTarget;
 		const up = event.key === "ArrowUp";
 		const down = event.key === "ArrowDown";
-		if (choice && (up || down)) {
+		if (activeMention && shownFileResults.length > 0 && (up || down)) {
+			event.preventDefault();
+			setFileIndex((fileIndex + (up ? -1 : 1) + shownFileResults.length) % shownFileResults.length);
+		} else if (
+			activeMention &&
+			shownFileResults[fileIndex] &&
+			(event.key === "Tab" || (event.key === "Enter" && !event.shiftKey && !event.altKey))
+		) {
+			event.preventDefault();
+			void chooseFile(shownFileResults[fileIndex]!);
+		} else if (choice && (up || down)) {
 			event.preventDefault();
 			setIndex((index + (up ? -1 : 1) + suggestions.length) % suggestions.length);
 		} else if (
@@ -253,7 +626,7 @@ export function Composer({ connection, snapshot, drafts, running, activity, repo
 		} else if (event.key === "Enter" && !event.shiftKey) {
 			event.preventDefault();
 			void send(event.altKey);
-		} else if (event.key === "Escape" && !popup && running) {
+		} else if (event.key === "Escape" && !popup && !activeMention && !isInspecting && running) {
 			event.preventDefault();
 			void action(() => commands.abort());
 		} else if (
@@ -272,21 +645,36 @@ export function Composer({ connection, snapshot, drafts, running, activity, repo
 			cursor.index = Math.max(0, Math.min(cursor.items.length - 1, cursor.index + (up ? -1 : 1)));
 			const text = cursor.items[cursor.index]!;
 			event.preventDefault();
-			setDraft(text);
-			drafts.set(id, text);
+			update(text);
 			requestAnimationFrame(() => input.setSelectionRange(up ? 0 : text.length, up ? 0 : text.length));
 		}
 	}
-	const sendLabel = needsModel && !canSend ? "请选择可用模型后发送" : running ? "发送引导 · Enter" : "发送 · Enter";
+	const sendLabel = attachmentBusy
+		? "正在读取附件…"
+		: slashMessage && hasAttachments
+			? "请先移除附件，再运行斜杠命令"
+			: needsModel && !canSend
+				? "请选择可用模型后发送"
+				: running
+					? "发送引导 · Enter"
+					: "发送 · Enter";
 	return (
 		<div
 			ref={box}
 			className="composer"
+			onDragEnter={handleDragEnter}
+			onDragOver={handleDragOver}
+			onDragLeave={handleDragLeave}
+			onDrop={handleDrop}
 			onKeyDown={event => {
-				if (event.key === "Escape" && popup && !event.nativeEvent.isComposing) {
+				if (event.key === "Escape" && activeMention && !event.nativeEvent.isComposing) {
+					event.stopPropagation();
+					setMentionRange(null);
+					editorRef.current?.focus();
+				} else if (event.key === "Escape" && popup && !event.nativeEvent.isComposing) {
 					event.stopPropagation();
 					setPopup(undefined);
-					editor.current?.focus();
+					editorRef.current?.focus();
 				}
 			}}
 		>
@@ -302,7 +690,7 @@ export function Composer({ connection, snapshot, drafts, running, activity, repo
 					{dragon && <Dragon running={running} asking={!!ask} draft={draft} />}
 				</div>
 			)}
-			<div className="composer-frame">
+			<div className={`composer-frame${draggingFiles ? " composer-dragging" : ""}`}>
 				{ask ? (
 					<Questions key={"askId" in ask ? ask.askId : ask.id} ask={ask} commands={commands} readOnly={readOnly} />
 				) : (
@@ -325,12 +713,29 @@ export function Composer({ connection, snapshot, drafts, running, activity, repo
 								))}
 							</div>
 						)}
+						<AttachmentTray
+							references={references}
+							images={images}
+							textFiles={textFiles}
+							onOpenFile={onOpenFile}
+							onRemoveReference={referenceId => drafts.removeReference(id, referenceId)}
+							onRemoveImage={imageId => drafts.removeImage(id, imageId)}
+							onRemoveTextFile={fileId => drafts.removeTextFile(id, fileId)}
+						/>
 						<textarea
-							ref={editor}
+							ref={editorRef}
 							className="composer-input"
 							value={draft}
 							rows={1}
 							aria-label="输入消息"
+							aria-autocomplete={projectId ? "list" : "none"}
+							aria-controls={activeMention && projectId ? "composer-file-suggestions" : undefined}
+							aria-expanded={!!activeMention && !!projectId}
+							aria-activedescendant={
+								activeMention && projectId && shownFileResults[fileIndex]
+									? `composer-file-option-${fileIndex}`
+									: undefined
+							}
 							spellCheck={false}
 							placeholder={
 								!descriptor.connected
@@ -346,8 +751,13 @@ export function Composer({ connection, snapshot, drafts, running, activity, repo
 													: "发送到远程会话…"
 							}
 							readOnly={readOnly}
-							onChange={event => update(event.target.value)}
+							onChange={event => update(event.target.value, event.target.selectionStart)}
+							onSelect={event => {
+								const input = event.currentTarget;
+								setMentionRange(findAtMention(input.value, input.selectionStart));
+							}}
 							onKeyDown={keys}
+							onPaste={paste}
 							onCompositionStart={() => {
 								composing.current = true;
 							}}
@@ -357,8 +767,21 @@ export function Composer({ connection, snapshot, drafts, running, activity, repo
 							onFocus={() => {
 								if (popup !== "command") setPopup(undefined);
 							}}
+							onBlur={() => setMentionRange(null)}
 						/>
 						<div className="composer-toolbar">
+							<button
+								type="button"
+								className="ui-icon-btn composer-attach"
+								disabled={readOnly || !!ask || !descriptor.connected || attachmentBusy}
+								title={
+									attachmentBusy ? "正在读取附件…" : "添加文件或图片 · 外部文本附件总量上限 64 KiB"
+								}
+								aria-label="添加文件或图片"
+								onClick={() => void chooseFiles()}
+							>
+								<Icon name={attachmentBusy ? "loader" : "plus"} />
+							</button>
 							{local && (
 								<button
 									className="ui-icon-btn"
@@ -367,7 +790,7 @@ export function Composer({ connection, snapshot, drafts, running, activity, repo
 									title="斜杠命令"
 									aria-label="斜杠命令"
 									onClick={() => {
-										editor.current?.focus();
+										editorRef.current?.focus();
 										if (!draft) update("/");
 										else setPopup(popup === "command" ? undefined : "command");
 									}}
@@ -430,7 +853,7 @@ export function Composer({ connection, snapshot, drafts, running, activity, repo
 									<Icon name="stop" size={15} />
 								</button>
 							)}
-							{(!running || draft) && (
+							{(!running || draft || hasAttachments) && (
 								<button
 									type="button"
 									className="composer-send"
@@ -443,15 +866,50 @@ export function Composer({ connection, snapshot, drafts, running, activity, repo
 								</button>
 							)}
 						</div>
+						{activeMention && projectId && (
+							<FileSuggestions
+								results={shownFileResults}
+								query={activeMention.query}
+								index={fileIndex}
+								loading={shownSearchLoading}
+								truncated={shownSearchTruncated}
+								error={shownSearchError}
+								onChoose={file => void chooseFile(file)}
+								onRetry={() => setSearchRetry(value => value + 1)}
+							/>
+						)}
+						<div className="composer-inside-status">
+							<Metrics
+								snapshot={snapshot}
+								expanded={popup === "metrics"}
+								onToggle={() => setPopup(popup === "metrics" ? undefined : "metrics")}
+							/>
+						</div>
+						{slashMessage && hasAttachments && (
+							<div className="composer-attach-warning" role="status">
+								附件不会随斜杠命令发送。
+								<button
+									type="button"
+									onClick={() => {
+										for (const reference of references) drafts.removeReference(id, reference.id);
+										for (const image of images) drafts.removeImage(id, image.id);
+										for (const file of textFiles) drafts.removeTextFile(id, file.id);
+									}}
+								>
+									移除附件
+								</button>
+							</div>
+						)}
 					</>
+				)}
+				{draggingFiles && (
+					<div className="composer-drop-overlay" role="status" aria-live="polite">
+						<Icon name="files" size={21} />
+						<span>松开即可添加文件或图片</span>
+					</div>
 				)}
 			</div>
 			<div className="composer-status">
-				<Metrics
-					snapshot={snapshot}
-					expanded={popup === "metrics"}
-					onToggle={() => setPopup(popup === "metrics" ? undefined : "metrics")}
-				/>
 				{!readOnly && !ask && <span className="composer-hint">Shift + Enter 换行</span>}
 			</div>
 			{popup === "model" && (

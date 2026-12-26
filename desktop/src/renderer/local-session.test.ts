@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import type {
 	DesktopBridge,
 	LocalSessionOptions,
@@ -108,6 +108,27 @@ function createBridge(waitForStartupAsk = false, busyFirstPage = false) {
 			},
 			onLaunchRequested() {
 				return () => undefined;
+			},
+			async resolveTarget(projectId, path, line, column, endLine) {
+				return {
+					projectId,
+					relativePath: path,
+					...(line === undefined ? {} : { line }),
+					...(column === undefined ? {} : { column }),
+					...(endLine === undefined ? {} : { endLine }),
+				};
+			},
+			async searchFiles() {
+				return { results: [], truncated: false };
+			},
+			async chooseFiles() {
+				return [];
+			},
+			async importDropped() {
+				return [];
+			},
+			async importClipboardImage() {
+				return null;
 			},
 			async listFiles() {
 				return { entries: [], nextOffset: null };
@@ -237,6 +258,44 @@ function createBridge(waitForStartupAsk = false, busyFirstPage = false) {
 }
 
 describe("LocalRpcSession RPC wire projection", () => {
+	it("projects the native RPC history into the shared transcript store", async () => {
+		const fake = createBridge();
+		await fake.connection.loadInitial();
+		const sessionId = fake.connection.descriptor.id;
+
+		expect(fake.connection.transcript.getMessageIds(sessionId)).toEqual(["local:user:1"]);
+		expect(fake.connection.transcript.getMessage(sessionId, "local:user:1")?.message).toMatchObject({
+			role: "user",
+			content: "Existing local history",
+		});
+	});
+
+	it("forwards image attachments for local prompt, steer, and follow-up RPC commands", async () => {
+		const fake = createBridge();
+		await fake.connection.loadInitial();
+		const image: ImageContent = { type: "image", data: "AQID", mimeType: "image/png" };
+
+		await fake.connection.commands.prompt("First image", undefined, [image]);
+		await fake.connection.commands.prompt("Steering image", "steer", [image]);
+		await fake.connection.commands.prompt("Queued image", "followUp", [image]);
+		await fake.connection.commands.steer("Direct steer image", [image]);
+		await fake.connection.commands.followUp("Direct follow-up image", [image]);
+
+		const sentInputs = fake.sent
+			.filter(
+				(command): command is Extract<RpcCommand, { type: "prompt" | "steer" | "follow_up" }> =>
+					command.type === "prompt" || command.type === "steer" || command.type === "follow_up",
+			)
+			.map(({ id: _id, ...command }) => command);
+		expect(sentInputs).toEqual([
+			{ type: "prompt", message: "First image", images: [image] },
+			{ type: "prompt", message: "Steering image", streamingBehavior: "steer", images: [image] },
+			{ type: "prompt", message: "Queued image", streamingBehavior: "followUp", images: [image] },
+			{ type: "steer", message: "Direct steer image", images: [image] },
+			{ type: "follow_up", message: "Direct follow-up image", images: [image] },
+		]);
+	});
+
 	it("answers startup extension UI before negotiation finishes and accepts data-less success responses", async () => {
 		const fake = createBridge(true);
 		const seen: string[] = [];

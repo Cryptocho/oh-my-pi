@@ -2,13 +2,20 @@ import MarkdownIt from "markdown-it";
 import type Token from "markdown-it/lib/token.mjs";
 import markdownItTaskLists from "markdown-it-task-lists";
 import hljs from "highlight.js/lib/common";
+import {
+	findThreadFileLinks,
+	isAutolinkableThreadFile,
+	isThreadFileHref,
+	parseThreadFileTarget,
+	threadFileHref,
+} from "./file-links";
 
 export type MarkdownBlock =
 	| { kind: "html"; html: string; start: number }
 	| { kind: "code"; code: string; language: string; highlighted: string; lines: number; start: number };
 
 const safeHref = (href: string): boolean => {
-	return /^https?:\/\//i.test(href);
+	return /^https?:\/\//i.test(href) || isThreadFileHref(href);
 };
 
 function highlightCode(code: string, language: string): string {
@@ -37,13 +44,60 @@ markdown.renderer.rules.link_open = (tokens, index, options, env, self) => {
 	if (!href || !safeHref(href)) {
 		token.attrSet("href", "#");
 		token.attrSet("aria-disabled", "true");
-	} else {
+	} else if (/^https?:\/\//i.test(href)) {
 		token.attrSet("target", "_blank");
 		token.attrSet("rel", "noopener noreferrer");
+	} else {
+		token.attrSet("class", [token.attrGet("class"), "thread-file-link"].filter(Boolean).join(" "));
 	}
 	return defaultLinkOpen
 		? defaultLinkOpen(tokens, index, options, env, self)
 		: self.renderToken(tokens, index, options);
+};
+
+const linkedTokens = new WeakMap<Token[], Set<number>>();
+
+function insideLink(tokens: Token[], index: number): boolean {
+	let linked = linkedTokens.get(tokens);
+	if (!linked) {
+		linked = new Set<number>();
+		let depth = 0;
+		for (let cursor = 0; cursor < tokens.length; cursor++) {
+			const token = tokens[cursor]!;
+			if (token.type === "link_open") depth++;
+			else if (token.type === "link_close") depth--;
+			else if (depth > 0) linked.add(cursor);
+		}
+		linkedTokens.set(tokens, linked);
+	}
+	return linked.has(index);
+}
+
+const defaultText = markdown.renderer.rules.text;
+markdown.renderer.rules.text = (tokens, index, options, env, self) => {
+	const token = tokens[index]!;
+	if (insideLink(tokens, index)) return defaultText?.(tokens, index, options, env, self) ?? escapeHtml(token.content);
+	const matches = findThreadFileLinks(token.content);
+	if (matches.length === 0) return defaultText?.(tokens, index, options, env, self) ?? escapeHtml(token.content);
+	let result = "";
+	let offset = 0;
+	for (const match of matches) {
+		result += escapeHtml(token.content.slice(offset, match.start));
+		const label = token.content.slice(match.start, match.end);
+		result += `<a class="thread-file-link" href="${escapeHtml(threadFileHref(match.target))}">${escapeHtml(label)}</a>`;
+		offset = match.end;
+	}
+	return result + escapeHtml(token.content.slice(offset));
+};
+
+const defaultCodeInline = markdown.renderer.rules.code_inline;
+markdown.renderer.rules.code_inline = (tokens, index, options, env, self) => {
+	const token = tokens[index]!;
+	const target = parseThreadFileTarget(token.content);
+	if (insideLink(tokens, index) || !target || !isAutolinkableThreadFile(target)) {
+		return defaultCodeInline?.(tokens, index, options, env, self) ?? `<code>${escapeHtml(token.content)}</code>`;
+	}
+	return `<code><a class="thread-file-link" href="${escapeHtml(threadFileHref(target))}">${escapeHtml(token.content)}</a></code>`;
 };
 markdown.renderer.rules.image = (tokens, index) => {
 	const token = tokens[index]!;

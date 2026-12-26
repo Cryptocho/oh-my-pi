@@ -1,5 +1,5 @@
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import type {
 	RemoteAgent,
 	RemoteAsk,
@@ -31,12 +31,30 @@ import type {
 import type { TodoPhase } from "../../../packages/coding-agent/src/tools/details/todo";
 import type {
 	DesktopAppBridge,
-	ProjectFilePage,
-	ProjectFilePreview,
+	ProjectBridge,
 	ProjectRef,
 	RpcDesktopFrame,
 } from "../bridge";
+import type { DraftStore } from "./draft-store";
 import type { RemoteDataAdapter } from "./remote/adapter";
+export {
+	DraftStore,
+	draftImagesToContent,
+	fileReferenceToken,
+	formatDraftMessage,
+	formatSelectedExcerpt,
+	safeCodeFence,
+	sourceLanguageForPath,
+} from "./draft-store";
+export type {
+	DraftFileReference,
+	DraftImageAttachment,
+	DraftMessageContext,
+	DraftReferenceOptions,
+	DraftSnapshot,
+	DraftTextAttachment,
+	DraftTextFileInput,
+} from "./draft-store";
 
 export type SessionId = string;
 export type MessageId = string;
@@ -357,9 +375,9 @@ export class TranscriptStore {
 }
 
 export interface SessionCommandAPI {
-	prompt(message: string, behavior?: "steer" | "followUp"): Promise<string>;
-	steer(message: string): Promise<void>;
-	followUp(message: string): Promise<void>;
+	prompt(message: string, behavior?: "steer" | "followUp", images?: ImageContent[]): Promise<string>;
+	steer(message: string, images?: ImageContent[]): Promise<void>;
+	followUp(message: string, images?: ImageContent[]): Promise<void>;
 	abort(): Promise<void>;
 	resume(): Promise<void>;
 	setModel(provider: string, modelId: string): Promise<Model | void>;
@@ -417,34 +435,11 @@ export type ReportRequest =
 	| { report: "usage"; refresh?: boolean }
 	| { report: "statistics"; range?: DashboardReportRange };
 
-export class DraftStore {
-	#drafts = new Map<SessionId, string>();
-
-	get(sessionId: SessionId): string {
-		return this.#drafts.get(sessionId) ?? "";
-	}
-
-	set(sessionId: SessionId, draft: string): void {
-		this.#drafts.set(sessionId, draft);
-	}
-
-	clear(sessionId: SessionId): void {
-		this.#drafts.delete(sessionId);
-	}
-}
-
 export interface RendererAPI {
 	sessions: SessionManager;
 	transcript: TranscriptStore;
 	drafts: DraftStore;
-	projects: {
-		choose(): Promise<ProjectRef | null>;
-		list(): Promise<ProjectRef[]>;
-		getLaunchProject(): Promise<ProjectRef | null>;
-		onLaunchRequested(handler: (project: ProjectRef) => void): () => void;
-		listFiles(projectId: string, relativePath: string, offset?: number): Promise<ProjectFilePage>;
-		readFile(projectId: string, relativePath: string): Promise<ProjectFilePreview>;
-	};
+	projects: ProjectBridge;
 	app: Pick<DesktopAppBridge, "quit" | "openExternal">;
 	getReportSources(): Promise<ReportSource[]>;
 	getReport(

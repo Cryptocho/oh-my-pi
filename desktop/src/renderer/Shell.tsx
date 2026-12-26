@@ -1,10 +1,12 @@
-import { type ReactNode, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import "./base.css";
 import { Access, Dialog, Requests } from "./Access";
 import { Activity, ActivitySummary, activityFor } from "./Activity";
 import { Brand } from "./Brand";
 import { Composer } from "./Composer";
 import { Icon, type IconName } from "./Icon";
+import { FilesPanel, InstancesPanel, SettingsPanel, StatisticsPanel, UsagePanel } from "./panels";
+import { FilePreview, type PreviewTarget, previewTarget, type ReferenceFile } from "./panels/FilePreview";
 import { Questions } from "./Questions";
 import type {
 	AppRoute,
@@ -14,6 +16,8 @@ import type {
 	SessionId,
 	SessionSnapshot,
 } from "./session";
+import { Thread } from "./thread";
+import type { ThreadFileTarget } from "./thread/file-links";
 import "./shell.css";
 
 export interface ShellProps {
@@ -28,8 +32,6 @@ export interface ShellProps {
 	onCloseSession: (id: SessionId) => void;
 	startupError?: string;
 	onRetryStartup?: () => void;
-	children: ReactNode;
-	panel?: ReactNode;
 }
 
 const routes: { kind: AppRoute["kind"]; icon: IconName; title: string }[] = [
@@ -164,7 +166,7 @@ function Sidebar({
 	onSelectSession,
 	hide,
 	inert,
-}: Omit<ShellProps, "children" | "panel"> & { hide: () => void; inert: boolean }) {
+}: ShellProps & { hide: () => void; inert: boolean }) {
 	const [search, setSearch] = useState<string>();
 	const [closing, setClosing] = useState<SessionDescriptor>();
 	const query = search?.trim().toLowerCase();
@@ -175,7 +177,7 @@ function Sidebar({
 	return (
 		<aside className="desk-sidebar" aria-label="工作区" inert={inert}>
 			<header>
-				<Brand size={27} />
+				<Brand size={24} />
 				<strong>OMP</strong>
 				<button
 					className="ui-icon-btn"
@@ -252,7 +254,7 @@ function Sidebar({
 								if (
 									running(snapshot) ||
 									(snapshot?.asks.length ?? connection?.getPendingAsks?.().length) ||
-									api.drafts.get(descriptor.id)
+									api.drafts.hasContent(descriptor.id)
 								)
 									setClosing(descriptor);
 								else onCloseSession(descriptor.id);
@@ -313,22 +315,42 @@ function Sidebar({
 }
 
 export function Shell(props: ShellProps) {
-	const { api, route, activeSessionId, children, panel } = props;
-	const narrow = useWidth("(max-width: 920px)");
+	const { api, route, activeSessionId, onRouteChange } = props;
+	const compact = useWidth("(max-width: 920px)");
+	const fileOverlay = useWidth("(max-width: 999px)");
+	const foldNavigation = useWidth("(max-width: 1360px)");
 	const wide = useWidth("(min-width: 1440px)");
-	const [sidebar, setSidebar] = useState<boolean>();
+	const editor = useRef<HTMLTextAreaElement>(null);
+	const [inspection, setInspection] = useState<{
+		owner: SessionConnection;
+		target: PreviewTarget;
+		keepActivity: boolean;
+	}>();
+	const [sidebar, setSidebar] = useState(true);
+	const [openDrawer, setOpenDrawer] = useState(false);
 	const [activity, setActivity] = useState<boolean>();
 	const [notice, setNotice] = useState("");
 	const [, refresh] = useState(0);
 	const chat = route.kind === "chat";
 	const connection = activeSessionId ? api.sessions.get(activeSessionId) : undefined;
 	const descriptor = connection?.descriptor;
+	const projectId = descriptor?.kind === "local" ? descriptor.projectId : undefined;
+	const file = chat && inspection && inspection.owner === connection && projectId ? inspection.target : undefined;
+	const narrow = compact || (!!file && foldNavigation);
 	const snapshot = useSession(connection, value => value);
 	const view = useMemo(() => (snapshot ? activityFor(snapshot) : null), [snapshot]);
 	const hasActivity = chat && !!view && !!(view.total || view.agents.length);
-	const showActivity = hasActivity && (activity ?? wide);
-	const showSidebar = sidebar ?? !narrow;
-	const drawer = showActivity && !wide ? ".work-panel" : showSidebar && narrow ? ".desk-sidebar" : undefined;
+	const showActivity = hasActivity && (activity ?? (wide && (!file || !!inspection?.keepActivity)));
+	const showSidebar = !(file && fileOverlay) && (narrow ? openDrawer : sidebar);
+	const toggleSidebar = narrow ? setOpenDrawer : setSidebar;
+	const drawer =
+		showActivity && !wide
+			? ".work-panel"
+			: showSidebar && narrow
+				? ".desk-sidebar"
+				: file && fileOverlay
+					? ".file-preview"
+					: undefined;
 	const facts =
 		snapshot?.kind === "local" && snapshot.desktopStatus.available ? snapshot.desktopStatus.facts : undefined;
 	const branch = snapshot?.kind === "remote" ? snapshot.status.gitBranch : facts?.git?.branch;
@@ -338,18 +360,85 @@ export function Shell(props: ShellProps) {
 			: "工作区"
 		: routes.find(item => item.kind === route.kind)?.title;
 	const nav = () => {
-		if (narrow) setSidebar(false);
+		if (narrow) setOpenDrawer(false);
+	};
+
+	const focusDraft = useCallback(
+		(append: boolean) => {
+			requestAnimationFrame(() => {
+				if (api.sessions.activeId() !== activeSessionId || !editor.current) return;
+				const input = editor.current;
+				input.focus();
+				if (append) input.setSelectionRange(input.value.length, input.value.length);
+			});
+		},
+		[api, activeSessionId],
+	);
+	const closeFile = useCallback(() => {
+		setInspection(undefined);
+		focusDraft(false);
+	}, [focusDraft]);
+	const openFile = useCallback(
+		(target: ThreadFileTarget) => {
+			if (!connection || !projectId) {
+				setNotice("远程会话不能打开本机项目文件。");
+				return;
+			}
+			setInspection({ owner: connection, target: previewTarget(target), keepActivity: !!showActivity });
+		},
+		[connection, projectId, showActivity],
+	);
+	const openLink = useCallback(
+		(href: string) => {
+			void api.app.openExternal(href).catch(() => setNotice("无法打开此链接。"));
+		},
+		[api],
+	);
+	const quoteMessage = useCallback(
+		(text: string) => {
+			if (!connection || api.sessions.activeId() !== connection.descriptor.id) return;
+			const current = connection.getSnapshot();
+			if (
+				!current ||
+				!connection.descriptor.connected ||
+				(current.kind === "remote" && current.rights.mode === "read")
+			) {
+				setNotice("此会话当前只读，无法引用消息。");
+				return;
+			}
+			const id = connection.descriptor.id;
+			const draft = api.drafts.get(id);
+			const gap = !draft || draft.endsWith("\n\n") ? "" : draft.endsWith("\n") ? "\n" : "\n\n";
+			api.drafts.setText(id, `${draft}${gap}${text.replace(/^/gm, "> ")}\n\n`);
+			focusDraft(true);
+		},
+		[api, connection, focusDraft],
+	);
+
+	const referenceFile: ReferenceFile = ({ selectedText, ...target }) => {
+		if (
+			!connection ||
+			!activeSessionId ||
+			api.sessions.activeId() !== activeSessionId ||
+			api.sessions.get(activeSessionId) !== connection ||
+			target.projectId !== projectId
+		)
+			throw new Error("会话或项目已切换，请回到原会话引用。");
+		api.drafts.addReference(activeSessionId, target, { selectedText });
+		if (!chat) onRouteChange({ kind: "chat" });
+		if (fileOverlay) setInspection(undefined);
+		focusDraft(false);
 	};
 
 	useEffect(() => api.sessions.subscribe(() => refresh(value => value + 1)), [api]);
-	useEffect(() => setSidebar(undefined), [narrow]);
+	useEffect(() => setInspection(undefined), [connection, chat]);
+	useEffect(() => setOpenDrawer(false), [narrow]);
 	useEffect(() => setActivity(undefined), [wide, activeSessionId]);
 	useEffect(() => {
 		if (!drawer) return;
 		document.querySelector<HTMLButtonElement>(`${drawer} > header button`)?.focus();
 		return () => {
-			if (document.activeElement === document.body)
-				document.querySelector<HTMLTextAreaElement>(".composer-input")?.focus();
+			if (document.activeElement === document.body) editor.current?.focus();
 		};
 	}, [drawer]);
 	useEffect(() => {
@@ -369,17 +458,27 @@ export function Shell(props: ShellProps) {
 	}, [connection]);
 	useEffect(() => {
 		function shortcut(event: globalThis.KeyboardEvent) {
-			if (event.isComposing || event.defaultPrevented || document.querySelector("dialog[open]")) return;
+			if (
+				(event.key !== "Escape" && !event.ctrlKey) ||
+				event.isComposing ||
+				event.keyCode === 229 ||
+				event.defaultPrevented ||
+				document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')
+			)
+				return;
 			if (event.key === "Escape") {
 				if (showActivity && !wide) setActivity(false);
-				else if (narrow && showSidebar) setSidebar(false);
+				else if (narrow && showSidebar) setOpenDrawer(false);
+				else if (file) closeFile();
+				else if (route.kind === "files") onRouteChange({ kind: "chat" });
 				return;
 			}
 			if (!event.ctrlKey || event.altKey || event.shiftKey) return;
 			switch (event.key.toLowerCase()) {
 				case "b":
+					if (file && fileOverlay) return;
 					if (!wide) setActivity(false);
-					setSidebar(!showSidebar);
+					toggleSidebar(!showSidebar);
 					break;
 				case "o":
 					props.onOpenDirectory();
@@ -394,16 +493,45 @@ export function Shell(props: ShellProps) {
 		}
 		window.addEventListener("keydown", shortcut);
 		return () => window.removeEventListener("keydown", shortcut);
-	}, [showActivity, wide, narrow, showSidebar, props]);
+	}, [
+		showActivity,
+		wide,
+		narrow,
+		showSidebar,
+		toggleSidebar,
+		props,
+		file,
+		fileOverlay,
+		closeFile,
+		route,
+		onRouteChange,
+	]);
+
+	function panel() {
+		switch (route.kind) {
+			case "files":
+				return (
+					<FilesPanel key={activeSessionId} api={api} activeProjectId={projectId} onReference={referenceFile} />
+				);
+			case "instances":
+				return <InstancesPanel api={api} />;
+			case "settings":
+				return <SettingsPanel api={api} />;
+			case "statistics":
+				return <StatisticsPanel api={api} />;
+			case "usage":
+				return <UsagePanel api={api} />;
+		}
+	}
 
 	return (
-		<div className="desk">
+		<div className="desk" data-inspecting={!!file} data-folded={narrow}>
 			{showSidebar && narrow && <button type="button" aria-label="收起侧栏" className="desk-scrim" onClick={nav} />}
 			{showSidebar && (
 				<Sidebar
 					{...props}
 					inert={showActivity && !wide}
-					hide={() => setSidebar(false)}
+					hide={() => toggleSidebar(false)}
 					onRouteChange={target => {
 						nav();
 						props.onRouteChange(target);
@@ -436,7 +564,7 @@ export function Shell(props: ShellProps) {
 						<button
 							type="button"
 							className="ui-icon-btn"
-							onClick={() => setSidebar(true)}
+							onClick={() => toggleSidebar(true)}
 							title="展开侧栏 · Ctrl+B"
 							aria-label="展开侧栏"
 						>
@@ -524,11 +652,17 @@ export function Shell(props: ShellProps) {
 				)}
 				<div className="desk-page">
 					{!chat ? (
-						panel
+						panel()
 					) : connection && connection.descriptor.kind === "local" && !snapshot ? (
 						<StartingSession key={activeSessionId} connection={connection} />
 					) : activeSessionId ? (
-						children
+						<Thread
+							sessionId={activeSessionId}
+							transcript={api.transcript}
+							onOpenLink={openLink}
+							onOpenFile={openFile}
+							onQuote={quoteMessage}
+						/>
 					) : (
 						<section className="desk-welcome">
 							<Brand size={54} />
@@ -570,6 +704,10 @@ export function Shell(props: ShellProps) {
 						snapshot={snapshot}
 						running={running(snapshot)}
 						drafts={api.drafts}
+						projects={api.projects}
+						editorRef={editor}
+						isInspecting={!!file}
+						onOpenFile={openFile}
 						report={setNotice}
 						activity={
 							hasActivity && !showActivity && view ? (
@@ -582,7 +720,28 @@ export function Shell(props: ShellProps) {
 			{showActivity && !wide && (
 				<button type="button" aria-label="收起活动" className="desk-scrim" onClick={() => setActivity(false)} />
 			)}
-			{showActivity && view && <Activity key={activeSessionId} view={view} onToggle={() => setActivity(false)} />}
+			{file && fileOverlay && (
+				<button type="button" aria-label="返回会话" className="desk-scrim" onClick={closeFile} />
+			)}
+			{(file || showActivity) && (
+				<div className="desk-dock" inert={drawer === ".desk-sidebar"}>
+					{file && projectId && (
+						<div className="desk-inspector" inert={drawer === ".work-panel"}>
+							<FilePreview
+								api={api}
+								projectId={projectId}
+								target={file}
+								onOpenFile={openFile}
+								onReference={referenceFile}
+								onClose={closeFile}
+							/>
+						</div>
+					)}
+					{showActivity && view && (
+						<Activity key={activeSessionId} view={view} onToggle={() => setActivity(false)} />
+					)}
+				</div>
+			)}
 		</div>
 	);
 }

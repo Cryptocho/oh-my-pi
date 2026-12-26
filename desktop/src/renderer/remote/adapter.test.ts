@@ -160,6 +160,16 @@ describe("RemoteDataAdapter", () => {
 		connection.subscribe(event => events.push(event.type));
 		const initial = await connection.loadInitial();
 		if (initial.kind !== "remote") throw new Error("expected a remote snapshot");
+		const image = { type: "image" as const, data: "AQID", mimeType: "image/png" };
+		const sendCountBeforeUnsupportedImage = remote.calls.filter(call => call.method === "send").length;
+		const unsupportedImage = await connection.commands
+			.prompt("Do not lose this draft", undefined, [image])
+			.then(() => false, error => {
+				expect(error).toMatchObject({ code: "unsupported_action" });
+				return true;
+			});
+		expect(unsupportedImage).toBe(true);
+		expect(remote.calls.filter(call => call.method === "send")).toHaveLength(sendCountBeforeUnsupportedImage);
 		expect(initial.agents[0]?.id).toBe("worker-1");
 		expect(initial.todos[0]?.status).toBe("in_progress");
 		expect(initial.asks[0]).toMatchObject({ askId: "ask-session-a" });
@@ -214,6 +224,22 @@ describe("RemoteDataAdapter", () => {
 		expect(actionCalls.every(call => sameTuple(call.params as unknown as RemoteTuple, tuple))).toBe(true);
 		expect(actionCalls.find(call => call.method === "send")?.params.action).toEqual({ kind: "steer", text: "A steering note" });
 		expect(events).toContain("remote.todos");
+		remote.emit({
+			event: "session",
+			data: {
+				...tuple,
+				payload: { type: "rights", sessionId: tuple.sessionId, rights: { mode: "read" } },
+			},
+		});
+		expect(connection.descriptor.connected).toBe(true);
+		expect(connection.getSnapshot()).toMatchObject({ kind: "remote", rights: { mode: "read" } });
+		const readOnlySend = await connection.commands
+			.prompt("Must not send while read-only")
+			.then(() => false, error => {
+				expect(error).toMatchObject({ code: "read_only" });
+				return true;
+			});
+		expect(readOnlySend).toBe(true);
 		remote.emit({ event: "stateChanged", data: { connected: false } });
 		expect(connection.descriptor.connected).toBe(false);
 		expect(connection.getSnapshot()).toMatchObject({ kind: "remote", rights: { mode: "read" }, controlOpen: false });
@@ -306,7 +332,7 @@ describe("RemoteDataAdapter", () => {
 
 	it("preserves a rolling-window eviction for paging but removes real rewind blocks", async () => {
 		const tuple = { computerId: "computer-a", instanceId: "instance-a", sessionId: "session-a" };
-		let before: string | undefined;
+		const before = "session-a:7:1";
 		let projected: RemoteBlock[] = Array.from({ length: 100 }, (_, index) => ({
 			blockId: `block-${index}`,
 			kind: index % 2 === 0 ? "user" : "assistant",
@@ -315,7 +341,7 @@ describe("RemoteDataAdapter", () => {
 		const remote = fakeBridge([instance(tuple.instanceId, tuple.sessionId)], sessionId => ({
 			...snapshot(sessionId),
 			blocks: projected,
-			before,
+			before: projected[0]?.blockId === "block-0" ? undefined : before,
 			branchRevision: 7,
 		}));
 		const transcript = new TranscriptStore();
@@ -325,7 +351,6 @@ describe("RemoteDataAdapter", () => {
 		await connection.loadInitial();
 		expect(transcript.getMessageIds(connection.descriptor.id)).toHaveLength(100);
 
-		before = "session-a:7:1";
 		projected = [...projected.slice(1), { blockId: "block-100", kind: "assistant", text: "Message 100" }];
 		remote.emit({
 			event: "session",

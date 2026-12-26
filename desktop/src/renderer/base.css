@@ -1,31 +1,31 @@
 :root {
 	color-scheme: dark;
-	--bg: #14161c;
-	--surface: #1b1e26;
-	--raised: #232731;
-	--hover: #242833;
-	--line: #2b303c;
-	--text: #e2e5ec;
-	--muted: #a1a8b9;
-	--dim: #858da1;
-	--accent: #92b4ff;
-	--green: #82d6b0;
-	--red: #ff989f;
-	--yellow: #f0c68a;
-	--purple: #bbabf7;
-	--link: #9cbdff;
-	--code: #101218;
+	--bg: #1e2030;
+	--surface: #262a3d;
+	--raised: #32374e;
+	--hover: #30364c;
+	--line: #383e55;
+	--text: #dce3fa;
+	--muted: #b4beda;
+	--dim: #9aa5c3;
+	--accent: #9abaff;
+	--green: #8bd5ca;
+	--red: #f19aa7;
+	--yellow: #eed49f;
+	--purple: #c6a0f6;
+	--link: #a8cbff;
+	--code: #181a28;
 	--font: OmpTitle, Inter, "Noto Sans", "Noto Sans CJK SC", "Microsoft YaHei UI", sans-serif;
-	--mono: OmpTitle, "JetBrains Mono", "Noto Sans Mono", "Noto Sans Mono CJK SC", monospace;
-	--radius: 10px;
-	--gutter: clamp(16px, 4vw, 56px);
+	--mono: OmpTitle, "JetBrainsMono Nerd Font", "JetBrains Mono", "Noto Sans Mono", "Noto Sans Mono CJK SC", monospace;
+	--radius: 8px;
+	--gutter: clamp(16px, 2.4vw, 40px);
 	--content: 960px;
 	--scrollbar: 9px;
-	--selected: #253149;
+	--selected: #303c5a;
 	--shadow: 0 12px 40px #05070c66, 0 2px 5px #05070c40;
 	color: var(--text);
 	background: var(--bg);
-	font: 14px/1.5 var(--font);
+	font: 15px/1.4 var(--font);
 	font-variant-numeric: tabular-nums;
 	accent-color: var(--accent);
 }
@@ -44,7 +44,7 @@ body,
 }
 
 ::selection {
-	background: #4d649aab;
+	background: #526896cf;
 	color: white;
 }
 
@@ -151,11 +151,11 @@ kbd {
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
-	gap: 7px;
+	gap: 6px;
 	flex: none;
-	min-height: 32px;
-	padding: 5px 12px;
-	border-radius: 7px;
+	min-height: 30px;
+	padding: 4px 10px;
+	border-radius: 6px;
 	background: var(--raised);
 	font-size: 13px;
 	font-weight: 500;
@@ -170,7 +170,7 @@ kbd {
 }
 
 .ui-btn:enabled:hover {
-	background-color: #303645;
+	background-color: #3d455f;
 }
 
 .ui-icon-btn:enabled:hover,
@@ -191,10 +191,10 @@ kbd {
 
 .ui-field {
 	min-width: 0;
-	padding: 7px 10px;
-	border: 1px solid #383f4f;
-	background: #12151c;
-	border-radius: 7px;
+	padding: 5px 9px;
+	border: 1px solid #424967;
+	background: var(--code);
+	border-radius: 6px;
 	caret-color: var(--accent);
 }
 

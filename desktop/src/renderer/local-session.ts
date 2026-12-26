@@ -1,5 +1,5 @@
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import type {
 	DesktopBridge,
@@ -164,9 +164,11 @@ export class LocalRpcSession implements SessionConnection {
 			connected: false,
 		};
 		this.commands = {
-			prompt: (message, behavior) => this.#prompt(message, behavior),
-			steer: message => this.#sendCommand({ type: "steer", message }),
-			followUp: message => this.#sendCommand({ type: "follow_up", message }),
+			prompt: (message, behavior, images) => this.#prompt(message, behavior, images),
+			steer: (message, images) =>
+				this.#sendCommand({ type: "steer", message, ...(images?.length ? { images } : {}) }),
+			followUp: (message, images) =>
+				this.#sendCommand({ type: "follow_up", message, ...(images?.length ? { images } : {}) }),
 			abort: () => this.#sendCommand({ type: "abort" }),
 			resume: () => this.#sendCommand({ type: "resume" }),
 			setModel: (provider, modelId) => this.#data<Model>({ type: "set_model", provider, modelId }),
@@ -815,8 +817,13 @@ export class LocalRpcSession implements SessionConnection {
 		await this.bridge.local.send(this.#connectionId, frame);
 	}
 
-	async #prompt(message: string, behavior?: "steer" | "followUp"): Promise<string> {
-		const response = await this.#request({ type: "prompt", message, streamingBehavior: behavior });
+	async #prompt(message: string, behavior?: "steer" | "followUp", images?: ImageContent[]): Promise<string> {
+		const response = await this.#request({
+			type: "prompt",
+			message,
+			...(behavior ? { streamingBehavior: behavior } : {}),
+			...(images?.length ? { images } : {}),
+		});
 		if (response.success === false) throw new RpcSessionCommandError(response.error, response.command, response.code);
 		return response.id ?? "";
 	}

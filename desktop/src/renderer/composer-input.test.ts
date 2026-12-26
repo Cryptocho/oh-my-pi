@@ -1,0 +1,43 @@
+import { describe, expect, it } from "bun:test";
+import { fileReferencePrefix, findAtMention } from "./composer-input";
+
+describe("composer input attachments", () => {
+	it("searches a Unicode and spaced @path query without consuming text after the caret", () => {
+		const text = "帮我看看 @src/你好 world.ts 后面的说明";
+		const caret = text.indexOf(" 后面的");
+		expect(findAtMention(text, caret)).toEqual({
+			start: text.indexOf("@"),
+			end: caret,
+			query: "src/你好 world.ts",
+		});
+	});
+
+	it("keeps an at-sign inside a path as part of the query", () => {
+		expect(findAtMention("@src/邮箱@work.ts", "@src/邮箱@work.ts".length)).toEqual({
+			start: 0,
+			end: "@src/邮箱@work.ts".length,
+			query: "src/邮箱@work.ts",
+		});
+	});
+
+	it("searches a quoted spaced path without treating its closing quote as another completion", () => {
+		expect(findAtMention('@"src/有 空格.ts', '@"src/有 空格.ts'.length)).toEqual({
+			start: 0,
+			end: '@"src/有 空格.ts'.length,
+			query: "src/有 空格.ts",
+		});
+		expect(findAtMention('@"src/有 空格.ts"', '@"src/有 空格.ts"'.length)).toBeNull();
+	});
+
+	it("does not open path completion for an email-like @ or a previous line", () => {
+		expect(findAtMention("name@example.com", 8)).toBeNull();
+		expect(findAtMention("@first\nnext", " @first\n".length)).toBeNull();
+	});
+
+	it("leaves a quoted or bare @path prefix open while drilling into a directory", () => {
+		expect(fileReferencePrefix("src/components")).toBe("@src/components/");
+		expect(fileReferencePrefix("src/my folder")).toBe('@"src/my folder/');
+		expect(fileReferencePrefix('src/a"folder')).toBe("@'src/a\"folder/");
+		expect(fileReferencePrefix("src/a\"b'c")).toBeNull();
+	});
+});
