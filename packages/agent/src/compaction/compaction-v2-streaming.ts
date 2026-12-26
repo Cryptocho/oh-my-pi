@@ -92,6 +92,8 @@ export interface CompactionV2Request {
 	retainedMessageBudget: number;
 	sessionId?: string;
 	promptCacheKey?: string;
+	/** Codex cache route of a fork; see `SummaryOptions.cacheAffinitySessionId`. */
+	cacheAffinitySessionId?: string;
 }
 
 /** Response collected from the V2 stream and converted into replacement history. */
@@ -274,6 +276,7 @@ export function buildCompactionV2Request(
 	options?: {
 		sessionId?: string;
 		promptCacheKey?: string;
+		cacheAffinitySessionId?: string;
 		retainedMessageBudget?: number;
 		retainedUserItems?: unknown[];
 	},
@@ -304,6 +307,7 @@ export function buildCompactionV2RequestFromBody(
 	options?: {
 		sessionId?: string;
 		promptCacheKey?: string;
+		cacheAffinitySessionId?: string;
 		retainedMessageBudget?: number;
 		retainedUserItems?: unknown[];
 	},
@@ -316,6 +320,7 @@ export function buildCompactionV2RequestFromBody(
 		retainedMessageBudget: resolveCompactionV2RetainedMessageBudget(options?.retainedMessageBudget),
 		sessionId: options?.sessionId,
 		promptCacheKey: options?.promptCacheKey,
+		cacheAffinitySessionId: options?.cacheAffinitySessionId,
 	};
 }
 
@@ -364,6 +369,7 @@ export async function requestCompactionV2Streaming(
 			await import("@oh-my-pi/pi-ai/providers/openai-codex-responses");
 		codexMetadata = createOpenAICodexCompatibilityMetadata({
 			sessionId: request.sessionId,
+			cacheAffinitySessionId: request.cacheAffinitySessionId,
 			providerSessionState: options?.providerSessionState,
 			requestKind: "compaction",
 			compaction: createOpenAICodexCompactionRequestContext({
@@ -497,6 +503,7 @@ async function attemptCompactionV2Streaming(
 			signal,
 			fetch: fetchImpl,
 			sessionId: request.sessionId,
+			cacheAffinitySessionId: request.cacheAffinitySessionId,
 			providerSessionState: options.providerSessionState,
 			preferWebsockets: options.preferWebsockets,
 			codexAccessPrograms: options.codexAccessPrograms,

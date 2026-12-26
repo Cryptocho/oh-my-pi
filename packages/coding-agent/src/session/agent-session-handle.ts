@@ -59,9 +59,10 @@ import type { BlobPutOptions, BlobPutResult } from "./blob-store";
 import type { PendingColdCompaction } from "./compaction/types";
 import type { IdleMaintenanceOptions } from "./idle-maintenance";
 import type { CustomMessage } from "./messages";
-import type { ServingModel } from "./retry-fallback-chains";
+import type { PreferredModel, ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
+import type { TranscriptViewOptions } from "./transcript-view";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
 
 /** Session-manager reads other agents' code performs on a session it does not own. */
@@ -155,6 +156,8 @@ export interface AgentSessionHandle {
 	readonly thinkingLevel: ThinkingLevel | undefined;
 	/** Model actually serving requests when a fallback is active. */
 	readonly servingModel: ServingModel | undefined;
+	/** The model a usage fallback stands in for; local sessions only. */
+	readonly preferredModel?: PreferredModel;
 	/** Session-local extension roots for post-startup rediscovery. */
 	readonly effectiveExtensionRoots: EffectiveExtensionRoots;
 	/** Subscribe to every session event; returns the unsubscribe function. */
@@ -205,6 +208,12 @@ export interface AgentSessionHandle {
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
 	/** `/reload` on this session: reload skills and commands, re-render and apply its head; true when it changed. */
 	reloadContext(keepCache?: boolean): Promise<boolean>;
+	/**
+	 * Render this session's full branch transcript (compacted turns and
+	 * running tool calls included) on its home thread; null when the home is
+	 * gone and no mirrored entries are held.
+	 */
+	renderTranscript(options: TranscriptViewOptions): Promise<string | null>;
 	/**
 	 * Dispose the session and release its resources. `wait` aborts when the caller stops waiting
 	 * (a teardown deadline); a worker-homed session then stops holding its worker for the answer.

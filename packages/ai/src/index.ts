@@ -41,7 +41,7 @@ export type * from "./providers/openai-completions";
 export type * from "./providers/openai-responses";
 export type * from "./providers/synthetic";
 export * from "./registry";
-export { resolveCacheRetention } from "./utils";
+export { resolveCacheAffinitySessionId, resolveCacheRetention } from "./utils";
 export * from "./env-api-key";
 export * from "./stream";
 export * from "./tool-effects";

@@ -95,6 +95,7 @@ import {
 	getRetryFallbackChains,
 	getRetryFallbackRevertPolicy,
 	parseRetryFallbackSelector,
+	type PreferredModel,
 	type RetryFallbackChains,
 	type RetryFallbackResolutionContext,
 	type RetryFallbackRevertPolicy,
@@ -107,6 +108,7 @@ import {
 import {
 	describeFallbackCause,
 	describeUsageFallback,
+	earliestUsageReset,
 	failedTurnFallbackCause,
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
@@ -2435,10 +2437,24 @@ export class TurnRecovery {
 		return getRetryFallbackRevertPolicy(this.#host.settings);
 	}
 
+	#canRestorePrimary(active: ActiveRetryFallbackState): boolean {
+		return (
+			!active.pinned &&
+			this.#getRetryFallbackRevertPolicy() === "cooldown-expiry" &&
+			(active.usageResetAt === undefined ||
+				(this.#fallbackRouted && cfgRetryUsageAwareFallback.get(this.#host.settings)))
+		);
+	}
+
 	/** Clears fallback ownership after an explicit model change or a restore. */
 	clearActiveRetryFallback(): void {
 		this.#activeRetryFallback = undefined;
 		this.#fallbackRoutedFor = undefined;
+	}
+
+	/** Ends a usage fallback on /new while leaving rate-limit fallbacks eligible for cooldown recovery. */
+	clearActiveUsageFallback(): void {
+		if (this.#activeRetryFallback?.usageResetAt !== undefined) this.clearActiveRetryFallback();
 	}
 
 	/**
@@ -2554,6 +2570,16 @@ export class TurnRecovery {
 		return candidates.filter(candidate => provider !== undefined && candidate.provider === provider);
 	}
 
+	#modelUsageHealth(model: Model, sessionId: string, signal?: AbortSignal): Promise<ModelUsageHealth> {
+		return this.#host.modelRegistry.authStorage.health.model(model.provider, {
+			modelId: model.id,
+			sessionId,
+			baseUrl: model.baseUrl,
+			reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
+			signal,
+		});
+	}
+
 	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
 		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const currentModel = this.#host.model();
@@ -2562,15 +2588,14 @@ export class TurnRecovery {
 		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
 		let health: ModelUsageHealth;
 		try {
-			health = await this.#host.modelRegistry.authStorage.health.model(currentModel.provider, {
-				modelId: currentModel.id,
-				sessionId: this.#host.sessionId(),
-				baseUrl: currentModel.baseUrl,
-				reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
-				signal,
-			});
+			health = await this.#modelUsageHealth(currentModel, sessionId, signal);
 		} catch (error) {
-			if (signal.aborted || !routedModelsAreEqual(this.#host.model(), currentModel)) return false;
+			if (
+				signal.aborted ||
+				this.#host.sessionManager.getSessionId() !== sessionId ||
+				!routedModelsAreEqual(this.#host.model(), currentModel)
+			)
+				return false;
 			logger.debug("Usage-aware runtime preflight failed open", {
 				provider: currentModel.provider,
 				model: currentModel.id,
@@ -2578,7 +2603,12 @@ export class TurnRecovery {
 			});
 			return false;
 		}
-		if (signal.aborted || !routedModelsAreEqual(this.#host.model(), currentModel)) return false;
+		if (
+			signal.aborted ||
+			this.#host.sessionManager.getSessionId() !== sessionId ||
+			!routedModelsAreEqual(this.#host.model(), currentModel)
+		)
+			return false;
 		const selectedAccount = health.accounts.find(account => account.selected);
 		if (health.state === "healthy") {
 			// A healthy sibling does not end the selected account's reserve episode.
@@ -2613,7 +2643,7 @@ export class TurnRecovery {
 		}
 		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
 
-		const fallback = await this.#findKeyedRetryFallback(currentSelector, currentModel, signal);
+		const fallback = await this.#findKeyedRetryFallback(currentSelector, currentModel, signal, sessionId);
 		if (!fallback) return false;
 
 		let shouldFallback = health.state === "depleted" || reservePolicy === "auto" || !confirmer;
@@ -2646,13 +2676,14 @@ export class TurnRecovery {
 			return false;
 		}
 		this.#usageReserveApproval = undefined;
+		const returns = !this.#activeRetryFallback && this.#getRetryFallbackRevertPolicy() === "cooldown-expiry";
 		return this.applyRetryFallbackCandidate(fallback.role, fallback.selector, currentSelector, {
-			pinFallback: true,
+			usageResetAt: earliestUsageReset(health, Date.now()) ?? null,
 			apiKey: fallback.apiKey,
 			signal,
 			cause: {
 				trigger: "usage-preflight",
-				reason: describeUsageFallback(health, cfgRetryUsageReservePct.get(this.#host.settings)),
+				reason: describeUsageFallback(health, cfgRetryUsageReservePct.get(this.#host.settings), returns),
 			},
 		});
 	}
@@ -2681,8 +2712,12 @@ export class TurnRecovery {
 		currentSelector: string,
 		currentModel: Model,
 		signal: AbortSignal,
+		sessionId = this.#host.sessionId(),
 	): Promise<{ role: string; selector: RetryFallbackSelector; apiKey: string } | undefined> {
-		const stale = () => signal.aborted || !routedModelsAreEqual(this.#host.model(), currentModel);
+		const stale = () =>
+			signal.aborted ||
+			this.#host.sessionId() !== sessionId ||
+			!routedModelsAreEqual(this.#host.model(), currentModel);
 		for (const role of this.retryFallbackChainKeys(currentSelector, currentModel)) {
 			for (const candidate of this.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
 				if (this.isRetryFallbackSelectorSuppressed(candidate)) continue;
@@ -2696,16 +2731,7 @@ export class TurnRecovery {
 				// never switch onto an oversized request (issue #8065).
 				if (!this.#host.contextFitsModel(candidateModel)) continue;
 				try {
-					const candidateHealth = await this.#host.modelRegistry.authStorage.health.model(
-						candidateModel.provider,
-						{
-							modelId: candidateModel.id,
-							sessionId: this.#host.sessionId(),
-							baseUrl: candidateModel.baseUrl,
-							reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
-							signal,
-						},
-					);
+					const candidateHealth = await this.#modelUsageHealth(candidateModel, sessionId, signal);
 					if (stale()) return undefined;
 					if (candidateHealth.state === "depleted" || candidateHealth.state === "reserve") continue;
 					if (candidateHealth.state === "healthy") {
@@ -2715,10 +2741,7 @@ export class TurnRecovery {
 							selected.state !== "healthy" &&
 							candidateHealth.accounts.some(account => account.state === "healthy")
 						) {
-							this.#host.modelRegistry.authStorage.sessions.release(
-								candidateModel.provider,
-								this.#host.sessionId(),
-							);
+							this.#host.modelRegistry.authStorage.sessions.release(candidateModel.provider, sessionId);
 						}
 					}
 				} catch {
@@ -2728,7 +2751,7 @@ export class TurnRecovery {
 				if (stale()) return undefined;
 				let apiKey: string | undefined;
 				try {
-					apiKey = await this.#host.modelRegistry.getApiKey(candidateModel, this.#host.sessionId(), { signal });
+					apiKey = await this.#host.modelRegistry.getApiKey(candidateModel, sessionId, { signal });
 				} catch {
 					if (stale()) return undefined;
 					continue;
@@ -2783,7 +2806,13 @@ export class TurnRecovery {
 		role: string,
 		selector: RetryFallbackSelector,
 		currentSelector: string,
-		options: { pinFallback?: boolean; apiKey?: string; signal?: AbortSignal; cause: RetryFallbackCause },
+		options: {
+			pinFallback?: boolean;
+			usageResetAt?: number | null;
+			apiKey?: string;
+			signal?: AbortSignal;
+			cause: RetryFallbackCause;
+		},
 	): Promise<boolean> {
 		const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 		const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
@@ -2855,6 +2884,7 @@ export class TurnRecovery {
 				originalThinkingLevel: currentThinkingLevel,
 				lastAppliedFallbackThinkingLevel: nextThinkingLevel,
 				pinned: options.pinFallback === true,
+				usageResetAt: options.usageResetAt,
 			};
 		} else {
 			this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
@@ -3216,9 +3246,7 @@ export class TurnRecovery {
 
 	async #maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
 		const active = this.#activeRetryFallback;
-		if (!active) return false;
-		if (active.pinned) return false;
-		if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return false;
+		if (!active || !this.#canRestorePrimary(active)) return false;
 
 		const { originalSelector: originalSelectorRaw, originalThinkingLevel, lastAppliedFallbackThinkingLevel } = active;
 		const originalSelector = parseRetryFallbackSelector(originalSelectorRaw, this.#host.modelRegistry);
@@ -3234,6 +3262,7 @@ export class TurnRecovery {
 
 		const currentModel = this.#host.model();
 		if (!currentModel) return false;
+		const sessionId = this.#host.sessionId();
 		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
 		if (currentSelector === originalSelector.raw) {
 			if (!this.isRetryFallbackSelectorSuppressed(originalSelector)) {
@@ -3252,11 +3281,39 @@ export class TurnRecovery {
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
 		if (!primaryModel) return false;
 		if (cfgOffline.get(this.#host.settings) && primaryModel.provider !== currentModel.provider) return false;
+		// A reset is only a reason to check. Another window can still be spent,
+		// while a redeemed reset or newly available account can recover early.
+		if (active.usageResetAt !== undefined) {
+			let health: ModelUsageHealth;
+			try {
+				health = await this.#modelUsageHealth(primaryModel, sessionId, signal);
+			} catch (error) {
+				if (signal?.aborted) throw error;
+				logger.debug("Usage recovery check failed; keeping the fallback", { error: String(error) });
+				return false;
+			}
+			if (
+				signal?.aborted ||
+				this.#activeRetryFallback !== active ||
+				this.#host.model() !== currentModel ||
+				this.#host.sessionId() !== sessionId
+			)
+				return false;
+			if (health.state !== "healthy") {
+				active.usageResetAt = earliestUsageReset(health, Date.now()) ?? null;
+				return false;
+			}
+		}
 		// The run's abort cancels the lookup; a lookup it rejects ends the turn as that abort.
-		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId(), { signal });
+		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, sessionId, { signal });
 		if (!apiKey) return false;
 		// The lookup awaited: an abort, or an explicit model choice since then wins.
-		if (signal?.aborted || this.#activeRetryFallback !== active || this.#host.model() !== currentModel) {
+		if (
+			signal?.aborted ||
+			this.#activeRetryFallback !== active ||
+			this.#host.model() !== currentModel ||
+			this.#host.sessionId() !== sessionId
+		) {
 			return false;
 		}
 
@@ -3275,7 +3332,27 @@ export class TurnRecovery {
 		this.#host.setThinkingLevel(thinkingToApply);
 		// The primary's head is kept while its cache is warm, so a short episode returns to it unchanged.
 		await this.#host.reconcileHead();
+		if (active.usageResetAt !== undefined) {
+			await this.#host.emitSessionEvent({
+				type: "notice",
+				level: "info",
+				message: `Back on ${primarySelector}: its usage recovered.`,
+			});
+		}
 		return true;
+	}
+
+	/** Model a usage fallback stands in for, or `undefined` when no such fallback is active. */
+	get preferredModel(): PreferredModel | undefined {
+		const active = this.#activeRetryFallback;
+		if (active?.usageResetAt === undefined || !this.#fallbackRouted) return undefined;
+		const selector = parseRetryFallbackSelector(active.originalSelector, this.#host.modelRegistry);
+		if (!selector) return undefined;
+		return {
+			selector: formatRetryFallbackBaseSelector(selector),
+			returns: this.#canRestorePrimary(active),
+			resetsAt: active.usageResetAt ?? undefined,
+		};
 	}
 
 	#parseRetryAfterMsFromError(errorMessage: string): number | undefined {

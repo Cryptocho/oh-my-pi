@@ -142,6 +142,11 @@ export class LRUCache<K, V> {
 		return entry === undefined || this.#isStale(entry) ? undefined : entry.value;
 	}
 
+	/** Fresh entries from least to most recently used, without changing recency. */
+	*entries(): Generator<[K, V]> {
+		for (const [key, entry] of this.#entries) if (!this.#isStale(entry)) yield [key, entry.value];
+	}
+
 	/** Removes a value, returning whether one was present. */
 	delete(key: K): boolean {
 		const entry = this.#entries.get(key);

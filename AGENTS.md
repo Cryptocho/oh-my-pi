@@ -6,6 +6,10 @@ This repo contains multiple packages, but **`packages/coding-agent/`** is the pr
 
 **Terminology**: When the user says "agent" or asks "why is agent doing X", they mean the **coding-agent package implementation**, not you (the assistant). The coding-agent is a CLI tool — questions about its behavior refer to code in `packages/coding-agent/`, not your current session.
 
+### Selective Upstream Backports
+
+Upstream `can1357/oh-my-pi` was last reviewed through `056783de1d6e8d8017e5546f3cbc4aac4753f529` (previous cutoff: `02ff784275`). This is a review boundary, not a claim that every upstream commit was imported.
+
 ### Package Structure
 
 |Package|Description|

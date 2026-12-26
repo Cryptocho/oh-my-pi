@@ -97,6 +97,28 @@ describe("Agent — buildSideRequestContext", () => {
 		expect(context.systemPrompt).toEqual(["transformed-system"]);
 	});
 
+	it("uses the side-request transform when provided without changing main-loop transforms", async () => {
+		const main = mock((context: Context): Context => ({ ...context, systemPrompt: ["main"] }));
+		const side = mock((context: Context): Context => ({ ...context, systemPrompt: ["side"] }));
+		const agent = makeAgent({ transformProviderContext: main, transformSideProviderContext: side });
+		const context = await agent.buildSideRequestContext(sideRequest);
+
+		expect(main).not.toHaveBeenCalled();
+		expect(side).toHaveBeenCalledTimes(1);
+		expect(context.systemPrompt).toEqual(["side"]);
+	});
+
+	it("exposes active normalized context tools, including in-band dialect definitions", () => {
+		const agent = makeAgent();
+		const standby: AgentTool = { ...tool, name: "standby_tool" };
+		agent.setStandbyTools([standby]);
+		expect(agent.contextTools()?.map(entry => entry.name)).toEqual(["test_tool"]);
+
+		const dialectAgent = makeAgent({ dialect: "glm", textToolCalls: true });
+		expect(dialectAgent.normalizedTools()).toEqual([]);
+		expect(dialectAgent.contextTools()?.map(entry => entry.name)).toEqual(["test_tool"]);
+	});
+
 	it("fits media to the model the request goes to when that is not the active one", async () => {
 		const fitted: string[] = [];
 		const transformProviderContext = (ctx: Context, model: Model): Context => {

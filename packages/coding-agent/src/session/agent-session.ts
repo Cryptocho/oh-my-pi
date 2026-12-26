@@ -572,7 +572,8 @@ import {
 	toRestoredQueuedMessage,
 } from "./queued-messages";
 import { checkCodexBalance, logResetSpend, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
-import type { ServingModel } from "./retry-fallback-chains";
+import type { PreferredModel, ServingModel } from "./retry-fallback-chains";
+import type { SentImages } from "./sent-images";
 import {
 	type AdvisorCatchupOptions,
 	type AdvisorStats,
@@ -625,6 +626,7 @@ import {
 	type SessionEntry,
 	type SessionForkTrigger,
 } from "./session-entries";
+import { renderTranscriptMessages, type TranscriptViewOptions } from "./transcript-view";
 import {
 	type CompactionMethod,
 	type PendingColdCompaction,
@@ -1670,6 +1672,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
+	#sentImages: SentImages | undefined;
 	#persistedMessageKeys: { anchor: string; keys: Set<string> } | undefined;
 	readonly #promptPreludes = new WeakMap<AgentMessage, boolean>();
 
@@ -3387,6 +3390,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setOnModelCallSystemPrompt(prompt => {
 			// Captured, not sent: the call may still be transformed, gated or cancelled.
 			this.#tools.noteHeadInFlight();
+			this.#stats.capturePendingHead();
 			this.#inFlightFold = this.#unpersistedHead;
 			this.#recordModelCallSystemPrompt(prompt);
 			// Set here, not at dispatch: transforms and credentials may take a while, and this request
@@ -3540,9 +3544,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#syncBranchRegistries();
 		this.#goalRuntime = new GoalRuntime({
 			getState: () => this.#goalModeState,
-			setState: state => {
-				this.#goalModeState = state;
-			},
+			setState: state => this.setGoalModeState(state),
 			getCurrentUsage: () => this.#goalUsage(),
 			emit: event => {
 				if (event.type === "goal_updated") {
@@ -3631,6 +3633,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agentKind: () => this.#agentKind,
 			getJudge: (purpose, settingsOverride) => this.#extensionRunner?.getJudge(purpose, settingsOverride),
 		};
+		this.#sentImages = config.sentImages;
 		const sharedTransformProviderContext = config.transformProviderContext;
 		this.#advisors = new SessionAdvisors(advisorsHost, {
 			enabled: cfgAdvisorEnabled.get(this.settings),
@@ -3775,6 +3778,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			obfuscateTextForProvider: text => this.#obfuscateTextForProvider(text),
 			obfuscatePreparationForProvider: preparation => this.#obfuscatePreparationForProvider(preparation),
 			getPromptCacheKeyForModel: model => this.getPromptCacheKeyForModel(model),
+			forkCacheAffinitySessionId: model => this.forkCacheAffinitySessionId(model),
 			conversationReasoningPolicy: model => this.conversationReasoningPolicy(model),
 			closeCodexProviderSessionsForHistoryRewrite: () => this.#closeCodexProviderSessionsForHistoryRewrite(),
 			resetCodexProviderAfterCompaction: compaction => this.#resetCodexProviderAfterCompaction(compaction),
@@ -5651,8 +5655,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Commit messages in emission order without waiting for notification listeners. */
 	#queueMessageEndPersistence(message: AgentMessage, promptGeneration: number): Promise<void> {
 		const key = sessionMessagePersistenceKey(message);
+		// Before the reply, so a move onto it keeps what its request left out. A reply without content records nothing:
+		// its request may never have gone out, and a retry evicts the same images again.
+		const recordEvictions =
+			message.role === "assistant" && message.content.length > 0 ? this.#sentImages?.takePending() : undefined;
 		const pending = this.#messageEndPersistenceTail
-			.then(() => this.#persistMessageEnd(message, promptGeneration))
+			.then(() => {
+				if (this.#promptGeneration === promptGeneration) recordEvictions?.();
+				return this.#persistMessageEnd(message, promptGeneration);
+			})
 			.finally(() => {
 				if (key !== undefined && this.#pendingMessageEndPersistence.get(key) === pending) {
 					this.#pendingMessageEndPersistence.delete(key);
@@ -9261,6 +9272,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#recovery.servingModel;
 	}
 
+	/** The model a usage fallback stands in for while this session runs that fallback. */
+	get preferredModel(): PreferredModel | undefined {
+		return this.#recovery.preferredModel;
+	}
+
 	/** Install the interactive decision surface for reserve-triggered model changes; it waits for the user mid-turn. */
 	setUsageFallbackConfirmer(confirmer: UsageFallbackConfirmer | undefined): void {
 		this.#usageFallbackConfirmer = confirmer
@@ -10270,6 +10286,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#providerBoundary.buildTranscriptSessionContext(options);
 	}
 
+	async renderTranscript(options: TranscriptViewOptions): Promise<string> {
+		await this.settleInFlightMessagePersistence();
+		const transcript = this.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages;
+		return renderTranscriptMessages(transcript.length > 0 ? transcript : this.messages, options).text;
+	}
+
 	#obfuscateTextForProvider(text: string | undefined): string | undefined {
 		return this.#providerBoundary.obfuscateText(text);
 	}
@@ -10303,6 +10325,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.agent.promptCacheKey !== undefined) return this.agent.promptCacheKey;
 		if (model === undefined || resolveCatalogPolicy(model).sharedPromptCache !== true) return undefined;
 		return this.sessionManager.getHeader()?.taskPromptCacheKey ?? this.sessionManager.getTaskSiblingCandidate();
+	}
+
+	/** A fork's inherited cache key may pin Codex request affinity until its key changes. */
+	forkCacheAffinitySessionId(model: CatalogPolicyInputs): string | undefined {
+		if (model.api !== "openai-codex-responses") return undefined;
+		const header = this.sessionManager.getHeader();
+		return header?.parentSession && header.providerPromptCacheKey === this.agent.promptCacheKey
+			? header.providerPromptCacheKey
+			: undefined;
 	}
 
 	/**
@@ -10453,6 +10484,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	setGoalModeState(state: GoalModeState | undefined): void {
+		const paused = state?.goal.status === "paused";
+		if (paused !== (this.#goalModeState?.goal.status === "paused")) this.#todo.setGoalPaused(paused);
 		this.#goalModeState = state;
 	}
 
@@ -15283,6 +15316,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// conversation's advisor spend is retired with it. Clearing at the commit
 				// point keeps the status line honest even if a later step below throws.
 				this.#advisors.clearCost();
+				this.#recovery.clearActiveUsageFallback();
 			} finally {
 				await this.#finishBashTransition(bashTransition, sessionTransitioned);
 			}
@@ -16401,6 +16435,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!checkpointState) {
 			return;
 		}
+		const keepEvictions = this.#sentImages?.holdEvictions();
 		this.#bash.withBranchTransition(() => {
 			try {
 				this.sessionManager.branchWithSummary(checkpointState.checkpointEntryId, report, {
@@ -16425,6 +16460,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			details,
 			"agent",
 		);
+		// After the report, which model context pairs with the summary right before it.
+		keepEvictions?.();
 		// Rewind cuts the exploration branch, but sibling calls in this tool batch
 		// have already run. Reparent their calls and results together so the next
 		// provider turn (and a resumed session) can see their completed work.
@@ -17192,6 +17229,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const prepared: SimpleStreamOptions = {
 			...this.observeProviderLatches(options),
 			promptCacheKey: options.promptCacheKey ?? this.getPromptCacheKeyForModel(model),
+			cacheAffinitySessionId: options.cacheAffinitySessionId ?? this.forkCacheAffinitySessionId(model),
 			forceReasoningOff: policy.forceReasoningOff || options.forceReasoningOff,
 			omitDemotedReasoning: policy.omitDemotedReasoning || options.omitDemotedReasoning,
 		};
@@ -18027,6 +18065,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#restoreSamplingOverrides();
 
 			// The switch has committed: a rolled-back one must not write the target's journal.
+			if (switchingToDifferentSession) this.#recovery.clearActiveUsageFallback();
 			this.#persistRebuiltEvalStateContext(this.agent.state.messages);
 			if (switchingToDifferentSession || didReloadConversationChange) {
 				this.#clearSessionScopedToolState({ sameSession: !switchingToDifferentSession });

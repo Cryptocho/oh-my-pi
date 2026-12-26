@@ -58,6 +58,7 @@ import type { ToolSession } from "../tools";
 import type { ToolCommandState } from "../tools/tool-commands";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
 import type { PersistentThinking } from "./persistent-thinking";
+import type { SentImages } from "./sent-images";
 import type { SettingsGatedToolDelta, SkillVisibilitySnapshot, SystemPromptRebuilder } from "./session-tools";
 import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
@@ -188,6 +189,8 @@ export interface InitialRetryFallbackState {
 	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
 	/** Prevent cooldown restoration when startup selected this fallback from live usage health. */
 	pinned?: boolean;
+	/** Usage reset reported when startup selected this fallback; null means no reset was reported. */
+	usageResetAt?: number | null;
 }
 
 /** Dependencies and initial state used to construct an AgentSession. */
@@ -366,9 +369,11 @@ export interface AgentSessionConfig {
 	persistentThinking?: PersistentThinking;
 	/** Provider request transform applied after message conversion. */
 	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
+	/** What the main loop's {@link transformProviderContext} did with images; its evictions are saved with each reply. */
+	sentImages?: SentImages;
 	/**
 	 * Builds one advisor's provider request transform. Each advisor is its own
-	 * conversation, so it gets its own transform state (the date/cwd reminder).
+	 * conversation, so it gets its own transform state (the date/cwd reminder, sent images).
 	 * Without it, advisors share {@link transformProviderContext}.
 	 */
 	createAdvisorTransformProviderContext?: () => (

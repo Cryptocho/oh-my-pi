@@ -13,9 +13,10 @@ import type { Context, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { sonnet, spyComplete, textReply } from "./helpers/tagent2";
+import { spyComplete, textReply } from "./helpers/tagent2";
 
-const model = (contextWindow: number): Model => ({ ...sonnet(), contextWindow });
+const baseModel = getBundledModel("google", "gemini-2.5-flash")!;
+const model = (contextWindow: number): Model => ({ ...baseModel, contextWindow });
 
 /** ~4 chars per cl100k token, so each turn is roughly `tokens` tokens of input. */
 function turn(index: number, tokens: number): AgentMessage[] {
@@ -130,6 +131,14 @@ describe("summarization input budget", () => {
 		expect(prompts.at(-1)).toContain("turn 11");
 	});
 
+	test("stops at a blank history window instead of continuing without the earlier summary", async () => {
+		const spy = spyComplete(textReply("Later summary."))
+			.mockResolvedValueOnce(textReply("First summary."))
+			.mockResolvedValueOnce(textReply(" \n"));
+		await expect(generateSummary(turns(30), model(40_000), 16_384, "key")).rejects.toThrow(/empty summary/i);
+		expect(spy).toHaveBeenCalledTimes(2);
+	});
+
 	test("shrinks windows when the provider rejects a prompt the catalog said would fit", async () => {
 		// The catalog's window can exceed what the credential gets (beta-gated 1M windows):
 		// the rejection is the only authority, so the fold halves the window instead of failing.
@@ -198,7 +207,7 @@ function compactionEntry(id: string, preserveData?: Record<string, unknown>): Se
 
 const codex = getBundledModel("openai-codex", "gpt-5.6-sol");
 const openai = getBundledModel("openai", "gpt-5.4");
-const claude = sonnet();
+const otherProvider = baseModel;
 
 describe("readable compaction boundary", () => {
 	const local = compactionEntry("local");
@@ -208,7 +217,7 @@ describe("readable compaction boundary", () => {
 	const entries = [local, remote];
 
 	test("skips a provider-native compaction only another provider cannot replay", () => {
-		expect(findReadableCompactionIndex(entries, DEFAULT_COMPACTION_SETTINGS, claude)).toBe(0);
+		expect(findReadableCompactionIndex(entries, DEFAULT_COMPACTION_SETTINGS, otherProvider)).toBe(0);
 		expect(findReadableCompactionIndex(entries, DEFAULT_COMPACTION_SETTINGS, codex)).toBe(1);
 		// Without an active model the newest entry is the boundary.
 		expect(findReadableCompactionIndex(entries, DEFAULT_COMPACTION_SETTINGS)).toBe(1);
@@ -226,7 +235,7 @@ describe("readable compaction boundary", () => {
 		// The provider that wrote it reads it: nothing is left to compact.
 		expect(prepareCompaction(trailing, DEFAULT_COMPACTION_SETTINGS, codex)).toBeUndefined();
 		// Any other provider reads only its placeholder, so the history behind it is still live.
-		const preparation = prepareCompaction(trailing, DEFAULT_COMPACTION_SETTINGS, claude);
+		const preparation = prepareCompaction(trailing, DEFAULT_COMPACTION_SETTINGS, otherProvider);
 		expect(preparation?.previousSummary).toBeUndefined();
 		expect(preparation?.messagesToSummarize.length).toBeGreaterThan(0);
 	});
@@ -236,12 +245,12 @@ test("canReplayRemoteCompactionFrom", () => {
 	// An OpenAI lane's payload replays only on the same provider.
 	expect(canReplayRemoteCompactionFrom(codex, codex)).toBe(true);
 	expect(canReplayRemoteCompactionFrom(codex, openai)).toBe(false);
-	expect(canReplayRemoteCompactionFrom(codex, claude)).toBe(false);
-	// The Anthropic lane leaves a summary any model reads.
-	expect(canReplayRemoteCompactionFrom(claude, codex)).toBe(true);
+	expect(canReplayRemoteCompactionFrom(codex, otherProvider)).toBe(false);
+	// A non-OpenAI lane leaves a summary any model reads.
+	expect(canReplayRemoteCompactionFrom(otherProvider, codex)).toBe(true);
 	// A Chat Completions model compacting through a Responses override writes a provider-bound
 	// payload its own Completions encoder cannot replay either.
 	const completions: Model = { ...openai, api: "openai-completions", remoteCompaction: { api: "openai-responses" } };
-	expect(canReplayRemoteCompactionFrom(completions, claude)).toBe(false);
+	expect(canReplayRemoteCompactionFrom(completions, otherProvider)).toBe(false);
 	expect(canReplayRemoteCompactionFrom(completions, completions)).toBe(false);
 });

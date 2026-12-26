@@ -3,19 +3,39 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, Model, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { computeNonMessageTokens, estimateToolSchemaTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
+import {
+	computeNonMessageTokens,
+	computeSessionToolSchemaTokens,
+} from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-import { createTestSession, disposeTestSessions, harnessDir, onDispose, sonnet } from "./helpers/t-agent-session-7";
+import {
+	createTestSession as createTestSessionWithDefaults,
+	disposeTestSessions,
+	harnessDir,
+	onDispose,
+} from "./helpers/t-agent-session-7";
 
 const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+const testModel = getBundledModel("openai", "gpt-5")!;
+
+function createTestSession(options: Parameters<typeof createTestSessionWithDefaults>[0] = {}) {
+	return createTestSessionWithDefaults({ ...options, model: options.model ?? testModel });
+}
 
 function usage(input: number, output = 0, extra: Partial<Usage> = {}): Usage {
 	return { input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output, cost: zeroCost, ...extra };
 }
 
 function reply(text: string, extra: Partial<AssistantMessage> = {}): AssistantMessage {
-	return { ...createAssistantMessage(text), model: sonnet().id, timestamp: 1, ...extra };
+	return {
+		...createAssistantMessage(text),
+		api: testModel.api,
+		provider: testModel.provider,
+		model: testModel.id,
+		timestamp: 1,
+		...extra,
+	};
 }
 
 const resultBase = { role: "toolResult" as const, toolName: "read", isError: false, timestamp: 3 };
@@ -106,7 +126,7 @@ describe("AgentSession session stats", () => {
 		const { session } = createTestSession({
 			messages: [{ role: "user", content: "Hello", timestamp: 1 }, reply("ok", { usage: usage(120_000, 2) })],
 		});
-		const contextWindow = sonnet().contextWindow!;
+		const contextWindow = testModel.contextWindow!;
 
 		const directUsage = session.getContextUsage();
 
@@ -199,7 +219,7 @@ describe("AgentSession session stats", () => {
 	});
 
 	it("drops anchored tool schemas after switching to a model that defers them", () => {
-		const inlineModel: Model = { ...sonnet(), toolSchemasInContext: true };
+		const inlineModel: Model = { ...testModel, toolSchemasInContext: true };
 		const tool: AgentTool = {
 			name: "mcp__catalog__search",
 			label: "Search",
@@ -208,7 +228,7 @@ describe("AgentSession session stats", () => {
 			execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
 		};
 		const { session, agent, sessionManager } = createTestSession({ model: inlineModel, tools: [tool] });
-		const schemaTokens = estimateToolSchemaTokens(agent.state.tools, agent.tokenizer);
+		const schemaTokens = computeSessionToolSchemaTokens(session, agent.tokenizer);
 		const promptTokens = schemaTokens + 1_000;
 		const messages: Message[] = [
 			{ role: "user", content: "Look up the account.", timestamp: 1 },

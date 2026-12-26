@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
@@ -28,7 +29,9 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		bus = new IrcBus(registry);
 		IrcBus.installGlobal(bus);
 		jobs = new AsyncJobManager({});
+		harness.authStorage.keys.setRuntime("openai-codex", "test-key");
 		({ session } = harness.create({
+			model: getBundledModel("openai-codex", "gpt-6.1-sol")!,
 			mock: {
 				handler: () => {
 					modelCalls++;
@@ -329,6 +332,22 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		expect(modelCalls).toBe(1);
 		expect(session.isRunActive).toBe(false);
 		expect(runEvents).toEqual(["pause:true", "end"]);
+	});
+
+	it("names children that wait on each other in a ring and on Main once no other child can wake it", async () => {
+		const ring = ["A", "B", "C"];
+		for (const [i, id] of ring.entries()) {
+			registerRunningChild(id);
+			// A reply wait of a subagent ends on a message from the peer it asked or from its parent.
+			const awaited = [ring[(i + 1) % ring.length]!, "Main"];
+			cleanup.push(registry.awaits.hold(id, awaited, { interruptible: true, message: true }));
+		}
+		await promptUntilIdle("Hand out the work, then wait");
+
+		expect(modelCalls).toBe(2);
+		const [notice, ...rest] = stallNotices();
+		expect(rest).toEqual([]);
+		for (const id of ring) expect(notice).toContain(`\`${id}\``);
 	});
 
 	it("does not wait for a child that is itself blocked until Main acts", async () => {

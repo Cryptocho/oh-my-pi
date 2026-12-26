@@ -138,7 +138,7 @@ export interface TodoTestSession extends TestSession {
 }
 
 /** Session with an active, registered `todo` tool, stop-time reminders on (max 3), and `tasks` pending in one phase. */
-export function createTodoSession(tasks: string[]): TodoTestSession {
+export function createTodoSession(tasks: string[], model?: Model): TodoTestSession {
 	const settings = Settings.isolated({
 		"compaction.enabled": false,
 		"todo.enabled": true,
@@ -152,7 +152,12 @@ export function createTodoSession(tasks: string[]): TodoTestSession {
 		getSessionSpawns: () => "*",
 		settings,
 	}) as unknown as AgentTool;
-	const harness = createTestSession({ settings, tools: [todo], config: { toolRegistry: new Map([["todo", todo]]) } });
+	const harness = createTestSession({
+		model,
+		settings,
+		tools: [todo],
+		config: { toolRegistry: new Map([["todo", todo]]) },
+	});
 	const reminders: number[] = [];
 	harness.session.subscribe(event => {
 		if (event.type === "todo_reminder") reminders.push(event.attempt);

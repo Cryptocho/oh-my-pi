@@ -8,17 +8,20 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { createAssistantMessage } from "./helpers";
 import {
+	captureFetch,
 	HISTORY_TEXT,
 	makePreparation,
 	SPLIT_TURN,
-	sonnet,
 	spyComplete,
 	TURN_PREFIX_TEXT,
 	textReply,
 	userMessage,
 } from "./helpers/tagent2";
+
+const compactionModel = (): Model => getBundledModel("google", "gemini-2.5-flash")!;
 
 // A provider 401/403 resolves with `stopReason: "error"` and `errorStatus`; compaction must surface
 // that status on the thrown Error so `AgentSession.#isCompactionAuthFailure` can route to the
@@ -41,7 +44,7 @@ const lengthReply = (content: AssistantMessage["content"]): AssistantMessage => 
 });
 
 const handoff = () =>
-	generateHandoff([userMessage("begin", 1), textReply("ok")], sonnet(), "stale-key", {
+	generateHandoff([userMessage("begin", 1), textReply("ok")], compactionModel(), "stale-key", {
 		systemPrompt: ["sp"],
 		tools: [],
 	});
@@ -94,7 +97,7 @@ async function answerWhenAborted(signal: AbortSignal | undefined, release: Promi
 function runSplit(
 	answer: (kind: SummaryRequest, ctx: Context, signal: AbortSignal | undefined) => Promise<AssistantMessage>,
 	{
-		model = sonnet(),
+		model = compactionModel(),
 		signal,
 		preparation = {},
 	}: { model?: Model; signal?: AbortSignal; preparation?: Partial<CompactionPreparation> } = {},
@@ -129,7 +132,9 @@ describe("compaction error-status propagation", () => {
 
 	test("compact() fan-out carries a 403 status", async () => {
 		spyComplete(errorReply(403, '403 {"error":{"type":"forbidden","message":"Access denied"}}'));
-		const e = (await compact(makePreparation(SPLIT_TURN), sonnet(), "stale-key").catch(err => err)) as StatusError;
+		const e = (await compact(makePreparation(SPLIT_TURN), compactionModel(), "stale-key").catch(
+			err => err,
+		)) as StatusError;
 		expect(e.status).toBe(403);
 		expect(e.message).toMatch(/Summarization failed|Turn prefix summarization failed/);
 	});
@@ -146,9 +151,9 @@ describe("compaction error-status propagation", () => {
 describe("incomplete local summaries", () => {
 	test("compact rejects a full summary that hit the output limit without another call", async () => {
 		const completeImpl = vi.fn(async () => lengthReply([{ type: "text", text: "The remaining work is to" }]));
-		const error = await compact(makePreparation(), sonnet(), "key", undefined, undefined, { completeImpl }).catch(
-			(caught: unknown) => caught,
-		);
+		const error = await compact(makePreparation(), compactionModel(), "key", undefined, undefined, {
+			completeImpl,
+		}).catch((caught: unknown) => caught);
 		expectIncompleteSummaryError(error, "Summarization failed");
 		expect(completeImpl).toHaveBeenCalledTimes(1);
 	});
@@ -160,6 +165,60 @@ describe("incomplete local summaries", () => {
 				: textReply("Complete history summary."),
 		);
 		expectIncompleteSummaryError(await run.catch((caught: unknown) => caught), "Turn prefix summarization failed");
+	});
+
+	test("rejects a reasoning-only history even when the split-turn prefix has text", async () => {
+		const { run, started } = runSplit(async kind =>
+			kind === "history"
+				? createAssistantMessage([{ type: "thinking", thinking: "Planning" }])
+				: textReply("Progress."),
+		);
+		await expect(run).rejects.toThrow(/empty summary/i);
+		expect(started.short).toBe(0);
+	});
+
+	test("rejects a whitespace-only turn prefix even when history has text", async () => {
+		const { run, started } = runSplit(async kind => textReply(kind === "prefix" ? " \t\n " : "History."));
+		await expect(run).rejects.toThrow(/empty summary/i);
+		expect(started.short).toBe(0);
+	});
+
+	test("rejects a blank history summary when carrying a previous summary without new messages", async () => {
+		const { run, started } = runSplit(async kind => textReply(kind === "history" ? "  \n" : "Turn prefix."), {
+			preparation: { messagesToSummarize: [], previousSummary: `${HISTORY_TEXT} prior task context.` },
+		});
+		await expect(run).rejects.toThrow(/empty summary/i);
+		expect(started.short).toBe(0);
+	});
+
+	test("rejects a whitespace-only summary returned by a remote endpoint", async () => {
+		const { fetch, requests } = captureFetch({
+			choices: [{ message: { content: " \n\t " } }],
+		});
+		const preparation = makePreparation(
+			{},
+			{ remoteEnabled: true, remoteEndpoint: "https://compact.example.test/v1/chat/completions" },
+		);
+		await expect(compact(preparation, compactionModel(), "key", undefined, undefined, { fetch })).rejects.toThrow(
+			/empty summary/i,
+		);
+		expect(requests).toHaveLength(1);
+	});
+
+	test("aborts a cancelled prefix-only split summary with empty content as AbortError", async () => {
+		const controller = new AbortController();
+		const reason = new Error("caller cancelled prefix");
+		const { run, started } = runSplit(
+			async (_kind, _ctx, signal) => {
+				controller.abort(reason);
+				expect(signal?.aborted).toBe(true);
+				return createAssistantMessage([], "aborted");
+			},
+			{ signal: controller.signal, preparation: { messagesToSummarize: [] } },
+		);
+		const error = await run.catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(AIError.AbortError);
+		expect(started).toEqual({ history: 0, prefix: 1, short: 0 });
 	});
 });
 
@@ -240,7 +299,7 @@ describe("split-turn summary fan-out", () => {
 				firstWindow ||= JSON.stringify(ctx.messages);
 				return answerWhenAborted(signal, release.promise);
 			},
-			{ model: { ...sonnet(), contextWindow: 40_000 }, preparation: { messagesToSummarize } },
+			{ model: { ...compactionModel(), contextWindow: 40_000 }, preparation: { messagesToSummarize } },
 		);
 		let compactionSettled = false;
 		const settled = run.then(
@@ -356,7 +415,7 @@ test("generateSummary starts no window on an already-aborted signal", async () =
 
 	const error = await generateSummary(
 		[userMessage(HISTORY_TEXT)],
-		sonnet(),
+		compactionModel(),
 		16_384,
 		"key",
 		controller.signal,

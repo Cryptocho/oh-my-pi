@@ -259,6 +259,8 @@ export interface OpenAICodexCompactionStreamOptions extends OpenAICodexResponses
 /** Inputs for synthesizing Codex request identity outside the normal stream path. */
 export interface OpenAICodexCompatibilityMetadataOptions {
 	sessionId?: string;
+	/** Inherited prompt-cache route of a fork; see {@link OpenAICodexResponsesOptions.cacheAffinitySessionId}. */
+	cacheAffinitySessionId?: string;
 	providerSessionState?: Map<string, ProviderSessionState>;
 	requestKind: OpenAICodexRequestKind;
 	compaction?: CodexCompactionRequestContext;
@@ -513,7 +515,7 @@ interface CodexCompatibilityIdentity {
 	sessionId: string;
 	/**
 	 * Session the backend derives prompt-cache affinity from, sent in every
-	 * session header: the parent conversation's for a side request
+	 * session header: the inherited route for a fork or side request
 	 * (`resolveCacheAffinitySessionId`), else `sessionId`. Turn metadata keeps `sessionId`.
 	 */
 	affinitySessionId?: string;
@@ -741,6 +743,7 @@ export function createOpenAICodexCompatibilityMetadata(
 		clientMetadata: options.clientMetadata,
 		parentTurnId: options.parentTurnId,
 		compaction: options.compaction,
+		affinitySessionId: normalizeOpenAIPromptCacheKey(resolveCacheAffinitySessionId(options)),
 	});
 	const headers = new Headers();
 	applyCodexCompatibilityHeaders(headers, metadata);
@@ -3455,6 +3458,9 @@ export async function prewarmOpenAICodexResponses(
 		| "apiKey"
 		| "headers"
 		| "sessionId"
+		| "cacheAffinitySessionId"
+		| "parentSessionId"
+		| "cacheRetention"
 		| "signal"
 		| "preferWebsockets"
 		| "providerSessionState"
@@ -3486,6 +3492,7 @@ export async function prewarmOpenAICodexResponses(
 	const turnState = getOrCreateCodexTurnState(metadataSession, sessionKey);
 	const codexClientVersion = getCodexClientVersion();
 	const requestIdentity = createCodexCompatibilityIdentity(metadataSession);
+	requestIdentity.affinitySessionId = normalizeOpenAIPromptCacheKey(resolveCacheAffinitySessionId(options));
 	const attestation = await getCodexAttestationHeader(accountId);
 	const routedRequest: Pick<RequestBody, "model" | "service_tier"> = {
 		model: model.requestModelId ?? model.id,
@@ -4056,8 +4063,12 @@ class CodexWebSocketConnection {
 		return this.#headers.authorization === headers.authorization;
 	}
 
-	matchesRoutingHint(headers: Record<string, string>): boolean {
-		return this.#headers[OPENAI_HEADERS.ROUTING_HINT] === headers[OPENAI_HEADERS.ROUTING_HINT];
+	matchesRoute(headers: Record<string, string>, canAppend: boolean): boolean {
+		// A tier change can wait for a full replay. The cache route is fixed at handshake.
+		return (
+			this.#headers[OPENAI_HEADERS.SESSION_ID] === headers[OPENAI_HEADERS.SESSION_ID] &&
+			(canAppend || this.#headers[OPENAI_HEADERS.ROUTING_HINT] === headers[OPENAI_HEADERS.ROUTING_HINT])
+		);
 	}
 
 	close(reason = "done"): void {
@@ -4239,7 +4250,8 @@ async function getOrCreateCodexWebSocketConnection(
 		if (!state.connection.matchesAuth(headerRecord)) {
 			state.connection.close("token-refresh");
 			resetCodexWebSocketAppendState(state);
-		} else if (!state.canAppend && !state.connection.isBusy() && !state.connection.matchesRoutingHint(headerRecord)) {
+		} else if (!state.connection.matchesRoute(headerRecord, state.canAppend === true)) {
+			if (state.connection.isReserved()) throw new CodexWebSocketBusyError("websocket reserved for another route");
 			state.connection.close("routing-change");
 			resetCodexWebSocketAppendState(state);
 		} else if (state.connection.isHealthyForReuse()) {
@@ -4443,7 +4455,7 @@ function createCodexHeaders(
 	headers.set("User-Agent", USER_AGENT);
 	if (sessionId) {
 		// The backend derives prompt-cache affinity from `session-id` (codex-rs
-		// `responses_session_id`); a side request shares its parent's.
+		// `responses_session_id`); forks and side requests can share their parent's.
 		headers.set(OPENAI_HEADERS.SESSION_ID, requestMetadata?.affinitySessionId ?? sessionId);
 		headers.set("x-client-request-id", sessionId);
 	} else {

@@ -1,6 +1,10 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { jsx } from "@oh-my-pi/pi-tui";
-import { useModeHarness } from "./helpers/ucodingagen28";
+import { getAgentDir, getMCPConfigPath, getProjectDir, setAgentDir, setProjectDir } from "@oh-my-pi/pi-utils";
+import { useModeHarness } from "./helpers/tcodingagen19";
 
 const ROWS = 32;
 
@@ -9,7 +13,10 @@ const rowOf = (screen: string[], text: string) => screen.findIndex(row => row.tr
 const shows = (screen: string[], text: string) => screen.some(row => row.includes(text));
 
 describe("text-mode command reports on a real terminal core", () => {
-	const h = useModeHarness("pi-command-report-", ROWS);
+	const h = useModeHarness({
+		model: getBundledModel("openai-codex", "gpt-6.3-astra")!,
+		terminal: { columns: 120, rows: ROWS },
+	});
 
 	async function mountTranscript(rows: number): Promise<string> {
 		await h.mode.init({ suppressWelcomeIntro: true });
@@ -111,5 +118,41 @@ describe("text-mode command reports on a real terminal core", () => {
 		expect(rowOf(h.term.screen(), last)).toBe(lastRow);
 		const buffer = [...h.term.scrollback(), ...h.term.screen()];
 		expect(shows(buffer, title)).toBe(false);
+	});
+
+	it("lists forced-enabled MCP servers as active while keeping explicit denies inactive", async () => {
+		const projectDir = h.dir;
+		const originalProjectDir = getProjectDir();
+		const originalAgentDir = getAgentDir();
+		const agentDir = path.join(projectDir, "agent");
+		setProjectDir(projectDir);
+		setAgentDir(agentDir);
+		try {
+			await fs.mkdir(agentDir, { recursive: true });
+			await Bun.write(
+				getMCPConfigPath("project", projectDir),
+				JSON.stringify({
+					mcpServers: {
+						github: { type: "http", url: "https://example.test/mcp", enabled: false },
+						blocked: { type: "http", url: "https://example.test/blocked", enabled: true },
+					},
+				}),
+			);
+			await Bun.write(
+				getMCPConfigPath("user", projectDir),
+				JSON.stringify({ enabledServers: ["github", "blocked"], disabledServers: ["blocked"] }),
+			);
+			await mountTranscript(40);
+			await runCommand("/mcp list", "MCP Servers");
+			const rows = h.term.screen().filter(line => line.includes("github") || line.includes("blocked"));
+			const github = rows.find(line => line.includes("github"));
+			const blocked = rows.find(line => line.includes("blocked"));
+			expect(github).toBeDefined();
+			expect(github).not.toContain("inactive");
+			expect(blocked).toContain("inactive");
+		} finally {
+			setProjectDir(originalProjectDir);
+			setAgentDir(originalAgentDir);
+		}
 	});
 });

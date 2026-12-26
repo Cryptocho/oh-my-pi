@@ -799,10 +799,16 @@ export class OAuthRefresher {
 						handedBack,
 					});
 					// A transient failure, so the caller's failure policy applies to it.
+					// Attach Transient explicitly: this message matches no transient
+					// text pattern, so a bare token-refresh OAuthError looks like a
+					// missing credential and can disable a login that may still recover.
 					return {
-						failure: new AIError.OAuthError(
-							`OAuth refresh for ${provider} waits for a stalled refresher that may still save its token`,
-							{ kind: "token-refresh", provider },
+						failure: AIError.attach(
+							new AIError.OAuthError(
+								`OAuth refresh for ${provider} waits for a stalled refresher that may still save its token`,
+								{ kind: "token-refresh", provider },
+							),
+							AIError.create(AIError.Flag.Transient),
 						),
 					};
 				}

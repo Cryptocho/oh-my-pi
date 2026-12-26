@@ -5,7 +5,7 @@ import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import "../../../src/ui/styles/tools";
 import "../../../src/ui/tools";
 import type { ExtensionTheme } from "../../../src/extensibility/extensions/render-types";
-import type { ToolViewState } from "../../../src/ui/tools/contract";
+import type { ToolPresenter, ToolViewState } from "../../../src/ui/tools/contract";
 import { defaultPresenter } from "../../../src/ui/tools/default";
 import { type LegacyToolRenderer, legacyParts, legacyPresenter } from "../../../src/ui/tools/legacy";
 import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
@@ -13,8 +13,7 @@ import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
 const STATE: ToolViewState = { expanded: false, isPartial: false, argsComplete: true, executionStarted: true };
 const RESULT = { content: [{ type: "text", text: "done" }] };
 
-/** The plain screen of a tool block for `renderer`, after its result. */
-function blockScreen(renderer: LegacyToolRenderer): string[] {
+function blockTerminal(renderer: LegacyToolRenderer) {
 	const call = new ToolCall({
 		id: "call1",
 		name: "ext_tool",
@@ -24,7 +23,12 @@ function blockScreen(renderer: LegacyToolRenderer): string[] {
 	call.setArgsComplete();
 	call.setExecutionStarted();
 	call.updateResult(RESULT, false);
-	const term = createTestTerminal(() => ({ main: <ToolBlock call={call} /> }), { columns: 40, rows: 12 });
+	return createTestTerminal(() => ({ main: <ToolBlock call={call} /> }), { columns: 40, rows: 12 });
+}
+
+/** The plain screen of a tool block for `renderer`, after its result. */
+function blockScreen(renderer: LegacyToolRenderer): string[] {
+	const term = blockTerminal(renderer);
 	try {
 		return term.screen().filter(row => row.trim() !== "");
 	} finally {
@@ -60,6 +64,124 @@ describe("extension tool render hooks", () => {
 			renderResult: () => ({ render: () => ["result rows"] }),
 		});
 		expect(screen.map(row => row.trim())).toEqual(["call needle", "result rows"]);
+	});
+
+	it("routes clicks to the result button after call rows, but not to the box padding", () => {
+		const actions: string[] = [];
+		const term = blockTerminal({
+			renderCall: () => ({ render: () => ["Header", "Details"] }),
+			renderResult: () => (
+				<button text="Open" actions={{ click: "open" }} onAction={act => void actions.push(act)} />
+			),
+		});
+		try {
+			const screen = term.screen();
+			const row = screen.findIndex(line => line.includes("Open"));
+			expect(row).toBeGreaterThan(0);
+			const col = screen[row]!.indexOf("[");
+			expect(col).toBeGreaterThan(0);
+			const click = (y: number, x: number) => {
+				term.mouse({ row: y, col: x, button: "left", action: "press", mods: [] });
+				term.mouse({ row: y, col: x, button: "left", action: "release", mods: [] });
+			};
+			click(row - 1, col);
+			click(row, col - 1);
+			expect(actions).toEqual([]);
+			click(row, col);
+			expect(actions).toEqual(["open"]);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	it("routes clicks to an extension button nested in a bash run", () => {
+		const actions: string[] = [];
+		const legacy: LegacyToolRenderer = {
+			renderCall: () => ({ render: () => ["Header"] }),
+			renderResult: () => (
+				<button text="Open" actions={{ click: "open" }} onAction={act => void actions.push(act)} />
+			),
+		};
+		const call = new ToolCall({
+			id: "call1",
+			name: "bash",
+			args: { command: "ext_tool && ext_tool" },
+			resolveToolCommand: () => ({ legacy }),
+		});
+		call.setArgsComplete();
+		call.setExecutionStarted();
+		const dispatch = { tool: "ext_tool", mode: "execute", exitCode: 0, args: {} };
+		call.updateResult({ ...RESULT, details: { toolCommands: [dispatch, dispatch] } }, false);
+		const term = createTestTerminal(() => ({ main: <ToolBlock call={call} /> }), { columns: 40, rows: 20 });
+		try {
+			const screen = term.screen();
+			const row = screen.findLastIndex(line => line.includes("Open"));
+			expect(row).toBeGreaterThan(0);
+			const col = screen[row]!.indexOf("[");
+			const click = (y: number, x: number) => {
+				term.mouse({ row: y, col: x, button: "left", action: "press", mods: [] });
+				term.mouse({ row: y, col: x, button: "left", action: "release", mods: [] });
+			};
+			click(row - 1, col);
+			click(row, col - 1);
+			expect(actions).toEqual([]);
+			click(row, col);
+			expect(actions).toEqual(["open"]);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	it("routes clicks to buttons inside expanded change-list entries", () => {
+		const actions: string[] = [];
+		const presenter: ToolPresenter = {
+			call: () => {
+				const button = <button text="Open" actions={{ click: "open" }} onAction={act => void actions.push(act)} />;
+				const toolTerm = {
+					look: "tool-command",
+					mode: "legacy",
+					exitCode: 0,
+					commandLabel: "ext_tool",
+					icon: "tool.unknown",
+					parts: [button],
+				};
+				return {
+					head: { title: "Write", target: "1 file" },
+					body: (
+						<section role="omp.tool.edit.file" head="file.txt" term={toolTerm}>
+							{button}
+						</section>
+					),
+					preview: "children",
+					inline: true,
+					term: { look: "changes", title: "Write", count: "1 file", files: [] },
+				};
+			},
+		};
+		const call = new ToolCall({ id: "changes1", name: "changes", presenter });
+		call.setArgsComplete();
+		call.setExecutionStarted();
+		call.setExpanded(true);
+		call.updateResult(RESULT, false);
+		const term = createTestTerminal(() => ({ main: <ToolBlock call={call} /> }), { columns: 40, rows: 12 });
+		try {
+			const screen = term.screen();
+			const row = screen.findIndex(line => line.includes("Open"));
+			expect(row).toBeGreaterThan(0);
+			const col = screen[row]!.indexOf("[");
+			expect(col).toBeGreaterThan(0);
+			const click = (y: number, x: number) => {
+				term.mouse({ row: y, col: x, button: "left", action: "press", mods: [] });
+				term.mouse({ row: y, col: x, button: "left", action: "release", mods: [] });
+			};
+			click(row - 1, col);
+			click(row, col - 1);
+			expect(actions).toEqual([]);
+			click(row, col);
+			expect(actions).toEqual(["open"]);
+		} finally {
+			term.dispose();
+		}
 	});
 
 	it("hands renderers the extension theme", () => {

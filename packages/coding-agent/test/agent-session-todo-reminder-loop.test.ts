@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { TextContent } from "@oh-my-pi/pi-ai";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { cfgTodoEnabled, cfgTodoReminders } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	createTodoSession,
 	disposeTestSessions,
@@ -22,7 +23,7 @@ describe("AgentSession todo reminder self-continuation suppression", () => {
 	let harness: TodoTestSession;
 
 	beforeEach(() => {
-		harness = createTodoSession(["Slice 81", "Slice 82"]);
+		harness = createTodoSession(["Slice 81", "Slice 82"], getBundledModel("openai-codex", "gpt-6.1-sol")!);
 		({ session, reminders } = harness);
 	});
 	afterEach(async () => {
@@ -179,5 +180,33 @@ describe("AgentSession todo reminder self-continuation suppression", () => {
 		});
 		await stop();
 		expect(reminders).toEqual([1, 2]);
+	});
+
+	it("stays silent after the agent pauses its goal, until the next prompt starts a new cycle", async () => {
+		session.setGoalModeState({
+			enabled: true,
+			mode: "active",
+			goal: {
+				id: "goal-1",
+				objective: "explore the UI",
+				status: "active",
+				tokensUsed: 0,
+				timeUsedSeconds: 0,
+				createdAt: Date.now(),
+				updatedAt: Date.now(),
+			},
+		});
+		await session.goalRuntime.pauseGoal();
+		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		await stop();
+		expect(reminders).toEqual([]);
+		expect(continueSpy).not.toHaveBeenCalled();
+
+		// The goal stays parked, but a new prompt is ordinary work: reminders apply again.
+		vi.spyOn(session.agent, "prompt").mockResolvedValue();
+		await session.prompt("unrelated task");
+		await stop();
+		expect(reminders).toEqual([1]);
+		expect(continueSpy).toHaveBeenCalledTimes(1);
 	});
 });

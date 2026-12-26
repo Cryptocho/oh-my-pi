@@ -253,11 +253,8 @@ import {
 	CREDENTIAL_DISABLED_NOTICE_SOURCE,
 	formatCredentialDisabledNotice,
 } from "./session/credential-disabled-notice";
-import {
-	createSessionDateCwdReminderJournal,
-	type DateCwdReminderJournal,
-	DateCwdReminderInjector,
-} from "./session/date-cwd-reminder";
+import { createSessionDateCwdReminderJournal, DateCwdReminderInjector } from "./session/date-cwd-reminder";
+import { SentImages } from "./session/sent-images";
 import { createInterruptedToolResults, createInterruptedTurnAbortMessage } from "./session/exit-diagnostics";
 import { recoverInlineSloppyEdit } from "./session/inline-edit-recovery";
 import { PersistentThinking } from "./session/persistent-thinking";
@@ -274,17 +271,17 @@ import {
 	clampProviderContextImageBytes,
 	clampProviderContextImages,
 	dropUnreadableContextImages,
-	ImageEvictionMemory,
 } from "./session/provider-image-budget";
 import { clampProviderContextAudio } from "./session/provider-audio-budget";
 import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
+	getRetryFallbackRevertPolicy,
 	installRetryFallbackRole,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
-import { describeUsageFallback } from "./session/retry-fallback-reason";
+import { describeUsageFallback, earliestUsageReset } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
@@ -462,6 +459,7 @@ import {
 	cfgProvidersCacheWarmingCompactPercent,
 	cfgProvidersCacheWarmingCompactTokens,
 	cfgProvidersCacheWarmingStrategy,
+	cfgProvidersCacheRetention,
 	cfgRetryFallbackChains,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
@@ -3874,8 +3872,26 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			)
 				? availableModels
 				: allEnabledModels;
-			let usageFallbackTriggered = false;
-			let usageFallbackReason: { from: string; reason: string } | undefined;
+			// A role's primary need not be the first selector the preflight skipped.
+			type UsageSkip = {
+				from: string;
+				thinkingLevel: ConfiguredThinkingLevel | undefined;
+				health: ModelUsageHealth;
+			};
+			let usageSkips: Map<string, UsageSkip> | undefined;
+			const noteUsageFallback = (
+				pattern: string,
+				fallbackModel: Model,
+				thinkingLevel: ConfiguredThinkingLevel | undefined,
+				health: ModelUsageHealth,
+			) => {
+				usageSkips ??= new Map();
+				usageSkips.set(pattern, {
+					from: formatModelSelectorValue(formatModelStringWithRouting(fallbackModel), thinkingLevel),
+					thinkingLevel,
+					health,
+				});
+			};
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
 				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
 				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
@@ -3899,7 +3915,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const usageReservePolicy = cfgRetryUsageReservePolicy.get(settings);
 				const modelFallbackEnabled = cfgRetryModelFallback.get(settings);
 				if (
-					((modelFallbackEnabled && (hasUsageFallbackCandidate || usageFallbackTriggered)) ||
+					((modelFallbackEnabled && (hasUsageFallbackCandidate || usageSkips)) ||
 						usageReservePolicy === "fail-closed") &&
 					cfgRetryUsageAwareFallback.get(settings)
 				) {
@@ -3924,14 +3940,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							);
 						}
 						if (modelFallbackEnabled) {
-							usageFallbackTriggered = true;
-							usageFallbackReason ??= {
-								from: formatModelSelectorValue(
-									formatModelStringWithRouting(primary.model),
-									primary.thinkingLevel,
-								),
-								reason: describeUsageFallback(usageHealth, cfgRetryUsageReservePct.get(settings)),
-							};
+							noteUsageFallback(pattern, primary.model, primary.thinkingLevel, usageHealth);
 							continue;
 						}
 					}
@@ -3945,14 +3954,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							modelFallbackEnabled &&
 							(usageReservePolicy === "auto" || (!options.hasUI && !options.deferUsageReserveConfirmation))
 						) {
-							usageFallbackTriggered = true;
-							usageFallbackReason ??= {
-								from: formatModelSelectorValue(
-									formatModelStringWithRouting(primary.model),
-									primary.thinkingLevel,
-								),
-								reason: describeUsageFallback(usageHealth, cfgRetryUsageReservePct.get(settings)),
-							};
+							noteUsageFallback(pattern, primary.model, primary.thinkingLevel, usageHealth);
 							continue;
 						}
 					}
@@ -4021,8 +4023,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				}
 				model = selectedModel;
+				// Only a skip of the chain's own primary holds; a model skipped later in the chain is not
+				// what the session returns to.
+				const primarySkip = retryFallback && usageSkips?.get(retryFallback.originalSelector);
 				initialRetryFallback =
-					retryFallback && usageFallbackTriggered ? { ...retryFallback, pinned: true } : retryFallback;
+					retryFallback && primarySkip
+						? {
+								...retryFallback,
+								originalSelector: primarySkip.from,
+								originalThinkingLevel: primarySkip.thinkingLevel ?? retryFallback.originalThinkingLevel,
+								usageResetAt: earliestUsageReset(primarySkip.health, Date.now()) ?? null,
+							}
+						: retryFallback;
+				const usageFallbackReason = primarySkip ?? usageSkips?.values().next().value;
 				modelFallbackMessage = undefined;
 				if (selectedExplicitThinkingLevel) {
 					restoredSessionThinkingLevel = selectedThinkingLevel;
@@ -4033,7 +4046,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						formatModelStringWithRouting(selectedModel),
 						effectiveThinkingLevel,
 					);
-					modelFallbackMessage = `Fallback: ${usageFallbackReason.from} -> ${target}\n${usageFallbackReason.reason}`;
+					const reason = describeUsageFallback(
+						usageFallbackReason.health,
+						cfgRetryUsageReservePct.get(settings),
+						initialRetryFallback?.usageResetAt !== undefined &&
+							getRetryFallbackRevertPolicy(settings) === "cooldown-expiry",
+					);
+					modelFallbackMessage = `Fallback: ${usageFallbackReason.from} -> ${target}\n${reason}`;
 				}
 				void prewarmModelConnection(selectedModel);
 				break;
@@ -5443,12 +5462,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// With a serving blob broker, frames become lazy URLs: rasterized
 			// only when a provider fetches them, never held as pixels here.
 			blobBroker,
-			// A tool result keeps the form (frames or text) it was sent in until the model's prefix moves.
-			model => session?.sentFormEpochFor(model) ?? 0,
 		);
-		// Images the clamps evicted stay evicted until the model's prefix moves: a request with fewer images
-		// would otherwise bring one back and rewrite the cached prompt from it.
-		const imageEvictions = new ImageEvictionMemory();
+		const sentFormEpoch = (model: Model) => session?.sentFormEpochFor(model) ?? 0;
+		const sentImages = new SentImages({
+			epoch: sentFormEpoch,
+			onPrefixRewrite: model => session?.notePrefixRewrite(model),
+			branch: sessionManager,
+		});
 		// Shared by every conversation, so an image is described once for the session.
 		const imageDescriptions = new ImageDescriptions(() => ({
 			sentFormEpoch: model => session?.sentFormEpochFor(model) ?? 0,
@@ -5460,11 +5480,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			costGate: currentCostGate(),
 			usageLedger: sessionManager,
 		}));
-		// One transform per conversation: the date/cwd reminder remembers what each
-		// conversation was sent, so the main loop and every advisor get their own.
-		// Only the main loop journals its reminders in the session.
-		const createTransformProviderContext = (journal?: DateCwdReminderJournal) => {
-			const dateCwdReminder = new DateCwdReminderInjector(journal);
+		// One transform per conversation: the date/cwd reminder and sent-image state both
+		// remember what each conversation was sent, so advisors keep independent state.
+		const createTransformProviderContext = (
+			dateCwdReminder = new DateCwdReminderInjector(),
+			sent = new SentImages({ epoch: sentFormEpoch }),
+		) => {
 			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
 				let requestContext = context;
 				const activePreset = session?.promptPreset ?? DEFAULT_PROMPT_PRESET;
@@ -5497,8 +5518,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				transformed = obfuscateProviderContext(secrets.obfuscator, transformed);
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				transformed = capArchiveFrameBytes(transformed, transformModel);
-				transformed = await snapcompactInline.transform(transformed, transformModel);
-				const evictedImages = imageEvictions.for(transformModel, session?.sentFormEpochFor(transformModel) ?? 0);
+				transformed = await snapcompactInline.transform(transformed, transformModel, sent);
+				const evictedImages = sent.evictedFor(transformModel);
 				transformed = clampProviderContextImages(
 					transformed,
 					transformModel,
@@ -5515,15 +5536,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// else, and it runs before the blob broker uploads any of these bytes.
 				transformed = await dropUnreadableContextImages(transformed, transformModel);
 				// Switching kept-inline images to references over the byte budget is a sanctioned prefix move.
-				transformed = await blobBroker.decorateContext(
-					transformed,
-					transformModel,
-					session?.sentFormEpochFor(transformModel) ?? 0,
-					() => {
-						session?.notePrefixRewrite(transformModel);
-						return session?.sentFormEpochFor(transformModel) ?? 0;
-					},
-				);
+				transformed = await blobBroker.decorateContext(transformed, transformModel, sent);
 				// Byte budget after decoration: URL/file-referenced images carry no inline bytes.
 				transformed = clampProviderContextImageBytes(
 					transformed,
@@ -5541,9 +5554,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				);
 			};
 		};
-		const transformProviderContext = createTransformProviderContext(
-			createSessionDateCwdReminderJournal(sessionManager),
-		);
+		const mainReminder = new DateCwdReminderInjector(createSessionDateCwdReminderJournal(sessionManager));
+		const transformProviderContext = createTransformProviderContext(mainReminder, sentImages);
 		const onPayload = async (payload: unknown, model?: Model, signal?: AbortSignal) => {
 			return await extensionRunner.emitBeforeProviderRequest(payload, model, signal);
 		};
@@ -5778,6 +5790,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			deadline: options.deadline,
 			transformContext,
 			transformProviderContext,
+			// `/btw` and asides read the main conversation's cached prompt: its reminders, and its images as sent. What
+			// they add to the images stays theirs.
+			transformSideProviderContext: (context, transformModel, signal) =>
+				createTransformProviderContext(mainReminder, sentImages.fork())(context, transformModel, signal),
 			steeringMode: cfgSteeringMode.get(settings),
 			followUpMode: cfgFollowUpMode.get(settings),
 			interruptMode: cfgInterruptMode.get(settings),
@@ -6282,6 +6298,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			mcpManagerToolNames: initialMcpManagerToolNames,
 			transformContext,
 			transformProviderContext,
+			sentImages,
 			persistentThinking,
 			createAdvisorTransformProviderContext: () => createTransformProviderContext(),
 			imageDescriptions,
@@ -6915,6 +6932,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// `.api` equality doesn't narrow the generic; the guard makes this cast sound.
 			const codexModel = prewarmModel as Model<"openai-codex-responses">;
 			if (isOpenAICodexWebSocketPreferred(codexModel, { preferWebsockets: session.preferWebsockets })) {
+				const cacheRetentionSetting = cfgProvidersCacheRetention.get(settings);
 				void (async () => {
 					try {
 						// Resolve as the first request will, tier included, so the
@@ -6936,6 +6954,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						await logger.time("prewarmOpenAICodexResponses", prewarmOpenAICodexResponses, codexModel, {
 							apiKey: codexPrewarmApiKey,
 							sessionId: providerSessionId,
+							cacheAffinitySessionId: session.forkCacheAffinitySessionId(codexModel),
+							cacheRetention: cacheRetentionSetting === "auto" ? undefined : cacheRetentionSetting,
 							preferWebsockets: session.preferWebsockets,
 							providerSessionState: session.providerSessionState,
 							captureResponseHeaders: extensionRunner.hasHandlers("after_provider_response"),
@@ -7104,11 +7124,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// The primary's context pipeline (extension `context` handlers included), so the replayed
 					// history reaches the provider in the bytes the primary sent.
 					transformContext,
-					// The primary's chain and reminder placements, so the capture matches its cached prompt.
-					transformProviderContext: createTransformProviderContext({
-						...createSessionDateCwdReminderJournal(sessionManager),
-						record: () => {},
-					}),
+					// The primary's chain, reminder placements and image forms, so the capture matches its cached prompt.
+					transformProviderContext: createTransformProviderContext(
+						new DateCwdReminderInjector({
+							...createSessionDateCwdReminderJournal(sessionManager),
+							record: () => {},
+						}),
+						sentImages.fork(),
+					),
 					temperature: agent.temperature,
 					topP: agent.topP,
 					topK: agent.topK,

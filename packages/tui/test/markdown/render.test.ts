@@ -5,6 +5,7 @@ import {
 	type MarkdownOptions,
 	renderMarkdown,
 	renderMarkdownFrame,
+	shieldLiteral,
 	takeExtensionLinks,
 } from "../../src/text/markdown";
 import { setMarkdownLook } from "../../src/text/markdown/look";
@@ -221,6 +222,47 @@ describe("styles", () => {
 		expect(prose[0]!.italic && prose[4]!.italic).toBe(true);
 		expect(prose[0]!.fg).toBe(prose[4]!.fg);
 		expect(prose[2]!.italic).toBe(false);
+	});
+
+	it("keeps punctuation in marked labels out of Markdown and marks the longest prefix first", () => {
+		const labels = ["#db_main", "#db_main._old_"];
+		const source = `Use ${labels[0]} and ${labels[1]} now`;
+		for (const order of [labels, labels.toReversed()]) {
+			const marks = order.map(t => ({ t, s: t === labels[0] ? "accent" : "error" }));
+			expect(plain(source, 60, { marks })).toEqual([source]);
+			const row = cells(source, 60, { marks })[0]!;
+			const error = cellGrid([theme.fg("error", "x")])[0]![0]!.fg;
+			const from = source.indexOf(labels[1]!);
+			expect(new Set(row.slice(from, from + labels[1]!.length).map(cell => cell.fg))).toEqual(new Set([error]));
+		}
+	});
+
+	it("draws no hex swatch in marked labels or runs shielded for caller styling", () => {
+		for (const label of ["#ec2_key", "#facade_token", "#fee.old", "#ec2"]) {
+			const source = `Use ${label} now, not #ec3`;
+			const expected = [`Use ${label} now, not ■ #ec3`];
+			expect(plain(source, 60, { marks: [{ t: label, s: "accent" }] })).toEqual(expected);
+			expect(plain(source.replace(label, shieldLiteral(label)), 60)).toEqual(expected);
+			const row = cells(source, 60, { marks: [{ t: label, s: "accent" }] })[0]!;
+			const accent = cellGrid([theme.fg("accent", "x")])[0]![0]!.fg;
+			expect(new Set(row.slice(4, 4 + label.length).map(cell => cell.fg))).toEqual(new Set([accent]));
+		}
+	});
+
+	it("renders punctuation in explicitly shielded runs as written, even inside Markdown delimiters", () => {
+		const label = "#a._b_.c";
+		const expected = "Use #a._b_.c or #a._b_.c";
+		expect(plain(`*Use* ${label} or \`${label}\``, 60, { marks: [{ t: label, s: "accent" }] })).toEqual([expected]);
+		const shielded = shieldLiteral(label);
+		expect(plain(`*Use* ${shielded} or \`${shielded}\``, 60)).toEqual([expected]);
+	});
+
+	it("draws a ranged mark only over its own repeated text run and preserves private-use glyphs", () => {
+		const source = "\ue05f sec lasts 5 seconds, sec";
+		const row = cells(source, 60, { marks: [{ t: "sec", s: "accent", from: 2, to: 5 }] })[0]!;
+		const accent = cellGrid([theme.fg("accent", "x")])[0]![0]!.fg;
+		expect(row.flatMap((cell, at) => (cell.fg === accent ? [at] : []))).toEqual([2, 3, 4]);
+		expect(plain(source, 60, { marks: [{ t: "#x", s: "accent", from: 2, to: 5 }] })).toEqual([source]);
 	});
 
 	it("renders inline <code> like a code span", () => {

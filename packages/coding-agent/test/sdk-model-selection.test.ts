@@ -702,6 +702,28 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			);
 	}
 
+	test("reports the resolved role primary and reset after startup usage fallback", async () => {
+		const resetsAt = Date.now() + 5 * 60_000;
+		const depleted = usage("depleted");
+		vi.spyOn(fixtureAuthStorage.health, "model").mockImplementation(async (_provider, options) =>
+			options.modelId === "runtime-model"
+				? { ...depleted, accounts: [{ ...depleted.accounts[0]!, resetsAt }] }
+				: usage("healthy", 2),
+		);
+		const settings = withRoles(
+			{ task: "runtime-model" },
+			{
+				"retry.usageAwareFallback": true,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { task: [RUNTIME_FALLBACK] },
+			},
+		);
+		const { session } = await deferred("task", { settings, hasUI: false });
+
+		expect(modelKey(session.model)).toBe(RUNTIME_FALLBACK);
+		expect(session.preferredModel).toEqual({ selector: RUNTIME, returns: true, resetsAt });
+	});
+
 	test.each([
 		["depleted", "runtime-model"],
 		["reserve", "runtime-m"],

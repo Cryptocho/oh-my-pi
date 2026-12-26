@@ -49,6 +49,17 @@ function makeStore(rows: StoredAuthCredential[]): ObservableStore {
 		setCache(key, value, expiresAtSec) {
 			cache.set(key, { value, expiresAtSec });
 		},
+		deleteCachePrefix(prefix, except) {
+			for (const key of cache.keys()) {
+				if (key.startsWith(prefix) && !except?.some(spared => key.startsWith(spared))) cache.delete(key);
+			}
+		},
+		listCacheKeys(prefix) {
+			const now = Date.now();
+			return [...cache]
+				.filter(([key, entry]) => key.startsWith(prefix) && entry.expiresAtSec * 1000 > now)
+				.map(([key]) => key);
+		},
 		cleanExpiredCache() {},
 	};
 }
@@ -395,6 +406,65 @@ describe("AuthStorage usage cache: Claude endpoint", () => {
 		now += 600_000;
 		await storage.usage.reports();
 		expect(usageRequests).toBeGreaterThan(throttled);
+	});
+
+	it("keeps reports during a 429 hold but does not reuse them after a refresh is owed", async () => {
+		let now = 1_800_000_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		vi.spyOn(Math, "random").mockReturnValue(0.5);
+		let phase: "success" | "rate-limited" | "failure" = "success";
+		let calls = 0;
+		let successReport = makeReport("a@example.com");
+		const provider = fakeProvider("anthropic", async (_params, context) => {
+			calls++;
+			if (phase === "success") return successReport;
+			if (phase === "rate-limited") {
+				context.onRateLimit?.("600");
+				return null;
+			}
+			return null;
+		});
+		const { store, storage: firstStorage } = await setup({ provider });
+
+		const taggedOriginal = withCredentialId(successReport);
+		expect(await firstReport(firstStorage)).toEqual(taggedOriginal);
+		now += 6 * 60_000;
+		phase = "rate-limited";
+		expect(await firstReport(firstStorage)).toEqual(taggedOriginal);
+		expect(calls).toBe(2);
+
+		await firstStorage.usage.invalidate("anthropic");
+		close(firstStorage);
+		const storage = await open(store, { provider });
+		expect(await firstReport(storage)).toEqual(taggedOriginal);
+		const credentialRow = store.listAuthCredentials("anthropic")[0];
+		if (!credentialRow) throw new Error("expected a stored OAuth credential");
+		// Reports may display their last snapshot while the endpoint is held, but
+		// quota health must not use that pre-refresh snapshot to authorize a spend.
+		const heldHealth = await storage.health.model("anthropic", {
+			modelId: "claude",
+			reserveFraction: 0.1,
+		});
+		expect(heldHealth.state).toBe("unknown");
+		expect(heldHealth.accounts.find(account => account.credentialId === credentialRow.id)?.state).toBe("unknown");
+		expect(calls).toBe(2);
+
+		now += 600_000;
+		phase = "failure";
+		expect(await storage.usage.reports()).toEqual([]);
+		const failedRefreshHealth = await storage.health.model("anthropic", {
+			modelId: "claude",
+			reserveFraction: 0.1,
+		});
+		expect(failedRefreshHealth.state).toBe("unknown");
+		expect(calls).toBe(3);
+
+		now += 11_000;
+		phase = "success";
+		const recovered = makeReport("a@example.com");
+		successReport = recovered;
+		expect(await firstReport(storage)).toEqual(withCredentialId(recovered));
+		expect(calls).toBe(4);
 	});
 });
 

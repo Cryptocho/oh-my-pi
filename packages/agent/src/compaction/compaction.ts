@@ -786,6 +786,16 @@ export interface SummaryOptions {
 	 * omitted; an explicit `undefined` means the remote target gets no key.
 	 */
 	remotePromptCacheKey?: string;
+	/**
+	 * Codex cache route the live turns of a fork use (`StreamOptions.cacheAffinitySessionId`).
+	 * Without it a compaction routes away from the cached prefix and replaces the session's socket.
+	 */
+	cacheAffinitySessionId?: string;
+	/**
+	 * Codex cache route for remote compaction, gated against its actual request model.
+	 * Defaults to {@link cacheAffinitySessionId} only when omitted; explicit `undefined` disables it.
+	 */
+	remoteCacheAffinitySessionId?: string;
 	/** Mutable provider state used to keep Codex compaction on the live session identity. */
 	providerSessionState?: Map<string, ProviderSessionState>;
 	/** Whether Codex remote compaction should prefer the provider WebSocket transport. */
@@ -1056,6 +1066,9 @@ export async function generateSummary(
 			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
 			continue;
 		}
+		if (!carriedSummary.trim() && (currentMessages.length > 0 || previousSummary)) {
+			throw new Error("Summarization failed: empty summary");
+		}
 		start = end;
 	} while (start < llmMessages.length);
 	return carriedSummary ?? "";
@@ -1111,6 +1124,7 @@ function completeSummaryPrompt(
 			fetch: options?.fetch,
 			sessionId: options?.sessionId,
 			promptCacheKey: options?.promptCacheKey,
+			cacheAffinitySessionId: options?.cacheAffinitySessionId,
 			providerSessionState: options?.providerSessionState,
 			codexCompaction: localCodexCompaction(options),
 		},
@@ -1401,6 +1415,7 @@ async function generateShortSummary(
 					fetch: options?.fetch,
 					sessionId: options?.sessionId,
 					promptCacheKey: options?.promptCacheKey,
+					cacheAffinitySessionId: options?.cacheAffinitySessionId,
 					providerSessionState: options?.providerSessionState,
 					codexCompaction: localCodexCompaction(options),
 				},
@@ -1940,6 +1955,10 @@ export async function compact(
 			options && Object.hasOwn(options, "remotePromptCacheKey")
 				? options.remotePromptCacheKey
 				: options?.promptCacheKey,
+		remoteCacheAffinitySessionId:
+			options && Object.hasOwn(options, "remoteCacheAffinitySessionId")
+				? options.remoteCacheAffinitySessionId
+				: options?.cacheAffinitySessionId,
 		providerSessionState: options?.providerSessionState,
 		preferWebsockets: options?.preferWebsockets,
 		textVerbosity: options?.textVerbosity,
@@ -2270,6 +2289,7 @@ export async function compact(
 			const requestOptions = {
 				sessionId: summaryOptions.sessionId,
 				promptCacheKey: summaryOptions.remotePromptCacheKey,
+				cacheAffinitySessionId: summaryOptions.remoteCacheAffinitySessionId,
 				retainedMessageBudget: settings.v2RetainedMessageBudget,
 				retainedUserItems,
 			};
@@ -2396,6 +2416,7 @@ export async function compact(
 						fetch: summaryOptions.fetch,
 						sessionId: summaryOptions.sessionId,
 						promptCacheKey: summaryOptions.remotePromptCacheKey,
+						cacheAffinitySessionId: summaryOptions.remoteCacheAffinitySessionId,
 						providerSessionState: summaryOptions.providerSessionState,
 						codexCompaction: summaryOptions.codexCompaction,
 						rewriteOutputs,
@@ -2811,6 +2832,9 @@ async function generateTurnPrefixSummary(
 		"compaction_turn_prefix",
 	);
 
+	if (response.stopReason === "aborted") {
+		throw new AIError.AbortError("Turn prefix summarization aborted", { cause: signal?.reason });
+	}
 	if (response.stopReason === "error") {
 		throw createSummarizationError("Turn prefix summarization failed", response);
 	}
@@ -2818,5 +2842,7 @@ async function generateTurnPrefixSummary(
 		throw new Error(incompleteOutputError("Turn prefix summarization failed"));
 	}
 
-	return joinTextContent(response.content);
+	const summary = joinTextContent(response.content);
+	if (!summary.trim()) throw new Error("Turn prefix summarization failed: empty summary");
+	return summary;
 }

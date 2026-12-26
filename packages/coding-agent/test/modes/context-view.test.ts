@@ -2,17 +2,32 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
+import { classifyModel } from "@oh-my-pi/pi-catalog/identity";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "../../src/config/settings";
 import { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
 import { buildSessionContextView } from "../../src/session/context-view";
 import { buildSystemPrompt } from "../../src/system-prompt";
-import { computeNonMessageBreakdown, type SystemPromptSources } from "@oh-my-pi/pi-coding-agent/session/context-usage";
+import {
+	computeNonMessageBreakdown,
+	invalidateToolSchemaMetadata,
+	type SystemPromptSources,
+} from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import type { Skill } from "../../src/extensibility/skills";
 import type { ContextViewData } from "@oh-my-pi/pi-coding-agent/session/context-view-model";
 
-const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const model = { ...getBundledModel("openai", "gpt-5")!, contextWindow: 200_000 };
+const claudeReader = {
+	...model,
+	provider: "anthropic",
+	id: "claude-sonnet-4-5",
+	api: "anthropic-messages",
+	identity: classifyModel("anthropic", "claude-sonnet-4-5", { lenient: true }),
+	compat: undefined,
+	compatConfig: undefined,
+} as unknown as Model;
 const sessions: AgentSession[] = [];
 afterEach(async () => {
 	for (const session of sessions.splice(0)) await session.dispose();
@@ -40,11 +55,13 @@ function sessionWith(
 		tools?: AgentTool[];
 		settings?: Settings;
 		model?: Model;
+		dialectResolver?: (model: Model) => Dialect | undefined;
 	} = {},
 ): AgentSession {
 	const tools = options.tools ?? [];
 	const session = new AgentSession({
 		agent: new Agent({
+			dialectResolver: options.dialectResolver,
 			initialState: {
 				model: options.model ?? model,
 				systemPrompt: options.prompt ?? ["opaque system"],
@@ -220,33 +237,36 @@ describe("context snapshot prompt sources", () => {
 
 	it("keeps sources of changed or moved blocks in System Prompt with the changed-prompt notice", async () => {
 		const built = await buildFixturePrompt();
-		const [policy, project] = built.systemPrompt;
-		const changed = buildSessionContextView(
-			sessionWith({ prompt: [`${policy}\nhook addition`, project!], sources: built.sources, skills }),
-		);
+		const changedPrompt = built.systemPrompt.map((block, index) => (index === 0 ? `${block}\nhook addition` : block));
+		const changed = buildSessionContextView(sessionWith({ prompt: changedPrompt, sources: built.sources, skills }));
 		expect(changed.notices).toEqual([changedNotice("1 skill stays")]);
 		expect(entryTexts(changed, "skills")).toEqual([]);
 		expect(entryTexts(changed, "instruction-files")).toHaveLength(1);
 		expect(entryTexts(changed, "system-prompt")[0]).toContain("- fixture: Use <T>");
 
-		const moved = buildSessionContextView(
-			sessionWith({ prompt: [project!, policy!], sources: built.sources, skills }),
-		);
+		const movedPrompt = [...built.systemPrompt].reverse();
+		const moved = buildSessionContextView(sessionWith({ prompt: movedPrompt, sources: built.sources, skills }));
 		expect(moved.notices).toEqual([changedNotice("1 instruction file and 1 skill stay")]);
 		expect(entryTexts(moved, "skills")).toEqual([]);
 		expect(entryTexts(moved, "instruction-files")).toEqual([]);
-		expect(entryTexts(moved, "system-prompt")).toEqual([project, policy]);
+		expect(entryTexts(moved, "system-prompt")).toEqual(movedPrompt);
 
+		const instructionSource = built.sources?.sources.find(source => source.kind === "instruction-files");
+		if (!instructionSource) throw new Error("Expected instruction-file prompt source");
+		const instructionBlock = instructionSource.block;
+		const editedPrompt = built.systemPrompt.map((block, index) =>
+			index === instructionBlock ? block.replace("Unique instruction body", "Edited instruction body") : block,
+		);
 		const edited = buildSessionContextView(
 			sessionWith({
-				prompt: [policy!, project!.replace("Unique instruction body", "Edited instruction body")],
+				prompt: editedPrompt,
 				sources: built.sources,
 				skills,
 			}),
 		);
 		expect(edited.notices).toEqual([changedNotice("1 instruction file stays")]);
 		expect(entryTexts(edited, "instruction-files")).toEqual([]);
-		expect(entryTexts(edited, "system-prompt")[1]).toContain("Edited instruction body");
+		expect(entryTexts(edited, "system-prompt")[instructionBlock]).toContain("Edited instruction body");
 	});
 
 	it("keeps a replacement prompt and its empty blocks in System Prompt", async () => {
@@ -298,6 +318,83 @@ describe("context snapshot prompt sources", () => {
 });
 
 describe("context snapshot tool schemas", () => {
+	it("shows and charges the committed active definitions until their head changes", () => {
+		const search = tool("search");
+		search.examples = [{ call: { value: "example query" } }];
+		const session = sessionWith({ tools: [search] });
+		const { agent } = session;
+		agent.intentTracing = true;
+		agent.commitWireTools();
+		search.description = "new description ".repeat(20);
+		const check = () => {
+			const spec = agent.contextTools()![0]!;
+			const tokens = agent.tokenizer.countTokens([spec.name, spec.description, JSON.stringify(spec.parameters)]);
+			const data = buildSessionContextView(session);
+			const entry = category(data, "custom-tools").entries[0]!;
+			expect(entry.text).toContain(JSON.stringify(spec.parameters, null, 2));
+			expect(entry.text).toContain(spec.description);
+			expect(entry.text.match(/example query/g)).toHaveLength(1);
+			expect(entry.tokens).toBe(tokens);
+			expect(data.breakdown.categories.find(item => item.id === "systemTools")!.tokens).toBe(tokens);
+			expect(session.getContextUsage()?.tokens).toBe(tokens + agent.tokenizer.countTokens(session.systemPrompt));
+		};
+		check();
+		agent.setModel({ ...model, id: "other-reader" });
+		agent.setStandbyTools([
+			{
+				...tool("offline"),
+				get description(): string {
+					throw new Error("Standby description unavailable");
+				},
+			},
+		]);
+		check();
+		agent.setStandbyTools([]);
+		agent.intentTracing = false;
+		check();
+		search.description = "updated live";
+		invalidateToolSchemaMetadata(agent.state.tools);
+		check();
+		agent.setModel(model);
+		check();
+		agent.commitWireTools();
+		check();
+	});
+
+	it("counts injected intent but no examples when active definitions are pruned", () => {
+		const read = tool("read");
+		read.examples = [{ call: { value: "example path" } }];
+		const session = sessionWith({ tools: [read] });
+		const { agent } = session;
+		agent.pruneToolDescriptions = true;
+		agent.intentTracing = true;
+		const spec = agent.commitWireTools()!.tools[0]!;
+		const data = buildSessionContextView(session);
+		const entry = category(data, "built-in-tools").entries[0]!;
+		expect(entry.text).not.toContain("example path");
+		expect(entry.tokens).toBe(agent.tokenizer.countTokens([spec.name, JSON.stringify(spec.parameters)]));
+		expect(data.breakdown.categories.find(item => item.id === "systemTools")!.tokens).toBe(entry.tokens);
+	});
+
+	it("keeps the in-band tool catalog when the dialect replaces native tools", () => {
+		const session = sessionWith({
+			tools: [tool("read")],
+			dialectResolver: current => (current.id === "in-band" ? "glm" : undefined),
+		});
+		const { agent } = session;
+		agent.setModel({ ...model, id: "in-band" });
+		agent.pruneToolDescriptions = true;
+		agent.intentTracing = true;
+		const spec = agent.commitWireTools()!.tools[0]!;
+		const data = buildSessionContextView(session);
+		const entry = category(data, "built-in-tools").entries[0]!;
+		expect(entry.text).toContain(spec.description);
+		expect(entry.tokens).toBe(
+			agent.tokenizer.countTokens([spec.name, spec.description, JSON.stringify(spec.parameters)]),
+		);
+		expect(data.breakdown.categories.find(item => item.id === "systemTools")!.tokens).toBe(entry.tokens);
+	});
+
 	it("keeps a tool inspectable when its schema is cyclic", () => {
 		const broken = tool("cyclic");
 		const schema: Record<string, unknown> = {};
@@ -346,23 +443,32 @@ describe("context snapshot assistant reasoning", () => {
 	});
 
 	it("prices the latest surviving signed turn until a newer assistant response survives replay", () => {
-		const message: AssistantMessage = {
-			...reply([
+		const claudeReply = (
+			content: AssistantMessage["content"],
+			extra: Partial<AssistantMessage> = {},
+		): AssistantMessage => ({
+			...reply(content),
+			api: claudeReader.api,
+			provider: claudeReader.provider,
+			model: claudeReader.id,
+			...extra,
+		});
+		const message = claudeReply(
+			[
 				{ type: "thinking", thinking: "retained excerpt", thinkingSignature: "private-signature" },
 				{ type: "toolCall", id: "call", name: "read", arguments: { path: "notes.md" } },
-			]),
-			stopReason: "length",
-			usage: { ...reply([]).usage, output: 1000 },
-		};
-		const session = sessionWith({ prompt: [], messages: [message] });
+			],
+			{ stopReason: "length", usage: { ...reply([]).usage, output: 1000 } },
+		);
+		const session = sessionWith({ model: claudeReader, prompt: [], messages: [message] });
 		const initial = buildSessionContextView(session);
 		expect(totalTokens(initial)).toBe(1000);
 		expect(category(initial, "assistant-thinking").tokens).toBe(1000 - category(initial, "tool-calls").tokens);
 
-		session.agent.appendMessage({ ...reply([]), stopReason: "length" });
+		session.agent.appendMessage(claudeReply([], { stopReason: "length" }));
 		expect(totalTokens(buildSessionContextView(session))).toBe(1000);
 
-		const next = reply([{ type: "text", text: "new response" }]);
+		const next = claudeReply([{ type: "text", text: "new response" }]);
 		session.agent.appendMessage(next);
 		const updated = buildSessionContextView(session);
 		expect(totalTokens(updated)).toBe(

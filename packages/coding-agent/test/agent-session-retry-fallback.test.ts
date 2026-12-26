@@ -908,6 +908,28 @@ describe("AgentSession retry fallback", () => {
 		expect(session.agent.state.systemPrompt).toEqual([`model:${SONNET}`]);
 	});
 
+	it("keeps a regular rate-limit fallback eligible for recovery across /new", async () => {
+		let primaryDown = true;
+		const { session, requested } = h.fallback({
+			chains: [MINI],
+			settings: { "retry.fallbackRevertPolicy": "cooldown-expiry" },
+			respond: model =>
+				sel(model) === SONNET && primaryDown ? RATE_LIMITED : { content: [`served by ${model.id}`] },
+		});
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+
+		await turn(session, "Fall back after a 429");
+		expect(sel(session.model!)).toBe(MINI);
+		primaryDown = false;
+		await session.newSession();
+
+		now += 240;
+		await turn(session, "Return after cooldown in the new session");
+		expect(requested).toEqual([SONNET, MINI, SONNET]);
+		expect(sel(session.model!)).toBe(SONNET);
+	});
+
 	it("hops to the chain owned by a fallback that is the last entry of the chain it came from", async () => {
 		// The role chain ends at MINI, itself a chain key: reaching GPT4O re-resolves the chain for the active model.
 		const { session, requested, events } = h.fallback({
@@ -4270,6 +4292,70 @@ describe("AgentSession retry fallback", () => {
 			model: MINI,
 			fallback: { from: SONNET, trigger: "usage-preflight", reason: fallbacks[0].reason },
 		});
+	});
+
+	it("returns from a usage fallback once its original model actually recovers", async () => {
+		const resetAt = Date.now() + 60 * 60_000;
+		let primary: ModelUsageHealth = {
+			state: "depleted",
+			accounts: [account(1, "depleted", { resetsAt: resetAt })],
+		};
+		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async (_provider, options) =>
+			options.modelId === bundled(SONNET).id ? primary : { state: "healthy", accounts: [] },
+		);
+		const { session, requested, events } = h.fallback({ chains: [MINI], settings: USAGE_AWARE });
+
+		await turn(session, "Start on the fallback");
+		expect(session.preferredModel).toEqual({ selector: SONNET, returns: true, resetsAt: resetAt });
+		expect(events("retry_fallback_applied")[0].reason).toMatch(/returns to it once its usage recovers/);
+
+		// A reset hint is not proof of recovery; keep using the fallback while health remains low.
+		const nextReset = Date.now() + 60 * 60_000;
+		primary = { state: "reserve", accounts: [account(1, "reserve", { resetsAt: nextReset })] };
+		await turn(session, "The primary is still in reserve");
+		expect(session.preferredModel?.resetsAt).toBe(nextReset);
+
+		// Quota may recover before its predicted reset, so a healthy reading is decisive.
+		primary = { state: "healthy", accounts: [account(1, "healthy", { remainingFraction: 0.9 })] };
+		await turn(session, "Use the recovered primary");
+		expect(requested).toEqual([MINI, MINI, SONNET]);
+		expect(session.preferredModel).toBeUndefined();
+		expect(session.servingModel).toEqual(servedBy(SONNET, false));
+		expect(events("notice").map(event => event.message)).toEqual([`Back on ${SONNET}: its usage recovered.`]);
+	});
+
+	it("does not automatically return after an explicit pick ends a usage fallback", async () => {
+		let primary: ModelUsageHealth = { state: "depleted", accounts: [account(1, "depleted")] };
+		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async (_provider, options) =>
+			options.modelId === bundled(SONNET).id ? primary : { state: "healthy", accounts: [] },
+		);
+		const { session, requested } = h.fallback({ chains: [MINI], settings: USAGE_AWARE });
+
+		await turn(session, "Start on the fallback");
+		expect(session.preferredModel).toBeDefined();
+		await session.setModelTemporary(bundled(MINI));
+		expect(session.preferredModel).toBeUndefined();
+
+		primary = { state: "healthy", accounts: [account(1, "healthy", { remainingFraction: 0.9 })] };
+		await turn(session, "Keep the explicit model pick");
+		expect(requested).toEqual([MINI, MINI]);
+	});
+
+	it("keeps a usage fallback return target scoped to the session that created it", async () => {
+		let primary: ModelUsageHealth = { state: "depleted", accounts: [account(1, "depleted")] };
+		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async (_provider, options) =>
+			options.modelId === bundled(SONNET).id ? primary : { state: "healthy", accounts: [] },
+		);
+		const { session, requested } = h.fallback({ chains: [MINI], settings: USAGE_AWARE });
+
+		await turn(session, "Start on the fallback");
+		expect(session.preferredModel).toBeDefined();
+		await session.newSession();
+		expect(session.preferredModel).toBeUndefined();
+
+		primary = { state: "healthy", accounts: [account(1, "healthy", { remainingFraction: 0.9 })] };
+		await turn(session, "Stay on the fallback in the new session");
+		expect(requested).toEqual([MINI, MINI]);
 	});
 
 	// A thinking-loop abort is a same-model resample signal, not a provider failure. It must not walk

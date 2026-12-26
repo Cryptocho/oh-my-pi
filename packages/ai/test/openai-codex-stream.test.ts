@@ -1736,6 +1736,32 @@ describe("openai-codex streaming", () => {
 		expect(uncached?.headers.get("session-id")).toBe("main-session:side:1");
 	});
 
+	it("replaces a prewarmed child route for an inherited cache route without sharing response history", async () => {
+		const ws = installScriptedWebSocket();
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("child", { promptCacheKey: "shared-prefix" });
+		await prewarmOpenAICodexResponses(model, options);
+		const context = createCodexTestContext();
+		const first = await runCodex(model, context, { ...options, cacheAffinitySessionId: "parent" });
+		expect(first.stopReason).toBe("stop");
+		expect(ws.headers(0)?.["session-id"]).toBe("child");
+		expect(ws.headers(1)).toMatchObject({ "session-id": "parent", "x-client-request-id": "child" });
+		expect(ws.requests[0]).toMatchObject({
+			prompt_cache_key: "shared-prefix",
+			client_metadata: { session_id: "child" },
+		});
+
+		// Dropping affinity also replaces an appendable connection: its response belongs to the old route.
+		await runCodex(model, nextTurn(context, first, "Next"), {
+			...options,
+			cacheAffinitySessionId: "parent",
+			cacheRetention: "none",
+		});
+		expect(ws.headers(2)?.["session-id"]).toBe("child");
+		expect(ws.requests[1]?.previous_response_id).toBeUndefined();
+		expect(JSON.stringify(ws.requests[1]?.input)).toContain("Answer 1");
+	});
+
 	it("applies cache retention resolution to direct Codex request body construction", async () => {
 		const model = createCodexTestModel();
 		const context = createCodexTestContext();

@@ -10,6 +10,8 @@ import { isRecord } from "../utils";
 const USAGE_CACHE_PREFIX = "usage_cache:";
 const USAGE_FORCE_REFRESH_CACHE_PREFIX = "force-refresh:";
 const USAGE_REPORT_KEY_PREFIX = "report:";
+const USAGE_THROTTLE_KEY_PREFIX = "usage-throttle:";
+const USAGE_HELD_REFRESH_KEY_PREFIX = "held-refresh:";
 // A user refresh may delete ordinary reports in bulk, but not bypass a provider's minimum TTL.
 const GUARDED_REPORT_KEY_PREFIX = "guarded-report:";
 /** Minimum interval between non-exhausted header snapshots; used by UsageService. */
@@ -291,9 +293,31 @@ export class UsageCache {
 		return root === DEFAULT_CLAUDE_API_BASE_URL ? "default" : root;
 	}
 
+	#endpointKey(request: Pick<UsageRequestDescriptor, "provider" | "baseUrl">): string {
+		return `${this.#usageCacheProviderKey(request.provider)}:${this.#reportBaseUrl(request)}`;
+	}
+
 	/** Endpoint-wide 429 cooldown: the usage endpoint limits per source IP, not per account. */
 	throttleKey(request: Pick<UsageRequestDescriptor, "provider" | "baseUrl">): string {
-		return `usage-throttle:${this.#usageCacheProviderKey(request.provider)}:${this.#reportBaseUrl(request)}`;
+		return `${USAGE_THROTTLE_KEY_PREFIX}${this.#endpointKey(request)}`;
+	}
+
+	/**
+	 * A refresh asked while a 429 held the endpoint is still owed to reports fetched before it.
+	 * Those reports stand in during the hold, not after it.
+	 */
+	heldRefreshAt(request: Pick<UsageRequestDescriptor, "provider" | "baseUrl">): number {
+		return this.get<number>(`${USAGE_HELD_REFRESH_KEY_PREFIX}${this.#endpointKey(request)}`)?.value ?? 0;
+	}
+
+	/** Record a user refresh against `endpoint` when a 429 holds it. */
+	#holdRefresh(endpoint: string, now: number): boolean {
+		if ((this.get<null>(`${USAGE_THROTTLE_KEY_PREFIX}${endpoint}`)?.expiresAt ?? 0) <= now) return false;
+		this.set(`${USAGE_HELD_REFRESH_KEY_PREFIX}${endpoint}`, {
+			value: now,
+			expiresAt: now + USAGE_LAST_GOOD_RETENTION_MS,
+		});
+		return true;
 	}
 
 	#usageCacheProviderKey(provider: Provider): string {
@@ -418,7 +442,7 @@ export class UsageCache {
 			}
 			for (const key of keys) this.set(this.failureKey(key), { value: null, expiresAt: 0 });
 		}
-		if (!this.deletePrefix(`usage-throttle:${this.#usageCacheProviderKey(provider)}:`)) {
+		if (!this.deletePrefix(`${USAGE_THROTTLE_KEY_PREFIX}${this.#usageCacheProviderKey(provider)}:`)) {
 			this.set(this.throttleKey({ provider, baseUrl }), { value: null, expiresAt: 0 });
 		}
 		this.invalidate(provider, baseUrl, spentReset);
@@ -449,9 +473,9 @@ export class UsageCache {
 	}
 
 	/**
-	 * Drop report snapshots for a user-requested refresh so a failed probe
-	 * cannot replay the pre-invalidation last-good value. The persisted marker
-	 * makes the next same-provider refresh serial rather than a cold fan-out.
+	 * Drop reports for a user refresh so a failed probe cannot replay the
+	 * pre-refresh last-good value. Endpoints held by 429 keep their snapshots
+	 * and record the refresh as owed until a post-hold report is fetched.
 	 */
 	async clearReports(
 		provider: string | undefined,
@@ -459,16 +483,26 @@ export class UsageCache {
 	): Promise<void> {
 		this.#manualEpoch += 1;
 		this.#bumpRefreshEpoch(provider);
-		const prefix = provider
-			? `${USAGE_REPORT_KEY_PREFIX}${this.#usageCacheProviderKey(provider)}:`
-			: USAGE_REPORT_KEY_PREFIX;
-		if (!this.deletePrefix(prefix)) {
+		const now = Date.now();
+		if (this.#store.deleteCachePrefix && this.#store.listCacheKeys) {
+			const scope = provider ? `${this.#usageCacheProviderKey(provider)}:` : "";
+			const throttlePrefix = `${USAGE_CACHE_PREFIX}${USAGE_THROTTLE_KEY_PREFIX}${scope}`;
+			const reportPrefix = `${USAGE_CACHE_PREFIX}${USAGE_REPORT_KEY_PREFIX}`;
+			const spared: string[] = [];
+			for (const key of this.#store.listCacheKeys(throttlePrefix)) {
+				const endpoint = key.slice(`${USAGE_CACHE_PREFIX}${USAGE_THROTTLE_KEY_PREFIX}`.length);
+				if (!this.#holdRefresh(endpoint, now)) continue;
+				spared.push(`${reportPrefix}${endpoint}:oauth|`, `${reportPrefix}${endpoint}:api_key|`);
+			}
+			this.#store.deleteCachePrefix(`${reportPrefix}${scope}`, spared);
+		} else {
 			// Third-party stores may not support prefix deletion. Clear every active
 			// request key instead, including API-key and environment credentials.
 			const requests = await collectRequests();
 			for (const request of requests) {
 				if (provider && request.provider !== provider) continue;
 				if (this.#usageProviders(request.provider)?.minRefreshIntervalMs) continue;
+				if (this.#holdRefresh(this.#endpointKey(request), now)) continue;
 				this.set(this.reportKey(request), {
 					value: null,
 					expiresAt: 0,

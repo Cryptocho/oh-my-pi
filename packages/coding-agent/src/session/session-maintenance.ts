@@ -57,14 +57,15 @@ import {
 	readToolSupersedeKey,
 } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
-import type {
-	AssistantMessage,
-	ApiKey,
-	CodexCompactionContext,
-	Context,
-	Message,
-	Model,
-	ProviderSessionState,
+import {
+	resolveCacheAffinitySessionId,
+	type AssistantMessage,
+	type ApiKey,
+	type CodexCompactionContext,
+	type Context,
+	type Message,
+	type Model,
+	type ProviderSessionState,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { antigravityCliReplayedDigests } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
@@ -174,7 +175,7 @@ import {
 	cfgSnapcompactShape,
 } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
-import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity } from "./settings";
+import { cfgProvidersCacheRetention, cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity } from "./settings";
 
 export type CompactionCheckResult = Readonly<{
 	continuationScheduled: boolean;
@@ -625,6 +626,8 @@ export interface SessionMaintenanceHost {
 	obfuscatePreparationForProvider(preparation: CompactionPreparation): CompactionPreparation;
 	/** Gated cache identity: the agent's explicit key, else the Task family key when `model` opts in. */
 	getPromptCacheKeyForModel(model: CatalogPolicyInputs | undefined): string | undefined;
+	/** The inherited fork prompt-cache route for Codex, when this session still uses that key. */
+	forkCacheAffinitySessionId(model: CatalogPolicyInputs): string | undefined;
 	/** Reasoning switches the live turns send on `model`; native compaction re-issues the turn with them. */
 	conversationReasoningPolicy(model: Model): { forceReasoningOff: boolean; omitDemotedReasoning: boolean };
 	closeCodexProviderSessionsForHistoryRewrite(): void;
@@ -4919,6 +4922,16 @@ export class SessionMaintenance {
 		convertToLlm: SummaryOptions["convertToLlm"],
 		telemetry: SummaryOptions["telemetry"],
 	): SummaryOptions {
+		const cacheRetentionSetting = cfgProvidersCacheRetention.get(this.#host.settings);
+		const cacheRetention = cacheRetentionSetting === "auto" ? undefined : cacheRetentionSetting;
+		const cacheAffinitySessionId = resolveCacheAffinitySessionId({
+			cacheAffinitySessionId: this.#host.forkCacheAffinitySessionId(candidate),
+			cacheRetention,
+		});
+		const remoteCacheAffinitySessionId = resolveCacheAffinitySessionId({
+			cacheAffinitySessionId: this.#host.forkCacheAffinitySessionId(remoteCompactionPolicyModel(candidate)),
+			cacheRetention,
+		});
 		return {
 			metadata: this.#host.agent.metadataForProvider(candidate.provider),
 			convertToLlm,
@@ -4942,6 +4955,8 @@ export class SessionMaintenance {
 			// may send a different api/model, so it is gated separately.
 			promptCacheKey: this.#host.getPromptCacheKeyForModel(candidate),
 			remotePromptCacheKey: this.#host.getPromptCacheKeyForModel(remoteCompactionPolicyModel(candidate)),
+			cacheAffinitySessionId,
+			remoteCacheAffinitySessionId,
 			providerSessionState: this.#host.providerSessionState,
 			preferWebsockets: this.#host.preferWebsockets(candidate),
 			textVerbosity: cfgTextVerbosity.get(this.#host.settings),
