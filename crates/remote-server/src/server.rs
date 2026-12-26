@@ -48,8 +48,11 @@ const MAX_LAUNCHERS: usize = MAX_CONNECTIONS;
 const MAX_PENDING_LAUNCHES: usize = 256;
 const MAX_LAUNCH_HISTORY: usize = 2048;
 const MAX_LAUNCH_PROJECTS: usize = 64;
-const MAX_LAUNCH_OPTIONS: usize = 128;
-const MAX_LAUNCH_REGISTRATION_BYTES: usize = 48 * 1024;
+const MAX_LAUNCH_MODELS: usize = 1024;
+const MAX_LAUNCH_EFFORTS: usize = 128;
+// 64 catalogs at this cap leave 256 KiB for launcher metadata in a 4 MiB list
+// frame.
+const MAX_LAUNCH_REGISTRATION_BYTES: usize = 60 * 1024;
 const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(45);
@@ -2713,6 +2716,9 @@ fn handle_launch_register(
 	frame: &Value,
 	id: Option<&Value>,
 ) -> Result<(), (&'static str, &'static str)> {
+	if serde_json::to_vec(frame).is_ok_and(|bytes| bytes.len() > MAX_LAUNCH_REGISTRATION_BYTES) {
+		return Err(("payload_too_large", "Launcher registration exceeds the supported size limit"));
+	}
 	let projects = parse_launch_registration(frame)
 		.ok_or(("invalid_payload", "Launcher options are invalid"))?;
 	let computer_id = relay
@@ -3203,9 +3209,9 @@ fn parse_launch_registration(frame: &Value) -> Option<Vec<LaunchProject>> {
 			}
 			let project_id = project.get("projectId")?.as_str()?;
 			let label = project.get("label")?.as_str()?;
-			let models = launch_option_list(project.get("models")?)?;
+			let models = launch_option_list(project.get("models")?, MAX_LAUNCH_MODELS)?;
 			let efforts_by_model_object = project.get("effortsByModel")?.as_object()?;
-			if efforts_by_model_object.len() > MAX_LAUNCH_OPTIONS {
+			if efforts_by_model_object.len() > models.len() {
 				return None;
 			}
 			let mut efforts_by_model = HashMap::new();
@@ -3213,7 +3219,7 @@ fn parse_launch_registration(frame: &Value) -> Option<Vec<LaunchProject>> {
 				if !models.iter().any(|known| known == model) {
 					return None;
 				}
-				efforts_by_model.insert(model.clone(), launch_option_list(values)?);
+				efforts_by_model.insert(model.clone(), launch_option_list(values, MAX_LAUNCH_EFFORTS)?);
 			}
 			if !valid_project_id(project_id)
 				|| !valid_text(label, 256)
@@ -3233,9 +3239,9 @@ fn parse_launch_registration(frame: &Value) -> Option<Vec<LaunchProject>> {
 	Some(projects)
 }
 
-fn launch_option_list(value: &Value) -> Option<Vec<String>> {
+fn launch_option_list(value: &Value, max_options: usize) -> Option<Vec<String>> {
 	let values = value.as_array()?;
-	if values.len() > MAX_LAUNCH_OPTIONS {
+	if values.len() > max_options {
 		return None;
 	}
 	let mut seen = HashSet::new();
@@ -4904,6 +4910,234 @@ mod tests {
 		assert_eq!(rejected["type"], "error");
 		assert_eq!(rejected["code"], "stale_session");
 
+		server.abort();
+	}
+
+	#[tokio::test]
+	async fn large_launcher_catalog_round_trips_to_mobile_and_routes_launches() {
+		let root = tempfile::tempdir().expect("temporary store");
+		let store = Arc::new(Store::open(&root.path().join("remote.sqlite3")).expect("open store"));
+		let (activation_code, _) = store
+			.issue_activation_code(1, 60_000)
+			.expect("issue activation code");
+		let (desktop_credential, desktop) = store
+			.activate(&activation_code, "Alice", DeviceKind::Desktop, "Workstation")
+			.expect("activate computer");
+		let (phone_credential, phone) = store
+			.activate(&activation_code, "Alice", DeviceKind::Phone, "Phone")
+			.expect("activate phone");
+		let (pairing_code, ..) = store
+			.begin_pairing(&desktop, "Workstation")
+			.expect("begin pairing");
+		store
+			.confirm_pairing(&phone, &pairing_code)
+			.expect("pair phone");
+
+		let mut models = (0..516)
+			.map(|index| {
+				let mut model = format!("provider/model-{index:03}");
+				model.push_str(&"x".repeat(32 - model.len()));
+				model
+			})
+			.collect::<Vec<_>>();
+		let longest_model = format!("provider/{}", "x".repeat(503));
+		assert_eq!(longest_model.len(), 512);
+		models.push(longest_model.clone());
+		let efforts_by_model = models
+			.iter()
+			.map(|model| (model.clone(), json!(["off", "auto", "low", "medium", "high", "xhigh"])))
+			.collect::<serde_json::Map<_, _>>();
+		let other_models = (600..604)
+			.map(|index| {
+				let mut model = format!("provider/model-{index:03}");
+				model.push_str(&"x".repeat(32 - model.len()));
+				model
+			})
+			.collect::<Vec<_>>();
+		let other_model = other_models[0].clone();
+		let registration = json!({
+			"v":1,
+			"type":"launch_register",
+			"id":"large-register",
+			"projects":[
+				{
+					"projectId":"trusted-home",
+					"label":"Home",
+					"models":models,
+					"effortsByModel":efforts_by_model
+				},
+				{
+					"projectId":"trusted-work",
+					"label":"Work",
+					"models":other_models,
+					"effortsByModel":{}
+				}
+			]
+		});
+		let wire_bytes = serde_json::to_vec(&registration)
+			.expect("serialize registration")
+			.len();
+		assert_eq!(wire_bytes, 60_771);
+		assert!(wire_bytes > 48 * 1024);
+		assert!(wire_bytes <= MAX_LAUNCH_REGISTRATION_BYTES);
+		let computer_id = store
+			.authenticate(&desktop_credential)
+			.expect("authenticate paired computer")
+			.computer
+			.expect("paired computer")
+			.computer_id;
+
+		let relay = Relay::new(store, None).expect("create relay");
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+			.await
+			.expect("bind local relay");
+		let address = listener.local_addr().expect("local relay address");
+		let app = Router::new()
+			.route("/v1", get(websocket))
+			.with_state(WsState {
+				relay,
+				heartbeat_interval: Duration::from_secs(60),
+				heartbeat_timeout: Duration::from_secs(120),
+			});
+		let server = tokio::spawn(async move {
+			axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+				.await
+				.expect("serve local relay");
+		});
+		let url = format!("ws://{address}/v1");
+		let mut desktop_socket = test_connect(&url, &desktop_credential).await;
+		let mut phone_socket = test_connect(&url, &phone_credential).await;
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({"v":1,"type":"launchers_get","id":"launchers-before"})
+					.to_string()
+					.into(),
+			))
+			.await
+			.expect("watch launchers before registration");
+		let before_registration = test_receive_json(&mut phone_socket).await;
+		assert_eq!(before_registration["type"], "launchers");
+		assert_eq!(before_registration["launchers"], json!([]));
+
+		desktop_socket
+			.send(ClientMessage::Text(registration.to_string().into()))
+			.await
+			.expect("send launcher registration");
+		let registered = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(registered["type"], "ok");
+		assert_eq!(registered["id"], "large-register");
+		let presence = test_receive_json(&mut phone_socket).await;
+		assert_eq!(presence["type"], "launcher_presence");
+		assert_eq!(presence["state"], "online");
+		assert_eq!(presence["launcher"]["projects"].as_array().map(Vec::len), Some(2));
+		assert_eq!(
+			presence["launcher"]["projects"][0]["models"]
+				.as_array()
+				.map(Vec::len),
+			Some(517)
+		);
+		assert_eq!(
+			presence["launcher"]["projects"][0]["models"][516]
+				.as_str()
+				.map(str::len),
+			Some(512)
+		);
+		assert_eq!(
+			presence["launcher"]["projects"][0]["effortsByModel"][&longest_model],
+			json!(["off", "auto", "low", "medium", "high", "xhigh"])
+		);
+		assert_eq!(presence["launcher"]["projects"][1]["projectId"], "trusted-work");
+		assert_eq!(
+			presence["launcher"]["projects"][1]["models"]
+				.as_array()
+				.map(Vec::len),
+			Some(4)
+		);
+
+		let oversized_efforts = (0..MAX_LAUNCH_EFFORTS)
+			.map(|index| format!("{index:03}{}", "x".repeat(509)))
+			.collect::<Vec<_>>();
+		let mut over_budget = registration.clone();
+		over_budget["id"] = json!("over-budget-register");
+		over_budget["projects"][0]["effortsByModel"][&longest_model] = json!(oversized_efforts);
+		let over_budget_bytes = serde_json::to_vec(&over_budget)
+			.expect("serialize over-budget registration")
+			.len();
+		assert!(over_budget_bytes > MAX_LAUNCH_REGISTRATION_BYTES);
+		assert!(over_budget_bytes < MAX_FRAME_BYTES);
+		desktop_socket
+			.send(ClientMessage::Text(over_budget.to_string().into()))
+			.await
+			.expect("send over-budget registration");
+		let rejected = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(rejected["type"], "error");
+		assert_eq!(rejected["id"], "over-budget-register");
+		assert_eq!(rejected["code"], "payload_too_large");
+
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({"v":1,"type":"launchers_get","id":"launchers-after"})
+					.to_string()
+					.into(),
+			))
+			.await
+			.expect("list registered launchers");
+		let launcher_list = test_receive_json(&mut phone_socket).await;
+		assert_eq!(launcher_list["type"], "launchers");
+		assert_eq!(launcher_list["id"], "launchers-after");
+		assert_eq!(launcher_list["launchers"].as_array().map(Vec::len), Some(1));
+		assert_eq!(
+			launcher_list["launchers"][0]["projects"][0]["models"]
+				.as_array()
+				.map(Vec::len),
+			Some(517)
+		);
+
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"launch_request",
+					"id":"long-model-launch",
+					"computerId":computer_id,
+					"projectId":"trusted-home",
+					"model":longest_model,
+					"effort":"xhigh"
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("request launch with 512-byte model selector");
+		let forwarded = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(forwarded["type"], "launch_request");
+		assert_eq!(forwarded["payload"]["projectId"], "trusted-home");
+		assert_eq!(forwarded["payload"]["model"].as_str().map(str::len), Some(512));
+		assert_eq!(forwarded["payload"]["effort"], "xhigh");
+		let pending = test_receive_json(&mut phone_socket).await;
+		assert_eq!(pending["type"], "launch_pending");
+		assert_eq!(pending["requestId"], "long-model-launch");
+
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"launch_request",
+					"id":"second-project-launch",
+					"computerId":computer_id,
+					"projectId":"trusted-work",
+					"model":other_model
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("request launch from second trusted project");
+		let second_project = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(second_project["type"], "launch_request");
+		assert_eq!(second_project["payload"]["projectId"], "trusted-work");
+		assert_eq!(second_project["payload"]["model"].as_str().map(str::len), Some(32));
+		assert_eq!(test_receive_json(&mut phone_socket).await["requestId"], "second-project-launch");
 		server.abort();
 	}
 
@@ -6989,9 +7223,64 @@ setTimeout(() => fail(6), 5000);
 		let mut unknown = valid.clone();
 		unknown["projects"][0]["path"] = Value::String("/home/user/project".to_owned());
 		assert!(parse_launch_registration(&unknown).is_none());
-		let mut invalid_efforts = valid;
+		let mut invalid_efforts = valid.clone();
 		invalid_efforts["projects"][0]["effortsByModel"]["provider/model"] = json!(["low", "low"]);
 		assert!(parse_launch_registration(&invalid_efforts).is_none());
+
+		let mut too_many_models = valid.clone();
+		too_many_models["projects"][0]["models"] = json!(
+			(0..=MAX_LAUNCH_MODELS)
+				.map(|index| format!("provider/model-{index}"))
+				.collect::<Vec<_>>()
+		);
+		too_many_models["projects"][0]["effortsByModel"] = json!({});
+		assert!(
+			serde_json::to_vec(&too_many_models)
+				.expect("serialize model-limit registration")
+				.len()
+				< MAX_LAUNCH_REGISTRATION_BYTES
+		);
+		assert!(parse_launch_registration(&too_many_models).is_none());
+
+		let mut too_many_efforts = valid.clone();
+		too_many_efforts["projects"][0]["effortsByModel"]["provider/model"] = json!(
+			(0..=MAX_LAUNCH_EFFORTS)
+				.map(|index| format!("effort-{index}"))
+				.collect::<Vec<_>>()
+		);
+		assert!(
+			serde_json::to_vec(&too_many_efforts)
+				.expect("serialize effort-limit registration")
+				.len()
+				< MAX_LAUNCH_REGISTRATION_BYTES
+		);
+		assert!(parse_launch_registration(&too_many_efforts).is_none());
+
+		let mut too_long_model = valid.clone();
+		too_long_model["projects"][0]["models"] = json!(["x".repeat(513)]);
+		too_long_model["projects"][0]["effortsByModel"] = json!({});
+		assert!(parse_launch_registration(&too_long_model).is_none());
+
+		let huge_efforts = (0..MAX_LAUNCH_EFFORTS)
+			.map(|index| format!("{index:03}{}", "x".repeat(509)))
+			.collect::<Vec<_>>();
+		let oversized = json!({
+			"v":1,
+			"type":"launch_register",
+			"id":"oversized",
+			"projects":[{
+				"projectId":"opaque-id",
+				"label":"Project",
+				"models":["provider/model"],
+				"effortsByModel":{"provider/model":huge_efforts}
+			}]
+		});
+		let oversized_bytes = serde_json::to_vec(&oversized)
+			.expect("serialize aggregate-limit registration")
+			.len();
+		assert!(oversized_bytes > MAX_LAUNCH_REGISTRATION_BYTES);
+		assert!(oversized_bytes < MAX_FRAME_BYTES);
+		assert!(parse_launch_registration(&oversized).is_none());
 	}
 
 	fn register_test_connection(
