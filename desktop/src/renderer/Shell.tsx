@@ -12,7 +12,9 @@ import {
 } from "react";
 import "./base.css";
 import { Access, Dialog, Requests } from "./Access";
-import { Activity, ActivitySummary, activityFor } from "./Activity";
+import { Activity, activityFor } from "./Activity";
+import { isLive, workLabels, workPhase } from "./work-state";
+import { revealInsertion, useIndicator, useMotionEnvironment, useReveal, useSidebarMotion } from "./motion";
 import { Brand } from "./Brand";
 import { Composer } from "./Composer";
 import { Icon, type IconName } from "./Icon";
@@ -27,11 +29,7 @@ import {
 } from "./panels/FilePreview";
 import { ProjectFiles } from "./panels/FilesPanel";
 import { FileGlyph } from "./panels/FileGlyph";
-import {
-	insertFileReferenceAt,
-	PROJECT_FILE_REFERENCE_MIME,
-	readDraggedFileReference,
-} from "./panels/file-reference";
+import { insertFileReferenceAt, PROJECT_FILE_REFERENCE_MIME, readDraggedFileReference } from "./panels/file-reference";
 import { Questions } from "./Questions";
 import { CommandPalette } from "./commands/CommandPalette";
 import { CommandResult } from "./commands/CommandResult";
@@ -161,27 +159,28 @@ function SessionRow({
 	select: () => void;
 	close?: () => void;
 }) {
-	const state = useSession(connection, snapshot =>
-		(snapshot?.asks.length ?? connection?.getPendingAsks?.().length)
-			? "等待回答"
-			: snapshot?.controlRequests?.length
-				? "待审批"
-				: running(snapshot)
-					? "工作中"
-					: "",
+	const phase = useSession(connection, snapshot =>
+		!connection
+			? "idle"
+			: !snapshot && connection.getPendingAsks?.().length
+				? "waiting"
+				: workPhase(snapshot, descriptor.connected),
 	);
+	const state = phase === "idle" ? "" : workLabels[phase];
 	const icon = !connection ? "history" : descriptor.kind === "remote" ? "remote" : "chat";
 	const title = descriptor.title.trim() || "新会话";
 	const caption = [
 		descriptor.project?.label === title || (currentProjectId && descriptor.projectId === currentProjectId)
 			? undefined
 			: descriptor.project?.label,
-		!descriptor.connected && connection && state !== "等待回答" ? "未连接" : state,
+		state,
+		descriptor.connected && connection?.getSnapshot()?.controlRequests?.length ? "控制申请待审批" : undefined,
 	]
 		.filter(Boolean)
 		.join(" · ");
 	return (
-		<div className={`desk-session${active ? " is-active" : ""}`}>
+		<div className={`desk-session${active ? " is-active" : ""}`} data-phase={phase}>
+			{active && <i className="desk-session-mark" aria-hidden="true" />}
 			<button
 				className="desk-session-main"
 				type="button"
@@ -189,11 +188,11 @@ function SessionRow({
 				onClick={select}
 				title={title}
 			>
-				<Icon
-					name={state === "工作中" ? "loader" : state ? "question" : icon}
-					className={state ? "is-live" : ""}
-					size={15}
-				/>
+				{isLive(phase) ? (
+					<i className="work-beacon" data-live="true" />
+				) : (
+					<Icon name={phase === "offline" ? "alert" : state ? "question" : icon} size={15} />
+				)}
 				<span>
 					<span>{title}</span>
 					{caption && <small>{caption}</small>}
@@ -240,6 +239,9 @@ function Sidebar({
 	const live = api.sessions.list().filter(filter);
 	const recent = api.sessions.recent().filter(filter);
 	const currentProjectId = activeSessionId ? api.sessions.get(activeSessionId)?.descriptor.projectId : undefined;
+	const modeInk = useIndicator<HTMLDivElement>(mode, ".desk-mode-ink");
+	const sessionInk = useIndicator<HTMLDivElement>(activeSessionId, ".desk-session-mark", true);
+	const body = useReveal<HTMLDivElement>(mode, mode === "project" ? "8px 0" : "-8px 0");
 	const treeProjectId = project?.id;
 	const openProjectFile = useCallback(
 		(target: ThreadFileTarget) => {
@@ -264,7 +266,7 @@ function Sidebar({
 					</button>
 				)}
 			</header>
-			<div className="desk-sidebar-switch" role="tablist" aria-label="侧栏内容">
+			<div ref={modeInk} className="desk-sidebar-switch" role="tablist" aria-label="侧栏内容">
 				<button
 					type="button"
 					role="tab"
@@ -272,6 +274,7 @@ function Sidebar({
 					onClick={() => onModeChange("sessions")}
 					title="会话"
 				>
+					{mode === "sessions" && <i aria-hidden="true" className="desk-mode-ink" />}
 					<Icon name="chat" size={15} />
 					会话
 				</button>
@@ -282,22 +285,28 @@ function Sidebar({
 					onClick={() => onModeChange("project")}
 					title="项目文件"
 				>
+					{mode === "project" && <i aria-hidden="true" className="desk-mode-ink" />}
 					<Icon name="files" size={15} />
 					项目
 				</button>
 			</div>
-			<div className="desk-sidebar-body">
+			<div ref={body} className="desk-sidebar-body">
 				<div className="desk-sidebar-pane" hidden={mode !== "sessions"}>
 					<div className="desk-create">
 						<button type="button" onClick={() => onNewSession()}>
 							<Icon name="plus" />
 							新建会话<kbd>Ctrl+N</kbd>
 						</button>
-						<button type="button" aria-label="打开项目目录" title="打开或切换项目 · Ctrl+O" onClick={onOpenDirectory}>
+						<button
+							type="button"
+							aria-label="打开项目目录"
+							title="打开或切换项目 · Ctrl+O"
+							onClick={onOpenDirectory}
+						>
 							<Icon name="folder-open" size={17} />
 						</button>
 					</div>
-					<div className="desk-sessions">
+					<div ref={sessionInk} className="desk-sessions">
 						<div className="desk-list-head">
 							{search === undefined ? (
 								<>
@@ -480,6 +489,7 @@ export function Shell(props: ShellProps) {
 	const projectId = descriptor?.kind === "local" ? descriptor.projectId : undefined;
 	const browseProject = descriptor?.kind === "local" ? descriptor.project : undefined;
 	const snapshot = useSession(connection, value => value);
+	const phase = workPhase(snapshot, !!descriptor?.connected);
 	const noMessages = useSyncExternalStore(
 		useCallback(
 			(notify: () => void) =>
@@ -492,18 +502,26 @@ export function Shell(props: ShellProps) {
 			!api.transcript.hasOlder(activeSessionId),
 	);
 	const pendingAskCount = snapshot?.asks.length ?? connection?.getPendingAsks?.().length ?? 0;
-	const hasPendingDecision = pendingAskCount > 0 || !!snapshot?.controlRequests?.length;
-	const view = useMemo(() => (snapshot ? activityFor(snapshot) : null), [snapshot]);
+	// A control request is a separate, non-blocking banner. Only a real question replaces the editor.
+	const hasPendingDecision = pendingAskCount > 0 && phase !== "offline";
+	const connected = !!descriptor?.connected;
+	const view = useMemo(() => (snapshot ? activityFor(snapshot, connected) : null), [snapshot, connected]);
 	const hasActivity = chat && !!view && !!(view.total || view.agents.length);
 	const sourceKey = activeSessionId ?? "workspace";
 	const currentTabs = sourceTabs[sourceKey] ?? EMPTY_SOURCE_TABS;
 	const effectiveTabId = previousSessionId.current === activeSessionId ? currentTabs.activeId : null;
-	const activeFile = chat
-		? currentTabs.items.find(item => item.target.openId === effectiveTabId)
-		: undefined;
+	const activeFile = chat ? currentTabs.items.find(item => item.target.openId === effectiveTabId) : undefined;
+	useMotionEnvironment();
+	const workbench = useSidebarMotion(sidebarCollapsed);
+	const page = useReveal<HTMLDivElement>(
+		chat ? `${sourceKey}:${effectiveTabId ?? "chat"}` : route.kind,
+		activeFile ? "7px 0" : "-5px 0",
+	);
+	const dropHint = useReveal<HTMLElement>(draggingReferenceOverTab || null, "-5px 0");
 	useLayoutEffect(() => {
 		if (effectiveTabId) activeSourceTabRef.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
 	}, [effectiveTabId, sourceKey]);
+	const tabInk = useIndicator<HTMLElement>(effectiveTabId, ".desk-tab-ink");
 	const fresh =
 		chat &&
 		snapshot?.kind === "local" &&
@@ -511,7 +529,6 @@ export function Shell(props: ShellProps) {
 		noMessages &&
 		!snapshot.state.messageCount &&
 		!pendingAskCount &&
-		!snapshot.controlRequests?.length &&
 		!running(snapshot) &&
 		!hasActivity &&
 		!activeFile;
@@ -754,17 +771,10 @@ export function Shell(props: ShellProps) {
 
 	useEffect(() => api.sessions.subscribe(() => refresh(value => value + 1)), [api]);
 	useEffect(() => {
-		const sync = () => document.documentElement.classList.toggle("desk-hidden", document.hidden);
-		sync();
-		document.addEventListener("visibilitychange", sync);
-		return () => document.removeEventListener("visibilitychange", sync);
-	}, []);
-	useEffect(() => {
 		if (route.kind === "files") {
 			setSidebarMode("project");
 			setSidebarCollapsed(false);
-			if (activeSessionId)
-				updateSourceTabs(activeSessionId, current => selectSourceTabState(current, null));
+			if (activeSessionId) updateSourceTabs(activeSessionId, current => selectSourceTabState(current, null));
 			onRouteChange({ kind: "chat" });
 		}
 	}, [activeSessionId, onRouteChange, route.kind, updateSourceTabs]);
@@ -845,12 +855,7 @@ export function Shell(props: ShellProps) {
 				else if (activeFile) selectSourceTab(null);
 				return;
 			}
-			if (
-				key === "k" &&
-				(event.ctrlKey || event.metaKey) &&
-				!event.altKey &&
-				!event.shiftKey
-			) {
+			if (key === "k" && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
 				event.preventDefault();
 				openCommands();
 				return;
@@ -905,7 +910,8 @@ export function Shell(props: ShellProps) {
 	const finishSidebarResize = (event: PointerEvent<HTMLDivElement>) => {
 		if (resizing.current) setSidebarWidth(resizingWidth.current);
 		resizing.current = false;
-		if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+		if (event.currentTarget.hasPointerCapture(event.pointerId))
+			event.currentTarget.releasePointerCapture(event.pointerId);
 	};
 
 	const activeSourcePath =
@@ -943,21 +949,9 @@ export function Shell(props: ShellProps) {
 			api.drafts.setText(activeSessionId, inserted.text);
 			setActivityOpen(false);
 			selectSourceTab(null);
-			requestAnimationFrame(() => {
-				input?.focus();
-				input?.setSelectionRange(inserted.caret, inserted.caret);
-			});
+			revealInsertion(input, inserted.text, inserted.caret, location);
 		},
-		[
-			activeSessionId,
-			api.drafts,
-			api.sessions,
-			descriptor,
-			hasPendingDecision,
-			projectId,
-			selectSourceTab,
-			snapshot,
-		],
+		[activeSessionId, api.drafts, api.sessions, descriptor, hasPendingDecision, projectId, selectSourceTab, snapshot],
 	);
 
 	function panel() {
@@ -975,6 +969,7 @@ export function Shell(props: ShellProps) {
 
 	return (
 		<div
+			ref={workbench}
 			className="desk"
 			data-sidebar-collapsed={sidebarCollapsed}
 			data-titlebar-overlay={/\bLinux\b/.test(navigator.userAgent)}
@@ -1134,11 +1129,12 @@ export function Shell(props: ShellProps) {
 				)}
 				{chat ? (
 					<>
-						<nav className="desk-tabs" role="tablist" aria-label="会话与文件">
+						<nav ref={tabInk} className="desk-tabs" role="tablist" aria-label="会话与文件">
 							<button
 								type="button"
 								role="tab"
 								className={`desk-tab desk-conversation-tab${draggingReferenceOverTab ? " is-drop-target" : ""}`}
+								data-phase={phase}
 								aria-selected={!effectiveTabId}
 								onClick={() => selectSourceTab(null)}
 								title={descriptor?.title ? `对话 · ${descriptor.title}` : "对话"}
@@ -1163,9 +1159,25 @@ export function Shell(props: ShellProps) {
 								}}
 								onDrop={dropFileReference}
 							>
-								<Icon name={descriptor?.kind === "remote" ? "remote" : "chat"} size={15} />
+								{!effectiveTabId && <i className="desk-tab-ink" aria-hidden="true" />}
+								{isLive(phase) ? (
+									<i className="work-beacon" data-live="true" title={workLabels[phase]} />
+								) : (
+									<Icon
+										name={
+											phase === "waiting" ? "question" : descriptor?.kind === "remote" ? "remote" : "chat"
+										}
+										size={15}
+									/>
+								)}
 								<span>对话</span>
-								{draggingReferenceOverTab && <small>插入文件位置</small>}
+								{activeFile && !!view?.running.length && !draggingReferenceOverTab && (
+									<span className="desk-tab-workers" title={`${view.running.length} 个子 Agent 运行中`}>
+										<Icon name="agents" size={14} />
+										{view.running.length}
+									</span>
+								)}
+								{draggingReferenceOverTab && <small ref={dropHint}>插入文件位置</small>}
 							</button>
 							{currentTabs.items.map(item => {
 								const path = item.relativePath ?? item.target.path;
@@ -1185,6 +1197,7 @@ export function Shell(props: ShellProps) {
 											title={path}
 											onClick={() => selectSourceTab(item.target.openId)}
 										>
+											{selected && <i className="desk-tab-ink" aria-hidden="true" />}
 											<FileGlyph path={path} />
 											<span>{name}</span>
 										</button>
@@ -1204,7 +1217,7 @@ export function Shell(props: ShellProps) {
 								);
 							})}
 						</nav>
-						<div className="desk-page">
+						<div className="desk-page" ref={page}>
 							<div className="desk-chat-view" hidden={!!activeFile}>
 								{connection && connection.descriptor.kind === "local" && !snapshot ? (
 									<StartingSession key={activeSessionId} connection={connection} />
@@ -1270,6 +1283,7 @@ export function Shell(props: ShellProps) {
 								<div className="desk-source-activity">
 									<Activity
 										key={activeSessionId}
+										phase={phase}
 										view={view}
 										onToggle={() => setActivityOpen(false)}
 									/>
@@ -1278,7 +1292,9 @@ export function Shell(props: ShellProps) {
 						</div>
 					</>
 				) : (
-					<div className="desk-page">{panel()}</div>
+					<div className="desk-page" ref={page}>
+						{panel()}
+					</div>
 				)}
 				{chat && connection && snapshot && (
 					<div className="desk-composer-slot" hidden={!!activeFile}>
@@ -1287,8 +1303,12 @@ export function Shell(props: ShellProps) {
 							connection={connection}
 							snapshot={snapshot}
 							start={!!fresh}
-							resume={previous ? { title: previous.title, open: () => props.onOpenSession(previous) } : undefined}
-							running={running(snapshot)}
+							phase={phase}
+							hasMessages={!noMessages}
+							resume={
+								previous ? { title: previous.title, open: () => props.onOpenSession(previous) } : undefined
+							}
+							running={connected && running(snapshot)}
 							drafts={api.drafts}
 							projects={api.projects}
 							editorRef={editor}
@@ -1303,22 +1323,9 @@ export function Shell(props: ShellProps) {
 								setPickerRequest(current => (current?.sessionId === activeSessionId ? undefined : current))
 							}
 							activity={
-								hasActivity && view ? (
-									<>
-										<ActivitySummary
-											view={view}
-											open={activityOpen}
-											onToggle={() => setActivityOpen(value => !value)}
-										/>
-										{activityOpen && (
-											<Activity
-												key={activeSessionId}
-												view={view}
-												onToggle={() => setActivityOpen(false)}
-											/>
-										)}
-									</>
-								) : null
+								hasActivity && view
+									? { view, open: activityOpen, onToggle: () => setActivityOpen(value => !value) }
+									: undefined
 							}
 						/>
 					</div>

@@ -70,6 +70,8 @@
 }
 
 .desk-sidebar-switch button {
+	position: relative;
+	isolation: isolate;
 	display: flex;
 	align-items: center;
 	justify-content: center;
@@ -90,9 +92,17 @@
 }
 
 .desk-sidebar-switch button[aria-selected="true"] {
-	border-color: #46506b;
-	background: #292e42;
 	color: var(--text);
+}
+
+.desk-mode-ink {
+	position: absolute;
+	z-index: -1;
+	inset: -1px;
+	border-radius: inherit;
+	border: 1px solid #46506b;
+	background: #292e42;
+	pointer-events: none;
 }
 
 .desk-sidebar-body {
@@ -236,6 +246,7 @@
 	min-height: 36px;
 	margin: 2px 0;
 	border-radius: 7px;
+	transition: background-color 120ms ease;
 }
 
 .desk-session:hover,
@@ -249,7 +260,7 @@
 	color: var(--text);
 }
 
-.desk-session.is-active::before {
+.desk-session-mark {
 	position: absolute;
 	left: 0;
 	top: 7px;
@@ -257,7 +268,7 @@
 	width: 2px;
 	border-radius: 2px;
 	background: var(--accent);
-	content: "";
+	pointer-events: none;
 }
 
 .desk-session-main {
@@ -284,8 +295,9 @@
 	color: var(--accent);
 }
 
-.desk-session .desk-session-main > .ui-icon.is-live {
-	color: var(--green);
+.desk-session[data-phase="waiting"] .desk-session-main > .ui-icon,
+.desk-conversation-tab[data-phase="waiting"] > .ui-icon {
+	color: var(--yellow);
 }
 
 .desk-session-main > span:last-child {
@@ -507,7 +519,17 @@
 .desk-tab-wrap.is-active {
 	background: var(--bg);
 	color: var(--text);
-	box-shadow: inset 0 1px var(--accent);
+}
+
+.desk-tab-ink {
+	position: absolute;
+	inset: 0 0 auto;
+	z-index: 1;
+	height: 2px;
+	border-radius: 2px;
+	background: var(--accent);
+	transform-origin: left;
+	pointer-events: none;
 }
 
 .desk-tab {
@@ -567,6 +589,17 @@
 .desk-conversation-tab {
 	flex: 0 0 auto;
 	max-width: min(260px, 28vw);
+}
+
+.desk-conversation-tab[aria-selected="true"] { background: var(--bg); }
+
+.desk-tab-workers {
+	display: flex;
+	align-items: center;
+	gap: 3px;
+	min-width: 32px;
+	font-variant-numeric: tabular-nums;
+	color: var(--accent);
 }
 
 .desk-conversation-tab.is-drop-target {

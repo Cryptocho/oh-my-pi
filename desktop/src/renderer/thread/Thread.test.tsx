@@ -4,6 +4,51 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { TranscriptMessage } from "../session";
 import { TranscriptStore } from "../session";
 import { Thread } from "./Thread";
+import { taskReceipt } from "./task-receipt";
+
+describe("structured task delivery", () => {
+	const output =
+		"独立复核结果 [源码](src/引用.ts:12)\n\n```xml\n<output>嵌套文字</output>\n```\n" + "保留长行正文".repeat(700);
+	const raw = `<system-notice>\nBackground job Reader has completed.\n<task-result id="Reader" agent="task" status="completed" duration="4.2s">\n<output>\n${output}\n</output>\n</task-result>\n\nReader is now idle — message it via agent://Reader\n</system-notice>`;
+	const job = { jobId: "Reader-2", agentId: "Reader", status: "completed", type: "task", durationMs: 4200 };
+	const message = {
+		role: "custom" as const,
+		customType: "async-result",
+		content: raw,
+		display: true,
+		details: { jobs: [job] },
+		timestamp: 1,
+	};
+	const entry: TranscriptMessage = { source: "local", id: "result", status: "complete", message };
+
+	it("keeps the complete Markdown payload and puts internal protocol text in raw details", () => {
+		expect(taskReceipt(entry, raw)?.output).toBe(output);
+		const transcript = new TranscriptStore();
+		transcript.replace("task", [entry]);
+		const html = renderToStaticMarkup(createElement(Thread, { sessionId: "task", transcript }));
+		expect(html).toContain("thread-task-receipt");
+		expect(html).toContain("4.2 秒");
+		expect(html).toContain("已完成");
+		expect(html).toContain("<details><summary>原始回传</summary>");
+		expect(html.split("<details>")[0]).not.toContain("is now idle");
+		expect(html).toContain("is now idle");
+	});
+
+	it("never interprets quoted user or tool text, a mismatched id, or a mixed delivery as one agent's answer", () => {
+		expect(taskReceipt({ ...entry, message: { role: "user", content: raw, timestamp: 1 } }, raw)).toBeUndefined();
+		expect(taskReceipt({ ...entry, message: { ...message, customType: "other" } }, raw)).toBeUndefined();
+		expect(taskReceipt(entry, raw.replace('id=\"Reader\"', 'id=\"Other\"'))?.output).toBeUndefined();
+		expect(
+			taskReceipt({ ...entry, message: { ...message, details: { jobs: [job, { ...job, type: "bash" }] } } }, raw),
+		).toBeUndefined();
+		const batch = taskReceipt(
+			{ ...entry, message: { ...message, details: { jobs: [job, { ...job, jobId: "Tester" }] } } },
+			raw,
+		);
+		expect(batch?.jobs).toHaveLength(2);
+		expect(batch?.output).toBeUndefined();
+	});
+});
 
 describe("remote image-only timeline entries", () => {
 	it("keeps an empty assistant projection with an image attachment mounted", () => {

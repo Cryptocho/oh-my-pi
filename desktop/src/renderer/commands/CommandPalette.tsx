@@ -1,5 +1,6 @@
 import { type KeyboardEvent, useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "../Icon";
+import { useReveal } from "../motion";
 import { commandBlockReason, type CommandDeckProps, type DesktopCommand } from "./catalog";
 import { CommandHint, CommandList, useCommandList } from "./CommandList";
 import {
@@ -19,7 +20,6 @@ interface CommandPaletteProps extends CommandDeckProps {
 }
 
 export function CommandPalette({ commands, onRun, onClose, initial, running = false }: CommandPaletteProps) {
-	const dialog = useRef<HTMLDialogElement>(null);
 	const editor = useRef<HTMLTextAreaElement>(null);
 	const composing = useRef(false);
 	const [query, setQuery] = useState("");
@@ -59,6 +59,8 @@ export function CommandPalette({ commands, onRun, onClose, initial, running = fa
 		input.setSelectionRange(input.value.length, input.value.length);
 		return () => element.close();
 	}, []);
+	// Keep the native focus trap synchronous; animate only after showModal().
+	const dialog = useReveal<HTMLDialogElement>(true, "0 -10px");
 
 	function back() {
 		if (busy) return;

@@ -7,8 +7,7 @@
 .context-button,
 .meter-details strong,
 .meter-details dt,
-.quota-title,
-.composer-work {
+.quota-title {
 	display: flex;
 	align-items: center;
 	gap: 7px;
@@ -190,11 +189,3 @@
 	font: 500 18px var(--mono);
 	margin-left: auto;
 }
-.composer-work {
-	flex: none;
-	padding-bottom: 6px;
-	color: var(--green);
-	font-size: 13px;
-	animation: desk-reveal 190ms ease-out;
-}
-.composer-work.is-settled { color: var(--dim); }

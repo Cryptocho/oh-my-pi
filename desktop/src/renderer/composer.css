@@ -81,7 +81,7 @@
 	height: 60px;
 }
 
-[data-start="true"] .composer-input {
+[data-start="true"] :is(.composer-input, .composer-insert-mark) {
 	min-height: 75px;
 	padding: 14px 16px 8px;
 	font-size: 17px;
@@ -333,7 +333,8 @@
 	border-color: #776245;
 }
 
-.composer-input {
+.composer-input,
+.composer-insert-mark {
 	display: block;
 	width: 100%;
 	field-sizing: content;
@@ -346,6 +347,23 @@
 	font-size: 16px;
 	line-height: 1.5;
 	caret-color: var(--accent);
+}
+
+.composer-insert-mark {
+	position: absolute;
+	overflow: hidden;
+	white-space: pre-wrap;
+	overflow-wrap: break-word;
+	pointer-events: none;
+	user-select: none;
+	color: transparent;
+}
+
+.composer-insert-mark mark {
+	color: transparent;
+	border-radius: 3px;
+	background: #8bd5ca38;
+	box-shadow: inset 0 -2px #8bd5caa1;
 }
 
 .composer-queue {

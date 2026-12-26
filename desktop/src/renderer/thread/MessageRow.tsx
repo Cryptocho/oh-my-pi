@@ -4,6 +4,8 @@ import type { ImageContent, ToolCall } from "@oh-my-pi/pi-ai";
 import type { RemoteBlock } from "../../../../packages/coding-agent/src/remote/protocol";
 import type { SessionConnection, ToolActivity, TranscriptMessage, TranscriptStore } from "../session";
 import { Icon } from "../Icon";
+import { formatDuration } from "../panels/format";
+import { taskReceipt } from "./task-receipt";
 import { MarkdownBody, type MarkdownBodyHandle } from "./MarkdownBody";
 import { ImagePreview } from "./ImagePreview";
 import {
@@ -206,7 +208,12 @@ function toolFilePath(args: unknown): string | undefined {
 function imageParts(entry: TranscriptMessage): ImageContent[] {
 	if (entry.source !== "local") return [];
 	const message = entry.message as AgentMessage;
-	if (message.role !== "user" && message.role !== "assistant") return [];
+	if (
+		message.role !== "user" &&
+		message.role !== "assistant" &&
+		!(message.role === "custom" && message.customType === "async-result")
+	)
+		return [];
 	if (typeof message.content === "string") return [];
 	return message.content.filter(
 		(block): block is ImageContent =>
@@ -1022,6 +1029,7 @@ function MessageCard({
 	const userText = role === "user" ? visibleText(entry) : "";
 	const userPreview = role === "user" ? prepareUserMessagePreview(userText) : undefined;
 	const systemText = role === "system" ? visibleText(entry) : "";
+	const receipt = role === "system" ? taskReceipt(entry, systemText) : undefined;
 	const localMessage = entry.source === "local" ? (entry.message as AgentMessage) : undefined;
 	const errorText =
 		localMessage?.role === "assistant" && localMessage.stopReason === "error" ? localMessage.errorMessage : undefined;
@@ -1124,7 +1132,39 @@ function MessageCard({
 						</div>
 					)}
 				</div>
-			) : role === "tool" ? null : (
+			) : role === "tool" ? null : receipt ? (
+				<section className="thread-task-receipt" aria-label="子 Agent 回传">
+					{receipt.jobs.map(job => (
+						<header key={job.jobId}>
+							<Icon name="agents" size={15} />
+							<strong>{job.agentId || job.jobId}</strong>
+							<span data-status={job.status}>
+								{job.status === "completed"
+									? "已完成"
+									: job.status === "failed"
+										? "失败"
+										: job.status === "cancelled"
+											? "已取消"
+											: "已回传"}
+							</span>
+							{job.durationMs != null && <small>{formatDuration(job.durationMs)}</small>}
+						</header>
+					))}
+					{receipt.output && (
+						<MarkdownBody
+							source={receipt.output}
+							onOpenFile={fileCallback}
+							onOpenLink={onOpenLink}
+							scrollRoot={scrollRoot}
+						/>
+					)}
+					<ImageAttachments images={images} />
+					<details>
+						<summary>原始回传</summary>
+						<pre>{systemText}</pre>
+					</details>
+				</section>
+			) : (
 				<div className="thread-system-note">
 					<div className="thread-system-text">{systemText}</div>
 				</div>

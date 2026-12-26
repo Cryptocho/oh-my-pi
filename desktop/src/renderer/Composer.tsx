@@ -2,7 +2,6 @@ import {
 	type ClipboardEvent,
 	type DragEvent,
 	type KeyboardEvent,
-	type ReactNode,
 	type RefObject,
 	useEffect,
 	useLayoutEffect,
@@ -11,6 +10,9 @@ import {
 } from "react";
 import type { ImportedDesktopFile, ProjectBridge, ProjectFileSearchResult } from "../bridge";
 import { Brand } from "./Brand";
+import { Activity, ActivitySummary, type ActivityView } from "./Activity";
+import { revealInsertion, useFirstSend, useReveal } from "./motion";
+import { isLive, type WorkPhase } from "./work-state";
 import { Icon } from "./Icon";
 import { Metrics, WorkStatus } from "./Metrics";
 import { sessionMetrics } from "./session-metrics";
@@ -29,11 +31,7 @@ import {
 } from "./commands/command-search";
 import { CommandHint, CommandList, useCommandList } from "./commands/CommandList";
 import { CommandPalette } from "./commands/CommandPalette";
-import {
-	insertFileReferenceAt,
-	PROJECT_FILE_REFERENCE_MIME,
-	readDraggedFileReference,
-} from "./panels/file-reference";
+import { insertFileReferenceAt, PROJECT_FILE_REFERENCE_MIME, readDraggedFileReference } from "./panels/file-reference";
 import "./composer.css";
 
 const effortLabels: Record<string, string> = {
@@ -63,8 +61,10 @@ interface ComposerProps {
 	onPickerOpened: () => void;
 	onOpenFile?: ComposerOpenFile;
 	isInspecting: boolean;
+	hasMessages: boolean;
+	phase: WorkPhase;
 	running: boolean;
-	activity?: ReactNode;
+	activity?: { view: ActivityView; open: boolean; onToggle: () => void };
 	onEscape?: () => boolean;
 	report: (message: string) => void;
 }
@@ -220,6 +220,8 @@ export function Composer({
 	onPickerOpened,
 	onOpenFile,
 	isInspecting,
+	hasMessages,
+	phase,
 	running,
 	activity,
 	onEscape,
@@ -228,7 +230,7 @@ export function Composer({
 	const { descriptor, commands } = connection;
 	const { id, modelFamily } = descriptor;
 	const local = snapshot.kind === "local";
-	const ask = snapshot.asks[0];
+	const ask = descriptor.connected ? snapshot.asks[0] : undefined;
 	const readOnly = !descriptor.connected || (!local && snapshot.rights.mode === "read");
 	const projectId = local ? descriptor.projectId : undefined;
 	const box = useRef<HTMLDivElement>(null);
@@ -238,6 +240,8 @@ export function Composer({
 	const [attachmentBusy, setAttachmentBusy] = useState(false);
 	const [draggingFiles, setDraggingFiles] = useState(false);
 	const [draggingProjectReference, setDraggingProjectReference] = useState(false);
+	const dropOverlay = useReveal<HTMLDivElement>(draggingFiles || draggingProjectReference || null);
+	const firstSend = useFirstSend(box, start, isInspecting || !!ask, hasMessages);
 	const [popup, setPopup] = useState<Popup>();
 	const [review, setReview] = useState<{ command: DesktopCommand; args: string; sent: DraftSnapshot }>();
 	const [mention, setMention] = useState(() => findAtMention(drafts.get(id), drafts.get(id).length));
@@ -272,6 +276,7 @@ export function Composer({
 	const textFiles = activeDraftState.textFiles;
 	const dragon = modelFamily === "gpt" || modelFamily === "chatgpt";
 	const metrics = sessionMetrics(snapshot);
+	const status = <WorkStatus snapshot={snapshot} metrics={metrics} phase={phase} compact={!!activity} />;
 	const model = local
 		? snapshot.state.model?.name || snapshot.state.model?.id
 		: snapshot.status.model?.split("/").at(-1);
@@ -648,10 +653,7 @@ export function Composer({
 			const end = input?.selectionEnd ?? start;
 			const inserted = insertFileReferenceAt(draft, start, end, location);
 			update(inserted.text, inserted.caret);
-			requestAnimationFrame(() => {
-				input?.focus();
-				input?.setSelectionRange(inserted.caret, inserted.caret);
-			});
+			revealInsertion(input, inserted.text, inserted.caret, location);
 			return;
 		}
 		if (!types.includes("Files")) return;
@@ -724,10 +726,14 @@ export function Composer({
 				);
 				if (running && followUp) await commands.followUp(message, imagesToSend);
 				else if (running) await commands.steer(message, imagesToSend);
-				else await commands.prompt(message, undefined, imagesToSend);
+				else {
+					firstSend.arm();
+					await commands.prompt(message, undefined, imagesToSend);
+				}
 			}
 			drafts.clearSent(id, sent);
 		} catch (error) {
+			firstSend.cancel();
 			report(error instanceof Error ? error.message : String(error));
 		} finally {
 			if (sendVersion.current === version && currentSessionId.current === id) setBusy(false);
@@ -762,12 +768,7 @@ export function Composer({
 		} else if (event.key === "Enter" && !event.shiftKey) {
 			event.preventDefault();
 			if (!event.repeat) void send(event.altKey);
-		} else if (
-			event.key === "Escape" &&
-			!activeMention &&
-			!popup &&
-			onEscape?.()
-		) {
+		} else if (event.key === "Escape" && !activeMention && !popup && onEscape?.()) {
 			event.preventDefault();
 			return;
 		} else if (event.key === "Escape" && !popup && !activeMention && !isInspecting && running) {
@@ -810,7 +811,7 @@ export function Composer({
 		<div
 			ref={box}
 			className="composer"
-			data-working={running && !ask}
+			data-working={isLive(phase)}
 			onDragEnter={handleDragEnter}
 			onDragOver={handleDragOver}
 			onDragLeave={handleDragLeave}
@@ -828,18 +829,22 @@ export function Composer({
 				}
 			}}
 		>
-			{start || activity || dragon || running || ask || metrics.activeMs ? (
+			{start || activity || dragon || phase !== "idle" || metrics.activeMs ? (
 				<div className="composer-edge">
 					{start ? (
 						<div className="composer-intro">
 							<Brand size={34} animate />
 							<h1>从哪里开始？</h1>
 						</div>
-					) : (
+					) : activity ? (
 						<>
-							{activity}
-							<WorkStatus snapshot={snapshot} metrics={metrics} running={running} compact={!!activity} />
+							<ActivitySummary {...activity} phase={phase}>
+								{status}
+							</ActivitySummary>
+							{activity.open && !isInspecting && <Activity {...activity} phase={phase} />}
 						</>
+					) : (
+						status
 					)}
 					{dragon && <Dragon running={running} asking={!!ask} draft={draft} />}
 				</div>
@@ -1075,7 +1080,7 @@ export function Composer({
 					</>
 				)}
 				{(draggingFiles || draggingProjectReference) && (
-					<div className="composer-drop-overlay" role="status" aria-live="polite">
+					<div ref={dropOverlay} className="composer-drop-overlay" role="status" aria-live="polite">
 						<Icon name={draggingProjectReference ? "file-code" : "files"} size={21} />
 						<span>{draggingProjectReference ? "松开即可插入文件位置" : "松开即可添加文件或图片"}</span>
 					</div>

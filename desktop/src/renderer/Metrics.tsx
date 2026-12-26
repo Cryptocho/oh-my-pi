@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { StatusQuota } from "../../../packages/coding-agent/src/ui/status/facts";
-import { Icon, type IconName } from "./Icon";
+import { Icon } from "./Icon";
+import { isLive, workLabels, type WorkPhase } from "./work-state";
 import { formatCompactCount, formatCost } from "./panels/format";
 import type { SessionSnapshot } from "./session";
 import { quotaWindows, type SessionMetrics, workDuration } from "./session-metrics";
@@ -290,33 +291,39 @@ export function Metrics({
 export function WorkStatus({
 	snapshot,
 	metrics,
-	running,
+	phase,
 	compact,
 }: {
 	snapshot: SessionSnapshot;
 	metrics: SessionMetrics;
-	running: boolean;
+	phase: WorkPhase;
 	compact: boolean;
 }) {
-	const waiting = snapshot.asks.length > 0;
-	const local = snapshot.kind === "local" ? snapshot.state : undefined;
-	let icon: IconName = "loader";
-	let label = "正在工作";
-	if (waiting) {
-		icon = "question";
-		label = "等待回答";
-	} else if (!running) {
-		if (compact || !metrics.activeMs) return null;
-		icon = "clock";
-		label = `累计工作 ${workDuration(metrics.activeMs)}`;
-	} else if (local?.isCompacting) label = "正在压缩上下文";
-	else if (metrics.speed) label = `${metrics.speed} tok/s`;
-	else if (local?.hasPendingAsyncWork && !local.isStreaming) label = "后台任务运行中";
-	else if (compact) return null;
+	const live = isLive(phase);
+	const idle = phase === "idle";
+	if (idle && !compact && !metrics.activeMs) return null;
+	const tools = snapshot.kind === "local" ? snapshot.activeTools : undefined;
+	const tool =
+		phase === "tool" ? tools?.find(item => item.name !== "wait") : phase === "background" ? tools?.[0] : undefined;
+	const label = tool
+		? [phase === "background" ? workLabels.background : tool.name, tool.intent].filter(Boolean).join(" · ")
+		: idle && metrics.activeMs
+			? `累计工作 ${workDuration(metrics.activeMs)}`
+			: workLabels[phase];
 	return (
-		<span className={`composer-work ${icon === "clock" ? "is-settled" : ""}`} key={icon}>
-			<Icon name={metrics.speed && icon === "loader" ? "speed" : icon} size={15} />
-			{label}
+		<span className="composer-work" data-phase={phase} title={`Main · ${label}`}>
+			{live ? (
+				<i className="work-signal" aria-hidden="true">
+					<i />
+					<i />
+					<i />
+				</i>
+			) : (
+				<Icon name={idle ? "clock" : phase === "offline" ? "alert" : "question"} size={15} />
+			)}
+			{!idle && <b>Main</b>}
+			<span className="work-action">{label}</span>
+			{phase === "working" && !!metrics.speed && <small>{metrics.speed} tok/s</small>}
 		</span>
 	);
 }

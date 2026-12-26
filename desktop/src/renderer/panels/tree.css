@@ -21,6 +21,7 @@
 	align-items: center;
 	height: 26px;
 	padding-right: 5px;
+	transition: background-color 115ms ease;
 }
 
 .project-tree-row:hover {
@@ -69,7 +70,10 @@
 	flex: none;
 	place-content: center;
 	color: #8793ac;
+	transition: rotate 145ms cubic-bezier(.2, .8, .2, 1);
 }
+
+.project-tree-entry[aria-expanded="true"] .project-tree-disclosure { rotate: 90deg; }
 
 .project-tree-row:hover .project-tree-disclosure {
 	color: var(--text);

@@ -8,8 +8,7 @@
 
 .work-panel header,
 .work-agent-name,
-.work-toggle,
-.work-summary {
+.work-toggle {
 	display: flex;
 	align-items: center;
 	gap: 8px;
@@ -208,34 +207,136 @@
 }
 
 .work-summary {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
 	min-width: 0;
 	flex: 1;
 	color: var(--muted);
 	font-size: 13px;
 	text-align: left;
-	padding-block: 5px;
+	padding-block: 2px 5px;
+	gap: 3px;
 }
 
-.work-summary b,
-.work-summary .ui-icon {
-	color: var(--accent);
-	white-space: nowrap;
-	font-weight: 500;
-}
-
-.work-summary span:not(.ui-icon) {
+.work-summary-line,
+.work-todo,
+.work-team,
+.composer-work,
+.work-agent-line,
+.work-agent-strip {
+	display: flex;
+	align-items: center;
 	min-width: 0;
+	gap: 6px;
+	line-height: 19px;
+}
+
+.work-summary-line { gap: 12px; }
+.work-agent-strip { gap: 16px; }
+.work-summary-line > .ui-icon {
+	color: var(--accent);
+	transition: rotate 150ms ease;
+}
+.work-summary[aria-expanded="true"] .work-summary-line > .ui-icon { rotate: -90deg; }
+.work-summary b,
+.composer-work b { font-weight: 550; white-space: nowrap; }
+.work-team,
+.work-todo b,
+.work-todo .ui-icon { color: var(--accent); flex: none; }
+.work-todo { flex: 1; }
+.work-team { font-variant-numeric: tabular-nums; }
+.work-task.is-completed .ui-icon { animation: desk-reveal .18s ease-out; }
+
+.composer-work {
+	flex: 1;
+	color: var(--green);
+	font-size: 13px;
+	animation: desk-reveal 200ms ease-out;
+}
+.composer-edge > .composer-work { margin-bottom: 6px; }
+.composer-work[data-phase="idle"] { color: var(--dim); }
+.composer-work:is([data-phase="waiting"], [data-phase="offline"]) { color: var(--yellow); }
+.composer-work small { flex: none; font: 12px var(--mono); }
+.work-action,
+.work-summary-next,
+.work-agent-line > span:not(.ui-icon),
+.work-agent-line > b {
 	overflow: hidden;
 	white-space: nowrap;
 	text-overflow: ellipsis;
 }
 
-.work-summary-next {
+.work-agent-line {
 	flex: 1;
+	font-size: 12px;
+}
+.work-agent-line > b { color: var(--text); flex-shrink: 0; max-width: 48%; }
+.work-agent-line[data-status="completed"] { color: var(--green); }
+.work-agent-line[data-status="failed"] { color: var(--red); }
+.work-agent-line[data-status="aborted"] { color: var(--yellow); }
+.work-summary:hover { color: var(--text); }
+
+/* A voice for Main, one small light per running worker. No synthetic progress. */
+.work-signal {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	height: 14px;
+}
+.work-signal i {
+	width: 3px;
+	height: 12px;
+	border-radius: 2px;
+	background: currentColor;
+	animation: work-signal 1.25s ease-in-out infinite;
+}
+.work-signal i:nth-child(2) { animation-delay: -.18s; }
+.work-signal i:last-child { animation-delay: -.36s; }
+.composer-work[data-phase="background"] .work-signal i { animation-duration: 2.2s; }
+@keyframes work-signal {
+	0%, 72%, 100% { transform: scaleY(.36); opacity: .7; }
+	34% { transform: scaleY(1); opacity: 1; }
 }
 
-.work-summary:hover {
-	color: var(--text);
+.work-beacon {
+	position: relative;
+	flex: none;
+	display: grid;
+	width: 15px;
+	height: 15px;
+	place-items: center;
+	color: var(--green);
+}
+.work-beacon::before,
+.work-beacon::after {
+	content: "";
+	position: absolute;
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	background: currentColor;
+}
+.work-beacon[data-live="true"]::after {
+	animation: work-beacon 1.7s ease-out infinite;
+}
+.work-agent-line:nth-child(2) .work-beacon::after { animation-delay: -.5s; }
+.work-agent-line:nth-child(3) .work-beacon::after { animation-delay: -1s; }
+.work-popover[data-live="true"] .is-running .work-agent-name > .ui-icon:first-child {
+	animation: work-light 1.7s ease-in-out infinite;
+}
+@keyframes work-beacon {
+	from { transform: scale(1); opacity: .58; }
+	75%, 100% { transform: scale(2.2); opacity: 0; }
+}
+@keyframes work-light {
+	50% { opacity: .48; }
+}
+
+@container (max-width: 660px) {
+	.work-summary-line, .work-agent-strip { gap: 8px; }
+	.work-summary-next { display: none; }
+	.work-todo { flex: none; }
+	.work-agent-line { gap: 3px; }
 }
 
 @media (min-width: 1800px) {

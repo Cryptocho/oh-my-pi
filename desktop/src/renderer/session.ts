@@ -30,12 +30,8 @@ import type {
 } from "../../../packages/coding-agent/src/modes/rpc/rpc-types";
 import type { RpcGoalCommand, RpcGoalResult } from "../../../packages/coding-agent/src/modes/rpc/rpc-goal";
 import type { TodoPhase } from "../../../packages/coding-agent/src/tools/details/todo";
-import type {
-	DesktopAppBridge,
-	ProjectBridge,
-	ProjectRef,
-	RpcDesktopFrame,
-} from "../bridge";
+import type { SubagentRunEnd } from "../../../packages/coding-agent/src/task/session-observer-registry";
+import type { DesktopAppBridge, ProjectBridge, ProjectRef, RpcDesktopFrame } from "../bridge";
 import type { DraftStore } from "./draft-store";
 import type { RemoteDataAdapter } from "./remote/adapter";
 export {
@@ -98,6 +94,9 @@ export interface LocalSessionSnapshot {
 	commands: RpcAvailableSlashCommand[];
 	asks: readonly PendingAsk[];
 	subagents: RpcSubagentSnapshot[];
+	/** Current turn only. No arguments, streaming output or completed task payloads. */
+	activeTools?: readonly { id: string; name: string; intent?: string }[];
+	recentAgents?: readonly { id: string; status: SubagentRunEnd; activity?: string }[];
 	desktopStatus: RpcDesktopStatusSnapshot;
 	models: Model[];
 	thinkingLevels: ThinkingLevel[];
@@ -415,9 +414,7 @@ export interface SessionConnection {
 	getAttachment?(attachmentId: string, signal?: AbortSignal): Promise<Blob>;
 	commands: SessionCommandAPI;
 	transcript: TranscriptStore;
-	getReport?(
-		options: ReportRequest,
-	): Promise<RemoteUsageReport | RemoteDashboardReport>;
+	getReport?(options: ReportRequest): Promise<RemoteUsageReport | RemoteDashboardReport>;
 	close(): Promise<void>;
 }
 
@@ -429,7 +426,10 @@ export interface SessionManager {
 	select(id: SessionId | null): Promise<void>;
 	subscribe(listener: () => void): () => void;
 	register(connection: SessionConnection): () => void;
-	openLocal(project: ProjectRef, options?: { sessionId?: string; provider?: string; modelId?: string }): Promise<SessionConnection>;
+	openLocal(
+		project: ProjectRef,
+		options?: { sessionId?: string; provider?: string; modelId?: string },
+	): Promise<SessionConnection>;
 	openRecent(descriptor: SessionDescriptor): Promise<SessionConnection>;
 	openRemote(tuple: RemoteSessionTuple, adapter: RemoteDataAdapter): Promise<SessionConnection>;
 	close(id: SessionId): Promise<void>;
@@ -452,10 +452,7 @@ export interface RendererAPI {
 	projects: ProjectBridge;
 	app: Pick<DesktopAppBridge, "quit" | "openExternal">;
 	getReportSources(): Promise<ReportSource[]>;
-	getReport(
-		sourceId: string,
-		options: ReportRequest,
-	): Promise<RemoteUsageReport | RemoteDashboardReport>;
+	getReport(sourceId: string, options: ReportRequest): Promise<RemoteUsageReport | RemoteDashboardReport>;
 	openRemoteSession(tuple: RemoteSessionTuple): Promise<void>;
 	remote?: RemoteDataAdapter;
 }

@@ -1,13 +1,7 @@
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
-import type {
-	DesktopBridge,
-	LocalSessionOptions,
-	ProjectRef,
-	RpcDesktopFrame,
-	RpcHostFrame,
-} from "../bridge";
+import type { DesktopBridge, LocalSessionOptions, ProjectRef, RpcDesktopFrame, RpcHostFrame } from "../bridge";
 import type {
 	RpcCommand,
 	RpcControlDecision,
@@ -18,6 +12,8 @@ import type {
 	RpcGlobalFastModeState,
 	RpcResponse,
 	RpcSessionState,
+	RpcSubagentLifecycleFrame,
+	RpcSubagentProgressFrame,
 	RpcSubagentSnapshot,
 	RpcProjectedSessionEventFrame,
 } from "../../../packages/coding-agent/src/modes/rpc/rpc-types";
@@ -44,6 +40,7 @@ import type {
 	ToolActivity,
 } from "./session";
 import { parseGlobalFastArgument } from "./global-fast-command";
+import { agentStep } from "./work-state";
 
 type RpcCommandBody = RpcCommand extends infer Command
 	? Command extends { id?: string }
@@ -104,8 +101,7 @@ function visibleMessage(message: AgentMessage): AgentMessage {
 	return {
 		...message,
 		content: message.content.map(block => {
-			if (block.type === "thinking" && block.narration === true)
-				return { type: "text", text: block.thinking };
+			if (block.type === "thinking" && block.narration === true) return { type: "text", text: block.thinking };
 			if (block.type === "thinking") return { ...block, thinking: "" };
 			if (block.type === "redactedThinking") return { ...block, data: "" };
 			return block;
@@ -113,8 +109,12 @@ function visibleMessage(message: AgentMessage): AgentMessage {
 	};
 }
 
-function isAssistantEntry(entry: TranscriptMessage | undefined): entry is TranscriptMessage & { message: AssistantMessage } {
-	return entry !== undefined && entry.source === "local" && "role" in entry.message && entry.message.role === "assistant";
+function isAssistantEntry(
+	entry: TranscriptMessage | undefined,
+): entry is TranscriptMessage & { message: AssistantMessage } {
+	return (
+		entry !== undefined && entry.source === "local" && "role" in entry.message && entry.message.role === "assistant"
+	);
 }
 
 function isMessageLifecycleFrame(frame: RpcDesktopFrame): frame is MessageLifecycleFrame {
@@ -157,7 +157,6 @@ export class LocalRpcSession implements SessionConnection {
 	#asks = new Map<string, RpcExtensionUIRequest>();
 	#asksSnapshot: readonly PendingAsk[] = [];
 	#refreshQueued = false;
-	#subagentRefreshQueued = false;
 	#ready = Promise.withResolvers<void>();
 
 	constructor(
@@ -211,8 +210,10 @@ export class LocalRpcSession implements SessionConnection {
 					requestId,
 					decision,
 				}).then(result => result.applied),
-			setTodos: (phases: TodoPhase[]) => this.#data<{ todoPhases: TodoPhase[] }>({ type: "set_todos", phases }).then(data => data.todoPhases),
-			cancelSubagent: subagentId => this.#data<{ cancelled: boolean }>({ type: "cancel_subagent", subagentId }).then(() => undefined),
+			setTodos: (phases: TodoPhase[]) =>
+				this.#data<{ todoPhases: TodoPhase[] }>({ type: "set_todos", phases }).then(data => data.todoPhases),
+			cancelSubagent: subagentId =>
+				this.#data<{ cancelled: boolean }>({ type: "cancel_subagent", subagentId }).then(() => undefined),
 			steerSubagent: (subagentId, message) => this.#sendCommand({ type: "steer_subagent", subagentId, message }),
 			sendHostToolResult: result => this.#sendHostFrame(result),
 			sendHostToolUpdate: update => this.#sendHostFrame(update),
@@ -420,10 +421,7 @@ export class LocalRpcSession implements SessionConnection {
 				this.#messageBoundaryById.clear();
 				for (let index = 0; index < data.messages.length; index++) {
 					const message = data.messages[index];
-					this.#messageBoundaryById.set(
-						messageIdentity(message, `${this.#connectionId}:${index}`),
-						boundary,
-					);
+					this.#messageBoundaryById.set(messageIdentity(message, `${this.#connectionId}:${index}`), boundary);
 				}
 				return data.messages;
 			}
@@ -444,7 +442,7 @@ export class LocalRpcSession implements SessionConnection {
 					sessionId: this.descriptor.sessionId,
 				}),
 			]);
-		this.#replaceSnapshot({ controlOpen: open.open, controlRequests: requests.requests });
+			this.#replaceSnapshot({ controlOpen: open.open, controlRequests: requests.requests });
 		} catch {
 			// Hosts without an attached remote controller do not have control state.
 		}
@@ -572,14 +570,20 @@ export class LocalRpcSession implements SessionConnection {
 				return;
 			case "subagent_lifecycle":
 			case "subagent_progress":
-			case "subagent_event":
-				this.#scheduleSubagentRefresh();
+				this.#updateAgent(frame);
 				return;
 			case "agent_start":
-				this.#patchState({ isStreaming: true });
+				if (this.#snapshot)
+					this.#replaceSnapshot({
+						state: { ...this.#snapshot.state, isStreaming: true },
+						recentAgents: undefined,
+					});
 				return;
 			case "agent_end":
 			case "session_settled":
+				if (this.#snapshot?.activeTools?.length) this.#replaceSnapshot({ activeTools: undefined });
+				this.#scheduleStateRefresh();
+				return;
 			case "model_changed":
 			case "thinking_level_changed":
 			case "queue_update":
@@ -773,22 +777,34 @@ export class LocalRpcSession implements SessionConnection {
 		>,
 	): void {
 		const messageId = this.#toolRows.get(frame.toolCallId);
-		if (!messageId) return;
-		const current = this.transcript.getMessage(this.descriptor.id, messageId);
-		if (!isAssistantEntry(current)) return;
-		const previous = current.toolActivities?.[frame.toolCallId];
-		const matchingCall = current.message.content.find(
-			block => block.type === "toolCall" && block.id === frame.toolCallId,
-		);
+		const current = messageId ? this.transcript.getMessage(this.descriptor.id, messageId) : undefined;
+		const matchingCall = isAssistantEntry(current)
+			? current.message.content.find(block => block.type === "toolCall" && block.id === frame.toolCallId)
+			: undefined;
 		const callArgs = matchingCall?.type === "toolCall" ? matchingCall.arguments : undefined;
 		const callIntent = matchingCall?.type === "toolCall" ? matchingCall.intent : undefined;
+		// Execution can start before its transcript row arrives. Ignore output chunks here.
+		if (frame.type !== "tool_execution_update") {
+			const tools = this.#snapshot?.activeTools ?? [];
+			const others = tools.filter(tool => tool.id !== frame.toolCallId);
+			if (frame.type === "tool_execution_start") {
+				this.#replaceSnapshot({
+					activeTools: [
+						{ id: frame.toolCallId, name: frame.toolName, intent: frame.intent ?? callIntent },
+						...others,
+					],
+				});
+			} else if (others.length !== tools.length) this.#replaceSnapshot({ activeTools: others });
+		}
+		if (!isAssistantEntry(current)) return;
+		const previous = current.toolActivities?.[frame.toolCallId];
 		let activity: ToolActivity;
 		if (frame.type === "tool_execution_start") {
 			activity = {
 				toolCallId: frame.toolCallId,
 				toolName: frame.toolName,
 				args: frame.args,
-				intent: frame.intent,
+				intent: frame.intent ?? callIntent,
 				state: "running",
 			};
 		} else if (frame.type === "tool_execution_update") {
@@ -879,9 +895,7 @@ export class LocalRpcSession implements SessionConnection {
 	async #runGlobalFast(args?: string): Promise<string> {
 		const enabled = parseGlobalFastArgument(args);
 		const command: RpcCommandBody =
-			enabled === undefined
-				? { type: "set_global_fast_mode" }
-				: { type: "set_global_fast_mode", enabled };
+			enabled === undefined ? { type: "set_global_fast_mode" } : { type: "set_global_fast_mode", enabled };
 		const result = await this.#data<RpcGlobalFastModeState>(command);
 		return result.enabled ? "全局快速模式已启用。" : "全局快速模式已关闭。";
 	}
@@ -1056,7 +1070,9 @@ export class LocalRpcSession implements SessionConnection {
 					data => data.commands,
 				),
 				this.#data<{ models: Model[] }>({ type: "get_available_models" }).then(data => data.models),
-				this.#data<{ levels: ThinkingLevel[] }>({ type: "get_available_thinking_levels" }).then(data => data.levels),
+				this.#data<{ levels: ThinkingLevel[] }>({ type: "get_available_thinking_levels" }).then(
+					data => data.levels,
+				),
 			]);
 			this.descriptor.modelFamily = state.model
 				? classifyModel(state.model.provider, state.model.id, { lenient: true }).family
@@ -1064,19 +1080,82 @@ export class LocalRpcSession implements SessionConnection {
 			this.descriptor.title = state.sessionName || this.project.label;
 			this.#replaceSnapshot({ state, desktopStatus, commands, models, thinkingLevels });
 		} catch (error) {
-			this.#emit({ type: "connection", connected: false, error: error instanceof Error ? error.message : String(error) });
+			this.#emit({
+				type: "connection",
+				connected: false,
+				error: error instanceof Error ? error.message : String(error),
+			});
 		}
 	}
 
-	#scheduleSubagentRefresh(): void {
-		if (this.#subagentRefreshQueued || !this.#snapshot || this.#closed) return;
-		this.#subagentRefreshQueued = true;
-		queueMicrotask(() => {
-			this.#subagentRefreshQueued = false;
-			void this.#data<{ subagents: RpcSubagentSnapshot[] }>({ type: "get_subagents" })
-				.then(data => this.#replaceSnapshot({ subagents: data.subagents }))
-				.catch(() => undefined);
-		});
+	#updateAgent(frame: RpcSubagentLifecycleFrame | RpcSubagentProgressFrame): void {
+		const snapshot = this.#snapshot;
+		if (!snapshot) return;
+		const id = frame.type === "subagent_progress" ? frame.payload.progress.id : frame.payload.id;
+		const previous = snapshot.subagents.find(agent => agent.id === id);
+		// The RPC registry removes terminal runs before get_subagents can observe them.
+		// Consume its ordered frames instead of polling it and racing the next run.
+		if (frame.type === "subagent_lifecycle" && frame.payload.status !== "started") {
+			const progress = previous?.progress;
+			const activity =
+				progress?.currentToolIntent ?? progress?.lastIntent ?? progress?.stage ?? frame.payload.description;
+			const recent = (snapshot.recentAgents ?? []).filter(agent => agent.id !== id);
+			recent.unshift({ id, status: frame.payload.status, activity });
+			this.#replaceSnapshot({
+				subagents: snapshot.subagents.filter(agent => agent.id !== id),
+				recentAgents: recent.slice(0, 3),
+			});
+			return;
+		}
+		const progress = frame.type === "subagent_progress" ? frame.payload.progress : undefined;
+		const before = previous?.progress;
+		if (
+			before &&
+			progress &&
+			before.status === progress.status &&
+			before.toolCount === progress.toolCount &&
+			before.requests === progress.requests &&
+			before.resolvedModel === progress.resolvedModel &&
+			before.resolvedModelIdentity === progress.resolvedModelIdentity &&
+			before.resolvedThinkingLevel === progress.resolvedThinkingLevel &&
+			before.description === progress.description &&
+			agentStep(before) === agentStep(progress) &&
+			// Parallel calls can finish while a different tool remains in the headline.
+			before.recentTools.length === progress.recentTools.length &&
+			before.recentTools.every((tool, index) => {
+				const next = progress.recentTools[index]!;
+				return (
+					tool.endMs === next.endMs &&
+					tool.tool === next.tool &&
+					tool.isError === next.isError &&
+					tool.intent === next.intent &&
+					tool.args === next.args
+				);
+			})
+		)
+			return;
+		const { index, agent, agentSource, sessionFile, parentToolCallId } = frame.payload;
+		const current: RpcSubagentSnapshot = {
+			id,
+			index,
+			agent,
+			agentSource,
+			sessionFile,
+			parentToolCallId,
+			progress,
+			description:
+				frame.type === "subagent_lifecycle"
+					? frame.payload.description
+					: (progress?.description ?? previous?.description),
+			task: frame.type === "subagent_progress" ? frame.payload.task : undefined,
+			assignment: frame.type === "subagent_progress" ? frame.payload.assignment : undefined,
+			status: progress?.status ?? "running",
+			lastUpdate: Date.now(),
+		};
+		const subagents = snapshot.subagents.filter(item => item.id !== id);
+		subagents.push(current);
+		subagents.sort((a, b) => a.index - b.index || a.id.localeCompare(b.id));
+		this.#replaceSnapshot({ subagents, recentAgents: snapshot.recentAgents?.filter(item => item.id !== id) });
 	}
 
 	#emit(event: SessionEvent): void {

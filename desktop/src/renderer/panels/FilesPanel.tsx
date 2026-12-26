@@ -342,9 +342,7 @@ const TreeItem = memo(function TreeItem({
 			>
 				<span className="project-tree-rails" style={{ width: `${row.depth}em` }} />
 				<span className="project-tree-disclosure">
-					{row.kind === "directory" && (
-						<Icon name={row.loading ? "loader" : row.expanded ? "chevron-down" : "chevron-right"} size={13} />
-					)}
+					{row.kind === "directory" && <Icon name={row.loading ? "loader" : "chevron-right"} size={13} />}
 				</span>
 				{row.kind === "page" ? (
 					<Icon name={row.error ? "alert" : "more"} className={row.error ? "panel-text-error" : ""} />

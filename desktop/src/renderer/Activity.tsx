@@ -1,7 +1,9 @@
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import type { TodoItem, TodoPhase } from "../../../packages/coding-agent/src/tools/details/todo";
 import { Icon, type IconName } from "./Icon";
 import type { LocalSessionSnapshot, SessionSnapshot } from "./session";
+import { agentStep, isLive, type WorkPhase } from "./work-state";
+import { useReveal } from "./motion";
 import "./activity.css";
 
 const statusText = {
@@ -26,17 +28,12 @@ interface AgentLine {
 
 function agentLine(agent: LocalSessionSnapshot["subagents"][number]): AgentLine {
 	const p = agent.progress;
-	const writing = p?.streaming?.kind === "call" ? p.streaming : undefined;
-	const call = p?.currentTool ?? writing?.tool;
-	const intent = p?.currentToolIntent ?? writing?.intent ?? p?.stage ?? p?.lastIntent;
-	const activity =
-		[call, intent].filter(Boolean).join(" · ") || (p?.streaming?.kind === "thinking" ? "正在思考" : undefined);
 	return {
 		id: agent.id,
 		status: agent.status,
 		model: p?.resolvedModelIdentity ?? p?.resolvedModel,
 		task: agent.description || p?.description || agent.task || agent.assignment || p?.task,
-		activity,
+		activity: agentStep(p),
 		progress: p,
 	};
 }
@@ -45,12 +42,14 @@ function closed(task: TodoItem) {
 	return task.status === "completed" || task.status === "abandoned";
 }
 
-export function activityFor(snapshot: SessionSnapshot) {
+export function activityFor(snapshot: SessionSnapshot, connected: boolean) {
+	if (!connected) return null;
 	let phases: TodoPhase[];
 	let agents: AgentLine[];
 	if (snapshot.kind === "local") {
 		phases = snapshot.state.todoPhases.filter(phase => phase.tasks.length > 0);
 		agents = snapshot.subagents.map(agentLine);
+		if (snapshot.recentAgents) agents.push(...snapshot.recentAgents);
 	} else {
 		const groups = new Map<string, TodoPhase>();
 		for (const todo of snapshot.todos) {
@@ -82,12 +81,54 @@ export interface ActivityView {
 interface ActivityProps {
 	view: ActivityView;
 	onToggle: () => void;
+	phase: WorkPhase;
 	open?: boolean;
 }
 
-export function ActivitySummary({ view, onToggle, open = false }: ActivityProps) {
+function AgentSignal({ line, live }: { line: AgentLine; live: boolean }) {
+	const ref = useReveal<HTMLSpanElement>(line.status, "0 3px");
+	const running = line.status === "running";
+	const detail = running ? line.activity || line.task || statusText.running : statusText[line.status];
+	return (
+		<span
+			ref={ref}
+			className="work-agent-line"
+			data-agent={line.id}
+			data-status={line.status}
+			title={[line.id, statusText[line.status], line.activity, line.task].filter(Boolean).join(" · ")}
+		>
+			{running ? (
+				<i className="work-beacon" data-live={live} />
+			) : (
+				<Icon
+					name={
+						line.status === "completed"
+							? "check"
+							: line.status === "failed"
+								? "x"
+								: line.status === "aborted"
+									? "ban"
+									: "pause"
+					}
+					size={13}
+				/>
+			)}
+			<b>{line.id}</b>
+			<span>{detail}</span>
+		</span>
+	);
+}
+
+export function ActivitySummary({
+	view,
+	onToggle,
+	open = false,
+	phase,
+	children,
+}: ActivityProps & { children: ReactNode }) {
 	const { total, done, active, next, agents, running } = view;
-	const lead = running[0] ?? agents[0];
+	const other = agents.filter(line => line.status !== "running");
+	const visible = [...running.slice(0, other.length ? 2 : 3), ...other].slice(0, 3);
 	return (
 		<button
 			type="button"
@@ -96,30 +137,34 @@ export function ActivitySummary({ view, onToggle, open = false }: ActivityProps)
 			title={open ? "收起会话活动" : "展开会话活动"}
 			aria-expanded={open}
 		>
-			{total > 0 && (
-				<>
-					<Icon name="todo" />
-					<b>
-						TODO {done}/{total}
-					</b>
-					<span className="work-summary-next">
-						{[active?.name, next?.content ?? "已结束"].filter(Boolean).join(" · ")}
+			<span className="work-summary-line">
+				{children}
+				{total > 0 && (
+					<span className="work-todo">
+						<Icon name="todo" />
+						<b>
+							TODO {done}/{total}
+						</b>
+						<span className="work-summary-next">
+							{[active?.name, next?.content ?? "已结束"].filter(Boolean).join(" · ")}
+						</span>
 					</span>
-				</>
-			)}
-			{lead && (
-				<>
-					<Icon name="agents" />
-					<b>
-						{running.length}/{agents.length}
-					</b>
-					<span>
-						{lead.id}
-						{!total && ` · ${lead.activity || lead.task || statusText[lead.status]}`}
+				)}
+				{running.length > 0 && (
+					<span className="work-team">
+						<Icon name="agents" size={14} />
+						运行中 {running.length}
 					</span>
-				</>
+				)}
+				<Icon name="chevron-right" />
+			</span>
+			{agents.length > 0 && (
+				<span className="work-agent-strip">
+					{visible.map(line => (
+						<AgentSignal key={line.id} line={line} live={isLive(phase)} />
+					))}
+				</span>
 			)}
-			<Icon name="chevron-right" />
 		</button>
 	);
 }
@@ -182,8 +227,9 @@ function Checklist({ view }: { view: ActivityView }) {
 
 function AgentDetails({ line }: { line: AgentLine }) {
 	const p = line.progress;
+	const ref = useReveal<HTMLDivElement>();
 	return (
-		<div className="work-details">
+		<div className="work-details" ref={ref}>
 			{p?.assignment && p.assignment !== line.task && <p>{p.assignment}</p>}
 			{p && (
 				<small>
@@ -212,9 +258,7 @@ function Agents({ view }: { view: ActivityView }) {
 		<section className="work-agents">
 			<header>
 				<Icon name="agents" />子 Agent
-				<span>
-					运行中 {running.length} / {agents.length}
-				</span>
+				<span>{running.length ? `运行中 ${running.length}` : "最近活动"}</span>
 			</header>
 			{lines.slice(0, expanded ? undefined : 3).map(line => {
 				const focused = focus === line.id;
@@ -261,9 +305,16 @@ function Agents({ view }: { view: ActivityView }) {
 	);
 }
 
-export function Activity({ view, onToggle }: ActivityProps) {
+export function Activity({ view, onToggle, phase }: ActivityProps) {
+	const ref = useReveal<HTMLElement>(true, "0 9px");
 	return (
-		<aside className="work-panel work-popover" role="dialog" aria-label="会话活动">
+		<aside
+			ref={ref}
+			className="work-panel work-popover"
+			role="dialog"
+			aria-label="会话活动"
+			data-live={isLive(phase)}
+		>
 			<header>
 				<Icon name="activity" />
 				会话活动

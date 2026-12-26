@@ -1,21 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
-import type {
-	DesktopBridge,
-	LocalSessionOptions,
-	ProjectRef,
-	RpcDesktopFrame,
-	RpcHostFrame,
-} from "../bridge";
-import type {
-	RpcCommand,
-	RpcResponse,
-	RpcSessionState,
-} from "../../../packages/coding-agent/src/modes/rpc/rpc-types";
+import type { DesktopBridge, LocalSessionOptions, ProjectRef, RpcDesktopFrame, RpcHostFrame } from "../bridge";
+import type { RpcCommand, RpcResponse, RpcSessionState } from "../../../packages/coding-agent/src/modes/rpc/rpc-types";
 import { LocalRpcSession } from "./local-session";
 import { RendererSessionManager } from "./session-manager";
 import { TranscriptStore } from "./session";
+import { agentStep, workPhase } from "./work-state";
+import { activityFor } from "./Activity";
 
 function state(sessionId: string): RpcSessionState {
 	return {
@@ -316,6 +308,129 @@ function createBridge(
 }
 
 describe("LocalRpcSession RPC wire projection", () => {
+	it("shows overlapping live tools before their rows arrive, without broadcasting output chunks", async () => {
+		const fake = createBridge();
+		await fake.connection.loadInitial();
+		const first = { toolName: "read", toolCallId: "main-1", args: {}, intent: "检查窗口布局" };
+		const second = { toolName: "bash", toolCallId: "main-2", args: {}, intent: "验证布局" };
+		fake.emit({ type: "tool_execution_start", ...first });
+		fake.emit({ type: "tool_execution_start", ...second });
+		const busy = fake.connection.getSnapshot();
+		expect(workPhase(busy, true)).toBe("tool");
+		expect(busy).toMatchObject({
+			activeTools: [
+				{ id: second.toolCallId, name: "bash", intent: second.intent },
+				{ id: first.toolCallId, name: "read", intent: first.intent },
+			],
+		});
+		fake.emit({ type: "tool_execution_update", ...second, partialResult: { content: [] } });
+		expect(fake.connection.getSnapshot()).toBe(busy);
+		fake.emit({
+			type: "tool_execution_end",
+			toolName: second.toolName,
+			toolCallId: second.toolCallId,
+			result: { content: [] },
+			isError: true,
+		});
+		expect(fake.connection.getSnapshot()).toMatchObject({ activeTools: [{ id: first.toolCallId }] });
+		fake.emit({
+			type: "tool_execution_end",
+			toolName: first.toolName,
+			toolCallId: first.toolCallId,
+			result: { content: [] },
+			isError: false,
+		});
+		expect(fake.connection.getSnapshot()).toMatchObject({ activeTools: [] });
+	});
+
+	it("projects lifecycle results even after RPC drops finished agents and ignores token-only snapshots", async () => {
+		const fake = createBridge();
+		await fake.connection.loadInitial();
+		const child = { id: "Reader", index: 0, agent: "task", agentSource: "bundled" as const };
+		fake.emit({ type: "subagent_lifecycle", payload: { ...child, status: "started" } });
+		const progress = {
+			...child,
+			status: "running" as const,
+			task: "看文件",
+			currentTool: "read",
+			currentToolIntent: "看原文",
+			recentOutput: [],
+			recentTools: [],
+			requests: 1,
+			toolCount: 1,
+			tokens: 10,
+			cost: 0,
+			durationMs: 500,
+		};
+		fake.emit({ type: "subagent_progress", payload: { ...child, task: progress.task, progress } });
+		const active = fake.connection.getSnapshot();
+		if (active?.kind !== "local") throw new Error("Expected local activity");
+		expect(agentStep(active.subagents[0]?.progress)).toBe("read · 看原文");
+		expect(workPhase(active, true)).toBe("background");
+		expect(workPhase({ ...active, asks: [{ askId: "approval", questions: [] }] }, true)).toBe("waiting");
+		fake.emit({
+			type: "subagent_progress",
+			payload: { ...child, task: progress.task, progress: { ...progress, tokens: 20, durationMs: 600 } },
+		});
+		expect(fake.connection.getSnapshot()).toBe(active);
+		const recent = { tool: "bash", args: "lint", isError: true, endMs: 1_000 };
+		const completed = { ...progress, recentTools: [recent] };
+		fake.emit({ type: "subagent_progress", payload: { ...child, task: progress.task, progress: completed } });
+		const inParallel = fake.connection.getSnapshot();
+		expect(inParallel).toMatchObject({ subagents: [{ progress: { currentTool: "read", recentTools: [recent] } }] });
+		fake.emit({
+			type: "subagent_progress",
+			payload: {
+				...child,
+				task: progress.task,
+				progress: { ...completed, recentTools: [{ ...recent }], tokens: 30 },
+			},
+		});
+		expect(fake.connection.getSnapshot()).toBe(inParallel);
+		fake.emit({ type: "subagent_lifecycle", payload: { ...child, status: "completed" } });
+		expect(fake.connection.getSnapshot()).toMatchObject({
+			subagents: [],
+			recentAgents: [{ id: "Reader", status: "completed", activity: "看原文" }],
+		});
+		fake.emit({ type: "subagent_lifecycle", payload: { ...child, status: "started" } });
+		expect(fake.connection.getSnapshot()).toMatchObject({ recentAgents: [] });
+		fake.emit({ type: "subagent_lifecycle", payload: { ...child, status: "failed" } });
+		fake.emit({ type: "subagent_lifecycle", payload: { ...child, id: "Worker", status: "aborted" } });
+		expect(fake.connection.getSnapshot()).toMatchObject({
+			recentAgents: [
+				{ id: "Worker", status: "aborted" },
+				{ id: "Reader", status: "failed" },
+			],
+		});
+		fake.emit({ type: "agent_start" });
+		expect(fake.connection.getSnapshot()).toMatchObject({ recentAgents: undefined });
+		expect(fake.sent.filter(command => command.type === "get_subagents")).toHaveLength(1);
+	});
+
+	it("keeps work live during a control request, but hides stale worker counts on process exit", async () => {
+		const { connection, emit, sessionId } = createBridge();
+		await connection.loadInitial();
+		emit({
+			type: "control_requests_update",
+			sessionId,
+			requests: [{ requestId: "1", deviceId: "dev", deviceLabel: "电脑", action: "control", expiresAt: 100 }],
+		});
+		expect(workPhase(connection.getSnapshot(), true)).toBe("idle");
+		emit({
+			type: "subagent_lifecycle",
+			payload: { id: "审阅", index: 0, agent: "task", agentSource: "bundled", status: "started" },
+		});
+		expect(workPhase(connection.getSnapshot(), true)).toBe("background");
+		emit({ type: "tool_execution_start", toolName: "read", toolCallId: "main", args: {}, intent: "检查结论" });
+		const current = connection.getSnapshot()!;
+		expect(current.controlRequests).toHaveLength(1);
+		expect(workPhase(current, connection.descriptor.connected)).toBe("tool");
+		expect(activityFor(current, connection.descriptor.connected)?.running).toHaveLength(1);
+		emit({ type: "process_exit", exitCode: 1, signal: null });
+		expect(workPhase(connection.getSnapshot(), connection.descriptor.connected)).toBe("offline");
+		expect(activityFor(current, connection.descriptor.connected)).toBeNull();
+	});
+
 	it("projects the native RPC history into the shared transcript store", async () => {
 		const fake = createBridge();
 		await fake.connection.loadInitial();
@@ -509,9 +624,7 @@ describe("LocalRpcSession RPC wire projection", () => {
 		const opening = fake.connection.loadInitial();
 
 		await fake.askDelivered.promise;
-		expect(fake.connection.getPendingAsks()).toMatchObject([
-			{ id: "startup-confirm", method: "confirm" },
-		]);
+		expect(fake.connection.getPendingAsks()).toMatchObject([{ id: "startup-confirm", method: "confirm" }]);
 		expect(seen).toContain("asks");
 		await fake.connection.commands.respondUI({
 			type: "extension_ui_response",
