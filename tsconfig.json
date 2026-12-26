@@ -20,9 +20,6 @@
 			"path": "./packages/export-viewer"
 		},
 		{
-			"path": "./packages/mnemopi"
-		},
-		{
 			"path": "./packages/natives"
 		},
 		{

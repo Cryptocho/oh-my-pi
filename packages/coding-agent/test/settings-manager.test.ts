@@ -187,14 +187,6 @@ const migrationCases: MigrationCase[] = [
 		tinyRole,
 		{ ...tinyRole, providers: undefined, "providers.tinyModel": undefined },
 	],
-	[{ hindsight: { dynamicBankId: true } }, { "hindsight.scoping": "per-project" }],
-	[{ hindsight: { dynamicBankId: true, scoping: "global" } }, { "hindsight.scoping": "global" }],
-	[{ hindsight: { agentName: "ada-cli" } }, { "hindsight.bankId": "ada-cli" }],
-	[
-		{ memory: { backend: "mnemosyne" }, mnemosyne: { dbPath: "/tmp/old.db", scoping: "global" } },
-		{ "memory.backend": "mnemopi", "mnemopi.dbPath": "/tmp/old.db", "mnemopi.scoping": "global" },
-	],
-	[{ mnemosyne: { dbPath: "/tmp/old.db" }, mnemopi: { dbPath: "/tmp/new.db" } }, { "mnemopi.dbPath": "/tmp/new.db" }],
 	[
 		{
 			tts: { localVoice: "bm_george" },

@@ -54,7 +54,7 @@ export function isTinyTitleLocalModelKey(value: string): value is TinyTitleLocal
 }
 
 /**
- * Local models for Mnemopi memory tasks (fact extraction + consolidation).
+ * Local models for memory summarization and extraction tasks.
  * These are larger (1B-1.7B) than the title models: structured extraction and
  * faithful summarization need more capacity than 3-6 word titles. All q4.
  * Ranking/recipe rationale lives in docs/local-models.md.

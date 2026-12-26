@@ -12,7 +12,6 @@ export const offBackend: MemoryBackend = {
 		return undefined;
 	},
 	async clear() {},
-	async enqueue() {},
 	async status() {
 		return {
 			backend: "off" as const,

@@ -4,12 +4,11 @@ import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
 import { sanitizeSkillName, writeManagedSkill } from "../autolearn/managed-skills";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { isNameClaimedByAuthoredSkill } from "../extensibility/skills";
-import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
-import { localBackend } from "../memory-backend/local-backend";
 import { cfgMemoryBackend } from "../memory-backend/settings";
+import { sanitizeMemoryChange } from "../memories/documents";
+import { enqueueMemoryChange, type MemoryScope } from "../memories/queue";
 import learnDescription from "../prompts/tools/learn.md" with { type: "text" };
 import type { ToolSession } from ".";
-import { hasRecallBackend, rememberToolFact, requireHindsight, requireMnemopi } from "./memory-tool-support";
 
 const lessonFields = {
 	memory: type("string").describe("the durable, self-contained lesson to remember (what, when, why)"),
@@ -25,20 +24,15 @@ const skillField = {
 	}).describe("also create or enhance a managed skill in the same call"),
 };
 
-const learnSchemaBase = type({ ...lessonFields, ...skillField });
-
-/** Offered only where every project recalls a global item; see {@link isGlobalMemoryScopeAvailable}. */
-const learnSchemaWithScope = type({
+const learnSchema = type({
 	...lessonFields,
-	"scope?": type("'project' | 'global'").describe(
-		"storage scope; defaults to project, global is for durable cross-project knowledge",
+	scope: type("'project' | 'global'").describe(
+		"required storage scope; choose project for project-specific knowledge and global only for cross-project knowledge",
 	),
 	...skillField,
 });
 
-type LearnSchema = typeof learnSchemaBase | typeof learnSchemaWithScope;
-
-export type LearnParams = typeof learnSchemaWithScope.infer;
+export type LearnParams = typeof learnSchema.infer;
 
 function textResult(text: string, details: Record<string, unknown>, isError?: true): AgentToolResult {
 	return { content: [{ type: "text", text }], ...(isError && { isError }), details };
@@ -55,39 +49,33 @@ function isClaimedSkillName(name: string): boolean {
 }
 
 /**
- * Persists a lesson to long-term memory and, given a `skill` payload, mints/enhances a managed skill.
- * Gated behind `autolearn.enabled` plus a `hindsight`, `mnemopi`, or `local` memory backend.
+ * Queues a lesson for local long-term memory and, given a `skill` payload, mints/enhances a managed skill.
+ * Gated behind `autolearn.enabled` and the local memory backend.
  */
-export class LearnTool implements AgentTool<LearnSchema> {
+export class LearnTool implements AgentTool<typeof learnSchema> {
 	readonly name = "learn";
-	/** A global lesson reaches every project's recall, so it needs the same approval as a file write. */
-	readonly approval = (args: unknown) => {
-		const params = args as Partial<LearnParams>;
-		return params.skill || params.scope === "global" || cfgMemoryBackend.get(this.session.settings) === "local"
-			? "write"
-			: "read";
-	};
+	/** Queuing either document scope is a durable local write. */
+	readonly approval = "write" as const;
 	readonly label = "Learn";
 	get description(): string {
-		return prompt.render(learnDescription, { globalScope: isGlobalMemoryScopeAvailable(this.session) });
+		return prompt.render(learnDescription, {});
 	}
-	get parameters(): LearnSchema {
-		return isGlobalMemoryScopeAvailable(this.session) ? learnSchemaWithScope : learnSchemaBase;
+	get parameters(): typeof learnSchema {
+		return learnSchema;
 	}
 	readonly strict = true;
 	readonly loadMode = "essential" as const;
-	readonly summary = "Capture a reusable lesson to memory (and optionally a managed skill)";
+	readonly summary = "Queue a reusable lesson for local memory (and optionally create a managed skill)";
 
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): LearnTool | null {
 		if (!cfgAutolearnEnabled.get(session.settings)) return null;
-		const stores = cfgMemoryBackend.get(session.settings) === "local" || hasRecallBackend(session);
-		return stores ? new LearnTool(session) : null;
+		return cfgMemoryBackend.get(session.settings) === "local" ? new LearnTool(session) : null;
 	}
 
-	async execute(toolCallId: string, params: LearnParams): Promise<AgentToolResult> {
-		const memoryMessage = await this.#storeLesson(toolCallId, params);
+	async execute(_toolCallId: string, params: LearnParams): Promise<AgentToolResult> {
+		const memoryMessage = this.#queueLesson(params);
 		const skill = params.skill;
 		if (!skill) return textResult(`${memoryMessage}.`, { skill: null });
 
@@ -121,39 +109,18 @@ export class LearnTool implements AgentTool<LearnSchema> {
 		});
 	}
 
-	/** Stores (or queues) the lesson and returns how; throws when nothing was stored, so no skill is written. */
-	async #storeLesson(toolCallId: string, params: LearnParams): Promise<string> {
-		const backend = cfgMemoryBackend.get(this.session.settings);
-		if (params.scope === "global" && backend !== "mnemopi" && backend !== "hindsight") {
-			throw new Error(`Global memory scope is not available with the ${backend} memory backend.`);
+	/** Durably queues a sanitized lesson; throws when empty, so no skill is written. */
+	#queueLesson(params: LearnParams): string {
+		if (cfgMemoryBackend.get(this.session.settings) !== "local") {
+			throw new Error("Local memory is disabled; no lesson was queued.");
 		}
-		if (backend === "mnemopi") {
-			const state = requireMnemopi(this.session);
-			// Resolved before writing, so an unsupported scoping mode is not reported as a storage failure.
-			const target = params.scope === "global" ? state.getGlobalRetainTarget() : undefined;
-			try {
-				await rememberToolFact(
-					state,
-					params.memory,
-					{ tool: "learn", importance: 0.8, context: params.context },
-					target,
-				);
-			} catch (error) {
-				throw new Error(`Mnemopi did not store the lesson: ${errorMessage(error)}`, { cause: error });
-			}
-			return "Lesson stored";
+		if (params.scope !== "project" && params.scope !== "global") {
+			throw new Error("Choose an explicit memory scope: project or global.");
 		}
-		if (backend === "local") {
-			const result = await localBackend.save?.(
-				{ agentDir: this.session.settings.getAgentDir(), cwd: this.session.cwd },
-				{ content: params.memory, context: params.context, source: "coding-agent-learn", importance: 0.8 },
-			);
-			if (!result || result.stored === 0) throw new Error("Lesson was empty after sanitization; nothing stored.");
-			return "Lesson stored";
-		}
-		const state = requireHindsight(this.session);
-		// Throws before queueing when global scope has no destination or the outbox cannot persist the lesson.
-		await state.enqueueRetain(toolCallId, [{ content: params.memory, context: params.context, scope: params.scope }]);
-		return "Lesson queued for retention";
+		const scope: MemoryScope = params.scope;
+		const change = sanitizeMemoryChange({ memory: params.memory, context: params.context });
+		if (!change.memory) throw new Error("Lesson was empty after sanitization; nothing queued.");
+		enqueueMemoryChange(this.session.settings.getAgentDir(), this.session.cwd, scope, change);
+		return `Lesson queued for ${scope} memory`;
 	}
 }

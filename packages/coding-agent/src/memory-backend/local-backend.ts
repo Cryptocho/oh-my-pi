@@ -2,24 +2,31 @@ import {
 	buildMemoryToolDeveloperInstructions,
 	clearMemoryData,
 	clearMemoryToolDeveloperInstructionsCache,
-	enqueueMemoryConsolidation,
-	saveLearnedLesson,
+	enqueueMemoryChange,
+	sanitizeMemoryChange,
 	startMemoryStartupTask,
 } from "../memories";
+import type { AgentSession } from "../session/agent-session";
 import type { MemoryBackend } from "./types";
 
-/**
- * Wraps the existing `memories/` module as a `MemoryBackend`.
- *
- * The rollout-summarisation pipeline (rollouts → SQLite → memory_summary.md) is
- * delegated unchanged. On top of it, `save()` persists `learn`-tool lessons to
- * `learned.md` (so `status()` reports `writable: true`); structured search is
- * still unavailable.
- */
+const queueStops = new WeakMap<AgentSession, () => void>();
+
+function stopQueue(session: AgentSession): void {
+	const stop = queueStops.get(session);
+	if (!stop) return;
+	stop();
+	queueStops.delete(session);
+}
+
+/** Local Markdown memory with scoped, durable background edits. */
 export const localBackend: MemoryBackend = {
 	id: "local",
 	start(options) {
-		startMemoryStartupTask(options);
+		stopQueue(options.session);
+		queueStops.set(options.session, startMemoryStartupTask(options));
+	},
+	stop(session) {
+		stopQueue(session);
 	},
 	async buildDeveloperInstructions(agentDir, cwd, settings, session, _taskDepth, sessionManager) {
 		return buildMemoryToolDeveloperInstructions(
@@ -29,15 +36,21 @@ export const localBackend: MemoryBackend = {
 			session ?? (sessionManager ? { sessionManager } : undefined),
 		);
 	},
-	async clear(agentDir, cwd, session) {
+	async clear(agentDir, cwd, session, scope = "project") {
+		clearMemoryData(agentDir, cwd, scope);
 		clearMemoryToolDeveloperInstructionsCache(session);
-		await clearMemoryData(agentDir, cwd);
-	},
-	async enqueue(agentDir, cwd) {
-		enqueueMemoryConsolidation(agentDir, cwd);
 	},
 	async save(context, input) {
-		return saveLearnedLesson(context.agentDir, context.cwd, input);
+		const change = sanitizeMemoryChange({ memory: input.content, context: input.context });
+		if (!change.memory) return { backend: "local", stored: 0, message: "Empty memory change; nothing was queued." };
+		const scope = input.scope ?? "project";
+		enqueueMemoryChange(context.agentDir, context.cwd, scope, change);
+		return {
+			backend: "local",
+			stored: 0,
+			queued: true,
+			message: `Memory change queued for ${scope} memory; it has not been applied yet.`,
+		};
 	},
 	async status() {
 		return {
@@ -46,7 +59,7 @@ export const localBackend: MemoryBackend = {
 			writable: true,
 			searchable: false,
 			message:
-				"Local rollout-summary memory is active; lessons from the `learn` tool are saved to learned.md. Structured search is not available.",
+				"Local memory uses global and project Markdown documents; scoped lessons are queued for background editing.",
 		};
 	},
 };

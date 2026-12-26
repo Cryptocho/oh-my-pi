@@ -55,9 +55,8 @@ async function makeNodeModules(packages: Record<string, { manifest: Record<strin
 }
 
 test.each([
-	["fastembed", "fastembed", undefined],
+	["runtime-consumer", "runtime-consumer", undefined],
 	["tar/lib/extract", "tar", "lib/extract"],
-	["@anush008/tokenizers", "@anush008/tokenizers", undefined],
 	["@huggingface/transformers/types", "@huggingface/transformers", "types"],
 ] as const)("splits the bare specifier %s", (request, packageName, subpath) => {
 	expect(splitBareSpecifier(request)).toEqual({ packageName, subpath });
@@ -65,14 +64,14 @@ test.each([
 
 test("resolves runtime-installed entries through require exports, main, or index.js (Bun #1763)", async () => {
 	const nodeModules = await makeNodeModules({
-		fastembed: {
+		"runtime-consumer": {
 			manifest: {
 				exports: { ".": { import: { default: "./esm.js" }, require: { default: "./cjs.js" } } },
 				main: "./fallback.js",
 			},
 			files: ["esm.js", "cjs.js", "fallback.js"],
 		},
-		"@anush008/tokenizers": { manifest: { main: "binding.node" }, files: ["binding.node"] },
+		"runtime-native": { manifest: { main: "binding.node" }, files: ["binding.node"] },
 		"onnxruntime-node": { manifest: { main: "dist/index" }, files: ["dist/index.js"] },
 		"onnxruntime-common": { manifest: { main: "dist" }, files: ["dist/index.js"] },
 		mapped: { manifest: { exports: { "./util": { require: "./lib/util.cjs" } } }, files: ["lib/util.cjs"] },
@@ -80,8 +79,8 @@ test("resolves runtime-installed entries through require exports, main, or index
 		"esm-only": { manifest: { exports: { ".": { import: "./index.mjs" } } }, files: ["index.mjs"] },
 	});
 	for (const [request, result] of [
-		["fastembed", "fastembed/cjs.js"],
-		["@anush008/tokenizers", "@anush008/tokenizers/binding.node"],
+		["runtime-consumer", "runtime-consumer/cjs.js"],
+		["runtime-native", "runtime-native/binding.node"],
 		["onnxruntime-node", "onnxruntime-node/dist/index.js"],
 		["onnxruntime-common", "onnxruntime-common/dist/index.js"],
 		["mapped/util", "mapped/lib/util.cjs"],
@@ -122,7 +121,7 @@ describe("installRuntimeModuleResolver", () => {
 	});
 
 	test("corrects a stock hit and a runtime-parent miss when the cache is reached through a symlink", async () => {
-		// Reaching the fastembed runtime cache through a link (Windows junction,
+		// Reaching a runtime cache through a link (Windows junction,
 		// a home directory redirected onto another volume) used to skip the
 		// stock-hit correction, so a compiled binary loaded `@huggingface/hub`'s
 		// root `index.ts` instead of its `dist` entry and died on that TS
@@ -132,11 +131,11 @@ describe("installRuntimeModuleResolver", () => {
 				manifest: { exports: { ".": { require: "./dist/index.js" } }, main: "./dist/index.js" },
 				files: ["index.ts", "dist/index.js"],
 			},
-			fastembed: {
+			"runtime-consumer": {
 				manifest: { main: "lib/cjs/index.js" },
 				files: ["lib/cjs/index.js"],
 			},
-			"@anush008/tokenizers": {
+			"runtime-native": {
 				manifest: { main: "index.js" },
 				files: ["index.js"],
 			},
@@ -159,12 +158,14 @@ describe("installRuntimeModuleResolver", () => {
 		try {
 			// Bun reports the requesting module realpath-resolved, so the parent
 			// lands outside the registered (linked) root as a plain string.
-			const fastembedParent = { filename: path.join(realNodeModules, "fastembed", "lib", "cjs", "index.js") };
-			expect(resolver._resolveFilename("@huggingface/hub", fastembedParent, false)).toBe(
+			const runtimeConsumerParent = {
+				filename: path.join(realNodeModules, "runtime-consumer", "lib", "cjs", "index.js"),
+			};
+			expect(resolver._resolveFilename("@huggingface/hub", runtimeConsumerParent, false)).toBe(
 				path.join(linkedNodeModules, "@huggingface", "hub", "dist", "index.js"),
 			);
-			expect(resolver._resolveFilename("@anush008/tokenizers", fastembedParent, false)).toBe(
-				path.join(linkedNodeModules, "@anush008", "tokenizers", "index.js"),
+			expect(resolver._resolveFilename("runtime-native", runtimeConsumerParent, false)).toBe(
+				path.join(linkedNodeModules, "runtime-native", "index.js"),
 			);
 		} finally {
 			uninstall();

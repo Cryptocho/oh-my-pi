@@ -1056,7 +1056,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 				modelRoles: { image: "openai/gpt-image-1" },
 				"generate_image.enabled": true,
 				"speechgen.enabled": true,
-				"memory.backend": "hindsight",
+				"memory.backend": "local",
 				"autolearn.enabled": true,
 			});
 		const restricted = await open({

@@ -11,11 +11,18 @@ describe("resolveMemoryBackend", () => {
 		resetSettingsForTest();
 	});
 
-	it("returns the hindsight backend when memory.backend is hindsight, regardless of legacy memories.enabled", async () => {
-		const a = Settings.isolated({ "memory.backend": "hindsight", "memories.enabled": false });
-		const b = Settings.isolated({ "memory.backend": "hindsight", "memories.enabled": true });
-		expect((await resolveMemoryBackend(a)).id).toBe("hindsight");
-		expect((await resolveMemoryBackend(b)).id).toBe("hindsight");
+	it("resolves only the local and off backend selections", async () => {
+		const local = Settings.isolated({ "memory.backend": "local" });
+		const off = Settings.isolated({ "memory.backend": "off" });
+		expect((await resolveMemoryBackend(local)).id).toBe("local");
+		expect((await resolveMemoryBackend(off)).id).toBe("off");
+	});
+
+	it("maps the legacy memories.enabled flag to local or off", async () => {
+		const enabled = Settings.isolated({ "memories.enabled": true });
+		const disabled = Settings.isolated({ "memories.enabled": false });
+		expect((await resolveMemoryBackend(enabled)).id).toBe("local");
+		expect((await resolveMemoryBackend(disabled)).id).toBe("off");
 	});
 
 	it("exposes inactive status when no session is available", async () => {

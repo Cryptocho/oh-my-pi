@@ -133,7 +133,6 @@ import {
 	type DroppedPrompt,
 	type PromptFollowUp,
 	type ResolvedRoleModel,
-	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 } from "../session/agent-session";
 import {
 	type AgentSessionHandle,
@@ -304,7 +303,6 @@ import type {
 	WorkingKind,
 	CompactionQueuedMessage,
 	ComposerOwner,
-	CwdChangeOptions,
 	InteractiveModeContext,
 	InteractiveModeInitOptions,
 	InteractiveSelectorDialogOptions,
@@ -2473,7 +2471,6 @@ export class InteractiveMode implements InteractiveModeContext {
 				await this.#btwController.dispose();
 				await this.#remoteMainBtwController.dispose();
 				await this.session.dispose({
-					mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 					reason,
 				});
 			},
@@ -2920,9 +2917,9 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/**
 	 * Re-point the process and every cwd-derived cache at `newCwd` (the SessionManager's cwd must already
-	 * reflect it). `false` means nothing was committed; `options.onWarning` runs at most once.
+	 * reflect it). `false` means nothing was committed.
 	 */
-	async applyCwdChange(newCwd: string, options: CwdChangeOptions): Promise<boolean> {
+	async applyCwdChange(newCwd: string): Promise<boolean> {
 		const previousCwd = getProjectDir();
 		const cannotChange = (error: unknown): false => {
 			this.showError(`Cannot change working directory to ${newCwd}: ${errorMessage(error)}`);
@@ -2934,23 +2931,20 @@ export class InteractiveMode implements InteractiveModeContext {
 			return cannotChange(error);
 		}
 		const scopedSettings = isSettingsInitialized() ? settings : undefined;
-		const rescope = async (cwd: string, restore: boolean): Promise<void> => {
-			const warning = await rescopeSessionToCwd(this.session, scopedSettings, cwd, { restore });
-			if (warning) options.onWarning(warning);
-		};
+		const rescope = async (cwd: string): Promise<void> => rescopeSessionToCwd(this.session, scopedSettings, cwd);
 		try {
-			await rescope(newCwd, options.restore === true);
+			await rescope(newCwd);
 		} catch (error) {
 			// Undo the whole transition so `false` reliably means nothing was committed.
 			this.sessionManager.setCwdWithoutRelocation(previousCwd);
 			try {
 				setProjectDir(previousCwd);
-				await rescope(previousCwd, true);
+				await rescope(previousCwd);
 			} catch (restoreError) {
 				const actual = this.sessionManager.getCwd();
 				try {
 					setProjectDir(actual);
-					await rescope(actual, true);
+					await rescope(actual);
 				} catch {}
 				this.showError(
 					`Failed to switch to ${newCwd} (${errorMessage(error)}), and restoring the previous workspace failed: ${errorMessage(restoreError)}`,
@@ -6498,7 +6492,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		// Report progress only once the teardown itself lingers.
 		const stillClosingTimer = setTimeout(() => {
-			this.showStatus("Still closing… (flushing memory backend / network)");
+			this.showStatus("Still closing… (draining session work)");
 		}, STILL_CLOSING_DELAY_MS);
 		try {
 			this.#streamPublisher?.dispose();
@@ -6513,7 +6507,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (this.#signalTeardown) await this.#signalTeardown(options?.reason);
 			else
 				await this.session.dispose({
-					mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 					reason: options?.reason,
 				});
 		} finally {

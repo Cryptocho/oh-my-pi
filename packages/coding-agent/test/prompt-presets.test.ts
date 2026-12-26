@@ -373,11 +373,15 @@ describe("prompt presets", () => {
 		sessions.push(session);
 		const refreshWatchdog = vi.spyOn(session, "setAdvisorWatchdogPrompt");
 		const originalPrompt = session.agent.state.systemPrompt.join("\n");
+		const events: Array<{ type: string; preset?: string }> = [];
+		const unsubscribe = session.subscribe(event => events.push(event));
 		expect(session.promptPreset).toBe("default");
 		expect(originalPrompt).toContain("default system prompt marker");
 		expect(originalPrompt).toContain("default rule marker");
 
 		await session.setPromptPreset("alternate");
+		expect(events).toContainEqual({ type: "prompt_preset_changed", preset: "alternate" });
+		expect(events.filter(event => event.type === "message_start" || event.type === "agent_start")).toEqual([]);
 		const switchedPrompt = session.agent.state.systemPrompt.join("\n");
 		expect(session.promptPreset).toBe("alternate");
 		expect(switchedPrompt).toContain("alternate system prompt marker");
@@ -389,5 +393,6 @@ describe("prompt presets", () => {
 		expect(session.promptPreset).toBe("default");
 		expect(session.agent.state.systemPrompt.join("\n")).toContain("default system prompt marker");
 		expect(refreshWatchdog).toHaveBeenLastCalledWith(expect.stringContaining("default watchdog marker"));
+		unsubscribe();
 	});
 });

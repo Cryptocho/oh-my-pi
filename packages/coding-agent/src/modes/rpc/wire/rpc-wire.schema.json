@@ -5154,6 +5154,22 @@
 			],
 			"description": "Coalesced snapshot of the displayable steering/follow-up queue, sent whenever it changes."
 		},
+		"PromptPresetChangedEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "prompt_preset_changed"
+				},
+				"preset": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"type",
+				"preset"
+			],
+			"description": "The active prompt preset changed."
+		},
 		"RpcAgentEvent": {
 			"anyOf": [
 				{
@@ -5260,6 +5276,9 @@
 				},
 				{
 					"$ref": "#/$defs/QueueUpdateEvent"
+				},
+				{
+					"$ref": "#/$defs/PromptPresetChangedEvent"
 				}
 			],
 			"description": "A session event, discriminated by `type`; `set_event_filter` selects which are sent."

@@ -253,7 +253,7 @@ import { expandSlashCommand, type FileSlashCommand, loadSlashCommands } from "..
 import { normalizeToolEventInput, resolveToolEventInput } from "../extensibility/tool-event-input";
 import { GoalRuntime } from "../goals/runtime";
 import type { GoalModeState, GoalTokenUsage } from "../goals/state";
-import type { HindsightSessionState } from "../hindsight/state";
+import type { MemoryBackend } from "../memory-backend/types";
 import {
 	InternalUrlRouter,
 	type LocalProtocolOptions,
@@ -265,9 +265,6 @@ import type { IrcMessage } from "../irc/irc-types";
 import { agentMesh } from "../irc/mesh";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { DaemonCompletionEvent } from "../daemon/protocol";
-import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "../memory-backend/recall-entry";
-import { shutdownMnemopiEmbedClient } from "../mnemopi/embed-client";
-import { getMnemopiSessionState, type MnemopiSessionState, setMnemopiSessionState } from "../mnemopi/state";
 import { MAGIC_KEYWORDS, type MagicKeywordContext, type MagicKeywordId } from "../modes/magic-keywords";
 import { containsMagicKeyword } from "./magic-keywords";
 import { parseTurnBudget } from "../modes/turn-budget";
@@ -310,8 +307,6 @@ import {
 	agentTranscriptStorage,
 } from "../registry/agent-registry";
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
-import { releaseSharpshooterSession } from "../sharpshooter/backend";
-import { flushSharpshooterExtraction } from "../sharpshooter/extract";
 import { toolReadsSkillUris } from "../system-prompt";
 import {
 	AUTO_THINKING,
@@ -430,7 +425,6 @@ import type {
 	SteerOptions,
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
-import { SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "./agent-session-types";
 import { writeArtifact } from "./artifacts";
 import { type PowerAssertionHandle, startPowerAssertion } from "./power-assertion-backend";
 import { renderAttachmentSourceNotice, renderAudioAttachmentSourceNotice } from "./attachment-source-notice";
@@ -610,7 +604,6 @@ import { PromptFollowUps } from "./prompt-follow-ups";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
 import { carryDraftImageFiles, userTurnForRewind } from "./user-turn-rewind";
-import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { anonymizeSessionTranscripts } from "./session-anonymizer";
 import {
 	formatSessionDumpText,
@@ -1746,11 +1739,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#postPromptTasksResolve: (() => void) | undefined = undefined;
 	#postPromptTasksAbortController = new AbortController();
 	/**
-	 * Cancels the current turn's pre-dispatch setup (memory-backend auto-recall and
-	 * other awaited preparation in {@link #prepareAgentStart}) when {@link abort} runs.
+	 * Cancels the current turn's pre-dispatch setup (deferred extensions and other
+	 * awaited preparation in {@link #prepareAgentStart}) when {@link abort} runs.
 	 * Bumping {@link #promptGeneration} only makes the cooperative `isCurrent()` checks
-	 * return false; a blocking network recall cannot observe that until it resolves, so
-	 * Esc would otherwise stall for the full recall timeout (issue #12668).
+	 * return false, so awaited setup also needs an abort signal to unwind promptly.
 	 */
 	#promptSetupAbortController: AbortController | undefined;
 	/**
@@ -1910,7 +1902,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #promptCacheDispatch = new WeakMap<Context, () => void>();
 	/** {@link #branchPromptCacheObservation}'s fold of the current branch view. */
 	#branchPromptCacheScan: BranchPromptCacheScan | undefined;
-	#hindsightSessionState: HindsightSessionState | undefined = undefined;
 	readonly #memory: SessionMemory;
 	readonly rawSseDebugBuffer: RawSseDebugBuffer;
 	/** The main loop's provider request in flight, traced for the transcript's connection line. */
@@ -3049,22 +3040,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#stats = new SessionStatsTracker(statsHost);
 		const memoryHost: SessionMemoryHost = {
-			agent: this.agent,
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
 			isDisposed: () => this.#isDisposed,
-			cwd: () => this.sessionManager.getCwd(),
-			addDisposer: dispose => this.addDisposer(dispose),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			memoryBackendSession: () => this,
-			getHindsightSessionState: () => this.getHindsightSessionState(),
-			setHindsightSessionState: state => this.setHindsightSessionState(state),
-			getMnemopiSessionState: () => this.getMnemopiSessionState(),
-			takeMnemopiSessionState: () => setMnemopiSessionState(this, undefined),
-			restoreBaseSystemPromptBeforeMemoryPromotion: prompt => {
-				this.#tools.restoreBaseSystemPrompt(prompt, this.#tools.systemPromptSources);
-				this.agent.setSystemPrompt(prompt);
-			},
 			proposeHeadRefresh: () => this.#tools.proposeHeadRefresh(),
 			replaceMemoryTools: tools => this.#tools.replaceMemoryTools(tools),
 		};
@@ -3309,7 +3289,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queuedMessageCount: () => this.queuedMessageCount,
 			planModeEnabled: () => this.#planModeState?.enabled === true,
 			model: () => this.model,
-			memoryBackendSession: () => this,
 			forcedSeq: () => this.#forcedHeadSeq,
 			headFoldAllowed: (modelKey, foldedAtSeq) =>
 				foldedAtSeq < this.#forcedHeadSeq ||
@@ -3317,8 +3296,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				(!this.#promptCacheWarmFor(modelKey) && !this.#promptCacheBeingWritten(modelKey)),
 			onHeadFolded: fold => this.#onHeadFolded(fold),
 			persistedHead: model => this.#persistedHeadFor(model),
-			clearMemoryPromotionSnapshot: () => this.#memory.clearPromotionSnapshot(),
-			captureMemoryPromotionSnapshot: prompt => this.#memory.capturePromotionSnapshot(prompt),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			notifyCommandMetadataChanged: () => this.#notifyCommandMetadataChanged(),
 			localProtocolOptions: () => this.#localProtocolOptions(),
@@ -3715,7 +3692,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (this.#isDisposed) return;
 				this.#experimentalContextNotesReminder = { prompt, generation: this.#promptGeneration };
 			},
-			memoryBackendSession: () => this,
 			emitSessionEvent: (event, options) => this.#emitSessionEvent(event, options),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			onServerCompactionProgress: progress => {
@@ -4445,25 +4421,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Request preference from the live setting for the current model's API. */
 	get preferWebsockets(): boolean | undefined {
 		return resolveWebsocketPreference(this.settings, this.model);
-	}
-
-	getHindsightSessionState(): HindsightSessionState | undefined {
-		return this.#hindsightSessionState;
-	}
-
-	/** Whether the hindsight memory backend is active for this session. */
-	get hindsightActive(): boolean {
-		return this.#hindsightSessionState !== undefined;
-	}
-
-	setHindsightSessionState(state: HindsightSessionState | undefined): HindsightSessionState | undefined {
-		const previous = this.#hindsightSessionState;
-		this.#hindsightSessionState = state;
-		return previous;
-	}
-
-	getMnemopiSessionState(): MnemopiSessionState | undefined {
-		return getMnemopiSessionState(this);
 	}
 
 	/** TTSR manager for time-traveling stream rules */
@@ -8721,7 +8678,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.agent.prepareQueuedMessages === this.#prepareQueuedUserMessages) {
 			this.agent.prepareQueuedMessages = undefined;
 		}
-		this.#memory.cancelLocalMemoryStartup();
 		this.#titleGenerationAbortController.abort();
 		this.#abortAutolearnCapture();
 		this.#irc.flushPending();
@@ -8876,42 +8832,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #disposeMnemopi(
-		state: MnemopiSessionState | undefined,
-		consolidateTimeoutMs: number | undefined,
-	): Promise<void> {
-		try {
-			await state?.dispose({ timeoutMs: consolidateTimeoutMs });
-		} finally {
-			// Consolidation may embed final memories, so drop the embedding-server connection only afterward.
-			await shutdownMnemopiEmbedClient();
-		}
-	}
-
-	/**
-	 * Retains the turns Hindsight's auto-retain left behind (it waits for `retainEveryNTurns`
-	 * new turns). Bounded like Mnemopi's consolidation, by default the interactive shutdown
-	 * budget, so an unreachable server cannot hold the exit; a retain past the deadline is
-	 * cancelled rather than sent late.
-	 */
-	async #retainHindsightRemainder(
-		state: HindsightSessionState | undefined,
-		timeoutMs = SHUTDOWN_CONSOLIDATE_BUDGET_MS,
-	): Promise<void> {
-		if (!state) return;
-		const cancel = new AbortController();
-		try {
-			await withTimeout(
-				state.retainRemainingTurns(cancel.signal),
-				timeoutMs,
-				"Timed out retaining the last Hindsight turns during dispose",
-			);
-		} catch (error) {
-			cancel.abort();
-			logger.warn("Session dispose: Hindsight final retain did not finish", { error: String(error) });
-		}
-	}
-
 	async #doDispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
 		this.beginDispose();
 		// Stop cache warming before the drain windows below: an armed tick firing
@@ -8962,18 +8882,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			logger.warn("Post-prompt tasks still draining at dispose deadline", { error: String(error) });
 		}
 		await this.#drainAutolearnCapture();
-		await this.#memory.transition;
+		await this.#memory.settle();
+		await this.#memory.stop();
 
-		const hindsightState = this.getHindsightSessionState();
-		const mnemopiState = setMnemopiSessionState(this, undefined);
-		// Bound the wait for a just-fired sharpshooter extraction before dropping
-		// its subscriptions, so print-mode exits don't cut queued-delta writes.
-		const sharpshooterFlushed = flushSharpshooterExtraction(this, options.mnemopiConsolidateTimeoutMs);
-		try {
-			releaseSharpshooterSession(this);
-		} catch (error) {
-			logger.warn("Session dispose: Sharpshooter release failed", { error: String(error) });
-		}
 		const advisorRecorderClosed = this.#advisors.recorderClosed();
 		await this.#leftoverProcesses.reap();
 		releaseShellSessions(this.sessionManager.getSessionId());
@@ -8984,9 +8895,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#releaseOwnedComputerSessions(this.#eval.getKernelOwnerId()),
 			this.#disconnectOwnedMcp(),
 			advisorRecorderClosed,
-			hindsightState?.flushRetainQueue() ?? Promise.resolve(),
-			this.#disposeMnemopi(mnemopiState, options.mnemopiConsolidateTimeoutMs),
-			sharpshooterFlushed,
 		]);
 		for (const result of results) {
 			if (result.status === "rejected") {
@@ -9001,12 +8909,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#movedFromEmptySessionFile = undefined;
 		this.#closeAllProviderSessions("dispose");
 		this.#maintenance.cancelSpeculation();
-		// Detach before the drain so a late agent_end starts no auto-retain and the tool-retain
-		// queue takes no more items. The final retain below still runs on this disposed state:
-		// the transcript retain path must not require the session to own the state or the queue
-		// to be open (hindsight-auto-retain.test.ts pins this).
-		this.setHindsightSessionState(undefined);
-		hindsightState?.dispose();
 
 		// A dispose triggered mid-turn (Ctrl-C / timeout / hard-killed subagent)
 		// only *signals* the agent loop via the earlier abort(); the loop and the
@@ -9037,8 +8939,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Keep that wave alive through this session's process teardown, including
 		// commands that started under a session id this one has since replaced.
 		await Promise.all([drainAbortedShells(this.sessionManager.getSessionId()), this.#bash.drainCancelled()]);
-		// After the drain, so a turn the dispose cut off is retained with its last message.
-		await this.#retainHindsightRemainder(hindsightState, options.mnemopiConsolidateTimeoutMs);
 		// Forwarding stays connected through the drain above so a tool that
 		// settles inside it still reaches subscribers (issue #18450); detach now
 		// so events past the deadline are neither forwarded nor persisted.
@@ -9153,7 +9053,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#maintenance.cancelSpeculation();
 		this.#freshProviderSessionId = Bun.randomUUIDv7();
 		this.#syncAgentSessionId();
-		this.#memory.rekeyForCurrentSessionId();
 		this.#restartHeads();
 		return {
 			previousSessionId,
@@ -9243,7 +9142,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#closeAllProviderSessions("reset context");
 		this.#freshProviderSessionId = Bun.randomUUIDv7();
 		this.#syncAgentSessionId();
-		this.#memory.rekeyForCurrentSessionId();
 		this.#restartHeads();
 
 		// Re-arm the approved-plan reference: the reset dropped the plan-approved
@@ -9254,10 +9152,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// history rewrite (issue #1246).
 		this.#planReferenceSent = false;
 
-		// Re-prime the advisors across the conversation boundary and undo any
-		// memory promotion so the next turn rebuilds from the base system prompt.
+		// Re-prime the advisors across the conversation boundary.
 		this.#advisors.resetSessionState();
-		await this.#memory.resetContextForNewTranscript();
 
 		// Record a durable boundary on the persisted branch. The collapsed live
 		// transcript and the model-context rebuild start emission after the latest
@@ -9879,33 +9775,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.advertisedPerCallModel;
 	}
 
-	/** Cancels the local rollout-memory startup owned by this session. */
-	cancelLocalMemoryStartup(): void {
-		this.#memory.cancelLocalMemoryStartup();
-	}
-
-	/** Starts a new local rollout-memory generation and cancels its predecessor. */
-	beginLocalMemoryStartup(): AbortSignal {
-		return this.#memory.beginLocalMemoryStartup();
-	}
-
-	/** Releases the local startup slot if `signal` still owns it. */
-	endLocalMemoryStartup(signal: AbortSignal): void {
-		this.#memory.endLocalMemoryStartup(signal);
-	}
-
 	/**
 	 * Runs the session's initial memory backend start, called once by `createAgentSession`.
-	 * Prompts and disposal wait for it, so a first prompt sent right away still gets recall.
+	 * Prompts and disposal wait for it, so the initial prompt uses the selected backend.
 	 */
-	startMemoryBackend(start: () => Promise<void>): Promise<void> {
+	startMemoryBackend(start: () => Promise<MemoryBackend>): Promise<void> {
 		return this.#memory.start(start);
 	}
 
-	/** Apply the backend; cwd rebinding can skip Mnemopi auto-retention while still draining writes. */
-	applyMemoryBackend(options: { retainMnemopi?: boolean } = {}): Promise<void> {
+	/** Apply the backend after settings or project scope changes. */
+	applyMemoryBackend(): Promise<void> {
 		if (!this.memoryEnabled) return Promise.resolve();
-		return this.#memory.applyMemoryBackend(options);
+		return this.#memory.applyMemoryBackend();
 	}
 
 	/** Resolves once every memory-setting edit so far, and the backend transitions it started, has settled. */
@@ -12017,7 +11898,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Stage extension results; committing them must remain synchronous with delivery validation.
 	 *
-	 * `signal` cancels awaited setup (memory auto-recall) for both direct and queued turns.
+	 * `signal` cancels awaited setup for both direct and queued turns.
 	 * `origin` decides the disposal contract: a direct prompt admitted before {@link beginDispose}
 	 * still runs to a settled turn, while a queued turn never starts on a disposed session.
 	 */
@@ -12037,8 +11918,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(!this.#isDisposed || alreadyDisposing) &&
 			!signal?.aborted;
 		const cancelled = { toolCommandDelivery: { catalog: false, routes: false }, commit: () => undefined };
-		// Memory recall searches what the user typed; a skill prompt's text is mostly the injected skill body.
-		const recallText = (message.role === "custom" && titleTextFromSkillPrompt(message)) || prompt;
 		const laps = new Laps();
 		if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
 		laps.lap("extensionsMs");
@@ -12060,10 +11939,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			laps.lap("memoryMs");
 			if (!isCurrent()) return cancelled;
 			const sourceBase = this.#tools.baseSystemPrompt;
-			const basePreparation = await this.#tools.buildSystemPromptForAgentStart(recallText, isCurrent, signal);
 			laps.lap("systemPromptMs");
 			if (!isCurrent()) return cancelled;
-			const result = await this.#extensionRunner?.emitBeforeAgentStart(prompt, images, basePreparation.systemPrompt);
+			const result = await this.#extensionRunner?.emitBeforeAgentStart(prompt, images, sourceBase);
 			laps.lap("hooksMs");
 			if (!isCurrent()) return cancelled;
 			// Overrides are opaque replacements, not string patches. Re-run only policy preparation
@@ -12080,17 +11958,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			};
 			if (!overrideIsCurrent()) continue;
 			const messages: AgentMessage[] = [];
-			if (basePreparation.memoryNotice) {
-				messages.push({
-					role: "custom",
-					customType: MEMORY_RECALL_CHANGES_MESSAGE_TYPE,
-					content: basePreparation.memoryNotice.content,
-					details: basePreparation.memoryNotice.details,
-					display: false,
-					attribution: "agent",
-					timestamp: Date.now(),
-				});
-			}
 			const attribution = "attribution" in message ? message.attribution : undefined;
 			for (const payload of result?.messages ?? []) {
 				const normalized = normalizeCustomMessagePayload(payload);
@@ -12118,14 +11985,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!overrideIsCurrent()) continue;
 			logger.debug("Agent start prepared", { origin, attempts: attempt + 1, ...laps.record() });
 			return {
-				toolCommandDelivery: toolCommandPromptDelivery(basePreparation.systemPrompt, result?.systemPrompt),
+				toolCommandDelivery: toolCommandPromptDelivery(sourceBase, result?.systemPrompt),
 				commit: () => {
-					// No await may separate ownership validation from publishing memory and policy.
+					// No await may separate ownership validation from publishing policy.
 					if (!isCurrent() || !overrideIsCurrent()) return undefined;
-					if (basePreparation.commit?.() === false) return undefined;
 					this.#noteTurnSystemPromptOverride(result?.systemPrompt);
 					if (result?.systemPrompt !== undefined) {
-						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt);
+						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, sourceBase);
 					} else {
 						this.#tools.clearTurnSystemPromptOverride();
 						this.agent.setSystemPrompt(this.#tools.baseSystemPrompt);
@@ -15197,8 +15063,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (const controller of this.#commandAbortControllers) controller.abort(options?.reason);
 			this.#recovery.abortRetry();
 			this.#promptGeneration++;
-			// Cancel any awaited pre-dispatch setup (e.g. Hindsight auto-recall) so the
-			// admitted submission unwinds now instead of at the recall timeout (#12668).
+			// Cancel any awaited pre-dispatch setup so the admitted submission unwinds now.
 			this.#promptSetupAbortController?.abort(options?.reason);
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			let manualCompactionCleanup: Promise<void> | undefined;
@@ -15416,14 +15281,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#models.restoreThinkingLevel(this.configuredThinkingLevel());
 			// The new transcript has no head of its own yet: its first request folds one.
 			this.#restartHeads();
-			this.#memory.rekeyForCurrentSessionId();
-			// The new session is committed, so a memory backend whose prompt rebuild fails must not stop the rest
-			// of its setup. The rebuild below renders the prompt again.
-			try {
-				await this.#memory.resetContextForNewTranscript();
-			} catch (error) {
-				logger.warn("Failed to reset the memory context for the new session", { error: String(error) });
-			}
 			await this.#resetPromptPresetForNewSession();
 			this.#pendingNextTurnMessages = [];
 			this.#pendingExcludedRows = [];
@@ -15596,10 +15453,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The list is the same, but under a new session id: no list write tells the backend.
 			this.#mirrorTodoPhases();
 			this.#scheduledPrompts.reload();
-			this.#memory.rekeyForCurrentSessionId();
 			this.#advisors.reattachRecorderFeeds();
 			advisorRecordersDetached = false;
-			await this.#memory.resetContextForNewTranscript();
 			await this.#resetPromptPresetForNewSession();
 			try {
 				await this.proposeHeadRefresh();
@@ -17843,7 +17698,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousBaseSystemPrompt = this.#tools.baseSystemPrompt;
 		const previousSystemPromptSources = this.#tools.systemPromptSources;
 		const previousSystemPrompt = this.agent.state.systemPrompt;
-		const previousBaseSystemPromptBeforeMemoryPromotion = this.#memory.promotionSnapshot;
 		const previousHeads = this.#tools.captureHeads();
 		const previousUnpersistedHead = this.#unpersistedHead;
 		const previousFreshProviderSessionId = this.#freshProviderSessionId;
@@ -17920,7 +17774,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.sessionManager.clearTaskSiblingCandidate();
 			}
 			this.#syncAgentSessionId(undefined, false);
-			this.#memory.rekeyForCurrentSessionId();
 
 			// The target's own model preset decides its roles; one recorded before presets keeps the live one.
 			if (this.#agentKind === "main") {
@@ -18065,9 +17918,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 			this.#restoreSamplingOverrides();
 
-			if (switchingToDifferentSession) {
-				await this.#memory.resetContextForNewTranscript();
-			}
 			// The switch has committed: a rolled-back one must not write the target's journal.
 			this.#persistRebuiltEvalStateContext(this.agent.state.messages);
 			if (switchingToDifferentSession || didReloadConversationChange) {
@@ -18153,12 +18003,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#restoreSamplingOverrides();
 			this.#freshProviderSessionId = previousFreshProviderSessionId;
 			this.#syncAgentSessionId(previousSessionState.sessionId, false);
-			this.#memory.rekeyForCurrentSessionId();
 			this.agent.setTools(previousTools);
 			this.#tools.restoreHeads(previousHeads);
 			this.#unpersistedHead = previousUnpersistedHead;
 			this.#tools.restoreBaseSystemPrompt(previousBaseSystemPrompt, previousSystemPromptSources);
-			this.#memory.restorePromotionSnapshot(previousBaseSystemPromptBeforeMemoryPromotion);
 			this.agent.setSystemPrompt(previousSystemPrompt);
 			this.agent.replaceMessages(previousAgentMessages);
 			this.agent.replaceQueues(
@@ -18432,8 +18280,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#freshProviderSessionId = undefined;
 			this.#adoptInheritedProviderPromptCacheKey();
 			this.#syncAgentSessionId();
-			this.#memory.rekeyForCurrentSessionId();
-			await this.#memory.resetContextForNewTranscript();
 			await this.#resetPromptPresetForNewSession();
 
 			// Reload messages from entries (works for both file and in-memory mode)
@@ -18576,8 +18422,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#freshProviderSessionId = undefined;
 			this.#adoptInheritedProviderPromptCacheKey();
 			this.#syncAgentSessionId();
-			this.#memory.rekeyForCurrentSessionId();
-			await this.#memory.resetContextForNewTranscript();
 
 			const sessionContext = this.buildDisplaySessionContext();
 
@@ -20289,6 +20133,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			await this.#applyPromptPreset?.(preset);
 			await this.proposeHeadRefresh();
+			this.#emit({ type: "prompt_preset_changed", preset });
 		} catch (error) {
 			this.#promptPreset = previous;
 			try {

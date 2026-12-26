@@ -200,11 +200,12 @@ describe("remote desktop controller", () => {
 		controller.dispose();
 	});
 
-	test("publishes queue changes from queue_update while the model is silent", async () => {
+	test("publishes queue and CLI prompt preset changes while the model is silent", async () => {
 		const sessionEvents = new Set<(event: AgentSessionEvent) => void>();
 		const emittedTypes: string[] = [];
 		const frames: RemoteDesktopFrame[] = [];
 		let queuedMessages = { steering: [] as string[], followUp: [] as string[], liveSteered: 0 };
+		let activePreset = "default";
 		const session = {
 			sessionManager: {
 				getSessionId: () => "session-queue-silent",
@@ -230,6 +231,9 @@ describe("remote desktop controller", () => {
 			getAvailableEffortSelectors: () => [],
 			getQueuedMessages: () => queuedMessages,
 			getGoalModeState: () => undefined,
+			get promptPreset() {
+				return activePreset;
+			},
 			subscribe: (listener: (event: AgentSessionEvent) => void) => {
 				sessionEvents.add(listener);
 				return () => sessionEvents.delete(listener);
@@ -283,7 +287,18 @@ describe("remote desktop controller", () => {
 		expect(response(frames, owner.connectionId, "delta")).toMatchObject({
 			queuedMessages: { steering: [], followUp: [], liveSteered: 0 },
 		});
-		expect(emittedTypes).toEqual(["queue_update", "queue_update"]);
+		activePreset = "creative";
+		const presetEvent: AgentSessionEvent = {
+			type: "prompt_preset_changed",
+			preset: activePreset,
+		};
+		emittedTypes.push(presetEvent.type);
+		for (const listener of sessionEvents) listener(presetEvent);
+		await new Promise(resolve => setTimeout(resolve, 60));
+		expect(response(frames, owner.connectionId, "delta")).toMatchObject({
+			promptPreset: "creative",
+		});
+		expect(emittedTypes).toEqual(["queue_update", "queue_update", "prompt_preset_changed"]);
 		expect(response(frames, owner.connectionId, "snapshot")?.type).toBe("snapshot");
 		controller.dispose();
 	});

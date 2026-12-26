@@ -181,7 +181,6 @@ function onnxOpenSpec(modelKey: TinyLocalModelKey, modelEnv: Record<string, stri
 	return {
 		key: tinyUnitKey(modelKey, "onnx", modelEnv),
 		params: {
-			worker: "tiny",
 			label: `tiny onnx ${modelKey}`,
 			application: application!,
 			args,
@@ -207,7 +206,6 @@ async function mlxOpenSpec(
 	return {
 		key: tinyUnitKey(modelKey, "mlx", modelEnv),
 		params: {
-			worker: "tiny",
 			label: `tiny mlx ${modelKey}`,
 			application: python,
 			args: [

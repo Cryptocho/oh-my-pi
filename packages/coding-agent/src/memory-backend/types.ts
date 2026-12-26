@@ -1,35 +1,23 @@
 /**
  * Memory backend abstraction.
  *
- * Backends are mutually exclusive — `await resolveMemoryBackend(settings)` returns
- * exactly one. Implementations MUST be self-contained: they own the per-session
- * state they create in `start()` and tear it down on `clear()`.
+ * `resolveMemoryBackend(settings)` selects exactly one backend. Session-scoped
+ * work started by `start()` is released by `stop()` when provided; `clear()`
+ * only clears stored memory data.
  */
 
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
-import type { HindsightSessionStateApi } from "../hindsight/state";
-import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
 
-export type MemoryBackendId = "off" | "local" | "hindsight" | "mnemopi" | "sharpshooter";
+export type MemoryBackendId = "off" | "local";
 
 export interface MemoryBackendStatus {
 	backend: MemoryBackendId;
 	active: boolean;
 	writable: boolean;
 	searchable: boolean;
-	scope?: string;
-	retainBank?: string;
-	recallBanks?: string[];
-	workingCount?: number;
-	episodicCount?: number;
-	tripleCount?: number;
-	lastMemory?: string;
-	lastRecall?: boolean;
-	database?: string;
 	message?: string;
 	error?: string;
 }
@@ -59,8 +47,7 @@ export interface MemoryBackendSearchResult {
 export interface MemoryBackendSaveInput {
 	content: string;
 	context?: string;
-	source?: string;
-	importance?: number;
+	scope?: "global" | "project";
 }
 
 export interface MemoryBackendSaveResult {
@@ -89,21 +76,6 @@ export interface MemoryBackendStartOptions {
 	modelRegistry: ModelRegistry;
 	agentDir: string;
 	taskDepth: number;
-	parentHindsightSessionState?: HindsightSessionStateApi;
-	parentMnemopiSessionState?: MnemopiSessionStateApi;
-}
-
-/** A successful recall, including an empty result, staged until user-turn delivery. */
-export interface MemoryPromptPreparation {
-	context?: string;
-	/**
-	 * Model-facing note delivered with this turn's user message, e.g. what changed in the
-	 * memories a reused recall holds. Persisted in the transcript as a hidden custom message
-	 * whose `details` carry the backend's bookkeeping, so both land only once delivered.
-	 */
-	notice?: { content: string; details: unknown };
-	/** Commit synchronously after delivery validation; false rejects lost ownership without state writes. */
-	commit(): boolean;
 }
 
 export interface MemoryBackend {
@@ -117,6 +89,9 @@ export interface MemoryBackend {
 	 * memory backend cannot break the agent loop.
 	 */
 	start(options: MemoryBackendStartOptions): void | Promise<void>;
+
+	/** Stop session-scoped work before this backend is replaced or the session is disposed. */
+	stop?(session: AgentSession): void | Promise<void>;
 
 	/**
 	 * Markdown injected as the system-prompt append section.
@@ -137,11 +112,8 @@ export interface MemoryBackend {
 		sessionManager?: SessionManager,
 	): Promise<string | undefined>;
 
-	/** Wipe all persisted state for this backend (slash `/memory clear`). */
-	clear(agentDir: string, cwd: string, session?: AgentSession): Promise<void>;
-
-	/** Force consolidation/retain to happen now (slash `/memory enqueue`). */
-	enqueue(agentDir: string, cwd: string, session?: AgentSession): Promise<void>;
+	/** Clear local project memory by default, or the global documents when requested. */
+	clear(agentDir: string, cwd: string, session?: AgentSession, scope?: "project" | "global"): Promise<void>;
 
 	/** Structured state for UI, slash commands, and extensions. */
 	status?(context: MemoryBackendOperationContext): Promise<MemoryBackendStatus>;
@@ -155,52 +127,4 @@ export interface MemoryBackend {
 
 	/** Explicit user-facing save operation. */
 	save?(context: MemoryBackendOperationContext, input: MemoryBackendSaveInput): Promise<MemoryBackendSaveResult>;
-
-	/** Render backend-specific memory statistics as markdown (`/memory stats`). */
-	stats?(agentDir: string, cwd: string, session?: AgentSession): Promise<string | undefined>;
-
-	/** Render backend-specific memory diagnostics as markdown (`/memory diagnose`). */
-	diagnose?(agentDir: string, cwd: string, session?: AgentSession): Promise<string | undefined>;
-	/** Render pending deltas awaiting consolidation (`/memory queue`). */
-	queuePreview?(context: MemoryBackendOperationContext): Promise<string | undefined>;
-	/**
-	 * Optional hook to inject a backend-specific block into the current turn's
-	 * system prompt before the agent starts generating.
-	 *
-	 * This is the only place a backend can affect the very first answer of a
-	 * fresh session. Context is appended to the winning base prompt at delivery;
-	 * commit publishes the cached snippet and first-turn consumption together.
-	 * Return undefined when the turn should not count as the first one (ineligible or
-	 * cancelled); a context-less preparation consumes the turn without changing the prompt.
-	 */
-	beforeAgentStartPrompt?(
-		session: AgentSession,
-		promptText: string,
-		signal?: AbortSignal,
-	): Promise<MemoryPromptPreparation | undefined>;
-
-	/**
-	 * Optional hook to splice extra context into a compaction summarization.
-	 *
-	 * Called from the compaction call site before the LLM summary is requested.
-	 * Returning a string appends one entry to the compaction's `extraContext`
-	 * list (which becomes part of the summarization prompt). Return `undefined`
-	 * to inject nothing — the local backend takes this branch because its
-	 * summary is already part of the system prompt. `signal` aborts when the
-	 * compaction pass is cancelled or superseded.
-	 */
-	preCompactionContext?(
-		messages: AgentMessage[],
-		settings: Settings,
-		session?: AgentSession,
-		signal?: AbortSignal,
-	): Promise<string | undefined>;
-
-	/**
-	 * Optional hook to apply live edits to this backend's own `<id>.*` settings
-	 * (`changed` lists them) in a running top-level session. When omitted, the
-	 * session re-applies the whole backend (`applyMemoryBackend`), which rebuilds
-	 * its runtime state, memory tools, and prompt from the current settings.
-	 */
-	applySettings?(session: AgentSession, changed: readonly string[]): Promise<void>;
 }

@@ -1,6 +1,5 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, it, spyOn } from "bun:test";
-import { closeMemoryDb, openMemoryDb } from "@oh-my-pi/pi-coding-agent/memories/storage";
 import { AgentStorage, SCHEMA_VERSION } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { UsageCounter } from "@oh-my-pi/pi-coding-agent/utils/usage-counter";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -253,7 +252,6 @@ it("opens a current AgentStorage and memory schema under a peer's write lock wit
 	// The credential store opens lazily; create its schema now so the locked open below finds it current.
 	expect(await created.listAuthCredentials()).toEqual([]);
 	AgentStorage.close();
-	closeMemoryDb(openMemoryDb(path));
 
 	const peer = new Database(path);
 	try {
@@ -264,7 +262,6 @@ it("opens a current AgentStorage and memory schema under a peer's write lock wit
 		const storage = await AgentStorage.open(path);
 		expect(storage.getModelUsageOrder()).toEqual(["anthropic/claude-test"]);
 		expect(await storage.listAuthCredentials()).toEqual([]);
-		closeMemoryDb(openMemoryDb(path));
 	} finally {
 		peer.run("ROLLBACK");
 		peer.close();

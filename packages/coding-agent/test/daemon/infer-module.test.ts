@@ -68,10 +68,9 @@ class InferTunnel {
 	}
 }
 
-function workerParams(worker: InferParams["worker"]): InferParams {
+function workerParams(): InferParams {
 	return {
-		worker,
-		label: `fake ${worker} worker`,
+		label: "fake tiny worker",
 		application: process.execPath,
 		args: [WORKER],
 		cwd: FIXTURES,
@@ -126,9 +125,9 @@ describe("daemon infer module", () => {
 	}
 
 	it("routes same-id replies only to the asking tunnel, streams progress first, and uses only the client env", async () => {
-		const params = workerParams("embed");
+		const params = workerParams();
 		params.env.FAKE_INFER_MARKER = "from-client";
-		const { attach } = await openInfer("embed:routing", params);
+		const { attach } = await openInfer("tiny:routing", params);
 		const a = await attach();
 		const b = await attach();
 		// Same client-side id on both tunnels; A's reply comes back after B's.
@@ -166,7 +165,7 @@ describe("daemon infer module", () => {
 	});
 
 	it("fails every in-flight request when a tiny worker dies, then ends the unit", async () => {
-		const { client, unitId, attach } = await openInfer("tiny:crash", workerParams("tiny"));
+		const { client, unitId, attach } = await openInfer("tiny:crash", workerParams());
 		const a = await attach();
 		const b = await attach();
 		const pid = await workerPid(a, "pid");
@@ -180,22 +179,8 @@ describe("daemon infer module", () => {
 		await waitFor(async () => !(await isListed(client, unitId)), "tiny unit to leave the board");
 	});
 
-	it("fails in-flight requests when an embed worker dies and respawns it on the next request", async () => {
-		const { client, unitId, attach } = await openInfer("embed:crash", workerParams("embed"));
-		const tunnel = await attach();
-		const firstPid = await workerPid(tunnel, "pid-1");
-		await tunnel.hang("stuck");
-
-		process.kill(firstPid, "SIGKILL");
-		expect((await tunnel.final("stuck")).type).toBe("error");
-		const secondPid = await workerPid(tunnel, "pid-2");
-		expect(secondPid).not.toBe(firstPid);
-		expect(isAlive(secondPid)).toBe(true);
-		expect(await isListed(client, unitId)).toBe(true);
-	});
-
 	it("does not stay busy after a tunnel closes mid-request: an idleMs 0 unit stops once unleased", async () => {
-		const { client, unitId, lease, attach } = await openInfer("tiny:abandoned", workerParams("tiny"), { idleMs: 0 });
+		const { client, unitId, lease, attach } = await openInfer("tiny:abandoned", workerParams(), { idleMs: 0 });
 		const tunnel = await attach();
 		await tunnel.hang("never-answered");
 		await client.release(lease);
@@ -209,8 +194,8 @@ describe("daemon infer module", () => {
 	it("issue #20452: an idle connection releases its lease, so the unit idle-stops while its owner lives", async () => {
 		const client = await daemonClient();
 		daemon.track(client.welcome.daemon.pid);
-		const key = "embed:issue-20452";
-		const params: InferParams = { ...workerParams("embed"), idleMs: 200 };
+		const key = "tiny:issue-20452";
+		const params: InferParams = { ...workerParams(), idleMs: 200 };
 		const replies: Reply[] = [];
 		const { promise: closed, resolve: onClose } = Promise.withResolvers<Error>();
 		const connection = new InferConnection<{ type: "pid"; id: string }, Reply>(

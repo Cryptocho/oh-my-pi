@@ -1,0 +1,407 @@
+import { describe, expect, it, vi } from "bun:test";
+import { Database } from "bun:sqlite";
+import { getAgentDbPath, TempDir } from "@oh-my-pi/pi-utils";
+import {
+	clearMemoryQueue,
+	enqueueMemoryChange,
+	startMemoryQueue,
+	type MemoryChange,
+	type MemoryScope,
+} from "@oh-my-pi/pi-coding-agent/memories/queue";
+import { getMemoryRoot, memoryDocumentPath } from "@oh-my-pi/pi-coding-agent/memories/documents";
+
+interface TempProject {
+	dir: TempDir;
+	agentDir: string;
+	cwd: string;
+}
+
+async function waitFor(condition: () => boolean | Promise<boolean>, message: string): Promise<void> {
+	const deadline = Date.now() + 3000;
+	while (Date.now() < deadline) {
+		if (await condition()) return;
+		await Bun.sleep(10);
+	}
+	throw new Error(message);
+}
+
+async function readDocument(documentPath: string): Promise<string | undefined> {
+	try {
+		return await Bun.file(documentPath).text();
+	} catch {
+		return undefined;
+	}
+}
+
+function tempProject(): TempProject {
+	const dir = TempDir.createSync("memory-queue-");
+	return { dir, agentDir: dir.join("agent"), cwd: dir.join("project") };
+}
+
+describe("local memory change queue", () => {
+	it("processes global and project documents concurrently", async () => {
+		const { dir, agentDir, cwd } = tempProject();
+		let stop: (() => void) | undefined;
+		try {
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const scopes = new Set<MemoryScope>();
+			stop = startMemoryQueue(agentDir, cwd, async (scope, _current, changes) => {
+				scopes.add(scope);
+				if (scopes.size === 2) started.resolve();
+				await release.promise;
+				return `${scope}:${changes.map(change => change.memory).join(",")}`;
+			});
+
+			enqueueMemoryChange(agentDir, cwd, "global", { memory: "global fact" });
+			enqueueMemoryChange(agentDir, cwd, "project", { memory: "project fact" });
+			await started.promise;
+			expect(scopes).toEqual(new Set(["global", "project"]));
+			release.resolve();
+			const globalPath = memoryDocumentPath(agentDir, cwd, "global");
+			const projectPath = memoryDocumentPath(agentDir, cwd, "project");
+			await waitFor(
+				() => Bun.file(globalPath).size > 0 && Bun.file(projectPath).size > 0,
+				"both scoped documents should be written",
+			);
+			expect(await readDocument(globalPath)).toBe("global:global fact");
+			expect(await readDocument(projectPath)).toBe("project:project fact");
+		} finally {
+			stop?.();
+			dir.removeSync();
+		}
+	});
+
+	it("keeps changes enqueued while an edit is in flight", async () => {
+		const { dir, agentDir, cwd } = tempProject();
+		let stop: (() => void) | undefined;
+		try {
+			const firstStarted = Promise.withResolvers<void>();
+			const releaseFirst = Promise.withResolvers<void>();
+			let calls = 0;
+			stop = startMemoryQueue(agentDir, cwd, async (_scope, current, changes) => {
+				calls++;
+				if (calls === 1) {
+					firstStarted.resolve();
+					await releaseFirst.promise;
+				}
+				return `${current}[${changes.map(change => change.memory).join(",")}]`;
+			});
+
+			enqueueMemoryChange(agentDir, cwd, "project", { memory: "first" });
+			await firstStarted.promise;
+			enqueueMemoryChange(agentDir, cwd, "project", { memory: "arrived during edit" });
+			releaseFirst.resolve();
+			const documentPath = memoryDocumentPath(agentDir, cwd, "project");
+			await waitFor(
+				async () => (await readDocument(documentPath))?.includes("arrived during edit") ?? false,
+				"the in-flight arrival should be applied after the first edit",
+			);
+			expect(calls).toBe(2);
+			expect(await readDocument(documentPath)).toContain("first");
+			expect(await readDocument(documentPath)).toContain("arrived during edit");
+		} finally {
+			stop?.();
+			dir.removeSync();
+		}
+	});
+
+	it("recovers an expired persisted claim after restart", async () => {
+		const { dir, agentDir, cwd } = tempProject();
+		let stop: (() => void) | undefined;
+		try {
+			enqueueMemoryChange(agentDir, cwd, "project", { memory: "recover me" });
+			const db = new Database(getAgentDbPath(agentDir));
+			try {
+				db.prepare(
+					"UPDATE memory_queue_documents SET owner_token = 'expired-process', lease_until = ?, attempts = 1 WHERE scope = 'project'",
+				).run(Date.now() - 1);
+			} finally {
+				db.close();
+			}
+
+			const recovered = Promise.withResolvers<void>();
+			stop = startMemoryQueue(agentDir, cwd, async () => {
+				recovered.resolve();
+				return "fresh result";
+			});
+			await recovered.promise;
+			const documentPath = memoryDocumentPath(agentDir, cwd, "project");
+			await waitFor(
+				async () => (await readDocument(documentPath)) === "fresh result",
+				"recovered work should commit",
+			);
+		} finally {
+			stop?.();
+			dir.removeSync();
+		}
+	});
+
+	it("releases active claims when the runner stops", async () => {
+		const { dir, agentDir, cwd } = tempProject();
+		let stopStale: (() => void) | undefined;
+		let stopFresh: (() => void) | undefined;
+		try {
+			const staleStarted = Promise.withResolvers<void>();
+			const releaseStale = Promise.withResolvers<void>();
+			stopStale = startMemoryQueue(agentDir, cwd, async () => {
+				staleStarted.resolve();
+				await releaseStale.promise;
+				return "stale after stop";
+			});
+			enqueueMemoryChange(agentDir, cwd, "project", { memory: "restart me" });
+			await staleStarted.promise;
+			stopStale();
+
+			const freshStarted = Promise.withResolvers<void>();
+			stopFresh = startMemoryQueue(agentDir, cwd, async () => {
+				freshStarted.resolve();
+				return "fresh after stop";
+			});
+			await freshStarted.promise;
+			const documentPath = memoryDocumentPath(agentDir, cwd, "project");
+			await waitFor(
+				async () => (await readDocument(documentPath)) === "fresh after stop",
+				"stopped work should be reclaimed",
+			);
+
+			releaseStale.resolve();
+			await Promise.resolve();
+			expect(await readDocument(documentPath)).toBe("fresh after stop");
+		} finally {
+			stopFresh?.();
+			stopStale?.();
+			dir.removeSync();
+		}
+	});
+
+	it("retains failed changes after bounded retries and retries them on a new arrival", async () => {
+		const { dir, agentDir, cwd } = tempProject();
+		let stop: (() => void) | undefined;
+		try {
+			const thirdFailure = Promise.withResolvers<void>();
+			let calls = 0;
+			stop = startMemoryQueue(agentDir, cwd, async (_scope, _current, changes) => {
+				calls++;
+				if (calls <= 3) {
+					if (calls === 3) thirdFailure.resolve();
+					throw new Error("temporary editor failure");
+				}
+				return changes.map(change => change.memory).join("|");
+			});
+			enqueueMemoryChange(agentDir, cwd, "project", { memory: "retained" });
+			await thirdFailure.promise;
+			await waitFor(() => calls === 3, "the failed batch should stop after three attempts");
+			enqueueMemoryChange(agentDir, cwd, "project", { memory: "new arrival" });
+			const documentPath = memoryDocumentPath(agentDir, cwd, "project");
+			await waitFor(
+				async () => (await readDocument(documentPath)) === "retained|new arrival",
+				"a new arrival should re-enable and include retained changes",
+			);
+			expect(calls).toBe(4);
+		} finally {
+			stop?.();
+			dir.removeSync();
+		}
+	});
+
+	it("fences in-flight output when a document is cleared", async () => {
+		const { dir, agentDir, cwd } = tempProject();
+		let stop: (() => void) | undefined;
+		try {
+			const globalPath = memoryDocumentPath(agentDir, cwd, "global");
+			await Bun.write(globalPath, "global memory remains");
+			const staleStarted = Promise.withResolvers<void>();
+			const releaseStale = Promise.withResolvers<void>();
+			const freshStarted = Promise.withResolvers<void>();
+			const releaseFresh = Promise.withResolvers<void>();
+			let calls = 0;
+			stop = startMemoryQueue(agentDir, cwd, async () => {
+				calls++;
+				if (calls === 1) {
+					staleStarted.resolve();
+					await releaseStale.promise;
+					return "must not restore cleared data";
+				}
+				freshStarted.resolve();
+				await releaseFresh.promise;
+				return "fresh after clear";
+			});
+			enqueueMemoryChange(agentDir, cwd, "project", { memory: "old fact" });
+			await staleStarted.promise;
+			clearMemoryQueue(agentDir, cwd, "project");
+			const documentPath = memoryDocumentPath(agentDir, cwd, "project");
+			expect(await readDocument(documentPath)).toBe("");
+			expect(await readDocument(globalPath)).toBe("global memory remains");
+			releaseStale.resolve();
+			enqueueMemoryChange(agentDir, cwd, "project", { memory: "new fact" });
+			await freshStarted.promise;
+			expect(await readDocument(documentPath)).toBe("");
+			releaseFresh.resolve();
+			await waitFor(
+				async () => (await readDocument(documentPath)) === "fresh after clear",
+				"new changes should process without restoring pre-clear output",
+			);
+		} finally {
+			stop?.();
+			dir.removeSync();
+		}
+	});
+
+	it("queues background compaction for an oversized existing document", async () => {
+		const { dir, agentDir, cwd } = tempProject();
+		let stop: (() => void) | undefined;
+		try {
+			const documentPath = memoryDocumentPath(agentDir, cwd, "project");
+			await Bun.write(documentPath, "x".repeat(24_000));
+			const compacted = Promise.withResolvers<MemoryChange[]>();
+			stop = startMemoryQueue(agentDir, cwd, async (_scope, current, changes) => {
+				compacted.resolve([...changes]);
+				expect(current.length).toBe(24_000);
+				return "compacted document";
+			});
+
+			const changes = await compacted.promise;
+			expect(changes).toEqual([
+				{
+					memory: "",
+					context:
+						"Compact the existing document: deduplicate and condense it while preserving all distinct critical facts. Do not add new facts.",
+				},
+			]);
+			await waitFor(
+				async () => (await readDocument(documentPath)) === "compacted document",
+				"compaction should commit",
+			);
+		} finally {
+			stop?.();
+			dir.removeSync();
+		}
+	});
+
+	it("compacts an oversized legacy project fallback during startup", async () => {
+		const { dir, agentDir, cwd } = tempProject();
+		let stop: (() => void) | undefined;
+		try {
+			const legacyPath = `${getMemoryRoot(agentDir, cwd)}/learned.md`;
+			await Bun.write(legacyPath, "legacy memory ".repeat(4_000));
+			const seenCurrent = Promise.withResolvers<number>();
+			stop = startMemoryQueue(agentDir, cwd, async (_scope, current, changes) => {
+				if (changes.some(change => change.context?.startsWith("Compact the existing document:"))) {
+					seenCurrent.resolve(current.length);
+				}
+				return "compacted legacy memory";
+			});
+
+			expect(await seenCurrent.promise).toBeGreaterThan(24_000);
+			const documentPath = memoryDocumentPath(agentDir, cwd, "project");
+			await waitFor(
+				async () => (await readDocument(documentPath)) === "compacted legacy memory",
+				"legacy fallback should be written to the canonical document",
+			);
+		} finally {
+			stop?.();
+			dir.removeSync();
+		}
+	});
+
+	it("passes a 128k legacy document and its new change to the editor intact", async () => {
+		const { dir, agentDir, cwd } = tempProject();
+		let stop: (() => void) | undefined;
+		try {
+			const legacyPath = `${getMemoryRoot(agentDir, cwd)}/learned.md`;
+			await Bun.write(legacyPath, "x".repeat(128_112));
+			enqueueMemoryChange(agentDir, cwd, "project", { memory: "keep this new fact" });
+			const editorInput = Promise.withResolvers<{ currentLength: number; changes: MemoryChange[] }>();
+			stop = startMemoryQueue(agentDir, cwd, async (_scope, current, changes) => {
+				editorInput.resolve({ currentLength: current.length, changes: [...changes] });
+				return "compacted legacy + new fact";
+			});
+
+			const input = await editorInput.promise;
+			expect(input.currentLength).toBe(128_112);
+			expect(input.changes).toEqual([{ memory: "keep this new fact" }]);
+			const documentPath = memoryDocumentPath(agentDir, cwd, "project");
+			await waitFor(
+				async () => (await readDocument(documentPath)) === "compacted legacy + new fact",
+				"the editor result should atomically consume the queued change",
+			);
+		} finally {
+			stop?.();
+			dir.removeSync();
+		}
+	});
+
+	it("bounds change batches and drains a durable backlog", async () => {
+		const { dir, agentDir, cwd } = tempProject();
+		let stop: (() => void) | undefined;
+		try {
+			const batchChars: number[] = [];
+			const processed: string[] = [];
+			for (let index = 0; index < 12; index++) {
+				enqueueMemoryChange(agentDir, cwd, "project", {
+					memory: `${index}: ${"x".repeat(1_990)}`,
+				});
+			}
+			stop = startMemoryQueue(agentDir, cwd, async (_scope, current, changes) => {
+				batchChars.push(JSON.stringify(changes).length);
+				processed.push(...changes.map(change => change.memory.split(":")[0]!));
+				return `${current}x`;
+			});
+
+			const documentPath = memoryDocumentPath(agentDir, cwd, "project");
+			await waitFor(
+				async () => processed.length === 12 && (await readDocument(documentPath)) === "xx",
+				"all queued batches should eventually be applied",
+			);
+			expect(batchChars.length).toBeGreaterThan(1);
+			expect(batchChars.every(size => size <= 16_000)).toBe(true);
+			expect(processed).toEqual(Array.from({ length: 12 }, (_, index) => `${index}`));
+		} finally {
+			stop?.();
+			dir.removeSync();
+		}
+	});
+
+	it("wakes for a live lease released without an in-process signal", async () => {
+		vi.useFakeTimers();
+		const { dir, agentDir, cwd } = tempProject();
+		let stop: (() => void) | undefined;
+		try {
+			enqueueMemoryChange(agentDir, cwd, "project", { memory: "leased work" });
+			const db = new Database(getAgentDbPath(agentDir));
+			try {
+				db.prepare(
+					"UPDATE memory_queue_documents SET owner_token = 'foreign-process', lease_until = ?, attempts = 1 WHERE scope = 'project'",
+				).run(Date.now() + 120_000);
+			} finally {
+				db.close();
+			}
+
+			const waitingStarted = Promise.withResolvers<void>();
+			stop = startMemoryQueue(agentDir, cwd, async () => {
+				waitingStarted.resolve();
+				return "recovered result";
+			});
+			await vi.advanceTimersByTime(0);
+
+			// An independent SQLite connection releases the persisted lease without waking this process.
+			const releaseDb = new Database(getAgentDbPath(agentDir));
+			try {
+				releaseDb
+					.prepare(
+						"UPDATE memory_queue_documents SET owner_token = NULL, lease_until = NULL WHERE scope = 'project'",
+					)
+					.run();
+			} finally {
+				releaseDb.close();
+			}
+			await vi.advanceTimersByTime(10_000);
+			await waitingStarted.promise;
+		} finally {
+			stop?.();
+			vi.useRealTimers();
+			dir.removeSync();
+		}
+	});
+});

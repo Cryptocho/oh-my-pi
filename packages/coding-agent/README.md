@@ -29,23 +29,6 @@ The package ships `dist/tool-views.js`, a self-contained browser script that reg
 
 The package `exports` cover TypeScript modules only, so resolve the file from the package entry, which works with any `node_modules` layout: `new URL("../dist/tool-views.js", import.meta.resolve("@oh-my-pi/pi-coding-agent"))`. Copy it into your host's assets and load it as a classic script (`<script src="tool-views.js"></script>`, not a module). The styles are injected as an inline `<style>` at the start of `<head>`, so host stylesheets win at equal specificity, and the page's content security policy must allow inline styles. Give each card the tool `name`, its `args` and its `result` through the `data` property; assigning it again re-renders the card. A JSON `payload` attribute is read only when the element connects. The boolean `open` attribute expands the card. Code blocks are syntax-highlighted when the page provides highlight.js as a global `hljs`.
 
-## Memory backends
+## Memory
 
-The agent supports three mutually-exclusive memory backends, selected via the `memory.backend` setting (Settings → Memory tab, or `~/.omp/config.yml`):
-
-- `off` (default) — no memory subsystem runs.
-- `local` — existing rollout-summarisation pipeline; writes `memory_summary.md` and consolidated artifacts under the agent dir.
-- `hindsight` — talks to a [Hindsight](https://hindsight.vectorize.io) server (Cloud or self-hosted Docker), retains transcripts every Nth user turn, recalls memories on the first turn of a session, and exposes `retain`, `recall`, and `reflect`.
-
-### Hindsight quickstart
-
-1. Run a Hindsight server (Cloud or `docker run -p 8888:8888 ghcr.io/vectorize-io/hindsight:latest`).
-2. Set `memory.backend = "hindsight"` and `hindsight.apiUrl = "http://localhost:8888"` (or your Cloud URL).
-3. Optional environment overrides (env wins over settings):
-   - `HINDSIGHT_API_URL`, `HINDSIGHT_API_TOKEN` — connection
-   - `HINDSIGHT_BANK_ID`, `HINDSIGHT_DYNAMIC_BANK_ID`, `HINDSIGHT_AGENT_NAME` — bank addressing
-   - `HINDSIGHT_AUTO_RECALL`, `HINDSIGHT_AUTO_RETAIN`, `HINDSIGHT_RETAIN_MODE` — lifecycle
-   - `HINDSIGHT_RECALL_BUDGET`, `HINDSIGHT_RECALL_MAX_TOKENS` — recall sizing
-   - `HINDSIGHT_BANK_MISSION`, `HINDSIGHT_DEBUG`
-
-Switching backends mid-session immediately replaces the live backend, memory tools, listeners, and system-prompt context. Existing users with `memories.enabled = true|false` are migrated to `memory.backend = "local"|"off"` exactly once on first launch; afterward, `memory.backend` is the sole runtime selector.
+Memory is either disabled or uses local project/global Markdown documents. See the [memory guide](../../docs/memory.md).

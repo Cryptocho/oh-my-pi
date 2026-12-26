@@ -122,19 +122,16 @@ describe("config list --scope", () => {
 				"    models: [openai/gpt-5]",
 				"compaction:",
 				"  enabled: false",
-				"hindsight:",
-				"  apiToken: secret-token",
 				"",
 			].join("\n"),
 		);
 		const layer = await listLayer("global");
-		expect(Object.keys(layer).toSorted()).toEqual(["compaction.enabled", "enabledModels", "hindsight.apiToken"]);
+		expect(Object.keys(layer).toSorted()).toEqual(["compaction.enabled", "enabledModels"]);
 		expect(layer.enabledModels.value).toEqual([
 			"anthropic/claude-sonnet-4-5",
 			{ path: projectDir.path(), models: ["openai/gpt-5"] },
 		]);
 		expect(layer["compaction.enabled"]).toMatchObject({ value: false, type: "boolean" });
-		expect(layer["hindsight.apiToken"]).toEqual({ redacted: true, type: "string", description: expect.any(String) });
 		for (const key in layer) expect(layer[key]).not.toHaveProperty("source");
 	});
 
@@ -149,12 +146,10 @@ describe("config list --scope", () => {
 		});
 	});
 
-	it("prints the layer's keys in text output and masks credentials", async () => {
-		await writeConfigs("compaction:\n  enabled: false\nhindsight:\n  apiToken: secret-token\n");
+	it("prints the layer's keys in text output", async () => {
+		await writeConfigs("compaction:\n  enabled: false\n");
 		const text = await runConfig({ action: "list", flags: { scope: "global" } });
 		expect(text).toContain("compaction.enabled = false");
-		expect(text).toContain("hindsight.apiToken = ********");
-		expect(text).not.toContain("secret-token");
 		expect(text).not.toContain("defaultThinkingLevel");
 	});
 

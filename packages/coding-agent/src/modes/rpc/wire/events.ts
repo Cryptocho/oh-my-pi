@@ -212,6 +212,10 @@ export const eventDefs = {
 		},
 		"Coalesced snapshot of the displayable steering/follow-up queue, sent whenever it changes.",
 	),
+	PromptPresetChangedEvent: doc(
+		{ type: "'prompt_preset_changed'", preset: "string" },
+		"The active prompt preset changed.",
+	),
 
 	RpcAgentEvent: doc(
 		[
@@ -250,6 +254,7 @@ export const eventDefs = {
 			"ThinkingLevelChangedEvent",
 			"GoalUpdatedEvent",
 			"QueueUpdateEvent",
+			"PromptPresetChangedEvent",
 		].join(" | "),
 		"A session event, discriminated by `type`; `set_event_filter` selects which are sent.",
 	),

@@ -1,0 +1,559 @@
+import { Database } from "bun:sqlite";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { getAgentDbPath, logger } from "@oh-my-pi/pi-utils";
+
+import {
+	COMPACT_MEMORY_DOCUMENT_CHARS,
+	memoryDocumentPath,
+	readMemoryDocument,
+	sanitizeMemoryChange,
+} from "./documents";
+
+export type MemoryScope = "global" | "project";
+
+export interface MemoryChange {
+	memory: string;
+	context?: string;
+}
+
+export type MemoryEditor = (
+	scope: MemoryScope,
+	current: string,
+	changes: readonly MemoryChange[],
+	signal: AbortSignal,
+) => Promise<string>;
+
+const MAX_ATTEMPTS = 3;
+const LEASE_MS = 2 * 60 * 1000;
+const HEARTBEAT_MS = 30 * 1000;
+const PENDING_WAKE_MS = 10 * 1000;
+const MAX_BATCH_CHANGES = 64;
+const MAX_BATCH_CHARS = 16_000;
+const COMPACTION_CHANGE: MemoryChange = {
+	memory: "",
+	context:
+		"Compact the existing document: deduplicate and condense it while preserving all distinct critical facts. Do not add new facts.",
+};
+
+const QUEUE_SCHEMA = `
+CREATE TABLE IF NOT EXISTS memory_queue_documents (
+	document_path TEXT PRIMARY KEY,
+	scope TEXT NOT NULL,
+	cwd TEXT NOT NULL,
+	owner_token TEXT,
+	lease_until INTEGER,
+	attempts INTEGER NOT NULL DEFAULT 0,
+	blocked INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS memory_queue_changes (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	document_path TEXT NOT NULL,
+	memory TEXT NOT NULL,
+	context TEXT,
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS memory_queue_changes_document_id
+	ON memory_queue_changes(document_path, id);
+`;
+
+interface QueueChangeRow {
+	id: number;
+	memory: string;
+	context: string | null;
+}
+
+interface MemoryClaim {
+	documentPath: string;
+	scope: MemoryScope;
+	cwd: string;
+	ownerToken: string;
+	attempt: number;
+	changes: MemoryChange[];
+	lastChangeId: number;
+}
+
+interface QueueRunner {
+	agentDir: string;
+	cwd: string;
+	edit: MemoryEditor;
+	stopped: boolean;
+	claims: Map<AbortController, MemoryClaim>;
+	wakeTimer?: NodeJS.Timeout;
+}
+
+const runnersByDb = new Map<string, Set<QueueRunner>>();
+
+function openQueueDb(agentDir: string): Database {
+	const dbPath = getAgentDbPath(agentDir);
+	fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+	const db = new Database(dbPath, { create: true });
+	try {
+		// Install the busy handler before any statement that can take a lock.
+		db.exec("PRAGMA busy_timeout = 5000");
+		db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+		db.exec(QUEUE_SCHEMA);
+		return db;
+	} catch (error) {
+		db.close();
+		throw error;
+	}
+}
+
+function withImmediateTransaction<T>(db: Database, fn: () => T): T {
+	db.exec("BEGIN IMMEDIATE");
+	try {
+		const result = fn();
+		db.exec("COMMIT");
+		return result;
+	} catch (error) {
+		db.exec("ROLLBACK");
+		throw error;
+	}
+}
+
+function documentPaths(agentDir: string, cwd: string): Map<string, MemoryScope> {
+	return new Map([
+		[memoryDocumentPath(agentDir, cwd, "global"), "global"],
+		[memoryDocumentPath(agentDir, cwd, "project"), "project"],
+	]);
+}
+
+function kickRunner(runner: QueueRunner): void {
+	if (runner.stopped) return;
+	if (runner.wakeTimer) {
+		clearTimeout(runner.wakeTimer);
+		runner.wakeTimer = undefined;
+	}
+	try {
+		while (!runner.stopped) {
+			const claim = claimNext(runner);
+			if (!claim) {
+				schedulePendingWake(runner);
+				return;
+			}
+			void processClaim(runner, claim);
+		}
+	} catch (error) {
+		logger.warn("Memory queue claim failed", { error: String(error) });
+	}
+}
+
+function schedulePendingWake(runner: QueueRunner): void {
+	if (runner.stopped || runner.wakeTimer) return;
+	const docPaths = [...documentPaths(runner.agentDir, runner.cwd).keys()];
+	const db = openQueueDb(runner.agentDir);
+	try {
+		const rows = db
+			.prepare(`
+SELECT d.document_path
+FROM memory_queue_documents d
+WHERE d.document_path IN (?, ?)
+	AND d.blocked = 0 AND d.attempts < ?
+	AND d.owner_token IS NOT NULL AND d.lease_until > ?
+	AND EXISTS (SELECT 1 FROM memory_queue_changes c WHERE c.document_path = d.document_path)
+`)
+			.all(docPaths[0], docPaths[1], MAX_ATTEMPTS, Date.now()) as { document_path: string }[];
+		const locallyClaimed = new Set([...runner.claims.values()].map(claim => claim.documentPath));
+		if (!rows.some(row => !locallyClaimed.has(row.document_path))) return;
+		runner.wakeTimer = setTimeout(() => {
+			runner.wakeTimer = undefined;
+			kickRunner(runner);
+		}, PENDING_WAKE_MS).unref();
+	} finally {
+		db.close();
+	}
+}
+
+function kickActiveRunners(agentDir: string): void {
+	const runners = runnersByDb.get(getAgentDbPath(agentDir));
+	if (!runners) return;
+	for (const runner of runners) kickRunner(runner);
+}
+
+/** Persist a change before waking any active processor. */
+export function enqueueMemoryChange(agentDir: string, cwd: string, scope: MemoryScope, change: MemoryChange): void {
+	const safeChange = sanitizeMemoryChange(change);
+	if (!safeChange.memory && !safeChange.context) return;
+	const documentPath = memoryDocumentPath(agentDir, cwd, scope);
+	const db = openQueueDb(agentDir);
+	try {
+		withImmediateTransaction(db, () => {
+			db.prepare(`
+INSERT INTO memory_queue_documents (document_path, scope, cwd, attempts, blocked)
+VALUES (?, ?, ?, 0, 0)
+ON CONFLICT(document_path) DO UPDATE SET
+	scope = excluded.scope,
+	cwd = excluded.cwd,
+	attempts = 0,
+	blocked = 0
+`).run(documentPath, scope, cwd);
+			db.prepare(`
+INSERT INTO memory_queue_changes (document_path, memory, context, created_at)
+VALUES (?, ?, ?, ?)
+`).run(documentPath, safeChange.memory, safeChange.context ?? null, Date.now());
+		});
+	} finally {
+		db.close();
+	}
+	kickActiveRunners(agentDir);
+}
+
+/** Start processing queued memory changes; the returned function stops this runner. */
+export function startMemoryQueue(agentDir: string, cwd: string, edit: MemoryEditor): () => void {
+	const runner: QueueRunner = {
+		agentDir,
+		cwd,
+		edit,
+		stopped: false,
+		claims: new Map(),
+	};
+	const dbPath = getAgentDbPath(agentDir);
+	let runners = runnersByDb.get(dbPath);
+	if (!runners) {
+		runners = new Set();
+		runnersByDb.set(dbPath, runners);
+	}
+	runners.add(runner);
+	void initializeRunner(runner).catch(error => {
+		if (!runner.stopped) logger.warn("Memory queue startup failed", { error: String(error) });
+	});
+
+	return () => {
+		if (runner.stopped) return;
+		runner.stopped = true;
+		for (const [controller, claim] of runner.claims) {
+			controller.abort();
+			try {
+				releaseClaim(agentDir, claim);
+			} catch (error) {
+				logger.debug("Memory queue shutdown release failed", { error: String(error) });
+			}
+		}
+		if (runner.wakeTimer) clearTimeout(runner.wakeTimer);
+		runners?.delete(runner);
+		if (runners?.size === 0) runnersByDb.delete(dbPath);
+		kickActiveRunners(agentDir);
+	};
+}
+
+async function initializeRunner(runner: QueueRunner): Promise<void> {
+	recoverExpiredClaims(runner.agentDir);
+	if (runner.stopped) return;
+
+	for (const [documentPath, scope] of documentPaths(runner.agentDir, runner.cwd)) {
+		const current = await readMemoryDocument(runner.agentDir, runner.cwd, scope);
+		if (current.length >= COMPACT_MEMORY_DOCUMENT_CHARS) {
+			if (enqueueCompactionIfNeeded(runner.agentDir, runner.cwd, scope, documentPath)) {
+				kickActiveRunners(runner.agentDir);
+			}
+		}
+	}
+	kickRunner(runner);
+}
+
+function enqueueCompactionIfNeeded(agentDir: string, cwd: string, scope: MemoryScope, documentPath: string): boolean {
+	const db = openQueueDb(agentDir);
+	try {
+		return withImmediateTransaction(db, () => {
+			const pending = db
+				.prepare("SELECT 1 AS pending FROM memory_queue_changes WHERE document_path = ? LIMIT 1")
+				.get(documentPath);
+			if (pending) return false;
+			db.prepare(`
+INSERT INTO memory_queue_documents (document_path, scope, cwd, attempts, blocked)
+VALUES (?, ?, ?, 0, 0)
+ON CONFLICT(document_path) DO UPDATE SET
+\tscope = excluded.scope,
+\tcwd = excluded.cwd,
+\tattempts = 0,
+\tblocked = 0
+`).run(documentPath, scope, cwd);
+			db.prepare(`
+INSERT INTO memory_queue_changes (document_path, memory, context, created_at)
+VALUES (?, ?, ?, ?)
+`).run(documentPath, COMPACTION_CHANGE.memory, COMPACTION_CHANGE.context ?? null, Date.now());
+			return true;
+		});
+	} finally {
+		db.close();
+	}
+}
+
+function recoverExpiredClaims(agentDir: string): void {
+	const db = openQueueDb(agentDir);
+	try {
+		withImmediateTransaction(db, () => {
+			const now = Date.now();
+			db.prepare(`
+UPDATE memory_queue_documents
+SET owner_token = NULL, lease_until = NULL
+WHERE owner_token IS NOT NULL AND lease_until <= ? AND attempts < ?
+`).run(now, MAX_ATTEMPTS);
+			db.prepare(`
+UPDATE memory_queue_documents
+SET owner_token = NULL, lease_until = NULL, blocked = 1
+WHERE owner_token IS NOT NULL AND lease_until <= ? AND attempts >= ?
+`).run(now, MAX_ATTEMPTS);
+		});
+	} finally {
+		db.close();
+	}
+}
+
+function claimNext(runner: QueueRunner): MemoryClaim | undefined {
+	const docs = documentPaths(runner.agentDir, runner.cwd);
+	const paths = [...docs.keys()];
+	const db = openQueueDb(runner.agentDir);
+	try {
+		return withImmediateTransaction(db, () => {
+			const now = Date.now();
+			const candidate = db
+				.prepare(
+					`SELECT d.document_path, d.scope, d.cwd
+FROM memory_queue_documents d
+WHERE d.document_path IN (?, ?)
+		AND d.blocked = 0
+		AND d.attempts < ?
+		AND (d.owner_token IS NULL OR d.lease_until <= ?)
+		AND EXISTS (SELECT 1 FROM memory_queue_changes c WHERE c.document_path = d.document_path)
+ORDER BY (SELECT MIN(c.id) FROM memory_queue_changes c WHERE c.document_path = d.document_path)
+LIMIT 1`,
+				)
+				.get(paths[0], paths[1], MAX_ATTEMPTS, now) as {
+				document_path: string;
+				scope: MemoryScope;
+				cwd: string;
+			} | null;
+			if (!candidate) return undefined;
+
+			const ownerToken = crypto.randomUUID();
+			const claimResult = db
+				.prepare(`
+UPDATE memory_queue_documents
+SET owner_token = ?, lease_until = ?, attempts = attempts + 1
+WHERE document_path = ? AND blocked = 0 AND attempts < ?
+	AND (owner_token IS NULL OR lease_until <= ?)
+`)
+				.run(ownerToken, now + LEASE_MS, candidate.document_path, MAX_ATTEMPTS, now);
+			if (claimResult.changes !== 1) return undefined;
+
+			const rows = db
+				.prepare("SELECT id, memory, context FROM memory_queue_changes WHERE document_path = ? ORDER BY id LIMIT ?")
+				.all(candidate.document_path, MAX_BATCH_CHANGES) as QueueChangeRow[];
+			if (rows.length === 0) {
+				db.prepare("DELETE FROM memory_queue_documents WHERE document_path = ? AND owner_token = ?").run(
+					candidate.document_path,
+					ownerToken,
+				);
+				return undefined;
+			}
+			const attempt = db
+				.prepare("SELECT attempts FROM memory_queue_documents WHERE document_path = ?")
+				.get(candidate.document_path) as { attempts: number };
+			return {
+				documentPath: candidate.document_path,
+				scope: candidate.scope,
+				cwd: candidate.cwd,
+				ownerToken,
+				attempt: attempt.attempts,
+				...takeChangeBatch(rows),
+			};
+		});
+	} finally {
+		db.close();
+	}
+}
+
+function takeChangeBatch(rows: QueueChangeRow[]): Pick<MemoryClaim, "changes" | "lastChangeId"> {
+	const changes: MemoryChange[] = [];
+	let lastChangeId = 0;
+	let batchChars = 2;
+	for (const row of rows) {
+		const change = row.context === null ? { memory: row.memory } : { memory: row.memory, context: row.context };
+		const nextChars = batchChars + (changes.length > 0 ? 1 : 0) + JSON.stringify(change).length;
+		if (changes.length > 0 && nextChars > MAX_BATCH_CHARS) break;
+		changes.push(change);
+		lastChangeId = row.id;
+		batchChars = nextChars;
+	}
+	return { changes, lastChangeId };
+}
+
+async function processClaim(runner: QueueRunner, claim: MemoryClaim): Promise<void> {
+	const controller = new AbortController();
+	runner.claims.set(controller, claim);
+	const heartbeat = setInterval(() => {
+		if (controller.signal.aborted || runner.stopped) return;
+		try {
+			refreshClaimLease(runner.agentDir, claim);
+		} catch (error) {
+			logger.debug("Memory queue lease refresh failed", { error: String(error) });
+		}
+	}, HEARTBEAT_MS);
+
+	try {
+		const current = await readMemoryDocument(runner.agentDir, claim.cwd, claim.scope);
+		const output = await runner.edit(claim.scope, current, claim.changes, controller.signal);
+		if (controller.signal.aborted || runner.stopped) {
+			if (!runner.stopped) releaseClaim(runner.agentDir, claim);
+			return;
+		}
+		const temporaryPath = `${claim.documentPath}.memory-queue-${claim.ownerToken}.tmp`;
+		try {
+			await Bun.write(temporaryPath, output);
+			commitOutput(runner.agentDir, claim, temporaryPath);
+		} finally {
+			fs.rmSync(temporaryPath, { force: true });
+		}
+	} catch (error) {
+		try {
+			if (!runner.stopped) {
+				if (controller.signal.aborted) releaseClaim(runner.agentDir, claim);
+				else failClaim(runner.agentDir, claim);
+			}
+		} catch (releaseError) {
+			logger.debug("Memory queue claim release failed", { error: String(releaseError) });
+		}
+		if (!controller.signal.aborted && !runner.stopped) {
+			logger.warn("Memory queue edit failed", { scope: claim.scope, error: String(error) });
+		}
+	} finally {
+		clearInterval(heartbeat);
+		runner.claims.delete(controller);
+		kickActiveRunners(runner.agentDir);
+	}
+}
+
+function refreshClaimLease(agentDir: string, claim: MemoryClaim): void {
+	const db = openQueueDb(agentDir);
+	try {
+		db.prepare(`
+UPDATE memory_queue_documents SET lease_until = ?
+WHERE document_path = ? AND owner_token = ?
+`).run(Date.now() + LEASE_MS, claim.documentPath, claim.ownerToken);
+	} finally {
+		db.close();
+	}
+}
+
+function commitOutput(agentDir: string, claim: MemoryClaim, temporaryPath: string): void {
+	const db = openQueueDb(agentDir);
+	try {
+		withImmediateTransaction(db, () => {
+			const owned = db
+				.prepare("SELECT 1 AS owned FROM memory_queue_documents WHERE document_path = ? AND owner_token = ?")
+				.get(claim.documentPath, claim.ownerToken);
+			if (!owned) return;
+
+			fs.renameSync(temporaryPath, claim.documentPath);
+			db.prepare("DELETE FROM memory_queue_changes WHERE document_path = ? AND id <= ?").run(
+				claim.documentPath,
+				claim.lastChangeId,
+			);
+			const hasMore = db
+				.prepare("SELECT 1 AS pending FROM memory_queue_changes WHERE document_path = ? LIMIT 1")
+				.get(claim.documentPath);
+			if (hasMore) {
+				db.prepare(`
+UPDATE memory_queue_documents
+SET owner_token = NULL, lease_until = NULL, attempts = 0, blocked = 0
+WHERE document_path = ? AND owner_token = ?
+`).run(claim.documentPath, claim.ownerToken);
+			} else {
+				db.prepare("DELETE FROM memory_queue_documents WHERE document_path = ? AND owner_token = ?").run(
+					claim.documentPath,
+					claim.ownerToken,
+				);
+			}
+		});
+	} finally {
+		db.close();
+	}
+}
+
+function releaseClaim(agentDir: string, claim: MemoryClaim): void {
+	const db = openQueueDb(agentDir);
+	try {
+		db.prepare(`
+UPDATE memory_queue_documents
+SET owner_token = NULL, lease_until = NULL, attempts = 0, blocked = 0
+WHERE document_path = ? AND owner_token = ?
+`).run(claim.documentPath, claim.ownerToken);
+	} finally {
+		db.close();
+	}
+}
+
+function failClaim(agentDir: string, claim: MemoryClaim): void {
+	const db = openQueueDb(agentDir);
+	try {
+		withImmediateTransaction(db, () => {
+			const state = db
+				.prepare(`
+SELECT attempts,
+	EXISTS (SELECT 1 FROM memory_queue_changes c WHERE c.document_path = d.document_path AND c.id > ?) AS has_new_changes
+FROM memory_queue_documents d
+WHERE document_path = ? AND owner_token = ?
+`)
+				.get(claim.lastChangeId, claim.documentPath, claim.ownerToken) as {
+				attempts: number;
+				has_new_changes: number;
+			} | null;
+			if (!state) return;
+			if (state.has_new_changes || state.attempts !== claim.attempt) {
+				db.prepare(`
+UPDATE memory_queue_documents
+SET owner_token = NULL, lease_until = NULL, attempts = 0, blocked = 0
+WHERE document_path = ? AND owner_token = ?
+`).run(claim.documentPath, claim.ownerToken);
+				return;
+			}
+			if (state.attempts >= MAX_ATTEMPTS) {
+				db.prepare(`
+UPDATE memory_queue_documents SET owner_token = NULL, lease_until = NULL, blocked = 1
+WHERE document_path = ? AND owner_token = ?
+`).run(claim.documentPath, claim.ownerToken);
+			} else {
+				db.prepare(`
+UPDATE memory_queue_documents SET owner_token = NULL, lease_until = NULL
+WHERE document_path = ? AND owner_token = ?
+`).run(claim.documentPath, claim.ownerToken);
+			}
+		});
+	} finally {
+		db.close();
+	}
+}
+
+/** Clear queued changes and fence in-flight writers with an empty reset document. */
+export function clearMemoryQueue(agentDir: string, cwd: string, scope: MemoryScope): void {
+	const documentPath = memoryDocumentPath(agentDir, cwd, scope);
+	for (const runner of runnersByDb.get(getAgentDbPath(agentDir)) ?? []) {
+		for (const [controller, claim] of runner.claims) {
+			if (claim.documentPath === documentPath) controller.abort();
+		}
+	}
+
+	const db = openQueueDb(agentDir);
+	try {
+		withImmediateTransaction(db, () => {
+			db.prepare("DELETE FROM memory_queue_changes WHERE document_path = ?").run(documentPath);
+			db.prepare("DELETE FROM memory_queue_documents WHERE document_path = ?").run(documentPath);
+			atomicWriteDocument(documentPath, "");
+		});
+	} finally {
+		db.close();
+	}
+}
+
+function atomicWriteDocument(documentPath: string, contents: string): void {
+	fs.mkdirSync(path.dirname(documentPath), { recursive: true });
+	const temporaryPath = `${documentPath}.memory-queue-${crypto.randomUUID()}.tmp`;
+	try {
+		fs.writeFileSync(temporaryPath, contents, { encoding: "utf8", mode: 0o600 });
+		fs.renameSync(temporaryPath, documentPath);
+	} finally {
+		fs.rmSync(temporaryPath, { force: true });
+	}
+}

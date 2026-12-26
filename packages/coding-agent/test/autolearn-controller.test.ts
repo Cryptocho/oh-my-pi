@@ -763,12 +763,17 @@ describe("isolated auto-learn capture", () => {
 });
 
 describe("buildAutoLearnInstructions", () => {
-	it.each([true, false])("requires manage_skill (learn=%s)", learn => {
-		expect(buildAutoLearnInstructions({ manageSkill: false, learn })).toBeNull();
+	it("returns no guidance when neither capture tool is present", () => {
+		expect(buildAutoLearnInstructions({ manageSkill: false, learn: false })).toBeNull();
 	});
 
-	it("adds the long-term memory guidance only when learn is available", () => {
-		expect(buildAutoLearnInstructions({ manageSkill: true, learn: true })).toContain("long-term memory");
-		expect(buildAutoLearnInstructions({ manageSkill: true, learn: false })).not.toContain("long-term memory");
+	it("adds explicit local-memory scope guidance whenever learn is available", () => {
+		const withLearn = buildAutoLearnInstructions({ manageSkill: true, learn: true }) ?? "";
+		expect(withLearn).toContain('scope: "project"');
+		expect(withLearn).toContain('"global"');
+		const withoutLearn = buildAutoLearnInstructions({ manageSkill: true, learn: false }) ?? "";
+		expect(withoutLearn).not.toContain('scope: "project"');
+		const learnOnly = buildAutoLearnInstructions({ manageSkill: false, learn: true }) ?? "";
+		expect(learnOnly).toContain('scope: "project"');
 	});
 });
