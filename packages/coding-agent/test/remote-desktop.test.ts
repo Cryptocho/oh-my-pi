@@ -3060,6 +3060,146 @@ describe("remote live session projection", () => {
 		expect(host.getSnapshot().blocks).toEqual([]);
 		unsubscribe();
 	});
+
+	test("streams read and wait once across result events and restored host snapshots", () => {
+		let messages: AgentMessage[] = [];
+		let sessionListener: ((event: AgentSessionEvent) => void) | undefined;
+		let streaming = true;
+		const session = {
+			sessionManager: {
+				getSessionId: () => "session-read-wait",
+				getCwd: () => "/tmp/project",
+				getHeader: () => ({ title: "read and wait" }),
+				getBranch: () => [],
+				getEntry: () => undefined,
+				getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
+			},
+			get messages() {
+				return messages;
+			},
+			get isStreaming() {
+				return streaming;
+			},
+			isRunActive: true,
+			agent: {
+				state: { messages: [] },
+				peekSteeringQueue: () => [],
+				peekFollowUpQueue: () => [],
+				peekUndeliveredQueuedMessages: () => [],
+			},
+			obfuscator: undefined,
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getGoalModeState: () => undefined,
+			subscribe: (listener: (event: AgentSessionEvent) => void) => {
+				sessionListener = listener;
+				return () => {
+					sessionListener = undefined;
+				};
+			},
+		} as unknown as AgentSession;
+		const ui = {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+		};
+		const host = createRemoteDesktopHost(session, ui);
+		const unsubscribe = host.subscribe(() => {});
+		const emit = (event: AgentSessionEvent): void => sessionListener?.(event);
+		const assistant = {
+			role: "assistant",
+			content: [
+				{
+					type: "toolCall",
+					id: "read-1",
+					name: "read",
+					arguments: { path: "src/file.ts" },
+					intent: "读取文件",
+				},
+				{
+					type: "toolCall",
+					id: "wait-1",
+					name: "wait",
+					arguments: {},
+					intent: "等待回执",
+				},
+			],
+			timestamp: 1,
+			stopReason: "toolUse",
+		} as unknown as AgentMessage;
+		emit({ type: "message_update", message: assistant, assistantMessageEvent: {} as never });
+		emit({ type: "tool_execution_start", toolCallId: "read-1", toolName: "read", args: {} });
+		emit({
+			type: "tool_execution_update",
+			toolCallId: "read-1",
+			toolName: "read",
+			args: {},
+			partialResult: { content: [{ type: "text", text: "partial read output" }], isError: false },
+		});
+		emit({
+			type: "tool_execution_end",
+			toolCallId: "read-1",
+			toolName: "read",
+			result: { content: [{ type: "text", text: "final read output" }], isError: false },
+		});
+		emit({ type: "tool_execution_start", toolCallId: "wait-1", toolName: "wait", args: {} });
+		emit({
+			type: "tool_execution_update",
+			toolCallId: "wait-1",
+			toolName: "wait",
+			args: {},
+			partialResult: { content: [{ type: "text", text: "wait progress" }], isError: false },
+		});
+
+		const live = host.getSnapshot().blocks;
+		expect(live).toHaveLength(2);
+		expect(live.map(block => [block.title, block.state])).toEqual([
+			["read", "done"],
+			["wait", "running"],
+		]);
+		expect(live[0]?.text).toContain("final read output");
+		expect(live[1]?.text).toContain("wait progress");
+		const liveIds = live.map(block => block.blockId);
+
+		const readResult = {
+			role: "toolResult",
+			toolCallId: "read-1",
+			toolName: "read",
+			content: [{ type: "text", text: "final read output" }],
+			isError: false,
+			timestamp: 2,
+		};
+		const waitResult = {
+			role: "toolResult",
+			toolCallId: "wait-1",
+			toolName: "wait",
+			content: [{ type: "text", text: "wait completed" }],
+			details: { op: "wait", jobs: [{ id: "worker", status: "completed" }] },
+			isError: false,
+			timestamp: 3,
+		};
+		messages = [assistant, readResult, waitResult] as unknown as AgentMessage[];
+		streaming = false;
+		emit({ type: "message_end", message: assistant });
+		emit({ type: "message_end", message: readResult as unknown as AgentMessage });
+		emit({ type: "message_end", message: waitResult as unknown as AgentMessage });
+
+		const completed = host.getSnapshot().blocks;
+		expect(completed).toHaveLength(2);
+		expect(completed.map(block => [block.title, block.state])).toEqual([
+			["read", "done"],
+			["wait", "done"],
+		]);
+		expect(completed.map(block => block.blockId)).toEqual(liveIds);
+		expect(completed[0]?.text).toContain("final read output");
+		expect(completed[1]?.summary).toBe("等待结果：1 项完成");
+		expect(createRemoteDesktopHost(session, ui).getSnapshot().blocks).toEqual(completed);
+		unsubscribe();
+	});
 });
 
 describe("remote visible transcript projection", () => {
@@ -3168,6 +3308,124 @@ describe("remote visible transcript projection", () => {
 
 		expect(projection.blocks.filter(block => block.kind === "tool")).toMatchObject([
 			{ title: "wait", state: "timeout" },
+		]);
+	});
+
+	test("keeps meaningful orphan tool results visible without generic empty rows", () => {
+		const projection = projectRemoteMessages({
+			sessionId: "s1",
+			messages: [
+				{
+					role: "toolResult",
+					toolCallId: "orphan-read",
+					toolName: "read",
+					content: [{ type: "text", text: "Read completed with useful output." }],
+					isError: false,
+					timestamp: 1,
+				},
+				{
+					role: "toolResult",
+					toolCallId: "orphan-wait",
+					toolName: "wait",
+					content: [{ type: "text", text: "One job finished." }],
+					details: { op: "wait", timedOut: true },
+					isError: false,
+					timestamp: 2,
+				},
+				{
+					role: "toolResult",
+					toolCallId: "unnamed-result",
+					content: [{ type: "text", text: "Valid unnamed result content." }],
+					isError: false,
+					timestamp: 3,
+				},
+				{
+					role: "toolResult",
+					toolCallId: "empty-unnamed-result",
+					toolName: "",
+					content: [],
+					isError: false,
+					timestamp: 4,
+				},
+			] as unknown as AgentMessage[],
+		});
+
+		expect(projection.blocks.map(({ title, summary, state }) => [title, summary, state])).toEqual([
+			["read", "Read completed with useful output.", "done"],
+			["wait", "One job finished.", "timeout"],
+			[undefined, "Valid unnamed result content.", "done"],
+		]);
+	});
+
+	test("keeps attachments and live/error status on unnamed tool results", () => {
+		const image = {
+			role: "toolResult",
+			toolCallId: "image-result",
+			toolName: "",
+			content: [{ type: "image", mimeType: "image/png", data: "AQ==" }],
+			isError: false,
+			timestamp: 1,
+		};
+		const partial = {
+			role: "toolResult",
+			toolCallId: "partial-result",
+			toolName: "",
+			content: [{ type: "text", text: "Partial output." }],
+			isError: false,
+			timestamp: 2,
+		};
+		const failed = {
+			role: "toolResult",
+			toolCallId: "failed-result",
+			toolName: "",
+			content: [],
+			isError: true,
+			timestamp: 3,
+		};
+		const projection = projectRemoteMessages({
+			sessionId: "s1",
+			messages: [image, partial, failed] as unknown as AgentMessage[],
+			partialToolCallIds: new Set(["partial-result"]),
+		});
+
+		expect(projection.blocks.map(({ summary, state, attachments }) => [summary, state, attachments?.length])).toEqual(
+			[
+				["[image]", "done", 1],
+				["Partial output.", "running", undefined],
+				[undefined, "error", undefined],
+			],
+		);
+		expect(projection.attachments.size).toBe(1);
+	});
+
+	test("names bash and Python execution blocks instead of leaving generic tool rows", () => {
+		const projection = projectRemoteMessages({
+			sessionId: "s1",
+			messages: [
+				{
+					role: "bashExecution",
+					command: "printf ok",
+					output: "ok",
+					exitCode: 0,
+					cancelled: false,
+					truncated: false,
+					timestamp: 1,
+				},
+				{
+					role: "pythonExecution",
+					code: "raise ValueError()",
+					output: "ValueError",
+					exitCode: 1,
+					cancelled: false,
+					truncated: false,
+					timestamp: 2,
+				},
+			] as unknown as AgentMessage[],
+		});
+
+		expect(projection.blocks.map(({ title, summary, state }) => [title, summary, state])).toMatchObject([
+			["bash", expect.stringContaining("user-bash!"), "done"],
+			["python", expect.stringContaining("user-python!"), "error"],
 		]);
 	});
 

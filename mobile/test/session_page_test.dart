@@ -1408,6 +1408,81 @@ const answer = 42;
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets(
+    'read and wait result rows keep their output across deltas and restored snapshots',
+    (tester) async {
+      JsonMap tool(
+        String id, {
+        String? title,
+        required String state,
+        required String summary,
+      }) => {
+        'blockId': id,
+        'kind': 'tool',
+        'text': 'formatted history text',
+        'title': ?title,
+        'state': state,
+        'summary': summary,
+      };
+
+      final read = tool(
+        'read-result',
+        title: 'read',
+        state: 'done',
+        summary: '读取完成：文件内容可见。',
+      );
+      final unnamedRead = tool(
+        'unnamed-read-result',
+        state: 'done',
+        summary: '未命名结果：仍有有效读取内容。',
+      );
+      final wait = tool(
+        'wait-result',
+        title: 'wait',
+        state: 'running',
+        summary: '等待工作台提交回执。',
+      );
+      final client = await openChat(tester, [read, unnamedRead, wait]);
+
+      expect(find.text('读取完成：文件内容可见。'), findsOneWidget);
+      expect(find.text('未命名结果：仍有有效读取内容。'), findsOneWidget);
+      expect(find.text('等待工作台提交回执。'), findsOneWidget);
+      expect(find.text('工具'), findsOneWidget);
+
+      client.deliver({
+        'type': 'delta',
+        'seq': 2,
+        'blocks': [
+          tool(
+            'wait-result',
+            title: 'wait',
+            state: 'done',
+            summary: '等待结束：工作台已提交回执。',
+          ),
+        ],
+      });
+      await tester.pump();
+      expect(find.text('等待工作台已提交回执。'), findsNothing);
+      expect(find.text('等待结束：工作台已提交回执。'), findsOneWidget);
+      expect(find.bySemanticsLabel('wait，已完成，等待结束：工作台已提交回执。'), findsOneWidget);
+
+      client.deliver({
+        'type': 'snapshot',
+        'seq': 3,
+        'blocks': [read, unnamedRead, wait],
+        'status': instance.status.toJson(),
+        'rights': {'mode': 'owner'},
+      });
+      await tester.pump();
+      expect(find.text('读取完成：文件内容可见。'), findsOneWidget);
+      expect(find.text('未命名结果：仍有有效读取内容。'), findsOneWidget);
+      expect(find.text('等待工作台提交回执。'), findsOneWidget);
+      expect(find.text('等待结束：工作台已提交回执。'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets('session TODO shows live phases, resets on clear and switch', (
     tester,
   ) async {

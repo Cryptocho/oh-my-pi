@@ -1,6 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Message, UserContentBlock } from "@oh-my-pi/pi-ai";
-import { formatSessionHistoryMarkdown } from "../session/session-history-format";
+import { contentToText, formatSessionHistoryMarkdown } from "../session/session-history-format";
 import type { CustomMessage, HookMessage } from "../session/transcript/messages";
 import { obfuscateMessages, obfuscateToolArguments } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
@@ -659,6 +659,43 @@ export function projectRemoteMessages(options: {
 			attachments.set(attachmentId, { mime: image.mimeType, data: image.data });
 			return [{ attachmentId, mime: image.mimeType, size }];
 		});
+		const toolResult = message.role === "toolResult" ? message : undefined;
+		const toolResultSummary = toolResult
+			? cleanToolSummary(contentToText(toolResult.content), options.obfuscator) || undefined
+			: undefined;
+		const toolResultTitle =
+			toolResult && typeof toolResult.toolName === "string" ? toolResult.toolName.trim() || undefined : undefined;
+		const toolResultState = toolResult
+			? options.partialToolCallIds?.has(toolResult.toolCallId)
+				? "running"
+				: waitTimedOut(toolResult)
+					? "timeout"
+					: toolResult.isError
+						? "error"
+						: "done"
+			: undefined;
+		const executionTitle =
+			message.role === "bashExecution" ? "bash" : message.role === "pythonExecution" ? "python" : undefined;
+		const executionSummary =
+			executionTitle !== undefined ? cleanToolSummary(text, options.obfuscator) || undefined : undefined;
+		const executionState =
+			message.role === "bashExecution" || message.role === "pythonExecution"
+				? message.cancelled || (message.exitCode !== undefined && message.exitCode !== 0)
+					? "error"
+					: "done"
+				: undefined;
+		// An unmatched successful result with no name, text, or attachment cannot
+		// communicate anything in the transcript. Do not project its formatting
+		// wrapper as a phantom generic "工具" row.
+		if (
+			toolResult &&
+			!toolResultTitle &&
+			!toolResultSummary &&
+			blockAttachments.length === 0 &&
+			toolResultState === "done"
+		) {
+			continue;
+		}
 		if (!text && blockAttachments.length === 0) continue;
 		const sender = message.role === "user" ? sanitizeDisplayLine(message.remoteSender ?? "") : undefined;
 		const senderIdentityId =
@@ -668,7 +705,11 @@ export function projectRemoteMessages(options: {
 			blockId,
 			kind: messageKind(message),
 			text,
-			...(message.role === "toolResult" && message.isError ? { state: "error" as const } : {}),
+			...(toolResult
+				? { title: toolResultTitle, summary: toolResultSummary, state: toolResultState }
+				: executionTitle
+					? { title: executionTitle, summary: executionSummary, state: executionState }
+					: {}),
 			...(sender ? { sender } : {}),
 			...(senderIdentityId ? { senderIdentityId } : {}),
 			...(editableText !== undefined ? { editableText } : {}),
