@@ -4,16 +4,100 @@ import '../remote/models.dart';
 import 'terminal_title.dart';
 import 'theme.dart';
 
-(String, Color) _appearance(String title) => switch (title) {
-  'read' => ('\uf02d', Mocha.blue),
-  'write' || 'edit' || 'apply_patch' => ('\uf040', Mocha.peach),
-  'bash' || 'eval' => ('\uf120', Mocha.green),
-  'task' => ('\uf0e8', Mocha.mauve),
-  'todo' => ('\uf0ae', Mocha.teal),
-  'wait' => ('\uf017', Mocha.yellow),
-  'find' || 'glob' || 'grep' || 'web_search' => ('\uf002', Mocha.blue),
-  _ => ('\uf0ad', Mocha.muted),
+const _toolIcons = <String, IconData>{
+  'read': IconData(0xf15b, fontFamily: 'OmpSymbols'),
+  'write': IconData(0xea7f, fontFamily: 'OmpSymbols'),
+  'writefile': IconData(0xea7f, fontFamily: 'OmpSymbols'),
+  'env': IconData(0xeb51, fontFamily: 'OmpSymbols'),
+  'grep': IconData(0xf002, fontFamily: 'OmpSymbols'),
+  'glob': IconData(0xf002, fontFamily: 'OmpSymbols'),
+  'find': IconData(0xf002, fontFamily: 'OmpSymbols'),
+  'ast_grep': IconData(0xf002, fontFamily: 'OmpSymbols'),
+  'search': IconData(0xf002, fontFamily: 'OmpSymbols'),
+  'run': IconData(0xebca, fontFamily: 'OmpSymbols'),
+  'bash': IconData(0xebca, fontFamily: 'OmpSymbols'),
+  'todo': IconData(0xeab3, fontFamily: 'OmpSymbols'),
+  'todowrite': IconData(0xeab3, fontFamily: 'OmpSymbols'),
+  'todoread': IconData(0xeab3, fontFamily: 'OmpSymbols'),
+  'tool_define': IconData(0xf0ad, fontFamily: 'OmpSymbols'),
+  'log': IconData(0xf0eab, fontFamily: 'OmpSymbols'),
+  'phase': IconData(0xf08d, fontFamily: 'OmpSymbols'),
+  'output': IconData(0xf08b, fontFamily: 'OmpSymbols'),
+  'pip': IconData(0xf487, fontFamily: 'OmpSymbols'),
+  'cd': IconData(0xf115, fontFamily: 'OmpSymbols'),
+  'pwd': IconData(0xf115, fontFamily: 'OmpSymbols'),
+  'ls': IconData(0xf115, fontFamily: 'OmpSymbols'),
+  'time': IconData(0xf017, fontFamily: 'OmpSymbols'),
+  'timeit': IconData(0xf017, fontFamily: 'OmpSymbols'),
+  'reset': IconData(0xf0709, fontFamily: 'OmpSymbols'),
+  'workpool': IconData(0xf0c0, fontFamily: 'OmpSymbols'),
+  'mcp_progress': IconData(0xeb2d, fontFamily: 'OmpSymbols'),
+  'commit': IconData(0xf1d3, fontFamily: 'OmpSymbols'),
+  'dsm': IconData(0xf0f1, fontFamily: 'OmpSymbols'),
+  'browser': IconData(0xf0ac, fontFamily: 'OmpSymbols'),
+  'computer': IconData(0xf108, fontFamily: 'OmpSymbols'),
+  'archive': IconData(0xf02da, fontFamily: 'OmpSymbols'),
+  'ratchet': IconData(0xf132, fontFamily: 'OmpSymbols'),
+  'edit': IconData(0xea73, fontFamily: 'OmpSymbols'),
+  'apply_patch': IconData(0xea73, fontFamily: 'OmpSymbols'),
+  'ast_edit': IconData(0xea73, fontFamily: 'OmpSymbols'),
+  'multiedit': IconData(0xea73, fontFamily: 'OmpSymbols'),
+  'notebookedit': IconData(0xea73, fontFamily: 'OmpSymbols'),
+  'ask': IconData(0xeac7, fontFamily: 'OmpSymbols'),
+  'askuserquestion': IconData(0xeac7, fontFamily: 'OmpSymbols'),
+  'task': IconData(0xf4a0, fontFamily: 'OmpSymbols'),
+  'agent': IconData(0xf4a0, fontFamily: 'OmpSymbols'),
+  'web_search': IconData(0xeb01, fontFamily: 'OmpSymbols'),
+  'websearch': IconData(0xeb01, fontFamily: 'OmpSymbols'),
+  'lsp': IconData(0xea61, fontFamily: 'OmpSymbols'),
+  'debug': IconData(0xead8, fontFamily: 'OmpSymbols'),
+  'github': IconData(0xea84, fontFamily: 'OmpSymbols'),
+  'gitlab': IconData(0xf296, fontFamily: 'OmpSymbols'),
+  'wait': IconData(0xeba2, fontFamily: 'OmpSymbols'),
+  'goal': IconData(0xebf8, fontFamily: 'OmpSymbols'),
+  'resolve': IconData(0xebb1, fontFamily: 'OmpSymbols'),
+  'recall': IconData(0xeace, fontFamily: 'OmpSymbols'),
+  'reflect': IconData(0xeace, fontFamily: 'OmpSymbols'),
+  'retain': IconData(0xeace, fontFamily: 'OmpSymbols'),
+  'learn': IconData(0xeace, fontFamily: 'OmpSymbols'),
+  'memory': IconData(0xeace, fontFamily: 'OmpSymbols'),
+  'eval': IconData(0xebaf, fontFamily: 'OmpSymbols'),
+  'notebookread': IconData(0xf15b, fontFamily: 'OmpSymbols'),
+  'webfetch': IconData(0xf15b, fontFamily: 'OmpSymbols'),
+  'skill': IconData(0xf15b, fontFamily: 'OmpSymbols'),
 };
+
+const _defaultToolIcon = IconData(0xf0ad, fontFamily: 'OmpSymbols');
+const _mcpToolIcon = IconData(0xeb2d, fontFamily: 'OmpSymbols');
+
+(IconData, Color) _appearance(String title) {
+  final name = title.toLowerCase();
+  final icon =
+      _toolIcons[name] ??
+      (name.startsWith('mcp__') ? _mcpToolIcon : _defaultToolIcon);
+  final color = switch (name) {
+    'read' || 'notebookread' || 'webfetch' || 'skill' => Mocha.blue,
+    'write' ||
+    'writefile' ||
+    'edit' ||
+    'apply_patch' ||
+    'ast_edit' ||
+    'multiedit' ||
+    'notebookedit' => Mocha.peach,
+    'bash' || 'run' || 'eval' => Mocha.green,
+    'task' || 'agent' => Mocha.mauve,
+    'todo' || 'todowrite' || 'todoread' => Mocha.teal,
+    'wait' => Mocha.yellow,
+    'find' ||
+    'glob' ||
+    'grep' ||
+    'ast_grep' ||
+    'search' ||
+    'web_search' => Mocha.blue,
+    _ => Mocha.muted,
+  };
+  return (icon, color);
+}
 
 class ToolFold extends StatelessWidget {
   const ToolFold({
@@ -130,15 +214,7 @@ class ToolActivity extends StatelessWidget {
       children: [
         Row(
           children: [
-            SizedBox(
-              width: 18,
-              child: Text(
-                glyph,
-                textScaler: TextScaler.noScaling,
-                textAlign: TextAlign.center,
-                style: terminalTypeface.copyWith(color: color, fontSize: 15),
-              ),
-            ),
+            SizedBox(width: 18, child: Icon(glyph, size: 15, color: color)),
             const SizedBox(width: 8),
             Expanded(
               child: Text(

@@ -1,11 +1,11 @@
 OmpSymbols.ttf is a glyph subset of SymbolsNerdFont-Regular.ttf from
-Nerd Fonts v3.4.0. Copyright (c) 2016, Ryan McIntyre.
-https://github.com/ryanoasis/nerd-fonts/tree/v3.4.0/patched-fonts/NerdFontsSymbolsOnly
+Nerd Fonts v3.5.1. Copyright (c) 2016, Ryan McIntyre.
+https://github.com/ryanoasis/nerd-fonts/tree/v3.5.1/patched-fonts/NerdFontsSymbolsOnly
 
 Nerd Fonts combined and mapped the source glyphs. OMP Remote removed unused
 glyphs with HarfBuzz; the remaining outlines and code points are unchanged.
 
-U+EC19 (chip): Codicons, Microsoft Corporation.
+Codicons: Microsoft Corporation.
 https://github.com/microsoft/vscode-codicons
 Creative Commons Attribution 4.0 International, including warranty disclaimer:
 https://creativecommons.org/licenses/by/4.0/legalcode
@@ -13,8 +13,14 @@ https://creativecommons.org/licenses/by/4.0/legalcode
 U+E70F (windows): Devicon. Copyright (c) 2015 konpa.
 https://github.com/devicons/devicon/tree/v2.16.0 (MIT license below)
 
-All other glyphs: Font Awesome Free, Fonticons, Inc.
-https://fontawesome.com (SIL Open Font License 1.1 below)
+U+F487 (package) and U+F4A0 (tasklist): Octicons. Copyright (c) 2023 GitHub Inc.
+https://github.com/primer/octicons (MIT license below)
+
+Font Awesome Free: Fonticons, Inc. https://fontawesome.com
+(SIL Open Font License 1.1 below; icon artwork is also under CC BY 4.0.)
+
+Material Design Icons: Pictogrammers.
+https://github.com/Templarian/MaterialDesign (Apache 2.0 below)
 
 The bundled OmpTitle.ttf also contains Material Design Icons, Pictogrammers.
 https://github.com/Templarian/MaterialDesign (Apache License 2.0 below)
@@ -24,6 +30,9 @@ Nerd Fonts Symbols Only
 The MIT License (MIT)
 
 Copyright (c) 2014 Ryan L McIntyre
+
+Octicons: Copyright (c) 2023 GitHub Inc.
+https://github.com/primer/octicons
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
