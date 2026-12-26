@@ -41,4 +41,24 @@ describe("Thread variable-height index", () => {
 		expect(index.indexAt(savedOffset)).toBe(1);
 		expect(index.offset(1) + 5_000).toBe(savedOffset);
 	});
+
+	it("keeps a block-relative Markdown reading position stable as earlier lazy blocks are measured", () => {
+		const index = new HeightIndex();
+		index.sync(["intro", "heading", "paragraph", "current"], () => 50);
+		const anchor = { blockIndex: 3, offsetWithinBlock: 18 };
+		let scrollTop = index.offset(anchor.blockIndex) + anchor.offsetWithinBlock;
+
+		for (const [row, height] of [
+			[0, 82],
+			[1, 34],
+			[2, 116],
+		]) {
+			const viewportBlock = index.indexAt(scrollTop);
+			const previousHeight = index.height(row);
+			if (index.update(row, height) && row < viewportBlock) scrollTop += height - previousHeight;
+		}
+
+		expect(scrollTop).toBe(index.offset(anchor.blockIndex) + anchor.offsetWithinBlock);
+		expect(index.indexAt(scrollTop)).toBe(anchor.blockIndex);
+	});
 });

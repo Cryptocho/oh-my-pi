@@ -263,3 +263,25 @@
 		color: #bac2d3;
 	}
 }
+
+.work-popover {
+	position: absolute;
+	z-index: 30;
+	left: 0;
+	bottom: calc(100% + 8px);
+	width: min(440px, calc(100vw - 32px));
+	max-height: min(640px, 65dvh);
+	border: 1px solid var(--line);
+	border-radius: 12px;
+	box-shadow: var(--shadow);
+	overflow: hidden;
+	pointer-events: auto;
+}
+
+.work-popover > header {
+	height: 38px;
+}
+
+.work-popover .work-scroll {
+	flex: 1;
+}

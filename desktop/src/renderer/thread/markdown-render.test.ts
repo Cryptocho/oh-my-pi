@@ -77,6 +77,22 @@ describe("thread Markdown worker renderer", () => {
 		expect(block.highlighted).toContain("hljs");
 	});
 
+	it("highlights tab-indented source while keeping its original code and trailing line boundary", () => {
+		const source = [
+			'import { CUSTOM_STATUS_LINE_DEFAULTS } from "../../../config/status-line-schema";',
+			"export const STATUS_LINE_PRESETS = {",
+			'\tcompact: { leftSegments: ["vim", "model"] },',
+			"};",
+		].join("\n");
+		const block = parseMarkdownBlocks(`\`\`\`typescript\n${source}\n\`\`\``)[0];
+		expect(block?.kind).toBe("code");
+		if (!block || block.kind !== "code") return;
+		expect(block.code).toBe(`${source}\n`);
+		expect(block.code).toContain('\tcompact: { leftSegments: ["vim", "model"] },');
+		expect(block.highlighted).toContain('<span class="hljs-keyword">import</span>');
+		expect(block.highlighted).toContain('class="hljs-string"');
+	});
+
 	it("links plain, inline-code, and explicit project paths without touching fenced code or unsafe schemes", () => {
 		const blocks = parseMarkdownBlocks(
 			[

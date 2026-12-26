@@ -1,316 +1,377 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { ProjectFileEntry, ProjectRef } from "../../bridge";
+import {
+	type KeyboardEvent,
+	memo,
+	useCallback,
+	useEffect,
+	useId,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
+import type { ProjectFileEntry, ProjectFilePage, ProjectRef } from "../../bridge";
 import { Icon } from "../Icon";
-import { type RendererAPI, sourceLanguageForPath } from "../session";
+import type { RendererAPI } from "../session";
 import type { ThreadFileTarget } from "../thread/file-links";
-import { FilePreview, type PreviewTarget, previewTarget, type ReferenceFile } from "./FilePreview";
-import { formatBytes } from "./file-source";
+import { FileGlyph } from "./FileGlyph";
+import { dragFileReference, formatFileReference } from "./file-reference";
 import { errorMessage } from "./report-shared";
+import "./tree.css";
 
-interface FilesPanelProps {
-	api: RendererAPI;
-	activeProjectId?: string;
-	onReference: ReferenceFile;
-}
-
-export function FilesPanel({ api, activeProjectId, onReference }: FilesPanelProps) {
-	const [projects, setProjects] = useState<ProjectRef[]>([]);
-	const [projectId, setProjectId] = useState(activeProjectId);
-	const [loading, setLoading] = useState(true);
-	const [error, setError] = useState("");
-	const project = projects.find(item => item.id === projectId);
-
-	const loadProjects = useCallback(async () => {
-		setLoading(true);
-		setError("");
-		try {
-			const values = await api.projects.list();
-			setProjects(values);
-			setProjectId(previous => values.find(item => item.id === previous)?.id ?? values[0]?.id);
-		} catch (cause) {
-			setError(errorMessage(cause));
-		} finally {
-			setLoading(false);
-		}
-	}, [api]);
-
-	useEffect(() => {
-		void loadProjects();
-	}, [loadProjects]);
-
-	async function chooseProject() {
-		setError("");
-		try {
-			const chosen = await api.projects.choose();
-			if (!chosen) return;
-			setProjects(previous => [chosen, ...previous.filter(item => item.id !== chosen.id)]);
-			setProjectId(chosen.id);
-		} catch (cause) {
-			setError(errorMessage(cause));
-		}
-	}
-
-	return (
-		<section className="desk-page files-panel">
-			<header className="files-toolbar">
-				<Icon name="folder" />
-				{project ? (
-					<select
-						className="ui-field"
-						value={project.id}
-						aria-label="浏览项目"
-						onChange={event => setProjectId(event.target.value)}
-					>
-						{projects.map(item => (
-							<option key={item.id} value={item.id}>
-								{item.label}
-								{item.id === activeProjectId ? " · 当前会话" : ""}
-							</option>
-						))}
-					</select>
-				) : (
-					<span>{loading ? "正在读取项目…" : "尚未选择项目"}</span>
-				)}
-				<span>本地只读</span>
-				<button className="ui-btn" type="button" disabled={loading} onClick={() => void chooseProject()}>
-					<Icon name="folder-open" />
-					打开目录
-				</button>
-				<button
-					className="ui-icon-btn"
-					type="button"
-					onClick={() => void loadProjects()}
-					disabled={loading}
-					aria-label="刷新项目列表"
-					title="刷新项目列表"
-				>
-					<Icon name="refresh" />
-				</button>
-			</header>
-			{error && (
-				<div className="panel-notice panel-notice-error" role="alert">
-					<Icon name="alert" />
-					{error}
-				</div>
-			)}
-			{project ? (
-				<ProjectBrowser
-					key={project.id}
-					api={api}
-					project={project}
-					onReference={project.id === activeProjectId ? onReference : undefined}
-				/>
-			) : (
-				!loading && <div className="file-placeholder">选择本地项目目录后即可浏览文件。</div>
-			)}
-		</section>
-	);
-}
-
-function ProjectBrowser({
-	api,
-	project,
-	onReference,
-}: {
+interface ProjectFilesProps {
 	api: RendererAPI;
 	project: ProjectRef;
-	onReference?: ReferenceFile;
-}) {
-	const browser = useRef<HTMLDivElement>(null);
-	const [target, setTarget] = useState<PreviewTarget>();
-	function openFile(file: ThreadFileTarget) {
-		setTarget(previewTarget(file));
-	}
+	activePath?: string;
+	onOpenFile: (file: ThreadFileTarget) => void;
+}
 
-	function closePreview() {
-		setTarget(undefined);
-		browser.current?.querySelector<HTMLButtonElement>(".panel-file-entry[aria-current=true]")?.focus();
+interface Folder extends ProjectFilePage {
+	loading?: boolean;
+	error?: string;
+}
+
+interface TreeRow {
+	path: string;
+	name: string;
+	kind: ProjectFileEntry["kind"] | "page";
+	parent: string;
+	depth: number;
+	expanded?: boolean;
+	loading?: boolean;
+	empty?: boolean;
+	error?: string;
+}
+
+const collator = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" });
+
+function compareEntries(left: ProjectFileEntry, right: ProjectFileEntry) {
+	if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
+	return collator.compare(left.name, right.name);
+}
+
+// Keyboard navigation and rendering share one visible order. A collapsed branch keeps
+// its pages and expansion state but never requests a page, even during a refresh.
+export function projectFileRows(
+	label: string,
+	expanded: ReadonlySet<string>,
+	folders: ReadonlyMap<string, Folder>,
+	activePath?: string,
+) {
+	const rows: TreeRow[] = [];
+	const requests: string[] = [];
+	function visit(row: TreeRow) {
+		rows.push(row);
+		if (row.kind !== "directory") return;
+		const parent = row.path;
+		row.expanded = expanded.has(parent);
+		if (!row.expanded) return;
+		const page = folders.get(parent);
+		if (!page) {
+			row.loading = true;
+			requests.push(parent);
+			return;
+		}
+		const depth = row.depth + 1;
+		row.loading = page.loading;
+		row.empty = !page.loading && !page.error && !page.entries.length && page.nextOffset === null;
+		for (const entry of page.entries) {
+			visit({ path: entry.relativePath, name: entry.name, kind: entry.kind, parent, depth });
+		}
+		if (!page.error && (page.nextOffset === null || (page.loading && !page.entries.length))) return;
+		// Only follow the active file's own chain, never unrelated siblings or subtrees.
+		const prefix = parent ? `${parent}/` : "";
+		if (activePath?.startsWith(prefix) && !page.error && !page.loading) {
+			const child = activePath.slice(prefix.length).split("/", 1)[0];
+			if (!page.entries.some(entry => entry.name === child)) requests.push(parent);
+		}
+		// Real relative paths never end in a slash. The page control survives retries.
+		rows.push({
+			path: `${parent}/`,
+			parent,
+			depth,
+			kind: "page",
+			loading: page.loading,
+			error: page.error,
+			name: page.error ? `重试 · ${page.error}` : page.loading ? "正在载入…" : "加载更多…",
+		});
+	}
+	visit({ path: "", name: label, kind: "directory", parent: "", depth: 0 });
+	return { rows, requests };
+}
+
+export const ProjectFiles = memo(function ProjectFiles(props: ProjectFilesProps) {
+	return <ProjectTree key={props.project.id} {...props} />;
+});
+
+function ProjectTree({ api, project, activePath, onOpenFile }: ProjectFilesProps) {
+	const tree = useRef<HTMLDivElement>(null);
+	const id = useId();
+	const [visible, setVisible] = useState(false);
+	const [expanded, setExpanded] = useState(() => new Set([""]));
+	const [{ folders, cursor }, setTree] = useState(() => ({ folders: new Map<string, Folder>(), cursor: "" }));
+	const [feedback, setFeedback] = useState<{ path: string; copied: boolean }>();
+	const { rows, requests } = useMemo(
+		() => projectFileRows(project.label, expanded, folders, activePath),
+		[project.label, expanded, folders, activePath],
+	);
+	const index = Math.max(
+		0,
+		rows.findIndex(row => row.path === cursor),
+	);
+
+	// The sidebar can switch to sessions without unmounting this tree.
+	useLayoutEffect(() => {
+		const element = tree.current!;
+		const observer = new ResizeObserver(() => setVisible(element.clientHeight > 0));
+		observer.observe(element);
+		return () => observer.disconnect();
+	}, []);
+
+	useEffect(() => {
+		if (!activePath) return;
+		setTree(previous => ({ ...previous, cursor: activePath }));
+		setExpanded(previous => {
+			const next = new Set(previous).add("");
+			for (let i = activePath.indexOf("/"); i !== -1; i = activePath.indexOf("/", i + 1)) {
+				next.add(activePath.slice(0, i));
+			}
+			return next;
+		});
+	}, [activePath]);
+
+	useLayoutEffect(() => {
+		if (visible && rows[index].path === cursor && (cursor || tree.current === document.activeElement)) {
+			tree.current?.children[index]?.scrollIntoView({ block: "nearest" });
+		}
+	}, [visible, cursor, index, rows[index].path]);
+
+	const load = useCallback(
+		async (path: string, previous?: Folder) => {
+			if (previous?.loading) return;
+			const offset = previous?.nextOffset ?? 0;
+			const pending = { entries: previous?.entries ?? [], nextOffset: offset, loading: true };
+			setTree(state => ({ ...state, folders: new Map(state.folders).set(path, pending) }));
+			let result: Folder;
+			let first: string | undefined;
+			try {
+				const page = await api.projects.listFiles(project.id, path, offset);
+				const entries = new Map([...pending.entries, ...page.entries].map(entry => [entry.relativePath, entry]));
+				result = { entries: [...entries.values()].sort(compareEntries), nextOffset: page.nextOffset };
+				first = page.entries[0]?.relativePath;
+			} catch (cause) {
+				result = { ...pending, loading: false, error: errorMessage(cause) };
+			}
+			setTree(state => {
+				// Refresh may already have replaced this request, even for the same path.
+				if (state.folders.get(path) !== pending) return state;
+				return {
+					folders: new Map(state.folders).set(path, result),
+					cursor: state.cursor === `${path}/` && !result.error ? (first ?? path) : state.cursor,
+				};
+			});
+		},
+		[api, project.id],
+	);
+
+	useEffect(() => {
+		if (visible) for (const path of requests) void load(path, folders.get(path));
+	}, [visible, requests, folders, load]);
+
+	const refresh = useCallback(() => {
+		setTree(state => ({ ...state, folders: new Map() }));
+	}, []);
+
+	const copy = useCallback(async (path: string) => {
+		try {
+			await navigator.clipboard.writeText(formatFileReference(path));
+			setFeedback({ path, copied: true });
+		} catch {
+			setFeedback({ path, copied: false });
+		}
+	}, []);
+	useEffect(() => {
+		if (!feedback) return;
+		const timeout = window.setTimeout(() => setFeedback(undefined), 1400);
+		return () => window.clearTimeout(timeout);
+	}, [feedback]);
+
+	const activate = useCallback(
+		(row: TreeRow) => {
+			tree.current?.focus();
+			setTree(state => ({ ...state, cursor: row.path }));
+			if (row.kind === "file") onOpenFile({ path: row.path });
+			else if (row.kind === "page") void load(row.parent, folders.get(row.parent));
+			else
+				setExpanded(previous => {
+					const next = new Set(previous);
+					if (!next.delete(row.path)) next.add(row.path);
+					return next;
+				});
+		},
+		[folders, load, onOpenFile],
+	);
+
+	function navigate(event: KeyboardEvent<HTMLDivElement>) {
+		if (event.target !== event.currentTarget || event.nativeEvent.isComposing || event.altKey || event.shiftKey)
+			return;
+		const row = rows[index];
+		if (event.ctrlKey || event.metaKey) {
+			if (event.key.toLowerCase() !== "c" || !row.path || row.kind === "page") return;
+			event.preventDefault();
+			void copy(row.path);
+			return;
+		}
+		let next: string | undefined;
+		switch (event.key) {
+			case "Home":
+				next = "";
+				break;
+			case "End":
+				next = rows.at(-1)?.path;
+				break;
+			case "ArrowUp":
+				next = rows[index - 1]?.path;
+				break;
+			case "ArrowDown":
+				next = rows[index + 1]?.path;
+				break;
+			case "PageUp":
+			case "PageDown": {
+				const height = event.currentTarget.firstElementChild!.clientHeight;
+				const jump = Math.max(1, Math.floor(event.currentTarget.clientHeight / height) - 1);
+				const target = index + (event.key === "PageDown" ? jump : -jump);
+				next = rows[Math.max(0, Math.min(rows.length - 1, target))].path;
+				break;
+			}
+			case "ArrowLeft":
+				if (row.expanded) activate(row);
+				else next = row.parent;
+				break;
+			case "ArrowRight":
+				if (row.kind === "directory" && !row.expanded) activate(row);
+				else if (row.expanded && rows[index + 1]?.parent === row.path) next = rows[index + 1].path;
+				break;
+			case "Enter":
+			case " ":
+				if (!event.repeat) activate(row);
+				break;
+			case "F5":
+				refresh();
+				break;
+			default:
+				return;
+		}
+		event.preventDefault();
+		if (next !== undefined) setTree(state => ({ ...state, cursor: next }));
 	}
 
 	return (
 		<div
-			className="panel-file-browser"
-			ref={browser}
-			onKeyDown={event => {
-				if (event.key === "Escape" && target && !event.nativeEvent.isComposing) {
-					event.preventDefault();
-					closePreview();
-				}
-			}}
+			className="project-tree"
+			role="tree"
+			aria-label="项目文件"
+			aria-activedescendant={`${id}-${index}`}
+			ref={tree}
+			tabIndex={0}
+			onKeyDown={navigate}
 		>
-			<ProjectFiles
-				api={api}
-				project={project}
-				activePath={target?.path}
-				onOpenFile={openFile}
-				onNavigate={() => setTarget(undefined)}
-			/>
-			{target ? (
-				<FilePreview
-					api={api}
+			{rows.map((row, i) => (
+				<TreeItem
+					key={row.path}
+					id={`${id}-${i}`}
+					row={row}
 					projectId={project.id}
-					target={target}
-					onOpenFile={openFile}
-					onReference={onReference}
-					onClose={closePreview}
+					current={activePath === row.path}
+					focused={i === index}
+					copied={feedback?.path === row.path ? feedback.copied : undefined}
+					onActivate={activate}
+					onCopy={copy}
+					onRefresh={refresh}
 				/>
-			) : (
-				<div className="file-placeholder">
-					<Icon name="file-code" size={28} />
-					{onReference ? "选择文件以预览，选中原文可引用到当前会话" : "选择文件以预览"}
-				</div>
-			)}
+			))}
 		</div>
 	);
 }
 
-export function ProjectFiles({
-	api,
-	project,
-	activePath,
-	followFile,
-	onOpenFile,
-	onNavigate,
+const TreeItem = memo(function TreeItem({
+	row,
+	id,
+	projectId,
+	current,
+	focused,
+	copied,
+	onActivate,
+	onCopy,
+	onRefresh,
 }: {
-	api: RendererAPI;
-	project: ProjectRef;
-	activePath?: string;
-	followFile?: boolean;
-	onOpenFile: (file: ThreadFileTarget) => void;
-	onNavigate?: () => void;
+	row: TreeRow;
+	id: string;
+	projectId: string;
+	current: boolean;
+	focused: boolean;
+	copied?: boolean;
+	onActivate: (row: TreeRow) => void;
+	onCopy: (path: string) => void;
+	onRefresh: () => void;
 }) {
-	const parent = followFile && activePath ? activePath.split("/").slice(0, -1).join("/") : "";
-	const [directory, changeDirectory] = useState(parent);
-	function setDirectory(path: string) {
-		if (path !== directory) onNavigate?.();
-		changeDirectory(path);
-	}
-	const [entries, setEntries] = useState<ProjectFileEntry[]>([]);
-	const [nextOffset, setNextOffset] = useState<number | null>(null);
-	const [listing, setListing] = useState(false);
-	const [error, setError] = useState("");
-	const listRequest = useRef(0);
-	const list = useRef<HTMLDivElement>(null);
-	const breadcrumbs = directory.split("/").filter(Boolean);
-
-	const loadPage = useCallback(
-		async (offset: number) => {
-			const current = ++listRequest.current;
-			setListing(true);
-			setError("");
-			try {
-				const page = await api.projects.listFiles(project.id, directory, offset);
-				if (current !== listRequest.current) return;
-				setEntries(previous => {
-					const next = offset ? [...previous, ...page.entries] : page.entries;
-					const unique = new Map(next.map(entry => [entry.relativePath, entry]));
-					return [...unique.values()].sort(compareEntries);
-				});
-				setNextOffset(page.nextOffset);
-			} catch (cause) {
-				if (current === listRequest.current) setError(errorMessage(cause));
-			} finally {
-				if (current === listRequest.current) setListing(false);
-			}
-		},
-		[api, directory, project.id],
-	);
-
-	useEffect(() => {
-		setEntries([]);
-		setNextOffset(null);
-		void loadPage(0);
-		return () => {
-			listRequest.current++;
-		};
-	}, [loadPage]);
-
-	useEffect(() => {
-		if (followFile && activePath) changeDirectory(parent);
-	}, [activePath, parent, followFile]);
-	useEffect(() => {
-		if (followFile) list.current?.querySelector("[aria-current=true]")?.scrollIntoView({ block: "nearest" });
-	}, [activePath, entries, followFile]);
+	const root = !row.path;
+	const action = root
+		? "刷新文件树 · F5"
+		: copied === undefined
+			? "复制相对路径 · Ctrl+C"
+			: copied
+				? "已复制"
+				: "复制失败";
 	return (
-		<section className="panel-file-list" aria-label="项目文件">
-			<nav className="panel-file-breadcrumbs" aria-label="路径">
-				<button type="button" onClick={() => setDirectory("")} title={project.label} aria-label="项目根目录">
-					<Icon name="home" size={15} />
-				</button>
-				{breadcrumbs.length ? (
-					breadcrumbs.map((part, index) => (
-						<span className="panel-breadcrumb-part" key={index}>
-							<Icon name="chevron-right" size={12} />
-							<button type="button" onClick={() => setDirectory(breadcrumbs.slice(0, index + 1).join("/"))}>
-								{part}
-							</button>
-						</span>
-					))
+		<div className="project-tree-row" role="none" data-focused={focused} data-current={current}>
+			<div
+				className="project-tree-entry"
+				role="treeitem"
+				id={id}
+				aria-level={row.depth + 1}
+				aria-expanded={row.expanded}
+				aria-current={current}
+				aria-selected={current}
+				aria-busy={row.loading}
+				aria-disabled={row.kind === "page" && row.loading}
+				data-kind={row.kind}
+				title={row.kind === "page" ? row.name : row.path || row.name}
+				draggable={row.kind === "file"}
+				onDragStart={event => dragFileReference(event.dataTransfer, projectId, row.path)}
+				onClick={() => onActivate(row)}
+			>
+				<span className="project-tree-rails" style={{ width: `${row.depth}em` }} />
+				<span className="project-tree-disclosure">
+					{row.kind === "directory" && (
+						<Icon name={row.loading ? "loader" : row.expanded ? "chevron-down" : "chevron-right"} size={13} />
+					)}
+				</span>
+				{row.kind === "page" ? (
+					<Icon name={row.error ? "alert" : "more"} className={row.error ? "panel-text-error" : ""} />
 				) : (
-					<span>项目根目录</span>
+					<FileGlyph path={row.path} directory={row.kind === "directory"} expanded={row.expanded} />
 				)}
-			</nav>
-			<div className="panel-file-entries" ref={list}>
-				{directory && (
-					<button
-						className="panel-file-entry"
-						type="button"
-						onClick={() => setDirectory(breadcrumbs.slice(0, -1).join("/"))}
-					>
-						<Icon name="chevron-left" size={15} />
-						<span>返回上级</span>
-					</button>
-				)}
-				{entries.map(entry => {
-					const language = sourceLanguageForPath(entry.name);
-					const icon =
-						entry.kind === "directory"
-							? "folder"
-							: language === "markdown"
-								? "file-markdown"
-								: language
-									? "file-code"
-									: "file";
-					return (
-						<button
-							className="panel-file-entry"
-							key={entry.relativePath}
-							type="button"
-							title={entry.name}
-							aria-current={entry.relativePath === activePath}
-							onClick={() =>
-								entry.kind === "directory"
-									? setDirectory(entry.relativePath)
-									: onOpenFile({ path: entry.relativePath })
-							}
-						>
-							<Icon name={icon} size={15} />
-							<span>{entry.name}</span>
-							{entry.kind === "file" && entry.sizeBytes != null && <small>{formatBytes(entry.sizeBytes)}</small>}
-						</button>
-					);
-				})}
-				{listing && !entries.length && <div className="file-placeholder">正在载入目录…</div>}
-				{error && (
-					<div className="file-placeholder panel-text-error" role="alert">
-						{error}
-					</div>
-				)}
-				{!listing && !error && !entries.length && <div className="file-placeholder">此目录为空。</div>}
+				<span className="project-tree-name">{row.name}</span>
+				{row.empty && <small>空</small>}
 			</div>
-			<div className="panel-files-controls">
-				<span>{entries.length} 项</span>
-				{nextOffset != null && (
-					<button className="ui-btn" type="button" onClick={() => void loadPage(nextOffset)} disabled={listing}>
-						{listing ? "载入中…" : "加载更多"}
-					</button>
-				)}
-			</div>
-		</section>
+			{row.kind !== "page" && (
+				<button
+					className="project-tree-action"
+					type="button"
+					tabIndex={-1}
+					title={action}
+					aria-label={action}
+					data-copied={copied}
+					onMouseDown={event => event.preventDefault()}
+					onClick={event => {
+						event.stopPropagation();
+						if (root) onRefresh();
+						else onCopy(row.path);
+					}}
+				>
+					<Icon name={root ? "refresh" : copied === undefined ? "copy" : copied ? "check" : "alert"} size={15} />
+				</button>
+			)}
+		</div>
 	);
-}
-
-function compareEntries(left: ProjectFileEntry, right: ProjectFileEntry): number {
-	if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
-	return left.name.localeCompare(right.name, "zh-CN", { numeric: true, sensitivity: "base" });
-}
+});

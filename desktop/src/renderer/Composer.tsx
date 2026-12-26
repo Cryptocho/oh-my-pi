@@ -29,6 +29,11 @@ import {
 } from "./commands/command-search";
 import { CommandHint, CommandList, useCommandList } from "./commands/CommandList";
 import { CommandPalette } from "./commands/CommandPalette";
+import {
+	insertFileReferenceAt,
+	PROJECT_FILE_REFERENCE_MIME,
+	readDraggedFileReference,
+} from "./panels/file-reference";
 import "./composer.css";
 
 const effortLabels: Record<string, string> = {
@@ -60,6 +65,7 @@ interface ComposerProps {
 	isInspecting: boolean;
 	running: boolean;
 	activity?: ReactNode;
+	onEscape?: () => boolean;
 	report: (message: string) => void;
 }
 
@@ -216,6 +222,7 @@ export function Composer({
 	isInspecting,
 	running,
 	activity,
+	onEscape,
 	report,
 }: ComposerProps) {
 	const { descriptor, commands } = connection;
@@ -230,6 +237,7 @@ export function Composer({
 	const [busy, setBusy] = useState(false);
 	const [attachmentBusy, setAttachmentBusy] = useState(false);
 	const [draggingFiles, setDraggingFiles] = useState(false);
+	const [draggingProjectReference, setDraggingProjectReference] = useState(false);
 	const [popup, setPopup] = useState<Popup>();
 	const [review, setReview] = useState<{ command: DesktopCommand; args: string; sent: DraftSnapshot }>();
 	const [mention, setMention] = useState(() => findAtMention(drafts.get(id), drafts.get(id).length));
@@ -330,6 +338,7 @@ export function Composer({
 			setReview(undefined);
 			setMentionRange(null);
 			setDraggingFiles(false);
+			setDraggingProjectReference(false);
 		}
 		if (!ask && !readOnly) editorRef.current?.focus();
 	}, [!!ask, readOnly]);
@@ -357,6 +366,7 @@ export function Composer({
 		setBusy(false);
 		setAttachmentBusy(false);
 		setDraggingFiles(false);
+		setDraggingProjectReference(false);
 	}, [drafts, id]);
 	useEffect(
 		() =>
@@ -586,22 +596,65 @@ export function Composer({
 		}
 	}
 	function handleDragEnter(event: DragEvent<HTMLDivElement>) {
-		if (!Array.from(event.dataTransfer.types).includes("Files")) return;
+		const types = Array.from(event.dataTransfer.types);
+		if (types.includes(PROJECT_FILE_REFERENCE_MIME)) {
+			event.preventDefault();
+			if (!readOnly && !ask) setDraggingProjectReference(true);
+			return;
+		}
+		if (!types.includes("Files")) return;
 		event.preventDefault();
 		if (readOnly || ask) return;
 		setDraggingFiles(true);
 	}
 	function handleDragOver(event: DragEvent<HTMLDivElement>) {
-		if (!Array.from(event.dataTransfer.types).includes("Files")) return;
+		const types = Array.from(event.dataTransfer.types);
+		if (types.includes(PROJECT_FILE_REFERENCE_MIME)) {
+			event.preventDefault();
+			event.dataTransfer.dropEffect = !readOnly && !ask ? "copy" : "none";
+			return;
+		}
+		if (!types.includes("Files")) return;
 		event.preventDefault();
 		event.dataTransfer.dropEffect = !readOnly && !ask ? "copy" : "none";
 	}
 	function handleDragLeave(event: DragEvent<HTMLDivElement>) {
 		if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
 		setDraggingFiles(false);
+		setDraggingProjectReference(false);
 	}
 	function handleDrop(event: DragEvent<HTMLDivElement>) {
-		if (!Array.from(event.dataTransfer.types).includes("Files")) return;
+		const types = Array.from(event.dataTransfer.types);
+		if (types.includes(PROJECT_FILE_REFERENCE_MIME)) {
+			event.preventDefault();
+			event.stopPropagation();
+			setDraggingFiles(false);
+			setDraggingProjectReference(false);
+			const location = readDraggedFileReference(event.dataTransfer, projectId);
+			if (!location) {
+				report("文件位置只能拖入同一项目的本机会话。");
+				return;
+			}
+			if (readOnly) {
+				report("当前会话只读，未插入文件位置。");
+				return;
+			}
+			if (ask) {
+				report("请先完成当前审批或问题，再插入文件位置。");
+				return;
+			}
+			const input = editorRef.current;
+			const start = input?.selectionStart ?? draft.length;
+			const end = input?.selectionEnd ?? start;
+			const inserted = insertFileReferenceAt(draft, start, end, location);
+			update(inserted.text, inserted.caret);
+			requestAnimationFrame(() => {
+				input?.focus();
+				input?.setSelectionRange(inserted.caret, inserted.caret);
+			});
+			return;
+		}
+		if (!types.includes("Files")) return;
 		event.preventDefault();
 		event.stopPropagation();
 		setDraggingFiles(false);
@@ -709,6 +762,14 @@ export function Composer({
 		} else if (event.key === "Enter" && !event.shiftKey) {
 			event.preventDefault();
 			if (!event.repeat) void send(event.altKey);
+		} else if (
+			event.key === "Escape" &&
+			!activeMention &&
+			!popup &&
+			onEscape?.()
+		) {
+			event.preventDefault();
+			return;
 		} else if (event.key === "Escape" && !popup && !activeMention && !isInspecting && running) {
 			event.preventDefault();
 			void action(() => commands.abort());
@@ -771,7 +832,7 @@ export function Composer({
 				<div className="composer-edge">
 					{start ? (
 						<div className="composer-intro">
-							<Brand size={34} />
+							<Brand size={34} animate />
 							<h1>从哪里开始？</h1>
 						</div>
 					) : (
@@ -1013,10 +1074,10 @@ export function Composer({
 						)}
 					</>
 				)}
-				{draggingFiles && (
+				{(draggingFiles || draggingProjectReference) && (
 					<div className="composer-drop-overlay" role="status" aria-live="polite">
-						<Icon name="files" size={21} />
-						<span>松开即可添加文件或图片</span>
+						<Icon name={draggingProjectReference ? "file-code" : "files"} size={21} />
+						<span>{draggingProjectReference ? "松开即可插入文件位置" : "松开即可添加文件或图片"}</span>
 					</div>
 				)}
 			</div>

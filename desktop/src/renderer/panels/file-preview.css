@@ -20,36 +20,51 @@
 }
 
 .file-preview > header {
-	padding: 2px 8px 2px 12px;
-	min-height: var(--bar-height);
+	padding: 2px 7px 2px 10px;
+	min-height: 32px;
 	border-bottom: 1px solid var(--line);
 }
 
 .file-preview > header > .ui-icon {
 	color: var(--accent);
-	margin-right: 3px;
+	margin-right: 2px;
 }
 
 .file-location {
 	flex: 1;
 	min-width: 0;
-	font: 12px/16px var(--mono);
-}
-
-.file-location strong,
-.file-location span {
-	display: block;
+	display: flex;
+	align-items: center;
+	gap: 5px;
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
+	font: 12px/16px var(--mono);
+}
+
+.file-location[draggable="true"] {
+	cursor: grab;
+}
+
+.file-location[draggable="true"]:active {
+	cursor: grabbing;
 }
 
 .file-location strong {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
 	color: var(--text);
-	font: 550 14px/19px var(--font);
+	font: 550 12px/16px var(--mono);
 }
 
-.file-location > div,
+.file-location-directory {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	color: var(--dim);
+}
+
 .file-quote [role="status"] {
 	display: flex;
 	align-items: center;
@@ -58,8 +73,18 @@
 
 .file-location small {
 	flex: none;
-	font: 12px var(--font);
+	padding: 1px 5px;
+	border: 1px solid #3b4661;
+	border-radius: 4px;
+	font: 11px var(--font);
 	color: var(--accent);
+}
+
+.file-copy-location {
+	flex: none;
+	gap: 4px;
+	padding: 3px 7px !important;
+	font-size: 11px !important;
 }
 
 .file-preview .file-quote:has([role="status"]) {
@@ -69,9 +94,9 @@
 
 .file-preview > footer {
 	justify-content: flex-end;
-	min-height: 41px;
-	padding: 5px 10px;
-	font-size: 12px;
+	min-height: 29px;
+	padding: 2px 8px;
+	font-size: 11px;
 	border-top: 1px solid var(--line);
 	flex-wrap: wrap;
 }
@@ -86,8 +111,8 @@
 .file-pagination { gap: 3px; }
 
 .file-preview .ui-btn {
-	padding: 4px 9px;
-	font-size: 13px;
+	padding: 3px 7px;
+	font-size: 11px;
 	color: var(--text);
 }
 
@@ -149,7 +174,7 @@
 }
 
 .source-scroll {
-	font: 15px/21px var(--mono);
+	font: 15px/24px var(--mono);
 	padding-block: 7px;
 	background: var(--code);
 }
@@ -252,11 +277,14 @@
 	.file-preview > header,
 	.file-preview > footer {
 		padding-inline: 8px;
-		gap: 5px;
+		gap: 4px;
 	}
 	.file-preview .ui-btn {
-		padding-inline: 8px;
+		padding-inline: 6px;
 		gap: 4px;
+	}
+	.file-copy-location {
+		padding-inline: 5px !important;
 	}
 	.source-numbers button { padding-inline: 9px 7px; }
 	.source-sheet code { padding-inline: 8px 10px; }

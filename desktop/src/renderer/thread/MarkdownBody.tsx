@@ -22,12 +22,19 @@ export interface MarkdownBodyHandle {
 	finish(): void;
 }
 
+export interface MarkdownScrollAnchor {
+	blockIndex: number;
+	offsetWithinBlock: number;
+}
+
 export interface MarkdownBodyProps {
 	source: string;
 	streaming?: boolean;
 	onOpenLink?: (href: string) => void;
 	onOpenFile?: (target: ThreadFileTarget) => void;
 	scrollRoot?: HTMLElement | null;
+	restoreAnchor?: MarkdownScrollAnchor;
+	onPositionChange?: (anchor: MarkdownScrollAnchor) => void;
 }
 
 const OVERSCAN = 760;
@@ -107,6 +114,8 @@ export function MarkdownBody({
 	onOpenLink,
 	onOpenFile,
 	scrollRoot: providedRoot,
+	restoreAnchor,
+	onPositionChange,
 }: MarkdownBodyProps & { ref?: Ref<MarkdownBodyHandle> }) {
 	const [document, setDocument] = useState<MarkdownDocument | null>(null);
 	const documentRef = useRef<MarkdownDocument | null>(null);
@@ -118,6 +127,9 @@ export function MarkdownBody({
 		emptyVersion,
 	);
 	const bodyRef = useRef<HTMLDivElement>(null);
+	const positionChangeRef = useRef(onPositionChange);
+	positionChangeRef.current = onPositionChange;
+	const pendingRestore = useRef(restoreAnchor);
 	const previousSource = useRef(source);
 	const previousStreaming = useRef(streaming);
 	const [scrollRoot, setScrollRoot] = useState<HTMLElement | null>(providedRoot ?? null);
@@ -178,6 +190,18 @@ export function MarkdownBody({
 	const count = document?.count ?? 0;
 	heights.syncCount(count, index => estimateBlockHeight(document?.getBlock(index)));
 
+	useLayoutEffect(() => {
+		const anchor = pendingRestore.current;
+		const body = bodyRef.current;
+		if (!anchor || count === 0 || !scrollRoot || !body) return;
+		const index = Math.max(0, Math.min(anchor.blockIndex, count - 1));
+		const rootRect = scrollRoot.getBoundingClientRect();
+		const bodyRect = body.getBoundingClientRect();
+		const bodyTop = bodyRect.top - rootRect.top + scrollRoot.scrollTop;
+		scrollRoot.scrollTop = bodyTop + heights.offset(index) + anchor.offsetWithinBlock;
+		pendingRestore.current = undefined;
+	}, [count, heights, scrollRoot, version]);
+
 	const recalculateWindow = useCallback(() => {
 		if (count <= VIRTUALIZE_AFTER || !scrollRoot || !bodyRef.current) {
 			setWindow(previous => (previous.start === 0 && previous.end === count ? previous : { start: 0, end: count }));
@@ -201,6 +225,21 @@ export function MarkdownBody({
 		if (!scrollRoot) return;
 		let frame = 0;
 		const onScroll = () => {
+			pendingRestore.current = undefined;
+			const reportPosition = positionChangeRef.current;
+			if (reportPosition && count > 0) {
+				const body = bodyRef.current;
+				if (body) {
+					const rootTop = scrollRoot.getBoundingClientRect().top;
+					const bodyTop = body.getBoundingClientRect().top - rootTop + scrollRoot.scrollTop;
+					const contentTop = Math.max(0, scrollRoot.scrollTop - bodyTop);
+					const blockIndex = heights.indexAt(contentTop);
+					reportPosition({
+						blockIndex,
+						offsetWithinBlock: contentTop - heights.offset(blockIndex),
+					});
+				}
+			}
 			if (frame) return;
 			frame = requestAnimationFrame(() => {
 				frame = 0;
@@ -212,7 +251,7 @@ export function MarkdownBody({
 			scrollRoot.removeEventListener("scroll", onScroll);
 			if (frame) cancelAnimationFrame(frame);
 		};
-	}, [recalculateWindow, scrollRoot]);
+	}, [count, heights, recalculateWindow, scrollRoot]);
 
 	const measure = useCallback(
 		(index: number, height: number) => {

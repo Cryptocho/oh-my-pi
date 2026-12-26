@@ -204,6 +204,16 @@ function createWindow(): void {
 		minWidth: 840,
 		minHeight: 560,
 		show: false,
+		...(process.platform === "linux"
+			? {
+					titleBarStyle: "hidden" as const,
+					titleBarOverlay: {
+						color: "#1e2030",
+						symbolColor: "#cdd6f4",
+						height: 38,
+					},
+				}
+			: {}),
 		webPreferences: {
 			preload: path.join(app.getAppPath(), "dist", "preload.cjs"),
 			contextIsolation: true,

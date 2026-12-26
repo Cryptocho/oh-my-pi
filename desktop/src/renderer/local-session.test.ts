@@ -14,6 +14,7 @@ import type {
 	RpcSessionState,
 } from "../../../packages/coding-agent/src/modes/rpc/rpc-types";
 import { LocalRpcSession } from "./local-session";
+import { RendererSessionManager } from "./session-manager";
 import { TranscriptStore } from "./session";
 
 function state(sessionId: string): RpcSessionState {
@@ -74,13 +75,15 @@ function createBridge(
 	busyFirstPage = false,
 	slashError = false,
 	slashAckOnly = false,
+	requestedSessionId = "session-local-1",
+	reportedSessionId = requestedSessionId,
 ) {
 	const handlers = new Set<(frame: RpcDesktopFrame) => void>();
 	const sent: Array<RpcCommand | RpcHostFrame> = [];
 	const negotiationBarrier = Promise.withResolvers<void>();
 	let openAsk: () => void = () => undefined;
 	const askDelivered = Promise.withResolvers<void>();
-	const sessionId = "session-local-1";
+	const sessionId = reportedSessionId;
 	let globalFastModeEnabled = false;
 	let globalFastModeRevision = 0;
 	let pageBusySent = false;
@@ -301,7 +304,7 @@ function createBridge(
 	openAsk = () => negotiationBarrier.resolve();
 	const project: ProjectRef = { id: "project-opaque-1", label: "项目一" };
 	const transcript = new TranscriptStore();
-	const connection = new LocalRpcSession(bridge, project, { sessionId }, transcript);
+	const connection = new LocalRpcSession(bridge, project, { sessionId: requestedSessionId }, transcript);
 	const finishAgentPrompt = () => {
 		if (!agentPromptId) return;
 		const id = agentPromptId;
@@ -309,7 +312,7 @@ function createBridge(
 		emit({ type: "command_output", text: "skill 执行完成" });
 		emit({ type: "prompt_result", id, agentInvoked: true, status: "completed", sessionSettled: true });
 	};
-	return { connection, emit, sent, askDelivered, sessionId, finishAgentPrompt };
+	return { bridge, connection, emit, sent, askDelivered, project, sessionId, transcript, finishAgentPrompt };
 }
 
 describe("LocalRpcSession RPC wire projection", () => {
@@ -323,6 +326,48 @@ describe("LocalRpcSession RPC wire projection", () => {
 			role: "user",
 			content: "Existing local history",
 		});
+	});
+
+	it("keeps the registered UI session and transcript namespace stable when RPC resolves another session id", async () => {
+		const fake = createBridge(false, false, false, false, "renderer-session-id", "rpc-session-after-reload");
+		const manager = new RendererSessionManager(fake.bridge, fake.transcript, null);
+		const connection = await manager.openLocal(fake.project, { sessionId: "renderer-session-id" });
+		const stableId = connection.descriptor.id;
+		const idNotifications: string[][] = [];
+		const observedMessage: unknown[] = [];
+		const unsubscribeIds = fake.transcript.subscribeMessageIds(stableId, () => {
+			idNotifications.push([...fake.transcript.getMessageIds(stableId)]);
+		});
+		const unsubscribeMessage = fake.transcript.subscribeMessage(stableId, "local:assistant:42", entry => {
+			observedMessage.push(entry);
+		});
+
+		await connection.loadInitial();
+
+		expect(connection.descriptor.sessionId).toBe("rpc-session-after-reload");
+		expect(connection.descriptor.id).toBe(stableId);
+		expect(manager.activeId()).toBe(stableId);
+		expect(manager.get(stableId)).toBe(connection);
+		expect(await manager.openLocal(fake.project, { sessionId: "rpc-session-after-reload" })).toBe(connection);
+		expect(manager.list()).toHaveLength(1);
+		expect(fake.transcript.getMessageIds(stableId)).toEqual(["local:user:1"]);
+		expect(idNotifications).toContainEqual(["local:user:1"]);
+
+		const answer = assistantMessage(42, [{ type: "text", text: "已收到完整回复" }]);
+		fake.emit({ type: "message_start", messageId: "rpc-msg-42", message: answer });
+		fake.emit({ type: "message_end", messageId: "rpc-msg-42", message: answer });
+
+		expect(fake.transcript.getMessageIds(stableId)).toEqual(["local:user:1", "local:assistant:42"]);
+		expect(observedMessage.at(-1)).toMatchObject({
+			id: "local:assistant:42",
+			status: "complete",
+			message: { role: "assistant", content: [{ type: "text", text: "已收到完整回复" }] },
+		});
+		expect(fake.transcript.getMessageIds(`local:${fake.project.id}:rpc-session-after-reload`)).toEqual([]);
+
+		unsubscribeIds();
+		unsubscribeMessage();
+		await manager.close(stableId);
 	});
 
 	it("forwards image attachments for local prompt, steer, and follow-up RPC commands", async () => {

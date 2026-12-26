@@ -1,9 +1,11 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { DragEvent } from "react";
 import type { ProjectFilePreview, ProjectFileTarget } from "../../bridge";
 import { Icon } from "../Icon";
 import { type RendererAPI, safeCodeFence, sourceLanguageForPath } from "../session";
 import type { ThreadFileTarget } from "../thread/file-links";
 import { MarkdownBody } from "../thread/MarkdownBody";
+import type { MarkdownScrollAnchor } from "../thread/MarkdownBody";
 import { MarkdownDocument } from "../thread/markdown-client";
 import {
 	addressedSelection,
@@ -14,6 +16,7 @@ import {
 	sourcePages,
 	sourceSelection,
 } from "./file-source";
+import { dragFileReference, formatFileReference } from "./file-reference";
 import { errorMessage } from "./report-shared";
 import "./file-preview.css";
 
@@ -21,6 +24,22 @@ export type ReferenceFile = (file: ProjectFileTarget & { selectedText?: string }
 
 export interface PreviewTarget extends ThreadFileTarget {
 	openId: string;
+}
+
+export interface PreviewViewState {
+	scrollTop: number | undefined;
+	pageIndex: number;
+	wrap: boolean;
+	renderMarkdown: boolean;
+	markdownAnchor?: MarkdownScrollAnchor;
+}
+
+interface LocationShortcutEvent {
+	key: string;
+	ctrlKey: boolean;
+	metaKey: boolean;
+	shiftKey: boolean;
+	preventDefault: () => void;
 }
 
 // A second click on the same link is a new navigation, not a continuation of the previous page.
@@ -35,7 +54,9 @@ interface PreviewProps {
 	onOpenFile: (target: ThreadFileTarget) => void;
 	onReference?: ReferenceFile;
 	onResolved?: (openId: string, relativePath: string) => void;
-	onClose: () => void;
+	onClose?: () => void;
+	viewState?: PreviewViewState;
+	onViewState?: (state: PreviewViewState) => void;
 }
 
 interface LoadedFile {
@@ -47,18 +68,32 @@ function lineLabel(first: number, last = first) {
 	return first === last ? `第 ${first} 行` : `第 ${first}–${last} 行`;
 }
 
+function currentSourceSelection(code: HTMLElement | null, page: SourcePage): SourceSelection | undefined {
+	const selection = document.getSelection();
+	const range = selection?.rangeCount ? selection.getRangeAt(0) : undefined;
+	if (!code || !range || range.collapsed || !code.contains(range.commonAncestorContainer)) return;
+	const prefix = range.cloneRange();
+	prefix.selectNodeContents(code);
+	prefix.setEnd(range.startContainer, range.startOffset);
+	return sourceSelection(page, prefix.toString().length, range.toString());
+}
+
 const SourceCode = memo(function SourceCode({
 	page,
 	file,
 	language,
 	wrap,
+	scrollTop,
 	onSelect,
+	onScrollTopChange,
 }: {
 	page: SourcePage;
 	file: ProjectFileTarget;
 	language?: string;
 	wrap: boolean;
+	scrollTop?: number;
 	onSelect: (value: SourceSelection | undefined) => void;
+	onScrollTopChange: (value: number) => void;
 }) {
 	const code = useRef<HTMLPreElement>(null);
 	const viewport = useRef<HTMLDivElement>(null);
@@ -73,25 +108,50 @@ const SourceCode = memo(function SourceCode({
 		const fence = safeCodeFence(page.text);
 		const syntax = language === "tsx" ? "typescript" : language === "jsx" ? "javascript" : language;
 		const doc = new MarkdownDocument(`${fence}${syntax}\n${page.text}\n${fence}`, false);
-		doc.subscribe(() => {
+		let pendingHighlight: string[] | undefined;
+		function applyHighlight() {
 			const block = doc.getBlock(0);
-			// A late syntax pass must never invalidate an in-progress text selection.
 			if (block?.kind !== "code" || block.code !== `${page.text}\n` || !code.current) return;
-			if (!document.getSelection()?.containsNode(code.current, true))
-				setHighlighted(highlightedLines(block.highlighted));
-		});
-		return () => doc.dispose();
+			const selection = document.getSelection();
+			if (selection?.rangeCount && !selection.isCollapsed && selection.containsNode(code.current, true)) {
+				pendingHighlight = highlightedLines(block.highlighted);
+				return;
+			}
+			pendingHighlight = undefined;
+			setHighlighted(highlightedLines(block.highlighted));
+		}
+		function applyPendingHighlight() {
+			if (!pendingHighlight || !code.current) return;
+			const selection = document.getSelection();
+			if (selection?.rangeCount && !selection.isCollapsed && selection.containsNode(code.current, true)) return;
+			const next = pendingHighlight;
+			pendingHighlight = undefined;
+			setHighlighted(next);
+		}
+		const unsubscribe = doc.subscribe(applyHighlight);
+		document.addEventListener("selectionchange", applyPendingHighlight);
+		applyHighlight();
+		return () => {
+			unsubscribe();
+			document.removeEventListener("selectionchange", applyPendingHighlight);
+			doc.dispose();
+		};
 	}, [language, page]);
 
 	useLayoutEffect(() => {
 		const root = viewport.current;
-		if (!root || first > last) return;
+		if (!root) return;
+		if (scrollTop !== undefined) {
+			root.scrollTop = scrollTop;
+			return;
+		}
+		if (first > last) return;
 		const start = root.querySelector<HTMLElement>(".source-band");
 		const end = code.current?.children[last - page.first];
 		if (!start || !(end instanceof HTMLElement)) return;
 		const height = end.offsetTop + end.offsetHeight - start.offsetTop;
 		root.scrollTop = start.offsetTop - Math.max(0, root.clientHeight - height) / 3;
-	}, [page, first, last, wrap]);
+	}, [page, first, last, wrap, scrollTop]);
 
 	function selectLine(index: number, extend: boolean) {
 		const block = code.current;
@@ -111,23 +171,29 @@ const SourceCode = memo(function SourceCode({
 
 	useEffect(() => {
 		function selectionChanged() {
-			const selection = document.getSelection();
-			const range = selection?.rangeCount ? selection.getRangeAt(0) : undefined;
-			if (!code.current || !range || range.collapsed || !code.current.contains(range.commonAncestorContainer)) {
-				onSelect(undefined);
-				return;
-			}
-			const prefix = range.cloneRange();
-			prefix.selectNodeContents(code.current);
-			prefix.setEnd(range.startContainer, range.startOffset);
-			onSelect(sourceSelection(page, prefix.toString().length, range.toString()));
+			onSelect(currentSourceSelection(code.current, page));
 		}
 		document.addEventListener("selectionchange", selectionChanged);
 		return () => document.removeEventListener("selectionchange", selectionChanged);
 	}, [onSelect, page]);
 
+	function dragSelection(event: DragEvent<HTMLDivElement>) {
+		const selected = currentSourceSelection(code.current, page);
+		if (!selected) return;
+		dragFileReference(event.dataTransfer, file.projectId, file.relativePath, selected.line, selected.endLine);
+	}
+
 	return (
-		<div className="source-scroll" tabIndex={0} ref={viewport} role="region" aria-label="文件原文" data-wrap={wrap}>
+		<div
+			className="source-scroll"
+			tabIndex={0}
+			ref={viewport}
+			role="region"
+			aria-label="文件原文"
+			data-wrap={wrap}
+			onScroll={event => onScrollTopChange(event.currentTarget.scrollTop)}
+			onDragStart={dragSelection}
+		>
 			<div className="thread-code source-sheet" style={{ gridTemplateRows: `repeat(${lines.length}, auto)` }}>
 				<div className="source-numbers" role="group" aria-label="行号 · 按住 Shift 连续选择">
 					{lines.map((_, index) => {
@@ -183,15 +249,42 @@ export function FilePreview(props: PreviewProps) {
 	return <PreviewRequest key={props.target.openId} {...props} />;
 }
 
-function PreviewRequest({ api, projectId, target, onOpenFile, onResolved, onReference, onClose }: PreviewProps) {
+function PreviewRequest({
+	api,
+	projectId,
+	target,
+	onOpenFile,
+	onResolved,
+	onReference,
+	onClose,
+	viewState,
+	onViewState,
+}: PreviewProps) {
 	const body = useRef<HTMLElement>(null);
+	const viewValues = useRef<PreviewViewState>({
+		scrollTop: viewState?.scrollTop,
+		pageIndex: viewState?.pageIndex ?? 0,
+		wrap: viewState?.wrap ?? false,
+		renderMarkdown: viewState?.renderMarkdown ?? !target.line,
+		markdownAnchor: viewState?.markdownAnchor,
+	});
 	const [loaded, setLoaded] = useState<LoadedFile>();
 	const [error, setError] = useState("");
-	const [wrap, setWrap] = useState(false);
-	const [renderMarkdown, setRenderMarkdown] = useState(!target.line);
-	const [pageIndex, setPageIndex] = useState(0);
+	const [wrap, setWrap] = useState(viewValues.current.wrap);
+	const [renderMarkdown, setRenderMarkdown] = useState(viewValues.current.renderMarkdown);
+	const [pageIndex, setPageIndex] = useState(viewValues.current.pageIndex);
 	const [selection, setSelection] = useState<SourceSelection>();
 	const [quoted, setQuoted] = useState<SourceSelection>();
+	const [copied, setCopied] = useState(false);
+
+	const saveViewState = useCallback(
+		(update: Partial<PreviewViewState>) => {
+			const next = { ...viewValues.current, ...update };
+			viewValues.current = next;
+			onViewState?.(next);
+		},
+		[onViewState],
+	);
 
 	useEffect(() => {
 		if (!quoted) return;
@@ -199,9 +292,19 @@ function PreviewRequest({ api, projectId, target, onOpenFile, onResolved, onRefe
 		return () => window.clearTimeout(timer);
 	}, [quoted]);
 
+	useEffect(() => {
+		if (!copied) return;
+		const timer = window.setTimeout(() => setCopied(false), 1800);
+		return () => window.clearTimeout(timer);
+	}, [copied]);
+
 	useLayoutEffect(() => {
-		if (body.current) setWrap(body.current.clientWidth < 640);
-	}, []);
+		if (!viewState || viewState.wrap === undefined) {
+			const next = (body.current?.clientWidth ?? 0) < 640;
+			setWrap(next);
+			saveViewState({ wrap: next });
+		}
+	}, [saveViewState, viewState]);
 
 	useEffect(() => {
 		let current = true;
@@ -228,7 +331,7 @@ function PreviewRequest({ api, projectId, target, onOpenFile, onResolved, onRefe
 	}, [api, projectId, target, onResolved]);
 
 	const path = loaded?.file.relativePath ?? target.path;
-	const name = loaded?.preview.name ?? path.split("/").at(-1);
+	const name = loaded?.preview.name ?? path.split("/").at(-1) ?? path;
 	const directory = path.slice(0, path.lastIndexOf("/") + 1);
 	const preview = loaded?.preview;
 	const pages = useMemo(
@@ -244,7 +347,7 @@ function PreviewRequest({ api, projectId, target, onOpenFile, onResolved, onRefe
 		: 0;
 	const index = initial + pageIndex;
 	const page = pages[index];
-	const language = sourceLanguageForPath(name ?? "");
+	const language = sourceLanguageForPath(name);
 	const markdown = language === "markdown" && renderMarkdown && pages.length === 1 && !page?.clipped;
 	const location = useMemo(() => (loaded && page ? addressedSelection(page, loaded.file) : undefined), [loaded, page]);
 	const quote = selection ?? location;
@@ -254,6 +357,15 @@ function PreviewRequest({ api, projectId, target, onOpenFile, onResolved, onRefe
 			: loaded?.file.endLine && loaded.file.endLine > (pages.at(-1)?.last ?? 0)
 				? loaded.file.endLine
 				: undefined;
+
+	useLayoutEffect(() => {
+		if (!loaded) return;
+		const lastPageIndex = Math.max(0, pages.length - 1 - initial);
+		const nextPageIndex = Math.max(0, Math.min(pageIndex, lastPageIndex));
+		if (nextPageIndex === pageIndex) return;
+		saveViewState({ pageIndex: nextPageIndex, scrollTop: undefined });
+		setPageIndex(nextPageIndex);
+	}, [initial, loaded, pageIndex, pages.length, saveViewState]);
 
 	function attach(snippet?: SourceSelection) {
 		if (!loaded || !onReference) return;
@@ -269,27 +381,116 @@ function PreviewRequest({ api, projectId, target, onOpenFile, onResolved, onRefe
 	function changePage(offset: number) {
 		setSelection(undefined);
 		setQuoted(undefined);
-		setPageIndex(pageIndex + offset);
+		const next = pageIndex + offset;
+		saveViewState({ pageIndex: next, scrollTop: undefined });
+		setPageIndex(next);
+	}
+
+	const selectionNow = useCallback(() => {
+		if (!page || markdown) return undefined;
+		return currentSourceSelection(body.current?.querySelector<HTMLElement>(".source-sheet pre") ?? null, page);
+	}, [markdown, page]);
+
+	const copyLocation = useCallback(async () => {
+		if (!loaded) return;
+		const selected = selectionNow();
+		const addressedLocation =
+			loaded.file.line === undefined
+				? undefined
+				: { line: loaded.file.line, endLine: loaded.file.endLine ?? loaded.file.line };
+		const location = formatFileReference(
+			loaded.file.relativePath,
+			selected?.line ?? addressedLocation?.line,
+			selected?.endLine ?? addressedLocation?.endLine,
+		);
+		try {
+			await navigator.clipboard.writeText(location);
+			setCopied(true);
+		} catch (cause) {
+			setError(errorMessage(cause));
+		}
+	}, [loaded, selectionNow]);
+
+	const copyLocationShortcut = useCallback((event: LocationShortcutEvent) => {
+		if (
+			!loaded ||
+			event.key.toLowerCase() !== "c" ||
+			!event.shiftKey ||
+			(!event.ctrlKey && !event.metaKey)
+		)
+			return;
+		event.preventDefault();
+		void copyLocation();
+	}, [copyLocation, loaded]);
+
+	useEffect(() => {
+		function shortcut(event: globalThis.KeyboardEvent) {
+			if (event.defaultPrevented) return;
+			const root = body.current;
+			const code = root?.querySelector<HTMLElement>(".source-sheet pre");
+			const selection = document.getSelection();
+			const range = selection?.rangeCount ? selection.getRangeAt(0) : undefined;
+			const selectedInPreview =
+				!!code && !!range && !range.collapsed && code.contains(range.commonAncestorContainer);
+			const targetInPreview = event.target instanceof Node && root?.contains(event.target);
+			const selectionFocusedOnDocument =
+				selectedInPreview && (event.target === document.body || event.target === document.documentElement);
+			if (!targetInPreview && !selectionFocusedOnDocument) return;
+			copyLocationShortcut(event);
+		}
+		document.addEventListener("keydown", shortcut, true);
+		return () => document.removeEventListener("keydown", shortcut, true);
+	}, [copyLocationShortcut]);
+
+	function dragLocation(event: DragEvent<HTMLDivElement>) {
+		const selected = selectionNow();
+		dragFileReference(
+			event.dataTransfer,
+			loaded?.file.projectId ?? projectId,
+			path,
+			selected?.line ?? loaded?.file.line,
+			selected?.endLine ?? loaded?.file.endLine,
+		);
 	}
 
 	return (
 		<section className="file-preview" aria-label="文件预览" ref={body}>
 			<header>
-				<Icon name={language === "markdown" ? "file-markdown" : language ? "file-code" : "file"} size={18} />
-				<div className="file-location" title={path}>
-					<div>
+				<Icon name={language === "markdown" ? "file-markdown" : language ? "file-code" : "file"} size={16} />
+				<div className="file-location" title={path} draggable={!!loaded} onDragStart={dragLocation}>
+					{directory ? (
+						<>
+							<span className="file-location-directory">{directory}</span>
+							<strong>{name}</strong>
+						</>
+					) : (
 						<strong>{name}</strong>
-						{addressed && <small>定位 {lineLabel(addressed, loaded?.file.endLine)}</small>}
-					</div>
-					<span>{directory || "项目根目录"}</span>
+					)}
+					{addressed && <small>{lineLabel(addressed, loaded?.file.endLine)}</small>}
 				</div>
+				<button
+					className="ui-btn file-copy-location"
+					type="button"
+					disabled={!loaded}
+					onMouseDown={event => event.preventDefault()}
+					onClick={() => void copyLocation()}
+					title="复制文件位置 · Ctrl/⌘ + Shift + C；Ctrl/⌘ + C 仍复制原文"
+					aria-label={copied ? "已复制文件位置" : "复制文件位置"}
+				>
+					<Icon name={copied ? "check" : "copy"} size={14} />
+					{copied ? "已复制" : "复制位置"}
+				</button>
 				{page && !markdown && (
 					<button
 						className="ui-btn source-wrap"
 						type="button"
 						aria-pressed={wrap}
 						title={wrap ? "关闭自动换行" : "开启自动换行"}
-						onClick={() => setWrap(!wrap)}
+						onClick={() => {
+							const next = !wrap;
+							setWrap(next);
+							saveViewState({ wrap: next });
+						}}
 					>
 						自动换行
 					</button>
@@ -300,22 +501,26 @@ function PreviewRequest({ api, projectId, target, onOpenFile, onResolved, onRefe
 						type="button"
 						onClick={() => {
 							setSelection(undefined);
-							setRenderMarkdown(!markdown);
+							const next = !markdown;
+							setRenderMarkdown(next);
+							saveViewState({ renderMarkdown: next });
 						}}
 					>
 						<Icon name={markdown ? "file-code" : "eye"} size={14} />
 						{markdown ? "原文" : "预览"}
 					</button>
 				)}
-				<button
-					className="ui-icon-btn"
-					type="button"
-					onClick={onClose}
-					aria-label="关闭文件预览"
-					title="关闭预览 · Esc"
-				>
-					<Icon name="x" />
-				</button>
+				{onClose && (
+					<button
+						className="ui-icon-btn"
+						type="button"
+						onClick={onClose}
+						aria-label="关闭文件预览"
+						title="关闭预览 · Esc"
+					>
+						<Icon name="x" />
+					</button>
+				)}
 			</header>
 			{error && (
 				<div className="file-warning" role="alert">
@@ -336,9 +541,16 @@ function PreviewRequest({ api, projectId, target, onOpenFile, onResolved, onRefe
 			) : !loaded || !page ? (
 				<div className="file-placeholder">空文件</div>
 			) : markdown ? (
-				<div className="file-markdown">
+				<div
+					className="file-markdown"
+					onScroll={event => {
+						saveViewState({ scrollTop: event.currentTarget.scrollTop });
+					}}
+				>
 					<MarkdownBody
 						source={preview.content}
+						restoreAnchor={viewValues.current.markdownAnchor}
+						onPositionChange={markdownAnchor => saveViewState({ markdownAnchor })}
 						onOpenLink={href => void api.app.openExternal(href).catch(cause => setError(errorMessage(cause)))}
 						onOpenFile={next =>
 							onOpenFile({ ...next, path: next.path.startsWith("/") ? next.path : directory + next.path })
@@ -352,7 +564,9 @@ function PreviewRequest({ api, projectId, target, onOpenFile, onResolved, onRefe
 					file={loaded.file}
 					language={language}
 					wrap={wrap}
+					scrollTop={viewValues.current.scrollTop}
 					onSelect={setSelection}
+					onScrollTopChange={scrollTop => saveViewState({ scrollTop })}
 				/>
 			)}
 			{loaded && (

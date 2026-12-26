@@ -1,4 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+	useSyncExternalStore,
+	type CSSProperties,
+	type DragEvent,
+	type PointerEvent,
+} from "react";
 import "./base.css";
 import { Access, Dialog, Requests } from "./Access";
 import { Activity, ActivitySummary, activityFor } from "./Activity";
@@ -6,14 +17,35 @@ import { Brand } from "./Brand";
 import { Composer } from "./Composer";
 import { Icon, type IconName } from "./Icon";
 import { GitControl, QuotaControl } from "./Metrics";
-import { FilesPanel, InstancesPanel, SettingsPanel, StatisticsPanel, UsagePanel } from "./panels";
-import { FilePreview, type PreviewTarget, previewTarget, type ReferenceFile } from "./panels/FilePreview";
+import { InstancesPanel, SettingsPanel, StatisticsPanel, UsagePanel } from "./panels";
+import {
+	FilePreview,
+	type PreviewTarget,
+	type PreviewViewState,
+	previewTarget,
+	type ReferenceFile,
+} from "./panels/FilePreview";
 import { ProjectFiles } from "./panels/FilesPanel";
+import { FileGlyph } from "./panels/FileGlyph";
+import {
+	insertFileReferenceAt,
+	PROJECT_FILE_REFERENCE_MIME,
+	readDraggedFileReference,
+} from "./panels/file-reference";
 import { Questions } from "./Questions";
 import { CommandPalette } from "./commands/CommandPalette";
 import { CommandResult } from "./commands/CommandResult";
 import { buildCommandCatalog, type CommandDeckProps, type DesktopCommandAvailability } from "./commands/catalog";
 import { runDesktopCommand } from "./commands/execute";
+import type { ProjectRef } from "../bridge";
+import {
+	closeSourceTab as closeSourceTabState,
+	EMPTY_SOURCE_TABS,
+	openSourceTab,
+	resolveSourceTab,
+	selectSourceTab as selectSourceTabState,
+	type SessionSourceTabs,
+} from "./source-tabs";
 import type {
 	AppRoute,
 	RendererAPI,
@@ -41,23 +73,35 @@ export interface ShellProps {
 }
 
 const routes: { kind: AppRoute["kind"]; icon: IconName; title: string }[] = [
-	{ kind: "chat", icon: "chat", title: "会话" },
-	{ kind: "files", icon: "files", title: "文件" },
 	{ kind: "instances", icon: "devices", title: "实例" },
 	{ kind: "usage", icon: "quota", title: "用量" },
 	{ kind: "statistics", icon: "chart", title: "统计" },
 	{ kind: "settings", icon: "settings", title: "设置" },
 ];
 
-function useWidth(query: string) {
-	const [matches, setMatches] = useState(() => matchMedia(query).matches);
-	useEffect(() => {
-		const media = matchMedia(query);
-		const update = () => setMatches(media.matches);
-		media.addEventListener("change", update);
-		return () => media.removeEventListener("change", update);
-	}, [query]);
-	return matches;
+function readPreference<T>(key: string, fallback: T, parse: (value: string) => T): T {
+	try {
+		const value = localStorage.getItem(`omp.desktop.${key}`);
+		return value === null ? fallback : parse(value);
+	} catch {
+		return fallback;
+	}
+}
+
+function storePreference(key: string, value: string) {
+	try {
+		localStorage.setItem(`omp.desktop.${key}`, value);
+	} catch {
+		// Preferences are optional; a locked-down profile should not block the shell.
+	}
+}
+
+function boundedWidth(value: number) {
+	return Math.max(224, Math.min(460, Math.round(value)));
+}
+
+function sourceTabViewKey(sessionId: string, projectId: string, openId: string) {
+	return `${sessionId}\0${projectId}\0${openId}`;
 }
 
 function running(snapshot: SessionSnapshot | null) {
@@ -174,10 +218,20 @@ function Sidebar({
 	onCloseSession,
 	onOpenSession,
 	onSelectSession,
-	hide,
-	inert,
+	mode,
+	onModeChange,
+	project,
+	activePath,
+	onOpenFile,
 	snapshot,
-}: ShellProps & { hide: () => void; inert: boolean; snapshot: SessionSnapshot | null }) {
+}: ShellProps & {
+	mode: "sessions" | "project";
+	onModeChange: (mode: "sessions" | "project") => void;
+	project?: ProjectRef;
+	activePath?: string;
+	onOpenFile: (target: ThreadFileTarget, projectId: string) => void;
+	snapshot: SessionSnapshot | null;
+}) {
 	const [search, setSearch] = useState<string>();
 	const [closing, setClosing] = useState<SessionDescriptor>();
 	const query = search?.trim().toLowerCase();
@@ -186,118 +240,177 @@ function Sidebar({
 	const live = api.sessions.list().filter(filter);
 	const recent = api.sessions.recent().filter(filter);
 	const currentProjectId = activeSessionId ? api.sessions.get(activeSessionId)?.descriptor.projectId : undefined;
+	const treeProjectId = project?.id;
+	const openProjectFile = useCallback(
+		(target: ThreadFileTarget) => {
+			if (treeProjectId) onOpenFile(target, treeProjectId);
+		},
+		[onOpenFile, treeProjectId],
+	);
 	return (
-		<aside className="desk-sidebar" aria-label="工作区" inert={inert}>
+		<aside className="desk-sidebar" aria-label="工作区">
 			<header>
 				<Brand size={24} />
 				<strong>OMP</strong>
-				<button
-					className="ui-icon-btn"
-					type="button"
-					onClick={hide}
-					title="收起侧栏 · Ctrl+B"
-					aria-label="收起侧栏"
-				>
-					<Icon name="sidebar" />
-				</button>
+				{mode === "project" && (
+					<button
+						className="ui-icon-btn"
+						type="button"
+						onClick={onOpenDirectory}
+						title="打开或切换项目目录"
+						aria-label="打开或切换项目目录"
+					>
+						<Icon name="folder-open" size={16} />
+					</button>
+				)}
 			</header>
-			<div className="desk-create">
-				<button type="button" onClick={() => onNewSession()}>
-					<Icon name="plus" />
-					新建会话<kbd>Ctrl+N</kbd>
+			<div className="desk-sidebar-switch" role="tablist" aria-label="侧栏内容">
+				<button
+					type="button"
+					role="tab"
+					aria-selected={mode === "sessions"}
+					onClick={() => onModeChange("sessions")}
+					title="会话"
+				>
+					<Icon name="chat" size={15} />
+					会话
 				</button>
-				<button type="button" aria-label="打开项目目录" title="打开项目目录 · Ctrl+O" onClick={onOpenDirectory}>
-					<Icon name="folder-open" size={17} />
+				<button
+					type="button"
+					role="tab"
+					aria-selected={mode === "project"}
+					onClick={() => onModeChange("project")}
+					title="项目文件"
+				>
+					<Icon name="files" size={15} />
+					项目
 				</button>
 			</div>
-			<div className="desk-sessions">
-				<div className="desk-list-head">
-					{search === undefined ? (
-						<>
-							<span>当前会话</span>
-							<button
-								className="ui-icon-btn"
-								type="button"
-								title="查找会话"
-								aria-label="查找会话"
-								onClick={() => setSearch("")}
-							>
-								<Icon name="search" size={14} />
-							</button>
-						</>
-					) : (
-						<>
-							<input
-								autoFocus
-								type="search"
-								placeholder="标题或项目名"
-								aria-label="搜索会话"
-								value={search}
-								onChange={event => setSearch(event.target.value)}
-								onKeyDown={event => {
-									if (event.key === "Escape" && !event.nativeEvent.isComposing) {
-										event.stopPropagation();
-										setSearch(undefined);
-									}
-								}}
+			<div className="desk-sidebar-body">
+				<div className="desk-sidebar-pane" hidden={mode !== "sessions"}>
+					<div className="desk-create">
+						<button type="button" onClick={() => onNewSession()}>
+							<Icon name="plus" />
+							新建会话<kbd>Ctrl+N</kbd>
+						</button>
+						<button type="button" aria-label="打开项目目录" title="打开或切换项目 · Ctrl+O" onClick={onOpenDirectory}>
+							<Icon name="folder-open" size={17} />
+						</button>
+					</div>
+					<div className="desk-sessions">
+						<div className="desk-list-head">
+							{search === undefined ? (
+								<>
+									<span>当前会话</span>
+									<button
+										className="ui-icon-btn"
+										type="button"
+										title="查找会话"
+										aria-label="查找会话"
+										onClick={() => setSearch("")}
+									>
+										<Icon name="search" size={14} />
+									</button>
+								</>
+							) : (
+								<>
+									<input
+										autoFocus
+										type="search"
+										placeholder="标题或项目名"
+										aria-label="搜索会话"
+										value={search}
+										onChange={event => setSearch(event.target.value)}
+										onKeyDown={event => {
+											if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+												event.stopPropagation();
+												setSearch(undefined);
+											}
+										}}
+									/>
+									<button
+										className="ui-icon-btn"
+										type="button"
+										aria-label="结束查找"
+										onClick={() => setSearch(undefined)}
+									>
+										<Icon name="x" size={14} />
+									</button>
+								</>
+							)}
+						</div>
+						{live.map(descriptor => {
+							const connection = api.sessions.get(descriptor.id);
+							return (
+								<SessionRow
+									key={descriptor.id}
+									descriptor={descriptor}
+									currentProjectId={currentProjectId}
+									connection={connection}
+									active={route.kind === "chat" && descriptor.id === activeSessionId}
+									select={() => onSelectSession(descriptor.id)}
+									close={() => {
+										const snapshot = connection?.getSnapshot() ?? null;
+										if (
+											running(snapshot) ||
+											(snapshot?.asks.length ?? connection?.getPendingAsks?.().length) ||
+											api.drafts.hasContent(descriptor.id)
+										)
+											setClosing(descriptor);
+										else onCloseSession(descriptor.id);
+									}}
+								/>
+							);
+						})}
+						{recent.length > 0 && <div className="desk-list-head">最近会话</div>}
+						{recent.map(descriptor => (
+							<SessionRow
+								key={descriptor.id}
+								descriptor={descriptor}
+								currentProjectId={currentProjectId}
+								active={false}
+								select={() => onOpenSession(descriptor)}
 							/>
-							<button
-								className="ui-icon-btn"
-								type="button"
-								aria-label="结束查找"
-								onClick={() => setSearch(undefined)}
-							>
-								<Icon name="x" size={14} />
+						))}
+						{!live.length && !recent.length && (
+							<div className="desk-none">{query ? "没有匹配的会话" : "还没有打开的会话"}</div>
+						)}
+					</div>
+					{snapshot?.kind === "local" &&
+						snapshot.desktopStatus.available &&
+						snapshot.desktopStatus.facts.quota && (
+							<QuotaControl key={activeSessionId} quota={snapshot.desktopStatus.facts.quota} />
+						)}
+				</div>
+				<div className="desk-sidebar-pane desk-project-pane" hidden={mode !== "project"}>
+					{project ? (
+						<ProjectFiles
+							key={project.id}
+							api={api}
+							project={project}
+							activePath={activePath}
+							onOpenFile={openProjectFile}
+						/>
+					) : (
+						<div className="desk-project-empty">
+							<Icon name="folder" size={24} />
+							<strong>没有可浏览的项目</strong>
+							<span>打开本地项目后，文件树会保留在侧栏中。</span>
+							<button type="button" className="ui-btn primary" onClick={onOpenDirectory}>
+								<Icon name="folder-open" size={15} />
+								打开项目目录
 							</button>
-						</>
+						</div>
 					)}
 				</div>
-				{live.map(descriptor => {
-					const connection = api.sessions.get(descriptor.id);
-					return (
-						<SessionRow
-							key={descriptor.id}
-							descriptor={descriptor}
-							currentProjectId={currentProjectId}
-							connection={connection}
-							active={route.kind === "chat" && descriptor.id === activeSessionId}
-							select={() => onSelectSession(descriptor.id)}
-							close={() => {
-								const snapshot = connection?.getSnapshot() ?? null;
-								if (
-									running(snapshot) ||
-									(snapshot?.asks.length ?? connection?.getPendingAsks?.().length) ||
-									api.drafts.hasContent(descriptor.id)
-								)
-									setClosing(descriptor);
-								else onCloseSession(descriptor.id);
-							}}
-						/>
-					);
-				})}
-				{recent.length > 0 && <div className="desk-list-head">最近会话</div>}
-				{recent.map(descriptor => (
-					<SessionRow
-						key={descriptor.id}
-						descriptor={descriptor}
-						currentProjectId={currentProjectId}
-						active={false}
-						select={() => onOpenSession(descriptor)}
-					/>
-				))}
-				{!live.length && !recent.length && (
-					<div className="desk-none">{query ? "没有匹配的会话" : "还没有打开的会话"}</div>
-				)}
 			</div>
-			{snapshot?.kind === "local" && snapshot.desktopStatus.available && snapshot.desktopStatus.facts.quota && (
-				<QuotaControl key={activeSessionId} quota={snapshot.desktopStatus.facts.quota} />
-			)}
 			<nav>
-				{routes.slice(1).map(({ kind, title, icon }) => (
+				{routes.map(({ kind, title, icon }) => (
 					<button
 						type="button"
 						key={kind}
 						aria-current={route.kind === kind ? "page" : undefined}
+						title={title}
 						onClick={() => onRouteChange({ kind })}
 					>
 						<Icon name={icon} />
@@ -333,32 +446,39 @@ function Sidebar({
 
 export function Shell(props: ShellProps) {
 	const { api, route, activeSessionId, onRouteChange } = props;
-	const compact = useWidth("(max-width: 920px)");
-	const fileOverlay = useWidth("(max-width: 999px)");
-	const foldNavigation = useWidth("(max-width: 1360px)");
-	const wide = useWidth("(min-width: 1440px)");
-	const spacious = useWidth("(min-width: 2200px)");
 	const editor = useRef<HTMLTextAreaElement>(null);
-	const [inspection, setInspection] = useState<{
-		owner: SessionConnection;
-		target: PreviewTarget;
-		relativePath?: string;
-		keepActivity: boolean;
-	}>();
-	const [sidebar, setSidebar] = useState(true);
-	const [openDrawer, setOpenDrawer] = useState(false);
-	const [activity, setActivity] = useState<boolean>();
+	const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
+		readPreference("sidebar-collapsed", false, value => value === "true"),
+	);
+	const [sidebarWidth, setSidebarWidth] = useState(() =>
+		boundedWidth(readPreference("sidebar-width", 288, value => Number(value) || 288)),
+	);
+	const [draggingReferenceOverTab, setDraggingReferenceOverTab] = useState(false);
+	const [sidebarMode, setSidebarMode] = useState<"sessions" | "project">(() =>
+		readPreference("sidebar-mode", "sessions", value => (value === "project" ? "project" : "sessions")),
+	);
+	const [sourceTabs, setSourceTabs] = useState<Record<string, SessionSourceTabs>>({});
+	const sourceTabsRef = useRef(sourceTabs);
+	const activeSourceTabRef = useRef<HTMLDivElement>(null);
+	const viewStates = useRef(new Map<string, PreviewViewState>());
+	const previousSessionId = useRef(activeSessionId);
+	const resizing = useRef(false);
+	const resizingWidth = useRef(sidebarWidth);
+	const [activityOpen, setActivityOpen] = useState(false);
+	const dismissActivityOnEscape = useCallback(() => {
+		setActivityOpen(false);
+		return true;
+	}, []);
 	const [notice, setNotice] = useState("");
 	const [commandOutput, setCommandOutput] = useState("");
 	const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
 	const [pickerRequest, setPickerRequest] = useState<{ sessionId: SessionId; picker: "model" | "effort" }>();
 	const [, refresh] = useState(0);
-	const chat = route.kind === "chat";
+	const chat = route.kind === "chat" || route.kind === "files";
 	const connection = activeSessionId ? api.sessions.get(activeSessionId) : undefined;
 	const descriptor = connection?.descriptor;
 	const projectId = descriptor?.kind === "local" ? descriptor.projectId : undefined;
-	const file = chat && inspection && inspection.owner === connection && projectId ? inspection.target : undefined;
-	const narrow = compact || (!!file && foldNavigation);
+	const browseProject = descriptor?.kind === "local" ? descriptor.project : undefined;
 	const snapshot = useSession(connection, value => value);
 	const noMessages = useSyncExternalStore(
 		useCallback(
@@ -372,11 +492,18 @@ export function Shell(props: ShellProps) {
 			!api.transcript.hasOlder(activeSessionId),
 	);
 	const pendingAskCount = snapshot?.asks.length ?? connection?.getPendingAsks?.().length ?? 0;
+	const hasPendingDecision = pendingAskCount > 0 || !!snapshot?.controlRequests?.length;
 	const view = useMemo(() => (snapshot ? activityFor(snapshot) : null), [snapshot]);
 	const hasActivity = chat && !!view && !!(view.total || view.agents.length);
-	const showActivity = hasActivity && (activity ?? (wide && (!file || !!inspection?.keepActivity)));
-	const showSidebar = !(file && fileOverlay) && (narrow ? openDrawer : sidebar);
-	const fileContext = file && spacious && descriptor?.kind === "local" ? descriptor.project : undefined;
+	const sourceKey = activeSessionId ?? "workspace";
+	const currentTabs = sourceTabs[sourceKey] ?? EMPTY_SOURCE_TABS;
+	const effectiveTabId = previousSessionId.current === activeSessionId ? currentTabs.activeId : null;
+	const activeFile = chat
+		? currentTabs.items.find(item => item.target.openId === effectiveTabId)
+		: undefined;
+	useLayoutEffect(() => {
+		if (effectiveTabId) activeSourceTabRef.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+	}, [effectiveTabId, sourceKey]);
 	const fresh =
 		chat &&
 		snapshot?.kind === "local" &&
@@ -387,16 +514,7 @@ export function Shell(props: ShellProps) {
 		!snapshot.controlRequests?.length &&
 		!running(snapshot) &&
 		!hasActivity &&
-		!file;
-	const toggleSidebar = narrow ? setOpenDrawer : setSidebar;
-	const drawer =
-		showActivity && !wide
-			? ".work-panel"
-			: showSidebar && narrow
-				? ".desk-sidebar"
-				: file && fileOverlay
-					? ".file-preview"
-					: undefined;
+		!activeFile;
 	const facts =
 		snapshot?.kind === "local" && snapshot.desktopStatus.available ? snapshot.desktopStatus.facts : undefined;
 	const title = chat
@@ -404,15 +522,11 @@ export function Shell(props: ShellProps) {
 			? descriptor.title || "新会话"
 			: "工作区"
 		: routes.find(item => item.kind === route.kind)?.title;
-	const nav = () => {
-		if (narrow) setOpenDrawer(false);
-	};
 	const openCommands = () => {
-		if (pendingAskCount) {
+		if (hasPendingDecision) {
 			setNotice("请先完成当前审批或问题，再运行命令。");
 			return;
 		}
-		nav();
 		setCommandPaletteOpen(true);
 	};
 	const recentSessions = api.sessions.recent().filter(item => item.kind === "local");
@@ -462,7 +576,7 @@ export function Shell(props: ShellProps) {
 				snapshot,
 				recentSessions,
 				onRouteChange: routeChange => {
-					nav();
+					if (routeChange.kind === "files") setSidebarMode("project");
 					props.onRouteChange(routeChange);
 				},
 				confirmed,
@@ -471,6 +585,7 @@ export function Shell(props: ShellProps) {
 				onOpenSession: props.onOpenSession,
 				onOpenPicker: picker => {
 					if (!activeSessionId) throw new Error("当前没有可操作的活动会话。");
+					updateSourceTabs(activeSessionId, current => selectSourceTabState(current, null));
 					setPickerRequest({ sessionId: activeSessionId, picker });
 					props.onRouteChange({ kind: "chat" });
 				},
@@ -498,23 +613,86 @@ export function Shell(props: ShellProps) {
 		},
 		[api, activeSessionId],
 	);
-	const closeFile = useCallback(() => {
-		setInspection(undefined);
-		focusDraft(false);
-	}, [focusDraft]);
-	const openFile = useCallback(
-		(target: ThreadFileTarget) => {
-			if (!connection || !projectId) {
-				setNotice("远程会话不能打开本机项目文件。");
+	const updateSourceTabs = useCallback((key: string, update: (current: SessionSourceTabs) => SessionSourceTabs) => {
+		const previous = sourceTabsRef.current[key] ?? EMPTY_SOURCE_TABS;
+		const next = update(previous);
+		const all = { ...sourceTabsRef.current, [key]: next };
+		sourceTabsRef.current = all;
+		setSourceTabs(all);
+	}, []);
+	const openSourceFile = useCallback(
+		(target: ThreadFileTarget, ownerProjectId = projectId) => {
+			if (!ownerProjectId) {
+				setNotice("当前文件不属于可浏览的本机项目。");
 				return;
 			}
-			setInspection({ owner: connection, target: previewTarget(target), keepActivity: !!showActivity });
+			const nextTarget = previewTarget(target);
+			updateSourceTabs(sourceKey, current => {
+				const result = openSourceTab(current, nextTarget, ownerProjectId);
+				if (result.replacedId)
+					viewStates.current.delete(sourceTabViewKey(sourceKey, ownerProjectId, result.replacedId));
+				return hasPendingDecision ? { ...result.tabs, activeId: null } : result.tabs;
+			});
+			if (hasPendingDecision) setNotice("请先完成当前审批或问题，再打开文件标签。");
+			else if (route.kind !== "chat") onRouteChange({ kind: "chat" });
 		},
-		[connection, projectId, showActivity],
+		[hasPendingDecision, onRouteChange, projectId, route.kind, sourceKey, updateSourceTabs],
 	);
-	const resolvedFile = useCallback((openId: string, relativePath: string) => {
-		setInspection(current => (current?.target.openId === openId ? { ...current, relativePath } : current));
-	}, []);
+	const selectSourceTab = useCallback(
+		(openId: string | null) => {
+			if (openId && hasPendingDecision) {
+				setNotice("请先完成当前审批或问题，再切换到文件标签。");
+				return;
+			}
+			updateSourceTabs(sourceKey, current => selectSourceTabState(current, openId));
+			if (route.kind !== "chat") onRouteChange({ kind: "chat" });
+		},
+		[hasPendingDecision, onRouteChange, route.kind, sourceKey, updateSourceTabs],
+	);
+	const closeSourceTab = useCallback(
+		(openId: string) => {
+			let returnsToChat = false;
+			const closingProjectId = (sourceTabsRef.current[sourceKey] ?? EMPTY_SOURCE_TABS).items.find(
+				item => item.target.openId === openId,
+			)?.projectId;
+			updateSourceTabs(sourceKey, current => {
+				const result = closeSourceTabState(current, openId);
+				returnsToChat = result.returnsToChat;
+				return result.tabs;
+			});
+			if (closingProjectId) viewStates.current.delete(sourceTabViewKey(sourceKey, closingProjectId, openId));
+			if (returnsToChat) focusDraft(false);
+		},
+		[focusDraft, sourceKey, updateSourceTabs],
+	);
+	const resolvedFile = useCallback(
+		(openId: string, relativePath: string) => {
+			updateSourceTabs(sourceKey, current => resolveSourceTab(current, openId, relativePath));
+		},
+		[sourceKey, updateSourceTabs],
+	);
+	const onThreadOpenFile = useCallback(
+		(target: ThreadFileTarget) => openSourceFile(target, projectId),
+		[openSourceFile, projectId],
+	);
+	const onTreeOpenFile = useCallback(
+		(target: ThreadFileTarget, ownerProjectId: string) => openSourceFile(target, ownerProjectId),
+		[openSourceFile],
+	);
+	const openNestedFile = useCallback(
+		(target: ThreadFileTarget) => activeFile && openSourceFile(target, activeFile.projectId),
+		[activeFile, openSourceFile],
+	);
+	const previewStateKey = activeFile
+		? sourceTabViewKey(sourceKey, activeFile.projectId, activeFile.target.openId)
+		: "";
+	const previewViewState = activeFile ? viewStates.current.get(previewStateKey) : undefined;
+	const updatePreviewViewState = useCallback(
+		(next: PreviewViewState) => {
+			if (activeFile) viewStates.current.set(previewStateKey, next);
+		},
+		[activeFile, previewStateKey],
+	);
 	const openLink = useCallback(
 		(href: string) => {
 			void api.app.openExternal(href).catch(() => setNotice("无法打开此链接。"));
@@ -542,20 +720,37 @@ export function Shell(props: ShellProps) {
 		[api, connection, focusDraft],
 	);
 
-	const referenceFile: ReferenceFile = ({ selectedText, ...target }) => {
-		if (
-			!connection ||
-			!activeSessionId ||
-			api.sessions.activeId() !== activeSessionId ||
-			api.sessions.get(activeSessionId) !== connection ||
-			target.projectId !== projectId
-		)
-			throw new Error("会话或项目已切换，请回到原会话引用。");
-		api.drafts.addReference(activeSessionId, target, { selectedText });
-		if (!chat) onRouteChange({ kind: "chat" });
-		if (fileOverlay) setInspection(undefined);
-		focusDraft(false);
-	};
+	const referenceFile = useCallback<ReferenceFile>(
+		({ selectedText, ...target }) => {
+			if (
+				!connection ||
+				!activeSessionId ||
+				api.sessions.activeId() !== activeSessionId ||
+				api.sessions.get(activeSessionId) !== connection ||
+				target.projectId !== projectId
+			)
+				throw new Error("会话或项目已切换，请回到原会话引用。");
+			if (hasPendingDecision) throw new Error("请先完成当前审批或问题，再引用文件。");
+			api.drafts.addReference(activeSessionId, target, { selectedText });
+			updateSourceTabs(sourceKey, current => ({ ...current, activeId: null }));
+			setActivityOpen(false);
+			if (!chat) onRouteChange({ kind: "chat" });
+			focusDraft(false);
+		},
+		[
+			activeSessionId,
+			api.drafts,
+			api.sessions,
+			chat,
+			connection,
+			focusDraft,
+			hasPendingDecision,
+			onRouteChange,
+			projectId,
+			sourceKey,
+			updateSourceTabs,
+		],
+	);
 
 	useEffect(() => api.sessions.subscribe(() => refresh(value => value + 1)), [api]);
 	useEffect(() => {
@@ -564,27 +759,49 @@ export function Shell(props: ShellProps) {
 		document.addEventListener("visibilitychange", sync);
 		return () => document.removeEventListener("visibilitychange", sync);
 	}, []);
-	useEffect(() => setInspection(undefined), [connection, chat]);
-	useEffect(() => setOpenDrawer(false), [narrow]);
 	useEffect(() => {
-		if (chat) setOpenDrawer(false);
-	}, [chat]);
-	useEffect(() => setActivity(undefined), [wide, activeSessionId]);
+		if (route.kind === "files") {
+			setSidebarMode("project");
+			setSidebarCollapsed(false);
+			if (activeSessionId)
+				updateSourceTabs(activeSessionId, current => selectSourceTabState(current, null));
+			onRouteChange({ kind: "chat" });
+		}
+	}, [activeSessionId, onRouteChange, route.kind, updateSourceTabs]);
+	useEffect(() => {
+		storePreference("sidebar-collapsed", String(sidebarCollapsed));
+		storePreference("sidebar-width", String(sidebarWidth));
+		storePreference("sidebar-mode", sidebarMode);
+	}, [sidebarCollapsed, sidebarMode, sidebarWidth]);
+	useEffect(() => {
+		if (previousSessionId.current === activeSessionId) return;
+		previousSessionId.current = activeSessionId;
+		if (activeSessionId)
+			updateSourceTabs(activeSessionId, current => (current.activeId ? { ...current, activeId: null } : current));
+		setActivityOpen(false);
+	}, [activeSessionId, updateSourceTabs]);
+	useEffect(() => {
+		if (hasPendingDecision) {
+			setCommandPaletteOpen(false);
+			setActivityOpen(false);
+			if (activeSessionId)
+				updateSourceTabs(activeSessionId, current => (current.activeId ? { ...current, activeId: null } : current));
+		}
+	}, [activeSessionId, hasPendingDecision, updateSourceTabs]);
 	useEffect(() => {
 		setCommandPaletteOpen(false);
 		setPickerRequest(undefined);
 		setCommandOutput("");
 	}, [activeSessionId]);
 	useEffect(() => {
-		if (pendingAskCount) setCommandPaletteOpen(false);
-	}, [pendingAskCount]);
+		if (!hasActivity) setActivityOpen(false);
+	}, [hasActivity]);
 	useEffect(() => {
-		if (!drawer) return;
-		document.querySelector<HTMLButtonElement>(`${drawer} > header button`)?.focus();
-		return () => {
-			if (document.activeElement === document.body) editor.current?.focus();
-		};
-	}, [drawer]);
+		const activeTitle = activeFile
+			? `${activeFile.relativePath ?? activeFile.target.path} — ${title}`
+			: `${title} — OMP Desktop`;
+		document.title = activeTitle;
+	}, [activeFile, title]);
 	useEffect(() => {
 		setNotice("");
 		return connection?.subscribe(event => {
@@ -605,32 +822,43 @@ export function Shell(props: ShellProps) {
 	}, [connection, commandPaletteOpen]);
 	useEffect(() => {
 		function shortcut(event: globalThis.KeyboardEvent) {
-			if (
-				(event.key !== "Escape" && !event.ctrlKey && !event.metaKey) ||
-				event.isComposing ||
-				event.keyCode === 229 ||
-				event.defaultPrevented ||
-				document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')
-			)
-				return;
-			if (event.key === "Escape") {
-				if (showActivity && !wide) setActivity(false);
-				else if (narrow && showSidebar) setOpenDrawer(false);
-				else if (file) closeFile();
-				else if (route.kind === "files") onRouteChange({ kind: "chat" });
+			if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+			const key = event.key.toLowerCase();
+			if ((event.ctrlKey || event.metaKey) && key === "w" && !event.altKey && !event.shiftKey) {
+				event.preventDefault();
+				if (!document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]') && activeFile)
+					closeSourceTab(activeFile.target.openId);
 				return;
 			}
-			if (event.key.toLowerCase() === "k" && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
+			if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
+			if ((event.ctrlKey || event.metaKey) && key === "tab" && !event.altKey) {
+				event.preventDefault();
+				const ids = [null, ...currentTabs.items.map(item => item.target.openId)];
+				if (ids.length < 2) return;
+				const index = ids.indexOf(effectiveTabId);
+				const offset = event.shiftKey ? -1 : 1;
+				selectSourceTab(ids[(index + offset + ids.length) % ids.length] ?? null);
+				return;
+			}
+			if (event.key === "Escape") {
+				if (activityOpen) setActivityOpen(false);
+				else if (activeFile) selectSourceTab(null);
+				return;
+			}
+			if (
+				key === "k" &&
+				(event.ctrlKey || event.metaKey) &&
+				!event.altKey &&
+				!event.shiftKey
+			) {
 				event.preventDefault();
 				openCommands();
 				return;
 			}
 			if (!event.ctrlKey || event.altKey || event.shiftKey) return;
-			switch (event.key.toLowerCase()) {
+			switch (key) {
 				case "b":
-					if (file && fileOverlay) return;
-					if (!wide) setActivity(false);
-					toggleSidebar(!showSidebar);
+					setSidebarCollapsed(value => !value);
 					break;
 				case "o":
 					props.onOpenDirectory();
@@ -646,26 +874,94 @@ export function Shell(props: ShellProps) {
 		window.addEventListener("keydown", shortcut);
 		return () => window.removeEventListener("keydown", shortcut);
 	}, [
-		showActivity,
-		wide,
-		narrow,
-		showSidebar,
-		toggleSidebar,
-		props,
-		file,
-		fileOverlay,
-		closeFile,
-		route,
-		onRouteChange,
+		activeFile,
+		activityOpen,
+		closeSourceTab,
+		currentTabs.items,
+		effectiveTabId,
 		openCommands,
+		props.onNewSession,
+		props.onOpenDirectory,
+		selectSourceTab,
 	]);
+
+	const closeSession = useCallback(
+		(id: SessionId) => {
+			api.drafts.clear(id);
+			updateSourceTabs(id, () => EMPTY_SOURCE_TABS);
+			const prefix = `${id}\0`;
+			for (const key of viewStates.current.keys()) if (key.startsWith(prefix)) viewStates.current.delete(key);
+			props.onCloseSession(id);
+		},
+		[api.drafts, props.onCloseSession, updateSourceTabs],
+	);
+
+	const resizeSidebar = (event: PointerEvent<HTMLDivElement>) => {
+		if (!resizing.current) return;
+		resizingWidth.current = boundedWidth(event.clientX);
+		event.currentTarget.parentElement?.style.setProperty("--sidebar-width", `${resizingWidth.current}px`);
+	};
+
+	const finishSidebarResize = (event: PointerEvent<HTMLDivElement>) => {
+		if (resizing.current) setSidebarWidth(resizingWidth.current);
+		resizing.current = false;
+		if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+	};
+
+	const activeSourcePath =
+		activeFile && activeFile.projectId === browseProject?.id ? activeFile.relativePath : undefined;
+	const dropFileReference = useCallback(
+		(event: DragEvent<HTMLButtonElement>) => {
+			if (!Array.from(event.dataTransfer.types).includes(PROJECT_FILE_REFERENCE_MIME)) return;
+			event.preventDefault();
+			event.stopPropagation();
+			setDraggingReferenceOverTab(false);
+			const location = readDraggedFileReference(event.dataTransfer, projectId);
+			if (!location) {
+				setNotice("文件位置只能拖入同一项目的本机会话。");
+				return;
+			}
+			if (
+				!activeSessionId ||
+				api.sessions.activeId() !== activeSessionId ||
+				descriptor?.kind !== "local" ||
+				!descriptor.connected ||
+				snapshot?.kind !== "local"
+			) {
+				setNotice("文件位置只能拖入已连接的本机会话。");
+				return;
+			}
+			if (hasPendingDecision) {
+				setNotice("请先完成当前审批或问题，再插入文件位置。");
+				return;
+			}
+			const input = editor.current;
+			const draft = api.drafts.get(activeSessionId);
+			const start = input?.selectionStart ?? draft.length;
+			const end = input?.selectionEnd ?? start;
+			const inserted = insertFileReferenceAt(draft, start, end, location);
+			api.drafts.setText(activeSessionId, inserted.text);
+			setActivityOpen(false);
+			selectSourceTab(null);
+			requestAnimationFrame(() => {
+				input?.focus();
+				input?.setSelectionRange(inserted.caret, inserted.caret);
+			});
+		},
+		[
+			activeSessionId,
+			api.drafts,
+			api.sessions,
+			descriptor,
+			hasPendingDecision,
+			projectId,
+			selectSourceTab,
+			snapshot,
+		],
+	);
 
 	function panel() {
 		switch (route.kind) {
-			case "files":
-				return (
-					<FilesPanel key={activeSessionId} api={api} activeProjectId={projectId} onReference={referenceFile} />
-				);
 			case "instances":
 				return <InstancesPanel api={api} />;
 			case "settings":
@@ -677,70 +973,75 @@ export function Shell(props: ShellProps) {
 		}
 	}
 
-	const activityPanel = showActivity && view && (
-		<Activity key={activeSessionId} view={view} onToggle={() => setActivity(false)} />
-	);
 	return (
-		<div className="desk" data-inspecting={!!file} data-folded={narrow} data-file-context={!!fileContext}>
-			{showSidebar && narrow && <button type="button" aria-label="收起侧栏" className="desk-scrim" onClick={nav} />}
-			{showSidebar && (
-				<Sidebar
-					{...props}
-					snapshot={snapshot}
-					inert={showActivity && !wide}
-					hide={() => toggleSidebar(false)}
-					onRouteChange={target => {
-						nav();
-						props.onRouteChange(target);
-					}}
-					onNewSession={() => {
-						nav();
-						props.onNewSession();
-					}}
-					onOpenDirectory={() => {
-						nav();
-						props.onOpenDirectory();
-					}}
-					onSelectSession={id => {
-						nav();
-						props.onSelectSession(id);
-					}}
-					onOpenSession={item => {
-						nav();
-						props.onOpenSession(item);
-					}}
-					onCloseSession={id => {
-						api.drafts.clear(id);
-						props.onCloseSession(id);
-					}}
-				/>
-			)}
-			{fileContext && (
-				<aside className="desk-context" aria-label="当前文件工作区">
-					<ProjectFiles
-						key={fileContext.id}
-						api={api}
-						project={fileContext}
-						activePath={inspection?.relativePath}
-						onOpenFile={openFile}
-						followFile
-					/>
-					{activityPanel}
-				</aside>
-			)}
-			<main className="desk-main" data-start={!!fresh} inert={!!drawer}>
+		<div
+			className="desk"
+			data-sidebar-collapsed={sidebarCollapsed}
+			data-titlebar-overlay={/\bLinux\b/.test(navigator.userAgent)}
+			style={{ "--sidebar-width": sidebarCollapsed ? "58px" : `${sidebarWidth}px` } as CSSProperties}
+		>
+			<Sidebar
+				{...props}
+				snapshot={snapshot}
+				mode={sidebarMode}
+				onModeChange={setSidebarMode}
+				project={browseProject}
+				activePath={activeSourcePath}
+				onOpenFile={onTreeOpenFile}
+				onRouteChange={target => {
+					if (target.kind === "files") setSidebarMode("project");
+					props.onRouteChange(target);
+				}}
+				onNewSession={props.onNewSession}
+				onOpenDirectory={props.onOpenDirectory}
+				onSelectSession={props.onSelectSession}
+				onOpenSession={props.onOpenSession}
+				onCloseSession={closeSession}
+			/>
+			<div
+				className="desk-splitter"
+				role="separator"
+				aria-label="调整侧栏宽度"
+				aria-orientation="vertical"
+				aria-valuemin={224}
+				aria-valuemax={460}
+				aria-valuenow={sidebarWidth}
+				tabIndex={sidebarCollapsed ? -1 : 0}
+				onPointerDown={event => {
+					if (sidebarCollapsed || event.button !== 0) return;
+					resizing.current = true;
+					resizingWidth.current = sidebarWidth;
+					event.currentTarget.setPointerCapture(event.pointerId);
+					event.preventDefault();
+				}}
+				onPointerMove={resizeSidebar}
+				onPointerUp={finishSidebarResize}
+				onPointerCancel={finishSidebarResize}
+				onDoubleClick={() => setSidebarCollapsed(value => !value)}
+				onKeyDown={event => {
+					if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+						event.preventDefault();
+						setSidebarWidth(value => boundedWidth(value + (event.key === "ArrowRight" ? 16 : -16)));
+					} else if (event.key === "Home") {
+						event.preventDefault();
+						setSidebarWidth(224);
+					} else if (event.key === "End") {
+						event.preventDefault();
+						setSidebarWidth(460);
+					}
+				}}
+			/>
+			<main className="desk-main" data-start={!!fresh}>
 				<header className="desk-bar">
-					{!showSidebar && (
-						<button
-							type="button"
-							className="ui-icon-btn"
-							onClick={() => toggleSidebar(true)}
-							title="展开侧栏 · Ctrl+B"
-							aria-label="展开侧栏"
-						>
-							<Brand size={22} />
-						</button>
-					)}
+					<button
+						type="button"
+						className="ui-icon-btn desk-sidebar-toggle"
+						onClick={() => setSidebarCollapsed(value => !value)}
+						title={`${sidebarCollapsed ? "展开" : "收起"}侧栏 · Ctrl+B`}
+						aria-label={`${sidebarCollapsed ? "展开" : "收起"}侧栏`}
+					>
+						<Icon name="sidebar" size={16} />
+					</button>
 					{!chat && (
 						<button
 							type="button"
@@ -752,7 +1053,7 @@ export function Shell(props: ShellProps) {
 							<Icon name="chevron-left" />
 						</button>
 					)}
-					{chat && descriptor && (
+					{chat && descriptor && sidebarMode !== "project" && (
 						<span className="desk-origin" title={descriptor.project?.label}>
 							<Icon name={descriptor.kind === "remote" ? "remote" : "folder"} size={15} />
 							{descriptor.project?.label !== title && (
@@ -766,8 +1067,20 @@ export function Shell(props: ShellProps) {
 					<strong title={title}>{title}</strong>
 					{chat && snapshot && <GitControl key={`git:${activeSessionId}`} snapshot={snapshot} />}
 					<div className="desk-spacer" />
-					{!showSidebar && facts?.quota && (
+					{facts?.quota && (sidebarCollapsed || sidebarMode === "project") && (
 						<QuotaControl key={`quota:${activeSessionId}`} quota={facts.quota} compact />
+					)}
+					{activeFile && hasActivity && (
+						<button
+							type="button"
+							className="ui-icon-btn"
+							title={activityOpen ? "收起会话活动" : "展开会话活动"}
+							aria-label={activityOpen ? "收起会话活动" : "展开会话活动"}
+							aria-expanded={activityOpen}
+							onClick={() => setActivityOpen(value => !value)}
+						>
+							<Icon name="activity" size={16} />
+						</button>
 					)}
 					<button
 						type="button"
@@ -788,17 +1101,6 @@ export function Shell(props: ShellProps) {
 							disabled={!descriptor?.connected}
 							report={setNotice}
 						/>
-					)}
-					{hasActivity && !showActivity && (
-						<button
-							type="button"
-							className="ui-icon-btn"
-							title="展开会话活动"
-							aria-label="展开会话活动"
-							onClick={() => setActivity(true)}
-						>
-							<Icon name="activity" />
-						</button>
 					)}
 				</header>
 				{activeSessionId && props.startupError && (
@@ -830,106 +1132,200 @@ export function Shell(props: ShellProps) {
 						report={setNotice}
 					/>
 				)}
-				<div className="desk-page">
-					{!chat ? (
-						panel()
-					) : connection && connection.descriptor.kind === "local" && !snapshot ? (
-						<StartingSession key={activeSessionId} connection={connection} />
-					) : fresh ? null : activeSessionId ? (
-						<Thread
-							sessionId={activeSessionId}
-							transcript={api.transcript}
-							getAttachment={connection?.getAttachment}
-							onOpenLink={openLink}
-							onOpenFile={openFile}
-							onQuote={quoteMessage}
-						/>
-					) : (
-						<section className="desk-welcome">
-							<Brand size={54} />
-							<h1>{props.startupError ? "未能打开会话" : "从哪里开始？"}</h1>
-							{props.startupError ? (
-								<p role="status" className="desk-startup-error">
-									{props.startupError}
-								</p>
-							) : (
-								<p>打开本地项目，或继续远程电脑上的会话。</p>
-							)}
-							<div>
-								{props.startupError && props.onRetryStartup && (
-									<button type="button" className="ui-btn" onClick={props.onRetryStartup}>
-										<Icon name="refresh" />
-										重试
-									</button>
+				{chat ? (
+					<>
+						<nav className="desk-tabs" role="tablist" aria-label="会话与文件">
+							<button
+								type="button"
+								role="tab"
+								className={`desk-tab desk-conversation-tab${draggingReferenceOverTab ? " is-drop-target" : ""}`}
+								aria-selected={!effectiveTabId}
+								onClick={() => selectSourceTab(null)}
+								title={descriptor?.title ? `对话 · ${descriptor.title}` : "对话"}
+								onDragEnter={event => {
+									if (!Array.from(event.dataTransfer.types).includes(PROJECT_FILE_REFERENCE_MIME)) return;
+									event.preventDefault();
+									setDraggingReferenceOverTab(true);
+								}}
+								onDragOver={event => {
+									if (!Array.from(event.dataTransfer.types).includes(PROJECT_FILE_REFERENCE_MIME)) return;
+									event.preventDefault();
+									event.dataTransfer.dropEffect =
+										projectId && descriptor?.kind === "local" && descriptor.connected && !hasPendingDecision
+											? "copy"
+											: "none";
+									setDraggingReferenceOverTab(true);
+								}}
+								onDragLeave={event => {
+									if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))
+										return;
+									setDraggingReferenceOverTab(false);
+								}}
+								onDrop={dropFileReference}
+							>
+								<Icon name={descriptor?.kind === "remote" ? "remote" : "chat"} size={15} />
+								<span>对话</span>
+								{draggingReferenceOverTab && <small>插入文件位置</small>}
+							</button>
+							{currentTabs.items.map(item => {
+								const path = item.relativePath ?? item.target.path;
+								const name = path.split("/").at(-1) || path;
+								const selected = effectiveTabId === item.target.openId;
+								return (
+									<div
+										className={`desk-tab-wrap${selected ? " is-active" : ""}`}
+										key={item.target.openId}
+										ref={selected ? activeSourceTabRef : undefined}
+									>
+										<button
+											type="button"
+											role="tab"
+											className="desk-tab"
+											aria-selected={selected}
+											title={path}
+											onClick={() => selectSourceTab(item.target.openId)}
+										>
+											<FileGlyph path={path} />
+											<span>{name}</span>
+										</button>
+										<button
+											type="button"
+											className="ui-icon-btn desk-tab-close"
+											aria-label={`关闭 ${name}`}
+											title={`关闭 ${name} · Ctrl+W`}
+											onClick={event => {
+												event.stopPropagation();
+												closeSourceTab(item.target.openId);
+											}}
+										>
+											<Icon name="x" size={13} />
+										</button>
+									</div>
+								);
+							})}
+						</nav>
+						<div className="desk-page">
+							<div className="desk-chat-view" hidden={!!activeFile}>
+								{connection && connection.descriptor.kind === "local" && !snapshot ? (
+									<StartingSession key={activeSessionId} connection={connection} />
+								) : fresh ? null : activeSessionId ? (
+									<Thread
+										sessionId={activeSessionId}
+										transcript={api.transcript}
+										getAttachment={connection?.getAttachment}
+										onOpenLink={openLink}
+										onOpenFile={onThreadOpenFile}
+										onQuote={quoteMessage}
+									/>
+								) : (
+									<section className="desk-welcome">
+										<Brand size={54} animate={!props.startupError} />
+										<h1>{props.startupError ? "未能打开会话" : "从哪里开始？"}</h1>
+										{props.startupError ? (
+											<p role="status" className="desk-startup-error">
+												{props.startupError}
+											</p>
+										) : (
+											<p>打开本地项目，或继续远程电脑上的会话。</p>
+										)}
+										<div>
+											{props.startupError && props.onRetryStartup && (
+												<button type="button" className="ui-btn" onClick={props.onRetryStartup}>
+													<Icon name="refresh" />
+													重试
+												</button>
+											)}
+											<button type="button" className="ui-btn primary" onClick={props.onOpenDirectory}>
+												<Icon name="folder-open" />
+												打开项目目录
+											</button>
+											<button
+												type="button"
+												className="ui-btn"
+												onClick={() => props.onRouteChange({ kind: "instances" })}
+											>
+												<Icon name="devices" />
+												查看远程实例
+											</button>
+										</div>
+									</section>
 								)}
-								<button type="button" className="ui-btn primary" onClick={props.onOpenDirectory}>
-									<Icon name="folder-open" />
-									打开项目目录
-								</button>
-								<button
-									type="button"
-									className="ui-btn"
-									onClick={() => props.onRouteChange({ kind: "instances" })}
-								>
-									<Icon name="devices" />
-									查看远程实例
-								</button>
 							</div>
-						</section>
-					)}
-				</div>
+							{activeFile && (
+								<div className="desk-source-view">
+									<FilePreview
+										key={activeFile.target.openId}
+										api={api}
+										projectId={activeFile.projectId}
+										target={activeFile.target}
+										onResolved={resolvedFile}
+										onOpenFile={openNestedFile}
+										onReference={activeFile.projectId === projectId ? referenceFile : undefined}
+										viewState={previewViewState}
+										onViewState={updatePreviewViewState}
+									/>
+								</div>
+							)}
+							{activeFile && activityOpen && view && (
+								<div className="desk-source-activity">
+									<Activity
+										key={activeSessionId}
+										view={view}
+										onToggle={() => setActivityOpen(false)}
+									/>
+								</div>
+							)}
+						</div>
+					</>
+				) : (
+					<div className="desk-page">{panel()}</div>
+				)}
 				{chat && connection && snapshot && (
-					<Composer
-						key={activeSessionId}
-						connection={connection}
-						snapshot={snapshot}
-						start={!!fresh}
-						resume={previous ? { title: previous.title, open: () => props.onOpenSession(previous) } : undefined}
-						running={running(snapshot)}
-						drafts={api.drafts}
-						projects={api.projects}
-						editorRef={editor}
-						isInspecting={!!file}
-						onOpenFile={openFile}
-						report={setNotice}
-						commandDeck={commandDeck}
-						onOpenCommands={openCommands}
-						openPicker={pickerRequest?.sessionId === activeSessionId ? pickerRequest.picker : undefined}
-						onPickerOpened={() =>
-							setPickerRequest(current => (current?.sessionId === activeSessionId ? undefined : current))
-						}
-						activity={
-							hasActivity && !showActivity && view ? (
-								<ActivitySummary view={view} onToggle={() => setActivity(true)} />
-							) : null
-						}
-					/>
+					<div className="desk-composer-slot" hidden={!!activeFile}>
+						<Composer
+							key={activeSessionId}
+							connection={connection}
+							snapshot={snapshot}
+							start={!!fresh}
+							resume={previous ? { title: previous.title, open: () => props.onOpenSession(previous) } : undefined}
+							running={running(snapshot)}
+							drafts={api.drafts}
+							projects={api.projects}
+							editorRef={editor}
+							isInspecting={!!activeFile}
+							onOpenFile={onThreadOpenFile}
+							report={setNotice}
+							commandDeck={commandDeck}
+							onOpenCommands={openCommands}
+							onEscape={activityOpen ? dismissActivityOnEscape : undefined}
+							openPicker={pickerRequest?.sessionId === activeSessionId ? pickerRequest.picker : undefined}
+							onPickerOpened={() =>
+								setPickerRequest(current => (current?.sessionId === activeSessionId ? undefined : current))
+							}
+							activity={
+								hasActivity && view ? (
+									<>
+										<ActivitySummary
+											view={view}
+											open={activityOpen}
+											onToggle={() => setActivityOpen(value => !value)}
+										/>
+										{activityOpen && (
+											<Activity
+												key={activeSessionId}
+												view={view}
+												onToggle={() => setActivityOpen(false)}
+											/>
+										)}
+									</>
+								) : null
+							}
+						/>
+					</div>
 				)}
 			</main>
-			{commandPaletteOpen && !pendingAskCount && <CommandPalette key={activeSessionId ?? "none"} {...commandDeck} />}
-			{showActivity && !wide && (
-				<button type="button" aria-label="收起活动" className="desk-scrim" onClick={() => setActivity(false)} />
-			)}
-			{file && fileOverlay && (
-				<button type="button" aria-label="返回会话" className="desk-scrim" onClick={closeFile} />
-			)}
-			{(file || showActivity) && (
-				<div className="desk-dock" inert={drawer === ".desk-sidebar"}>
-					{file && projectId && (
-						<div className="desk-inspector" inert={drawer === ".work-panel"}>
-							<FilePreview
-								api={api}
-								projectId={projectId}
-								target={file}
-								onResolved={resolvedFile}
-								onOpenFile={openFile}
-								onReference={referenceFile}
-								onClose={closeFile}
-							/>
-						</div>
-					)}
-					{!fileContext && activityPanel}
-				</div>
+			{commandPaletteOpen && !hasPendingDecision && (
+				<CommandPalette key={activeSessionId ?? "none"} {...commandDeck} />
 			)}
 		</div>
 	);

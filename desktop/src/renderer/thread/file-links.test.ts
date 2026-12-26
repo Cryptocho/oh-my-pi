@@ -15,6 +15,29 @@ describe("thread file links", () => {
 		expect(parseThreadFileTarget(threadFileHref(column))).toEqual(column);
 	});
 
+	it("opens and autolinks copied path:L12-28 locations, including Unicode file names", () => {
+		expect(parseThreadFileTarget("src/配置.ts:L12-28")).toEqual({
+			path: "src/配置.ts",
+			line: 12,
+			endLine: 28,
+		});
+		expect(parseThreadFileTarget("file.ts:L12-12")).toEqual({ path: "file.ts", line: 12, endLine: 12 });
+		expect(parseThreadFileTarget("custom://host/file.ts:L12-28")).toBeUndefined();
+		expect(parseThreadFileTarget("custom:src/file.ts:L12-28")).toBeUndefined();
+		expect(parseThreadFileTarget("file.ts:L0-2")).toBeUndefined();
+		expect(parseThreadFileTarget("file.ts:L12-11")).toBeUndefined();
+		expect(
+			findThreadFileLinks("请检查 src/配置.ts:L12-28 和 file.ts:L12-12。").map(link => [
+				link.target.path,
+				link.target.line,
+				link.target.endLine,
+			]),
+		).toEqual([
+			["src/配置.ts", 12, 28],
+			["file.ts", 12, 12],
+		]);
+	});
+
 	it("decodes explicit Unicode, spaced, absolute, and file URL targets", () => {
 		expect(parseThreadFileTarget("src/%E6%BA%90%20file.ts#L7-L9")).toEqual({
 			path: "src/源 file.ts",

@@ -446,7 +446,7 @@ function ThreadSession({
 		<section className="thread-page" aria-label="Conversation">
 			<div className="thread-scroll">
 				<div ref={attachViewport} className="thread-viewport">
-					<div className="thread-list" style={{ height: listHeight }}>
+					<div className="thread-list" style={{ height: rows.length === 0 ? "100%" : listHeight }}>
 						{showHistory && (
 							<div className="thread-history-control" style={{ top: 8 }}>
 								{historyError ? (
@@ -466,7 +466,7 @@ function ThreadSession({
 						)}
 						{rows.length === 0 ? (
 							<div className="thread-empty">
-								<Brand size={48} />
+								<Brand size={48} animate />
 								<p>开始一段对话</p>
 								<span>消息和实时活动会显示在这里。</span>
 							</div>

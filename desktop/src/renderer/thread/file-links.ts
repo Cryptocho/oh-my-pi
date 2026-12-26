@@ -99,13 +99,19 @@ function pathTarget(value: string, lineFragment?: string): ThreadFileTarget | un
 		line = Number(match[1]);
 		endLine = match[2] ? Number(match[2]) : undefined;
 	} else {
-		const location = parseLocation(path);
+		const explicitRange = /^(.*):L(\d+)(?:-L?(\d+))?$/i.exec(path);
+		if (explicitRange) {
+			path = explicitRange[1]!;
+			line = Number(explicitRange[2]);
+			endLine = explicitRange[3] ? Number(explicitRange[3]) : undefined;
+		}
+		const location = line === undefined ? parseLocation(path) : undefined;
 		if (location) {
 			path = location.path;
 			line = location.line;
 			column = location.col;
 			endLine = location.endLine;
-		} else {
+		} else if (line === undefined) {
 			const suffix = /^(.+?):(\d{1,7})(?::(\d{1,7})|[-–](\d{1,7}))?$/u.exec(path);
 			if (suffix) {
 				path = suffix[1]!;
@@ -134,7 +140,12 @@ function pathTarget(value: string, lineFragment?: string): ThreadFileTarget | un
 /** Resolve only file-like hrefs; the native bridge still confines the target to its project. */
 export function parseThreadFileTarget(href: string): ThreadFileTarget | undefined {
 	const value = href.trim();
-	if (!value || /^https?:\/\//i.test(value) || (/^[a-z][a-z\d+.-]*:(?!\d)/i.test(value) && !/^file:/i.test(value)))
+	const explicitLineRange = /:L\d+(?:-L?\d+)?$/i.test(value);
+	if (
+		!value ||
+		/^https?:\/\//i.test(value) ||
+		(!explicitLineRange && /^[a-z][a-z\d+.-]*:(?!\d)/i.test(value) && !/^file:/i.test(value))
+	)
 		return undefined;
 	if (/^file:/i.test(value)) {
 		try {
@@ -167,9 +178,9 @@ export function isAutolinkableThreadFile(target: ThreadFileTarget): boolean {
 }
 
 const PLAIN_FILE_PATH =
-	/(?<![\p{L}\p{N}_.@+~/:])(?:file:\/\/\/[^\s<>"'`]+|\/(?:[\p{L}\p{N}._@+-]+\/)*[\p{L}\p{N}._@+-]+|(?:\.{1,2}\/)?(?:[\p{L}\p{N}._@+-]+\/)*[\p{L}\p{N}._@+-]+)(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+|[-–]\d+)?)?/giu;
+	/(?<![\p{L}\p{N}_.@+~/:])(?:file:\/\/\/[^\s<>"'`]+|\/(?:[\p{L}\p{N}._@+-]+\/)*[\p{L}\p{N}._@+-]+|(?:\.{1,2}\/)?(?:[\p{L}\p{N}._@+-]+\/)*[\p{L}\p{N}._@+-]+)(?:#L\d+(?:-L?\d+)?|:L\d+(?:-L?\d+)?|:\d+(?::\d+|[-–]\d+)?)?/giu;
 const UNQUOTED_AT_PATH =
-	/@((?:\/|(?:\.{1,2}\/))?[\p{L}\p{N}._@+-]+(?:\/[\p{L}\p{N}._@+-]+)*(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+|[-–]\d+)?)?)/gu;
+	/@((?:\/|(?:\.{1,2}\/))?[\p{L}\p{N}._@+-]+(?:\/[\p{L}\p{N}._@+-]+)*(?:#L\d+(?:-L?\d+)?|:L\d+(?:-L?\d+)?|:\d+(?::\d+|[-–]\d+)?)?)/gu;
 
 function quotedAtPathMatches(text: string): ThreadFileMatch[] {
 	const matches: ThreadFileMatch[] = [];

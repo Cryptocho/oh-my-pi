@@ -82,13 +82,20 @@ export interface ActivityView {
 interface ActivityProps {
 	view: ActivityView;
 	onToggle: () => void;
+	open?: boolean;
 }
 
-export function ActivitySummary({ view, onToggle }: ActivityProps) {
+export function ActivitySummary({ view, onToggle, open = false }: ActivityProps) {
 	const { total, done, active, next, agents, running } = view;
 	const lead = running[0] ?? agents[0];
 	return (
-		<button type="button" className="work-summary" onClick={onToggle} title="展开会话活动">
+		<button
+			type="button"
+			className="work-summary"
+			onClick={onToggle}
+			title={open ? "收起会话活动" : "展开会话活动"}
+			aria-expanded={open}
+		>
 			{total > 0 && (
 				<>
 					<Icon name="todo" />
@@ -256,7 +263,7 @@ function Agents({ view }: { view: ActivityView }) {
 
 export function Activity({ view, onToggle }: ActivityProps) {
 	return (
-		<aside className="work-panel" aria-label="会话活动">
+		<aside className="work-panel work-popover" role="dialog" aria-label="会话活动">
 			<header>
 				<Icon name="activity" />
 				会话活动

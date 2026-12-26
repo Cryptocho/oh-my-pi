@@ -321,7 +321,8 @@ export class LocalRpcSession implements SessionConnection {
 		}
 		for (const entry of entries) this.#registerToolRows(entry.id, entry.message);
 		this.descriptor.sessionId = state.sessionId;
-		this.descriptor.id = `local:${this.project.id}:${state.sessionId}`;
+		// `id` is the renderer's stable connection key; the RPC may resolve a different
+		// persisted session id, but that must not move its TranscriptStore namespace.
 		this.descriptor.title = state.sessionName || this.project.label;
 		this.descriptor.connected = true;
 		this.descriptor.modelFamily = state.model
