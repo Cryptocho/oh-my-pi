@@ -58,7 +58,7 @@ export interface RemoteBlock {
 	title?: string;
 	intent?: string;
 	summary?: string;
-	state?: "running" | "done" | "error";
+	state?: "running" | "done" | "error" | "timeout";
 	attachments?: { attachmentId: string; mime: string; size: number; name?: string }[];
 	/** Username of the sender of this user-input block only. */
 	sender?: string;

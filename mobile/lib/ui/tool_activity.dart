@@ -114,6 +114,10 @@ class ToolActivity extends StatelessWidget {
         '已完成',
         const Icon(Icons.check_rounded, size: 14, color: Mocha.green),
       ),
+      'timeout' => (
+        '已超时',
+        const Icon(Icons.close_rounded, size: 14, color: Mocha.red),
+      ),
       'error' => (
         '失败',
         const Icon(Icons.error_outline, size: 15, color: Mocha.red),

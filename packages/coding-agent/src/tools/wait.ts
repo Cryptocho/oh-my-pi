@@ -893,6 +893,13 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 							? new Map(elapsedTails.jobs.map(row => [row.jobId, row]))
 							: undefined,
 				});
+				const timeoutMarked =
+					wake === "timeout"
+						? {
+								...result,
+								details: { ...result.details, op: "wait" as const, timedOut: true },
+							}
+						: result;
 				const reported = new Set(result.details?.jobs?.map(job => job.id));
 				const liveJobs = current.filter(job => reported.has(job.id));
 				if (wake === "timeout" && span && (result.useless || result.details?.hasNewOutput)) {
@@ -907,7 +914,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					);
 					const returned = this.#elapsed(
 						{
-							...result,
+							...timeoutMarked,
 							...(picks?.length ? { useless: false, noop: false } : {}),
 							content: [{ type: "text", text }],
 						},
@@ -919,7 +926,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					return returned;
 				}
 				// A finished service is news even while every watched job still runs.
-				if (wake !== "service") return result;
+				if (wake !== "service") return timeoutMarked;
 				const { useless: _idle, ...woke } = result;
 				return woke;
 			}
@@ -936,7 +943,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				// A wait that ran out with nothing to report is an idle poll.
 				const result: AgentToolResult<CoordinationDetails> = {
 					content: [{ type: "text", text }],
-					details: { op: "wait", jobs: [], expired: true },
+					details: { op: "wait", jobs: [], expired: true, timedOut: true },
 					useless: true,
 				};
 				return this.#elapsed(result, span, elapsedMs, streak);

@@ -153,6 +153,8 @@ export interface CoordinationDetails {
 	 * timed out). Display only: its card shows no body and strikes its icon through.
 	 */
 	expired?: boolean;
+	/** `wait` reached its time limit, including while one or more watched jobs are still running. */
+	timedOut?: boolean;
 	/** This elapsed result delivered complete lines that the reader will not receive again. */
 	hasNewOutput?: boolean;
 }

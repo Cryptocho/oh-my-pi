@@ -1137,7 +1137,7 @@ const answer = 42;
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('a finished todo tool stops spinning while wait stays live', (
+  testWidgets('tool activity distinguishes completion, timeout, and running', (
     tester,
   ) async {
     JsonMap tool(int id, String title, String state) => {
@@ -1148,7 +1148,11 @@ const answer = 42;
     };
     final client = await openChat(
       tester,
-      [tool(1, 'todo', 'running'), tool(2, 'wait', 'running')],
+      [
+        tool(1, 'todo', 'running'),
+        tool(2, 'wait', 'running'),
+        tool(3, 'wait', 'timeout'),
+      ],
       snapshot: {
         'status': {...instance.status.toJson(), 'state': 'working'},
       },
@@ -1162,6 +1166,9 @@ const answer = 42;
     await tester.pump();
     expect(find.bySemanticsLabel('todo，已完成，更新进度'), findsOneWidget);
     expect(find.bySemanticsLabel('wait，运行中，等待子任务'), findsOneWidget);
+    expect(find.bySemanticsLabel('wait，已超时，等待子任务'), findsOneWidget);
+    expect(find.byIcon(Icons.close_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.check_rounded), findsOneWidget);
     expect(find.byType(CircularProgressIndicator), findsOneWidget);
     expect(find.text('TODO'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());

@@ -25,6 +25,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function waitTimedOut(result: Extract<AgentMessage, { role: "toolResult" }> | undefined): boolean {
+	return (
+		result?.toolName === "wait" &&
+		isRecord(result.details) &&
+		(result.details.timedOut === true || result.details.expired === true)
+	);
+}
+
 /**
  * Native TUI routes task completions to their child-agent cards/receipts, not
  * the Main transcript. Keep non-task jobs from a mixed delivery visible.
@@ -567,9 +575,11 @@ export function projectRemoteMessages(options: {
 						// A final result settles this call even if the runtime's active-ID set is stale.
 						state = options.partialToolCallIds?.has(segment.call.id)
 							? "running"
-							: result?.isError
-								? "error"
-								: "done";
+							: waitTimedOut(result)
+								? "timeout"
+								: result?.isError
+									? "error"
+									: "done";
 					} else if (
 						options.runningToolCallIds?.has(segment.call.id) ||
 						(options.streaming === true && index === safe.length - 1)

@@ -279,6 +279,7 @@ describe("wait", () => {
 			status: "completed",
 			resultText: "build complete",
 		});
+		expect(result.details?.timedOut).toBeUndefined();
 		expect(manager.isJobResultConsumed(job.id)).toBe(true);
 		expect(manager.isDeliverySuppressed(job.id)).toBe(true);
 		// #16052: the old "not auto-delivered" wording read as a lost completion push.
@@ -658,6 +659,7 @@ describe("wait", () => {
 		const first = await elapse(tool, 5_000);
 		expect(first.useless).toBe(true);
 		expect(first.noop).not.toBe(true);
+		expect(first.details?.timedOut).toBe(true);
 		expect(first.details?.jobs?.[0]).toMatchObject({ id: job.id, status: "running" });
 		expect(notice(first)).toBeUndefined();
 		vi.advanceTimersByTime(59_999);
@@ -784,6 +786,7 @@ describe("wait", () => {
 		const tool = new WaitTool(caller);
 		const first = await elapse(tool, 1_000);
 		expect(first.useless).toBeFalsy();
+		expect(first.details?.timedOut).toBe(true);
 		expect(isWaitingPollDetails(first.details)).toBe(false);
 		const body = report(first)!;
 		expect(body).toContain(`offset=490>\n${Array.from({ length: 11 }, (_, i) => i + 490).join("\n")}\n</tail>`);

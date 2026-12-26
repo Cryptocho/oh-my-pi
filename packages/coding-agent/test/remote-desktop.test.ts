@@ -2543,6 +2543,34 @@ describe("remote visible transcript projection", () => {
 		]);
 	});
 
+	test("projects a wait timeout as a distinct terminal tool state", () => {
+		const assistant = {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "wait-timeout", name: "wait", arguments: {} }],
+			timestamp: 1,
+			stopReason: "toolUse",
+		} as unknown as AgentMessage;
+		const timeoutResult = {
+			role: "toolResult",
+			toolCallId: "wait-timeout",
+			toolName: "wait",
+			content: [{ type: "text", text: "No job finished." }],
+			details: {
+				op: "wait",
+				timedOut: true,
+				jobs: [{ id: "job-1", status: "running" }],
+			},
+			isError: false,
+			timestamp: 2,
+		} as unknown as AgentMessage;
+
+		const projection = projectRemoteMessages({ sessionId: "s1", messages: [assistant, timeoutResult] });
+
+		expect(projection.blocks.filter(block => block.kind === "tool")).toMatchObject([
+			{ title: "wait", state: "timeout" },
+		]);
+	});
+
 	test("projects structured tool intent for live, completed, and historical calls", () => {
 		const secret = "REMOTE_TOOL_INTENT_SECRET_4187";
 		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
