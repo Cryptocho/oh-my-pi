@@ -1569,7 +1569,13 @@ export const cfgProvidersWebKeyless = register({
 /** A saved-reset window with its own auto-redeem consent. */
 export type ResetWindow = "5h" | "weekly" | "fable";
 
-function resetWindowSetting<const Id extends string>(id: Id, label: string, description: string) {
+function resetWindowSetting<const Id extends string>(
+	id: Id,
+	label: string,
+	description: string,
+	options?: { unsetDescription?: string },
+) {
+	const unsetDescription = options?.unsetDescription ?? "unset asks before spending and never spends without a prompt";
 	return register({
 		id,
 		type: "enum",
@@ -1579,9 +1585,9 @@ function resetWindowSetting<const Id extends string>(id: Id, label: string, desc
 			tab: "providers",
 			group: "Services",
 			label,
-			description: `${description} unset asks before spending and never spends without a prompt; yes spends without asking; no never spends.`,
+			description: `${description} ${unsetDescription}; yes spends without asking; no never spends.`,
 			options: [
-				{ value: "unset", label: "Unset", description: "Ask before spending; never spend without a prompt." },
+				{ value: "unset", label: "Unset", description: unsetDescription },
 				{ value: "yes", label: "Yes", description: "Spend eligible saved resets without asking." },
 				{ value: "no", label: "No", description: "Never spend saved resets for this window." },
 			],
@@ -1593,13 +1599,21 @@ function resetWindowSetting<const Id extends string>(id: Id, label: string, desc
 export const cfgCodexResetsAutoRedeem5h = resetWindowSetting(
 	"codexResets.autoRedeem5h",
 	"Codex Auto-Redeem Saved Resets (5h)",
-	"Spend saved Codex resets on 5-hour-only blocks and on expiring credits whose fullest chat window is 5h.",
+	"Spend saved Codex resets on 5-hour-only blocks.",
+	{
+		unsetDescription:
+			"unset never auto-spends a blocked account and never prompts; expiry redemption is controlled separately",
+	},
 );
 
 export const cfgCodexResetsAutoRedeemWeekly = resetWindowSetting(
 	"codexResets.autoRedeemWeekly",
 	"Codex Auto-Redeem Saved Resets (Weekly)",
-	"Spend saved Codex resets on weekly blocks and on expiring credits whose fullest chat window is weekly. A block known only from a short 429 wait needs both Codex windows.",
+	"Spend saved Codex resets on weekly blocks. A block known only from a short 429 wait needs both Codex windows.",
+	{
+		unsetDescription:
+			"unset never auto-spends a blocked account and never prompts; expiry redemption is controlled separately",
+	},
 );
 
 export const cfgCodexResetsMinBlockedMinutes = register({
@@ -1628,19 +1642,6 @@ export const cfgCodexResetsKeepCredits = register({
 	},
 });
 
-export const cfgCodexResetsSalvageHorizonHours = register({
-	id: "codexResets.salvageHorizonHours",
-	type: "number",
-	default: 12,
-	ui: {
-		tab: "providers",
-		group: "Services",
-		label: "Codex Reset Salvage Horizon",
-		description:
-			"With auto-redeem enabled, spend a saved Codex reset within this many hours of expiry when either chat window has meaningful usage. 0 disables early salvage; credits expiring within 5 minutes are still attempted regardless of usage.",
-	},
-});
-
 export const cfgCodexResetsExpirySalvage = register({
 	id: "codexResets.expirySalvage",
 	type: "boolean",
@@ -1648,9 +1649,9 @@ export const cfgCodexResetsExpirySalvage = register({
 	ui: {
 		tab: "providers",
 		group: "Services",
-		label: "Codex Reset Expiry Salvage",
+		label: "Codex Expiry Redemption",
 		description:
-			"Spend saved Codex resets that are about to expire, even when no chat window is exhausted (a full reset forfeits any remaining weekly headroom and restarts the window). Off: auto-redeem only restores an exhausted, blocked account, and expiring credits are left to lapse, including the 5-minute last chance.",
+			"Silently redeem the account's soonest available saved Codex reset in its final 30 minutes, even with zero or unknown usage. This never redeems early or asks for confirmation; a window set to No still disables it. Off leaves expiring resets untouched.",
 	},
 });
 
@@ -1660,7 +1661,6 @@ export const cfgCodexResets = combine({
 	autoRedeemWeekly: cfgCodexResetsAutoRedeemWeekly,
 	minBlockedMinutes: cfgCodexResetsMinBlockedMinutes,
 	keepCredits: cfgCodexResetsKeepCredits,
-	salvageHorizonHours: cfgCodexResetsSalvageHorizonHours,
 	expirySalvage: cfgCodexResetsExpirySalvage,
 });
 

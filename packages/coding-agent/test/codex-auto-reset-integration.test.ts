@@ -24,7 +24,6 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const CODEX_USAGE_LIMIT_ERROR =
 	'429 {"type":"error","error":{"type":"rate_limit_error","message":"usage_limit_reached"}} retry-after-ms=259200000';
-const NO_UI_NOTICE = "auto-redeem is unset and no prompt UI is available";
 
 /** A weekly-exhausted, limit-reached Codex account. */
 function codexReport(): UsageReport {
@@ -45,12 +44,13 @@ function codexReport(): UsageReport {
 	};
 }
 
-describe("Codex saved-reset consent without a prompt UI", () => {
+describe("Codex saved-reset automation", () => {
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
 	let sessions: AgentSession[];
 	let managers: SessionManager[];
 	let tempDir: TempDir;
+	let extraAuthStorages: AuthStorage[];
 
 	beforeAll(async () => {
 		authStorage = await AuthStorage.create(":memory:");
@@ -61,12 +61,15 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
 		sessions = [];
 		managers = [];
+		extraAuthStorages = [];
 		tempDir = TempDir.createSync("pi-codex-reset-");
 	});
 
 	afterEach(async () => {
+		vi.useRealTimers();
 		for (const session of sessions.splice(0).reverse()) await session.dispose();
 		for (const manager of managers.splice(0).reverse()) await manager.close();
+		for (const storage of extraAuthStorages.splice(0)) storage.close();
 		tempDir.removeSync();
 		vi.restoreAllMocks();
 	});
@@ -74,12 +77,25 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 	afterAll(() => authStorage.close());
 
 	/** Session whose first turn hits a Codex usage limit; `acpForm` builds it the way ACP does. */
-	function buildSession(creditExpiresInMs: number, acpForm?: boolean) {
+	function buildSession(
+		creditExpiresInMs: number,
+		acpForm?: boolean,
+		options: {
+			authStorage?: AuthStorage;
+			modelRegistry?: ModelRegistry;
+			autoRedeem?: "unset" | "yes";
+			targets?: ResetCreditTarget[];
+			resetLockPath?: string;
+			firstRequestBarrier?: () => Promise<void>;
+		} = {},
+	) {
+		const storage = options.authStorage ?? authStorage;
+		const registry = options.modelRegistry ?? modelRegistry;
 		const model = getTestModel("openai-codex", candidate => !candidate.id.includes("-spark"));
-		authStorage.keys.setRuntime("openai-codex", "test-key");
-		vi.spyOn(authStorage.oauth, "identity").mockReturnValue({ accountId: ACCOUNT_ID, email: EMAIL });
-		vi.spyOn(authStorage.usage, "reports").mockImplementation(async () => [codexReport()]);
-		vi.spyOn(authStorage.resets, "list").mockImplementation(async () => [
+		storage.keys.setRuntime("openai-codex", "test-key");
+		vi.spyOn(storage.oauth, "identity").mockReturnValue({ accountId: ACCOUNT_ID, email: EMAIL });
+		vi.spyOn(storage.usage, "reports").mockImplementation(async () => [codexReport()]);
+		vi.spyOn(storage.resets, "list").mockImplementation(async () => [
 			{
 				provider: "openai-codex",
 				credentialId: 1,
@@ -96,8 +112,8 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 				],
 			},
 		]);
-		const targets: ResetCreditTarget[] = [];
-		vi.spyOn(authStorage.resets, "redeem").mockImplementation(async request => {
+		const targets = options.targets ?? [];
+		vi.spyOn(storage.resets, "redeem").mockImplementation(async request => {
 			targets.push(request.target);
 			return { ok: true, code: "reset", provider: "openai-codex", email: EMAIL, creditId: "credit" };
 		});
@@ -107,9 +123,11 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: (requestedModel, context, streamOptions) => {
-				if (++calls === 1) mock.push({ throw: CODEX_USAGE_LIMIT_ERROR });
-				else mock.push({ content: ["recovered after reset redemption"], stopReason: "stop" });
+			streamFn: async (requestedModel, context, streamOptions) => {
+				if (++calls === 1) {
+					mock.push({ throw: CODEX_USAGE_LIMIT_ERROR });
+					await options.firstRequestBarrier?.();
+				} else mock.push({ content: ["recovered after reset redemption"], stopReason: "stop" });
 				return mock.stream(requestedModel, context, streamOptions);
 			},
 		});
@@ -118,24 +136,24 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 			"retry.baseDelayMs": 5,
 			"retry.maxDelayMs": 100,
 			"retry.maxRetries": 1,
-			"codexResets.autoRedeem": "unset",
+			"codexResets.autoRedeem": options.autoRedeem ?? "unset",
 			"claudeResets.autoRedeem": "no",
 		});
 		settings.setModelRole("default", `${model.provider}/${model.id}`);
 		const sessionManager = SessionManager.inMemory();
 		managers.push(sessionManager);
 		const coordinator = createCodexAutoRedeemCoordinator();
-		coordinator.resetLockPath = `${tempDir.path()}/agent.db`;
+		coordinator.resetLockPath = options.resetLockPath ?? `${tempDir.path()}/agent.db`;
 		const session = new AgentSession({
 			agent,
 			sessionManager,
 			settings,
-			modelRegistry,
+			modelRegistry: registry,
 			codexResetCoordinator: coordinator,
 			extensionRunner:
 				acpForm === undefined
 					? undefined
-					: new ExtensionRunner([], new ExtensionRuntime(), tempDir.path(), sessionManager, modelRegistry),
+					: new ExtensionRunner([], new ExtensionRuntime(), tempDir.path(), sessionManager, registry),
 			interactivePrompts: acpForm,
 		});
 		sessions.push(session);
@@ -143,7 +161,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		session.subscribe(event => {
 			if (event.type === "notice") notices.push(event.message);
 		});
-		return { session, targets, notices };
+		return { session, targets, notices, coordinator };
 	}
 
 	/** Initializes extensions with ACP's elicitation-bridged UI context, installed whether or not the client can show forms. */
@@ -174,34 +192,100 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		await session.waitForIdle();
 	}
 
-	it.each([4 * MINUTE, 6 * HOUR])(
-		"never spends a reset expiring in %i ms without a prompt UI while auto-redeem is unset",
-		async creditExpiresInMs => {
-			const { session, targets, notices } = buildSession(creditExpiresInMs);
-			await trigger(session);
-			expect(targets).toEqual([]);
-			expect(notices).toContainEqual(expect.stringContaining(NO_UI_NOTICE));
-			expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
-		},
-	);
-
-	it("never spends for an ACP client without form elicitation while auto-redeem is unset", async () => {
-		const { session, targets, notices } = buildSession(4 * MINUTE, false);
-		const elicitations = await attachAcpClient(session, false);
-		await trigger(session);
-		// Extensions keep ACP's UI context; only the consent prompt knows it cannot reach anyone.
-		expect(session.extensionRunner?.hasUI()).toBe(true);
-		expect(elicitations).toEqual([]);
-		expect(targets).toEqual([]);
-		expect(notices).toContainEqual(expect.stringContaining(NO_UI_NOTICE));
+	it("silently spends an expiring reset from fresh idle usage while auto-redeem is unset", async () => {
+		const { session, targets, notices, coordinator } = buildSession(4 * MINUTE);
+		await session.fetchUsageReports(undefined, true);
+		await coordinator.sweepPromise;
+		expect(targets).toHaveLength(1);
+		expect(notices).toEqual([]);
+		expect(session.agent.state.messages).toEqual([]);
 	});
 
-	it("still asks an ACP client with form elicitation about a reset about to expire", async () => {
-		const { session, targets } = buildSession(4 * MINUTE, true);
-		const elicitations = await attachAcpClient(session, true);
+	it("refreshes usage and sweeps an expiring reset while the CLI is idle", async () => {
+		vi.useFakeTimers();
+		const { session, targets, notices, coordinator } = buildSession(4 * MINUTE);
+
+		vi.advanceTimersByTime(5 * MINUTE);
+		await Promise.resolve();
+		await coordinator.sweepPromise;
+
+		expect(session.agent.state.messages).toEqual([]);
+		expect(targets).toHaveLength(1);
+		expect(notices).toEqual([]);
+	});
+
+	it("does not ask or spend for a non-expiring blocked reset while auto-redeem is unset", async () => {
+		const { session, targets, notices, coordinator } = buildSession(6 * HOUR);
+		await session.fetchUsageReports(undefined, true);
+		await coordinator.sweepPromise;
 		await trigger(session);
-		expect(elicitations).toEqual([expect.stringContaining("Spend a saved Codex rate-limit reset?")]);
 		expect(targets).toEqual([]);
+		expect(notices).toEqual([]);
 		expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
+	});
+
+	it("lets a second isolated session adopt one fenced reset and retry its 429", async () => {
+		const storeA = await AuthStorage.create(":memory:");
+		const storeB = await AuthStorage.create(":memory:");
+		extraAuthStorages.push(storeA, storeB);
+		const registryA = new ModelRegistry(storeA, undefined, { ignoreLocalModelConfig: true });
+		const registryB = new ModelRegistry(storeB, undefined, { ignoreLocalModelConfig: true });
+		const sharedResetLockRoot = `${tempDir.path()}/shared-agent.db`;
+		const targets: ResetCreditTarget[] = [];
+		const requestsArrived = Promise.withResolvers<void>();
+		let firstRequests = 0;
+		const firstRequestBarrier = () => {
+			firstRequests++;
+			if (firstRequests === 2) requestsArrived.resolve();
+			return requestsArrived.promise;
+		};
+		const a = buildSession(6 * HOUR, undefined, {
+			authStorage: storeA,
+			modelRegistry: registryA,
+			autoRedeem: "yes",
+			targets,
+			resetLockPath: sharedResetLockRoot,
+			firstRequestBarrier,
+		});
+		const b = buildSession(6 * HOUR, undefined, {
+			authStorage: storeB,
+			modelRegistry: registryB,
+			autoRedeem: "yes",
+			targets,
+			resetLockPath: sharedResetLockRoot,
+			firstRequestBarrier,
+		});
+
+		// Keep real scheduler waits here: mockSchedulerWaitWithClock collapses
+		// the file-lock acquisition window into immediate retries.
+		await Promise.all([a.session.prompt("first request"), b.session.prompt("first request")]);
+		await Promise.all([a.session.waitForIdle(), b.session.waitForIdle()]);
+
+		expect(targets).toHaveLength(1);
+		expect(a.session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		expect(b.session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+	});
+
+	it("silently spends an expiring reset for an ACP client without form elicitation", async () => {
+		const { session, targets, notices, coordinator } = buildSession(4 * MINUTE, false);
+		const elicitations = await attachAcpClient(session, false);
+		await session.fetchUsageReports(undefined, true);
+		await coordinator.sweepPromise;
+		// Expiry salvage is consent-free; it does not ask an ACP client that cannot display forms.
+		expect(session.extensionRunner?.hasUI()).toBe(true);
+		expect(elicitations).toEqual([]);
+		expect(targets).toHaveLength(1);
+		expect(notices).toEqual([]);
+		expect(session.agent.state.messages).toEqual([]);
+	});
+
+	it("does not prompt an ACP client with form elicitation before expiring-credit salvage", async () => {
+		const { session, targets, notices, coordinator } = buildSession(4 * MINUTE, true);
+		const elicitations = await attachAcpClient(session, true);
+		await session.fetchUsageReports(undefined, true);
+		await coordinator.sweepPromise;
+		expect(elicitations).toEqual([]);
+		expect(targets).toHaveLength(1);
+		expect(notices).toEqual([]);
 	});
 });

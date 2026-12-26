@@ -143,6 +143,18 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return this.#field("serviceTierByFamily");
 	}
 
+	isFastModeActive(): boolean {
+		return this.#field("fastModeActive");
+	}
+
+	isGlobalFastModeEnabled(): boolean {
+		return this.#field("globalFastModeEnabled");
+	}
+
+	getLocalFastModeOverride(): boolean | undefined {
+		return this.#field("localFastModeOverride") ?? undefined;
+	}
+
 	get thinkingLevel(): ThinkingLevel | undefined {
 		return this.#field("thinkingLevel");
 	}
@@ -232,8 +244,12 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return mainBridge().remote.call("applyAgentModelChange", this, change);
 	}
 
-	syncInheritedServiceTiers(tiers: ServiceTierByFamily): Promise<void> {
-		return mainBridge().remote.call("syncInheritedServiceTiers", this, tiers);
+	syncInheritedServiceTiers(tiers: ServiceTierByFamily, fastModeOverride?: boolean | null): Promise<void> {
+		return mainBridge().remote.call("syncInheritedServiceTiers", this, tiers, fastModeOverride);
+	}
+
+	setGlobalFastMode(enabled: boolean): Promise<boolean> {
+		return mainBridge().remote.call("setGlobalFastMode", this, enabled);
 	}
 
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void> {

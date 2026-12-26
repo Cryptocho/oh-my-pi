@@ -22,6 +22,8 @@ class SessionController extends ChangeNotifier {
   final RemoteInstance instance;
   String sessionId;
   RemoteSnapshot? snapshot;
+  final ValueNotifier<bool> fastModeActive = ValueNotifier(false);
+  bool globalFastModeEnabled = false;
   RemoteQueuedMessages queuedMessages = const RemoteQueuedMessages();
   String promptPreset = 'default';
   List<String> promptPresets = const ['default'];
@@ -156,6 +158,8 @@ class SessionController extends ChangeNotifier {
     unawaited(_cancelPendingTransfers());
     sessionId = nextSessionId;
     snapshot = null;
+    fastModeActive.value = false;
+    globalFastModeEnabled = false;
     rights = null;
     status = nextStatus;
     ask = null;
@@ -343,11 +347,25 @@ class SessionController extends ChangeNotifier {
       return;
     }
     final payload = asJsonMap(frame['payload']);
+    var notifyAfterFrame = true;
     switch (payload['type']) {
       case 'snapshot':
         _applySnapshot(RemoteSnapshot.fromJson(payload));
       case 'delta':
+        final fastOnly =
+            (payload.containsKey('fastModeActive') ||
+                payload.containsKey('globalFastModeEnabled')) &&
+            payload.keys.every(
+              (key) => const {
+                'type',
+                'sessionId',
+                'seq',
+                'fastModeActive',
+                'globalFastModeEnabled',
+              }.contains(key),
+            );
         _applyDelta(payload);
+        if (fastOnly) notifyAfterFrame = false;
       case 'subscribed':
         if (payload['sessionId'] == sessionId) {
           final isRecoveryResponse =
@@ -456,7 +474,7 @@ class SessionController extends ChangeNotifier {
       case 'attachment':
         break;
     }
-    notifyListeners();
+    if (notifyAfterFrame) notifyListeners();
   }
 
   void _markInstanceUnavailable() {
@@ -464,6 +482,8 @@ class SessionController extends ChangeNotifier {
     instanceUnavailable = true;
     stale = true;
     snapshot = null;
+    fastModeActive.value = false;
+    globalFastModeEnabled = false;
     rights = null;
     status = null;
     ask = null;
@@ -591,6 +611,8 @@ class SessionController extends ChangeNotifier {
     seq = next.seq;
     branchRevision = next.branchRevision;
     status = next.status;
+    fastModeActive.value = next.fastModeActive;
+    globalFastModeEnabled = next.globalFastModeEnabled;
     rights = next.rights;
     controlOpen = next.controlOpen;
     controlOpenKnown = true;
@@ -655,6 +677,12 @@ class SessionController extends ChangeNotifier {
       return;
     }
     seq = nextSeq;
+    if (payload['fastModeActive'] is bool) {
+      fastModeActive.value = payload['fastModeActive']! as bool;
+    }
+    if (payload['globalFastModeEnabled'] is bool) {
+      globalFastModeEnabled = payload['globalFastModeEnabled']! as bool;
+    }
     final remove = payload['remove'];
     if (remove is List) {
       final removed = remove.whereType<String>().toSet();
@@ -1258,6 +1286,28 @@ class SessionController extends ChangeNotifier {
     return id;
   }
 
+  Future<void> setGlobalFastMode(bool enabled) async {
+    if (!isOwner) {
+      throw StateError('只有电脑所有者可以更改 Global Fast。');
+    }
+    await sendAction(
+      {'kind': 'global_fast', 'enabled': enabled},
+      awaitAck: true,
+      acknowledgementLabel: 'Global Fast',
+    );
+  }
+
+  Future<void> toggleGlobalFastMode() async {
+    if (!isOwner) {
+      throw StateError('只有电脑所有者可以更改 Global Fast。');
+    }
+    await sendAction(
+      {'kind': 'global_fast'},
+      awaitAck: true,
+      acknowledgementLabel: 'Global Fast',
+    );
+  }
+
   void _scheduleTransientExpiry() {
     _transientExpiryTimer?.cancel();
     _transientExpiryTimer = null;
@@ -1706,6 +1756,7 @@ class SessionController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    fastModeActive.dispose();
     _failActionAcks('会话页面已关闭；操作结果未知。');
     _transientExpiryTimer?.cancel();
     _actionTransfers.clear();

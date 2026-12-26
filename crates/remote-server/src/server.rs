@@ -1501,6 +1501,17 @@ impl Relay {
 		if !instance.online {
 			return Err("instance_offline");
 		}
+		if payload_type == "action"
+			&& payload
+				.get("action")
+				.and_then(Value::as_object)
+				.and_then(|action| action.get("kind"))
+				.and_then(Value::as_str)
+				== Some("global_fast")
+			&& client.device.identity_id != instance.owner_id
+		{
+			return Err("owner_required");
+		}
 		let report = if payload_type == "report" {
 			let computer_id = payload
 				.get("computerId")
@@ -1736,6 +1747,15 @@ impl Relay {
 			return Err("target_not_subscribed");
 		}
 		if payload_type == "block_text"
+			&& recipient
+				.subscription
+				.as_ref()
+				.map(|subscription| subscription.session_id.as_str())
+				!= payload.get("sessionId").and_then(Value::as_str)
+		{
+			return Err("stale_session");
+		}
+		if payload_type == "delta"
 			&& recipient
 				.subscription
 				.as_ref()
@@ -3532,6 +3552,11 @@ fn validate_action_payload(payload: &Value) -> bool {
 			.get("effort")
 			.and_then(Value::as_str)
 			.is_some_and(|effort| effort.len() <= 128),
+		Some("global_fast") => action.get("enabled").is_none_or(Value::is_boolean),
+		Some("prompt_preset") => action
+			.get("preset")
+			.and_then(Value::as_str)
+			.is_some_and(|preset| !preset.is_empty() && preset.len() <= 256),
 		_ => false,
 	}
 }
@@ -4343,7 +4368,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn block_text_routes_over_local_websocket_only_for_the_subscribed_session() {
+	async fn session_state_and_actions_route_over_local_websocket_with_owner_gating() {
 		let root = tempfile::tempdir().expect("temporary store");
 		let store = Arc::new(Store::open(&root.path().join("remote.sqlite3")).expect("open store"));
 		let (code, _) = store
@@ -4355,6 +4380,12 @@ mod tests {
 		let (phone_credential, phone) = store
 			.activate(&code, "Alice", DeviceKind::Phone, "Phone")
 			.expect("activate phone");
+		let (collaborator_code, _) = store
+			.issue_activation_code(2, 60_000)
+			.expect("issue collaborator identity code");
+		let (collaborator_credential, collaborator) = store
+			.activate(&collaborator_code, "Bob", DeviceKind::Phone, "Collaborator phone")
+			.expect("activate collaborator phone");
 		let (pairing_code, ..) = store
 			.begin_pairing(&desktop, "Computer")
 			.expect("begin pairing");
@@ -4382,6 +4413,7 @@ mod tests {
 		let url = format!("ws://{address}/v1");
 		let mut desktop_socket = test_connect(&url, &desktop_credential).await;
 		let mut phone_socket = test_connect(&url, &phone_credential).await;
+		let mut collaborator_socket = test_connect(&url, &collaborator_credential).await;
 		test_register_instance(&mut desktop_socket, "instance", "session").await;
 
 		let subscribe_id = Uuid::new_v4().to_string();
@@ -4425,6 +4457,15 @@ mod tests {
 						"agents":[],
 						"todos":[],
 						"rights":{"mode":"owner"},
+						"queuedMessages":{
+							"steering":["steer me"],
+							"followUp":["follow me"],
+							"liveSteered":1
+						},
+						"promptPreset":"default",
+						"promptPresets":["default","work"],
+						"fastModeActive":true,
+						"globalFastModeEnabled":false,
 						"status":{
 							"sessionId":"session",
 							"project":"/project",
@@ -4440,6 +4481,19 @@ mod tests {
 			.expect("deliver snapshot");
 		let snapshot = test_receive_json(&mut phone_socket).await;
 		assert_eq!(snapshot["payload"]["type"], "snapshot");
+		assert_eq!(
+			snapshot["payload"]["queuedMessages"],
+			json!({
+				"steering":["steer me"],
+				"followUp":["follow me"],
+				"liveSteered":1
+			})
+		);
+		assert_eq!(snapshot["payload"]["promptPreset"], "default");
+		assert_eq!(snapshot["payload"]["promptPresets"], json!(["default", "work"]));
+		assert_eq!(snapshot["payload"]["fastModeActive"], true);
+		assert_eq!(snapshot["payload"]["globalFastModeEnabled"], false);
+		assert_eq!(snapshot["payload"]["status"]["state"], "idle");
 		assert_eq!(test_receive_json(&mut desktop_socket).await["type"], "ok");
 
 		desktop_socket
@@ -4464,6 +4518,292 @@ mod tests {
 			.expect("deliver subscribe completion");
 		assert_eq!(test_receive_json(&mut phone_socket).await["payload"]["type"], "subscribed");
 		assert_eq!(test_receive_json(&mut desktop_socket).await["type"], "ok");
+
+		desktop_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"deliver",
+					"id":"stale-delta",
+					"to":phone_connection_id,
+					"payload":{
+						"type":"delta",
+						"sessionId":"other-session",
+						"seq":1,
+						"globalFastModeEnabled":true
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("attempt to deliver a stale session delta");
+		assert_eq!(test_receive_json(&mut desktop_socket).await["code"], "stale_session");
+
+		test_host_deliver(
+			&mut desktop_socket,
+			phone_connection_id,
+			"state-delta",
+			json!({
+				"type":"delta",
+				"sessionId":"session",
+				"seq":1,
+				"queuedMessages":{
+					"steering":["new steer"],
+					"followUp":[],
+					"liveSteered":0
+				},
+				"promptPreset":"work",
+				"promptPresets":["default","work"],
+				"fastModeActive":false,
+				"globalFastModeEnabled":true,
+				"status":{
+					"sessionId":"session",
+					"project":"/project",
+					"title":"Live session",
+					"state":"working"
+				}
+			}),
+		)
+		.await;
+		let delta = test_receive_json(&mut phone_socket).await;
+		assert_eq!(delta["type"], "delivery");
+		assert_eq!(delta["payload"]["type"], "delta");
+		assert_eq!(delta["payload"]["queuedMessages"]["steering"], json!(["new steer"]));
+		assert_eq!(delta["payload"]["promptPreset"], "work");
+		assert_eq!(delta["payload"]["fastModeActive"], false);
+		assert_eq!(delta["payload"]["globalFastModeEnabled"], true);
+		assert_eq!(delta["payload"]["status"]["state"], "working");
+
+		let collaborator_subscribe_id = Uuid::new_v4().to_string();
+		collaborator_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"subscribe",
+						"id":collaborator_subscribe_id,
+						"sessionId":"session"
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send collaborator subscribe");
+		let collaborator_subscribe = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(collaborator_subscribe["type"], "request");
+		assert_eq!(collaborator_subscribe["payload"]["type"], "subscribe");
+		assert_eq!(collaborator_subscribe["from"]["identityId"], collaborator.identity_id);
+		let collaborator_connection_id = collaborator_subscribe["from"]["connectionId"]
+			.as_str()
+			.expect("collaborator connection ID");
+		test_host_deliver(
+			&mut desktop_socket,
+			collaborator_connection_id,
+			"collaborator-snapshot",
+			json!({
+				"type":"snapshot",
+				"sessionId":"session",
+				"seq":0,
+				"blocks":[],
+				"agents":[],
+				"todos":[],
+				"rights":{"mode":"controller"},
+				"status":{
+					"sessionId":"session",
+					"project":"/project",
+					"title":"Live session",
+					"state":"idle"
+				}
+			}),
+		)
+		.await;
+		assert_eq!(test_receive_json(&mut collaborator_socket).await["payload"]["type"], "snapshot");
+		test_host_deliver(
+			&mut desktop_socket,
+			collaborator_connection_id,
+			"collaborator-subscribed",
+			json!({
+				"type":"subscribed",
+				"id":collaborator_subscribe_id,
+				"sessionId":"session",
+				"seq":0,
+				"rights":{"mode":"controller"}
+			}),
+		)
+		.await;
+		assert_eq!(
+			test_receive_json(&mut collaborator_socket).await["payload"]["type"],
+			"subscribed"
+		);
+
+		collaborator_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"action",
+						"id":"collaborator-fast",
+						"sessionId":"session",
+						"action":{"kind":"global_fast","enabled":true}
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send collaborator Global Fast");
+		let owner_required = test_receive_json(&mut collaborator_socket).await;
+		assert_eq!(owner_required["type"], "error");
+		assert_eq!(owner_required["id"], "collaborator-fast");
+		assert_eq!(owner_required["code"], "owner_required");
+
+		collaborator_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"action",
+						"id":"collaborator-preset-null",
+						"sessionId":"session",
+						"action":{"kind":"prompt_preset","preset":null}
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send malformed prompt preset");
+		let malformed_preset = test_receive_json(&mut collaborator_socket).await;
+		assert_eq!(malformed_preset["type"], "error");
+		assert_eq!(malformed_preset["id"], "collaborator-preset-null");
+		assert_eq!(malformed_preset["code"], "invalid_payload");
+
+		collaborator_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"action",
+						"id":"collaborator-preset",
+						"sessionId":"session",
+						"action":{"kind":"prompt_preset","preset":"work"}
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send collaborator prompt preset");
+		let preset_request = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(preset_request["type"], "request");
+		assert_eq!(preset_request["payload"]["action"]["kind"], "prompt_preset");
+		assert_eq!(preset_request["payload"]["action"]["preset"], "work");
+		assert_eq!(preset_request["from"]["identityId"], collaborator.identity_id);
+		test_host_deliver(
+			&mut desktop_socket,
+			collaborator_connection_id,
+			"preset-ack",
+			json!({"type":"ack","id":"collaborator-preset","accepted":true}),
+		)
+		.await;
+		assert_eq!(test_receive_json(&mut collaborator_socket).await["payload"]["accepted"], true);
+
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"action",
+						"id":"owner-fast-null",
+						"sessionId":"session",
+						"action":{"kind":"global_fast","enabled":null}
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send malformed Global Fast");
+		let malformed_fast = test_receive_json(&mut phone_socket).await;
+		assert_eq!(malformed_fast["type"], "error");
+		assert_eq!(malformed_fast["id"], "owner-fast-null");
+		assert_eq!(malformed_fast["code"], "invalid_payload");
+
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"action",
+						"id":"owner-fast-toggle",
+						"sessionId":"session",
+						"action":{"kind":"global_fast"}
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send owner Global Fast toggle");
+		let fast_request = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(fast_request["type"], "request");
+		assert_eq!(fast_request["payload"]["action"], json!({"kind":"global_fast"}));
+		assert_eq!(fast_request["from"]["identityId"], phone.identity_id);
+		test_host_deliver(
+			&mut desktop_socket,
+			phone_connection_id,
+			"fast-ack",
+			json!({"type":"ack","id":"owner-fast-toggle","accepted":true}),
+		)
+		.await;
+		assert_eq!(test_receive_json(&mut phone_socket).await["payload"]["accepted"], true);
+
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"action",
+						"id":"owner-fast-explicit",
+						"sessionId":"session",
+						"action":{"kind":"global_fast","enabled":true}
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send explicit owner Global Fast setting");
+		let explicit_fast_request = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(explicit_fast_request["type"], "request");
+		assert_eq!(
+			explicit_fast_request["payload"]["action"],
+			json!({"kind":"global_fast","enabled":true})
+		);
+		test_host_deliver(
+			&mut desktop_socket,
+			phone_connection_id,
+			"explicit-fast-ack",
+			json!({"type":"ack","id":"owner-fast-explicit","accepted":true}),
+		)
+		.await;
+		assert_eq!(test_receive_json(&mut phone_socket).await["payload"]["accepted"], true);
 
 		let request_id = Uuid::new_v4().to_string();
 		phone_socket
@@ -5888,6 +6228,11 @@ setTimeout(() => fail(6), 5000);
 			json!({"kind":"rewind","operation":"select","operationId":"op-8","blockId":"block-1","pointId":"point-2","confirmed":true,"summarize":false}),
 			json!({"kind":"rewind","operation":"select","operationId":"op-9","pointId":"point-3","confirmed":true,"summarize":true}),
 			json!({"kind":"model","model":"provider/model"}),
+			json!({"kind":"global_fast"}),
+			json!({"kind":"global_fast","enabled":true}),
+			json!({"kind":"global_fast","enabled":false}),
+			json!({"kind":"prompt_preset","preset":"default"}),
+			json!({"kind":"prompt_preset","preset":format!("p{}", "x".repeat(255))}),
 		] {
 			let payload = json!({
 				"type":"action",
@@ -5918,6 +6263,14 @@ setTimeout(() => fail(6), 5000);
 			json!({"kind":"rewind","operation":"select","operationId":"op-4","pointId":"point-1","confirmed":true,"blockId":false}),
 			json!({"kind":"rewind","operation":"select","operationId":"op-4","pointId":"point-1","confirmed":true,"summarize":"yes"}),
 			json!({"kind":"switch","model":"provider/model"}),
+			json!({"kind":"global_fast","enabled":null}),
+			json!({"kind":"global_fast","enabled":"true"}),
+			json!({"kind":"global_fast","enabled":1}),
+			json!({"kind":"prompt_preset"}),
+			json!({"kind":"prompt_preset","preset":null}),
+			json!({"kind":"prompt_preset","preset":1}),
+			json!({"kind":"prompt_preset","preset":""}),
+			json!({"kind":"prompt_preset","preset":"x".repeat(257)}),
 		] {
 			let payload = json!({
 				"type":"action",

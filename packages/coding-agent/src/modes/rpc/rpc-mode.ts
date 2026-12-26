@@ -160,6 +160,7 @@ import type {
 	RpcHostUriRequest,
 	RpcHostUriResult,
 	RpcControlOpenStateFrame,
+	RpcGlobalFastModeState,
 	RpcRemoteAskBridge,
 	RpcOpenSessionResult,
 	RpcRemoveQueuedMessageResult,
@@ -2942,6 +2943,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "get_state": {
 				// A goal exit triggered by the last turn restores tools asynchronously; report after it.
 				await goalController.settled();
+				await session.refreshGlobalFastModeState();
 				const queuedMessages = session.getQueuedMessages();
 				const advisorOverview = session.getAdvisorStatusOverview();
 				const state: RpcSessionState = {
@@ -2972,6 +2974,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					todoPhases: session.getTodoPhases(),
 					fastModeEnabled: session.isFastModeEnabled(),
 					planModeEnabled: session.getPlanModeState()?.enabled === true,
+					globalFastModeEnabled: session.isGlobalFastModeEnabled(),
 					tokensPerSecond: calculateTokensPerSecond(session.messages, session.isStreaming),
 					fastModeActive: session.isFastModeActive(),
 					fastModeSupported: session.isFastModeSupported(),
@@ -3003,6 +3006,23 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					goal: session.getGoalModeState() ?? null,
 				};
 				return success(id, "get_state", state);
+			}
+
+			case "get_global_fast_mode": {
+				const { enabled, revision } = await session.refreshGlobalFastModeState();
+				return success(id, "get_global_fast_mode", { enabled, revision });
+			}
+
+			case "set_global_fast_mode": {
+				if (command.enabled !== undefined && typeof command.enabled !== "boolean") {
+					return error(id, "set_global_fast_mode", "set_global_fast_mode enabled must be boolean when supplied");
+				}
+				if (command.enabled === undefined) await session.toggleGlobalFastMode();
+				else await session.setGlobalFastMode(command.enabled);
+				await session.waitForServiceTierSync();
+				const { enabled, revision } = await session.refreshGlobalFastModeState();
+				const state: RpcGlobalFastModeState = { enabled, revision };
+				return success(id, "set_global_fast_mode", state);
 			}
 
 			case "get_desktop_status": {
@@ -3134,6 +3154,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "set_fast_mode": {
+				await session.refreshGlobalFastModeState();
 				const supported = session.setFastMode(command.enabled);
 				if (command.enabled && !supported) {
 					return error(id, "set_fast_mode", "Fast mode is unavailable for the current model.");

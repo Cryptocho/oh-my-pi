@@ -3,9 +3,9 @@
  * - `blocked-account` (trigger `blocked` only): eligibility from the exact exhausted 5h and/or weekly
  *   windows, whichever limit slot carries them; a banked reset also clears a 5h-only block
  *   (openai/codex#28525). The natural unblock is the LATEST exhausted-window reset. All accounts, active first.
- * - `expiring-credit` (any trigger): salvage of credits expiring inside the horizon, gated by meaningful
- *   usage, never by the reserve. Imminent expiry bypasses the horizon, usage gate, and non-terminal
- *   deferrals, but keeps consent, live credit eligibility, terminal dedupe, and account cooldown.
+ * - `expiring-credit` (any trigger): only the soonest available credit within its final 30 minutes,
+ *   regardless of usage. It bypasses reserve and non-terminal deferrals, but keeps live eligibility,
+ *   terminal dedupe, explicit `no`, and account cooldown.
  */
 import { describe, expect, it } from "bun:test";
 import type { ResetCreditAccountStatus, UsageReport } from "@oh-my-pi/pi-ai";
@@ -13,13 +13,12 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	ATTEMPT_COOLDOWN_MS,
 	blockedAttemptKey,
+	CODEX_EXPIRY_REDEEM_WINDOW_MS,
 	type CodexResetPlanInput,
-	IMMINENT_RESET_EXPIRY_MS,
 	isTerminalRedeemOutcome,
 	overlayLiveResetCredits,
 	planCodexResetRedemptions,
 	resetWindowMode,
-	SALVAGE_MIN_USED_FRACTION,
 	salvageAttemptKey,
 } from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
 import { resetWindowModes } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -58,8 +57,12 @@ interface AccountOpts {
 	primaryWindowId?: string;
 	primaryWindowDurationMs?: number;
 	credits?: number;
+	redeemableCount?: number;
+	eligible?: boolean;
 	creditExpiries?: (number | undefined)[];
 	creditStatuses?: string[];
+	creditUsable?: boolean[];
+	creditRemainingCount?: (number | undefined)[];
 	credentialId?: number;
 	limitReached?: boolean;
 	fetchedAgoMs?: number;
@@ -85,7 +88,10 @@ function report(opts: AccountOpts = {}): UsageReport {
 			label,
 			scope: { provider: "openai-codex", accountId: o.accountId, windowId },
 			window: { id: windowId, label, durationMs: o.primaryWindowDurationMs, ...resetsAt(o.primaryResetInMs) },
-			amount: { usedFraction: o.primaryUsed ?? 0.5, unit: "percent" },
+			amount: {
+				usedFraction: Object.hasOwn(opts, "primaryUsed") ? o.primaryUsed : 0.5,
+				unit: "percent",
+			},
 		},
 	];
 	if (o.weeklyUsed !== undefined) {
@@ -100,12 +106,22 @@ function report(opts: AccountOpts = {}): UsageReport {
 	const credits = o.creditExpiries?.map((offset, index) => ({
 		status: o.creditStatuses?.[index] ?? "available",
 		expiresAt: offset === undefined ? undefined : new Date(NOW + offset).toISOString(),
+		usable: o.creditUsable?.[index],
+		remainingCount: o.creditRemainingCount?.[index],
 	}));
 	return {
 		provider: "openai-codex",
 		fetchedAt: NOW - (o.fetchedAgoMs ?? 0),
 		limits,
-		resetCredits: o.credits === undefined ? undefined : { availableCount: o.credits, credits },
+		resetCredits:
+			o.credits === undefined
+				? undefined
+				: {
+						availableCount: o.credits,
+						...(o.redeemableCount === undefined ? {} : { redeemableCount: o.redeemableCount }),
+						...(o.eligible === undefined ? {} : { eligible: o.eligible }),
+						credits,
+					},
 		metadata: {
 			accountId: o.accountId,
 			email: o.email,
@@ -125,7 +141,6 @@ function cfg(overrides: Partial<CodexResetPlanInput["settings"]> = {}): CodexRes
 		modes: ALL,
 		minBlockedMinutes: 60,
 		keepCredits: 0,
-		salvageHorizonMs: 12 * HOUR,
 		expirySalvage: true,
 		...overrides,
 	};
@@ -163,16 +178,16 @@ const SIB = { accountId: "acct-sib", email: "sib@example.com" };
 const A = { accountId: "acct-a", email: "a@example.com" };
 const B = { accountId: "acct-b", email: "b@example.com" };
 const BLOCKED_KEY = blockedAttemptKey(ACCOUNT_KEY, NOW + 3 * DAY);
-const SALVAGE_KEY = salvageAttemptKey(ACCOUNT_KEY, NOW + 2 * HOUR);
-const IMMINENT_KEY = salvageAttemptKey(ACCOUNT_KEY, NOW + IMMINENT_RESET_EXPIRY_MS);
+const SALVAGE_KEY = salvageAttemptKey(ACCOUNT_KEY, NOW + 20 * 60_000);
+const IMMINENT_KEY = salvageAttemptKey(ACCOUNT_KEY, NOW + CODEX_EXPIRY_REDEEM_WINDOW_MS);
 const TARGET = { provider: "openai-codex", credentialId: CREDENTIAL_ID, accountId: ACCOUNT_ID, email: EMAIL };
 const SIB_KEY = "openai-codex|-|2";
 const KEY_A = "openai-codex|-|3";
 const KEY_B = "openai-codex|-|4";
 const fiveHour = (opts: AccountOpts = {}) => report({ primaryUsed: 1, weeklyUsed: 0.8, ...opts });
 const healthy = (opts: AccountOpts = {}) => report({ weeklyUsed: 0.5, primaryUsed: 0.6, limitReached: false, ...opts });
-const salvageable = (opts: AccountOpts = {}) => report({ weeklyUsed: 0.8, creditExpiries: [2 * HOUR], ...opts });
-const imminent = (opts: AccountOpts = {}) => report({ creditExpiries: [IMMINENT_RESET_EXPIRY_MS], ...opts });
+const salvageable = (opts: AccountOpts = {}) => report({ weeklyUsed: 0.8, creditExpiries: [20 * 60_000], ...opts });
+const imminent = (opts: AccountOpts = {}) => report({ creditExpiries: [CODEX_EXPIRY_REDEEM_WINDOW_MS], ...opts });
 const live = (ms: number, overrides: Partial<CodexResetPlanInput> = {}) => ({
 	activeBlockUnblockAtMs: NOW + ms,
 	...overrides,
@@ -180,7 +195,7 @@ const live = (ms: number, overrides: Partial<CodexResetPlanInput> = {}) => ({
 const deferred = (key: string, untilMs: number) => ({ deferredUntilByKey: new Map([[key, NOW + untilMs]]) });
 
 describe("planCodexResetRedemptions", () => {
-	it("emits the full action shape for a weekly block and an expiring-credit salvage", () => {
+	it("emits the full action shape for a weekly block and a due expiring credit", () => {
 		const common = {
 			window: "weekly" as const,
 			target: TARGET,
@@ -208,7 +223,7 @@ describe("planCodexResetRedemptions", () => {
 				weeklyUsedFraction: 0.8,
 				salvageWindow: "weekly",
 				salvageUsedFraction: 0.8,
-				expiresInMs: 2 * HOUR,
+				expiresInMs: 20 * 60_000,
 				active: true,
 			},
 		]);
@@ -216,7 +231,6 @@ describe("planCodexResetRedemptions", () => {
 
 	const BLOCKED = { reason: "blocked-account" };
 	const SALVAGE = { reason: "expiring-credit" };
-	const zeroHorizon = sweep({ settings: cfg({ keepCredits: 5, salvageHorizonMs: 0 }) });
 	const noSalvage = cfg({ expirySalvage: false });
 	const light = (ms: number) => report({ weeklyUsed: 0.1, primaryUsed: 0.1, creditExpiries: [ms] });
 	const weeklyInPrimarySlot = report({
@@ -306,54 +320,67 @@ describe("planCodexResetRedemptions", () => {
 		],
 		["block, expiry salvage off", [report({ creditExpiries: [2 * HOUR] })], { settings: noSalvage }, [BLOCKED]],
 		// expiring-credit
-		["salvage at exactly the horizon boundary", [salvageable({ creditExpiries: [12 * HOUR] })], sweep(), [SALVAGE]],
 		[
-			"5h-exhausted account with a light week (openai/codex#28525 shape)",
+			"redeems exactly 30 minutes before expiry, without regard to usage",
+			[light(CODEX_EXPIRY_REDEEM_WINDOW_MS)],
+			sweep(),
+			[{ ...SALVAGE, salvageWindow: "weekly", salvageUsedFraction: 0.1 }],
+		],
+		[
+			"uses the fuller known window for action details",
 			[salvageable({ weeklyUsed: 0.2, primaryUsed: 1 })],
 			sweep(),
 			[{ ...SALVAGE, salvageWindow: "5h", salvageUsedFraction: 1 }],
 		],
 		[
-			"salvage at exactly the minimum used fraction",
-			[salvageable({ weeklyUsed: SALVAGE_MIN_USED_FRACTION, primaryUsed: 0 })],
+			"redeems with zero usage",
+			[salvageable({ weeklyUsed: 0, primaryUsed: 0 })],
 			sweep(),
-			[{ salvageWindow: "weekly", salvageUsedFraction: SALVAGE_MIN_USED_FRACTION }],
+			[{ salvageWindow: "weekly", salvageUsedFraction: 0 }],
 		],
 		[
-			"5h value, no weekly",
-			[salvageable({ weeklyUsed: undefined, primaryUsed: 0.9 })],
+			"redeems with unknown usage",
+			[report({ weeklyUsed: undefined, primaryUsed: undefined, creditExpiries: [20 * 60_000] })],
 			sweep(),
-			[{ salvageWindow: "5h" }],
+			[{ salvageWindow: undefined, salvageUsedFraction: undefined }],
 		],
 		["salvage bypasses the reserve", [salvageable()], sweep({ settings: cfg({ keepCredits: 5 }) }), [SALVAGE]],
-		["deferred salvage after its retry time", [salvageable()], sweep(deferred(SALVAGE_KEY, -1)), [SALVAGE]],
 		[
-			"expired, exactly-expiring, and non-available imminent credits",
+			"due expiry bypasses a non-terminal retry deferral",
+			[salvageable()],
+			sweep(deferred(SALVAGE_KEY, 60_000)),
+			[SALVAGE],
+		],
+		[
+			"expired, exactly-expiring, and non-available credits",
 			[
 				salvageable({
-					creditExpiries: [-1, 0, IMMINENT_RESET_EXPIRY_MS],
+					creditExpiries: [-1, 0, CODEX_EXPIRY_REDEEM_WINDOW_MS],
 					creditStatuses: ["available", "available", "redeemed"],
 				}),
 			],
 			sweep(),
 			[],
 		],
-		["zero horizon disables broader salvage", [salvageable()], sweep({ settings: cfg({ salvageHorizonMs: 0 }) }), []],
-		["zero horizon still salvages 1 ms before expiry", [light(1)], zeroHorizon, [{ ...SALVAGE, expiresInMs: 1 }]],
 		[
-			"zero horizon at exactly five minutes",
-			[light(5 * 60_000)],
-			zeroHorizon,
-			[{ ...SALVAGE, expiresInMs: 5 * 60_000 }],
+			"does not redeem early, even inside the old horizon",
+			[salvageable({ creditExpiries: [2 * HOUR] })],
+			sweep(),
+			[],
 		],
-		["zero horizon skips just past five minutes", [light(5 * 60_000 + 1)], zeroHorizon, []],
 		[
-			"zero or unknown usage salvages every eligible account, soonest first",
+			"skips a credit one millisecond outside the 30-minute window",
+			[light(CODEX_EXPIRY_REDEEM_WINDOW_MS + 1)],
+			sweep(),
+			[],
+		],
+		[
+			"zero or unknown usage redeems the soonest available credit per account",
 			[
-				report({ accountId: "acct-a", primaryUsed: 0, weeklyUsed: 0, creditExpiries: [IMMINENT_RESET_EXPIRY_MS] }),
+				report({ accountId: "acct-a", primaryUsed: 0, weeklyUsed: 0, creditExpiries: [20 * 60_000] }),
 				{ ...report({ accountId: "acct-b", creditExpiries: [60_000] }), limits: [] },
 			],
-			zeroHorizon,
+			sweep(),
 			[
 				{ ...SALVAGE, accountKey: KEY_B, salvageWindow: undefined, salvageUsedFraction: undefined },
 				{ ...SALVAGE, accountKey: KEY_A, salvageWindow: "weekly", salvageUsedFraction: 0 },
@@ -362,8 +389,8 @@ describe("planCodexResetRedemptions", () => {
 		[
 			"several accounts per sweep, soonest expiry first",
 			[
-				report({ ...A, weeklyUsed: 0.9, creditExpiries: [5 * HOUR] }),
-				report({ ...B, weeklyUsed: 0.7, creditExpiries: [2 * HOUR] }),
+				report({ ...A, weeklyUsed: 0.9, creditExpiries: [20 * 60_000] }),
+				report({ ...B, weeklyUsed: 0.7, creditExpiries: [10 * 60_000] }),
 			],
 			sweep({ identity: undefined }),
 			[{ accountKey: KEY_B }, { accountKey: KEY_A }],
@@ -372,7 +399,7 @@ describe("planCodexResetRedemptions", () => {
 			"no double-spend on an account the blocked rule restores",
 			[
 				report({ creditExpiries: [2 * HOUR] }),
-				salvageable({ ...SIB, limitReached: false, creditExpiries: [3 * HOUR] }),
+				salvageable({ ...SIB, limitReached: false, creditExpiries: [20 * 60_000] }),
 			],
 			{},
 			[
@@ -431,42 +458,51 @@ describe("planCodexResetRedemptions", () => {
 		],
 		account: [
 			["zero credits", [report({ credits: 0 })], {}, "no-credits"],
+			["provider says no credit is redeemable", [report({ credits: 2, redeemableCount: 0 })], sweep(), "no-credits"],
+			[
+				"provider says the reset program is ineligible",
+				[report({ credits: 2, eligible: false })],
+				sweep(),
+				"no-credits",
+			],
 			["unknown credits", [report({ credits: undefined })], {}, "credits-unknown"],
 			["stale usage report", [stale], {}, "stale-report"],
 			["stale usage report despite live evidence", [stale], live(3 * DAY), "stale-report"],
+			[
+				"stale report never authorizes a due credit",
+				[imminent({ fetchedAgoMs: 11 * 60_000 })],
+				sweep(),
+				"stale-report",
+			],
 			["unknown credits at imminent expiry", [imminent({ credits: undefined })], sweep(), "credits-unknown"],
 			["zero credits at imminent expiry", [imminent({ credits: 0 })], sweep(), "no-credits"],
 		],
 		"expiring-credit": [
 			[
-				"weekly consent governs equally full windows",
+				"explicit weekly no disables a due expiry",
 				[salvageable({ primaryUsed: 1, weeklyUsed: 1, limitReached: false })],
 				sweep({ settings: cfg({ modes: { "5h": "yes", weekly: "no" } }) }),
 				"window-disabled",
 			],
-			["credit outside the horizon", [salvageable({ creditExpiries: [13 * HOUR] })], sweep(), "no-expiring-credit"],
-			["both windows mostly free", [light(2 * HOUR)], sweep(), "window-mostly-free"],
 			[
-				"no weekly limit, 5h free",
-				[salvageable({ weeklyUsed: undefined, primaryUsed: 0 })],
+				"credit outside the final 30 minutes",
+				[salvageable({ creditExpiries: [CODEX_EXPIRY_REDEEM_WINDOW_MS + 1] })],
 				sweep(),
-				"window-mostly-free",
+				"no-expiring-credit",
 			],
-			["usage gate just past five minutes", [light(IMMINENT_RESET_EXPIRY_MS + 1)], sweep(), "window-mostly-free"],
 			["terminal dedupe", [salvageable()], sweep({ attemptedKeys: new Set([SALVAGE_KEY]) }), "already-attempted"],
 			[
-				"terminal dedupe at imminent expiry",
-				[salvageable({ creditExpiries: [IMMINENT_RESET_EXPIRY_MS] })],
+				"terminal dedupe at due expiry",
+				[salvageable({ creditExpiries: [CODEX_EXPIRY_REDEEM_WINDOW_MS] })],
 				sweep({ attemptedKeys: new Set([IMMINENT_KEY]) }),
 				"already-attempted",
 			],
-			["deferred salvage before its retry time", [salvageable()], sweep(deferred(SALVAGE_KEY, 60_000)), "deferred"],
-			...[IMMINENT_RESET_EXPIRY_MS, 2 * HOUR].map((ms): [...Case, string, string] => [
-				`expiry salvage off, credit ${ms} ms from expiry`,
+			["expiry redemption is disabled", [salvageable()], sweep({ settings: noSalvage }), "disabled", "*"],
+			...[CODEX_EXPIRY_REDEEM_WINDOW_MS + 1, 2 * HOUR].map((ms): [...Case, string] => [
+				`credit ${ms} ms from expiry is outside the final 30 minutes`,
 				[report({ weeklyUsed: 0.7, creditExpiries: [ms] })],
-				sweep({ settings: noSalvage }),
-				"disabled",
-				"*",
+				sweep(),
+				"no-expiring-credit",
 			]),
 		],
 	};
@@ -479,7 +515,11 @@ describe("planCodexResetRedemptions", () => {
 
 	it.each<Case>([
 		["returns nothing when the policy is disabled", [report()], { settings: cfg({ modes: {} }) }],
-		["never salvages imminent credits without consent", [imminent()], sweep({ settings: cfg({ modes: {} }) })],
+		[
+			"does not plan when both window settings explicitly disable spending",
+			[imminent()],
+			sweep({ settings: cfg({ modes: {} }) }),
+		],
 	])("%s", (_name, reports, overrides) => {
 		expect(plan(reports, overrides)).toEqual({
 			actions: [],
@@ -487,8 +527,38 @@ describe("planCodexResetRedemptions", () => {
 		});
 	});
 
+	it("plans a due expiry under unset window settings without using the prompt consent state", () => {
+		const result = plan([imminent()], sweep({ settings: cfg({ modes: { "5h": "unset", weekly: "unset" } }) }));
+		expect(result.actions).toMatchObject([{ reason: "expiring-credit", expiresInMs: CODEX_EXPIRY_REDEEM_WINDOW_MS }]);
+	});
+
+	it("chooses the soonest credit that is actually usable, not an earlier ineligible credit", () => {
+		const candidate = report({
+			primaryUsed: undefined,
+			weeklyUsed: undefined,
+			credits: 3,
+			redeemableCount: 1,
+			creditExpiries: [10 * 60_000, 15 * 60_000, 20 * 60_000],
+			creditUsable: [false, true, true],
+			creditRemainingCount: [1, 0, 1],
+		});
+		const result = plan([candidate], sweep());
+		expect(result.actions).toMatchObject([{ reason: "expiring-credit", expiresInMs: 20 * 60_000 }]);
+	});
+
+	it("plans one redeem only for each account's soonest due credit", () => {
+		const candidate = report({
+			credits: 3,
+			creditExpiries: [10 * 60_000, 20 * 60_000, 25 * 60_000],
+			creditUsable: [true, true, true],
+		});
+		const result = plan([candidate], sweep());
+		expect(result.actions).toHaveLength(1);
+		expect(result.actions[0]).toMatchObject({ reason: "expiring-credit", expiresInMs: 10 * 60_000 });
+	});
+
 	it("governs a restore by its blocked window's consent", () => {
-		const settings = cfg({ modes: { "5h": "yes", weekly: "no" }, salvageHorizonMs: 0 });
+		const settings = cfg({ modes: { "5h": "yes", weekly: "no" } });
 		expectSkip(plan([report()], { settings }), "blocked-account", "window-disabled");
 		// A live wait running past every reported reset proves weekly, even when the
 		// pre-block report shows only 5h exhausted (its 5h window resets in 2h).
@@ -508,13 +578,13 @@ describe("planCodexResetRedemptions", () => {
 		expectSkip(plan([candidate], sweep()), "expiring-credit", "no-expiring-credit");
 	});
 
-	it("requires a live credential target even for imminent salvage", () => {
+	it("requires a live credential target even for due expiry", () => {
 		const candidate = imminent();
 		delete candidate.metadata!.resetCreditCredentialId;
 		expectSkip(plan([candidate], sweep()), "account", "credits-unknown", "*");
 	});
 
-	it("ignores long deferrals at imminent expiry but retains the full account cooldown", () => {
+	it("ignores non-terminal deferrals at due expiry but retains the full account cooldown", () => {
 		const reports = [imminent({ weeklyUsed: 0, primaryUsed: 0 })];
 		const at = (lastAttemptMs: number) =>
 			plan(reports, {
@@ -558,6 +628,38 @@ describe("overlayLiveResetCredits", () => {
 		expect(planned.actions).toMatchObject([
 			{ reason: "blocked-account", window: "weekly", target: { credentialId: 2 } },
 		]);
+	});
+
+	it("preserves the live eligibility gate and credit usability when overlaying a fresh listing", () => {
+		const usage = report({
+			accountId: TEAM,
+			email: "a@team.com",
+			weeklyUsed: undefined,
+			primaryUsed: undefined,
+		});
+		const liveStatus = {
+			...status(1, "a@team.com", true),
+			availableCount: 2,
+			redeemableCount: 1,
+			eligible: true,
+			credits: [
+				{
+					id: "not-usable",
+					status: "available",
+					usable: false,
+					expiresAt: new Date(NOW + 10 * 60_000).toISOString(),
+				},
+				{
+					id: "usable",
+					status: "available",
+					usable: true,
+					expiresAt: new Date(NOW + 20 * 60_000).toISOString(),
+				},
+			],
+		};
+		const merged = overlayLiveResetCredits([usage], [liveStatus], { nowMs: NOW })!;
+		const result = plan(merged, sweep());
+		expect(result.actions).toMatchObject([{ reason: "expiring-credit", expiresInMs: 20 * 60_000 }]);
 	});
 
 	it("keeps one login's workspaces apart when they share the email", () => {

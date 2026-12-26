@@ -570,6 +570,44 @@ describe("desktop Remote backend", () => {
 			},
 		});
 		await expect(
+			backend.handle("sendAction", {
+				...target,
+				action: { kind: "global_fast" },
+			}),
+		).resolves.toMatchObject({ accepted: true });
+		const routedGlobalToggle = relay.frames.findLast(
+			frame =>
+				frame.type === "send" &&
+				(frame.payload as Frame)?.type === "action" &&
+				((frame.payload as Frame)?.action as Frame)?.kind === "global_fast",
+		);
+		expect((routedGlobalToggle?.payload as Frame)?.action).toEqual({ kind: "global_fast" });
+		await expect(
+			backend.handle("sendAction", {
+				...target,
+				action: { kind: "global_fast", enabled: true },
+			}),
+		).resolves.toMatchObject({ accepted: true });
+		const routedGlobalFast = relay.frames.findLast(
+			frame =>
+				frame.type === "send" &&
+				(frame.payload as Frame)?.type === "action" &&
+				((frame.payload as Frame)?.action as Frame)?.kind === "global_fast",
+		);
+		expect(routedGlobalFast).toMatchObject({
+			instanceId: "instance-1",
+			payload: {
+				sessionId: "session-1",
+				action: { kind: "global_fast", enabled: true },
+			},
+		});
+		await expect(
+			backend.handle("sendAction", {
+				...target,
+				action: { kind: "global_fast", enabled: null },
+			}),
+		).rejects.toMatchObject({ code: "invalid_action" });
+		await expect(
 			backend.handle("sendAction", { ...target, action: { kind: "prompt_preset" } }),
 		).rejects.toMatchObject({ code: "invalid_action" });
 		backend.dispose();

@@ -191,8 +191,16 @@ export interface AgentSessionHandle {
 	}): Promise<void>;
 	/** Apply a validated agent URL change on the session's home thread. */
 	applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState>;
-	/** Apply a parent's service-tier snapshot only when this subagent still inherits it. */
-	syncInheritedServiceTiers(tiers: ServiceTierByFamily): Promise<void>;
+	/** Whether Fast is realized by the current model. */
+	isFastModeActive(): boolean;
+	/** Process-wide Fast value, shared by all sessions on the computer. */
+	isGlobalFastModeEnabled(): boolean;
+	/** Session-local `/fast` override propagated to inheriting subagents, or absent. */
+	getLocalFastModeOverride(): boolean | undefined;
+	/** Set the process-wide Fast value; unlike `/fast`, affects every session. */
+	setGlobalFastMode(enabled: boolean): Promise<boolean>;
+	/** Apply a parent's service-tier snapshot and optional local Fast override while this subagent still inherits them. */
+	syncInheritedServiceTiers(tiers: ServiceTierByFamily, fastModeOverride?: boolean | null): Promise<void>;
 	/** Replace the pooled-turn yield contract. */
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
 	/** `/reload` on this session: reload skills and commands, re-render and apply its head; true when it changed. */
@@ -395,8 +403,6 @@ export interface AgentViewSession extends AgentSessionHandle {
 	applyRoleModel(entry: ResolvedRoleModel): Promise<void>;
 	/** Service tier in effect for `model`. */
 	effectiveServiceTier(model: Model): ServiceTier | undefined;
-	/** Whether fast mode is active. */
-	isFastModeActive(): boolean;
 	/** Anthropic usage-limit label, when one applies. */
 	getAnthropicSlowModeLabel(): string | undefined;
 	/** Goal-mode state. */

@@ -173,11 +173,7 @@ export interface StatusLineHost<TSession extends StatusLineSession = StatusLineS
 	lookupPullRequest(cwd: string): Promise<{ stdout: string; exitCode: number }>;
 	limitMatchesActiveAccount(report: UsageReport, limit: UsageLimit, identity: StatusAccountIdentity): boolean;
 	classifyResetExpiry?(report: UsageReport, nowMs: number): StatusResetExpiry | undefined;
-	/**
-	 * One-line warning for saved resets anywhere in the pool that are about to expire.
-	 * The host owns deduplication: a returned warning counts as shown, so each saved
-	 * reset is warned about once, not once per refresh or conversation.
-	 */
+	/** One-line Claude expiry warning; Codex expiry is kept passive. */
 	resetExpiryNotice?(session: TSession, reports: readonly UsageReport[], nowMs: number): string | undefined;
 	computeCompactionBoundaries(session: TSession, contextWindow: number, model?: Model): CompactionBoundaries | null;
 }

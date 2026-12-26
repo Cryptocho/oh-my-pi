@@ -487,16 +487,9 @@ export class RemoteDataAdapter {
 			runCommand: async (name, args) => {
 				if (name.toLowerCase() === "globalfast") {
 					this.#assertCanControl(record, record.generation);
-					let enabled = parseGlobalFastArgument(args);
-					if (enabled === undefined) {
-						const current = record.snapshot?.globalFastModeEnabled;
-						if (typeof current !== "boolean") {
-							throw new RemoteAdapterError("远程主机尚不支持全局快速模式。", "unsupported_action");
-						}
-						enabled = !current;
-					}
-					await send({ kind: "global_fast", enabled });
-					return enabled ? "全局快速模式已启用。" : "全局快速模式已关闭。";
+					const enabled = parseGlobalFastArgument(args);
+					await send(enabled === undefined ? { kind: "global_fast" } : { kind: "global_fast", enabled });
+					return "全局快速模式变更请求已提交，状态将由远端更新。";
 				}
 				return send({ kind: "send", text: `/${name}${args?.trim() ? ` ${args.trim()}` : ""}` });
 			},

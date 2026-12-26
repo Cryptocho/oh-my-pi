@@ -80,6 +80,8 @@ export type RpcCommand =
 
 	// State
 	| { id?: string; type: "get_state" }
+	| { id?: string; type: "get_global_fast_mode" }
+	| { id?: string; type: "set_global_fast_mode"; enabled?: boolean }
 	| { id?: string; type: "get_desktop_status" }
 	| {
 			id?: string;
@@ -245,6 +247,7 @@ export interface RpcSessionState {
 	autoCompactionEnabled: boolean;
 	fastModeEnabled: boolean;
 	fastModeActive: boolean;
+	globalFastModeEnabled: boolean;
 	/** Plan mode is on; `/plan on` and `/plan off` switch it. */
 	planModeEnabled: boolean;
 	/** Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. */
@@ -293,6 +296,11 @@ export interface RpcSessionState {
 	contextUsage?: ContextUsage;
 	/** Current goal-mode state; `null` when the session has no goal. */
 	goal: GoalModeState | null;
+}
+
+export interface RpcGlobalFastModeState {
+	enabled: boolean;
+	revision: number;
 }
 
 /** Effective statusLine settings and live facts for native desktop presentation. */
@@ -581,6 +589,20 @@ export type RpcResponse =
 
 	// State
 	| { id?: string; type: "response"; command: "get_state"; success: true; data: RpcSessionState }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_global_fast_mode";
+			success: true;
+			data: RpcGlobalFastModeState;
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "set_global_fast_mode";
+			success: true;
+			data: RpcGlobalFastModeState;
+	  }
 	| { id?: string; type: "response"; command: "get_desktop_status"; success: true; data: RpcDesktopStatusSnapshot }
 	| {
 			id?: string;

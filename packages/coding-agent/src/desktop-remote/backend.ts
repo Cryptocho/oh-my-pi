@@ -1996,6 +1996,12 @@ function parseRemoteAction(value: unknown): RemoteAction {
 			throw new DesktopRemoteError("Prompt preset name is required.", "invalid_action");
 		return value as unknown as RemoteAction;
 	}
+	if (value.kind === "global_fast") {
+		if (!Object.hasOwn(value, "enabled")) return { kind: "global_fast" };
+		if (typeof value.enabled !== "boolean")
+			throw new DesktopRemoteError("Global Fast needs an on/off value.", "invalid_action");
+		return { kind: "global_fast", enabled: value.enabled };
+	}
 	if (["interrupt", "new_session", "ask", "model", "effort", "btw", "compact", "rewind"].includes(value.kind)) {
 		return value as unknown as RemoteAction;
 	}

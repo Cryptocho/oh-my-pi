@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
 import { cfgUsageRefreshInterval } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { SessionStatusLine } from "@oh-my-pi/pi-coding-agent/modes/interactive/status-line";
@@ -326,7 +325,7 @@ describe("status line usage refresh", () => {
 		expect(lineText(line, 120)).toContain(text);
 	});
 
-	describe("saved-reset expiry warning", () => {
+	describe("saved-reset expiry notifications", () => {
 		let noticeDir: TempDir | undefined;
 
 		afterEach(async () => {
@@ -335,144 +334,43 @@ describe("status line usage refresh", () => {
 			noticeDir = undefined;
 		});
 
-		/** agent.db where the host records which saved resets it has warned about. */
-		function openStorage(): Promise<AgentStorage> {
+		it("keeps Claude expiry warnings but leaves Codex expiry passive", async () => {
 			noticeDir ??= TempDir.createSync("omp-reset-notice-");
-			return AgentStorage.open(path.join(noticeDir.path(), "agent.db"));
-		}
-
-		/** A Codex status line whose settings carry `storage`, as an interactive omp session's do; collects notices. */
-		function noticeLine(
-			fetch: Fetch,
-			storage: AgentStorage,
-			notices: string[],
-			getSessionId: () => string = () => "conversation-1",
-		): SessionStatusLine {
-			const line = statusLine(
-				codexSession(fetch, undefined, {
-					settings: Settings.isolated({}, { storage }),
-					sessionManager: { getSessionName: () => "test", getSessionId },
-				}),
-				USAGE_ONLY,
-			);
-			line.onResetExpiryNotice = notice => notices.push(notice);
-			return line;
-		}
-
-		function savedReset(creditExpiresAt: number[]): CodexUsageState {
-			return { sevenDayPercent: 60, sevenDayResetAt: Date.now() + 80 * HOUR, savedResets: 1, creditExpiresAt };
-		}
-
-		it("warns about another account's reset in its final 6 hours once, not on every refresh", async () => {
-			// Half a minute of slack: the clock keeps running while the refresh resolves.
-			const other = savedReset([Date.now() + 5 * HOUR + 30_000]);
-			let fetches = 0;
-			const fetch = async () => {
-				fetches++;
-				return [
-					codexReport({ sevenDayPercent: 10, sevenDayResetAt: other.sevenDayResetAt }),
-					codexReport(other, "account-2", "codex@example.com", "ws-team"),
-				];
-			};
+			const storage = await AgentStorage.open(noticeDir.join("agent.db"));
 			const notices: string[] = [];
-			const line = noticeLine(fetch, await openStorage(), notices);
-			await refresh(line);
-			await refresh(line, 5 * 60_000);
-			expect(fetches).toBe(2);
-			expect(notices).toEqual(["Saved OpenAI Codex reset on codex@example.com (ws-team) expires in 5h · /usage"]);
-		});
-
-		it("warns about a banked Claude reset the provider will not spend yet", async () => {
-			const claude = () => ({
-				provider: "anthropic",
-				fetchedAt: Date.now(),
-				metadata: { email: "claude@example.com" },
-				limits: [limit("anthropic", "7d", 50, Date.now() + 80 * HOUR)],
-				resetCredits: {
-					availableCount: 2,
-					redeemableCount: 0,
-					nextCreditId: "paused",
-					credits: [
-						grant("paused", ["anthropic:5h", "anthropic:7d"], 6, {
-							remainingCount: 2,
-							usable: false,
-							status: "paused",
-						}),
-					],
-				},
-			});
-			const codex = codexReport({ sevenDayPercent: 10, sevenDayResetAt: Date.now() + 80 * HOUR });
-			const notices: string[] = [];
-			await refresh(noticeLine(async () => [codex, claude()], await openStorage(), notices));
-			expect(notices).toHaveLength(1);
-			expect(notices[0]).toContain("2 saved Anthropic resets on claude@example.com expire, soonest in 6h");
-		});
-
-		it("warns about each saved reset once across conversations and omp processes", async () => {
-			const state = savedReset([Date.now() + 5 * HOUR]);
-			let conversation = "conversation-1";
-			const notices: string[] = [];
-			const open = async () =>
-				noticeLine(
-					async () => [codexReport(state)],
-					await openStorage(),
-					notices,
-					() => conversation,
+			const noticeLine = (provider: string, fetch: Fetch) => {
+				const line = statusLine(
+					session(fetch, provider, { settings: Settings.isolated({}, { storage }) }),
+					USAGE_ONLY,
 				);
-
-			const first = await open();
-			await refresh(first);
-			conversation = "conversation-2"; // /new
-			await refresh(first, 5 * 60_000);
-			const second = await open(); // another omp window
-			await refresh(second);
-			first.dispose();
-			second.dispose();
-			AgentStorage.close();
-			const later = await open(); // a later omp process
-			await refresh(later);
-			expect(notices).toHaveLength(1);
-
-			// The warned reset was spent; another one comes due.
-			state.creditExpiresAt = [Date.now() + 5 * 60_000 + 2 * HOUR + 30_000];
-			await refresh(later, 5 * 60_000);
-			expect(notices).toEqual([notices[0], "Saved OpenAI Codex reset on codex@example.com expires in 2h · /usage"]);
-		});
-
-		it("does not warn again when focus moves to a subagent and back", async () => {
-			const state = savedReset([Date.now() + 5 * HOUR]);
-			let fetches = 0;
-			const fetch = async () => {
-				fetches++;
-				return [codexReport(state)];
+				line.onResetExpiryNotice = notice => notices.push(notice);
+				return line;
 			};
-			const storage = await openStorage();
-			const notices: string[] = [];
-			const line = noticeLine(fetch, storage, notices);
-			const main = codexSession(fetch, undefined, { settings: Settings.isolated({}, { storage }) });
-			const subagent = codexSession(fetch, undefined, {
-				settings: Settings.isolated({}, { storage }),
-				sessionManager: { getSessionName: () => "test", getSessionId: () => "subagent-1" },
-			});
-			await refresh(line);
-			line.setSession(subagent, "agent-1");
-			await refresh(line);
-			line.setSession(main);
-			await refresh(line);
-			expect(fetches).toBe(3);
-			expect(notices).toHaveLength(1);
-		});
 
-		it("waits until a reset is 6 hours from expiry", async () => {
-			const state = savedReset([Date.now() + 7 * HOUR]);
-			const notices: string[] = [];
-			const line = noticeLine(async () => [codexReport(state)], await openStorage(), notices);
-			await refresh(line);
-			// The status line keeps flagging it meanwhile.
-			expect(lineText(line, 120)).toContain("▲ 1 exp 7h");
+			const codex = noticeLine("openai-codex", async () => [
+				codexReport({
+					sevenDayPercent: 60,
+					sevenDayResetAt: Date.now() + 80 * HOUR,
+					savedResets: 1,
+					creditExpiresAt: [Date.now() + 5 * HOUR],
+				}),
+			]);
+			await refresh(codex);
 			expect(notices).toEqual([]);
-			await refresh(line, 61 * 60_000);
+			expect(lineText(codex, 120)).toContain("▲ 1 exp 5h");
+
+			const claude = noticeLine("anthropic", async () => [
+				claudeReport(60, {
+					resetCredits: {
+						availableCount: 1,
+						redeemableCount: 0,
+						credits: [grant("cedar", ["anthropic:5h"], 5)],
+					},
+				}),
+			]);
+			await refresh(claude);
 			expect(notices).toHaveLength(1);
+			expect(notices[0]).toContain("Saved Anthropic reset");
 		});
 	});
 

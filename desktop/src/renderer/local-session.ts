@@ -876,12 +876,12 @@ export class LocalRpcSession implements SessionConnection {
 	}
 
 	async #runGlobalFast(args?: string): Promise<string> {
-		let enabled = parseGlobalFastArgument(args);
-		if (enabled === undefined) {
-			const current = await this.#data<RpcGlobalFastModeState>({ type: "get_global_fast_mode" });
-			enabled = !current.enabled;
-		}
-		const result = await this.#data<RpcGlobalFastModeState>({ type: "set_global_fast_mode", enabled });
+		const enabled = parseGlobalFastArgument(args);
+		const command: RpcCommandBody =
+			enabled === undefined
+				? { type: "set_global_fast_mode" }
+				: { type: "set_global_fast_mode", enabled };
+		const result = await this.#data<RpcGlobalFastModeState>(command);
 		return result.enabled ? "全局快速模式已启用。" : "全局快速模式已关闭。";
 	}
 

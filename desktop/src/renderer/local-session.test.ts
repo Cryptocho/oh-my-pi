@@ -81,6 +81,8 @@ function createBridge(
 	let openAsk: () => void = () => undefined;
 	const askDelivered = Promise.withResolvers<void>();
 	const sessionId = "session-local-1";
+	let globalFastModeEnabled = false;
+	let globalFastModeRevision = 0;
 	let pageBusySent = false;
 	let agentPromptId: string | undefined;
 	const historyMessage: AgentMessage = {
@@ -237,11 +239,10 @@ function createBridge(
 					case "get_control_requests":
 						respond(command, { sessionId, requests: [] });
 						return;
-					case "get_global_fast_mode":
-						respond(command, { enabled: false, revision: 1 });
-						return;
 					case "set_global_fast_mode":
-						respond(command, { enabled: command.enabled, revision: 2 });
+						globalFastModeEnabled = command.enabled ?? !globalFastModeEnabled;
+						globalFastModeRevision++;
+						respond(command, { enabled: globalFastModeEnabled, revision: globalFastModeRevision });
 						return;
 					case "set_fast_mode":
 						respond(command, { enabled: command.enabled, active: command.enabled });
@@ -350,7 +351,7 @@ describe("LocalRpcSession RPC wire projection", () => {
 		]);
 	});
 
-	it("routes /globalfast through the global RPC and preserves /fast prompt routing", async () => {
+	it("uses atomic /globalfast RPC toggles and preserves /fast prompt routing", async () => {
 		const fake = createBridge();
 		await fake.connection.loadInitial();
 		const output: string[] = [];
@@ -362,13 +363,16 @@ describe("LocalRpcSession RPC wire projection", () => {
 
 		await expect(fake.connection.commands.runCommand("globalfast")).resolves.toBe("全局快速模式已启用。");
 		await expect(fake.connection.commands.runCommand("globalfast", "off")).resolves.toBe("全局快速模式已关闭。");
+		await expect(fake.connection.commands.runCommand("globalfast", "on")).resolves.toBe("全局快速模式已启用。");
+		await expect(fake.connection.commands.runCommand("globalfast", "toggle")).resolves.toBe("全局快速模式已关闭。");
 		await expect(fake.connection.commands.runCommand("fast", "on")).resolves.toBe("fast 模式已开启");
 
-		expect(fake.sent.filter(command => command.type === "get_global_fast_mode")).toHaveLength(1);
-		expect(fake.sent.filter(command => command.type === "set_global_fast_mode")).toEqual([
-			expect.objectContaining({ enabled: true }),
-			expect.objectContaining({ enabled: false }),
-		]);
+		const globalFastCommands = fake.sent.filter(command => command.type === "set_global_fast_mode");
+		expect(globalFastCommands).toHaveLength(4);
+		expect(globalFastCommands[0]).not.toHaveProperty("enabled");
+		expect(globalFastCommands[1]).toMatchObject({ enabled: false });
+		expect(globalFastCommands[2]).toMatchObject({ enabled: true });
+		expect(globalFastCommands[3]).not.toHaveProperty("enabled");
 		expect(fake.sent).toContainEqual(expect.objectContaining({ type: "prompt", message: "/fast on" }));
 		expect(output).toEqual(["fast 模式已开启"]);
 		expect(promptResults).toEqual([]);

@@ -333,7 +333,7 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#onPullRequest = handler;
 	}
 
-	/** Called with a warning about saved usage resets about to expire. */
+	/** Called with a Claude saved-reset expiry warning. */
 	set onResetExpiryNotice(handler: ((notice: string) => void) | undefined) {
 		this.#onResetExpiryNotice = handler;
 	}

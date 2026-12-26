@@ -254,6 +254,9 @@ export interface SessionMirrorState {
 	servingModel: ServingModel | undefined;
 	thinkingLevel: ThinkingLevel | undefined;
 	serviceTierByFamily: ServiceTierByFamily;
+	fastModeActive: boolean;
+	globalFastModeEnabled: boolean;
+	localFastModeOverride: boolean | null;
 	sessionFile: string | undefined;
 	sessionId: string;
 	cwd: string;
@@ -375,6 +378,9 @@ export interface SessionViewState {
 	availableEffortSelectors: ConfiguredThinkingLevel[];
 	serviceTierByFamily: ServiceTierByFamily;
 	fastModeActive: boolean;
+	globalFastModeEnabled: boolean;
+	globalFastModeRevision: number;
+	localFastModeOverride: boolean | null;
 	anthropicSlowModeLabel: string | undefined;
 	goalMode: GoalModeState | undefined;
 	advisorCost: number;
@@ -430,7 +436,8 @@ export type SessionHostProtocol = {
 	deliverIrcMessage: RpcMethod<[msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[], void>;
 	applyAgentModelChange: RpcMethod<[change: AgentModelChange], AgentModelSelectionState>;
-	syncInheritedServiceTiers: RpcMethod<[tiers: ServiceTierByFamily], void>;
+	syncInheritedServiceTiers: RpcMethod<[tiers: ServiceTierByFamily, fastModeOverride?: boolean | null], void>;
+	setGlobalFastMode: RpcMethod<[enabled: boolean], boolean>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
 	reloadContext: RpcMethod<[keepCache?: boolean], boolean>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
@@ -529,7 +536,11 @@ export type SessionBridgeProtocol = {
 	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
 	applyAgentModelChange: RpcMethod<[session: AgentSessionHandle, change: AgentModelChange], AgentModelSelectionState>;
-	syncInheritedServiceTiers: RpcMethod<[session: AgentSessionHandle, tiers: ServiceTierByFamily], void>;
+	syncInheritedServiceTiers: RpcMethod<
+		[session: AgentSessionHandle, tiers: ServiceTierByFamily, fastModeOverride?: boolean | null],
+		void
+	>;
+	setGlobalFastMode: RpcMethod<[session: AgentSessionHandle, enabled: boolean], boolean>;
 	setWorkPoolYieldItems: RpcMethod<[session: AgentSessionHandle, items: readonly WorkPoolYieldItem[]], void>;
 	reloadContext: RpcMethod<[session: AgentSessionHandle, keepCache?: boolean], boolean>;
 	emitIrcRelayObservation: RpcMethod<[session: AgentSessionHandle, record: CustomMessage], void>;
@@ -555,6 +566,9 @@ export const SESSION_STATE_READERS: {
 	servingModel: session => toWireData(session.servingModel),
 	thinkingLevel: session => session.thinkingLevel,
 	serviceTierByFamily: session => toWireData(session.serviceTierByFamily),
+	fastModeActive: session => session.isFastModeActive(),
+	globalFastModeEnabled: session => session.isGlobalFastModeEnabled(),
+	localFastModeOverride: session => session.getLocalFastModeOverride() ?? null,
 	sessionFile: session => session.sessionFile,
 	sessionId: session => session.sessionManager.getSessionId(),
 	cwd: session => session.sessionManager.getCwd(),

@@ -374,6 +374,10 @@ describe("live subagent model controls", () => {
 			inheritServiceTiers: false,
 			serviceTierByFamily: { openai: "flex" },
 		}).session;
+		const childFastChanges: boolean[] = [];
+		child.subscribe(event => {
+			if (event.type === "fast_mode_changed") childFastChanges.push(event.active);
+		});
 		agents.register({ id: "root", displayName: "root", kind: "main", session: root });
 		agents.register({ id: "child", displayName: "child", kind: "sub", parentId: "root", session: child });
 		agents.register({ id: "nested", displayName: "nested", kind: "sub", parentId: "child", session: nested });
@@ -383,11 +387,17 @@ describe("live subagent model controls", () => {
 		await root.waitForServiceTierSync();
 		expect(child.serviceTierByFamily.openai).toBe("priority");
 		expect(nested.serviceTierByFamily.openai).toBe("priority");
+		expect(root.isFastModeActive()).toBe(true);
+		expect(child.isFastModeActive()).toBe(true);
+		expect(nested.isFastModeActive()).toBe(true);
+		expect(childFastChanges).toEqual([true]);
 		expect(explicit.serviceTierByFamily.openai).toBe("flex");
 
 		expect(child.setFastMode(false)).toBe(true);
 		await child.waitForServiceTierSync();
 		expect(nested.serviceTierByFamily.openai).toBeUndefined();
+		expect(child.isFastModeActive()).toBe(false);
+		expect(nested.isFastModeActive()).toBe(false);
 		expect(root.setFastMode(false)).toBe(true);
 		await root.waitForServiceTierSync();
 		expect(root.setFastMode(true)).toBe(true);

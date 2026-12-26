@@ -303,6 +303,154 @@ describe("remote desktop controller", () => {
 		controller.dispose();
 	});
 
+	test("projects effective and global Fast on idle snapshots/deltas and restricts both command paths to the computer owner", async () => {
+		const sessionEvents = new Set<(event: AgentSessionEvent) => void>();
+		const frames: RemoteDesktopFrame[] = [];
+		let fastModeActive = false;
+		let globalFastModeEnabled = false;
+		const session = {
+			sessionManager: {
+				getSessionId: () => "session-global-fast",
+				getCwd: () => "/tmp/project",
+				getHeader: () => ({ title: "Global Fast" }),
+				getUsageStatistics: () => ({
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					cost: 0,
+				}),
+				getBranch: () => [],
+			},
+			agent: {
+				state: { messages: [] },
+				peekSteeringQueue: () => [],
+				peekFollowUpQueue: () => [],
+				peekUndeliveredQueuedMessages: () => [],
+			},
+			messages: [],
+			isStreaming: false,
+			isRunActive: false,
+			isCompacting: false,
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getQueuedMessages: () => ({ steering: [], followUp: [], liveSteered: 0 }),
+			getGoalModeState: () => undefined,
+			isFastModeActive: () => fastModeActive,
+			isGlobalFastModeEnabled: () => globalFastModeEnabled,
+			setGlobalFastMode: async (enabled: boolean) => {
+				globalFastModeEnabled = enabled;
+				fastModeActive = enabled;
+				return true;
+			},
+			toggleGlobalFastMode: async () => {
+				globalFastModeEnabled = !globalFastModeEnabled;
+				fastModeActive = globalFastModeEnabled;
+				return true;
+			},
+			subscribe: (listener: (event: AgentSessionEvent) => void) => {
+				sessionEvents.add(listener);
+				return () => sessionEvents.delete(listener);
+			},
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+		});
+		const controller = new RemoteDesktopController({
+			host,
+			identityId: owner.identityId,
+			deviceId: "owner-desktop",
+			instanceId: "instance-global-fast",
+			send: frame => frames.push(frame),
+		});
+		controller.start();
+		acknowledgeRegistration(controller, frames);
+		request(controller, owner, {
+			type: "subscribe",
+			id: "global-fast-sub",
+			sessionId: "session-global-fast",
+		});
+		expect(response(frames, owner.connectionId, "snapshot")).toMatchObject({
+			type: "snapshot",
+			fastModeActive: false,
+			globalFastModeEnabled: false,
+			status: { state: "idle" },
+		});
+
+		fastModeActive = true;
+		globalFastModeEnabled = true;
+		const fastEvent = {
+			type: "fast_mode_changed",
+			active: true,
+			enabled: true,
+			globalEnabled: true,
+			source: "automatic",
+		} as AgentSessionEvent;
+		for (const listener of sessionEvents) listener(fastEvent);
+		await new Promise(resolve => setTimeout(resolve, 60));
+		expect(response(frames, owner.connectionId, "delta")).toMatchObject({
+			type: "delta",
+			fastModeActive: true,
+			globalFastModeEnabled: true,
+		});
+
+		const sendOwnerAction = async (id: string, action: unknown) => {
+			request(controller, owner, {
+				type: "action",
+				id,
+				sessionId: "session-global-fast",
+				action,
+			});
+			await flush();
+			expect(response(frames, owner.connectionId, "ack")).toMatchObject({ id, accepted: true });
+		};
+		const ownerAuthorization: RemoteActionAuthorization = {
+			isOwner: true,
+			isAuthorized: () => true,
+			onRevoke: () => () => {},
+		};
+		const guestAuthorization: RemoteActionAuthorization = {
+			isOwner: false,
+			isAuthorized: () => true,
+			onRevoke: () => () => {},
+		};
+		await expect(
+			host.applyAction({ kind: "send", text: "/globalfast off" }, guest, guestAuthorization),
+		).rejects.toThrow("Only the computer owner can change Global Fast.");
+		await expect(
+			host.applyAction({ kind: "global_fast", enabled: false }, guest, guestAuthorization),
+		).rejects.toThrow("Only the computer owner can change Global Fast.");
+		await expect(host.applyAction({ kind: "global_fast" }, guest, guestAuthorization)).rejects.toThrow(
+			"Only the computer owner can change Global Fast.",
+		);
+		expect(globalFastModeEnabled).toBe(true);
+
+		await sendOwnerAction("global-fast-structured", { kind: "global_fast", enabled: false });
+		expect(globalFastModeEnabled).toBe(false);
+		await sendOwnerAction("global-fast-structured-toggle", { kind: "global_fast" });
+		expect(globalFastModeEnabled).toBe(true);
+
+		await sendOwnerAction("global-fast-toggle", { kind: "send", text: "/globalfast toggle" });
+		expect(globalFastModeEnabled).toBe(false);
+		await sendOwnerAction("global-fast-off", { kind: "send", text: "/globalfast off" });
+		expect(globalFastModeEnabled).toBe(false);
+		await sendOwnerAction("global-fast-on", { kind: "send", text: "/globalfast on" });
+		expect(globalFastModeEnabled).toBe(true);
+		await expect(
+			host.applyAction({ kind: "global_fast", enabled: null as unknown as boolean }, owner, ownerAuthorization),
+		).rejects.toThrow("Global Fast needs an on/off value.");
+		await expect(
+			host.applyAction({ kind: "send", text: "/globalfast maybe" }, owner, ownerAuthorization),
+		).rejects.toThrow("Usage: /globalfast [on|off|toggle]");
+		controller.dispose();
+	});
+
 	test("projects queued user messages and prompt preset names without exposing preset contents", async () => {
 		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-preset-"));
 		const promptSecret = "private prompt file contents must stay on the desktop";

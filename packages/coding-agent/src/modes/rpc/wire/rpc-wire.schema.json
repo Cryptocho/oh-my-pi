@@ -175,6 +175,28 @@
 				"clientOmit": []
 			},
 			{
+				"name": "get_global_fast_mode",
+				"doc": "Read the computer-wide Fast value and its global-change revision.",
+				"params": null,
+				"result": "GlobalFastModeResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "set_global_fast_mode",
+				"doc": "Set Fast for every session on this computer; omit enabled to toggle atomically. A later automatic policy edge may supersede it.",
+				"params": "SetGlobalFastModeParams",
+				"result": "GlobalFastModeResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "get_desktop_status",
 				"doc": "Snapshot effective statusLine settings and live fields for native desktop presentation.",
 				"params": null,
@@ -3081,6 +3103,10 @@
 					"type": "boolean",
 					"default": false
 				},
+				"globalFastModeEnabled": {
+					"type": "boolean",
+					"default": false
+				},
 				"planModeEnabled": {
 					"type": "boolean",
 					"description": "Plan mode is on; `/plan on` and `/plan off` switch it.",
@@ -3417,6 +3443,21 @@
 			"required": [
 				"enabled",
 				"active"
+			]
+		},
+		"GlobalFastModeResult": {
+			"type": "object",
+			"properties": {
+				"enabled": {
+					"type": "boolean"
+				},
+				"revision": {
+					"type": "integer"
+				}
+			},
+			"required": [
+				"enabled",
+				"revision"
 			]
 		},
 		"CompactionResult": {
@@ -4914,6 +4955,39 @@
 				"type"
 			]
 		},
+		"FastModeChangedEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "fast_mode_changed"
+				},
+				"active": {
+					"type": "boolean"
+				},
+				"enabled": {
+					"type": "boolean"
+				},
+				"globalEnabled": {
+					"type": "boolean"
+				},
+				"source": {
+					"enum": [
+						"local",
+						"global",
+						"automatic"
+					],
+					"type": "string"
+				}
+			},
+			"required": [
+				"type",
+				"active",
+				"enabled",
+				"globalEnabled",
+				"source"
+			],
+			"description": "The effective Fast state changed locally or through a computer-wide update."
+		},
 		"ConfigWarningsChangedEvent": {
 			"type": "object",
 			"properties": {
@@ -5237,6 +5311,9 @@
 				},
 				{
 					"$ref": "#/$defs/ModelChangedEvent"
+				},
+				{
+					"$ref": "#/$defs/FastModeChangedEvent"
 				},
 				{
 					"$ref": "#/$defs/ConfigWarningsChangedEvent"
@@ -7194,6 +7271,14 @@
 				},
 				"modelId": {
 					"type": "string"
+				}
+			}
+		},
+		"SetGlobalFastModeParams": {
+			"type": "object",
+			"properties": {
+				"enabled": {
+					"type": "boolean"
 				}
 			}
 		},

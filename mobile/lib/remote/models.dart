@@ -1103,6 +1103,8 @@ class RemoteSnapshot {
     this.queuedMessages = const RemoteQueuedMessages(),
     this.promptPreset = 'default',
     this.promptPresets = const ['default'],
+    this.fastModeActive = false,
+    this.globalFastModeEnabled = false,
   });
 
   final String sessionId;
@@ -1129,6 +1131,8 @@ class RemoteSnapshot {
   final RemoteQueuedMessages queuedMessages;
   final String promptPreset;
   final List<String> promptPresets;
+  final bool fastModeActive;
+  final bool globalFastModeEnabled;
 
   factory RemoteSnapshot.fromJson(JsonMap json) => RemoteSnapshot(
     sessionId: _string(json, 'sessionId'),
@@ -1179,6 +1183,8 @@ class RemoteSnapshot {
     promptPresets: (json['promptPresets'] as List? ?? const ['default'])
         .whereType<String>()
         .toList(growable: false),
+    fastModeActive: _bool(json, 'fastModeActive'),
+    globalFastModeEnabled: _bool(json, 'globalFastModeEnabled'),
   );
 }
 

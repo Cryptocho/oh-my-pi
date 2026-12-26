@@ -297,7 +297,9 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		deliverIrcMessage: (_bridge, session, msg) => session.deliverIrcMessage(msg),
 		waitForIrcReplies: (_bridge, session) => session.waitForIrcReplies(),
 		applyAgentModelChange: (_bridge, session, change) => session.applyAgentModelChange(change),
-		syncInheritedServiceTiers: (_bridge, session, tiers) => session.syncInheritedServiceTiers(tiers),
+		syncInheritedServiceTiers: (_bridge, session, tiers, fastModeOverride) =>
+			session.syncInheritedServiceTiers(tiers, fastModeOverride),
+		setGlobalFastMode: (_bridge, session, enabled) => session.setGlobalFastMode(enabled),
 		setWorkPoolYieldItems: (_bridge, session, items) => session.setWorkPoolYieldItems(items),
 		reloadContext: (_bridge, session, keepCache) => session.reloadContext(keepCache),
 		emitIrcRelayObservation: (_bridge, session, record) => session.emitIrcRelayObservation(record),

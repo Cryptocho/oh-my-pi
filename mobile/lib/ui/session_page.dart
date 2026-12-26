@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -319,6 +320,49 @@ class _SessionPageState extends State<SessionPage> {
     final rawText = submittedValue.text;
     final text = rawText.trim();
     if (text.isEmpty && _images.isEmpty) return;
+    String? globalFastCommand;
+    try {
+      globalFastCommand = _globalFastCommand(text);
+    } catch (error) {
+      _message('$error');
+      return;
+    }
+    if (globalFastCommand != null) {
+      if (_images.isNotEmpty) {
+        _message('/globalfast 不接受图片附件');
+        return;
+      }
+      if (!_session.isOwner) {
+        _message('只有电脑所有者可以更改 Global Fast');
+        return;
+      }
+      final enabled = switch (globalFastCommand) {
+        'on' => true,
+        'off' => false,
+        _ => null,
+      };
+      final targetSession = _session.sessionId;
+      setState(() => _sending = true);
+      try {
+        if (enabled == null) {
+          await _session.toggleGlobalFastMode();
+        } else {
+          await _session.setGlobalFastMode(enabled);
+        }
+        if (!mounted || _sessionId != targetSession) return;
+        _clearComposerAfterSend(submittedValue);
+        _message(
+          enabled == null
+              ? 'Global Fast 已切换'
+              : 'Global Fast 已${enabled ? '开启' : '关闭'}',
+        );
+      } catch (error) {
+        _message('$error');
+      } finally {
+        if (mounted) setState(() => _sending = false);
+      }
+      return;
+    }
     final images = List<_ImageAttachment>.of(_images);
     final quickBtwQuestion = _quickBtwQuestion(rawText);
     final asideQuestion =
@@ -388,6 +432,19 @@ class _SessionPageState extends State<SessionPage> {
     } finally {
       if (mounted) setState(() => _sending = false);
     }
+  }
+
+  String? _globalFastCommand(String text) {
+    final words = text.trim().split(RegExp(r'\s+'));
+    if (words.first.toLowerCase() != '/globalfast') return null;
+    if (words.length == 1) return 'toggle';
+    if (words.length == 2) {
+      final target = words[1].toLowerCase();
+      if (target == 'on' || target == 'off' || target == 'toggle') {
+        return target;
+      }
+    }
+    throw StateError('用法：/globalfast [on|off|toggle]');
   }
 
   Future<List<String>> _uploadImages({
@@ -1469,6 +1526,7 @@ class _SessionPageState extends State<SessionPage> {
             else
               _Composer(
                 controller: _composer,
+                fastModeActive: _session.fastModeActive,
                 keyboardOpen: _keyboardOpen,
                 images: _images,
                 busy: _sending || _rewinding,
@@ -1476,6 +1534,7 @@ class _SessionPageState extends State<SessionPage> {
                 onRemoveImage: (index) =>
                     setState(() => _images.removeAt(index)),
                 onSend: () => _send(isWorking ? 'steer' : 'send'),
+                key: ValueKey(_sessionId),
               ),
           ],
         ),
@@ -4272,15 +4331,18 @@ class _BtwSheetState extends State<_BtwSheet> {
 class _Composer extends StatelessWidget {
   const _Composer({
     required this.controller,
+    required this.fastModeActive,
     required this.keyboardOpen,
     required this.images,
     required this.busy,
     required this.onAddImage,
     required this.onRemoveImage,
     required this.onSend,
+    super.key,
   });
 
   final TextEditingController controller;
+  final ValueListenable<bool> fastModeActive;
   final bool keyboardOpen;
   final List<_ImageAttachment> images;
   final bool busy;
@@ -4292,143 +4354,246 @@ class _Composer extends StatelessWidget {
   Widget build(BuildContext context) => Container(
     padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
     color: Mocha.base,
-    child: Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        if (images.isNotEmpty)
-          SizedBox(
-            height: 66,
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              itemCount: images.length,
-              separatorBuilder: (_, _) => const SizedBox(width: 8),
-              itemBuilder: (context, index) => Stack(
-                children: [
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(10),
-                    child: images[index].previewBytes == null
-                        ? Image.file(
-                            File(images[index].file.path),
-                            width: 60,
-                            height: 60,
-                            fit: BoxFit.cover,
-                            cacheWidth: 160,
-                            errorBuilder: (_, _, _) =>
-                                const _BrokenImagePreview(),
-                          )
-                        : Image.memory(
-                            images[index].previewBytes!,
-                            width: 60,
-                            height: 60,
-                            fit: BoxFit.cover,
-                            cacheWidth: 160,
-                            errorBuilder: (_, _, _) =>
-                                const _BrokenImagePreview(),
-                          ),
-                  ),
-                  Positioned(
-                    right: 0,
-                    top: 0,
-                    child: IconButton(
-                      tooltip: '移除图片 ${index + 1}',
-                      onPressed: busy ? null : () => onRemoveImage(index),
-                      alignment: Alignment.topRight,
-                      padding: const EdgeInsets.all(3),
-                      icon: const CircleAvatar(
-                        radius: 11,
-                        backgroundColor: Mocha.mantle,
-                        child: Icon(Icons.close, size: 14),
+    child: ValueListenableBuilder<bool>(
+      valueListenable: fastModeActive,
+      builder: (context, active, child) =>
+          _FastComposerEdge(active: active, child: child!),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (images.isNotEmpty)
+            SizedBox(
+              height: 66,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                itemCount: images.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 8),
+                itemBuilder: (context, index) => Stack(
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: images[index].previewBytes == null
+                          ? Image.file(
+                              File(images[index].file.path),
+                              width: 60,
+                              height: 60,
+                              fit: BoxFit.cover,
+                              cacheWidth: 160,
+                              errorBuilder: (_, _, _) =>
+                                  const _BrokenImagePreview(),
+                            )
+                          : Image.memory(
+                              images[index].previewBytes!,
+                              width: 60,
+                              height: 60,
+                              fit: BoxFit.cover,
+                              cacheWidth: 160,
+                              errorBuilder: (_, _, _) =>
+                                  const _BrokenImagePreview(),
+                            ),
+                    ),
+                    Positioned(
+                      right: 0,
+                      top: 0,
+                      child: IconButton(
+                        tooltip: '移除图片 ${index + 1}',
+                        onPressed: busy ? null : () => onRemoveImage(index),
+                        alignment: Alignment.topRight,
+                        padding: const EdgeInsets.all(3),
+                        icon: const CircleAvatar(
+                          radius: 11,
+                          backgroundColor: Mocha.mantle,
+                          child: Icon(Icons.close, size: 14),
+                        ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
-          ),
-        ValueListenableBuilder<TextEditingValue>(
-          valueListenable: controller,
-          builder: (context, value, child) {
-            final ready =
-                !busy && (value.text.trim().isNotEmpty || images.isNotEmpty);
-            return Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Expanded(
-                  child: Material(
-                    color: Mocha.surface,
-                    borderRadius: BorderRadius.circular(24),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        IconButton(
-                          tooltip: '添加原图（最多 32 MiB/张，单次 64 MiB）',
-                          onPressed: busy ? null : onAddImage,
-                          icon: const Icon(
-                            Icons.attach_file_rounded,
-                            color: Mocha.muted,
-                          ),
-                        ),
-                        Expanded(
-                          child: TextField(
-                            key: const ValueKey('session-composer'),
-                            controller: controller,
-                            readOnly: busy,
-                            minLines: 1,
-                            maxLines: keyboardOpen ? 3 : 5,
-                            keyboardType: TextInputType.multiline,
-                            textInputAction: TextInputAction.send,
-                            onSubmitted: (_) {
-                              if (ready) onSend();
-                            },
-                            textCapitalization: TextCapitalization.sentences,
-                            style: const TextStyle(
-                              color: Mocha.text,
-                              fontSize: 16,
-                              height: 1.4,
+          ValueListenableBuilder<TextEditingValue>(
+            valueListenable: controller,
+            builder: (context, value, child) {
+              final ready =
+                  !busy && (value.text.trim().isNotEmpty || images.isNotEmpty);
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Expanded(
+                    child: Material(
+                      color: Mocha.surface,
+                      borderRadius: BorderRadius.circular(24),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          IconButton(
+                            tooltip: '添加原图（最多 32 MiB/张，单次 64 MiB）',
+                            onPressed: busy ? null : onAddImage,
+                            icon: const Icon(
+                              Icons.attach_file_rounded,
+                              color: Mocha.muted,
                             ),
-                            decoration: const InputDecoration(
-                              hintText: '消息',
-                              hintStyle: TextStyle(color: Mocha.muted),
-                              isDense: true,
-                              filled: false,
-                              enabledBorder: InputBorder.none,
-                              focusedBorder: InputBorder.none,
-                              contentPadding: EdgeInsets.symmetric(
-                                vertical: 13,
+                          ),
+                          Expanded(
+                            child: TextField(
+                              key: const ValueKey('session-composer'),
+                              controller: controller,
+                              readOnly: busy,
+                              minLines: 1,
+                              maxLines: keyboardOpen ? 3 : 5,
+                              keyboardType: TextInputType.multiline,
+                              textInputAction: TextInputAction.send,
+                              onSubmitted: (_) {
+                                if (ready) onSend();
+                              },
+                              textCapitalization: TextCapitalization.sentences,
+                              style: const TextStyle(
+                                color: Mocha.text,
+                                fontSize: 16,
+                                height: 1.4,
+                              ),
+                              decoration: const InputDecoration(
+                                hintText: '消息',
+                                hintStyle: TextStyle(color: Mocha.muted),
+                                isDense: true,
+                                filled: false,
+                                enabledBorder: InputBorder.none,
+                                focusedBorder: InputBorder.none,
+                                contentPadding: EdgeInsets.symmetric(
+                                  vertical: 13,
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                Tooltip(
-                  message: '发送',
-                  child: FilledButton(
-                    onPressed: ready ? onSend : null,
-                    style: FilledButton.styleFrom(
-                      minimumSize: const Size(48, 48),
-                      padding: EdgeInsets.zero,
-                      disabledBackgroundColor: Mocha.overlay,
-                      disabledForegroundColor: Mocha.muted,
+                  const SizedBox(width: 8),
+                  Tooltip(
+                    message: '发送',
+                    child: FilledButton(
+                      onPressed: ready ? onSend : null,
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size(48, 48),
+                        padding: EdgeInsets.zero,
+                        disabledBackgroundColor: Mocha.overlay,
+                        disabledForegroundColor: Mocha.muted,
+                      ),
+                      child: busy
+                          ? const SizedBox.square(
+                              dimension: 20,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.send_rounded, size: 22),
                     ),
-                    child: busy
-                        ? const SizedBox.square(
-                            dimension: 20,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.send_rounded, size: 22),
                   ),
-                ),
-              ],
-            );
-          },
-        ),
-      ],
+                ],
+              );
+            },
+          ),
+        ],
+      ),
     ),
   );
+}
+
+class _FastComposerEdge extends StatefulWidget {
+  const _FastComposerEdge({required this.active, required this.child});
+
+  final bool active;
+  final Widget child;
+
+  @override
+  State<_FastComposerEdge> createState() => _FastComposerEdgeState();
+}
+
+class _FastComposerEdgeState extends State<_FastComposerEdge>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _pulse = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 2200),
+  );
+  bool _reduceMotion = false;
+  bool _readMotionPreference = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final reduceMotion =
+        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    if (!_readMotionPreference || _reduceMotion != reduceMotion) {
+      _readMotionPreference = true;
+      _reduceMotion = reduceMotion;
+      _syncAnimation();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _FastComposerEdge oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.active != widget.active) {
+      _syncAnimation(activation: widget.active);
+    }
+  }
+
+  void _syncAnimation({bool activation = false}) {
+    if (!widget.active || _reduceMotion) {
+      _pulse
+        ..stop()
+        ..value = 0;
+      return;
+    }
+    if (!activation) {
+      _pulse
+        ..duration = const Duration(milliseconds: 2200)
+        ..repeat(reverse: true);
+      return;
+    }
+    _pulse.duration = const Duration(milliseconds: 420);
+    _pulse.forward(from: 0).then((_) {
+      if (!mounted || !widget.active || _reduceMotion) return;
+      _pulse
+        ..duration = const Duration(milliseconds: 2200)
+        ..repeat(reverse: true);
+    });
+  }
+
+  @override
+  void dispose() {
+    _pulse.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.active) return widget.child;
+    return AnimatedBuilder(
+      animation: _pulse,
+      child: widget.child,
+      builder: (context, child) {
+        final pulse = _reduceMotion ? 0.36 : _pulse.value;
+        final edge = Mocha.yellow.withValues(
+          alpha: _reduceMotion ? 0.34 : 0.16 + pulse * 0.38,
+        );
+        return DecoratedBox(
+          key: const ValueKey('global-fast-composer-edge'),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(25),
+            border: Border.all(color: edge, width: 1),
+            boxShadow: [
+              BoxShadow(
+                color: edge.withValues(alpha: 0.38),
+                blurRadius: _reduceMotion ? 7 : 3 + pulse * 6,
+                spreadRadius: _reduceMotion ? 0 : pulse * 0.35,
+              ),
+            ],
+          ),
+          child: child,
+        );
+      },
+    );
+  }
 }
 
 class _ImageAttachment {

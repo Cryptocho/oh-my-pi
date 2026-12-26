@@ -25,6 +25,7 @@ import {
 	planClaudeResetRedemptions,
 } from "./claude-auto-reset";
 import {
+	CODEX_EXPIRY_REDEEM_WINDOW_MS,
 	type CodexResetAction,
 	type CodexResetSkip,
 	DEBOUNCE_BUCKET_MS,
@@ -40,6 +41,8 @@ import {
 	cfgClaudeResets,
 	cfgCodexResets,
 	cfgCodexResetsExpirySalvage,
+	cfgCodexResetsAutoRedeem5h,
+	cfgCodexResetsAutoRedeemWeekly,
 	type ResetAutoRedeemMode,
 	type ResetWindow,
 	resetWindowModes,
@@ -48,7 +51,7 @@ import {
 
 const SOON_MS = 7 * 24 * 3_600_000;
 const IMMINENT_MS = 24 * 3_600_000;
-/** The TUI warns about a saved reset only in its final hours; the status line and `omp usage` flag it from 24h out. */
+/** The TUI warns about a Claude reset only in its final hours. */
 const NOTICE_LEAD_MS = 6 * 3_600_000;
 const NOTICE_LABEL_MAX = 80;
 
@@ -65,17 +68,12 @@ export interface ResetExpiryWarning {
 	usableNow: boolean;
 	/** The chat window the salvage planner measures for this account. */
 	limit: UsageLimit;
-	usedFraction: number;
+	usedFraction: number | undefined;
 	/** Window whose consent governs spending the warned reset; absent when either chat window could. */
 	window: ResetWindow | undefined;
 }
 
-/**
- * Classify an account's banked saved resets by expiry, including ones the
- * provider will not let it spend yet. An account whose fullest chat window is
- * below {@link SALVAGE_MIN_USED_FRACTION} gets no warning: the salvage
- * planners skip it as well.
- */
+/** Classify expiring saved resets for passive usage/status displays. */
 export function classifyResetExpiry(report: UsageReport, nowMs: number): ResetExpiryWarning | undefined {
 	const provider = report.provider;
 	if (provider !== "openai-codex" && provider !== "anthropic") return undefined;
@@ -88,13 +86,27 @@ export function classifyResetExpiry(report: UsageReport, nowMs: number): ResetEx
 	credits.sort((a, b) => a.expiresAtMs - b.expiresAtMs);
 
 	// Codex measures one account-wide chat window; each Claude grant clears its own windows,
-	// so only Claude grants whose covered windows are worth restoring warn and count.
+	// so only Claude grants whose covered windows are worth restoring warn and count. A Codex
+	// credit in its final 30 minutes also remains visible when usage is zero or unknown.
 	const codexWindow = provider === "openai-codex" ? fullestCodexChatWindow(report) : undefined;
-	const worth = (credit: UsageResetCreditDetail): { limit: UsageLimit; usedFraction: number } | undefined => {
+	const codexFallbackLimit =
+		provider === "openai-codex"
+			? (report.limits.find(limit => limit.id === "openai-codex:secondary") ??
+				report.limits.find(limit => limit.id === "openai-codex:primary"))
+			: undefined;
+	const worth = (
+		credit: UsageResetCreditDetail,
+		expiresAtMs: number,
+	): { limit: UsageLimit; usedFraction: number | undefined } | undefined => {
 		if (provider === "openai-codex") {
-			return codexWindow?.usedFraction !== undefined && codexWindow.usedFraction >= SALVAGE_MIN_USED_FRACTION
-				? { limit: codexWindow.limit, usedFraction: codexWindow.usedFraction }
-				: undefined;
+			if (codexWindow?.usedFraction !== undefined && codexWindow.usedFraction >= SALVAGE_MIN_USED_FRACTION) {
+				return { limit: codexWindow.limit, usedFraction: codexWindow.usedFraction };
+			}
+			if (expiresAtMs - nowMs <= CODEX_EXPIRY_REDEEM_WINDOW_MS) {
+				const limit = codexWindow?.limit ?? codexFallbackLimit;
+				if (limit) return { limit, usedFraction: codexWindow?.usedFraction };
+			}
+			return undefined;
 		}
 		const covered = fullestClaudeLimit(claudeCoveredLimits(report.limits, credit), credit);
 		return covered && covered.used >= SALVAGE_MIN_USED_FRACTION
@@ -102,10 +114,10 @@ export function classifyResetExpiry(report: UsageReport, nowMs: number): ResetEx
 			: undefined;
 	};
 	let warned: { credit: UsageResetCreditDetail; expiresAtMs: number } | undefined;
-	let fullest: { limit: UsageLimit; usedFraction: number } | undefined;
+	let fullest: { limit: UsageLimit; usedFraction: number | undefined } | undefined;
 	for (const entry of credits) {
 		if (entry.expiresAtMs - nowMs > SOON_MS) break;
-		fullest = worth(entry.credit);
+		fullest = worth(entry.credit, entry.expiresAtMs);
 		if (fullest) {
 			warned = entry;
 			break;
@@ -123,7 +135,7 @@ export function classifyResetExpiry(report: UsageReport, nowMs: number): ResetEx
 	let count = 0;
 	for (const { credit, expiresAtMs } of credits) {
 		if (expiresAtMs - nowMs > horizonMs) continue;
-		const worthy = worth(credit);
+		const worthy = worth(credit, expiresAtMs);
 		if (worthy && windowOf(credit, worthy.limit) === window) count += credit.remainingCount ?? 1;
 	}
 	return {
@@ -154,18 +166,18 @@ function spendableNow(
 }
 
 /**
- * What an open interactive omp session does with an account's soonest expiring saved
- * reset, from the consent of the window that governs it: `auto` spends it by its
- * last five minutes if the provider still allows it then, `ask` prompts first,
- * `off` leaves it. `eligibleNow` is the salvage planner's answer for this report
- * today; usage can change it before the reset expires.
+ * What automatic redemption will do with an expiring reset. Codex credits are
+ * redeemed silently in their final 30 minutes unless disabled; Claude retains
+ * its own per-window consent behavior. `eligibleNow` comes from the planner.
  */
 export interface ResetSpendVerdict {
 	kind: "auto" | "ask" | "off";
 	/** The setting key or keys that decide it. */
 	setting: string;
-	mode: ResetAutoRedeemMode | false;
+	mode: ResetAutoRedeemMode | boolean;
 	eligibleNow: boolean;
+	/** Automatic expiry-redemption deadline; absent for the unchanged Claude policy. */
+	autoWithinMs?: number;
 }
 
 export function resetSpendVerdict(
@@ -174,25 +186,44 @@ export function resetSpendVerdict(
 	settings: Settings,
 	nowMs: number,
 ): ResetSpendVerdict {
-	const salvageDisabled = warning.provider === "openai-codex" && !cfgCodexResetsExpirySalvage.get(settings);
-	const mode = salvageDisabled ? false : resetWindowMode(resetWindowModes(warning.provider, settings), warning.window);
-	const kind = mode === false || mode === "no" ? "off" : mode === "unset" ? "ask" : "auto";
+	if (warning.provider === "openai-codex") {
+		const mode = resetWindowMode(resetWindowModes(warning.provider, settings), warning.window);
+		if (!cfgCodexResetsExpirySalvage.get(settings)) {
+			return { kind: "off", setting: cfgCodexResetsExpirySalvage.id, mode: false, eligibleNow: warning.usableNow };
+		}
+		if (mode === "no") {
+			const setting =
+				warning.window === "5h"
+					? cfgCodexResetsAutoRedeem5h.id
+					: warning.window === "weekly"
+						? cfgCodexResetsAutoRedeemWeekly.id
+						: [cfgCodexResetsAutoRedeem5h.id, cfgCodexResetsAutoRedeemWeekly.id].join(" + ");
+			return { kind: "off", setting, mode, eligibleNow: warning.usableNow };
+		}
+		const plan = planAsLastChance(report, warning, settings, nowMs);
+		return {
+			kind: "auto",
+			setting: cfgCodexResetsExpirySalvage.id,
+			mode: true,
+			eligibleNow: plan.actions.some(action => action.reason === "expiring-credit"),
+			autoWithinMs: CODEX_EXPIRY_REDEEM_WINDOW_MS,
+		};
+	}
+
+	const mode = resetWindowMode(resetWindowModes(warning.provider, settings), warning.window);
+	const kind = mode === "no" ? "off" : mode === "unset" ? "ask" : "auto";
 	const windows: readonly ResetWindow[] = warning.window ? [warning.window] : ["5h", "weekly"];
-	const setting = salvageDisabled
-		? cfgCodexResetsExpirySalvage.id
-		: windows.map(window => resetWindowSettings[warning.provider][window]?.id).join(" + ");
+	const setting = windows.map(window => resetWindowSettings[warning.provider][window]?.id).join(" + ");
 	const plan = planAsLastChance(report, warning, settings, nowMs);
-	// A stale report says nothing about eligibility: the sweep plans only after a fresh fetch.
 	const eligibleNow =
-		plan.actions[0]?.expiresInMs === IMMINENT_RESET_EXPIRY_MS || plan.skipped[0]?.reason === "stale-report";
+		plan.actions[0]?.expiresInMs === IMMINENT_RESET_EXPIRY_MS ||
+		plan.skipped.some(skip => skip.reason === "stale-report");
 	return { kind, setting, mode, eligibleNow };
 }
 
 /**
- * The salvage sweep's plan for this report now, with every credit moved by
- * the same amount so the warning's reset is in its last five minutes and
- * consent granted: only the provider's eligibility and the planner's
- * coverage rules can refuse it.
+ * The sweep's plan for this report now, shifting expiry timestamps together
+ * to put the warned credit in the provider's automatic-redemption window.
  */
 function planAsLastChance(
 	report: UsageReport,
@@ -203,7 +234,9 @@ function planAsLastChance(
 	actions: readonly (CodexResetAction | ClaudeResetAction)[];
 	skipped: readonly (CodexResetSkip | ClaudeResetSkip)[];
 } {
-	const shiftMs = warning.expiresAtMs - (nowMs + IMMINENT_RESET_EXPIRY_MS);
+	const redeemWithinMs =
+		warning.provider === "openai-codex" ? CODEX_EXPIRY_REDEEM_WINDOW_MS : IMMINENT_RESET_EXPIRY_MS;
+	const shiftMs = warning.expiresAtMs - (nowMs + redeemWithinMs);
 	const credits = (report.resetCredits?.credits ?? []).map(credit => {
 		const expiresAtMs = credit.expiresAt ? Date.parse(credit.expiresAt) : Number.NaN;
 		return Number.isFinite(expiresAtMs)
@@ -260,10 +293,9 @@ function planAsLastChance(
 }
 
 /**
- * One-line TUI warning for saved resets across the pool within {@link NOTICE_LEAD_MS}
- * of expiry, naming only those `claim` accepts. Each account's soonest due reset is
- * offered under a key of provider, account, and expiry minute, so a `claim` that
- * accepts each key once warns about every saved reset once.
+ * One-line TUI warning for Claude resets within their final hours. Codex
+ * expiry remains passive in the status line; automatic redemption needs no
+ * warning popup or consent prompt.
  */
 export function claimResetExpiryNotice(
 	reports: readonly UsageReport[],
@@ -273,6 +305,7 @@ export function claimResetExpiryNotice(
 	let soonest: { report: UsageReport; warning: ResetExpiryWarning } | undefined;
 	let accounts = 0;
 	for (const report of reports) {
+		if (report.provider !== "anthropic") continue;
 		const warning = classifyResetExpiry(report, nowMs);
 		if (!warning || warning.expiresAtMs - nowMs > NOTICE_LEAD_MS) continue;
 		const account =
@@ -285,7 +318,6 @@ export function claimResetExpiryNotice(
 	if (!soonest) return undefined;
 	const { report, warning } = soonest;
 	const provider = providerDisplayName(warning.provider);
-	// Email and organization come from the provider; keep escapes and layout characters out of the TUI.
 	const label = sanitizeText(formatActiveAccountLabel(usageReportIdentity(report)) ?? "")
 		.replace(/\s+/g, " ")
 		.trim();

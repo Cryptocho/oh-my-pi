@@ -63,9 +63,6 @@ const JOBS_USAGE = "Usage: /jobs [full|kill <id>|kill all]";
 const USAGE_USAGE = "Usage: /usage [show|reset [provider/credential-id|provider/active]]";
 const SCHEDULE_INPUT_HINT = "<2h30m|14:05|reset> <prompt>";
 const SCHEDULE_USAGE = `Usage: /schedule ${SCHEDULE_INPUT_HINT}, /schedule [list] or /schedule cancel <id>|all`;
-/** Longest `/schedule reset` waits on a usage refresh before answering from what it already knows. */
-const SCHEDULE_RESET_LOOKUP_MS = 10_000;
-
 /** `/schedule cancel <id>|all`. */
 function scheduleCancelReply(target: string, scheduler: PromptScheduler): string {
 	if (target === "all") {
@@ -111,9 +108,7 @@ async function handleScheduleTui(command: ParsedSlashCommand, runtime: TuiSlashC
 		keepDraft(`Write the prompt after the time, on the same or following lines. ${SCHEDULE_USAGE}`);
 		return;
 	}
-	const when = await resolveScheduleWhen(parsed.when, Date.now(), () =>
-		ctx.session.resolveRateLimitResetAt(AbortSignal.timeout(SCHEDULE_RESET_LOOKUP_MS)),
-	);
+	const when = await resolveScheduleWhen(parsed.when, Date.now(), () => ctx.session.resolveRateLimitResetAt());
 	if ("message" in when) {
 		keepDraft(when.message);
 		return;

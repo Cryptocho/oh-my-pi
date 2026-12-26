@@ -135,6 +135,17 @@ export function serviceTierForModel(
 	return resolveModelServiceTier(tiers, model);
 }
 
+/** Apply a local or global Fast value over one session's configured tier. */
+export function applyFastModeOverride(
+	model: Model,
+	tier: ServiceTier | undefined,
+	override: boolean | undefined,
+): ServiceTier | undefined {
+	if (override === undefined) return tier;
+	if (!override) return tier === "priority" || tier === "ultrafast" ? undefined : tier;
+	return realizesServiceTierSetting("priority", model) ? "priority" : tier;
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface ModelControlsHost {
 	agent: Agent;
@@ -167,6 +178,8 @@ export class ModelControls {
 	#autoThinking = false;
 	#autoResolvedLevel: Effort | undefined;
 	#serviceTierByFamily: ServiceTierByFamily;
+	#localFastModeOverride: boolean | undefined;
+	#globalFastModeOverride: boolean | undefined;
 	/** Families whose latest turn ran without its tier because the serving account does not offer it. */
 	#withheldTierFamilies = new Set<ServiceTierFamily>();
 
@@ -235,6 +248,14 @@ export class ModelControls {
 	/** Live per-provider-family service-tier selection. */
 	get serviceTierByFamily(): ServiceTierByFamily {
 		return this.#serviceTierByFamily;
+	}
+
+	setGlobalFastModeOverride(enabled: boolean | undefined): void {
+		this.#globalFastModeOverride = enabled;
+	}
+
+	setLocalFastModeOverride(enabled: boolean | undefined): void {
+		this.#localFastModeOverride = enabled;
 	}
 
 	/** Restores thinking state from a transcript without persisting a new entry. */
@@ -843,8 +864,8 @@ export class ModelControls {
 	isFastModeEnabled(): boolean {
 		const model = this.#model;
 		if (!model) return false;
-		const family = serviceTierFamily(model);
-		const tier = family ? this.#serviceTierByFamily[family] : undefined;
+		if (!serviceTierFamily(model)) return false;
+		const tier = this.effectiveServiceTier(model);
 		if (model.provider === "stencil" && !shouldSendServiceTier(tier, model)) return false;
 		return tier === "priority" || tier === "ultrafast";
 	}
@@ -864,7 +885,7 @@ export class ModelControls {
 		return (
 			model !== undefined &&
 			serviceTierFamily(model) === "openai" &&
-			this.#serviceTierByFamily.openai === "ultrafast" &&
+			this.effectiveServiceTier(model) === "ultrafast" &&
 			(model.provider !== "stencil" || shouldSendServiceTier("ultrafast", model))
 		);
 	}
@@ -881,7 +902,7 @@ export class ModelControls {
 		if (!model) return false;
 		// A fast-mode SKU sends Fast whatever the tier, so only the endpoint's fallback latch turns it off.
 		if (!anthropicForcesFastMode(model)) {
-			if (!this.#realizedFastTier(model, this.#serviceTierByFamily)) return false;
+			if (!this.#realizesFastTier(model, this.effectiveServiceTier(model))) return false;
 			const family = serviceTierFamily(model);
 			if (family && this.#withheldTierFamilies.has(family)) return false;
 		}
@@ -889,15 +910,15 @@ export class ModelControls {
 	}
 
 	/**
-	 * The fast tier a fresh session on `model` would realize from `tier.*` settings,
-	 * ignoring live session toggles. Feeds the next launch's startup status prepaint.
+	 * The fast tier a session would realize from configured tiers plus its current
+	 * global/local Fast overlay. Feeds the next launch's startup status prepaint.
 	 */
 	configuredFastTier(model: Model): FastServiceTier | undefined {
-		return this.#realizedFastTier(model, cfgTiers.get(this.#host.settings));
+		const tier = serviceTierForModel(this.#host.settings, model, cfgTiers.get(this.#host.settings));
+		return this.#realizesFastTier(model, this.#applyFastModeOverride(model, tier));
 	}
 
-	#realizedFastTier(model: Model, tiers: ServiceTierByFamily): FastServiceTier | undefined {
-		const tier = serviceTierForModel(this.#host.settings, model, tiers);
+	#realizesFastTier(model: Model, tier: ServiceTier | undefined): FastServiceTier | undefined {
 		if (tier === "ultrafast") return shouldSendServiceTier(tier, model) ? tier : undefined;
 		return realizesPriorityServiceTier(tier, model) ? "priority" : undefined;
 	}
@@ -910,7 +931,14 @@ export class ModelControls {
 	 * per-family tier map down to the entry for its family.
 	 */
 	effectiveServiceTier(model: Model | undefined = this.#model): ServiceTier | undefined {
-		return model ? serviceTierForModel(this.#host.settings, model, this.#serviceTierByFamily) : undefined;
+		if (!model) return undefined;
+		const tier = serviceTierForModel(this.#host.settings, model, this.#serviceTierByFamily);
+		return this.#applyFastModeOverride(model, tier);
+	}
+
+	#applyFastModeOverride(model: Model, tier: ServiceTier | undefined): ServiceTier | undefined {
+		const override = this.#localFastModeOverride ?? this.#globalFastModeOverride;
+		return applyFastModeOverride(model, tier, override);
 	}
 
 	/** The live per-family tier map, or `null` when empty (for session persistence). */

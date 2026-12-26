@@ -185,6 +185,7 @@ export const stateDefs = {
 		autoCompactionEnabled: absentAs("boolean", false),
 		fastModeEnabled: absentAs("boolean", false),
 		fastModeActive: absentAs("boolean", false),
+		globalFastModeEnabled: absentAs("boolean", false),
 		planModeEnabled: absentAs(doc("boolean", "Plan mode is on; `/plan on` and `/plan off` switch it."), false),
 		"fastModeSupported?": doc(
 			"boolean",
@@ -320,6 +321,7 @@ export const stateDefs = {
 	},
 	LineRange: { first: "number.integer", last: "number.integer" },
 	FastModeResult: { enabled: "boolean", active: "boolean" },
+	GlobalFastModeResult: { enabled: "boolean", revision: "number.integer" },
 	CompactionResult: {
 		summary: "string",
 		"shortSummary?": "string",

@@ -191,6 +191,9 @@ function parseAction(value: unknown): RemoteAction | undefined {
 			return nonEmptyString(value.model, 256) ? { kind: "model", model: value.model } : undefined;
 		case "effort":
 			return nonEmptyString(value.effort, 128) ? { kind: "effort", effort: value.effort } : undefined;
+		case "global_fast":
+			if (!Object.hasOwn(value, "enabled")) return { kind: "global_fast" };
+			return typeof value.enabled === "boolean" ? { kind: "global_fast", enabled: value.enabled } : undefined;
 		case "prompt_preset":
 			return nonEmptyString(value.preset, 256) ? { kind: "prompt_preset", preset: value.preset } : undefined;
 		case "btw": {
@@ -1675,6 +1678,7 @@ export class RemoteDesktopController {
 			action.kind === "ask" ||
 			action.kind === "model" ||
 			action.kind === "effort" ||
+			action.kind === "global_fast" ||
 			action.kind === "prompt_preset" ||
 			action.kind === "compact" ||
 			action.kind === "rewind" ||
@@ -2139,6 +2143,10 @@ export class RemoteDesktopController {
 		if (!sameJson(subscription.status, status)) delta.status = status;
 		if (!sameJson(subscription.projection.models, projection.models)) delta.models = projection.models ?? [];
 		if (!sameJson(subscription.projection.efforts, projection.efforts)) delta.efforts = projection.efforts ?? [];
+		if (!sameJson(subscription.projection.fastModeActive, projection.fastModeActive))
+			delta.fastModeActive = projection.fastModeActive;
+		if (!sameJson(subscription.projection.globalFastModeEnabled, projection.globalFastModeEnabled))
+			delta.globalFastModeEnabled = projection.globalFastModeEnabled;
 		if (!sameJson(subscription.projection.ask, projection.ask)) delta.ask = projection.ask ?? null;
 		if (!sameJson(subscription.projection.agents, projection.agents)) delta.agents = projection.agents;
 		if (!sameJson(subscription.projection.todos, projection.todos)) delta.todos = projection.todos;

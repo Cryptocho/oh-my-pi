@@ -9,21 +9,15 @@
  * a credit die unspent. Two rules, evaluated over EVERY stored Codex account
  * (not just the session's active one):
  *
- * - `expiring-credit` (salvage; any trigger): the account's soonest available
- *   credit expires within `salvageHorizonMs` and either chat window is at least
- *   {@link SALVAGE_MIN_USED_FRACTION} used, so redeeming restores real quota.
- *   As a last chance, credits expiring within {@link IMMINENT_RESET_EXPIRY_MS}
- *   are attempted even with a zero/shorter horizon or zero/unknown usage.
- *   This fallback ignores non-terminal deferrals, but keeps live credit
- *   eligibility, terminal-attempt dedupe, and the account cooldown. It still
- *   needs consent: under `unset` it is asked about, never spent unasked.
- *   The `keepCredits` reserve is deliberately ignored here — reserving a
- *   credit that is about to expire preserves nothing. If the window resets
- *   naturally before the credit expires, broader salvage skips the mostly-free
- *   window until the last-chance horizon. The backend may
- *   refuse a partial-usage consume with `nothing_to_reset`; that outcome is
- *   NON-terminal — the episode is deferred (not buried), so the credit is
- *   retried as usage grows or a window exhausts before expiry.
+ * - `expiring-credit` (any trigger): the account's soonest available credit
+ *   expires within {@link CODEX_EXPIRY_REDEEM_WINDOW_MS}. Redeem that one
+ *   silently even when usage is zero or unknown; spending earlier does not
+ *   salvage anything. This rule is independent of blocked-window consent,
+ *   but an explicit `no` for its governing window and the expiry-salvage
+ *   switch still disable it. The `keepCredits` reserve is deliberately
+ *   ignored — reserving a credit that is about to expire preserves nothing.
+ *   Due expiry bypasses non-terminal deferrals, but keeps live eligibility,
+ *   terminal-attempt dedupe, and the account cooldown.
  * - `blocked-account` (restore; `blocked` trigger only): a live 429 blocked
  *   the turn and no sibling credential could take over, so the pool is dry.
  *   Candidates are accounts with at least one genuinely exhausted normalized
@@ -79,11 +73,13 @@ export const MAX_PLAUSIBLE_WEEKLY_REMAINING_MS = 7 * 24 * 3_600_000 + 60 * 60_00
 export const MAX_PLAUSIBLE_PRIMARY_REMAINING_MS = 5 * 3_600_000 + 60 * 60_000;
 /** Slack before a live 429 deadline past the reported resets counts as a later window: the hint is rounded. */
 const LIVE_HINT_TOLERANCE_MS = 5 * 60_000;
-/** Shared last-chance expiry horizon; bypasses salvage usage thresholds and non-terminal deferrals, never consent or cooldown. */
+/** Claude's last-chance expiry horizon; bypasses usage thresholds and non-terminal deferrals. */
 export const IMMINENT_RESET_EXPIRY_MS = 5 * 60_000;
-/** Below this usage on BOTH chat windows, non-imminent salvage restores too little to bother. */
+/** Codex redemption happens only for the soonest available credit in its final 30 minutes. */
+export const CODEX_EXPIRY_REDEEM_WINDOW_MS = 30 * 60_000;
+/** Usage threshold retained for Claude salvage and passive Codex expiry status. */
 export const SALVAGE_MIN_USED_FRACTION = 0.25;
-/** Retry spacing after a non-terminal consume outcome, except during imminent-expiry salvage. */
+/** Retry spacing after a non-terminal consume outcome, except during due-expiry redemption. */
 export const REDEEM_RETRY_DEFER_MS = 30 * 60_000;
 
 /** Report must be no older than the 5-min usage cache TTL plus slack. */
@@ -116,15 +112,24 @@ export function resetWindowMode(modes: ResetWindowModes, window: ResetWindow | u
 /** Planner settings from a provider's `codexResets.*` or `claudeResets.*` group. */
 export function resetPlanSettings(
 	modes: ResetWindowModes,
-	cfg: { minBlockedMinutes: number; keepCredits: number; salvageHorizonHours: number; expirySalvage?: boolean },
-): CodexResetPlanInput["settings"] {
+	cfg: { minBlockedMinutes: number; keepCredits: number; salvageHorizonHours?: number; expirySalvage?: boolean },
+): ResetPlanSettings {
 	return {
 		modes,
 		minBlockedMinutes: Math.max(0, cfg.minBlockedMinutes),
 		keepCredits: Math.max(0, Math.trunc(cfg.keepCredits)),
-		salvageHorizonMs: Math.max(0, cfg.salvageHorizonHours) * 3_600_000,
+		salvageHorizonMs: Math.max(0, cfg.salvageHorizonHours ?? 0) * 3_600_000,
 		expirySalvage: cfg.expirySalvage ?? true,
 	};
+}
+
+/** Shared planner settings; only Claude uses the broader salvage horizon. */
+export interface ResetPlanSettings {
+	modes: ResetWindowModes;
+	minBlockedMinutes: number;
+	keepCredits: number;
+	salvageHorizonMs: number;
+	expirySalvage: boolean;
 }
 
 /** What woke the planner. `sweep` may only salvage; `blocked` may also restore. */
@@ -149,7 +154,6 @@ export type CodexResetSkipReason =
 	| "no-credits"
 	| "reserve"
 	| "no-expiring-credit"
-	| "window-mostly-free"
 	| "already-attempted"
 	| "cooldown";
 
@@ -167,9 +171,7 @@ export interface CodexResetPlanInput {
 		minBlockedMinutes: number;
 		/** `blocked-account`: never spend below this many remaining credits. */
 		keepCredits: number;
-		/** `expiring-credit`: broader salvage window; `<= 0` leaves only the five-minute fallback. */
-		salvageHorizonMs: number;
-		/** `expiring-credit`: `false` turns the whole rule off, five-minute fallback included. */
+		/** `expiring-credit`: `false` turns the whole rule off. */
 		expirySalvage: boolean;
 	};
 	/** Active account (marks the preferred restore candidate); may be undefined. */
@@ -229,20 +231,22 @@ export interface CodexResetSkip {
 }
 
 export interface CodexResetPlan {
-	/** At most one `blocked-account` action (first), then salvages by soonest expiry. */
+	/** At most one `blocked-account` action (first), then due expiring-credit actions by expiry. */
 	actions: CodexResetAction[];
 	/** Diagnostics for `logger.debug` and tests. */
 	skipped: CodexResetSkip[];
 }
 
 /** Soonest future-expiring available credit, or undefined. */
-function soonestAvailableCredit(
+export function soonestAvailableCodexCredit(
 	credits: readonly UsageResetCreditDetail[] | undefined,
 	nowMs: number,
 ): { id: string | undefined; expiresAtMs: number } | undefined {
 	let soonest: { id: string | undefined; expiresAtMs: number } | undefined;
 	for (const credit of credits ?? []) {
-		if ((credit.status ?? "available") !== "available") continue;
+		if ((credit.status ?? "available") !== "available" || credit.usable === false || credit.remainingCount === 0) {
+			continue;
+		}
 		if (!credit.expiresAt) continue;
 		const expiry = Date.parse(credit.expiresAt);
 		if (Number.isNaN(expiry) || expiry <= nowMs) continue;
@@ -305,6 +309,11 @@ function codexChatWindows(report: UsageReport): CodexChatWindowSnapshot[] {
 	if (primary) windows.push(snapshotChatWindow(primary, "5h"));
 	if (weekly) windows.push(snapshotChatWindow(weekly, "weekly"));
 	return windows;
+}
+
+/** The normalized Codex weekly chat window, classified by its reported duration/id. */
+export function codexWeeklyChatWindow(report: UsageReport): CodexChatWindowSnapshot | undefined {
+	return codexChatWindows(report).find(window => window.window === "weekly");
 }
 
 /**
@@ -385,20 +394,25 @@ export function planCodexResetRedemptions(input: CodexResetPlanInput): CodexRese
 			skipped.push({ accountKey, rule: "account", reason: "stale-report" });
 			continue;
 		}
-		const available = report.resetCredits?.availableCount;
+		const inventory = report.resetCredits;
+		const available = inventory?.availableCount;
 		// Can't verify availability from the snapshot → don't spend (precision over recall).
-		if (available === undefined) {
+		if (!inventory || available === undefined) {
 			skipped.push({ accountKey, rule: "account", reason: "credits-unknown" });
 			continue;
 		}
-		if (available < 1) {
+		if (
+			available < 1 ||
+			inventory.eligible === false ||
+			(inventory.redeemableCount !== undefined && inventory.redeemableCount < 1)
+		) {
 			skipped.push({ accountKey, rule: "account", reason: "no-credits" });
 			continue;
 		}
 		const windows = codexChatWindows(report);
 		const baseLabel = email ?? accountId ?? accountKey;
 		const label = orgId && orgId !== baseLabel ? `${baseLabel} (${orgId})` : baseLabel;
-		const soonestCredit = soonestAvailableCredit(report.resetCredits?.credits, nowMs);
+		const soonestCredit = soonestAvailableCodexCredit(report.resetCredits?.credits, nowMs);
 		snapshots.push({
 			accountKey,
 			target: {
@@ -584,7 +598,7 @@ export function planCodexResetRedemptions(input: CodexResetPlanInput): CodexRese
 		}
 	}
 
-	// --- expiring-credit: salvage every credit that would otherwise die.
+	// --- expiring-credit: spend the soonest available credit only when due.
 	const salvages: CodexResetAction[] = [];
 	if (!settings.expirySalvage) skipped.push({ accountKey: "*", rule: "expiring-credit", reason: "disabled" });
 	for (const snapshot of settings.expirySalvage ? snapshots : []) {
@@ -592,36 +606,21 @@ export function planCodexResetRedemptions(input: CodexResetPlanInput): CodexRese
 		const rule = "expiring-credit" as const;
 		const skip = (reason: CodexResetSkipReason) => skipped.push({ accountKey: snapshot.accountKey, rule, reason });
 		const expiresAtMs = snapshot.creditExpiresAtMs;
-		const imminent =
-			expiresAtMs !== undefined && expiresAtMs > nowMs && expiresAtMs - nowMs <= IMMINENT_RESET_EXPIRY_MS;
-		if (
-			expiresAtMs === undefined ||
-			(!imminent && !(settings.salvageHorizonMs > 0 && expiresAtMs - nowMs <= settings.salvageHorizonMs))
-		) {
+		const expiringSoon =
+			expiresAtMs !== undefined && expiresAtMs > nowMs && expiresAtMs - nowMs <= CODEX_EXPIRY_REDEEM_WINDOW_MS;
+		if (!expiringSoon) {
 			skip("no-expiring-credit");
 			continue;
 		}
-		// Broader salvage needs meaningful usage in either chat window. In the
-		// last five minutes, live credit eligibility outranks zero/unknown usage:
-		// let the provider decide whether there is anything left to restore.
 		const fullestWindow = fullestChatWindow(snapshot.windows);
 		const salvageUsedFraction = fullestWindow?.usedFraction;
 		if (resetWindowMode(settings.modes, fullestWindow?.window) === "no") {
 			skip("window-disabled");
 			continue;
 		}
-		if (!imminent && (salvageUsedFraction === undefined || salvageUsedFraction < SALVAGE_MIN_USED_FRACTION)) {
-			skip("window-mostly-free");
-			continue;
-		}
 		const attemptKey = salvageAttemptKey(snapshot.accountKey, expiresAtMs);
 		if (input.attemptedKeys.has(attemptKey)) {
 			skip("already-attempted");
-			continue;
-		}
-		const deferredUntil = input.deferredUntilByKey.get(attemptKey);
-		if (!imminent && deferredUntil !== undefined && nowMs < deferredUntil) {
-			skip("deferred");
 			continue;
 		}
 		if (cooledDown(snapshot.accountKey)) {
@@ -704,6 +703,8 @@ export function overlayLiveResetCredits(
 			metadata: { ...report.metadata, resetCreditCredentialId: status.credentialId },
 			resetCredits: {
 				availableCount: status.availableCount,
+				...(status.redeemableCount === undefined ? {} : { redeemableCount: status.redeemableCount }),
+				...(status.eligible === undefined ? {} : { eligible: status.eligible }),
 				credits: status.credits
 					.filter(credit => (credit.status ?? "available") === "available")
 					.map(credit => ({
@@ -711,6 +712,7 @@ export function overlayLiveResetCredits(
 						grantedAt: credit.grantedAt,
 						expiresAt: credit.expiresAt,
 						status: credit.status,
+						usable: credit.usable,
 					})),
 			},
 		};
@@ -743,6 +745,8 @@ export function overlayLiveResetCredits(
 				},
 				resetCredits: {
 					availableCount: active.availableCount,
+					...(active.redeemableCount === undefined ? {} : { redeemableCount: active.redeemableCount }),
+					...(active.eligible === undefined ? {} : { eligible: active.eligible }),
 					credits: active.credits
 						.filter(credit => (credit.status ?? "available") === "available")
 						.map(credit => ({
@@ -750,6 +754,7 @@ export function overlayLiveResetCredits(
 							grantedAt: credit.grantedAt,
 							expiresAt: credit.expiresAt,
 							status: credit.status,
+							usable: credit.usable,
 						})),
 				},
 			});

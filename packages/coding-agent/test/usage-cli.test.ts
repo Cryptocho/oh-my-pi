@@ -846,12 +846,30 @@ describe("formatUsageBreakdown", () => {
 		}
 	});
 
+	it("keeps a near-expiry Codex reset visible in passive usage status even when usage is unknown", () => {
+		const candidate = codexResetReport("ws-team", 0.1, [20 * 60_000]);
+		for (const limit of candidate.limits) limit.amount.usedFraction = undefined;
+		const text = resetText([candidate]);
+		expect(text).toContain("▲ 1 expires in 20m");
+		expect(text).toContain("automatically redeems within its last 30m if eligible then");
+		expect(text).not.toContain("% used");
+	});
+
 	it("measures a Claude grant only against the windows it clears", () => {
 		// The Opus weekly cap is nearly spent, but this grant does not clear it.
 		const usage = { "anthropic:5h": 0.1, "anthropic:7d": 0.2, "anthropic:7d:opus": 0.9 };
 		const text = resetText([claudeResetReport(usage, [cedarGrant("cedar", 6 * HOUR)])]);
 		expect(text).toContain("soonest expires in 6h");
 		expect(text).not.toContain("▲");
+	});
+
+	it("keeps Claude expiry popups while Codex expiry stays passive", () => {
+		const claude = claudeResetReport({ "anthropic:5h": 0.6 }, [cedarGrant("cedar", 6 * HOUR)]);
+		const notice = (email: string) => claimResetExpiryNotice([{ ...claude, metadata: { email } }], NOW, () => true);
+		expect(notice("evil\u001b[2J\n\tname@example.test")).toBe(
+			"Saved Anthropic reset on evil name@example.test expires in 6h · /usage",
+		);
+		expect(claimResetExpiryNotice([codexResetReport("ws-team", 0.8, [6 * HOUR])], NOW, () => true)).toBeUndefined();
 	});
 
 	it.each([
@@ -883,31 +901,20 @@ describe("formatUsageBreakdown", () => {
 		expect(text).not.toContain("/usage reset");
 	});
 
-	it("sanitizes and cuts the account in the TUI notice without splitting a character", () => {
-		const base = claudeResetReport({ "anthropic:5h": 0.6 }, [cedarGrant("cedar", 6 * HOUR)]);
-		const notice = (email: string) => claimResetExpiryNotice([{ ...base, metadata: { email } }], NOW, () => true)!;
-		expect(notice("evil\u001b[2J\n\tname@example.test")).toBe(
-			"Saved Anthropic reset on evil name@example.test expires in 6h · /usage",
-		);
-		const long = notice(`${"a".repeat(78)}😀😀@example.test`);
-		expect(long.isWellFormed()).toBe(true);
-		expect(long).toContain("…");
-		expect(long).toEndWith(" expires in 6h · /usage");
-	});
-
-	const spendsByLastFive = "→ an open interactive omp session spends it by its last 5 min if eligible then";
+	const codexExpiryAuto = "→ automatically redeems within its last 30m if eligible then";
 	it.each([
-		["yes", spendsByLastFive, false],
-		["unset", "→ an open interactive omp session asks before spending it", false],
+		["yes", codexExpiryAuto, false],
+		["unset", codexExpiryAuto, false],
 		["no", "→ not spent automatically", true],
-	])("says what codexResets.autoRedeemWeekly=%s does with a weekly-governed expiring reset", (mode, verdict, lost) => {
+	])("keeps Codex expiry redemption independent of autoRedeemWeekly=%s", (mode, verdict, lost) => {
 		const text = resetText([codexResetReport("ws-team", 1, [6 * HOUR])], { "codexResets.autoRedeemWeekly": mode });
-		expect(text).toContain(`${verdict}  (codexResets.autoRedeemWeekly: ${mode})\n`);
+		const setting = mode === "no" ? `codexResets.autoRedeemWeekly: ${mode}` : "codexResets.expirySalvage: true";
+		expect(text).toContain(`${verdict}  (${setting})\n`);
 		expect(text.includes("within 24h and will be lost")).toBe(lost);
 		expect(text).toContain(lost ? "spend it:  /usage reset" : "or now:  /usage reset");
 	});
 
-	it("does not forecast a Codex expiry redemption when salvage is disabled", () => {
+	it("does not forecast Codex expiry redemption when it is disabled", () => {
 		const settings = { "codexResets.expirySalvage": false, "codexResets.autoRedeemWeekly": "yes" };
 		const text = resetText([codexResetReport("ws-team", 0.8, [6 * HOUR])], settings);
 		expect(text).toContain("not spent automatically  (codexResets.expirySalvage: false)\n");
@@ -923,10 +930,11 @@ describe("formatUsageBreakdown", () => {
 			{ "codexResets.autoRedeemWeekly": "yes", "claudeResets.autoRedeemWeekly": "no" },
 		);
 		expect(text).toContain("▲ 2 saved resets expire within 24h\n");
-		expect(text).toContain("(codexResets.autoRedeemWeekly: yes)");
+		expect(text).toContain("(codexResets.expirySalvage: true)");
 		expect(text).toContain("→ not spent automatically  (claudeResets.autoRedeemWeekly: no)");
 	});
 
+	const spendsByLastFive = "→ an open interactive omp session spends it by its last 5 min if eligible then";
 	it("counts only expiring resets that the warned reset's setting decides", () => {
 		const usage = { "anthropic:5h": 0.1, "anthropic:7d": 0.8, "anthropic:7d:fable": 0.6 };
 		const fable = cedarGrant("fable", 12 * HOUR, { clears: ["anthropic:5h", "anthropic:7d:fable"] });

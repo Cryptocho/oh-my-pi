@@ -854,7 +854,9 @@ function formatExpiringResets(warning: ResetExpiryWarning, nowMs: number): strin
 function formatResetSpendVerdict(verdict: ResetSpendVerdict): string {
 	const outcome =
 		verdict.kind === "auto"
-			? "an open interactive omp session spends it by its last 5 min if eligible then"
+			? verdict.autoWithinMs !== undefined
+				? `automatically redeems within its last ${formatDuration(verdict.autoWithinMs)} if eligible then`
+				: "an open interactive omp session spends it by its last 5 min if eligible then"
 			: verdict.kind === "ask"
 				? "an open interactive omp session asks before spending it"
 				: "not spent automatically";
@@ -886,9 +888,12 @@ function formatResetExpiryBanner(
 		const identity = formatReportIdentity(report, peers, peers.indexOf(report), redaction);
 		const expiry = new Date(warning.expiresAtMs);
 		const expiresAt = `${expiry.toLocaleDateString(undefined, { month: "short", day: "numeric" })} ${expiry.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })}`;
-		const used = `${limitTitle(warning.limit)} ${Math.round(warning.usedFraction * 100)}% used`;
+		const used =
+			warning.usedFraction === undefined
+				? ""
+				: ` · ${limitTitle(warning.limit)} ${Math.round(warning.usedFraction * 100)}% used`;
 		lines.push(
-			`  ${providerDisplayName(warning.provider)} · ${identity} · ${formatExpiringResets(warning, nowMs)} (${expiresAt}) · ${used}`,
+			`  ${providerDisplayName(warning.provider)} · ${identity} · ${formatExpiringResets(warning, nowMs)} (${expiresAt})${used}`,
 		);
 		lines.push(`    ${chalk.dim(formatResetSpendVerdict(verdicts[index]!))}`);
 		if (!warning.usableNow) return;

@@ -246,7 +246,9 @@ describe("RemoteDataAdapter", () => {
 		expect(connection.transcript).toBe(transcript);
 		expect(transcript.getMessageIds(connection.descriptor.id)).toEqual(["user-session-a"]);
 		expect(transcript.hasOlder(connection.descriptor.id)).toBe(true);
-		await expect(connection.commands.runCommand("globalfast", "on")).resolves.toBe("全局快速模式已启用。");
+		const acceptedMessage = "全局快速模式变更请求已提交，状态将由远端更新。";
+		await expect(connection.commands.runCommand("globalfast", "on")).resolves.toBe(acceptedMessage);
+		await expect(connection.commands.runCommand("globalfast")).resolves.toBe(acceptedMessage);
 		const beforeUpdate = connection.getSnapshot();
 		remote.emit({
 			event: "session",
@@ -268,10 +270,11 @@ describe("RemoteDataAdapter", () => {
 			expect(updatedSnapshot.todos[0]?.id).toBe("todo-2");
 			expect(updatedSnapshot).toMatchObject({ fastModeActive: true, globalFastModeEnabled: true });
 		}
-		await expect(connection.commands.runCommand("globalfast")).resolves.toBe("全局快速模式已关闭。");
+		await expect(connection.commands.runCommand("globalfast", "off")).resolves.toBe(acceptedMessage);
 		await connection.commands.runCommand("fast", "on");
 		expect(remote.calls.filter(call => call.method === "send").map(call => call.params.action)).toEqual([
 			{ kind: "global_fast", enabled: true },
+			{ kind: "global_fast" },
 			{ kind: "global_fast", enabled: false },
 			{ kind: "send", text: "/fast on" },
 		]);
@@ -388,7 +391,7 @@ describe("RemoteDataAdapter", () => {
 		adapter.dispose();
 	});
 
-	it("rejects a toggle when a remote host has not projected global Fast state", async () => {
+	it("sends an atomic toggle when a remote host has not projected global Fast state", async () => {
 		const tuple = { computerId: "computer-a", instanceId: "instance-old", sessionId: "session-old" };
 		const remote = fakeBridge([instance(tuple.instanceId, tuple.sessionId)], sessionId => ({
 			...snapshot(sessionId),
@@ -401,8 +404,11 @@ describe("RemoteDataAdapter", () => {
 		await connection.loadInitial();
 		const sendsBefore = remote.calls.filter(call => call.method === "send").length;
 
-		await expect(connection.commands.runCommand("globalfast")).rejects.toMatchObject({ code: "unsupported_action" });
-		expect(remote.calls.filter(call => call.method === "send")).toHaveLength(sendsBefore);
+		await expect(connection.commands.runCommand("globalfast")).resolves.toBe(
+			"全局快速模式变更请求已提交，状态将由远端更新。",
+		);
+		expect(remote.calls.filter(call => call.method === "send")).toHaveLength(sendsBefore + 1);
+		expect(remote.calls.filter(call => call.method === "send").at(-1)?.params.action).toEqual({ kind: "global_fast" });
 		adapter.dispose();
 	});
 

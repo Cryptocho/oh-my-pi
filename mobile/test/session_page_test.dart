@@ -222,6 +222,9 @@ class ChatClient extends Fake implements RemoteClient {
     if (action['kind'] == 'prompt_preset') {
       deliver({'type': 'ack', 'id': id, 'accepted': true, 'message': '已接受'});
     }
+    if (action['kind'] == 'global_fast') {
+      deliver({'type': 'ack', 'id': id, 'accepted': true, 'message': '已接受'});
+    }
     return id!;
   }
 
@@ -355,6 +358,7 @@ Future<ChatClient> openChat(
   Set<String> failingAttachments = const {},
   Set<String> invalidAttachments = const {},
   Map<String, String> blockTextResponses = const {},
+  bool disableAnimations = false,
 }) async {
   tester.view.devicePixelRatio = devicePixelRatio;
   tester.view.physicalSize = size;
@@ -378,11 +382,18 @@ Future<ChatClient> openChat(
     home: const SizedBox.shrink(),
     initialRoute: '/session',
     routes: {
-      '/session': (_) => SessionPage(
-        app: app,
-        instance: displayedInstance ?? instance,
-        initialSessionId: (displayedInstance ?? instance).status.sessionId,
-      ),
+      '/session': (context) {
+        final page = SessionPage(
+          app: app,
+          instance: displayedInstance ?? instance,
+          initialSessionId: (displayedInstance ?? instance).status.sessionId,
+        );
+        if (!disableAnimations) return page;
+        return MediaQuery(
+          data: MediaQuery.of(context).copyWith(disableAnimations: true),
+          child: page,
+        );
+      },
     },
   );
   await tester.pumpWidget(
@@ -423,6 +434,136 @@ void main() {
     final fontLoader = FontLoader('OmpTitle')
       ..addFont(rootBundle.load('assets/fonts/OmpTitle.ttf'));
     await fontLoader.load();
+  });
+
+  testWidgets(
+    'effective Fast snapshot and idle deltas animate the composer; /globalfast toggles the global setting',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [],
+        snapshot: {'fastModeActive': false, 'globalFastModeEnabled': false},
+      );
+      const edgeKey = ValueKey('global-fast-composer-edge');
+      expect(find.byKey(edgeKey), findsNothing);
+
+      client.deliver({
+        'type': 'delta',
+        'seq': 2,
+        'fastModeActive': true,
+        'globalFastModeEnabled': true,
+      });
+      await tester.pump();
+      expect(find.byKey(edgeKey), findsOneWidget);
+      final edge = tester.widget<DecoratedBox>(find.byKey(edgeKey));
+      final firstColor = (edge.decoration as BoxDecoration).border!.top.color;
+      await tester.pump(const Duration(milliseconds: 140));
+      final nextColor =
+          (tester.widget<DecoratedBox>(find.byKey(edgeKey)).decoration
+                  as BoxDecoration)
+              .border!
+              .top
+              .color;
+      expect(nextColor, isNot(firstColor));
+
+      client.deliver({
+        'type': 'delta',
+        'seq': 3,
+        'fastModeActive': false,
+        'globalFastModeEnabled': true,
+      });
+      await tester.pump();
+      expect(find.byKey(edgeKey), findsNothing);
+      await tester.enterText(
+        find.byKey(const ValueKey('session-composer')),
+        '/globalfast toggle',
+      );
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pump();
+      await tester.pump();
+      expect(client.actions.last, {'kind': 'global_fast'});
+
+      client.deliver({
+        'type': 'delta',
+        'seq': 4,
+        'fastModeActive': false,
+        'globalFastModeEnabled': false,
+      });
+      await tester.pump();
+      expect(find.byKey(edgeKey), findsNothing);
+    },
+  );
+
+  testWidgets('Fast edge stays static when reduced motion is enabled', (
+    tester,
+  ) async {
+    await openChat(
+      tester,
+      [],
+      disableAnimations: true,
+      snapshot: {'fastModeActive': true, 'globalFastModeEnabled': true},
+    );
+    const edgeKey = ValueKey('global-fast-composer-edge');
+    expect(find.byKey(edgeKey), findsOneWidget);
+    final initial =
+        (tester.widget<DecoratedBox>(find.byKey(edgeKey)).decoration
+                as BoxDecoration)
+            .border!
+            .top
+            .color;
+    await tester.pump(const Duration(seconds: 3));
+    final later =
+        (tester.widget<DecoratedBox>(find.byKey(edgeKey)).decoration
+                as BoxDecoration)
+            .border!
+            .top
+            .color;
+    expect(later, initial);
+  });
+
+  testWidgets('Fast edge resets when the subscribed session changes', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [],
+      snapshot: {'fastModeActive': true, 'globalFastModeEnabled': true},
+    );
+    const edgeKey = ValueKey('global-fast-composer-edge');
+    expect(find.byKey(edgeKey), findsOneWidget);
+    client.deliver({
+      'type': 'snapshot',
+      'seq': 2,
+      'sessionId': 'session-b',
+      'status': {...instance.status.toJson(), 'sessionId': 'session-b'},
+      'blocks': const [],
+      'rights': {'mode': 'owner'},
+    });
+    await tester.pump();
+    expect(find.byKey(edgeKey), findsNothing);
+  });
+
+  testWidgets('session-control guests cannot use /globalfast', (tester) async {
+    final client = await openChat(
+      tester,
+      [],
+      identityId: 'guest',
+      snapshot: {
+        'rights': {'mode': 'control'},
+      },
+    );
+    final composer = find.byKey(const ValueKey('session-composer'));
+    await tester.enterText(composer, '/globalfast on');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump();
+    expect(client.actions, isEmpty);
+    expect(find.text('只有电脑所有者可以更改 Global Fast'), findsOneWidget);
+    expect(
+      tester.widget<TextField>(composer).controller!.text,
+      '/globalfast on',
+    );
   });
 
   testWidgets(

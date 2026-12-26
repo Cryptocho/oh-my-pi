@@ -198,6 +198,7 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 				const ultra = name === "ultrafast" || legacyUltra;
 				const tier = legacyUltra ? "Ultrafast" : label;
 				const model = session.model;
+				if (!ultra) await session.refreshGlobalFastModeState();
 				const enabled = speedTierEnabled(session, ultra);
 				const enable = toggleTarget(legacyUltra ? "on" : arg, enabled);
 				if (enable === undefined) return undefined;
@@ -528,8 +529,37 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			else runtime.ctx.showModelSelector({ temporaryOnly: true });
 		},
 	},
-	speedToggle("fast", "Toggle fast service (priority tier)"),
+	speedToggle("fast", "Toggle Fast for this session; the next global Fast update replaces this local choice"),
 	speedToggle("ultrafast", "Toggle Ultrafast service on supported OpenAI-family models"),
+	{
+		name: "globalfast",
+		inline: true,
+		inlineArgumentCompleter: () => completeToggle,
+		icon: "fast",
+		description: "Set Fast for all sessions on this computer; automatic policy changes can supersede it",
+		acpDescription: "Set Fast for every session on this computer",
+		acpInputHint: "[on|off|toggle]",
+		allowArgs: true,
+		getTuiAutocompleteDescription: runtime =>
+			`Global Fast: ${runtime.ctx.viewSession.isGlobalFastModeEnabled() ? "on" : "off"}`,
+		...replyHandlers(
+			"Usage: /globalfast [on|off|toggle]",
+			async (args, session) => {
+				const normalized = args.trim().toLowerCase();
+				if (normalized === "" || normalized === "toggle") {
+					const enabled = await session.toggleGlobalFastMode();
+					await session.waitForServiceTierSync();
+					return `Global Fast mode ${enabled ? "enabled" : "disabled"}.`;
+				}
+				const enabled = toggleTarget(normalized, session.isGlobalFastModeEnabled());
+				if (enabled === undefined) return undefined;
+				const applied = await session.setGlobalFastMode(enabled);
+				await session.waitForServiceTierSync();
+				return `Global Fast mode ${applied ? "enabled" : "disabled"}.`;
+			},
+			feedback.state,
+		),
+	},
 	{
 		name: "slow",
 		inline: true,

@@ -5348,12 +5348,14 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 			await revived.syncInheritedModelRoleNow?.();
 			if (serviceTierInherited) {
 				const parentId = AgentRegistry.global().get(id)?.parentId;
-				const parentTiers = parentId
-					? AgentRegistry.global().get(parentId)?.session?.serviceTierByFamily
-					: undefined;
+				const parentSession = parentId ? AgentRegistry.global().get(parentId)?.session : undefined;
+				const parentTiers = parentSession?.serviceTierByFamily;
 				const inheritedTiers = parentTiers ?? capture.spec.parentServiceTier;
 				if (inheritedTiers !== undefined && revived.syncInheritedServiceTiers) {
-					await revived.syncInheritedServiceTiers(inheritedTiers ?? {});
+					await revived.syncInheritedServiceTiers(
+						inheritedTiers ?? {},
+						parentSession?.getLocalFastModeOverride() ?? null,
+					);
 				}
 			}
 			mcpFollower?.bind(revived);
@@ -6155,7 +6157,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						: undefined;
 					const parentTiers = parentSession?.serviceTierByFamily ?? options.parentServiceTier;
 					if (parentTiers !== undefined && session.syncInheritedServiceTiers) {
-						await awaitAbortable(session.syncInheritedServiceTiers(parentTiers ?? {}));
+						await awaitAbortable(
+							session.syncInheritedServiceTiers(
+								parentTiers ?? {},
+								parentSession?.getLocalFastModeOverride() ?? null,
+							),
+						);
 					}
 				}
 				// Stash the sibling family candidate once the child session exists,

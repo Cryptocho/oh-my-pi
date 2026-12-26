@@ -57,6 +57,7 @@ describe("buildAvailableSlashCommands", () => {
 		});
 		expect(byName["reset-usage"]).toBeUndefined();
 		expect(byName["extended-context"].description).toBe("Toggle extended context");
+		expect(byName.globalfast.source).toBe("builtin");
 		expect(byName["skill:reviewer"].description).toBe("Review code");
 		expect(byName["git-sync"].input).toEqual({ hint: "[base]" });
 		expect(byName.notes.input).toBeUndefined();

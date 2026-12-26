@@ -100,6 +100,17 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 
 	{ name: "get_state", doc: "Snapshot the session state.", result: "SessionState" },
 	{
+		name: "get_global_fast_mode",
+		doc: "Read the computer-wide Fast value and its global-change revision.",
+		result: "GlobalFastModeResult",
+	},
+	{
+		name: "set_global_fast_mode",
+		doc: "Set Fast for every session on this computer; omit enabled to toggle atomically. A later automatic policy edge may supersede it.",
+		params: { "enabled?": "boolean" },
+		result: "GlobalFastModeResult",
+	},
+	{
 		name: "get_desktop_status",
 		doc: "Snapshot effective statusLine settings and live fields for native desktop presentation.",
 		result: "DesktopStatusSnapshot",

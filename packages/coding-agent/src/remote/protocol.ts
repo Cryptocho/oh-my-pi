@@ -258,6 +258,8 @@ export interface RemoteSessionProjection {
 	compactModes?: string[];
 	branchSummaryEnabled?: boolean;
 	transients?: RemoteTransientEvent[];
+	fastModeActive?: boolean;
+	globalFastModeEnabled?: boolean;
 }
 
 /** Displayable user messages that have not yet appeared in the transcript. */
@@ -275,6 +277,7 @@ export type RemoteAction =
 	| { kind: "ask"; askId: string; answers: Record<string, string | string[]> }
 	| { kind: "model"; model: string }
 	| { kind: "effort"; effort: string }
+	| { kind: "global_fast"; enabled?: boolean }
 	| { kind: "btw"; operation: "history" }
 	| {
 			kind: "btw";
@@ -315,6 +318,7 @@ export type RemoteSessionAction =
 	| { kind: "ask"; askId: string; answers: Record<string, string | string[]> }
 	| { kind: "model"; model: string }
 	| { kind: "effort"; effort: string }
+	| { kind: "global_fast"; enabled?: boolean }
 	| { kind: "btw"; operation: "history" }
 	| {
 			kind: "btw";
@@ -398,6 +402,8 @@ export type RemoteSessionResponse =
 			operations?: RemoteOperation[];
 			compactModes?: string[];
 			branchSummaryEnabled?: boolean;
+			fastModeActive?: boolean;
+			globalFastModeEnabled?: boolean;
 			transients?: RemoteTransientEvent[];
 			controlRequests?: RemoteControlRequest[];
 	  }
@@ -460,6 +466,8 @@ export type RemoteSessionResponse =
 			queuedMessages?: RemoteQueuedMessages;
 			promptPreset?: string;
 			promptPresets?: string[];
+			fastModeActive?: boolean;
+			globalFastModeEnabled?: boolean;
 			transients?: RemoteTransientEvent[];
 			removeTransients?: string[];
 	  }

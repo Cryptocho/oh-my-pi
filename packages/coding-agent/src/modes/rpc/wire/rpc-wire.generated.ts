@@ -602,6 +602,7 @@ export interface SessionState {
 	autoCompactionEnabled?: boolean;
 	fastModeEnabled?: boolean;
 	fastModeActive?: boolean;
+	globalFastModeEnabled?: boolean;
 	/** Plan mode is on; `/plan on` and `/plan off` switch it. */
 	planModeEnabled?: boolean;
 	/** Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown. */
@@ -710,6 +711,11 @@ export interface LineRange {
 export interface FastModeResult {
 	enabled: boolean;
 	active: boolean;
+}
+
+export interface GlobalFastModeResult {
+	enabled: boolean;
+	revision: number;
 }
 
 export interface CompactionResult {
@@ -1200,6 +1206,15 @@ export interface ModelChangedEvent {
 	type: "model_changed";
 }
 
+/** The effective Fast state changed locally or through a computer-wide update. */
+export interface FastModeChangedEvent {
+	type: "fast_mode_changed";
+	active: boolean;
+	enabled: boolean;
+	globalEnabled: boolean;
+	source: "local" | "global" | "automatic";
+}
+
 export interface ConfigWarningsChangedEvent {
 	type: "config_warnings_changed";
 }
@@ -1286,7 +1301,7 @@ export interface PromptPresetChangedEvent {
 }
 
 /** A session event, discriminated by `type`; `set_event_filter` selects which are sent. */
-export type RpcAgentEvent = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent | PromptPresetChangedEvent;
+export type RpcAgentEvent = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | FastModeChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent | PromptPresetChangedEvent;
 
 /** First frame after startup; transport fields are absent on servers without protocol v2. */
 export interface ReadyEvent {
@@ -1882,6 +1897,10 @@ export interface OpenSessionParams {
 	modelId?: string;
 }
 
+export interface SetGlobalFastModeParams {
+	enabled?: boolean;
+}
+
 export interface GetControlOpenParams {
 	sessionId: string;
 }
@@ -2259,6 +2278,8 @@ export interface RpcWireCommands {
 	clear_context: { params: undefined; result: ClearContextResult };
 	open_session: { params: OpenSessionParams; result: OpenSessionResult };
 	get_state: { params: undefined; result: SessionState };
+	get_global_fast_mode: { params: undefined; result: GlobalFastModeResult };
+	set_global_fast_mode: { params: SetGlobalFastModeParams; result: GlobalFastModeResult };
 	get_desktop_status: { params: undefined; result: DesktopStatusSnapshot };
 	get_desktop_report: { params: DesktopReportParams; result: DesktopReportData };
 	get_control_open: { params: GetControlOpenParams; result: ControlOpenState };

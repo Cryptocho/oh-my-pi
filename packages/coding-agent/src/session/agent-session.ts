@@ -164,6 +164,7 @@ import {
 	type JobResultData,
 } from "./transcript/tool-execution";
 import { formatUsageResetWindow } from "./usage-display";
+import { getGlobalFastCoordinator, type GlobalFastCoordinator, type GlobalFastModeState } from "./global-fast";
 import { loadAdvisorTranscriptCosts } from "../advisor/transcript-costs";
 import {
 	CLOSED_ASYNC_DELIVERY,
@@ -1601,6 +1602,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** This task child follows the parent session's live per-family service tiers. */
 	#inheritServiceTiers = false;
 	#pendingServiceTierSync: Promise<void> | undefined;
+	#globalFastCoordinator: GlobalFastCoordinator | undefined;
+	#unsubscribeGlobalFast: (() => void) | undefined;
+	#globalFastRevision = -1;
+	#lastGlobalFastEnabled = false;
+	#localFastModeOverride: boolean | undefined;
+	#resetExpiryPollTimer: NodeJS.Timeout | undefined;
 	/** Names `agent://` and `session://` mention chips: this session's agents, mesh peers, indexed session titles. */
 	readonly mentionHost: MentionChipHost = {
 		localAgentLabel: id => this.#agentRegistry?.get(id)?.displayName,
@@ -3057,7 +3064,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Resolve the wire service-tier per request so the Fireworks Priority
 		// toggle scopes priority to Fireworks alone, without mutating the shared
 		// session `serviceTier` that drives `/fast` and OpenAI/Anthropic priority.
-		this.agent.serviceTierResolver = model => this.#models.effectiveServiceTier(model);
+		this.agent.serviceTierResolver = model => this.effectiveServiceTier(model);
 		this.#titleSystemPrompt = config.titleSystemPrompt;
 		this.#autoTitle = config.autoTitle === true;
 		this.#showsTitle = this.#autoTitle || config.showsTitle === true;
@@ -3918,6 +3925,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#watchWorkspaceAndPowerSettings();
 		this.#watchSessionSettings();
 		this.#watchModelAvailabilitySettings();
+		if (!isBunTestRuntime()) {
+			this.#globalFastCoordinator = getGlobalFastCoordinator(this.settings.getAgentDir());
+			this.#unsubscribeGlobalFast = this.#globalFastCoordinator.subscribe(
+				state => this.#applyGlobalFastState(state),
+				this.#ownsCostGate ? () => this.fetchUsageReports(AbortSignal.timeout(30_000), true) : undefined,
+			);
+			this.addDisposer(
+				this.agent.addBeforeModelCallHook(async () => {
+					await this.#globalFastCoordinator?.refreshFromDisk();
+				}),
+			);
+		}
+		this.addDisposer(() => {
+			this.#unsubscribeGlobalFast?.();
+			this.#unsubscribeGlobalFast = undefined;
+			if (this.#resetExpiryPollTimer) clearTimeout(this.#resetExpiryPollTimer);
+			this.#resetExpiryPollTimer = undefined;
+		});
+		this.#scheduleResetExpiryPoll();
 		// Last: makes the session addressable by its instance key (and, on a worker, published to main).
 		registerLocalSession(this);
 	}
@@ -5295,18 +5321,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * When the active model's account can send again (epoch ms), from what omp knows: the
 	 * provider's usage-limit headers, the newest usage-limit error, and the account's usage
-	 * windows (refreshed here). Undefined when none of them says.
+	 * windows from its latest usage snapshot. Undefined when none of them says.
 	 */
-	async resolveRateLimitResetAt(signal?: AbortSignal): Promise<number | undefined> {
+	async resolveRateLimitResetAt(): Promise<number | undefined> {
 		const model = this.model;
 		if (!model) return undefined;
 		const provider = model.provider;
-		let reports = this.#usageReports;
-		try {
-			reports = (await this.fetchUsageReports(signal)) ?? reports;
-		} catch (error) {
-			logger.debug("Usage reports unavailable for the rate-limit reset", { error: String(error) });
-		}
+		const reports = this.#usageReports;
 		const identity = sessionActiveAccount(this.#modelRegistry.authStorage, provider, this.sessionId);
 		const limits = (reports ?? []).flatMap(report =>
 			report.provider !== provider
@@ -15823,6 +15844,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#models.isFastModeActive();
 	}
 
+	/** Current process-wide Fast value; false before the first global decision. */
+	isGlobalFastModeEnabled(): boolean {
+		return this.#globalFastCoordinator?.snapshot.enabled ?? false;
+	}
+
+	getLocalFastModeOverride(): boolean | undefined {
+		return this.#localFastModeOverride;
+	}
+
+	/** Versioned process-wide Fast state for RPC and host state snapshots. */
+	getGlobalFastModeState(): GlobalFastModeState {
+		return this.#globalFastCoordinator?.snapshot ?? { enabled: false, revision: 0, source: "automatic" };
+	}
+
+	async refreshGlobalFastModeState(): Promise<GlobalFastModeState> {
+		if (this.#globalFastCoordinator) await this.#globalFastCoordinator.refreshFromDisk();
+		return this.getGlobalFastModeState();
+	}
+
+	/** Set the Fast value for every session on this computer. */
+	async setGlobalFastMode(enabled: boolean): Promise<boolean> {
+		if (!this.#globalFastCoordinator) return false;
+		return (await this.#globalFastCoordinator.setGlobalFastMode(enabled)).enabled;
+	}
+
+	/** Toggle the Fast value for every session on this computer. */
+	async toggleGlobalFastMode(): Promise<boolean> {
+		if (!this.#globalFastCoordinator) return false;
+		return (await this.#globalFastCoordinator.toggleGlobalFastMode()).enabled;
+	}
+
 	/** Reports whether Fast can be turned on for the active model; turning it off never depends on it. */
 	isFastModeSupported(): boolean {
 		return this.#models.isFastModeSupported();
@@ -15911,23 +15963,78 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Enables or disables priority service for the active model family. */
 	setFastMode(enabled: boolean): boolean {
 		this.#disableInheritedServiceTierSync();
+		const before = this.#fastModeSnapshot();
 		const applied = this.#models.setFastMode(enabled);
-		if (applied) void this.#queueServiceTierSync();
+		if (applied) {
+			this.#localFastModeOverride = enabled;
+			this.#models.setLocalFastModeOverride(enabled);
+			void this.#queueServiceTierSync();
+			this.#emitFastModeChangedIfChanged(before, "local");
+		}
 		return applied;
 	}
 
 	/** Toggles priority service for the active model family. */
 	toggleFastMode(): boolean {
-		this.#disableInheritedServiceTierSync();
-		const applied = this.#models.toggleFastMode();
-		if (applied) void this.#queueServiceTierSync();
-		return applied;
+		return this.setFastMode(!this.isFastModeEnabled());
+	}
+
+	#applyGlobalFastState(state: GlobalFastModeState): void {
+		if (state.revision === this.#globalFastRevision) return;
+		const initialSnapshot = this.#globalFastRevision < 0;
+		const before = {
+			active: this.isFastModeActive(),
+			enabled: this.isFastModeEnabled(),
+			globalEnabled: this.#lastGlobalFastEnabled,
+		};
+		this.#globalFastRevision = state.revision;
+		this.#lastGlobalFastEnabled = state.enabled;
+		if (!initialSnapshot) {
+			this.#localFastModeOverride = undefined;
+			this.#models.setLocalFastModeOverride(undefined);
+		}
+		this.#models.setGlobalFastModeOverride(state.revision > 0 ? state.enabled : undefined);
+		this.#emitFastModeChangedIfChanged(before, state.source === "manual" ? "global" : "automatic");
+		void this.#queueServiceTierSync();
+	}
+
+	#fastModeSnapshot(): { active: boolean; enabled: boolean; globalEnabled: boolean } {
+		return {
+			active: this.isFastModeActive(),
+			enabled: this.isFastModeEnabled(),
+			globalEnabled: this.isGlobalFastModeEnabled(),
+		};
+	}
+
+	#emitFastModeChangedIfChanged(
+		before: { active: boolean; enabled: boolean; globalEnabled: boolean },
+		source: "local" | "global" | "automatic",
+	): void {
+		const after = this.#fastModeSnapshot();
+		if (
+			before.active === after.active &&
+			before.enabled === after.enabled &&
+			before.globalEnabled === after.globalEnabled
+		) {
+			return;
+		}
+		this.#emit({
+			type: "fast_mode_changed",
+			...after,
+			source,
+		});
 	}
 
 	/** Apply a parent tier snapshot only while this session is still inheriting it. */
-	async syncInheritedServiceTiers(tiers: ServiceTierByFamily): Promise<void> {
+	async syncInheritedServiceTiers(tiers: ServiceTierByFamily, fastModeOverride?: boolean | null): Promise<void> {
 		if (!this.#inheritServiceTiers || this.#isDisposed) return;
+		const before = this.#fastModeSnapshot();
 		this.#models.replaceServiceTierByFamily(tiers);
+		if (fastModeOverride !== undefined) {
+			this.#localFastModeOverride = fastModeOverride ?? undefined;
+			this.#models.setLocalFastModeOverride(this.#localFastModeOverride);
+		}
+		this.#emitFastModeChangedIfChanged(before, "local");
 		await this.#queueServiceTierSync();
 	}
 
@@ -15943,11 +16050,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const children = registry.list().filter(ref => ref.kind === "sub" && ref.parentId === agentId && ref.session);
 		if (children.length === 0) return Promise.resolve();
 		const tiers = { ...this.#models.serviceTierByFamily };
+		const fastModeOverride = this.#localFastModeOverride ?? null;
 		const previous = this.#pendingServiceTierSync ?? Promise.resolve();
 		const pending = previous
 			.catch(() => {})
 			.then(async () => {
-				await Promise.all(children.map(ref => ref.session?.syncInheritedServiceTiers(tiers)));
+				await Promise.all(children.map(ref => ref.session?.syncInheritedServiceTiers(tiers, fastModeOverride)));
 			})
 			.catch(error => {
 				if (!this.#isDisposed) {
@@ -19088,13 +19196,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			background,
 			signal,
 		});
-		// Every fresh usage snapshot doubles as the salvage-sweep heartbeat: the
-		// status line calls this every 5 minutes while the TUI is open.
+		// Fresh usage snapshots drive reset salvage and the global Fast policy;
+		// the root's bounded idle poll keeps both live without an open TUI.
 		if (reports) {
 			this.#usageReports = reports;
 			this.#maybeScheduleResetSweep(reports);
+			if (this.#globalFastCoordinator) await this.#globalFastCoordinator.observeUsageReports(reports);
 		}
 		return reports;
+	}
+
+	/** Refresh usage while an idle session is open, so policy edges and reset salvage stay live without the TUI. */
+	#scheduleResetExpiryPoll(): void {
+		if (this.#isDisposed || !this.#ownsCostGate) return;
+		this.#resetExpiryPollTimer = setTimeout(() => {
+			this.#resetExpiryPollTimer = undefined;
+			if (this.#isDisposed) return;
+			void this.fetchUsageReports(AbortSignal.timeout(30_000), true)
+				.catch(error => {
+					logger.debug("Idle usage refresh failed", { error: String(error) });
+				})
+				.finally(() => this.#scheduleResetExpiryPoll());
+		}, 5 * 60_000);
+		this.#resetExpiryPollTimer.unref();
 	}
 
 	/** The newest usage snapshot, available without a network call. */
@@ -19291,6 +19415,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		coordinator: CodexAutoRedeemCoordinator,
 	): Promise<{ restoredCredentialIds: number[]; poolLimited: boolean }> {
 		const modes = resetWindowModes(provider, this.settings);
+		if (provider === "openai-codex") {
+			const codexActions = actions.filter((action): action is CodexResetAction => !("program" in action));
+			const expiring = codexActions.filter(action => action.reason === "expiring-credit");
+			const blocked = codexActions.filter(
+				action => action.reason === "blocked-account" && resetWindowMode(modes, action.window) === "yes",
+			);
+			const expirySpent = await this.#executeResetActions(provider, trigger, expiring, coordinator);
+			const blockedSpent = await this.#executeResetActions(provider, trigger, blocked, coordinator);
+			return {
+				restoredCredentialIds: [...expirySpent.restoredCredentialIds, ...blockedSpent.restoredCredentialIds],
+				poolLimited: expirySpent.poolLimited || blockedSpent.poolLimited,
+			};
+		}
 		const approved = actions.filter(action => resetWindowMode(modes, action.window) === "yes");
 		const spent = await this.#executeResetActions(provider, trigger, approved, coordinator);
 		const unset = actions.filter(action => resetWindowMode(modes, action.window) === "unset");
@@ -19528,19 +19665,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							: outcome.cleared?.length
 								? `cleared ${outcome.cleared.map(formatUsageResetWindow).join(" + ")}; retrying now`
 								: "retrying now";
-					this.emitNotice(
-						"info",
-						`Auto-redeemed a saved ${providerLabel} rate-limit reset for ${action.label}${left ?? ""}; ${detail}.`,
-						source,
-					);
+					if (action.reason !== "expiring-credit") {
+						this.emitNotice(
+							"info",
+							`Auto-redeemed a saved ${providerLabel} rate-limit reset for ${action.label}${left ?? ""}; ${detail}.`,
+							source,
+						);
+					}
 					break;
 				}
 				case "already_redeemed":
-					this.emitNotice(
-						"warning",
-						`A saved ${providerLabel} reset for ${action.label} was already redeemed elsewhere.`,
-						source,
-					);
+					if (action.reason !== "expiring-credit") {
+						this.emitNotice(
+							"warning",
+							`A saved ${providerLabel} reset for ${action.label} was already redeemed elsewhere.`,
+							source,
+						);
+					}
 					break;
 				case "no_credit":
 					logger.debug(`${source}: no_credit (snapshot/live mismatch)`, { account: action.accountKey });
@@ -19572,7 +19713,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					break;
 			}
 		}
-		if (restored.length > 0) void this.fetchUsageReports();
+		if (restored.length > 0) {
+			void this.fetchUsageReports(AbortSignal.timeout(30_000), true).catch(error => {
+				logger.debug("Post-reset usage refresh failed", { error: String(error) });
+			});
+		}
 		return { restoredCredentialIds: restored, poolLimited };
 	}
 

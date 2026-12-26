@@ -1206,7 +1206,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#traySessionWatches.set(
 				session,
 				session.subscribe(event => {
-					if (event.type === "model_changed" || event.type === "thinking_level_changed") this.#scheduleTraySync();
+					if (
+						event.type === "model_changed" ||
+						event.type === "thinking_level_changed" ||
+						event.type === "fast_mode_changed"
+					) {
+						this.#scheduleTraySync();
+					}
 				}),
 			);
 		}

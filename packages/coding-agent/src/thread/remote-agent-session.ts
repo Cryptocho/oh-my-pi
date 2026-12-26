@@ -104,7 +104,7 @@ import {
 import { BlobStore, type BlobPutOptions, type BlobPutResult, lazyImageDataSync } from "../session/blob-store";
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
-import { resolveRoleModelCycle, serviceTierForModel } from "../session/model-controls";
+import { applyFastModeOverride, resolveRoleModelCycle, serviceTierForModel } from "../session/model-controls";
 import { computeOwnerWake, hasOwnerWake } from "../session/owner-wake";
 import type { ServingModel } from "../session/retry-fallback-chains";
 import {
@@ -162,6 +162,9 @@ export function emptyMirrorState(): SessionMirrorState {
 		servingModel: undefined,
 		thinkingLevel: undefined,
 		serviceTierByFamily: {},
+		fastModeActive: false,
+		globalFastModeEnabled: false,
+		localFastModeOverride: null,
 		sessionFile: undefined,
 		sessionId: "",
 		cwd: "",
@@ -242,6 +245,9 @@ function emptyViewState(): SessionViewState {
 		availableEffortSelectors: [],
 		serviceTierByFamily: {},
 		fastModeActive: false,
+		globalFastModeEnabled: false,
+		globalFastModeRevision: 0,
+		localFastModeOverride: null,
 		anthropicSlowModeLabel: undefined,
 		goalMode: undefined,
 		advisorCost: 0,
@@ -702,7 +708,11 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	effectiveServiceTier(model: Model): ServiceTier | undefined {
-		return serviceTierForModel(this.settings, model, this.#view.serviceTierByFamily);
+		const tier = serviceTierForModel(this.settings, model, this.#view.serviceTierByFamily);
+		const override =
+			this.#state.localFastModeOverride ??
+			(this.#view.globalFastModeRevision > 0 ? this.#view.globalFastModeEnabled : undefined);
+		return applyFastModeOverride(model, tier, override);
 	}
 
 	get serviceTierByFamily(): ServiceTierByFamily {
@@ -711,6 +721,14 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	isFastModeActive(): boolean {
 		return this.#view.fastModeActive;
+	}
+
+	isGlobalFastModeEnabled(): boolean {
+		return this.#view.globalFastModeEnabled;
+	}
+
+	getLocalFastModeOverride(): boolean | undefined {
+		return this.#state.localFastModeOverride ?? undefined;
 	}
 
 	getAnthropicSlowModeLabel(): string | undefined {
@@ -977,8 +995,12 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("applyAgentModelChange", change);
 	}
 
-	syncInheritedServiceTiers(tiers: ServiceTierByFamily): Promise<void> {
-		return this.#command("syncInheritedServiceTiers", tiers);
+	syncInheritedServiceTiers(tiers: ServiceTierByFamily, fastModeOverride?: boolean | null): Promise<void> {
+		return this.#command("syncInheritedServiceTiers", tiers, fastModeOverride);
+	}
+
+	setGlobalFastMode(enabled: boolean): Promise<boolean> {
+		return this.#command("setGlobalFastMode", enabled);
 	}
 
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void> {

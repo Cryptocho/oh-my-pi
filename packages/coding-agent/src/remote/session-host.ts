@@ -1044,6 +1044,8 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 					.getAvailableEffortSelectors()
 					.map(String)
 					.filter(effort => redact(effort) === effort),
+				fastModeActive: session.isFastModeActive?.() ?? false,
+				globalFastModeEnabled: session.isGlobalFastModeEnabled?.() ?? false,
 				compactModes: ui.getCompactModes?.() ?? [],
 				branchSummaryEnabled: ui.isBranchSummaryEnabled?.() ?? false,
 				transients: [...transients.values()].map(({ event }) => event),
@@ -1236,6 +1238,19 @@ async function applyRemoteAction(
 	authorization?: RemoteActionAuthorization,
 ): Promise<void> {
 	if (authorization && !authorization.isAuthorized()) throw new Error("Remote control is no longer active.");
+	if (action.kind === "global_fast") {
+		if (authorization?.isOwner !== true) {
+			throw new Error("Only the computer owner can change Global Fast.");
+		}
+		if (action.enabled === undefined) {
+			if (Object.hasOwn(action, "enabled")) throw new Error("Global Fast needs an on/off value.");
+			await session.toggleGlobalFastMode();
+			return;
+		}
+		if (typeof action.enabled !== "boolean") throw new Error("Global Fast needs an on/off value.");
+		await session.setGlobalFastMode(action.enabled);
+		return;
+	}
 	if (action.kind === "ask") {
 		if (getAsk()?.unsupported || !ui.answerAsk(action.askId, action.answers))
 			throw new Error("The Ask form is no longer available or its answers are invalid.");
@@ -1287,6 +1302,16 @@ async function applyRemoteAction(
 		throw new Error("This remote action must use its dedicated lifecycle handler.");
 	}
 	if (action.kind === "new_session") throw new Error("New session is handled by the remote controller.");
+	const globalFastCommand = parseGlobalFastCommand(action.text);
+	if (globalFastCommand !== undefined) {
+		if (action.images?.length) throw new Error("Global Fast does not accept images.");
+		if (authorization?.isOwner !== true) {
+			throw new Error("Only the computer owner can change Global Fast.");
+		}
+		if (globalFastCommand === "toggle") await session.toggleGlobalFastMode();
+		else await session.setGlobalFastMode(globalFastCommand === "on");
+		return;
+	}
 
 	const onPromptQueued = authorization
 		? (messages: readonly AgentMessage[]) => trackRemoteInput(messages, authorization)
@@ -1310,6 +1335,17 @@ async function applyRemoteAction(
 			: action.text;
 		await session.sendUserMessage(content, queueOptions);
 	}
+}
+
+function parseGlobalFastCommand(text: string): "on" | "off" | "toggle" | undefined {
+	const words = text.trim().split(/\s+/);
+	if (words[0]?.toLowerCase() !== "/globalfast") return undefined;
+	if (words.length === 1) return "toggle";
+	if (words.length === 2) {
+		const target = words[1]!.toLowerCase();
+		if (target === "on" || target === "off" || target === "toggle") return target;
+	}
+	throw new Error("Usage: /globalfast [on|off|toggle]");
 }
 
 function remoteGoal(session: AgentSession): { text: string; status: string } | undefined {

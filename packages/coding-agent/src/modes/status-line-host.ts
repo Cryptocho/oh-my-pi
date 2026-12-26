@@ -66,8 +66,8 @@ export const statusLineHost: StatusLineHost<StatusLineHostSession> = {
 	limitMatchesActiveAccount,
 	classifyResetExpiry,
 	resetExpiryNotice: (session, reports, nowMs) => {
-		// agent.db records which resets were warned about across omp processes; without it, stay quiet
-		// rather than repeat the warning on every refresh.
+		// agent.db deduplicates Claude warnings across omp processes; without it, stay quiet
+		// rather than repeat a warning on every refresh.
 		const storage = (session.settings ?? settings).getStorage();
 		return storage
 			? claimResetExpiryNotice(reports, nowMs, (key, expiresAtMs) => storage.claimNotice(key, expiresAtMs))

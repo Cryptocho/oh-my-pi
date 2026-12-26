@@ -37,6 +37,7 @@ import type {
 	RpcAvailableSlashCommand,
 	RpcCommand,
 	RpcDictationFrame,
+	RpcGlobalFastModeState,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
 	RpcHandoffResult,
@@ -179,6 +180,7 @@ const sessionEventTypes: Record<WireSessionEvent["type"], true> = {
 	retry_fallback_applied: true,
 	retry_fallback_succeeded: true,
 	model_changed: true,
+	fast_mode_changed: true,
 	prompt_preset_changed: true,
 	config_warnings_changed: true,
 	advisor_cost_changed: true,
@@ -883,6 +885,7 @@ export class RpcClient {
 			...state,
 			fastModeEnabled: state.fastModeEnabled === true,
 			fastModeActive: state.fastModeActive === true,
+			globalFastModeEnabled: state.globalFastModeEnabled === true,
 			extendedContextEnabled: state.extendedContextEnabled === true,
 			computerActive: state.computerActive === true,
 			dictationAvailable: state.dictationAvailable === true,
@@ -903,6 +906,19 @@ export class RpcClient {
 	 */
 	async setFastMode(enabled: boolean): Promise<{ enabled: boolean; active: boolean }> {
 		const response = await this.#send({ type: "set_fast_mode", enabled });
+		return this.#getData(response);
+	}
+
+	async getGlobalFastMode(): Promise<RpcGlobalFastModeState> {
+		const response = await this.#send({ type: "get_global_fast_mode" });
+		return this.#getData(response);
+	}
+
+	async setGlobalFastMode(enabled?: boolean): Promise<RpcGlobalFastModeState> {
+		const response = await this.#send({
+			type: "set_global_fast_mode",
+			...(enabled === undefined ? {} : { enabled }),
+		});
 		return this.#getData(response);
 	}
 
