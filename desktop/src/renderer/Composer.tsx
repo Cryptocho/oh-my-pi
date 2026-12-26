@@ -26,6 +26,7 @@ import {
 	fileReferencePrefix,
 	findAtMention,
 } from "./composer-input";
+import { globalFastCommandArgs } from "./global-fast-command";
 import "./composer.css";
 
 const effortLabels: Record<string, string> = {
@@ -262,6 +263,7 @@ export function Composer({
 	const effort = local
 		? (snapshot.state.configuredThinkingLevel ?? snapshot.state.thinkingLevel)
 		: snapshot.status.effort;
+	const fastModeActive = local ? snapshot.state.fastModeActive : snapshot.fastModeActive === true;
 	const efforts = local ? (snapshot.state.thinkingLevels ?? snapshot.thinkingLevels) : (snapshot.efforts ?? []);
 	const queue = local ? snapshot.state.queuedMessages : undefined;
 	const command = popup === "command" && local ? (draft.startsWith("/") ? draft.slice(1).toLowerCase() : "") : null;
@@ -569,8 +571,12 @@ export function Composer({
 		const sent = drafts.getSnapshot(id);
 		const sourceText = sent.text.trim();
 		const slash = local && sourceText.match(/^\/(\S+)(?:\s+([\s\S]+))?$/);
+		const remoteGlobalFastArgs = !local ? globalFastCommandArgs(sourceText) : null;
 		const imagesToSend = draftImagesToContent(sent.images);
-		if (slash && (sent.references.length > 0 || sent.textFiles.length > 0 || imagesToSend.length > 0)) {
+		if (
+			(slash || remoteGlobalFastArgs !== null) &&
+			(sent.references.length > 0 || sent.textFiles.length > 0 || imagesToSend.length > 0)
+		) {
 			report("斜杠命令不能与附件一起发送，请先移除附件。");
 			return;
 		}
@@ -588,8 +594,13 @@ export function Composer({
 						}
 					: undefined,
 			);
-			if (slash && slash[1]) await commands.runCommand(slash[1], slash[2]);
-			else if (running && followUp) await commands.followUp(message, imagesToSend);
+			if (remoteGlobalFastArgs !== null) {
+				const result = await commands.runCommand("globalfast", remoteGlobalFastArgs);
+				if (result) report(result);
+			} else if (slash && slash[1]) {
+				const result = await commands.runCommand(slash[1], slash[2]);
+				if (slash[1].toLowerCase() === "globalfast" && result) report(result);
+			} else if (running && followUp) await commands.followUp(message, imagesToSend);
 			else if (running) await commands.steer(message, imagesToSend);
 			else await commands.prompt(message, undefined, imagesToSend);
 			drafts.clearSent(id, sent);
@@ -826,7 +837,7 @@ export function Composer({
 									<Icon name="chevron-down" size={13} />
 								</button>
 							)}
-							{local && snapshot.state.fastModeActive && (
+							{fastModeActive && (
 								<Icon name="fast" title="快速模式" className="composer-fast" />
 							)}
 							<span className="composer-spacer" />

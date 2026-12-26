@@ -31,6 +31,7 @@ import {
 	type SessionDescriptor,
 	type TranscriptMessage,
 } from "../session";
+import { parseGlobalFastArgument } from "../global-fast-command";
 
 const REQUEST_TIMEOUT_MS = 15_000;
 const HISTORY_PAGE_SIZE = 50;
@@ -483,7 +484,22 @@ export class RemoteDataAdapter {
 			respondUI: async () => {
 				throw new RemoteAdapterError("Remote sessions expose Ask forms, not local extension UI responses.", "unsupported_action");
 			},
-			runCommand: async (name, args) => send({ kind: "send", text: `/${name}${args?.trim() ? ` ${args.trim()}` : ""}` }),
+			runCommand: async (name, args) => {
+				if (name.toLowerCase() === "globalfast") {
+					this.#assertCanControl(record, record.generation);
+					let enabled = parseGlobalFastArgument(args);
+					if (enabled === undefined) {
+						const current = record.snapshot?.globalFastModeEnabled;
+						if (typeof current !== "boolean") {
+							throw new RemoteAdapterError("远程主机尚不支持全局快速模式。", "unsupported_action");
+						}
+						enabled = !current;
+					}
+					await send({ kind: "global_fast", enabled });
+					return enabled ? "全局快速模式已启用。" : "全局快速模式已关闭。";
+				}
+				return send({ kind: "send", text: `/${name}${args?.trim() ? ` ${args.trim()}` : ""}` });
+			},
 			setControlOpen: async open => {
 				await this.setSessionOpen(record.tuple, open);
 			},
@@ -560,6 +576,10 @@ export class RemoteDataAdapter {
 		const snapshot: RemoteSessionSnapshot = {
 			kind: "remote",
 			status,
+			...(typeof payload.fastModeActive === "boolean" ? { fastModeActive: payload.fastModeActive } : {}),
+			...(typeof payload.globalFastModeEnabled === "boolean"
+				? { globalFastModeEnabled: payload.globalFastModeEnabled }
+				: {}),
 			asks,
 			agents: arrayValue(payload.agents).filter(isRemoteAgent),
 			todos: arrayValue(payload.todos).filter(isRemoteTodo),
@@ -622,6 +642,17 @@ export class RemoteDataAdapter {
 					this.#updateDescriptor(record, status);
 					changed = true;
 				}
+			}
+			if (typeof payload.fastModeActive === "boolean" && payload.fastModeActive !== next.fastModeActive) {
+				next = { ...next, fastModeActive: payload.fastModeActive };
+				changed = true;
+			}
+			if (
+				typeof payload.globalFastModeEnabled === "boolean" &&
+				payload.globalFastModeEnabled !== next.globalFastModeEnabled
+			) {
+				next = { ...next, globalFastModeEnabled: payload.globalFastModeEnabled };
+				changed = true;
 			}
 			const removed = stringArray(payload.remove) ? payload.remove as string[] : [];
 			const updatedBlocks = arrayValue(payload.blocks).map(remoteBlock).filter(isDefined);

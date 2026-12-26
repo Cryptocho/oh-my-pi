@@ -107,6 +107,8 @@ export interface LocalSessionSnapshot {
 export interface RemoteSessionSnapshot {
 	kind: "remote";
 	status: RemoteInstanceStatus;
+	fastModeActive?: boolean;
+	globalFastModeEnabled?: boolean;
 	asks: readonly PendingAsk[];
 	agents: RemoteAgent[];
 	todos: RemoteTodo[];

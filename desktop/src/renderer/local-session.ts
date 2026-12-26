@@ -15,6 +15,7 @@ import type {
 	RpcDesktopStatusSnapshot,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
+	RpcGlobalFastModeState,
 	RpcResponse,
 	RpcSessionState,
 	RpcSubagentSnapshot,
@@ -41,6 +42,7 @@ import type {
 	TranscriptStore,
 	ToolActivity,
 } from "./session";
+import { parseGlobalFastArgument } from "./global-fast-command";
 
 type RpcCommandBody = RpcCommand extends infer Command
 	? Command extends { id?: string }
@@ -175,7 +177,10 @@ export class LocalRpcSession implements SessionConnection {
 			setThinkingLevel: level => this.#sendCommand({ type: "set_thinking_level", level }),
 			answerAsk: (askId, answers) => this.#answerAsk(askId, answers),
 			respondUI: response => this.#respondUI(response),
-			runCommand: (name, args) => this.#prompt(args ? `/${name} ${args}` : `/${name}`),
+			runCommand: (name, args) => {
+				if (name.toLowerCase() === "globalfast") return this.#runGlobalFast(args);
+				return this.#prompt(args ? `/${name} ${args}` : `/${name}`);
+			},
 			setControlOpen: open =>
 				this.#sendCommand({ type: "set_control_open", sessionId: this.descriptor.sessionId, open }),
 			decideControlRequest: (requestId, decision: RpcControlDecision) =>
@@ -478,6 +483,9 @@ export class LocalRpcSession implements SessionConnection {
 			case "available_commands_update":
 				command = "get_available_commands";
 				break;
+			case "fast_mode_changed":
+				command = "get_state";
+				break;
 			case "subagent_lifecycle":
 			case "subagent_progress":
 			case "subagent_event":
@@ -530,6 +538,13 @@ export class LocalRpcSession implements SessionConnection {
 				return;
 			case "available_commands_update":
 				if (this.#snapshot) this.#replaceSnapshot({ commands: frame.commands });
+				return;
+			case "fast_mode_changed":
+				this.#patchState({
+					fastModeEnabled: frame.enabled,
+					fastModeActive: frame.active,
+					globalFastModeEnabled: frame.globalEnabled,
+				});
 				return;
 			case "subagent_lifecycle":
 			case "subagent_progress":
@@ -826,6 +841,16 @@ export class LocalRpcSession implements SessionConnection {
 		});
 		if (response.success === false) throw new RpcSessionCommandError(response.error, response.command, response.code);
 		return response.id ?? "";
+	}
+
+	async #runGlobalFast(args?: string): Promise<string> {
+		let enabled = parseGlobalFastArgument(args);
+		if (enabled === undefined) {
+			const current = await this.#data<RpcGlobalFastModeState>({ type: "get_global_fast_mode" });
+			enabled = !current.enabled;
+		}
+		const result = await this.#data<RpcGlobalFastModeState>({ type: "set_global_fast_mode", enabled });
+		return result.enabled ? "全局快速模式已启用。" : "全局快速模式已关闭。";
 	}
 
 	async #data<T>(command: RpcCommandBody): Promise<T> {

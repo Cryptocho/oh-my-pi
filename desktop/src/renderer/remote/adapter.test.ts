@@ -52,6 +52,8 @@ const snapshot = (sessionId: string) => ({
 	},
 	agents: [{ id: "worker-1", title: "Inspect files", status: "running", activity: "Reading source" }],
 	todos: [{ id: "todo-1", text: "Inspect files", status: "in_progress" }],
+	fastModeActive: false,
+	globalFastModeEnabled: false,
 	models: ["openai-codex/gpt-6-luna", "openai/gpt-6"],
 	efforts: ["low", "medium", "high"],
 });
@@ -239,10 +241,12 @@ describe("RemoteDataAdapter", () => {
 		if (initial.kind !== "remote") throw new Error("expected a remote snapshot");
 		expect(initial.agents[0]?.id).toBe("worker-1");
 		expect(initial.todos[0]?.status).toBe("in_progress");
+		expect(initial).toMatchObject({ fastModeActive: false, globalFastModeEnabled: false });
 		expect(initial.asks[0]).toMatchObject({ askId: "ask-session-a" });
 		expect(connection.transcript).toBe(transcript);
 		expect(transcript.getMessageIds(connection.descriptor.id)).toEqual(["user-session-a"]);
 		expect(transcript.hasOlder(connection.descriptor.id)).toBe(true);
+		await expect(connection.commands.runCommand("globalfast", "on")).resolves.toBe("全局快速模式已启用。");
 		const beforeUpdate = connection.getSnapshot();
 		remote.emit({
 			event: "session",
@@ -253,12 +257,24 @@ describe("RemoteDataAdapter", () => {
 					sessionId: tuple.sessionId,
 					seq: 2,
 					todos: [{ id: "todo-2", text: "Review result", status: "pending" }],
+					fastModeActive: true,
+					globalFastModeEnabled: true,
 				},
 			},
 		});
 		expect(connection.getSnapshot()).not.toBe(beforeUpdate);
 		const updatedSnapshot = connection.getSnapshot();
-		if (updatedSnapshot?.kind === "remote") expect(updatedSnapshot.todos[0]?.id).toBe("todo-2");
+		if (updatedSnapshot?.kind === "remote") {
+			expect(updatedSnapshot.todos[0]?.id).toBe("todo-2");
+			expect(updatedSnapshot).toMatchObject({ fastModeActive: true, globalFastModeEnabled: true });
+		}
+		await expect(connection.commands.runCommand("globalfast")).resolves.toBe("全局快速模式已关闭。");
+		await connection.commands.runCommand("fast", "on");
+		expect(remote.calls.filter(call => call.method === "send").map(call => call.params.action)).toEqual([
+			{ kind: "global_fast", enabled: true },
+			{ kind: "global_fast", enabled: false },
+			{ kind: "send", text: "/fast on" },
+		]);
 		await transcript.loadOlder(connection.descriptor.id);
 		expect(transcript.getMessageIds(connection.descriptor.id)).toEqual(["older-session-a", "user-session-a"]);
 		await connection.commands.prompt("A steering note", "steer");
@@ -289,7 +305,14 @@ describe("RemoteDataAdapter", () => {
 		await connection.commands.revokeControl?.("grant-1");
 		const actionCalls = remote.calls.filter(call => ["send", "setSessionOpen", "requestControl", "decideControl", "revokeControl"].includes(call.method));
 		expect(actionCalls.every(call => sameTuple(call.params as unknown as RemoteTuple, tuple))).toBe(true);
-		expect(actionCalls.find(call => call.method === "send")?.params.action).toEqual({ kind: "steer", text: "A steering note" });
+		expect(
+			actionCalls.find(
+				call =>
+					call.method === "send" &&
+					isObject(call.params.action) &&
+					call.params.action.kind === "steer",
+			)?.params.action,
+		).toEqual({ kind: "steer", text: "A steering note" });
 		expect(events).toContain("remote.todos");
 		remote.emit({
 			event: "session",
@@ -307,6 +330,9 @@ describe("RemoteDataAdapter", () => {
 				return true;
 			});
 		expect(readOnlySend).toBe(true);
+		const sendsBeforeReadOnlyGlobalFast = remote.calls.filter(call => call.method === "send").length;
+		await expect(connection.commands.runCommand("globalfast", "on")).rejects.toMatchObject({ code: "read_only" });
+		expect(remote.calls.filter(call => call.method === "send")).toHaveLength(sendsBeforeReadOnlyGlobalFast);
 		remote.emit({ event: "stateChanged", data: { connected: false } });
 		expect(connection.descriptor.connected).toBe(false);
 		expect(connection.getSnapshot()).toMatchObject({ kind: "remote", rights: { mode: "read" }, controlOpen: false });
@@ -359,6 +385,24 @@ describe("RemoteDataAdapter", () => {
 			...first,
 			action: { kind: "interrupt" },
 		});
+		adapter.dispose();
+	});
+
+	it("rejects a toggle when a remote host has not projected global Fast state", async () => {
+		const tuple = { computerId: "computer-a", instanceId: "instance-old", sessionId: "session-old" };
+		const remote = fakeBridge([instance(tuple.instanceId, tuple.sessionId)], sessionId => ({
+			...snapshot(sessionId),
+			fastModeActive: undefined,
+			globalFastModeEnabled: undefined,
+		}));
+		const adapter = new RemoteDataAdapter(remote.bridge);
+		await adapter.getDiscovery();
+		const connection = await adapter.openSession(tuple);
+		await connection.loadInitial();
+		const sendsBefore = remote.calls.filter(call => call.method === "send").length;
+
+		await expect(connection.commands.runCommand("globalfast")).rejects.toMatchObject({ code: "unsupported_action" });
+		expect(remote.calls.filter(call => call.method === "send")).toHaveLength(sendsBefore);
 		adapter.dispose();
 	});
 

@@ -29,6 +29,7 @@ function state(sessionId: string): RpcSessionState {
 		autoCompactionEnabled: true,
 		fastModeEnabled: false,
 		fastModeActive: false,
+		globalFastModeEnabled: false,
 		planModeEnabled: false,
 		extendedContextEnabled: false,
 		computerActive: false,
@@ -224,6 +225,12 @@ function createBridge(waitForStartupAsk = false, busyFirstPage = false) {
 					case "get_control_requests":
 						respond(command, { sessionId, requests: [] });
 						return;
+					case "get_global_fast_mode":
+						respond(command, { enabled: false, revision: 1 });
+						return;
+					case "set_global_fast_mode":
+						respond(command, { enabled: command.enabled, revision: 2 });
+						return;
 					case "get_messages_page":
 						if (busyFirstPage && !pageBusySent) {
 							pageBusySent = true;
@@ -294,6 +301,55 @@ describe("LocalRpcSession RPC wire projection", () => {
 			{ type: "steer", message: "Direct steer image", images: [image] },
 			{ type: "follow_up", message: "Direct follow-up image", images: [image] },
 		]);
+	});
+
+	it("routes /globalfast through the global RPC and preserves /fast prompt routing", async () => {
+		const fake = createBridge();
+		await fake.connection.loadInitial();
+
+		await expect(fake.connection.commands.runCommand("globalfast")).resolves.toBe("全局快速模式已启用。");
+		await expect(fake.connection.commands.runCommand("globalfast", "off")).resolves.toBe("全局快速模式已关闭。");
+		await fake.connection.commands.runCommand("fast", "on");
+
+		expect(fake.sent.filter(command => command.type === "get_global_fast_mode")).toHaveLength(1);
+		expect(fake.sent.filter(command => command.type === "set_global_fast_mode")).toEqual([
+			expect.objectContaining({ enabled: true }),
+			expect.objectContaining({ enabled: false }),
+		]);
+		expect(fake.sent).toContainEqual(expect.objectContaining({ type: "prompt", message: "/fast on" }));
+	});
+
+	it("rejects unsupported /globalfast arguments without sending a prompt", async () => {
+		const fake = createBridge();
+		await fake.connection.loadInitial();
+		const sentBefore = fake.sent.length;
+
+		await expect(fake.connection.commands.runCommand("globalfast", "maybe")).rejects.toThrow(
+			"用法：/globalfast [on|off|toggle]",
+		);
+		expect(fake.sent).toHaveLength(sentBefore);
+	});
+
+	it("projects fast_mode_changed events without waiting for a turn refresh", async () => {
+		const fake = createBridge();
+		await fake.connection.loadInitial();
+
+		fake.emit({
+			type: "fast_mode_changed",
+			active: true,
+			enabled: true,
+			globalEnabled: true,
+			source: "global",
+		});
+
+		expect(fake.connection.getSnapshot()).toMatchObject({
+			kind: "local",
+			state: {
+				fastModeEnabled: true,
+				fastModeActive: true,
+				globalFastModeEnabled: true,
+			},
+		});
 	});
 
 	it("answers startup extension UI before negotiation finishes and accepts data-less success responses", async () => {
