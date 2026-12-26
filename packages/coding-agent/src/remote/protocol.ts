@@ -192,6 +192,53 @@ export interface RemoteControlRequest {
 	expiresAt: number;
 }
 
+export interface RemoteQuotaResetOption {
+	selectionId?: string;
+	provider: string;
+	providerLabel: string;
+	label: string;
+	availableCount: number;
+	redeemableCount: number;
+	active: boolean;
+	expiresAt?: number;
+	error?: string;
+	unavailableReason?: string;
+}
+
+export type RemoteQuotaResetRequest =
+	| {
+			type: "quota_reset";
+			id: string;
+			computerId: string;
+			instanceId: string;
+			action: "list";
+	  }
+	| {
+			type: "quota_reset";
+			id: string;
+			computerId: string;
+			instanceId: string;
+			action: "redeem";
+			selectionId: string;
+	  };
+
+export type RemoteQuotaResetReply =
+	| {
+			type: "quota_reset";
+			id: string;
+			instanceId: string;
+			action: "list";
+			options: RemoteQuotaResetOption[];
+	  }
+	| {
+			type: "quota_reset";
+			id: string;
+			instanceId: string;
+			action: "redeem";
+			ok: boolean;
+			code: string;
+	  };
+
 export interface RemoteSessionProjection {
 	blocks: RemoteBlock[];
 	before?: string;
@@ -280,6 +327,7 @@ export type RemoteSessionAction =
 
 export type RemoteRequest =
 	| RemoteReportRequest
+	| RemoteQuotaResetRequest
 	| { type: "subscribe"; id: string; sessionId: string; afterSeq?: number; recoverActionIds?: string[] }
 	| { type: "unsubscribe"; sessionId?: string }
 	| { type: "history"; id: string; sessionId: string; before?: string; limit?: number }
@@ -311,6 +359,7 @@ export type RemoteRequest =
 
 export type RemoteSessionResponse =
 	| RemoteReportReply
+	| RemoteQuotaResetReply
 	| { type: "ack"; id: string; accepted: boolean; code?: string; message?: string }
 	| { type: "error"; id?: string; code: string; message: string }
 	| {
@@ -455,6 +504,8 @@ export interface RemoteDesktopHost {
 		actor: RemoteActor,
 		authorization?: RemoteActionAuthorization,
 	): Promise<void>;
+	listQuotaResetOptions?(actor: RemoteActor): Promise<RemoteQuotaResetOption[]>;
+	redeemQuotaReset?(actor: RemoteActor, selectionId: string): Promise<{ ok: boolean; code: string }>;
 	createSession(actor: RemoteActor, authorization?: RemoteActionAuthorization): Promise<string | undefined>;
 	onControlRequest?(notice: RemoteControlRequestNotice): void;
 	onControlStateChanged?(requests: readonly RemoteControlRequest[], grants: readonly RemoteGrant[]): void;
@@ -463,6 +514,7 @@ export interface RemoteDesktopHost {
 
 /** Local-only authorization lease, rechecked while a remote input is being queued. */
 export interface RemoteActionAuthorization {
+	isOwner?: boolean;
 	isAuthorized(): boolean;
 	onRevoke(cancel: () => void): () => void;
 }

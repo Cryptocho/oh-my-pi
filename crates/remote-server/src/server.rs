@@ -84,6 +84,7 @@ struct State {
 enum RouteKind {
 	Session,
 	Report,
+	QuotaReset,
 	BlockText,
 }
 
@@ -92,7 +93,7 @@ struct PendingRoute {
 	instance_id:           String,
 	desktop_connection_id: String,
 	kind:                  RouteKind,
-	report:                Option<String>,
+	operation:             Option<String>,
 }
 
 #[derive(Clone)]
@@ -1487,7 +1488,7 @@ impl Relay {
 		if !can_view_instances(client.device.kind) {
 			return Err("phone_required");
 		}
-		if payload_type == "report"
+		if matches!(payload_type, "report" | "quota_reset")
 			&& payload.get("instanceId").and_then(Value::as_str) != Some(instance_id)
 		{
 			return Err("invalid_payload");
@@ -1518,6 +1519,23 @@ impl Relay {
 		} else {
 			None
 		};
+		if payload_type == "quota_reset" {
+			if !validate_quota_reset_request(&payload) {
+				return Err("invalid_payload");
+			}
+			if client.device.identity_id != instance.owner_id {
+				return Err("owner_required");
+			}
+			if !instance.computer.enabled
+				|| instance.computer.computer_id
+					!= payload
+						.get("computerId")
+						.and_then(Value::as_str)
+						.unwrap_or_default()
+			{
+				return Err("wrong_computer");
+			}
+		}
 		let pending_key = if payload_type == "unsubscribe" {
 			None
 		} else {
@@ -1541,8 +1559,9 @@ impl Relay {
 			}
 			return Ok((instance.connection_id, actor_value(&client, connection_id)));
 		}
-		if payload_type == "report" {
-			// Reports do not attach to or subscribe to session state.
+		if matches!(payload_type, "report" | "quota_reset") {
+			// Reports and quota resets do not attach to or subscribe to session
+			// state.
 		} else if payload_type == "subscribe" {
 			let session_id = payload
 				.get("sessionId")
@@ -1574,14 +1593,24 @@ impl Relay {
 		}
 		if let Some(key) = pending_key {
 			state.pending_routes.insert(key, PendingRoute {
-				instance_id: instance_id.to_owned(),
+				instance_id:           instance_id.to_owned(),
 				desktop_connection_id: instance.connection_id.clone(),
-				kind: match payload_type {
+				kind:                  match payload_type {
 					"report" => RouteKind::Report,
+					"quota_reset" => RouteKind::QuotaReset,
 					"block_text" => RouteKind::BlockText,
 					_ => RouteKind::Session,
 				},
-				report,
+				operation:             if payload_type == "report" {
+					report
+				} else if payload_type == "quota_reset" {
+					payload
+						.get("action")
+						.and_then(Value::as_str)
+						.map(str::to_owned)
+				} else {
+					None
+				},
 			});
 		}
 		Ok((instance.connection_id, actor_value(&client, connection_id)))
@@ -1621,25 +1650,41 @@ impl Relay {
 			.as_ref()
 			.and_then(|key| state.pending_routes.get(key))
 			.cloned();
-		if matches!(payload_type, "report" | "error") {
+		if matches!(payload_type, "report" | "quota_reset" | "error") {
 			let key = request_key.as_ref().ok_or("request_not_found")?;
 			let pending = pending.as_ref().ok_or("request_not_found")?;
 			if pending.instance_id != instance_id || pending.desktop_connection_id != connection_id {
 				return Err("request_not_found");
 			}
 			let recipient = state.connections.get(to).ok_or("target_offline")?;
-			if pending.kind == RouteKind::Report {
+			if matches!(pending.kind, RouteKind::Report | RouteKind::QuotaReset) {
 				if !can_view_instances(recipient.device.kind) {
 					return Err("phone_required");
 				}
 				if payload.get("sessionId").is_some() {
 					return Err("invalid_payload");
 				}
-				if payload_type == "report"
-					&& (payload.get("instanceId").and_then(Value::as_str) != Some(&pending.instance_id)
-						|| payload.get("report").and_then(Value::as_str) != pending.report.as_deref())
-				{
-					return Err("invalid_payload");
+				if pending.kind == RouteKind::Report {
+					if payload_type == "quota_reset"
+						|| (payload_type == "report"
+							&& (payload.get("instanceId").and_then(Value::as_str)
+								!= Some(&pending.instance_id)
+								|| payload.get("report").and_then(Value::as_str)
+									!= pending.operation.as_deref()))
+					{
+						return Err("invalid_payload");
+					}
+				} else {
+					if payload_type == "report"
+						|| (payload_type == "quota_reset"
+							&& (payload.get("instanceId").and_then(Value::as_str)
+								!= Some(&pending.instance_id)
+								|| payload.get("action").and_then(Value::as_str)
+									!= pending.operation.as_deref()
+								|| !quota_reset_reply_matches(&payload, pending.operation.as_deref())))
+					{
+						return Err("invalid_payload");
+					}
 				}
 				if payload_type == "error"
 					&& (!payload.as_object().is_some_and(|object| {
@@ -1658,7 +1703,7 @@ impl Relay {
 				state.pending_routes.remove(key);
 				return Ok((instance_id, payload, true));
 			}
-			if payload_type == "report" {
+			if matches!(payload_type, "report" | "quota_reset") {
 				return Err("request_not_found");
 			}
 		}
@@ -1668,7 +1713,7 @@ impl Relay {
 		if let Some(pending) = pending.as_ref()
 			&& (pending.instance_id != instance_id
 				|| pending.desktop_connection_id != connection_id
-				|| pending.kind == RouteKind::Report
+				|| matches!(pending.kind, RouteKind::Report | RouteKind::QuotaReset)
 				|| (pending.kind == RouteKind::BlockText
 					&& !matches!(payload_type, "block_text" | "error")))
 		{
@@ -2819,7 +2864,7 @@ fn handle_send(
 		);
 		return Ok(());
 	}
-	if !matches!(payload_type.as_str(), "unsubscribe" | "report")
+	if !matches!(payload_type.as_str(), "unsubscribe" | "report" | "quota_reset")
 		&& payload.get("sessionId").and_then(Value::as_str).is_none()
 	{
 		send_error(
@@ -2972,6 +3017,16 @@ fn handle_send(
 				message_id(&payload).as_ref(),
 				"report_unavailable",
 				"The report source is unavailable",
+			);
+		} else if payload_type == "quota_reset" {
+			let requester = relay
+				.get_client(connection_id)
+				.ok_or(("not_authenticated", "Authenticate first"))?;
+			send_error(
+				&requester.outbound,
+				message_id(&payload).as_ref(),
+				"quota_reset_unavailable",
+				"The quota reset source is unavailable",
 			);
 		}
 	}
@@ -3485,6 +3540,79 @@ fn has_only_fields(object: &serde_json::Map<String, Value>, fields: &[&str]) -> 
 	object.keys().all(|field| fields.contains(&field.as_str()))
 }
 
+fn quota_reset_reply_matches(payload: &Value, operation: Option<&str>) -> bool {
+	let Some(object) = payload.as_object() else {
+		return false;
+	};
+	match operation {
+		Some("list") => {
+			let Some(options) = payload.get("options").and_then(Value::as_array) else {
+				return false;
+			};
+			has_only_fields(object, &["type", "id", "instanceId", "action", "options"])
+				&& options.len() <= 128
+				&& options.iter().all(|option| {
+					let Some(option) = option.as_object() else {
+						return false;
+					};
+					has_only_fields(option, &[
+						"selectionId",
+						"provider",
+						"providerLabel",
+						"label",
+						"availableCount",
+						"redeemableCount",
+						"active",
+						"expiresAt",
+						"error",
+						"unavailableReason",
+					]) && option
+						.get("provider")
+						.and_then(Value::as_str)
+						.is_some_and(|value| valid_text(value, 64))
+						&& option
+							.get("providerLabel")
+							.and_then(Value::as_str)
+							.is_some_and(|value| valid_text(value, 64))
+						&& option
+							.get("label")
+							.and_then(Value::as_str)
+							.is_some_and(|value| valid_text(value, 256))
+						&& option
+							.get("availableCount")
+							.and_then(Value::as_u64)
+							.is_some_and(|value| value <= 1_000_000)
+						&& option
+							.get("redeemableCount")
+							.and_then(Value::as_u64)
+							.is_some_and(|value| value <= 1_000_000)
+						&& option.get("active").is_some_and(Value::is_boolean)
+						&& option
+							.get("selectionId")
+							.is_none_or(|value| value.as_str().is_some_and(valid_identifier))
+						&& option
+							.get("expiresAt")
+							.is_none_or(|value| value.as_u64().is_some())
+						&& option
+							.get("error")
+							.is_none_or(|value| value.as_str().is_some_and(|text| valid_text(text, 256)))
+						&& option
+							.get("unavailableReason")
+							.is_none_or(|value| value.as_str().is_some_and(|text| valid_text(text, 256)))
+				})
+		},
+		Some("redeem") => {
+			has_only_fields(object, &["type", "id", "instanceId", "action", "ok", "code"])
+				&& payload.get("ok").is_some_and(Value::is_boolean)
+				&& payload
+					.get("code")
+					.and_then(Value::as_str)
+					.is_some_and(valid_identifier)
+		},
+		_ => false,
+	}
+}
+
 fn validate_btw_image_refs(action: &serde_json::Map<String, Value>) -> bool {
 	let Some(images) = action.get("images") else {
 		return true;
@@ -3595,8 +3723,41 @@ fn validate_routed_request(payload: &Value) -> bool {
 				&& payload.get("open").is_some_and(Value::is_boolean)
 		},
 		Some("report") => validate_report_request(payload),
+		Some("quota_reset") => validate_quota_reset_request(payload),
 		_ => true,
 	}
+}
+
+fn validate_quota_reset_request(payload: &Value) -> bool {
+	let Some(object) = payload.as_object() else {
+		return false;
+	};
+	let Some(action) = payload.get("action").and_then(Value::as_str) else {
+		return false;
+	};
+	let fields: &[&str] = match action {
+		"list" => &["type", "id", "computerId", "instanceId", "action"],
+		"redeem" => &["type", "id", "computerId", "instanceId", "action", "selectionId"],
+		_ => return false,
+	};
+	has_only_fields(object, fields)
+		&& payload
+			.get("id")
+			.and_then(Value::as_str)
+			.is_some_and(valid_identifier)
+		&& payload
+			.get("computerId")
+			.and_then(Value::as_str)
+			.is_some_and(|value| !value.is_empty() && value.len() <= 128)
+		&& payload
+			.get("instanceId")
+			.and_then(Value::as_str)
+			.is_some_and(|value| !value.is_empty() && value.len() <= 128)
+		&& (action != "redeem"
+			|| payload
+				.get("selectionId")
+				.and_then(Value::as_str)
+				.is_some_and(valid_identifier))
 }
 
 fn validate_response_payload(payload: &Value) -> bool {
@@ -3800,6 +3961,7 @@ fn is_request_type(kind: &str) -> bool {
 	matches!(
 		kind,
 		"report"
+			| "quota_reset"
 			| "subscribe"
 			| "unsubscribe"
 			| "history"
@@ -5379,6 +5541,166 @@ setTimeout(() => fail(6), 5000);
 		assert_eq!(error["id"], invalid_range_id);
 		assert_eq!(error["code"], "invalid_range");
 		assert!(desktop_receiver.try_recv().is_err());
+
+		let denied_reset_id = Uuid::new_v4().to_string();
+		let denied_reset_payload = json!({
+			"type":"quota_reset",
+			"id":denied_reset_id,
+			"computerId":computer_id,
+			"instanceId":"instance",
+			"action":"list"
+		});
+		assert!(validate_routed_request(&denied_reset_payload));
+		assert_eq!(
+			relay
+				.route_request("other-phone", "instance", denied_reset_payload.clone())
+				.expect_err("a non-owner cannot route a quota reset"),
+			"owner_required"
+		);
+		handle_send(
+			&relay,
+			"other-phone",
+			&json!({
+				"instanceId":"instance",
+				"payload":denied_reset_payload
+			}),
+		)
+		.expect("reject a non-owner quota reset request");
+		let error = queued_json(&mut other_receiver);
+		assert_eq!(error["id"], denied_reset_id);
+		assert_eq!(error["code"], "owner_required");
+		assert!(desktop_receiver.try_recv().is_err());
+
+		let wrong_reset_computer_id = Uuid::new_v4().to_string();
+		handle_send(
+			&relay,
+			"owner-phone",
+			&json!({
+				"instanceId":"instance",
+				"payload":{
+					"type":"quota_reset",
+					"id":wrong_reset_computer_id,
+					"computerId":"wrong-computer",
+					"instanceId":"instance",
+					"action":"list"
+				}
+			}),
+		)
+		.expect("reject an owner reset request for another computer");
+		let error = queued_json(&mut owner_receiver);
+		assert_eq!(error["id"], wrong_reset_computer_id);
+		assert_eq!(error["code"], "wrong_computer");
+		assert!(desktop_receiver.try_recv().is_err());
+
+		let reset_list_id = Uuid::new_v4().to_string();
+		handle_send(
+			&relay,
+			"owner-phone",
+			&json!({
+				"instanceId":"instance",
+				"payload":{
+					"type":"quota_reset",
+					"id":reset_list_id,
+					"computerId":computer_id,
+					"instanceId":"instance",
+					"action":"list"
+				}
+			}),
+		)
+		.expect("route owner quota reset listing without session control");
+		let reset_list = queued_json(&mut desktop_receiver);
+		assert_eq!(reset_list["payload"]["type"], "quota_reset");
+		assert_eq!(reset_list["from"]["identityId"], owner_id);
+		assert!(
+			relay
+				.get_client("owner-phone")
+				.expect("owner phone")
+				.subscription
+				.is_none()
+		);
+		let invalid_reset_reply = json!({
+			"type":"quota_reset",
+			"id":reset_list_id,
+			"instanceId":"instance",
+			"action":"list",
+			"options":[{
+				"provider":"openai-codex",
+				"providerLabel":"Codex",
+				"label":"account",
+				"availableCount":1,
+				"redeemableCount":1,
+				"active":true,
+				"credential":"must-not-cross-relay"
+			}]
+		});
+		assert_eq!(
+			relay
+				.deliver("desktop", "owner-phone", invalid_reset_reply)
+				.expect_err("the relay does not accept credential fields in a reset listing"),
+			"invalid_payload"
+		);
+		let reset_list_reply = json!({
+			"type":"quota_reset",
+			"id":reset_list_id,
+			"instanceId":"instance",
+			"action":"list",
+			"options":[{
+				"selectionId":"opaque-selection",
+				"provider":"openai-codex",
+				"providerLabel":"Codex",
+				"label":"账".repeat(85),
+				"availableCount":1,
+				"redeemableCount":1,
+				"active":true
+			}]
+		});
+		handle_deliver(
+			&relay,
+			"desktop",
+			&json!({"to":"owner-phone","payload":reset_list_reply}),
+			Some(&desktop_delivery_id),
+		)
+		.expect("return a bounded reset listing to its requester");
+		let delivered_reset_list = queued_json(&mut owner_receiver);
+		assert_eq!(delivered_reset_list["payload"]["options"][0]["selectionId"], "opaque-selection");
+		assert_eq!(delivered_reset_list["payload"]["options"][0]["label"], "账".repeat(85));
+		queued_json(&mut desktop_receiver);
+
+		let reset_redeem_id = Uuid::new_v4().to_string();
+		handle_send(
+			&relay,
+			"owner-phone",
+			&json!({
+				"instanceId":"instance",
+				"payload":{
+					"type":"quota_reset",
+					"id":reset_redeem_id,
+					"computerId":computer_id,
+					"instanceId":"instance",
+					"action":"redeem",
+					"selectionId":"opaque-selection"
+				}
+			}),
+		)
+		.expect("route a confirmed owner reset redemption");
+		queued_json(&mut desktop_receiver);
+		let reset_redeem_reply = json!({
+			"type":"quota_reset",
+			"id":reset_redeem_id,
+			"instanceId":"instance",
+			"action":"redeem",
+			"ok":true,
+			"code":"reset"
+		});
+		handle_deliver(
+			&relay,
+			"desktop",
+			&json!({"to":"owner-phone","payload":reset_redeem_reply}),
+			Some(&desktop_delivery_id),
+		)
+		.expect("return a redemption result to its requester");
+		assert_eq!(queued_json(&mut owner_receiver)["payload"]["code"], "reset");
+		queued_json(&mut desktop_receiver);
 
 		let stale_id = Uuid::new_v4().to_string();
 		handle_send(

@@ -11492,6 +11492,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: promptAttribution,
 				remoteSender: options?.remoteSender,
 				remoteSenderIdentityId: options?.remoteSenderIdentityId,
+				remoteSenderIsOwner: options?.remoteSenderIsOwner,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
@@ -11575,6 +11576,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: promptAttribution,
 				remoteSender: options?.remoteSender,
 				remoteSenderIdentityId: options?.remoteSenderIdentityId,
+				remoteSenderIsOwner: options?.remoteSenderIsOwner,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
@@ -11611,6 +11613,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					attribution: promptAttribution,
 					...(options?.remoteSender ? { remoteSender: options.remoteSender } : {}),
 					...(options?.remoteSenderIdentityId ? { remoteSenderIdentityId: options.remoteSenderIdentityId } : {}),
+					...(options?.remoteSenderIsOwner !== undefined
+						? { remoteSenderIsOwner: options.remoteSenderIsOwner }
+						: {}),
 					timestamp: submittedAt,
 				};
 
@@ -12703,6 +12708,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: options?.attribution,
 			remoteSender: options?.remoteSender,
 			remoteSenderIdentityId: options?.remoteSenderIdentityId,
+			remoteSenderIsOwner: options?.remoteSenderIsOwner,
 			richText: expanded.richText,
 			audios: options?.audios,
 			rawText: text,
@@ -12772,6 +12778,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: options?.attribution,
 				remoteSender: options?.remoteSender,
 				remoteSenderIdentityId: options?.remoteSenderIdentityId,
+				remoteSenderIsOwner: options?.remoteSenderIsOwner,
 				richText: expanded.richText,
 				audios: options?.audios,
 				rawText: text,
@@ -12918,6 +12925,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution?: MessageAttribution;
 			remoteSender?: string;
 			remoteSenderIdentityId?: string;
+			remoteSenderIsOwner?: boolean;
 			prependMessages?: readonly CustomMessage[];
 			/** Text the caller originally submitted, before slash/custom-command
 			 *  rewriting, prompt-template expansion, or `^model` mention substitution.
@@ -13047,6 +13055,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution,
 				...(options?.remoteSender ? { remoteSender: options.remoteSender } : {}),
 				...(options?.remoteSenderIdentityId ? { remoteSenderIdentityId: options.remoteSenderIdentityId } : {}),
+				...(options?.remoteSenderIsOwner !== undefined ? { remoteSenderIsOwner: options.remoteSenderIsOwner } : {}),
 				timestamp: timestamp ?? Date.now(),
 			};
 			if (this.activeVoiceCall) markDuringLiveCall(userMessage);
@@ -13073,6 +13082,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			richText,
 			options?.remoteSender,
 			options?.remoteSenderIdentityId,
+			options?.remoteSenderIsOwner,
 		);
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
@@ -13099,6 +13109,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		richText?: readonly RichTextPart[],
 		remoteSender?: string,
 		remoteSenderIdentityId?: string,
+		remoteSenderIsOwner?: boolean,
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
 		const userMessage: AgentMessage = {
@@ -13107,6 +13118,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...(richText && { richText }),
 			...(remoteSender ? { remoteSender } : {}),
 			...(remoteSenderIdentityId ? { remoteSenderIdentityId } : {}),
+			...(remoteSenderIsOwner !== undefined ? { remoteSenderIsOwner } : {}),
 			...(mode === "steer" && { steering: true }),
 			attribution,
 			timestamp,
@@ -13975,6 +13987,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					attribution: options?.attribution,
 					remoteSender: options?.remoteSender,
 					remoteSenderIdentityId: options?.remoteSenderIdentityId,
+					remoteSenderIsOwner: options?.remoteSenderIsOwner,
 					rawText: text,
 					onPromptQueued: options?.onPromptQueued,
 				}))
@@ -13998,6 +14011,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: options?.attribution,
 			remoteSender: options?.remoteSender,
 			remoteSenderIdentityId: options?.remoteSenderIdentityId,
+			remoteSenderIsOwner: options?.remoteSenderIsOwner,
 			expandPromptTemplates: false,
 			images,
 			streamingBehavior: deliveredAsAside ? "aside" : "steer",

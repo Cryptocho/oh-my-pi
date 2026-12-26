@@ -551,10 +551,12 @@ export interface PromptOptions {
 	userInitiated?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
-	/** Remote username displayed with this user message; never included in provider content. */
+	/** Remote username retained for this user message's transcript and UI rendering. */
 	remoteSender?: string;
-	/** Stable remote sender identity; never included in provider content. */
+	/** Stable remote sender identity retained locally; never included in provider content. */
 	remoteSenderIdentityId?: string;
+	/** Authenticated remote ownership status; absent when the caller cannot verify it. */
+	remoteSenderIsOwner?: boolean;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */
@@ -627,10 +629,12 @@ export interface FollowUpOptions {
 	expandPromptTemplates?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
-	/** Remote username displayed with this user message; never included in provider content. */
+	/** Remote username retained for this user message's transcript and UI rendering. */
 	remoteSender?: string;
-	/** Stable remote sender identity; never included in provider content. */
+	/** Stable remote sender identity retained locally; never included in provider content. */
 	remoteSenderIdentityId?: string;
+	/** Authenticated remote ownership status; absent when the caller cannot verify it. */
+	remoteSenderIsOwner?: boolean;
 	/** Called synchronously with the messages pushed onto the follow-up queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 }
@@ -643,10 +647,12 @@ export interface SteerOptions {
 	audios?: AudioContent[];
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
-	/** Remote username displayed with this user message; never included in provider content. */
+	/** Remote username retained for this user message's transcript and UI rendering. */
 	remoteSender?: string;
-	/** Stable remote sender identity; never included in provider content. */
+	/** Stable remote sender identity retained locally; never included in provider content. */
 	remoteSenderIdentityId?: string;
+	/** Authenticated remote ownership status; absent when the caller cannot verify it. */
+	remoteSenderIsOwner?: boolean;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 }
@@ -657,10 +663,12 @@ export interface SendUserMessageOptions {
 	deliverAs?: "steer" | "followUp" | "aside";
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
-	/** Remote username displayed with this user message; never included in provider content. */
+	/** Remote username retained for this user message's transcript and UI rendering. */
 	remoteSender?: string;
-	/** Stable remote sender identity; never included in provider content. */
+	/** Stable remote sender identity retained locally; never included in provider content. */
 	remoteSenderIdentityId?: string;
+	/** Authenticated remote ownership status; absent when the caller cannot verify it. */
+	remoteSenderIsOwner?: boolean;
 	/** Called with queued messages so their owner can withdraw them before delivery. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 }

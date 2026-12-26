@@ -3,6 +3,8 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
+import type { ResetCreditTarget } from "../session/auth-storage";
+import { toResetUsageAccounts, oneLine } from "../slash-commands/helpers/reset-usage";
 import { formatModelStringWithRouting } from "../config/model-resolver";
 import { findCompactMode } from "../session/compaction/registry";
 import { isUserRequestEntry } from "../session/transcript/transcript-entry";
@@ -22,6 +24,7 @@ import type {
 	RemoteImage,
 	RemoteOperation,
 	RemoteBlock,
+	RemoteQuotaResetOption,
 	RemoteSessionProjection,
 	RemoteRewindTreeNode,
 	RemoteSessionAction,
@@ -92,6 +95,8 @@ interface PendingRemoteInput {
 const MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024;
 const IRC_TRANSIENT_TTL_MS = 10_000;
 const MAX_IRC_TRANSIENTS = 4;
+const RESET_SELECTION_TTL_MS = 5 * 60_000;
+const MAX_RESET_SELECTIONS = 128;
 
 function customMessageFromEntry(entry: CustomMessageEntry): AgentMessage {
 	const timestamp = Date.parse(entry.timestamp);
@@ -112,6 +117,18 @@ function base64ByteLength(data: string): number | undefined {
 	const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
 	const size = (data.length / 4) * 3 - padding;
 	return size > 0 ? size : undefined;
+}
+
+function truncateUtf8(value: string, maxBytes: number): string {
+	let bytes = 0;
+	let result = "";
+	for (const character of value) {
+		const characterBytes = Buffer.byteLength(character, "utf8");
+		if (bytes + characterBytes > maxBytes) break;
+		result += character;
+		bytes += characterBytes;
+	}
+	return result;
 }
 
 interface RemoteBlockTextSource {
@@ -136,6 +153,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 	const runningToolCallIds = new Set<string>();
 	const pendingRemoteInputs = new Set<PendingRemoteInput>();
 	const actorStates = new Map<string, RemoteActorState>();
+	const quotaResetSelections = new Map<string, { actorKey: string; target: ResetCreditTarget; expiresAt: number }>();
 	const pointIdsByEntry = new Map<string, string>();
 	const pointBindings = new Map<string, RemoteRewindPointBinding>();
 	const transients = new Map<string, { event: RemoteTransientEvent; timer: ReturnType<typeof setTimeout> }>();
@@ -1111,6 +1129,67 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			}
 			await applyRemoteAction(session, ui, getAsk, trackRemoteInput, action, actor, authorization);
 		},
+		listQuotaResetOptions: async actor => {
+			const now = Date.now();
+			for (const [selectionId, selection] of quotaResetSelections) {
+				if (selection.expiresAt <= now) quotaResetSelections.delete(selectionId);
+			}
+			const statuses = await session.listResetCredits();
+			const accounts = toResetUsageAccounts(statuses).slice(0, 64);
+			const options: RemoteQuotaResetOption[] = [];
+			for (const account of accounts) {
+				const creditId = account.target.creditId ?? account.credit?.id;
+				const target = creditId ? { ...account.target, creditId } : undefined;
+				const redeemableCount = target ? account.redeemableCount : 0;
+				const expiry = target?.creditId ? account.credit?.expiresAt : account.expiresAt;
+				const expiresAt = expiry ? Date.parse(expiry) : undefined;
+				const selectionId = !account.error && target && redeemableCount > 0 ? randomUUID() : undefined;
+				if (selectionId && target) {
+					quotaResetSelections.set(selectionId, {
+						actorKey: actorKey(actor),
+						target,
+						expiresAt: now + RESET_SELECTION_TTL_MS,
+					});
+				}
+				options.push({
+					...(selectionId ? { selectionId } : {}),
+					provider: account.provider,
+					providerLabel: truncateUtf8(oneLine(account.providerLabel), 64),
+					label: truncateUtf8(oneLine(account.label), 256),
+					availableCount: Math.max(0, account.availableCount),
+					redeemableCount: Math.max(0, redeemableCount),
+					active: account.active,
+					...(expiresAt !== undefined && Number.isFinite(expiresAt) ? { expiresAt } : {}),
+					...(account.error ? { error: "账户状态暂不可用" } : {}),
+					...(account.unavailableReason || !target ? { unavailableReason: "当前不可安全兑换" } : {}),
+				});
+			}
+			while (quotaResetSelections.size > MAX_RESET_SELECTIONS) {
+				const first = quotaResetSelections.keys().next().value;
+				if (!first) break;
+				quotaResetSelections.delete(first);
+			}
+			return options;
+		},
+		redeemQuotaReset: async (actor, selectionId) => {
+			const selection = quotaResetSelections.get(selectionId);
+			if (!selection || selection.expiresAt <= Date.now()) {
+				quotaResetSelections.delete(selectionId);
+				return { ok: false, code: "selection_expired" };
+			}
+			if (selection.actorKey !== actorKey(actor)) {
+				return { ok: false, code: "selection_unavailable" };
+			}
+			// A selection is one-shot. A timed-out phone request must not replay a
+			// provider mutation when the user checks the result.
+			quotaResetSelections.delete(selectionId);
+			try {
+				const outcome = await session.redeemResetCredit(selection.target);
+				return { ok: outcome.ok, code: outcome.code };
+			} catch {
+				return { ok: false, code: "request_unconfirmed" };
+			}
+		},
 		createSession: async (_actor, authorization) => {
 			if (ui.createSession) return ui.createSession(authorization);
 			let createdSessionId: string | undefined;
@@ -1182,6 +1261,7 @@ async function applyRemoteAction(
 		attribution: "user" as const,
 		...(sender ? { remoteSender: sender } : {}),
 		remoteSenderIdentityId: actor.identityId,
+		...(authorization?.isOwner !== undefined ? { remoteSenderIsOwner: authorization.isOwner } : {}),
 		...(onPromptQueued ? { onPromptQueued } : {}),
 	};
 	const images = action.images?.map(image => toImage(image));

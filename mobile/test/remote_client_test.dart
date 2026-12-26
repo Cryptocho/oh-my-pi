@@ -195,6 +195,40 @@ void main() {
                     },
                   }),
                 );
+              } else if (payload['type'] == 'quota_reset') {
+                socket.add(
+                  jsonEncode({
+                    'v': 1,
+                    'type': 'delivery',
+                    'instanceId': frame['instanceId'],
+                    'payload': payload['action'] == 'list'
+                        ? {
+                            'type': 'quota_reset',
+                            'id': payload['id'],
+                            'instanceId': frame['instanceId'],
+                            'action': 'list',
+                            'options': [
+                              {
+                                'selectionId': 'opaque-selection',
+                                'provider': 'openai-codex',
+                                'providerLabel': 'OpenAI Codex',
+                                'label': 'active account',
+                                'availableCount': 2,
+                                'redeemableCount': 1,
+                                'active': true,
+                              },
+                            ],
+                          }
+                        : {
+                            'type': 'quota_reset',
+                            'id': payload['id'],
+                            'instanceId': frame['instanceId'],
+                            'action': 'redeem',
+                            'ok': true,
+                            'code': 'reset',
+                          },
+                  }),
+                );
               }
             case 'pair_confirm':
               socket.add(
@@ -352,6 +386,44 @@ void main() {
       );
       expect(refreshedUsage.snapshotAt, 1234);
       expect(refreshedUsage.checkedAt, 5678);
+
+      final resetListFrame = incoming.stream.firstWhere(
+        (frame) =>
+            frame['type'] == 'send' &&
+            asJsonMap(frame['payload'])['type'] == 'quota_reset' &&
+            asJsonMap(frame['payload'])['action'] == 'list',
+      );
+      final resetOptions = await client.listQuotaResetOptions(
+        'computer-a',
+        'instance-a',
+      );
+      final resetListPayload = asJsonMap(
+        asJsonMap(await resetListFrame)['payload'],
+      );
+      expect(resetListPayload['computerId'], 'computer-a');
+      expect(resetListPayload['action'], 'list');
+      expect(resetListPayload.containsKey('sessionId'), isFalse);
+      expect(resetOptions.single.selectionId, 'opaque-selection');
+      expect(resetOptions.single.redeemableCount, 1);
+
+      final resetRedeemFrame = incoming.stream.firstWhere(
+        (frame) =>
+            frame['type'] == 'send' &&
+            asJsonMap(frame['payload'])['type'] == 'quota_reset' &&
+            asJsonMap(frame['payload'])['action'] == 'redeem',
+      );
+      final resetResult = await client.redeemQuotaReset(
+        'computer-a',
+        'instance-a',
+        resetOptions.single.selectionId!,
+      );
+      final resetRedeemPayload = asJsonMap(
+        asJsonMap(await resetRedeemFrame)['payload'],
+      );
+      expect(resetRedeemPayload['selectionId'], 'opaque-selection');
+      expect(resetRedeemPayload.containsKey('credentialId'), isFalse);
+      expect(resetResult.ok, isTrue);
+      expect(resetResult.code, 'reset');
 
       final dashboardFrame = incoming.stream.firstWhere(
         (frame) =>

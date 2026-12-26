@@ -16,6 +16,7 @@ import type {
 	RemoteSessionResponse,
 } from "../src/remote/protocol";
 import type { RemoteReportReply } from "../src/remote/report-provider";
+import type { ResetCreditAccountStatus } from "../src/session/auth-storage";
 import type { AgentSession, AgentSessionEvent } from "../src/session/agent-session";
 import { projectRemoteMessages, projectRemoteTodos } from "../src/remote/session-projection";
 
@@ -598,6 +599,114 @@ describe("remote desktop controller", () => {
 				frame => frame.type === "deliver" && frame.to === guest.connectionId && frame.payload.type === "ack",
 			),
 		).toBe(false);
+		controller.dispose();
+	});
+
+	test("quota reset stays owner-only and independent from session grants", async () => {
+		const frames: RemoteDesktopFrame[] = [];
+		const calls: string[] = [];
+		const host: RemoteDesktopHost = {
+			getSessionId: () => "session-1",
+			getStatus: () => status("session-1"),
+			getSnapshot: () => ({ blocks: [], agents: [], todos: [] }),
+			subscribe: () => () => {},
+			applyAction: async () => {},
+			listQuotaResetOptions: async actor => {
+				calls.push(`list:${actor.identityId}`);
+				return [
+					{
+						selectionId: "opaque-selection",
+						provider: "openai-codex",
+						providerLabel: "Codex",
+						label: "active account",
+						availableCount: 1,
+						redeemableCount: 1,
+						active: true,
+					},
+				];
+			},
+			redeemQuotaReset: async (actor, selectionId) => {
+				calls.push(`redeem:${actor.identityId}:${selectionId}`);
+				return { ok: true, code: "reset" };
+			},
+			createSession: async () => undefined,
+		};
+		const controller = new RemoteDesktopController({
+			host,
+			identityId: "owner-identity",
+			deviceId: "owner-desktop",
+			instanceId: "instance-reset",
+			computerId: "computer-1",
+			send: frame => frames.push(frame),
+		});
+		controller.start();
+		acknowledgeRegistration(controller, frames);
+		request(controller, guest, {
+			type: "quota_reset",
+			id: "guest-reset-list",
+			computerId: "computer-1",
+			instanceId: "instance-reset",
+			action: "list",
+		});
+		request(controller, owner, {
+			type: "quota_reset",
+			id: "owner-reset-list",
+			computerId: "computer-1",
+			instanceId: "instance-reset",
+			action: "list",
+		});
+		request(controller, owner, {
+			type: "quota_reset",
+			id: "owner-reset-wrong-computer",
+			computerId: "other-computer",
+			instanceId: "instance-reset",
+			action: "list",
+		});
+		await flush();
+
+		expect(response(frames, guest.connectionId, "error")).toMatchObject({
+			id: "guest-reset-list",
+			code: "owner_required",
+		});
+		expect(response(frames, owner.connectionId, "quota_reset")).toMatchObject({
+			id: "owner-reset-list",
+			action: "list",
+			options: [{ selectionId: "opaque-selection" }],
+		});
+		expect(response(frames, owner.connectionId, "error")).toMatchObject({
+			id: "owner-reset-wrong-computer",
+			code: "wrong_computer",
+		});
+		expect(calls).toEqual(["list:owner-identity"]);
+
+		request(controller, guest, {
+			type: "quota_reset",
+			id: "guest-reset-redeem",
+			computerId: "computer-1",
+			instanceId: "instance-reset",
+			action: "redeem",
+			selectionId: "opaque-selection",
+		});
+		request(controller, owner, {
+			type: "quota_reset",
+			id: "owner-reset-redeem",
+			computerId: "computer-1",
+			instanceId: "instance-reset",
+			action: "redeem",
+			selectionId: "opaque-selection",
+		});
+		await flush();
+		expect(response(frames, guest.connectionId, "error")).toMatchObject({
+			id: "guest-reset-redeem",
+			code: "owner_required",
+		});
+		expect(response(frames, owner.connectionId, "quota_reset")).toMatchObject({
+			id: "owner-reset-redeem",
+			action: "redeem",
+			ok: true,
+			code: "reset",
+		});
+		expect(calls).toEqual(["list:owner-identity", "redeem:owner-identity:opaque-selection"]);
 		controller.dispose();
 	});
 
@@ -1522,6 +1631,138 @@ describe("remote session action adapter", () => {
 
 		ask = undefined;
 		expect(host.getStatus().state).toBe("idle");
+	});
+
+	test("binds reset selections to one owner device and consumes each once", async () => {
+		const redeemedTargets: unknown[] = [];
+		const longAccountLabel = "账户".repeat(100);
+		let currentCreditId = "private-credit-id";
+		let resetStatuses: ResetCreditAccountStatus[] = [
+			{
+				provider: "openai-codex",
+				credentialId: 42,
+				email: longAccountLabel,
+				availableCount: 1,
+				redeemableCount: 1,
+				credits: [
+					{
+						id: "already-redeemed-credit",
+						remainingCount: 0,
+						status: "redeemed",
+						expiresAt: new Date(Date.now() + 1_000).toISOString(),
+					},
+					{
+						id: "private-credit-id",
+						remainingCount: 1,
+						status: "available",
+						usable: true,
+						expiresAt: new Date(Date.now() + 60_000).toISOString(),
+					},
+				],
+				active: true,
+			},
+		];
+		const session = {
+			sessionManager: { getSessionId: () => "session-reset" },
+			listResetCredits: async () => resetStatuses,
+			redeemResetCredit: async (target: unknown) => {
+				redeemedTargets.push(target);
+				const creditId = (target as { creditId?: string }).creditId;
+				return creditId === currentCreditId ? { ok: true, code: "reset" } : { ok: false, code: "offer_changed" };
+			},
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+		});
+		const options = await host.listQuotaResetOptions?.(owner);
+		expect(options).toHaveLength(1);
+		expect(JSON.stringify(options)).not.toContain("credentialId");
+		expect(JSON.stringify(options)).not.toContain("private-credit-id");
+		expect(Buffer.byteLength(options?.[0]?.label ?? "", "utf8")).toBeLessThanOrEqual(256);
+		expect(options?.[0]?.redeemableCount).toBe(1);
+		const selectionId = options?.[0]?.selectionId;
+		expect(selectionId).toBeTruthy();
+
+		const otherOwnerDevice = { ...owner, deviceId: "other-owner-phone" };
+		expect(await host.redeemQuotaReset?.(otherOwnerDevice, selectionId!)).toEqual({
+			ok: false,
+			code: "selection_unavailable",
+		});
+		expect(await host.redeemQuotaReset?.(owner, selectionId!)).toEqual({
+			ok: true,
+			code: "reset",
+		});
+		expect(await host.redeemQuotaReset?.(owner, selectionId!)).toEqual({
+			ok: false,
+			code: "selection_expired",
+		});
+		expect(redeemedTargets).toEqual([
+			{
+				provider: "openai-codex",
+				credentialId: 42,
+				email: longAccountLabel,
+				creditId: "private-credit-id",
+			},
+		]);
+
+		resetStatuses = [
+			{
+				provider: "openai-codex",
+				credentialId: 43,
+				email: "second account",
+				availableCount: 1,
+				redeemableCount: 1,
+				credits: [
+					{
+						id: "stale-credit-id",
+						remainingCount: 1,
+						status: "available",
+						expiresAt: new Date(Date.now() + 60_000).toISOString(),
+					},
+					{
+						id: "next-credit-id",
+						remainingCount: 1,
+						status: "available",
+						expiresAt: new Date(Date.now() + 120_000).toISOString(),
+					},
+				],
+				active: false,
+			},
+		];
+		const staleOptions = await host.listQuotaResetOptions?.(owner);
+		const staleSelectionId = staleOptions?.[0]?.selectionId;
+		expect(staleSelectionId).toBeTruthy();
+		expect(JSON.stringify(staleOptions)).not.toContain("stale-credit-id");
+		currentCreditId = "next-credit-id";
+		expect(await host.redeemQuotaReset?.(owner, staleSelectionId!)).toEqual({
+			ok: false,
+			code: "offer_changed",
+		});
+		expect(redeemedTargets[1]).toMatchObject({
+			credentialId: 43,
+			creditId: "stale-credit-id",
+		});
+		expect(await host.redeemQuotaReset?.(owner, staleSelectionId!)).toEqual({
+			ok: false,
+			code: "selection_expired",
+		});
+
+		resetStatuses = [
+			{
+				provider: "openai-codex",
+				credentialId: 44,
+				availableCount: 1,
+				redeemableCount: 1,
+				credits: [],
+				active: false,
+			},
+		];
+		const unpinned = await host.listQuotaResetOptions?.(owner);
+		expect(unpinned?.[0]?.selectionId).toBeUndefined();
+		expect(unpinned?.[0]?.redeemableCount).toBe(0);
 	});
 
 	test("sends cached Git and ModelDial status and session-wide API cost", async () => {

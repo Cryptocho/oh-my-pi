@@ -83,6 +83,8 @@ import type { RichText } from "@oh-my-pi/pi-wire";
 import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import { richTextToLlmText } from "../atoms/format";
 import type { SecretObfuscator } from "../secrets/obfuscator";
+import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
+import remoteSpeakerLabelTemplate from "../prompts/system/remote-speaker-label.md" with { type: "text" };
 import liveEndedTemplate from "../live/prompts/live-ended.md" with { type: "text" };
 import voiceRequestTemplate from "../live/prompts/voice-request.md" with { type: "text" };
 import userInterjectionTemplate from "../prompts/steering/user-interjection.md" with { type: "text" };
@@ -1225,6 +1227,23 @@ function liveDelegationConversation(details: unknown): LiveDelegationDetails["co
 	return turns;
 }
 
+/** Quote only the remote UI name; identity and device IDs never become model content. */
+function remoteSpeakerLabel(message: UserMessage): string {
+	if (message.remoteSenderIsOwner !== false) return "";
+	if (typeof message.remoteSender !== "string" && typeof message.remoteSenderIdentityId !== "string") return "";
+	const name = sanitizeDisplayLine(message.remoteSender ?? "") || "Remote collaborator";
+	const quotedName = (JSON.stringify(name) ?? '""').replace(/[<>&\u2028\u2029]/g, character => {
+		const codePoint = character.codePointAt(0);
+		return codePoint === undefined ? character : `\\u${codePoint.toString(16).padStart(4, "0")}`;
+	});
+	return `${prompt.render(remoteSpeakerLabelTemplate, { displayName: quotedName }).trim()}\n`;
+}
+
+function prependRemoteSpeakerLabel(content: string | UserContentBlock[], label: string): string | UserContentBlock[] {
+	if (!label) return content;
+	return typeof content === "string" ? `${label}${content}` : [{ type: "text", text: label }, ...content];
+}
+
 /** Convert one message to its LLM fragment. `interruptedNext` is true only for an
  *  assistant turn immediately followed by its interrupted-thinking marker. */
 function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: SecretObfuscator): Message[] {
@@ -1365,9 +1384,18 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 			return converted ? [converted] : [];
 		}
 		case "user": {
+			const speakerLabel = remoteSpeakerLabel(m);
 			if (!m.richText) {
-				const { remoteSender: _remoteSender, remoteSenderIdentityId: _remoteSenderIdentityId, ...user } = m;
-				const converted = convertMessageToLlm(user);
+				const {
+					remoteSender: _remoteSender,
+					remoteSenderIdentityId: _remoteSenderIdentityId,
+					remoteSenderIsOwner: _remoteSenderIsOwner,
+					...user
+				} = m;
+				const converted = convertMessageToLlm({
+					...user,
+					content: prependRemoteSpeakerLabel(user.content, speakerLabel),
+				});
 				return converted ? [converted] : [];
 			}
 			const {
@@ -1375,10 +1403,12 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 				steering: _steering,
 				remoteSender: _remoteSender,
 				remoteSenderIdentityId: _remoteSenderIdentityId,
+				remoteSenderIsOwner: _remoteSenderIsOwner,
 				...user
 			} = m;
 			const projected = richTextToLlmText(richText, { obfuscator });
-			const text = richSteeringEnvelopes.has(m) && projected ? renderSteeringEnvelope(projected) : projected;
+			const body = richSteeringEnvelopes.has(m) && projected ? renderSteeringEnvelope(projected) : projected;
+			const text = `${speakerLabel}${body}`;
 			const content: string | UserContentBlock[] =
 				typeof user.content === "string"
 					? text

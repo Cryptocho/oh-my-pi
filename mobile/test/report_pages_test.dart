@@ -105,7 +105,9 @@ const _sameLabelOtherOwner = RemoteInstance(
   ),
 );
 
-final _quotaReset = DateTime(2026, 12, 25, 8).millisecondsSinceEpoch;
+final _quotaReset = DateTime.now()
+    .add(const Duration(hours: 3))
+    .millisecondsSinceEpoch;
 
 String _localDay(DateTime date) =>
     '${date.year.toString().padLeft(4, '0')}-'
@@ -475,18 +477,31 @@ RemoteDashboardReport _metricLayoutDashboardReport() {
 }
 
 class _ReportClient extends Fake implements RemoteClient {
-  _ReportClient({RemoteUsageReport? usage, RemoteDashboardReport? dashboard})
-    : usage = usage ?? _usageReport(),
-      dashboard = dashboard ?? _dashboardReport;
+  _ReportClient({
+    RemoteUsageReport? usage,
+    RemoteDashboardReport? dashboard,
+    this.quotaResetOptions = const [],
+    this.quotaResetResult = const RemoteQuotaResetResult(
+      ok: true,
+      code: 'reset',
+    ),
+  }) : usage = usage ?? _usageReport(),
+       dashboard = dashboard ?? _dashboardReport;
 
   final RemoteUsageReport usage;
   final RemoteDashboardReport dashboard;
+  final List<RemoteQuotaResetOption> quotaResetOptions;
+  final RemoteQuotaResetResult quotaResetResult;
   final usageRequests = <(String, String)>[];
   final usageRefreshes = <bool>[];
   final dashboardRequests = <(String, String, RemoteDashboardRange)>[];
+  final quotaResetOptionRequests = <(String, String)>[];
+  final quotaResetRequests = <(String, String, String)>[];
   Object? usageError;
   Object? dashboardError;
   Completer<RemoteUsageReport>? pendingUsage;
+  Completer<List<RemoteQuotaResetOption>>? pendingQuotaResetOptions;
+  Completer<RemoteQuotaResetResult>? pendingQuotaResetResult;
 
   @override
   bool get isOpen => true;
@@ -522,6 +537,25 @@ class _ReportClient extends Fake implements RemoteClient {
       costSeries: dashboard.costSeries,
       truncated: dashboard.truncated,
     );
+  }
+
+  @override
+  Future<List<RemoteQuotaResetOption>> listQuotaResetOptions(
+    String computerId,
+    String instanceId,
+  ) async {
+    quotaResetOptionRequests.add((computerId, instanceId));
+    return pendingQuotaResetOptions?.future ?? quotaResetOptions;
+  }
+
+  @override
+  Future<RemoteQuotaResetResult> redeemQuotaReset(
+    String computerId,
+    String instanceId,
+    String selectionId,
+  ) async {
+    quotaResetRequests.add((computerId, instanceId, selectionId));
+    return pendingQuotaResetResult?.future ?? quotaResetResult;
   }
 }
 
@@ -947,10 +981,12 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('OpenAI Codex'), findsOneWidget);
-      expect(find.text('重置 ${reportDateTime(_quotaReset)}'), findsOneWidget);
+      expect(find.textContaining('重置倒计时 '), findsNWidgets(2));
+      expect(find.textContaining('最早到期倒计时 '), findsOneWidget);
+      expect(find.textContaining(reportDateTime(_quotaReset)), findsNothing);
       expect(find.textContaining('历史额度快照'), findsOneWidget);
       expect(find.textContaining('已用 42% · 剩余 58%'), findsWidgets);
-      expect(find.textContaining('已过重置时间'), findsOneWidget);
+      expect(find.textContaining('已过重置时间'), findsNWidgets(2));
       expect(find.textContaining('快照额度可能已变化'), findsOneWidget);
       expect(find.textContaining('已累积 2 · 可兑换 1'), findsOneWidget);
       expect(find.byType(LinearProgressIndicator), findsNWidgets(2));
@@ -968,6 +1004,355 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    'usage quota countdown ticks and transitions to expired locally',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final resetAt = DateTime.now()
+          .add(const Duration(seconds: 2))
+          .millisecondsSinceEpoch;
+      final provider = RemoteUsageProvider(
+        provider: 'openai-codex',
+        name: 'OpenAI Codex',
+        status: 'warning',
+        accountCount: 1,
+        windows: [
+          RemoteQuotaWindow(label: '短窗口', status: 'warning', resetsAt: resetAt),
+        ],
+        accounts: const [],
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: Scaffold(
+            body: UsagePage(
+              app: _ReportApp(
+                _ReportClient(usage: _usageReport(providers: [provider])),
+                [_firstComputer],
+              ),
+              active: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('重置倒计时 '), findsOneWidget);
+      await tester.pump(const Duration(seconds: 3));
+      expect(find.textContaining('已过重置时间'), findsNWidgets(2));
+      expect(find.textContaining('快照额度可能已变化'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('only the owner can manually reset an on-device provider quota', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    const option = RemoteQuotaResetOption(
+      selectionId: 'opaque-selection',
+      provider: 'openai-codex',
+      providerLabel: 'OpenAI Codex',
+      label: 'active account',
+      availableCount: 2,
+      redeemableCount: 1,
+      active: true,
+    );
+    final client = _ReportClient(quotaResetOptions: const [option]);
+    final app = _ReportApp(client, [_firstComputer]);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(body: UsagePage(app: app, active: true)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final resetButton = find.text('重置额度');
+    await tester.ensureVisible(resetButton);
+    await tester.pumpAndSettle();
+    await tester.tap(resetButton);
+    await tester.pumpAndSettle();
+    expect(find.text('重置额度 · OpenAI Codex'), findsOneWidget);
+    expect(find.text('active account · 当前账户'), findsOneWidget);
+    expect(client.quotaResetOptionRequests, [('computer-a', 'omp-a')]);
+
+    await tester.tap(find.text('选择'));
+    await tester.pumpAndSettle();
+    expect(find.text('确认重置配额？'), findsOneWidget);
+    expect(find.textContaining('将在「工作站 A」上的 active account'), findsOneWidget);
+    expect(find.textContaining('使用 1 个 OpenAI Codex 已保存重置额度'), findsOneWidget);
+    await tester.tap(find.text('确认重置'));
+    await tester.pumpAndSettle();
+
+    expect(client.quotaResetRequests, [
+      ('computer-a', 'omp-a', 'opaque-selection'),
+    ]);
+    expect(client.usageRequests, hasLength(2));
+    expect(client.usageRefreshes.last, isTrue);
+
+    final otherClient = _ReportClient(quotaResetOptions: const [option]);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(
+          body: UsagePage(
+            app: _ReportApp(otherClient, [_otherOwner]),
+            active: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('OpenAI Codex'), findsOneWidget);
+    expect(find.text('重置额度'), findsNothing);
+    expect(otherClient.quotaResetOptionRequests, isEmpty);
+    expect(otherClient.quotaResetRequests, isEmpty);
+  });
+
+  testWidgets(
+    'reset options keep counting down and disable an expired selection',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final client = _ReportClient(
+        quotaResetOptions: [
+          RemoteQuotaResetOption(
+            selectionId: 'expiring-selection',
+            provider: 'openai-codex',
+            providerLabel: 'OpenAI Codex',
+            label: 'active account',
+            availableCount: 1,
+            redeemableCount: 1,
+            active: true,
+            expiresAt: DateTime.now()
+                .add(const Duration(seconds: 3))
+                .millisecondsSinceEpoch,
+          ),
+        ],
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: Scaffold(
+            body: UsagePage(
+              app: _ReportApp(client, [_firstComputer]),
+              active: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final resetButton = find.text('重置额度');
+      await tester.ensureVisible(resetButton);
+      await tester.pumpAndSettle();
+      await tester.tap(resetButton);
+      await tester.pumpAndSettle();
+
+      final expiryLabel = find.textContaining('最早到期 ');
+      final initialLabel = tester.widget<Text>(expiryLabel).data;
+      await tester.pump(const Duration(seconds: 1));
+      expect(tester.widget<Text>(expiryLabel).data, isNot(initialLabel));
+
+      await tester.pump(const Duration(seconds: 4));
+      final expiredButton = find.widgetWithText(TextButton, '已过期');
+      expect(expiredButton, findsOneWidget);
+      expect(tester.widget<TextButton>(expiredButton).onPressed, isNull);
+      expect(client.quotaResetRequests, isEmpty);
+    },
+  );
+
+  testWidgets('switching source while reset options load cancels old source', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    const option = RemoteQuotaResetOption(
+      selectionId: 'opaque-selection',
+      provider: 'openai-codex',
+      providerLabel: 'OpenAI Codex',
+      label: 'active account',
+      availableCount: 1,
+      redeemableCount: 1,
+      active: true,
+    );
+    final client = _ReportClient();
+    final pendingOptions = Completer<List<RemoteQuotaResetOption>>();
+    client.pendingQuotaResetOptions = pendingOptions;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(
+          body: UsagePage(
+            app: _ReportApp(client, [_firstComputer, _secondComputer]),
+            active: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final resetButton = find.text('重置额度');
+    await tester.ensureVisible(resetButton);
+    await tester.pumpAndSettle();
+    await tester.tap(resetButton);
+    await tester.pump();
+    expect(client.quotaResetOptionRequests, [('computer-a', 'omp-a')]);
+
+    final sourceDropdown = find.byType(DropdownButtonFormField<String>);
+    await tester.ensureVisible(sourceDropdown);
+    await tester.pumpAndSettle();
+    await tester.tap(sourceDropdown);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('工作站 B'));
+    await tester.pumpAndSettle();
+    expect(client.usageRequests.last, ('computer-b', 'omp-b'));
+
+    pendingOptions.complete(const [option]);
+    await tester.pumpAndSettle();
+    expect(find.text('确认重置配额？'), findsNothing);
+    expect(find.text('重置额度 · OpenAI Codex'), findsNothing);
+    expect(client.quotaResetRequests, isEmpty);
+    expect(client.usageRequests.last, ('computer-b', 'omp-b'));
+    expect(client.usageRefreshes.any((refresh) => refresh), isFalse);
+    expect(find.textContaining('已切换，已取消这次重置操作'), findsOneWidget);
+  });
+
+  testWidgets(
+    'switching source during redemption never refreshes the old source',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      const option = RemoteQuotaResetOption(
+        selectionId: 'opaque-selection',
+        provider: 'openai-codex',
+        providerLabel: 'OpenAI Codex',
+        label: 'active account',
+        availableCount: 1,
+        redeemableCount: 1,
+        active: true,
+      );
+      final client = _ReportClient(quotaResetOptions: const [option]);
+      final pendingResult = Completer<RemoteQuotaResetResult>();
+      client.pendingQuotaResetResult = pendingResult;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: Scaffold(
+            body: UsagePage(
+              app: _ReportApp(client, [_firstComputer, _secondComputer]),
+              active: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final resetButton = find.text('重置额度');
+      await tester.ensureVisible(resetButton);
+      await tester.pumpAndSettle();
+      await tester.tap(resetButton);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('选择'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确认重置'));
+      await tester.pumpAndSettle();
+      expect(client.quotaResetRequests, [
+        ('computer-a', 'omp-a', 'opaque-selection'),
+      ]);
+
+      final sourceDropdown = find.byType(DropdownButtonFormField<String>);
+      await tester.ensureVisible(sourceDropdown);
+      await tester.pumpAndSettle();
+      await tester.tap(sourceDropdown);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('工作站 B'));
+      await tester.pumpAndSettle();
+      expect(client.usageRequests.last, ('computer-b', 'omp-b'));
+
+      pendingResult.complete(
+        const RemoteQuotaResetResult(ok: true, code: 'reset'),
+      );
+      await tester.pumpAndSettle();
+      expect(client.usageRequests.last, ('computer-b', 'omp-b'));
+      expect(
+        client.usageRequests.where((request) => request.$1 == 'computer-a'),
+        [('computer-a', 'omp-a')],
+      );
+      expect(client.usageRefreshes.any((refresh) => refresh), isFalse);
+      expect(find.textContaining('「工作站 A」：'), findsOneWidget);
+    },
+  );
+
+  testWidgets('an unconfirmed quota reset is not automatically retried', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    const option = RemoteQuotaResetOption(
+      selectionId: 'opaque-selection',
+      provider: 'openai-codex',
+      providerLabel: 'OpenAI Codex',
+      label: 'active account',
+      availableCount: 1,
+      redeemableCount: 1,
+      active: true,
+    );
+    final client = _ReportClient(
+      quotaResetOptions: const [option],
+      quotaResetResult: const RemoteQuotaResetResult(
+        ok: false,
+        code: 'request_unconfirmed',
+      ),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(
+          body: UsagePage(
+            app: _ReportApp(client, [_firstComputer]),
+            active: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final resetButton = find.text('重置额度');
+    await tester.ensureVisible(resetButton);
+    await tester.pumpAndSettle();
+    await tester.tap(resetButton);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('选择'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认重置'));
+    await tester.pumpAndSettle();
+
+    expect(client.quotaResetRequests, [
+      ('computer-a', 'omp-a', 'opaque-selection'),
+    ]);
+    expect(client.usageRequests, hasLength(1));
+    expect(find.textContaining('不会自动重试'), findsOneWidget);
+  });
 
   testWidgets(
     'usage switches to another identity’s online computer without exposing IDs',

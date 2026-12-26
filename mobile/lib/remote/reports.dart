@@ -181,6 +181,57 @@ class RemoteResetCredits {
   );
 }
 
+class RemoteQuotaResetOption {
+  const RemoteQuotaResetOption({
+    this.selectionId,
+    required this.provider,
+    required this.providerLabel,
+    required this.label,
+    required this.availableCount,
+    required this.redeemableCount,
+    required this.active,
+    this.expiresAt,
+    this.error,
+    this.unavailableReason,
+  });
+
+  final String? selectionId;
+  final String provider;
+  final String providerLabel;
+  final String label;
+  final int availableCount;
+  final int redeemableCount;
+  final bool active;
+  final int? expiresAt;
+  final String? error;
+  final String? unavailableReason;
+
+  factory RemoteQuotaResetOption.fromJson(JsonMap json) =>
+      RemoteQuotaResetOption(
+        selectionId: json['selectionId'] is String
+            ? json['selectionId']! as String
+            : null,
+        provider: _text(json, 'provider'),
+        providerLabel: _text(json, 'providerLabel'),
+        label: _text(json, 'label'),
+        availableCount: _int(json, 'availableCount'),
+        redeemableCount: _int(json, 'redeemableCount'),
+        active: _bool(json, 'active'),
+        expiresAt: _optionalInt(json, 'expiresAt'),
+        error: json['error'] is String ? json['error']! as String : null,
+        unavailableReason: json['unavailableReason'] is String
+            ? json['unavailableReason']! as String
+            : null,
+      );
+}
+
+class RemoteQuotaResetResult {
+  const RemoteQuotaResetResult({required this.ok, required this.code});
+
+  final bool ok;
+  final String code;
+}
+
 class RemoteUsageDay {
   const RemoteUsageDay({
     required this.day,

@@ -300,6 +300,31 @@ function parseRequest(value: unknown): RemoteRequest | undefined {
 	}
 	if (!nonEmptyString(value.id)) return undefined;
 	switch (value.type) {
+		case "quota_reset": {
+			if (!nonEmptyString(value.computerId, 128) || !nonEmptyString(value.instanceId, 128)) {
+				return undefined;
+			}
+			if (value.action === "list") {
+				return {
+					type: "quota_reset",
+					id: value.id,
+					computerId: value.computerId,
+					instanceId: value.instanceId,
+					action: "list",
+				};
+			}
+			if (value.action === "redeem" && nonEmptyString(value.selectionId, 128)) {
+				return {
+					type: "quota_reset",
+					id: value.id,
+					computerId: value.computerId,
+					instanceId: value.instanceId,
+					action: "redeem",
+					selectionId: value.selectionId,
+				};
+			}
+			return undefined;
+		}
 		case "report": {
 			if (
 				!nonEmptyString(value.computerId, 128) ||
@@ -945,6 +970,70 @@ export class RemoteDesktopController {
 						message: "The requested report could not be loaded.",
 					});
 				}
+			}
+			return;
+		}
+
+		if (request.type === "quota_reset") {
+			if (!this.#isOwner(actor)) {
+				this.#deliver(actor.connectionId, {
+					type: "error",
+					id: request.id,
+					code: "owner_required",
+					message: "Only the owner can reset quota on this computer.",
+				});
+				return;
+			}
+			if (request.instanceId !== this.#instanceId) {
+				this.#deliver(actor.connectionId, {
+					type: "error",
+					id: request.id,
+					code: "instance_offline",
+					message: "The selected OMP instance is unavailable.",
+				});
+				return;
+			}
+			if (this.#computerId && request.computerId !== this.#computerId) {
+				this.#deliver(actor.connectionId, {
+					type: "error",
+					id: request.id,
+					code: "wrong_computer",
+					message: "The selected computer is unavailable.",
+				});
+				return;
+			}
+			try {
+				if (request.action === "list") {
+					if (!this.#host.listQuotaResetOptions) {
+						throw new Error("Quota reset listing is unavailable.");
+					}
+					this.#deliver(actor.connectionId, {
+						type: "quota_reset",
+						id: request.id,
+						instanceId: this.#instanceId,
+						action: "list",
+						options: await this.#host.listQuotaResetOptions(actor),
+					});
+				} else {
+					if (!this.#host.redeemQuotaReset) {
+						throw new Error("Quota reset is unavailable.");
+					}
+					const result = await this.#host.redeemQuotaReset(actor, request.selectionId);
+					this.#deliver(actor.connectionId, {
+						type: "quota_reset",
+						id: request.id,
+						instanceId: this.#instanceId,
+						action: "redeem",
+						...result,
+					});
+				}
+			} catch {
+				this.#deliver(actor.connectionId, {
+					type: "error",
+					id: request.id,
+					code: "quota_reset_unavailable",
+					message: "The quota reset request could not be completed.",
+				});
 			}
 			return;
 		}
@@ -2096,6 +2185,7 @@ export class RemoteDesktopController {
 	): RemoteActionAuthorization {
 		const grantId = grant.grant.grantId;
 		return {
+			isOwner: this.#isOwner(actor),
 			isAuthorized: () => !this.#disposed && this.#authorizeControl(actor, sessionId)?.grant.grantId === grantId,
 			onRevoke: cancel => {
 				if (this.#isOwner(actor)) {

@@ -36,12 +36,39 @@ class _UsagePageState extends State<UsagePage> {
   bool _providerSelectionLoaded = false;
   Set<String>? _selectedProviderIds;
   int _requestVersion = 0;
+  int _nowMs = DateTime.now().millisecondsSinceEpoch;
+  bool _quotaResetBusy = false;
+  Timer? _countdownTimer;
 
   @override
   void initState() {
     super.initState();
+    _syncCountdownTimer();
     unawaited(_loadProviderSelection());
     if (widget.active) _scheduleSourceReconciliation();
+  }
+
+  void _syncCountdownTimer() {
+    if (!widget.active) {
+      _countdownTimer?.cancel();
+      _countdownTimer = null;
+      return;
+    }
+    _nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (_countdownTimer != null) return;
+    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      setState(() {
+        final wallClock = DateTime.now().millisecondsSinceEpoch;
+        _nowMs = wallClock > _nowMs + 500 ? wallClock : _nowMs + 1000;
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _countdownTimer?.cancel();
+    super.dispose();
   }
 
   Future<void> _loadProviderSelection() async {
@@ -190,6 +217,7 @@ class _UsagePageState extends State<UsagePage> {
   @override
   void didUpdateWidget(covariant UsagePage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.active != widget.active) _syncCountdownTimer();
     if (widget.active) _scheduleSourceReconciliation();
   }
 
@@ -319,6 +347,110 @@ class _UsagePageState extends State<UsagePage> {
     await _load(source, refresh: true);
   }
 
+  Future<void> _resetQuota(RemoteUsageProvider provider) async {
+    final source = _selectedSource;
+    final client = widget.app.client;
+    final ownerIdentityId = widget.app.identityId;
+    if (source == null ||
+        source.ownerId != ownerIdentityId ||
+        client?.isOpen != true ||
+        _quotaResetBusy) {
+      return;
+    }
+    setState(() => _quotaResetBusy = true);
+    try {
+      final options = await client!.listQuotaResetOptions(
+        source.computerId,
+        source.instanceId,
+      );
+      if (!mounted) return;
+      if (!_isCurrentQuotaSource(source, ownerIdentityId)) {
+        _showQuotaSourceChanged(source);
+        return;
+      }
+      final providerOptions = options
+          .where((option) => option.provider == provider.provider)
+          .toList(growable: false);
+      final selected = await showDialog<RemoteQuotaResetOption>(
+        context: context,
+        builder: (context) => _QuotaResetOptionsDialog(
+          providerName: provider.name.isEmpty
+              ? provider.provider
+              : provider.name,
+          options: providerOptions,
+        ),
+      );
+      if (selected?.selectionId == null || !mounted) return;
+      if (!_isCurrentQuotaSource(source, ownerIdentityId)) {
+        _showQuotaSourceChanged(source);
+        return;
+      }
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('确认重置配额？'),
+          content: Text(
+            '将在「${source.computerLabel}」上的 ${selected!.label} 使用 1 个 ${selected.providerLabel} 已保存重置额度。此操作不能撤销。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('确认重置'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+      if (!_isCurrentQuotaSource(source, ownerIdentityId)) {
+        _showQuotaSourceChanged(source);
+        return;
+      }
+      final result = await client.redeemQuotaReset(
+        source.computerId,
+        source.instanceId,
+        selected!.selectionId!,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '「${source.computerLabel}」：${_quotaResetResultMessage(result, selected)}',
+          ),
+        ),
+      );
+      if (result.ok && _isCurrentQuotaSource(source, ownerIdentityId)) {
+        await _load(source, refresh: true);
+      }
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(_quotaResetErrorMessage(error))));
+    } finally {
+      if (mounted) setState(() => _quotaResetBusy = false);
+    }
+  }
+
+  bool _isCurrentQuotaSource(RemoteInstance source, String identityId) {
+    if (!mounted || widget.app.identityId != identityId) return false;
+    final current = _selectedSource;
+    return current != null &&
+        current.computerId == source.computerId &&
+        current.instanceId == source.instanceId &&
+        current.ownerId == source.ownerId;
+  }
+
+  void _showQuotaSourceChanged(RemoteInstance source) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('来源电脑「${source.computerLabel}」已切换，已取消这次重置操作。')),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final source = _selectedSource;
@@ -413,6 +545,11 @@ class _UsagePageState extends State<UsagePage> {
                       providers: report.providers,
                       selectedProviderIds: _selectedProviderIds,
                       selectionEnabled: _providerSelectionLoaded,
+                      nowMs: _nowMs,
+                      canResetQuota: source?.ownerId == widget.app.identityId,
+                      resetBusy: _quotaResetBusy,
+                      onResetQuota: (provider) =>
+                          unawaited(_resetQuota(provider)),
                       onSelect: () =>
                           unawaited(_showProviderSelection(report.providers)),
                     ),
@@ -429,6 +566,94 @@ class _UsagePageState extends State<UsagePage> {
       ),
     );
   }
+}
+
+class _QuotaResetOptionsDialog extends StatefulWidget {
+  const _QuotaResetOptionsDialog({
+    required this.providerName,
+    required this.options,
+  });
+
+  final String providerName;
+  final List<RemoteQuotaResetOption> options;
+
+  @override
+  State<_QuotaResetOptionsDialog> createState() =>
+      _QuotaResetOptionsDialogState();
+}
+
+class _QuotaResetOptionsDialogState extends State<_QuotaResetOptionsDialog> {
+  int _nowMs = DateTime.now().millisecondsSinceEpoch;
+  Timer? _countdownTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      setState(() {
+        final wallClock = DateTime.now().millisecondsSinceEpoch;
+        _nowMs = wallClock > _nowMs + 500 ? wallClock : _nowMs + 1000;
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _countdownTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text('重置额度 · ${widget.providerName}'),
+    content: SizedBox(
+      width: double.maxFinite,
+      child: widget.options.isEmpty
+          ? const Text(
+              '此电脑当前没有该提供商的手动重置额度。',
+              style: TextStyle(color: Mocha.muted),
+            )
+          : ListView(
+              shrinkWrap: true,
+              children: [
+                for (final option in widget.options)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      '${option.label}${option.active ? ' · 当前账户' : ''}',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Text(
+                      _quotaResetOptionDescription(option, _nowMs),
+                      style: const TextStyle(color: Mocha.muted, fontSize: 12),
+                    ),
+                    trailing: TextButton(
+                      onPressed:
+                          option.selectionId == null ||
+                              option.redeemableCount <= 0 ||
+                              (option.expiresAt != null &&
+                                  option.expiresAt! <= _nowMs)
+                          ? null
+                          : () => Navigator.of(context).pop(option),
+                      child: Text(
+                        option.expiresAt != null && option.expiresAt! <= _nowMs
+                            ? '已过期'
+                            : '选择',
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.of(context).pop(),
+        child: const Text('取消'),
+      ),
+    ],
+  );
 }
 
 class _SnapshotHeader extends StatelessWidget {
@@ -595,12 +820,20 @@ class _ProviderSection extends StatelessWidget {
     required this.providers,
     required this.selectedProviderIds,
     required this.selectionEnabled,
+    required this.nowMs,
+    required this.canResetQuota,
+    required this.resetBusy,
+    required this.onResetQuota,
     required this.onSelect,
   });
 
   final List<RemoteUsageProvider> providers;
   final Set<String>? selectedProviderIds;
   final bool selectionEnabled;
+  final int nowMs;
+  final bool canResetQuota;
+  final bool resetBusy;
+  final ValueChanged<RemoteUsageProvider> onResetQuota;
   final VoidCallback onSelect;
 
   @override
@@ -648,7 +881,13 @@ class _ProviderSection extends StatelessWidget {
             ),
           ),
         for (final provider in visibleProviders) ...[
-          _ProviderCard(provider: provider),
+          _ProviderCard(
+            provider: provider,
+            nowMs: nowMs,
+            canResetQuota: canResetQuota,
+            resetBusy: resetBusy,
+            onResetQuota: () => onResetQuota(provider),
+          ),
           const SizedBox(height: 10),
         ],
       ],
@@ -668,9 +907,19 @@ class _ProviderSection extends StatelessWidget {
 }
 
 class _ProviderCard extends StatelessWidget {
-  const _ProviderCard({required this.provider});
+  const _ProviderCard({
+    required this.provider,
+    required this.nowMs,
+    required this.canResetQuota,
+    required this.resetBusy,
+    required this.onResetQuota,
+  });
 
   final RemoteUsageProvider provider;
+  final int nowMs;
+  final bool canResetQuota;
+  final bool resetBusy;
+  final VoidCallback onResetQuota;
 
   @override
   Widget build(BuildContext context) {
@@ -712,11 +961,25 @@ class _ProviderCard extends StatelessWidget {
               )
             else
               for (final window in provider.windows) ...[
-                _QuotaWindowRow(window: window),
+                _QuotaWindowRow(window: window, nowMs: nowMs),
                 const SizedBox(height: 10),
               ],
             if (provider.resetCredits != null)
-              _ResetCreditsRow(credits: provider.resetCredits!),
+              _ResetCreditsRow(credits: provider.resetCredits!, nowMs: nowMs),
+            if (canResetQuota &&
+                const {
+                  'openai-codex',
+                  'anthropic',
+                  'stencil',
+                }.contains(provider.provider))
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton.icon(
+                  onPressed: resetBusy ? null : onResetQuota,
+                  icon: const Icon(Icons.restart_alt_rounded, size: 18),
+                  label: const Text('重置额度'),
+                ),
+              ),
             if (provider.accounts.isNotEmpty) ...[
               const Divider(height: 18),
               ExpansionTile(
@@ -731,6 +994,7 @@ class _ProviderCard extends StatelessWidget {
                     _AccountDetail(
                       account: provider.accounts[index],
                       ordinal: index + 1,
+                      nowMs: nowMs,
                     ),
                 ],
               ),
@@ -743,13 +1007,16 @@ class _ProviderCard extends StatelessWidget {
 }
 
 class _QuotaWindowRow extends StatelessWidget {
-  const _QuotaWindowRow({required this.window});
+  const _QuotaWindowRow({required this.window, required this.nowMs});
 
   final RemoteQuotaWindow window;
+  final int nowMs;
 
   @override
   Widget build(BuildContext context) {
-    final resetPassed = window.expired;
+    final resetPassed =
+        window.expired ||
+        (window.resetsAt != null && window.resetsAt! <= nowMs);
     final color = resetPassed ? Mocha.yellow : _statusColor(window.status);
     final fraction = resetPassed ? null : _usedFraction(window);
     return Column(
@@ -779,7 +1046,7 @@ class _QuotaWindowRow extends StatelessWidget {
         if (resetPassed) ...[
           const SizedBox(height: 5),
           Text(
-            '快照额度可能已变化 · ${_resetDescription(window)}',
+            '快照额度可能已变化 · ${_resetDescription(window, nowMs)}',
             style: const TextStyle(color: Mocha.yellow, fontSize: 11),
           ),
         ] else if (fraction != null || window.amount != null) ...[
@@ -805,7 +1072,7 @@ class _QuotaWindowRow extends StatelessWidget {
               ),
               if (window.resetsAt != null)
                 Text(
-                  '重置 ${_resetDescription(window)}',
+                  '重置倒计时 ${_resetDescription(window, nowMs)}',
                   style: const TextStyle(color: Mocha.muted, fontSize: 10),
                 ),
             ],
@@ -814,7 +1081,7 @@ class _QuotaWindowRow extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.only(top: 4),
             child: Text(
-              '重置 ${_resetDescription(window)}',
+              '重置倒计时 ${_resetDescription(window, nowMs)}',
               style: const TextStyle(color: Mocha.muted, fontSize: 10),
             ),
           ),
@@ -824,10 +1091,15 @@ class _QuotaWindowRow extends StatelessWidget {
 }
 
 class _AccountDetail extends StatelessWidget {
-  const _AccountDetail({required this.account, required this.ordinal});
+  const _AccountDetail({
+    required this.account,
+    required this.ordinal,
+    required this.nowMs,
+  });
 
   final RemoteUsageAccount account;
   final int ordinal;
+  final int nowMs;
 
   @override
   Widget build(BuildContext context) => Padding(
@@ -851,12 +1123,14 @@ class _AccountDetail extends StatelessWidget {
           )
         else
           for (final window in account.windows) ...[
-            _AccountQuotaWindow(window: window),
-            if (window.resetsAt != null && !window.expired)
+            _AccountQuotaWindow(window: window, nowMs: nowMs),
+            if (window.resetsAt != null &&
+                !window.expired &&
+                window.resetsAt! > nowMs)
               Padding(
                 padding: const EdgeInsets.only(top: 2, bottom: 4),
                 child: Text(
-                  '重置 ${_resetDescription(window)}',
+                  '重置倒计时 ${_resetDescription(window, nowMs)}',
                   style: const TextStyle(color: Mocha.muted, fontSize: 10),
                 ),
               ),
@@ -867,9 +1141,10 @@ class _AccountDetail extends StatelessWidget {
 }
 
 class _ResetCreditsRow extends StatelessWidget {
-  const _ResetCreditsRow({required this.credits});
+  const _ResetCreditsRow({required this.credits, required this.nowMs});
 
   final RemoteResetCredits credits;
+  final int nowMs;
 
   @override
   Widget build(BuildContext context) => Padding(
@@ -893,7 +1168,7 @@ class _ResetCreditsRow extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.only(left: 23, top: 3),
             child: Text(
-              '最早到期 ${reportDateTime(credits.soonestExpiryAt!)}',
+              '最早到期倒计时 ${_countdownDescription(credits.soonestExpiryAt!, nowMs)}',
               style: const TextStyle(color: Mocha.muted, fontSize: 10),
             ),
           ),
@@ -903,13 +1178,16 @@ class _ResetCreditsRow extends StatelessWidget {
 }
 
 class _AccountQuotaWindow extends StatelessWidget {
-  const _AccountQuotaWindow({required this.window});
+  const _AccountQuotaWindow({required this.window, required this.nowMs});
 
   final RemoteQuotaWindow window;
+  final int nowMs;
 
   @override
   Widget build(BuildContext context) {
-    final expired = window.expired;
+    final expired =
+        window.expired ||
+        (window.resetsAt != null && window.resetsAt! <= nowMs);
     final fraction = expired ? null : _usedFraction(window);
     return Padding(
       padding: const EdgeInsets.only(bottom: 3),
@@ -927,7 +1205,7 @@ class _AccountQuotaWindow extends StatelessWidget {
           Flexible(
             child: Text(
               expired
-                  ? '${_statusLabel(window.status)} · 已过重置时间 · ${_resetDescription(window)}'
+                  ? '${_statusLabel(window.status)} · 已过重置时间'
                   : fraction == null
                   ? _amountText(window.amount)
                   : _windowValue(window, fraction),
@@ -1084,11 +1362,88 @@ String _windowValue(RemoteQuotaWindow window, double? fraction) {
 String _usedPercent(double fraction) =>
     '${(fraction.clamp(0, double.infinity) * 100).round()}%';
 
-String _resetDescription(RemoteQuotaWindow window) {
-  final label = window.resetLabel;
-  if (label != null && label.trim().isNotEmpty) return label;
+String _resetDescription(RemoteQuotaWindow window, int nowMs) {
   final timestamp = window.resetsAt;
-  return timestamp == null ? '时间未知' : reportDateTime(timestamp);
+  if (timestamp != null) {
+    return window.expired || timestamp <= nowMs
+        ? '已过重置时间'
+        : _countdownDescription(timestamp, nowMs);
+  }
+  return '时间未知';
+}
+
+String _countdownDescription(int deadlineMs, int nowMs) {
+  final remainingSeconds = ((deadlineMs - nowMs + 999) ~/ 1000);
+  if (remainingSeconds <= 0) return '已过期';
+  final days = remainingSeconds ~/ Duration.secondsPerDay;
+  final hours = (remainingSeconds ~/ Duration.secondsPerHour) % 24;
+  final minutes = (remainingSeconds ~/ Duration.secondsPerMinute) % 60;
+  final seconds = remainingSeconds % 60;
+  if (days > 0) {
+    return '$days天 ${hours.toString().padLeft(2, '0')}小时 '
+        '${minutes.toString().padLeft(2, '0')}分 '
+        '${seconds.toString().padLeft(2, '0')}秒';
+  }
+  if (remainingSeconds >= Duration.secondsPerHour) {
+    return '${remainingSeconds ~/ Duration.secondsPerHour}小时 '
+        '${minutes.toString().padLeft(2, '0')}分 '
+        '${seconds.toString().padLeft(2, '0')}秒';
+  }
+  if (remainingSeconds >= Duration.secondsPerMinute) {
+    return '${remainingSeconds ~/ Duration.secondsPerMinute}分 '
+        '${seconds.toString().padLeft(2, '0')}秒';
+  }
+  return '$remainingSeconds秒';
+}
+
+String _quotaResetOptionDescription(RemoteQuotaResetOption option, int nowMs) {
+  if (option.error != null) return '读取失败：${option.error}';
+  if (option.redeemableCount > 0) {
+    return [
+      '可用 ${option.redeemableCount} 个 · 已保存 ${option.availableCount} 个',
+      if (option.expiresAt != null)
+        '最早到期 ${_countdownDescription(option.expiresAt!, nowMs)}',
+    ].join(' · ');
+  }
+  return option.unavailableReason ?? '当前没有可用的重置额度';
+}
+
+String _quotaResetResultMessage(
+  RemoteQuotaResetResult result,
+  RemoteQuotaResetOption option,
+) {
+  if (result.ok) {
+    return '已重置 ${option.label} 的配额，消耗 1 个重置额度。';
+  }
+  return switch (result.code) {
+    'already_redeemed' => '该重置额度已被使用。',
+    'no_credit' => '此账户已没有可用重置额度。',
+    'nothing_to_reset' => '此账户当前没有受限配额，未消耗重置额度。',
+    'plan_inactive' => '此账户的套餐当前未启用，未执行重置。',
+    'reset_requires_login' => '此操作需要已登录的提供商账户。',
+    'offer_changed' => '提供商的重置额度已变化，请刷新后重新确认。',
+    'reset_in_progress' => '此账户已有重置请求正在处理。',
+    'selection_expired' => '重置选项已过期，请刷新后重新选择。',
+    'selection_unavailable' => '重置选项不可用，请重新读取用量。',
+    'request_unconfirmed' ||
+    'reset_unconfirmed' ||
+    'network_error' ||
+    'malformed_response' => '重置结果未确认；请刷新用量核对，不会自动重试。',
+    _ => '重置未完成（${result.code}）。',
+  };
+}
+
+String _quotaResetErrorMessage(Object error) {
+  if (error is RemoteProtocolException) {
+    return switch (error.code) {
+      'owner_required' => '只有设备所有者可以重置本机配额。',
+      'timeout' ||
+      'request_timeout' ||
+      'disconnected' => '未收到重置结果；请刷新用量核对，不会自动重试。',
+      _ => '重置额度请求失败：${error.message}',
+    };
+  }
+  return '重置额度请求失败；请刷新用量核对，不会自动重试。';
 }
 
 String _amountText(RemoteQuotaAmount? amount) {

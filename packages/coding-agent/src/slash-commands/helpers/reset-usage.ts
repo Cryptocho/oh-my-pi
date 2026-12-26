@@ -5,6 +5,7 @@
  * human message.
  */
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { pickSoonestExpiringCredit } from "@oh-my-pi/pi-ai";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { ResetCreditAccountStatus, ResetCreditRedeemOutcome, ResetCreditTarget } from "../../session/auth-storage";
 import type { ResetUsageAccount } from "../../modes/view-model/overlays/reset-usage-selector";
@@ -122,9 +123,8 @@ export function formatResetUsageAccountLine(account: ResetUsageAccount): string 
 export function toResetUsageAccount(status: ResetCreditAccountStatus): ResetUsageAccount {
 	const provider = status.provider;
 	const providerLabel = providerDisplayName(provider);
-	const credit = status.nextCreditId
-		? status.credits.find(candidate => candidate.id === status.nextCreditId)
-		: (status.credits.find(candidate => candidate.usable !== false) ?? status.credits[0]);
+	const credit = selectRedeemableCredit(status);
+	const creditId = status.nextCreditId || credit?.id;
 	const advertisedRedeemable = status.redeemableCount ?? status.availableCount;
 	const summary = summarizeUsageResetCredits(status);
 	// Claude's listing endpoint chooses the one grant that may be spent.
@@ -151,7 +151,7 @@ export function toResetUsageAccount(status: ResetCreditAccountStatus): ResetUsag
 			...(status.accountId ? { accountId: status.accountId } : {}),
 			...(status.email ? { email: status.email } : {}),
 			...(status.orgId ? { orgId: status.orgId } : {}),
-			...(status.nextCreditId ? { creditId: status.nextCreditId } : {}),
+			...(creditId ? { creditId } : {}),
 		} satisfies ResetCreditTarget,
 		active: status.active,
 		error: status.error,
@@ -159,6 +159,23 @@ export function toResetUsageAccount(status: ResetCreditAccountStatus): ResetUsag
 		expiresAt: summary?.soonestExpiry,
 		credit,
 	};
+}
+
+function selectRedeemableCredit(
+	status: ResetCreditAccountStatus,
+): ResetCreditAccountStatus["credits"][number] | undefined {
+	if (status.nextCreditId) {
+		return status.credits.find(credit => credit.id === status.nextCreditId);
+	}
+	const now = Date.now();
+	const available = status.credits.filter(credit => {
+		if (credit.usable === false || credit.remainingCount === 0) return false;
+		if (credit.status !== undefined && credit.status !== "available") return false;
+		if (!credit.expiresAt) return true;
+		const expiresAt = Date.parse(credit.expiresAt);
+		return !Number.isFinite(expiresAt) || expiresAt > now;
+	});
+	return pickSoonestExpiringCredit(available);
 }
 
 /**

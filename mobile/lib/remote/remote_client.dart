@@ -225,6 +225,103 @@ class RemoteClient {
     return RemoteDashboardReport.fromJson(asJsonMap(response['data']));
   }
 
+  Future<List<RemoteQuotaResetOption>> listQuotaResetOptions(
+    String computerId,
+    String instanceId,
+  ) async {
+    final response = await _requestQuotaReset(
+      computerId: computerId,
+      instanceId: instanceId,
+      action: 'list',
+    );
+    final options = response['options'];
+    if (options is! List) {
+      throw const RemoteProtocolException(
+        'invalid_quota_reset_response',
+        '电脑返回的重置额度列表无效。',
+      );
+    }
+    return options
+        .whereType<Map>()
+        .map((option) => RemoteQuotaResetOption.fromJson(asJsonMap(option)))
+        .toList(growable: false);
+  }
+
+  Future<RemoteQuotaResetResult> redeemQuotaReset(
+    String computerId,
+    String instanceId,
+    String selectionId,
+  ) async {
+    final response = await _requestQuotaReset(
+      computerId: computerId,
+      instanceId: instanceId,
+      action: 'redeem',
+      selectionId: selectionId,
+    );
+    if (response['ok'] is! bool || response['code'] is! String) {
+      throw const RemoteProtocolException(
+        'invalid_quota_reset_response',
+        '电脑返回的重置结果无效。',
+      );
+    }
+    return RemoteQuotaResetResult(
+      ok: response['ok']! as bool,
+      code: response['code']! as String,
+    );
+  }
+
+  Future<JsonMap> _requestQuotaReset({
+    required String computerId,
+    required String instanceId,
+    required String action,
+    String? selectionId,
+  }) async {
+    _ensureOpen();
+    if (computerId.isEmpty || instanceId.isEmpty) {
+      throw const FormatException('重置额度请求必须指定电脑和在线实例。');
+    }
+    if (action != 'list' &&
+        (action != 'redeem' || selectionId?.isEmpty != false)) {
+      throw const FormatException('重置额度请求无效。');
+    }
+    final id = _uuid.v4();
+    final completer = Completer<JsonMap>();
+    _pendingRoutes[id] = completer;
+    try {
+      await sendRoute(instanceId, {
+        'type': 'quota_reset',
+        'id': id,
+        'computerId': computerId,
+        'instanceId': instanceId,
+        'action': action,
+        if (action == 'redeem') 'selectionId': selectionId,
+      });
+    } catch (_) {
+      _pendingRoutes.remove(id);
+      rethrow;
+    }
+    final response = await _withResponseTimeout(
+      completer.future,
+      'quota reset $action',
+    ).whenComplete(() => _pendingRoutes.remove(id));
+    if (response['type'] == 'error') {
+      throw RemoteProtocolException(
+        '${response['code'] ?? 'unknown'}',
+        '${response['message'] ?? '重置额度请求失败'}',
+      );
+    }
+    if (response['type'] != 'quota_reset' ||
+        response['id'] != id ||
+        response['instanceId'] != instanceId ||
+        response['action'] != action) {
+      throw const RemoteProtocolException(
+        'invalid_quota_reset_response',
+        '电脑返回的重置结果来源或格式无效。',
+      );
+    }
+    return response;
+  }
+
   Future<JsonMap> _requestReport({
     required String computerId,
     required String instanceId,

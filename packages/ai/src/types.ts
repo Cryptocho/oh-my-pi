@@ -1668,10 +1668,12 @@ export interface ProviderInputTransformation {
 export interface UserMessage {
 	role: "user";
 	content: string | UserContentBlock[];
-	/** Remote username for local transcript rendering; never included in provider content. */
+	/** Remote username retained for local transcript and UI rendering. */
 	remoteSender?: string;
 	/** Stable remote identity for ownership checks; never included in provider content. */
 	remoteSenderIdentityId?: string;
+	/** Authenticated remote ownership status; absent on history written before ownership tracking. */
+	remoteSenderIsOwner?: boolean;
 	/** Structured prompt; projected to provider content only at the request boundary. */
 	richText?: readonly RichTextPart[];
 	/** Original sender and body of a parent-agent IRC steer, for transcript presentation only. */
