@@ -399,6 +399,8 @@ export type SettingsMirrorRefresh =
 export interface SettingsMirrorSource {
 	/** Applies `write` on the main instance (the worker blocks until it is done); returns its state afterwards. */
 	write(write: SettingsMirrorWrite): SettingsMirrorState;
+	/** Reads the main instance's latest state. */
+	snapshot(): Promise<SettingsMirrorState>;
 	/** Runs `refresh` on the main instance; resolves with its state afterwards. */
 	refresh(refresh: SettingsMirrorRefresh): Promise<SettingsMirrorState>;
 	/** The main instance's {@link Settings.cloneForCwd}, received as a mirror. */
@@ -1202,6 +1204,15 @@ export class Settings {
 	/** Whether this instance is a worker {@link mirror} of a main-thread instance. */
 	get isMirror(): boolean {
 		return this.#mirror !== undefined;
+	}
+
+	/** Pull the newest main-thread state into this worker mirror, or its mirror parent. */
+	async syncMirror(): Promise<void> {
+		if (this.#mirror) {
+			this.applyMirrorState(await this.#mirror.snapshot());
+			return;
+		}
+		if (this.#parent) await this.#parent.syncMirror();
 	}
 
 	/** Instance this {@link overlay} reads through to; `undefined` for a root instance. */

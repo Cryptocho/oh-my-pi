@@ -468,7 +468,47 @@ describe("structured subagent dispatch", () => {
 		expect(dispatch).not.toHaveBeenCalled();
 	});
 
-	it("lets before_subagent_spawn reroute a dispatch keeping its role, or block it before leasing", async () => {
+	it("distinguishes a startup role-effort suffix from effort owned by the role setting", async () => {
+		mockDiscovery({ ...AGENT, model: ["@task:high"] });
+		const selectorOverride = await resolveEffectiveSubagentPolicy(
+			request({ session: session({ config: { modelRoles: { task: "openai/gpt-4o" } } }) }),
+		);
+		expect(selectorOverride.modelRole).toBe("task");
+		expect(selectorOverride.modelRoleEffortOverride).toBe(true);
+
+		mockDiscovery({ ...AGENT, model: ["@task"] });
+		const roleOwnedEffort = await resolveEffectiveSubagentPolicy(
+			request({ session: session({ config: { modelRoles: { task: "openai/gpt-4o:high" } } }) }),
+		);
+		expect(roleOwnedEffort.modelRole).toBe("task");
+		expect(roleOwnedEffort.modelRoleEffortOverride).toBe(false);
+	});
+
+	it("only inherits a role when the startup resolver reaches that role's ordered selector", async () => {
+		mockDiscovery(AGENT);
+		const policy = await resolveEffectiveSubagentPolicy(
+			request({
+				model: ["openai/gpt-4o", "@task"],
+				session: session({ config: { modelRoles: { task: "openai/gpt-5.4" } } }),
+			}),
+		);
+		expect(policy.modelOverride).toEqual(["openai/gpt-4o", "openai/gpt-5.4"]);
+		expect(policy.modelRole).toBe("task");
+		expect(policy.modelRolePatternStartIndex).toBe(1);
+		expect(policy.modelRolePatternEndIndex).toBe(2);
+
+		const trailingExplicit = await resolveEffectiveSubagentPolicy(
+			request({
+				model: ["@task", "openai/gpt-5.2"],
+				session: session({ config: { modelRoles: { task: "openai/gpt-5.4" } } }),
+			}),
+		);
+		expect(trailingExplicit.modelOverride).toEqual(["openai/gpt-5.4", "openai/gpt-5.2"]);
+		expect(trailingExplicit.modelRolePatternStartIndex).toBe(0);
+		expect(trailingExplicit.modelRolePatternEndIndex).toBe(1);
+	});
+
+	it("detaches a concrete before_subagent_spawn reroute from the original role, or blocks before leasing", async () => {
 		mockDiscovery({ ...AGENT, model: ["@definition"] });
 		const OPUS = "anthropic/claude-opus-4-5";
 		const childSession = session({ config: { modelRoles: { definition: OPUS } } });
@@ -484,7 +524,8 @@ describe("structured subagent dispatch", () => {
 		expect(events).toEqual([]);
 
 		await runStructuredSubagent(request({ session: childSession }));
-		expect(dispatched[0]).toMatchObject({ modelOverride: [GPT], modelRole: "definition", modelRoute: "pool test" });
+		expect(dispatched[0]).toMatchObject({ modelOverride: [GPT], modelRoute: "pool test" });
+		expect(dispatched[0]?.modelRole).toBeUndefined();
 		expect(events[0]).toEqual({
 			type: "before_subagent_spawn",
 			agent: "worker",

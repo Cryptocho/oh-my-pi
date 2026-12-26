@@ -466,6 +466,14 @@ export interface PersistedSessionInit {
 	agent?: string;
 	/** Semantic model role declared by the agent, retained even after concrete model resolution. */
 	modelRole?: string;
+	/** Whether a task child still follows live edits to {@link modelRole}. */
+	modelRoleSync?: boolean;
+	/** Whether effort for the live model role is not independently overridden. */
+	modelRoleEffortSync?: boolean;
+	/** Agent-definition effort default to restore when the live role has no suffix. */
+	modelRoleDefaultEffort?: ConfiguredThinkingLevel;
+	/** Whether the child's live service-tier map is inherited from its parent. */
+	serviceTierInherited?: boolean;
 	/** Initially resolved provider/model selector for historical display. */
 	resolvedModel?: string;
 	/** The model came from a per-call `model`; cold revival re-checks it against the current operator grants. */

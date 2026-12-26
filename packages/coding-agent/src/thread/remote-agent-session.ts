@@ -37,7 +37,15 @@
  */
 import { type AgentMessage, type AgentTool, ThinkingLevel, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { RemoteCompactionProgress } from "@oh-my-pi/pi-agent-core/compaction";
-import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
+import type {
+	Effort,
+	ImageContent,
+	Model,
+	ServiceTier,
+	ServiceTierByFamily,
+	ToolResultMessage,
+	UsageReport,
+} from "@oh-my-pi/pi-ai";
 import { AUTO_THINKING } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
@@ -153,6 +161,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		model: undefined,
 		servingModel: undefined,
 		thinkingLevel: undefined,
+		serviceTierByFamily: {},
 		sessionFile: undefined,
 		sessionId: "",
 		cwd: "",
@@ -701,6 +710,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return serviceTierForModel(this.settings, model, this.#view.serviceTierByFamily);
 	}
 
+	get serviceTierByFamily(): ServiceTierByFamily {
+		return { ...this.#state.serviceTierByFamily };
+	}
+
 	isFastModeActive(): boolean {
 		return this.#view.fastModeActive;
 	}
@@ -967,6 +980,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState> {
 		return this.#command("applyAgentModelChange", change);
+	}
+
+	syncInheritedServiceTiers(tiers: ServiceTierByFamily): Promise<void> {
+		return this.#command("syncInheritedServiceTiers", tiers);
 	}
 
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void> {

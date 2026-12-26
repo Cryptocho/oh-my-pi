@@ -183,6 +183,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import {
 	disabledProviderIds,
 	formatModelStringWithRouting,
+	resolveRoleChain,
 	type ResolvedModelRoleValue,
 	resolveSessionModelSelector,
 	sessionModelDiscoveryProviders,
@@ -312,7 +313,12 @@ import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings"
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
 import { toolReadsSkillUris } from "../system-prompt";
-import { AUTO_THINKING, parseConfiguredThinkingLevel, shouldDisableReasoning } from "../thinking/levels";
+import {
+	AUTO_THINKING,
+	modelSupportsEffortCeiling,
+	parseConfiguredThinkingLevel,
+	shouldDisableReasoning,
+} from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
@@ -1590,6 +1596,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#agentId: string | undefined;
 	/** Registry recording this agent blocked on the user while a {@link waitForUser} dialog is open. */
 	readonly #agentRegistry: AgentRegistryApi | undefined;
+	/** This task child follows the parent session's live model-role assignment. */
+	#modelRoleSyncRole: string | undefined;
+	#modelRoleSyncEnabled = false;
+	#modelRoleEffortSync = false;
+	#modelRoleDefaultEffort: ConfiguredThinkingLevel | undefined;
+	#modelRoleAllowedProvider: string | undefined;
+	#lastRoleSettingsRevision = -1;
+	#lastSyncedRoleSignature: string | undefined;
+	#pendingModelRoleSync: Promise<void> | undefined;
+	/** This task child follows the parent session's live per-family service tiers. */
+	#inheritServiceTiers = false;
+	#pendingServiceTierSync: Promise<void> | undefined;
 	/** Names `agent://` and `session://` mention chips: this session's agents, mesh peers, indexed session titles. */
 	readonly mentionHost: MentionChipHost = {
 		localAgentLabel: id => this.#agentRegistry?.get(id)?.displayName,
@@ -3436,7 +3454,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#loopGuards = new LoopGuards(streamGuardsHost);
 		this.#agentId = config.agentId;
 		this.#agentRegistry = config.agentRegistry;
+		this.#modelRoleSyncRole = config.modelRoleSyncRole;
+		this.#modelRoleSyncEnabled = config.modelRoleSyncRole !== undefined;
+		this.#modelRoleEffortSync = config.modelRoleSyncRole !== undefined && config.modelRoleEffortSync === true;
+		this.#modelRoleDefaultEffort = config.modelRoleDefaultEffort;
+		this.#modelRoleAllowedProvider = config.modelRoleAllowedProvider;
+		this.#inheritServiceTiers = config.inheritServiceTiers === true;
 		this.#agentKind = config.agentKind ?? "main";
+		if (this.#modelRoleSyncRole) {
+			this.#lastRoleSettingsRevision = this.settings.revision;
+			this.#lastSyncedRoleSignature = this.#roleChainSignature(
+				this.#modelRoleSyncRole,
+				this.settings,
+				this.#modelRegistry.getAvailable(),
+			);
+			this.addDisposer(
+				this.#modelRegistry.onCatalogLanded(() => {
+					this.#lastRoleSettingsRevision = -1;
+					this.#ensureModelRoleSyncCurrent();
+				}),
+			);
+		}
 		// A subagent's streamed text reaches no output sink until the run settles
 		// (the parent sees only the yield), so a failed turn's partial prose is
 		// replay-safe and transient provider errors after it stay retryable —
@@ -3853,7 +3891,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
 		this.addDisposer(this.agent.onPauseChange(paused => this.#onAgentPauseChange(paused)));
-		cfgModelRoles.listen(this, () => this.#advisors.reconcileModelRoles());
+		cfgModelRoles.listen(this, () => {
+			this.#advisors.reconcileModelRoles();
+			this.#ensureModelRoleSyncCurrent();
+		});
 		// A role or thinking edit `/settings` or `cfg://` made to this session's preset: record it for a resume.
 		this.addDisposer(this.settings.onSessionModelPresetEdit(() => this.#recordModelPreset()));
 		// Re-derive the active model's effective context window when the
@@ -4000,10 +4041,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.repetitionPenalty = sampling.repetitionPenalty;
 			this.agent.hideThinkingSummary = sampling.hideThinkingSummary;
 		});
-		cfgTierOpenai.listen(this, tier => this.setServiceTierFamily("openai", serviceTierSettingToTier(tier)));
-		cfgTierAnthropic.listen(this, tier => this.setServiceTierFamily("anthropic", serviceTierSettingToTier(tier)));
-		cfgTierGoogle.listen(this, tier => this.setServiceTierFamily("google", serviceTierSettingToTier(tier)));
-		cfgTierDevin.listen(this, tier => this.setServiceTierFamily("devin", serviceTierSettingToTier(tier)));
+		cfgTierOpenai.listen(this, tier => this.#applyConfiguredServiceTier("openai", tier));
+		cfgTierAnthropic.listen(this, tier => this.#applyConfiguredServiceTier("anthropic", tier));
+		cfgTierGoogle.listen(this, tier => this.#applyConfiguredServiceTier("google", tier));
+		cfgTierDevin.listen(this, tier => this.#applyConfiguredServiceTier("devin", tier));
 		cfgAdvisorRuntimeInputs.listen(this, (next, previous) => {
 			// A budget/tier edit rebuilds a running advisor (both are part of its
 			// runtime signature) without overriding a session-only `/advisor` toggle.
@@ -4019,6 +4060,154 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		this.#skillfulApplied = cfgSkillful.get(this.settings);
 		cfgSkillful.listen(this, skillful => this.#applySkillful(skillful));
+	}
+
+	#applyConfiguredServiceTier(family: ServiceTierFamily, value: ReturnType<typeof cfgTierOpenai.get>): void {
+		if (this.#inheritServiceTiers) return;
+		this.setServiceTierFamily(family, serviceTierSettingToTier(value));
+	}
+
+	#roleChainSignature(role: string, settings: Settings, models: Model[]): string {
+		return this.#roleChainSignatureFromCandidates(resolveRoleChain(role, settings, models));
+	}
+
+	#roleChainSignatureFromCandidates(candidates: ReturnType<typeof resolveRoleChain>): string {
+		return candidates
+			.map(candidate => `${formatModelStringWithRouting(candidate.model)}\0${candidate.thinkingLevel ?? ""}`)
+			.join("\n");
+	}
+
+	#queueModelRoleSync(role: string): void {
+		if (!this.#modelRoleSyncEnabled || role !== this.#modelRoleSyncRole || this.#isDisposed) return;
+		const previous = this.#pendingModelRoleSync ?? Promise.resolve();
+		const pending = previous
+			.catch(() => {})
+			.then(() => this.#applyModelRoleSync(role))
+			.catch(error => {
+				if (!this.#isDisposed) {
+					this.emitNotice("warning", `Could not sync subagent model role ${role}: ${error}`, "model-role-sync");
+				}
+			});
+		this.#pendingModelRoleSync = pending;
+		void pending.then(() => {
+			if (this.#pendingModelRoleSync === pending) this.#pendingModelRoleSync = undefined;
+		});
+	}
+
+	async #applyModelRoleSync(role: string): Promise<void> {
+		if (this.#isDisposed || !this.#modelRoleSyncEnabled || role !== this.#modelRoleSyncRole) {
+			return;
+		}
+		const candidates = resolveRoleChain(role, this.settings, this.#modelRegistry.getAvailable());
+		const roleSignature = this.#roleChainSignatureFromCandidates(candidates);
+		const current = this.model;
+		let selected: (typeof candidates)[number] | undefined;
+		for (const candidate of candidates) {
+			if (this.#modelRoleAllowedProvider && candidate.model.provider !== this.#modelRoleAllowedProvider) continue;
+			const ceiling = this.#models.thinkingLevelCeilingFor(candidate.model);
+			if (ceiling !== undefined && !modelSupportsEffortCeiling(candidate.model, ceiling)) continue;
+			if (current && routedModelsAreEqual(current, candidate.model)) {
+				selected = candidate;
+				break;
+			}
+			if (this.#modelRegistry.hasConfiguredAuth(candidate.model)) {
+				selected = candidate;
+				break;
+			}
+		}
+		if (!selected) return;
+		if (!current || !routedModelsAreEqual(current, selected.model)) {
+			const isCurrent = () =>
+				!this.#isDisposed &&
+				this.#modelRoleSyncEnabled &&
+				role === this.#modelRoleSyncRole &&
+				this.#roleChainSignature(role, this.settings, this.#modelRegistry.getAvailable()) === roleSignature;
+			await this.#models.setModel(selected.model, role, { canCommit: isCurrent });
+			if (!isCurrent()) {
+				this.#ensureModelRoleSyncCurrent();
+				return;
+			}
+		}
+		if (this.#modelRoleEffortSync) {
+			this.#models.setThinkingLevel(
+				selected.thinkingLevel ?? this.#modelRoleDefaultEffort ?? cfgDefaultThinkingLevel.get(this.settings),
+			);
+		}
+		this.#lastSyncedRoleSignature = roleSignature;
+		this.#lastRoleSettingsRevision = Math.max(this.#lastRoleSettingsRevision, this.settings.revision);
+		if (
+			!this.#isDisposed &&
+			this.#modelRoleSyncEnabled &&
+			this.#roleChainSignature(role, this.settings, this.#modelRegistry.getAvailable()) !== roleSignature
+		) {
+			this.#queueModelRoleSync(role);
+		}
+	}
+
+	#ensureModelRoleSyncCurrent(): void {
+		const role = this.#modelRoleSyncRole;
+		if (!this.#modelRoleSyncEnabled || !role || this.#isDisposed) return;
+		const revision = this.settings.revision;
+		if (revision === this.#lastRoleSettingsRevision) return;
+		this.#lastRoleSettingsRevision = revision;
+		const signature = this.#roleChainSignature(role, this.settings, this.#modelRegistry.getAvailable());
+		if (signature !== this.#lastSyncedRoleSignature) this.#queueModelRoleSync(role);
+	}
+
+	/** Wait until any role edit already received by this session is applied before a new provider request. */
+	async waitForModelRoleSync(): Promise<void> {
+		while (!this.#isDisposed) {
+			this.#ensureModelRoleSyncCurrent();
+			const pending = this.#pendingModelRoleSync;
+			if (!pending) return;
+			await pending;
+		}
+	}
+
+	/** Re-resolve this session's inherited role after a cold or warm revival. */
+	async syncInheritedModelRoleNow(): Promise<void> {
+		if (!this.#modelRoleSyncRole || !this.#modelRoleSyncEnabled) return;
+		await this.settings.syncMirror();
+		if (!this.#modelRoleSyncRole || !this.#modelRoleSyncEnabled || this.#isDisposed) return;
+		this.#queueModelRoleSync(this.#modelRoleSyncRole);
+		await this.waitForModelRoleSync();
+	}
+
+	#persistSubagentModelSyncState(): void {
+		const sessionFile = this.sessionManager.getSessionFile();
+		let cached = this.#sessionInit;
+		if (!cached || cached.sessionFile !== sessionFile) {
+			cached = { sessionFile, init: extractSessionInit(this.sessionManager.getEntries()) };
+			this.#sessionInit = cached;
+		}
+		if (!cached.init) return;
+		cached.init = {
+			...cached.init,
+			modelRole: this.#modelRoleSyncRole ?? cached.init.modelRole,
+			modelRoleSync: this.#modelRoleSyncEnabled,
+			modelRoleEffortSync: this.#modelRoleEffortSync,
+			modelRoleDefaultEffort: this.#modelRoleDefaultEffort ?? cached.init.modelRoleDefaultEffort,
+			serviceTierInherited: this.#inheritServiceTiers,
+		};
+		this.sessionManager.appendSessionInit(cached.init);
+	}
+
+	#disableInheritedModelRoleSync(effortOnly = false): void {
+		if (effortOnly) {
+			if (!this.#modelRoleEffortSync) return;
+			this.#modelRoleEffortSync = false;
+		} else {
+			if (!this.#modelRoleSyncEnabled && !this.#modelRoleEffortSync) return;
+			this.#modelRoleSyncEnabled = false;
+			this.#modelRoleEffortSync = false;
+		}
+		this.#persistSubagentModelSyncState();
+	}
+
+	#disableInheritedServiceTierSync(): void {
+		if (!this.#inheritServiceTiers) return;
+		this.#inheritServiceTiers = false;
+		this.#persistSubagentModelSyncState();
 	}
 
 	/** Keeps workspace roots, the auto-QA prompt note, and the held power assertion in step with live settings. */
@@ -15656,6 +15845,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			persist?: boolean;
 		},
 	): Promise<{ switched: boolean }> {
+		this.#disableInheritedModelRoleSync();
 		return this.#models.setModel(model, role, options);
 	}
 
@@ -15666,6 +15856,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options?: { ephemeral?: boolean },
 		isCurrent?: () => boolean,
 	): Promise<void> {
+		this.#disableInheritedModelRoleSync();
 		await this.#models.setModelTemporary(model, thinkingLevel, options, "explicit", isCurrent);
 	}
 
@@ -15676,6 +15867,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!this.model) throw new Error("Agent session has no active model.");
 			this.setThinkingLevel(change.effort);
 		} else {
+			this.#disableInheritedModelRoleSync();
 			const generation = this.#sessionGeneration;
 			await this.#models.selectAgentModel(change, () => !this.#isDisposed && generation === this.#sessionGeneration);
 		}
@@ -15686,6 +15878,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Cycles the scoped model set, or all available models when no scope exists. */
 	cycleModel(direction: "forward" | "backward" = "forward"): Promise<ModelCycleResult | undefined> {
+		this.#disableInheritedModelRoleSync();
 		return this.#models.cycleModel(direction);
 	}
 
@@ -15695,8 +15888,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Applies a resolved role model without changing global settings. */
-	applyRoleModel(entry: ResolvedRoleModel): Promise<void> {
-		return this.#models.applyRoleModel(entry);
+	async applyRoleModel(entry: ResolvedRoleModel): Promise<void> {
+		await this.#models.applyRoleModel(entry);
+		if (this.#agentKind === "sub") this.#followInheritedModelRole(entry.role);
 	}
 
 	/** Cycles the configured role models in the supplied order. */
@@ -15704,7 +15898,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		roleOrder: readonly string[],
 		direction: "forward" | "backward" = "forward",
 	): Promise<RoleModelCycleResult | undefined> {
-		return this.#models.cycleRoleModels(roleOrder, direction);
+		return this.#models.cycleRoleModels(roleOrder, direction).then(result => {
+			if (result && this.#agentKind === "sub") this.#followInheritedModelRole(result.role);
+			return result;
+		});
+	}
+
+	#followInheritedModelRole(role: string): void {
+		this.#modelRoleSyncRole = role;
+		this.#modelRoleSyncEnabled = true;
+		this.#modelRoleEffortSync = true;
+		this.#lastRoleSettingsRevision = this.settings.revision;
+		this.#lastSyncedRoleSignature = this.#roleChainSignature(role, this.settings, this.#modelRegistry.getAvailable());
+		this.#persistSubagentModelSyncState();
 	}
 
 	/** Lists available models after applying the configured enabled-model filter; see {@link ModelControls.getAvailableModels}. */
@@ -15723,11 +15929,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Selects the session thinking level and optionally persists it as the default. */
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): void {
+		this.#disableInheritedModelRoleSync(true);
 		this.#models.setThinkingLevel(level, persist);
 	}
 
 	/** Advances through the thinking selectors supported by the active model. */
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined {
+		this.#disableInheritedModelRoleSync(true);
 		return this.#models.cycleThinkingLevel();
 	}
 
@@ -15825,17 +16033,63 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Sets or clears one model family's live service tier. */
 	setServiceTierFamily(family: ServiceTierFamily, tier: ServiceTier | undefined): void {
+		this.#disableInheritedServiceTierSync();
+		const before = this.#models.serviceTierByFamily[family];
 		this.#models.setServiceTierFamily(family, tier);
+		if (before !== this.#models.serviceTierByFamily[family]) void this.#queueServiceTierSync();
 	}
 
 	/** Enables or disables priority service for the active model family. */
 	setFastMode(enabled: boolean): boolean {
-		return this.#models.setFastMode(enabled);
+		this.#disableInheritedServiceTierSync();
+		const applied = this.#models.setFastMode(enabled);
+		if (applied) void this.#queueServiceTierSync();
+		return applied;
 	}
 
 	/** Toggles priority service for the active model family. */
 	toggleFastMode(): boolean {
-		return this.#models.toggleFastMode();
+		this.#disableInheritedServiceTierSync();
+		const applied = this.#models.toggleFastMode();
+		if (applied) void this.#queueServiceTierSync();
+		return applied;
+	}
+
+	/** Apply a parent tier snapshot only while this session is still inheriting it. */
+	async syncInheritedServiceTiers(tiers: ServiceTierByFamily): Promise<void> {
+		if (!this.#inheritServiceTiers || this.#isDisposed) return;
+		this.#models.replaceServiceTierByFamily(tiers);
+		await this.#queueServiceTierSync();
+	}
+
+	/** Await pending tier propagation to live descendants. */
+	waitForServiceTierSync(): Promise<void> {
+		return this.#pendingServiceTierSync ?? Promise.resolve();
+	}
+
+	#queueServiceTierSync(): Promise<void> {
+		const agentId = this.#agentId;
+		const registry = this.#agentRegistry;
+		if (!agentId || !registry || this.#isDisposed) return Promise.resolve();
+		const children = registry.list().filter(ref => ref.kind === "sub" && ref.parentId === agentId && ref.session);
+		if (children.length === 0) return Promise.resolve();
+		const tiers = { ...this.#models.serviceTierByFamily };
+		const previous = this.#pendingServiceTierSync ?? Promise.resolve();
+		const pending = previous
+			.catch(() => {})
+			.then(async () => {
+				await Promise.all(children.map(ref => ref.session?.syncInheritedServiceTiers(tiers)));
+			})
+			.catch(error => {
+				if (!this.#isDisposed) {
+					this.emitNotice("warning", `Could not sync service tiers to subagents: ${error}`, "service-tier-sync");
+				}
+			});
+		this.#pendingServiceTierSync = pending;
+		void pending.then(() => {
+			if (this.#pendingServiceTierSync === pending) this.#pendingServiceTierSync = undefined;
+		});
+		return pending;
 	}
 
 	/**
@@ -15870,7 +16124,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					"priority",
 				);
 			} else {
-				this.setServiceTierFamily("anthropic", undefined);
+				this.#models.setServiceTierFamily("anthropic", undefined);
+				void this.#queueServiceTierSync();
 				this.emitNotice(
 					"warning",
 					"Priority/fast mode rejected for this model; retried without it. Fast mode is now off.",
@@ -15898,12 +16153,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Enables or disables the OpenAI `ultrafast` tier; `false` when the active model does not offer it. */
 	setUltrafastMode(enabled: boolean): boolean {
-		return this.#models.setUltrafastMode(enabled);
+		this.#disableInheritedServiceTierSync();
+		const applied = this.#models.setUltrafastMode(enabled);
+		if (applied) void this.#queueServiceTierSync();
+		return applied;
 	}
 
 	/** Sets the active model family's tier from a `:<speed>` suffix; `false` when the model cannot run it. */
 	setModelSpeed(speed: ModelSpeed): boolean {
-		return this.#models.setModelSpeed(speed);
+		this.#disableInheritedServiceTierSync();
+		const applied = this.#models.setModelSpeed(speed);
+		if (applied) void this.#queueServiceTierSync();
+		return applied;
 	}
 
 	/**

@@ -192,7 +192,7 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 		},
 		...replyHandlers(
 			`Usage: /${name} [on|off]\nCheck status with /session info.`,
-			(args, session) => {
+			async (args, session) => {
 				const arg = args.toLowerCase();
 				const legacyUltra = name === "fast" && arg === "ultra";
 				const ultra = name === "ultrafast" || legacyUltra;
@@ -211,6 +211,7 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 					}
 					return { error };
 				}
+				await session.waitForServiceTierSync();
 				if (ultra && enable && model && session.effectiveServiceTier(model) === "priority") {
 					return { result: `Ultrafast is unavailable on ${model.id}; fell back to Fast.` };
 				}

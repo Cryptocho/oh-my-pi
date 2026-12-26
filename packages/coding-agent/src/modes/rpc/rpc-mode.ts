@@ -3135,6 +3135,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (command.enabled && !supported) {
 					return error(id, "set_fast_mode", "Fast mode is unavailable for the current model.");
 				}
+				await session.waitForServiceTierSync();
 				return success(id, "set_fast_mode", {
 					enabled: session.isFastModeEnabled(),
 					active: session.isFastModeActive(),

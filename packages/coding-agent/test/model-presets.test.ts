@@ -391,6 +391,7 @@ describe("model presets", () => {
 		const mirror = Settings.mirror(
 			{
 				write: () => settings.mirrorState(),
+				snapshot: async () => settings.mirrorState(),
 				refresh: async () => settings.mirrorState(),
 				cloneForCwd: cwd => settings.cloneForCwd(cwd),
 			},

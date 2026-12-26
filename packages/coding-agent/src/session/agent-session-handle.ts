@@ -10,7 +10,15 @@
  */
 import type { AgentMessage, AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { RemoteCompactionProgress } from "@oh-my-pi/pi-agent-core/compaction";
-import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
+import type {
+	Effort,
+	ImageContent,
+	Model,
+	ServiceTier,
+	ServiceTierByFamily,
+	ToolResultMessage,
+	UsageReport,
+} from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
@@ -141,6 +149,8 @@ export interface AgentSessionHandle {
 	readonly sessionFile: string | undefined;
 	/** Current model, when selected. */
 	readonly model: Model | undefined;
+	/** Live per-family service tiers, including the configured Fast/Ultrafast selection. */
+	readonly serviceTierByFamily: ServiceTierByFamily;
 	/** Effective thinking level applied to the agent. */
 	readonly thinkingLevel: ThinkingLevel | undefined;
 	/** Model actually serving requests when a fallback is active. */
@@ -183,6 +193,8 @@ export interface AgentSessionHandle {
 	}): Promise<void>;
 	/** Apply a validated agent URL change on the session's home thread. */
 	applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState>;
+	/** Apply a parent's service-tier snapshot only when this subagent still inherits it. */
+	syncInheritedServiceTiers(tiers: ServiceTierByFamily): Promise<void>;
 	/** Replace the pooled-turn yield contract. */
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
 	/** `/reload` on this session: reload skills and commands, re-render and apply its head; true when it changed. */

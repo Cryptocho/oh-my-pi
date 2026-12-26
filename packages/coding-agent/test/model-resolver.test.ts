@@ -513,10 +513,68 @@ describe("resolveAgentModelPatterns", () => {
 		const select = (requestModel: string, settingsOverride: string) =>
 			resolveAgentModelSelection({ requestModel, settingsOverride, agentModel: ["@definition"], settings });
 
-		expect(select("", "@override")).toEqual({ patterns: ["openai/gpt-4o"], role: "override" });
-		expect(select("@empty", ",,")).toEqual({ patterns: [SONNET], role: "definition" });
+		expect(select("", "@override")).toEqual({
+			patterns: ["openai/gpt-4o"],
+			role: "override",
+			rolePatternStartIndex: 0,
+			rolePatternEndIndex: 1,
+			explicitEffortOverride: false,
+		});
+		expect(select("@empty", ",,")).toEqual({
+			patterns: [SONNET],
+			role: "definition",
+			rolePatternStartIndex: 0,
+			rolePatternEndIndex: 1,
+			explicitEffortOverride: false,
+		});
 		// An explicit selector carries no role identity, even when a role names the same model.
-		expect(select("openai/gpt-4o", "@override")).toEqual({ patterns: ["openai/gpt-4o"], role: undefined });
+		expect(select("openai/gpt-4o", "@override")).toEqual({
+			patterns: ["openai/gpt-4o"],
+			role: undefined,
+			rolePatternStartIndex: undefined,
+			rolePatternEndIndex: undefined,
+			explicitEffortOverride: false,
+		});
+		expect(
+			resolveAgentModelSelection({
+				requestModel: ["openai/gpt-4o", "@override"],
+				settings,
+			}),
+		).toEqual({
+			patterns: ["openai/gpt-4o", "openai/gpt-4o"],
+			role: "override",
+			rolePatternStartIndex: 1,
+			rolePatternEndIndex: 2,
+			explicitEffortOverride: false,
+		});
+		expect(
+			resolveAgentModelSelection({
+				requestModel: ["@override", "openai/gpt-4o"],
+				settings,
+			}),
+		).toEqual({
+			patterns: ["openai/gpt-4o", "openai/gpt-4o"],
+			role: "override",
+			rolePatternStartIndex: 0,
+			rolePatternEndIndex: 1,
+			explicitEffortOverride: false,
+		});
+		expect(select("@override:high", "@override")).toEqual({
+			patterns: ["openai/gpt-4o:high"],
+			role: "override",
+			rolePatternStartIndex: 0,
+			rolePatternEndIndex: 1,
+			explicitEffortOverride: true,
+		});
+
+		const roleOwnsEffort = roles({ override: "openai/gpt-4o:high" });
+		expect(resolveAgentModelSelection({ requestModel: "@override", settings: roleOwnsEffort })).toEqual({
+			patterns: ["openai/gpt-4o:high"],
+			role: "override",
+			rolePatternStartIndex: 0,
+			rolePatternEndIndex: 1,
+			explicitEffortOverride: false,
+		});
 	});
 
 	test.each<[string, string | undefined, Roles, string[]]>([
@@ -608,6 +666,12 @@ describe("resolveModelOverride", () => {
 		expect(exact("openrouter/z-ai/no-such-model:nitro").model).toBeUndefined();
 	});
 
+	test("reports the ordered source selector that actually resolved", () => {
+		const result = resolveModelOverride(["missing/provider-model", SONNET], registry);
+		expect(route(result.model)).toBe(SONNET);
+		expect(result.matchedPatternIndex).toBe(1);
+	});
+
 	test.each<[string, string, Level]>([
 		["sonnet:off", SONNET, "off"],
 		[`${QWEN}:high`, QWEN, Effort.High],
@@ -655,6 +719,7 @@ describe("resolveModelOverrideWithAuthFallback", () => {
 			chainRegistry,
 		);
 		expect(chained).toMatchObject({ model: shared, thinkingLevel: Effort.High, authFallbackUsed: false });
+		expect(chained.matchedPatternIndex).toBe(1);
 		const SHARED = "deepseek/shared-id";
 		const same = await resolveModelOverrideWithAuthFallback([SHARED], SHARED, registry({}, [shared]));
 		expect(same).toMatchObject({ model: shared, authFallbackUsed: false });

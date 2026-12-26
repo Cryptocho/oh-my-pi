@@ -105,7 +105,7 @@ import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/
 import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
 import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
 import type { CompletionJournal } from "../session/model-usage-journal";
-import { hasConversationalHistory, SessionManager } from "../session/session-manager";
+import { extractSessionInit, hasConversationalHistory, SessionManager } from "../session/session-manager";
 import { EMPTY_SKILL_VISIBILITY, type SkillVisibilitySnapshot } from "../session/session-tools";
 import { remapMovePath } from "../session/move-control";
 import type { SessionStorage } from "../session/session-storage";
@@ -533,6 +533,12 @@ export interface ExecutorOptions {
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	/** First expanded selector owned by the role in a mixed explicit/role selector. */
+	modelRolePatternStartIndex?: number;
+	/** First expanded selector after the role-owned fallback candidates. */
+	modelRolePatternEndIndex?: number;
+	/** The startup selector, rather than the configured role value, explicitly pinned effort. */
+	modelRoleEffortOverride?: boolean;
 	/** Extension routing note for the chosen model; surfaced as `resolvedModelRoute`. */
 	modelRoute?: string;
 	/**
@@ -4936,6 +4942,7 @@ interface SubagentSessionSpec {
 		| "resolveServiceTierByFamily"
 		| "onFirstChatDispatch"
 	>;
+	parentServiceTier?: ServiceTierByFamily | null;
 	prompt: SubagentPromptInputs;
 }
 
@@ -5277,6 +5284,12 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		capture.spec.prompt.reviving = true;
 		// A per-call worker never switches models, so its warm revive never prepends a session-local switch.
 		const sessionLocalModel = capture.perCallModel ? undefined : reopened.getSessionLocalModelChange()?.model;
+		const sessionInit = extractSessionInit(reopened.getEntries());
+		const modelRole = sessionInit?.modelRole ?? capture.spec.options.modelRole;
+		const modelRoleSync = sessionInit?.modelRoleSync ?? capture.spec.options.modelRoleSync;
+		const modelRoleEffortSync = sessionInit?.modelRoleEffortSync ?? capture.spec.options.modelRoleEffortSync;
+		const modelRoleDefaultEffort = sessionInit?.modelRoleDefaultEffort ?? capture.spec.options.modelRoleDefaultEffort;
+		const serviceTierInherited = sessionInit?.serviceTierInherited ?? capture.spec.options.serviceTierInherited;
 		try {
 			try {
 				const options = buildSubagentSessionOptions(
@@ -5286,6 +5299,29 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 					expectedAgentRef,
 					mcpFollower,
 				);
+				options.modelRole = modelRoleSync ? modelRole : undefined;
+				options.modelRoleSync = modelRoleSync;
+				options.modelRoleEffortSync = modelRoleEffortSync;
+				options.modelRoleDefaultEffort = modelRoleDefaultEffort;
+				options.serviceTierInherited = serviceTierInherited;
+				const parentId = AgentRegistry.global().get(id)?.parentId;
+				const parentProvider = parentId
+					? AgentRegistry.global().get(parentId)?.session?.model?.provider
+					: undefined;
+				options.modelRoleAllowedProvider = cfgOffline.get(capture.settings.parent)
+					? (parentProvider ?? capture.spec.options.modelRoleAllowedProvider)
+					: undefined;
+				if (!capture.perCallModel) {
+					const allowedProvider = options.modelRoleAllowedProvider;
+					options.assertDispatchModel = allowedProvider
+						? createDispatchModelGuard({
+								allowedProvider,
+								perCallModelGrants: undefined,
+								modelRegistry: options.modelRegistry!,
+								effortCeiling: undefined,
+							})
+						: undefined;
+				}
 				({ session: revived } = await createAgentSession({
 					...options,
 					initialSkillVisibility: capture.skillVisibility ?? EMPTY_SKILL_VISIBILITY,
@@ -5312,6 +5348,17 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 			} catch (error) {
 				mcpFollower?.dispose();
 				throw error;
+			}
+			await revived.syncInheritedModelRoleNow?.();
+			if (serviceTierInherited) {
+				const parentId = AgentRegistry.global().get(id)?.parentId;
+				const parentTiers = parentId
+					? AgentRegistry.global().get(parentId)?.session?.serviceTierByFamily
+					: undefined;
+				const inheritedTiers = parentTiers ?? capture.spec.parentServiceTier;
+				if (inheritedTiers !== undefined && revived.syncInheritedServiceTiers) {
+					await revived.syncInheritedServiceTiers(inheritedTiers ?? {});
+				}
 			}
 			mcpFollower?.bind(revived);
 			trackSubagentSettings(revived, capture);
@@ -5499,9 +5546,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// Isolated runs must not expose roots outside the worktree.
 			...(worktree !== undefined ? { "workspace.additionalDirectories": [] } : undefined),
 			...(advisorSelection ? { "advisor.enabled": true } : undefined),
-			...(advisorRolePattern
-				? { modelRoles: { ...settings.getModelRoles(), advisor: advisorRolePattern } }
-				: undefined),
+			...(advisorRolePattern ? { modelRoles: { advisor: advisorRolePattern } } : undefined),
 		},
 		options.parentServiceTier,
 	);
@@ -5708,6 +5753,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				model,
 				thinkingLevel: resolvedThinkingLevel,
 				explicitThinkingLevel,
+				matchedPatternIndex,
 				authFallbackUsed,
 				warning: modelResolutionWarning,
 			} = await awaitAbortable(
@@ -5782,6 +5828,26 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								resolvedModel,
 								inheritedSubagentServiceTiers(settings, options.parentServiceTier),
 							);
+			const matchedPattern = matchedPatternIndex === undefined ? undefined : modelPatterns[matchedPatternIndex];
+			const resolvedModelRole = authFallbackUsed
+				? undefined
+				: modelRole !== undefined && matchedPatternIndex !== undefined
+					? matchedPatternIndex >= (options.modelRolePatternStartIndex ?? 0) &&
+						(options.modelRolePatternEndIndex === undefined ||
+							matchedPatternIndex < options.modelRolePatternEndIndex)
+						? modelRole
+						: undefined
+					: resolveExplicitModelRole(matchedPattern, subagentSettings);
+			const modelRoleSync =
+				resolvedModelRole !== undefined &&
+				!options.perCallModelGrants &&
+				!options.callerSelectedModel &&
+				!options.pinnedModel;
+			const modelRoleEffortSync =
+				modelRoleSync && options.effort === undefined && options.modelRoleEffortOverride !== true;
+			const serviceTierInherited =
+				serviceTierOverride === "inherit" ||
+				(serviceTierOverride === undefined && cfgTierSubagent.get(settings) === "inherit");
 			const retryFallbackRole = installSubagentRetryFallbackChain({
 				settings: subagentSettings,
 				id,
@@ -5935,6 +6001,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// createAgentSession with this spec (same agent id, tools, model, system
 			// prompt, artifacts dir) — only the SessionManager and settings differ.
 			const sessionSpec: SubagentSessionSpec = {
+				parentServiceTier: options.parentServiceTier,
 				options: {
 					cwd: effectiveCwd,
 					costGate: options.costGate,
@@ -5951,6 +6018,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					inheritedNamedSecrets: options.inheritedNamedSecrets,
 					inheritedSecretKeyDir: options.inheritedSecretKeyDir,
 					model,
+					modelRole: resolvedModelRole,
+					modelRoleSync,
+					modelRoleEffortSync,
+					modelRoleDefaultEffort: thinkingLevel ?? agent.thinkingLevel,
+					modelRoleAllowedProvider: typeof allowedProvider === "string" ? allowedProvider : undefined,
+					serviceTierInherited,
 					modelPattern: model || modelOverride === undefined ? undefined : modelPatterns,
 					modelPatternParentFallback:
 						model || modelOverride === undefined ? undefined : options.parentActiveModelPattern,
@@ -6081,6 +6154,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					}),
 				);
 				({ session, modelFallbackMessage } = await awaitAbortable(sessionPromise));
+				await awaitAbortable(session.syncInheritedModelRoleNow?.());
+				if (serviceTierInherited) {
+					const parentSession = options.parentAgentId
+						? AgentRegistry.global().get(options.parentAgentId)?.session
+						: undefined;
+					const parentTiers = parentSession?.serviceTierByFamily ?? options.parentServiceTier;
+					if (parentTiers !== undefined && session.syncInheritedServiceTiers) {
+						await awaitAbortable(session.syncInheritedServiceTiers(parentTiers ?? {}));
+					}
+				}
 				// Stash the sibling family candidate once the child session exists,
 				// independent of its initial model, so a later model change (retry
 				// fallback, model switch) still finds it. Consumption is gated per
@@ -6208,7 +6291,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				tools: persistedSubagentTools,
 				mountedTools: session.getMountedToolCommandNames(),
 				agent: agent.name,
-				modelRole: modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings),
+				modelRole: resolvedModelRole,
+				modelRoleSync,
+				modelRoleEffortSync,
+				modelRoleDefaultEffort: thinkingLevel ?? agent.thinkingLevel,
+				serviceTierInherited,
 				resolvedModel: progress.resolvedModel,
 				...(perCallModelGrants
 					? {

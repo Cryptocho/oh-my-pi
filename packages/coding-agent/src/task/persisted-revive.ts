@@ -6,6 +6,8 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import { validateAgentAccountPools } from "../config/account-pools";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { assertModelFitsTaskEffortCeiling } from "../thinking/levels";
+import { cfgTierSubagent } from "../session/settings";
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	formatModelStringWithRouting,
@@ -312,6 +314,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const resolveParentSession = () =>
 		ref.parentId === spec.rootAgentId ? spec.root : registry.get(ref.parentId ?? "")?.session;
 	const parentSession = resolveParentSession();
+	const parentServiceTier = parentSession?.serviceTierByFamily ?? spec.root.serviceTierByFamily ?? {};
+	const modelRoleAllowedProvider = cfgOffline.get(spec.settings)
+		? (parentSession?.model?.provider ?? spec.root.model?.provider)
+		: undefined;
 	let perCallModel: Model | undefined;
 	let assertApprovedModel: ((model: Model) => void) | undefined;
 	if (init.perCallModel) {
@@ -403,26 +409,25 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// them); expanding again is a no-op for those and only resolves aliases
 	// in files written before that. Absent = unadvised (the
 	// createSubagentSettings default).
-	const subagentSettings = createSubagentSettings(spec.settings, {
-		...subagentLspWritethroughSettings(spec.settings),
-		...(init.readSummarize === false ? { "read.summarize.enabled": false } : undefined),
-		...(init.memory === false ? MEMORY_OFF_SETTINGS : undefined),
-		...(init.advisor
-			? {
-					"advisor.enabled": true,
-					...(init.advisor !== "on"
-						? {
-								modelRoles: {
-									...spec.settings.getModelRoles(),
-									advisor: resolveAgentAdvisorRolePattern(init.advisor, spec.settings),
-								},
-							}
-						: undefined),
-				}
-			: undefined),
-		...compactionThresholdSettings(init.compactionThreshold),
-		...cacheRetentionSettings(init.cacheRetention),
-	});
+	const subagentSettings = createSubagentSettings(
+		spec.settings,
+		{
+			...subagentLspWritethroughSettings(spec.settings),
+			...(init.readSummarize === false ? { "read.summarize.enabled": false } : undefined),
+			...(init.memory === false ? MEMORY_OFF_SETTINGS : undefined),
+			...(init.advisor
+				? {
+						"advisor.enabled": true,
+						...(init.advisor !== "on"
+							? { modelRoles: { advisor: resolveAgentAdvisorRolePattern(init.advisor, spec.settings) } }
+							: undefined),
+					}
+				: undefined),
+			...compactionThresholdSettings(init.compactionThreshold),
+			...cacheRetentionSettings(init.cacheRetention),
+		},
+		parentServiceTier,
+	);
 	// Restore the `subagent:<id>` fallback chain the spawn installed; the
 	// transcript alone cannot rebuild it (multi-model agent patterns and
 	// inherited role chains are resolved only at spawn).
@@ -434,13 +439,18 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(spec.settings));
 	const oauthAccountPools =
 		init.agent && Object.hasOwn(agentAccountPools, init.agent) ? agentAccountPools[init.agent] : undefined;
-	const spawnModelPattern =
-		init.modelRole && init.modelRole !== "default"
-			? [formatModelRoleAlias(init.modelRole), ...(init.resolvedModel ? [init.resolvedModel] : [])]
-			: init.resolvedModel;
 	// A session-local switch since spawn is the model the agent was working on;
 	// the spawn selection only backs it up when it is unavailable.
 	const sessionLocalModel = reopened.getSessionLocalModelChange()?.model;
+	const modelRoleSync =
+		init.modelRole !== undefined && init.modelRoleSync !== false && sessionLocalModel === undefined;
+	const modelRoleEffortSync =
+		modelRoleSync && (init.modelRoleEffortSync ?? (!init.taskEffortCeiling && !init.perCallModel));
+	const serviceTierInherited = init.serviceTierInherited ?? cfgTierSubagent.get(spec.settings) === "inherit";
+	const spawnModelPattern =
+		modelRoleSync && init.modelRole && init.modelRole !== "default"
+			? [formatModelRoleAlias(init.modelRole), ...(init.resolvedModel ? [init.resolvedModel] : [])]
+			: init.resolvedModel;
 	// A per-call worker revives only onto its exact saved model: no role alias, no auth fallback.
 	const persistedModelPattern = init.perCallModel
 		? undefined
@@ -486,6 +496,12 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			// frames ride the same bus the RPC surfaces subscribed to.
 			subagentEventBus: spec.subagentEventBus,
 			modelRegistry: spec.modelRegistry,
+			modelRole: modelRoleSync ? init.modelRole : undefined,
+			modelRoleSync,
+			modelRoleEffortSync,
+			modelRoleDefaultEffort: init.modelRoleDefaultEffort,
+			modelRoleAllowedProvider,
+			serviceTierInherited,
 			...(perCallModel ? { model: perCallModel, thinkingLevel: init.perCallThinkingLevel ?? undefined } : {}),
 			...(persistedModelPattern ? { modelPattern: persistedModelPattern } : {}),
 			modelPatternParentFallback: init.perCallModel ? undefined : init.resolvedModel,
@@ -562,6 +578,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		mcpFollower?.dispose();
 		throw error;
 	}
+	await session.syncInheritedModelRoleNow?.();
+	if (serviceTierInherited) await session.syncInheritedServiceTiers?.(parentServiceTier);
 	// A per-call worker runs only on its exact saved model, never a similarly named survivor.
 	if (init.perCallModel) {
 		try {

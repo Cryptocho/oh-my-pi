@@ -190,6 +190,8 @@ class ModelInputCancelledError extends Error {
 	}
 }
 
+class RequestPreparationChanged extends Error {}
+
 /**
  * Whether a hard `toolChoice` for a turn conflicts with a pending soft tool
  * requirement — i.e. forbids tools (`"none"`) or forces a *different* specific
@@ -1619,7 +1621,15 @@ async function runLoopBody(
 						directiveResolvedForTurn = true;
 					}
 
-					preparedProviderCall = await prepareProviderCall(currentContext, config, signal, prep.laps);
+					while (true) {
+						preparedProviderCall = await prepareProviderCall(currentContext, config, signal, prep.laps);
+						const modelChangedDuringPreparation = await config.syncContextBeforeModelCall?.(
+							currentContext,
+							signal,
+							preparedProviderCall.model,
+						);
+						if (!modelChangedDuringPreparation || signal?.aborted) break;
+					}
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					gateResult = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
 					prep.laps.lap("beforeModelCallMs");
@@ -1735,6 +1745,12 @@ async function runLoopBody(
 					harmonyRetryAttempt = 0;
 					harmonyTruncateResumeCount = 0;
 				} catch (err) {
+					if (err instanceof RequestPreparationChanged) {
+						if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+						prep.end("stopped", turnMessages.length);
+						emitTurnInputs();
+						continue;
+					}
 					if (err instanceof ModelInputCancelledError) {
 						const dropped = new Set(err.messages);
 						const keep = turnMessages.filter(message => !dropped.has(message));
@@ -2417,6 +2433,9 @@ async function streamAssistantResponse(
 	const apiKey = isApiKeyResolver(requestApiKey)
 		? seedApiKeyResolver(resolvedCredential ?? resolvedApiKey, requestApiKey)
 		: requestApiKey;
+	if (await config.syncContextBeforeModelCall?.(context, finalRequestSignal, model)) {
+		throw new RequestPreparationChanged();
+	}
 
 	// Re-resolve metadata after credential selection so the per-request value
 	// reflects the credential actually used, not the snapshot from AgentLoopConfig construction.

@@ -749,6 +749,16 @@ export interface CreateAgentSessionOptions {
 	model?: Model;
 	/** Role whose alias selected {@link model} (CLI `--model pi/<role>`); retries walk that role's fallback chain. */
 	modelRole?: string;
+	/** @internal Keep a task subagent's active model on edits to its inherited role. */
+	modelRoleSync?: boolean;
+	/** @internal Keep a task subagent's effort on explicit effort edits to its inherited role. */
+	modelRoleEffortSync?: boolean;
+	/** @internal Agent-definition effort to restore when the inherited role has no suffix. */
+	modelRoleDefaultEffort?: ConfiguredThinkingLevel;
+	/** @internal Provider constraint for a live inherited model role (for example offline children). */
+	modelRoleAllowedProvider?: string;
+	/** @internal Keep a task subagent's per-family tiers on its parent's live service-tier map. */
+	serviceTierInherited?: boolean;
 	/**
 	 * Saved model preset to put the host session on (`--preset`), over the one a resumed session
 	 * recorded and the configured `modelPreset` a new session starts on. Ignored for subagents and
@@ -5623,6 +5633,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// request, not the process-wide switch (the newest effect holder's): concurrent ACP/SDK
 		// sessions in one process each keep their own policy.
 		const secretWireNumbers = new SecretWireNumbers();
+		const synchronizeInheritedRequestState = options.modelRoleSync === true || options.serviceTierInherited === true;
+		let lastLiveRequestState: string | undefined;
 		const settingsAwareStreamFn: StreamFn = (streamModel, context, streamOptions) => {
 			if (cfgOffline.get(settings) && streamModel.provider !== session?.model?.provider) {
 				return Promise.reject(new Error("Offline mode restricts model calls to the active session provider."));
@@ -5752,6 +5764,24 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			convertToLlm: convertToLlmFinal,
 			onPayload,
 			onResponse,
+			syncContextBeforeModelCall: synchronizeInheritedRequestState
+				? async (_context, _signal, preparedModel) => {
+						if (options.modelRoleSync) await session?.settings.syncMirror();
+						await session?.waitForModelRoleSync();
+						const currentModel = session?.model;
+						const currentState = JSON.stringify([
+							currentModel ? formatModelStringWithRouting(currentModel) : undefined,
+							session?.thinkingLevel,
+							Object.entries(session?.serviceTierByFamily ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+						]);
+						const changedAfterPreparation =
+							preparedModel !== undefined &&
+							lastLiveRequestState !== undefined &&
+							currentState !== lastLiveRequestState;
+						lastLiveRequestState = currentState;
+						return changedAfterPreparation;
+					}
+				: undefined,
 			sessionId: providerSessionId,
 			promptCacheKey: providerPromptCacheKey,
 			deadline: options.deadline,
@@ -6186,6 +6216,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorConfigDir: agentDir,
 			agent,
 			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
+			modelRoleSyncRole: options.modelRoleSync ? options.modelRole : undefined,
+			modelRoleEffortSync: options.modelRoleSync && options.modelRoleEffortSync === true,
+			modelRoleDefaultEffort: options.modelRoleDefaultEffort,
+			modelRoleAllowedProvider: options.modelRoleAllowedProvider,
+			inheritServiceTiers: options.serviceTierInherited === true,
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			assertDispatchModel: options.assertDispatchModel,
 			disableModelFallback: options.disableModelFallback,

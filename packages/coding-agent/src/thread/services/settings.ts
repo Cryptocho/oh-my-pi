@@ -62,6 +62,8 @@ export type SettingsMirrorProtocol = {
 	attach: RpcMethod<[listener: SettingsMirrorListener], SettingsMirrorSeed>;
 	/** Replay a mirror write; sync on main. */
 	write: RpcMethod<[write: SettingsMirrorWrite], SettingsMirrorState>;
+	/** Read the current source state after a worker's request has waited on local asynchronous work. */
+	snapshot: RpcMethod<[], SettingsMirrorState>;
 	refresh: RpcMethod<[refresh: SettingsMirrorRefresh], SettingsMirrorState>;
 	cloneForCwd: RpcMethod<[cwd: string], Settings>;
 };
@@ -234,6 +236,7 @@ function serveSettings(subscriptions: Set<() => void>): RpcServe<Settings, Setti
 			replayWrite(target, write);
 			return target.mirrorState();
 		},
+		snapshot: target => target.mirrorState(),
 		refresh: async (target, refresh) => {
 			await runRefresh(target, refresh);
 			return target.mirrorState();
@@ -300,6 +303,7 @@ function importSettings(link: WorkerThreadLink): void {
 		const instance = Settings.mirror(
 			{
 				write: write => remote.callSync("write", write),
+				snapshot: () => remote.call("snapshot"),
 				refresh: refresh => remote.call("refresh", refresh),
 				cloneForCwd: cwd => remote.call("cloneForCwd", cwd),
 				storage: seed.storage,

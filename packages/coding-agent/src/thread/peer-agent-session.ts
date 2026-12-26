@@ -10,7 +10,7 @@
  * main-side forwarding subscription each, shared by every local listener.
  */
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
+import type { ImageContent, Model, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { IrcMessage } from "../irc/irc-types";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -139,6 +139,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return this.#field("model");
 	}
 
+	get serviceTierByFamily(): ServiceTierByFamily {
+		return this.#field("serviceTierByFamily");
+	}
+
 	get thinkingLevel(): ThinkingLevel | undefined {
 		return this.#field("thinkingLevel");
 	}
@@ -230,6 +234,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 
 	applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState> {
 		return mainBridge().remote.call("applyAgentModelChange", this, change);
+	}
+
+	syncInheritedServiceTiers(tiers: ServiceTierByFamily): Promise<void> {
+		return mainBridge().remote.call("syncInheritedServiceTiers", this, tiers);
 	}
 
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void> {

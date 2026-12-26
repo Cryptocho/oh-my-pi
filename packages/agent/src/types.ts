@@ -550,10 +550,15 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * Use this when tool availability or the system prompt can change mid-turn.
 	 *
 	 * Runs after pending messages are folded in and before provider conversion.
-	 * Mutate the agent context here; use `beforeModelCall` to inspect the
-	 * provider-bound context.
+	 * If `preparedModel` is supplied, the callback runs after provider-context
+	 * conversion; return `true` after mutating the active model to make the loop
+	 * rebuild that context before dispatch.
 	 */
-	syncContextBeforeModelCall?: (context: AgentContext, signal?: AbortSignal) => void | Promise<void>;
+	syncContextBeforeModelCall?: (
+		context: AgentContext,
+		signal?: AbortSignal,
+		preparedModel?: Model,
+	) => boolean | void | Promise<boolean | void>;
 
 	/**
 	 * Asked after the complete provider context has been built, including

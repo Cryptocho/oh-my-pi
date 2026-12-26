@@ -6,11 +6,12 @@
  */
 import { MessagePort, parentPort } from "node:worker_threads";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { Effort } from "@oh-my-pi/pi-ai";
+import type { Effort, ServiceTier } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import type { ConfiguredThinkingLevel } from "../../src/utils/render-utils";
 import type { EffectiveExtensionRoots } from "../../src/capability/types";
 import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
@@ -28,6 +29,7 @@ import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { identityThreadService } from "../../src/thread/services/identity";
+import { settingsThreadService } from "../../src/thread/services/settings";
 
 /** What a worker-side peer handle reports about a session homed elsewhere. */
 export interface PeerReport {
@@ -51,6 +53,11 @@ export interface AgentsProbeOpenOptions {
 	monitored?: boolean;
 	parentId?: string;
 	parentSessionKey?: string;
+	useGlobalSettings?: boolean;
+	modelRoleSyncRole?: string;
+	modelRoleEffortSync?: boolean;
+	modelRoleDefaultEffort?: ConfiguredThinkingLevel;
+	inheritServiceTiers?: boolean;
 }
 
 /** Operations the test drives on the worker. */
@@ -62,6 +69,8 @@ export interface AgentsProbe {
 	localSpend(id: string): Promise<{ aiu: AiuTotals | undefined; extensionRoots: EffectiveExtensionRoots }>;
 	/** Run a prompt and report the actual model and effort passed to its provider. */
 	prompt(id: string, text: string): Promise<ProviderSelection | undefined>;
+	/** Wait for a worker session's pending settings-driven model-role synchronization. */
+	waitForRoleSync(id: string): Promise<void>;
 	/** Emit a tool call on a specific session, even after another session takes its id. */
 	toolCall(key: string, toolName: string): Promise<void>;
 	/** Let gated model calls answer. */
@@ -116,6 +125,7 @@ if (!port) throw new Error("fixture must run in a worker");
 interface ProviderSelection {
 	model: string;
 	effort: Effort | undefined;
+	serviceTier: ServiceTier | undefined;
 }
 
 const selections = new Map<string, ProviderSelection>();
@@ -142,7 +152,7 @@ async function heldUntilReleased(wait?: AbortSignal): Promise<void> {
 }
 
 async function makeSession(id: string, gated: boolean, options: AgentsProbeOpenOptions = {}): Promise<AgentSession> {
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	const model = getBundledModel("openai", "gpt-5.2");
 	if (!model) throw new Error("bundled model missing");
 	const mock = createMockModel({
 		handler: async () => {
@@ -155,21 +165,25 @@ async function makeSession(id: string, gated: boolean, options: AgentsProbeOpenO
 		initialState: { model, systemPrompt: ["Test"], tools: [] },
 		convertToLlm,
 		streamFn: (model, context, options) => {
-			selections.set(id, { model: model.id, effort: options?.reasoning });
+			selections.set(id, { model: model.id, effort: options?.reasoning, serviceTier: options?.serviceTier });
 			return mock.stream(model, context, options);
 		},
 	});
 	const authStorage = await AuthStorage.create(":memory:");
-	authStorage.keys.setRuntime("anthropic", "test-key");
+	authStorage.keys.setRuntime("openai", "test-key");
 	const session = new AgentSession({
 		agent,
 		sessionManager: options.sessionDir
 			? SessionManager.create(options.sessionDir, options.sessionDir)
 			: SessionManager.inMemory(),
 		extensionRoots: options.extensionRoots,
-		settings: Settings.isolated(),
+		settings: options.useGlobalSettings ? Settings.instance : Settings.isolated(),
 		modelRegistry: new ModelRegistry(authStorage),
 		agentId: id,
+		modelRoleSyncRole: options.modelRoleSyncRole,
+		modelRoleEffortSync: options.modelRoleEffortSync,
+		modelRoleDefaultEffort: options.modelRoleDefaultEffort,
+		inheritServiceTiers: options.inheritServiceTiers,
 	});
 	sessions.set(id, session);
 	byKey.set(session.instanceKey, session);
@@ -225,6 +239,9 @@ const probe: AgentsProbe = {
 		selections.delete(id);
 		await local(id).prompt(text);
 		return selections.get(id);
+	},
+	waitForRoleSync: async id => {
+		await local(id).syncInheritedModelRoleNow();
 	},
 	toolCall: async (key, toolName) => {
 		const session = byKey.get(key);
@@ -337,7 +354,12 @@ const probeService: ThreadService = {
 	},
 };
 
-const services: readonly ThreadService[] = [identityThreadService, agentsThreadService, probeService];
+const services: readonly ThreadService[] = [
+	identityThreadService,
+	settingsThreadService,
+	agentsThreadService,
+	probeService,
+];
 
 function isInit(value: unknown): value is SubagentWorkerInit {
 	return (

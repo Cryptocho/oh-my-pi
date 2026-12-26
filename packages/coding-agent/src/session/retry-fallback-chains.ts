@@ -1,7 +1,6 @@
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
-import { cfgModelRoles } from "../config/model-settings";
 import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
@@ -234,20 +233,11 @@ export function installRetryFallbackRole(
 	role: string,
 	{ primary, chain }: RetryFallbackRole,
 ): void {
-	const modelRoles: Record<string, string> = {};
-	const existingRoles = settings.getModelRoles();
-	for (const key in existingRoles) {
-		const selector = existingRoles[key];
-		if (selector) modelRoles[key] = selector;
-	}
-	modelRoles[role] = primary;
-	cfgModelRoles.override(settings, modelRoles);
-	const fallbackChains: RetryFallbackChains = { [role]: chain };
-	const existingChains = cfgRetryFallbackChains.get(settings);
-	for (const key in existingChains) {
-		if (key !== role) fallbackChains[key] = existingChains[key];
-	}
-	cfgRetryFallbackChains.override(settings, fallbackChains);
+	// Keep this per-subagent pin narrow: copying the full maps freezes every
+	// inherited role and fallback chain, so a later parent edit cannot reach
+	// an already-running child (or its descendants).
+	settings.overrideModelRoles({ [role]: primary });
+	cfgRetryFallbackChains.override(settings, { [role]: chain });
 }
 
 /**

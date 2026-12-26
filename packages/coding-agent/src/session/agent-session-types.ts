@@ -238,6 +238,16 @@ export interface AgentSessionConfig {
 	scopedModelsFromSettings?: boolean;
 	/** Initial session thinking selector. */
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/** Subagent role whose live `modelRoles` entry controls this session. */
+	modelRoleSyncRole?: string;
+	/** Whether this session's effort follows the live model-role selector. */
+	modelRoleEffortSync?: boolean;
+	/** Agent-definition effort default to restore when the live role has no suffix. */
+	modelRoleDefaultEffort?: ConfiguredThinkingLevel;
+	/** Provider constraint carried into inherited model-role re-resolution (for example offline children). */
+	modelRoleAllowedProvider?: string;
+	/** Whether this subagent follows its parent's live per-family service tiers. */
+	inheritServiceTiers?: boolean;
 	/** Hard ceiling on the session's thinking effort (e.g. a task spawn's `task.maxEffort`-capped hint); every later change, including retry-fallback recovery, is re-clamped to it. */
 	thinkingLevelCeiling?: ThinkingLevelCeiling;
 	/** Validate a candidate for a model change against the session's dispatch restrictions. */

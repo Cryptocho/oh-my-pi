@@ -8,6 +8,7 @@ import {
 	serviceTierFamily,
 	shouldSendServiceTier,
 } from "@oh-my-pi/pi-ai";
+import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
 import {
 	clearAnthropicFastModeFallback,
 	isAnthropicFastModeFallbackDisabled,
@@ -282,6 +283,7 @@ export class ModelControls {
 			selector?: string;
 			thinkingLevel?: ThinkingLevel;
 			persist?: boolean;
+			canCommit?: () => boolean;
 		},
 	): Promise<{ switched: boolean }> {
 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
@@ -289,6 +291,7 @@ export class ModelControls {
 		}
 
 		const targetModel = await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
+		if (options?.canCommit && !options.canCommit()) return { switched: false };
 
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
 		this.#host.clearActiveRetryFallback();
@@ -948,6 +951,29 @@ export class ModelControls {
 		if (tier) next[family] = tier;
 		else delete next[family];
 		this.#applyServiceTierByFamily(next);
+	}
+
+	/** Replace the live tier map, preserving the same re-arm and transcript behavior as per-family edits. */
+	replaceServiceTierByFamily(tiers: ServiceTierByFamily): boolean {
+		const next: ServiceTierByFamily = {};
+		for (const family of SERVICE_TIER_FAMILIES) {
+			const tier = tiers[family];
+			if (tier !== undefined) next[family] = tier;
+		}
+		if (SERVICE_TIER_FAMILIES.every(family => this.#serviceTierByFamily[family] === next[family])) return false;
+		const model = this.#model;
+		const family = model ? serviceTierFamily(model) : undefined;
+		const tier = family ? next[family] : undefined;
+		for (const tierFamily of SERVICE_TIER_FAMILIES) {
+			if (this.#serviceTierByFamily[tierFamily] !== next[tierFamily]) {
+				this.#withheldTierFamilies.delete(tierFamily);
+			}
+		}
+		if (model && family && tier && this.#serviceTierByFamily[family] !== tier) {
+			this.#rearmServiceTier(model, tier);
+		}
+		this.#applyServiceTierByFamily(next);
+		return true;
 	}
 
 	/** Replace the whole per-family tier map; persists + re-arms Anthropic fast mode. */

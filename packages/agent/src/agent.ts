@@ -145,6 +145,9 @@ export class AgentBusyError extends Error {
 export interface AgentOptions extends AgentToolCallingOptions {
 	initialState?: Partial<AgentState>;
 
+	/** Refreshes host-owned session settings immediately before provider context preparation. */
+	syncContextBeforeModelCall?: AgentLoopConfig["syncContextBeforeModelCall"];
+
 	/**
 	 * Converts AgentMessage[] to LLM-compatible Message[] before each LLM call.
 	 * Default filters to user/assistant/toolResult and converts attachments.
@@ -479,6 +482,7 @@ export class Agent {
 	#repetitionPenalty?: number;
 	#serviceTier?: ServiceTier;
 	#serviceTierResolver?: (model: Model) => ServiceTier | undefined;
+	#syncContextBeforeModelCall?: AgentOptions["syncContextBeforeModelCall"];
 	#hideThinkingSummary?: boolean;
 	#maxRetryDelayMs?: number;
 	#getToolContext?: (toolCall?: ToolCallContext) => AgentToolContext | undefined;
@@ -617,6 +621,7 @@ export class Agent {
 		this.#repetitionPenalty = opts.repetitionPenalty;
 		this.#serviceTier = opts.serviceTier;
 		this.#serviceTierResolver = opts.serviceTierResolver;
+		this.#syncContextBeforeModelCall = opts.syncContextBeforeModelCall;
 		this.#hideThinkingSummary = opts.hideThinkingSummary;
 		this.#maxRetryDelayMs = opts.maxRetryDelayMs;
 		this.getApiKey = opts.getApiKey;
@@ -2402,9 +2407,10 @@ export class Agent {
 			onSseEvent: this.#onSseEvent,
 			getApiKey: this.getApiKey,
 			getToolContext: this.#getToolContext,
-			syncContextBeforeModelCall: async (context, signal) => {
-				await this.#runBeforeModelCallHooks(signal, context);
-				if (this.#listeners.size > 0) {
+			syncContextBeforeModelCall: async (context, signal, preparedModel) => {
+				const hostRequestedReprepare = await this.#syncContextBeforeModelCall?.(context, signal, preparedModel);
+				if (preparedModel === undefined) await this.#runBeforeModelCallHooks(signal, context);
+				if (preparedModel === undefined && this.#listeners.size > 0) {
 					await Bun.sleep(0);
 				}
 				context.systemPrompt = this.#state.systemPrompt;
@@ -2413,6 +2419,10 @@ export class Agent {
 				context.tools = this.#toolsForModel(syncModel);
 				context.standbyTools = this.#standbyTools;
 				requestWire = { wire: this.#wireToolsFor(syncModel) };
+				return (
+					hostRequestedReprepare === true ||
+					(preparedModel !== undefined && wireModelKey(preparedModel) !== wireModelKey(syncModel))
+				);
 			},
 			beforeModelDispatch: (context, pendingMessages) => this.#runBeforeModelDispatchHooks(context, pendingMessages),
 			beforeModelCall:

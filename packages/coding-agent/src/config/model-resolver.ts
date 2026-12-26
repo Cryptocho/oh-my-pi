@@ -1584,6 +1584,12 @@ export interface AgentModelSelection {
 	patterns: string[];
 	/** Role alias the patterns came from (`@task` -> `task`), when the source named one. */
 	role: string | undefined;
+	/** First expanded pattern belonging to that role in a mixed explicit/role selector. */
+	rolePatternStartIndex?: number;
+	/** First expanded pattern after that role's candidates in the mixed selector. */
+	rolePatternEndIndex?: number;
+	/** Whether the original selector, rather than its role value, explicitly pinned effort. */
+	explicitEffortOverride: boolean;
 }
 
 /**
@@ -1594,7 +1600,29 @@ export interface AgentModelSelection {
  */
 export function resolveAgentModelSelection(options: AgentModelPatternResolutionOptions): AgentModelSelection {
 	const { source, patterns } = resolveEffectiveAgentModelSelection(options);
-	return { patterns, role: resolveExplicitModelRole(source, options.settings) };
+	const sourcePatterns = normalizeModelPatternList(source);
+	const roleSourceIndex = sourcePatterns.findIndex(
+		pattern => resolveExplicitModelRole(pattern, options.settings) !== undefined,
+	);
+	const rolePatternStartIndex =
+		roleSourceIndex < 0
+			? undefined
+			: sourcePatterns
+					.slice(0, roleSourceIndex)
+					.reduce((count, pattern) => count + resolveConfiguredModelPatterns(pattern, options.settings).length, 0);
+	const rolePatternEndIndex =
+		rolePatternStartIndex === undefined
+			? undefined
+			: rolePatternStartIndex +
+				resolveConfiguredModelPatterns(sourcePatterns[roleSourceIndex]!, options.settings).length;
+	return {
+		patterns,
+		role: resolveExplicitModelRole(source, options.settings),
+		rolePatternStartIndex,
+		rolePatternEndIndex,
+		explicitEffortOverride:
+			roleSourceIndex >= 0 && splitThinkingSuffix(sourcePatterns[roleSourceIndex]!).level !== undefined,
+	};
 }
 
 /** Effective agent model patterns alone, for callers with no interest in role identity. */
@@ -1879,7 +1907,13 @@ export function resolveModelOverride(
 	modelRegistry: ModelLookupRegistry,
 	settings?: Settings,
 	options?: { exactOnly?: boolean },
-): { model?: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel; explicitThinkingLevel: boolean; warning?: string } {
+): {
+	model?: Model<Api>;
+	thinkingLevel?: ConfiguredThinkingLevel;
+	explicitThinkingLevel: boolean;
+	matchedPatternIndex?: number;
+	warning?: string;
+} {
 	if (modelPatterns.length === 0) return { explicitThinkingLevel: false };
 	const availableModels = modelRegistry.getAvailable();
 	if (options?.exactOnly) {
@@ -1900,22 +1934,22 @@ export function resolveModelOverride(
 				explicitThinkingLevel: true,
 			};
 		};
-		for (const pattern of modelPatterns) {
+		for (const [matchedPatternIndex, pattern] of modelPatterns.entries()) {
 			const selector = pattern.trim();
 			const direct = exact(selector);
-			if (direct) return direct;
+			if (direct) return { ...direct, matchedPatternIndex };
 			// The pin is part of the selection: it rides the resolved model to dispatch.
 			const routing = splitUpstreamRouting(selector);
 			const routed = routing ? exact(routing.base) : undefined;
 			if (routing && routed && supportsUpstreamRouting(routed.model)) {
-				return { ...routed, model: applyUpstreamRouting(routed.model, routing.upstream) };
+				return { ...routed, model: applyUpstreamRouting(routed.model, routing.upstream), matchedPatternIndex };
 			}
 		}
 		return { explicitThinkingLevel: false };
 	}
 	const matchPreferences = getModelMatchPreferences(settings);
 	let warning: string | undefined;
-	for (const pattern of modelPatterns) {
+	for (const [matchedPatternIndex, pattern] of modelPatterns.entries()) {
 		const {
 			model,
 			thinkingLevel,
@@ -1926,7 +1960,7 @@ export function resolveModelOverride(
 			matchPreferences,
 		});
 		if (model) {
-			return { model, thinkingLevel, explicitThinkingLevel, warning: patternWarning };
+			return { model, thinkingLevel, explicitThinkingLevel, matchedPatternIndex, warning: patternWarning };
 		}
 		if (!warning && patternWarning) warning = patternWarning;
 	}
@@ -2070,6 +2104,7 @@ export async function resolveModelOverrideWithAuthFallback(
 	model?: Model<Api>;
 	thinkingLevel?: ConfiguredThinkingLevel;
 	explicitThinkingLevel: boolean;
+	matchedPatternIndex?: number;
 	authFallbackUsed: boolean;
 	warning?: string;
 }> {
@@ -2088,7 +2123,7 @@ export async function resolveModelOverrideWithAuthFallback(
 	const primary = resolveModelOverride(modelPatterns, lookupRegistry, settings, options);
 	if (!primary.model && options?.allowedProvider !== undefined && parentActiveModelPattern && !options.exactOnly) {
 		const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
-		if (fallback.model) return { ...fallback, authFallbackUsed: true };
+		if (fallback.model) return { ...fallback, matchedPatternIndex: undefined, authFallbackUsed: true };
 	}
 	if (!primary.model || !parentActiveModelPattern) {
 		return { ...primary, authFallbackUsed: false };
@@ -2100,12 +2135,14 @@ export async function resolveModelOverrideWithAuthFallback(
 	}
 	// The ordered override list is the caller's own fallback chain: an
 	// authenticated later entry beats the parent's model.
-	for (const pattern of resolveConfiguredModelPatterns(modelPatterns, settings)) {
-		const candidate = resolveModelOverride([pattern], lookupRegistry, settings);
-		if (!candidate.model || modelsAreEqual(candidate.model, primary.model)) continue;
-		const candidateKey = await modelRegistry.getApiKey(candidate.model, sessionId);
-		if (candidateKey === kNoAuth || isAuthenticated(candidateKey)) {
-			return { ...candidate, authFallbackUsed: false };
+	for (const [matchedPatternIndex, sourcePattern] of modelPatterns.entries()) {
+		for (const pattern of resolveConfiguredModelPatterns(sourcePattern, settings)) {
+			const candidate = resolveModelOverride([pattern], lookupRegistry, settings);
+			if (!candidate.model || modelsAreEqual(candidate.model, primary.model)) continue;
+			const candidateKey = await modelRegistry.getApiKey(candidate.model, sessionId);
+			if (candidateKey === kNoAuth || isAuthenticated(candidateKey)) {
+				return { ...candidate, matchedPatternIndex, authFallbackUsed: false };
+			}
 		}
 	}
 
@@ -2121,7 +2158,12 @@ export async function resolveModelOverrideWithAuthFallback(
 		return { ...primary, authFallbackUsed: false };
 	}
 
-	return { ...fallback, authFallbackUsed: true, warning: primary.warning ?? fallback.warning };
+	return {
+		...fallback,
+		matchedPatternIndex: undefined,
+		authFallbackUsed: true,
+		warning: primary.warning ?? fallback.warning,
+	};
 }
 
 /**

@@ -253,6 +253,7 @@ export interface SessionMirrorState {
 	model: Model | undefined;
 	servingModel: ServingModel | undefined;
 	thinkingLevel: ThinkingLevel | undefined;
+	serviceTierByFamily: ServiceTierByFamily;
 	sessionFile: string | undefined;
 	sessionId: string;
 	cwd: string;
@@ -430,6 +431,7 @@ export type SessionHostProtocol = {
 	deliverIrcMessage: RpcMethod<[msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[], void>;
 	applyAgentModelChange: RpcMethod<[change: AgentModelChange], AgentModelSelectionState>;
+	syncInheritedServiceTiers: RpcMethod<[tiers: ServiceTierByFamily], void>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
 	reloadContext: RpcMethod<[keepCache?: boolean], boolean>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
@@ -528,6 +530,7 @@ export type SessionBridgeProtocol = {
 	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
 	applyAgentModelChange: RpcMethod<[session: AgentSessionHandle, change: AgentModelChange], AgentModelSelectionState>;
+	syncInheritedServiceTiers: RpcMethod<[session: AgentSessionHandle, tiers: ServiceTierByFamily], void>;
 	setWorkPoolYieldItems: RpcMethod<[session: AgentSessionHandle, items: readonly WorkPoolYieldItem[]], void>;
 	reloadContext: RpcMethod<[session: AgentSessionHandle, keepCache?: boolean], boolean>;
 	emitIrcRelayObservation: RpcMethod<[session: AgentSessionHandle, record: CustomMessage], void>;
@@ -552,6 +555,7 @@ export const SESSION_STATE_READERS: {
 	model: session => toWireData(session.model),
 	servingModel: session => toWireData(session.servingModel),
 	thinkingLevel: session => session.thinkingLevel,
+	serviceTierByFamily: session => toWireData(session.serviceTierByFamily),
 	sessionFile: session => session.sessionFile,
 	sessionId: session => session.sessionManager.getSessionId(),
 	cwd: session => session.sessionManager.getCwd(),

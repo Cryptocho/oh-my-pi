@@ -28,10 +28,12 @@ const perCallSettings = (model: Model, extra: Record<string, unknown> = {}) =>
 const cleanups: (() => Promise<void>)[] = [];
 let runs = 0;
 
-/** Runs a bundled `worker` on `perCallModel` through the real executor, with `model` as the only registry entry. */
+/** Runs a bundled `worker` through the real executor with the supplied model catalog. */
 async function runWorker(options: {
 	model: Model;
-	perCallModel: string;
+	perCallModel?: string;
+	models?: Model[];
+	agentModelPatterns?: string[];
 	effort?: TaskEffort;
 	spawnHookModel?: string;
 	settings?: Settings;
@@ -55,14 +57,22 @@ async function runWorker(options: {
 	authStorage.keys.setRuntime("mock", "test-key");
 	registerMockApi(sourceId);
 	const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+	const models = options.models ?? [model];
 	const find = modelRegistry.find.bind(modelRegistry);
-	vi.spyOn(modelRegistry, "find").mockImplementation((provider, id) =>
-		provider === "mock" && id === model.id ? model : find(provider, id),
+	vi.spyOn(modelRegistry, "find").mockImplementation(
+		(provider, id) =>
+			(provider === "mock" ? models.find(candidate => candidate.id === id) : undefined) ?? find(provider, id),
 	);
-	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => [model]);
-	vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [model]);
+	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => models);
+	vi.spyOn(modelRegistry, "getAll").mockImplementation(() => models);
 	options.setup?.(modelRegistry);
-	mockDiscovery([{ ...testAgent("worker"), tools: ["read"] }]);
+	mockDiscovery([
+		{
+			...testAgent("worker"),
+			...(options.agentModelPatterns ? { model: options.agentModelPatterns } : {}),
+			tools: ["read"],
+		},
+	]);
 	const session = taskSession(undefined, {
 		cwd,
 		settings: options.settings ?? perCallSettings(model),
@@ -164,6 +174,61 @@ describe("per-call exact selection after background discovery", () => {
 		expect(model.calls).toHaveLength(1);
 		expect(result.output).not.toContain("Answer after revocation.");
 		expect(failure(result)).toMatch(/not approved/);
+	});
+
+	it("does not attach a later role alias to an earlier explicit startup candidate", async () => {
+		const explicit = reasoningModel("explicit-first", [Effort.Low, Effort.High]);
+		const role = reasoningModel("task-role", [Effort.Low, Effort.High]);
+		const settings = Settings.isolated({
+			"task.perCallModel": "off",
+			modelRoles: { task: `mock/${role.id}` },
+		});
+		let created: sdk.CreateAgentSessionOptions | undefined;
+		const createAgentSession = sdk.createAgentSession;
+		vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
+			created = options;
+			return createAgentSession(options);
+		});
+
+		const result = await runWorker({
+			model: explicit,
+			models: [explicit, role],
+			settings,
+			agentModelPatterns: [`mock/${explicit.id}`, "@task"],
+		});
+
+		expect(result.exitCode).toBe(0);
+		expect(created?.model).toBe(explicit);
+		expect(created?.modelRole).toBeUndefined();
+		expect(created?.modelRoleSync).toBe(false);
+		expect(explicit.calls).toHaveLength(1);
+		expect(role.calls).toHaveLength(0);
+	});
+
+	it("does not attach a leading role alias to a later explicit fallback candidate", async () => {
+		const explicit = reasoningModel("explicit-after-role", [Effort.Low, Effort.High]);
+		const settings = Settings.isolated({
+			"task.perCallModel": "off",
+			modelRoles: { task: "mock/unavailable-role" },
+		});
+		let created: sdk.CreateAgentSessionOptions | undefined;
+		const createAgentSession = sdk.createAgentSession;
+		vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
+			created = options;
+			return createAgentSession(options);
+		});
+
+		const result = await runWorker({
+			model: explicit,
+			settings,
+			agentModelPatterns: ["@task", `mock/${explicit.id}`],
+		});
+
+		expect(result.exitCode).toBe(0);
+		expect(created?.model).toBe(explicit);
+		expect(created?.modelRole).toBeUndefined();
+		expect(created?.modelRoleSync).toBe(false);
+		expect(explicit.calls).toHaveLength(1);
 	});
 
 	it.each([

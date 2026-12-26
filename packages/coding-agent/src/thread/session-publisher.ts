@@ -111,6 +111,7 @@ export function captureSessionState(session: AgentSession): PublishedSessionStat
 		model: read.model(session),
 		servingModel: read.servingModel(session),
 		thinkingLevel: read.thinkingLevel(session),
+		serviceTierByFamily: toWireData(session.serviceTierByFamily),
 		sessionFile: read.sessionFile(session),
 		sessionId: read.sessionId(session),
 		cwd: read.cwd(session),
@@ -763,6 +764,8 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	deliverIrcMessage: async (publisher, msg) => settle(publisher, publisher.session.deliverIrcMessage(msg)),
 	waitForIrcReplies: async publisher => settle(publisher, publisher.session.waitForIrcReplies()),
 	applyAgentModelChange: (publisher, change) => settle(publisher, publisher.session.applyAgentModelChange(change)),
+	syncInheritedServiceTiers: (publisher, tiers) =>
+		settle(publisher, publisher.session.syncInheritedServiceTiers(tiers)),
 	setWorkPoolYieldItems: async (publisher, items) => settle(publisher, publisher.session.setWorkPoolYieldItems(items)),
 	reloadContext: (publisher, keepCache) => settle(publisher, publisher.session.reloadContext(keepCache)),
 	emitIrcRelayObservation: (publisher, record) => publisher.session.emitIrcRelayObservation(record),

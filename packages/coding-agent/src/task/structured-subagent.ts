@@ -211,6 +211,12 @@ export interface EffectiveSubagentPolicy {
 	modelOverride?: string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	/** First expanded selector owned by the role in a mixed explicit/role selector. */
+	modelRolePatternStartIndex?: number;
+	/** First expanded selector after the role-owned fallback candidates. */
+	modelRolePatternEndIndex?: number;
+	/** The startup selector, rather than the configured role value, explicitly pinned effort. */
+	modelRoleEffortOverride?: boolean;
 	/** Extension routing note explaining a `before_subagent_spawn` model replacement. */
 	modelRoute?: string;
 	/** The agent's tagged tier, else its exact-name `task.agentServiceTierOverrides` entry; applied after model resolution. */
@@ -602,8 +608,20 @@ export async function resolveEffectiveSubagentPolicy(
 	// from different sources: the expansion below discards the alias, and the
 	// child's inherited retry-fallback chain is keyed off the role. A per-call
 	// model is already one exact selector and stays literal, never a role alias.
-	const { patterns: modelOverride, role: modelRole } = perCallModelGrants
-		? { patterns: [(perCallSelector as string).trim()], role: undefined }
+	const {
+		patterns: modelOverride,
+		role: modelRole,
+		rolePatternStartIndex: modelRolePatternStartIndex,
+		rolePatternEndIndex: modelRolePatternEndIndex,
+		explicitEffortOverride: modelRoleEffortOverride,
+	} = perCallModelGrants
+		? {
+				patterns: [(perCallSelector as string).trim()],
+				role: undefined,
+				rolePatternStartIndex: undefined,
+				rolePatternEndIndex: undefined,
+				explicitEffortOverride: false,
+			}
 		: resolveAgentModelSelection(modelResolution);
 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
 	const isIsolated = request.isolation?.requested === true;
@@ -620,6 +638,9 @@ export async function resolveEffectiveSubagentPolicy(
 		effectiveAgent,
 		modelOverride,
 		modelRole,
+		modelRolePatternStartIndex,
+		modelRolePatternEndIndex,
+		modelRoleEffortOverride,
 		serviceTierOverride,
 		compactionThresholdOverride,
 		cacheRetentionOverride,
@@ -679,7 +700,15 @@ async function applySpawnHook(
 	if (spawnResult?.model === undefined) return policy;
 	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
 	if (replacement.length === 0) return policy;
-	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
+	return {
+		...policy,
+		modelOverride: replacement,
+		modelRole: undefined,
+		modelRolePatternStartIndex: undefined,
+		modelRolePatternEndIndex: undefined,
+		modelRoleEffortOverride: false,
+		modelRoute: spawnResult.note,
+	};
 }
 
 /** Reserve a session-global agent id only after preflight has succeeded. */
@@ -817,6 +846,9 @@ function buildExecutorOptions(
 		acquiredAt: request.acquiredAt,
 		modelOverride: policy.modelOverride,
 		modelRole: policy.modelRole,
+		modelRolePatternStartIndex: policy.modelRolePatternStartIndex,
+		modelRolePatternEndIndex: policy.modelRolePatternEndIndex,
+		modelRoleEffortOverride: policy.modelRoleEffortOverride,
 		modelRoute: policy.modelRoute,
 		serviceTierOverride: policy.serviceTierOverride,
 		compactionThresholdOverride: policy.compactionThresholdOverride,

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -23,12 +23,20 @@ import { rpcSync } from "../../src/thread/rpc";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { identityThreadService } from "../../src/thread/services/identity";
+import { settingsThreadService } from "../../src/thread/services/settings";
 import { SubagentWorker } from "../../src/thread/subagent-worker";
 import { WriteTool } from "../../src/tools/write";
 import type { AgentsProbe, AgentsProbeGlobals } from "../fixtures/agents-bridge-worker";
 import { mirrorOf, useAgentGlobals, waitFor } from "../helpers/t-coding-agen-34";
+import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
 
 const cleanups = useAgentGlobals();
+let settingsTestState: SettingsTestState | undefined;
+
+beforeEach(() => {
+	settingsTestState = beginSettingsTest();
+	cleanups.push(() => restoreSettingsTestState(settingsTestState));
+});
 
 async function startWorker(): Promise<{ worker: SubagentWorker; probe: AgentsProbe }> {
 	const probe = Promise.withResolvers<AgentsProbe>();
@@ -38,7 +46,7 @@ async function startWorker(): Promise<{ worker: SubagentWorker; probe: AgentsPro
 	};
 	const worker = new SubagentWorker({
 		entry: new URL("../fixtures/agents-bridge-worker.ts", import.meta.url),
-		services: [identityThreadService, agentsThreadService, probeService],
+		services: [identityThreadService, settingsThreadService, agentsThreadService, probeService],
 		initTimeoutMs: 60_000,
 	});
 	cleanups.push(() => worker.terminate("test end"));
@@ -52,8 +60,12 @@ function liveRef(id: string): AgentRef {
 	return ref;
 }
 
-async function mainSession(id: string, sessionAgents?: AgentDefinition[]): Promise<AgentSession> {
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+async function mainSession(
+	id: string,
+	sessionAgents?: AgentDefinition[],
+	options: { settings?: Settings; withRegistry?: boolean } = {},
+): Promise<AgentSession> {
+	const model = getBundledModel("openai", "gpt-5.2");
 	if (!model) throw new Error("bundled model missing");
 	const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
 	const agent = new Agent({
@@ -63,14 +75,15 @@ async function mainSession(id: string, sessionAgents?: AgentDefinition[]): Promi
 		streamFn: mock.stream,
 	});
 	const authStorage = await AuthStorage.create(":memory:");
-	authStorage.keys.setRuntime("anthropic", "test-key");
+	authStorage.keys.setRuntime("openai", "test-key");
 	const session = new AgentSession({
 		agent,
 		sessionManager: SessionManager.inMemory(),
-		settings: Settings.isolated(),
+		settings: options.settings ?? Settings.isolated(),
 		modelRegistry: new ModelRegistry(authStorage),
 		inheritedSessionAgents: sessionAgents,
 		agentId: id,
+		agentRegistry: options.withRegistry ? AgentRegistry.global() : undefined,
 	});
 	cleanups.push(async () => {
 		await session.dispose();
@@ -80,6 +93,46 @@ async function mainSession(id: string, sessionAgents?: AgentDefinition[]): Promi
 }
 
 describe("agent bridging across subagent workers", () => {
+	it("propagates live role effort and Fast tier through a real worker session", async () => {
+		const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-bridge-settings-"));
+		cleanups.push(() => fs.rmSync(agentDir, { recursive: true, force: true }));
+		const settings = await Settings.init({ inMemory: true, cwd: agentDir, agentDir });
+		settings.setModelRole("task", "openai/gpt-5.2");
+
+		const root = await mainSession("root", undefined, { settings, withRegistry: true });
+		AgentRegistry.global().register({
+			id: "root",
+			displayName: "root",
+			kind: "main",
+			session: root,
+			sessionFile: null,
+			status: "idle",
+		});
+		const { probe } = await startWorker();
+		await probe.open("W1", {
+			parentId: "root",
+			parentSessionKey: root.instanceKey,
+			useGlobalSettings: true,
+			modelRoleSyncRole: "task",
+			modelRoleEffortSync: true,
+			modelRoleDefaultEffort: ThinkingLevel.Low,
+			inheritServiceTiers: true,
+		});
+		await probe.waitForRoleSync("W1");
+
+		expect(root.setFastMode(true)).toBe(true);
+		await root.waitForServiceTierSync();
+		settings.setModelRole("task", "openai/gpt-5.2:high");
+		await probe.waitForRoleSync("W1");
+
+		const selection = await probe.prompt("W1", "check live settings");
+		expect(selection).toEqual({
+			model: "gpt-5.2",
+			effort: ThinkingLevel.High,
+			serviceTier: "priority",
+		});
+	});
+
 	it("mirrors a real worker-homed AgentSession on main: streaming, run state, events, messages", async () => {
 		const { worker, probe } = await startWorker();
 		const key = await probe.open("W1", { gated: true });
@@ -268,7 +321,7 @@ describe("agent bridging across subagent workers", () => {
 			mainSession("Parent", [
 				{
 					name: "m1",
-					model: ["anthropic/claude-sonnet-4-6"],
+					model: ["openai/gpt-5.5"],
 					thinkingLevel: ThinkingLevel.Medium,
 					description: "User-tagged model",
 					systemPrompt: "",
@@ -290,7 +343,7 @@ describe("agent bridging across subagent workers", () => {
 		});
 
 		let spawns = "task";
-		cfgTaskAgentModelOverrides.override(parent.settings, { task: "anthropic/claude-sonnet-4-5" });
+		cfgTaskAgentModelOverrides.override(parent.settings, { task: "openai/gpt-5.2" });
 		const write = new WriteTool({
 			cwd: parent.sessionManager.getCwd(),
 			hasUI: false,
@@ -306,23 +359,24 @@ describe("agent bridging across subagent workers", () => {
 
 		await expect(set("Parent.Child/model", "m1:max")).rejects.toThrow("Allowed: task");
 		await expect(set("Foreign/effort", "high")).rejects.toThrow("only yourself or a direct child");
-		expect(remote.model?.id).toBe("claude-sonnet-4-5");
+		expect(remote.model?.id).toBe("gpt-5.2");
 
 		spawns = "task,m1";
 		const model = await set("Parent.Child/model", "m1:max");
 		expect(model.content[0]).toMatchObject({
-			text: expect.stringContaining("anthropic/claude-sonnet-4-6 (effort: high)"),
+			text: expect.stringContaining("openai/gpt-5.5 (effort: xhigh)"),
 		});
 		const effort = await set("Parent.Child/effort", "minimal");
 		expect(effort.content[0]).toMatchObject({
-			text: expect.stringContaining("anthropic/claude-sonnet-4-6 (effort: low)"),
+			text: expect.stringContaining("openai/gpt-5.5 (effort: low)"),
 		});
 		expect(await probe.prompt("Parent.Child", "Check the settings for this turn")).toEqual({
-			model: "claude-sonnet-4-6",
+			model: "gpt-5.5",
 			effort: ThinkingLevel.Low,
+			serviceTier: undefined,
 		});
 		await set("Parent.Child/model", "task:off");
-		expect(remote.model?.id).toBe("claude-sonnet-4-5");
+		expect(remote.model?.id).toBe("gpt-5.2");
 		expect(remote.thinkingLevel).toBe(ThinkingLevel.Off);
 	}, 20_000);
 

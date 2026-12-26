@@ -614,7 +614,7 @@ describe("persisted subagent revival", () => {
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents, projectAgentsDir: null });
 
 	it("re-checks a revived per-call worker against current grants and keeps it off fallbacks", async () => {
-		const own = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const own = getBundledModel("openai", "gpt-5.2")!;
 		const ownId = `${own.provider}/${own.id}`;
 		const reviewer: AgentDefinition = {
 			name: "reviewer",
@@ -1314,15 +1314,19 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		return holder;
 	}
 
-	function runChild(cwd: string, extra: { sessionFile?: string; artifactsDir: string }) {
+	function runChild(
+		cwd: string,
+		extra: { sessionFile?: string; artifactsDir: string },
+		launch: { agent?: AgentDefinition; settings?: Settings; modelRegistry?: ModelRegistry } = {},
+	) {
 		return executorModule.runSubprocess({
 			cwd,
-			agent: { name: "task", description: "test", systemPrompt: "charter", source: "bundled" },
+			agent: launch.agent ?? { name: "task", description: "test", systemPrompt: "charter", source: "bundled" },
 			task: "do work",
 			index: 0,
 			id: "prompt-blocks",
-			settings: Settings.isolated(),
-			modelRegistry: { refresh: async () => {} } as unknown as ModelRegistry,
+			settings: launch.settings ?? Settings.isolated(),
+			modelRegistry: launch.modelRegistry ?? ({ refresh: async () => {} } as unknown as ModelRegistry),
 			enableLsp: false,
 			...extra,
 		});
@@ -1369,14 +1373,24 @@ describe("cold revival replays the system prompt the last request sent", () => {
 	async function parkAndRevive(
 		buildPrompt: PromptBuilder,
 		{ hooks, toolNames }: { hooks?: ExtensionHooks; toolNames?: string[] } = {},
-	): Promise<{ live: AgentSession; warm: RecordingSession }> {
+	): Promise<{ live: AgentSession; warm: RecordingSession; options: CreateAgentSessionOptions }> {
 		const lifecycle = AgentLifecycleManager.global();
 		await lifecycle.park("prompt-blocks");
-		const warm = nextRecordingSession(buildPrompt, [{ content: ["next"] }], hooks, toolNames);
+		let reviveOptions: CreateAgentSessionOptions | undefined;
+		const warm = nextRecordingSession(
+			buildPrompt,
+			[{ content: ["next"] }],
+			hooks,
+			toolNames,
+			(_recording, options) => {
+				reviveOptions = options;
+			},
+		);
 		const live = localSession(await lifecycle.ensureLive("prompt-blocks"));
 		if (!warm.current || live !== warm.current.session)
 			throw new Error("Expected a warm revive through the lifecycle");
-		return { live, warm: warm.current };
+		if (!reviveOptions) throw new Error("Expected the warm revive to receive session options");
+		return { live, warm: warm.current, options: reviveOptions };
 	}
 
 	let batch = 1;
@@ -1440,6 +1454,78 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		await promptIdle(live, "next");
 		expect(warm.requests.at(-1)).toEqual(spawned.requests.at(-1)!);
 		expect(warm.toolRequests.at(-1)).toBe(spawned.toolRequests.at(-1)!);
+	});
+
+	it("warm revival restores the latest model, effort, and tier inheritance flags from session_init", async () => {
+		const cwd = makeTempDir();
+		const model = getBundledModel("openai", "gpt-5.2")!;
+		const settings = Settings.isolated({
+			modelRoles: { task: `${model.provider}/${model.id}` },
+			"tier.subagent": "inherit",
+		});
+		const modelRegistry = {
+			authStorage: {},
+			refresh: async () => {},
+			getAvailable: () => [model],
+			find: () => model,
+			getApiKey: async () => "test-key",
+			hasConfiguredAuth: () => true,
+		} as unknown as ModelRegistry;
+		const agent: AgentDefinition = {
+			name: "task",
+			description: "test",
+			systemPrompt: "charter",
+			source: "bundled",
+			model: ["@task"],
+			thinkingLevel: "auto",
+		};
+		let spawnOptions: CreateAgentSessionOptions | undefined;
+		const spawned = nextRecordingSession(
+			subagentPrompt,
+			spawnResponses(),
+			undefined,
+			undefined,
+			(_recording, options) => {
+				spawnOptions = options;
+				registerAgent("prompt-blocks", {
+					parentId: undefined,
+					session: _recording.session,
+					sessionFile: options.sessionManager!.getSessionFile() ?? null,
+					status: "running",
+				});
+			},
+		);
+		expect((await runChild(cwd, { artifactsDir: cwd }, { agent, settings, modelRegistry })).exitCode).toBe(0);
+		if (!spawned.current || !spawnOptions) throw new Error("Expected a child spawn");
+		expect(spawnOptions.modelRoleSync).toBe(true);
+		expect(spawnOptions.modelRoleEffortSync).toBe(true);
+		expect(spawnOptions.modelRoleDefaultEffort).toBe("auto");
+		expect(spawnOptions.serviceTierInherited).toBe(true);
+		spawned.current.session.sessionManager.appendSessionInit({
+			systemPrompt: [],
+			task: "do work",
+			tools: [],
+			agent: "task",
+			modelRole: "task",
+			resolvedModel: `${model.provider}/${model.id}`,
+			modelRoleSync: false,
+			modelRoleEffortSync: false,
+			modelRoleDefaultEffort: "auto",
+			serviceTierInherited: false,
+		});
+		const manualModel = getBundledModel("openai", "gpt-5.4")!;
+		spawned.current.session.sessionManager.appendModelChange(
+			`${manualModel.provider}/${manualModel.id}`,
+			"temporary",
+		);
+
+		const revived = await parkAndRevive(subagentPrompt);
+		expect(revived.options.modelRole).toBeUndefined();
+		expect(revived.options.modelRoleSync).toBe(false);
+		expect(revived.options.modelRoleEffortSync).toBe(false);
+		expect(revived.options.modelRoleDefaultEffort).toBe("auto");
+		expect(revived.options.serviceTierInherited).toBe(false);
+		expect([revived.options.modelPattern].flat()).toContain(`${manualModel.provider}/${manualModel.id}`);
 	});
 
 	it("warm-revives with the roster it was sent with, not a discarded rebuild's or a joined peer's", async () => {

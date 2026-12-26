@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import type { Api, Context, Model, ModelSpec, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { Effort, type Api, type Context, type Model, type ModelSpec, type SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { clearCustomApis, registerCustomApi } from "@oh-my-pi/pi-ai";
+import { getProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgToolsFormat } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import {
@@ -16,7 +18,10 @@ import { LeanSessionKit } from "./helpers/sdk-lean-session";
 describe("primary-agent provider settings changed mid-session", () => {
 	const previousDialectEnv = Bun.env.PI_DIALECT;
 	let kit: LeanSessionKit | undefined;
+	let restoreModelProviderHook: (() => void) | undefined;
 	afterEach(async () => {
+		restoreModelProviderHook?.();
+		restoreModelProviderHook = undefined;
 		clearCustomApis();
 		await kit?.[Symbol.asyncDispose]();
 		if (previousDialectEnv === undefined) delete Bun.env.PI_DIALECT;
@@ -78,5 +83,103 @@ describe("primary-agent provider settings changed mid-session", () => {
 		// Owned dialect: no native tool specs; the catalog rides in the system prompt.
 		expect(second.context.tools).toBeUndefined();
 		expect(second.context.systemPrompt!.join("").length).toBeGreaterThan(first.context.systemPrompt!.join("").length);
+	});
+
+	it("applies a live role model, effort, and inherited tier before the real next provider request", async () => {
+		const firstStarted = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const authStarted = Promise.withResolvers<void>();
+		const releaseAuth = Promise.withResolvers<void>();
+		const requests: Array<{ model: Model; options: SimpleStreamOptions | undefined }> = [];
+		let apiKeyCalls = 0;
+		kit = new LeanSessionKit("pi-live-subagent-role-sync-", { keys: ["openai"] });
+		const modelA = getBundledModel("openai", "gpt-5.2")!;
+		const modelB = getBundledModel("openai", "gpt-5.4")!;
+		const previousHooks = getProviderHooks(modelA.provider);
+		setProviderHooks(modelA.provider, {
+			...previousHooks,
+			stream: (model, _context, options) => {
+				const index = requests.length;
+				requests.push({ model, options });
+				const stream = new AssistantMessageEventStream();
+				void (async () => {
+					if (index === 0) {
+						firstStarted.resolve();
+						await releaseFirst.promise;
+					}
+					const message = createAssistantMessage("ok");
+					stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: message });
+					stream.push({ type: "done", reason: "stop", message });
+				})();
+				return stream;
+			},
+		});
+		restoreModelProviderHook = () => setProviderHooks(modelA.provider, previousHooks);
+		const sourceSettings = Settings.isolated({
+			modelRoles: { task: `${modelA.provider}/${modelA.id}:low` },
+			"features.precise": false,
+		});
+		const settings = Settings.mirror(
+			{
+				write: () => sourceSettings.mirrorState(),
+				snapshot: async () => sourceSettings.mirrorState(),
+				refresh: async () => sourceSettings.mirrorState(),
+				cloneForCwd: cwd => sourceSettings.cloneForCwd(cwd),
+			},
+			sourceSettings.mirrorState(),
+		);
+		const session = await kit.start({
+			settings,
+			model: modelA,
+			modelRole: "task",
+			modelRoleSync: true,
+			modelRoleEffortSync: true,
+			serviceTierInherited: true,
+			resolveServiceTierByFamily: () => ({ openai: "flex" }),
+			getApiKey: async () => {
+				apiKeyCalls++;
+				if (apiKeyCalls === 2) {
+					authStarted.resolve();
+					await releaseAuth.promise;
+				}
+				return "test-key";
+			},
+			taskDepth: 1,
+			agentId: "SubAgent",
+		});
+		await session.syncInheritedModelRoleNow();
+
+		const inFlight = session.prompt("keep this turn");
+		await firstStarted.promise;
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.model.id).toBe(modelA.id);
+		expect(requests[0]?.options?.reasoning).toBe(Effort.Low);
+		expect(requests[0]?.options?.serviceTier).toBe("flex");
+		sourceSettings.setModelRole("task", `${modelB.provider}/${modelB.id}:high`);
+		await session.syncInheritedServiceTiers({ openai: "priority" });
+		releaseFirst.resolve();
+		await inFlight;
+		expect(requests).toHaveLength(1);
+		await session.waitForModelRoleSync();
+
+		const nextPrompt = session.prompt("credential race");
+		await authStarted.promise;
+		sourceSettings.setModelRole("task", `${modelA.provider}/${modelA.id}:high`);
+		await session.syncInheritedServiceTiers({ openai: "flex" });
+		releaseAuth.resolve();
+		await nextPrompt;
+		expect(apiKeyCalls).toBe(3);
+		const next = requests[1]!;
+		expect(next.model.id).toBe(modelA.id);
+		expect(next.options?.reasoning).toBe(Effort.High);
+		expect(next.options?.serviceTier).toBe("flex");
+
+		sourceSettings.setModelRole("task", `${modelA.provider}/${modelA.id}:low`);
+		await session.syncInheritedServiceTiers({ openai: "priority" });
+		await session.prompt("effort-only request");
+		const effortOnly = requests[2]!;
+		expect(effortOnly.model.id).toBe(modelA.id);
+		expect(effortOnly.options?.reasoning).toBe(Effort.Low);
+		expect(effortOnly.options?.serviceTier).toBe("priority");
 	});
 });

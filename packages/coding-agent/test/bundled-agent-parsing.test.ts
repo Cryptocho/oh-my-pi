@@ -84,6 +84,9 @@ describe("bundled agent parsing", () => {
 			expect(resolveAgentModelSelection({ agentModel: agent?.model, settings })).toEqual({
 				patterns: [model],
 				role,
+				rolePatternStartIndex: 0,
+				rolePatternEndIndex: 1,
+				explicitEffortOverride: false,
 			});
 		}
 	});
