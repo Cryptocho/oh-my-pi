@@ -1,0 +1,265 @@
+.work-panel {
+	display: flex;
+	flex: none;
+	flex-direction: column;
+	width: clamp(300px, 22vw, 368px);
+	border-left: 1px solid var(--line);
+	background: #171a21;
+}
+
+.work-panel header,
+.work-agent-name,
+.work-toggle,
+.work-summary {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+
+.work-panel header {
+	font-weight: 600;
+}
+
+.work-panel > header {
+	flex: none;
+	padding: 0 16px 0 20px;
+	height: var(--bar-height);
+	border-bottom: 1px solid var(--line);
+}
+
+.work-panel > header button,
+.work-scroll header span:not(.ui-icon),
+.work-agent-name small {
+	margin-left: auto;
+}
+
+.work-scroll {
+	min-height: 0;
+	overflow-y: auto;
+	padding: 0 20px;
+	overflow-wrap: anywhere;
+}
+
+.work-scroll section {
+	padding-block: 20px;
+}
+
+.work-scroll section + section {
+	border-top: 1px solid var(--line);
+}
+
+.work-scroll header {
+	margin-bottom: 12px;
+}
+
+.work-scroll header .ui-icon {
+	color: var(--accent);
+}
+
+.work-scroll header span:not(.ui-icon),
+.work-scroll small {
+	font-size: 12px;
+	font-weight: 400;
+	color: var(--muted);
+}
+
+.work-plan progress {
+	display: block;
+	appearance: none;
+	width: 100%;
+	height: 4px;
+}
+
+.work-plan progress::-webkit-progress-bar {
+	background: var(--line);
+	border-radius: 4px;
+}
+
+.work-plan progress::-webkit-progress-value {
+	background: var(--green);
+	border-radius: 4px;
+	transition: width 200ms ease;
+}
+
+.work-phase {
+	margin: 14px 0 10px;
+}
+
+.work-phase h3 {
+	font-size: 14px;
+	font-weight: 500;
+	margin: 0 0 6px;
+}
+
+.work-task,
+.work-tool,
+.work-call {
+	display: flex;
+	align-items: baseline;
+	gap: 8px;
+	font-size: 13px;
+	color: var(--muted);
+	padding-block: 4px;
+}
+
+.work-task .ui-icon,
+.work-tool .ui-icon,
+.work-call .ui-icon {
+	align-self: start;
+	margin-top: 3px;
+}
+
+.work-task small {
+	display: block;
+	padding-top: 3px;
+}
+
+.work-task.is-completed,
+.work-task.is-abandoned {
+	text-decoration: line-through;
+	color: var(--dim);
+}
+
+.work-task.is-in_progress,
+.work-call,
+.work-toggle {
+	color: var(--accent);
+}
+
+.work-toggle {
+	padding: 6px 0;
+	font-size: 13px;
+}
+
+.work-toggle:hover {
+	color: var(--text);
+}
+
+.work-agent {
+	margin-inline: -10px;
+	border-radius: var(--radius);
+}
+
+.work-agent:has([aria-expanded="true"]) {
+	background: var(--surface);
+}
+
+.work-agent > button {
+	display: grid;
+	width: 100%;
+	gap: 5px;
+	padding: 11px 10px;
+	border-radius: var(--radius);
+	text-align: left;
+	grid-template-columns: minmax(0, 1fr);
+}
+
+.work-agent > button:hover {
+	background: var(--hover);
+}
+
+.work-agent-name small {
+	white-space: nowrap;
+}
+
+.work-agent-name .ui-icon {
+	color: var(--dim);
+}
+
+.is-running .work-agent-name .ui-icon:first-child,
+.is-running .work-agent-name small,
+.is-completed .ui-icon:first-child {
+	color: var(--green);
+}
+
+.is-failed .work-agent-name .ui-icon:first-child,
+.is-failed .work-agent-name small {
+	color: var(--red);
+}
+
+.work-model {
+	font: 12px/1.6 var(--mono);
+	color: var(--purple);
+}
+
+.work-intent,
+.work-details {
+	font-size: 13px;
+	line-height: 1.65;
+	color: var(--muted);
+}
+
+.work-details {
+	padding: 0 10px 12px;
+	max-height: 38vh;
+	overflow-y: auto;
+	white-space: pre-wrap;
+}
+
+.work-call {
+	padding-block: 0;
+}
+
+.work-agent button[aria-expanded="false"] :is(.work-call span, .work-intent, .work-model) {
+	display: -webkit-box;
+	-webkit-box-orient: vertical;
+	-webkit-line-clamp: 2;
+	overflow: hidden;
+}
+
+.work-summary {
+	min-width: 0;
+	flex: 1;
+	color: var(--muted);
+	font-size: 13px;
+	text-align: left;
+	padding-block: 7px;
+}
+
+.work-summary b,
+.work-summary .ui-icon {
+	color: var(--accent);
+	white-space: nowrap;
+	font-weight: 500;
+}
+
+.work-summary span:not(.ui-icon) {
+	min-width: 0;
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+}
+
+.work-summary-next {
+	flex: 1;
+}
+
+.work-summary:hover {
+	color: var(--text);
+}
+
+@media (min-width: 1800px) {
+	.work-agent-name,
+	.work-scroll header,
+	.work-phase h3 {
+		font-size: 15px;
+	}
+	.work-model,
+	.work-scroll small,
+	.work-scroll header span:not(.ui-icon) {
+		font-size: 13px;
+	}
+	.work-task,
+	.work-intent,
+	.work-call,
+	.work-tool,
+	.work-details,
+	.work-toggle {
+		font-size: 14px;
+	}
+	.work-intent,
+	.work-task.is-pending,
+	.work-details {
+		color: #bac2d3;
+	}
+}

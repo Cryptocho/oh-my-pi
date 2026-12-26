@@ -1,0 +1,27 @@
+#!/usr/bin/env sh
+set -eu
+caller_dir=$(pwd -P)
+desktop_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+repo_root=$(CDPATH= cd -- "$desktop_dir/.." && pwd -P)
+
+if [ "$#" -gt 1 ]; then
+	echo "Usage: ./desktop/omp-desktop [project-directory]" >&2
+	exit 2
+fi
+
+project_dir=""
+if [ "$#" -eq 1 ]; then
+	case "$1" in
+		/*) project_dir=$1 ;;
+		*) project_dir=$caller_dir/$1 ;;
+	esac
+elif [ "$caller_dir" = "$repo_root" ]; then
+	project_dir=$repo_root
+fi
+
+cd "$desktop_dir"
+bun run build
+if [ -n "$project_dir" ]; then
+	exec bun run start -- --omp-project-dir "$project_dir"
+fi
+exec bun run start

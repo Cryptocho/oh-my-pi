@@ -1,0 +1,399 @@
+import { describe, expect, it } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type {
+	DesktopBridge,
+	LocalSessionOptions,
+	ProjectRef,
+	RpcDesktopFrame,
+	RpcHostFrame,
+} from "../bridge";
+import type {
+	RpcCommand,
+	RpcResponse,
+	RpcSessionState,
+} from "../../../packages/coding-agent/src/modes/rpc/rpc-types";
+import { LocalRpcSession } from "./local-session";
+import { TranscriptStore } from "./session";
+
+function state(sessionId: string): RpcSessionState {
+	return {
+		thinkingLevel: undefined,
+		isStreaming: false,
+		isCompacting: false,
+		steeringMode: "all",
+		followUpMode: "all",
+		interruptMode: "immediate",
+		continueShortcuts: [],
+		sessionId,
+		autoCompactionEnabled: true,
+		fastModeEnabled: false,
+		fastModeActive: false,
+		planModeEnabled: false,
+		extendedContextEnabled: false,
+		computerActive: false,
+		dictationAvailable: false,
+		slowModeSupported: false,
+		slowModeEnabled: false,
+		advisorEnabled: false,
+		advisors: [],
+		tokensPerSecond: null,
+		messageCount: 1,
+		queuedMessageCount: 0,
+		hasPendingAsyncWork: false,
+		isSettled: true,
+		queuedMessages: { steering: [], followUp: [], liveSteered: 0 },
+		todoPhases: [],
+		goal: null,
+	};
+}
+
+function assistantMessage(timestamp: number, content: AssistantMessage["content"]): AssistantMessage {
+	return {
+		role: "assistant",
+		content,
+		api: "openai-responses",
+		provider: "openai",
+		model: "gpt-5",
+		usage: {
+			input: 1,
+			output: 2,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 3,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp,
+	};
+}
+
+function createBridge(waitForStartupAsk = false, busyFirstPage = false) {
+	const handlers = new Set<(frame: RpcDesktopFrame) => void>();
+	const sent: Array<RpcCommand | RpcHostFrame> = [];
+	const negotiationBarrier = Promise.withResolvers<void>();
+	let openAsk: () => void = () => undefined;
+	const askDelivered = Promise.withResolvers<void>();
+	const sessionId = "session-local-1";
+	let pageBusySent = false;
+	const historyMessage: AgentMessage = {
+		role: "user",
+		content: "Existing local history",
+		timestamp: 1,
+	};
+
+	const emit = (frame: RpcDesktopFrame) => {
+		for (const handler of handlers) handler(frame);
+	};
+	const respond = (command: RpcCommand, data?: object) => {
+		const response = {
+			type: "response",
+			id: command.id,
+			command: command.type,
+			success: true,
+			...(data === undefined ? {} : { data }),
+		} as RpcResponse;
+		emit(response);
+	};
+	const bridge: DesktopBridge = {
+		projects: {
+			async choose() {
+				return null;
+			},
+			async list() {
+				return [];
+			},
+			async getLaunchProject() {
+				return null;
+			},
+			onLaunchRequested() {
+				return () => undefined;
+			},
+			async listFiles() {
+				return { entries: [], nextOffset: null };
+			},
+			async readFile() {
+				return { name: "file.txt", content: "", truncated: false, sizeBytes: 0 };
+			},
+		},
+		app: {
+			async version() {
+				return "test";
+			},
+			async quit() {},
+			async openExternal() {},
+		},
+		remote: {
+			async request() {
+				return {};
+			},
+			onEvent() {
+				return () => undefined;
+			},
+		},
+		local: {
+			async start(_options: LocalSessionOptions) {
+				return { connectionId: "local-connection-1" };
+			},
+			onFrame(_connectionId, handler) {
+				handlers.add(handler);
+				queueMicrotask(() =>
+					handler({
+						type: "ready",
+						protocolVersion: 1,
+						supportedProtocolVersions: [1, 2],
+						maxFrameBytes: 1024 * 1024,
+						maxReassembledFrameBytes: 1024 * 1024,
+					}),
+				);
+				return () => handlers.delete(handler);
+			},
+			async send(_connectionId, frame) {
+				sent.push(frame);
+				if (frame.type === "extension_ui_response") {
+					openAsk();
+					return;
+				}
+				const command = frame as RpcCommand;
+				switch (command.type) {
+					case "negotiate_protocol":
+						if (waitForStartupAsk) {
+							emit({
+								type: "extension_ui_request",
+								id: "startup-confirm",
+								method: "confirm",
+								title: "Confirm startup",
+								message: "Continue startup?",
+							});
+							askDelivered.resolve();
+							await negotiationBarrier.promise;
+						}
+						respond(command, { protocolVersion: 2 });
+						return;
+					case "set_event_filter":
+						respond(command, { events: null, messageUpdates: "delta" });
+						return;
+					case "set_subagent_subscription":
+						respond(command, { level: "progress" });
+						return;
+					case "set_ask_dialog":
+						respond(command, { enabled: true });
+						return;
+					case "get_state":
+						respond(command, state(sessionId));
+						return;
+					case "get_available_commands":
+						respond(command, { commands: [] });
+						return;
+					case "get_available_models":
+						respond(command, { models: [] as Model[] });
+						return;
+					case "get_available_thinking_levels":
+						respond(command, { levels: [] });
+						return;
+					case "get_desktop_status":
+						respond(command, { available: false });
+						return;
+					case "get_subagents":
+						respond(command, { subagents: [] });
+						return;
+					case "get_control_open":
+						respond(command, { sessionId, open: false });
+						return;
+					case "get_control_requests":
+						respond(command, { sessionId, requests: [] });
+						return;
+					case "get_messages_page":
+						if (busyFirstPage && !pageBusySent) {
+							pageBusySent = true;
+							emit({
+								type: "response",
+								id: command.id,
+								command: command.type,
+								success: false,
+								error: "Cannot page messages while the session is changing",
+								code: "session_busy",
+							});
+							return;
+						}
+						respond(command, { messages: [historyMessage], totalMessages: 1 });
+						return;
+					case "get_messages":
+						respond(command, { messages: [historyMessage] });
+						return;
+					default:
+						respond(command);
+				}
+			},
+			async stop() {},
+		},
+	};
+
+	openAsk = () => negotiationBarrier.resolve();
+	const project: ProjectRef = { id: "project-opaque-1", label: "项目一" };
+	const transcript = new TranscriptStore();
+	const connection = new LocalRpcSession(bridge, project, { sessionId }, transcript);
+	return { connection, emit, sent, askDelivered, sessionId };
+}
+
+describe("LocalRpcSession RPC wire projection", () => {
+	it("answers startup extension UI before negotiation finishes and accepts data-less success responses", async () => {
+		const fake = createBridge(true);
+		const seen: string[] = [];
+		fake.connection.subscribe(event => seen.push(event.type));
+		const opening = fake.connection.loadInitial();
+
+		await fake.askDelivered.promise;
+		expect(fake.connection.getPendingAsks()).toMatchObject([
+			{ id: "startup-confirm", method: "confirm" },
+		]);
+		expect(seen).toContain("asks");
+		await fake.connection.commands.respondUI({
+			type: "extension_ui_response",
+			id: "startup-confirm",
+			confirmed: true,
+		});
+		await opening;
+		await fake.connection.commands.steer("Keep this focused.");
+		await fake.connection.commands.followUp("Then summarize it.");
+		expect(fake.connection.getPendingAsks()).toEqual([]);
+		expect(fake.sent).toContainEqual({
+			type: "extension_ui_response",
+			id: "startup-confirm",
+			confirmed: true,
+		});
+	});
+
+	it("resets a snapshot-prefilled text block at text_start and preserves indices through completion", async () => {
+		const fake = createBridge(false, true);
+		await fake.connection.loadInitial();
+		const sessionId = fake.connection.descriptor.id;
+		const streamed: Array<{ textDelta?: string; start?: number; index?: number; final?: string }> = [];
+		const assistantId = "msg-stream-1";
+		fake.connection.transcript.subscribeMessage(sessionId, "local:assistant:10", entry => {
+			if (!entry) return;
+			streamed.push({
+				textDelta: entry.textDelta,
+				start: entry.textBlockStartContentIndex,
+				index: entry.deltaContentIndex ?? entry.textBlockFinal?.contentIndex,
+				final: entry.textBlockFinal?.text,
+			});
+		});
+
+		const initial = assistantMessage(10, [
+			{ type: "thinking", thinking: "must not be exposed" },
+			{ type: "text", text: "Earlier text stays intact." },
+			{ type: "text", text: "A full snapshot paragraph." },
+		]);
+		fake.emit({
+			type: "message_start",
+			messageId: assistantId,
+			message: initial,
+		});
+		const idsDuringStream = fake.connection.transcript.getMessageIds(sessionId);
+		fake.emit({
+			type: "message_update",
+			messageId: assistantId,
+			message: { role: "assistant" },
+			assistantMessageEvent: {
+				type: "text_start",
+				contentIndex: 2,
+				block: { type: "text", text: "" },
+			},
+		});
+		const reset = fake.connection.transcript.getMessage(sessionId, "local:assistant:10");
+		if (!reset || !("role" in reset.message) || reset.message.role !== "assistant")
+			throw new Error("expected assistant row after text_start");
+		expect(reset.textBlockStartContentIndex).toBe(2);
+		expect(reset.message.content).toEqual([
+			{ type: "thinking", thinking: "" },
+			{ type: "text", text: "Earlier text stays intact." },
+			{ type: "text", text: "" },
+		]);
+		fake.emit({
+			type: "message_update",
+			messageId: assistantId,
+			message: { role: "assistant" },
+			assistantMessageEvent: { type: "text_delta", contentIndex: 2, delta: "Draft " },
+		});
+		const partial = fake.connection.transcript.getMessage(sessionId, "local:assistant:10");
+		if (!partial || !("role" in partial.message) || partial.message.role !== "assistant")
+			throw new Error("expected assistant row during text_delta");
+		expect(partial.textBlockStartContentIndex).toBeUndefined();
+		expect(partial.textDelta).toBe("Draft ");
+		expect(partial.message.content[1]).toEqual({ type: "text", text: "Earlier text stays intact." });
+		expect(partial.message.content[2]).toEqual({ type: "text", text: "" });
+		fake.emit({
+			type: "message_update",
+			messageId: assistantId,
+			message: { role: "assistant" },
+			assistantMessageEvent: { type: "text_delta", contentIndex: 2, delta: "paragraph" },
+		});
+		fake.emit({
+			type: "message_update",
+			messageId: assistantId,
+			message: { role: "assistant" },
+			assistantMessageEvent: {
+				type: "text_end",
+				contentIndex: 2,
+				content: "Draft paragraph",
+				block: { type: "text" },
+			},
+		});
+		const finalMessage = assistantMessage(10, [
+			{ type: "thinking", thinking: "must not be exposed" },
+			{ type: "text", text: "Earlier text stays intact." },
+			{ type: "text", text: "Draft paragraph" },
+		]);
+		fake.emit({ type: "message_end", messageId: assistantId, message: finalMessage });
+		const result = fake.connection.transcript.getMessage(sessionId, "local:assistant:10");
+		if (!result || !("role" in result.message) || result.message.role !== "assistant")
+			throw new Error("expected assistant transcript row");
+		expect(result.message.content).toHaveLength(3);
+		expect(result.message.content[0]).toEqual({ type: "thinking", thinking: "" });
+		expect(result.message.content[1]).toEqual({ type: "text", text: "Earlier text stays intact." });
+		expect(result.message.content[2]).toEqual({ type: "text", text: "Draft paragraph" });
+		expect(fake.connection.transcript.getMessageIds(sessionId)).toBe(idsDuringStream);
+		expect(streamed).toContainEqual({ textDelta: undefined, start: 2, index: undefined, final: undefined });
+		expect(streamed).toContainEqual({ textDelta: "Draft ", start: undefined, index: 2, final: undefined });
+		expect(streamed).toContainEqual({ textDelta: "paragraph", start: undefined, index: 2, final: undefined });
+		expect(streamed).toContainEqual({
+			textDelta: undefined,
+			start: undefined,
+			index: 2,
+			final: "Draft paragraph",
+		});
+
+		const call = {
+			type: "toolCall" as const,
+			id: "tool-call-1",
+			name: "read",
+			arguments: { path: "src/main.ts" },
+			intent: "Inspect the entry point",
+		};
+		const callMessage = assistantMessage(11, [call]);
+		fake.emit({ type: "message_start", messageId: "msg-tool-1", message: callMessage });
+		fake.emit({ type: "message_end", messageId: "msg-tool-1", message: callMessage });
+		fake.emit({
+			type: "tool_execution_start",
+			toolCallId: call.id,
+			toolName: call.name,
+			args: call.arguments,
+			intent: call.intent,
+		});
+		fake.emit({
+			type: "tool_execution_end",
+			toolCallId: call.id,
+			toolName: call.name,
+			result: { content: [{ type: "text", text: "done" }] },
+			isError: false,
+		});
+		const toolRow = fake.connection.transcript.getMessage(sessionId, "local:assistant:11");
+		if (!toolRow) throw new Error("expected tool-call transcript row");
+		expect(toolRow.toolActivities?.[call.id]).toMatchObject({
+			state: "complete",
+			toolName: "read",
+			intent: "Inspect the entry point",
+		});
+	});
+});

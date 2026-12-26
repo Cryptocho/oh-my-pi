@@ -1,0 +1,28 @@
+import { describe, expect, it } from "bun:test";
+import { HeightIndex } from "./height-index";
+
+describe("Thread variable-height index", () => {
+	it("keeps row lookup and scroll offsets correct after real row measurements and a prepended history page", () => {
+		const index = new HeightIndex();
+		index.sync(["m2", "m3", "m4"], () => 80);
+		index.update(1, 240);
+		index.update(2, 120);
+		expect(index.offset(2)).toBe(320);
+		expect(index.indexAt(315)).toBe(1);
+
+		index.sync(["m0", "m1", "m2", "m3", "m4"], () => 90);
+		expect(index.height(2)).toBe(80);
+		expect(index.height(3)).toBe(240);
+		expect(index.offset(4)).toBe(500);
+		expect(index.indexAt(410)).toBe(3);
+	});
+
+	it("resolves offsets in a 10,000-row transcript without storing a full rendered list", () => {
+		const index = new HeightIndex();
+		index.sync(Array.from({ length: 10_000 }, (_, row) => `row-${row}`), () => 72);
+		index.update(8_200, 1_240);
+		expect(index.offset(8_201)).toBe(8_200 * 72 + 1_240);
+		expect(index.indexAt(8_200 * 72 + 900)).toBe(8_200);
+		expect(index.total).toBe(9_999 * 72 + 1_240);
+	});
+});

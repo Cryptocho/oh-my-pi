@@ -1,0 +1,29 @@
+{
+	"name": "omp-desktop",
+	"version": "0.1.0",
+	"private": true,
+	"type": "commonjs",
+	"main": "dist/main.cjs",
+	"scripts": {
+		"postinstall": "bun run install-electron",
+		"build": "bun run build.ts",
+		"check": "find src -type f \\( -name '*.ts' -o -name '*.tsx' \\) -print0 | xargs -0 bun check --no-script --no-follow-imports build.ts run-electron.ts",
+		"start": "bun run run-electron.ts",
+		"dev": "bun run build && bun run start"
+	},
+	"dependencies": {
+		"highlight.js": "11.11.1",
+		"markdown-it": "14.1.0",
+		"markdown-it-task-lists": "2.1.1",
+		"react": "19.3.1",
+		"react-dom": "19.3.1"
+	},
+	"devDependencies": {
+		"@types/bun": "1.5.0",
+		"@types/markdown-it": "14.2.0",
+		"@types/node": "24.19.5",
+		"@types/react": "19.3.1",
+		"@types/react-dom": "19.3.0",
+		"electron": "45.8.2"
+	}
+}

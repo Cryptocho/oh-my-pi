@@ -1,0 +1,128 @@
+.ask-dialog {
+	display: flex;
+	flex-direction: column;
+	max-height: min(55vh, 580px);
+	padding: 14px 18px;
+	gap: 10px;
+	overflow-wrap: anywhere;
+}
+
+.ask-dialog header,
+.ask-dialog footer {
+	display: flex;
+	flex: none;
+	align-items: center;
+	gap: 9px;
+}
+
+.ask-dialog header {
+	color: var(--yellow);
+	font-size: 15px;
+	max-height: 12vh;
+	overflow: auto;
+}
+
+.ask-dialog header strong {
+	margin-block: auto;
+	white-space: pre-wrap;
+}
+
+.ask-dialog footer {
+	justify-content: end;
+}
+
+.ask-dialog [role="alert"] {
+	margin-right: auto;
+	color: var(--red);
+	max-height: 52px;
+	overflow: auto;
+}
+
+.ask-dialog fieldset {
+	border: 0;
+	padding: 0;
+	min-width: 0;
+	min-height: 0;
+	margin: 0;
+}
+
+.ask-scroll {
+	min-height: 0;
+	overflow: auto;
+	overscroll-behavior: contain;
+	padding: 4px;
+	margin: 0 -4px;
+}
+
+.ask-content > :not(:first-child),
+.ask-content section > :not(:first-child) {
+	margin-top: 10px;
+}
+
+.ask-content legend {
+	font-weight: 500;
+	margin-bottom: 7px;
+	padding: 0;
+}
+
+.ask-content p,
+.ask-content pre {
+	margin: 0;
+	white-space: pre-wrap;
+}
+
+.ask-content td {
+	padding: 3px 9px;
+	border: 1px solid var(--line);
+}
+
+.ask-content .ui-field {
+	display: block;
+	width: 100%;
+	resize: vertical;
+}
+
+.ask-choices {
+	display: grid;
+	gap: 5px;
+}
+
+.ask-choices label,
+.ask-option {
+	display: flex;
+	align-items: center;
+	text-align: left;
+	width: 100%;
+	gap: 9px;
+	padding: 9px 12px;
+	border-radius: 7px;
+	background-color: var(--raised);
+	cursor: pointer;
+}
+
+.ask-option > span:not(.ui-icon) {
+	flex: 1;
+}
+
+.ask-choices label:has(:checked) {
+	color: var(--accent);
+	background: var(--selected);
+}
+
+.ask-choices label:has(:disabled) {
+	opacity: 0.55;
+	cursor: default;
+}
+
+.ask-choices label:has(:enabled):hover,
+.ask-option:enabled:hover {
+	background-color: #303646;
+}
+
+.ask-content small {
+	display: block;
+	color: var(--muted);
+	font-size: 13px;
+	white-space: pre-wrap;
+	margin-top: 3px;
+}

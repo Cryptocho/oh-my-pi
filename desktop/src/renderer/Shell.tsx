@@ -1,0 +1,588 @@
+import { type ReactNode, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import "./base.css";
+import { Access, Dialog, Requests } from "./Access";
+import { Activity, ActivitySummary, activityFor } from "./Activity";
+import { Brand } from "./Brand";
+import { Composer } from "./Composer";
+import { Icon, type IconName } from "./Icon";
+import { Questions } from "./Questions";
+import type {
+	AppRoute,
+	RendererAPI,
+	SessionConnection,
+	SessionDescriptor,
+	SessionId,
+	SessionSnapshot,
+} from "./session";
+import "./shell.css";
+
+export interface ShellProps {
+	api: RendererAPI;
+	route: AppRoute;
+	onRouteChange: (route: AppRoute) => void;
+	activeSessionId: SessionId | null;
+	onSelectSession: (id: SessionId) => void;
+	onNewSession: (cwd?: string) => void;
+	onOpenDirectory: () => void;
+	onOpenSession: (descriptor: SessionDescriptor) => void;
+	onCloseSession: (id: SessionId) => void;
+	startupError?: string;
+	onRetryStartup?: () => void;
+	children: ReactNode;
+	panel?: ReactNode;
+}
+
+const routes: { kind: AppRoute["kind"]; icon: IconName; title: string }[] = [
+	{ kind: "chat", icon: "chat", title: "会话" },
+	{ kind: "files", icon: "files", title: "文件" },
+	{ kind: "instances", icon: "devices", title: "实例" },
+	{ kind: "usage", icon: "quota", title: "用量" },
+	{ kind: "statistics", icon: "chart", title: "统计" },
+	{ kind: "settings", icon: "settings", title: "设置" },
+];
+
+function useWidth(query: string) {
+	const [matches, setMatches] = useState(() => matchMedia(query).matches);
+	useEffect(() => {
+		const media = matchMedia(query);
+		const update = () => setMatches(media.matches);
+		media.addEventListener("change", update);
+		return () => media.removeEventListener("change", update);
+	}, [query]);
+	return matches;
+}
+
+function running(snapshot: SessionSnapshot | null) {
+	if (!snapshot) return false;
+	return snapshot.kind === "remote"
+		? snapshot.status.state === "working"
+		: snapshot.state.isStreaming || snapshot.state.isCompacting || snapshot.state.isSettled === false;
+}
+
+function useSession<T>(connection: SessionConnection | undefined, select: (snapshot: SessionSnapshot | null) => T) {
+	const subscribe = useCallback(
+		(notify: () => void) =>
+			connection?.subscribe(event => {
+				if (event.type !== "transcript.update" && event.type !== "transcript.append") notify();
+			}) ?? (() => {}),
+		[connection],
+	);
+	return useSyncExternalStore(subscribe, () => select(connection?.getSnapshot() ?? null));
+}
+
+// Extensions can request a decision before the RPC handshake returns the first snapshot.
+function StartingSession({ connection }: { connection: SessionConnection }) {
+	const ask = useSession(connection, () => connection.getPendingAsks?.()[0]);
+	return (
+		<section className="desk-starting">
+			{ask ? (
+				<div className="composer-frame">
+					<Questions
+						key={"askId" in ask ? ask.askId : ask.id}
+						ask={ask}
+						commands={connection.commands}
+						readOnly={false}
+					/>
+				</div>
+			) : (
+				<span role="status">
+					<Icon name="loader" />
+					正在启动本机会话…
+				</span>
+			)}
+		</section>
+	);
+}
+
+function SessionRow({
+	descriptor,
+	connection,
+	active,
+	select,
+	close,
+}: {
+	descriptor: SessionDescriptor;
+	connection?: SessionConnection;
+	active: boolean;
+	select: () => void;
+	close?: () => void;
+}) {
+	const state = useSession(connection, snapshot =>
+		(snapshot?.asks.length ?? connection?.getPendingAsks?.().length)
+			? "等待回答"
+			: snapshot?.controlRequests?.length
+				? "待审批"
+				: running(snapshot)
+					? "工作中"
+					: "",
+	);
+	const icon = !connection ? "history" : descriptor.kind === "remote" ? "remote" : "chat";
+	const title = descriptor.title.trim() || "新会话";
+	const caption = [
+		descriptor.project?.label === title ? undefined : descriptor.project?.label,
+		!descriptor.connected && connection && state !== "等待回答" ? "未连接" : state,
+	]
+		.filter(Boolean)
+		.join(" · ");
+	return (
+		<div className={`desk-session${active ? " is-active" : ""}`}>
+			<button
+				className="desk-session-main"
+				type="button"
+				aria-current={active ? "page" : undefined}
+				onClick={select}
+				title={title}
+			>
+				<Icon
+					name={state === "工作中" ? "loader" : state ? "question" : icon}
+					className={state ? "is-live" : ""}
+					size={15}
+				/>
+				<span>
+					<span>{title}</span>
+					{caption && <small>{caption}</small>}
+				</span>
+			</button>
+			{close && (
+				<button type="button" className="ui-icon-btn" aria-label={`关闭 ${title}`} title="关闭会话" onClick={close}>
+					<Icon name="x" size={14} />
+				</button>
+			)}
+		</div>
+	);
+}
+
+function Sidebar({
+	api,
+	activeSessionId,
+	route,
+	onRouteChange,
+	onOpenDirectory,
+	onNewSession,
+	onCloseSession,
+	onOpenSession,
+	onSelectSession,
+	hide,
+	inert,
+}: Omit<ShellProps, "children" | "panel"> & { hide: () => void; inert: boolean }) {
+	const [search, setSearch] = useState<string>();
+	const [closing, setClosing] = useState<SessionDescriptor>();
+	const query = search?.trim().toLowerCase();
+	const filter = (descriptor: SessionDescriptor) =>
+		!query || `${descriptor.title} ${descriptor.project?.label ?? ""}`.toLowerCase().includes(query);
+	const live = api.sessions.list().filter(filter);
+	const recent = api.sessions.recent().filter(filter);
+	return (
+		<aside className="desk-sidebar" aria-label="工作区" inert={inert}>
+			<header>
+				<Brand size={27} />
+				<strong>OMP</strong>
+				<button
+					className="ui-icon-btn"
+					type="button"
+					onClick={hide}
+					title="收起侧栏 · Ctrl+B"
+					aria-label="收起侧栏"
+				>
+					<Icon name="sidebar" />
+				</button>
+			</header>
+			<div className="desk-create">
+				<button type="button" onClick={() => onNewSession()}>
+					<Icon name="plus" />
+					新建会话<kbd>Ctrl+N</kbd>
+				</button>
+				<button type="button" aria-label="打开项目目录" title="打开项目目录 · Ctrl+O" onClick={onOpenDirectory}>
+					<Icon name="folder-open" size={17} />
+				</button>
+			</div>
+			<div className="desk-sessions">
+				<div className="desk-list-head">
+					{search === undefined ? (
+						<>
+							<span>当前会话</span>
+							<button
+								className="ui-icon-btn"
+								type="button"
+								title="查找会话"
+								aria-label="查找会话"
+								onClick={() => setSearch("")}
+							>
+								<Icon name="search" size={14} />
+							</button>
+						</>
+					) : (
+						<>
+							<input
+								autoFocus
+								type="search"
+								placeholder="标题或项目名"
+								aria-label="搜索会话"
+								value={search}
+								onChange={event => setSearch(event.target.value)}
+								onKeyDown={event => {
+									if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+										event.stopPropagation();
+										setSearch(undefined);
+									}
+								}}
+							/>
+							<button
+								className="ui-icon-btn"
+								type="button"
+								aria-label="结束查找"
+								onClick={() => setSearch(undefined)}
+							>
+								<Icon name="x" size={14} />
+							</button>
+						</>
+					)}
+				</div>
+				{live.map(descriptor => {
+					const connection = api.sessions.get(descriptor.id);
+					return (
+						<SessionRow
+							key={descriptor.id}
+							descriptor={descriptor}
+							connection={connection}
+							active={route.kind === "chat" && descriptor.id === activeSessionId}
+							select={() => onSelectSession(descriptor.id)}
+							close={() => {
+								const snapshot = connection?.getSnapshot() ?? null;
+								if (
+									running(snapshot) ||
+									(snapshot?.asks.length ?? connection?.getPendingAsks?.().length) ||
+									api.drafts.get(descriptor.id)
+								)
+									setClosing(descriptor);
+								else onCloseSession(descriptor.id);
+							}}
+						/>
+					);
+				})}
+				{recent.length > 0 && <div className="desk-list-head">最近会话</div>}
+				{recent.map(descriptor => (
+					<SessionRow
+						key={descriptor.id}
+						descriptor={descriptor}
+						active={false}
+						select={() => onOpenSession(descriptor)}
+					/>
+				))}
+				{!live.length && !recent.length && (
+					<div className="desk-none">{query ? "没有匹配的会话" : "还没有打开的会话"}</div>
+				)}
+			</div>
+			<nav>
+				{routes.slice(1).map(({ kind, title, icon }) => (
+					<button
+						type="button"
+						key={kind}
+						aria-current={route.kind === kind ? "page" : undefined}
+						onClick={() => onRouteChange({ kind })}
+					>
+						<Icon name={icon} />
+						{title}
+					</button>
+				))}
+			</nav>
+			{closing && (
+				<Dialog title="关闭会话？" onClose={() => setClosing(undefined)}>
+					<p>
+						「{closing.title || "新会话"}」还有进行中的操作或未发送的草稿。
+						{closing.kind === "local" ? "关闭将停止当前任务。" : "关闭仅断开当前查看。"}草稿不会保留。
+					</p>
+					<footer>
+						<button className="ui-btn" onClick={() => setClosing(undefined)}>
+							取消
+						</button>
+						<button
+							className="ui-btn primary"
+							onClick={() => {
+								onCloseSession(closing.id);
+								setClosing(undefined);
+							}}
+						>
+							确认关闭
+						</button>
+					</footer>
+				</Dialog>
+			)}
+		</aside>
+	);
+}
+
+export function Shell(props: ShellProps) {
+	const { api, route, activeSessionId, children, panel } = props;
+	const narrow = useWidth("(max-width: 920px)");
+	const wide = useWidth("(min-width: 1440px)");
+	const [sidebar, setSidebar] = useState<boolean>();
+	const [activity, setActivity] = useState<boolean>();
+	const [notice, setNotice] = useState("");
+	const [, refresh] = useState(0);
+	const chat = route.kind === "chat";
+	const connection = activeSessionId ? api.sessions.get(activeSessionId) : undefined;
+	const descriptor = connection?.descriptor;
+	const snapshot = useSession(connection, value => value);
+	const view = useMemo(() => (snapshot ? activityFor(snapshot) : null), [snapshot]);
+	const hasActivity = chat && !!view && !!(view.total || view.agents.length);
+	const showActivity = hasActivity && (activity ?? wide);
+	const showSidebar = sidebar ?? !narrow;
+	const drawer = showActivity && !wide ? ".work-panel" : showSidebar && narrow ? ".desk-sidebar" : undefined;
+	const facts =
+		snapshot?.kind === "local" && snapshot.desktopStatus.available ? snapshot.desktopStatus.facts : undefined;
+	const branch = snapshot?.kind === "remote" ? snapshot.status.gitBranch : facts?.git?.branch;
+	const title = chat
+		? descriptor
+			? descriptor.title || "新会话"
+			: "工作区"
+		: routes.find(item => item.kind === route.kind)?.title;
+	const nav = () => {
+		if (narrow) setSidebar(false);
+	};
+
+	useEffect(() => api.sessions.subscribe(() => refresh(value => value + 1)), [api]);
+	useEffect(() => setSidebar(undefined), [narrow]);
+	useEffect(() => setActivity(undefined), [wide, activeSessionId]);
+	useEffect(() => {
+		if (!drawer) return;
+		document.querySelector<HTMLButtonElement>(`${drawer} > header button`)?.focus();
+		return () => {
+			if (document.activeElement === document.body)
+				document.querySelector<HTMLTextAreaElement>(".composer-input")?.focus();
+		};
+	}, [drawer]);
+	useEffect(() => {
+		setNotice("");
+		return connection?.subscribe(event => {
+			if (event.type === "connection" && event.error) setNotice(event.error);
+			if (event.type === "prompt.result" && event.result.error) {
+				const { httpStatus, message } = event.result.error;
+				setNotice(
+					httpStatus === 401 && connection.descriptor.kind === "local"
+						? `模型登录已失效，请在终端运行 omp login 重新登录。${message}`
+						: message,
+				);
+			}
+			if (event.type === "extension.request" && event.request.method === "notify") setNotice(event.request.message);
+		});
+	}, [connection]);
+	useEffect(() => {
+		function shortcut(event: globalThis.KeyboardEvent) {
+			if (event.isComposing || event.defaultPrevented || document.querySelector("dialog[open]")) return;
+			if (event.key === "Escape") {
+				if (showActivity && !wide) setActivity(false);
+				else if (narrow && showSidebar) setSidebar(false);
+				return;
+			}
+			if (!event.ctrlKey || event.altKey || event.shiftKey) return;
+			switch (event.key.toLowerCase()) {
+				case "b":
+					if (!wide) setActivity(false);
+					setSidebar(!showSidebar);
+					break;
+				case "o":
+					props.onOpenDirectory();
+					break;
+				case "n":
+					props.onNewSession();
+					break;
+				default:
+					return;
+			}
+			event.preventDefault();
+		}
+		window.addEventListener("keydown", shortcut);
+		return () => window.removeEventListener("keydown", shortcut);
+	}, [showActivity, wide, narrow, showSidebar, props]);
+
+	return (
+		<div className="desk">
+			{showSidebar && narrow && <button type="button" aria-label="收起侧栏" className="desk-scrim" onClick={nav} />}
+			{showSidebar && (
+				<Sidebar
+					{...props}
+					inert={showActivity && !wide}
+					hide={() => setSidebar(false)}
+					onRouteChange={target => {
+						nav();
+						props.onRouteChange(target);
+					}}
+					onNewSession={() => {
+						nav();
+						props.onNewSession();
+					}}
+					onOpenDirectory={() => {
+						nav();
+						props.onOpenDirectory();
+					}}
+					onSelectSession={id => {
+						nav();
+						props.onSelectSession(id);
+					}}
+					onOpenSession={item => {
+						nav();
+						props.onOpenSession(item);
+					}}
+					onCloseSession={id => {
+						api.drafts.clear(id);
+						props.onCloseSession(id);
+					}}
+				/>
+			)}
+			<main className="desk-main" inert={!!drawer}>
+				<header className="desk-bar">
+					{!showSidebar && (
+						<button
+							type="button"
+							className="ui-icon-btn"
+							onClick={() => setSidebar(true)}
+							title="展开侧栏 · Ctrl+B"
+							aria-label="展开侧栏"
+						>
+							<Brand size={22} />
+						</button>
+					)}
+					{!chat && (
+						<button
+							type="button"
+							className="ui-icon-btn"
+							onClick={() => props.onRouteChange({ kind: "chat" })}
+							title="返回会话"
+							aria-label="返回会话"
+						>
+							<Icon name="chevron-left" />
+						</button>
+					)}
+					{chat && descriptor && (
+						<span className="desk-origin" title={descriptor.project?.label}>
+							<Icon name={descriptor.kind === "remote" ? "remote" : "folder"} size={15} />
+							{descriptor.project?.label !== title && (
+								<>
+									<span>{descriptor.project?.label || (descriptor.kind === "remote" ? "远程" : "本机")}</span>
+									<Icon name="chevron-right" size={12} />
+								</>
+							)}
+						</span>
+					)}
+					<strong title={title}>{title}</strong>
+					{chat && branch && (
+						<span className="desk-branch" title={branch}>
+							<Icon name="branch" size={14} />
+							<span>{branch}</span>
+						</span>
+					)}
+					<div className="desk-spacer" />
+					{chat && snapshot && connection && (
+						<Access
+							key={activeSessionId}
+							snapshot={snapshot}
+							commands={connection.commands}
+							disabled={!descriptor?.connected}
+							report={setNotice}
+						/>
+					)}
+					{hasActivity && !showActivity && (
+						<button
+							type="button"
+							className="ui-icon-btn"
+							title="展开会话活动"
+							aria-label="展开会话活动"
+							onClick={() => setActivity(true)}
+						>
+							<Icon name="activity" />
+						</button>
+					)}
+				</header>
+				{activeSessionId && props.startupError && (
+					<div className="desk-notice" role="status">
+						<Icon name="alert" />
+						<span>{props.startupError}</span>
+						{props.onRetryStartup && (
+							<button className="ui-btn" onClick={props.onRetryStartup}>
+								重试
+							</button>
+						)}
+					</div>
+				)}
+				{notice && (
+					<div className="desk-notice" role="status">
+						<Icon name="alert" />
+						<span>{notice}</span>
+						<button className="ui-icon-btn" onClick={() => setNotice("")} aria-label="关闭通知">
+							<Icon name="x" />
+						</button>
+					</div>
+				)}
+				{chat && snapshot && connection && (
+					<Requests
+						snapshot={snapshot}
+						commands={connection.commands}
+						disabled={!descriptor?.connected}
+						report={setNotice}
+					/>
+				)}
+				<div className="desk-page">
+					{!chat ? (
+						panel
+					) : connection && connection.descriptor.kind === "local" && !snapshot ? (
+						<StartingSession key={activeSessionId} connection={connection} />
+					) : activeSessionId ? (
+						children
+					) : (
+						<section className="desk-welcome">
+							<Brand size={54} />
+							<h1>{props.startupError ? "未能打开会话" : "从哪里开始？"}</h1>
+							{props.startupError ? (
+								<p role="status" className="desk-startup-error">
+									{props.startupError}
+								</p>
+							) : (
+								<p>打开本地项目，或继续远程电脑上的会话。</p>
+							)}
+							<div>
+								{props.startupError && props.onRetryStartup && (
+									<button type="button" className="ui-btn" onClick={props.onRetryStartup}>
+										<Icon name="refresh" />
+										重试
+									</button>
+								)}
+								<button type="button" className="ui-btn primary" onClick={props.onOpenDirectory}>
+									<Icon name="folder-open" />
+									打开项目目录
+								</button>
+								<button
+									type="button"
+									className="ui-btn"
+									onClick={() => props.onRouteChange({ kind: "instances" })}
+								>
+									<Icon name="devices" />
+									查看远程实例
+								</button>
+							</div>
+						</section>
+					)}
+				</div>
+				{chat && connection && snapshot && (
+					<Composer
+						key={activeSessionId}
+						connection={connection}
+						snapshot={snapshot}
+						running={running(snapshot)}
+						drafts={api.drafts}
+						report={setNotice}
+						activity={
+							hasActivity && !showActivity && view ? (
+								<ActivitySummary view={view} onToggle={() => setActivity(true)} />
+							) : null
+						}
+					/>
+				)}
+			</main>
+			{showActivity && !wide && (
+				<button type="button" aria-label="收起活动" className="desk-scrim" onClick={() => setActivity(false)} />
+			)}
+			{showActivity && view && <Activity key={activeSessionId} view={view} onToggle={() => setActivity(false)} />}
+		</div>
+	);
+}

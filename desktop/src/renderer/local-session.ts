@@ -1,0 +1,911 @@
+import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import type {
+	DesktopBridge,
+	LocalSessionOptions,
+	ProjectRef,
+	RpcDesktopFrame,
+	RpcHostFrame,
+} from "../bridge";
+import type {
+	RpcCommand,
+	RpcControlDecision,
+	RpcControlRequestsState,
+	RpcDesktopStatusSnapshot,
+	RpcExtensionUIRequest,
+	RpcExtensionUIResponse,
+	RpcResponse,
+	RpcSessionState,
+	RpcSubagentSnapshot,
+	RpcProjectedSessionEventFrame,
+} from "../../../packages/coding-agent/src/modes/rpc/rpc-types";
+import type { RpcMessagesPage } from "../../../packages/coding-agent/src/modes/rpc/rpc-messages";
+import type { RemoteBlock } from "../../../packages/coding-agent/src/remote/protocol";
+import type {
+	RemoteDashboardReport,
+	RemoteUsageReport,
+} from "../../../packages/coding-agent/src/remote/report-provider";
+import type { TodoPhase } from "../../../packages/coding-agent/src/tools/details/todo";
+import type {
+	LocalSessionSnapshot,
+	PendingAsk,
+	ReportRequest,
+	SessionCommandAPI,
+	SessionConnection,
+	SessionDescriptor,
+	SessionEvent,
+	SessionId,
+	SessionSnapshot,
+	TranscriptMessage,
+	TranscriptStore,
+	ToolActivity,
+} from "./session";
+
+type RpcCommandBody = RpcCommand extends infer Command
+	? Command extends { id?: string }
+		? Omit<Command, "id">
+		: never
+	: never;
+
+type MessageLifecycleFrame = Extract<
+	RpcProjectedSessionEventFrame,
+	{ type: "message_start" | "message_update" | "message_end" }
+>;
+
+interface PendingRpcRequest {
+	resolve(response: RpcResponse): void;
+	reject(error: Error): void;
+	timer: number | NodeJS.Timeout;
+}
+
+interface BufferedFrame {
+	sequence: number;
+	frame: RpcDesktopFrame;
+}
+
+export class RpcSessionCommandError extends Error {
+	constructor(
+		message: string,
+		readonly command: string,
+		readonly code?: string,
+	) {
+		super(message);
+		this.name = "RpcSessionCommandError";
+	}
+}
+
+function responseData<T>(response: RpcResponse): T {
+	if (response.success === false) throw new RpcSessionCommandError(response.error, response.command, response.code);
+	if (!("data" in response)) throw new Error(`RPC ${response.command} response has no data`);
+	return response.data as T;
+}
+
+function messageIdentity(message: AgentMessage, fallback: string): string {
+	const timestamp = "timestamp" in message ? message.timestamp : undefined;
+	if (typeof timestamp !== "number") return `local:${fallback}`;
+	const suffix = message.role === "toolResult" ? `:${message.toolCallId}` : "";
+	return `local:${message.role}:${timestamp}${suffix}`;
+}
+
+function visibleMessage(message: AgentMessage): AgentMessage {
+	if (message.role !== "assistant") return message;
+	return {
+		...message,
+		content: message.content.map(block => {
+			if (block.type === "thinking" && block.narration === true)
+				return { type: "text", text: block.thinking };
+			if (block.type === "thinking") return { ...block, thinking: "" };
+			if (block.type === "redactedThinking") return { ...block, data: "" };
+			return block;
+		}),
+	};
+}
+
+function isAssistantEntry(entry: TranscriptMessage | undefined): entry is TranscriptMessage & { message: AssistantMessage } {
+	return entry !== undefined && entry.source === "local" && "role" in entry.message && entry.message.role === "assistant";
+}
+
+function isMessageLifecycleFrame(frame: RpcDesktopFrame): frame is MessageLifecycleFrame {
+	return frame.type === "message_start" || frame.type === "message_update" || frame.type === "message_end";
+}
+
+function isWaitingForResponse(request: RpcExtensionUIRequest): boolean {
+	return (
+		request.method === "select" ||
+		request.method === "confirm" ||
+		request.method === "input" ||
+		request.method === "editor" ||
+		request.method === "ask" ||
+		request.method === "form"
+	);
+}
+
+export class LocalRpcSession implements SessionConnection {
+	readonly commands: SessionCommandAPI;
+	readonly transcript: TranscriptStore;
+	descriptor: SessionDescriptor;
+	#connectionId: string | undefined;
+	#unsubscribeFrame: (() => void) | undefined;
+	#listeners = new Set<(event: SessionEvent) => void>();
+	#pending = new Map<string, PendingRpcRequest>();
+	#requestSequence = 0;
+	#frameSequence = 0;
+	#lastMessageSnapshotBoundary: number | undefined;
+	#messageBoundaryById = new Map<string, number>();
+	#responseBoundaries = new Map<string, number>();
+	#loading = true;
+	#closed = false;
+	#snapshot: LocalSessionSnapshot | null = null;
+	#initialization: Promise<SessionSnapshot> | undefined;
+	#bufferedFrames: BufferedFrame[] = [];
+	#messageIds = new Map<string, string>();
+	#toolRows = new Map<string, string>();
+	#asks = new Map<string, RpcExtensionUIRequest>();
+	#asksSnapshot: readonly PendingAsk[] = [];
+	#refreshQueued = false;
+	#subagentRefreshQueued = false;
+	#ready = Promise.withResolvers<void>();
+
+	constructor(
+		readonly bridge: DesktopBridge,
+		readonly project: ProjectRef,
+		readonly options: Omit<LocalSessionOptions, "projectId">,
+		readonly sharedTranscript: TranscriptStore,
+	) {
+		this.transcript = sharedTranscript;
+		this.descriptor = {
+			id: `local:${project.id}:${options.sessionId ?? "new"}`,
+			kind: "local",
+			title: project.label,
+			sessionId: options.sessionId ?? "",
+			projectId: project.id,
+			project,
+			connected: false,
+		};
+		this.commands = {
+			prompt: (message, behavior) => this.#prompt(message, behavior),
+			steer: message => this.#sendCommand({ type: "steer", message }),
+			followUp: message => this.#sendCommand({ type: "follow_up", message }),
+			abort: () => this.#sendCommand({ type: "abort" }),
+			resume: () => this.#sendCommand({ type: "resume" }),
+			setModel: (provider, modelId) => this.#data<Model>({ type: "set_model", provider, modelId }),
+			setThinkingLevel: level => this.#sendCommand({ type: "set_thinking_level", level }),
+			answerAsk: (askId, answers) => this.#answerAsk(askId, answers),
+			respondUI: response => this.#respondUI(response),
+			runCommand: (name, args) => this.#prompt(args ? `/${name} ${args}` : `/${name}`),
+			setControlOpen: open =>
+				this.#sendCommand({ type: "set_control_open", sessionId: this.descriptor.sessionId, open }),
+			decideControlRequest: (requestId, decision: RpcControlDecision) =>
+				this.#data<{ applied: boolean }>({
+					type: "decide_control_request",
+					sessionId: this.descriptor.sessionId,
+					requestId,
+					decision,
+				}).then(result => result.applied),
+			setTodos: (phases: TodoPhase[]) => this.#data<{ todoPhases: TodoPhase[] }>({ type: "set_todos", phases }).then(data => data.todoPhases),
+			cancelSubagent: subagentId => this.#data<{ cancelled: boolean }>({ type: "cancel_subagent", subagentId }).then(() => undefined),
+			steerSubagent: (subagentId, message) => this.#sendCommand({ type: "steer_subagent", subagentId, message }),
+			sendHostToolResult: result => this.#sendHostFrame(result),
+			sendHostToolUpdate: update => this.#sendHostFrame(update),
+			sendHostUriResult: result => this.#sendHostFrame(result),
+		};
+	}
+
+	getSnapshot(): SessionSnapshot | null {
+		return this.#snapshot;
+	}
+
+	getReport(options: ReportRequest): Promise<RemoteUsageReport | RemoteDashboardReport> {
+		if (options.report === "usage") {
+			return this.#data<RemoteUsageReport>({
+				type: "get_desktop_report",
+				report: "usage",
+				refresh: options.refresh,
+			});
+		}
+		return this.#data<RemoteDashboardReport>({
+			type: "get_desktop_report",
+			report: "statistics",
+			range: options.range,
+		});
+	}
+
+	loadInitial(): Promise<SessionSnapshot> {
+		this.#initialization ??= this.#initialize();
+		return this.#initialization;
+	}
+
+	subscribe(listener: (event: SessionEvent) => void): () => void {
+		this.#listeners.add(listener);
+		if (this.#snapshot) listener({ type: "snapshot", snapshot: this.#snapshot });
+		return () => this.#listeners.delete(listener);
+	}
+
+	getPendingAsks(): readonly PendingAsk[] {
+		return this.#asksSnapshot;
+	}
+
+	async close(): Promise<void> {
+		if (this.#closed) return;
+		this.#closed = true;
+		this.#ready.resolve();
+		this.#unsubscribeFrame?.();
+		for (const pending of this.#pending.values()) {
+			clearTimeout(pending.timer);
+			pending.reject(new Error("Session closed"));
+		}
+		this.#pending.clear();
+		this.transcript.clear(this.descriptor.id);
+		this.#snapshot = null;
+		this.#listeners.clear();
+		if (this.#connectionId) await this.bridge.local.stop(this.#connectionId);
+	}
+
+	async #initialize(): Promise<SessionSnapshot> {
+		const started = await this.bridge.local.start({
+			projectId: this.project.id,
+			sessionId: this.options.sessionId,
+			provider: this.options.provider,
+			modelId: this.options.modelId,
+		});
+		if (this.#closed) {
+			await this.bridge.local.stop(started.connectionId);
+			throw new Error("Session closed during startup");
+		}
+		this.#connectionId = started.connectionId;
+		this.#unsubscribeFrame = this.bridge.local.onFrame(started.connectionId, frame => this.#receiveFrame(frame));
+		await this.#ready.promise;
+		const ready = await this.#request({ type: "negotiate_protocol", protocolVersion: 2 });
+		responseData(ready);
+		const filter = await this.#request({
+			type: "set_event_filter",
+			events: null,
+			messageUpdates: "delta",
+		});
+		responseData(filter);
+		responseData(await this.#request({ type: "set_subagent_subscription", level: "progress" }));
+		responseData(await this.#request({ type: "set_ask_dialog", enabled: true }));
+
+		const [state, commands, models, thinkingLevels, desktopStatus, subagents, messages] = await Promise.all([
+			this.#data<RpcSessionState>({ type: "get_state" }),
+			this.#data<{ commands: LocalSessionSnapshot["commands"] }>({ type: "get_available_commands" }).then(
+				data => data.commands,
+			),
+			this.#data<{ models: Model[] }>({ type: "get_available_models" }).then(data => data.models),
+			this.#data<{ levels: ThinkingLevel[] }>({ type: "get_available_thinking_levels" }).then(data => data.levels),
+			this.#data<RpcDesktopStatusSnapshot>({ type: "get_desktop_status" }),
+			this.#data<{ subagents: RpcSubagentSnapshot[] }>({ type: "get_subagents" }).then(data => data.subagents),
+			this.#loadMessageHistory(),
+		]);
+
+		const entries: TranscriptMessage[] = messages.map((message, index) => ({
+			id: messageIdentity(message, `${this.#connectionId}:${index}`),
+			source: "local" as const,
+			message: visibleMessage(message),
+			status: "history" as const,
+		}));
+		if (state.isStreaming) {
+			const last = entries.at(-1);
+			if (isAssistantEntry(last) && last.message.completedAt === undefined)
+				entries[entries.length - 1] = { ...last, status: "streaming" };
+		}
+		for (const entry of entries) this.#registerToolRows(entry.id, entry.message);
+		this.descriptor.sessionId = state.sessionId;
+		this.descriptor.id = `local:${this.project.id}:${state.sessionId}`;
+		this.descriptor.title = state.sessionName || this.project.label;
+		this.descriptor.connected = true;
+		this.descriptor.modelFamily = state.model
+			? classifyModel(state.model.provider, state.model.id, { lenient: true }).family
+			: undefined;
+		this.transcript.replace(this.descriptor.id, entries, false);
+		this.#snapshot = {
+			kind: "local",
+			state,
+			commands,
+			asks: this.#asksSnapshot,
+			subagents,
+			desktopStatus,
+			models,
+			thinkingLevels,
+		};
+		await this.#refreshControlState();
+		const snapshot = this.#snapshot;
+		if (!snapshot) throw new Error("Local session snapshot was not initialized");
+
+		const buffered = this.#bufferedFrames;
+		this.#bufferedFrames = [];
+		this.#loading = false;
+		this.#emit({ type: "snapshot", snapshot });
+		for (const item of buffered) {
+			if (isMessageLifecycleFrame(item.frame)) {
+				let messageId = this.#messageIds.get(item.frame.messageId);
+				if (item.frame.type === "message_start") {
+					messageId = this.#rememberMessageId(item.frame.messageId, item.frame.message);
+				} else if (item.frame.type === "message_end") {
+					messageId ??= messageIdentity(item.frame.message, item.frame.messageId);
+					this.#messageIds.set(item.frame.messageId, messageId);
+				}
+				const pageBoundary = messageId === undefined ? undefined : this.#messageBoundaryById.get(messageId);
+				if (pageBoundary !== undefined && item.sequence <= pageBoundary) {
+					continue;
+				}
+				this.#applyMessageFrame(item.frame);
+				continue;
+			}
+			if (this.#coveredByInitialSnapshot(item.frame, item.sequence)) continue;
+			this.#applyFrame(item.frame);
+		}
+		return this.#snapshot ?? snapshot;
+	}
+
+	async #loadMessageHistory(): Promise<AgentMessage[]> {
+		for (let attempt = 0; attempt < 3; attempt++) {
+			this.#lastMessageSnapshotBoundary = undefined;
+			this.#messageBoundaryById.clear();
+			const messages: AgentMessage[] = [];
+			const seenCursors = new Set<string>();
+			let cursor: string | undefined;
+			let totalMessages: number | undefined;
+			try {
+				do {
+					const page = await this.#data<RpcMessagesPage>({
+						type: "get_messages_page",
+						cursor,
+						limit: 256,
+					});
+					const pageBoundary = this.#lastMessageSnapshotBoundary ?? this.#frameSequence;
+					for (let index = 0; index < page.messages.length; index++) {
+						const message = page.messages[index];
+						this.#messageBoundaryById.set(
+							messageIdentity(message, `${this.#connectionId}:${messages.length + index}`),
+							pageBoundary,
+						);
+					}
+					if (
+						!Number.isSafeInteger(page.totalMessages) ||
+						page.totalMessages < 0 ||
+						(totalMessages !== undefined && page.totalMessages !== totalMessages)
+					)
+						throw new Error("RPC message pagination returned inconsistent totals");
+					totalMessages = page.totalMessages;
+					messages.push(...page.messages);
+					cursor = page.nextCursor;
+					if (cursor && seenCursors.has(cursor)) throw new Error("RPC message pagination repeated a cursor");
+					if (cursor) seenCursors.add(cursor);
+					if (cursor && page.messages.length === 0) throw new Error("RPC message pagination made no progress");
+				} while (cursor);
+				if (messages.length !== totalMessages)
+					throw new Error("RPC message pagination ended before the advertised total");
+				return messages;
+			} catch (error) {
+				if (
+					!(error instanceof RpcSessionCommandError) ||
+					(error.code !== "stale_cursor" && error.code !== "session_busy") ||
+					attempt === 2
+				)
+					throw error;
+				const data = await this.#data<{ messages: AgentMessage[] }>({ type: "get_messages" });
+				const boundary = this.#lastMessageSnapshotBoundary ?? this.#frameSequence;
+				this.#messageBoundaryById.clear();
+				for (let index = 0; index < data.messages.length; index++) {
+					const message = data.messages[index];
+					this.#messageBoundaryById.set(
+						messageIdentity(message, `${this.#connectionId}:${index}`),
+						boundary,
+					);
+				}
+				return data.messages;
+			}
+		}
+		throw new Error("RPC message history could not be read");
+	}
+
+	async #refreshControlState(): Promise<void> {
+		if (!this.#snapshot) return;
+		try {
+			const [open, requests] = await Promise.all([
+				this.#data<{ sessionId: string; open: boolean }>({
+					type: "get_control_open",
+					sessionId: this.descriptor.sessionId,
+				}),
+				this.#data<RpcControlRequestsState>({
+					type: "get_control_requests",
+					sessionId: this.descriptor.sessionId,
+				}),
+			]);
+		this.#replaceSnapshot({ controlOpen: open.open, controlRequests: requests.requests });
+		} catch {
+			// Hosts without an attached remote controller do not have control state.
+		}
+	}
+
+	#receiveFrame(frame: RpcDesktopFrame): void {
+		if (this.#closed) return;
+		this.#frameSequence++;
+		if (frame.type === "ready") {
+			this.#ready.resolve();
+			return;
+		}
+		if (frame.type === "response") {
+			if (this.#loading) this.#responseBoundaries.set(frame.command, this.#frameSequence);
+			if (this.#loading && (frame.command === "get_messages_page" || frame.command === "get_messages"))
+				this.#lastMessageSnapshotBoundary = this.#frameSequence;
+			const pending = frame.id ? this.#pending.get(frame.id) : undefined;
+			if (!pending || !frame.id) return;
+			clearTimeout(pending.timer);
+			this.#pending.delete(frame.id);
+			pending.resolve(frame);
+			return;
+		}
+		if (frame.type === "process_error" || frame.type === "process_exit") {
+			const message =
+				frame.type === "process_error"
+					? frame.message
+					: `OMP session process exited${frame.exitCode === null ? "" : ` (${frame.exitCode})`}`;
+			this.descriptor.connected = false;
+			this.#ready.reject(new Error(message));
+			for (const pending of this.#pending.values()) {
+				clearTimeout(pending.timer);
+				pending.reject(new Error(message));
+			}
+			this.#pending.clear();
+			this.#emit({ type: "connection", connected: false, error: message });
+			return;
+		}
+		if (this.#loading && frame.type === "extension_ui_request") {
+			this.#handleUIRequest(frame);
+			return;
+		}
+		if (this.#loading) {
+			this.#bufferedFrames.push({ sequence: this.#frameSequence, frame });
+			return;
+		}
+		this.#applyFrame(frame);
+	}
+
+	#coveredByInitialSnapshot(frame: RpcDesktopFrame, sequence: number): boolean {
+		let command: string | undefined;
+		switch (frame.type) {
+			case "control_open_state":
+				command = "get_control_open";
+				break;
+			case "control_requests_update":
+				command = "get_control_requests";
+				break;
+			case "available_commands_update":
+				command = "get_available_commands";
+				break;
+			case "subagent_lifecycle":
+			case "subagent_progress":
+			case "subagent_event":
+				command = "get_subagents";
+				break;
+			case "agent_start":
+			case "agent_end":
+			case "session_settled":
+			case "model_changed":
+			case "thinking_level_changed":
+			case "queue_update":
+				command = "get_state";
+				break;
+			case "tool_execution_start":
+			case "tool_execution_update":
+			case "tool_execution_end": {
+				const messageId = this.#toolRows.get(frame.toolCallId);
+				const boundary = messageId ? this.#messageBoundaryById.get(messageId) : undefined;
+				return boundary !== undefined && sequence <= boundary;
+			}
+			default:
+				return false;
+		}
+		const boundary = this.#responseBoundaries.get(command);
+		return boundary !== undefined && sequence <= boundary;
+	}
+
+	#applyFrame(frame: RpcDesktopFrame): void {
+		if (isMessageLifecycleFrame(frame)) {
+			this.#applyMessageFrame(frame);
+			return;
+		}
+		switch (frame.type) {
+			case "extension_ui_request":
+				this.#handleUIRequest(frame);
+				return;
+			case "host_tool_call":
+				this.#emit({ type: "host.tool", request: frame });
+				return;
+			case "host_uri_request":
+				this.#emit({ type: "host.uri", request: frame });
+				return;
+			case "control_open_state":
+				if (this.#snapshot && frame.sessionId === this.descriptor.sessionId)
+					this.#replaceSnapshot({ controlOpen: frame.open });
+				return;
+			case "control_requests_update":
+				if (this.#snapshot && frame.sessionId === this.descriptor.sessionId)
+					this.#replaceSnapshot({ controlRequests: frame.requests });
+				return;
+			case "available_commands_update":
+				if (this.#snapshot) this.#replaceSnapshot({ commands: frame.commands });
+				return;
+			case "subagent_lifecycle":
+			case "subagent_progress":
+			case "subagent_event":
+				this.#scheduleSubagentRefresh();
+				return;
+			case "agent_start":
+				this.#patchState({ isStreaming: true });
+				return;
+			case "agent_end":
+			case "session_settled":
+			case "model_changed":
+			case "thinking_level_changed":
+			case "queue_update":
+				this.#scheduleStateRefresh();
+				return;
+			case "tool_execution_start":
+			case "tool_execution_update":
+				this.#updateToolActivity(frame);
+				return;
+			case "tool_execution_end":
+				this.#updateToolActivity(frame);
+				this.#scheduleStateRefresh();
+				return;
+			case "prompt_result":
+				this.#emit({ type: "prompt.result", result: frame });
+				return;
+			case "host_tool_cancel":
+				this.#emit({ type: "host.tool.cancel", request: frame });
+				return;
+			case "host_uri_cancel":
+				this.#emit({ type: "host.uri.cancel", request: frame });
+				return;
+			default:
+				return;
+		}
+	}
+
+	#applyMessageFrame(frame: MessageLifecycleFrame): void {
+		switch (frame.type) {
+			case "message_start": {
+				const id = this.#rememberMessageId(frame.messageId, frame.message);
+				const previous = this.transcript.getMessage(this.descriptor.id, id);
+				if (previous?.status === "history") return;
+				const entry: TranscriptMessage = {
+					id,
+					source: "local",
+					message: visibleMessage(frame.message),
+					status: "streaming",
+				};
+				this.#registerToolRows(id, entry.message);
+				this.transcript.update(this.descriptor.id, entry);
+				return;
+			}
+			case "message_end": {
+				const id = this.#messageIds.get(frame.messageId) ?? messageIdentity(frame.message, frame.messageId);
+				this.#messageIds.set(frame.messageId, id);
+				const entry: TranscriptMessage = {
+					id,
+					source: "local",
+					message: visibleMessage(frame.message),
+					status: "complete",
+				};
+				this.#registerToolRows(id, entry.message);
+				this.transcript.update(this.descriptor.id, entry);
+				return;
+			}
+			case "message_update":
+				this.#applyAssistantDelta(frame);
+				return;
+		}
+	}
+
+	#applyAssistantDelta(frame: Extract<MessageLifecycleFrame, { type: "message_update" }>): void {
+		const update = frame.assistantMessageEvent;
+		if (update.type === "start") {
+			const message = "message" in update ? update.message : update.partial;
+			const id = this.#messageIds.get(frame.messageId) ?? messageIdentity(message, frame.messageId);
+			this.#messageIds.set(frame.messageId, id);
+			const entry: TranscriptMessage = {
+				id,
+				source: "local",
+				message: visibleMessage(message),
+				status: "streaming",
+			};
+			this.#registerToolRows(id, entry.message);
+			this.transcript.update(this.descriptor.id, entry);
+			return;
+		}
+		const id = this.#messageIds.get(frame.messageId);
+		if (!id) return;
+		const current = this.transcript.getMessage(this.descriptor.id, id);
+		if (!isAssistantEntry(current)) return;
+		let entry: TranscriptMessage = {
+			...current,
+			textDelta: undefined,
+			deltaContentIndex: undefined,
+			textBlockStartContentIndex: undefined,
+			textBlockFinal: undefined,
+			toolCallDelta: undefined,
+			toolCallFinalContentIndex: undefined,
+		};
+		switch (update.type) {
+			case "text_delta":
+				entry = { ...entry, textDelta: update.delta, deltaContentIndex: update.contentIndex };
+				break;
+			case "text_end":
+				entry = { ...entry, textBlockFinal: { contentIndex: update.contentIndex, text: update.content } };
+				break;
+			case "toolcall_delta":
+				entry = {
+					...entry,
+					toolCallDelta: { contentIndex: update.contentIndex, json: update.delta },
+				};
+				break;
+			case "text_start":
+				if ("block" in update && update.block) {
+					entry = {
+						...entry,
+						message: this.#replaceBlock(current.message, update.contentIndex, update.block),
+						textBlockStartContentIndex: update.block.type === "text" ? update.contentIndex : undefined,
+					};
+				}
+				break;
+			case "thinking_start":
+			case "toolcall_start":
+				if ("block" in update && update.block)
+					entry = { ...entry, message: this.#replaceBlock(current.message, update.contentIndex, update.block) };
+				break;
+			case "image_end":
+				entry = { ...entry, message: this.#replaceBlock(current.message, update.contentIndex, update.content) };
+				break;
+			case "toolcall_end":
+				entry = {
+					...entry,
+					message: this.#replaceBlock(current.message, update.contentIndex, update.toolCall),
+					toolCallFinalContentIndex: update.contentIndex,
+				};
+				break;
+			case "thinking_delta":
+				if (current.message.content[update.contentIndex]?.type === "text")
+					entry = { ...entry, textDelta: update.delta, deltaContentIndex: update.contentIndex };
+				else return;
+				break;
+			case "thinking_end":
+				if (current.message.content[update.contentIndex]?.type === "text")
+					entry = {
+						...entry,
+						textBlockFinal: { contentIndex: update.contentIndex, text: update.content },
+					};
+				else return;
+				break;
+			case "done":
+				entry = { ...entry, message: visibleMessage(update.message) };
+				break;
+			case "error":
+				entry = { ...entry, message: visibleMessage(update.error) };
+				break;
+		}
+		this.#registerToolRows(id, entry.message);
+		this.transcript.update(this.descriptor.id, entry);
+	}
+
+	#replaceBlock(
+		message: AgentMessage,
+		contentIndex: number,
+		block: AssistantMessage["content"][number] | undefined,
+	): AgentMessage {
+		if (message.role !== "assistant" || !block) return message;
+		const content = [...message.content];
+		if (contentIndex < 0 || contentIndex > content.length) return message;
+		content[contentIndex] = block;
+		return visibleMessage({ ...message, content });
+	}
+
+	#rememberMessageId(messageId: string, message: AgentMessage): string {
+		const id = messageIdentity(message, `${this.#connectionId}:${messageId}`);
+		this.#messageIds.set(messageId, id);
+		return id;
+	}
+
+	#registerToolRows(messageId: string, message: AgentMessage | RemoteBlock): void {
+		if (!("role" in message) || message.role !== "assistant") return;
+		for (const block of message.content) {
+			if (block.type === "toolCall") this.#toolRows.set(block.id, messageId);
+		}
+	}
+
+	#updateToolActivity(
+		frame: Extract<
+			RpcProjectedSessionEventFrame,
+			{ type: "tool_execution_start" | "tool_execution_update" | "tool_execution_end" }
+		>,
+	): void {
+		const messageId = this.#toolRows.get(frame.toolCallId);
+		if (!messageId) return;
+		const current = this.transcript.getMessage(this.descriptor.id, messageId);
+		if (!isAssistantEntry(current)) return;
+		const previous = current.toolActivities?.[frame.toolCallId];
+		const matchingCall = current.message.content.find(
+			block => block.type === "toolCall" && block.id === frame.toolCallId,
+		);
+		const callArgs = matchingCall?.type === "toolCall" ? matchingCall.arguments : undefined;
+		const callIntent = matchingCall?.type === "toolCall" ? matchingCall.intent : undefined;
+		let activity: ToolActivity;
+		if (frame.type === "tool_execution_start") {
+			activity = {
+				toolCallId: frame.toolCallId,
+				toolName: frame.toolName,
+				args: frame.args,
+				intent: frame.intent,
+				state: "running",
+			};
+		} else if (frame.type === "tool_execution_update") {
+			activity = {
+				toolCallId: frame.toolCallId,
+				toolName: frame.toolName,
+				args: previous?.args ?? frame.args,
+				intent: previous?.intent ?? callIntent,
+				partialResult: frame.partialResult,
+				state: "running",
+			};
+		} else {
+			activity = {
+				toolCallId: frame.toolCallId,
+				toolName: frame.toolName,
+				args: previous?.args ?? callArgs,
+				intent: previous?.intent ?? callIntent,
+				partialResult: frame.result,
+				state: frame.isError === true ? "error" : "complete",
+			};
+		}
+		this.transcript.update(this.descriptor.id, {
+			...current,
+			textDelta: undefined,
+			toolCallDelta: undefined,
+			toolCallFinalContentIndex: undefined,
+			toolActivities: { ...current.toolActivities, [frame.toolCallId]: activity },
+		});
+	}
+
+	#handleUIRequest(request: RpcExtensionUIRequest): void {
+		if (request.method === "cancel") {
+			if (this.#asks.delete(request.targetId)) this.#updateAsks();
+		} else {
+			this.#emit({ type: "extension.request", request });
+			if (isWaitingForResponse(request)) {
+				this.#asks.set(request.id, request);
+				this.#updateAsks();
+			}
+		}
+	}
+
+	async #answerAsk(askId: string, answers: Record<string, string | string[]>): Promise<void> {
+		const request = this.#asks.get(askId);
+		if (!request || request.method !== "ask") throw new Error("Ask request is no longer active");
+		const response: RpcExtensionUIResponse = {
+			type: "extension_ui_response",
+			id: request.id,
+			answers: request.questions.map(question => {
+				const value = answers[question.id];
+				return {
+					id: question.id,
+					selectedOptions: value === undefined ? [] : Array.isArray(value) ? value : [value],
+				};
+			}),
+		};
+		await this.#respondUI(response);
+	}
+
+	async #respondUI(response: RpcExtensionUIResponse): Promise<void> {
+		await this.#sendHostFrame(response);
+		this.#asks.delete(response.id);
+		this.#updateAsks();
+	}
+
+	#updateAsks(): void {
+		this.#asksSnapshot = [...this.#asks.values()];
+		this.#emit({ type: "asks", asks: this.#asksSnapshot });
+		if (this.#snapshot) this.#replaceSnapshot({ asks: this.#asksSnapshot });
+	}
+
+	async #sendHostFrame(frame: RpcHostFrame): Promise<void> {
+		if (!this.#connectionId) throw new Error("Session is not connected");
+		await this.bridge.local.send(this.#connectionId, frame);
+	}
+
+	async #prompt(message: string, behavior?: "steer" | "followUp"): Promise<string> {
+		const response = await this.#request({ type: "prompt", message, streamingBehavior: behavior });
+		if (response.success === false) throw new RpcSessionCommandError(response.error, response.command, response.code);
+		return response.id ?? "";
+	}
+
+	async #data<T>(command: RpcCommandBody): Promise<T> {
+		return responseData<T>(await this.#request(command));
+	}
+
+	async #sendCommand(command: RpcCommandBody): Promise<void> {
+		const response = await this.#request(command);
+		if (response.success === false) {
+			throw new RpcSessionCommandError(response.error, response.command, response.code);
+		}
+	}
+
+	#request(command: RpcCommandBody): Promise<RpcResponse> {
+		if (!this.#connectionId || this.#closed) return Promise.reject(new Error("Session is not connected"));
+		const id = `renderer-${++this.#requestSequence}`;
+		const { promise, resolve, reject } = Promise.withResolvers<RpcResponse>();
+		const timer = setTimeout(() => {
+			this.#pending.delete(id);
+			reject(new Error(`RPC ${command.type} request timed out`));
+		}, 30_000);
+		this.#pending.set(id, { resolve, reject, timer });
+		const frame = { ...command, id } as RpcCommand;
+		void this.bridge.local.send(this.#connectionId, frame).catch(error => {
+			const pending = this.#pending.get(id);
+			if (!pending) return;
+			this.#pending.delete(id);
+			clearTimeout(pending.timer);
+			pending.reject(error instanceof Error ? error : new Error(String(error)));
+		});
+		return promise;
+	}
+
+	#replaceSnapshot(patch: Partial<LocalSessionSnapshot>): void {
+		if (!this.#snapshot) return;
+		this.#snapshot = { ...this.#snapshot, ...patch };
+		this.#emit({ type: "snapshot", snapshot: this.#snapshot });
+	}
+
+	#patchState(patch: Partial<RpcSessionState>): void {
+		if (!this.#snapshot) return;
+		this.#replaceSnapshot({ state: { ...this.#snapshot.state, ...patch } });
+	}
+
+	#scheduleStateRefresh(): void {
+		if (this.#refreshQueued || !this.#snapshot) return;
+		this.#refreshQueued = true;
+		queueMicrotask(() => {
+			this.#refreshQueued = false;
+			void this.#refreshState();
+		});
+	}
+
+	async #refreshState(): Promise<void> {
+		if (!this.#snapshot || this.#closed) return;
+		try {
+			const [state, desktopStatus, commands, models, thinkingLevels] = await Promise.all([
+				this.#data<RpcSessionState>({ type: "get_state" }),
+				this.#data<RpcDesktopStatusSnapshot>({ type: "get_desktop_status" }),
+				this.#data<{ commands: LocalSessionSnapshot["commands"] }>({ type: "get_available_commands" }).then(
+					data => data.commands,
+				),
+				this.#data<{ models: Model[] }>({ type: "get_available_models" }).then(data => data.models),
+				this.#data<{ levels: ThinkingLevel[] }>({ type: "get_available_thinking_levels" }).then(data => data.levels),
+			]);
+			this.descriptor.modelFamily = state.model
+				? classifyModel(state.model.provider, state.model.id, { lenient: true }).family
+				: undefined;
+			this.descriptor.title = state.sessionName || this.project.label;
+			this.#replaceSnapshot({ state, desktopStatus, commands, models, thinkingLevels });
+		} catch (error) {
+			this.#emit({ type: "connection", connected: false, error: error instanceof Error ? error.message : String(error) });
+		}
+	}
+
+	#scheduleSubagentRefresh(): void {
+		if (this.#subagentRefreshQueued || !this.#snapshot || this.#closed) return;
+		this.#subagentRefreshQueued = true;
+		queueMicrotask(() => {
+			this.#subagentRefreshQueued = false;
+			void this.#data<{ subagents: RpcSubagentSnapshot[] }>({ type: "get_subagents" })
+				.then(data => this.#replaceSnapshot({ subagents: data.subagents }))
+				.catch(() => undefined);
+		});
+	}
+
+	#emit(event: SessionEvent): void {
+		for (const listener of this.#listeners) listener(event);
+	}
+}

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="UTF-8" />
+		<meta
+			http-equiv="Content-Security-Policy"
+			content="default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
+		/>
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<meta name="color-scheme" content="dark" />
+		<title>OMP Desktop</title>
+		<style>
+			@font-face {
+				font-family: OmpTitle;
+				src: url("./assets/fonts/OmpTitle.ttf") format("truetype");
+				font-display: block;
+				unicode-range: U+E000-F8FF, U+F0000-FFFFD;
+			}
+		</style>
+		<link rel="stylesheet" href="./main.css" />
+	</head>
+	<body>
+		<div id="root"></div>
+		<script type="module" src="./main.js"></script>
+	</body>
+</html>

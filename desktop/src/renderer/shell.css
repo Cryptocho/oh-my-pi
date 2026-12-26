@@ -1,0 +1,503 @@
+.desk {
+	--bar-height: 56px;
+	display: flex;
+	height: 100%;
+	width: 100%;
+	isolation: isolate;
+}
+
+.desk-main,
+.desk-page,
+.desk-sidebar {
+	display: flex;
+	flex-direction: column;
+	min-height: 0;
+	min-width: 0;
+}
+
+.desk-main,
+.desk-page,
+.desk-spacer {
+	flex: 1;
+}
+
+.desk-main {
+	position: relative;
+}
+
+.desk-page {
+	overflow: hidden;
+}
+
+.desk-starting {
+	width: min(680px, 100% - 2 * var(--gutter));
+	margin: auto;
+	overflow: auto;
+}
+
+.desk-starting > [role="status"] {
+	display: flex;
+	justify-content: center;
+	align-items: center;
+	gap: 10px;
+	color: var(--muted);
+}
+
+.desk-welcome {
+	margin: auto;
+	padding: 24px 24px 10vh;
+	text-align: center;
+	overflow: auto;
+}
+
+.desk-welcome h1 {
+	margin: 20px 0 8px;
+	font-weight: 600;
+	font-size: 26px;
+}
+
+.desk-welcome p {
+	color: var(--muted);
+	font-size: 15px;
+	margin: 0 0 28px;
+}
+
+.desk-welcome .desk-startup-error {
+	max-width: 560px;
+	max-height: 28vh;
+	margin-inline: auto;
+	overflow: auto;
+	overflow-wrap: anywhere;
+	white-space: pre-wrap;
+	user-select: text;
+	color: var(--yellow);
+}
+
+.desk-welcome > div {
+	display: flex;
+	justify-content: center;
+	gap: 12px;
+	flex-wrap: wrap;
+}
+
+.desk-welcome button {
+	min-height: 40px;
+	padding-inline: 17px;
+	font-size: 14px;
+}
+
+.desk-sidebar {
+	flex: none;
+	width: clamp(252px, 19vw, 304px);
+	background: #101218;
+	border-right: 1px solid #242832;
+	user-select: none;
+}
+
+.desk-sidebar header,
+.desk-bar,
+.desk-origin,
+.desk-branch,
+.desk-access,
+.desk-create,
+.desk-create button,
+.desk-list-head,
+.desk-session,
+.desk-session-main,
+.desk-sidebar nav button,
+.desk-notice,
+.desk-requests > div,
+.desk-dialog header,
+.desk-dialog footer {
+	display: flex;
+	align-items: center;
+	gap: 9px;
+}
+
+.desk-sidebar header,
+.desk-bar {
+	height: var(--bar-height);
+	flex: none;
+	user-select: none;
+}
+
+.desk-sidebar header {
+	padding: 2px 15px 0 21px;
+	gap: 11px;
+}
+
+.desk-sidebar header strong {
+	font-size: 18px;
+	letter-spacing: 0.04em;
+	font-weight: 700;
+	color: #eceff8;
+}
+
+.desk-sidebar header .ui-icon-btn,
+.desk-list-head button,
+.desk-notice button,
+.desk-dialog header button {
+	margin-left: auto;
+}
+
+.desk-create {
+	margin: 10px 15px 15px;
+	gap: 6px;
+}
+
+.desk-create button {
+	height: 37px;
+	padding: 0 10px;
+	border-radius: 8px;
+	border: 1px solid var(--line);
+	background: var(--surface);
+	color: var(--muted);
+}
+
+.desk-create button:first-child {
+	flex: 1;
+	padding-left: 12px;
+	background: #222d44;
+	border-color: #303d58;
+	color: #c7d9ff;
+	font-weight: 500;
+}
+
+.desk-create button:hover {
+	background: #2c3955;
+	border-color: #4c6188;
+	color: #edf2ff;
+}
+
+.desk-create kbd {
+	font: 11px var(--font);
+	color: #95a9cf;
+	margin-left: auto;
+}
+
+.desk-sessions {
+	flex: 1;
+	min-height: 0;
+	overflow-y: auto;
+	overflow-x: hidden;
+	padding: 0 11px 16px;
+}
+
+.desk-list-head {
+	color: var(--dim);
+	font-weight: 500;
+	font-size: 12px;
+	min-height: 35px;
+	padding-left: 10px;
+	padding-right: 2px;
+}
+
+.desk-list-head input {
+	min-width: 0;
+	flex: 1;
+	padding: 4px;
+	color: var(--text);
+	font-size: 13px;
+	border-bottom: 1px solid var(--accent);
+	outline: none;
+}
+
+.desk-list-head:not(:first-child) {
+	margin-top: 13px;
+}
+
+.desk-none {
+	font-size: 13px;
+	color: var(--muted);
+	padding: 5px 10px;
+}
+
+.desk-session {
+	position: relative;
+	border-radius: 8px;
+	color: #c0c6d5;
+	transition: background-color 110ms ease;
+	margin-bottom: 2px;
+}
+
+.desk-session:hover,
+.desk-sidebar nav button:hover {
+	background: #1c202a;
+	color: var(--text);
+}
+
+.desk-session.is-active,
+.desk-sidebar nav button[aria-current="page"] {
+	background: #232d41;
+	color: #e1ebff;
+}
+
+.desk-session.is-active::before {
+	content: "";
+	position: absolute;
+	left: 0;
+	height: 19px;
+	width: 3px;
+	border-radius: 3px;
+	background: var(--accent);
+}
+
+.desk-session-main {
+	overflow: hidden;
+	width: 100%;
+	min-height: 41px;
+	align-items: flex-start;
+	text-align: left;
+	padding: 9px 11px;
+	border-radius: inherit;
+	gap: 10px;
+}
+
+.desk-session-main:focus-visible {
+	outline-offset: -2px;
+}
+
+.desk-session-main > .ui-icon {
+	color: var(--dim);
+	margin-top: 3px;
+}
+
+.desk-session.is-active .desk-session-main > .ui-icon {
+	color: var(--accent);
+}
+
+.desk-session .desk-session-main > .ui-icon.is-live {
+	color: var(--green);
+}
+
+.desk-session-main > span:last-child {
+	min-width: 0;
+	flex: 1;
+}
+
+.desk-session-main > span:last-child > *,
+.desk-bar > strong,
+.desk-bar span > span:not(.ui-icon) {
+	display: block;
+	text-overflow: ellipsis;
+	overflow: hidden;
+	white-space: nowrap;
+}
+
+.desk-session-main small {
+	font-size: 12px;
+	color: #959fb5;
+	margin-top: 2px;
+}
+
+.desk-session.is-active small {
+	color: #a2b4d5;
+}
+
+.desk-session > .ui-icon-btn {
+	opacity: 0;
+	pointer-events: none;
+	position: absolute;
+	right: 5px;
+}
+
+.desk-session:is(:hover, :focus-within) > .ui-icon-btn {
+	opacity: 1;
+	pointer-events: auto;
+}
+
+.desk-session:is(:hover, :focus-within):has(.ui-icon-btn) .desk-session-main {
+	padding-right: 34px;
+}
+
+.desk-sidebar nav {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 2px 4px;
+	border-top: 1px solid #242832;
+	padding: 10px 13px 14px;
+}
+
+.desk-sidebar nav button {
+	font-size: 13px;
+	color: var(--muted);
+	gap: 10px;
+	padding: 8px 10px;
+	border-radius: 7px;
+}
+
+.desk-sidebar nav button:last-child {
+	grid-column: span 2;
+}
+
+.desk-bar {
+	padding: 0 clamp(16px, 2vw, 32px);
+	border-bottom: 1px solid var(--line);
+	gap: 10px;
+}
+
+.desk-bar > strong {
+	min-width: 40px;
+	font-size: 14px;
+	font-weight: 500;
+}
+
+.desk-origin,
+.desk-branch {
+	font-size: 13px;
+	max-width: 25%;
+	min-width: 0;
+	color: var(--muted);
+}
+
+.desk-branch {
+	font: 12px var(--mono);
+	color: var(--dim);
+	padding-left: 5px;
+	gap: 5px;
+}
+
+.desk-access {
+	border-radius: 7px;
+	white-space: nowrap;
+	font-size: 13px;
+	color: var(--muted);
+	padding: 6px 8px;
+	gap: 7px;
+}
+
+.desk-access.is-open {
+	color: var(--green);
+}
+
+.desk-access:hover {
+	background: var(--hover);
+}
+
+.desk-notice,
+.desk-requests {
+	color: var(--yellow);
+	background: #2c2622;
+	border-bottom: 1px solid #463d33;
+	font-size: 13px;
+	padding: 5px 18px;
+	max-height: 16vh;
+	overflow: auto;
+	overflow-wrap: anywhere;
+}
+
+.desk-requests > div {
+	flex-wrap: wrap;
+}
+
+.desk-requests > div + div {
+	margin-top: 5px;
+}
+
+.desk-requests > div > span:nth-child(2) {
+	margin-right: auto;
+}
+
+.desk-dialog {
+	color: var(--text);
+	background: var(--surface);
+	border: 1px solid #394051;
+	width: min(440px, 90vw);
+	box-shadow: var(--shadow);
+	border-radius: 14px;
+	padding: 18px 20px;
+	overflow-wrap: anywhere;
+}
+
+.desk-dialog::backdrop,
+.desk-scrim {
+	background: #080a1099;
+}
+
+@media (min-width: 1800px) {
+	.desk-session:has(.ui-icon-btn) .desk-session-main {
+		padding-right: 34px;
+	}
+	.desk-session-main,
+	.desk-bar > strong {
+		font-size: 15px;
+	}
+	.desk-session-main small,
+	.desk-list-head {
+		font-size: 13px;
+	}
+	.desk-sidebar nav button,
+	.desk-create button {
+		font-size: 14px;
+	}
+	.desk-session-main > span:last-child > span {
+		white-space: normal;
+		display: -webkit-box;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 2;
+		overflow-wrap: anywhere;
+	}
+}
+
+.desk-dialog header {
+	font-size: 16px;
+}
+
+.desk-dialog p {
+	color: var(--muted);
+	line-height: 1.8;
+}
+
+.desk-dialog footer {
+	justify-content: end;
+	margin-top: 20px;
+}
+
+.desk-scrim {
+	position: absolute;
+	inset: 0;
+	z-index: 7;
+}
+
+@media (max-width: 1439px) {
+	.desk > .work-panel {
+		position: absolute;
+		inset: 0 0 0 auto;
+		z-index: 8;
+		width: min(368px, 90vw);
+		box-shadow: var(--shadow);
+	}
+}
+
+@media (max-width: 920px) {
+	.desk-sidebar {
+		position: absolute;
+		inset: 0 auto 0 0;
+		z-index: 8;
+		width: min(282px, 90vw);
+		box-shadow: var(--shadow);
+	}
+}
+
+@media (max-width: 650px) {
+	.desk-branch,
+	.desk-access > span:not(.ui-icon) {
+		display: none;
+	}
+	.desk-bar {
+		gap: 6px;
+		padding-inline: 12px;
+	}
+}
+
+@media (max-height: 740px) {
+	.desk {
+		--bar-height: 48px;
+	}
+	.desk-sidebar nav {
+		padding-block: 7px;
+	}
+	.desk-create {
+		margin-block: 6px;
+	}
+}
