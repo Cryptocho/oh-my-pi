@@ -243,6 +243,9 @@ export interface RemoteSessionProjection {
 	blocks: RemoteBlock[];
 	before?: string;
 	branchRevision?: number;
+	queuedMessages?: RemoteQueuedMessages;
+	promptPreset?: string;
+	promptPresets?: string[];
 	ask?: RemoteAsk;
 	agents: RemoteAgent[];
 	todos: RemoteTodo[];
@@ -257,10 +260,18 @@ export interface RemoteSessionProjection {
 	transients?: RemoteTransientEvent[];
 }
 
+/** Displayable user messages that have not yet appeared in the transcript. */
+export interface RemoteQueuedMessages {
+	steering: string[];
+	followUp: string[];
+	liveSteered: number;
+}
+
 export type RemoteAction =
 	| { kind: "send" | "steer" | "queue"; text: string; images?: { transferId: string }[] }
 	| { kind: "interrupt" }
 	| { kind: "new_session" }
+	| { kind: "prompt_preset"; preset: string }
 	| { kind: "ask"; askId: string; answers: Record<string, string | string[]> }
 	| { kind: "model"; model: string }
 	| { kind: "effort"; effort: string }
@@ -300,6 +311,7 @@ export type RemoteSessionAction =
 	| { kind: "send" | "steer" | "queue"; text: string; images?: RemoteImage[] }
 	| { kind: "interrupt" }
 	| { kind: "new_session" }
+	| { kind: "prompt_preset"; preset: string }
 	| { kind: "ask"; askId: string; answers: Record<string, string | string[]> }
 	| { kind: "model"; model: string }
 	| { kind: "effort"; effort: string }
@@ -369,6 +381,9 @@ export type RemoteSessionResponse =
 			blocks: RemoteBlock[];
 			before?: string;
 			branchRevision?: number;
+			queuedMessages?: RemoteQueuedMessages;
+			promptPreset?: string;
+			promptPresets?: string[];
 			rights: RemoteRights;
 			status: RemoteInstanceStatus;
 			ask?: RemoteAsk;
@@ -442,6 +457,9 @@ export type RemoteSessionResponse =
 			operations?: RemoteOperation[];
 			compactModes?: string[];
 			branchSummaryEnabled?: boolean;
+			queuedMessages?: RemoteQueuedMessages;
+			promptPreset?: string;
+			promptPresets?: string[];
 			transients?: RemoteTransientEvent[];
 			removeTransients?: string[];
 	  }

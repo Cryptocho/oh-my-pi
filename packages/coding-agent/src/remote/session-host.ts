@@ -14,6 +14,7 @@ import { USER_INTERRUPT_LABEL } from "../session/messages";
 import { sessionSpend } from "../session/session-spend";
 import { cfgSteeringTarget } from "../modes/settings";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
+import { DEFAULT_PROMPT_PRESET, hasPromptPreset, isPromptPresetName, listPromptPresets } from "../prompt-presets";
 import type {
 	RemoteActor,
 	RemoteAgent,
@@ -163,6 +164,17 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 	const notify = (): void => {
 		for (const listener of listeners) listener();
 	};
+	let promptPresets = [DEFAULT_PROMPT_PRESET];
+	const agentDir = session.settings?.getAgentDir();
+	if (agentDir) {
+		void listPromptPresets(agentDir)
+			.then(next => {
+				if (Bun.deepEquals(promptPresets, next)) return;
+				promptPresets = next;
+				notify();
+			})
+			.catch(() => undefined);
+	}
 	const actorKey = (actor: Pick<RemoteActor, "identityId" | "deviceId">): string =>
 		`${actor.identityId}\u0000${actor.deviceId}`;
 	const clearActorState = (key: string): void => {
@@ -997,12 +1009,20 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		getBranchRevision: () => session.sessionManager.branchNavigationRevision ?? 0,
 		getSnapshot: () => {
 			const projection = currentProjection();
+			const queued = session.getQueuedMessages?.();
 			return {
 				blocks: projection.blocks.map(block => ({
 					...block,
 					attachments: block.attachments?.filter(attachment => attachments.has(attachment.attachmentId)),
 				})),
 				branchRevision: projection.branchRevision,
+				queuedMessages: {
+					steering: queued?.steering.map(redact) ?? [],
+					followUp: queued?.followUp.map(redact) ?? [],
+					liveSteered: queued?.liveSteered ?? 0,
+				},
+				promptPreset: session.promptPreset ?? DEFAULT_PROMPT_PRESET,
+				promptPresets,
 				rewindPoints: projection.rewindPoints.map(point => ({
 					...point,
 					preview: redact(point.preview),
@@ -1128,6 +1148,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 				return;
 			}
 			await applyRemoteAction(session, ui, getAsk, trackRemoteInput, action, actor, authorization);
+			if (action.kind === "prompt_preset") notify();
 		},
 		listQuotaResetOptions: async actor => {
 			const now = Date.now();
@@ -1246,6 +1267,20 @@ async function applyRemoteAction(
 			throw new Error("That effort level is not available for the current model.");
 		}
 		session.setThinkingLevel(action.effort as Parameters<AgentSession["setThinkingLevel"]>[0]);
+		return;
+	}
+	if (action.kind === "prompt_preset") {
+		const agentDir = session.settings.getAgentDir();
+		if (!isPromptPresetName(action.preset) || !(await hasPromptPreset(agentDir, action.preset))) {
+			throw new Error("That prompt preset is not available in this session.");
+		}
+		if (authorization && !authorization.isAuthorized()) {
+			throw new Error("Remote control was revoked before the prompt preset change started.");
+		}
+		await session.setPromptPreset(action.preset);
+		if (authorization && !authorization.isAuthorized()) {
+			throw new Error("Remote control was revoked before the prompt preset change completed.");
+		}
 		return;
 	}
 	if (action.kind === "btw" || action.kind === "compact" || action.kind === "rewind") {

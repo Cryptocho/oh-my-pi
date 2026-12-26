@@ -1692,6 +1692,11 @@ function parseRemoteAction(value: unknown): RemoteAction {
 			throw new DesktopRemoteError("Remote action text is required.", "invalid_action");
 		return value as unknown as RemoteAction;
 	}
+	if (value.kind === "prompt_preset") {
+		if (typeof value.preset !== "string")
+			throw new DesktopRemoteError("Prompt preset name is required.", "invalid_action");
+		return value as unknown as RemoteAction;
+	}
 	if (["interrupt", "new_session", "ask", "model", "effort", "btw", "compact", "rewind"].includes(value.kind)) {
 		return value as unknown as RemoteAction;
 	}
@@ -1709,6 +1714,7 @@ function parseControlRequestAction(value: unknown): string {
 		"ask",
 		"model",
 		"effort",
+		"prompt_preset",
 		"btw",
 		"compact",
 		"rewind",

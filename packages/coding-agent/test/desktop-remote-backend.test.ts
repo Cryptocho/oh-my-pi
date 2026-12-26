@@ -428,6 +428,28 @@ describe("desktop Remote backend", () => {
 			instanceId: "instance-1",
 			payload: { sessionId: "session-1", action: { kind: "send", text: "remote message" } },
 		});
+		await expect(
+			backend.handle("sendAction", {
+				...target,
+				action: { kind: "prompt_preset", preset: "creative" },
+			}),
+		).resolves.toMatchObject({ accepted: true });
+		const routedPreset = relay.frames.findLast(
+			frame =>
+				frame.type === "send" &&
+				(frame.payload as Frame)?.type === "action" &&
+				((frame.payload as Frame)?.action as Frame)?.kind === "prompt_preset",
+		);
+		expect(routedPreset).toMatchObject({
+			instanceId: "instance-1",
+			payload: {
+				sessionId: "session-1",
+				action: { kind: "prompt_preset", preset: "creative" },
+			},
+		});
+		await expect(
+			backend.handle("sendAction", { ...target, action: { kind: "prompt_preset" } }),
+		).rejects.toMatchObject({ code: "invalid_action" });
 		backend.dispose();
 	});
 

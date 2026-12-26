@@ -1050,6 +1050,33 @@ class ControlRequest {
   );
 }
 
+class RemoteQueuedMessages {
+  const RemoteQueuedMessages({
+    this.steering = const [],
+    this.followUp = const [],
+    this.liveSteered = 0,
+  });
+
+  final List<String> steering;
+  final List<String> followUp;
+  final int liveSteered;
+
+  bool get isEmpty => steering.isEmpty && followUp.isEmpty;
+
+  factory RemoteQueuedMessages.fromJson(JsonMap json) {
+    final steering = (json['steering'] as List? ?? const [])
+        .whereType<String>()
+        .toList(growable: false);
+    return RemoteQueuedMessages(
+      steering: steering,
+      followUp: (json['followUp'] as List? ?? const [])
+          .whereType<String>()
+          .toList(growable: false),
+      liveSteered: _int(json, 'liveSteered').clamp(0, steering.length).toInt(),
+    );
+  }
+}
+
 class RemoteSnapshot {
   const RemoteSnapshot({
     required this.sessionId,
@@ -1073,6 +1100,9 @@ class RemoteSnapshot {
     this.branchSummaryEnabled,
     this.transients = const [],
     this.branchRevision,
+    this.queuedMessages = const RemoteQueuedMessages(),
+    this.promptPreset = 'default',
+    this.promptPresets = const ['default'],
   });
 
   final String sessionId;
@@ -1096,6 +1126,9 @@ class RemoteSnapshot {
   final bool? branchSummaryEnabled;
   final List<RemoteTransientEvent> transients;
   final int? branchRevision;
+  final RemoteQueuedMessages queuedMessages;
+  final String promptPreset;
+  final List<String> promptPresets;
 
   factory RemoteSnapshot.fromJson(JsonMap json) => RemoteSnapshot(
     sessionId: _string(json, 'sessionId'),
@@ -1137,6 +1170,15 @@ class RemoteSnapshot {
     branchRevision: json['branchRevision'] is num
         ? (json['branchRevision']! as num).toInt()
         : null,
+    queuedMessages: json['queuedMessages'] is Map
+        ? RemoteQueuedMessages.fromJson(asJsonMap(json['queuedMessages']))
+        : const RemoteQueuedMessages(),
+    promptPreset: json['promptPreset'] is String
+        ? json['promptPreset']! as String
+        : 'default',
+    promptPresets: (json['promptPresets'] as List? ?? const ['default'])
+        .whereType<String>()
+        .toList(growable: false),
   );
 }
 

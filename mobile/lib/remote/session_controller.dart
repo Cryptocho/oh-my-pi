@@ -22,6 +22,9 @@ class SessionController extends ChangeNotifier {
   final RemoteInstance instance;
   String sessionId;
   RemoteSnapshot? snapshot;
+  RemoteQueuedMessages queuedMessages = const RemoteQueuedMessages();
+  String promptPreset = 'default';
+  List<String> promptPresets = const ['default'];
   Rights? rights;
   InstanceStatus? status;
   RemoteAsk? ask;
@@ -168,6 +171,9 @@ class SessionController extends ChangeNotifier {
     branchSummaryEnabled = null;
     models = const [];
     efforts = const [];
+    queuedMessages = const RemoteQueuedMessages();
+    promptPreset = 'default';
+    promptPresets = const ['default'];
     controlRequests = const [];
     controlOpen = false;
     controlOpenKnown = false;
@@ -608,6 +614,9 @@ class SessionController extends ChangeNotifier {
     branchSummaryEnabled = next.branchSummaryEnabled;
     models = next.models;
     efforts = next.efforts;
+    queuedMessages = next.queuedMessages;
+    promptPreset = next.promptPreset;
+    promptPresets = next.promptPresets;
     optionsRefreshing = false;
     controlRequests = next.controlRequests;
     _blocks
@@ -682,6 +691,19 @@ class SessionController extends ChangeNotifier {
         growable: false,
       );
       optionsRefreshing = false;
+    }
+    if (payload.containsKey('queuedMessages')) {
+      queuedMessages = payload['queuedMessages'] is Map
+          ? RemoteQueuedMessages.fromJson(asJsonMap(payload['queuedMessages']))
+          : const RemoteQueuedMessages();
+    }
+    if (payload['promptPreset'] is String) {
+      promptPreset = payload['promptPreset']! as String;
+    }
+    if (payload['promptPresets'] is List) {
+      promptPresets = (payload['promptPresets'] as List)
+          .whereType<String>()
+          .toList(growable: false);
     }
     if (payload.containsKey('ask')) {
       ask = payload['ask'] is Map

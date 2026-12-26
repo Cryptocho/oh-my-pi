@@ -42,7 +42,15 @@ class SessionPage extends StatefulWidget {
   State<SessionPage> createState() => _SessionPageState();
 }
 
-enum _SessionMenuAction { btw, model, effort, compact, rewindTree, newSession }
+enum _SessionMenuAction {
+  btw,
+  model,
+  effort,
+  promptPreset,
+  compact,
+  rewindTree,
+  newSession,
+}
 
 class _SessionPageState extends State<SessionPage> {
   static const int _maxImages = 32;
@@ -678,6 +686,8 @@ class _SessionPageState extends State<SessionPage> {
         await _selectModelOrEffort(showModels: true);
       case _SessionMenuAction.effort:
         await _selectModelOrEffort(showEfforts: true);
+      case _SessionMenuAction.promptPreset:
+        await _selectPromptPreset();
       case _SessionMenuAction.compact:
         await _openCompact();
       case _SessionMenuAction.rewindTree:
@@ -1191,6 +1201,34 @@ class _SessionPageState extends State<SessionPage> {
     }
   }
 
+  Future<void> _selectPromptPreset() async {
+    final target = _sessionId;
+    final selected = _session.promptPreset;
+    final preset = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: Mocha.base,
+      builder: (_) => _PromptPresetSheet(
+        presets: _session.promptPresets,
+        selected: selected,
+      ),
+    );
+    if (!mounted ||
+        preset == null ||
+        preset == selected ||
+        target != _sessionId) {
+      return;
+    }
+    try {
+      await _session.sendAction(
+        {'kind': 'prompt_preset', 'preset': preset},
+        awaitAck: true,
+        acknowledgementLabel: '提示词预设切换',
+      );
+    } catch (error) {
+      if (mounted && target == _sessionId) _message('$error');
+    }
+  }
+
   void _scrollToLatest() {
     if (!_scroll.hasClients) return;
     final position = _scroll.position;
@@ -1326,6 +1364,12 @@ class _SessionPageState extends State<SessionPage> {
                 canAct,
               ),
               _sessionMenuItem(
+                _SessionMenuAction.promptPreset,
+                '提示词预设 · ${_session.promptPreset}',
+                Icons.text_snippet_outlined,
+                canAct,
+              ),
+              _sessionMenuItem(
                 _SessionMenuAction.compact,
                 '压缩上下文',
                 Icons.compress_rounded,
@@ -1418,6 +1462,8 @@ class _SessionPageState extends State<SessionPage> {
                   SessionTransients(event: _session.latestIrcTransient),
               ]),
             ),
+            if (_session.loaded && !_session.queuedMessages.isEmpty)
+              _QueuedMessagesPanel(messages: _session.queuedMessages),
             if (!canAct)
               _readOnlyBar()
             else
@@ -1477,9 +1523,11 @@ class _SessionPageState extends State<SessionPage> {
     // Older desktop hosts projected remote action notices as unpaired system
     // rows. They cannot be reliably attached to a user message on mobile.
     final all = _session.blocks;
+    final queuedMessages = _session.queuedMessages;
     final requests = _session.controlRequests;
     if (!all.any((block) => !_isLegacyRemoteSenderNotice(block)) &&
         _session.ask == null &&
+        queuedMessages.isEmpty &&
         requests.isEmpty &&
         !_session.hasOlder) {
       return const Center(
@@ -2042,6 +2090,161 @@ class _ChatMessage extends StatelessWidget {
       child: message,
     );
   }
+}
+
+class _QueuedMessagesPanel extends StatelessWidget {
+  const _QueuedMessagesPanel({required this.messages});
+
+  final RemoteQueuedMessages messages;
+
+  @override
+  Widget build(BuildContext context) {
+    final count = messages.steering.length + messages.followUp.length;
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxHeight: 180),
+      child: SingleChildScrollView(
+        child: Container(
+          margin: const EdgeInsets.fromLTRB(14, 10, 14, 6),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: Mocha.base,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: Mocha.surface),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(
+                    Icons.pending_actions_rounded,
+                    color: Mocha.yellow,
+                    size: 17,
+                  ),
+                  const SizedBox(width: 7),
+                  const Text(
+                    '排队消息',
+                    style: TextStyle(
+                      color: Mocha.text,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const Spacer(),
+                  Text('$count', style: const TextStyle(color: Mocha.muted)),
+                ],
+              ),
+              for (var index = 0; index < messages.steering.length; index++)
+                _QueuedMessageRow(
+                  text: messages.steering[index],
+                  state: index < messages.liveSteered ? '已接入当前回复' : '当前回复之后',
+                  icon: index < messages.liveSteered
+                      ? Icons.send_rounded
+                      : Icons.arrow_forward_rounded,
+                ),
+              for (final text in messages.followUp)
+                _QueuedMessageRow(
+                  text: text,
+                  state: '本轮结束后发送',
+                  icon: Icons.schedule_rounded,
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _QueuedMessageRow extends StatelessWidget {
+  const _QueuedMessageRow({
+    required this.text,
+    required this.state,
+    required this.icon,
+  });
+
+  final String text;
+  final String state;
+  final IconData icon;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(top: 9),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: Icon(icon, color: Mocha.muted, size: 15),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                state,
+                style: const TextStyle(color: Mocha.muted, fontSize: 11),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                text.isEmpty ? '[无文字内容]' : text,
+                maxLines: 4,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Mocha.text, fontSize: 13),
+              ),
+            ],
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+class _PromptPresetSheet extends StatelessWidget {
+  const _PromptPresetSheet({required this.presets, required this.selected});
+
+  final List<String> presets;
+  final String selected;
+
+  @override
+  Widget build(BuildContext context) => SafeArea(
+    child: ListView(
+      shrinkWrap: true,
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 20),
+      children: [
+        const ListTile(
+          title: Text('切换提示词预设'),
+          subtitle: Text('仅影响当前会话；这里只显示可选名称，不传输预设内容。'),
+        ),
+        const Divider(),
+        if (presets.isEmpty)
+          const ListTile(enabled: false, title: Text('电脑尚未提供可切换预设')),
+        for (final preset in presets)
+          ListTile(
+            key: ValueKey('prompt-preset-$preset'),
+            leading: Icon(
+              preset == selected
+                  ? Icons.check_circle_rounded
+                  : Icons.circle_outlined,
+              color: preset == selected ? Mocha.green : Mocha.muted,
+            ),
+            title: Text(preset),
+            selected: preset == selected,
+            onTap: () => Navigator.pop(context, preset),
+          ),
+        if (selected.isNotEmpty && !presets.contains(selected))
+          ListTile(
+            enabled: false,
+            leading: const Icon(
+              Icons.warning_amber_rounded,
+              color: Mocha.yellow,
+            ),
+            title: Text(selected),
+            subtitle: const Text('当前会话仍在使用，但此预设已不可用'),
+          ),
+      ],
+    ),
+  );
 }
 
 enum _AttachmentAction { save, rewind }

@@ -219,6 +219,9 @@ class ChatClient extends Fake implements RemoteClient {
         }
       }
     }
+    if (action['kind'] == 'prompt_preset') {
+      deliver({'type': 'ack', 'id': id, 'accepted': true, 'message': '已接受'});
+    }
     return id!;
   }
 
@@ -420,6 +423,96 @@ void main() {
     final fontLoader = FontLoader('OmpTitle')
       ..addFont(rootBundle.load('assets/fonts/OmpTitle.ttf'));
     await fontLoader.load();
+  });
+
+  testWidgets(
+    'queued messages stay visible until transcript delivery, then clear without duplication or session leakage',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [],
+        snapshot: {
+          'queuedMessages': {
+            'steering': ['排队中的请求'],
+            'followUp': ['回复后再发送'],
+            'liveSteered': 1,
+          },
+        },
+      );
+      expect(find.text('排队消息'), findsOneWidget);
+      expect(find.text('排队中的请求'), findsOneWidget);
+      expect(find.text('回复后再发送'), findsOneWidget);
+      expect(find.text('已接入当前回复'), findsOneWidget);
+
+      client.deliver({
+        'type': 'delta',
+        'seq': 2,
+        'queuedMessages': {
+          'steering': ['排队中的请求'],
+          'followUp': [],
+          'liveSteered': 1,
+        },
+      });
+      await tester.pump();
+      expect(find.text('回复后再发送'), findsNothing);
+
+      client.deliver({
+        'type': 'snapshot',
+        'seq': 3,
+        'blocks': [message(1, '排队中的请求', kind: 'user')],
+        'queuedMessages': {'steering': [], 'followUp': [], 'liveSteered': 0},
+        'rights': {'mode': 'owner'},
+        'status': instance.status.toJson(),
+      });
+      await tester.pump();
+      expect(find.text('排队消息'), findsNothing);
+      expect(find.text('排队中的请求'), findsOneWidget);
+
+      client.deliver({
+        'type': 'snapshot',
+        'sessionId': 'session-b',
+        'seq': 1,
+        'blocks': const [],
+        'rights': {'mode': 'owner'},
+        'status': {...instance.status.toJson(), 'sessionId': 'session-b'},
+      });
+      await tester.pump();
+      expect(find.text('排队消息'), findsNothing);
+      expect(find.text('排队中的请求'), findsNothing);
+    },
+  );
+
+  testWidgets('top-right menu switches the active session prompt preset', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [],
+      snapshot: {
+        'promptPreset': 'default',
+        'promptPresets': ['default', 'creative'],
+      },
+    );
+
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('提示词预设 · default'));
+    await tester.pumpAndSettle();
+    expect(find.text('切换提示词预设'), findsOneWidget);
+    expect(find.text('default'), findsOneWidget);
+    expect(find.text('creative'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('prompt-preset-creative')));
+    await tester.pumpAndSettle();
+
+    expect(client.actions.last, {
+      'kind': 'prompt_preset',
+      'preset': 'creative',
+    });
+    client.deliver({'type': 'delta', 'seq': 2, 'promptPreset': 'creative'});
+    await tester.pump();
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    expect(find.text('提示词预设 · creative'), findsOneWidget);
   });
 
   testWidgets(

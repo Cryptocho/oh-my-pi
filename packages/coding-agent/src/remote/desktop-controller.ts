@@ -191,6 +191,8 @@ function parseAction(value: unknown): RemoteAction | undefined {
 			return nonEmptyString(value.model, 256) ? { kind: "model", model: value.model } : undefined;
 		case "effort":
 			return nonEmptyString(value.effort, 128) ? { kind: "effort", effort: value.effort } : undefined;
+		case "prompt_preset":
+			return nonEmptyString(value.preset, 256) ? { kind: "prompt_preset", preset: value.preset } : undefined;
 		case "btw": {
 			if (value.operation === "history") return { kind: "btw", operation: "history" };
 			if (value.operation === "ask" || value.operation === "follow_up") {
@@ -605,9 +607,19 @@ function boundedProjection(projection: RemoteSessionProjection): RemoteSessionPr
 					(question.choices?.length ?? 0) > 30 ||
 					question.choices?.some(choice => choice.value.length > 256 || choice.label.length > 256) === true,
 			));
+	const queuedMessages = projection.queuedMessages;
 	return {
 		...projection,
 		blocks,
+		queuedMessages: queuedMessages
+			? {
+					steering: queuedMessages.steering.slice(0, 100).map(text => truncateUtf8(text, 2 * 1024)),
+					followUp: queuedMessages.followUp.slice(0, 100).map(text => truncateUtf8(text, 2 * 1024)),
+					liveSteered: Math.max(0, Math.min(queuedMessages.steering.length, 100, queuedMessages.liveSteered)),
+				}
+			: undefined,
+		promptPreset: projection.promptPreset?.slice(0, 256),
+		promptPresets: projection.promptPresets?.slice(0, 100).map(name => truncateUtf8(name, 128)),
 		agents: projection.agents.slice(0, 100).map(agent => ({
 			...agent,
 			title: agent.title.slice(0, 512),
@@ -1663,6 +1675,7 @@ export class RemoteDesktopController {
 			action.kind === "ask" ||
 			action.kind === "model" ||
 			action.kind === "effort" ||
+			action.kind === "prompt_preset" ||
 			action.kind === "compact" ||
 			action.kind === "rewind" ||
 			(action.kind === "btw" && (action.operation === "history" || action.operation === "cancel"))
@@ -2109,6 +2122,12 @@ export class RemoteDesktopController {
 			delta.compactModes = projection.compactModes ?? [];
 		if (!sameJson(subscription.projection.branchSummaryEnabled, projection.branchSummaryEnabled))
 			delta.branchSummaryEnabled = projection.branchSummaryEnabled;
+		if (!sameJson(subscription.projection.queuedMessages, projection.queuedMessages))
+			delta.queuedMessages = projection.queuedMessages ?? { steering: [], followUp: [], liveSteered: 0 };
+		if (!sameJson(subscription.projection.promptPreset, projection.promptPreset))
+			delta.promptPreset = projection.promptPreset ?? "default";
+		if (!sameJson(subscription.projection.promptPresets, projection.promptPresets))
+			delta.promptPresets = projection.promptPresets ?? ["default"];
 		const oldTransients = new Map((subscription.projection.transients ?? []).map(event => [event.id, event]));
 		const nextTransients = new Map((projection.transients ?? []).map(event => [event.id, event]));
 		const changedTransients = [...nextTransients.values()].filter(

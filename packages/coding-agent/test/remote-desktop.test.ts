@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "../src/config/settings";
 import { SecretObfuscator } from "../src/secrets/obfuscator";
@@ -125,9 +128,13 @@ describe("remote desktop controller", () => {
 			blocks: [{ blockId: "todo-call", kind: "tool", title: "todo", text: "todo", state: "running" }],
 			agents: [],
 			todos: [{ id: "0:0", text: "Inspect project", phase: longPhase, status: "pending" }],
+			queuedMessages: { steering: ["Queued follow-up"], followUp: [], liveSteered: 0 },
+			promptPreset: "default",
+			promptPresets: ["default", "creative"],
 		};
 		const listeners = new Set<() => void>();
 		const frames: RemoteDesktopFrame[] = [];
+		const appliedActions: unknown[] = [];
 		const host: RemoteDesktopHost = {
 			getSessionId: () => "session-1",
 			getStatus: () => status("session-1"),
@@ -136,7 +143,9 @@ describe("remote desktop controller", () => {
 				listeners.add(listener);
 				return () => listeners.delete(listener);
 			},
-			applyAction: async () => {},
+			applyAction: async action => {
+				appliedActions.push(action);
+			},
 			createSession: async () => undefined,
 		};
 		const controller = new RemoteDesktopController({
@@ -153,11 +162,31 @@ describe("remote desktop controller", () => {
 		const snapshotPhase = snapshot?.type === "snapshot" ? snapshot.todos[0]?.phase : undefined;
 		expect(snapshotPhase).toContain("[output truncated]");
 		expect(snapshotPhase?.length).toBeLessThan(longPhase.length);
+		expect(snapshot?.type === "snapshot" ? snapshot.queuedMessages : undefined).toEqual({
+			steering: ["Queued follow-up"],
+			followUp: [],
+			liveSteered: 0,
+		});
+		expect(snapshot?.type === "snapshot" ? snapshot.promptPresets : undefined).toEqual(["default", "creative"]);
+		request(controller, owner, {
+			type: "action",
+			id: "preset-action",
+			sessionId: "session-1",
+			action: { kind: "prompt_preset", preset: "creative" },
+		});
+		await new Promise(resolve => setTimeout(resolve, 0));
+		expect(response(frames, owner.connectionId, "ack")).toMatchObject({
+			id: "preset-action",
+			accepted: true,
+		});
+		expect(appliedActions).toEqual([{ kind: "prompt_preset", preset: "creative" }]);
 
 		projection = {
 			...projection,
 			blocks: [{ blockId: "todo-call", kind: "tool", title: "todo", text: "todo", state: "done" }],
 			todos: [{ id: "0:0", text: "Inspect project", phase: "Review", status: "completed" }],
+			queuedMessages: { steering: [], followUp: [], liveSteered: 0 },
+			promptPreset: "creative",
 		};
 		for (const listener of listeners) listener();
 		await new Promise(resolve => setTimeout(resolve, 60));
@@ -165,8 +194,175 @@ describe("remote desktop controller", () => {
 		expect(response(frames, owner.connectionId, "delta")).toMatchObject({
 			blocks: [{ blockId: "todo-call", state: "done" }],
 			todos: [{ id: "0:0", phase: "Review", status: "completed" }],
+			queuedMessages: { steering: [], followUp: [], liveSteered: 0 },
+			promptPreset: "creative",
 		});
 		controller.dispose();
+	});
+
+	test("publishes queue changes from queue_update while the model is silent", async () => {
+		const sessionEvents = new Set<(event: AgentSessionEvent) => void>();
+		const emittedTypes: string[] = [];
+		const frames: RemoteDesktopFrame[] = [];
+		let queuedMessages = { steering: [] as string[], followUp: [] as string[], liveSteered: 0 };
+		const session = {
+			sessionManager: {
+				getSessionId: () => "session-queue-silent",
+				getCwd: () => "/tmp/project",
+				getHeader: () => ({ title: "Silent queue test" }),
+				getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
+				getBranch: () => [],
+			},
+			agent: {
+				state: { messages: [] },
+				peekSteeringQueue: () => [],
+				peekFollowUpQueue: () => [],
+				peekUndeliveredQueuedMessages: () => [],
+			},
+			messages: [],
+			isStreaming: false,
+			isRunActive: false,
+			isCompacting: false,
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getQueuedMessages: () => queuedMessages,
+			getGoalModeState: () => undefined,
+			subscribe: (listener: (event: AgentSessionEvent) => void) => {
+				sessionEvents.add(listener);
+				return () => sessionEvents.delete(listener);
+			},
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+			getSubagentTreeCost: () => 0,
+		});
+		const controller = new RemoteDesktopController({
+			host,
+			identityId: owner.identityId,
+			deviceId: "owner-desktop",
+			instanceId: "instance-queue-silent",
+			send: frame => frames.push(frame),
+		});
+		controller.start();
+		acknowledgeRegistration(controller, frames);
+		request(controller, owner, {
+			type: "subscribe",
+			id: "queue-silent-sub",
+			sessionId: "session-queue-silent",
+		});
+
+		const emitQueueUpdate = (next: typeof queuedMessages) => {
+			queuedMessages = next;
+			const event = {
+				type: "queue_update",
+				steering: [...next.steering],
+				followUp: [...next.followUp],
+				liveSteered: next.liveSteered,
+			} as AgentSessionEvent;
+			emittedTypes.push(event.type);
+			for (const listener of sessionEvents) listener(event);
+		};
+		emitQueueUpdate({ steering: ["queued while idle"], followUp: [], liveSteered: 0 });
+		await new Promise(resolve => setTimeout(resolve, 60));
+		expect(response(frames, owner.connectionId, "delta")).toMatchObject({
+			queuedMessages: {
+				steering: ["queued while idle"],
+				followUp: [],
+				liveSteered: 0,
+			},
+		});
+
+		emitQueueUpdate({ steering: [], followUp: [], liveSteered: 0 });
+		await new Promise(resolve => setTimeout(resolve, 60));
+		expect(response(frames, owner.connectionId, "delta")).toMatchObject({
+			queuedMessages: { steering: [], followUp: [], liveSteered: 0 },
+		});
+		expect(emittedTypes).toEqual(["queue_update", "queue_update"]);
+		expect(response(frames, owner.connectionId, "snapshot")?.type).toBe("snapshot");
+		controller.dispose();
+	});
+
+	test("projects queued user messages and prompt preset names without exposing preset contents", async () => {
+		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-preset-"));
+		const promptSecret = "private prompt file contents must stay on the desktop";
+		try {
+			await fs.mkdir(path.join(agentDir, "prompts", "creative"), { recursive: true });
+			await fs.writeFile(path.join(agentDir, "prompts", "creative", "SYSTEM_TEMPLATE.md"), promptSecret);
+			let selectedPreset = "creative";
+			let queuedMessages = {
+				steering: ["queued prompt"],
+				followUp: ["after yield"],
+				liveSteered: 1,
+			};
+			const session = {
+				sessionManager: {
+					getSessionId: () => "session-preset",
+					getBranch: () => [],
+				},
+				settings: { getAgentDir: () => agentDir },
+				messages: [],
+				isStreaming: false,
+				getQueuedMessages: () => queuedMessages,
+				getAvailableModels: () => [],
+				getAvailableEffortSelectors: () => [],
+				getGoalModeState: () => undefined,
+				get promptPreset() {
+					return selectedPreset;
+				},
+				setPromptPreset: async (preset: string) => {
+					selectedPreset = preset;
+				},
+			} as unknown as AgentSession;
+			const host = createRemoteDesktopHost(session, {
+				getAsk: () => undefined,
+				answerAsk: () => false,
+				getAgents: () => [],
+				getTodos: () => [],
+			});
+			await new Promise(resolve => setTimeout(resolve, 0));
+
+			const snapshot = host.getSnapshot();
+			expect(snapshot.queuedMessages).toEqual({
+				steering: ["queued prompt"],
+				followUp: ["after yield"],
+				liveSteered: 1,
+			});
+			expect(snapshot.promptPreset).toBe("creative");
+			expect(snapshot.promptPresets).toEqual(["default", "creative"]);
+			expect(JSON.stringify(snapshot)).not.toContain(promptSecret);
+
+			await expect(host.applyAction({ kind: "prompt_preset", preset: "../private" }, owner)).rejects.toThrow(
+				"That prompt preset is not available in this session.",
+			);
+			await host.applyAction({ kind: "prompt_preset", preset: "default" }, owner);
+			expect(selectedPreset).toBe("default");
+			let authorized = true;
+			const authorization: RemoteActionAuthorization = {
+				isAuthorized: () => authorized,
+				onRevoke: () => () => {},
+			};
+			const pendingPreset = host.applyAction({ kind: "prompt_preset", preset: "creative" }, owner, authorization);
+			authorized = false;
+			await expect(pendingPreset).rejects.toThrow(
+				"Remote control was revoked before the prompt preset change started.",
+			);
+			expect(selectedPreset).toBe("default");
+
+			queuedMessages = { steering: [], followUp: [], liveSteered: 0 };
+			expect(host.getSnapshot().queuedMessages).toEqual({
+				steering: [],
+				followUp: [],
+				liveSteered: 0,
+			});
+		} finally {
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
 	});
 
 	test("sends complete chat text through bounded UTF-8 block-text chunks", async () => {
