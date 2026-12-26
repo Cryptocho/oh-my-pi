@@ -23,6 +23,11 @@ const CONFIG_FILE = "desktop-client.json";
 const CREDENTIAL_SERVICE = "sh.omp.desktop-remote";
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 15_000;
+const REMOTE_IMAGE_MAX_BYTES = 32 * 1024 * 1024;
+const REMOTE_IMAGE_CHUNK_BYTES = 128 * 1024;
+const REMOTE_IMAGE_MAX_UPLOADS = 32;
+const REMOTE_IMAGE_MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
+const REMOTE_IMAGE_UPLOAD_IDLE_MS = 5 * 60_000;
 
 type JsonObject = Record<string, unknown>;
 type CredentialStorage = "platform" | "file";
@@ -72,6 +77,13 @@ interface PendingRequest {
 	resolve: (frame: JsonObject) => void;
 	reject: (error: Error) => void;
 	timer: ReturnType<typeof setTimeout>;
+}
+
+interface PendingImageUpload {
+	target: { computerId: string; instanceId: string; sessionId: string };
+	size: number;
+	nextOffset: number;
+	lastActivityAt: number;
 }
 
 /**
@@ -263,6 +275,10 @@ export class DesktopRemoteBackend {
 		string,
 		{ resolve: (frame: JsonObject) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
 	>();
+	#imageUploads = new Map<string, PendingImageUpload>();
+	#reservedImageUploadBytes = 0;
+	#pendingImageUploadCount = 0;
+	#pendingImageUploadBytes = 0;
 
 	constructor(options: DesktopRemoteBackendOptions) {
 		this.#agentDir = options.agentDir;
@@ -347,6 +363,14 @@ export class DesktopRemoteBackend {
 			case "history":
 			case "loadHistory":
 				return this.#history(params);
+			case "beginImageUpload":
+				return this.#beginImageUpload(params);
+			case "sendImageChunk":
+				return this.#sendImageChunk(params);
+			case "cancelImageUpload":
+				return this.#cancelImageUpload(params);
+			case "readAttachmentChunk":
+				return this.#readAttachmentChunk(params);
 			case "send":
 			case "sendAction":
 				return this.#sendAction(params);
@@ -626,6 +650,7 @@ export class DesktopRemoteBackend {
 		this.#wire?.close();
 		this.#wire = undefined;
 		this.#failDeliveryWaiters(new Error("Remote backend stopped."));
+		this.#clearImageUploads();
 	}
 
 	async #setup(params: JsonObject): Promise<JsonObject> {
@@ -646,6 +671,7 @@ export class DesktopRemoteBackend {
 		const generation = ++this.#generation;
 		this.#credentialRevoked = false;
 		this.#connecting = undefined;
+		this.#clearImageUploads();
 		this.#wire?.close();
 		this.#wire = undefined;
 		const wire = this.#newWire(address);
@@ -880,6 +906,7 @@ export class DesktopRemoteBackend {
 		}
 		if (frame.type === "device_revoked" && frame.deviceId === this.#config?.deviceId) {
 			this.#credentialRevoked = true;
+			this.#clearImageUploads();
 			this.#emitError(new DesktopRemoteError("此桌面设备已被撤销。", "device_revoked"));
 			this.#wire?.close();
 			this.#wire = undefined;
@@ -1044,10 +1071,238 @@ export class DesktopRemoteBackend {
 		return this.#route(selected.instanceId, "history", fields, "history", selected);
 	}
 
+	async #beginImageUpload(params: JsonObject): Promise<JsonObject> {
+		const selected = this.#requireSelected(params);
+		this.#requireImageControl();
+		const mime = requiredString(params.mime, "mime");
+		if (!isRemoteImageMime(mime)) {
+			throw new DesktopRemoteError("Remote images require an image MIME type.", "invalid_image");
+		}
+		const size = params.size;
+		if (typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0 || size > REMOTE_IMAGE_MAX_BYTES) {
+			throw new DesktopRemoteError("Remote image size is invalid or exceeds 32 MiB.", "invalid_image");
+		}
+		if (params.name !== undefined && (typeof params.name !== "string" || params.name.length > 512)) {
+			throw new DesktopRemoteError("Remote image name is invalid.", "invalid_image");
+		}
+		this.#pruneImageUploads();
+		if (
+			this.#imageUploads.size + this.#pendingImageUploadCount >= REMOTE_IMAGE_MAX_UPLOADS ||
+			this.#reservedImageUploadBytes + this.#pendingImageUploadBytes + size > REMOTE_IMAGE_MAX_UPLOAD_BYTES
+		) {
+			throw new DesktopRemoteError("Remote image upload capacity is full.", "upload_budget_exceeded");
+		}
+
+		const generation = this.#generation;
+		this.#pendingImageUploadCount++;
+		this.#pendingImageUploadBytes += size;
+		try {
+			const response = await this.#route(
+				selected.instanceId,
+				"image_begin",
+				{
+					sessionId: selected.sessionId,
+					mime,
+					size,
+					...(typeof params.name === "string" ? { name: params.name } : {}),
+				},
+				"image_upload",
+				selected,
+			);
+			if (generation !== this.#generation || this.#disposed) {
+				throw new DesktopRemoteError("Remote setup changed while beginning the image upload.", "stale_selection");
+			}
+			const transferId = requiredString(response.transferId, "transferId");
+			if (!Number.isSafeInteger(response.nextOffset) || response.nextOffset !== 0 || this.#imageUploads.has(transferId)) {
+				throw new DesktopRemoteError("Remote returned an invalid image transfer.", "invalid_response");
+			}
+			this.#imageUploads.set(transferId, { target: selected, size, nextOffset: 0, lastActivityAt: Date.now() });
+			this.#reservedImageUploadBytes += size;
+			return { transferId, nextOffset: 0 };
+		} finally {
+			this.#pendingImageUploadCount--;
+			this.#pendingImageUploadBytes -= size;
+		}
+	}
+
+	async #sendImageChunk(params: JsonObject): Promise<JsonObject> {
+		const selected = this.#requireSelected(params);
+		this.#requireImageControl();
+		const transferId = requiredString(params.transferId, "transferId");
+		const upload = this.#findImageUpload(selected, transferId);
+		const offset = params.offset;
+		if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
+			throw new DesktopRemoteError("Remote image chunk offset is invalid.", "invalid_image_chunk");
+		}
+		const data = requiredString(params.data, "data");
+		const bytes = decodeRemoteImageChunk(data);
+		const expectedLength = Math.min(REMOTE_IMAGE_CHUNK_BYTES, upload.size - upload.nextOffset);
+		if (!bytes || offset !== upload.nextOffset || expectedLength <= 0 || bytes.byteLength !== expectedLength) {
+			throw new DesktopRemoteError("Remote image chunk offset or size is invalid.", "invalid_image_chunk");
+		}
+		try {
+			const response = await this.#route(
+				selected.instanceId,
+				"image_chunk",
+				{ sessionId: selected.sessionId, transferId, offset, data },
+				"image_upload",
+				selected,
+			);
+			const nextOffset = offset + bytes.byteLength;
+			if (response.transferId !== transferId || response.nextOffset !== nextOffset) {
+				this.#removeImageUpload(transferId);
+				throw new DesktopRemoteError("Remote returned an invalid image upload offset.", "invalid_response");
+			}
+			upload.nextOffset = nextOffset;
+			upload.lastActivityAt = Date.now();
+			return { transferId, nextOffset };
+		} catch (error) {
+			if (
+				error instanceof DesktopRemoteError &&
+				["read_only", "transfer_not_found", "invalid_image_chunk", "session_changed"].includes(error.code)
+			) {
+				this.#removeImageUpload(transferId);
+			}
+			throw error;
+		}
+	}
+
+	async #cancelImageUpload(params: JsonObject): Promise<JsonObject> {
+		const selected = this.#requireSelected(params, false);
+		const transferId = requiredString(params.transferId, "transferId");
+		const upload = this.#imageUploads.get(transferId);
+		if (upload && !sameRemoteTarget(upload.target, selected)) {
+			throw new DesktopRemoteError("The image transfer belongs to a different remote session.", "transfer_not_found");
+		}
+		const response = await this.#route(
+			selected.instanceId,
+			"image_cancel",
+			{ sessionId: selected.sessionId, transferId },
+			"ack",
+			selected,
+		);
+		this.#removeImageUpload(transferId);
+		return response;
+	}
+
+	async #readAttachmentChunk(params: JsonObject): Promise<JsonObject> {
+		const selected = this.#requireSelected(params, false);
+		const attachmentId = requiredString(params.attachmentId, "attachmentId");
+		const offset = params.offset;
+		if (
+			typeof offset !== "number" ||
+			!Number.isSafeInteger(offset) ||
+			offset < 0 ||
+			offset % REMOTE_IMAGE_CHUNK_BYTES !== 0
+		) {
+			throw new DesktopRemoteError("Remote attachment offset is invalid.", "invalid_request");
+		}
+		const response = await this.#route(
+			selected.instanceId,
+			"attachment",
+			{ sessionId: selected.sessionId, attachmentId, offset },
+			"attachment_chunk",
+			selected,
+		);
+		const mime = response.mime;
+		const size = response.size;
+		const data = response.data;
+		const bytes = typeof data === "string" ? decodeRemoteImageChunk(data) : undefined;
+		const expectedLength = typeof size === "number" ? Math.min(REMOTE_IMAGE_CHUNK_BYTES, size - offset) : 0;
+		if (
+			response.sessionId !== selected.sessionId ||
+			response.attachmentId !== attachmentId ||
+			response.offset !== offset ||
+			typeof size !== "number" ||
+			!Number.isSafeInteger(size) ||
+			size <= 0 ||
+			size > REMOTE_IMAGE_MAX_BYTES ||
+			offset >= size ||
+			typeof mime !== "string" ||
+			!isRemoteImageMime(mime) ||
+			!bytes ||
+			bytes.byteLength !== expectedLength
+		) {
+			throw new DesktopRemoteError("Remote returned an invalid attachment chunk.", "invalid_response");
+		}
+		return { attachmentId, mime, size, offset, data };
+	}
+
 	async #sendAction(params: JsonObject): Promise<JsonObject> {
 		const selected = this.#requireSelected(params);
 		const action = parseRemoteAction(params.action);
-		return this.#route(selected.instanceId, "action", { sessionId: selected.sessionId, action }, "ack", selected);
+		const imageTransferIds = remoteActionImageTransfers(action);
+		if (imageTransferIds.length > 0) {
+			this.#requireImageControl();
+			this.#assertCompleteImageUploads(selected, imageTransferIds);
+		}
+		let response: JsonObject;
+		try {
+			response = await this.#route(selected.instanceId, "action", { sessionId: selected.sessionId, action }, "ack", selected);
+		} catch (error) {
+			if (error instanceof DesktopRemoteError && ["read_only", "transfer_not_found"].includes(error.code)) {
+				for (const transferId of imageTransferIds) this.#removeImageUpload(transferId);
+			}
+			throw error;
+		}
+		for (const transferId of imageTransferIds) this.#removeImageUpload(transferId);
+		return response;
+	}
+
+	#requireImageControl(): void {
+		if (!this.#canControl()) {
+			throw new DesktopRemoteError("Image uploads require approved remote control.", "read_only");
+		}
+	}
+
+	#assertCompleteImageUploads(
+		target: { computerId: string; instanceId: string; sessionId: string },
+		transferIds: readonly string[],
+	): void {
+		if (transferIds.length > REMOTE_IMAGE_MAX_UPLOADS) {
+			throw new DesktopRemoteError("Too many remote images were attached.", "upload_budget_exceeded");
+		}
+		const seen = new Set<string>();
+		for (const transferId of transferIds) {
+			if (seen.has(transferId)) {
+				throw new DesktopRemoteError("A remote image transfer was referenced more than once.", "duplicate_transfer");
+			}
+			seen.add(transferId);
+			const upload = this.#findImageUpload(target, transferId);
+			if (upload.nextOffset !== upload.size) {
+				throw new DesktopRemoteError("A remote image upload is incomplete.", "image_incomplete");
+			}
+		}
+	}
+
+	#findImageUpload(
+		target: { computerId: string; instanceId: string; sessionId: string },
+		transferId: string,
+	): PendingImageUpload {
+		this.#pruneImageUploads();
+		const upload = this.#imageUploads.get(transferId);
+		if (!upload || !sameRemoteTarget(upload.target, target)) {
+			throw new DesktopRemoteError("The remote image transfer is unavailable.", "transfer_not_found");
+		}
+		return upload;
+	}
+
+	#pruneImageUploads(now = Date.now()): void {
+		for (const [transferId, upload] of this.#imageUploads) {
+			if (now - upload.lastActivityAt >= REMOTE_IMAGE_UPLOAD_IDLE_MS) this.#removeImageUpload(transferId);
+		}
+	}
+
+	#removeImageUpload(transferId: string): void {
+		const upload = this.#imageUploads.get(transferId);
+		if (!upload) return;
+		this.#imageUploads.delete(transferId);
+		this.#reservedImageUploadBytes = Math.max(0, this.#reservedImageUploadBytes - upload.size);
+	}
+
+	#clearImageUploads(): void {
+		this.#imageUploads.clear();
+		this.#reservedImageUploadBytes = 0;
 	}
 
 	async #requestControl(params: JsonObject): Promise<JsonObject> {
@@ -1681,6 +1936,50 @@ function toRemoteInstance(value: unknown): RemoteInstance | undefined {
 		source: "remote",
 		sessionId: value.status.sessionId,
 	};
+}
+
+function remoteActionImageTransfers(action: RemoteAction): string[] {
+	if (!("images" in action) || action.images === undefined) return [];
+	if (!Array.isArray(action.images) || action.images.length > REMOTE_IMAGE_MAX_UPLOADS) {
+		throw new DesktopRemoteError("Remote image attachments are invalid or exceed the per-action limit.", "upload_budget_exceeded");
+	}
+	return action.images.map(image => {
+		const transferId = isObject(image) ? optionalString(image.transferId) : undefined;
+		if (!transferId || transferId.length > 128) {
+			throw new DesktopRemoteError("Remote image transfer reference is invalid.", "invalid_action");
+		}
+		return transferId;
+	});
+}
+
+function decodeRemoteImageChunk(value: string): Uint8Array | undefined {
+	const maximumEncodedLength = Math.ceil(REMOTE_IMAGE_CHUNK_BYTES / 3) * 4;
+	if (
+		value.length === 0 ||
+		value.length > maximumEncodedLength ||
+		!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)
+	) {
+		return undefined;
+	}
+	const bytes = Buffer.from(value, "base64");
+	return bytes.byteLength > 0 && bytes.byteLength <= REMOTE_IMAGE_CHUNK_BYTES && bytes.toString("base64") === value
+		? bytes
+		: undefined;
+}
+
+function isRemoteImageMime(value: string): boolean {
+	return /^image\/[a-z0-9][a-z0-9.+-]{0,63}$/i.test(value);
+}
+
+function sameRemoteTarget(
+	left: { computerId: string; instanceId: string; sessionId: string },
+	right: { computerId: string; instanceId: string; sessionId: string },
+): boolean {
+	return (
+		left.computerId === right.computerId &&
+		left.instanceId === right.instanceId &&
+		left.sessionId === right.sessionId
+	);
 }
 
 function parseRemoteAction(value: unknown): RemoteAction {

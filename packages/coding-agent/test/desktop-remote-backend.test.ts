@@ -9,13 +9,25 @@ import { writeRemoteConfig } from "../src/remote/store";
 
 type Frame = Record<string, unknown>;
 
+function isObject(value: unknown): value is Frame {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 class RelayFixture {
 	readonly frames: Frame[] = [];
+	readonly attachmentBytes = Uint8Array.from(
+		{ length: 128 * 1024 + 3 },
+		(_, index) => index % 251,
+	);
 	#sockets = new Set<FixtureSocket>();
 	#open = false;
 	#paired = false;
 	#computerEnabled = false;
+	#rights: Frame = { mode: "owner" };
+	#nextTransferId = 1;
+	#uploads = new Map<string, { sessionId: string; size: number; nextOffset: number }>();
 	#registeredInstances: Frame[] = [];
+	attachmentAvailable = true;
 	failNextConnect = false;
 	pairingLifetimeMs = 60_000;
 
@@ -31,6 +43,10 @@ class RelayFixture {
 
 	registerSocket(socket: FixtureSocket): void {
 		this.#sockets.add(socket);
+	}
+
+	setRights(rights: Frame): void {
+		this.#rights = rights;
 	}
 
 	publishSessionChange(): void {
@@ -128,7 +144,7 @@ class RelayFixture {
 					sessionId: payload.sessionId,
 					seq: 3,
 					blocks: [{ blockId: "b1", kind: "user", text: "fixture prompt" }],
-					rights: { mode: "owner" },
+					rights: this.#rights,
 					status: this.#instance(instanceId, String(payload.sessionId)).status as Frame,
 					agents: [],
 					todos: [],
@@ -139,7 +155,7 @@ class RelayFixture {
 					id: payload.id,
 					sessionId: payload.sessionId,
 					seq: 3,
-					rights: { mode: "owner" },
+					rights: this.#rights,
 				});
 			} else if (payload.type === "history") {
 				this.#delivery(socket, instanceId, {
@@ -161,6 +177,71 @@ class RelayFixture {
 					sessionId: payload.sessionId,
 					open: this.#open,
 				});
+			} else if (payload.type === "image_begin") {
+				const transferId = `fixture-transfer-${this.#nextTransferId++}`;
+				this.#uploads.set(transferId, {
+					sessionId: String(payload.sessionId),
+					size: Number(payload.size),
+					nextOffset: 0,
+				});
+				this.#delivery(socket, instanceId, {
+					type: "image_upload",
+					id: payload.id,
+					sessionId: payload.sessionId,
+					transferId,
+					nextOffset: 0,
+				});
+			} else if (payload.type === "image_chunk") {
+				const transferId = String(payload.transferId);
+				const upload = this.#uploads.get(transferId);
+				const data = typeof payload.data === "string" ? Buffer.from(payload.data, "base64") : Buffer.alloc(0);
+				if (
+					!upload ||
+					upload.sessionId !== payload.sessionId ||
+					upload.nextOffset !== payload.offset ||
+					upload.nextOffset + data.byteLength > upload.size
+				) {
+					this.#delivery(socket, instanceId, {
+						type: "error",
+						id: payload.id,
+						code: "invalid_image_chunk",
+						message: "Fixture received an invalid chunk.",
+					});
+				} else {
+					upload.nextOffset += data.byteLength;
+					this.#delivery(socket, instanceId, {
+						type: "image_upload",
+						id: payload.id,
+						sessionId: payload.sessionId,
+						transferId,
+						nextOffset: upload.nextOffset,
+					});
+				}
+			} else if (payload.type === "image_cancel") {
+				this.#uploads.delete(String(payload.transferId));
+				this.#delivery(socket, instanceId, { type: "ack", id: payload.id, accepted: true });
+			} else if (payload.type === "attachment") {
+				if (!this.attachmentAvailable) {
+					this.#delivery(socket, instanceId, {
+						type: "error",
+						id: payload.id,
+						code: "attachment_unavailable",
+						message: "Fixture host cannot provide this attachment.",
+					});
+				} else {
+					const offset = Number(payload.offset);
+					const bytes = this.attachmentBytes.subarray(offset, offset + 128 * 1024);
+					this.#delivery(socket, instanceId, {
+						type: "attachment_chunk",
+						id: payload.id,
+						sessionId: payload.sessionId,
+						attachmentId: payload.attachmentId,
+						mime: "image/png",
+						size: this.attachmentBytes.byteLength,
+						offset,
+						data: Buffer.from(bytes).toString("base64"),
+					});
+				}
 			} else if (payload.type === "report") {
 				this.#delivery(socket, instanceId, {
 					type: "report",
@@ -183,6 +264,22 @@ class RelayFixture {
 					accepted: false,
 					code: "explicit_grant_required",
 					message: "A manual grant is required.",
+				});
+			} else if (payload.type === "action" && isObject(payload.action) && Array.isArray(payload.action.images)) {
+				const imageValues: unknown[] = payload.action.images;
+				const transferIds = imageValues
+					.map((image: unknown) => (isObject(image) ? image.transferId : undefined))
+					.filter((transferId): transferId is string => typeof transferId === "string");
+				const complete = transferIds.every(transferId => {
+					const upload = this.#uploads.get(transferId);
+					return upload?.nextOffset === upload?.size;
+				});
+				if (complete) for (const transferId of transferIds) this.#uploads.delete(transferId);
+				this.#delivery(socket, instanceId, {
+					type: "ack",
+					id: payload.id,
+					accepted: complete,
+					...(complete ? {} : { code: "image_incomplete", message: "Fixture upload is incomplete." }),
 				});
 			} else {
 				this.#delivery(socket, instanceId, {
@@ -324,6 +421,31 @@ async function fixtureBackend() {
 		onEvent: (event, data) => events.push({ event, data }),
 	});
 	return { agentDir, relay, events, backend };
+}
+
+async function startedFileViewerBackend() {
+	const fixture = await fixtureBackend();
+	const remoteDir = path.join(fixture.agentDir, "remote");
+	await fs.mkdir(remoteDir, { recursive: true, mode: 0o700 });
+	await fs.chmod(remoteDir, 0o700);
+	const clientConfigPath = path.join(remoteDir, "desktop-client.json");
+	await fs.writeFile(
+		clientConfigPath,
+		`${JSON.stringify({
+			address: "127.0.0.1",
+			identityId: "identity-1",
+			deviceId: "desktop-1",
+			name: "Test identity",
+			label: "Test desktop",
+			credentialStorage: "file",
+			credential: "fixture-credential",
+		})}\n`,
+		{ mode: 0o600 },
+	);
+	await fs.chmod(clientConfigPath, 0o600);
+	await fixture.backend.start();
+	await fixture.backend.handle("refreshInstances");
+	return fixture;
 }
 
 async function waitUntil(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
@@ -793,4 +915,164 @@ describe("desktop Remote backend", () => {
 		]);
 		backend.dispose();
 	});
+
+	test("uploads image chunks with the selected tuple and reads attachment chunks without control", async () => {
+		const { relay, backend } = await startedFileViewerBackend();
+		try {
+			const target = {
+				computerId: "computer-1",
+				instanceId: "instance-1",
+				sessionId: "session-1",
+			};
+			await backend.handle("selectRemoteSession", target);
+			await backend.handle("subscribe", target);
+
+			await expect(
+				backend.handle("beginImageUpload", {
+					...target,
+					sessionId: "stale-session",
+					mime: "image/png",
+					size: 1,
+				}),
+			).rejects.toMatchObject({ code: "stale_selection" });
+			await expect(
+				backend.handle("beginImageUpload", {
+					...target,
+					mime: "image/png",
+					size: 32 * 1024 * 1024 + 1,
+				}),
+			).rejects.toMatchObject({ code: "invalid_image" });
+
+			const firstBytes = Buffer.alloc(128 * 1024, 0x5a);
+			const finalBytes = Buffer.from([0x01, 0x02, 0x03]);
+			const size = firstBytes.byteLength + finalBytes.byteLength;
+			const begun = (await backend.handle("beginImageUpload", {
+				...target,
+				mime: "image/png",
+				size,
+				name: "fixture.png",
+			})) as Frame;
+			const transferId = String(begun.transferId);
+			expect(begun).toEqual({ transferId, nextOffset: 0 });
+			await expect(
+				backend.handle("send", {
+					...target,
+					action: { kind: "send", text: "Describe this.", images: [{ transferId }] },
+				}),
+			).rejects.toMatchObject({ code: "image_incomplete" });
+			await expect(
+				backend.handle("sendImageChunk", {
+					...target,
+					transferId,
+					offset: 0,
+					data: Buffer.from([0x00]).toString("base64"),
+				}),
+			).rejects.toMatchObject({ code: "invalid_image_chunk" });
+			await expect(
+				backend.handle("sendImageChunk", {
+					...target,
+					transferId,
+					offset: 0,
+					data: firstBytes.toString("base64"),
+				}),
+			).resolves.toEqual({ transferId, nextOffset: firstBytes.byteLength });
+			await expect(
+				backend.handle("sendImageChunk", {
+					...target,
+					transferId,
+					offset: firstBytes.byteLength,
+					data: finalBytes.toString("base64"),
+				}),
+			).resolves.toEqual({ transferId, nextOffset: size });
+			await expect(
+				backend.handle("send", {
+					...target,
+					action: { kind: "send", text: "Describe this.", images: [{ transferId }] },
+				}),
+			).resolves.toMatchObject({ accepted: true });
+			const routedImageAction = relay.frames.findLast(
+				frame => frame.type === "send" && (frame.payload as Frame)?.type === "action",
+			);
+			expect(routedImageAction).toMatchObject({
+				instanceId: target.instanceId,
+				payload: {
+					sessionId: target.sessionId,
+					action: { kind: "send", text: "Describe this.", images: [{ transferId }] },
+				},
+			});
+
+			const cancelled = (await backend.handle("beginImageUpload", {
+				...target,
+				mime: "image/png",
+				size: 1,
+			})) as Frame;
+			await expect(
+				backend.handle("cancelImageUpload", { ...target, transferId: cancelled.transferId }),
+			).resolves.toMatchObject({ accepted: true });
+
+			const firstAttachment = (await backend.handle("readAttachmentChunk", {
+				...target,
+				attachmentId: "attachment-1",
+				offset: 0,
+			})) as Frame;
+			expect(firstAttachment).toMatchObject({
+				attachmentId: "attachment-1",
+				mime: "image/png",
+				size: relay.attachmentBytes.byteLength,
+				offset: 0,
+			});
+			expect(Buffer.from(String(firstAttachment.data), "base64")).toEqual(
+				Buffer.from(relay.attachmentBytes.subarray(0, 128 * 1024)),
+			);
+			const finalAttachment = (await backend.handle("readAttachmentChunk", {
+				...target,
+				attachmentId: "attachment-1",
+				offset: 128 * 1024,
+			})) as Frame;
+			expect(Buffer.from(String(finalAttachment.data), "base64")).toEqual(
+				Buffer.from(relay.attachmentBytes.subarray(128 * 1024)),
+			);
+
+			relay.attachmentAvailable = false;
+			await expect(
+				backend.handle("readAttachmentChunk", { ...target, attachmentId: "missing", offset: 0 }),
+			).rejects.toMatchObject({ code: "attachment_unavailable" });
+
+			const staged = (await backend.handle("beginImageUpload", {
+				...target,
+				mime: "image/png",
+				size: 1,
+			})) as Frame;
+			await backend.handle("sendImageChunk", {
+				...target,
+				transferId: staged.transferId,
+				offset: 0,
+				data: Buffer.from([0x7f]).toString("base64"),
+			});
+			relay.setRights({ mode: "read" });
+			await backend.handle("selectRemoteSession", target);
+			await backend.handle("subscribe", target);
+			const imageBeginsBeforeReadOnlyAttempt = relay.frames.filter(
+				frame => frame.type === "send" && (frame.payload as Frame)?.type === "image_begin",
+			).length;
+			await expect(
+				backend.handle("beginImageUpload", { ...target, mime: "image/png", size: 1 }),
+			).rejects.toMatchObject({ code: "read_only" });
+			await expect(
+				backend.handle("send", {
+					...target,
+					action: { kind: "send", text: "read-only must not send", images: [{ transferId: staged.transferId }] },
+				}),
+			).rejects.toMatchObject({ code: "read_only" });
+			expect(
+				relay.frames.filter(frame => frame.type === "send" && (frame.payload as Frame)?.type === "image_begin"),
+			).toHaveLength(imageBeginsBeforeReadOnlyAttempt);
+			await expect(
+				backend.handle("cancelImageUpload", { ...target, transferId: staged.transferId }),
+			).resolves.toMatchObject({ accepted: true });
+		} finally {
+			backend.dispose();
+		}
+	});
+
 });

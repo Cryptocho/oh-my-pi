@@ -20,6 +20,7 @@ import type {
 	RemoteUsageReport,
 } from "../../../../packages/coding-agent/src/remote/report-provider";
 import {
+	draftImagesToContent,
 	TranscriptStore,
 	type RemoteSessionSnapshot,
 	type ReportSource,
@@ -34,6 +35,10 @@ import {
 const REQUEST_TIMEOUT_MS = 15_000;
 const HISTORY_PAGE_SIZE = 50;
 const REMOTE_PROJECTION_WINDOW = 100;
+const REMOTE_IMAGE_CHUNK_BYTES = 128 * 1024;
+const REMOTE_IMAGE_MAX_BYTES = 32 * 1024 * 1024;
+const REMOTE_IMAGE_MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
+const REMOTE_IMAGE_MAX_COUNT = 32;
 
 type JsonObject = Record<string, unknown>;
 type RemoteTimerHandle = number | NodeJS.Timeout;
@@ -390,6 +395,7 @@ export class RemoteDataAdapter {
 				record.listeners.add(listener);
 				return () => record.listeners.delete(listener);
 			},
+			getAttachment: (attachmentId, signal) => this.#getAttachment(record, attachmentId, signal),
 			commands,
 			transcript,
 			close: () => this.#close(record),
@@ -400,18 +406,48 @@ export class RemoteDataAdapter {
 
 	#commands(record: RemoteConnectionRecord): SessionCommandAPI {
 		const send = async (action: RemoteAction, images?: readonly ImageContent[]): Promise<string> => {
-			this.#assertActive(record, record.generation);
-			if (!record.snapshot || record.snapshot.rights.mode === "read") {
-				throw new RemoteAdapterError("当前远程会话为只读；请先获得控制权再发送。", "read_only");
+			const generation = record.generation;
+			this.#assertCanControl(record, generation);
+			const transfers: string[] = [];
+			try {
+				const imageRefs: { transferId: string }[] = [];
+				if (images?.length) {
+					if (images.length > REMOTE_IMAGE_MAX_COUNT) {
+						throw new RemoteAdapterError("单条远程消息最多附加 32 张图片。", "invalid_image");
+					}
+					let totalBytes = 0;
+					for (const image of images) {
+						const bytes = decodeImageData(image.data);
+						totalBytes += bytes.byteLength;
+						if (totalBytes > REMOTE_IMAGE_MAX_UPLOAD_BYTES) {
+							throw new RemoteAdapterError("单条远程消息图片总量不能超过 64 MiB。", "upload_budget_exceeded");
+						}
+						const transferId = await this.#uploadImage(record, generation, image.mimeType, bytes);
+						transfers.push(transferId);
+						imageRefs.push({ transferId });
+					}
+				}
+				this.#assertCanControl(record, generation);
+				if (imageRefs.length && action.kind !== "send" && action.kind !== "steer" && action.kind !== "queue") {
+					throw new RemoteAdapterError("此远程操作不支持图片附件。", "unsupported_action");
+				}
+				const wireAction: RemoteAction =
+					imageRefs.length && (action.kind === "send" || action.kind === "steer" || action.kind === "queue")
+						? { ...action, images: imageRefs }
+						: action;
+				const response = objectValue(await this.#callForSession(record, "send", { action: wireAction }, generation));
+				return typeof response.id === "string" ? response.id : "";
+			} catch (error) {
+				for (const transferId of transfers) {
+					try {
+						this.#assertActive(record, generation);
+						await this.#callForSession(record, "cancelImageUpload", { transferId }, generation);
+					} catch {
+						// The selection or control grant may already have changed; the helper expires uploads.
+					}
+				}
+				throw error;
 			}
-			if (images && images.length > 0) {
-				throw new RemoteAdapterError(
-					"桌面远程会话暂不支持图片附件传输；图片草稿已保留。",
-					"unsupported_action",
-				);
-			}
-			const response = objectValue(await this.#callForSession(record, "send", { action }));
-			return typeof response.id === "string" ? response.id : "";
 		};
 		return {
 			prompt: (message, behavior, images) =>
@@ -704,6 +740,125 @@ export class RemoteDataAdapter {
 			return await loading;
 		} finally {
 			if (record.loadingOlder === loading) record.loadingOlder = undefined;
+		}
+	}
+
+	async #uploadImage(
+		record: RemoteConnectionRecord,
+		generation: number | undefined,
+		mimeType: string,
+		bytes: Uint8Array,
+	): Promise<string> {
+		this.#assertCanControl(record, generation);
+		if (bytes.byteLength === 0 || bytes.byteLength > REMOTE_IMAGE_MAX_BYTES) {
+			throw new RemoteAdapterError("远程图片大小无效或超过 32 MiB。", "invalid_image");
+		}
+		const begun = objectValue(
+			await this.#callForSession(record, "beginImageUpload", { mime: mimeType, size: bytes.byteLength }, generation),
+		);
+		const transferId = typeof begun.transferId === "string" ? begun.transferId : "";
+		if (!transferId || begun.nextOffset !== 0) {
+			throw new RemoteAdapterError("远程端返回了无效的图片传输句柄。", "invalid_response");
+		}
+		try {
+			for (let offset = 0; offset < bytes.byteLength; offset += REMOTE_IMAGE_CHUNK_BYTES) {
+				this.#assertCanControl(record, generation);
+				const chunk = bytes.subarray(offset, Math.min(bytes.byteLength, offset + REMOTE_IMAGE_CHUNK_BYTES));
+				const imageData = draftImagesToContent([
+					{ id: transferId, name: "", mimeType, bytes: chunk },
+				])[0]?.data;
+				if (!imageData) throw new RemoteAdapterError("无法编码远程图片数据。", "invalid_image");
+				const response = objectValue(
+					await this.#callForSession(
+						record,
+						"sendImageChunk",
+						{ transferId, offset, data: imageData },
+						generation,
+					),
+				);
+				if (response.transferId !== transferId || response.nextOffset !== offset + chunk.byteLength) {
+					throw new RemoteAdapterError("远程端返回了错误的图片传输偏移。", "invalid_response");
+				}
+			}
+		} catch (error) {
+			try {
+				this.#assertActive(record, generation);
+				await this.#callForSession(record, "cancelImageUpload", { transferId }, generation);
+			} catch {
+				// A changed selection or grant may already have expired the transfer.
+			}
+			throw error;
+		}
+		return transferId;
+	}
+
+	async #getAttachment(
+		record: RemoteConnectionRecord,
+		attachmentId: string,
+		signal?: AbortSignal,
+	): Promise<Blob> {
+		if (!isNonEmptyString(attachmentId)) {
+			throw new RemoteAdapterError("Remote attachment ID is invalid.", "invalid_request");
+		}
+		if (signal?.aborted) throw signal.reason ?? new DOMException("Image load cancelled.", "AbortError");
+		const generation = record.generation;
+		this.#assertActive(record, generation);
+		let resultBuffer: ArrayBuffer | undefined;
+		let result: Uint8Array | undefined;
+		let size: number | undefined;
+		let mimeType: string | undefined;
+		let received = 0;
+		while (size === undefined || received < size) {
+			if (signal?.aborted) throw signal.reason ?? new DOMException("Image load cancelled.", "AbortError");
+			this.#assertActive(record, generation);
+			const response = objectValue(
+				await this.#callForSession(record, "readAttachmentChunk", { attachmentId, offset: received }, generation),
+			);
+			if (signal?.aborted) throw signal.reason ?? new DOMException("Image load cancelled.", "AbortError");
+			const responseSize = response.size;
+			const responseMime = response.mime;
+			const responseOffset = response.offset;
+			const data =
+				typeof response.data === "string"
+					? decodeImageData(response.data, REMOTE_IMAGE_CHUNK_BYTES)
+					: undefined;
+			if (
+				response.attachmentId !== attachmentId ||
+				typeof responseSize !== "number" ||
+				!Number.isSafeInteger(responseSize) ||
+				responseSize <= 0 ||
+				responseSize > REMOTE_IMAGE_MAX_BYTES ||
+				typeof responseMime !== "string" ||
+				typeof responseOffset !== "number" ||
+				responseOffset !== received ||
+				!data ||
+				data.byteLength === 0 ||
+				data.byteLength > REMOTE_IMAGE_CHUNK_BYTES ||
+				received + data.byteLength > responseSize ||
+				(size !== undefined && (responseSize !== size || responseMime !== mimeType))
+			) {
+				throw new RemoteAdapterError("远程端返回了无效的图片附件数据。", "invalid_response");
+			}
+			size = responseSize;
+			mimeType = responseMime;
+			if (!result) {
+				resultBuffer = new ArrayBuffer(responseSize);
+				result = new Uint8Array(resultBuffer);
+			}
+			result.set(data, received);
+			received += data.byteLength;
+		}
+		if (!mimeType || size === undefined || !result || !resultBuffer) {
+			throw new RemoteAdapterError("远程端返回了空图片附件。", "invalid_response");
+		}
+		this.#assertActive(record, generation);
+		return new Blob([resultBuffer], { type: mimeType });
+	}
+
+	#assertCanControl(record: RemoteConnectionRecord, generation: number | undefined): void {
+		this.#assertActive(record, generation);
+		if (!record.snapshot || record.snapshot.rights.mode === "read") {
+			throw new RemoteAdapterError("当前远程会话为只读；请先获得控制权再发送。", "read_only");
 		}
 	}
 
@@ -1222,6 +1377,24 @@ function sessionDescriptorId(tuple: RemoteTuple): string {
 
 function reportSourceId(computerId: string, instanceId: string): string {
 	return `remote:${computerId}:${instanceId}`;
+}
+
+function decodeImageData(data: string, maximumBytes = REMOTE_IMAGE_MAX_BYTES): Uint8Array {
+	if (!data || data.length > Math.ceil(maximumBytes / 3) * 4 + 4) {
+		throw new RemoteAdapterError("图片数据为空或超过传输上限。", "invalid_image");
+	}
+	let binary: string;
+	try {
+		binary = atob(data);
+	} catch {
+		throw new RemoteAdapterError("图片数据不是有效的 Base64。", "invalid_image");
+	}
+	if (binary.length === 0 || binary.length > maximumBytes) {
+		throw new RemoteAdapterError("图片大小无效或超过传输上限。", "invalid_image");
+	}
+	const bytes = new Uint8Array(binary.length);
+	for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+	return bytes;
 }
 
 function modelFamily(selector: string | undefined): string | undefined {

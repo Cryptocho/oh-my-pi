@@ -848,6 +848,27 @@
 	max-width: min(100%, 560px);
 }
 
+.thread-image-status {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	padding: 5px 8px;
+	border: 1px solid var(--line);
+	border-radius: 7px;
+	background: var(--code);
+	color: var(--muted);
+	font: inherit;
+	font-size: 12px;
+}
+
+button.thread-image-status {
+	cursor: pointer;
+}
+
+button.thread-image-status:hover {
+	color: var(--text);
+}
+
 .thread-image-preview {
 	display: inline-flex;
 	min-width: 0;

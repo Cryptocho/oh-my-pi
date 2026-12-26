@@ -659,6 +659,7 @@ export function Shell(props: ShellProps) {
 						<Thread
 							sessionId={activeSessionId}
 							transcript={api.transcript}
+							getAttachment={connection?.getAttachment}
 							onOpenLink={openLink}
 							onOpenFile={openFile}
 							onQuote={quoteMessage}

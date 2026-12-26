@@ -7,6 +7,10 @@ import type { RemoteBlock } from "../../../../packages/coding-agent/src/remote/p
 type FakeCall = { method: string; params: Record<string, unknown> };
 type RemoteEvent = { event: string; data: Record<string, unknown> };
 
+function isObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 const status = (sessionId: string) => ({
 	sessionId,
 	project: "/work/renderer",
@@ -59,6 +63,10 @@ function fakeBridge(
 	const calls: FakeCall[] = [];
 	const handlers = new Set<(event: RemoteEvent) => void>();
 	let selected: RemoteTuple | undefined;
+	let nextTransferId = 1;
+	let failNextImageChunk = false;
+	const uploads = new Map<string, { size: number; nextOffset: number }>();
+	const attachmentBytes = Uint8Array.from({ length: 128 * 1024 + 3 }, (_, index) => index % 251);
 	let hostConfigured = false;
 	let hostPaired = false;
 	let hostEnabled = false;
@@ -104,6 +112,7 @@ function fakeBridge(
 				case "revokeDevice":
 					return {};
 				case "selectRemoteSession":
+					if (selected && !sameTuple(selected, params as unknown as RemoteTuple)) uploads.clear();
 					selected = params as unknown as RemoteTuple;
 					return { key: `remote:${selected.computerId}:${selected.instanceId}:${selected.sessionId}`, ...selected };
 				case "subscribe":
@@ -118,7 +127,67 @@ function fakeBridge(
 						sessionId: params.sessionId,
 						blocks: [{ blockId: `older-${params.sessionId}`, kind: "assistant", text: "Earlier response." }],
 					};
+				case "beginImageUpload": {
+					if (!selected || !sameTuple(selected, params as unknown as RemoteTuple)) {
+						throw Object.assign(new Error("wrong selection"), { code: "stale_selection" });
+					}
+					const transferId = `fixture-transfer-${nextTransferId++}`;
+					uploads.set(transferId, { size: Number(params.size), nextOffset: 0 });
+					return { transferId, nextOffset: 0 };
+				}
+				case "sendImageChunk": {
+					if (!selected || !sameTuple(selected, params as unknown as RemoteTuple)) {
+						throw Object.assign(new Error("wrong selection"), { code: "stale_selection" });
+					}
+					const transferId = String(params.transferId);
+					const upload = uploads.get(transferId);
+					if (failNextImageChunk) {
+						failNextImageChunk = false;
+						throw Object.assign(new Error("fixture rejected image chunk"), { code: "invalid_image_chunk" });
+					}
+					if (!upload) throw Object.assign(new Error("missing transfer"), { code: "transfer_not_found" });
+					const data = Buffer.from(String(params.data), "base64");
+					if (params.offset !== upload.nextOffset || upload.nextOffset + data.byteLength > upload.size) {
+						throw Object.assign(new Error("invalid image offset"), { code: "invalid_image_chunk" });
+					}
+					upload.nextOffset += data.byteLength;
+					return { transferId, nextOffset: upload.nextOffset };
+				}
+				case "cancelImageUpload":
+					if (!selected || !sameTuple(selected, params as unknown as RemoteTuple)) {
+						throw Object.assign(new Error("wrong selection"), { code: "stale_selection" });
+					}
+					uploads.delete(String(params.transferId));
+					return { accepted: true };
+				case "readAttachmentChunk": {
+					if (!selected || !sameTuple(selected, params as unknown as RemoteTuple)) {
+						throw Object.assign(new Error("wrong selection"), { code: "stale_selection" });
+					}
+					const offset = Number(params.offset);
+					const bytes = attachmentBytes.subarray(offset, offset + 128 * 1024);
+					return {
+						attachmentId: params.attachmentId,
+						mime: "image/png",
+						size: attachmentBytes.byteLength,
+						offset,
+						data: Buffer.from(bytes).toString("base64"),
+					};
+				}
 				case "send":
+					if (!selected || !sameTuple(selected, params as unknown as RemoteTuple)) {
+						throw Object.assign(new Error("wrong selection"), { code: "stale_selection" });
+					}
+					if (isObject(params.action) && Array.isArray(params.action.images)) {
+						for (const image of params.action.images) {
+							if (!isObject(image)) throw Object.assign(new Error("invalid image reference"), { code: "invalid_image" });
+							const upload = uploads.get(String(image.transferId));
+							if (!upload || upload.nextOffset !== upload.size) {
+								throw Object.assign(new Error("incomplete image transfer"), { code: "image_incomplete" });
+							}
+							uploads.delete(String(image.transferId));
+						}
+					}
+					return { id: "request-ack", accepted: true };
 				case "setSessionOpen":
 				case "requestControl":
 				case "decideControl":
@@ -138,7 +207,15 @@ function fakeBridge(
 	function emit(event: RemoteEvent): void {
 		for (const handler of handlers) handler(event);
 	}
-	return { bridge, calls, emit };
+	return {
+		bridge,
+		calls,
+		emit,
+		failNextImageChunk: () => {
+			failNextImageChunk = true;
+		},
+		attachmentBytes,
+	};
 }
 
 function sameTuple(left: RemoteTuple, right: RemoteTuple): boolean {
@@ -160,16 +237,6 @@ describe("RemoteDataAdapter", () => {
 		connection.subscribe(event => events.push(event.type));
 		const initial = await connection.loadInitial();
 		if (initial.kind !== "remote") throw new Error("expected a remote snapshot");
-		const image = { type: "image" as const, data: "AQID", mimeType: "image/png" };
-		const sendCountBeforeUnsupportedImage = remote.calls.filter(call => call.method === "send").length;
-		const unsupportedImage = await connection.commands
-			.prompt("Do not lose this draft", undefined, [image])
-			.then(() => false, error => {
-				expect(error).toMatchObject({ code: "unsupported_action" });
-				return true;
-			});
-		expect(unsupportedImage).toBe(true);
-		expect(remote.calls.filter(call => call.method === "send")).toHaveLength(sendCountBeforeUnsupportedImage);
 		expect(initial.agents[0]?.id).toBe("worker-1");
 		expect(initial.todos[0]?.status).toBe("in_progress");
 		expect(initial.asks[0]).toMatchObject({ askId: "ask-session-a" });
@@ -292,6 +359,106 @@ describe("RemoteDataAdapter", () => {
 			...first,
 			action: { kind: "interrupt" },
 		});
+		adapter.dispose();
+	});
+
+	it("streams remote image prompts, steering and queued messages in bounded chunks", async () => {
+		const tuple = { computerId: "computer-a", instanceId: "instance-a", sessionId: "session-a" };
+		const remote = fakeBridge([instance(tuple.instanceId, tuple.sessionId)]);
+		const adapter = new RemoteDataAdapter(remote.bridge);
+		await adapter.getDiscovery();
+		const connection = await adapter.openSession(tuple);
+		await connection.loadInitial();
+
+		const bytes = Uint8Array.from({ length: 128 * 1024 + 3 }, (_, index) => index % 251);
+		const image = { type: "image" as const, mimeType: "image/png", data: Buffer.from(bytes).toString("base64") };
+		await connection.commands.prompt("", undefined, [image]);
+		await connection.commands.steer("Steer with this image.", [image]);
+		await connection.commands.followUp("Queue a summary.", [image]);
+
+		const chunks = remote.calls.filter(call => call.method === "sendImageChunk");
+		expect(
+			chunks.map(call => ({
+				computerId: call.params.computerId,
+				instanceId: call.params.instanceId,
+				sessionId: call.params.sessionId,
+				transferId: call.params.transferId,
+				offset: call.params.offset,
+				size: Buffer.from(String(call.params.data), "base64").byteLength,
+			})),
+		).toEqual([
+			{ ...tuple, transferId: "fixture-transfer-1", offset: 0, size: 128 * 1024 },
+			{ ...tuple, transferId: "fixture-transfer-1", offset: 128 * 1024, size: 3 },
+			{ ...tuple, transferId: "fixture-transfer-2", offset: 0, size: 128 * 1024 },
+			{ ...tuple, transferId: "fixture-transfer-2", offset: 128 * 1024, size: 3 },
+			{ ...tuple, transferId: "fixture-transfer-3", offset: 0, size: 128 * 1024 },
+			{ ...tuple, transferId: "fixture-transfer-3", offset: 128 * 1024, size: 3 },
+		]);
+		const actions = remote.calls.filter(
+			call => call.method === "send" && isObject(call.params.action) && Array.isArray(call.params.action.images),
+		);
+		expect(actions.map(call => call.params.action)).toEqual([
+			{ kind: "send", text: "", images: [{ transferId: "fixture-transfer-1" }] },
+			{ kind: "steer", text: "Steer with this image.", images: [{ transferId: "fixture-transfer-2" }] },
+			{ kind: "queue", text: "Queue a summary.", images: [{ transferId: "fixture-transfer-3" }] },
+		]);
+		expect(chunks.every(call => sameTuple(call.params as unknown as RemoteTuple, tuple))).toBe(true);
+
+		const attachment = await connection.getAttachment?.("attachment-1");
+		expect(attachment?.type).toBe("image/png");
+		expect(new Uint8Array(await attachment!.arrayBuffer())).toEqual(remote.attachmentBytes);
+		const attachmentReads = remote.calls.filter(call => call.method === "readAttachmentChunk");
+		expect(attachmentReads.map(call => ({ ...call.params }))).toEqual([
+			{ ...tuple, attachmentId: "attachment-1", offset: 0 },
+			{ ...tuple, attachmentId: "attachment-1", offset: 128 * 1024 },
+		]);
+
+		remote.failNextImageChunk();
+		await expect(connection.commands.prompt("Keep the draft on upload failure.", undefined, [image])).rejects.toMatchObject({
+			code: "invalid_image_chunk",
+		});
+		expect(remote.calls.filter(call => call.method === "cancelImageUpload")).toHaveLength(1);
+		expect(remote.calls.filter(call => call.method === "send" && isObject(call.params.action) && Array.isArray(call.params.action.images))).toHaveLength(3);
+		adapter.dispose();
+	});
+
+	it("does not consume an image upload after the selected full tuple changes", async () => {
+		const first = { computerId: "computer-a", instanceId: "instance-a", sessionId: "session-a" };
+		const second = { computerId: "computer-a", instanceId: "instance-b", sessionId: "session-b" };
+		const remote = fakeBridge([instance(first.instanceId, first.sessionId), instance(second.instanceId, second.sessionId)]);
+		const adapter = new RemoteDataAdapter(remote.bridge);
+		await adapter.getDiscovery();
+		const oldConnection = await adapter.openSession(first);
+		await oldConnection.loadInitial();
+
+		let releaseChunk!: () => void;
+		let signalChunk!: () => void;
+		const chunkStarted = new Promise<void>(resolve => {
+			signalChunk = resolve;
+		});
+		const chunkGate = new Promise<void>(resolve => {
+			releaseChunk = resolve;
+		});
+		const request = remote.bridge.request.bind(remote.bridge);
+		let holdChunk = true;
+		remote.bridge.request = async (method, params = {}) => {
+			if (method === "sendImageChunk" && holdChunk) {
+				holdChunk = false;
+				signalChunk();
+				await chunkGate;
+			}
+			return request(method, params);
+		};
+		const image = { type: "image" as const, mimeType: "image/png", data: Buffer.from([1, 2, 3]).toString("base64") };
+		const pending = oldConnection.commands.prompt("Do not send after selection changes.", undefined, [image]);
+		await chunkStarted;
+		const currentConnection = await adapter.openSession(second);
+		await currentConnection.loadInitial();
+		releaseChunk();
+		await expect(pending).rejects.toMatchObject({ code: "stale_selection" });
+		expect(
+			remote.calls.filter(call => call.method === "send" && isObject(call.params.action) && Array.isArray(call.params.action.images)),
+		).toHaveLength(0);
 		adapter.dispose();
 	});
 

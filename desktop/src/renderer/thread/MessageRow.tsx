@@ -1,8 +1,8 @@
-import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, ToolCall } from "@oh-my-pi/pi-ai";
 import type { RemoteBlock } from "../../../../packages/coding-agent/src/remote/protocol";
-import type { ToolActivity, TranscriptMessage, TranscriptStore } from "../session";
+import type { SessionConnection, ToolActivity, TranscriptMessage, TranscriptStore } from "../session";
 import { Icon } from "../Icon";
 import { MarkdownBody, type MarkdownBodyHandle } from "./MarkdownBody";
 import { ImagePreview } from "./ImagePreview";
@@ -227,6 +227,100 @@ function ImageAttachments({ images }: { images: readonly ImageContent[] }) {
 			))}
 		</div>
 	);
+}
+
+function RemoteImageAttachments({
+	attachments,
+	getAttachment,
+}: {
+	attachments: NonNullable<RemoteBlock["attachments"]>;
+	getAttachment?: SessionConnection["getAttachment"];
+}) {
+	const supported = attachments.filter(attachment => /^image\//i.test(attachment.mime));
+	const attachmentKey = supported
+		.map(attachment => `${attachment.attachmentId}:${attachment.mime}:${attachment.size}`)
+		.join("\u0000");
+	const [images, setImages] = useState<Record<string, Blob>>({});
+	const imagesRef = useRef(new Set<string>());
+	const [loading, setLoading] = useState(false);
+	const [failed, setFailed] = useState(false);
+	const [retry, setRetry] = useState(0);
+
+	useEffect(() => {
+		if (!getAttachment || supported.length === 0) return;
+		const controller = new AbortController();
+		setLoading(true);
+		setFailed(false);
+		void (async () => {
+			for (const attachment of supported) {
+				if (controller.signal.aborted) return;
+				if (imagesRef.current.has(attachment.attachmentId)) continue;
+				try {
+					const image = await getAttachment(attachment.attachmentId, controller.signal);
+					if (controller.signal.aborted) return;
+					imagesRef.current.add(attachment.attachmentId);
+					setImages(previous => ({ ...previous, [attachment.attachmentId]: image }));
+				} catch {
+					if (!controller.signal.aborted) setFailed(true);
+				}
+			}
+			if (!controller.signal.aborted) setLoading(false);
+		})();
+		return () => controller.abort();
+	}, [attachmentKey, getAttachment, retry]);
+
+	if (supported.length === 0) return null;
+	if (!getAttachment) {
+		return (
+			<div className="thread-image-grid">
+				<span className="thread-image-status" role="status">
+					远程图片暂不可用
+				</span>
+			</div>
+		);
+	}
+	return (
+		<div className="thread-image-grid">
+			{supported.map((attachment, index) => {
+				const image = images[attachment.attachmentId];
+				if (!image) return null;
+				return (
+					<LoadedRemoteImage
+						key={attachment.attachmentId}
+						blob={image}
+						alt={attachment.name || `远程图片附件 ${index + 1}`}
+					/>
+				);
+			})}
+			{loading && (
+				<span className="thread-image-status" role="status">
+					<Icon name="loader" size={14} /> 正在读取远程图片
+				</span>
+			)}
+			{failed && (
+				<button
+					className="thread-image-status"
+					type="button"
+					onClick={() => {
+						setFailed(false);
+						setRetry(value => value + 1);
+					}}
+				>
+					<Icon name="refresh" size={14} /> 图片读取失败，重试
+				</button>
+			)}
+		</div>
+	);
+}
+
+function LoadedRemoteImage({ blob, alt }: { blob: Blob; alt: string }) {
+	const [src, setSrc] = useState("");
+	useEffect(() => {
+		const next = URL.createObjectURL(blob);
+		setSrc(next);
+		return () => URL.revokeObjectURL(next);
+	}, [blob]);
+	return src ? <ImagePreview src={src} alt={alt} /> : null;
 }
 
 function UserMessageContent({
@@ -840,6 +934,7 @@ function MessageCard({
 	onOpenFile,
 	onQuote,
 	keepActionsVisible,
+	getAttachment,
 }: {
 	messageId: string;
 	sessionId: string;
@@ -849,6 +944,7 @@ function MessageCard({
 	onOpenFile?: (target: ThreadFileTarget) => void;
 	onQuote?: (text: string) => void;
 	keepActionsVisible?: boolean;
+	getAttachment?: SessionConnection["getAttachment"];
 }) {
 	const messageRef = useRef<HTMLDivElement>(null);
 	const markdownHandles = useRef(new Map<number, MarkdownBodyHandle>());
@@ -995,6 +1091,9 @@ function MessageCard({
 						</div>
 					)}
 					<ImageAttachments images={images} />
+					{remoteBlock?.attachments && (
+						<RemoteImageAttachments attachments={remoteBlock.attachments} getAttachment={getAttachment} />
+					)}
 				</>
 			) : role === "assistant" ? (
 				<div className="thread-assistant-body">
@@ -1016,6 +1115,9 @@ function MessageCard({
 						</div>
 					)}
 					<ImageAttachments images={images} />
+					{remoteBlock?.attachments && (
+						<RemoteImageAttachments attachments={remoteBlock.attachments} getAttachment={getAttachment} />
+					)}
 					{entry.status === "streaming" && textIndexes.length === 0 && calls.length === 0 && (
 						<div className="thread-thinking">
 							<Icon name="loader" size={14} /> 正在思考
@@ -1068,6 +1170,7 @@ export function MessageRow({
 	onOpenFile,
 	onQuote,
 	onMeasure,
+	getAttachment,
 }: {
 	row: TimelineRow;
 	isLatest?: boolean;
@@ -1078,6 +1181,7 @@ export function MessageRow({
 	onOpenFile?: (target: ThreadFileTarget) => void;
 	onQuote?: (text: string) => void;
 	onMeasure: (key: string, height: number) => void;
+	getAttachment?: SessionConnection["getAttachment"];
 }) {
 	const ref = useRef<HTMLDivElement>(null);
 	useLayoutEffect(() => {
@@ -1108,6 +1212,7 @@ export function MessageRow({
 					onOpenFile={onOpenFile}
 					onQuote={onQuote}
 					keepActionsVisible={isLatest}
+					getAttachment={getAttachment}
 				/>
 			)}
 			{row.assistantIds.map(id => (
@@ -1121,6 +1226,7 @@ export function MessageRow({
 					onOpenFile={onOpenFile}
 					onQuote={onQuote}
 					keepActionsVisible={isLatest}
+					getAttachment={getAttachment}
 				/>
 			))}
 			{(row.assistantIds.length > 0 || row.toolResultIds.length > 0) && (

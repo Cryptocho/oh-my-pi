@@ -403,6 +403,7 @@ export interface SessionConnection {
 	loadInitial(): Promise<SessionSnapshot>;
 	subscribe(listener: (event: SessionEvent) => void): () => void;
 	getPendingAsks?(): readonly PendingAsk[];
+	getAttachment?(attachmentId: string, signal?: AbortSignal): Promise<Blob>;
 	commands: SessionCommandAPI;
 	transcript: TranscriptStore;
 	getReport?(

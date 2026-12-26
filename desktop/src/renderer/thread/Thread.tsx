@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { TranscriptStore } from "../session";
+import type { SessionConnection, TranscriptMessage, TranscriptStore } from "../session";
+import type { RemoteBlock } from "../../../../packages/coding-agent/src/remote/protocol";
 import { Brand } from "../Brand";
 import { Icon } from "../Icon";
 import { HeightIndex } from "./height-index";
@@ -16,6 +17,7 @@ const sessionHeightIndexes = new Map<string, HeightIndex>();
 export interface ThreadProps {
 	sessionId: string;
 	transcript: TranscriptStore;
+	getAttachment?: SessionConnection["getAttachment"];
 	onOpenLink?: (href: string) => void;
 	onOpenFile?: (target: ThreadFileTarget) => void;
 	onQuote?: (text: string) => void;
@@ -37,11 +39,12 @@ function buildTimelineRows(sessionId: string, ids: readonly string[], transcript
 		if (role === "assistant") {
 			const hasText = assistantTextParts(entry).some(part => part.text.length > 0);
 			const hasCalls = assistantToolCalls(entry).length > 0;
+			const hasImages = remoteHasImages(entry);
 			if (hasText && !hasCalls) {
 				rows.push({ key: messageId, messageId, assistantIds: [], toolResultIds: [] });
 				continue;
 			}
-			if (!hasText && !hasCalls && entry.status !== "streaming") continue;
+			if (!hasText && !hasCalls && !hasImages && entry.status !== "streaming") continue;
 			const assistantIds = [messageId];
 			const toolResultIds: string[] = [];
 			let next = index + 1;
@@ -56,8 +59,9 @@ function buildTimelineRows(sessionId: string, ids: readonly string[], transcript
 				if (nextEntry && visibleRole(nextEntry) === "assistant") {
 					const nextHasText = assistantTextParts(nextEntry).some(part => part.text.length > 0);
 					const nextHasCalls = assistantToolCalls(nextEntry).length > 0;
+					const nextHasImages = remoteHasImages(nextEntry);
 					if (nextHasText && !nextHasCalls) break;
-					if (nextHasCalls || nextEntry.status === "streaming") assistantIds.push(nextId);
+					if (nextHasCalls || nextHasImages || nextEntry.status === "streaming") assistantIds.push(nextId);
 					next++;
 					continue;
 				}
@@ -82,8 +86,9 @@ function buildTimelineRows(sessionId: string, ids: readonly string[], transcript
 				if (nextEntry && visibleRole(nextEntry) === "assistant") {
 					const nextHasText = assistantTextParts(nextEntry).some(part => part.text.length > 0);
 					const nextHasCalls = assistantToolCalls(nextEntry).length > 0;
+					const nextHasImages = remoteHasImages(nextEntry);
 					if (nextHasText && !nextHasCalls) break;
-					if (nextHasCalls || nextEntry.status === "streaming") assistantIds.push(nextId);
+					if (nextHasCalls || nextHasImages || nextEntry.status === "streaming") assistantIds.push(nextId);
 					next++;
 					continue;
 				}
@@ -94,6 +99,13 @@ function buildTimelineRows(sessionId: string, ids: readonly string[], transcript
 		}
 	}
 	return rows;
+}
+
+function remoteHasImages(entry: TranscriptMessage): boolean {
+	return (
+		entry.source === "remote" &&
+		((entry.message as RemoteBlock).attachments?.some(attachment => /^image\//i.test(attachment.mime)) ?? false)
+	);
 }
 
 function estimateRowHeight(row: TimelineRow, sessionId: string, transcript: TranscriptStore): number {
@@ -113,12 +125,13 @@ function useMessageIds(sessionId: string, transcript: TranscriptStore): readonly
 	return ids;
 }
 
-export function Thread({ sessionId, transcript, onOpenLink, onOpenFile, onQuote }: ThreadProps) {
+export function Thread({ sessionId, transcript, getAttachment, onOpenLink, onOpenFile, onQuote }: ThreadProps) {
 	return (
 		<ThreadSession
 			key={sessionId}
 			sessionId={sessionId}
 			transcript={transcript}
+			getAttachment={getAttachment}
 			onOpenLink={onOpenLink}
 			onOpenFile={onOpenFile}
 			onQuote={onQuote}
@@ -129,11 +142,12 @@ export function Thread({ sessionId, transcript, onOpenLink, onOpenFile, onQuote 
 function ThreadSession({
 	sessionId,
 	transcript,
+	getAttachment,
 	onOpenLink,
 	onOpenFile,
 	onQuote,
 }: Required<Pick<ThreadProps, "sessionId" | "transcript">> &
-	Pick<ThreadProps, "onOpenLink" | "onOpenFile" | "onQuote">) {
+	Pick<ThreadProps, "getAttachment" | "onOpenLink" | "onOpenFile" | "onQuote">) {
 	const ids = useMessageIds(sessionId, transcript);
 	const rows = useMemo(() => buildTimelineRows(sessionId, ids, transcript), [ids, sessionId, transcript]);
 	const rowByKey = useMemo(() => new Map(rows.map(row => [row.key, row])), [rows]);
@@ -469,6 +483,7 @@ function ThreadSession({
 											isLatest={first + offset === rows.length - 1}
 											sessionId={sessionId}
 											transcript={transcript}
+											getAttachment={getAttachment}
 											scrollRoot={scrollRoot}
 											onOpenLink={onOpenLink}
 											onOpenFile={onOpenFile}
