@@ -58,7 +58,6 @@ import type {
 	AutocompleteProviderFactory,
 	ContextUsage,
 	ExtensionCustomOptions,
-	ExtensionRunner,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
 	ExtensionUISelectItem,
@@ -70,13 +69,9 @@ import type {
 	CompactOptions,
 	ExtensionLiveSession,
 	ExtensionLiveStartOptions,
-	ExtensionSessionModes,
 	PlanReviewChoice,
 	PlanReviewOption,
 	PlanReviewRequestedEvent,
-	SessionModeRequest,
-	SessionModeResult,
-	SessionModeState,
 	ExtensionCustomFactory,
 } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
@@ -84,7 +79,6 @@ import { type FileSlashCommand, loadSlashCommands } from "../extensibility/slash
 import { rescopeSessionToCwd } from "../session/cwd-rescope";
 import { copyLocalArtifacts, type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls";
 
-import { LSP_STARTUP_EVENT_CHANNEL, type LspStartupEvent } from "../lsp/startup-events";
 import type { MCPManager } from "../mcp";
 import {
 	formatMCPConnectionStatusMessage,
@@ -166,7 +160,7 @@ import {
 	type WorktreeExitPlan,
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
-import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
+import { buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
 import { formatCoarseDuration } from "./view-model/chrome/format";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
@@ -180,7 +174,6 @@ import {
 } from "../thinking/levels";
 
 import { enterPlanTools, leavePlanTools, type PlanToolSnapshot, snapshotPlanTools } from "../plan-mode/plan-tools";
-import type { LspStartupServerInfo } from "../tools";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../plan-mode/plan-files";
 import { resolveToCwd } from "../tools/path-utils";
 import type { StreamFrameSource } from "../stream/paint-encoder";
@@ -255,7 +248,6 @@ import {
 import { type PlanSaveOverlayResult } from "./view-model/overlays/plan-save-overlay";
 import { ServedModelTracker } from "../session/transcript/served-model-marker";
 
-import { BtwController, type BtwSpanMessage } from "./controllers/btw-controller";
 import { CleanseCommandController } from "./controllers/cleanse-command-controller";
 import { CommandController } from "./controllers/command-controller";
 import { EventController } from "./controllers/event-controller";
@@ -421,11 +413,6 @@ import {
 } from "../session/settings";
 import { cfgCycleOrder, cfgModelRoles } from "../config/model-settings";
 import { showProviderIconsFrom } from "../config/provider-icons";
-import {
-	cfgExtensionAssistantTextRenderers,
-	cfgExtensionHandlersModeControl,
-	cfgExtensionTranscriptPresenters,
-} from "../extensibility/settings";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../goals/settings";
 import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../goals/state";
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
@@ -462,19 +449,16 @@ import {
 	type KeyEvent,
 	nativeRendering,
 	type PresentedFrame,
-	type Signal,
 	signal,
 	untrack,
 } from "@oh-my-pi/pi-tui";
 
 import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
-import { setLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
 import { setMarkdownLook } from "@oh-my-pi/pi-tui/text/markdown/look";
 import { KeybindingsManager } from "../config/keybindings/keybindings";
 import { appInterruptKeys } from "../config/keybindings/matchers";
-import { setExtensionLinkClicksProvider } from "../extensibility/extensions/link-clicks";
 import { getAssistantMessageLinkTargets } from "../session/transcript/link-targets";
-import { onTranscriptPresentersChanged } from "../session/transcript/transcript-presentation";
+import { builtinRunnerFor } from "../session/agent-session-internal";
 import { followsViewportOnly } from "../session/transcript/tool-execution";
 import type { TurnAct } from "../session/transcript/transcript-actions";
 import type { Composer } from "../ui/composer";
@@ -495,13 +479,11 @@ import { ErrorBanner, type ErrorBannerAction } from "../ui/overlays/panels/error
 import { PlanReview, planReviewSheet } from "../ui/overlays/panels/plan-review";
 import type { SecretPasteAnswer, SecretPasteQuestion } from "../ui/overlays/panels/secret-paste-prompt";
 import { SpotlightSheet, spotlightOverlay } from "../ui/overlays/panels/spotlight-sheet";
-import { renderAssistantText } from "../ui/transcript/messages/assistant-message";
 import { setActiveTodoDescriptions } from "../ui/tools/todo";
 import { PlanReviewModel } from "../ui/overlays/panels/plan-review-model";
 import { PLAN_SAVE_SHEET, PlanSave } from "../ui/overlays/panels/plan-save";
 import { SESSION_INFO_SHEET, SessionInfo } from "../ui/overlays/panels/session-info";
 import { JOBS_SHEET, JobsPanel } from "../ui/overlays/pickers/jobs-panel";
-import { hasExtensionLinks, LinkBrowser, type LinkReply } from "../ui/overlays/pickers/link-browser";
 import { showSheet } from "../ui/overlays/sheet";
 import {
 	type BlockOptions,
@@ -586,8 +568,6 @@ const cfgLiveUiSettings = combine({
 	"tui.codeFrame": cfgTuiCodeFrame,
 	"tui.renderSvg": cfgTuiRenderSvg,
 	"tui.renderEmbeds": cfgTuiRenderEmbeds,
-	"extensionRenderers.assistantText": cfgExtensionAssistantTextRenderers,
-	"extensionRenderers.transcriptPresenters": cfgExtensionTranscriptPresenters,
 	"tui.autoGraph": cfgTuiAutoGraph,
 	"tui.textSizing": cfgTuiTextSizing,
 	"tui.tight": cfgTuiTight,
@@ -871,24 +851,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	loopPrompt: string | undefined = undefined;
 	loopLimit: LoopLimitRuntime | undefined = undefined;
 	loopCondition: LoopConditionConfig | undefined = undefined;
-	/** Last state reported through `mode_changed`; starts inactive so a restored session's modes are reported too. */
-	#reportedModeState: SessionModeState = {
-		plan: { status: "inactive" },
-		goal: { status: "inactive" },
-		loop: { status: "inactive" },
-	};
-	#reportedModeKey = JSON.stringify(this.#reportedModeState);
-	/** A `ctx.sessionModes.set()` transition is running: concurrent calls are refused. */
-	#modeSetInFlight = false;
-	/** Open mode transitions; `mode_changed` waits until the outermost one settles. */
-	#modeChangeHolds = 0;
-	#modeChangeAwaitsSessionTransition = false;
-	/** False until init() has restored the journaled modes. */
-	#modesRestored = false;
-	readonly sessionModes: ExtensionSessionModes = {
-		getState: () => this.#getSessionModeState(),
-		set: request => this.#setSessionMode(request),
-	};
 	/** Aborts the in-flight `--while` / `--until` evaluation so its child process cannot outlive the loop. */
 	#loopConditionAbort: AbortController | undefined;
 	#loopAutoSubmitTimer: NodeJS.Timeout | undefined;
@@ -951,7 +913,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	bashRun: ExecRun | undefined = undefined;
 	pythonRun: ExecRun | undefined = undefined;
 	isPythonMode = false;
-	isBtwMode = false;
 	streaming: AssistantView | undefined = undefined;
 	streamingMessage: AssistantMessage | undefined = undefined;
 	lastAssistantUsage: Usage | undefined = undefined;
@@ -1457,12 +1418,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	#planReviewAnnotationState = new Map<string, PlanReviewAnnotationState>();
 	/** Annotation state held until the associated queued refinement actually starts. */
 	#planReviewAnnotationStateBySubmission = new WeakMap<SubmittedUserInput, string>();
-	readonly lspServers: LspStartupServerInfo[] | undefined = undefined;
 	mcpManager?: MCPManager;
 	readonly #toolUiContextSetter: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
 	#fireworks: OverlayHandle | undefined;
-	readonly #btwController: BtwController;
-	readonly #remoteMainBtwController: BtwController;
 	readonly #tanCommandController: TanCommandController;
 	readonly #omfgController: OmfgController;
 	readonly #cleanseController: CleanseCommandController;
@@ -1662,7 +1620,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	#eventBusUnsubscribers: Array<() => void> = [];
 	/** Mirror of `tui.mouse`. */
 	#mouseCapture = false;
-	#linkBrowser: { replies: Signal<readonly LinkReply[]>; handle: OverlayHandle } | undefined;
 	#observerUiSyncTimer?: NodeJS.Timeout;
 	/** Feeds the dock tray; idle unless a native host advertises `tray`. */
 	readonly #tray: TrayFeed;
@@ -1709,7 +1666,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		session: AgentSession,
 		version: string,
 		setToolUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void = () => {},
-		lspServers: LspStartupServerInfo[] | undefined = undefined,
 		mcpManager?: MCPManager,
 		eventBus?: EventBus,
 		frame?: AppFrame,
@@ -1737,7 +1693,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#version = version;
 		this.#managedInstance = managedInstance;
 		this.#toolUiContextSetter = setToolUIContext;
-		this.lspServers = lspServers;
 		this.mcpManager = mcpManager;
 		// An MCP sign-in can wait for the user mid-turn, so it runs as a wait for the user.
 		this.mcpManager?.setAuthHandler((serverName, challenge) =>
@@ -1763,10 +1718,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#subagentEventBus = subagentEventBus;
 		if (eventBus) {
 			this.#eventBusUnsubscribers.push(
-				eventBus.on(LSP_STARTUP_EVENT_CHANNEL, data => {
-					if (cfgStartupQuiet.get(this.settings)) return;
-					this.#handleLspStartupEvent(data as LspStartupEvent);
-				}),
 				eventBus.on(MCP_CONNECTION_STATUS_EVENT_CHANNEL, data => {
 					if (!isMcpConnectionStatusEvent(data)) {
 						logger.warn("Ignoring malformed mcp:connection-status event", { data });
@@ -1790,10 +1741,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			cfgTuiMouse.listen(this.settings, on => {
 				this.#mouseCapture = on;
 				this.shell.setInlineMouse(on ? "any" : "off");
-				this.syncExtensionLinks();
 			}),
 		);
-		setExtensionLinkClicksProvider(() => this.#extensionLinkClicksAvailable());
 
 		// A fresh session's meter keeps the prepainted bar's predicted context until startup reads begin.
 		const startupContext = session.messages.length === 0 ? this.#frame.predictedContext : undefined;
@@ -1837,9 +1786,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			expanded: () => this.#display.toolOutputExpanded(),
 			activityVisible: () => this.#display.toolActivity() !== "hidden",
 			advisorCollapsedLines: () => cfgDisplayAdvisorCollapsedLines.get(this.settings),
-			renderer: customType => this.viewSession.extensionRunner?.getMessageRenderer(customType),
-			onRenderError: (customType, error) =>
-				logger.warn("Extension message renderer failed", { customType, error: String(error) }),
 			imageLinks: (_message, images) => imageLinksForMessage(images, this.viewSession.sessionManager),
 			audioFile: source => resolveSessionMediaPath(source, this.viewSession.sessionManager),
 			showImages: this.#display.showImages,
@@ -1983,8 +1929,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#pendingSlashCommands = this.#buildPendingSlashCommands();
 
 		this.#uiHelpers = new UiHelpers(this);
-		this.#btwController = new BtwController(this);
-		this.#remoteMainBtwController = new BtwController(this, { remoteMain: true, remoteOnly: true });
 		this.#tanCommandController = new TanCommandController(this);
 		this.#omfgController = new OmfgController(this);
 		this.#cleanseController = new CleanseCommandController(this);
@@ -2047,9 +1991,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.composer.setAddressee(id => (this.isAddressable(id) ? this.#fleet.addressee(id) : undefined));
 		this.#effect(() => this.composer.setPlaceholder(this.#composerHint()));
 		this.#effect(() => this.composer.setNativePlaceholder(this.#nativeComposerPlaceholder()));
-		// A `/btw` note or a draft skipping the waiting ask changes the composer's role and chip.
+		// A tangent or a draft skipping the waiting ask changes the composer's role and chip.
 		this.#effect(() => {
-			this.#btwController.isFocused();
 			this.#tangents.focused();
 			this.#extensionUiController.composerAsk();
 			untrack(() => this.syncComposerState());
@@ -2222,7 +2165,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Follow the started host: terminal appearance, mouse, link routing, the tray, frame settings. */
 	#bindShellHost(): void {
 		this.#eventBusUnsubscribers.push(cfgTuiMaxFps.listen(this.settings, () => this.#syncFrameSettings()));
-		this.shell.transcript.onSelect = href => this.#onTranscriptSelect(href);
 		// Fleet buttons (an unfolded agent's, a job thread's, a receipt's, a wait tile) act on their item.
 		this.shell.transcript.onAction = (act, value) => {
 			if (act.startsWith(SUBAGENT_FOCUS_ACT)) void this.focusAgentSession(act.slice(SUBAGENT_FOCUS_ACT.length));
@@ -2264,11 +2206,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			untrack(() => this.shell.host?.replayHistory());
 		});
 		this.shell.setInlineMouse(this.#mouseCapture ? "any" : "off");
-		// Tern routes link clicks itself: follow it as it comes and goes.
-		this.#effect(() => {
-			this.shell.native();
-			untrack(() => this.syncExtensionLinks());
-		});
 		// Tern draws the tray itself, and drops `tray` from its features while it cannot (its Agents tray
 		// turned off, a Tern too old for the tray attached): follow it as it comes and goes, so cards that
 		// settled meanwhile are rebuilt when it is back.
@@ -2474,8 +2411,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 			saveDraft: text => this.sessionManager.saveDraft(text),
 			disposeSession: async reason => {
-				await this.#btwController.dispose();
-				await this.#remoteMainBtwController.dispose();
 				await this.session.dispose({
 					reason,
 				});
@@ -2623,33 +2558,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 
 		await logger.time("InteractiveMode.init:hooks", () => this.initHooksAndCustomTools());
-		const extensionRunner = this.session.extensionRunner;
-		if (extensionRunner) {
-			const syncWidgets = () =>
-				this.hud.widgets.setOwnerVisibility(owner => !extensionRunner.isExtensionSuspended(owner));
-			syncWidgets();
-			this.#eventBusUnsubscribers.push(
-				extensionRunner.onSuspensionChange(() => {
-					syncWidgets();
-					this.#applyExtensionLinks();
-					this.#redrawExtensionLinks();
-					this.#syncTranscriptPresenters();
-				}),
-			);
-		}
-		this.#eventBusUnsubscribers.push(onTranscriptPresentersChanged(() => this.#syncTranscriptPresenters()));
-		this.#applyTranscriptPresenters();
 
 		this.session.setSessionBeforeSwitchReconciler?.(async () => {
 			await this.#liveCommandController.stop();
 		});
 		this.session.setSessionSwitchReconciler?.(() => this.#reconcileModeFromSession({ preserveActiveGoal: true }));
-		{
-			// Readiness precedes the restored modes' broadcast: a `mode_changed` handler may act on them.
-			using _hold = this.#holdModeChanges();
-			await logger.time("InteractiveMode.init:reconcileMode", () => this.#reconcileModeFromSession());
-			this.#modesRestored = true;
-		}
+		await logger.time("InteractiveMode.init:reconcileMode", () => this.#reconcileModeFromSession());
 
 		// Brand-new sessions (no context, no explicit mode) may start in plan mode. Not part of the switch
 		// reconciler: plan-approval handoffs and loop resets must never be dragged back into plan mode.
@@ -2690,11 +2604,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#eventBusUnsubscribers.push(this.#runScheduledPrompts());
 
 		this.#eventBusUnsubscribers.push(
-			// A run opens once (its loops each emit `agent_start`): a /btw topic left by a run a transition
-			// abandoned without `agent_end` must not carry into this one.
-			this.session.subscribeRunState(state => {
-				if (state === "running") this.#btwController.beginWorkingRun();
-			}),
 			this.session.subscribe(event => {
 				this.#followTrayMain(event);
 				if (event.type === "model_changed") this.session.prewarmModelConnection();
@@ -2702,13 +2611,6 @@ export class InteractiveMode implements InteractiveModeContext {
 				// A terminal provider failure is not a loop yield: resubmitting would only append turns.
 				if (event.type === "agent_end") {
 					const last = event.messages.findLast(message => message.role === "assistant");
-					// The run closed: its /btw side topic hands back what it has not judged.
-					if (!this.session.isRunActive)
-						// A stop or a provider failure gives its unjudged messages back, rather than sending them
-						// into the same failure.
-						this.#btwController.endWorkingSpan(
-							last?.stopReason === "aborted" || last?.stopReason === "error" ? "stopped" : "finished",
-						);
 					if (last?.stopReason === "error" && this.loopModeEnabled && this.loopPrompt) {
 						this.pauseLoop();
 					} else if (this.onInputCallback) {
@@ -2806,7 +2708,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#rebuildSlashCommandAutocomplete(this.sessionManager.getCwd());
 	}
 
-	/** Builtin, extension, custom, and `/skill:<name>` commands derived from live session state. */
+	/** Builtin, Markdown, native custom, MCP prompt, and `/skill:<name>` commands. */
 	#buildPendingSlashCommands(): SlashCommand[] {
 		this.#slashIconPreset = currentTheme().symbols.preset;
 		const builtinCommands: SlashCommand[] = buildTuiBuiltinSlashCommands(
@@ -2815,14 +2717,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		).map(cmd => ({
 			...cmd,
 			...slashIconFields(cmd.icon ?? "action"),
-		}));
-		const hookCommands: SlashCommand[] = (
-			this.session.extensionRunner?.getRegisteredCommands(BUILTIN_SLASH_COMMAND_RESERVED_NAMES) ?? []
-		).map(cmd => ({
-			name: cmd.name,
-			description: cmd.description ?? "(hook command)",
-			...slashIconFields("extension"),
-			getArgumentCompletions: cmd.getArgumentCompletions,
 		}));
 		const customCommands: SlashCommand[] = this.session.customCommands.map(loaded => {
 			const complete = loaded.command.getArgumentCompletions?.bind(loaded.command);
@@ -2843,7 +2737,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				skillCommandList.push({ name, description: skill.description, ...icon });
 			}
 		}
-		return [...builtinCommands, ...hookCommands, ...customCommands, ...skillCommandList];
+		return [...builtinCommands, ...customCommands, ...skillCommandList];
 	}
 
 	/** Reload session skills; the session's command-metadata notification rebuilds the picker. */
@@ -2854,9 +2748,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Reload slash commands and autocomplete for `cwd`; `preloaded` reuses discovery the session already ran. */
 	async refreshSlashCommandState(cwd?: string, preloaded?: ReadonlyArray<FileSlashCommand>): Promise<void> {
 		const basePath = cwd ?? this.sessionManager.getCwd();
-		const fileCommands = preloaded
-			? [...preloaded]
-			: await loadSlashCommands({ cwd: basePath, extensionRoots: this.session.effectiveExtensionRoots });
+		const fileCommands = preloaded ? [...preloaded] : await loadSlashCommands({ cwd: basePath });
 		this.session.setSlashCommands(fileCommands);
 		this.#rebuildSlashCommandAutocomplete(basePath);
 	}
@@ -3189,7 +3081,6 @@ export class InteractiveMode implements InteractiveModeContext {
 					}
 				: undefined,
 		});
-		this.#notifyModeChanged();
 	}
 
 	disableLoopMode(message?: string): void {
@@ -3260,196 +3151,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.loopCondition = condition;
 		this.#syncLoopModeStatus();
 		this.showStatus("Loop mode enabled.", feedback.state);
-	}
-
-	#getSessionModeState(): SessionModeState {
-		const goalState = this.session.getGoalModeState();
-		// A completed goal keeps its tool until the turn ends; it stays active until #exitGoalMode tears it down.
-		const goalActive = this.goalModeEnabled || goalState?.mode === "exiting";
-		return {
-			plan: this.planModeEnabled
-				? { status: "active", planFilePath: this.session.getPlanModeState()?.planFilePath }
-				: { status: "inactive" },
-			goal:
-				goalActive || this.goalModePaused
-					? {
-							status: goalActive ? "active" : "paused",
-							objective: goalState?.goal.objective,
-							tokenBudget: goalState?.goal.tokenBudget,
-						}
-					: { status: "inactive" },
-			loop: { status: !this.loopModeEnabled ? "inactive" : this.loopModePaused ? "paused" : "active" },
-		};
-	}
-
-	/** Report a committed mode change; during a session switch it waits so handlers see the restored modes. */
-	#notifyModeChanged(): void {
-		if (this.#modeChangeHolds > 0) return;
-		if (this.session.isSessionTransitioning) {
-			if (this.#modeChangeAwaitsSessionTransition) return;
-			this.#modeChangeAwaitsSessionTransition = true;
-			void this.session.waitForSessionTransition().then(() => {
-				this.#modeChangeAwaitsSessionTransition = false;
-				this.#notifyModeChanged();
-			});
-			return;
-		}
-		const state = this.#getSessionModeState();
-		const key = JSON.stringify(state);
-		if (key === this.#reportedModeKey) return;
-		const previous = this.#reportedModeState;
-		this.#reportedModeState = state;
-		this.#reportedModeKey = key;
-		void this.session.extensionRunner?.emit({ type: "mode_changed", previous, state: structuredClone(state) });
-	}
-
-	/** Defer `mode_changed` until a multi-step transition (goal entry/exit, session restore) settles. */
-	#holdModeChanges(): Disposable {
-		this.#modeChangeHolds++;
-		return {
-			[Symbol.dispose]: () => {
-				this.#modeChangeHolds--;
-				this.#notifyModeChanged();
-			},
-		};
-	}
-
-	async #setSessionMode(request: SessionModeRequest): Promise<SessionModeResult> {
-		const refuse = (code: Extract<SessionModeResult, { ok: false }>["code"], message: string): SessionModeResult => ({
-			ok: false,
-			code,
-			message,
-			state: this.#getSessionModeState(),
-		});
-		if (!cfgExtensionHandlersModeControl.get(this.session.settings)) {
-			return refuse("disabled", "Extension mode control is disabled in settings (extensionHandlers.modeControl).");
-		}
-		// Refuse rather than queue: a call from a handler of this transition's own events would deadlock.
-		if (this.#modeSetInFlight || this.#modeChangeHolds > 0) {
-			return refuse("busy", "Another mode transition is running; retry after it settles.");
-		}
-		if (!this.#modesRestored || this.session.isSessionTransitioning) {
-			return refuse("busy", "The session's saved modes are still being restored; retry after the switch settles.");
-		}
-		if (this.session.getGoalModeState()?.mode === "exiting") {
-			return refuse("busy", "The completed goal is still being torn down; retry after its `mode_changed`.");
-		}
-		const transition = this.#planSessionModeTransition(request);
-		if (transition === undefined) return { ok: true, changed: false, state: this.#getSessionModeState() };
-		if (typeof transition !== "function") return refuse(transition.code, transition.message);
-		if (this.session.isBusyForSnapshot) {
-			return refuse("busy", "The session is busy with a turn or compaction; retry once it is idle.");
-		}
-		const before = JSON.stringify(this.#getSessionModeState());
-		this.#modeSetInFlight = true;
-		const hold = this.#holdModeChanges();
-		try {
-			await transition();
-		} finally {
-			this.#modeSetInFlight = false;
-			hold[Symbol.dispose]();
-		}
-		const state = this.#getSessionModeState();
-		return { ok: true, changed: JSON.stringify(state) !== before, state };
-	}
-
-	/** Resolve a request against the slash commands' gates: `undefined` when it already holds, a refusal, or the transition. */
-	#planSessionModeTransition(
-		request: SessionModeRequest,
-	): { code: "conflict" | "disabled" | "invalid_request"; message: string } | (() => Promise<void>) | undefined {
-		const invalid = (message: string) => ({ code: "invalid_request" as const, message });
-		const conflict = (mode: string) => ({ code: "conflict" as const, message: `Exit ${mode} mode first.` });
-		const goalDisabled = { code: "disabled" as const, message: "Goal mode is disabled in settings (goal.enabled)." };
-		const goalBlocks = this.goalModeEnabled || this.goalModePaused;
-		switch (request?.mode) {
-			case "plan":
-				if (request.action === "exit") return this.planModeEnabled ? () => this.#exitPlanMode() : undefined;
-				if (request.action !== "enter") break;
-				if (this.planModeEnabled) return undefined;
-				if (!cfgPlanEnabled.get(this.session.settings)) {
-					return { code: "disabled", message: "Plan mode is disabled in settings (plan.enabled)." };
-				}
-				if (goalBlocks) return conflict("goal");
-				return () => this.#enterPlanMode();
-			case "goal":
-				switch (request.action) {
-					case "enter": {
-						const objective = typeof request.objective === "string" ? request.objective.trim() : "";
-						if (!objective) return invalid("Goal objective must be a non-empty string.");
-						const budget = request.tokenBudget;
-						if (budget !== undefined && !(Number.isInteger(budget) && budget > 0)) {
-							return invalid("Goal tokenBudget must be a positive integer.");
-						}
-						if (this.goalModeEnabled) {
-							const current = this.session.getGoalModeState()?.goal;
-							if (current?.objective === objective && current.tokenBudget === budget) return undefined;
-							return invalid("A goal is already active; drop it before setting a new objective.");
-						}
-						if (this.goalModePaused) return invalid("Resume or drop the paused goal first.");
-						if (!cfgGoalEnabled.get(this.session.settings)) return goalDisabled;
-						if (this.planModeEnabled) return conflict("plan");
-						return () => this.#enterGoalMode({ objective, tokenBudget: budget });
-					}
-					case "pause":
-						if (this.goalModeEnabled) return () => this.#pauseGoalAction();
-						return this.goalModePaused ? undefined : invalid("There is no active goal to pause.");
-					case "resume":
-						if (this.goalModeEnabled) return undefined;
-						if (!this.#getPausedGoalState()) return invalid("There is no paused goal to resume.");
-						if (!cfgGoalEnabled.get(this.session.settings)) return goalDisabled;
-						if (this.planModeEnabled) return conflict("plan");
-						return () => this.#enterGoalMode({ resume: true });
-					case "drop":
-						if (!goalBlocks) return undefined;
-						return async () => {
-							await this.session.goalRuntime.dropGoal();
-							await this.#exitGoalMode({ reason: "dropped" });
-						};
-				}
-				break;
-			case "loop": {
-				if (request.action === "exit") return this.loopModeEnabled ? async () => this.disableLoopMode() : undefined;
-				if (request.action !== "enter") break;
-				const { limit, condition } = request;
-				const prompt = typeof request.prompt === "string" ? request.prompt.trim() : request.prompt;
-				if (prompt !== undefined && (typeof prompt !== "string" || !prompt)) {
-					return invalid("Loop prompt must be a non-empty string.");
-				}
-				const validLimit =
-					limit === undefined ||
-					(limit?.kind === "iterations" && Number.isSafeInteger(limit.iterations) && limit.iterations > 0) ||
-					(limit?.kind === "duration" && Number.isFinite(limit.durationMs) && limit.durationMs > 0);
-				if (!validLimit)
-					return invalid("Loop limit needs a positive integer `iterations` or positive `durationMs`.");
-				if (
-					condition !== undefined &&
-					(typeof condition?.command !== "string" ||
-						!condition.command.trim() ||
-						typeof condition.until !== "boolean")
-				) {
-					return invalid("Loop condition needs a non-empty `command` and a boolean `until`.");
-				}
-				if (this.loopModeEnabled) {
-					if (limit !== undefined || condition !== undefined) {
-						return invalid("Loop mode is already active; exit it before changing its bounds.");
-					}
-					if (prompt !== undefined && (prompt !== this.loopPrompt || this.loopModePaused)) {
-						return async () => this.setLoopPrompt(prompt);
-					}
-					if (!this.loopModePaused) return undefined;
-					// A paused loop resumes waiting: the next prompt becomes its body again.
-					return async () => {
-						this.loopModePaused = false;
-						this.#syncLoopModeStatus();
-					};
-				}
-				return async () => {
-					this.#enableLoopMode(limit, condition);
-					if (prompt !== undefined) this.setLoopPrompt(prompt);
-				};
-			}
-		}
-		return invalid("Unknown mode or action.");
 	}
 
 	recordLocalSubmission(text: string, imageCount = 0, richText?: readonly RichTextPart[]): () => void {
@@ -3672,8 +3373,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#working.setMessage(undefined);
 		this.clearWorking("turn");
 		this.rebuildChatFromMessages();
-		// A /btw inject keeps its own retry.
-		if (this.#btwController.reclaimDroppedPrompt(prompt)) return;
 		// The rebuild drops transient notices, including the one that refused this prompt.
 		if (prompt.reason) this.showError(prompt.reason);
 		// The drop arrives asynchronously: never clobber a draft typed meanwhile.
@@ -3867,15 +3566,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#syncTranscriptDisplaySettings();
 			resetDisplay = true;
 		}
-		// The rebuild keeps the streaming reply's components, so hand them the new renderers directly.
-		if (any("extensionRenderers.assistantText")) {
-			this.closeLinkBrowser();
-			this.#applyExtensionLinks();
-			this.#presenter.refreshRenderers();
-			this.#eventController.applyAssistantTextRenderers();
-			rebuildChat = true;
-		}
-		if (any("extensionRenderers.transcriptPresenters")) this.#syncTranscriptPresenters();
 		// Rows in scrollback were written with the old link and heading forms.
 		if (any("tui.hyperlinks", "tui.textSizing")) {
 			this.#syncFrameSettings();
@@ -3916,158 +3606,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.updateEditorBorderColor();
 	}
 
-	/** The viewed session's extension link schemes, as last pushed to the Markdown painter. */
-	#linkSchemes: readonly string[] = [];
-
-	/** Push the viewed session's link schemes to the Markdown painter (only while links route here); true when changed. */
-	#applyExtensionLinks(): boolean {
-		const viewed = this.viewSession.extensionRunner;
-		viewed?.followSuspension(this.session.extensionRunner);
-		const schemes = this.#extensionLinkClicksAvailable() ? [...(viewed?.getLinkSchemes() ?? [])].sort() : [];
-		const changed =
-			schemes.length !== this.#linkSchemes.length || schemes.some((scheme, i) => scheme !== this.#linkSchemes[i]);
-		this.#linkSchemes = schemes;
-		setLinkSchemes(schemes);
-		return changed;
-	}
-
-	/** Schemes are registered, Tern does not route clicks itself, and a hint key or `tui.mouse` can pick links. */
-	#extensionLinkClicksAvailable(): boolean {
-		const schemes = this.viewSession.extensionRunner?.getLinkSchemes() ?? [];
-		if (schemes.length === 0 || this.shell.native()) return false;
-		return this.#mouseCapture || this.keybindings.keysFor("app.links.hint").length > 0;
-	}
-
-	/** Re-evaluate link routing (mouse capture, native rendering, bindings, schemes changed). */
-	syncExtensionLinks(): void {
-		if (this.#applyExtensionLinks()) this.#redrawExtensionLinks();
-	}
-
-	/** Close the stale link browser and replay scrollback so retired rows draw the new links. */
-	#redrawExtensionLinks(): void {
-		this.closeLinkBrowser();
-		this.#presenter.refreshRenderers();
-		this.#eventController.applyAssistantTextRenderers();
-		this.shell.host?.replayHistory();
-	}
-
-	/** Raise `link_activate` for `url` on the extension runner of the transcript it was drawn in. */
-	#activateLink(url: string, runner: ExtensionRunner | undefined): boolean {
-		if (!runner) return false;
-		// A focused subagent's runner is headless: hand its handler the UI drawing that transcript.
-		runner.emitLinkActivate(url, this.session.extensionRunner?.getUIContext()).catch((error: unknown) => {
-			logger.warn("link_activate dispatch failed", { url, error: String(error) });
-		});
-		return true;
-	}
-
-	#onTranscriptSelect(href: string): void {
-		const colon = href.indexOf(":");
-		if (colon <= 0 || !this.#linkSchemes.includes(href.slice(0, colon).toLowerCase())) return;
-		this.#activateLink(href, this.viewSession.extensionRunner);
-	}
-
-	/** Link-hint mode: the link browser tags every extension link of the viewed transcript. */
-	startLinkHints(): boolean {
-		if (this.#linkSchemes.length === 0) return false;
-		if (!this.openLinkBrowser() && !this.#linkBrowser) this.showStatus("No extension links in the transcript");
-		return true;
-	}
-
-	/** Tags are typed into the link browser, which holds the keys while open. */
-	get linkHintsActive(): boolean {
-		return false;
-	}
-
-	typeLinkHint(_letter: string): void {
-		this.closeLinkBrowser();
-	}
-
-	cancelLinkHints(): void {
-		this.closeLinkBrowser();
-	}
-
-	/** The viewed branch's replies as the link browser reads them (a streaming reply as far as it came). */
-	#linkReplies(): LinkReply[] {
-		const view = this.viewSession;
-		const replies: LinkReply[] = [];
-		const renderers = view.extensionRunner?.getAssistantTextRenderers() ?? [];
-		// A reply as the transcript draws it: the extensions' text renderers may add links.
-		const drawn = (message: AssistantMessage, streaming: boolean): string => {
-			if (renderers.length === 0) return this.extractAssistantText(message);
-			const copy = structuredClone(message);
-			let text = "";
-			message.content.forEach((content, index) => {
-				if (content.type === "text") text += renderAssistantText(renderers, copy, index, content.text, streaming);
-			});
-			return text.trim();
-		};
-		for (const entry of view.sessionManager.getBranch()) {
-			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-			const text = drawn(entry.message, false);
-			if (text) replies.push({ id: entry.id, text });
-		}
-		const streaming = view.isStreaming ? this.streamingMessage : undefined;
-		if (streaming) replies.push({ id: "omp:link-browser-streaming-reply", text: drawn(streaming, true) });
-		return replies;
-	}
-
-	openLinkBrowser(): boolean {
-		if (this.#linkBrowser || this.#linkSchemes.length === 0) return false;
-		const runner = this.viewSession.extensionRunner;
-		const replies = signal<readonly LinkReply[]>(this.#linkReplies());
-		if (!hasExtensionLinks(replies.peek(), this.#linkSchemes)) return false;
-		const schemes = this.#linkSchemes;
-		const handle = this.shell.overlays.show(
-			() =>
-				jsx(LinkBrowser, {
-					replies,
-					schemes,
-					rows: () => this.shell.size().rows,
-					onActivate: (url: string) => {
-						this.closeLinkBrowser();
-						this.#activateLink(url, runner);
-					},
-					onClose: () => this.closeLinkBrowser(),
-				}),
-			{ onClose: () => (this.#linkBrowser = undefined) },
-		);
-		this.#linkBrowser = { replies, handle };
-		return true;
-	}
-
-	closeLinkBrowser(): void {
-		const open = this.#linkBrowser;
-		if (!open) return;
-		this.#linkBrowser = undefined;
-		open.handle.close();
-	}
-
-	rerenderInLinkBrowser(_timestamp: number): void {
-		this.#linkBrowser?.replies.set(this.#linkReplies());
-	}
-
-	/** Install the main session's transcript presenters; true when changed. */
-	#applyTranscriptPresenters(): boolean {
-		const runner = this.viewSession === this.session ? this.session.extensionRunner : undefined;
-		return this.#presenter.setPresenters(runner?.getTranscriptPresenters() ?? []);
-	}
-
-	#syncTranscriptPresenters(): void {
-		if (this.#applyTranscriptPresenters()) this.refreshTranscriptPresentation();
-	}
-
-	refreshTranscriptPresentation(ids?: ReadonlySet<string>): void {
-		this.#presenter.refreshPresentation(ids);
-	}
-
-	redrawTranscriptBlocks(
-		blocks: Iterable<TranscriptBlock>,
-		redraw: (block: TranscriptBlock, entry: TranscriptEntry | undefined) => boolean,
-	): void {
-		this.shell.transcript.redraw(blocks, block => redraw(block, this.#presenter.transcriptEntry(block)));
-	}
-
 	#handleSessionAccentInputsChanged(): void {
 		this.statusLine.refresh();
 		this.updateEditorBorderColor();
@@ -4076,7 +3614,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	updateEditorBorderColor(): void {
 		const accentEnabled = !isSettingsInitialized() || cfgStatusLineSessionAccent.get(settings) !== false;
 		const sessionName = accentEnabled ? this.sessionManager.getSessionName() : undefined;
-		const inputMode = this.isBashMode ? "bash" : this.isPythonMode ? "python" : this.isBtwMode ? "btw" : undefined;
+		const inputMode = this.isBashMode ? "bash" : this.isPythonMode ? "python" : undefined;
 		const color = composerBorderColor({
 			inputMode,
 			vimMode: this.composer.vimMode(),
@@ -4107,10 +3645,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				? { shell: { kind: "bash", excluded: draft.startsWith("!!") } }
 				: this.isPythonMode
 					? { shell: { kind: "python", excluded: draft.startsWith("$$") } }
-					: this.isBtwMode
-						? { shell: { kind: "btw", excluded: false } }
-						: {}),
-			...(untrack(() => this.isBtwFocused) ? { btw: true } : {}),
+					: {}),
 			...(tangent !== undefined ? { tangent } : {}),
 			...(viewing ? { viewing } : {}),
 			...(untrack(() => this.#extensionUiController.composerAsk()) === "skip" ? { skipsAsk: true } : {}),
@@ -4198,10 +3733,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 	}
 
-	/** Tern's empty-composer text: `/btw`, the ask above, the focused subagent, else the session title in italics. */
+	/** Tern's empty-composer text: the ask above, the focused subagent, else the session title in italics. */
 	#nativeComposerPlaceholder(): TspText | undefined {
 		this.#composerHintRevision();
-		if (this.isBtwFocused) return "Ask about this…";
 		const tangent = this.#tangents.focused();
 		if (tangent !== undefined) return `Message ${tangent}`;
 		if (this.#extensionUiController.composerAsk()) return NATIVE_ASK_PLACEHOLDER;
@@ -4273,7 +3807,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		// `renderSessionContext` clears `pendingTools`: restore the in-flight entries so deltas route into them.
 		for (const [id, tool] of livePendingTools) this.pendingTools.set(id, tool);
 		this.#eventController.reconcileReadGroupAfterRebuild();
-		void this.#btwController.placeNotes();
 		// Before its `message_start`, the just-submitted message lives only in the optimistic row (#2372).
 		this.#replayOptimisticUserMessage();
 	}
@@ -4439,7 +3972,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	#updatePlanModeStatus(): void {
 		this.statusLine.setModes({ plan: this.planModeEnabled });
-		this.#notifyModeChanged();
 	}
 
 	/** Anchored HUD of in-flight subagents, driven by observer-registry change events. */
@@ -4462,7 +3994,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		const enabled = this.goalModeEnabled;
 		const paused = this.goalModePaused;
 		this.statusLine.setModes({ goal: enabled || paused ? { enabled, paused } : undefined });
-		this.#notifyModeChanged();
 	}
 
 	#resetGoalContinuationSuppression(): void {
@@ -4605,8 +4136,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Reconcile mode state from session entries on resume/switch. */
 	async #reconcileModeFromSession(options?: { preserveActiveGoal?: boolean }): Promise<void> {
-		// Report only the restored result, not the cleared state in between.
-		using _hold = this.#holdModeChanges();
 		const sessionContext = this.sessionManager.buildSessionContext();
 		// A session recording no model keeps the live (transient plan-role) model: restore the pre-plan one.
 		await this.#clearTransientModeState({ restorePlanModel: Object.keys(sessionContext.models).length === 0 });
@@ -4843,7 +4372,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		resume?: boolean;
 		silent?: boolean;
 	}): Promise<void> {
-		using _hold = this.#holdModeChanges();
 		if (this.goalModeEnabled) return;
 		if (this.planModeEnabled) return this.showWarning("Exit plan mode first.");
 		// Goal mode runs through the `goal` tool, which a --no-tools session does not register.
@@ -4898,7 +4426,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		paused?: boolean;
 		reason?: "completed" | "paused" | "dropped";
 	}): Promise<void> {
-		using _hold = this.#holdModeChanges();
 		// Not gated on goalModeEnabled: a pause's goal_updated clears that flag before this runs.
 		await this.#removeGoalToolPreservingRoster();
 		const currentState = this.session.getGoalModeState();
@@ -5700,7 +5227,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async #pauseGoalAction(): Promise<void> {
-		using _hold = this.#holdModeChanges();
 		if (!this.goalModeEnabled) {
 			this.showWarning("No active goal to pause.");
 			return;
@@ -5872,8 +5398,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (planState?.enabled && planState.planFilePath !== planFilePath) {
 			this.session.setPlanModeState({ ...planState, planFilePath });
 			this.sessionManager.appendModeChange("plan", this.#planModeJournalData(planFilePath));
-			// Reported only once committed: the next planning turn reads this state.
-			this.#notifyModeChanged();
 		}
 
 		// Model-tier slider picking the role model that executes the plan: starts on `default`, hidden for one tier.
@@ -5977,7 +5501,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				: undefined,
 		};
 		const pending = this.#pendingPlanReview;
-		const extensionRunner = this.session.extensionRunner;
+		const extensionRunner = builtinRunnerFor(this.session);
 		// `plan_review_resolved` reports the overlay closing (not the pick), after `plan_review_requested` was delivered.
 		const requestDelivered = Promise.withResolvers<void>();
 		const choicePromise = this.showPlanReview(
@@ -6272,10 +5796,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			});
 			this.#ownsStartedUi = false;
 		}
-		// The Markdown painter's link schemes and the link-click provider are process-wide.
-		setLinkSchemes([]);
-		setExtensionLinkClicksProvider(undefined);
-		this.#presenter.setPresenters([]);
 		this.isInitialized = false;
 	}
 
@@ -6288,7 +5808,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	/** Close the session and quit; operator quits are cancellable (extensions are asked first). */
+	/** Close the session and quit; operator quits can be cancelled before teardown begins. */
 	async shutdown(options?: { cancellable?: boolean }): Promise<void> {
 		if (this.#isShuttingDown) {
 			// Another close request ends the pending attempt's prompts; that attempt keeps the teardown.
@@ -6320,14 +5840,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				return;
 			}
 		}
-		// Reversible decisions first: a refusal leaves the session exactly as it was.
-		if (options?.cancellable !== false && !(await this.session.confirmClose(signal))) {
-			this.#abandonClose();
-			// The refusal covers only this quit, not a pending `ctx.shutdown()`.
-			if (this.shutdownRequested) void this.checkShutdownRequested();
-			return;
-		}
-		// A signal teardown or stop() took over while extensions were asked.
+		// A signal teardown or stop() took over while the managed-instance prompt was open.
 		if (this.session.isDisposed || this.#dialogLifetime.signal.aborted) return;
 		const worktreePlan = await this.#planOwnedWorktreeExit(signal);
 		try {
@@ -6967,19 +6480,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#uiHelpers.showActiveModelNotice();
 	}
 
-	#handleLspStartupEvent(event: LspStartupEvent): void {
-		if (event.type === "failed") {
-			this.showWarning(`LSP startup failed: ${event.error}. It will retry lazily on write.`);
-			return;
-		}
-
-		const failed = event.servers.filter(server => server.status === "error");
-		if (failed.length === 0) return;
-		const detail = failed.length === 1 && failed[0].error ? `: ${failed[0].error}` : "";
-		const names = failed.map(server => server.name).join(", ");
-		this.showWarning(`LSP startup failed for ${names}${detail}. It will retry lazily on write.`);
-	}
-
 	#warnThemeLoadError(): void {
 		const failure = getThemeLoadError();
 		const message = failure && `Theme "${failure.name}" could not load; using "dark". ${failure.error}`;
@@ -7109,16 +6609,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async renderInitialMessages(options?: RenderInitialMessagesOptions): Promise<void> {
-		// A focus switch replays another session's transcript: claim that session's link schemes first.
-		this.#applyExtensionLinks();
-		this.#applyTranscriptPresenters();
 		await this.#uiHelpers.renderInitialMessages(options);
 		this.#reconcileWithTranscript();
 	}
 
 	/** Bring transcript-anchored state in line with a transcript just replayed or cut in place. */
 	#reconcileWithTranscript(): void {
-		void this.#btwController.placeNotes();
 		this.syncRetryHintRow();
 		// A switch or tree move that changes the transcript strands a `/compact` queued for the old position.
 		this.#inputController.releaseStaleYieldCompaction();
@@ -7384,11 +6880,6 @@ export class InteractiveMode implements InteractiveModeContext {
 				answerAsk: (askId, answers) => this.#extensionUiController.answerRemoteAsk(askId, answers),
 				getAgents: () => (this.#remoteAgentSnapshot ??= this.#remoteAgentSummaries()),
 				getSubagentCount: () => AgentRegistry.global().listVisibleTo(MAIN_AGENT_ID).length,
-				getBtwTopics: topicIds => this.#remoteMainBtwController.remoteTopics(topicIds),
-				startBtw: (question, topicId, signal, images) =>
-					this.#remoteMainBtwController.startRemote(question, topicId, signal, images),
-				cancelBtw: topicId => this.#remoteMainBtwController.cancelRemote(topicId),
-				subscribeBtw: listener => this.#remoteMainBtwController.subscribeRemote(listener),
 				getCompactModes: () => COMPACT_MODES.map(mode => mode.name),
 				isBranchSummaryEnabled: () => cfgBranchSummaryEnabled.get(this.settings),
 				getGitBranch: () => this.statusLine.cachedGitBranch(),
@@ -7563,9 +7054,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			});
 	}
 
-	/** End the session-bound side requests (`/btw`, `/omfg`, `/cleanse`). */
+	/** End the session-bound side requests (`/omfg`, `/cleanse`). */
 	async #disposeSideRequests(): Promise<void> {
-		await Promise.all([this.#btwController.dispose(), this.#remoteMainBtwController.dispose()]);
 		this.#omfgController.dispose();
 		this.#cleanseController.dispose();
 	}
@@ -7657,10 +7147,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		} catch (err) {
 			this.showWarning(`Worktree not created: ${errorMessage(err)}`);
 		}
-	}
-
-	withBtwSessionMove(operation: () => Promise<boolean>): Promise<boolean> {
-		return this.#btwController.withSessionMove(operation);
 	}
 
 	handleRenameCommand(title: string): Promise<void> {
@@ -7889,8 +7375,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showHistorySearch();
 	}
 
-	showExtensionsDashboard(): void {
-		void this.#selectorController.showExtensionsDashboard();
+	showResourcesDashboard(): void {
+		void this.#selectorController.showResourcesDashboard();
 	}
 
 	showAgentsDashboard(): void {
@@ -7907,10 +7393,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void> {
 		return this.#selectorController.switchSessionModel(model, thinkingLevel, speed);
-	}
-
-	showPluginSelector(mode?: "install" | "uninstall"): Promise<void> {
-		return this.#selectorController.showPluginSelector(mode);
 	}
 
 	showUserMessageSelector(options?: RewindOpen): Promise<void> {
@@ -8016,20 +7498,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#inputController.handleQueueCommand(message, detached);
 	}
 
-	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean> {
-		return this.#btwController.start(question, images, title);
-	}
-
 	handleTanCommand(work: string, images?: ImageContent[]): Promise<boolean> {
 		return this.#tanCommandController.start(work, images);
-	}
-
-	hasActiveBtw(): boolean {
-		return this.#btwController.hasActiveRequest();
-	}
-
-	handleBtwEscape(): boolean {
-		return this.#btwController.handleEscape();
 	}
 
 	focusAsk(): boolean {
@@ -8038,10 +7508,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	cancelAsk(): boolean {
 		return this.#extensionUiController.cancelAsk();
-	}
-
-	get isBtwFocused(): boolean {
-		return this.#btwController.isFocused();
 	}
 
 	get tangentFocus(): string | undefined {
@@ -8058,72 +7524,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	dispatchTangent(work: string, start: number): TanDispatch {
 		return this.#tangents.dispatch(work, start);
-	}
-
-	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean> {
-		return this.#btwController.submitFollowUp(question, images);
-	}
-
-	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean> {
-		return this.#btwController.askWhileWorking(message);
-	}
-
-	canBranchBtw(): boolean {
-		return this.#btwController.canBranch();
-	}
-
-	/** Reserves plain `b` only after /btw has a completed branch action to handle. */
-	handlesBtwBranchKey(): boolean {
-		return this.#btwController.handlesBranchKey();
-	}
-
-	handleBtwBranchKey(): Promise<boolean> {
-		return this.#btwController.handleBranch();
-	}
-
-	canCopyBtw(): boolean {
-		return this.#btwController.canCopy();
-	}
-
-	handleBtwCopyKey(): Promise<boolean> {
-		return this.#btwController.handleCopy();
-	}
-
-	canFollowUpBtw(): boolean {
-		return this.#btwController.canFollowUp();
-	}
-
-	handleBtwFollowUpKey(): boolean {
-		return this.#btwController.handleFollowUp();
-	}
-
-	handleBtwInjectKey(): boolean {
-		return this.#btwController.handleInject();
-	}
-
-	handleBtwFoldKey(): boolean {
-		return this.#btwController.handleFoldKey();
-	}
-
-	async handleBtwBranch(
-		question: string,
-		assistantMessage: AssistantMessage,
-		leafId: string,
-		sessionId: string,
-		images?: ImageContent[],
-	): Promise<void> {
-		try {
-			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images);
-			if (result.cancelled) return;
-			await this.#disposeSideRequests();
-			await this.renderInitialMessages({ clearTerminalHistory: true });
-			this.updateEditorBorderColor();
-			this.showStatus(
-				result.sessionFile ? `Branched /btw to ${path.basename(result.sessionFile)}` : "Branched /btw",
-			);
-		} catch (error) {
-			this.showError(`Cannot branch /btw: ${errorMessage(error)}`);
-		}
 	}
 
 	handleOmfgCommand(complaint: string): Promise<void> {
@@ -8234,10 +7634,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	openExternalEditor(): void {
 		void this.#inputController.openExternalEditor();
-	}
-
-	registerExtensionShortcuts(): void {
-		this.#inputController.registerExtensionShortcuts();
 	}
 
 	initHooksAndCustomTools(): Promise<void> {

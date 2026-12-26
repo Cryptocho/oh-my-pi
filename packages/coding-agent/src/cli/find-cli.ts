@@ -111,7 +111,7 @@ export async function runFindCommand(cmd: FindCommandArgs): Promise<void> {
 		process.exit(1);
 	}
 
-	// Settings and extensions belong to the searched project; a file or URL
+	// Settings and project resources belong to the searched project; a file or URL
 	// scope has none of its own, so it keeps the caller's.
 	const baseCwd = root.type === "directory" && !isUrlPath(root.path) ? root.path : cwd;
 	log("resolving judge");

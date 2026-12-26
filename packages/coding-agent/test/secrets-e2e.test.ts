@@ -7,7 +7,6 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import { cfgSecretsEnabled } from "@oh-my-pi/pi-coding-agent/secrets/settings";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -20,6 +19,7 @@ import * as utils from "@oh-my-pi/pi-utils";
 import { flattenRichText } from "@oh-my-pi/pi-wire";
 import { richTextFromProviderText, richTextToMarkdownView } from "../src/atoms/format";
 import { scanWireReferences } from "../src/atoms/wire-reference";
+import * as sdk from "../src/sdk";
 import { withBrowserPromiseCombinatorTracking } from "../src/tools/run-scope";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { waitFor } from "./helpers/t-coding-agen-34";
@@ -75,7 +75,6 @@ describe("session secret boundaries", () => {
 		overrides: Record<string, unknown> = {},
 		toolNames: sdk.CreateAgentSessionOptions["toolNames"] = [],
 		sessionManager?: SessionManager,
-		extensions?: sdk.CreateAgentSessionOptions["extensions"],
 	): Promise<AgentSession> {
 		if (!dir) {
 			dir = await utils.TempDir.create("omp-secrets-e2e-");
@@ -107,14 +106,11 @@ describe("session secret boundaries", () => {
 			}),
 			model,
 			toolNames,
-			disableExtensionDiscovery: true,
-			extensions,
 			contextFiles: [],
 			skills: [],
 			promptTemplates: [],
 			slashCommands: [],
 			enableMCP: false,
-			enableLsp: false,
 			enableIrc: false,
 			skipPythonPreflight: true,
 		});
@@ -280,7 +276,7 @@ describe("session secret boundaries", () => {
 		expect(unknown?.content).toMatchObject([{ type: "text", text: `Echo ${guess}` }]);
 	});
 
-	it("binds a built-in provider alias only after the payload hook leaves its capability on wire", async () => {
+	it("binds a built-in provider alias only if the final payload carries its capability", async () => {
 		const execute = bashEcho();
 		const requests: string[] = [];
 		using server = Bun.serve({
@@ -329,19 +325,20 @@ describe("session secret boundaries", () => {
 			reasoning: false,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		});
-		// Assigned after the session opens; the request hook reads it at request time.
-		let removed: string | undefined = undefined;
-		const target = await openSession(model, {}, ["bash"], undefined, [
-			api => {
-				api.on("before_provider_request", ({ payload }) => {
-					if (!removed) return undefined;
-					return JSON.parse(JSON.stringify(payload).replaceAll(removed, () => "$$SEC2$$"));
-				});
-			},
-		]);
+		const target = await openSession(model, {}, ["bash"]);
 		const { placeholder } = await target.registerNamedSecret(NAMED_ATOM.id, SECRET);
 		const other = { type: "secret", id: "second-key" } as const;
-		removed = (await target.registerNamedSecret(other.id, EPHEMERAL_SECRET)).placeholder;
+		const removed = (await target.registerNamedSecret(other.id, EPHEMERAL_SECRET)).placeholder;
+		const stream = target.agent.streamFn;
+		vi.spyOn(target.agent, "streamFn").mockImplementation((requestModel, context, options) =>
+			stream(requestModel, context, {
+				...options,
+				onPayload: async (payload, payloadModel, signal) => {
+					const replacement = await options?.onPayload?.(payload, payloadModel, signal);
+					return JSON.parse(JSON.stringify(replacement ?? payload).replaceAll(removed, () => "$$SEC2$$"));
+				},
+			}),
+		);
 		await target.prompt("Use two credentials", { richText: ["Keep ", NAMED_ATOM, "; remove ", other] });
 		expect(requests[0]).toContain('Keep $$SEC1$$; remove $$SEC2$$\\n<SEC id=\\"1\\" name=\\"api-key\\"/>');
 		expect(execute.mock.calls.map(call => call[1].command)).toEqual([`echo ${SECRET} $$SEC2$$`]);
@@ -424,10 +421,10 @@ describe("session secret boundaries", () => {
 			dir!.join("implicit-agent", "secret-placeholder.key"),
 		);
 		let child: AgentSession | undefined;
-		const realCreateSession = sdk.createAgentSession;
-		vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
-			const result = await realCreateSession(options);
-			if (options?.taskDepth === 1) child = result.session;
+		const realCreateSession = sdk.createAgentSessionForTask;
+		vi.spyOn(sdk, "createAgentSessionForTask").mockImplementation(async (...args) => {
+			const result = await realCreateSession(...args);
+			if (args[0].taskDepth === 1) child = result.session;
 			return result;
 		});
 		const named = await target.registerNamedSecret(NAMED_ATOM.id, SECRET);
@@ -652,7 +649,7 @@ describe("session secret boundaries", () => {
 		expect(target.obfuscator?.obfuscates()).toBe(false);
 	});
 
-	it("preserves ephemeral pasted grants across branch(entryId) and branchFromBtw()", async () => {
+	it("preserves ephemeral pasted grants across branch(entryId)", async () => {
 		const model = createMockModel();
 		const execute = bashEcho();
 		const target = await openSession(model, {}, ["bash"]);
@@ -680,19 +677,5 @@ describe("session secret boundaries", () => {
 		model.push(() => ({ content: ["After branch"] }));
 		await target.prompt("Turn 3 after branch");
 		expect(execute.mock.calls[1]?.[1]).toMatchObject({ command: `echo ${EPHEMERAL_SECRET}` });
-
-		// Also verify branchFromBtw() preserves ephemeral grants
-		const leafId = target.sessionManager.getLeafId()!;
-		const sessionId = target.sessionManager.getSessionId();
-		const lastAssistant = [...target.messages].reverse().find(m => m.role === "assistant")!;
-		await target.branchFromBtw("Side question", lastAssistant, leafId, sessionId);
-		expect(target.obfuscator?.getNamedSecrets().some(s => s.id === EPHEMERAL_ATOM.id && s.ephemeral)).toBe(true);
-
-		model.push(() => ({
-			content: [{ type: "toolCall", name: "bash", arguments: { command: `echo ${ephemeral.placeholder}` } }],
-		}));
-		model.push(() => ({ content: ["After btw branch"] }));
-		await target.prompt("Turn 4 after btw");
-		expect(execute.mock.calls[2]?.[1]).toMatchObject({ command: `echo ${EPHEMERAL_SECRET}` });
 	});
 });

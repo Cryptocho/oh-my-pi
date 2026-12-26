@@ -126,8 +126,7 @@ function configuredThinkingBudgets(settings: Settings): SimpleStreamOptions["thi
  * Standard Responses WS requires its opt-in setting and honors either explicit
  * false; the output cap is lowered when prompt plus cap would exceed the model's
  * context window (see {@link fitOutputTokensToContextWindow}); every request this
- * session drives, including advisor reviews and side turns like `/btw`, goes
- * through here.
+ * session drives, including advisor reviews and side turns, goes through here.
  */
 export function createSettingsAwareStreamFn(
 	settings: Settings,

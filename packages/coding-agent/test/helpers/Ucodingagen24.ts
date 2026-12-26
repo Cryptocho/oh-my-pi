@@ -8,7 +8,7 @@ export function fileToolSession(cwd: string, settings: Settings): ToolSession {
 	return {
 		cwd,
 		hasUI: false,
-		enableLsp: false,
+
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => null,

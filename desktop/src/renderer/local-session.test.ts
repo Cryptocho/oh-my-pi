@@ -1,8 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
-import type { DesktopBridge, LocalSessionOptions, ProjectRef, RpcDesktopFrame, RpcHostFrame } from "../bridge";
-import type { RpcCommand, RpcResponse, RpcSessionState } from "../../../packages/coding-agent/src/modes/rpc/rpc-types";
+import type { DesktopBridge, LocalSessionOptions, ProjectRef, RpcDesktopFrame } from "../bridge";
+import type {
+	RpcCommand,
+	RpcExtensionUIResponse,
+	RpcResponse,
+	RpcSessionState,
+} from "../../../packages/coding-agent/src/modes/rpc/rpc-types";
 import { LocalRpcSession } from "./local-session";
 import { RendererSessionManager } from "./session-manager";
 import { TranscriptStore } from "./session";
@@ -71,7 +76,7 @@ function createBridge(
 	reportedSessionId = requestedSessionId,
 ) {
 	const handlers = new Set<(frame: RpcDesktopFrame) => void>();
-	const sent: Array<RpcCommand | RpcHostFrame> = [];
+	const sent: Array<RpcCommand | RpcExtensionUIResponse> = [];
 	const models: Pick<Model, "provider" | "id" | "int">[] = [];
 	const negotiationBarrier = Promise.withResolvers<void>();
 	let openAsk: () => void = () => undefined;

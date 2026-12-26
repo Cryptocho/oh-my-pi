@@ -694,13 +694,6 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: thenClear(ctx => ctx.handleContextCommand()),
 	},
 	{
-		name: "extensions",
-		aliases: ["status"],
-		icon: "extension",
-		description: "Open Extension Control Center dashboard",
-		handleTui: thenClear(ctx => ctx.showExtensionsDashboard()),
-	},
-	{
 		name: "agents",
 		icon: "agents",
 		description: "Open the agents hub (per-agent model and advisor)",

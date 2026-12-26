@@ -32,9 +32,7 @@ const titles: Record<string, [string, IconName]> = {
 	jobs: ["查看或取消后台任务", "activity"],
 	session: ["会话信息与配置", "chat"],
 	tools: ["查看可用工具", "wrench"],
-	plugins: ["管理已安装的插件", "settings"],
-	marketplace: ["管理插件市场", "tray"],
-	reload: ["重新加载配置与扩展", "refresh"],
+	reload: ["重新加载配置与内置资源", "refresh"],
 	advisor: ["管理顾问模型", "agents"],
 	promptpreset: ["查看或切换提示词预设", "file-markdown"],
 	modelpreset: ["管理模型预设", "model"],
@@ -59,14 +57,12 @@ const titles: Record<string, [string, IconName]> = {
 
 const origins = {
 	skill: "技能",
-	extension: "扩展",
 	file: "文件命令",
 	custom: "自定义",
 	mcp_prompt: "MCP 提示词",
 };
 
 const childTitles: Record<string, Record<string, string>> = {
-	plugins: { list: "查看已安装的插件", enable: "启用插件", disable: "停用插件" },
 	jobs: { full: "显示完整命令行", kill: "取消后台任务" },
 	todo: {
 		export: "导出为 Markdown 文件",
@@ -96,7 +92,7 @@ export function commandTitle(item: CommandOption): string {
 
 export function commandIcon(item: CommandOption): IconName {
 	if (!("source" in item)) return "chevron-right";
-	if (commandOrigin(item)) return item.source === "extension" ? "wrench" : "file-markdown";
+	if (commandOrigin(item)) return "file-markdown";
 	return titles[item.name]?.[1] ?? "command";
 }
 

@@ -62,7 +62,7 @@ function createRuntime(
 		cwd: sessionManager.getCwd(),
 		output: () => {},
 		refreshCommands: () => {},
-		reloadPlugins: async () => {},
+		reloadBuiltins: async () => {},
 	};
 	const ctx = createInteractiveModeContext({
 		session,

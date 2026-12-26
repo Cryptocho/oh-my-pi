@@ -4,13 +4,14 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { cfgDisplayUsageItems } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { USAGE_ITEMS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { withBuiltinRunner } from "../src/session/agent-session-internal";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
@@ -256,18 +257,22 @@ describe("AgentSession synthetic follow-up marking", () => {
 			convertToLlm,
 		});
 		const sessionManager = SessionManager.inMemory();
-		const session = new AgentSession({
-			agent,
-			sessionManager,
-			settings: Settings.isolated(),
-			modelRegistry,
-			extensionRunner: {
-				emit: async () => undefined,
-				emitBeforeAgentStart: async () => undefined,
-				hasHandlers: () => false,
-				emitSessionStop: async () => undefined,
-			} as unknown as ExtensionRunner,
-		});
+		const session = new AgentSession(
+			withBuiltinRunner(
+				{
+					agent,
+					sessionManager,
+					settings: Settings.isolated(),
+					modelRegistry,
+				},
+				{
+					emit: async () => undefined,
+					emitBeforeAgentStart: async () => undefined,
+					hasHandlers: () => false,
+					emitSessionStop: async () => undefined,
+				} as unknown as ExtensionRunner,
+			),
+		);
 		return { agent, session, sessionManager };
 	}
 

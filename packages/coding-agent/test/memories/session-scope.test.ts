@@ -57,14 +57,12 @@ describe("local memory document scope", () => {
 			modelRegistry,
 			settings,
 			model,
-			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
 			workspaceTree: { rootPath: projectCwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 			promptTemplates: [],
 			slashCommands: [],
 			enableMCP: false,
-			enableLsp: false,
 		});
 		session = result.session;
 

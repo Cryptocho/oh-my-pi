@@ -2,10 +2,9 @@
  * A configured-but-unreachable auth broker stays fatal (it replaces the local credential store), but startup must
  * surface recovery guidance and a clean `process.exit(1)`, not a raw uncaught `AuthBrokerError`.
  */
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import { AuthBrokerError, MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
-import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { describeAuthBrokerStartupError } from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
 import { setInteractiveHost } from "@oh-my-pi/pi-utils";
@@ -16,9 +15,6 @@ class ProcessExitSignal extends Error {
 		this.name = "ProcessExitSignal";
 	}
 }
-
-// `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
-afterEach(() => clearOmpExtensionCliRoots());
 
 describe("describeAuthBrokerStartupError", () => {
 	it("turns a broker connection failure into recovery guidance and leaves other errors to the caller", async () => {
@@ -41,7 +37,6 @@ describe("runRootCommand — unreachable auth broker at startup", () => {
 	it("exits 1 with an actionable message instead of an uncaught AuthBrokerError", async () => {
 		const previous = setInteractiveHost(false);
 		const parsed = parseArgs([]);
-		parsed.noExtensions = true;
 		// An interactive launch needs a terminal on stdin; without one it exits 2.
 		const originalIsTTY = process.stdin.isTTY;
 		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
@@ -59,7 +54,7 @@ describe("runRootCommand — unreachable auth broker at startup", () => {
 
 		let thrown: unknown;
 		try {
-			await runRootCommand(parsed, [], {
+			await runRootCommand(parsed, {
 				discoverAuthStorage: async () => {
 					throw new AuthBrokerError("Auth broker request failed after 2 attempt(s)");
 				},

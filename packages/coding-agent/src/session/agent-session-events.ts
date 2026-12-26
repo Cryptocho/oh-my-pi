@@ -20,7 +20,7 @@ import type { CacheWarmingRefreshEnd, CacheWarmingRefreshStart } from "./cache-w
  * while the run goes on emits `agent_pause` instead, followed by the next loop's
  * `agent_start` or by the run's `agent_end`. A session transition (`/new`, a switch,
  * dispose) abandons an open run without either. The RPC and JSON print wires and
- * the extension `agent_end` keep their per-loop `agent_end` shape (see `loop-end-wire.ts`).
+ * internal loop-end consumers keep their per-loop `agent_end` shape (see `loop-end-wire.ts`).
  */
 export type AgentSessionEvent =
 	| AgentEvent
@@ -56,8 +56,8 @@ export type AgentSessionEvent =
 			/** True when compaction was skipped for a benign reason. */
 			skipped?: boolean;
 	  }
-	// One pair per manual compaction (RPC `compact`, `/compact`, extension
-	// `ctx.compact()`), emitted once the live turn is aborted; fallback passes to
+	// One pair per manual compaction (RPC `compact`, `/compact`, session API),
+	// emitted once the live turn is aborted; fallback passes to
 	// the next configured method stay inside the same pair.
 	| {
 			type: "manual_compaction_start";
@@ -68,7 +68,7 @@ export type AgentSessionEvent =
 			type: "manual_compaction_end";
 			/** Present when the compaction committed. */
 			result?: CompactionResult;
-			/** True when the compaction was cancelled (abort, or a `session_before_compact` hook). */
+			/** True when the compaction was cancelled by an abort. */
 			aborted: boolean;
 			/** True when there was nothing to compact; `errorMessage` says why. */
 			skipped?: boolean;

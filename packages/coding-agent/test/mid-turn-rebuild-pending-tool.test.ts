@@ -237,15 +237,7 @@ describe("InteractiveMode rebuild renders each tool call once", () => {
 			settings: Settings.isolated(),
 			modelRegistry,
 		});
-		mode = new InteractiveMode(
-			session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			createModeTerminal().frame,
-		);
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, createModeTerminal().frame);
 	});
 
 	afterEach(async () => {

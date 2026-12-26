@@ -6,7 +6,7 @@
  */
 import type { TSchema } from "@oh-my-pi/pi-ai";
 import { logger, untilAborted } from "@oh-my-pi/pi-utils";
-import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
+import type { SourceMeta } from "../capability/types";
 import { invalidateCommandConfig, isCommandConfigValue, resolveConfigValue } from "../config/resolve-config-value";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { AuthStorage } from "../session/auth-storage";
@@ -247,8 +247,6 @@ export interface MCPDiscoverOptions {
 	filterExa?: boolean;
 	/** Whether to filter out browser MCP servers when the built-in browser capability is enabled (default: false) */
 	filterBrowser?: boolean;
-	/** Session-local extension roots for post-startup rediscovery (explicit + mode + configured). */
-	extensionRoots?: EffectiveExtensionRoots;
 	/** What the session offers natively, for built-in transforms; omitted: none applies. */
 	builtinTransforms?: MCPTransformContext;
 	/** The session's server allow-list (`mcp.allowedServers`, `--only-mcp`); omitted or empty: none applies. */
@@ -917,7 +915,6 @@ export class MCPManager implements MCPManagerApi {
 				enableProjectConfig: options?.enableProjectConfig,
 				filterExa: options?.filterExa,
 				filterBrowser: options?.filterBrowser,
-				extensionRoots: options?.extensionRoots,
 				builtinTransforms: options?.builtinTransforms,
 				allowedServers: options?.allowedServers,
 			});
@@ -1004,7 +1001,6 @@ export class MCPManager implements MCPManagerApi {
 			enableProjectConfig: enabled,
 			filterExa: options.filterExa,
 			filterBrowser: options.filterBrowser,
-			extensionRoots: options.extensionRoots,
 			builtinTransforms: options.builtinTransforms,
 			allowedServers: options.allowedServers,
 		});
@@ -1041,7 +1037,6 @@ export class MCPManager implements MCPManagerApi {
 			enableProjectConfig: options?.enableProjectConfig,
 			filterExa: options?.filterExa,
 			filterBrowser: false,
-			extensionRoots: options?.extensionRoots,
 			builtinTransforms: options?.builtinTransforms,
 			allowedServers: options?.allowedServers,
 		});
@@ -1925,7 +1920,6 @@ export class MCPManager implements MCPManagerApi {
 			enableProjectConfig: options?.enableProjectConfig,
 			filterExa: false,
 			filterBrowser: false,
-			extensionRoots: options?.extensionRoots,
 			builtinTransforms: options?.builtinTransforms,
 			allowedServers: options?.allowedServers,
 			activate: name,
@@ -2840,7 +2834,7 @@ export class MCPManager implements MCPManagerApi {
 			}
 			if (resolved.type === "http" || resolved.type === "sse") {
 				// Client-generated authorization wins over any configured header
-				// with the same case-insensitive name (Agent Plugins §7.2.1).
+				// with the same case-insensitive name.
 				const headers = { ...resolved.headers };
 				setGeneratedHeader(headers, "Authorization", `Bearer ${credential.access}`);
 				resolved = { ...resolved, headers };
@@ -2864,8 +2858,8 @@ export class MCPManager implements MCPManagerApi {
 		}
 
 		if (resolved.type !== "http" && resolved.type !== "sse") {
-			// Literal env values (Agent Plugins §§4.1/9.2) are opaque package data:
-			// no env-name lookup, no `!command` execution, no dropping empty values.
+			// Literal env values are opaque data: no env-name lookup, no `!command`
+			// execution, and no dropping empty values.
 			if (resolved.env && resolved.envPolicy !== "literal") {
 				// Null prototype: a `__proto__` env key must become an own
 				// property, not mutate the prototype chain.
@@ -2886,8 +2880,8 @@ export class MCPManager implements MCPManagerApi {
 				resolved = { ...resolved, env: nextEnv };
 			}
 		} else {
-			// Origin-locked servers (Agent Plugins §9.2) carry literal header
-			// values: no placeholder or environment-variable expansion.
+			// Origin-locked servers carry literal header values: no placeholder
+			// or environment-variable expansion.
 			if (resolved.headers && resolved.headerPolicy !== "origin-locked") {
 				const nextHeaders: Record<string, string> = {};
 				for (const [key, value] of Object.entries(resolved.headers)) {

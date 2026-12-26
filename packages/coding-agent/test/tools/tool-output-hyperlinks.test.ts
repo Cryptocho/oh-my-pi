@@ -15,7 +15,6 @@ import "../../src/ui/styles/messages";
 import "../../src/ui/styles/transcript/exec-run";
 import "../../src/ui/styles/transcript/read-group";
 import { printRows } from "../../src/ui/print-rows";
-import { lspPresenter } from "../../src/ui/tools/lsp";
 import { ExecRun, ExecRunBlock } from "../../src/ui/transcript/exec-run";
 import { EmbedFigure } from "../../src/ui/transcript/figures";
 import { setImageBlobWriter } from "../../src/ui/transcript/image-links";
@@ -172,19 +171,6 @@ it("links find hits, passages and virtual paths, but does not link glob director
 	expect(found.filter(link => link === uri(file))).toHaveLength(2);
 	expect(found).toContain("docs://guide.md");
 	expect(card("glob", { pattern: "*" }, { fileCount: 2, files: [file, "src/"], cwd: project })).toEqual([uri(file)]);
-});
-
-it("gives a language-server call head its native file link", () => {
-	const view = lspPresenter.call?.(
-		{ action: "definition", file: absolute(file) },
-		{
-			expanded: false,
-			isPartial: false,
-			argsComplete: true,
-			executionStarted: false,
-		},
-	);
-	expect(view?.head?.href).toBe(uri(file));
 });
 
 it("links a URL read to its final URL and search titles to their sources", () => {

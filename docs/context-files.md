@@ -10,7 +10,7 @@ Four similarly named things behave differently. Keep them straight:
 
 - **Context files** are read as plain Markdown and shown to the agent in generated project instructions (inside `<repo-rules>` with the default prompt template). They are session-opening instructions and background for repository work.
 - **Sticky rules** come from a top-level native `RULES.md`. They are converted into an always-apply rule whose full body is carried on every request, so it stays in context and keeps its hold even after the visible conversation grows. See "Sticky rules vs normal context" below.
-- **Discovery providers** are the config-source adapters that know where each tool keeps its files. The full registry is `native`, `omp-plugins`, `claude`, `agent-plugins`, `codex`, `agents`, `claude-plugins`, `opencode`, `agents-md`, `claude-md`, `custom-context`, `mcp-json`, `ssh-json`, `ssh-config`, `skillshare`, `omp-managed`, and `builtin-defaults`. Only some contribute context files (`native`, `claude`, `codex`, `opencode`, `agents`, `agents-md`, `claude-md`, `custom-context`); the rest contribute other capabilities such as rules, MCP servers, skills, commands, hooks, tools, or SSH hosts. The same provider that contributes context files may also contribute MCP servers, slash commands, skills, hooks, tools, prompts, and settings.
+- **Discovery providers** are the config-source adapters that know where each tool keeps its files. Providers include `native`, `claude`, `codex`, `agents`, `opencode`, `agents-md`, `claude-md`, `custom-context`, `mcp-json`, `ssh-json`, `ssh-config`, `skillshare`, `omp-managed`, and `builtin-defaults`. Some contribute context files (`native`, `claude`, `codex`, `opencode`, `agents`, `agents-md`, `claude-md`, `custom-context`); others provide resource data such as rules, MCP servers, skills, Markdown commands, or SSH hosts. A source can contribute more than one kind of resource.
 - **Model providers** are inference backends such as `anthropic`, `openai`, `google`, `groq`, `ollama`, and `openrouter`. They have nothing to do with context files except that both kinds of id share the one `disabledProviders` list — see "Disabling discovery providers" below and [Providers](./providers.md).
 
 Authoring **skills** and **rule** files (as opposed to the sticky `RULES.md`) is covered in [Skills](./skills.md). Customizing the system prompt with `SYSTEM.md` is covered in [System prompt customization](./system-prompt-customization.md).
@@ -67,7 +67,7 @@ Put broad, durable project background in `AGENTS.md`. Reserve `RULES.md` for sho
 
 Providers marked "(no ancestor walk-up)" only look in the current working directory's config directory. If you need ancestor walk-up behavior, prefer the native `.omp/AGENTS.md` format or a standalone `AGENTS.md` or `CLAUDE.md` (the `agents-md` / `claude-md` providers), or launch `omp` from the directory that holds the config directory.
 
-The discovery registry also holds providers that contribute no context files at all: `codex` (`<cwd>/.codex/config.toml` MCP servers and `.codex/skills`), `opencode` (`opencode.json[c]` MCP servers, `.opencode/skills`, `.opencode/commands`), `mcp-json` (MCP servers), `claude-plugins` (OMP marketplace installs, project plugin registry, `--plugin-dir`: skills, commands, rules, hooks, tools, MCP servers), `omp-plugins` (OMP plugins: skills, commands, rules, prompts, hooks, tools, MCP servers), `agent-plugins` (Agent Plugins standard packages: skills and MCP servers), `ssh-json` (SSH hosts), `ssh-config` (`Host` aliases from `~/.ssh/config` and `/etc/ssh/ssh_config`), `skillshare` (registry skills installed with `omp skill install`), `omp-managed` (auto-learn skills under `~/.omp/agent/managed-skills`), and `builtin-defaults` (built-in default rules). These become relevant for rules and other capabilities, and for the shared `disabledProviders` switch below.
+The discovery registry also holds providers that contribute no context files at all: `codex` (`<cwd>/.codex/config.toml` MCP servers), `opencode` (`opencode.json[c]` MCP servers, `.opencode/skills`, `.opencode/commands`), `mcp-json` (MCP servers), `ssh-json` (SSH hosts), `ssh-config` (`Host` aliases from `~/.ssh/config` and `/etc/ssh/ssh_config`), `skillshare` (registry skills installed with `omp skill install`), `omp-managed` (auto-learn skills under `~/.omp/agent/managed-skills`), and `builtin-defaults` (built-in default rules). These become relevant for rules and other resources, and for the shared `disabledProviders` switch below.
 
 ## Extra filenames
 
@@ -93,7 +93,7 @@ Two more locations are checked for each name:
 
 Extra files do not take the one-per-depth scope slot and are not shadowed by the file that does. `AGENTS.local.md` loads beside `AGENTS.md`. At the same depth the extra file is injected after the scope winner, so it is the more prominent of the two. `@` imports inside an extra file resolve from that file's own directory.
 
-Turn one name off with `disabledExtensions` (`context-file:project:AGENTS.local.md` or `context-file:user:AGENTS.local.md`). Turn the provider off with `disabledProviders: [custom-context]`. A project or `--config` `disabledExtensions` list adds to the global one, and `enabledExtensions` re-enables an id a lower layer disables; a higher-precedence `disabledProviders` list replaces the lower one.
+Turn one resource off with `disabledExtensions` (`context-file:project:AGENTS.local.md` or `context-file:user:AGENTS.local.md`). Turn the provider off with `disabledProviders: [custom-context]`. A project or `--config` `disabledExtensions` list adds to the global one, and `enabledExtensions` re-enables an id a lower layer disables; a higher-precedence `disabledProviders` list replaces the lower one.
 
 ## Load order and shadowing
 
@@ -102,10 +102,8 @@ When two providers describe the _same_ scope, the higher-priority provider wins.
 | Priority | Provider id                         |
 | -------: | ----------------------------------- |
 |      100 | `native`                            |
-|       90 | `omp-plugins`                       |
 |       80 | `claude`                            |
-|       75 | `agent-plugins`                     |
-|       70 | `agents`, `claude-plugins`, `codex` |
+|       70 | `agents`, `codex`                   |
 |       55 | `opencode`                          |
 |       10 | `agents-md`                         |
 |       10 | `claude-md`                         |
@@ -230,7 +228,7 @@ disabledProviders:
 | Discovery provider ids | `native`, `claude`, `codex`, `opencode`, `agents`, `agents-md`, `claude-md`, `custom-context` | The entire config source is removed — not just its context files, but also any MCP servers, slash commands, skills, hooks, tools, prompts, and settings it would have contributed. |
 | Model provider ids     | `anthropic`, `openai`, `google`, `groq`, `ollama`, `openrouter`                                                   | The model backend is removed from selection even when its credentials are present. See [Providers](./providers.md).                                                                |
 
-Ids are exact and the two namespaces do not collide by accident: `google` disables the Google model backend, while `claude` disables Claude's discovery files. Disabling a discovery provider is heavier than it looks — disabling `claude`, for instance, also drops Claude-discovered MCP servers, commands, skills, hooks, tools, and settings, not only `CLAUDE.md`. To drop the context file alone and keep everything else the provider contributes, use [`disabledExtensions`](#disabling-a-single-context-file) instead.
+Ids are exact and the two namespaces do not collide by accident: `google` disables the Google model backend, while `claude` disables Claude's discovery resources. Disabling a discovery provider is heavier than it looks — disabling `claude` removes that source's resources, not just `CLAUDE.md`. To drop the context file alone and keep everything else the provider contributes, use [`disabledExtensions`](#disabling-a-single-context-file) instead.
 
 Only `enabledModels` and `disabledProviders` support **path-scoped** entries, so you can vary provider availability per subtree:
 
@@ -248,7 +246,7 @@ Remember that higher-precedence settings layers **replace** array settings rathe
 
 ## Disabling a single context file
 
-`disabledProviders` removes a whole config source. To drop one context file and keep the rest of what its provider contributes, list its extension id in `disabledExtensions`:
+`disabledProviders` removes a whole config source. To drop one context file and keep the rest of what its provider contributes, list its resource id in `disabledExtensions`:
 
 ```yaml
 # ~/.omp/agent/config.yml, .omp/config.yml, or a --config overlay
@@ -275,7 +273,7 @@ Two everyday uses:
 
 `disabledExtensions` is not path-scoped: only `enabledModels`, `disabledProviders`, `bash.patterns`, `bashInterceptor.patterns`, and `toolInterceptor.rules` accept the `path:` form. Non-empty project and `--config` lists add to the global list instead of replacing it; an empty `[]` or a session override replaces it. List an id in `enabledExtensions` to keep it on where a lower layer disables it.
 
-Browse the ids interactively with `/extensions`, which lists every discovered context file with its level, source, and current state, and toggles the same setting.
+Browse resource controls with `/resources`: it lists built-in and managed skills, Markdown commands, agents, MCP servers, rules, themes, and context files with their source and state, and lets you change the supported settings.
 
 ## Troubleshooting
 
@@ -287,7 +285,7 @@ Browse the ids interactively with `/extensions`, which lists every discovered co
 - Other tools' home-directory files (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, …) are never read. Move that guidance into `~/.omp/agent/AGENTS.md`.
 - Empty files contribute nothing for the native and standalone providers.
 - A disabled discovery provider contributes nothing — check `disabledProviders` across your global, project, and `--config` layers.
-- A single file can also be turned off on its own — check `disabledExtensions` for a matching `context-file:<level>:<basename>` entry, and remember that a project entry applies at every depth. `/extensions` shows the file as `disabled` when this is the cause.
+- A single file can also be turned off on its own — check `disabledExtensions` for a matching `context-file:<level>:<basename>` entry, and remember that a project entry applies at every depth. `/resources` shows the file as `disabled` when this is the cause.
 - A name that is not `AGENTS.md` or `CLAUDE.md` is discovered only when it is listed in `contextFiles.extra`. A linked worktree does not see the primary checkout's copy unless that setting is set; the normal walk stops at the worktree.
 
 ### The wrong file wins

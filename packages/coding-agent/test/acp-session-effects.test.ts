@@ -75,21 +75,19 @@ describe("concurrent ACP sessions", () => {
 			baseOptions: {
 				agentDir: launchDir.join("agent"),
 				model,
-				disableExtensionDiscovery: true,
 				skills: [],
 				contextFiles: [],
 				promptTemplates: [],
 				slashCommands: [],
 				rules: [],
-				enableLsp: false,
+
 				skipPythonPreflight: true,
 			},
 			settings: launchSettings,
 			sessionDir: launchDir.join("sessions"),
 			authStorage,
 			modelRegistry,
-			parsedArgs: { invalidFlagValues: [] },
-			rawArgs: [],
+			parsedArgs: {},
 			createSession: createAgentSession,
 		});
 		const sessions: AgentSession[] = [];
@@ -153,21 +151,19 @@ describe("ACP session/new rule discovery", () => {
 			baseOptions: {
 				agentDir,
 				model,
-				disableExtensionDiscovery: true,
 				skills: [],
 				contextFiles: [],
 				promptTemplates: [],
 				slashCommands: [],
 				// `rules` unset so each session discovers them from disk.
-				enableLsp: false,
+
 				skipPythonPreflight: true,
 			},
 			settings: launchSettings,
 			sessionDir: launchDir.join("sessions"),
 			authStorage,
 			modelRegistry,
-			parsedArgs: { invalidFlagValues: [] },
-			rawArgs: [],
+			parsedArgs: {},
 			createSession: createAgentSession,
 		});
 		const sessions: AgentSession[] = [];

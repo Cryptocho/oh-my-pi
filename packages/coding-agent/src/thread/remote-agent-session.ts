@@ -53,10 +53,8 @@ import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { TodoPhase } from "../tools/details/todo";
 import { getBlobsDir, logger } from "@oh-my-pi/pi-utils";
 import type { AsyncJobManagerApi } from "../async";
-import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
-import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
@@ -200,18 +198,16 @@ export function emptyMirrorState(): SessionMirrorState {
 		},
 		advisorOverview: { configured: false, advisors: [] },
 		sessionAgents: [],
-		effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 	};
 }
 
 /** Published state of a mirror that never received (or no longer has) data from its home. */
 function emptyPublishedState(): PublishedSessionState {
-	const { sessionStats, effectiveExtensionRoots, hasPendingWake, ...rest } = emptyMirrorState();
+	const { sessionStats, hasPendingWake, ...rest } = emptyMirrorState();
 	return {
 		...rest,
 		pendingWake: hasPendingWake,
 		ownSessionStats: sessionStats,
-		extensionRoots: effectiveExtensionRoots,
 	};
 }
 
@@ -490,11 +486,6 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#state.servingModel;
 	}
 
-	get effectiveExtensionRoots(): EffectiveExtensionRoots {
-		const roots = this.#state.extensionRoots;
-		return typeof roots === "function" ? roots() : roots;
-	}
-
 	/** Main-side equivalent of the child's settings: the mirrored main instance under the child's own overlay layers. */
 	get settings(): Settings {
 		if (this.#settings) return this.#settings;
@@ -512,11 +503,6 @@ export class RemoteAgentSession implements AgentViewSession {
 			`Agent session ${this.agentId ?? this.instanceKey} on worker ${this.home} uses a worker-local model registry; ` +
 				"worker-homed sessions must be built over a main registry to be viewed",
 		);
-	}
-
-	/** Extension runner of the nearest main-thread ancestor session, which loaded the extensions the worker re-imported. */
-	get extensionRunner(): ExtensionRunner | undefined {
-		return this.#mainAncestor()?.extensionRunner;
 	}
 
 	get sessionId(): string {

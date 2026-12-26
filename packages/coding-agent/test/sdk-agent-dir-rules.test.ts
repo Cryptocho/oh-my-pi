@@ -8,12 +8,6 @@ import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 const ENV_KEYS = ["PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 const originalEnv = ENV_KEYS.map(key => [key, process.env[key]] as const);
-const toolSource = (name: string) => `export default api => ({
-	name: ${JSON.stringify(name)},
-	description: "agentDir fixture",
-	parameters: api.arktype({}),
-	async execute() { return { content: [{ type: "text", text: "ok" }] }; },
-});`;
 
 let kit: LeanSessionKit;
 
@@ -35,7 +29,7 @@ afterEach(async () => {
 });
 
 /** Writes `file` with `scoped`/`fallback` bodies under the scoped and default agent dirs, then starts a session. */
-async function startScoped(file: string, scoped: string, fallback: string, discovery = false) {
+async function startScoped(file: string, scoped: string, fallback: string) {
 	const agentDir = kit.dir.join("scoped-agent");
 	await Bun.write(path.join(agentDir, file), scoped);
 	await Bun.write(kit.dir.join("default-agent", file), fallback);
@@ -44,7 +38,6 @@ async function startScoped(file: string, scoped: string, fallback: string, disco
 		cwd: kit.dir.join("project"),
 		agentDir,
 		settings: Settings.isolated({ "compaction.enabled": false }),
-		disableExtensionDiscovery: !discovery,
 	});
 }
 
@@ -61,16 +54,5 @@ describe("createAgentSession with agentDir", () => {
 			expect(prompt).toContain("SCOPED_RULE");
 			expect(prompt).not.toContain("DEFAULT_RULE");
 		}
-	});
-
-	it("loads custom tools from its agentDir, not the default agent dir", async () => {
-		const session = await startScoped(
-			"tools/probe.ts",
-			toolSource("scoped_agent_dir_tool"),
-			toolSource("default_agent_dir_tool"),
-			true,
-		);
-		expect(session.getAllToolNames()).toContain("scoped_agent_dir_tool");
-		expect(session.getAllToolNames()).not.toContain("default_agent_dir_tool");
 	});
 });

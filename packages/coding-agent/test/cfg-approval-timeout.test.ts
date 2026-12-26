@@ -71,7 +71,6 @@ describe("cfg:// approval prompt wiring", () => {
 			testSession.session,
 			"test",
 			undefined,
-			undefined,
 			mcpManager,
 			undefined,
 			createModeTerminal({ columns: 200, rows: 60 }).frame,

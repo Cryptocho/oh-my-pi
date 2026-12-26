@@ -7,7 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -358,22 +357,13 @@ describe("snapcompact archive read by another model", () => {
 		expect(await statedRows("Read.")).toEqual(["up to 93 rows tall"]);
 	});
 
-	it("re-renders for a dense cutoff its provider registers later, even when the rule changes mid-render", async () => {
-		const { statedRows } = await warmDenseMiddle();
-		const cutoff = { "snapcompact-dense-max-frame-size": 1568 };
-		setRuntimeProviderRule("google-custom", cutoff);
-		try {
-			const render = snapcompact.compact;
-			vi.spyOn(snapcompact, "compact").mockImplementationOnce((...args) => {
-				setRuntimeProviderRule("google-custom", undefined);
-				return render(...args);
-			});
-			await statedRows("Rule dropped mid-render.");
-			setRuntimeProviderRule("google-custom", cutoff);
-			expect(await statedRows("After cutoff.")).toEqual(["up to 93 rows tall"]);
-		} finally {
-			setRuntimeProviderRule("google-custom", undefined);
-		}
+	it("applies the bundled Gemini dense cutoff after a custom reader cached the archive", async () => {
+		const { session, statedRows } = await warmDenseMiddle();
+		await session.setModel({
+			...gemini,
+			snapcompactShape: { variant: "8on22-bw", frameSize: 2048 },
+		});
+		expect(await statedRows("Read with the Gemini cutoff.")).toEqual(["up to 93 rows tall"]);
 	});
 
 	it("keeps reasoning from an alias that newly points at Claude after a side request warmed it under GPT", async () => {

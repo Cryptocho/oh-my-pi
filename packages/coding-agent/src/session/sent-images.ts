@@ -35,7 +35,7 @@ export interface SentImagesOptions {
 /**
  * What one conversation's requests did with its images, so the next request repeats it and extends the cached prompt.
  * Every conversation (the main loop, each advisor) owns one. A request that replays a conversation from outside its
- * loop (`/btw`, the auto-learn capture) works on a {@link fork}, so nothing it sends changes what the owner sends next.
+ * loop (for example, the auto-learn capture) works on a {@link fork}, so nothing it sends changes what the owner sends next.
  */
 export class SentImages {
 	/** Tool-result forms per model (`provider/id`). */

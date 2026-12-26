@@ -33,7 +33,6 @@ import {
 	type AsyncJobRunResult,
 } from "../async";
 import type { Rule } from "../capability/rule";
-import type { EffectiveExtensionRoots } from "../capability/types";
 import { isAuthenticated, kNoAuth, ModelRegistry } from "../config/model-registry";
 import { formatModelSelectorValue } from "../config/model-selector";
 import { previewLine, shortenToolArgumentPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
@@ -61,9 +60,7 @@ import type { CacheRetentionSettingValue } from "../config/cache-retention";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
 import { type OverlayLayers, Settings } from "../config/settings";
 
-import type { ToolPathWithSource } from "../extensibility/custom-tools";
 import type { CustomTool } from "../extensibility/custom-tools/types";
-import type { PreparedExtension } from "../extensibility/extensions/types";
 import { buildSkillPromptMessage, filterSkillsByAllowlist, type Skill } from "../extensibility/skills";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { IrcBus } from "../irc/bus";
@@ -86,7 +83,7 @@ import { ensurePersistedRoster, isCurrentSessionRosterRef } from "../registry/pe
 import {
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
-	createAgentSession,
+	createAgentSessionForTask,
 	discoverAuthStorage,
 } from "../sdk";
 import {
@@ -183,7 +180,6 @@ import {
 	cfgTaskMaxRecursionDepth,
 	cfgTaskAgentAdvisor,
 	cfgTaskAgentAccountPools,
-	cfgTaskEnableLsp,
 	cfgTaskPendingJobs,
 	type TaskPendingJobs,
 	taskEffortCeiling,
@@ -591,7 +587,6 @@ export interface ExecutorOptions {
 	maxRuntimeMs?: number;
 	/** Include IRC only when the invocation policy permits peer messaging. */
 	enableIrc?: boolean;
-	enableLsp?: boolean;
 	/**
 	 * Enable MCP capabilities for this child. `false` suppresses both inherited
 	 * MCP proxy tools and session MCP discovery; it never consults the
@@ -607,8 +602,6 @@ export interface ExecutorOptions {
 	 * tool, suppressing discovered and always-included capabilities.
 	 */
 	restrictToolNames?: boolean;
-	/** With {@link restrictToolNames}, admit tools registered by the child's bound extensions. */
-	allowRestrictedExtensionTools?: boolean;
 	signal?: AbortSignal;
 	onProgress?: (progress: AgentProgress) => void;
 	/** Receives each tool call the subagent finishes, with its result text; feeds the task job's widget. */
@@ -643,25 +636,6 @@ export interface ExecutorOptions {
 	workspaceTree?: WorkspaceTree;
 	/** Parent-discovered rules, forwarded to skip rule discovery in the subagent. */
 	rules?: Rule[];
-	/**
-	 * Parent session's live extension-root policy. Forwarded separately from
-	 * `preloadedExtensionPaths`, which only controls extension module loading.
-	 */
-	extensionRoots?: () => EffectiveExtensionRoots;
-	/**
-	 * Parent's discovered extension source paths. Forwarded to skip the
-	 * extension FS scan in the subagent; the subagent then re-binds each
-	 * extension against its own `ExtensionAPI` (cwd, eventBus, runtime).
-	 */
-	preloadedExtensionPaths?: string[];
-	/** Parent-imported extension factories rebound to the child runtime. */
-	preloadedPreparedExtensions?: readonly PreparedExtension[];
-	/**
-	 * Parent's discovered custom-tool source paths. Forwarded to skip the
-	 * `.omp/tools/` FS scan in the subagent; the subagent then re-binds each
-	 * tool against its own `CustomToolAPI` (cwd, exec, pushPendingAction, UI).
-	 */
-	preloadedCustomToolPaths?: ToolPathWithSource[];
 	mcpManager?: MCPManagerApi;
 	/** The spawning session's view of {@link mcpManager}; the child's view starts from it. */
 	mcpToolScope?: MCPToolScope;
@@ -1336,12 +1310,13 @@ export function followMCPTools(
 	let session: MCPToolFollowerSession | undefined;
 	let pending = false;
 	let scheduled = false;
+	const proxyTools = (): CustomTool[] => {
+		const proxies = createMCPProxyTools(mcpManager, scope);
+		return reservedNames?.size ? proxies.filter(tool => !reservedNames.has(tool.name)) : proxies;
+	};
 	const refresh = (target: MCPToolFollowerSession): Promise<void> => {
 		pending = false;
-		const proxies = createMCPProxyTools(mcpManager, scope);
-		return target.refreshMCPTools(
-			reservedNames?.size ? proxies.filter(tool => !reservedNames.has(tool.name)) : proxies,
-		);
+		return target.refreshMCPTools(proxyTools());
 	};
 	const flush = (): void => {
 		scheduled = false;
@@ -1363,7 +1338,7 @@ export function followMCPTools(
 	});
 	return {
 		scope,
-		proxyTools: () => createMCPProxyTools(mcpManager, scope),
+		proxyTools,
 		bind(next) {
 			session = next;
 			next.addDisposer(() => {
@@ -1457,17 +1432,6 @@ export function compactionThresholdSettings(
 				"compaction.thresholdTokens": threshold.thresholdTokens,
 				"compaction.modelThresholdsEnabled": false,
 			};
-}
-
-/**
- * Settings a subagent's edits and writes skip LSP formatting and diagnostics
- * under, unless `task.enableLsp` opts in: the per-edit writethrough is the cost
- * that setting gates, while the `lsp` tool itself stays available on demand.
- */
-export function subagentLspWritethroughSettings(settings: Settings): Readonly<Record<string, unknown>> | undefined {
-	return cfgTaskEnableLsp.get(settings)
-		? undefined
-		: { "lsp.formatOnWrite": false, "lsp.diagnosticsOnWrite": false, "lsp.diagnosticsOnEdit": false };
 }
 
 /** Overrides for an agent with `memory: false`: no recall, memory tools, or autolearn writes into the bank. */
@@ -2468,7 +2432,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					// pinned model answer with another incremental section instead of finishing.
 					const forcedFinalYield = activeSession !== null && activeSession.forcedFinalYield;
 					const acceptedYield = event.toolName === "yield" && !event.isError;
-					// Details with no item (an extension rewrote them) end the run without recording a yield.
+					// Details without an item end the run without recording a yield.
 					const item = acceptedYield ? yieldItem(event.result?.details) : undefined;
 					endsRun = acceptedYield && endsRunOnYield(item, forcedFinalYield);
 					if (
@@ -4938,6 +4902,7 @@ interface SubagentSessionSpec {
 		| "resolveServiceTierByFamily"
 		| "onFirstChatDispatch"
 	>;
+	customTools: readonly CustomTool[];
 	parentServiceTier?: ServiceTierByFamily | null;
 	prompt: SubagentPromptInputs;
 }
@@ -4953,7 +4918,7 @@ interface SubagentLaunchInputs {
 
 /** Names of the child's explicitly supplied tools; they win over same-named MCP proxies on every rebind. */
 function explicitSubagentToolNames(spec: SubagentSessionSpec): ReadonlySet<string> {
-	return new Set((spec.options.customTools ?? []).map(tool => tool.name));
+	return new Set(spec.customTools.map(tool => tool.name));
 }
 
 function buildSubagentSessionOptions(
@@ -4961,20 +4926,11 @@ function buildSubagentSessionOptions(
 	settings: Settings,
 	sessionManager: SessionManager,
 	expectedAgentRef: CreateAgentSessionOptions["expectedAgentRef"],
-	mcpFollower: MCPToolFollower | undefined,
 	launch?: SubagentLaunchInputs,
 ): CreateAgentSessionOptions {
 	const inputs = spec.prompt;
-	// MCP proxies are minted per build, not captured in the spec: a kept-alive
-	// subagent revived after `/mcp reload` must see the manager's current tools.
-	const mcpTools = mcpFollower?.proxyTools() ?? [];
-	const customTools = spec.options.customTools ?? [];
 	return {
 		...spec.options,
-		mcpTools: mcpTools.length > 0 ? mcpTools : undefined,
-		mcpToolScope: mcpFollower?.scope,
-		syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,
-		customTools: customTools.length > 0 ? customTools : undefined,
 		settings,
 		sessionManager,
 		expectedAgentRef,
@@ -5158,23 +5114,12 @@ function trackSubagentSettings(session: AgentSession, capture: WarmReviveCapture
 			if (promptInputs.ircRoot.sessionFile) promptInputs.ircRoot.sessionFile = map(promptInputs.ircRoot.sessionFile);
 			if (options.cwd) options.cwd = map(options.cwd);
 			if (options.contextFiles) options.contextFiles = options.contextFiles.map(f => ({ ...f, path: map(f.path) }));
-			if (options.preloadedExtensionPaths)
-				options.preloadedExtensionPaths = options.preloadedExtensionPaths.map(map);
-			if (options.preloadedCustomToolPaths)
-				options.preloadedCustomToolPaths = options.preloadedCustomToolPaths.map(t => ({ ...t, path: map(t.path) }));
-			if (options.preloadedPreparedExtensions)
-				options.preloadedPreparedExtensions = options.preloadedPreparedExtensions.map(e => ({
-					...e,
-					path: map(e.path),
-					resolvedPath: map(e.resolvedPath),
-				}));
 			if (options.skills)
 				options.skills = options.skills.map(s => ({
 					...s,
 					filePath: map(s.filePath),
 					baseDir: map(s.baseDir),
 					containRoot: s.containRoot && map(s.containRoot),
-					pluginRoot: s.pluginRoot && map(s.pluginRoot),
 				}));
 			if (options.rules) options.rules = options.rules.map(r => ({ ...r, path: map(r.path) }));
 			if (options.workspaceTree)
@@ -5192,13 +5137,13 @@ function trackSubagentSettings(session: AgentSession, capture: WarmReviveCapture
 }
 
 /**
- * Runs `before_agent_start` once on a revived subagent's rebuilt extensions. Its wake turns are
- * agent-initiated and skip the hook, so a tool an extension registers from it, as it did at the
- * parked session's first prompt, would never come back. The result is dropped: the transcript
- * already holds what the parked session's turns added.
+ * Runs the internal `before_agent_start` handlers once on a revived subagent. Wake turns are
+ * agent-initiated and skip the hook, so any built-in prompt/tool setup from the parked session's
+ * first prompt must be restored here. The result is dropped because the transcript already holds
+ * what the parked session's turns added.
  */
 export async function replayRevivedAgentStart(session: AgentSession): Promise<void> {
-	await session.extensionRunner?.emitBeforeAgentStart("", undefined, session.baseSystemPrompt, "revive");
+	await session.emitBuiltinBeforeAgentStart("", undefined, session.baseSystemPrompt, "revive");
 }
 
 /** Inputs of a spawn's {@link createDispatchModelGuard}; each field is plain data or process-wide state. */
@@ -5293,7 +5238,6 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 					restoreSubagentSettings(capture.settings),
 					reopened,
 					expectedAgentRef,
-					mcpFollower,
 				);
 				options.modelRole = modelRoleSync ? modelRole : undefined;
 				options.modelRoleSync = modelRoleSync;
@@ -5318,29 +5262,41 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 							})
 						: undefined;
 				}
-				({ session: revived } = await createAgentSession({
-					...options,
-					initialSkillVisibility: capture.skillVisibility ?? EMPTY_SKILL_VISIBILITY,
-					...(sessionLocalModel
-						? {
-								model: undefined,
-								modelPattern: [
-									sessionLocalModel,
-									...(options.model
-										? [formatModelStringWithRouting(options.model)]
-										: options.modelPattern === undefined
-											? []
-											: [options.modelPattern].flat()),
-								],
-								modelPatternFallbackRole: undefined,
-								modelPatternDefaultFallbackChain: undefined,
-								thinkingLevel: undefined,
-							}
-						: undefined),
-					oauthAccountPools: Object.hasOwn(agentAccountPools, capture.agentName)
-						? agentAccountPools[capture.agentName]
-						: undefined,
-				}));
+				// MCP proxies are minted per build so revived sessions see current manager tools.
+				const mcpOptions = mcpFollower
+					? {
+							tools: mcpFollower.proxyTools(),
+							scope: mcpFollower.scope,
+							sync: () => mcpFollower.sync(),
+						}
+					: undefined;
+				({ session: revived } = await createAgentSessionForTask(
+					{
+						...options,
+						initialSkillVisibility: capture.skillVisibility ?? EMPTY_SKILL_VISIBILITY,
+						...(sessionLocalModel
+							? {
+									model: undefined,
+									modelPattern: [
+										sessionLocalModel,
+										...(options.model
+											? [formatModelStringWithRouting(options.model)]
+											: options.modelPattern === undefined
+												? []
+												: [options.modelPattern].flat()),
+									],
+									modelPatternFallbackRole: undefined,
+									modelPatternDefaultFallbackChain: undefined,
+									thinkingLevel: undefined,
+								}
+							: undefined),
+						oauthAccountPools: Object.hasOwn(agentAccountPools, capture.agentName)
+							? agentAccountPools[capture.agentName]
+							: undefined,
+					},
+					capture.spec.customTools,
+					mcpOptions,
+				));
 			} catch (error) {
 				mcpFollower?.dispose();
 				throw error;
@@ -5364,14 +5320,14 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 			trackSubagentIrcRoster(revived, capture.spec.prompt);
 			trackSubagentSkillVisibility(revived, capture);
 			const withoutParentOwnedTools = (toolNames: string[]): string[] => toolNames.filter(name => name !== "todo");
-			// Strip what the spawn stripped, before extensions start: the rebuilt session enables its defaults again.
+			// Strip what the spawn stripped before internal runtime wiring restores default tools.
 			const revivedToolNames = revived.getEnabledToolNames();
 			const subagentToolNames = withoutParentOwnedTools(revivedToolNames);
 			if (subagentToolNames.length !== revivedToolNames.length) {
 				await revived.setActiveToolsByName(subagentToolNames);
 			}
-			// Re-run the executor's extension wiring on the rebuilt session. Skipping it leaves the
-			// runner pre-init, so a `tool_call` handler touching a runtime action trips the
+			// Re-run internal runtime wiring on the rebuilt session. Skipping it leaves the
+			// runner pre-init, so a built-in `tool_call` handler touching a runtime action trips the
 			// fail-closed gate and blocks every tool (including `yield`) in the revived agent (issue #8824).
 			await initializeExtensions(revived, {
 				reportSendError: (action, err) => logger.error("Extension send failed", { action, error: err.message }),
@@ -5474,7 +5430,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		modelRole,
 		thinkingLevel,
 		outputSchema,
-		enableLsp,
 		signal,
 		onProgress,
 	} = options;
@@ -5538,7 +5493,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		{
 			...compactionThresholdSettings(options.compactionThresholdOverride),
 			...cacheRetentionSettings(options.cacheRetentionOverride),
-			...subagentLspWritethroughSettings(settings),
 			...(agent.readSummarize === false ? { "read.summarize.enabled": false } : undefined),
 			...(agent.memory === false ? MEMORY_OFF_SETTINGS : undefined),
 			// Isolated runs must not expose roots outside the worktree.
@@ -5611,7 +5565,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				? "*"
 				: agent.spawns.join(",");
 
-	const lspEnabled = enableLsp ?? true;
 	const skipPythonPreflight = Array.isArray(toolNames) && !toolNames.includes("eval");
 
 	const completionProbe = isCompletionProbeEnabled(settings, parentDepth);
@@ -6000,6 +5953,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// prompt, artifacts dir) — only the SessionManager and settings differ.
 			const sessionSpec: SubagentSessionSpec = {
 				parentServiceTier: options.parentServiceTier,
+				customTools: options.customTools ?? [],
 				options: {
 					cwd: effectiveCwd,
 					costGate: options.costGate,
@@ -6050,7 +6004,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					outputSchema,
 					outputSchemaMode: options.outputSchemaMode,
 					restrictToolNames,
-					allowRestrictedExtensionTools: options.allowRestrictedExtensionTools,
 					requireYieldTool: structured,
 					contextFiles: options.contextFiles,
 					noContextFiles: options.noContextFiles,
@@ -6060,10 +6013,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					promptTemplates: options.promptTemplates,
 					workspaceTree: options.workspaceTree,
 					rules: options.rules,
-					extensionRoots: options.extensionRoots,
-					preloadedExtensionPaths: restrictToolNames ? [] : options.preloadedExtensionPaths,
-					preloadedPreparedExtensions: options.preloadedPreparedExtensions,
-					preloadedCustomToolPaths: restrictToolNames ? [] : options.preloadedCustomToolPaths,
 					hasUI: false,
 					spawns: spawnsEnv,
 					taskDepth: childDepth,
@@ -6080,14 +6029,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					agentId: id,
 					agentDisplayName: agent.name,
 					agentName: agent.name,
-					enableLsp: lspEnabled,
 					enableIrc: options.enableIrc,
 					skipPythonPreflight,
 					enableMCP,
 					mcpManager,
 					mcpServers,
-					// MCP proxies are minted per build as `mcpTools` in buildSubagentSessionOptions.
-					customTools: options.customTools,
 					localProtocolOptions: options.localProtocolOptions,
 					telemetry: subagentTelemetry,
 				},
@@ -6136,8 +6082,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			let modelFallbackMessage: string | undefined;
 			let sessionPromise: Promise<CreateAgentSessionResult> | undefined;
 			try {
-				sessionPromise = createAgentSession(
-					buildSubagentSessionOptions(sessionSpec, subagentSettings, sessionManager, null, mcpFollower, {
+				sessionPromise = createAgentSessionForTask(
+					buildSubagentSessionOptions(sessionSpec, subagentSettings, sessionManager, null, {
 						workPoolYieldItems: options.workPoolYieldItems ?? [],
 						workPoolWorker: options.workPoolYieldItems !== undefined,
 						// A revived session restores the tier history it persisted (including
@@ -6148,6 +6094,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							firstChatDispatchAt ??= performance.now();
 						},
 					}),
+					sessionSpec.customTools,
+					mcpFollower
+						? {
+								tools: mcpFollower.proxyTools(),
+								scope: mcpFollower.scope,
+								sync: () => mcpFollower.sync(),
+							}
+						: undefined,
 				);
 				({ session, modelFallbackMessage } = await awaitAbortable(sessionPromise));
 				await awaitAbortable(session.syncInheritedModelRoleNow?.());
@@ -6180,7 +6134,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				if (err instanceof AgentIdOwnedError) refused = true;
 				mcpFollower?.dispose();
 				// Abort raced session startup. The session may still resolve later
-				// holding live LSP/MCP child processes — dispose it when it does so
+				// holding live MCP child processes — dispose it when it does so
 				// a cancelled subagent cannot leak them.
 				void sessionPromise?.then(created => created.session.dispose()).catch(() => {});
 				throw err;

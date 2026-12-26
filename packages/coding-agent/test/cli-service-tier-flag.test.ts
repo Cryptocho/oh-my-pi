@@ -20,13 +20,12 @@ describe("--service-tier", () => {
 		const { session } = await createAgentSession({
 			cwd,
 			agentDir: cwd,
-			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
 			promptTemplates: [],
 			slashCommands: [],
 			enableMCP: false,
-			enableLsp: false,
+
 			...options,
 		});
 		try {

@@ -25,7 +25,6 @@ import type {
 	CompactOptions,
 	ExtensionLiveSession,
 	ExtensionLiveStartOptions,
-	ExtensionSessionModes,
 	PlanReviewChoice,
 	PlanReviewRequestedEvent,
 } from "../extensibility/extensions/types";
@@ -51,7 +50,6 @@ import type { BashExecutionMessage, PythonExecutionMessage } from "../session/tr
 import type { ServedModelMismatch, ServedModelTracker } from "../session/transcript/served-model-marker";
 import type { TranscriptEntryLike } from "../session/transcript/transcript-entry";
 import type { DictationTarget } from "../stt";
-import type { LspStartupServerInfo } from "../tools";
 import type { TodoItem, TodoPhase } from "../tools/details/todo";
 import type { Composer } from "../ui/composer";
 import type {
@@ -89,7 +87,6 @@ import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { DialogKind } from "../utils/run-status";
 import type { TokenRateReading } from "../utils/token-rate";
 import type { TranscriptReplica } from "./interactive/transcript-replica";
-import type { BtwSpanMessage } from "./controllers/btw-controller";
 import type { EventController } from "./controllers/event-controller";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { TanDispatch } from "./tangents";
@@ -452,7 +449,7 @@ export interface InteractiveModeContext {
 	 * Slots the interactive mode owns (do not `set` them): `composer`, `status`, `jobs`, `todo`,
 	 * `subagents`, `pendingMessages`, `pendingShell`, `modelCycle`, `deferredCommand`, `progress`,
 	 * `attachments`, `editorGap`, `widgetsAbove`, `widgetsBelow`, `pills`, `tray` (feed {@link hud}
-	 * instead). Slots controllers fill: `ask`, `btw`, `omfg`, `cleanse`, `errorBanner` (via
+	 * instead). Slots controllers fill: `ask`, `omfg`, `cleanse`, `errorBanner` (via
 	 * {@link showPinnedError}), `report` (via {@link showCommandReport}).
 	 */
 	readonly shell: Shell;
@@ -508,11 +505,6 @@ export interface InteractiveModeContext {
 	/** Show a pin change already written to the pins file; supersedes any in-flight pins-file reload. */
 	applySessionPin(sessionId: string, pinned: boolean): void;
 	syncComposerShape(): void;
-	/**
-	 * Push the extension link schemes to the markdown renderer; redraws the transcript when that
-	 * changes how links are drawn.
-	 */
-	syncExtensionLinks(): void;
 
 	// Session access
 	session: AgentSession;
@@ -571,46 +563,6 @@ export interface InteractiveModeContext {
 	unfocusSession(): Promise<void>;
 	/** Drop pending focus requests without changing the view (delegates to SessionFocusController.invalidatePendingFocus). */
 	invalidatePendingFocus(): void;
-	/**
-	 * Enter keyboard link-hint mode: tag each extension link label on screen; with none on screen,
-	 * open the link browser, or show a status when the transcript draws none either. Returns false,
-	 * doing nothing, unless extension links are routed (a scheme claimed, plain terminal).
-	 */
-	startLinkHints(): boolean;
-	/** Whether link-hint mode is on; it ends by itself once the tagged labels move or vanish. */
-	readonly linkHintsActive: boolean;
-	/** Narrow link-hint mode by one typed letter; a whole tag raises `link_activate` for its link. */
-	typeLinkHint(letter: string): void;
-	/** Leave link-hint mode without activating a link. */
-	cancelLinkHints(): void;
-	/**
-	 * Leave link-hint mode and open the fullscreen link browser over the viewed transcript, where
-	 * links already in terminal scrollback can be picked too. Returns false, opening nothing, when
-	 * links are not routed, it is already open, or the transcript draws no extension link.
-	 */
-	openLinkBrowser(): boolean;
-	/**
-	 * Close the link browser if it is open. An editor-area dialog (an extension's confirm, select,
-	 * input, editor or custom UI, or an ask) calls this before mounting, so it is not hidden behind it.
-	 */
-	closeLinkBrowser(): void;
-	/** Redraw the link browser's copy of the reply sent at `timestamp`, if the browser is open. */
-	rerenderInLinkBrowser(timestamp: number): void;
-	/**
-	 * Run `redraw` over `blocks`; it returns whether the block's display changed. Live blocks (and
-	 * every block in Tern's native view) just repaint; a changed block with rows already in terminal
-	 * scrollback rebuilds the scrollback once for the batch, since a plain terminal cannot repaint
-	 * them (deferred while the link browser covers the screen).
-	 */
-	redrawTranscriptBlocks(
-		blocks: Iterable<TranscriptBlock>,
-		redraw: (block: TranscriptBlock, entry: TranscriptEntry | undefined) => boolean,
-	): void;
-	/**
-	 * Ask the extension transcript presenters again for every block (only the parts `ids` selects,
-	 * when given) and redraw those whose display changed.
-	 */
-	refreshTranscriptPresentation(ids?: ReadonlySet<string>): void;
 	/** Clear working rows, transient HUD/pending slots, streaming state, and pending tools. `viewOnly`
 	 *  (focus switch, main session unchanged) keeps the main session's compaction queues;
 	 *  `sessionReplaced` (the main session is a different one now) also drops the old run's status and progress. */
@@ -620,7 +572,6 @@ export interface InteractiveModeContext {
 	agent: AgentSession["agent"];
 	historyStorage?: HistoryStorage;
 	mcpManager?: MCPManager;
-	lspServers?: LspStartupServerInfo[];
 	eventController: EventController;
 	eventBus?: EventBus;
 	/** Root-scoped bus carrying this session tree's `task:subagent:*` frames. */
@@ -695,8 +646,6 @@ export interface InteractiveModeContext {
 	/** The user `$` run in progress, if any. */
 	pythonRun: ExecRun | undefined;
 	isPythonMode: boolean;
-	/** The draft starts with `?`, the `/btw` shortcut. */
-	isBtwMode: boolean;
 	/** The assistant reply streaming now (its block, model and signals); replaces `streamingComponent`. */
 	streaming: AssistantView | undefined;
 	streamingMessage: AssistantMessage | undefined;
@@ -780,7 +729,7 @@ export interface InteractiveModeContext {
 	presentCommandOutput(factory: () => JSXNode, options?: BlockOptions & { readonly live?: boolean }): void;
 	/**
 	 * Mount an assistant reply wired to the view's display flags (thinking visibility, images,
-	 * charts, expansion, extension text/thinking renderers). `message` is omitted for the streaming
+	 * charts and expansion). `message` is omitted for the streaming
 	 * placeholder. The block stays live until `view.finalized.set(true)`.
 	 */
 	presentAssistant(message?: AssistantMessage, options?: PresentAssistantOptions): AssistantView;
@@ -1054,7 +1003,6 @@ export interface InteractiveModeContext {
 	handleMoveCommand(targetPath?: string): Promise<void>;
 	/** `/wt`: fork the checkout into a new worktree (keeping changes unless `keepChanges` is false) and move there. */
 	handleWorktreeCommand(branch?: string, options?: { keepChanges?: boolean }): Promise<void>;
-	withBtwSessionMove(operation: () => Promise<boolean>): Promise<boolean>;
 	handleRenameCommand(title: string): Promise<void>;
 	handleMemoryCommand(text: string): Promise<void>;
 	handleSTTToggle(): Promise<void>;
@@ -1079,25 +1027,24 @@ export interface InteractiveModeContext {
 
 	// Selector handling
 	showSettingsSelector(): void;
+	showResourcesDashboard(): void;
 	/** Open the fullscreen `/usage` dashboard overlay for the given reports. */
 	showUsageDashboard(reports: UsageReport[], sessionAiu?: AiuTotals): void;
 	showAdvisorConfigure(): void;
 	showHistorySearch(): void;
-	showExtensionsDashboard(): void;
 	showAgentsDashboard(): void;
 	/** Open the fullscreen git UI, optionally pinned to a revision (`/git <rev>`). */
 	showGitUi(revision?: string): void;
 	showModelSelector(options?: { temporaryOnly?: boolean }): void;
 	/** Session-only switch to an already-resolved model (`/switch`, `/model <selector>`), then its `:<speed>`; compacts first when over context. */
 	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void>;
-	showPluginSelector(mode?: "install" | "uninstall"): Promise<void>;
 	showUserMessageSelector(options?: RewindOpen): Promise<void>;
 	showCopySelector(): Promise<void>;
 	showTreeSelector(): Promise<void>;
 	/** Open the `/effort` picker over the levels the current model accepts. */
 	showThinkingSelector(): void;
 	showSessionSelector(source?: ForeignSessionSource): void;
-	/** Settle side requests before replacing the session or deleting its artifacts. */
+	/** Prepare session-scoped controllers before replacing the session or deleting its artifacts. */
 	prepareSessionSwitch(): Promise<void>;
 	handleResumeSession(sessionPath: string, options?: ResumeSessionOptions): Promise<void>;
 	handleSessionDeleteCommand(): Promise<void>;
@@ -1137,23 +1084,13 @@ export interface InteractiveModeContext {
 		message: string,
 		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
 	): Promise<void>;
-	/** `title` heads the side question instead of its text, e.g. a side file command's `/sitrep the migration`. */
-	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean>;
 	handleTanCommand(work: string, images?: ImageContent[]): Promise<boolean>;
-	hasActiveBtw(): boolean;
-	handleBtwEscape(): boolean;
 	/** Gives the keys to the ask waiting above the composer; false when none waits. */
 	focusAsk(): boolean;
 	/** Cancels the ask waiting above the composer, as its Cancel does; false when none waits. */
 	cancelAsk(): boolean;
 	/** Vim for a dialog's text box (start mode, clipboard registers) while `tui.vimMode` is on. */
 	dialogVim(): DialogVim | undefined;
-	/** The composer talks to a `/btw` note (Tern): plain drafts go to its topic as follow-ups. */
-	readonly isBtwFocused: boolean;
-	/** Sends a draft to the focused `/btw` note's topic; false when no follow-up started. */
-	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean>;
-	/** Answers a message sent while main works in its run's /btw side conversation; false when none took it. */
-	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean>;
 	/** The `/tan` tangent the composer talks to (Tern): plain drafts go to it as the user's messages. */
 	readonly tangentFocus: string | undefined;
 	/** Sends a draft to the tangent the composer talks to; its reply lands as a card. */
@@ -1162,24 +1099,6 @@ export interface InteractiveModeContext {
 	handleTangentEscape(): boolean;
 	/** Draws a `/tan` dispatch's card (Tern) before its agent is named; see {@link TanDispatch}. */
 	dispatchTangent(work: string, start: number): TanDispatch;
-	handleBtwBranchKey(): Promise<boolean>;
-	canBranchBtw(): boolean;
-	handlesBtwBranchKey(): boolean;
-	canCopyBtw(): boolean;
-	handleBtwCopyKey(): Promise<boolean>;
-	canFollowUpBtw(): boolean;
-	handleBtwFollowUpKey(): boolean;
-	/** The inject key (`app.btw.inject`, Alt+I): steer the main session with the completed /btw answer's `<inject>` block (`btw.inject`). */
-	handleBtwInjectKey(): boolean;
-	/** The fold key (`app.btw.fold`, Alt+S): minimize the newest mid-turn aside or /btw note, or open it again. */
-	handleBtwFoldKey(): boolean;
-	handleBtwBranch(
-		question: string,
-		assistantMessage: AssistantMessage,
-		leafId: string,
-		sessionId: string,
-		images?: ImageContent[],
-	): Promise<void>;
 	handleOmfgCommand(complaint: string): Promise<void>;
 	hasActiveOmfg(): boolean;
 	handleOmfgEscape(): boolean;
@@ -1188,7 +1107,7 @@ export interface InteractiveModeContext {
 	handleCleanseEscape(): boolean;
 	/**
 	 * Show a read-only command report outside the transcript: in the `report` slot above the
-	 * composer like `/btw` (a full-screen page when taller, and always in fullscreen mode) in text
+	 * composer (a full-screen page when taller, and always in fullscreen mode) in text
 	 * mode, a `/usage`-style sheet natively. `body` builds the report's content (runs once, in the
 	 * report's root). Replaces the report already shown.
 	 */
@@ -1228,7 +1147,6 @@ export interface InteractiveModeContext {
 	resolvePlanReview(reviewId: string, choice: PlanReviewChoice, input?: { feedback?: string; role?: string }): boolean;
 	getPendingPlanReview(): PlanReviewRequestedEvent | undefined;
 	openPlanReview(options?: { fromExtension?: boolean }): Promise<boolean>;
-	readonly sessionModes: ExtensionSessionModes;
 
 	// Hook UI methods
 	initHooksAndCustomTools(): Promise<void>;

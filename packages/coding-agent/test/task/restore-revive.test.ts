@@ -190,12 +190,10 @@ async function restoreInterruptedChild(
 		sessionManager: active,
 		asyncJobManager: workspace.manager,
 		settings,
-		effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
-		preparedExtensions: undefined,
 		restoreInterruptedTurn: async () => false,
 	} as unknown as AgentSession;
 	AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
-		createPersistedSubagentReviverFactory({ session, authStorage, modelRegistry, settings, enableLsp: false }),
+		createPersistedSubagentReviverFactory({ session, authStorage, modelRegistry, settings }),
 		() => 0,
 	);
 	const delivered = Promise.withResolvers<string>();

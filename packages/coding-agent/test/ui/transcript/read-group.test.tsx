@@ -1,8 +1,8 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * Corpus checks for grouped reads (`transcript/read-group`): a {@link ReadGroup}
- * driven through the recorded steps (args, results, usage, toggles, renames,
- * presenters), its block described against each stage's native tree and
+ * driven through the recorded steps (args, results, usage, toggles and renames),
+ * its block described against each stage's native tree and
  * painted against its rows.
  */
 
@@ -24,7 +24,7 @@ import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "../../../src/ui/styles/tools";
 import "../../../src/ui/styles/transcript/read-group";
-import { ReadGroup, ReadGroupBlock, type ReadPresenter, type ReadResult } from "../../../src/ui/transcript/read-group";
+import { ReadGroup, ReadGroupBlock, type ReadResult } from "../../../src/ui/transcript/read-group";
 import { USAGE_ITEMS } from "../../../src/modes/view-model/overlays/usage-row";
 
 const ALL_USAGE = new Set(USAGE_ITEMS);
@@ -41,14 +41,6 @@ const USAGE = { input: 10, output: 20, cacheRead: 0, cacheWrite: 0 };
 function result(text: string, details?: unknown, isError = false): ReadResult {
 	return { content: [{ type: "text", text }], details, isError };
 }
-
-/** The recorded presenter: read `a` compact with a label and rows, read `c` hidden, others full. */
-const PRESENTER: ReadPresenter = block =>
-	block.id === "a"
-		? { compact: { label: "A compact", rows: ["row 1", "row 2"] } }
-		: block.id === "c"
-			? "hidden"
-			: undefined;
 
 const STEPS: Record<string, (group: ReadGroup) => void> = {
 	initial: () => {},
@@ -89,19 +81,18 @@ const STEPS: Record<string, (group: ReadGroup) => void> = {
 			false,
 			"x",
 		),
-	"presentation refreshed": group => group.refreshPresentation(),
-	"presenters removed": group => group.setPresenter(undefined),
-	"presenters restored": group => group.setPresenter(PRESENTER),
-	"native open compact a": group => group.toggle("ca", false),
+	"native expand concise a": group => group.toggle("ca", false),
 };
 
 /** Drive a case through its stages; every native or row mismatch, labelled. */
 function caseFailures(corpusCase: CorpusCase): string[] {
 	const env = corpusEnvironment(corpusCase.theme);
 	setCurrentTheme(loadThemeSync(corpusCase.theme));
-	const inputs = corpusCase.inputs as { readonly component: string; readonly presenter?: string };
-	const group = new ReadGroup({ showContentPreview: /showContentPreview: true/.test(inputs.component) });
-	if (inputs.presenter) group.setPresenter(PRESENTER);
+	const inputs = corpusCase.inputs as { readonly component: string; readonly concise?: boolean };
+	const group = new ReadGroup({
+		showContentPreview: /showContentPreview: true/.test(inputs.component),
+		concise: () => inputs.concise === true,
+	});
 	const mounted = mountBlock(group);
 	const failures: string[] = [];
 	corpusCase.stages.forEach((stage, index) => {
@@ -151,16 +142,16 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		expect(propsOf(block()).status).toBe("done");
 	});
 
-	test("streaming a compact read redraws its row in place", () => {
-		const group = new ReadGroup();
-		group.setPresenter(block => ({ compact: { label: block.isPartial ? "Reading" : "Read" } }));
+	test("streaming a concise read redraws its row in place", () => {
+		const group = new ReadGroup({ concise: () => true });
 		const block = mountBlock(group);
 		group.updateArgs({ path: "src/a" }, "a");
 		const row = block().children()[0] as UiNode;
 		group.updateArgs({ path: "src/a.ts" }, "a");
 		group.updateResult(result("ok"), false, "a");
 		expect(block().children()[0]).toBe(row);
-		expect(propsOf(row).target).toBe("Read");
+		expect(group.presentation(group.entries()[0]!)).toBe("concise");
+		expect(propsOf(row).term).toMatchObject({ activityLine: expect.any(Object) });
 	});
 
 	test("opening a grouped Markdown preview leaves the other read folded", async () => {

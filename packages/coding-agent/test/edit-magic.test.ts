@@ -50,7 +50,7 @@ function makeSession(cwd: string, settings: Settings, extra: Partial<ToolSession
 	return {
 		cwd,
 		hasUI: false,
-		enableLsp: false,
+
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => null,

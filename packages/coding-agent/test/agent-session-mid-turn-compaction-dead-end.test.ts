@@ -31,11 +31,11 @@ describe("AgentSession mid-turn compaction dead-end", () => {
 		harness.authStorage.keys.setRuntime("mock", "test-key");
 		const mock = createMockModel(options);
 		const sessionManager = SessionManager.inMemory(harness.cwd);
-		const extensionRunner = await inlineExtensionRunner(harness, sessionManager, pi => {
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => compactionResult(preparation));
+		const builtinRunner = await inlineExtensionRunner(harness, sessionManager, pi => {
 			pi.on("message_end", async () => {
 				await Promise.resolve();
 			});
-			pi.on("session_before_compact", event => ({ compaction: compactionResult(event.preparation) }));
 		});
 		const { session } = harness.create({
 			mock,
@@ -43,7 +43,7 @@ describe("AgentSession mid-turn compaction dead-end", () => {
 			sessionManager,
 			tools: [stubTool("noop")],
 			agent: { convertToLlm },
-			config: { extensionRunner },
+			builtinRunner,
 			settings: {
 				"compaction.enabled": true,
 				"compaction.methodOrder": ["soft"],

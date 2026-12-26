@@ -2,8 +2,8 @@
 /**
  * The live transcript blocks the interactive mode presents: assistant
  * replies, tool calls (cards, read groups) and user `!`/`$`
- * runs, each wired to the view's reactive display flags and to the extension
- * transcript presenters, plus a registry of what each block shows.
+ * runs, each wired to the view's reactive display flags and a registry of what
+ * each block shows.
  *
  * Settle rules: a reply settles when its view is finalized; a card on its
  * final result (a parked background card keeps taking frames: natively they
@@ -16,36 +16,14 @@
  */
 import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import {
-	type Accessor,
-	batch,
-	computed,
-	effect,
-	getOwner,
-	type Host,
-	type JSXNode,
-	onCleanup,
-	Owner,
-	runWithOwner,
-	type Signal,
-	signal,
-	untrack,
-} from "@oh-my-pi/pi-tui";
-import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { type Accessor, effect, type JSXNode, onCleanup, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { TspText } from "@oh-my-pi/pi-wire";
-import type {
-	TranscriptBlock as PresentedTranscriptBlock,
-	TranscriptEvent,
-	TranscriptPresentation,
-	TranscriptPresenter as PresenterFn,
-} from "../../extensibility/extensions/render-types";
+import type { TranscriptEvent } from "../../extensibility/extensions/render-types";
 import { buildWireReferenceResolver, type WireReferenceResolver } from "../../atoms";
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
 import type { RequestTrace } from "../../session/request-trace";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
 import type { ToolActivityMode } from "../settings";
-import { messageBlock, readTranscriptPresentation } from "../../session/transcript/transcript-presentation";
 import { capturePage } from "../../tools/browser/page-shot";
 import { type SpotlightDetails, spotlightDetails } from "../../tools/details/spotlight";
 import { TODO_STRIKE_FRAME_MS, TODO_STRIKE_TOTAL_FRAMES } from "../../tools/details/todo";
@@ -67,7 +45,6 @@ import { holdSettle, mountNode } from "../../ui/shell";
 import { type ExecRun, ExecRunBlock } from "../../ui/transcript/exec-run";
 import type { FleetView } from "../../ui/fleet/types";
 import { cardExpansion } from "../../ui/transcript/expansion";
-import { PresentedBlock, presentedMode } from "../../ui/transcript/figures/presented-block";
 import { SpotlightNotice } from "../../ui/transcript/figures/spotlight";
 import type { FigureCell } from "../../ui/transcript/figures/svg";
 import {
@@ -82,7 +59,7 @@ import type { ServedModelMismatch } from "../../session/transcript/served-model-
 import type { TurnUsageSummary } from "../view-model/overlays/usage-row";
 import { providerDisplayData } from "../../ui/transcript/provider-text";
 import { ThinkingRateMeter } from "../../session/transcript/thinking-speed";
-import { ReadGroup, ReadGroupBlock, type ReadPresenter } from "../../ui/transcript/read-group";
+import { ReadGroup, ReadGroupBlock } from "../../ui/transcript/read-group";
 import {
 	sameToolResult,
 	ToolBlock,
@@ -208,17 +185,6 @@ interface PendingRun {
 /** See the module docs. */
 export class TranscriptPresenter {
 	readonly #host: PresenterHost;
-	readonly #presenters = signal<readonly PresenterFn[]>([]);
-	/** Bumped to ask the presenters again. */
-	readonly #presentationRevision = signal(0);
-	/** Bumped when the extensions' assistant renderers change. */
-	readonly #rendererRevision = signal(0);
-	/** Per presented id: bumped when a refresh names it (see {@link refreshPresentation}). */
-	readonly #idRevisions = new Map<string, Signal<number>>();
-	/** A history replay asked for and not yet drawn (one per frame however many retired blocks changed). */
-	#replayOwed = false;
-	/** The host whose frames clear {@link #replayOwed}, and how to stop watching them. */
-	#frameWatch: { readonly host: Host; readonly unwatch: () => void } | undefined;
 	#pendingRuns: PendingRun[] = [];
 	/** The last prompt drawn with no reply after it yet: the next reply's opening emoji reacts on it. */
 	#pendingReaction: { block: TranscriptBlock; index: number; target: PromptReaction } | undefined;
@@ -264,100 +230,6 @@ export class TranscriptPresenter {
 		const session = host.viewSession;
 		return isLocalAgentSession(session) ? session.obfuscator : undefined;
 	};
-
-	/** Install the extension transcript presenters; true when the set changed. */
-	setPresenters(presenters: readonly PresenterFn[]): boolean {
-		const current = this.#presenters.peek();
-		if (current.length === presenters.length && current.every((presenter, i) => presenter === presenters[i]))
-			return false;
-		this.#presenters.set(presenters);
-		return true;
-	}
-
-	/**
-	 * Hand every reply the extensions' current text and thinking renderers (a suspension, a resume or
-	 * the `extensionRenderers.assistantText` toggle changed them); live replies redraw.
-	 */
-	refreshRenderers(): void {
-		this.#rendererRevision.set(this.#rendererRevision.peek() + 1);
-	}
-
-	/**
-	 * Ask the presenters again for the blocks `ids` names, every block without `ids`. A changed block
-	 * on screen repaints; one with rows in scrollback replays history (once per frame).
-	 */
-	refreshPresentation(ids?: Iterable<string>): void {
-		if (!ids) {
-			this.#presentationRevision.set(this.#presentationRevision.peek() + 1);
-			return;
-		}
-		batch(() => {
-			for (const id of ids) {
-				const revision = this.#idRevisions.get(id);
-				revision?.set(revision.peek() + 1);
-			}
-		});
-	}
-
-	#revisionOf(id: string): number {
-		let revision = this.#idRevisions.get(id);
-		if (!revision) {
-			revision = signal(0);
-			this.#idRevisions.set(id, revision);
-		}
-		return revision();
-	}
-
-	/**
-	 * Watch `presentation` for the life of the current owner (a block's mount): when its answer changes
-	 * while `block` has rows in scrollback, history replays (coalesced to one per frame).
-	 */
-	#watchPresentation(block: () => TranscriptBlock | undefined, presentation: Accessor<unknown>): void {
-		let last: string | undefined;
-		effect(() => {
-			const key = JSON.stringify(presentation() ?? null);
-			if (last !== undefined && key !== last) {
-				const shown = untrack(block);
-				if (shown && untrack(() => this.#host.shell.transcript.retired(shown))) this.#oweReplay();
-			}
-			last = key;
-		});
-	}
-
-	/** Replay history before the next frame, once however many changes ask for it before then. */
-	#oweReplay(): void {
-		if (this.#replayOwed) return;
-		const host = this.#host.shell.host;
-		if (!host) return;
-		if (this.#frameWatch?.host !== host) {
-			this.#frameWatch?.unwatch();
-			this.#frameWatch = {
-				host,
-				unwatch: host.onFrame(() => {
-					this.#replayOwed = false;
-				}),
-			};
-		}
-		this.#replayOwed = true;
-		host.replayHistory();
-	}
-
-	/** The presenters' answer for `block` (the first other than `undefined`); `undefined` draws it in full. */
-	presentationOf(block: Parameters<PresenterFn>[0]): TranscriptPresentation {
-		this.#presentationRevision();
-		this.#revisionOf(block.id);
-		for (const presenter of this.#presenters()) {
-			let answer: TranscriptPresentation | null;
-			try {
-				answer = readTranscriptPresentation(presenter(block));
-			} catch {
-				continue;
-			}
-			if (answer === null) return "full";
-			if (answer !== undefined) return answer;
-		}
-		return undefined;
-	}
 
 	/** What `block` shows, undefined for static blocks. */
 	transcriptEntry(block: TranscriptBlock): TranscriptEntry | undefined {
@@ -501,14 +373,6 @@ export class TranscriptPresenter {
 			thinkingRate,
 			...(this.#host.fleet ? { fleet: this.#host.fleet } : {}),
 			actions: this.#host.onAssistantAction !== undefined,
-			textRenderers: () => {
-				this.#rendererRevision();
-				return this.#host.viewSession.extensionRunner?.getAssistantTextRenderers() ?? [];
-			},
-			thinkingRenderers: () => {
-				this.#rendererRevision();
-				return this.#host.viewSession.extensionRunner?.getAssistantThinkingRenderers() ?? [];
-			},
 			...(options?.contentOffset !== undefined ? { contentOffset: options.contentOffset } : {}),
 			// A reply reacts only on the prompt right above it; a later one keeps its opening emoji.
 			...(reaction
@@ -623,29 +487,14 @@ export class TranscriptPresenter {
 		const face = messageFace(message, this.#host.messages, options);
 		if (!face) return undefined;
 		const { display } = this.#host;
-		const presented = face.presented;
-		const packed = signal(false);
-		const factory = presented
+		const factory = face.foldable
 			? () => {
 					const fold = cardExpansion(display.toolOutputExpanded);
-					const presentation = computed(() => this.presentationOf(messageBlock(presented)));
-					this.#watchPresentation(() => block, presentation);
-					return (
-						<PresentedBlockNode
-							block={() => messageBlock(presented)}
-							presentation={presentation}
-							expanded={fold.expanded}
-							onToggle={fold.toggle}
-							activityVisible={() => display.toolActivity() !== "hidden"}
-							packed={packed}
-						>
-							{face.face({ expanded: fold.expanded, onToggle: expanded => fold.toggle(!expanded) })}
-						</PresentedBlockNode>
-					);
+					return face.face({ expanded: fold.expanded, onToggle: expanded => fold.toggle(!expanded) });
 				}
 			: face.face;
 		const own = face.compact;
-		const compact = presented ? (own ? () => packed() || own() : packed) : own;
+		const compact = own;
 		const block = this.#mount(factory, {
 			before: options?.before,
 			prompt: message.role === "user" && !message.synthetic && !message.parentIrc,
@@ -663,35 +512,15 @@ export class TranscriptPresenter {
 
 	// ─── Session events ─────────────────────────────────────────────────────
 
-	/**
-	 * Mount a session event's notice (a TTSR hit, a todo reminder), drawn as the presenters ask;
-	 * settled at once. `event` keeps its `type` but may change while the block is on screen (a TTSR
-	 * hit merging more rules): its notice and the presenters' answer follow.
-	 */
+	/** Mount a session event's native notice (a TTSR hit or todo reminder), settled at once. */
 	presentEvent(event: Accessor<TranscriptEvent>): TranscriptBlock {
 		const { display } = this.#host;
-		const id = `${untrack(event).type}:${++nextEventId}`;
-		const presented = computed((): PresentedTranscriptBlock => ({ type: "event", id, event: event() }));
-		const packed = signal(false);
 		const factory = () => {
 			const fold = cardExpansion(display.toolOutputExpanded);
-			const presentation = computed(() => this.presentationOf(presented()));
-			this.#watchPresentation(() => block, presentation);
 			const visible = () => display.toolActivity() !== "hidden";
-			return (
-				<PresentedBlockNode
-					block={presented}
-					presentation={presentation}
-					expanded={fold.expanded}
-					onToggle={fold.toggle}
-					activityVisible={visible}
-					packed={packed}
-				>
-					{eventFace(event, fold, visible)}
-				</PresentedBlockNode>
-			);
+			return eventFace(event, fold, visible);
 		};
-		const block = this.#mount(factory, { compact: packed });
+		const block = this.#mount(factory, {});
 		this.#settle(block);
 		return block;
 	}
@@ -862,25 +691,10 @@ export class TranscriptPresenter {
 				const value = display.showImages();
 				untrack(() => call.setShowImages(value));
 			});
-			const answer = computed(() => {
-				const result = call.facts.result();
-				return this.presentationOf({
-					type: "toolCall",
-					id: call.id,
-					toolName: call.name,
-					args: call.facts.args(),
-					...(result ? { result } : {}),
-					isError: result?.isError === true,
-					// What omp's own card draws: a viewport-only Bash card shows its job frames as static
-					// results, so a presenter sees no partial-to-final flip when its rows reach scrollback.
-					isPartial: result === undefined || call.facts.partial(),
-				});
-			});
 			effect(() => {
-				const presentation = toolPresentation(answer(), display.toolActivity());
+				const presentation: ToolPresentation = display.toolActivity() === "concise" ? "concise" : "full";
 				untrack(() => call.setPresentation(presentation));
 			});
-			this.#watchPresentation(() => block, answer);
 			// The Spotlight notice of a shaped result rides after its card (native only: the terminal draws nothing).
 			const notice = (): JSXNode => {
 				const result = call.facts.result();
@@ -1012,56 +826,12 @@ export class TranscriptPresenter {
 			}
 		}
 
-		const group = new ReadGroup({ showContentPreview: display.readPreview.peek(), obfuscator: this.#obfuscator });
+		const group = new ReadGroup({
+			showContentPreview: display.readPreview.peek(),
+			concise: () => display.toolActivity() === "concise",
+			obfuscator: this.#obfuscator,
+		});
 		const factory = () => {
-			// A mixed group's rows can change independently. Keep each extension answer subscribed
-			// to its own inputs and presentation revisions, not to the whole group's membership.
-			type Read = Parameters<ReadPresenter>[0];
-			const answers = new Map<string, { scope: Owner; input: Signal<Read>; answer: Accessor<ToolPresentation> }>();
-			const owner = getOwner();
-			group.setPresenter(read => {
-				let memo = answers.get(read.id);
-				if (!memo) {
-					if (!this.#presenters().length) return toolPresentation(undefined, display.toolActivity());
-					const input = signal(read);
-					const scope = new Owner(owner);
-					let last: string | undefined;
-					const answer = runWithOwner(scope, () =>
-						computed(() => {
-							const value = this.presentationOf(input());
-							const key = JSON.stringify(value ?? null);
-							if (last !== undefined && key !== last && untrack(() => transcript.retired(block)))
-								this.#oweReplay();
-							last = key;
-							return toolPresentation(value, display.toolActivity());
-						}),
-					);
-					answers.set(read.id, (memo = { scope, input, answer }));
-				} else {
-					const prior = memo.input.peek();
-					if (
-						read.args !== prior.args ||
-						read.result !== prior.result ||
-						read.isPartial !== prior.isPartial ||
-						read.isError !== prior.isError
-					)
-						memo.input.set(read);
-				}
-				return memo.answer();
-			});
-			effect(() => {
-				const entries = group.entries();
-				if (!answers.size) return;
-				const ids = new Set(entries.map(entry => entry.id));
-				for (const [id, memo] of answers)
-					if (!ids.has(id)) {
-						memo.scope.dispose();
-						answers.delete(id);
-					}
-			});
-			onCleanup(() => {
-				for (const memo of answers.values()) memo.scope.dispose();
-			});
 			effect(() => {
 				const value = display.toolOutputExpanded();
 				untrack(() => group.setExpanded(value));
@@ -1069,11 +839,6 @@ export class TranscriptPresenter {
 			effect(() => {
 				const value = display.toolActivity() !== "hidden";
 				untrack(() => group.setActivityVisible(value));
-			});
-			effect(() => {
-				this.#presentationRevision();
-				this.#presenters();
-				untrack(() => group.refreshPresentation());
 			});
 			const notices = (): JSXNode[] => {
 				const nodes = group.entries().map(read => read.result && this.#spotlightNotice(read.id, read.result));
@@ -1164,10 +929,7 @@ export class TranscriptPresenter {
 		if (options?.deferred) {
 			this.#pendingRuns.push(pending);
 			this.#host.pendingShellRuns.push(
-				mountNode(
-					() => <col role="omp.pending-run">{this.#runFace(run, message, () => undefined)}</col>,
-					"A shell run",
-				),
+				mountNode(() => <col role="omp.pending-run">{this.#runFace(run)}</col>, "A shell run"),
 			);
 		} else {
 			block = this.#mountRun(pending);
@@ -1190,53 +952,32 @@ export class TranscriptPresenter {
 	}
 
 	#mountRun(pending: PendingRun): TranscriptBlock {
-		const { run, message } = pending;
-		const packed = signal(false);
+		const { run } = pending;
 		const factory = () => {
 			effect(() => {
 				if (run.status() !== "running") this.#settleSoon(() => block);
 			});
-			return this.#runFace(run, message, () => block, packed);
+			return this.#runFace(run);
 		};
-		const block = this.#mount(factory, { compact: packed });
+		const block = this.#mount(factory, {});
 		this.register(block, { kind: "exec", run });
 		(block as EntryTagged)[kExecRun] = pending;
 		this.#host.shell.transcript.remember(block, () =>
-			message.peek() !== pending.provisional && run.status() !== "running" ? messageKey(message.peek()) : undefined,
+			pending.message.peek() !== pending.provisional && run.status() !== "running"
+				? messageKey(pending.message.peek())
+				: undefined,
 		);
 		return block;
 	}
 
-	/**
-	 * A `!`/`$` run's face; `block` is its transcript block once mounted (none while deferred), and
-	 * `packed` follows whether presenters draw it compact or hidden.
-	 */
-	#runFace(
-		run: ExecRun,
-		message: Signal<BashExecutionMessage | PythonExecutionMessage>,
-		block: () => TranscriptBlock | undefined,
-		packed?: Signal<boolean>,
-	): JSXNode {
+	/** A `!`/`$` run's native transcript card. */
+	#runFace(run: ExecRun): JSXNode {
 		const { display } = this.#host;
 		effect(() => {
 			const value = display.toolOutputExpanded();
 			untrack(() => run.setExpanded(value));
 		});
-		const presented = computed(() => messageBlock(message()));
-		const presentation = computed(() => this.presentationOf(presented()));
-		this.#watchPresentation(block, presentation);
-		return (
-			<PresentedBlockNode
-				block={presented}
-				presentation={presentation}
-				expanded={run.expanded}
-				onToggle={collapsed => run.toggle(collapsed)}
-				activityVisible={() => display.toolActivity() !== "hidden"}
-				{...(packed ? { packed } : {})}
-			>
-				<ExecRunBlock run={run} />
-			</PresentedBlockNode>
-		);
+		return <ExecRunBlock run={run} />;
 	}
 
 	/** Mount a transcript block, before `options.before` when given, else at the end. */
@@ -1258,39 +999,6 @@ export class TranscriptPresenter {
 		queueMicrotask(() => this.#settle(block()));
 	}
 }
-
-/** `PresentedBlock` over a block that may change (a run the session records later). */
-function PresentedBlockNode(props: {
-	readonly block: () => Parameters<typeof PresentedBlock>[0]["block"];
-	readonly presentation: () => TranscriptPresentation;
-	readonly expanded: () => boolean;
-	readonly onToggle: (collapsed: boolean) => void;
-	readonly activityVisible: () => boolean;
-	/** Set while the block draws compact or hidden: its transcript block then packs against compact neighbours. */
-	readonly packed?: Signal<boolean>;
-	readonly children: JSXNode;
-}): JSXNode {
-	const packed = props.packed;
-	if (packed)
-		effect(() => {
-			const value = presentedMode(props.block(), props.presentation(), props.expanded()) !== "full";
-			untrack(() => packed.set(value));
-		});
-	return () => (
-		<PresentedBlock
-			block={props.block()}
-			presentation={props.presentation}
-			expanded={props.expanded}
-			onToggle={props.onToggle}
-			activityVisible={props.activityVisible}
-		>
-			{props.children}
-		</PresentedBlock>
-	);
-}
-
-/** Event blocks mounted so far: the counter behind their process-unique ids. */
-let nextEventId = 0;
 
 /** omp's own notice for `event`, folding with `fold`; a TTSR notice lists the rules `event` has now. */
 function eventFace(
@@ -1315,28 +1023,6 @@ function eventFace(
 			visible={visible}
 		/>
 	);
-}
-
-/**
- * A presenters' answer as a tool card's presentation (a string label or row loses its control
- * sequences); without an answer the call draws as `display.toolActivity` says.
- */
-function toolPresentation(answer: TranscriptPresentation, mode: ToolActivityMode): ToolPresentation {
-	if (answer === undefined) return mode === "concise" ? "concise" : "full";
-	if (answer === "full") return "full";
-	if (answer === "hidden" || answer === "compact") return answer;
-	const { label, rows } = answer.compact;
-	return {
-		compact: {
-			...(label !== undefined ? { label: plainText(label) } : {}),
-			...(rows ? { rows: rows.map(plainText) } : {}),
-		},
-	};
-}
-
-/** `text` without control sequences when a string; spans keep their theme tokens. */
-function plainText(text: TspText): TspText {
-	return typeof text === "string" ? stripEscapes(text) : text;
 }
 
 /**

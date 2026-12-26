@@ -4,10 +4,12 @@ import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionActions, LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { ExtensionActions } from "../../src/extensibility/extensions/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
+import * as sdkModule from "../../src/sdk";
+import type { ExtensionRunner } from "../../src/extensibility/extensions/runner";
+import { rememberBuiltinRunner, builtinRunnerFor } from "../../src/session/agent-session-internal";
 import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
@@ -17,7 +19,7 @@ import {
 	runSubprocess,
 	SUBAGENT_WARNING_EMPTY_MESSAGE,
 	SUBAGENT_WARNING_MISSING_YIELD,
-} from "@oh-my-pi/pi-coding-agent/task/executor";
+} from "../../src/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -76,6 +78,7 @@ function createMockSession(onPrompt: (ctx: PromptCtx) => void | Promise<void>, e
 	const listeners = new Set<(event: AgentSessionEvent) => void>();
 	const state = { messages: [] as AssistantMessage[] };
 	let promptIndex = 0;
+	const holder: { session?: AgentSession } = {};
 	const emit = (event: AgentSessionEvent) => {
 		for (const listener of listeners) listener(event);
 	};
@@ -84,10 +87,13 @@ function createMockSession(onPrompt: (ctx: PromptCtx) => void | Promise<void>, e
 		state,
 		agent: { state: { systemPrompt: ["test"] } },
 		model: undefined,
-		extensionRunner: undefined,
 		sessionManager: { appendSessionInit: () => {} },
 		getActiveToolNames: () => ["read", "yield"],
 		getEnabledToolNames: () => ["read", "yield"],
+		emitBuiltinBeforeAgentStart: (...args: Parameters<AgentSession["emitBuiltinBeforeAgentStart"]>) => {
+			const runner = holder.session ? builtinRunnerFor(holder.session) : undefined;
+			return runner ? runner.emitBeforeAgentStart(...args) : Promise.resolve(undefined);
+		},
 		subscribe: (listener: (event: AgentSessionEvent) => void) => {
 			listeners.add(listener);
 			return () => listeners.delete(listener);
@@ -97,9 +103,14 @@ function createMockSession(onPrompt: (ctx: PromptCtx) => void | Promise<void>, e
 			return true;
 		},
 		getLastAssistantMessage: () => state.messages.at(-1),
-	};
-	Object.defineProperties(session, Object.getOwnPropertyDescriptors(extra));
-	return session as unknown as AgentSession;
+	} as unknown as AgentSession;
+	holder.session = session;
+	const descriptors = Object.getOwnPropertyDescriptors(extra);
+	const runner = Reflect.get(extra, "extensionRunner") as ExtensionRunner | undefined;
+	delete descriptors.extensionRunner;
+	Object.defineProperties(session, descriptors);
+	rememberBuiltinRunner(session, runner);
+	return session;
 }
 
 const yieldingSession = (data?: unknown, extra?: object) => createMockSession(({ emit }) => emit(yieldOk(data)), extra);
@@ -115,15 +126,13 @@ const baseOptions = {
 	id: "subagent-1",
 	settings: Settings.isolated(),
 	modelRegistry: modelRegistry(),
-	enableLsp: false,
 };
-/** Runs `session` as a fresh subagent; `opts` is what createAgentSession received. */
+/** Runs `session` as a fresh subagent; `opts` is what the task session factory received. */
 async function run(session: AgentSession | undefined, overrides: Partial<ExecutorOptions> = {}) {
-	const spy = vi.spyOn(sdkModule, "createAgentSession");
+	const spy = vi.spyOn(sdkModule, "createAgentSessionForTask");
 	if (session) {
 		spy.mockResolvedValue({
 			session,
-			extensionsResult: {} as unknown as LoadExtensionsResult,
 			setToolUIContext: () => {},
 			eventBus: new EventBus(),
 		});
@@ -169,7 +178,7 @@ afterEach(() => {
 });
 
 describe("runSubprocess", () => {
-	it("waits for session_start extension user messages before prompting the subagent", async () => {
+	it("waits for runtime-start user messages before prompting the subagent", async () => {
 		let sendUserMessage: ExtensionActions["sendUserMessage"] | undefined;
 		let messageInFlight = false;
 		let sendStarted = false;

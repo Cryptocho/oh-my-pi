@@ -40,7 +40,7 @@ Does not cover:
 
 ### 1) Prepare the commit
 
-`SessionMaintenance.compact()` snapshots the active branch and live messages instead of aborting the agent when the selected mode runs in the background. It uses the same `prepareCompaction(...)`, `session_before_compact` hook, and manual compaction lifecycle events as foreground modes. The preparation determines `firstKeptEntryId` and `tokensBefore`; a session with nothing to summarize does not start a provider request.
+`SessionMaintenance.compact()` snapshots the active branch and live messages instead of aborting the agent when the selected mode runs in the background. It uses the same `prepareCompaction(...)` and manual compaction lifecycle events as foreground modes. The preparation determines `firstKeptEntryId` and `tokensBefore`; a session with nothing to summarize does not start a provider request.
 
 ### 2) Generate the document
 
@@ -98,8 +98,7 @@ The standard compaction commit:
 1. Wraps the document as a compaction summary: `upsertFileOperations(document, readFiles, modifiedFiles, …)` appends the cumulative `<files>` tag from the preparation's file operations; `{ readFiles, modifiedFiles }` becomes the entry `details`.
 2. Appends a regular `CompactionEntry` through `appendCompaction(summary, undefined, firstKeptEntryId, tokensBefore, options)`, with `details`, `fromExtension: false`, `method: "handoff"`, and a projected `tokensAfter` count.
 3. Rebuilds the display context, replaces live agent messages, re-anchors stats (`rebaseAfterCompaction`), resets the plan reference, advisor runtimes (`"handoff"`), and todo phases, and closes provider sessions whose history was rewritten.
-4. Emits the `session_compact` extension hook with the saved entry.
-5. Returns a `CompactionResult`.
+4. Returns a `CompactionResult`.
 
 The session ID, session file, and provider prompt-cache key are unchanged. The commit retains everything from `firstKeptEntryId` onward, including messages that arrived while the handoff was running. When applying between tool turns, it also updates the live loop's context before its next request.
 

@@ -44,14 +44,12 @@ export function bareSessionOptions(cwd: string) {
 		cwd,
 		agentDir: cwd,
 		sessionManager: SessionManager.inMemory(),
-		disableExtensionDiscovery: true,
 		skills: [],
 		contextFiles: [],
 		promptTemplates: [],
 		slashCommands: [],
 		rules: [],
 		enableMCP: false,
-		enableLsp: false,
 	} satisfies CreateAgentSessionOptions;
 }
 

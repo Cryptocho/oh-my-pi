@@ -4,8 +4,6 @@ import * as path from "node:path";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { ResetCreditTarget, UsageReport } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
-import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import * as mcpConfigWriter from "@oh-my-pi/pi-coding-agent/mcp/config-writer";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
@@ -136,7 +134,7 @@ function createRuntime() {
 				output.push(text);
 			},
 			refreshCommands: () => {},
-			reloadPlugins: async () => {},
+			reloadBuiltins: async () => {},
 			notifyTitleChanged: undefined as (() => Promise<void> | void) | undefined,
 			notifyConfigChanged: undefined as (() => Promise<void> | void) | undefined,
 		},
@@ -260,13 +258,11 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 	{ cmd: "/mcp resources", out: [/No MCP servers configured|No resources/] },
 	{ cmd: "/mcp frobnicate", failed: true, out: ["Unknown"] },
 	{ cmd: "/mcp test bogus", failed: true, out: ["not found"] },
+	{ cmd: "/resources", out: ["Native resources", "skills", "MCP servers"] },
 	{ cmd: "/ssh", out: ["list", "remove"] },
 	{ cmd: "/ssh help", out: ["list", "remove"] },
 	{ cmd: "/ssh add", failed: true, out: ["Usage"] },
 	{ cmd: "/ssh frobnicate", failed: true, out: ["Unknown"] },
-	{ cmd: "/marketplace help", out: ["Marketplace commands", "install"] },
-	{ cmd: "/marketplace install", failed: true, out: ["TUI-only"] },
-	{ cmd: "/marketplace uninstall", failed: true, out: ["TUI-only"] },
 ];
 
 describe("ACP builtin slash commands", () => {
@@ -293,6 +289,8 @@ describe("ACP builtin slash commands", () => {
 		"/loop",
 		"/hotkeys",
 		"/extensions",
+		"/plugin list",
+		"/marketplace discover",
 		"/agents",
 		"/copy",
 		"/btw hi",
@@ -305,10 +303,10 @@ describe("ACP builtin slash commands", () => {
 		expect(output).toEqual([]);
 	});
 
-	it("reloads without folding on /reload keep and reports what stays for a restart", async () => {
+	it("reloads without folding on /reload keep and reports the warm prompt cache", async () => {
 		const { output, runtime } = createRuntime();
 		let reloads = 0;
-		runtime.reloadPlugins = async () => {
+		runtime.reloadBuiltins = async () => {
 			reloads++;
 		};
 		let folds = 0;
@@ -323,9 +321,7 @@ describe("ACP builtin slash commands", () => {
 		expect(await run("/reload keep", runtime)).toEqual(CONSUMED);
 		expect(reloads).toBe(1);
 		expect(folds).toBe(0);
-		expect(output).toEqual([
-			"Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now.\nExtension hooks and tools are unchanged; restart omp to apply their changes.",
-		]);
+		expect(output).toEqual(["Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now."]);
 	});
 
 	it("toggles extended context with explicit controls and reports state", async () => {
@@ -1085,7 +1081,7 @@ describe("/wt", () => {
 		}));
 });
 
-describe("settings, MCP, SSH, plugins, and context commands", () => {
+describe("settings, MCP, SSH, and context commands", () => {
 	it("/browser visible sets headless=false idempotently; bare /browser toggles back to headless", async () => {
 		const { output, runtime } = createRuntime();
 		cfgBrowserEnabled.set(runtime.settings, true);
@@ -1144,29 +1140,6 @@ describe("settings, MCP, SSH, plugins, and context commands", () => {
 			expect(hostConfig).toMatchObject({ host: "x", username: "y" });
 		} finally {
 			spy.mockRestore();
-		}
-	});
-
-	it("/plugin (singular alias) list and /marketplace discover render plugin lists", async () => {
-		const spies = [
-			spyOn(PluginManager.prototype, "list").mockResolvedValue([
-				{ name: "@czottmann/pi-automode", version: "1.16.0" } as never,
-			]),
-			spyOn(MarketplaceManager.prototype, "listInstalledPlugins").mockResolvedValue([]),
-			spyOn(MarketplaceManager.prototype, "listAvailablePlugins").mockResolvedValue([
-				{ name: "hello", version: "1.0.0", description: "A greeting plugin" } as never,
-				{ name: "world", version: "2.0.0", description: undefined } as never,
-			]),
-		];
-		try {
-			const { output, runtime } = createRuntime();
-			expect(await run("/plugin list", runtime)).toEqual(CONSUMED);
-			expect(await run("/marketplace discover", runtime)).toEqual(CONSUMED);
-			expect(output[0]).toContain("@czottmann/pi-automode@1.16.0");
-			expect(output[1]).toContain("  - ");
-			expect(output[1]).toContain("hello@1.0.0");
-		} finally {
-			for (const spy of spies) spy.mockRestore();
 		}
 	});
 

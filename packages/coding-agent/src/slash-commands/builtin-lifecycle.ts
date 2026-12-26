@@ -426,8 +426,8 @@ async function handleMemory(command: ParsedSlashCommand, runtime: SlashCommandRu
 }
 
 /**
- * `/reload [tree] [keep]`. A main session first runs the host's plugin reload (plugin roots, task
- * agents, file commands, TUI MCP servers); a subagent reloads only its own skills and commands. Then
+ * `/reload [tree] [keep]`. A main session refreshes built-in agents, skills, file commands, and MCP
+ * servers; a subagent reloads only its own skills and commands. Then
  * the head folds now, or with `keep` waits for the next allowed fold so the prompt cache survives.
  * `tree` repeats this on every live subagent below the session.
  */
@@ -440,9 +440,9 @@ async function handleReload(command: ParsedSlashCommand, runtime: SlashCommandRu
 	const main = session.agentKind !== "sub";
 	let changed = false;
 	if (!keepCache) {
-		changed = main ? await session.foldHead(() => runtime.reloadPlugins()) : await session.reloadContext(false);
+		changed = main ? await session.foldHead(() => runtime.reloadBuiltins()) : await session.reloadContext(false);
 	} else if (main) {
-		await runtime.reloadPlugins();
+		await runtime.reloadBuiltins();
 	} else {
 		await session.reloadContext(true);
 	}
@@ -454,7 +454,6 @@ async function handleReload(command: ParsedSlashCommand, runtime: SlashCommandRu
 			: changed
 				? "Applied the held context changes. The next request rewrites the cached prompt (one cache break)."
 				: "Nothing to apply; the model already has the current context.",
-		"Extension hooks and tools are unchanged; restart omp to apply their changes.",
 	];
 	if (tree) {
 		const result = await session.reloadSubagents(keepCache);
@@ -704,14 +703,6 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			await runtime.notifySessionPinChanged?.(sessionId, false);
 			await runtime.output(wasPinned ? "Session unpinned." : "Session is not pinned.");
 		},
-	},
-	{
-		name: "btw",
-		icon: "question",
-		description: "Ask a side question, or browse this session's BTW history",
-		inlineHint: "[question]",
-		allowArgs: true,
-		handleTui: wholeDraftHandler((ctx, question, images) => ctx.handleBtwCommand(question, images)),
 	},
 	{
 		name: "tan",

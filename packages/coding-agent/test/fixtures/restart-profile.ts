@@ -47,15 +47,7 @@ if (process.argv[2] === "receive") {
 		settings: Settings.isolated(),
 		modelRegistry,
 	});
-	const mode = new InteractiveMode(
-		session,
-		"test",
-		undefined,
-		undefined,
-		undefined,
-		undefined,
-		createModeTerminal().frame,
-	);
+	const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, createModeTerminal().frame);
 	vi.spyOn(workerClient, "resolveCliEntryCmd").mockReturnValue([process.execPath, import.meta.path, "receive"]);
 	const cwd = process.cwd();
 	const removeCwd = process.argv[2] === "deleted-cwd";

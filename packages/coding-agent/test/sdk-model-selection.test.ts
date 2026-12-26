@@ -9,7 +9,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import { type Args, parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
-import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
@@ -18,17 +18,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { cfgDisabledProviders, cfgEnabledModels } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import {
-	buildSessionOptions as buildCliSessionOptions,
-	rebuildScopedModels,
-	resolveScopedModels,
-} from "@oh-my-pi/pi-coding-agent/main";
-import {
-	type CreateAgentSessionOptions,
-	createAgentSession,
-	type ExtensionFactory,
-	loadSessionExtensions,
-} from "@oh-my-pi/pi-coding-agent/sdk";
+import { buildSessionOptions as buildCliSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
+import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -49,7 +40,6 @@ import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -65,16 +55,6 @@ const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 const modelKey = (model?: { provider: string; id: string }) => model && `${model.provider}/${model.id}`;
 const scopeIds = (scope?: ReadonlyArray<{ model: { provider: string; id: string } }>) =>
 	scope?.map(scoped => modelKey(scoped.model));
-
-const inlineModel = (id: string, reasoning = false) => ({
-	id,
-	name: id,
-	reasoning,
-	input: ["text" as const],
-	cost: zeroCost,
-	contextWindow: 128_000,
-	maxTokens: 8192,
-});
 
 const cachedModel = (provider: string, id: string, baseUrl: string) =>
 	buildModel({
@@ -138,11 +118,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	const authStoragesToClose: AuthStorage[] = [];
 	const sessions: AgentSession[] = [];
 
-	beforeAll(() => {
+	beforeAll(async () => {
 		fixtureDir = path.join(os.tmpdir(), `pi-sdk-model-selection-fixture-${Snowflake.next()}`);
 		fs.mkdirSync(fixtureDir, { recursive: true });
 		fixtureAuthStorage = createInMemoryAuthStorage();
-		fixtureModelRegistry = new ModelRegistry(fixtureAuthStorage, path.join(fixtureDir, "models.yml"));
+		const discovery = await runtimeProviderDiscovery(path.join(fixtureDir, "models.yml"));
+		fixtureModelRegistry = new ModelRegistry(fixtureAuthStorage, path.join(fixtureDir, "models.yml"), {
+			fetch: discovery.fetch,
+		});
 	});
 
 	beforeEach(() => {
@@ -166,27 +149,20 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		removeSyncWithRetries(fixtureDir);
 	});
 
-	const providerExtension: ExtensionFactory = pi => {
-		pi.registerProvider("runtime-provider", {
-			baseUrl: "https://runtime.example.com/v1",
-			apiKey: "RUNTIME_KEY",
-			api: "openai-completions",
-			models: [inlineModel("runtime-model"), inlineModel("runtime-fallback-model", true)],
-		});
-	};
-
-	const dynamicOnlyProviderConfig: ProviderConfigInput = {
-		baseUrl: "https://runtime.example.com/v1",
-		apiKey: "RUNTIME_KEY",
-		api: "openai-completions",
-		fetchDynamicModels: async () => [inlineModel("cached-runtime-model")],
-	};
-
-	const dynamicOnlyProviderExtension: ExtensionFactory = pi => {
-		pi.registerProvider("runtime-provider", dynamicOnlyProviderConfig);
-	};
-
 	const modelsPath = () => path.join(tempDir, "models.yml");
+
+	function runtimeProviderDiscovery(targetPath = modelsPath()) {
+		return discoveryProviders(
+			{
+				"runtime-provider": [
+					"https://runtime.example.com",
+					["runtime-model", "runtime-fallback-model", "cached-runtime-model"],
+				],
+			},
+			true,
+			targetPath,
+		);
+	}
 
 	function auth(...keyedProviders: readonly string[]) {
 		const authStorage = createInMemoryAuthStorage();
@@ -211,9 +187,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			...bareSessionOptions(),
 			cwd: tempDir,
 			agentDir: tempDir,
-			extensions: [],
 			rules: [],
-			preloadedCustomToolPaths: [],
 			toolNames: ["read"],
 			...overrides,
 		});
@@ -221,13 +195,11 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		return result;
 	}
 
-	// One empty registry is reused for model-only cases: a fresh AuthStorage runs the full
-	// SQLite schema setup, and each session registers the same inline provider itself.
+	// One isolated registry reuses a configured discovery provider across model-only cases.
 	const deferred = (modelPattern: string | string[], extra: CreateAgentSessionOptions = {}) =>
 		start({
 			authStorage: fixtureAuthStorage,
 			modelRegistry: fixtureModelRegistry,
-			extensions: [providerExtension],
 			modelPattern,
 			...extra,
 		});
@@ -248,22 +220,27 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	const writeCache = (cacheId: string, models: Model<Api>[], staticModels?: Model<Api>[]) =>
 		writeModelCache(cacheId, Date.now(), models, true, "", path.join(tempDir, "models.db"), staticModels);
 
-	/** Writes models.yml with `openai-models-list` providers; the fetch serves one model per provider. */
-	async function discoveryProviders(providers: Record<string, [baseUrl: string, modelId: string]>, write = true) {
+	/** Writes models.yml with `openai-models-list` providers and serves their fake model catalogs. */
+	async function discoveryProviders(
+		providers: Record<string, [baseUrl: string, modelId: string | string[]]>,
+		write = true,
+		targetPath = modelsPath(),
+	) {
 		const calls: Record<string, number> = {};
 		if (write) {
 			const entries = Object.entries(providers).map(([name, [baseUrl]]) => [
 				name,
 				{ baseUrl, api: "openai-completions", auth: "none", discovery: { type: "openai-models-list" } },
 			]);
-			await Bun.write(modelsPath(), JSON.stringify({ providers: Object.fromEntries(entries) }));
+			await Bun.write(targetPath, JSON.stringify({ providers: Object.fromEntries(entries) }));
 		}
 		const fetch: FetchImpl = async input => {
 			for (const name in providers) {
-				const [baseUrl, id] = providers[name];
+				const [baseUrl, modelIds] = providers[name];
 				if (String(input) !== `${baseUrl}/v1/models`) continue;
 				calls[name] = (calls[name] ?? 0) + 1;
-				return Response.json({ data: [{ id, context_length: 65_536 }] });
+				const ids = Array.isArray(modelIds) ? modelIds : [modelIds];
+				return Response.json({ data: ids.map(id => ({ id, context_length: 65_536 })) });
 			}
 			throw new Error(`Unexpected URL: ${input}`);
 		};
@@ -301,7 +278,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	const codexOverride =
 		"providers:\n  openai-codex:\n    modelOverrides:\n      gpt-5.6-sol:\n        contextWindow: 123456\n";
 	test.each([
-		{ name: "resolves an explicit deferred pattern after extensions register", pattern: RUNTIME, model: RUNTIME },
+		{ name: "resolves an explicit deferred pattern after provider discovery", pattern: RUNTIME, model: RUNTIME },
 		{ name: "resolves a deferred role alias", pattern: "@smol", roles: { smol: RUNTIME }, model: RUNTIME },
 		{
 			name: "resolves a deferred bare configured role name",
@@ -345,14 +322,6 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			thinking: Effort.Low,
 		},
 		{
-			// The extension model has no explicit ladder; the inferred fallback tops out at xhigh.
-			name: "clamps a max default thinking level to the model's ladder ceiling",
-			pattern: RUNTIME_FALLBACK,
-			values: { defaultThinkingLevel: "max" },
-			model: RUNTIME_FALLBACK,
-			thinking: Effort.XHigh,
-		},
-		{
 			// Anthropic rows are excluded even when the provider is configured; fall back to a non-Claude default.
 			name: "does not select Claude in the startup fallback",
 			keyed: ["anthropic", "openai"],
@@ -385,16 +354,16 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			contextWindow: 123_456,
 		},
 		{
-			name: "restores role model max selector from extension provider after startup resume",
-			keyed: ["openai"],
+			name: "restores role model max selector from a bundled provider after startup resume",
+			keyed: ["openai", "openai-codex"],
 			saved: SONNET,
-			smol: `${RUNTIME_FALLBACK}:max`,
-			model: RUNTIME_FALLBACK,
-			thinking: Effort.XHigh,
+			smol: "openai-codex/gpt-5.6-sol:max",
+			model: "openai-codex/gpt-5.6-sol",
+			thinking: Effort.Max,
 		},
 		{
-			// The saved default lacks credentials; the last active role resolves only once extensions register.
-			name: "restores extension role model when saved default cannot be restored before extensions load",
+			// The saved default is unavailable; the last active role resolves from provider discovery.
+			name: "restores role model when the saved default cannot be restored before discovery",
 			keyed: ["openai"],
 			saved: "openai/not-available",
 			smol: RUNTIME,
@@ -417,7 +386,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	])("$name", async row => {
 		const { pattern, parent, keyed = [], roles = {}, values, saved, smol, modelsYml, model, message } = row;
 		if (modelsYml) await Bun.write(modelsPath(), modelsYml);
-		const env = authed(keyed);
+		const discovery =
+			!modelsYml && JSON.stringify(row).includes("runtime-provider/") ? await runtimeProviderDiscovery() : undefined;
+		const env = authed(keyed, discovery ? { fetch: discovery.fetch } : undefined);
 		if (row.openaiAuthOnly) {
 			vi.spyOn(env.modelRegistry, "getApiKey").mockImplementation(async requested =>
 				requested.provider === "openai" ? "test-key" : undefined,
@@ -425,7 +396,6 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 		const { session, modelFallbackMessage } = await start({
 			...env,
-			extensions: [providerExtension],
 			settings: withRoles(roles, values),
 			modelPattern: pattern,
 			modelPatternParentFallback: parent,
@@ -476,38 +446,27 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(dispatched[0]?.modelOverride).toEqual([RUNTIME]);
 	});
 
-	test("resolves explicit dynamic-only modelPattern from fresh runtime cache", async () => {
-		const authStorage = auth();
-		const primer = new ModelRegistry(authStorage, modelsPath());
-		primer.registerProvider("runtime-provider", dynamicOnlyProviderConfig, "ext://runtime");
-		await primer.refreshRuntimeProviders("online");
+	test("resolves explicit discovery-backed modelPattern", async () => {
+		const discovery = await runtimeProviderDiscovery();
+		const env = authed(["runtime-provider"], { fetch: discovery.fetch });
 		const { session, modelFallbackMessage } = await start({
-			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, modelsPath()),
-			extensions: [dynamicOnlyProviderExtension],
+			...env,
 			modelPattern: "runtime-provider/cached-runtime-model",
 		});
 		expect(modelKey(session.model)).toBe("runtime-provider/cached-runtime-model");
 		expect(modelFallbackMessage).toBeUndefined();
 	});
 
-	test("defers online runtime discovery until the UI starts it after first paint", async () => {
-		const env = authed(["openai"]);
-		let fetches = 0;
-		const extension: ExtensionFactory = pi => {
-			pi.registerProvider("deferred-runtime-provider", {
-				...dynamicOnlyProviderConfig,
-				fetchDynamicModels: async () => {
-					fetches += 1;
-					return [inlineModel("deferred-runtime-model")];
-				},
-			});
-		};
-		const result = await start({ ...env, model: sonnet(), extensions: [extension], hasUI: true });
-		expect(fetches).toBe(0);
+	test("defers configured provider discovery until the UI starts it after first paint", async () => {
+		const { fetch, calls } = await discoveryProviders({
+			"deferred-runtime-provider": ["https://deferred-runtime.example.com", "deferred-runtime-model"],
+		});
+		const env = authed(["openai"], { fetch });
+		const result = await start({ ...env, model: sonnet(), hasUI: true });
+		expect(calls["deferred-runtime-provider"]).toBeUndefined();
 		expect(result.startBackgroundModelDiscovery).toBeDefined();
 		await result.startBackgroundModelDiscovery?.();
-		expect(fetches).toBe(1);
+		expect(calls["deferred-runtime-provider"]).toBe(1);
 		expect(env.modelRegistry.find("deferred-runtime-provider", "deferred-runtime-model")).toBeDefined();
 	});
 
@@ -602,7 +561,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			thinking: Effort.High,
 		},
 		{
-			name: "a bare role chain whose first candidate an extension registers",
+			name: "a bare role chain whose first candidate comes from configured discovery",
 			arg: "task",
 			roles: { task: `${RUNTIME},${SONNET}` },
 			model: RUNTIME,
@@ -613,36 +572,22 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			roles: { task: `${MISSING},gpt-4o-mini` },
 			values: { modelProviderOrder: ["aimlapi", "openai"] },
 			keyed: "openai",
-			noExtension: true,
 			model: "openai/gpt-4o-mini",
 		},
-		{
-			// `low` differs from the fallback model's default (`high`): the suffix is inherited.
-			name: "a suffixed role whose primary is unavailable, via its fallback chain",
-			arg: "slow:low",
-			roles: { slow: MISSING },
-			values: { "retry.fallbackChains": { slow: ["missing-provider/missing-fallback", RUNTIME_FALLBACK] } },
-			keyed: "runtime-provider",
-			model: RUNTIME_FALLBACK,
-			thinking: Effort.Low,
-		},
-	])(
-		"defers CLI --model resolution for $name",
-		async ({ arg, roles, values, keyed, noExtension, model, thinking }) => {
-			const env = authed(keyed ? [keyed] : []);
-			const settings = withRoles(roles, values);
-			const cli = await cliOptions(["--model", arg], env.modelRegistry, settings);
-			expect(cli.model).toBeUndefined();
-			expect(cli.modelPattern).toBe(arg);
-			const { session, modelFallbackMessage } = await start(
-				{ ...env, settings, extensions: noExtension ? [] : [providerExtension] },
-				cli,
-			);
-			expect(modelKey(session.model)).toBe(model);
-			if (thinking) expect(session.thinkingLevel).toBe(thinking);
-			expect(modelFallbackMessage).toBeUndefined();
-		},
-	);
+	])("defers CLI --model resolution for $name", async ({ arg, roles, values, keyed, model, thinking }) => {
+		const discovery = JSON.stringify(roles).includes("runtime-provider/")
+			? await runtimeProviderDiscovery()
+			: undefined;
+		const env = authed(keyed ? [keyed] : [], discovery ? { fetch: discovery.fetch } : undefined);
+		const settings = withRoles(roles, values);
+		const cli = await cliOptions(["--model", arg], env.modelRegistry, settings);
+		expect(cli.model).toBeUndefined();
+		expect(cli.modelPattern).toBe(arg);
+		const { session, modelFallbackMessage } = await start({ ...env, settings }, cli);
+		expect(modelKey(session.model)).toBe(model);
+		if (thinking) expect(session.thinkingLevel).toBe(thinking);
+		expect(modelFallbackMessage).toBeUndefined();
+	});
 
 	test("uses a default fallback whose provider authenticates only through a cross-provider env alias", async () => {
 		const fallback = `xai-oauth/${DEFAULT_MODEL_PER_PROVIDER["xai-oauth"]}`;
@@ -888,13 +833,6 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 			const modelRegistry = new ModelRegistry(authStorage, modelsPath(), { settings });
 			expect(modelRegistry.find("opencode-go", judgeId)).toBeUndefined();
-			const eventBus = new EventBus();
-			const preloadedExtensions = await loadSessionExtensions(
-				{ disableExtensionDiscovery: true },
-				tempDir,
-				settings,
-				eventBus,
-			);
 			const hydrate = modelRegistry.createStartupModelCacheHydrator();
 			let offlineReadsFinished = false;
 			const { session, hydrateDeferredModelCaches } = await start({
@@ -902,8 +840,6 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				modelRegistry,
 				settings,
 				model: sonnet(),
-				eventBus,
-				preloadedExtensions,
 				hasUI: true,
 				deferStartupModelCacheHydration: true,
 				deferRetryFallbackValidation: true,
@@ -1216,22 +1152,19 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 	});
 
-	test("restores an extension-discovered session model before rejecting headless resume", async () => {
+	test("restores a discovery-backed session model before rejecting headless resume", async () => {
 		const options = resumeOptions();
 		options.sessionManager.appendModelChange("runtime-provider/cached-runtime-model");
 		const discoveryStarted = Promise.withResolvers<void>();
 		const finishDiscovery = Promise.withResolvers<void>();
-		const extension: ExtensionFactory = pi => {
-			pi.registerProvider("runtime-provider", {
-				...dynamicOnlyProviderConfig,
-				fetchDynamicModels: async context => {
-					discoveryStarted.resolve();
-					await finishDiscovery.promise;
-					return dynamicOnlyProviderConfig.fetchDynamicModels!(context);
-				},
-			});
+		const discovery = await runtimeProviderDiscovery();
+		const fetch: FetchImpl = async (input, init) => {
+			discoveryStarted.resolve();
+			await finishDiscovery.promise;
+			return discovery.fetch(input, init);
 		};
-		const startup = start({ ...options, extensions: [extension] });
+		const env = authed(["openai"], { fetch });
+		const startup = start({ ...options, ...env });
 		await discoveryStarted.promise;
 		finishDiscovery.resolve();
 		const { session, modelFallbackMessage } = await startup;
@@ -1278,10 +1211,12 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(notices).toHaveLength(1);
 	});
 
-	test("restores an extension-discovered model when switching before discovery ran", async () => {
-		// UI startup defers runtime discovery until after the first paint, so
+	test("restores a discovery-backed model when switching before discovery ran", async () => {
+		// UI startup defers model discovery until after the first paint, so
 		// `/resume` can run before the provider's models exist in the registry.
-		const { session } = await start({ ...switchOptions(), hasUI: true, extensions: [dynamicOnlyProviderExtension] });
+		const discovery = await runtimeProviderDiscovery();
+		const env = authed(["openai"], { fetch: discovery.fetch });
+		const { session } = await start({ ...switchOptions(), ...env, hasUI: true });
 		const target = await writeSession(["runtime-provider/cached-runtime-model"], { message: true });
 		await expect(session.switchSession(target)).resolves.toBe(true);
 		expect(modelKey(session.model)).toBe("runtime-provider/cached-runtime-model");
@@ -1386,46 +1321,6 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		cfgCompactionModelThresholdsEnabled.set(settings, false);
 		await Promise.resolve();
 		expect(session.model?.contextWindow).toBe(272_000);
-	});
-
-	test("resolves the default role to an extension model in enabledModels instead of silently substituting an in-scope provider (issue #6694)", async () => {
-		const env = authed(["openai"]);
-		const enabledModels = [RUNTIME, SONNET];
-		const settings = withRoles({ default: RUNTIME }, { enabledModels });
-		// main.ts resolves the scope BEFORE extensions register providers, so only the
-		// configured provider survives into the startup scope.
-		const scopedModels = await resolveModelScope(
-			enabledModels,
-			env.modelRegistry,
-			getModelMatchPreferences(settings),
-			settings,
-		);
-		expect(scopeIds(scopedModels)).toEqual([SONNET]);
-		const cli = await cliOptions([], env.modelRegistry, settings, scopedModels);
-		const { session } = await start({ ...env, settings, extensions: [providerExtension] }, cli);
-		// Once extensions register, the in-scope extension default must win.
-		expect(modelKey(session.model)).toBe(RUNTIME);
-	});
-
-	test("adds extension models named by enabledModels to the session scope without waiting for background discovery (issue #6694)", async () => {
-		const env = authed(["openai"]);
-		const settings = Settings.isolated({ enabledModels: ["runtime-provider/*", SONNET] });
-		const parsed = parseArgs([]);
-		// main.ts snapshots the scope before extensions register their providers.
-		const scopedModels = await resolveScopedModels(parsed, env.modelRegistry, settings);
-		expect(scopeIds(scopedModels)).toEqual([SONNET]);
-		const cli = await cliOptions(parsed, env.modelRegistry, settings, scopedModels);
-		const { session } = await start({ ...env, settings, extensions: [providerExtension] }, cli);
-		// The provider is registered now, but /models and the Ctrl+P cycle still hold the snapshot.
-		expect(scopeIds(session.scopedModels)).toEqual([SONNET]);
-
-		// A slow catalog refresh is still in flight; the extension models must not wait for it.
-		vi.spyOn(env.modelRegistry, "awaitBackgroundRefresh").mockReturnValue(Promise.withResolvers<void>().promise);
-		const rebuilt = await rebuildScopedModels(session, parsed, env.modelRegistry, settings);
-		const expected = [RUNTIME, RUNTIME_FALLBACK, SONNET];
-		expect(scopeIds(session.scopedModels)).toEqual(expected);
-		// main.ts announces the startup scope from the returned list.
-		expect(scopeIds(rebuilt)).toEqual(expected);
 	});
 
 	test("pins the first CLI --models scoped model even when the saved default role is out of scope", async () => {

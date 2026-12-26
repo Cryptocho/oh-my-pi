@@ -1,13 +1,9 @@
 /**
  * Custom tool types.
  *
- * Custom tools are TypeScript modules that define additional tools for the agent.
- * They can provide custom rendering for tool calls and results in the TUI.
+ * Shared by built-in custom tools and adapters such as the MCP bridge.
  */
 
-import type { type as ArkType } from "@oh-my-pi/omptype";
-import type * as TypeBox from "@oh-my-pi/omptype/typebox";
-import type * as zod from "@oh-my-pi/omptype/zod";
 import type {
 	AgentToolContext,
 	AgentToolResult,
@@ -20,66 +16,19 @@ import type {
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { FetchImpl, Model, Static, TSchema } from "@oh-my-pi/pi-ai";
 import type { RenderResultOptions } from "../../tools/details/renderer";
-import type { logger as PiLogger } from "@oh-my-pi/pi-utils";
 import type { Rule } from "../../capability/rule";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
-import type { ExecOptions, ExecResult } from "../../exec/exec";
-import type { HookUIContext } from "../../extensibility/hooks/types";
-import type * as PiCodingAgent from "../../index";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { ExtensionRender, ExtensionTheme } from "../extensions/render-types";
 import type { ReadonlySessionManager } from "../../session/session-manager";
 import type { TodoItem } from "../../tools/details/todo";
 import type { RetryErrorUpdate } from "../shared-events";
 
-/** Alias for clarity */
-export type CustomToolUIContext = HookUIContext;
-
-// Re-export for backward compatibility
-export type { ExecOptions, ExecResult } from "../../exec/exec";
 /** Re-export for custom tools to use in execute signature */
 export type { AgentToolResult, AgentToolUpdateCallback, ToolApproval, ToolApprovalDecision, ToolTier };
 /** Display state handed to `renderCall`/`renderResult`. */
 export type { RenderResultOptions };
-
-/** Pending action entry consumed by the hidden resolve tool */
-export interface CustomToolPendingAction {
-	/** Human-readable preview label shown in resolve flow */
-	label: string;
-	/** Apply callback invoked when resolve(action="apply") is called */
-	apply(reason: string): Promise<AgentToolResult<unknown>>;
-	/** Optional reject callback invoked when resolve(action="discard") is called */
-	reject?(reason: string): Promise<AgentToolResult<unknown> | undefined>;
-	/** Optional details metadata stored with the pending action */
-	details?: unknown;
-	/** Optional source tool name shown by resolve renderer (defaults to "custom_tool") */
-	sourceToolName?: string;
-}
-
-/** API passed to custom tool factory (stable across session changes) */
-export interface CustomToolAPI {
-	/** Current working directory */
-	cwd: string;
-	/** Execute a command */
-	exec(command: string, args: string[], options?: ExecOptions): Promise<ExecResult>;
-	/** UI methods for user interaction (select, confirm, input, notify, custom) */
-	ui: CustomToolUIContext;
-	/** Whether UI is available (false in print/RPC mode) */
-	hasUI: boolean;
-	/** File logger for error/warning/debug messages */
-	logger: typeof PiLogger;
-	/** Injected typebox shim (legacy/compat — arktype-authored tools are preferred). */
-	typebox: typeof TypeBox;
-	/** Injected arktype module for arktype-authored custom tools. */
-	arktype: typeof ArkType;
-	/** Injected Zod-compatible omptype builder for custom tools. */
-	zod: typeof zod;
-	/** Injected pi-coding-agent exports */
-	pi: typeof PiCodingAgent;
-	/** Push a preview action that can later be resolved with the hidden resolve tool */
-	pushPendingAction(action: CustomToolPendingAction): void;
-}
 
 /**
  * Context passed to tool execute and onSession callbacks.
@@ -164,37 +113,7 @@ export type CustomToolSessionEvent =
 export type CustomToolResult<TDetails = any> = AgentToolResult<TDetails>;
 
 /**
- * Custom tool definition.
- *
- * Custom tools are standalone - they don't extend AgentTool directly.
- * When loaded, they are wrapped in an AgentTool for the agent to use.
- *
- * The execute callback receives a ToolContext with access to session state,
- * model registry, and current model.
- *
- * @example
- * ```typescript
- * const factory: CustomToolFactory = (pi) => ({
- *   name: "my_tool",
- *   label: "My Tool",
- *   description: "Does something useful",
- *   parameters: Type.Object({ input: Type.String() }),
- *
- *   async execute(toolCallId, params, onUpdate, ctx, signal) {
- *     // Access session state via ctx.sessionManager
- *     // Access model registry via ctx.modelRegistry
- *     // Current model via ctx.model
- *     return { content: [{ type: "text", text: "Done" }] };
- *   },
- *
- *   onSession(event, ctx) {
- *     if (event.reason === "shutdown") {
- *       // Cleanup
- *     }
- *     // Reconstruct state from ctx.sessionManager.getEntries()
- *   }
- * });
- * ```
+ * Tool definition bridged into `AgentTool`; used by built-in custom tools and MCP adapters.
  */
 export interface CustomTool<TParams extends TSchema = TSchema, TDetails = any> {
 	/** Tool name (used in LLM tool calls) */
@@ -271,11 +190,6 @@ export interface CustomTool<TParams extends TSchema = TSchema, TDetails = any> {
 	) => ExtensionRender | undefined;
 }
 
-/** Factory function that creates a custom tool or array of tools */
-export type CustomToolFactory = (
-	pi: CustomToolAPI,
-) => CustomTool<any, any> | CustomTool<any, any>[] | Promise<CustomTool<any, any> | CustomTool<any, any>[]>;
-
 /** Loaded custom tool with metadata and wrapped AgentTool */
 export interface LoadedCustomTool<TParams extends TSchema = TSchema, TDetails = any> {
 	/** Original path (as specified) */
@@ -286,19 +200,4 @@ export interface LoadedCustomTool<TParams extends TSchema = TSchema, TDetails = 
 	tool: CustomTool<TParams, TDetails>;
 	/** Source metadata (provider and level) */
 	source?: { provider: string; providerName: string; level: "user" | "project" };
-}
-
-/** Error with source metadata */
-export interface ToolLoadError {
-	path: string;
-	error: string;
-	source?: { provider: string; providerName: string; level: "user" | "project" };
-}
-
-/** Result from loading custom tools */
-export interface CustomToolsLoadResult {
-	tools: LoadedCustomTool[];
-	errors: ToolLoadError[];
-	/** Update the UI context for all loaded tools. Call when mode initializes. */
-	setUIContext(uiContext: CustomToolUIContext, hasUI: boolean): void;
 }

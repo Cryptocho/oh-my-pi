@@ -34,8 +34,8 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use omp_edit::{
-	ApplyOutcome, ApplyRequest, EditError, EditMode, EditResult, EditStore, EditWriter, FileOp,
-	PathPolicy, Session, WriteRequest, WriteResponse, session::SessionConfig, store::Clipboard,
+	ApplyOutcome, EditError, EditMode, EditResult, EditStore, EditWriter, FileOp, PathPolicy,
+	Session, WriteRequest, WriteResponse, session::SessionConfig, store::Clipboard,
 };
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -90,7 +90,7 @@ impl EditWriter for DiskWriter {
 				text
 			},
 		};
-		Ok(WriteResponse { written, diagnostics_json: None })
+		Ok(WriteResponse { written })
 	}
 }
 
@@ -159,7 +159,7 @@ impl Workspace {
 		let mut session = self.session();
 		session.set_args_json(&args.to_string());
 		session.finish();
-		session.apply(ApplyRequest::default(), writer).await
+		session.apply(writer).await
 	}
 
 	/// Run a raw-payload apply (custom-format tools).
@@ -169,7 +169,7 @@ impl Workspace {
 		let mut session = Session::new(config, self.store.clone());
 		session.push(input);
 		session.finish();
-		session.apply(ApplyRequest::default(), writer).await
+		session.apply(writer).await
 	}
 }
 

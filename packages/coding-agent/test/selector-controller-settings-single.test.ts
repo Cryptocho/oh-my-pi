@@ -1,11 +1,8 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn, vi } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import type { Extension, TodoBackendDefinition } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import * as activityClient from "@oh-my-pi/pi-coding-agent/stats/activity-client";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { type JSXNode, type KeyEvent, signal, type TextEdit, type UiNode } from "@oh-my-pi/pi-tui";
 import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
 import * as themeLoader from "@oh-my-pi/pi-tui/theme/loader";
@@ -165,36 +162,20 @@ describe("single-instance menus", () => {
 		expect(text()).toBe("draft");
 	});
 
-	it("offers Native, then each todo backend under its label (or its id) with its description, once startup-deferred extensions have bound", async () => {
+	it("offers Native, then each available todo backend under its label (or its id) with its description", async () => {
 		spyOn(themeLoader, "listThemes").mockResolvedValue(["dark"]);
 		const opened = Promise.withResolvers<settingsModule.SettingsContext>();
 		spyOn(settingsModule, "SettingsWindow").mockImplementation(props => {
 			opened.resolve(props.context);
 			return jsx("prefs", {});
 		});
-		const extension = await loadExtensionFromFactory(
-			pi => {
-				pi.registerTodoBackend({ id: "tracker", label: "Tracker", description: "Mirrors todos", replace() {} });
-				pi.registerTodoBackend({ id: "plain", replace() {} });
-			},
-			process.cwd(),
-			new EventBus(),
-			new ExtensionRuntime(),
-		);
-		// The extension is startup-deferred: its backends register only when the session binds it.
-		const backends = new Map<string, { extension: Extension; definition: TodoBackendDefinition }>();
-		let pending = true;
 		const { ctx } = shellContext({
 			session: {
 				...settingsSession,
-				extensionRunner: { getTodoBackends: () => backends },
-				get hasPendingDeferredExtensions() {
-					return pending;
-				},
-				loadDeferredExtensions: async () => {
-					for (const [id, definition] of extension.todoBackends ?? []) backends.set(id, { extension, definition });
-					pending = false;
-				},
+				getTodoBackendChoices: () => [
+					{ id: "tracker", label: "Tracker", description: "Mirrors todos" },
+					{ id: "plain" },
+				],
 			},
 		});
 
@@ -266,9 +247,7 @@ describe("single-instance menus", () => {
 			props.ref?.({ reload: () => load(), onKey: () => false });
 			return screen();
 		});
-		const { ctx, overlays } = shellContext({
-			session: { model: undefined, modelRegistry: {}, effectiveExtensionRoots: [] },
-		});
+		const { ctx, overlays } = shellContext({ session: { model: undefined, modelRegistry: {} } });
 		const controller = new SelectorController(ctx);
 
 		const first = controller.showAgentsDashboard();

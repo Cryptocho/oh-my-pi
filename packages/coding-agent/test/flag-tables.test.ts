@@ -8,17 +8,12 @@ import {
 	validateRestorePrompt,
 	validateToolNames,
 } from "../src/cli/args";
-import {
-	EXTENSION_SHADOWABLE_STRING_FLAGS,
-	OPTIONAL_VALUE_FLAGS,
-	restartArgv,
-	STRING_VALUE_FLAGS,
-} from "../src/cli/flag-tables";
+import { OPTIONAL_VALUE_FLAGS, restartArgv, STRING_VALUE_FLAGS, VALUE_LIKE_STRING_FLAGS } from "../src/cli/flag-tables";
 import { CliUsageError } from "../src/cli/usage-error";
 
 describe("flag consumption agrees with the restart tables", () => {
 	for (const flag of STRING_VALUE_FLAGS) {
-		if (EXTENSION_SHADOWABLE_STRING_FLAGS.has(flag)) continue;
+		if (VALUE_LIKE_STRING_FLAGS.has(flag)) continue;
 		it(`${flag} consumes the next token unconditionally`, () => {
 			let parsed: Args;
 			try {
@@ -35,10 +30,10 @@ describe("flag consumption agrees with the restart tables", () => {
 		});
 	}
 
-	for (const flag of new Set([...EXTENSION_SHADOWABLE_STRING_FLAGS, ...OPTIONAL_VALUE_FLAGS])) {
+	for (const flag of new Set([...VALUE_LIKE_STRING_FLAGS, ...OPTIONAL_VALUE_FLAGS])) {
 		it(`${flag} releases a following flag`, () => {
 			expect(parseArgs([flag, "--profile", "work"]).profile).toBe("work");
-			if (!EXTENSION_SHADOWABLE_STRING_FLAGS.has(flag)) return;
+			if (!VALUE_LIKE_STRING_FLAGS.has(flag)) return;
 			expect(parseArgs([flag, "work"]).messages).toEqual([]);
 			const inline = parseArgs([`${flag}=--profile`, "work"]);
 			expect(inline.profile).toBeUndefined();
@@ -70,7 +65,7 @@ it("prefers --session-dir over PI_CODING_AGENT_SESSION_DIR", () => {
 
 describe("--tools", () => {
 	it("canonicalizes and deduplicates aliases, deferring validation until the registry is known", () => {
-		const requested = parseArgs(["--tools", "search,find,grep,custom_tool"], new Map()).tools;
+		const requested = parseArgs(["--tools", "search,find,grep,custom_tool"]).tools;
 		expect(requested).toEqual(["grep", "find", "custom_tool"]);
 		validateToolNames(requested!, ["grep", "find", "custom_tool"]);
 	});
@@ -96,13 +91,6 @@ describe("enum validation", () => {
 		const errors: string[] = [];
 		expect(reportInvalidFlagValues(parsed, text => errors.push(text))).toBe(true);
 		expect(errors.join("\n")).toContain(`Invalid ${flag} value: "${bad}"`);
-	});
-
-	it("delivers a value to an extension shadowing --mode", () => {
-		const parsed = parseArgs(["--mode", "compact", "hello"], new Map([["mode", { type: "string" }]]));
-		expect(parsed.unknownFlags.get("mode")).toBe("compact");
-		expect(parsed.mode).toBeUndefined();
-		expect(parsed).toMatchObject({ invalidFlagValues: [], messages: ["hello"] });
 	});
 });
 
@@ -133,7 +121,11 @@ describe("restartArgv", () => {
 			["--resume=old", "-r", "old2", "--continue", "-c", "--fork", "xyz", "--from-claude", "--session-id", "sid"],
 			[],
 		],
-		["keeps unknown extension values", ["--myext-flag", "val", "--no-tools"], ["--myext-flag", "val", "--no-tools"]],
+		[
+			"keeps unknown flags but drops their positional values",
+			["--myext-flag", "val", "--no-tools"],
+			["--myext-flag", "--no-tools"],
+		],
 		["drops everything after --", ["--print-thoughts", "--", "--model", "opus"], ["--print-thoughts"]],
 		["replaces a stale --restore", ["--restore", "/s/a.jsonl", "--model", "x"], ["--model", "x"]],
 	])("%s", (_name, input, expected) => {

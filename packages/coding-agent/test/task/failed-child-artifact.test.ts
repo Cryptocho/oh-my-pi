@@ -16,7 +16,7 @@ import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/i
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
-import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import * as executorModule from "../../src/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import type { TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { TempDir } from "@oh-my-pi/pi-utils";

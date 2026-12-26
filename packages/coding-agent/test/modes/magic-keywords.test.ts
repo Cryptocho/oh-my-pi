@@ -15,7 +15,7 @@ describe("magic keyword registry", () => {
 describe("orchestrate notice", () => {
 	it("is a self-contained system notice carrying the orchestration contract", () => {
 		const notice = renderOrchestrateNotice({
-			tools: ["read", "task", "edit", "write", "lsp", "bash", "todo"],
+			tools: ["read", "task", "edit", "write", "bash", "todo"],
 		});
 		expect(notice.startsWith("<system-notice>")).toBe(true);
 		expect(notice.endsWith("</system-notice>")).toBe(true);
@@ -29,7 +29,6 @@ describe("orchestrate notice", () => {
 		expect(notice).not.toContain("`task` for dispatch");
 		expect(notice).not.toContain("`edit`");
 		expect(notice).not.toContain("`write`");
-		expect(notice).not.toContain("`lsp diagnostics`");
 		expect(notice).not.toContain("via `bash`");
 		expect(notice).not.toContain("`todo` for tracking");
 	});

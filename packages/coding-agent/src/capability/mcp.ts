@@ -31,12 +31,9 @@ export interface MCPServer {
 	args?: string[];
 	/** Environment variables */
 	env?: Record<string, string>;
-	/**
-	 * `literal`: env values are opaque plugin package data (Agent Plugins
-	 * §§4.1/9.2) — exempt from env-name lookup and `!command` resolution.
-	 */
+	/** `literal`: environment values are opaque data, not environment placeholders or commands. */
 	envPolicy?: "literal";
-	/** Env keys whose values are final package data (expanded by the provider). */
+	/** Env keys whose values are opaque data rather than environment placeholders or commands. */
 	envLiteralKeys?: string[];
 	/** Working directory for stdio transport */
 	cwd?: string;
@@ -45,9 +42,8 @@ export interface MCPServer {
 	/** HTTP headers (for HTTP transport) */
 	headers?: Record<string, string>;
 	/**
-	 * `origin-locked`: configured headers are literal package data pinned to the
-	 * configured URL's origin (Agent Plugins §7.2.1) — never expanded, never
-	 * forwarded cross-origin, and client-generated headers win case-insensitively.
+	 * `origin-locked`: configured headers are literal data pinned to the configured URL's origin;
+	 * they are never expanded or forwarded cross-origin, and client-generated headers win.
 	 */
 	headerPolicy?: "origin-locked";
 	/** Authentication configuration */

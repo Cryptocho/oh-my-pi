@@ -69,13 +69,8 @@ const LIST_FIELDS = {
 	"--config": "config",
 	/** Workspace directories beyond cwd for this session. */
 	"--add-dir": "addDir",
-	"--hook": "hooks",
 	/** Skill file or directory loaded in addition to discovered skills; repeatable. */
 	"--skill": "skillPaths",
-	"--extension": "extensions",
-	"-e": "extensions",
-	"--trusted-extension": "trustedExtensions",
-	"--plugin-dir": "pluginDirs",
 } as const;
 
 /** Value-less launch flags and the `Args` field each sets. */
@@ -92,7 +87,6 @@ const BOOLEAN_FIELDS = {
 	"--from-agy": "fromAgy",
 	"--no-session": "noSession",
 	"--no-tools": "noTools",
-	"--no-lsp": "noLsp",
 	"--no-pty": "noPty",
 	"--no-judge": "noJudge",
 	"--no-spotlight": "noSpotlight",
@@ -106,12 +100,11 @@ const BOOLEAN_FIELDS = {
 	"--print": "print",
 	"-p": "print",
 	"--print-thoughts": "printThoughts",
-	"--no-extensions": "noExtensions",
 	"--no-skills": "noSkills",
 	"--no-rules": "noRules",
 	"--no-context-files": "noContextFiles",
 	"--no-title": "noTitle",
-	/** RPC modes only: run extensions without a UI; `rpc-ui` tool UI remains enabled. */
+	/** RPC modes only: run without a UI; `rpc-ui` tool UI remains enabled. */
 	"--no-ui": "noUi",
 	"--auto-approve": "autoApprove",
 	"--yolo": "autoApprove",
@@ -157,7 +150,7 @@ function withFlagError<T>(parse: (value: string) => T): (value: string, flag: st
 
 const commaList = (value: string): string[] => value.split(",").map(s => s.trim());
 
-/** Records an out-of-set value instead of throwing: a same-named extension flag may shadow the built-in. */
+/** Records an out-of-set value so startup can report all invalid values together. */
 function recordInvalid(result: Args, flag: string, value: string, expected: readonly string[]): void {
 	result.invalidFlagValues.push(
 		`Invalid ${flag} value: ${JSON.stringify(value)}. Expected one of: ${expected.join(", ")}.`,
@@ -232,7 +225,7 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 	},
 
 	"--models": assign("models", commaList),
-	// Names are validated after session tool discovery, once extension/MCP tools are known.
+	// Names are validated after built-in and MCP tool discovery.
 	"--tools": assign("tools", (value, _flag, deps) => deps.normalizeToolNames(commaList(value).filter(Boolean))),
 	"--thinking": (result, value, flag, deps) => {
 		const thinking = deps.parseThinking(value);
@@ -280,44 +273,26 @@ export const STRING_VALUE_FLAGS: ReadonlySet<string> = new Set(Object.keys(STRIN
 
 export const OPTIONAL_VALUE_FLAGS: ReadonlySet<string> = new Set(Object.keys(OPTIONAL_FLAGS));
 
-/**
- * Long-form value-less flags: the bootstrap tells them (`omp --print --profile work`) from unknown
- * long options that may be extension string flags consuming the next token.
- */
+/** Long-form value-less flags used by the profile bootstrap and argv classifier. */
 export const VALUELESS_FLAGS: ReadonlySet<string> = new Set(
 	Object.keys(BOOLEAN_FLAGS).filter(flag => flag.startsWith("--")),
 );
 
-/**
- * Built-in string flags common boolean extensions shadow: they take a value-like successor
- * (`--plan opus`), but a flag-looking one stays a flag (`--plan --profile work`).
- */
-export const EXTENSION_SHADOWABLE_STRING_FLAGS: ReadonlySet<string> = new Set(["--plan"]);
+/** String flags whose value must not look like another flag (`--plan opus`). */
+export const VALUE_LIKE_STRING_FLAGS: ReadonlySet<string> = new Set(["--plan"]);
 
 /** Marker the profile bootstrap leaves where stripping `--profile`/`--alias` would join argv tokens. */
 export const PROFILE_BOOTSTRAP_BOUNDARY_ARG = "--omp-profile-boundary";
-
-/** Whether a bare long option (`--xxx`, no `=`) is unknown, so possibly an extension string flag. */
-export function isUnknownLongValueCandidate(arg: string): boolean {
-	return (
-		arg.startsWith("--") &&
-		!arg.includes("=") &&
-		!STRING_VALUE_FLAGS.has(arg) &&
-		!OPTIONAL_VALUE_FLAGS.has(arg) &&
-		!VALUELESS_FLAGS.has(arg)
-	);
-}
 
 /** Whether option `flag` consumes the next argv token as `parseArgs` does (`omp --model acp`). */
 export function flagConsumesValue(flag: string, next: string | undefined): boolean {
 	if (next === undefined || (flag.startsWith("--") && flag.includes("="))) return false;
 	const valueLike = !next.startsWith("-");
-	// Checked before STRING_VALUE_FLAGS, which also contains them.
-	if (EXTENSION_SHADOWABLE_STRING_FLAGS.has(flag)) return valueLike;
+	if (VALUE_LIKE_STRING_FLAGS.has(flag)) return valueLike;
 	// Known string flags consume any successor (`--system-prompt --foo` ⇒ the prompt is `--foo`).
 	if (STRING_VALUE_FLAGS.has(flag)) return true;
 	if (OPTIONAL_VALUE_FLAGS.has(flag)) return optionalFlagTakes(OPTIONAL_FLAGS[flag], next);
-	return valueLike && isUnknownLongValueCandidate(flag);
+	return false;
 }
 
 /** One-shot selectors a relaunch drops besides the {@link OPTIONAL_FLAGS} (all session selectors). */

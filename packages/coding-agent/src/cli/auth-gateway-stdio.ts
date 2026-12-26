@@ -4,7 +4,7 @@
  * inference without an HTTP listener or a bearer token.
  *
  * Unlike `serve` it runs on this omp's own credentials (the broker when one is
- * configured, else the local store), models (`models.yml` and extension
+ * configured, else the local store), models (`models.yml` and configured
  * providers included) and settings. A request's `model` is an omp model
  * selector, as `--model` takes it ({@link selectorCandidates}); an attempt
  * that fails before its reply starts moves on to the next candidate. Serving
@@ -18,7 +18,7 @@ import { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, normalizeModelPatternList, resolveCliModel } from "../config/model-resolver";
 import { Settings } from "../config/settings";
 import { claimRpcInput } from "../modes/rpc/rpc-input";
-import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
+import { discoverAuthStorage } from "../sdk";
 import { expandOnlineTinyModelFallbacks } from "../tiny/online-candidates";
 
 /** Names the caller in the gateway's logs. */
@@ -92,14 +92,13 @@ export function stdioModelResolver(
 
 /** Serves the gateway on stdin/stdout until stdin ends, then exits. */
 export async function runAuthGatewayStdio(): Promise<void> {
-	// Claimed before extension discovery so no in-process module can read the protocol's input.
+	// Claim the protocol stream before settings/model setup reads any input.
 	const input = claimRpcInput();
 	const cwd = getProjectDir();
 	const settings = await Settings.init({ cwd });
 	const storage = await discoverAuthStorage(undefined, { settings });
-	const registry = new ModelRegistry(storage);
+	const registry = new ModelRegistry(storage, undefined, { settings });
 	await registry.refresh();
-	await loadCliExtensionProviders(registry, settings, cwd);
 
 	// Candidates are routed by their exact `provider/id[@upstream]`, so the
 	// router only ever resolves a model this process picked for the request.

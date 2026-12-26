@@ -39,7 +39,7 @@ export default class Index extends Command {
 		if (process.env.PI_TIMING) logger.startTiming();
 		const runRootCommand = await logger.time("loadRootCommand", loadRunRootCommand);
 		try {
-			await runRootCommand(parsed, args);
+			await runRootCommand(parsed);
 		} catch (error) {
 			// Usage errors found after startup (e.g. `--tools` checked against the
 			// discovered registry) may leave live handles; exit instead of draining.

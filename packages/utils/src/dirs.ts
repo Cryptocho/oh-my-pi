@@ -611,12 +611,6 @@ let preProfileAgentDirEnv: string | undefined = resolvePreProfileAgentDir(
 	process.env.PI_CODING_AGENT_DIR,
 	activeProfile ?? readPiProfileFromEnvSafe(),
 );
-// Anchor home for the resolver. Captured at module load to stay stable across
-// test mocks of `os.homedir()`. `getPluginsDir(home)` compares against this so
-// production callers (`home === RESOLVER_HOME`) hit the XDG-aware resolver while
-// tests passing a temp HOME short-circuit to a deterministic path.
-const RESOLVER_HOME = os.homedir();
-
 /**
  * Rebuild the dirs resolver from the current environment, reusing the profile
  * resolved at module load. Directory-affecting keys (XDG_*_HOME and, in default
@@ -865,38 +859,6 @@ export function getLogPath(date = new Date(), pid = process.pid): string {
 	return path.join(getLogsDir(), `${APP_NAME}.${localDay(date)}.${pid}.log`);
 }
 
-/**
- * Get the plugins directory (~/.omp/plugins or its XDG equivalent).
- *
- * No-arg form (production callers) goes through the XDG-aware DirResolver so
- * reads and writes always agree. The optional `home` parameter is for test
- * isolation: when it differs from `os.homedir()` it short-circuits the resolver
- * and returns `<home>/<configDir>/plugins` so tests with a temp HOME get a
- * deterministic path. Passing `os.homedir()` explicitly is identical to the
- * no-arg form — XDG semantics are preserved.
- */
-export function getPluginsDir(home?: string): string {
-	if (home !== undefined && home !== RESOLVER_HOME) {
-		return path.join(home, getConfigDirName(), "plugins");
-	}
-	return dirs.rootSubdir("plugins", "data");
-}
-
-/** Where npm installs packages (~/.omp/plugins/node_modules). */
-export function getPluginsNodeModules(home?: string): string {
-	return path.join(getPluginsDir(home), "node_modules");
-}
-
-/** Plugin manifest (~/.omp/plugins/package.json). */
-export function getPluginsPackageJson(home?: string): string {
-	return path.join(getPluginsDir(home), "package.json");
-}
-
-/** Plugin lock file (~/.omp/plugins/omp-plugins.lock.json). */
-export function getPluginsLockfile(home?: string): string {
-	return path.join(getPluginsDir(home), "omp-plugins.lock.json");
-}
-
 /** Get the remote mount directory (~/.omp/remote). */
 export function getRemoteDir(): string {
 	return dirs.rootSubdir(REMOTE_SUBDIR, "data");
@@ -1069,11 +1031,6 @@ export function getJudgmentCacheDbPath(): string {
 	const override = process.env.OMP_JUDGMENT_CACHE_DB;
 	if (override) return override;
 	return dirs.rootSubdir(path.join("cache", "judgment-cache.db"), "cache");
-}
-
-/** Get the legacy Pi extension parse cache database path. */
-export function getLegacyPiExtensionCacheDbPath(): string {
-	return dirs.rootSubdir(path.join("cache", "legacy-pi-extension-cache.db"), "cache");
 }
 
 /**
@@ -1360,13 +1317,6 @@ export function getDaemonDir(): string {
 export function getDaemonRuntimeDir(projectDir: string): string {
 	const key = Bun.hash.wyhash(path.resolve(projectDir)).toString(16).padStart(16, "0");
 	return path.join(dirs.rootSubdir(path.join("run", "daemons"), "state"), key);
-}
-
-/** Get the marketplaces registry path (~/.omp/marketplaces.json; XDG default: $XDG_DATA_HOME/omp/marketplaces.json). Adopts a legacy registry on first XDG resolution. */
-export function getMarketplacesRegistryPath(): string {
-	const registryPath = dirs.rootSubdir("marketplaces.json", "data");
-	adoptLegacyFile(path.join(dirs.configRoot, "marketplaces.json"), registryPath);
-	return registryPath;
 }
 
 // =============================================================================

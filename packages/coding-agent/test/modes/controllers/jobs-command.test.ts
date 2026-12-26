@@ -57,7 +57,7 @@ describe("/jobs in the native terminal", () => {
 		// The sheet and reports run on the shell: keys reach them through the terminal.
 		term = createModeTerminal({ columns: 120, rows: 40 });
 		await term.start();
-		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, term.frame);
 		mode.isInitialized = true;
 		native = true;
 		vi.spyOn(mode.shell, "native").mockImplementation(() => native);

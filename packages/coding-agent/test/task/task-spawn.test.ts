@@ -13,7 +13,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry, type RegisterInput } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
-import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import * as executorModule from "../../src/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import { cfgTaskAgentModelOverrides, cfgTaskMaxConcurrency } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { AgentProgress, SingleResult, TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
@@ -227,12 +227,7 @@ describe("task spawn routing", () => {
 		const { session, settle } = await setup();
 		const auth = createInMemoryAuthStorage();
 		try {
-			const deps = createAgentsHubDeps(session.cwd, session.settings, new ModelRegistry(auth), () => ({
-				explicit: [],
-				configured: [],
-				configuredLevel: "user",
-				mode: "explicit-only",
-			}));
+			const deps = createAgentsHubDeps(session.cwd, session.settings, new ModelRegistry(auth));
 			cfgTaskAgentModelOverrides.override(session.settings, { task: "anthropic/claude-opus-5" });
 			await settle("Old");
 			deps.setAgentOverride("model", "task", "anthropic/claude-opus-5-5");
@@ -244,28 +239,6 @@ describe("task spawn routing", () => {
 		} finally {
 			auth.close();
 		}
-	});
-
-	it("fires before_subagent_spawn once per child even though the task preflight resolves policy first", async () => {
-		useAgent({ model: ["anthropic/claude-sonnet-4"] });
-		const runSpy = mockRuns();
-		const signals: Array<AbortSignal | undefined> = [];
-		const { settle } = await setup(
-			{},
-			{
-				emitBeforeSubagentSpawn: async (_event, signal) => {
-					signals.push(signal);
-					return { model: `openai/gpt-4.1-mini-${signals.length}`, note: `pool ${signals.length}` };
-				},
-			},
-		);
-		await settle("Routed");
-		expect(signals).toHaveLength(1);
-		expect(signals[0]).toBeInstanceOf(AbortSignal);
-		expect(runSpy.mock.calls[0]?.[0]).toMatchObject({
-			modelOverride: ["openai/gpt-4.1-mini-1"],
-			modelRoute: "pool 1",
-		});
 	});
 
 	it.each([

@@ -4,7 +4,6 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { BuildAnswer, BuildPatch, Fetch } from "@oh-my-pi/pi-coding-agent/cli/build-service";
-import * as pluginCli from "@oh-my-pi/pi-coding-agent/cli/plugin-cli";
 import * as updateCli from "@oh-my-pi/pi-coding-agent/cli/update-cli";
 import Update from "@oh-my-pi/pi-coding-agent/commands/update";
 import { standaloneReleaseVersion } from "@oh-my-pi/pi-coding-agent/config/display-version";
@@ -122,40 +121,28 @@ async function linkAlias(alias: string, target: string, relative = false): Promi
 	await fs.symlink(relative ? path.relative(path.dirname(alias), target) : target, alias);
 }
 
-describe("update command plugin dispatch", () => {
-	it("routes -l to plugin upgrade and other flags to the app updater", async () => {
+describe("update command dispatch", () => {
+	it("routes update flags to the app updater", async () => {
 		const config: CliConfig = { bin: "omp", version: "0.0.0-test", commands: new Map() };
-		const pluginSpy = spyOn(pluginCli, "runPluginCommand").mockResolvedValue(undefined);
 		const updateSpy = spyOn(updateCli, "runUpdateCommand").mockResolvedValue({ kind: "current" });
 		spyOn(updateCli, "isSourceCheckout").mockReturnValue(false);
 
-		await new Update(["-l"], config).run();
-		expect(pluginSpy).toHaveBeenCalledWith({ action: "upgrade", args: [], flags: {} });
-		expect(updateSpy).not.toHaveBeenCalled();
-
-		pluginSpy.mockClear();
 		await new Update(["--check", "--force"], config).run();
 		expect(updateSpy).toHaveBeenCalledWith({ force: true, check: true, channel: undefined });
-		expect(pluginSpy).not.toHaveBeenCalled();
 	});
 
-	it("refuses official app updates from a source checkout while keeping plugin updates working", async () => {
+	it("refuses official app updates from a source checkout", async () => {
 		const config: CliConfig = { bin: "omp", version: "0.0.0-test", commands: new Map() };
 		const logs: string[] = [];
 		spyOn(console, "log").mockImplementation((...args: unknown[]) => {
 			logs.push(args.join(" "));
 		});
-		const pluginSpy = spyOn(pluginCli, "runPluginCommand").mockResolvedValue(undefined);
 		const updateSpy = spyOn(updateCli, "runUpdateCommand").mockResolvedValue({ kind: "current" });
 		spyOn(updateCli, "isSourceCheckout").mockReturnValue(true);
 
 		await new Update([], config).run();
 		expect(updateSpy).not.toHaveBeenCalled();
 		expect(logs.some(line => line.includes("Source checkout"))).toBe(true);
-
-		await new Update(["--plugins"], config).run();
-		expect(pluginSpy).toHaveBeenCalledWith({ action: "upgrade", args: [], flags: {} });
-		expect(updateSpy).not.toHaveBeenCalled();
 	});
 });
 

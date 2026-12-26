@@ -24,10 +24,8 @@ import type { IrcMessage } from "../irc/irc-types";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { TodoPhase } from "../tools/details/todo";
 import type { Rule } from "../capability/rule";
-import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
-import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
@@ -158,8 +156,6 @@ export interface AgentSessionHandle {
 	readonly servingModel: ServingModel | undefined;
 	/** The model a usage fallback stands in for; local sessions only. */
 	readonly preferredModel?: PreferredModel;
-	/** Session-local extension roots for post-startup rediscovery. */
-	readonly effectiveExtensionRoots: EffectiveExtensionRoots;
 	/** Subscribe to every session event; returns the unsubscribe function. */
 	subscribe(listener: AgentSessionEventListener): () => void;
 	/** Subscribe to authoritative running/idle transitions; returns the unsubscribe function. */
@@ -221,7 +217,7 @@ export interface AgentSessionHandle {
 	dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void>;
 }
 
-/** Session-manager surface the TUI uses on the session it shows (transcript, todo HUD, /btw, image chips). */
+/** Session-manager surface the TUI uses on the session it shows (transcript, todo HUD, image chips). */
 export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	/** Display name of the session. */
 	getSessionName(): string | undefined;
@@ -333,8 +329,6 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly settings: Settings;
 	/** Model registry the session resolves models and auth through. */
 	readonly modelRegistry: ModelRegistry;
-	/** Extension runner, when extensions are loaded. */
-	readonly extensionRunner: ExtensionRunner | undefined;
 	/** Stable session id. */
 	readonly sessionId: string;
 	/** Generation tok/s meter of this session. */
@@ -462,7 +456,7 @@ export interface AgentViewSession extends AgentSessionHandle {
 	cancelPendingColdCompaction?(): boolean;
 	/** The Spotlight access probe in flight, if any: its answer can change {@link getPendingColdCompaction}. */
 	spotlightAccessProbe?(): Promise<void> | undefined;
-	/** Run a side turn (e.g. /btw) against the session's model without touching its transcript. */
+	/** Run a non-transcript side turn against the session's model without touching its transcript. */
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
 	/** Whether an ephemeral turn's `maxTokens` reaches the provider unchanged. */
 	ephemeralMaxTokensPreservesRequest(): boolean;

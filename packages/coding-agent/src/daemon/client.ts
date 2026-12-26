@@ -70,7 +70,7 @@ const DIAL_RETRY_MS = 50;
 const RESPAWN_MS = 1_000;
 const HELLO_TIMEOUT_MS = 10_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
-/** Module opens may load models or start language servers. */
+/** Module opens may load models or start long-lived services. */
 const MODULE_OPEN_TIMEOUT_MS = 120_000;
 const CALL_TIMEOUT_MS = 5 * 60_000;
 const UPGRADE_TIMEOUT_MS = 60_000;

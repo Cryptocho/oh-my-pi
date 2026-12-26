@@ -22,7 +22,7 @@ import {
 	type AutoLearnCaptureRunnerOptions,
 	type AutoLearnCaptureStop,
 	createAutoLearnCaptureRunner,
-} from "@oh-my-pi/pi-coding-agent/sdk";
+} from "../src/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { restoreEnvValue } from "./helpers/settings-test-state";

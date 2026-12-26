@@ -7,8 +7,6 @@ import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import type { ScopedModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import * as pluginHelpers from "@oh-my-pi/pi-coding-agent/discovery/helpers";
-import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { buildModelScopeNotification, runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { beginStartupComposer } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
@@ -73,7 +71,6 @@ describe("startup model fallback notice after first-run setup", () => {
 		mode = undefined;
 		stopPendingStartupComposer();
 		await testSession.cleanup();
-		clearOmpExtensionCliRoots();
 		restoreSettingsTestState(original);
 		setInteractiveHost(savedInteractiveHost);
 		// The startup opened process-wide agent, history, session-index and model databases under tmp.
@@ -124,7 +121,6 @@ describe("startup model fallback notice after first-run setup", () => {
 			throw interrupted;
 		});
 		spyOn(ModelRegistry.prototype, "refreshInBackground").mockImplementation(() => {});
-		spyOn(pluginHelpers, "preloadPluginRoots").mockResolvedValue(undefined);
 		beginStartupComposer({
 			driver: memoryTerminal({ columns: 80, rows: 24 }).options,
 			version: "test",
@@ -134,18 +130,17 @@ describe("startup model fallback notice after first-run setup", () => {
 		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
 		const authStorage = await AuthStorage.create(tmp.join("auth.db"));
 		try {
-			const rawArgs = ["--no-session", "--no-extensions", "--no-skills", "--no-rules", "--no-tools", "--no-lsp"];
+			const rawArgs = ["--no-session", "--no-skills", "--no-rules", "--no-tools"];
 			await expect(
-				runRootCommand(parseArgs(rawArgs), rawArgs, {
+				runRootCommand(parseArgs(rawArgs), {
 					settings,
 					discoverAuthStorage: async () => authStorage,
 					createAgentSession: async options => {
-						if (!options?.preloadedExtensions || !options.eventBus) throw new Error("Missing startup context");
+						if (!options?.eventBus) throw new Error("Missing startup event bus");
 						await options.sessionManager?.close();
 						return {
 							session: testSession.session,
 							setToolUIContext: () => {},
-							extensionsResult: options.preloadedExtensions,
 							eventBus: options.eventBus,
 							modelFallbackMessage: fallbackMessage,
 						};

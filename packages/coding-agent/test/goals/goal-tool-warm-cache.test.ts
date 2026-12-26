@@ -59,7 +59,6 @@ describe("goal tool activation while the prompt cache is warm", () => {
 			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			sessionManager: SessionManager.inMemory(),
-			disableExtensionDiscovery: true,
 			toolNames: ["read"],
 			skills: [],
 			contextFiles: [],
@@ -68,15 +67,7 @@ describe("goal tool activation while the prompt cache is warm", () => {
 			mock.stream({ ...target, api: mock.model.api }, context, options);
 		vi.spyOn(vcs, "repo").mockReturnValue(null);
 		vi.spyOn(vcs, "git").mockReturnValue(null);
-		mode = new InteractiveMode(
-			session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			createModeTerminal().frame,
-		);
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, createModeTerminal().frame);
 		await mode.init({ suppressWelcomeIntro: true });
 		// A sent turn whose reply warmed the cache: a plain roster change is now held.
 		await session.prompt("hello");

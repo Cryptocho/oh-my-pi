@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { parseReviewDiffSnapshot } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/review/diff";
+import { parseReviewDiffSnapshot } from "../../../src/extensibility/custom-commands/bundled/review/diff";
 
 const parse = (...lines: string[]) => parseReviewDiffSnapshot(lines.join("\n")).files;
 

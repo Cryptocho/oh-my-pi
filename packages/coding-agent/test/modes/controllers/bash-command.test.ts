@@ -40,8 +40,6 @@ function createCwdContext(sourceDir: string, options: { streaming?: boolean; sho
 		workspaceCwd: sourceDir,
 		artifactCwd: sourceDir,
 		executedCwds: [] as string[],
-		completedBtwVisible: true,
-		gateHeld: false,
 	};
 	const executeBash = vi.fn(
 		async (command: string, _onChunk?: (chunk: string) => void, _options?: { pty?: BashPtyOptions }) => {
@@ -88,28 +86,17 @@ function createCwdContext(sourceDir: string, options: { streaming?: boolean; sho
 			state.workspaceCwd = cwd;
 			return true;
 		}),
-		withBtwSessionMove: vi.fn(async (operation: () => Promise<boolean>) => {
-			if (state.gateHeld) throw new Error("Nested session move gate");
-			state.gateHeld = true;
-			try {
-				const moved = await operation();
-				if (moved) state.completedBtwVisible = false;
-				return moved;
-			} finally {
-				state.gateHeld = false;
-			}
-		}),
+		prepareSessionSwitch: vi.fn(async () => {}),
 		shutdown: vi.fn(async () => {}),
 		updateEditorBorderColor: vi.fn(),
 		reloadTodos: vi.fn(async () => {}),
 		statusLine: { refreshVcs: statusRefresh },
 	} as unknown as InteractiveModeContext;
-	/** Every cwd still at `sourceDir`, completed BTW answers kept. */
+	/** Every cwd still at `sourceDir`. */
 	const expectUnmoved = () => {
 		expect(state.cwd).toBe(sourceDir);
 		expect(state.workspaceCwd).toBe(sourceDir);
 		expect(state.artifactCwd).toBe(sourceDir);
-		expect(state.completedBtwVisible).toBe(true);
 	};
 	const run = (...commands: string[]) =>
 		commands.reduce(
@@ -164,7 +151,6 @@ describe("bash shortcut command", () => {
 			await run("cd child", "cd", "pwd");
 
 			expect([state.cwd, state.workspaceCwd, state.artifactCwd]).toEqual([sourceDir, sourceDir, sourceDir]);
-			expect(state.completedBtwVisible).toBe(false);
 			expect(ctx.session.moveSession).toHaveBeenNthCalledWith(1, childDir);
 			expect(ctx.session.moveSession).toHaveBeenNthCalledWith(2, sourceDir);
 			expect(state.executedCwds).toEqual([sourceDir, childDir, sourceDir]);
@@ -173,6 +159,7 @@ describe("bash shortcut command", () => {
 			expect(ctx.updateEditorBorderColor).toHaveBeenCalledTimes(2);
 			expect(ctx.reloadTodos).toHaveBeenCalledTimes(2);
 			expect(ctx.showError).not.toHaveBeenCalled();
+			expect(ctx.prepareSessionSwitch).toHaveBeenCalledTimes(2);
 		});
 	});
 
@@ -183,7 +170,7 @@ describe("bash shortcut command", () => {
 			await run("pushd child >/dev/null");
 			expect(state.cwd).toBe(sourceDir);
 			expect(runs.map(entry => entry.deferred)).toEqual([streaming]);
-			expect(ctx.withBtwSessionMove).not.toHaveBeenCalled();
+			expect(ctx.prepareSessionSwitch).not.toHaveBeenCalled();
 			expect(ctx.applyCwdChange).not.toHaveBeenCalled();
 			expect(ctx.updateEditorBorderColor).not.toHaveBeenCalled();
 			expect(ctx.reloadTodos).not.toHaveBeenCalled();
@@ -302,7 +289,6 @@ describe("bash shortcut command", () => {
 			const { ctx, executeBash, runs, state, expectUnmoved, run } = createCwdContext(sourceDir);
 			executeBash.mockResolvedValueOnce(bashResult(childDir, { output: "final output" }));
 			ctx.applyCwdChange = vi.fn(async (cwd: string) => {
-				expect(state.gateHeld).toBe(true);
 				if (cwd === childDir) throw new Error("refresh failed");
 				state.workspaceCwd = cwd;
 				return true;
@@ -333,23 +319,17 @@ describe("bash shortcut command", () => {
 		});
 	});
 
-	it.each([
-		["the BTW migration gate refuses", undefined],
-		["saving source settings fails", "settings write denied"],
-	])("does not execute or render a persistent cd when %s", async (_label, settingsError) => {
+	it("does not execute or render a persistent cd when saving source settings fails", async () => {
 		const { ctx, executeBash, presentExecRun, expectUnmoved, run } = createCwdContext("/tmp");
-		if (settingsError) vi.spyOn(ctx.settings, "flush").mockRejectedValue(new Error(settingsError));
-		else ctx.withBtwSessionMove = vi.fn(async () => false);
+		vi.spyOn(ctx.settings, "flush").mockRejectedValue(new Error("settings write denied"));
 		await run("cd /");
 		expect(executeBash).not.toHaveBeenCalled();
 		expect(presentExecRun).not.toHaveBeenCalled();
 		expect(ctx.session.moveSession).not.toHaveBeenCalled();
 		expect(ctx.applyCwdChange).not.toHaveBeenCalled();
 		expectUnmoved();
-		if (settingsError) {
-			expect(ctx.withBtwSessionMove).not.toHaveBeenCalled();
-			expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining(settingsError));
-		}
+		expect(ctx.prepareSessionSwitch).toHaveBeenCalledTimes(1);
+		expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("settings write denied"));
 	});
 
 	it("leaves compound cd commands outside persistent cwd migration", async () => {
@@ -357,52 +337,16 @@ describe("bash shortcut command", () => {
 		executeBash.mockResolvedValueOnce(bashResult("/", { output: "/" }));
 		await run("cd / && pwd");
 		expect(executeBash).toHaveBeenCalledTimes(1);
-		expect(ctx.withBtwSessionMove).not.toHaveBeenCalled();
+		expect(ctx.prepareSessionSwitch).not.toHaveBeenCalled();
 		expect(ctx.session.moveSession).not.toHaveBeenCalled();
 		expectUnmoved();
 	});
 
-	it("holds the same migration gate through shell execution and cwd adoption", async () => {
-		await withDirs(async (sourceDir, childDir) => {
-			const executionStarted = Promise.withResolvers<void>();
-			const executionResult = Promise.withResolvers<BashResult>();
-			const adoptionStarted = Promise.withResolvers<void>();
-			const adoptionResult = Promise.withResolvers<void>();
-			const { ctx, executeBash, state, run } = createCwdContext(sourceDir);
-			executeBash.mockImplementationOnce(async () => {
-				executionStarted.resolve();
-				return executionResult.promise;
-			});
-			ctx.applyCwdChange = vi.fn(async (cwd: string) => {
-				adoptionStarted.resolve();
-				await adoptionResult.promise;
-				state.workspaceCwd = cwd;
-				return true;
-			});
-			const pending = run("cd child");
-			await executionStarted.promise;
-			expect(state).toMatchObject({ gateHeld: true, cwd: sourceDir, completedBtwVisible: true });
-			executionResult.resolve(bashResult(childDir, { output: "changed directory" }));
-			await adoptionStarted.promise;
-			expect(state).toMatchObject({
-				gateHeld: true,
-				cwd: childDir,
-				artifactCwd: childDir,
-				workspaceCwd: sourceDir,
-				completedBtwVisible: true,
-			});
-			adoptionResult.resolve();
-			await pending;
-			expect(state).toMatchObject({ gateHeld: false, workspaceCwd: childDir, completedBtwVisible: false });
-			expect(ctx.withBtwSessionMove).toHaveBeenCalledTimes(1);
-		});
-	});
-
 	it.each(["failed", "cancelled", "unchanged"] as const)(
-		"retains completed BTW and session cwd after a %s standalone cd",
+		"retains session cwd after a %s standalone cd",
 		async outcome => {
 			await withDirs(async (sourceDir, childDir) => {
-				const { ctx, executeBash, state, expectUnmoved, run } = createCwdContext(sourceDir);
+				const { ctx, executeBash, expectUnmoved, run } = createCwdContext(sourceDir);
 				executeBash.mockResolvedValueOnce(
 					bashResult(outcome === "unchanged" ? sourceDir : childDir, {
 						output: outcome === "failed" ? "permission denied" : "",
@@ -413,7 +357,6 @@ describe("bash shortcut command", () => {
 				await run(outcome === "unchanged" ? "cd ." : "cd child");
 				expect(executeBash).toHaveBeenCalledTimes(1);
 				expectUnmoved();
-				expect(state.gateHeld).toBe(false);
 				expect(ctx.session.moveSession).not.toHaveBeenCalled();
 				expect(ctx.applyCwdChange).not.toHaveBeenCalled();
 			});

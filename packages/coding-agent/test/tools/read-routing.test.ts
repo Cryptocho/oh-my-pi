@@ -55,7 +55,7 @@ function session(overrides: Partial<ToolSession> = {}): ToolSession {
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated({ "images.noAutoResize": true }),
-		enableLsp: false,
+
 		...overrides,
 	};
 }

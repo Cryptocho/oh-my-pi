@@ -6,7 +6,7 @@ import { getCommitCacheDbPath } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../config/model-registry";
 import { Settings } from "../../config/settings";
 import { cfgCommit } from "../settings";
-import { discoverAuthStorage, loadCliExtensionProviders } from "../../sdk";
+import { discoverAuthStorage } from "../../sdk";
 import type { ModelUsageLedger } from "../../session/model-usage-journal";
 import { resolvePrimaryModel, resolveSmolModel } from "../model-selection";
 import type { ConventionalCommit } from "../types";
@@ -95,7 +95,6 @@ async function createOmpInference(
 	try {
 		const registry = new ModelRegistry(authStorage);
 		await registry.refresh();
-		await loadCliExtensionProviders(registry, settings, options.cwd);
 		const primary = await resolvePrimaryModel(options.modelOverride, settings, registry);
 		const smol = options.modelOverride
 			? primary

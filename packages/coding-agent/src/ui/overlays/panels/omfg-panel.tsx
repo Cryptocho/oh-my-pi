@@ -7,7 +7,7 @@ import { type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspTone } from "@oh-my-pi/pi-wire";
 import { sanitizeDisplayText } from "../../../extensibility/inventory/display-text";
-import "../../styles/panels/omfg";
+import "../../styles/panels/titled-sheet";
 import { Hints } from "./common";
 import { matchesAppInterrupt } from "../../../config/keybindings/matchers";
 import { interruptKbd } from "../../keys/hints";

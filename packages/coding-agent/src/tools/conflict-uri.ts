@@ -9,7 +9,6 @@ import { PREVIEW_LIMITS } from "../utils/render-utils";
 import { ToolError } from "./tool-errors";
 import { stripBom } from "../edit/normalize";
 import type { InternalWriteResult } from "../internal-urls/types";
-import { writethroughNoop } from "../lsp/writethrough";
 import {
 	expandContentTokens,
 	getConflictHistory,
@@ -19,6 +18,7 @@ import {
 	scanConflictLines,
 	spliceConflict,
 } from "./conflict-detect";
+import { writeFileWithFallback } from "./file-write-fallback";
 import type { ToolSession } from "./index";
 import { formatPathRelativeToCwd } from "./path-utils";
 import { maybeWriteSnapshotHeader, stripWriteContent } from "./write-content";
@@ -125,9 +125,8 @@ export async function writeConflictUri(
 /**
  * Resolve a single `conflict://<N>` write by splicing the recorded
  * marker region in the registered file with `replacementContent`.
- * The write deliberately bypasses the LSP writethrough: the file may
- * still hold other unresolved marker blocks, so formatting could
- * corrupt them and diagnostics would be marker-noise anyway.
+ * The direct write changes only that region so other unresolved
+ * marker blocks in the same file remain intact.
  *
  * Entry ids are session-stable: they keep working even after later
  * writes resolve other blocks in the same file. The recorded range
@@ -154,7 +153,6 @@ async function resolveConflict(
 
 	const failure = await commitResolution(absolutePath, bom + originalText, bom + newContent, signal);
 	if (failure) throw new ToolError(`Conflict #${entry.id} was not resolved: ${failure}`);
-	session.bumpFileMutationVersion?.(absolutePath);
 	session.recordFileChange?.({
 		path: absolutePath,
 		tool: "edit",
@@ -198,7 +196,8 @@ async function commitResolution(
 	if (after === before) {
 		return "the content reproduces the marker block, so the file would be left unchanged. Write the resolved text (or a token like @ours) without the conflict markers.";
 	}
-	await writethroughNoop(absolutePath, after, signal);
+	signal?.throwIfAborted();
+	await writeFileWithFallback(absolutePath, after);
 	if ((await fs.readFile(absolutePath, "utf8")) !== after) {
 		return "the file on disk does not hold the resolution after the write; another write replaced it. Re-read the file to re-register its conflicts.";
 	}
@@ -444,7 +443,6 @@ async function resolveAllConflicts(
 			failedFiles.push({ displayPath: sample.displayPath, count: fileEntries.length, error: commitFailure });
 			continue;
 		}
-		session.bumpFileMutationVersion?.(absolutePath);
 		session.recordFileChange?.({ path: absolutePath, tool: "edit", before: bom + original, after: bom + text });
 		for (const entry of resolvedEntries) history.invalidate(entry.id);
 		history.reconcilePath(absolutePath, { blocks: scanConflictLines(text.split("\n"), 1) });

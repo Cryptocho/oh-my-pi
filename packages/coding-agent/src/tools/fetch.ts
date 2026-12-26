@@ -35,7 +35,7 @@ import type { RenderResult } from "../web/scrapers/types";
 import { finalizeOutput, MAX_BYTES } from "../web/scrapers/types";
 import { convertWithMarkit, fetchBinary } from "../web/scrapers/utils";
 import { findCredential } from "../web/search/providers/utils";
-import { xaiModelChain } from "../web/search/providers/xai";
+import { xaiModelChain } from "../web/xai-models";
 import { parseXUrl } from "../web/x";
 import { cfgBrowserEnabled } from "./browser/settings";
 import { applyListLimit } from "./list-limit";

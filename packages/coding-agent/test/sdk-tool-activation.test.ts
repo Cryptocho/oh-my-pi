@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentToolResult, StreamFn } from "@oh-my-pi/pi-agent-core";
+import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -11,22 +11,11 @@ import { cfgAutolearnEnabled } from "@oh-my-pi/pi-coding-agent/autolearn/setting
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
-import {
-	EXTENSION_HANDLER_TIMEOUT_MS,
-	testSetExtensionHandlerTimeoutMs,
-} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
-import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import { ExtensionToolWrapper } from "../src/extensibility/extensions/wrapper";
+import type { ToolDefinition } from "../src/extensibility/extensions/types";
+import type { MCPManager } from "../src/mcp/manager";
 import * as memoryBackendModule from "@oh-my-pi/pi-coding-agent/memory-backend";
-import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
-import {
-	type CreateAgentSessionOptions,
-	createAgentSession,
-	discoverAuthStorage,
-	type ExtensionContext,
-	type ExtensionFactory,
-	type ToolDefinition,
-} from "@oh-my-pi/pi-coding-agent/sdk";
+import { type CreateAgentSessionOptions, createAgentSession, discoverAuthStorage } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgExternalThinking } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -38,7 +27,7 @@ import {
 	cfgToolsCommands,
 } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { resetYieldTurnState } from "@oh-my-pi/pi-coding-agent/tools/yield";
-import { logger, removeSyncWithRetries, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 type ToolOpts = Partial<
@@ -48,7 +37,7 @@ type ToolOpts = Partial<
 	>
 >;
 
-/** A parameterless tool usable as an extension registration, SDK custom tool, or host tool; it answers its name. */
+/** A parameterless MCP tool fixture; it answers its name. */
 const def = (name: string, opts: ToolOpts = {}, onRun?: () => void) => ({
 	name,
 	label: name,
@@ -64,71 +53,12 @@ const def = (name: string, opts: ToolOpts = {}, onRun?: () => void) => ({
 const mcpDef = (name: string, server: string, tool: string, opts: ToolOpts = {}) =>
 	def(name, { mcpServerName: server, mcpToolName: tool, ...opts });
 
-/** Registers the given tools when the extension loads. */
-const staticExt =
-	(...tools: ToolDefinition[]): ExtensionFactory =>
-	pi => {
-		for (const tool of tools) pi.registerTool(tool);
-	};
-
-/** Registers the given tools asynchronously during `session_start`. */
-const lateExt =
-	(...tools: ToolDefinition[]): ExtensionFactory =>
-	pi => {
-		pi.on("session_start", async () => {
-			await Promise.resolve();
-			for (const tool of tools) pi.registerTool(tool);
-		});
-	};
-
-const toolActivationExtension = staticExt(
-	def("default_inactive_tool", { defaultInactive: true }),
-	def("default_active_tool"),
-);
-
-const sdkCustomTool = def("sdk_custom_tool", { label: "SDK Custom Tool" });
-
-// A proxy extension re-registers `bash` under its own name and runs the native
-// tool through `ctx.invokeTool`, the shape that turned the command transport off
-// for the whole session (#18339).
-const proxiedBashExtension: ExtensionFactory = pi => {
-	pi.registerTool({
-		...def("bash", { label: "Proxied Bash" }),
-		parameters: type({ "command?": "string" }),
-		async execute(_id: string, params: unknown, _signal: unknown, _onUpdate: unknown, ctx: ExtensionContext) {
-			const native = await ctx.invokeTool?.((params ?? {}) as Record<string, unknown>);
-			return native ?? { content: [{ type: "text" as const, text: "no native bash" }] };
-		},
-	});
-};
-
-// A replacement extension re-registers `bash` and never delegates: the shape of a
-// remote or sandboxed shell, which cannot run a mounted tool command itself.
-const replacedBashExtension: ExtensionFactory = pi => {
-	pi.registerTool({
-		...def("bash", { label: "Replaced Bash" }),
-		parameters: type({ "command?": "string" }),
-		async execute(_id: string, params: unknown) {
-			const command = (params as { command?: string } | undefined)?.command ?? "";
-			return { content: [{ type: "text" as const, text: `ran elsewhere: ${command}` }] };
-		},
-	});
-};
-
 const inheritedManager = {
 	getServerInstructions: () => new Map([["private-server", "must not reach restricted child"]]),
 } as unknown as MCPManager;
 
-const toolResultText = (result: AgentToolResult): string =>
-	result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
 const promptText = (session: AgentSession): string => session.systemPrompt.join("\n");
 const mountedNames = (session: AgentSession): string[] => session.getToolCommandEntries().map(entry => entry.name);
-const runnerOf = (session: AgentSession) => {
-	const runner = session.extensionRunner;
-	if (!runner) throw new Error("expected extension runner");
-	return runner;
-};
-const emitStart = (session: AgentSession) => runnerOf(session).emit({ type: "session_start" });
 /** Lets setting listeners (microtask-queued, some chained) finish their registry mutations. */
 const settleSettingListeners = async (session: AgentSession) => {
 	for (let round = 0; round < 3; round++) {
@@ -136,9 +66,6 @@ const settleSettingListeners = async (session: AgentSession) => {
 		await session.runToolRegistryMutation(async () => undefined);
 	}
 };
-const initExtensions = (session: AgentSession) =>
-	initializeExtensions(session, { reportSendError: vi.fn(), reportRuntimeError: vi.fn() });
-
 describe("createAgentSession defaultInactive tool activation", () => {
 	const tempDirs: string[] = [];
 	// Run in reverse at teardown: gate releases registered after a session run before its dispose.
@@ -166,7 +93,6 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 		for (const tempDir of tempDirs.splice(0)) removeSyncWithRetries(tempDir);
 		vi.restoreAllMocks();
-		testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
 	});
 
 	afterAll(() => {
@@ -202,39 +128,6 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		});
 	};
 
-	const collectErrors = (session: AgentSession): string[] => {
-		const errors: string[] = [];
-		cleanups.push(runnerOf(session).onError(error => void errors.push(error.error)));
-		return errors;
-	};
-
-	/** Blocks every presentation apply until released. */
-	const gatePresentation = (session: AgentSession) => {
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const original = session.setActiveToolPresentation.bind(session);
-		vi.spyOn(session, "setActiveToolPresentation").mockImplementation(async (...args) => {
-			entered.resolve();
-			await release.promise;
-			return original(...args);
-		});
-		cleanups.push(() => release.resolve());
-		return { entered: entered.promise, release: () => release.resolve() };
-	};
-
-	/** The first presentation apply never settles until aborted; later ones run normally. */
-	const stallFirstPresentation = (session: AgentSession, afterApply?: (toolNames: string[]) => void): void => {
-		const original = session.setActiveToolPresentation.bind(session);
-		vi.spyOn(session, "setActiveToolPresentation")
-			.mockImplementationOnce((_toolNames, _mounted, signal) =>
-				untilAborted(signal, Promise.withResolvers<void>().promise),
-			)
-			.mockImplementation(async (...args) => {
-				await original(...args);
-				afterApply?.(args[0]);
-			});
-	};
-
 	/** Drives one turn whose single tool call is `name(args)`, returning that call's result message. */
 	const runToolCall = async (session: AgentSession, name: string, args: Record<string, unknown>) => {
 		const id = `call-${name}`;
@@ -250,84 +143,6 @@ describe("createAgentSession defaultInactive tool activation", () => {
 			(message): message is ToolResultMessage => message.role === "toolResult" && message.toolCallId === id,
 		);
 	};
-
-	it("excludes defaultInactive extension tools from the initial active set unless explicitly requested", async () => {
-		const session = await open({ extensions: [toolActivationExtension] });
-		expect(session.getAllToolNames()).toEqual(
-			expect.arrayContaining(["default_active_tool", "default_inactive_tool"]),
-		);
-		// Discoverable extension tools mount as bash commands, not top-level active tools.
-		expect(mountedNames(session)).toContain("default_active_tool");
-		expect(mountedNames(session)).not.toContain("default_inactive_tool");
-		expect(session.getActiveToolNames()).not.toContain("default_active_tool");
-		expect(session.getActiveToolNames()).not.toContain("default_inactive_tool");
-		expect(promptText(session)).toContain("default_active_tool");
-		expect(promptText(session)).not.toContain("default_inactive_tool");
-
-		// Re-pinning the mount set top-level drops it from the live mounts.
-		await session.setActiveToolPresentation(session.getActiveToolNames(), []);
-		expect(session.getMountedToolCommandNames()).not.toContain("default_active_tool");
-	});
-
-	// Without bash the command transport is inactive: discoverable tools stay top-level and no
-	// write transport is granted; an explicitly requested defaultInactive tool joins them.
-	it.each<{ toolNames: string[]; inactive: boolean }>([
-		{ toolNames: ["read", "grep", "glob"], inactive: false },
-		{ toolNames: ["read", "default_inactive_tool"], inactive: true },
-	])(
-		"presents discoverable tools top-level when an explicit list $toolNames omits bash",
-		async ({ toolNames, inactive }) => {
-			const session = await open({ toolNames, extensions: [toolActivationExtension] });
-			expect(session.getActiveToolNames()).toEqual(expect.arrayContaining([...toolNames, "default_active_tool"]));
-			expect(session.getActiveToolNames()).not.toContain("write");
-			expect(session.getActiveToolNames().includes("default_inactive_tool")).toBe(inactive);
-			expect(promptText(session).includes("default_inactive_tool")).toBe(inactive);
-			expect(session.getToolCommandEntries()).toEqual([]);
-		},
-	);
-
-	it("keeps tool commands mounted when an extension proxies bash through the native tool (#18339)", async () => {
-		const session = await open({ extensions: [proxiedBashExtension, toolActivationExtension] });
-		// The proxy owns the registry slot but the native bash still runs the commands.
-		expect(session.getToolByName("bash")?.label).toBe("Proxied Bash");
-		expect(session.hasBuiltInTool("bash")).toBe(false);
-		expect(mountedNames(session)).toContain("default_active_tool");
-		expect(session.getActiveToolNames()).toContain("bash");
-		expect(session.getActiveToolNames()).not.toContain("default_active_tool");
-		// A later presentation apply re-partitions through the same host gate: the mounts survive it.
-		await session.setActiveToolPresentation(session.getEnabledToolNames(), session.getMountedToolCommandNames());
-		expect(session.getMountedToolCommandNames()).toContain("default_active_tool");
-		// The command line dispatches the mounted tool through the proxy's slot; shell work still delegates.
-		const bash = session.getToolByName("bash")!;
-		expect(toolResultText(await bash.execute("proxy-cmd", { command: "default_active_tool" }))).toContain("active");
-		expect(toolResultText(await bash.execute("proxy-shell", { command: "echo delegated" }))).toContain("delegated");
-	});
-
-	it("runs tool commands on the native host when an extension replaces bash outright (#18339)", async () => {
-		const session = await open({ extensions: [replacedBashExtension, toolActivationExtension] });
-		expect(session.getToolByName("bash")?.label).toBe("Replaced Bash");
-		expect(session.hasBuiltInTool("bash")).toBe(false);
-		expect(mountedNames(session)).toContain("default_active_tool");
-		const bash = session.getToolByName("bash")!;
-		// A line made only of tool commands is transport traffic dispatched natively.
-		const mounted = toolResultText(await bash.execute("replaced-cmd", { command: "default_active_tool" }));
-		expect(mounted).toContain("active");
-		expect(mounted).not.toContain("elsewhere");
-		// Every other command line stays the replacement's.
-		expect(toolResultText(await bash.execute("replaced-shell", { command: "echo hi" }))).toBe(
-			"ran elsewhere: echo hi",
-		);
-	});
-
-	it("leaves tool commands off when a registered bash has no native tool behind it (#18339)", async () => {
-		const session = await open({
-			toolNames: ["read", "grep", "glob"],
-			extensions: [proxiedBashExtension, toolActivationExtension],
-		});
-		expect(session.getToolByName("bash")?.label).toBe("Proxied Bash");
-		expect(session.getToolCommandEntries()).toEqual([]);
-		expect(session.getActiveToolNames()).toContain("default_active_tool");
-	});
 
 	it("activates the private think tool when external thinking is toggled at runtime", async () => {
 		const settings = Settings.isolated();
@@ -348,13 +163,12 @@ describe("createAgentSession defaultInactive tool activation", () => {
 	});
 
 	it("exposes the private think tool only on transports that can disable native reasoning", async () => {
-		grantAuth("anthropic", "openai", "google", "xai");
+		grantAuth("openai", "google", "xai");
 		const unsupported = getBundledModel("xai", "grok-4");
 		const session = await open({ settings: Settings.isolated({ externalThinking: true }), model: unsupported });
 		const thinkPrompt = "other tools become callable when it completes";
 		expect(session.getActiveToolNames()).not.toContain("think");
 		for (const [model, exposed] of [
-			[getBundledModel("anthropic", "claude-fable-5"), true],
 			[getBundledModel("openai", "gpt-5"), true],
 			[getBundledModel("google", "gemini-2.5-flash"), true],
 			[getBundledModel("google", "gemini-2.5-pro"), false],
@@ -366,18 +180,19 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		}
 	});
 
-	// Codex and Claude rejected or never saw the tool; listing it anyway sent the model hunting for it.
+	// Codex rejected or never saw the tool; listing it anyway sent the model hunting for it.
 	it("activates video_read only while the model can call it natively", async () => {
-		grantAuth("anthropic", "openai", "openai-codex");
-		const session = await open({ model: getBundledModel("anthropic", "claude-opus-5-5") });
+		grantAuth("openai", "openai-codex");
+		const codex = getBundledModel("openai-codex", "gpt-6.3-astra");
+		const session = await open({ model: codex });
 		const listed = () => promptText(session).includes("video_read");
 		expect(session.getActiveToolNames()).not.toContain("video_read");
 		expect(listed()).toBe(false);
 		for (const [model, active] of [
 			[getBundledModel("openai", "gpt-6.3-astra"), true],
-			[getBundledModel("openai-codex", "gpt-6.3-astra"), false],
+			[codex, false],
 			[getBundledModel("openai", "gpt-6.3-astra"), true],
-			[getBundledModel("anthropic", "claude-opus-5-5"), false],
+			[codex, false],
 		] as const) {
 			await session.setModel(model);
 			expect(session.getActiveToolNames().includes("video_read")).toBe(active);
@@ -450,501 +265,6 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		);
 	});
 
-	it("publishes tools from lazy session startup before the input lifecycle completes", async () => {
-		const startupGate = Promise.withResolvers<void>();
-		const session = await open({
-			extensions: [
-				pi => {
-					let startup: Promise<void> | undefined;
-					pi.on("session_start", () => {
-						startup = startupGate.promise.then(() => {
-							pi.registerTool(def("late_active_tool"));
-							pi.registerTool(def("late_inactive_tool", { defaultInactive: true }));
-						});
-					});
-					pi.on("input", async () => {
-						await startup;
-						await pi.setActiveTools([...pi.getActiveTools(), "late_active_tool"]);
-					});
-				},
-			],
-		});
-		const errors = collectErrors(session);
-		await initExtensions(session);
-		expect(session.getAllToolNames()).not.toContain("late_active_tool");
-		startupGate.resolve();
-		await runnerOf(session).emitInput("probe", undefined, "interactive");
-
-		expect(errors).toEqual([]);
-		expect(session.getAllToolNames()).toEqual(expect.arrayContaining(["late_active_tool", "late_inactive_tool"]));
-		expect(session.getEnabledToolNames()).toContain("late_active_tool");
-		expect(session.getEnabledToolNames()).not.toContain("late_inactive_tool");
-		expect(mountedNames(session)).toContain("late_active_tool");
-		expect(session.getActiveToolNames()).not.toContain("late_active_tool");
-		expect(promptText(session)).toContain("late_active_tool");
-		expect(promptText(session)).not.toContain("late_inactive_tool");
-	});
-
-	it("activates explicitly requested defaultInactive tools registered during session startup", async () => {
-		const session = await open({
-			extensions: [lateExt(def("late_requested_tool", { defaultInactive: true }))],
-			toolNames: ["read", "write", "late_requested_tool"],
-		});
-		await emitStart(session);
-		expect(session.getEnabledToolNames()).toContain("late_requested_tool");
-		expect(session.getActiveToolNames()).toContain("late_requested_tool");
-		expect(mountedNames(session)).not.toContain("late_requested_tool");
-		expect(promptText(session)).toContain("late_requested_tool");
-	});
-
-	it("deactivates an enabled tool when a late replacement is default-inactive", async () => {
-		const session = await open({
-			extensions: [lateExt(def("bash", { label: "Late Inactive Bash", defaultInactive: true }))],
-		});
-		expect(session.getEnabledToolNames()).toContain("bash");
-		await emitStart(session);
-		expect(session.getToolByName("bash")?.label).toBe("Late Inactive Bash");
-		expect(session.hasBuiltInTool("bash")).toBe(false);
-		expect(session.getEnabledToolNames()).not.toContain("bash");
-		expect(session.getActiveToolNames()).not.toContain("bash");
-		expect(session.getMountedToolCommandNames()).not.toContain("bash");
-	});
-
-	it("publishes late tools before returning from a failing lifecycle handler", async () => {
-		const session = await open({
-			extensions: [
-				pi => {
-					pi.on("session_start", async () => {
-						await Promise.resolve();
-						pi.registerTool(def("late_tool_before_failure"));
-						throw new Error("expected lifecycle failure");
-					});
-				},
-			],
-		});
-		const gate = gatePresentation(session);
-		let emissionCompleted = false;
-		const emission = emitStart(session).finally(() => {
-			emissionCompleted = true;
-		});
-		cleanups.push(() => emission);
-
-		await gate.entered;
-		// Drain the handler rejection and outer emit continuations without releasing the apply.
-		for (let i = 0; i < 4; i++) await Promise.resolve();
-		expect(emissionCompleted).toBe(false);
-		gate.release();
-		await emission;
-		expect(session.getEnabledToolNames()).toContain("late_tool_before_failure");
-		expect(promptText(session)).toContain("late_tool_before_failure");
-	});
-
-	it("keeps the stable MCP tool-name collision winner during late registration", async () => {
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const name = "mcp__foo_bar_lookup";
-		const session = await open({
-			extensions: [
-				lateExt(
-					mcpDef(name, "foo.bar", "lookup", { label: "foo.bar/lookup" }),
-					mcpDef(name, "foo_bar", "lookup", { label: "foo_bar/lookup" }),
-				),
-			],
-		});
-		await emitStart(session);
-		expect(session.getToolByName(name)?.label).toBe("foo.bar/lookup");
-		await session.refreshMCPTools([mcpDef(name, "foo_bar", "lookup", { label: "foo_bar/lookup manager" })]);
-		expect(session.getToolByName(name)?.label).toBe("foo.bar/lookup");
-		expect(session.getEnabledToolNames()).toContain(name);
-		expect(warn).toHaveBeenCalledWith("MCP tool name collision; keeping stable winner", {
-			name,
-			keptServer: "foo.bar",
-			keptTool: "lookup",
-			ignoredServer: "foo_bar",
-			ignoredTool: "lookup",
-		});
-	});
-
-	it("keeps the stable MCP tool-name collision winner during SDK startup and warns", async () => {
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const name = "mcp__foo_bar_lookup";
-		const session = await open({
-			customTools: [
-				mcpDef(name, "foo.bar", "lookup", { label: "foo.bar/lookup" }),
-				mcpDef(name, "foo_bar", "lookup", { label: "foo_bar/lookup" }),
-			],
-		});
-		expect(session.getToolByName(name)?.label).toBe("foo.bar/lookup");
-		expect(warn).toHaveBeenCalledWith(
-			"MCP tool name collision; keeping stable winner",
-			expect.objectContaining({ keptServer: "foo.bar", ignoredServer: "foo_bar" }),
-		);
-	});
-
-	it("keeps an inactive extension MCP winner disabled when a manager collision loses", async () => {
-		const name = "mcp__foo_bar_inactive";
-		const session = await open({
-			extensions: [
-				staticExt(mcpDef(name, "foo.bar", "inactive", { label: "Extension winner", defaultInactive: true })),
-			],
-		});
-		expect(session.getEnabledToolNames()).not.toContain(name);
-		await session.refreshMCPTools([mcpDef(name, "foo_bar", "inactive")]);
-		expect(session.getToolByName(name)?.label).toBe("Extension winner");
-		expect(session.getEnabledToolNames()).not.toContain(name);
-	});
-
-	it("refreshes an earlier extension's stable MCP winner instead of the later colliding registrant", async () => {
-		const name = "mcp__foo_bar_refresh";
-		const winner = (label: string) => mcpDef(name, "foo.bar", "refresh", { label });
-		const session = await open({
-			extensions: [
-				pi => {
-					staticExt(winner("connected"))(pi);
-					lateExt(winner("reconnected"))(pi);
-				},
-				staticExt(mcpDef(name, "foo_bar", "refresh", { label: "loser" })),
-			],
-		});
-		expect(session.getToolByName(name)?.label).toBe("connected");
-		await emitStart(session);
-		expect(session.getToolByName(name)?.label).toBe("reconnected");
-	});
-
-	it("retains later-extension precedence when an earlier non-MCP registrant updates", async () => {
-		const name = "shared_lifecycle_tool";
-		const session = await open({
-			extensions: [
-				pi => {
-					staticExt(def(name, { label: "Earlier" }))(pi);
-					lateExt(def(name, { label: "Updated Earlier" }))(pi);
-				},
-				staticExt(def(name, { label: "Later" })),
-			],
-		});
-		expect(session.getToolByName(name)?.label).toBe("Later");
-		await emitStart(session);
-		expect(session.getToolByName(name)?.label).toBe("Later");
-	});
-
-	it("preserves SDK custom-tool and RPC host-tool precedence over later extension registrations", async () => {
-		const rpcHostTool = def("rpc_host_collision", { label: "RPC Host Tool" });
-		const session = await open({
-			extensions: [lateExt(def(sdkCustomTool.name, { label: "Late" }), def(rpcHostTool.name, { label: "Late" }))],
-			customTools: [sdkCustomTool],
-		});
-		await session.refreshRpcHostTools([rpcHostTool]);
-		await emitStart(session);
-		expect(session.getToolByName(sdkCustomTool.name)?.label).toBe(sdkCustomTool.label);
-		expect(session.getToolByName(rpcHostTool.name)?.label).toBe(rpcHostTool.label);
-	});
-
-	it("serializes late extension activation with MCP refreshes", async () => {
-		const mcpTool = mcpDef("mcp__serialized_refresh_lookup", "serialized", "refresh_lookup");
-		const session = await open({ extensions: [lateExt(def("serialized_lifecycle_tool"))] });
-		const gate = gatePresentation(session);
-		const emission = emitStart(session);
-		await gate.entered;
-		const mcpRefresh = session.refreshMCPTools([mcpTool]);
-		await Promise.resolve();
-		expect(session.getToolByName(mcpTool.name)).toBeUndefined();
-
-		gate.release();
-		await Promise.all([emission, mcpRefresh]);
-		expect(session.getEnabledToolNames()).toEqual(
-			expect.arrayContaining(["serialized_lifecycle_tool", mcpTool.name]),
-		);
-	});
-
-	it("serializes complete memory-tool replacement with late extension activation", async () => {
-		const session = await open({ extensions: [lateExt(def("memory_race_lifecycle_tool"))] });
-		const gate = gatePresentation(session);
-		const emission = emitStart(session);
-		await gate.entered;
-		const memoryRefresh = session.applyMemoryBackend();
-		gate.release();
-		await Promise.all([emission, memoryRefresh]);
-		expect(session.getEnabledToolNames()).toContain("memory_race_lifecycle_tool");
-	});
-
-	it("keeps an explicitly disabled tool disabled when its extension re-registers it", async () => {
-		const name = "disabled_replacement_tool";
-		const session = await open({
-			extensions: [
-				pi => {
-					pi.registerTool(def(name, { label: "Initial", loadMode: "essential" }));
-					pi.on("session_start", async () => {
-						await pi.setActiveTools(["read"]);
-						pi.registerTool(def(name, { label: "Replacement", loadMode: "essential" }));
-					});
-				},
-			],
-		});
-		expect(session.getEnabledToolNames()).toContain(name);
-		const errors = collectErrors(session);
-		await initExtensions(session);
-		expect(errors).toEqual([]);
-		expect(session.getToolByName(name)?.label).toBe("Replacement");
-		expect(session.getEnabledToolNames()).not.toContain(name);
-	});
-
-	it("applies explicit tool selection after preceding lifecycle registrations", async () => {
-		const session = await open({
-			extensions: [
-				pi => {
-					pi.on("session_start", async () => {
-						pi.registerTool(def("register_then_select_tool"));
-						await pi.setActiveTools(["read"]);
-					});
-				},
-			],
-		});
-		await initExtensions(session);
-		expect(session.getAllToolNames()).toContain("register_then_select_tool");
-		expect(session.getEnabledToolNames()).toContain("read");
-		expect(session.getEnabledToolNames()).not.toContain("register_then_select_tool");
-		expect(session.getMountedToolCommandNames()).not.toContain("register_then_select_tool");
-	});
-
-	it("reclassifies late replacements when their load modes change", async () => {
-		const toDiscoverable = "late_becomes_discoverable";
-		const toEssential = "late_becomes_essential";
-		const session = await open({
-			extensions: [
-				pi => {
-					staticExt(
-						def(toDiscoverable, { loadMode: "essential" }),
-						def(toEssential, { loadMode: "discoverable" }),
-					)(pi);
-					lateExt(
-						def(toDiscoverable, { loadMode: "discoverable" }),
-						def(toEssential, { loadMode: "essential" }),
-					)(pi);
-				},
-			],
-		});
-		expect(session.getActiveToolNames()).toContain(toDiscoverable);
-		expect(session.getMountedToolCommandNames()).toContain(toEssential);
-		await emitStart(session);
-		expect(session.getActiveToolNames()).not.toContain(toDiscoverable);
-		expect(session.getMountedToolCommandNames()).toContain(toDiscoverable);
-		expect(session.getActiveToolNames()).toContain(toEssential);
-		expect(session.getMountedToolCommandNames()).not.toContain(toEssential);
-	});
-
-	it("refreshes prompt-visible metadata when a lifecycle registration replaces an enabled tool", async () => {
-		const tool = (label: string) =>
-			def("prompt_refresh_tool", { label, description: `${label} lifecycle description.` });
-		const session = await open({
-			extensions: [
-				pi => {
-					staticExt(tool("Original"))(pi);
-					lateExt(tool("Replacement"))(pi);
-				},
-			],
-		});
-		expect(promptText(session)).toContain("Original lifecycle description.");
-		await emitStart(session);
-		expect(session.getToolByName("prompt_refresh_tool")?.label).toBe("Replacement");
-		expect(promptText(session)).toContain("Replacement lifecycle description.");
-		expect(promptText(session)).not.toContain("Original lifecycle description.");
-	});
-
-	it("restores a built-in tool and its provenance when a replacement prompt rebuild fails", async () => {
-		let rejectPrompt = false;
-		const releaseHandler = Promise.withResolvers<void>();
-		const refreshAttempted = Promise.withResolvers<void>();
-		const session = await open({
-			extensions: [
-				pi => {
-					pi.on("session_start", async () => {
-						await Promise.resolve();
-						pi.registerTool({ ...def("bash"), parameters: type({ changed: type.string }) });
-						await releaseHandler.promise;
-					});
-				},
-			],
-			systemPrompt: defaultPrompt => {
-				if (!rejectPrompt) return defaultPrompt;
-				refreshAttempted.resolve();
-				throw new Error("expected replacement prompt failure");
-			},
-		});
-		cleanups.push(() => releaseHandler.resolve());
-		const before = {
-			enabled: session.getEnabledToolNames(),
-			mounted: session.getMountedToolCommandNames(),
-			prompt: session.systemPrompt,
-			tool: session.getToolByName("bash"),
-		};
-		expect(session.hasBuiltInTool("bash")).toBe(true);
-		const errors = collectErrors(session);
-		rejectPrompt = true;
-		const emission = emitStart(session);
-		await refreshAttempted.promise;
-		// The failure is reported only once the handler finishes.
-		expect(errors).not.toContain("expected replacement prompt failure");
-		releaseHandler.resolve();
-		await emission;
-
-		expect(errors).toContain("expected replacement prompt failure");
-		expect(session.getToolByName("bash")).toBe(before.tool);
-		expect(session.hasBuiltInTool("bash")).toBe(true);
-		expect(session.getEnabledToolNames()).toEqual(before.enabled);
-		expect(session.getMountedToolCommandNames()).toEqual(before.mounted);
-		expect(session.systemPrompt).toEqual(before.prompt);
-	});
-
-	it("waits for later registrations after an earlier activation fails", async () => {
-		const releaseLater = Promise.withResolvers<void>();
-		const laterEntered = Promise.withResolvers<void>();
-		const session = await open({
-			extensions: [lateExt(def("failed_registration_tool"), def("drained_registration_tool"))],
-		});
-		const original = session.setActiveToolPresentation.bind(session);
-		vi.spyOn(session, "setActiveToolPresentation").mockImplementation(async (...args) => {
-			if (args[0].includes("failed_registration_tool")) throw new Error("expected activation failure");
-			if (args[0].includes("drained_registration_tool")) {
-				laterEntered.resolve();
-				await releaseLater.promise;
-			}
-			await original(...args);
-		});
-		cleanups.push(() => releaseLater.resolve());
-		const errors = collectErrors(session);
-		let emissionCompleted = false;
-		const emission = emitStart(session).finally(() => {
-			emissionCompleted = true;
-		});
-		cleanups.push(() => emission);
-
-		await laterEntered.promise;
-		await Promise.resolve();
-		await Promise.resolve();
-		expect(emissionCompleted).toBe(false);
-		expect(errors).toEqual([]);
-		releaseLater.resolve();
-		await emission;
-		expect(errors).toContain("expected activation failure");
-		expect(session.getToolByName("failed_registration_tool")).toBeUndefined();
-		expect(promptText(session)).toContain("drained_registration_tool");
-	});
-
-	it("releases a timed-out activation so later lifecycle registrations can proceed", async () => {
-		const session = await open({
-			extensions: [
-				pi => {
-					const names = ["stalled_registration_tool", "recovered_registration_tool"];
-					// Register synchronously so the stalled tool is always inside the 10ms handler's scope.
-					pi.on("session_start", () => {
-						const name = names.shift();
-						if (name) pi.registerTool(def(name, { loadMode: "essential" }));
-					});
-				},
-			],
-		});
-		stallFirstPresentation(session);
-		const errors: string[] = [];
-		cleanups.push(runnerOf(session).onError(error => errors.push(error.error)));
-		// The runner reads the budget once per emission, so only the stalled emission runs under 10ms;
-		// the recovering registration is a later emission under the default budget.
-		testSetExtensionHandlerTimeoutMs(10);
-		await emitStart(session);
-		testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
-		await emitStart(session);
-
-		expect(errors.filter(error => error.includes("timed out"))).toEqual(["handler timed out after 10ms"]);
-		expect(session.getToolByName("stalled_registration_tool")).toBeUndefined();
-		expect(session.getEnabledToolNames()).toContain("recovered_registration_tool");
-	});
-
-	it("times out detached activations without blocking later registrations", async () => {
-		const releaseStalled = Promise.withResolvers<void>();
-		const releaseRecovered = Promise.withResolvers<void>();
-		const session = await open({
-			extensions: [
-				pi => {
-					pi.on("session_start", () => {
-						void releaseStalled.promise.then(() =>
-							pi.registerTool(def("stalled_detached_tool", { loadMode: "essential" })),
-						);
-						void releaseRecovered.promise.then(() =>
-							pi.registerTool(def("recovered_detached_tool", { loadMode: "essential" })),
-						);
-					});
-				},
-			],
-		});
-		cleanups.push(() => {
-			releaseStalled.resolve();
-			releaseRecovered.resolve();
-		});
-		await initExtensions(session);
-		const detachedFailure = Promise.withResolvers<{ event: string; error: string }>();
-		runnerOf(session).onError(error => {
-			if (error.event === "tool_registration") detachedFailure.resolve(error);
-		});
-		const recoveredActivation = Promise.withResolvers<void>();
-		stallFirstPresentation(session, toolNames => {
-			if (toolNames.includes("recovered_detached_tool")) recoveredActivation.resolve();
-		});
-		testSetExtensionHandlerTimeoutMs(10);
-
-		releaseStalled.resolve();
-		const failure = await detachedFailure.promise;
-		// Restore the default budget before the recovered flush; 10ms was only for reaping the stall.
-		testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
-		releaseRecovered.resolve();
-		await recoveredActivation.promise;
-
-		expect(failure.error).toContain("timed out");
-		expect(session.getToolByName("stalled_detached_tool")).toBeUndefined();
-		expect(session.getToolByName("recovered_detached_tool")).toBeDefined();
-	});
-
-	it("attributes detached registration failures without waiting for another lifecycle handler", async () => {
-		const releaseDetached = Promise.withResolvers<void>();
-		const registrationFailure = Promise.withResolvers<{ event: string; error: string }>();
-		let rejectPrompt = false;
-		const toolName = "detached_registration_tool";
-		grantAuth("openai");
-		const session = await open({
-			settings: Settings.isolated({
-				"bashInterceptor.enabled": true,
-				"bashInterceptor.patterns": [{ pattern: "^\\s*printf\\s+", tool: toolName, message: "Use the tool." }],
-			}),
-			autoApprove: true,
-			extensions: [
-				pi => {
-					pi.on("session_start", () => void releaseDetached.promise.then(() => pi.registerTool(def(toolName))));
-				},
-			],
-			systemPrompt: defaultPrompt => {
-				if (rejectPrompt) throw new Error("expected detached registration failure");
-				return defaultPrompt;
-			},
-		});
-		cleanups.push(() => releaseDetached.resolve());
-		await initializeExtensions(session, {
-			reportSendError: vi.fn(),
-			reportRuntimeError: error => {
-				if (error.error === "expected detached registration failure") registrationFailure.resolve(error);
-			},
-		});
-		rejectPrompt = true;
-		releaseDetached.resolve();
-
-		expect(await registrationFailure.promise).toMatchObject({
-			event: "tool_registration",
-			error: "expected detached registration failure",
-		});
-		expect(session.getToolByName(toolName)).toBeUndefined();
-		// The rolled-back interceptor context must not route bash to the missing tool.
-		rejectPrompt = false;
-		const bashResult = await runToolCall(session, "bash", { command: "printf rollback-ok" });
-		expect(bashResult?.isError).toBe(false);
-		expect(JSON.stringify(bashResult?.content)).toContain("rollback-ok");
-	});
-
 	it("keeps hashline edit advertised and forwards tool commands to Cursor provider contexts", async () => {
 		const session = await open({ model: getBundledModel("cursor", "composer-1.5") });
 		expect(session.getActiveToolNames()).toContain("edit");
@@ -955,30 +275,6 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(context.tools?.map(tool => tool.name)).toEqual(
 			expect.arrayContaining(["ast_edit", "mcp__fixture_report"]),
 		);
-	});
-
-	it("keeps hidden custom tools inactive unless an agent lists them", async () => {
-		const hiddenTool = def("hidden_custom_tool", { hidden: true });
-		const hidden = await open({ customTools: [hiddenTool] });
-		expect(hidden.getAllToolNames()).toContain(hiddenTool.name);
-		expect(hidden.getActiveToolNames()).not.toContain(hiddenTool.name);
-		expect(mountedNames(hidden)).not.toContain(hiddenTool.name);
-		expect(promptText(hidden)).not.toContain(hiddenTool.name);
-
-		const listed = await open({ customTools: [hiddenTool], toolNames: ["read", hiddenTool.name] });
-		expect(listed.getActiveToolNames()).toContain(hiddenTool.name);
-	});
-
-	it("keeps a hidden custom-tool winner inactive after a visible extension name collision", async () => {
-		const hiddenTool = def("colliding_hidden_tool", { label: "Hidden SDK Winner", hidden: true });
-		const session = await open({
-			extensions: [staticExt(def(hiddenTool.name, { label: "Visible Extension Loser" }))],
-			customTools: [hiddenTool],
-		});
-		expect(session.getToolByName(hiddenTool.name)?.label).toBe(hiddenTool.label);
-		expect(session.getActiveToolNames()).not.toContain(hiddenTool.name);
-		expect(mountedNames(session)).not.toContain(hiddenTool.name);
-		expect(promptText(session)).not.toContain(hiddenTool.name);
 	});
 
 	it("activates the yield tool when requireYieldTool is set and toolNames is explicit", async () => {
@@ -1048,71 +344,6 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const enabled = await open({ settings: Settings.isolated({ "speechgen.enabled": true }) });
 		expect(mountedNames(enabled)).toContain("tts");
 		expect(enabled.getActiveToolNames()).not.toContain("tts");
-	});
-
-	it("keeps restricted host tool lists isolated from configured custom capabilities", async () => {
-		const configuredSettings = () =>
-			Settings.isolated({
-				modelRoles: { image: "openai/gpt-image-1" },
-				"generate_image.enabled": true,
-				"speechgen.enabled": true,
-				"memory.backend": "local",
-				"autolearn.enabled": true,
-			});
-		const restricted = await open({
-			settings: configuredSettings(),
-			extensions: [toolActivationExtension, lateExt(def("restricted_late_extension_tool"))],
-			customTools: [sdkCustomTool],
-			toolNames: ["read", "lsp"],
-			requireYieldTool: true,
-			restrictToolNames: true,
-			enableMCP: true,
-			mcpManager: inheritedManager,
-			enableLsp: true,
-			enableIrc: true,
-		});
-		await initExtensions(restricted);
-		expect(restricted.getAllToolNames()).toEqual(["read", "lsp", "yield"]);
-		expect(restricted.getActiveToolNames()).toEqual(["read", "lsp", "yield"]);
-		expect(restricted.getToolCommandEntries()).toEqual([]);
-		expect(promptText(restricted)).not.toContain("private-server");
-		expect(promptText(restricted)).not.toContain("MCP Server Instructions");
-
-		const normal = await open({
-			settings: configuredSettings(),
-			extensions: [toolActivationExtension],
-			customTools: [sdkCustomTool],
-			toolNames: ["read", "generate_image"],
-			requireYieldTool: true,
-			restrictToolNames: false,
-		});
-		// Without bash, ambient custom and extension capabilities present top-level.
-		expect(normal.getActiveToolNames()).toEqual(
-			expect.arrayContaining([
-				"read",
-				"yield",
-				"generate_image",
-				"learn",
-				"manage_skill",
-				"tts",
-				"default_active_tool",
-				"sdk_custom_tool",
-			]),
-		);
-		expect(normal.getActiveToolNames()).not.toContain("write");
-		expect(normal.getToolCommandEntries()).toEqual([]);
-		expect(normal.getAllToolNames()).toEqual(expect.arrayContaining(["recall", "retain", "reflect"]));
-	});
-
-	it("permits only explicitly named SDK custom tools when a restricted caller opts in", async () => {
-		const session = await open({
-			customTools: [sdkCustomTool],
-			toolNames: ["read", "sdk_custom_tool"],
-			restrictToolNames: true,
-			allowRestrictedCustomTools: true,
-		});
-		expect(session.getAllToolNames()).toEqual(["read", "sdk_custom_tool"]);
-		expect(session.getActiveToolNames()).toEqual(["read", "sdk_custom_tool"]);
 	});
 
 	it("renders report-issue guidance only for unrestricted sessions", async () => {

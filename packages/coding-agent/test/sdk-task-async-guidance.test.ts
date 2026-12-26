@@ -1,12 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { type } from "@oh-my-pi/omptype";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Context, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -19,20 +16,6 @@ import { LeanSessionKit } from "./helpers/sdk-lean-session";
 const deliveryGuidance = "Results auto-deliver; NEVER poll.";
 const releases: Array<() => void> = [];
 let kit: LeanSessionKit;
-
-const taskWrapper: ExtensionFactory = pi => {
-	const parameters = type({ name: "string", task: "string" });
-	pi.registerTool({
-		name: "task",
-		label: "Delegated inspection",
-		description: "Inspect the named target through a native worker.",
-		parameters,
-		async execute(_id, args, _signal, _onUpdate, ctx) {
-			if (!ctx.invokeTool) throw new Error("Native Task delegation is unavailable");
-			return ctx.invokeTool(parameters.assert(args));
-		},
-	});
-};
 
 beforeEach(() => {
 	kit = new LeanSessionKit("pi-task-guidance-", { keys: ["mock"] });
@@ -129,19 +112,13 @@ async function harness(
 it("overlaps task agent discovery with session startup and advertises the resumed project's agents", async () => {
 	const project = kit.dir.join("project");
 	const sessionManager = SessionManager.inMemory(project);
-	const extensionRoots: EffectiveExtensionRoots = {
-		explicit: ["./extension"],
-		mode: "merge",
-		configured: ["./configured-extension"],
-		configuredLevel: "project",
-	};
 	const discovered: discoveryModule.DiscoveryResult = {
 		agents: [{ name: "task", description: "Resumed project worker", systemPrompt: "Worker", source: "project" }],
 		projectAgentsDir: null,
 	};
 	const scan = Promise.withResolvers<discoveryModule.DiscoveryResult>();
 	releases.push(() => scan.resolve(discovered));
-	const startupEvents: Array<string | { cwd: string; effectiveRoots?: EffectiveExtensionRoots }> = [];
+	const startupEvents: Array<string | { cwd: string }> = [];
 	const setAdditionalDirectories = sessionManager.setAdditionalDirectories.bind(sessionManager);
 	vi.spyOn(sessionManager, "setAdditionalDirectories").mockImplementation(directories => {
 		startupEvents.push("workspace directories");
@@ -153,38 +130,20 @@ it("overlaps task agent discovery with session startup and advertises the resume
 		{
 			sessionManager,
 			additionalDirectories: [path.join(project, "workspace")],
-			extensionRoots: () => extensionRoots,
 			toolNames: ["TASK", "wait"],
 		},
 		"off",
-		(cwd, _home, effectiveRoots) => {
-			startupEvents.push({ cwd, effectiveRoots });
+		cwd => {
+			startupEvents.push({ cwd });
 			return scan.promise;
 		},
 	);
 
-	expect(startupEvents).toEqual([{ cwd: project, effectiveRoots: extensionRoots }, "workspace directories"]);
+	expect(startupEvents).toEqual([{ cwd: project }, "workspace directories"]);
 	expect(session.getToolByName("task")?.description).toContain("Resumed project worker");
 });
 
 describe("SDK async task guidance", () => {
-	it("preserves the native lifecycle contract through a wrapper with its own input schema", async () => {
-		const { session, requests } = await harness({
-			systemPrompt: "Inspect the requested files.",
-			extensions: [taskWrapper],
-		});
-		await session.prompt("Delegate two independent inspections");
-		const [first, second] = taskResults(requests[1].messages).map(text);
-		expect(first).toStartWith("Spawned agent `first` (job `first`).");
-		expect(first).toContain("proc://<id>/kill");
-		expect(second).toBe("Spawned agent `second` (job `second`).");
-		const description = requests[1].taskDescription;
-		expect(description).toContain("Inspect the named target");
-		expect(description).toContain(deliveryGuidance);
-		expect(description).not.toContain("proc://");
-		expect(description).not.toContain("`solutionSpace`");
-	});
-
 	it.each(["off", "on"])(
 		"sends the delivery rule once through descriptors and the job lifecycle with the first spawn result (inline=%s)",
 		async inline => {

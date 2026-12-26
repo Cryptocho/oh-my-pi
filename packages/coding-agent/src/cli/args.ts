@@ -1,7 +1,6 @@
 /**
  * CLI argument parsing and validation
  */
-import * as path from "node:path";
 import { $env, APP_NAME } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { MotionMode } from "../config/motion-presets";
@@ -14,13 +13,13 @@ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { BUILTIN_TOOL_NAMES, normalizeToolNames } from "../tools/builtin-names";
 import {
 	BOOLEAN_FLAGS,
-	EXTENSION_SHADOWABLE_STRING_FLAGS,
 	OPTIONAL_FLAGS,
 	optionalFlagTakes,
 	type ParseDeps,
 	PROFILE_BOOTSTRAP_BOUNDARY_ARG,
 	STRING_SETTERS,
 	type TableFlagFields,
+	VALUE_LIKE_STRING_FLAGS,
 } from "./flag-tables";
 import { CliUsageError } from "./usage-error";
 
@@ -56,19 +55,9 @@ export interface Args extends TableFlagFields {
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	messages: string[];
 	fileArgs: string[];
-	/** Extension-registered flags this parse recognized — name to value. */
-	unknownFlags: Map<string, boolean | string>;
-	/**
-	 * Flag-shaped tokens matching no built-in or extension flag. The startup parse runs before
-	 * extensions load, so the extension-aware reparse decides; whatever remains is a typo and
-	 * {@link reportUnrecognizedFlags} fails the launch instead of treating it as a prompt (issue #2459).
-	 */
+	/** Flag-shaped tokens matching no built-in flag; these fail the launch instead of becoming a prompt. */
 	unrecognizedFlags: string[];
-	/**
-	 * Usage errors for built-in enum flags given an out-of-set value. Recorded rather than thrown:
-	 * a same-named extension flag may shadow the built-in, which only the extension-aware reparse
-	 * knows. {@link reportInvalidFlagValues} reports what remains after it.
-	 */
+	/** Usage errors for built-in enum flags, reported together after parsing. */
 	invalidFlagValues: string[];
 }
 
@@ -113,17 +102,14 @@ export function validateRestoreLaunch(args: Args, interactive: boolean): void {
 	}
 }
 
-/** Reject a `--restore` launch carrying a prompt. Runs on the extension-aware reparse, where positionals are settled. */
+/** Reject a `--restore` launch carrying a prompt once positionals are settled. */
 export function validateRestorePrompt(args: Args): void {
 	if (args.restore && (args.messages.length > 0 || args.fileArgs.length > 0)) {
 		throw new CliUsageError("--restore takes no prompt: the session goes on with its interrupted turn.");
 	}
 }
 
-/**
- * Reject startup inputs conflicting with an interactive goal session. Runs on the extension-aware
- * reparse: an extension flag's value can look like a positional prompt to the startup parse.
- */
+/** Reject startup inputs conflicting with an interactive goal session. */
 export function validateGoalStartup(
 	args: Args,
 	goalEnabled: boolean,
@@ -159,45 +145,12 @@ const REQUIRED_VALUE_ERRORS: Readonly<Record<string, string>> = {
 	"--output-schema-mode": "--output-schema-mode requires a value (strict or permissive).",
 };
 
-const WINDOWS_PATH_VALUE_FLAGS: Readonly<Record<string, true>> = {
-	"--extension": true,
-	"-e": true,
-	"--hook": true,
-	"--trusted-extension": true,
-};
-const WINDOWS_PATH_START_RE =
-	/^(?:[A-Za-z]:[\\/]|\\\\[?]\\(?:[A-Za-z]:[\\/]|UNC[\\/])|\\\\[^\\/]+[\\/][^\\/]+[\\/]|\/\/[?]\/(?:[A-Za-z]:\/|UNC\/)|\/\/[^/]+\/[^/]+\/)/;
-const WINDOWS_MODULE_PATH_SUFFIX_RE = /\.(?:[cm]?[jt]sx?)$/i;
-
-/**
- * Index of the last argv token of the path value starting at `start`: an unquoted Windows module
- * path with spaces arrives split across tokens, rejoined until it ends in a module suffix.
- */
-function pathValueEnd(flag: string, args: string[], start: number): number {
-	let candidate = args[start];
-	if (
-		!Object.hasOwn(WINDOWS_PATH_VALUE_FLAGS, flag) ||
-		!WINDOWS_PATH_START_RE.test(candidate) ||
-		WINDOWS_MODULE_PATH_SUFFIX_RE.test(candidate)
-	) {
-		return start;
-	}
-	for (let index = start + 1; index < args.length; index++) {
-		const next = args[index];
-		if (next === PROFILE_BOOTSTRAP_BOUNDARY_ARG || next.startsWith("-")) break;
-		candidate += ` ${next}`;
-		if (WINDOWS_MODULE_PATH_SUFFIX_RE.test(candidate)) return index;
-	}
-	return start;
-}
-
-export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { type: "boolean" | "string" }>): Args {
+export function parseArgs(inputArgs: string[]): Args {
 	// `--option=value` splices into the array and callers reparse the same argv: work on a copy.
 	const args = [...inputArgs];
 	const result: Args = {
 		messages: [],
 		fileArgs: [],
-		unknownFlags: new Map(),
 		unrecognizedFlags: [],
 		invalidFlagValues: [],
 		sessionDir: $env.PI_CODING_AGENT_SESSION_DIR || undefined,
@@ -205,7 +158,6 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 
 	// `--` ends option parsing (POSIX end-of-options); everything after it is a literal message.
 	let sawSeparator = false;
-	let trustedFlagCount = 0;
 	for (let i = 0; i < args.length; i++) {
 		let arg = args[i];
 		if (sawSeparator) {
@@ -228,25 +180,11 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		const hasValue = next !== undefined && next !== PROFILE_BOOTSTRAP_BOUNDARY_ARG;
 		const valueLike = hasValue && (inlineValue || !next.startsWith("-"));
 
-		// Extension-registered flags shadow same-named built-ins: a value-taking built-in branch would
-		// eat the user's message. `--preset` is reserved: it applies before extensions load.
-		const extFlag = arg.startsWith("--") && arg !== "--preset" ? extensionFlags?.get(arg.slice(2)) : undefined;
-		if (extFlag) {
-			// A standalone `--` stays the end-of-options marker; `--flag=--` passes a literal "--".
-			if (extFlag.type === "boolean") {
-				result.unknownFlags.set(arg.slice(2), true);
-			} else if (next !== undefined && (inlineValue || !next.startsWith("-"))) {
-				result.unknownFlags.set(arg.slice(2), args[++i]);
-			}
-		} else if (Object.hasOwn(STRING_SETTERS, arg)) {
+		if (Object.hasOwn(STRING_SETTERS, arg)) {
 			const required = Object.hasOwn(REQUIRED_VALUE_ERRORS, arg);
-			if (arg === "--trusted-extension") trustedFlagCount++;
-			// Built-ins consume even a flag-looking value (`--system-prompt --profile` ⇒ the prompt is
-			// "--profile"); shadowable ones (`--plan`) mirror extension string-flag consumption.
-			if (required || EXTENSION_SHADOWABLE_STRING_FLAGS.has(arg) ? valueLike : hasValue) {
-				const end = pathValueEnd(arg, args, i + 1);
-				STRING_SETTERS[arg](result, args.slice(i + 1, end + 1).join(" "), arg, PARSE_DEPS);
-				i = end;
+			// Built-ins normally consume even a flag-looking value; `--plan` only takes a value-like successor.
+			if (required || VALUE_LIKE_STRING_FLAGS.has(arg) ? valueLike : hasValue) {
+				STRING_SETTERS[arg](result, args[++i], arg, PARSE_DEPS);
 			} else if (required) {
 				result.invalidFlagValues.push(REQUIRED_VALUE_ERRORS[arg]);
 				// The flag-looking token is still its (rejected) value: `--preset --profile work` must
@@ -272,35 +210,13 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		} else if (arg === "--") {
 			sawSeparator = true;
 		} else {
-			// Unrecognized at this parse; the extension-aware reparse decides (issue #2459).
+			// Unrecognized flags are rejected instead of leaking into the prompt.
 			result.unrecognizedFlags.push(arg);
 		}
 		// Drop an unconsumed inline value so it does not become a positional message.
 		if (inlineValue && i === flagIndex) args.splice(flagIndex + 1, 1);
 	}
 
-	const extensionCount = (result.extensions?.length ?? 0) + (result.hooks?.length ?? 0);
-	const trustedFlagSwallowed = [...(result.extensions ?? []), ...(result.hooks ?? [])].some(
-		value => value === "--trusted-extension" || value.startsWith("--trusted-extension="),
-	);
-	if ((result.trustedExtensions?.length ?? 0) !== trustedFlagCount || trustedFlagSwallowed) {
-		throw new CliUsageError("--trusted-extension requires a non-empty, non-flag value");
-	}
-	if (trustedFlagCount > 0 && extensionCount > 0) {
-		throw new CliUsageError("--trusted-extension cannot be combined with --extension, -e, or --hook");
-	}
-	for (const trustedPath of result.trustedExtensions ?? []) {
-		if (trustedPath.length === 0) {
-			throw new CliUsageError("--trusted-extension requires a non-empty, non-flag value");
-		}
-		if (!path.isAbsolute(trustedPath)) {
-			throw new CliUsageError(`--trusted-extension requires an absolute path: ${trustedPath}`);
-		}
-	}
-	// A --no-tools session loads no extensions; an explicit one would be silently ignored.
-	if (result.noTools && (extensionCount > 0 || trustedFlagCount > 0)) {
-		throw new CliUsageError("--no-tools cannot be combined with --extension, -e, --hook, or --trusted-extension");
-	}
 	if (result.systemPrompt !== undefined && result.systemPromptTemplate !== undefined) {
 		throw new CliUsageError("--system-prompt and --system-prompt-template cannot be combined");
 	}
@@ -352,7 +268,7 @@ export function reportUnrecognizedFlags(args: Pick<Args, "unrecognizedFlags">, w
 	return true;
 }
 
-/** Write one error per rejected built-in flag value; `true` when there were any. Run on the extension-aware parse. */
+/** Write one error per rejected built-in flag value; `true` when there were any. */
 export function reportInvalidFlagValues(args: Pick<Args, "invalidFlagValues">, write: Write = writeStderr): boolean {
 	for (const message of args.invalidFlagValues) write(`${chalk.red(`Error: ${message}`)}\n`);
 	return args.invalidFlagValues.length > 0;

@@ -34,7 +34,6 @@ test("previews of any tool fall back to the generic card when args have the wron
 		// The presenter puts a non-text arg in the head.
 		["ast_grep", { pat: 42 }, "pat=42"],
 		// The tool's look throws painting the arg.
-		["lsp", { new_name: 42 }, "new_name=42"],
 	];
 	for (const [name, args, summary] of cases) {
 		const call = new ToolCall({ id: `${name}-preview`, name });

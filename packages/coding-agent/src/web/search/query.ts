@@ -112,7 +112,7 @@ export interface QuerySyntax {
 	dateRange?: boolean;
 }
 
-/** Full Google-style syntax: engines that parse the classic operator set (Google, Startpage, Ecosia, Brave, Kagi, Mojeek, SearXNG…). */
+/** Full Google-style syntax: engines that parse the classic operator set (Google, Startpage, Ecosia, Brave, Mojeek, SearXNG…). */
 export const GOOGLE_QUERY_SYNTAX: QuerySyntax = {
 	phrases: true,
 	negation: true,

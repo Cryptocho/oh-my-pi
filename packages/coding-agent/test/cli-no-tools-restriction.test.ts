@@ -2,20 +2,20 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
-import { CliUsageError } from "@oh-my-pi/pi-coding-agent/cli/usage-error";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { CustomTool } from "../src/extensibility/custom-tools/types";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
-import { type CustomTool, createAgentSession, type ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createAgentSessionForTask } from "../src/sdk";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 // `--no-tools` must give the model exactly the `--tools` names. It used to clear
-// only the built-in list, so auto-learn, memory, Auto-QA, MCP, extension and
-// custom tools still reached the model and `-p --no-tools` runs wrote managed
+// only the built-in list, so auto-learn, memory, Auto-QA and MCP
+// tools still reached the model and `-p --no-tools` runs wrote managed
 // skills and long-term memories into the real profile.
 
 function fixtureTool(name: string, extra: Partial<CustomTool> = {}): CustomTool {
@@ -31,16 +31,6 @@ function fixtureTool(name: string, extra: Partial<CustomTool> = {}): CustomTool 
 	};
 }
 
-const extensionTool: ExtensionFactory = pi => {
-	pi.registerTool({
-		name: "ext_tool",
-		label: "ext_tool",
-		description: "Extension fixture tool.",
-		parameters: type({}),
-		execute: async () => ({ content: [{ type: "text", text: "ext_tool" }] }),
-	});
-};
-
 describe("--no-tools", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
@@ -55,7 +45,7 @@ describe("--no-tools", () => {
 		await tempDir.remove();
 	});
 
-	it("enables only the named built-ins despite auto-learn, memory, Auto-QA, MCP, extension and custom tools", async () => {
+	it("enables only the named built-ins despite auto-learn, memory, Auto-QA, and MCP tools", async () => {
 		// Auto-learn plus local memory is the profile that widens the list with
 		// managed-skill and learn tools.
 		const settings = Settings.isolated({
@@ -67,33 +57,29 @@ describe("--no-tools", () => {
 		const sessionManager = SessionManager.inMemory(tempDir.path());
 		const args = parseArgs(["--no-tools", "--tools", "read"]);
 		const options = await buildSessionOptions(args, [], sessionManager, modelRegistry, settings);
-		({ session } = await createAgentSession({
-			...options,
-			cwd: tempDir.path(),
-			agentDir: tempDir.path(),
-			authStorage,
-			modelRegistry,
-			sessionManager,
-			settings,
-			model: getBundledModel("openai", "gpt-4o-mini"),
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			rules: [],
-			skipPythonPreflight: true,
-			extensions: [extensionTool],
-			customTools: [fixtureTool("sdk_tool")],
-			mcpTools: [fixtureTool("mcp__fixture_ping", { mcpServerName: "fixture", mcpToolName: "ping" })],
-		}));
+		({ session } = await createAgentSessionForTask(
+			{
+				...options,
+				cwd: tempDir.path(),
+				agentDir: tempDir.path(),
+				authStorage,
+				modelRegistry,
+				sessionManager,
+				settings,
+				model: getBundledModel("openai", "gpt-4o-mini"),
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				rules: [],
+				skipPythonPreflight: true,
+			},
+			[],
+			{ tools: [fixtureTool("mcp__fixture_ping", { mcpServerName: "fixture", mcpToolName: "ping" })] },
+		));
 
 		expect(session.getEnabledToolNames()).toEqual(["read"]);
 		const prompt = session.systemPrompt.join("\n");
 		for (const absent of ["manage_skill", "long-term memory", "report_issue"]) expect(prompt).not.toContain(absent);
-	});
-
-	it("rejects explicit extensions, which a --no-tools session would not load", () => {
-		expect(() => parseArgs(["--no-tools", "-e", "./ext.ts"])).toThrow(CliUsageError);
-		expect(() => parseArgs(["--no-tools", "--hook", "./hook.ts"])).toThrow(CliUsageError);
 	});
 });

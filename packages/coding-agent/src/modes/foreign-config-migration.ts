@@ -383,7 +383,7 @@ async function scanSource(source: Source, agentDir: string, found: InheritedConf
 			const plugins = isRecord(registry) && isRecord(registry.plugins) ? Object.keys(registry.plugins) : [];
 			if (plugins.length > 0) {
 				found.notes.push(
-					`Claude Code plugins are not loaded anymore: ${plugins.join(", ")}. Install them again with /marketplace install.`,
+					`Claude Code plugins are not imported into OMP: ${plugins.join(", ")}. Recreate needed commands as native Markdown commands or configure MCP servers directly.`,
 				);
 			}
 			return;

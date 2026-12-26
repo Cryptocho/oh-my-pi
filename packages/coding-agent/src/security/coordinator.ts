@@ -45,7 +45,7 @@ import { cfgRetryFallbackChains, cfgRetryModelFallback, cfgRetryUsageAwareFallba
 import { cfgSecurityEnabled } from "../tools/settings";
 import { cfgTaskAgentModelOverrides } from "../task/settings";
 
-const SECURITY_SESSION_TOOLS = ["read", "grep", "glob", "lsp", "ast_grep", "task", "security_publish"];
+const SECURITY_SESSION_TOOLS = ["read", "grep", "glob", "ast_grep", "task", "security_publish"];
 const SECURITY_WORKFLOW_FINGERPRINT = createSecurityWorkflowFingerprint([
 	securityCoordinatorPrompt,
 	securityRequestPrompt,
@@ -247,43 +247,41 @@ async function createDefaultSecuritySession(input: SecurityScanSessionFactoryInp
 		"security-reviewer": modelSelector,
 	});
 	const providerSessionId = `security:${input.scanId}`;
-	const { createAgentSession } = await import("../sdk");
-	const { session } = await createAgentSession({
-		cwd: input.executionRoot,
-		authStorage: input.host.authStorage,
-		modelRegistry: input.host.modelRegistry,
-		settings: scanSettings,
-		model: input.model,
-		getApiKey: createSecurityAuthResolver({
+	const { createAgentSessionWithBuiltinDefinitions } = await import("../sdk");
+	const { session } = await createAgentSessionWithBuiltinDefinitions(
+		{
+			cwd: input.executionRoot,
 			authStorage: input.host.authStorage,
-			auth: input.plan.account,
-			providerResolver: model => input.host.modelRegistry.resolver(model, providerSessionId),
-		}),
-		providerSessionId,
-		sessionManager: input.sessionManager,
-		customTools: [input.publicationTool],
-		toolNames: SECURITY_SESSION_TOOLS,
-		restrictToolNames: true,
-		allowRestrictedCustomTools: true,
-		spawns: "security-reviewer",
-		appendSystemPrompt: securityCoordinatorPrompt.trim(),
-		disableExtensionDiscovery: true,
-		enableMCP: false,
-		enableIrc: false,
-		enableLsp: true,
-		lspReadOnly: true,
-		hasUI: false,
-		autoApprove: true,
-		skipPythonPreflight: true,
-		agentId: `Security-${input.scanId.slice(-12)}`,
-		agentDisplayName: "security",
-		// The scan transcript lives in the security store, outside the host's artifacts tree: the
-		// host id and root session id are what place the scan tree in the host's Agent Hub and spend.
-		parentAgentId: input.host.agentId,
-		rootSessionId: input.host.rootSessionId,
-		// A helper for the host session: the host keeps the process-wide effects and provider toggles.
-		bindProcessState: false,
-	});
+			modelRegistry: input.host.modelRegistry,
+			settings: scanSettings,
+			model: input.model,
+			getApiKey: createSecurityAuthResolver({
+				authStorage: input.host.authStorage,
+				auth: input.plan.account,
+				providerResolver: model => input.host.modelRegistry.resolver(model, providerSessionId),
+			}),
+			providerSessionId,
+			sessionManager: input.sessionManager,
+			toolNames: SECURITY_SESSION_TOOLS,
+			restrictToolNames: true,
+			spawns: "security-reviewer",
+			appendSystemPrompt: securityCoordinatorPrompt.trim(),
+			enableMCP: false,
+			enableIrc: false,
+			hasUI: false,
+			autoApprove: true,
+			skipPythonPreflight: true,
+			agentId: `Security-${input.scanId.slice(-12)}`,
+			agentDisplayName: "security",
+			// The scan transcript lives in the security store, outside the host's artifacts tree: the
+			// host id and root session id are what place the scan tree in the host's Agent Hub and spend.
+			parentAgentId: input.host.agentId,
+			rootSessionId: input.host.rootSessionId,
+			// A helper for the host session: the host keeps the process-wide effects and provider toggles.
+			bindProcessState: false,
+		},
+		[input.publicationTool],
+	);
 	return session;
 }
 

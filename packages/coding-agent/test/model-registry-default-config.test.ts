@@ -1,14 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import type { SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
-import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { pickDefaultAvailableModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
 import { CacheWarmer, promptCacheTtlMs } from "../src/session/cache-warmer";
 import { offlineFetch, providerIds, useRegistryFixture, writeProviders } from "./helpers/t-model-3";
 
-const OPUS = "us.anthropic.claude-opus-4-8";
+const BEDROCK_CACHE_MODEL = "test-bedrock-cache-v1";
 const SHORT: SimpleStreamOptions = { cacheRetention: "short" };
 const originalAgentDir = getAgentDir();
 const originalAgentDirEnv = process.env.PI_CODING_AGENT_DIR;
@@ -21,27 +21,27 @@ const customProvider = (id: string, model: Record<string, unknown> = {}) => ({
 });
 
 /**
- * Bedrock provider serving OPUS with an optional custom lifetime; `promptCache: null` also drops the cache compat.
+ * Bedrock provider serving a synthetic model with an optional custom lifetime; `promptCache: null` also drops cache compat.
  * `extra` may carry models.yml-only fields (modelOverrides, requestMetadata) for YAML use.
  */
-function bedrock(promptCache?: Model["promptCache"] | null, extra: Record<string, unknown> = {}): ProviderConfigInput {
+function bedrock(promptCache?: Model["promptCache"] | null, extra: Record<string, unknown> = {}) {
 	const model = {
-		id: OPUS,
-		name: "Claude Opus cache fixture",
+		id: BEDROCK_CACHE_MODEL,
+		name: "Bedrock prompt-cache fixture",
 		input: ["text"],
 		cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
 		contextWindow: 200000,
 		maxTokens: 8000,
 		...(promptCache && { promptCache }),
 		...(promptCache !== null && { compat: { promptCacheMode: "explicit", supportsLongPromptCacheRetention: true } }),
-	} as NonNullable<ProviderConfigInput["models"]>[number];
+	};
 	return {
 		baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
 		api: "bedrock-converse-stream",
 		apiKey: "TEST_KEY",
 		models: [model],
 		...extra,
-	} as ProviderConfigInput;
+	};
 }
 
 /**
@@ -234,12 +234,12 @@ describe("ModelRegistry default custom models config", () => {
 		};
 		await writeProviders(fx.dir.join("models.yml"), {
 			"managed-primary": customProvider("local-vision", { imageInputDecoder: "stb" }),
-			"amazon-bedrock": { modelOverrides: { [OPUS]: { compat } } },
+			"amazon-bedrock": bedrock(undefined, { modelOverrides: { [BEDROCK_CACHE_MODEL]: { compat } } }),
 		});
 		const registry = new ModelRegistry(fx.auth);
 
 		expect(registry.find("managed-primary", "local-vision")?.imageInputDecoder).toBe("stb");
-		expect(registry.find("amazon-bedrock", OPUS)?.compat).toMatchObject(compat);
+		expect(registry.find("amazon-bedrock", BEDROCK_CACHE_MODEL)?.compat).toMatchObject(compat);
 	});
 
 	describe("prompt cache lifetime configuration", () => {
@@ -250,20 +250,26 @@ describe("ModelRegistry default custom models config", () => {
 			vi.useRealTimers();
 		});
 
-		const override = (config: Record<string, unknown>) => ({ modelOverrides: { [OPUS]: config } });
+		const override = (config: Record<string, unknown>) => ({ modelOverrides: { [BEDROCK_CACHE_MODEL]: config } });
 		const CATALOG = { short: 300, long: 3600 };
 		test.each<{
 			name: string;
 			yaml?: object;
-			runtime?: ProviderConfigInput;
 			promptCache?: Model["promptCache"];
 			model?: Partial<Model>;
 		}>([
-			{ name: "the catalog default", promptCache: CATALOG },
-			{ name: "an explicit empty model override", yaml: override({ promptCache: {} }), promptCache: {} },
+			{ name: "the configured default", yaml: bedrock(CATALOG), promptCache: CATALOG },
+			{
+				name: "an explicit empty model override",
+				yaml: bedrock(undefined, override({ promptCache: {} })),
+				promptCache: {},
+			},
 			{
 				name: "a one-tier override without inheriting long",
-				yaml: override({ promptCache: { short: 90 }, compat: { supportsLongPromptCacheRetention: true } }),
+				yaml: bedrock(
+					undefined,
+					override({ promptCache: { short: 90 }, compat: { supportsLongPromptCacheRetention: true } }),
+				),
 				promptCache: { short: 90 },
 			},
 			{
@@ -276,38 +282,25 @@ describe("ModelRegistry default custom models config", () => {
 				model: { maxTokens: 4321, requestMetadata: { regression: "custom" } },
 			},
 			{
-				name: "a runtime replacement over YAML",
-				yaml: bedrock({ short: 90 }),
-				runtime: bedrock({ short: 180 }),
-				promptCache: { short: 180 },
-			},
-			{ name: "an empty runtime lifetime", yaml: bedrock({ short: 90 }), runtime: bedrock({}), promptCache: {} },
-			{ name: "an absent runtime lifetime", yaml: bedrock({ short: 90 }), runtime: bedrock(), promptCache: CATALOG },
-			{
-				name: "a runtime API replacement without cache policy",
-				runtime: bedrock(null, { api: "openai-completions", baseUrl: "https://openai-compatible.example.com/v1" }),
+				name: "a configured API replacement without cache policy",
+				yaml: bedrock(null, { api: "openai-completions", baseUrl: "https://openai-compatible.example.com/v1" }),
 				model: { api: "openai-completions" },
 			},
 			{
-				name: "a model override over runtime and YAML definitions",
+				name: "a model override over YAML definitions",
 				yaml: bedrock({ short: 90, long: 3600 }, override({ promptCache: { short: 120 } })),
-				runtime: bedrock({ short: 180 }),
 				promptCache: { short: 120 },
 			},
-		])(
-			"$name sets the warming lifetime, also after an offline rebuild",
-			async ({ yaml, runtime, promptCache, model }) => {
-				const modelsPath = await writeProviders(fx.dir.join("models.yml"), yaml ? { "amazon-bedrock": yaml } : {});
-				const registry = new ModelRegistry(fx.auth, modelsPath, { fetch: offlineFetch });
-				if (runtime) registry.registerProvider("amazon-bedrock", runtime, "ext://runtime-cache-lifetime");
-				for (let rebuild = 0; rebuild < 2; rebuild++) {
-					if (rebuild) await registry.refresh("offline");
-					const opus = registry.find("amazon-bedrock", OPUS)!;
-					expect(opus).toMatchObject(model ?? {});
-					expect(opus.promptCache ?? {}).toEqual(promptCache ?? {});
-					expectWarming(opus);
-				}
-			},
-		);
+		])("$name sets the warming lifetime, also after an offline rebuild", async ({ yaml, promptCache, model }) => {
+			const modelsPath = await writeProviders(fx.dir.join("models.yml"), yaml ? { "amazon-bedrock": yaml } : {});
+			const registry = new ModelRegistry(fx.auth, modelsPath, { fetch: offlineFetch });
+			for (let rebuild = 0; rebuild < 2; rebuild++) {
+				if (rebuild) await registry.refresh("offline");
+				const configuredModel = registry.find("amazon-bedrock", BEDROCK_CACHE_MODEL)!;
+				expect(configuredModel).toMatchObject(model ?? {});
+				expect(configuredModel.promptCache ?? {}).toEqual(promptCache ?? {});
+				expectWarming(configuredModel);
+			}
+		});
 	});
 });

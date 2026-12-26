@@ -3,16 +3,15 @@ import { afterAll, setSystemTime } from "bun:test";
 import { signal } from "@oh-my-pi/pi-tui";
 import "../../../../src/ui/styles/tools/irc";
 import type { AsyncNotifyDetails } from "../../../../src/session/transcript/messages";
-import { extensionOutput } from "../../../../src/ui/extensions/render-output";
 import {
 	AsyncNotify,
 	AsyncResult,
 	IrcMessageBlock,
 	LaunchCompletion,
+	type AsyncResultDetails,
 	type LaunchCompletionDetails,
 	ParentIrcMessage,
 } from "../../../../src/ui/transcript/messages/async-cards";
-import type { FramedMessage, FrameRenderer } from "../../../../src/ui/transcript/messages/frame";
 import { region, screenSuite, single } from "./harness";
 
 afterAll(() => setSystemTime());
@@ -34,48 +33,13 @@ function toggles() {
 	};
 }
 
-/** The capture's `async-result` renderers, by how the inputs describe them. */
-function renderer(doc: string | null): FrameRenderer | undefined {
-	if (doc === null) return undefined;
-	if (doc.startsWith("returns undefined")) return () => undefined;
-	if (doc.startsWith("throws")) {
-		return () => {
-			throw new Error("boom");
-		};
-	}
-	if (doc.startsWith("always")) {
-		const same = <text spans={[{ t: "custom same" }]} wrap="word" />;
-		return () => same;
-	}
-	if (doc.startsWith("returns a rows object")) {
-		return expanded =>
-			extensionOutput({
-				render: () => [`rows ${expanded ? "expanded" : "collapsed"}`],
-			});
-	}
-	const flip = doc.startsWith("undefined while collapsed");
-	return expanded =>
-		flip && !expanded ? undefined : (
-			<text spans={[{ t: `custom ${expanded ? "expanded" : "collapsed"}`, s: "accent" }]} wrap="word" />
-		);
-}
-
 screenSuite("async-result", corpusCase => {
 	const inputs = corpusCase.inputs as {
-		message: FramedMessage & { details?: unknown };
-		renderer: string | null;
+		message: { details?: AsyncResultDetails };
 	};
 	const t = toggles();
 	return {
-		node: region(
-			<AsyncResult
-				message={inputs.message}
-				expanded={t.expanded}
-				visible={t.visible}
-				renderer={renderer(inputs.renderer)}
-				onToggle={open => t.expanded.set(open)}
-			/>,
-		),
+		node: region(<AsyncResult details={inputs.message.details} visible={t.visible} />),
 		apply: t.apply,
 	};
 });

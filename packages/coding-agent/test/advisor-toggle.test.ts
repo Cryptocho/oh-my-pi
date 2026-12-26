@@ -12,7 +12,6 @@ import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "@oh-my-pi/pi-cod
 import { loadAdvisorTranscriptCosts } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
@@ -194,11 +193,9 @@ describe("AgentSession advisor toggle", () => {
 			modelRegistry,
 			settings,
 			model,
-			disableExtensionDiscovery: true,
 			contextFiles: [],
 			skills: [],
 			enableMCP: false,
-			enableLsp: false,
 		});
 		extraSessions.push(watchdogSession);
 		let output = "";
@@ -211,7 +208,7 @@ describe("AgentSession advisor toggle", () => {
 				output = text;
 			},
 			refreshCommands: () => {},
-			reloadPlugins: async () => {},
+			reloadBuiltins: async () => {},
 		};
 		await executeAcpBuiltinSlashCommand("/advisor dump raw", runtime);
 		expect(output).toContain("Original shared watchdog rule.");
@@ -374,11 +371,9 @@ describe("AgentSession advisor toggle", () => {
 			modelRegistry,
 			settings,
 			model,
-			disableExtensionDiscovery: true,
 			contextFiles: [],
 			skills: [],
 			enableMCP: false,
-			enableLsp: false,
 		});
 		extraSessions.push(target);
 		const output: string[] = [];
@@ -391,7 +386,7 @@ describe("AgentSession advisor toggle", () => {
 				output.push(text);
 			},
 			refreshCommands: () => {},
-			reloadPlugins: async () => {},
+			reloadBuiltins: async () => {},
 		});
 		const status = output.join("\n");
 		expect(status).toMatch(new RegExp(`Reviewer[^\\n]*${selector}[^\\n]*unavailable`));
@@ -624,14 +619,12 @@ describe("AgentSession advisor toggle", () => {
 			modelRegistry,
 			settings,
 			model,
-			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
 			workspaceTree: { rootPath: tempDir.path(), rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 			promptTemplates: [],
 			slashCommands: [],
 			enableMCP: false,
-			enableLsp: false,
 		});
 		extraSessions.push(result.session);
 		// The scan runs off the critical path (issue #9553): await its backfill signal.
@@ -790,69 +783,6 @@ describe("AgentSession advisor toggle", () => {
 		expect(session.sessionFile).toBe(sessionFile);
 		const compaction = sessionManager.getBranch().at(-1);
 		expect(compaction?.type === "compaction" && compaction.summary).toContain("Continue from here");
-	});
-
-	/** A session with its own persisted manager and `extensionRunner`, one branchable entry and $0.50 advisor spend. */
-	async function branchableSession(extensionRunner: object) {
-		const branchDir = TempDir.createSync("pi-advisor-branch-");
-		const branchManager = SessionManager.create(branchDir.path(), branchDir.path());
-		const branchSession = newSession({
-			sessionManager: branchManager,
-			extensionRunner: extensionRunner as unknown as ExtensionRunner,
-		});
-		const advisor = enableAdvisor(branchSession);
-		branchManager.appendMessage({ role: "user", content: "branch point", timestamp: 1 });
-		const entryId = branchManager.getLeafId()!;
-		return { branchDir, branchManager, branchSession, advisor, entryId };
-	}
-
-	it("clears advisor cost when a branch skips conversation restore", async () => {
-		const { branchDir, branchManager, branchSession, advisor, entryId } = await branchableSession({
-			hasHandlers: (eventType: string) => eventType === "session_before_branch",
-			emit: async () => ({ skipConversationRestore: true }),
-		});
-		try {
-			branchManager.appendMessage({ role: "user", content: "after the branch point", timestamp: 2 });
-			branchSession.agent.replaceMessages(branchManager.buildSessionContext().messages);
-			await branchManager.flush();
-			appendAdvisorCost(advisor, 0.5, 1);
-
-			expect(await branchSession.branch(entryId)).toMatchObject({ cancelled: false });
-
-			// The extension owns the rewind, so both messages stay; only the spend must not follow.
-			expect(branchSession.messages).toHaveLength(2);
-			expect(branchSession.getAdvisorCost()).toBe(0);
-		} finally {
-			await branchSession.dispose();
-			await branchDir.remove().catch(() => {});
-		}
-	});
-
-	it("clears advisor cost when a branch hook throws after the session changed", async () => {
-		const failure = new Error("session_branch handler failed");
-		const { branchDir, branchManager, branchSession, advisor, entryId } = await branchableSession({
-			hasHandlers: () => false,
-			emit: async (event: { type: string }) => {
-				if (event.type === "session_branch") throw failure;
-				return undefined;
-			},
-		});
-		try {
-			const previousSessionFile = branchManager.getSessionFile();
-			await branchManager.flush();
-			appendAdvisorCost(advisor, 0.5, 1);
-
-			await expect(branchSession.branch(entryId)).rejects.toThrow(failure);
-
-			// The branch already took over the transcript; the abandoned spend stays behind.
-			expect(branchManager.getSessionFile()).not.toBe(previousSessionFile);
-			expect(branchSession.getAdvisorCost()).toBe(0);
-			appendAdvisorCost(advisor, 0.25, 2);
-			expect(branchSession.getAdvisorCost()).toBeCloseTo(0.25, 8);
-		} finally {
-			await branchSession.dispose();
-			await branchDir.remove().catch(() => {});
-		}
 	});
 
 	/** An in-memory session whose primary plays `responses`, with an advisor whose prompt fails on quota first. */

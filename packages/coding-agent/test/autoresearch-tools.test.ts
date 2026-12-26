@@ -9,7 +9,7 @@ import { createLogExperimentTool } from "@oh-my-pi/pi-coding-agent/autoresearch/
 import { createRunExperimentTool } from "@oh-my-pi/pi-coding-agent/autoresearch/tools/run-experiment";
 import { createUpdateNotesTool } from "@oh-my-pi/pi-coding-agent/autoresearch/tools/update-notes";
 import type { LogDetails, RunDetails } from "@oh-my-pi/pi-coding-agent/autoresearch/tool-details";
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { ExtensionAPI, ExtensionContext } from "../src/extensibility/extensions";
 import { type ReadonlySessionManager, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { TempDir } from "@oh-my-pi/pi-utils";

@@ -9,7 +9,7 @@ import * as sessionWorktree from "@oh-my-pi/pi-coding-agent/session/session-work
 type MoveCtx = InteractiveModeContext & { working: WorkingKind | undefined };
 
 function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void>) {
-	const state = { cwd: sourceDir, movedTo: undefined as string | undefined, completedBtwVisible: true };
+	const state = { cwd: sourceDir, movedTo: undefined as string | undefined };
 	const captureState = vi.fn(() => ({ cwd: state.cwd, sessionDir: `${sourceDir}/.sessions`, movedTo: state.movedTo }));
 	const restoreState = vi.fn((snapshot: { cwd: string }) => {
 		state.cwd = snapshot.cwd;
@@ -18,11 +18,6 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 		state.cwd = snapshot.cwd;
 		state.movedTo = snapshot.cwd;
 		restoreState(snapshot);
-	});
-	const withBtwSessionMove = vi.fn(async (operation: () => Promise<boolean>) => {
-		const moved = await operation();
-		if (moved) state.completedBtwVisible = false;
-		return moved;
 	});
 	const sendCustomMessage = vi.fn(
 		async (_message: { customType?: string; content?: string; display?: boolean; details?: unknown }) => false,
@@ -59,7 +54,7 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 			expect(state.cwd).toBe(cwd);
 			return true;
 		}),
-		withBtwSessionMove,
+		prepareSessionSwitch: vi.fn(async () => {}),
 		updateEditorBorderColor: vi.fn(),
 		reloadTodos: vi.fn(async () => {}),
 		/** The working row's holder (`/wt` shows one while it creates the worktree). */
@@ -75,33 +70,13 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 		present: vi.fn(),
 		shutdown: vi.fn(async () => {}),
 	} as unknown as MoveCtx;
-	/** Nothing moved: cwd, session file and completed BTW answers untouched. */
+	/** Nothing moved: cwd and session file untouched. */
 	const expectUnmoved = () => {
 		expect(state.cwd).toBe(sourceDir);
 		expect(state.movedTo).toBeUndefined();
-		expect(state.completedBtwVisible).toBe(true);
 		expect(ctx.session.moveSession).not.toHaveBeenCalled();
 		expect(ctx.applyCwdChange).not.toHaveBeenCalled();
 		expect(ctx.present).not.toHaveBeenCalled();
-	};
-	/** Replaces the BTW gate with one that refuses nesting and counts committed moves. */
-	const trackGate = () => {
-		const gate = { held: false, commits: 0 };
-		ctx.withBtwSessionMove = vi.fn(async (operation: () => Promise<boolean>) => {
-			if (gate.held) throw new Error("Nested migration gate");
-			gate.held = true;
-			try {
-				const moved = await operation();
-				if (moved) {
-					gate.commits++;
-					state.completedBtwVisible = false;
-				}
-				return moved;
-			} finally {
-				gate.held = false;
-			}
-		});
-		return gate;
 	};
 	return {
 		ctx,
@@ -109,10 +84,8 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 		captureState,
 		restoreState,
 		rollbackMove,
-		withBtwSessionMove,
 		sendCustomMessage,
 		expectUnmoved,
-		trackGate,
 	};
 }
 
@@ -139,72 +112,39 @@ const worktree = (target: string, sourceCwd: string) => ({
 describe("CommandController /wt", () => {
 	afterEach(() => vi.restoreAllMocks());
 
-	it("does not create a checkout when the BTW gate rejects a worktree command", async () => {
+	it("prepares the session before creating and moving into a worktree", async () => {
 		await withDirs(async sourceDir => {
-			const { ctx, expectUnmoved } = createMoveContext(sourceDir);
+			const { ctx, state } = createMoveContext(sourceDir);
+			const order: string[] = [];
+			ctx.prepareSessionSwitch = vi.fn(async () => {
+				order.push("prepare");
+			});
 			const target = path.join(sourceDir, "checkout");
 			vi.spyOn(sessionWorktree, "createSessionWorktree").mockImplementation(async () => {
+				order.push("create");
 				await fs.mkdir(target);
 				return worktree(target, sourceDir);
 			});
-			ctx.withBtwSessionMove = vi.fn(async () => false);
-			await new CommandController(ctx).handleWorktreeCommand("feature");
-			expect(await fs.readdir(sourceDir)).toEqual([]);
-			expectUnmoved();
-			expect(ctx.working).toBeUndefined();
-		});
-	});
-
-	it("holds one migration gate through worktree creation, relocation and source cleanup", async () => {
-		await withDirs(async sourceDir => {
-			const creating = Promise.withResolvers<void>();
-			const created = Promise.withResolvers<void>();
-			const relocating = Promise.withResolvers<void>();
-			const relocated = Promise.withResolvers<void>();
-			const { ctx, state, trackGate } = createMoveContext(sourceDir);
-			const gate = trackGate();
-			const target = path.join(sourceDir, "checkout");
-			vi.spyOn(sessionWorktree, "createSessionWorktree").mockImplementation(async () => {
-				expect(gate.held).toBe(true);
-				creating.resolve();
-				await created.promise;
-				await fs.mkdir(target);
-				return worktree(target, sourceDir);
-			});
-			ctx.session.moveSession = async cwd => {
-				expect(gate.held).toBe(true);
-				relocating.resolve();
-				await relocated.promise;
+			ctx.session.moveSession = vi.fn(async cwd => {
+				order.push("move");
 				state.cwd = cwd;
-			};
-			const cleanup = vi.spyOn(sessionWorktree, "cleanSourceCheckoutIfConfigured").mockImplementation(async () => {
-				expect(gate).toMatchObject({ held: true });
-				expect(state.cwd).toBe(target);
-				return { cleaned: false };
+				state.movedTo = cwd;
 			});
-			const command = new CommandController(ctx).handleWorktreeCommand("feature");
-			await creating.promise;
-			expect(gate).toEqual({ held: true, commits: 0 });
-			created.resolve();
-			await relocating.promise;
-			expect(gate).toEqual({ held: true, commits: 0 });
-			expect(state.cwd).toBe(sourceDir);
-			expect(cleanup).not.toHaveBeenCalled();
-			relocated.resolve();
-			await command;
-			expect(gate).toEqual({ held: false, commits: 1 });
+			vi.spyOn(sessionWorktree, "cleanSourceCheckoutIfConfigured").mockResolvedValue({ cleaned: false });
+			await new CommandController(ctx).handleWorktreeCommand("feature");
+			expect(order).toEqual(["prepare", "create", "move"]);
 			expect(state.cwd).toBe(target);
 			expect(ctx.present).toHaveBeenCalled();
 			expect(ctx.working).toBeUndefined();
 		});
 	});
 
-	it("releases the gate without relocating when worktree creation fails", async () => {
+	it("reports worktree creation failure without relocating", async () => {
 		await withDirs(async sourceDir => {
-			const { ctx, withBtwSessionMove, expectUnmoved } = createMoveContext(sourceDir);
+			const { ctx, expectUnmoved } = createMoveContext(sourceDir);
 			vi.spyOn(sessionWorktree, "createSessionWorktree").mockRejectedValue(new Error("Branch already exists"));
 			await new CommandController(ctx).handleWorktreeCommand("feature");
-			expect(await withBtwSessionMove.mock.results[0]?.value).toBe(false);
+			expect(ctx.prepareSessionSwitch).toHaveBeenCalledTimes(1);
 			expectUnmoved();
 			expect(ctx.working).toBeUndefined();
 			expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("Branch already exists"));
@@ -262,7 +202,6 @@ describe("CommandController /move", () => {
 			const { ctx, state, sendCustomMessage } = createMoveContext(sourceDir);
 			await new CommandController(ctx).handleMoveCommand(targetDir);
 			expect(state.movedTo).toBe(targetDir);
-			expect(state.completedBtwVisible).toBe(false);
 			expect(ctx.sessionManager.dropSession).not.toHaveBeenCalled();
 			expect(ctx.applyCwdChange).toHaveBeenCalledWith(targetDir);
 			expect(ctx.updateEditorBorderColor).toHaveBeenCalled();
@@ -326,8 +265,7 @@ describe("CommandController /move", () => {
 
 	it("restores captured manager state when cwd application fails", async () => {
 		await withDirs(async (sourceDir, targetDir) => {
-			const { ctx, state, captureState, restoreState, rollbackMove, withBtwSessionMove } =
-				createMoveContext(sourceDir);
+			const { ctx, state, captureState, restoreState, rollbackMove } = createMoveContext(sourceDir);
 			ctx.applyCwdChange = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
 			await new CommandController(ctx).handleMoveCommand(targetDir);
 			const snapshot = captureState.mock.results[0]?.value;
@@ -335,8 +273,7 @@ describe("CommandController /move", () => {
 			expect(rollbackMove).toHaveBeenCalledWith(snapshot);
 			expect(restoreState).toHaveBeenCalledWith(snapshot);
 			expect(state.cwd).toBe(sourceDir);
-			expect(state.completedBtwVisible).toBe(true);
-			expect(await withBtwSessionMove.mock.results[0]?.value).toBe(false);
+			expect(ctx.prepareSessionSwitch).toHaveBeenCalledTimes(1);
 			expect(ctx.shutdown).not.toHaveBeenCalled();
 			expect(ctx.updateEditorBorderColor).not.toHaveBeenCalled();
 			expect(ctx.reloadTodos).not.toHaveBeenCalled();
@@ -364,40 +301,28 @@ describe("CommandController /move", () => {
 		}
 	});
 
-	it.each(["pending settings flush fails", "the BTW migration gate refuses"] as const)(
-		"does not prompt or create a move target when %s",
-		async reason => {
-			await withDirs(async sourceDir => {
-				const flushFails = reason === "pending settings flush fails";
-				const { ctx, withBtwSessionMove, expectUnmoved } = createMoveContext(
-					sourceDir,
-					flushFails
-						? async () => {
-								throw new Error("disk full");
-							}
-						: undefined,
-				);
-				ctx.showHookConfirm = vi.fn(async () => true);
-				if (!flushFails) ctx.withBtwSessionMove = vi.fn(async () => false);
-				const mkdir = vi.spyOn(fs, "mkdir");
-				await new CommandController(ctx).handleMoveCommand(path.join(sourceDir, "destination"));
-				expect(ctx.showHookConfirm).not.toHaveBeenCalled();
-				expect(mkdir).not.toHaveBeenCalled();
-				expect(await fs.readdir(sourceDir)).toEqual([]);
-				expectUnmoved();
-				if (flushFails) {
-					expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("disk full"));
-					expect(withBtwSessionMove).not.toHaveBeenCalled();
-				} else expect(ctx.withBtwSessionMove).toHaveBeenCalledTimes(1);
+	it("does not prompt or create a move target when pending settings cannot be saved", async () => {
+		await withDirs(async sourceDir => {
+			const { ctx, expectUnmoved } = createMoveContext(sourceDir, async () => {
+				throw new Error("disk full");
 			});
-		},
-	);
+			ctx.showHookConfirm = vi.fn(async () => true);
+			const mkdir = vi.spyOn(fs, "mkdir");
+			await new CommandController(ctx).handleMoveCommand(path.join(sourceDir, "destination"));
+			expect(ctx.showHookConfirm).not.toHaveBeenCalled();
+			expect(mkdir).not.toHaveBeenCalled();
+			expect(await fs.readdir(sourceDir)).toEqual([]);
+			expectUnmoved();
+			expect(ctx.prepareSessionSwitch).not.toHaveBeenCalled();
+			expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("disk full"));
+		});
+	});
 
 	it.each(["cancelled picker", "empty path", "missing parent", "declined creation"] as const)(
-		"preserves the session and BTW state when /move is cancelled or rejected on %s",
+		"preserves the session when /move is cancelled or rejected on %s",
 		async rejection => {
 			await withDirs(async sourceDir => {
-				const { ctx, withBtwSessionMove, expectUnmoved } = createMoveContext(sourceDir);
+				const { ctx, expectUnmoved } = createMoveContext(sourceDir);
 				const targetDir = path.join(sourceDir, "destination");
 				const targetPath = {
 					"cancelled picker": undefined,
@@ -408,97 +333,23 @@ describe("CommandController /move", () => {
 				if (rejection === "declined creation") ctx.showHookConfirm = vi.fn(async () => false);
 				await new CommandController(ctx).handleMoveCommand(targetPath);
 
-				if (rejection === "declined creation") expect(await withBtwSessionMove.mock.results[0]?.value).toBe(false);
-				else expect(withBtwSessionMove).not.toHaveBeenCalled();
+				if (rejection === "declined creation") expect(ctx.prepareSessionSwitch).toHaveBeenCalledTimes(1);
+				else expect(ctx.prepareSessionSwitch).not.toHaveBeenCalled();
 				expectUnmoved();
 				await expect(fs.stat(targetDir)).rejects.toMatchObject({ code: "ENOENT" });
 			});
 		},
 	);
 
-	it.each([true, false])(
-		"holds the move gate across creation confirmation and only commits an accepted move (confirmed=%s)",
-		async confirmed => {
-			await withDirs(async sourceDir => {
-				const confirming = Promise.withResolvers<void>();
-				const confirmation = Promise.withResolvers<boolean>();
-				const creating = Promise.withResolvers<void>();
-				const created = Promise.withResolvers<void>();
-				const relocating = Promise.withResolvers<void>();
-				const relocated = Promise.withResolvers<void>();
-				const { ctx, state, trackGate } = createMoveContext(sourceDir);
-				const gate = trackGate();
-				const targetDir = path.join(sourceDir, "destination");
-				const sourceFile = path.join(sourceDir, "session.jsonl");
-				const targetFile = path.join(targetDir, "session.jsonl");
-				await Bun.write(sourceFile, "session data\n");
-				ctx.showHookConfirm = vi.fn(async () => {
-					confirming.resolve();
-					return confirmation.promise;
-				});
-				const originalMkdir = fs.mkdir;
-				const mkdir = vi.spyOn(fs, "mkdir").mockImplementation(async (directory, options): Promise<undefined> => {
-					creating.resolve();
-					await created.promise;
-					await originalMkdir(directory, options);
-					return undefined;
-				});
-				ctx.session.moveSession = vi.fn(async cwd => {
-					relocating.resolve();
-					await relocated.promise;
-					await fs.rename(sourceFile, targetFile);
-					state.cwd = cwd;
-					state.movedTo = cwd;
-				});
-				const command = new CommandController(ctx).handleMoveCommand(targetDir);
-				await confirming.promise;
-				expect(gate).toEqual({ held: true, commits: 0 });
-				expect(state.completedBtwVisible).toBe(true);
-				expect(mkdir).not.toHaveBeenCalled();
-				expect(await fs.readdir(sourceDir)).toEqual(["session.jsonl"]);
-				confirmation.resolve(confirmed);
-				if (confirmed) {
-					await creating.promise;
-					expect(gate).toEqual({ held: true, commits: 0 });
-					expect(ctx.session.moveSession).not.toHaveBeenCalled();
-					created.resolve();
-					await relocating.promise;
-					expect((await fs.stat(targetDir)).isDirectory()).toBe(true);
-					expect(gate).toEqual({ held: true, commits: 0 });
-					expect(state.cwd).toBe(sourceDir);
-					relocated.resolve();
-				}
-				await command;
-
-				expect(gate).toEqual({ held: false, commits: confirmed ? 1 : 0 });
-				expect(ctx.withBtwSessionMove).toHaveBeenCalledTimes(1);
-				expect(ctx.showHookConfirm).toHaveBeenCalledTimes(1);
-				expect(mkdir).toHaveBeenCalledTimes(confirmed ? 1 : 0);
-				expect(ctx.session.moveSession).toHaveBeenCalledTimes(confirmed ? 1 : 0);
-				expect(state.completedBtwVisible).toBe(!confirmed);
-				expect(state.cwd).toBe(confirmed ? targetDir : sourceDir);
-				expect(await Bun.file(confirmed ? targetFile : sourceFile).text()).toBe("session data\n");
-				if (confirmed) {
-					expect(await Bun.file(sourceFile).exists()).toBe(false);
-					expect(ctx.present).toHaveBeenCalledTimes(1);
-				} else {
-					expect(await fs.readdir(sourceDir)).toEqual(["session.jsonl"]);
-					expect(ctx.applyCwdChange).not.toHaveBeenCalled();
-					expect(ctx.present).not.toHaveBeenCalled();
-				}
-			});
-		},
-	);
-
-	it("preserves completed BTW state when moving the session fails", async () => {
+	it("keeps the source session intact when moving the session fails", async () => {
 		await withDirs(async (sourceDir, targetDir) => {
-			const { ctx, withBtwSessionMove, expectUnmoved } = createMoveContext(sourceDir);
+			const { ctx, expectUnmoved } = createMoveContext(sourceDir);
 			const moveSession = vi.fn(async () => {
 				throw new Error("session move denied");
 			});
 			ctx.session.moveSession = moveSession;
 			await new CommandController(ctx).handleMoveCommand(targetDir);
-			expect(await withBtwSessionMove.mock.results[0]?.value).toBe(false);
+			expect(ctx.prepareSessionSwitch).toHaveBeenCalledTimes(1);
 			moveSession.mockClear();
 			expectUnmoved();
 			expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("session move denied"));

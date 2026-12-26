@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import * as probeModule from "@oh-my-pi/pi-coding-agent/task/completion-probe";
-import { runSubprocess, type SubagentToolResult } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { runSubprocess, type SubagentToolResult } from "../../src/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";

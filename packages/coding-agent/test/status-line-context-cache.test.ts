@@ -10,7 +10,7 @@
  * previously froze large sessions.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import type { ContextUsage } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { ContextUsage } from "../src/extensibility/extensions/types";
 import { statusLineHost } from "@oh-my-pi/pi-coding-agent/modes/status-line-host";
 import type { StatusLineSettings } from "@oh-my-pi/pi-coding-agent/ui/status/facts";
 import {

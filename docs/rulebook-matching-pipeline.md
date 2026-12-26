@@ -15,7 +15,6 @@ It reflects the current implementation, including partial semantics and metadata
 - [`packages/coding-agent/src/discovery/index.ts`](../packages/coding-agent/src/discovery/index.ts)
 - [`packages/coding-agent/src/discovery/helpers.ts`](../packages/coding-agent/src/discovery/helpers.ts)
 - [`packages/coding-agent/src/discovery/builtin.ts`](../packages/coding-agent/src/discovery/builtin.ts)
-- [`packages/coding-agent/src/discovery/omp-plugins.ts`](../packages/coding-agent/src/discovery/omp-plugins.ts)
 - [`packages/coding-agent/src/discovery/builtin-defaults.ts`](../packages/coding-agent/src/discovery/builtin-defaults.ts)
 - [`packages/coding-agent/src/discovery/agents.ts`](../packages/coding-agent/src/discovery/agents.ts)
 - [`packages/coding-agent/src/sdk.ts`](../packages/coding-agent/src/sdk.ts)
@@ -58,7 +57,6 @@ Consequence: precedence and deduplication are **name-based only**. Two different
 `src/discovery/index.ts` auto-registers providers. For `rules`, current providers are:
 
 - `native` (priority `100`)
-- `omp-plugins` (priority `90`) — `rules/*.{md,mdc}` inside configured extension package roots, normalized via the shared `buildRuleFromMarkdown` path
 - `agents` (priority `70`)
 - `builtin-defaults` (priority `1`)
 
@@ -124,9 +122,8 @@ Fallback limitations:
 Effective rule provider order is currently:
 
 1. `native` (100)
-2. `omp-plugins` (90)
-3. `agents` (70)
-4. `builtin-defaults` (1)
+2. `agents` (70)
+3. `builtin-defaults` (1)
 
 ### Intra-provider ordering caveat
 
@@ -135,7 +132,6 @@ Within a provider, item order comes from `loadFilesFromDir` glob result ordering
 Notable source-order differences:
 
 - `native` appends project `.omp/rules`, user `~/.omp/agent/rules`, user `RULES.md`, then nearest project `RULES.md`.
-- `omp-plugins` appends `rules/` results per configured extension package root.
 - `agents` appends project-walk `.agent`/`.agents` rule dirs before user home dirs.
 - `builtin-defaults` uses the embedded rule source order.
 
@@ -170,14 +166,14 @@ After rule discovery in `createAgentSession` (`sdk.ts`), `bucketRules(...)` appl
 
 - Carried through on `Rule`.
 - Rendered inline in the default prompt's rulebook listing (`- <name> (<glob>, ...): <description>`); the custom-prompt template renders them as `<glob>...</glob>` entries.
-- Exposed in rules UI state (`extensions` mode list).
+- Exposed in the `/resources` rules list.
 - Used by TTSR as a global path gate: if a TTSR rule has globs, the match context must include at least one matching file path.
 - Not used to automatically select rulebook rules for `rule://`; rulebook matching remains advisory prompt behavior.
 
 ### `alwaysApply`
 
 - Parsed and preserved by providers.
-- Used in UI display (`"always"` trigger label in extensions state manager).
+- Used in `/resources` display as the `"always"` trigger label.
 - Used as an exclusion condition from `rulebookRules`.
 - **Full rule content is auto-injected into the system prompt** (before the rulebook rules section).
 - Rule is also addressable via `rule://<name>` for re-reading.
@@ -272,7 +268,7 @@ Session-scoped prompt rebuilds re-discover rules for the current cwd, re-bucket 
 
 ## 9. Known partial / non-enforced semantics
 
-1. The rule providers currently loaded for `rules` are `native`, `omp-plugins`, `agents`, and embedded `builtin-defaults`; provider files for other tools may parse other config formats but do not register rule loaders.
+1. The rule providers currently loaded for `rules` are `native`, `agents`, and embedded `builtin-defaults`; provider files for other tools may parse other config formats but do not register rule loaders.
 2. `globs` metadata is surfaced to prompt/UI and is used as a global path gate for TTSR matching, but it is not used to automatically select rulebook rules for `rule://`.
 3. Rule selection for `rule://` includes rulebook, always-apply, and registered TTSR rules (so a triggered TTSR rule can be re-read), but not rules that registered no condition and carry neither a description nor `alwaysApply`.
 4. Discovery warnings (`loadCapability("rules").warnings`) are produced but `createAgentSession` does not currently surface/log them in this path.

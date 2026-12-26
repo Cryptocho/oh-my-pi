@@ -3,7 +3,7 @@ import type {
 	ExtensionApprovalAnswer,
 	ExtensionApprovalPrompt,
 	ToolApprovalRequestedEvent,
-} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+} from "../../src/extensibility/extensions/types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	type ApprovalAnswerer,

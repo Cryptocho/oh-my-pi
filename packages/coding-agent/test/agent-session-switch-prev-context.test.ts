@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/context-view";
 import type { BuildSessionContextOptions } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -23,10 +22,9 @@ async function writeSession(cwd: string, sessionDir = cwd): Promise<string> {
 }
 
 /** A persisted session in `cwd` holding one user message. */
-async function startSession(cwd: string, extensionRunner?: ExtensionRunner) {
+async function startSession(cwd: string) {
 	const { session, sessionManager } = createTestSession({
 		sessionManager: SessionManager.create(cwd, cwd),
-		config: { extensionRunner },
 	});
 	sessionManager.appendMessage({ role: "user", content: "current", timestamp: 1 });
 	await sessionManager.flush();
@@ -117,7 +115,7 @@ describe("AgentSession.switchSession", () => {
 		expect(session.isDisposed).toBe(true);
 	});
 
-	it("restores prompt attribution when a switch hook rebuilds the prompt and then fails", async () => {
+	it("restores prompt attribution when switch reconciliation rebuilds the prompt and then fails", async () => {
 		const cwd = dir("project");
 		const targetFile = await writeSession(cwd);
 		const source = { id: "rules", kind: "instruction-files" as const, label: "rules", block: 0, start: 0 };
@@ -135,34 +133,17 @@ describe("AgentSession.switchSession", () => {
 			config: {
 				systemPromptSources: built("Test").sources,
 				rebuildSystemPrompt: async () => built("target rules"),
-				extensionRunner: {
-					hasHandlers: () => false,
-					emit: async (event: { type: string }) => {
-						if (event.type !== "session_switch") return;
-						await session.proposeHeadRefresh();
-						expect(instructionTexts()).toEqual(["target rules"]);
-						throw new Error("target hook failed");
-					},
-				} as unknown as ExtensionRunner,
 			},
 		});
+		session.setSessionSwitchReconciler(async () => {
+			await session.proposeHeadRefresh();
+			expect(instructionTexts()).toEqual(["target rules"]);
+			throw new Error("target reconciliation failed");
+		});
 
-		await expect(session.switchSession(targetFile)).rejects.toThrow("target hook failed");
+		await expect(session.switchSession(targetFile)).rejects.toThrow("target reconciliation failed");
 
 		expect(session.systemPrompt).toEqual(["Test"]);
 		expect(instructionTexts()).toEqual(["Test"]);
-	});
-
-	it("rejects reload when the session-before-switch hook cancels", async () => {
-		const emit = vi.fn(async () => ({ cancel: true }));
-		const { session, previousFile } = await startSession(dir("project"), {
-			hasHandlers: (eventType: string) => eventType === "session_before_switch",
-			emit,
-		} as unknown as ExtensionRunner);
-
-		await expect(session.reload()).rejects.toThrow("Session reload cancelled");
-		expect(emit).toHaveBeenCalledWith(
-			expect.objectContaining({ type: "session_before_switch", targetSessionFile: previousFile }),
-		);
 	});
 });

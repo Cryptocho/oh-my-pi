@@ -1,8 +1,7 @@
 /**
  * Unified Web Search Tool
  *
- * Single tool supporting Anthropic, Perplexity, Exa, Brave, DeepSeek, Jina, Kimi, Gemini, Codex, Tavily, Kagi, Z.AI, SearXNG, and Synthetic
- * providers with provider-specific parameters exposed conditionally.
+ * Single tool supporting public, local, free-tier, and DeepSeek search backends.
  */
 
 import { type } from "@oh-my-pi/omptype";
@@ -35,7 +34,6 @@ import {
 	type SearchProvider,
 	type SearchProviderFailure,
 } from "./provider";
-import { rankXAIProviders, targetsX, xaiModelChain, xSearchAvailable } from "./providers/xai";
 import { applyQueryConstraints, parseSearchQuery, scopeConstraints } from "./query";
 import {
 	DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS,
@@ -79,7 +77,7 @@ export interface SearchQueryParams extends SearchToolParams {
 /**
  * The search family a `web` chain entry belongs to, as the `provider` argument names it:
  * the engine id for `web/<engine>` (`hosted` for the session-model placeholder), else the
- * chat model's grounding (`xai`, `anthropic`, …), which groups its credential transports.
+ * chat model's free-tier grounding (`gemini`).
  */
 function searchFamilyOf(model: Model<Api>): string | undefined {
 	return modelKind(model) === "search" ? model.id : model.webSearch;
@@ -281,25 +279,13 @@ function expandHostedCandidate(
 ): RoleChainCandidate[] {
 	if (!isHostedPlaceholder(candidate.model) || !sessionModel) return [candidate];
 	const swap = resolveConfiguredModelTarget(sessionModel.webSearchModel, sessionModel, pool);
-	const distinctSwap = swap?.provider === sessionModel.provider && swap.id === sessionModel.id ? undefined : swap;
-	const models = [distinctSwap, sessionModel].filter((model): model is Model<Api> => !!model?.webSearch);
+	const distinctSwap =
+		swap && swap.provider === sessionModel.provider && swap.id === sessionModel.id ? undefined : swap;
+	const models = [distinctSwap, sessionModel].filter(
+		(model): model is Model<Api> => model?.webSearch === "gemini" && model.api === "google-generative-ai",
+	);
 	if (models.length === 0) return [candidate];
 	return models.map(model => ({ ...candidate, model }));
-}
-
-/**
- * Move the chain's xAI-grounded candidates to the front, keeping their order,
- * or prepend {@link xaiModelChain} when the chain has none. Unchanged without
- * xAI credentials.
- */
-function preferXAI(
-	chain: RoleChainCandidate[],
-	modelRegistry: ModelRegistry,
-	activeSettings: Settings,
-): RoleChainCandidate[] {
-	const xai = chain.filter(candidate => candidate.model.webSearch === "xai");
-	if (xai.length > 0) return [...xai, ...chain.filter(candidate => candidate.model.webSearch !== "xai")];
-	return [...xaiModelChain(modelRegistry, activeSettings).map(model => ({ model, explicit: false })), ...chain];
 }
 
 function isHackerNewsEngine(model: Model<Api>): boolean {
@@ -339,7 +325,7 @@ async function executeSearch(
 		cfgProvidersWebSearchProviderChoice.get(activeSettings)
 			? params.provider
 			: undefined;
-	// A pinned request names its backend; the X/HN chain reorders do not apply.
+	// A pinned request names its backend; the HN chain reorder does not apply.
 	const pinned = selector !== undefined || family !== undefined;
 	const offline = cfgOffline.get(activeSettings);
 	let candidates: RoleChainCandidate[];
@@ -361,18 +347,12 @@ async function executeSearch(
 		}
 	}
 	const parsedQuery = parseSearchQuery(params.query);
-	let expanded = rankXAIProviders(
-		candidates.flatMap(candidate => expandHostedCandidate(candidate, options.sessionModel, pool)),
-		candidate => candidate.model,
-		activeSettings,
-	);
-	// Only xAI reaches X posts; X-only queries try it first even when the role prefers another engine.
-	if (!pinned && targetsX(parsedQuery)) expanded = preferXAI(expanded, modelRegistry, activeSettings);
+	const expanded = candidates.flatMap(candidate => expandHostedCandidate(candidate, options.sessionModel, pool));
 	// General engines index HN threads sparsely and late; a query whose every
 	// `site:` is Hacker News (with or without a path) tries the HN Search API first.
 	const hnOnly =
 		parsedQuery.sites.length > 0 && parsedQuery.sites.every(site => site.split("/", 1)[0] === "news.ycombinator.com");
-	if (!pinned && hnOnly) expanded = preferHackerNews(expanded, pool);
+	const ordered = !pinned && hnOnly ? preferHackerNews(expanded, pool) : expanded;
 
 	let timeoutMs = DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS * 1_000;
 	try {
@@ -400,7 +380,7 @@ async function executeSearch(
 	const scopeMisses: { provider: SearchProvider; error: SearchProviderError }[] = [];
 	// The tool result holds the text; this is the only place a search's tokens reach session totals.
 	const journal = journalCompletion(options.usageLedger, { purpose: "web-search", usageOnly: true });
-	for (const candidate of expanded) {
+	for (const candidate of ordered) {
 		if (offline && !offlineEligible(candidate.model, options.sessionModel)) continue;
 		let provider: SearchProvider | undefined;
 		const candidateMeta = { id: candidate.model.id, label: candidate.model.name };
@@ -427,8 +407,8 @@ async function executeSearch(
 			}
 			if (modelKind(model) === "search") {
 				provider = await getSearchProvider(model.id);
-			} else if (model.webSearch) {
-				provider = await getGroundedSearchProvider(model.webSearch);
+			} else if (model.webSearch === "gemini" && model.api === "google-generative-ai") {
+				provider = await getGroundedSearchProvider("gemini");
 			} else {
 				throw new Error(`Model ${model.provider}/${model.id} does not support web search`);
 			}
@@ -470,9 +450,7 @@ async function executeSearch(
 				keylessAllowed,
 				sessionId,
 			};
-			// An extension may own the request for its provider's models; availability stays the backend's.
-			const extensionSearch = modelRegistry.getProviderWebSearch(model.provider);
-			const response = await (extensionSearch ? extensionSearch(searchParams) : provider.search(searchParams));
+			const response = await provider.search(searchParams);
 			// Before any rejection below: a response a later check discards was still billed.
 			const billed = searchUsageMessage(model, response, Date.now() - sentAt);
 			if (billed) journal?.(billed);
@@ -649,15 +627,8 @@ export async function runSearchQuery(
 	}
 }
 
-/** Description without the X operators, for hosts without a model registry. */
+/** Description shared by all hosts. */
 const plainDescription = prompt.render(webSearchDescription);
-
-/**
- * Description rendered on first read with a model registry, then reused for
- * the process: re-checking xAI auth per read would rewrite the tool
- * description, and invalidate the prompt cache, whenever auth changes.
- */
-let registryDescription: string | undefined;
 
 /** Approval prompt rows for a search: the query it would send to a provider. */
 function formatSearchApprovalDetails(args: unknown): string[] {
@@ -716,12 +687,9 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 		return this.#providerChoiceSchema;
 	}
 
-	/** Advertises X search operators when xAI credentials existed at the process's first read. */
+	/** Stable description for the prompt cache. */
 	get description(): string {
-		const modelRegistry = this.#session.modelRegistry;
-		if (!modelRegistry) return plainDescription;
-		registryDescription ??= prompt.render(webSearchDescription, { xSearch: xSearchAvailable(modelRegistry) });
-		return registryDescription;
+		return plainDescription;
 	}
 
 	async execute(

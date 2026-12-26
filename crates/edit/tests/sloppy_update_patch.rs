@@ -1,9 +1,7 @@
 mod common;
 
 use common::{DiskWriter, Workspace};
-use omp_edit::{
-	ApplyRequest, ArgSnapshot, EditMode, FileOp, ModeEngine, modes::sloppy::SloppyEngine,
-};
+use omp_edit::{ArgSnapshot, EditMode, FileOp, ModeEngine, modes::sloppy::SloppyEngine};
 use serde_json::json;
 
 const ENGINE: SloppyEngine = SloppyEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
@@ -36,10 +34,7 @@ async fn wrapped_and_bare_updates_have_the_same_targets_preview_and_written_byte
 		session.finish();
 		let previews = session.preview().files;
 		let writer = DiskWriter::default();
-		let result = session
-			.apply(ApplyRequest::default(), &writer)
-			.await
-			.unwrap();
+		let result = session.apply(&writer).await.unwrap();
 		assert_eq!(previews.len(), 2);
 		assert_eq!(result.files.len(), 2);
 		for ((preview, applied), path) in previews.iter().zip(&result.files).zip(inspection.paths) {
@@ -91,13 +86,7 @@ async fn malformed_or_unsafe_tail_cannot_preview_or_commit_a_valid_prefix() {
 		assert!(previews.iter().all(|p| p.diff.is_none()), "{tail}");
 		assert!(previews.iter().any(|p| p.error.is_some()), "{tail}");
 		let writer = DiskWriter::default();
-		assert!(
-			session
-				.apply(ApplyRequest::default(), &writer)
-				.await
-				.is_err(),
-			"{tail}"
-		);
+		assert!(session.apply(&writer).await.is_err(), "{tail}");
 		assert!(writer.requests.lock().is_empty(), "{tail}");
 	}
 }
@@ -113,10 +102,7 @@ async fn missing_target_does_not_request_suffix_recovery() {
 	session.finish();
 	assert!(session.apply_recovery_misses().is_empty());
 	let writer = DiskWriter::default();
-	let error = session
-		.apply(ApplyRequest::default(), &writer)
-		.await
-		.unwrap_err();
+	let error = session.apply(&writer).await.unwrap_err();
 	assert!(error.to_string().contains("File not found: a.txt"));
 	assert!(writer.requests.lock().is_empty());
 }

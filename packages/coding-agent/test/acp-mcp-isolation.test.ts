@@ -26,8 +26,7 @@ function factory(dir: TempDir, overrides: Pick<FactoryOptions, "createSession"> 
 		sessionDir: dir.join("sessions"),
 		authStorage,
 		modelRegistry,
-		parsedArgs: { invalidFlagValues: [] },
-		rawArgs: [],
+		parsedArgs: {},
 		...overrides,
 	});
 }
@@ -41,10 +40,9 @@ function recordCreation(
 		onCreate?.(options);
 		return {
 			session,
-			extensionsResult: options.preloadedExtensions ?? { extensions: [], errors: [], runner: undefined },
 			eventBus: options.eventBus ?? new EventBus(),
 			setToolUIContext: () => {},
-		} as CreateAgentSessionResult;
+		};
 	});
 }
 
@@ -61,42 +59,10 @@ it("rejects missing tools and disposes the completed session", async () => {
 	const createSession = recordCreation({ getAllToolNames: () => ["read"], dispose });
 	const open = factory(dir, {
 		createSession,
-		parsedArgs: { tools: ["read", "missing"], invalidFlagValues: [] },
-		rawArgs: ["--tools", "read,missing"],
+		parsedArgs: { tools: ["read", "missing"] },
 	});
 	await expect(open(dir.path())).rejects.toThrow(/Unknown tool in --tools: missing/);
 	expect(dispose).toHaveBeenCalledTimes(1);
-});
-
-it.each([false, true])("loads only trusted extensions before creating the session (throws=%s)", async throws => {
-	using dir = TempDir.createSync("pi-acp-trusted-extension-");
-	const trusted = dir.join("trusted.ts");
-	const fired = dir.join("event-fired");
-	const ambient = dir.join("ambient-loaded");
-	await Bun.write(
-		dir.join(".omp/extensions/ambient.ts"),
-		`await Bun.write(${JSON.stringify(ambient)}, "loaded"); export default function () {}`,
-	);
-	await Bun.write(
-		trusted,
-		throws
-			? 'throw new Error("trusted extension fixture");'
-			: `import { writeFileSync } from "node:fs"; export default function (pi) { pi.events.on("acp-session-live", () => writeFileSync(${JSON.stringify(fired)}, "fired")); }`,
-	);
-	const createSession = recordCreation({}, options => options.eventBus?.emit("acp-session-live", undefined));
-	const open = factory(dir, {
-		baseOptions: { disableExtensionDiscovery: true, additionalExtensionPaths: [trusted] },
-		parsedArgs: { trustedExtensions: [trusted], invalidFlagValues: [] },
-		createSession,
-	});
-	if (throws) {
-		await expect(open(dir.path())).rejects.toThrow(/Trusted extension failed to load.*fixture/);
-		expect(createSession).not.toHaveBeenCalled();
-	} else {
-		await open(dir.path());
-		expect(await Bun.file(fired).text()).toBe("fired");
-	}
-	expect(await Bun.file(ambient).exists()).toBe(false);
 });
 
 it("re-resolves the title policy in the session cwd (PR #3736)", async () => {

@@ -90,7 +90,7 @@ describe("InteractiveMode.stop() terminal title and OSC teardown", () => {
 		});
 		term = createModeTerminal();
 		await term.start();
-		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, term.frame);
 	});
 
 	afterEach(async () => {
@@ -186,15 +186,7 @@ describe("InteractiveMode.stop() terminal title and OSC teardown", () => {
 			modelRegistry,
 		});
 		const otherTerm = createModeTerminal();
-		const otherMode = new InteractiveMode(
-			otherSession,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			otherTerm.frame,
-		);
+		const otherMode = new InteractiveMode(otherSession, "test", undefined, undefined, undefined, otherTerm.frame);
 		extraSessions.push(otherSession);
 		extraTerms.push(otherTerm);
 		extraModes.push(otherMode);

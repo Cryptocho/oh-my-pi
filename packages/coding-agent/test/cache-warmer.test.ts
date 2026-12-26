@@ -171,7 +171,7 @@ interface Harness {
 	promptTokens: number;
 	mode: "off" | "streaming" | "idle";
 	current: boolean;
-	warmed: Array<{ message: AssistantMessage; extensionOverride: boolean }>;
+	warmed: AssistantMessage[];
 	refreshes: Array<({ type: "start" } & CacheWarmingRefreshStart) | ({ type: "end" } & CacheWarmingRefreshEnd)>;
 }
 
@@ -195,7 +195,7 @@ function harness(overrides: Partial<CacheWarmerDeps> = {}, script?: ReplayScript
 		getMode: () => state.mode,
 		...overrides,
 	});
-	warmer.onWarmed = (message, extensionOverride) => state.warmed.push({ message, extensionOverride });
+	warmer.onWarmed = message => state.warmed.push(message);
 	warmer.onRefreshStart = refresh => state.refreshes.push({ type: "start", ...refresh });
 	warmer.onRefreshEnd = refresh => state.refreshes.push({ type: "end", ...refresh });
 	return Object.assign(state, { warmer });
@@ -359,7 +359,7 @@ describe("cache warmer lifecycle", () => {
 		]);
 		expect(h.replays[0]?.options?.prewarm).toBeUndefined();
 		expect(h.replays[0]?.options?.signal?.aborted).toBe(false);
-		const usage = h.warmed[0]?.message.usage;
+		const usage = h.warmed[0]?.usage;
 		expect(usage?.cacheRead).toBe(PROMPT_TOKENS);
 		const served = { provider: "amazon-bedrock", model: CONVERSE_ID };
 		expect(h.refreshes).toEqual([
@@ -457,7 +457,7 @@ describe("cache warmer lifecycle", () => {
 		expect(h.warmer.status).toMatchObject({ state: "inactive", reason: "refresh missed the cache" });
 		expect(h.refreshes).toMatchObject([
 			{ type: "start" },
-			{ outcome: "miss", usage: h.warmed[0]?.message.usage, warmingStopReason: "refresh missed the cache" },
+			{ outcome: "miss", usage: h.warmed[0]?.usage, warmingStopReason: "refresh missed the cache" },
 		]);
 		await advance(SHORT_DELAY_MS * 4);
 		expect(h.replays).toHaveLength(1);
@@ -470,7 +470,7 @@ describe("cache warmer lifecycle", () => {
 		expect(rejected.warmer.status).toMatchObject({ state: "inactive", reason: "refresh failed" });
 		expect(rejected.refreshes).toMatchObject([
 			{ type: "start" },
-			{ outcome: "error", usage: rejected.warmed[0]?.message.usage, warmingStopReason: "refresh failed" },
+			{ outcome: "error", usage: rejected.warmed[0]?.usage, warmingStopReason: "refresh failed" },
 		]);
 
 		const thrown = harness({
@@ -534,27 +534,13 @@ describe("cache warmer lifecycle", () => {
 		}
 	});
 
-	test("does not refresh when an extension decision resumes inside the expiry margin", async () => {
-		const override = Promise.withResolvers<"warm">();
-		const decide = vi.fn(() => override.promise);
-		const h = harness({ decide });
-		start(h, { cacheRetention: "short" });
-		await advance(SHORT_DELAY_MS);
-		expect(decide).toHaveBeenCalledTimes(1);
-		vi.spyOn(Date, "now").mockReturnValue(Date.now() + 21_000);
-		override.resolve("warm");
-		await drain();
-		expect(h.replays).toHaveLength(0);
-		expect(h.warmer.status).toMatchObject({ state: "inactive", reason: "cache expiry safety margin reached" });
-	});
-
 	test("idle warming stops at the 30-minute safety limit", async () => {
-		const forced = harness({ decide: () => Promise.resolve("warm") });
-		start(forced);
-		forced.warmer.onAgentSettled();
+		const h = harness();
+		start(h);
+		h.warmer.onAgentSettled();
 		await advance(60_000, 40);
-		expect(forced.replays.length).toBeGreaterThan(0);
-		expect(forced.warmer.status).toMatchObject({ state: "inactive", reason: "30-minute idle safety limit reached" });
+		expect(h.replays.length).toBeGreaterThan(0);
+		expect(h.warmer.status).toMatchObject({ state: "inactive", reason: "30-minute idle safety limit reached" });
 	});
 
 	test("warms a 1h entry during an active run but not after it settles", async () => {
@@ -563,7 +549,7 @@ describe("cache warmer lifecycle", () => {
 		await advance(LONG_DELAY_MS);
 		expect(running.replays).toHaveLength(1);
 
-		const settled = harness({ decide: () => Promise.resolve("warm") });
+		const settled = harness();
 		start(settled, { cacheRetention: "long" });
 		settled.warmer.onAgentSettled();
 		expect(settled.warmer.status).toMatchObject({
@@ -683,7 +669,7 @@ describe("cache warmer lifecycle", () => {
 			},
 		});
 		const refreshes: Array<CacheRefreshOutcome | undefined> = [];
-		h.warmer.onWarmed = (_message, _extensionOverride, refresh) => refreshes.push(refresh);
+		h.warmer.onWarmed = (_message, refresh) => refreshes.push(refresh);
 		const payloads: unknown[] = [];
 		start(h, { onPayload: payload => void payloads.push(payload) });
 		h.warmer.onResponse(makeMessage(makeUsage({ cacheWrite: 500 })));
@@ -698,40 +684,6 @@ describe("cache warmer lifecycle", () => {
 		expect(payloads).toEqual([{}]);
 	});
 
-	test("extensions can stop a refresh and force one past the threshold", async () => {
-		const stopped = harness({ decide: () => Promise.resolve("stop") });
-		start(stopped);
-		await advance(SHORT_DELAY_MS);
-		expect(stopped.replays).toHaveLength(0);
-		expect(stopped.refreshes).toEqual([]);
-		expect(stopped.warmer.status).toMatchObject({
-			state: "inactive",
-			reason: "stopped by extension",
-			extensionOverride: true,
-		});
-
-		const forced = harness({ decide: () => Promise.resolve("warm") });
-		forced.promptTokens = 1_000;
-		start(forced);
-		await advance(SHORT_DELAY_MS);
-		expect(forced.replays).toHaveLength(1);
-		expect(forced.warmed[0]?.extensionOverride).toBe(true);
-	});
-
-	test("extension failures and slow answers fall back to the warmer's own decision", async () => {
-		const failing = harness({ decide: () => Promise.reject(new Error("extension blew up")) });
-		start(failing);
-		await advance(SHORT_DELAY_MS);
-		expect(failing.replays).toHaveLength(1);
-
-		const slow = harness({ decide: () => Promise.withResolvers<"warm">().promise });
-		start(slow);
-		await advance(SHORT_DELAY_MS);
-		expect(slow.replays).toHaveLength(0);
-		await advance(2_000);
-		expect(slow.replays).toHaveLength(1);
-	});
-
 	test("mode off aborts an in-flight refresh and still records the usage it was billed", async () => {
 		const h = harness({}, { kind: "pending", usage: makeUsage({ cacheRead: PROMPT_TOKENS }) });
 		start(h);
@@ -742,7 +694,7 @@ describe("cache warmer lifecycle", () => {
 		h.warmer.onModeChanged();
 		expect(h.replays[0]?.options?.signal?.aborted).toBe(true);
 		await drain();
-		const usage = h.warmed[0]?.message.usage;
+		const usage = h.warmed[0]?.usage;
 		expect(usage?.cacheRead).toBe(PROMPT_TOKENS);
 		expect(h.refreshes[1]).toEqual(
 			refreshEvent("end", "prewarm", { outcome: "aborted", usage, warmingStopReason: "cache warming disabled" }),
@@ -779,7 +731,7 @@ describe("cache warmer lifecycle", () => {
 		expect(h.replays[0]?.options?.signal?.aborted).toBe(true);
 		expect(h.refreshes).toEqual([
 			refreshEvent("start", "prewarm"),
-			refreshEvent("end", "prewarm", { outcome: "aborted", usage: h.warmed[0]?.message.usage }),
+			refreshEvent("end", "prewarm", { outcome: "aborted", usage: h.warmed[0]?.usage }),
 		]);
 		expect(h.warmer.status.state).toBe("scheduled");
 		h.warmer.cancel();

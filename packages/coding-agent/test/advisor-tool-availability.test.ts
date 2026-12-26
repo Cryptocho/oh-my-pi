@@ -75,16 +75,14 @@ test("advisor tool availability follows that advisor's grant, not the primary", 
 				"bashInterceptor.enabled": false,
 			}),
 			sessionManager: SessionManager.inMemory(),
-			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
 			promptTemplates: [],
 			slashCommands: [],
 			enableMCP: false,
-			enableLsp: false,
+
 			skipPythonPreflight: true,
 			rules: [],
-			preloadedCustomToolPaths: [],
 			toolNames: ["read", "bash", "wait", "find"],
 		}));
 	} finally {
@@ -96,9 +94,8 @@ test("advisor tool availability follows that advisor's grant, not the primary", 
 		expect(primaryActive).toContain("read");
 		for (const name of ["bash", "wait", "find"]) expect(primaryActive).not.toContain(name);
 		const primaryBash = session.getToolByName("bash")!;
-		const rich = factory!.create(new Set(["bash", "task", "wait", "grep", "find", "lsp"]));
+		const rich = factory!.create(new Set(["bash", "task", "wait", "grep", "find"]));
 		const narrow = factory!.create(new Set(["bash", "task", "grep"]));
-		expect(rich.tools.map(tool => tool.name)).not.toContain("lsp");
 		const [richBash, richTask, richGrep] = ["bash", "task", "grep"].map(name => requireTool(rich.tools, name));
 		const [narrowBash, narrowTask, narrowGrep] = ["bash", "task", "grep"].map(name =>
 			requireTool(narrow.tools, name),

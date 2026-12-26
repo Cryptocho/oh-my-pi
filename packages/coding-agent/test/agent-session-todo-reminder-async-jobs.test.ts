@@ -1,18 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import type { ExtensionEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import type { AgentEndEvent } from "@oh-my-pi/pi-coding-agent/extensibility/shared-events";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import { assistantMessage, emitTurnEnd, useSessionHarness } from "./helpers/agent-session-8";
 
 /**
  * A background async job owned by this agent re-wakes the run when its result is delivered, so a
- * text-only stop with such a job in flight pauses the run instead of ending it. Both stop-time passes —
- * the todo reminder (`#checkTodoCompletion`) and the `session_stop` hook (`#emitSessionStopEvent`) —
- * must stay silent until the job completes and its delivery drains. Jobs of other agents do not defer.
+ * text-only stop with such a job in flight pauses the run instead of ending it. The todo reminder
+ * (`#checkTodoCompletion`) must stay silent until the job completes and its delivery drains.
+ * Jobs of other agents do not defer.
  *
  * Negative assertions rely on `waitForIdle()`: the `agent_end` handler and anything it schedules
  * register as tracked post-prompt tasks before their first await, so once it resolves the settle has
@@ -29,17 +26,8 @@ describe("AgentSession todo reminder async-job deferral", () => {
 		await manager.dispose();
 	});
 
-	function setup(withTodos: boolean) {
+	function setup() {
 		manager = new AsyncJobManager({});
-		const extensionEnds: AgentEndEvent[] = [];
-		const extensionRunner = {
-			emit: vi.fn(async (event: ExtensionEvent) => {
-				if (event.type === "agent_end") extensionEnds.push(event);
-			}),
-			emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
-			hasHandlers: vi.fn((eventType: string) => eventType === "session_stop"),
-			emitSessionStop: vi.fn().mockResolvedValue(undefined),
-		} as unknown as ExtensionRunner;
 		const settings = { "todo.enabled": true, "todo.reminders": true, "todo.remindersMax": 3 };
 		const sessionManager = SessionManager.inMemory(harness.cwd);
 		const todo = new TodoTool({
@@ -53,13 +41,11 @@ describe("AgentSession todo reminder async-job deferral", () => {
 			settings,
 			sessionManager,
 			tools: [todo],
-			config: { agentId: "Main", asyncJobManager: manager, extensionRunner },
+			config: { agentId: "Main", asyncJobManager: manager },
 		});
 		// No-op sink: these tests exercise the async-wake deferral gates, not result injection.
 		manager.registerDeliverySink("Main", () => {});
-		if (withTodos) {
-			session.setTodoPhases([{ name: "Pending review", tasks: [{ content: "Slice 81", status: "pending" }] }]);
-		}
+		session.setTodoPhases([{ name: "Pending review", tasks: [{ content: "Slice 81", status: "pending" }] }]);
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
 
 		const reminderAttempts: number[] = [];
@@ -75,8 +61,6 @@ describe("AgentSession todo reminder async-job deferral", () => {
 		return {
 			session,
 			continueSpy,
-			extensionRunner,
-			extensionEnds,
 			reminderAttempts,
 			pauses,
 			agentEnds: () => agentEnds,
@@ -99,7 +83,7 @@ describe("AgentSession todo reminder async-job deferral", () => {
 	}
 
 	it("defers the reminder while an owned job runs and fires it once the job's delivery drains", async () => {
-		const t = setup(true);
+		const t = setup();
 		const drain = t.startJob("Main");
 
 		await t.stop();
@@ -110,16 +94,13 @@ describe("AgentSession todo reminder async-job deferral", () => {
 		expect(t.agentEnds()).toBe(0);
 		expect(t.session.isRunActive).toBe(true);
 		expect(t.session.wakeSources?.jobs).toHaveLength(1);
-		// Extensions keep their per-loop agent_end: this one continues, waiting on background work.
-		expect(t.extensionEnds).toEqual([expect.objectContaining({ willContinue: true, awaitingAsyncWork: true })]);
-
 		await drain();
 		await t.stop();
 		expect(t.reminderAttempts).toEqual([1]);
 	});
 
 	it("does not defer for a running job owned by a different agent", async () => {
-		const t = setup(true);
+		const t = setup();
 		t.startJob("OtherAgent");
 
 		await t.stop();
@@ -128,20 +109,5 @@ describe("AgentSession todo reminder async-job deferral", () => {
 		// continue never starts a loop, so the run ends once.
 		expect(t.pauses).toEqual([false]);
 		expect(t.agentEnds()).toBe(1);
-		expect(t.extensionEnds.map(event => event.willContinue)).toEqual([true, undefined]);
-		expect(t.extensionEnds[0]).not.toHaveProperty("awaitingAsyncWork");
-	});
-
-	it("defers session_stop while an owned job runs, then invokes it once after the delivery drains", async () => {
-		// No todos: the stop reaches the session_stop pass directly, and only the async-wake gate can defer it.
-		const t = setup(false);
-		const drain = t.startJob("Main");
-
-		await t.stop();
-		expect(t.extensionRunner.emitSessionStop).not.toHaveBeenCalled();
-
-		await drain();
-		await t.stop();
-		expect(t.extensionRunner.emitSessionStop).toHaveBeenCalledTimes(1);
 	});
 });

@@ -1,5 +1,5 @@
 /**
- * The `/cleanse` sheet in the terminal: the shared titled sheet (see `./btw`)
+ * The `/cleanse` sheet in the terminal: the shared titled sheet (see `./titled-sheet`)
  * with its own log lines (verdicts and outcomes: colored glyphs and words,
  * plain files) and live rows (spinner lines for the phase and checkers, the
  * repair head with a 16-cell bar, a line per running lane).
@@ -10,7 +10,7 @@ import { formatDuration } from "@oh-my-pi/pi-tui/term/painters/elapsed";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspAgentProps, TspMeterProps, TspSpan, TspSpinnerProps, TspTextProps } from "@oh-my-pi/pi-wire";
-import { paintSheet } from "./btw";
+import { paintSheet } from "./titled-sheet";
 import { activityFrame, plainText, propsOf, roleOf } from "./common";
 
 /** Cells of the repair bar. */

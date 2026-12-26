@@ -24,10 +24,9 @@ import { dlopen, FFIType } from "bun:ffi";
  * stream redirected — the kernel inherits the parent's console, matching
  * `python.exe` invoked from `cmd.exe`, which keeps native imports working.
  *
- * Short-lived helper subprocesses elsewhere in the codebase (LSP probes,
- * git, plugin installs) keep `windowsHide: true` because they don't load
- * complex native modules and the brief console flash would be user-visible
- * noise.
+ * Other short-lived helper subprocesses keep `windowsHide: true` because
+ * they don't load complex native modules and the brief console flash would
+ * be user-visible noise.
  */
 export function shouldHideKernelWindow(opts: {
 	platform: NodeJS.Platform;

@@ -14,7 +14,6 @@ function createTestSession(overrides: Partial<ToolSession> = {}, settings: Recor
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated({
 			"dev.autoqa": false,
-			"lsp.formatOnWrite": true,
 			"bashInterceptor.enabled": true,
 			...settings,
 		}),
@@ -52,21 +51,9 @@ describe("createTools", () => {
 	});
 
 	it("creates all builtin tools by default", async () => {
-		// Tool-command mounting (default-on) would move discoverables like lsp and web_search into bash commands.
+		// Tool-command mounting (default-on) would move discoverables like web_search into bash commands.
 		const names = await toolNames({}, { "tools.commands": false });
-		for (const name of [
-			"eval",
-			"bash",
-			"read",
-			"edit",
-			"write",
-			"grep",
-			"glob",
-			"lsp",
-			"task",
-			"todo",
-			"web_search",
-		]) {
+		for (const name of ["eval", "bash", "read", "edit", "write", "grep", "glob", "task", "todo", "web_search"]) {
 			expect(names).toContain(name);
 		}
 		expect(names).not.toContain("fetch");
@@ -77,13 +64,6 @@ describe("createTools", () => {
 		["normalizes legacy names", {}, { "astGrep.enabled": false }, ["search", "glob", "grep"], ["grep", "glob"]],
 		["lowercases a requested subset", {}, {}, ["Read", "Write"], ["read", "write"]],
 		["includes hidden tools when requested", {}, {}, ["yield"], ["yield"]],
-		[
-			"excludes lsp when the session disables LSP",
-			{ enableLsp: false },
-			{},
-			["read", "lsp", "write"],
-			["read", "write"],
-		],
 		["drops ask when ask.enabled is false", { hasUI: true }, { "ask.enabled": false }, ["ask", "read"], ["read"]],
 		["drops a requested disabled builtin", {}, { "bash.enabled": false }, ["bash", "read"], ["read"]],
 		[
@@ -171,9 +151,9 @@ describe("createTools", () => {
 
 	it("keeps an explicit tool list top-level when it omits bash", async () => {
 		const session = createTestSession();
-		const tools = await createTools(session, ["read", "lsp", "write"]);
+		const tools = await createTools(session, ["read", "write"]);
 		expect(session.toolCommands).toBeUndefined();
-		expect(tools.map(tool => tool.name)).toEqual(["read", "lsp", "write"]);
+		expect(tools.map(tool => tool.name)).toEqual(["read", "write"]);
 	});
 
 	it("gives yield sessions yield but not todo", async () => {

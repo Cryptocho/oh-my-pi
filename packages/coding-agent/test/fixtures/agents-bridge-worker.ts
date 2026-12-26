@@ -12,7 +12,6 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import type { ConfiguredThinkingLevel } from "../../src/utils/render-utils";
-import type { EffectiveExtensionRoots } from "../../src/capability/types";
 import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
@@ -46,8 +45,6 @@ export interface PeerReport {
 export interface AgentsProbeOpenOptions {
 	/** Persist the session under this directory (its transcript becomes the registered session file). */
 	sessionDir?: string;
-	/** Extension-root policy the session inherits (a main function, as a worker spawn's). */
-	extensionRoots?: () => EffectiveExtensionRoots;
 	sessionFile?: string;
 	gated?: boolean;
 	monitored?: boolean;
@@ -65,8 +62,8 @@ export interface AgentsProbe {
 	threadId(): Promise<string>;
 	/** Build a real session (mock model) and register it as `id` in the (remote) registry. */
 	open(id: string, options: AgentsProbeOpenOptions): Promise<string>;
-	/** What the worker-homed session of `id` itself reports: tree-inclusive credits and extension roots. */
-	localSpend(id: string): Promise<{ aiu: AiuTotals | undefined; extensionRoots: EffectiveExtensionRoots }>;
+	/** What the worker-homed session of `id` itself reports: tree-inclusive credits. */
+	localSpend(id: string): Promise<{ aiu: AiuTotals | undefined }>;
 	/** Run a prompt and report the actual model and effort passed to its provider. */
 	prompt(id: string, text: string): Promise<ProviderSelection | undefined>;
 	/** Wait for a worker session's pending settings-driven model-role synchronization. */
@@ -176,7 +173,6 @@ async function makeSession(id: string, gated: boolean, options: AgentsProbeOpenO
 		sessionManager: options.sessionDir
 			? SessionManager.create(options.sessionDir, options.sessionDir)
 			: SessionManager.inMemory(),
-		extensionRoots: options.extensionRoots,
 		settings: options.useGlobalSettings ? Settings.instance : Settings.isolated(),
 		modelRegistry: new ModelRegistry(authStorage),
 		agentId: id,
@@ -233,7 +229,6 @@ const probe: AgentsProbe = {
 	},
 	localSpend: async id => ({
 		aiu: local(id).getSessionStats().aiu,
-		extensionRoots: local(id).effectiveExtensionRoots,
 	}),
 	prompt: async (id, text) => {
 		selections.delete(id);

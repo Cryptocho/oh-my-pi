@@ -10,7 +10,6 @@ import {
 	releaseShellSessions,
 	sessionShellEnv,
 } from "../exec/bash-executor";
-import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
 import { clampTimeout } from "../tools/tool-timeouts";
 import type { BashExecutionMessage } from "./messages";
@@ -62,7 +61,6 @@ export interface BashRunnerHost {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
-	extensionRunner(): ExtensionRunner | undefined;
 	isStreaming(): boolean;
 }
 
@@ -92,43 +90,10 @@ export class BashRunner {
 	): Promise<BashResult> {
 		const target = this.#captureSessionTarget();
 		let targetTransferred = false;
-		const excludeFromContext = options?.excludeFromContext === true;
 		const cwd = this.#host.sessionManager.getCwd();
 		const abortController = new AbortController();
 		this.#abortControllers.add(abortController);
 		try {
-			const extensionRunner = this.#host.extensionRunner();
-			if (extensionRunner?.hasHandlers("user_bash")) {
-				const hookResult = await extensionRunner.emitUserBash({
-					type: "user_bash",
-					command,
-					excludeFromContext,
-					cwd,
-				});
-				if (hookResult?.result) {
-					this.#abortControllers.delete(abortController);
-					targetTransferred = true;
-					await this.#recordResultForTarget(target, command, hookResult.result, options);
-					return hookResult.result;
-				}
-			}
-
-			// The hook's adapter forwards only entries that differ from the baseline
-			// it is handed, and the child shell starts from the (cached, filtered)
-			// spawn env — NOT from live process.env. Diffing against process.env
-			// cancels out any variable an extension both mirrors into process.env
-			// and injects via its hook (e.g. the secretsd session token file), so
-			// hand the hook the env the child will actually receive. Pass a copy:
-			// this.#host.settings.getShellConfig().env is a cached, shared object,
-			// and a legacy hook that mutates its context.env in place (a supported
-			// pattern) would otherwise poison that cache for every later command.
-			const shellEnv =
-				options?.useUserShell === true && !abortController.signal.aborted
-					? extensionRunner
-							?.getRegisteredTool("bash")
-							?.definition.shellEnv?.({ command, cwd, env: { ...this.#host.settings.getShellConfig().env } })
-					: undefined;
-
 			let result: BashResult;
 			try {
 				result = await executeBashCommand(command, {
@@ -141,10 +106,7 @@ export class BashRunner {
 					cwd,
 					timeout: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.#host.settings)) * 1000,
 					onMinimizedSave: originalText => this.#saveOriginalArtifact(target, originalText),
-					env: {
-						...shellEnv,
-						...sessionShellEnv({ id: target.sessionId, file: this.#host.sessionManager.getSessionFile() }),
-					},
+					env: sessionShellEnv({ id: target.sessionId, file: this.#host.sessionManager.getSessionFile() }),
 					useUserShell: options?.useUserShell,
 					pty: options?.pty,
 				});

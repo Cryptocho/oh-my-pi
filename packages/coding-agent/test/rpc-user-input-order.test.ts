@@ -14,9 +14,6 @@ function deps(handleCommand: RpcInputFrameDeps["handleCommand"]): RpcInputFrameD
 		output: () => {},
 		errorResponse: (id, command, message) => ({ id, type: "response", command, success: false, error: message }),
 		pendingExtensionRequests: new Map(),
-		onHostToolResult: () => {},
-		onHostToolUpdate: () => {},
-		onHostUriResult: () => {},
 	};
 }
 

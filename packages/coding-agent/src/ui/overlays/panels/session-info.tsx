@@ -183,7 +183,7 @@ function ContextMeter(props: { readonly usage: SessionContextUsage }): JSXNode {
 
 /**
  * Key/value rows, free lines as notes between them. The provider's values are
- * machine strings (`mono`); elsewhere (LSP, MCP servers) the keys are names
+ * machine strings (`mono`); elsewhere (MCP servers) the keys are names
  * (role `omp.info.names`).
  */
 function entryRows(entries: readonly ReportEntry[], mono: boolean): JSXNode[] {

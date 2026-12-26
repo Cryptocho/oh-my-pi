@@ -16,16 +16,8 @@ import type { Composer } from "../src/ui/composer/composer";
 import { HtmlFormModel } from "../src/ui/forms/html-form";
 import type { OverlayHandle } from "../src/ui/shell";
 import type { InputHarness } from "./helpers/input-harness";
-import { trackUnhandled } from "./helpers/rejection";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
-import {
-	createInputContext,
-	fakeNode,
-	gate,
-	type InputContextOptions,
-	nextCall,
-	submitDraft,
-} from "./helpers/tcodingagen16";
+import { createInputContext, fakeNode, type InputContextOptions, nextCall, submitDraft } from "./helpers/tcodingagen16";
 import { key, sendKey } from "./ui/composer/harness";
 
 const KEYS: KeybindingsConfig = {
@@ -92,17 +84,6 @@ const enhancedTextPaste = (t: Target, text: string) => enhancedPaste(t, ["text/p
 /** Make shell pastes reach the focused composer as the shell does: past the interceptors, to its field. */
 function deliverPastesToComposer(t: { fn: { shell: { paste: Mock<(text: string) => boolean> } }; editor: Composer }) {
 	t.fn.shell.paste.mockImplementation(text => t.editor.field.handlers.onPaste?.({ text }) ?? false);
-}
-
-/** An extension runner whose `input` hook awaits `hook` for each text. */
-function inputHookRunner(hook: (text: string) => Promise<void> | void) {
-	return {
-		hasHandlers: (event: string) => event === "input",
-		emitInput: async (text: string) => {
-			await hook(text);
-			return undefined;
-		},
-	};
 }
 
 afterEach(() => {
@@ -190,43 +171,6 @@ describe("InputController keybinding setup", () => {
 		},
 	);
 
-	it.each([
-		["b", "handlesBtwBranchKey", "", false, "composer"],
-		["b", "handlesBtwBranchKey", "build", false, "unhandled"],
-		["b", "hasActiveBtw", "", false, "unhandled"],
-		["b", "handlesBtwBranchKey", "", true, "unhandled"],
-		["c", "canCopyBtw", "", false, "composer"],
-		["c", "canCopyBtw", "continue", false, "unhandled"],
-		["c", undefined, "", false, "unhandled"],
-		["c", "canCopyBtw", "", true, "unhandled"],
-		["x", "hasActiveBtw", "", false, "unhandled"],
-	] as const)("/btw key %s with %s, draft %p, input focused %p → %s", (id, enable, draft, focusInput, stage) => {
-		const t = createContext();
-		if (enable) t.fn[enable].mockReturnValue(true);
-		t.editor.setText(draft);
-		if (focusInput) t.setFocused(fakeNode("input"));
-		new InputController(t.ctx).setupKeyHandlers();
-		expect(t.press(id)).toBe(stage);
-		const handled = t.fn.handleBtwBranchKey.mock.calls.length + t.fn.handleBtwCopyKey.mock.calls.length;
-		expect(handled).toBe(stage === "composer" ? 1 : 0);
-	});
-
-	it("opens inline follow-up only with an empty focused editor and a ready BTW answer", () => {
-		const { editor, fn, press, setFocused } = wired();
-		expect(press("f")).toBe("unhandled");
-		fn.canFollowUpBtw.mockReturnValue(true);
-		editor.setText("finish this draft");
-		expect(press("f")).toBe("unhandled");
-		editor.setText("");
-		setFocused(fakeNode("input"));
-		expect(press("f")).toBe("unhandled");
-		expect(fn.handleBtwFollowUpKey).not.toHaveBeenCalled();
-
-		setFocused(editor.field);
-		expect(press("f")).toBe("composer");
-		expect(fn.handleBtwFollowUpKey).toHaveBeenCalledTimes(1);
-	});
-
 	it("leaves ← to an overlay open over a focused subagent's view", () => {
 		const { press, setFocused } = wired({ ctx: { focusedAgentId: "Worker", lastLeftTapTime: 0 } });
 		// The empty composer owns the ←← back-to-main gesture.
@@ -300,78 +244,6 @@ describe("InputController keybinding setup", () => {
 			expect(t.editor.text()).toBe("");
 		}
 	});
-	it("routes extension shortcuts by their canonical key id", () => {
-		const handler = vi.fn();
-		const extensionRunner = {
-			getShortcuts: () => new Map([["shift+ctrl+k", { extensionPath: "ext", handler }]]),
-			isExtensionActive: () => true,
-			createCommandContext: () => ({}),
-			runScoped: (run: () => void) => run(),
-			emitError: vi.fn(),
-		};
-		const { press } = wired({ session: { extensionRunner } });
-		expect(press("ctrl+shift+k")).toBe("composer");
-		expect(handler).toHaveBeenCalledTimes(1);
-	});
-	it("routes F6 to an extension shortcut when no server compaction accepted the stop", () => {
-		const handler = vi.fn();
-		const abortServerCompaction = vi.fn(() => false);
-		const extensionRunner = {
-			getShortcuts: () => new Map([["f6", { extensionPath: "ext", handler }]]),
-			isExtensionActive: () => true,
-			createCommandContext: () => ({}),
-			runScoped: (run: () => void) => run(),
-			emitError: vi.fn(),
-		};
-		const { press } = wired({ session: { abortServerCompaction, extensionRunner } });
-
-		expect(press("f6")).toBe("composer");
-		expect(abortServerCompaction).toHaveBeenCalledTimes(1);
-		expect(handler).toHaveBeenCalledTimes(1);
-	});
-	it.each([
-		[
-			"async rejection",
-			async () => {
-				throw new Error("boom");
-			},
-		],
-		[
-			"sync throw",
-			() => {
-				throw new Error("boom");
-			},
-		],
-	] as const)(
-		"reports an extension shortcut %s through emitError instead of an unhandled rejection",
-		async (_name, handler) => {
-			const emitError = vi.fn();
-			const extensionRunner = {
-				getShortcuts: () => new Map([["ctrl+shift+k", { extensionPath: "/ext/fail.ts", handler }]]),
-				isExtensionActive: () => true,
-				createCommandContext: () => ({}),
-				runScoped: <T>(run: () => T) => run(),
-				emitError,
-			};
-			const { press } = wired({ session: { extensionRunner } });
-			const tracker = trackUnhandled();
-			try {
-				expect(press("ctrl+shift+k")).toBe("composer");
-				// Let the event loop report any unhandled rejection before checking.
-				const { promise, resolve } = Promise.withResolvers<void>();
-				setImmediate(resolve);
-				await promise;
-				expect(tracker.capture()).toEqual([]);
-			} finally {
-				tracker.release();
-			}
-			expect(emitError).toHaveBeenCalledTimes(1);
-			expect(emitError).toHaveBeenCalledWith(
-				expect.objectContaining({ extensionPath: "/ext/fail.ts", event: "shortcut", error: "boom" }),
-			);
-		},
-	);
-
 	function withCompactionQueue(options: InputContextOptions = {}) {
 		const t = createContext(options);
 		const handleCompactCommand = vi.fn(async (_instructions?: string, _mode?: string) => "ok" as const);
@@ -458,65 +330,6 @@ describe("InputController keybinding setup", () => {
 		expect(ctx.yieldCompaction).toBeUndefined();
 	});
 
-	it("keeps submission order when an input hook delays a follow-up /compact (Ctrl+Enter and Enter)", async () => {
-		for (const viaEnter of [false, true]) {
-			const hook = gate();
-			const { ctx, editor, session, queueCompactionMessage } = withCompactionQueue({
-				session: {
-					isStreaming: true,
-					extensionRunner: inputHookRunner(text => (text.startsWith("/compact") ? hook.hold() : undefined)),
-				},
-			});
-			const controller = new InputController(ctx);
-			controller.setupEditorSubmitHandler();
-
-			editor.setText("/compact");
-			const compact = controller.handleFollowUp();
-			let message: unknown;
-			if (viaEnter) message = submitDraft(editor, "=> after the compaction");
-			else {
-				editor.setText("after the compaction");
-				message = controller.handleFollowUp();
-			}
-			hook.release();
-			await Promise.all([compact, message]);
-
-			expect(ctx.yieldCompaction?.text).toBe("/compact");
-			expect(session.prompt).not.toHaveBeenCalled();
-			expect(session.followUp).not.toHaveBeenCalled();
-			if (viaEnter) expect(ctx.compactionQueuedMessages.map(entry => entry.text)).toEqual(["after the compaction"]);
-			else
-				expect(queueCompactionMessage).toHaveBeenCalledWith("after the compaction", "followUp", undefined, {
-					preserveDraft: true,
-					richText: ["after the compaction"],
-				});
-		}
-	});
-
-	it("returns a follow-up /compact to the editor when the conversation changed during its input hook", async () => {
-		const sessionManager = {
-			sessionId: "session-1",
-			getSessionId: () => sessionManager.sessionId,
-			getLeafId: () => null,
-		};
-		const { ctx, editor, handleCompactCommand } = withCompactionQueue({
-			// The user resumes another session while the hook runs.
-			session: {
-				isStreaming: true,
-				extensionRunner: inputHookRunner(() => void (sessionManager.sessionId = "session-2")),
-			},
-		});
-		Object.assign(ctx, { sessionManager });
-
-		editor.setText("/compact");
-		await new InputController(ctx).handleFollowUp();
-
-		expect(handleCompactCommand).not.toHaveBeenCalled();
-		expect(ctx.yieldCompaction).toBeUndefined();
-		expect(editor.text()).toBe("/compact");
-		expect(ctx.showWarning).toHaveBeenCalledTimes(1);
-	});
-
 	it("hands input queued during a compaction back to the editor on a session reset", () => {
 		const { ctx, editor } = withCompactionQueue();
 		ctx.compactionQueuedMessages.push({ text: "typed while compacting", mode: "followUp" });
@@ -536,10 +349,15 @@ describe("InputController keybinding setup", () => {
 		expect(session.prompt).toHaveBeenCalledTimes(1);
 	});
 
-	it("tracks an Enter submission until it reaches the session", async () => {
-		const hook = gate();
+	it("tracks an Enter submission once it reaches the session", async () => {
+		const entered = Promise.withResolvers<void>();
 		const { ctx, editor } = withCompactionQueue({
-			session: { isStreaming: true, extensionRunner: inputHookRunner(hook.hold) },
+			session: { isStreaming: true },
+		});
+		const session = ctx.session;
+		vi.spyOn(session, "prompt").mockImplementation(async () => {
+			entered.resolve();
+			return true;
 		});
 		const controller = new InputController(ctx);
 		controller.setupEditorSubmitHandler();
@@ -549,12 +367,10 @@ describe("InputController keybinding setup", () => {
 		const waiting = controller.waitForSubmissionDispatches().then(() => {
 			dispatched = true;
 		});
-		for (let i = 0; i < 20; i++) await Promise.resolve();
-		expect(dispatched).toBe(false);
-
-		hook.release();
-		await Promise.all([submitted, waiting]);
+		await entered.promise;
+		await waiting;
 		expect(dispatched).toBe(true);
+		await Promise.all([submitted, waiting]);
 	});
 
 	it("returns a request stranded by a switch to the editor before routing new input", async () => {

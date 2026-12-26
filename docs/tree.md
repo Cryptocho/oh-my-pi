@@ -196,7 +196,7 @@ selected node
 
 ## Summary-on-switch flow
 
-Summary prompting is controlled by `branchSummary.enabled` (default `false`) and applies to both pickers. `Shift+Enter` in `/tree` requests summarization directly regardless of the prompt setting. A model must be available; provider credentials are checked only when the built-in summarizer runs (not for hook-supplied summaries or an empty abandoned path).
+Summary prompting is controlled by `branchSummary.enabled` (default `false`) and applies to both pickers. `Shift+Enter` in `/tree` requests summarization directly regardless of the prompt setting. A model must be available; provider credentials are checked only when the built-in summarizer runs and there are abandoned entries to summarize.
 
 When prompting is enabled, ordinary Enter offers:
 
@@ -215,11 +215,9 @@ Flow details:
 
 - flushes pending bash output and validates the target
 - collects abandoned-branch entries from old leaf to common ancestor
-- emits cancellable `session_before_tree`; an extension may supply the requested summary
-- runs the default summarizer only when requested, entries need summarizing, and no hook summary was supplied
+- runs the default summarizer only when requested and entries need summarizing
 - applies `branchWithSummary(...)`, `branch(newLeafId)`, or `resetLeaf()` as appropriate
 - rebuilds model context, checkpoint/rewind state, advisor state, todos, and provider sessions affected by the history rewrite
-- emits `session_tree` and rebuilds again if handlers may have appended entries
 
 If summary is requested but there is nothing to summarize, navigation proceeds without a summary entry.
 

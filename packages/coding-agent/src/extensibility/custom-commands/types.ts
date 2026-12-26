@@ -1,88 +1,63 @@
 /**
  * Custom command types.
  *
- * Custom commands are TypeScript modules that define executable slash commands.
- * Unlike markdown commands which expand to prompts, custom commands can execute
- * arbitrary logic with full access to the hook context.
+ * Internal executable slash-command types used by bundled commands and MCP
+ * prompts. User-authored Markdown prompts use PromptTemplate instead.
  */
 import type { type as ArkType } from "@oh-my-pi/omptype";
 import type * as TypeBox from "@oh-my-pi/omptype/typebox";
 import type * as zod from "@oh-my-pi/omptype/zod";
+import type { Model } from "@oh-my-pi/pi-ai";
 import type { ExtensionUIContext } from "../extensions/types";
-import type { ExecOptions, ExecResult, HookCommandContext } from "../../extensibility/hooks/types";
+import type { ExecOptions, ExecResult } from "../../exec/exec";
 import type { AutocompleteItem } from "../../autocomplete/autocomplete";
+import type { ModelRegistry } from "../../config/model-registry";
+import type { ReadonlySessionManager } from "../../session/session-manager";
+import type { SessionControlContext } from "../session-handler-types";
 import type * as PiCodingAgent from "../../index";
 
-// Re-export for custom commands to use
-export type { ExecOptions, ExecResult, HookCommandContext };
+export type { ExecOptions, ExecResult };
 
-/** Interactive capabilities available to user-invoked commands, not hooks. */
-export interface CustomCommandContext extends HookCommandContext {
+/** Runtime context available to user-invoked bundled commands. */
+export interface CustomCommandContext extends SessionControlContext {
 	ui: ExtensionUIContext;
+	hasUI: boolean;
+	cwd: string;
+	sessionManager: ReadonlySessionManager;
+	modelRegistry: ModelRegistry;
+	model: Model | undefined;
+	isIdle(): boolean;
+	abort(): void;
+	hasQueuedMessages(): boolean;
 	/** Aborts when the session is aborted while the command runs; pass it to work the command waits on. */
 	signal?: AbortSignal;
 }
 
 /**
- * API passed to custom command factory.
- * Similar to HookAPI but focused on command needs.
+ * API passed to bundled command constructors.
  */
 export interface CustomCommandAPI {
 	/** Current working directory */
 	cwd: string;
 	/** Execute a shell command */
 	exec(command: string, args: string[], options?: ExecOptions): Promise<ExecResult>;
-	/** Injected TypeBox shim (legacy/compat). */
+	/** TypeBox shim used by the bundled commands. */
 	typebox: typeof TypeBox;
-	/** Injected omptype schema builder for custom commands. */
+	/** omptype schema builder used by the bundled commands. */
 	arktype: typeof ArkType & { type: typeof ArkType };
-	/** Injected Zod-compatible omptype builder for custom commands. */
+	/** Zod-compatible omptype builder used by the bundled commands. */
 	zod: typeof zod;
-	/** Injected pi-coding-agent exports */
+	/** Internal coding-agent exports used by bundled commands. */
 	pi: typeof PiCodingAgent;
 }
 
 /**
- * Custom command definition.
+ * Executable command definition.
  *
  * Commands can either:
  * - Return a string to be sent to the LLM as a prompt
  * - Return void/undefined to do nothing (fire-and-forget)
  *
- * @example
- * ```typescript
- * const factory: CustomCommandFactory = (pi) => ({
- *	  name: "deploy",
- *	  description: "Deploy current branch to staging",
- *	  async execute(args, ctx) {
- *		 const env = args[0] || "staging";
- *		 const confirmed = await ctx.ui.confirm("Deploy", `Deploy to ${env}?`);
- *		 if (!confirmed) return;
- *
- *		 const result = await pi.exec("./deploy.sh", [env]);
- *		 if (result.exitCode !== 0) {
- *			ctx.ui.notify(`Deploy failed: ${result.stderr}`, "error");
- *			return;
- *		 }
- *
- *		 ctx.ui.notify("Deploy successful!", "info");
- *		 // No return = no prompt sent to LLM
- *	  }
- * });
- * ```
- *
- * @example
- * ```typescript
- * // Return a prompt to send to the LLM
- * const factory: CustomCommandFactory = (pi) => ({
- *	  name: "git:status",
- *	  description: "Show git status and suggest actions",
- *	  async execute(args, ctx) {
- *		 const result = await pi.exec("git", ["status", "--porcelain"]);
- *		 return `Here's the git status:\n\`\`\`\n${result.stdout}\`\`\`\nSuggest what to do next.`;
- *	  }
- * });
- * ```
  */
 export interface CustomCommand {
 	/** Command name (can include namespace like "git:commit") */
@@ -111,31 +86,17 @@ export interface CustomCommand {
 	): Promise<string | undefined> | string | undefined;
 }
 
-/**
- * Factory function that creates custom command(s).
- * Can return a single command or an array of commands.
- */
-export type CustomCommandFactory = (
-	api: CustomCommandAPI,
-) => CustomCommand | CustomCommand[] | Promise<CustomCommand | CustomCommand[]>;
-
-/** Source of a loaded custom command */
-export type CustomCommandSource = "bundled" | "user" | "project";
+/** Source of an in-process command definition. */
+export type CustomCommandSource = "bundled";
 
 /** Loaded custom command with metadata */
 export interface LoadedCustomCommand {
-	/** Original path to the command module */
+	/** Stable internal identifier for the command source */
 	path: string;
-	/** Resolved absolute path */
+	/** Stable internal identifier for the command source */
 	resolvedPath: string;
 	/** The command definition */
 	command: CustomCommand;
-	/** Where the command was loaded from */
+	/** Where the command was registered */
 	source: CustomCommandSource;
-}
-
-/** Result from loading custom commands */
-export interface CustomCommandsLoadResult {
-	commands: LoadedCustomCommand[];
-	errors: Array<{ path: string; error: string }>;
 }

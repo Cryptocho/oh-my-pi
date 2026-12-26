@@ -2,11 +2,9 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { KeybindingsManager, setKeybindings } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { Extension } from "@oh-my-pi/pi-coding-agent/extensibility/inventory/types";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import type { SessionMessageEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { ExtensionListModel } from "../src/ui/overlays/panels/extension-list-model";
 import { HistorySearch } from "../src/ui/overlays/pickers/history-search";
 import { RewindSelector } from "../src/ui/overlays/pickers/rewind-selector";
 import { SessionSelector } from "../src/ui/overlays/pickers/session-selector";
@@ -87,20 +85,6 @@ function node(
 				? { ...base, type: "model_change", model: "test/model" }
 				: { ...base, type: "message", message },
 		children,
-	};
-}
-
-function createExtension(id: string): Extension {
-	return {
-		id,
-		kind: "tool",
-		name: id,
-		displayName: id,
-		description: id,
-		path: `/tmp/${id}.md`,
-		source: { provider: "test-provider", providerName: "Test Provider", level: "project" },
-		state: "active",
-		raw: {},
 	};
 }
 
@@ -286,16 +270,6 @@ describe("selector navigation keybindings", () => {
 		} finally {
 			resetSettingsForTest();
 		}
-	});
-
-	it("navigates the extension list with tui.select.down while bare j/k feed the search filter", () => {
-		setKeybindings(TEST_KEYBINDINGS);
-		const list = new ExtensionListModel(["tool-a", "tool-b"].map(createExtension));
-		list.key("ctrl+n", undefined);
-		expect(list.selectedExtension()?.id).toBe("tool-a");
-		const search = new ExtensionListModel(["jira", "json", "apple"].map(createExtension));
-		for (const ch of "jira") search.key(ch, ch);
-		expect(search.search.text).toBe("jira");
 	});
 
 	it("uses tui.select.down in history search", async () => {

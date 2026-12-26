@@ -321,7 +321,7 @@ async function resolveModelChange(session: ToolSession, selector: string): Promi
 	if (cfgTaskDisabledAgents.get(session.settings).includes(kind)) {
 		throw new Error(`Agent kind "${kind}" is disabled in settings.`);
 	}
-	const { agents } = await discoverAgents(session.cwd, undefined, session.effectiveExtensionRoots?.());
+	const { agents } = await discoverAgents(session.cwd);
 	const agent = getAgent(agents, kind) ?? session.getSessionAgents?.().find(candidate => candidate.name === kind);
 	if (!agent) {
 		throw new Error(`Unknown agent kind "${kind}". Use a permitted task agent kind, optionally with :effort.`);

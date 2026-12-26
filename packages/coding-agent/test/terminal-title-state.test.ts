@@ -6,7 +6,6 @@ import {
 	disposeTerminalTitleState,
 	initTerminalTitleState,
 	popTerminalTitle,
-	setExtensionTerminalTitle,
 	setSessionTerminalTitle,
 	setTerminalSessionSource,
 	setTerminalTitlePrefix,
@@ -166,23 +165,11 @@ describe("disposeTerminalTitleState", () => {
 		expect(ticked(4000)).toEqual([]);
 	});
 
-	it("stops the clock under an extension title and resumes on either release path", () => {
-		setTerminalTitleState("working");
-		for (const release of [() => setExtensionTerminalTitle(""), () => setSessionTerminalTitle("next")]) {
-			setExtensionTerminalTitle("owned");
-			setTerminalTitleState("working");
-			expect(vi.getTimerCount()).toBe(0);
-			release();
-			expect(ticked(DEFAULT_SPINNER_INTERVAL_MS)).toHaveLength(1);
-		}
-	});
-
 	it.each([
 		// `shutdown()` disposes before `stop()` unsubscribes the session, so a live
 		// `#handleAgentStart` can still set `working`; dispose is teardown, not a pause.
 		{ label: "a run-state change", change: () => setTerminalTitleState("working") },
-		// Routine session updates (rename, cwd change, an extension `newSession()` resuming past its
-		// `await`) can land after shutdown; only `initTerminalTitleState` releases the latch.
+		// Routine session updates can land after shutdown; only `initTerminalTitleState` releases the latch.
 		{ label: "a routine session title update", change: () => setSessionTerminalTitle("late-async-session") },
 	])("latches: $label after dispose writes nothing and re-arms no spinner", ({ change }) => {
 		setTerminalTitleState("working");
@@ -262,7 +249,7 @@ describe("disposeTerminalTitleState", () => {
 		expect(titles()).toEqual(["π > my-project"]);
 	});
 
-	it("puts the title prefix before the live title but not before an extension's title", () => {
+	it("puts the title prefix before the live title and removes it when cleared", () => {
 		setTerminalTitlePrefix(" 🔵 ");
 		expect(titles()).toEqual(["🔵 π > my-project"]);
 		reset();
@@ -270,9 +257,6 @@ describe("disposeTerminalTitleState", () => {
 		const ticks = ticked(DEFAULT_SPINNER_INTERVAL_MS * 2);
 		expect(ticks.length).toBeGreaterThan(0);
 		for (const title of ticks) expect(title).toMatch(/^🔵 π \S my-project$/);
-		reset();
-		setExtensionTerminalTitle("owned");
-		expect(titles()).toEqual(["owned"]);
 		reset();
 		setSessionTerminalTitle("next");
 		setTerminalTitlePrefix("");

@@ -57,7 +57,6 @@ function sessionWithJobs(
 		}
 	};
 	const session = {
-		extensionRunner: undefined,
 		subscribe: () => () => {},
 		settings,
 		isDisposed: false,

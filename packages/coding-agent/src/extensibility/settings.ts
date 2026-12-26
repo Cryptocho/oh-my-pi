@@ -7,8 +7,6 @@ import { DEFAULT_SKILLS_URL } from "@oh-my-pi/pi-wire/skillshare";
 
 const EMPTY_STRING_ARRAY: string[] = [];
 
-export const cfgExtensions = register({ id: "extensions", type: "array", default: EMPTY_STRING_ARRAY });
-
 /**
  * `disabledExtensions` as configured: non-empty project and `--config` lists add to the global one.
  * Read {@link cfgDisabledExtensions} for the ids actually disabled.
@@ -146,57 +144,5 @@ export const cfgCommandsEnableOpencodeProject = register({
 		group: "Commands & Skills",
 		label: "OpenCode Project Commands",
 		description: "Load commands from .opencode/commands/",
-	},
-});
-
-export const cfgExtensionHandlersToolCallTimeoutMs = register({
-	id: "extensionHandlers.toolCallTimeoutMs",
-	type: "number",
-	default: 30_000,
-	ui: {
-		tab: "tools",
-		group: "Extensions",
-		label: "Tool Call Handler Timeout (ms)",
-		description:
-			"Positive finite active-work timeout for extension tool_call handlers; invalid values use 30000ms, and time awaiting OMP-owned dialogs does not count",
-	},
-});
-
-export const cfgExtensionHandlersModeControl = register({
-	id: "extensionHandlers.modeControl",
-	type: "boolean",
-	default: true,
-	ui: {
-		tab: "tools",
-		group: "Extensions",
-		label: "Extension Mode Control",
-		description:
-			"Let extensions enter and exit plan, goal, and loop modes via ctx.sessionModes.set(); reading mode state stays available",
-	},
-});
-
-export const cfgExtensionAssistantTextRenderers = register({
-	id: "extensionRenderers.assistantText",
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "tools",
-		group: "Extensions",
-		label: "Extension Reply Renderers",
-		description:
-			"Let extensions change how assistant replies are drawn, redraw a reply in place, and receive clicks on their own links; the session, exports and model context keep the reply as written",
-	},
-});
-
-export const cfgExtensionTranscriptPresenters = register({
-	id: "extensionRenderers.transcriptPresenters",
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "tools",
-		group: "Extensions",
-		label: "Extension Transcript Presenters",
-		description:
-			"Let extensions draw transcript blocks such as tool calls in full, as one compact row, or hidden; the session, exports and model context are unchanged",
 	},
 });

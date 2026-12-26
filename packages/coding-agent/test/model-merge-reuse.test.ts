@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, spyOn, test, vi } from "bun:test";
-import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import * as catalogModels from "@oh-my-pi/pi-catalog/models";
@@ -56,7 +55,7 @@ describe("model merge reuse", () => {
 		expect(stale.compat.supportsDeveloperRole).toBe(!expected);
 	});
 
-	test("an equivalent merge rechecks effective prices and the current runtime rules", () => {
+	test("an equivalent merge rechecks effective prices when the next price card starts", () => {
 		const clock = spyOn(Date, "now").mockReturnValue(999);
 		const model = fixtureModel();
 		model.provider = "merge-fixture-provider";
@@ -68,16 +67,9 @@ describe("model merge reuse", () => {
 			],
 		};
 		const before = mergeDiscoveredModel(model, model);
-		const supportsDeveloperRole = !before.compat.supportsDeveloperRole;
-		setRuntimeProviderRule(model.provider, { "supports-developer-role": supportsDeveloperRole });
-		try {
-			clock.mockReturnValue(1_000);
-			const after = mergeDiscoveredModel(model, model);
-			expect([before.cost.input, after.cost.input, model.cost.input]).toEqual([0, 7, 0]);
-			expect(after.compat.supportsDeveloperRole).toBe(supportsDeveloperRole);
-		} finally {
-			setRuntimeProviderRule(model.provider, undefined);
-		}
+		clock.mockReturnValue(1_000);
+		const after = mergeDiscoveredModel(model, model);
+		expect([before.cost.input, after.cost.input, model.cost.input]).toEqual([0, 7, 0]);
 	});
 
 	test("cached replacements inherit missing limits and flags without overwriting explicit false values", () => {

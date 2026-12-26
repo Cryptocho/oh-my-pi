@@ -136,9 +136,9 @@ const codingAgentRuntimePathPatterns = [
 	/^test\/(session|session-manager|task|internal-urls)\//,
 	/^test\/session[^/]*\.test\.ts$/,
 	/^test\/session-manager[^/]*\.test\.ts$/,
-	/^test\/(extensions?|plugin|autolearn|skills|marketplace|oauth)[^/]*\.test\.ts$/,
+	/^test\/(extensions?|autolearn|skills|oauth)[^/]*\.test\.ts$/,
 	/^test\/[^/]*oauth[^/]*\.test\.ts$/,
-	/^test\/(extensibility|discovery|tool-discovery|goals|marketplace)\//,
+	/^test\/(extensibility|discovery|tool-discovery|goals)\//,
 	/^test\/(model|model-|model-registry|model-resolver|compaction)[^/]*\.test\.ts$/,
 ];
 

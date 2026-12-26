@@ -2,46 +2,50 @@ import { expect, test } from "bun:test";
 import { buildCommandCatalog, type DesktopCommand } from "./catalog";
 import { commandArguments, commandTitle, inlineSuggestions, searchCommands, slashInput } from "./command-search";
 
-const plugins: DesktopCommand = {
-	name: "plugins",
-	aliases: ["plugin"],
+const sessionCommand: DesktopCommand = {
+	name: "session",
+	aliases: ["sess"],
 	source: "builtin",
-	description: "Manage plugins",
+	description: "查看会话信息",
+	input: { hint: "[info|pin <account>]" },
 	subcommands: [
-		{ name: "list", description: "List installed plugins" },
-		{ name: "enable", usage: "<plugin>" },
+		{ name: "info", description: "查看会话详情" },
+		{ name: "pin", description: "固定当前提供方的账号", usage: "<account>" },
 	],
 };
 
 test("an exact alias outranks a matching prefix; Chinese titles and original descriptions remain searchable", () => {
-	const catalog: DesktopCommand[] = [{ name: "plugin-tools", source: "extension", description: "管理工具" }, plugins];
-	expect(searchCommands(catalog, "PLUGIN")[0]).toBe(plugins);
-	expect(searchCommands(catalog, "插件")).toEqual([plugins]);
-	expect(searchCommands(catalog, "manage")).toEqual([plugins]);
-	expect(searchCommands(catalog, "扩展 工具")[0]?.name).toBe("plugin-tools");
+	const catalog: DesktopCommand[] = [
+		{ name: "session-info", source: "file", description: "会话信息入口" },
+		sessionCommand,
+	];
+	expect(searchCommands(catalog, "SESS")[0]).toBe(sessionCommand);
+	expect(searchCommands(catalog, "会话信息与配置")[0]).toBe(sessionCommand);
+	expect(searchCommands(catalog, "查看会话信息")[0]).toBe(sessionCommand);
 });
 
 test("a custom command sharing a builtin name keeps its own meaning", () => {
-	const custom: DesktopCommand = { name: "plugins", source: "file", description: "查询物料" };
+	const custom: DesktopCommand = { name: "session", source: "file", description: "查询物料" };
 	expect(commandTitle(custom)).toBe("查询物料");
-	expect(searchCommands([custom], "插件")).toEqual([]);
+	expect(searchCommands([custom], "查询物料")).toEqual([custom]);
+	expect(searchCommands([custom], "会话信息与配置")).toEqual([]);
 });
 
 test("inline completion never replaces a path, pasted block or trailing command argument", () => {
-	const commands = [plugins];
+	const commands = [sessionCommand];
 	expect(inlineSuggestions(commands, "/tmp/foo")).toBeUndefined();
-	expect(inlineSuggestions(commands, "/plugins\nconst x = 1")).toBeUndefined();
-	expect(inlineSuggestions(commands, "/plugin en")?.options[0]?.name).toBe("enable");
-	const args = inlineSuggestions(commands, "/plugin enable my-plugin");
-	expect(args?.hint).toBe("<plugin>");
+	expect(inlineSuggestions(commands, "/session\nconst x = 1")).toBeUndefined();
+	expect(inlineSuggestions(commands, "/sess in")?.options[0]?.name).toBe("info");
+	const args = inlineSuggestions(commands, "/session pin account");
+	expect(args?.hint).toBe("<account>");
 	expect(args?.options).toEqual([]);
 });
 
 test("a Chinese verb search resolves the real subcommand and editing resumes until its argument is supplied", () => {
-	expect(commandArguments(plugins, "启用").options[0]?.name).toBe("enable");
-	expect(commandArguments(plugins, "enable  ").missing).toBe(true);
-	expect(commandArguments(plugins, "enable 中文插件").missing).toBe(false);
-	expect(commandArguments(plugins, "list").missing).toBeFalsy();
+	expect(commandArguments(sessionCommand, "固定当前提供方").options[0]?.name).toBe("pin");
+	expect(commandArguments(sessionCommand, "pin  ").missing).toBe(true);
+	expect(commandArguments(sessionCommand, "pin account").missing).toBe(false);
+	expect(commandArguments(sessionCommand, "info").missing).toBeFalsy();
 });
 
 test("recent sessions can be found by title and project without completing a private ID into the draft", () => {
@@ -55,9 +59,9 @@ test("recent sessions can be found by title and project without completing a pri
 });
 
 test("a single slash opens the command list and unknown verbs cannot fall through to a user message", () => {
-	const catalog = [plugins];
+	const catalog = [sessionCommand];
 	expect(slashInput(catalog, "/")).toMatchObject({ command: undefined });
-	expect(inlineSuggestions(catalog, "/")?.options[0]?.name).toBe("plugins");
+	expect(inlineSuggestions(catalog, "/")?.options[0]?.name).toBe("session");
 	expect(slashInput(catalog, "/not-found 说明")).toMatchObject({ command: undefined });
 	expect(slashInput(catalog, "/not-found:provider/model")).toMatchObject({ command: undefined });
 	expect(slashInput(catalog, "/home/user/说明.ts:30")).toBeUndefined();
@@ -67,7 +71,7 @@ test("namespaced commands win over colon arguments, which win over path-based me
 	const catalog = buildCommandCatalog(
 		[
 			{ name: "model", source: "builtin", aliases: ["models"] },
-			{ name: "model:demo", source: "extension" },
+			{ name: "model:demo", source: "custom" },
 		],
 		{ sessionKind: "local", connected: true, modelsAvailable: true, running: true },
 	);

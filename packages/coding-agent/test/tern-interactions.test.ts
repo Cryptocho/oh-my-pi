@@ -147,7 +147,7 @@ async function withTern(
 		await ctl("size", "1200", "800", "2");
 		await ctl("reduce-motion", "on");
 		await ctl("ready");
-		// The temporary cwd and HOME isolate discovery. --no-extensions also hides bundled /annotate.
+		// The temporary cwd and HOME isolate resource discovery.
 		await enterText(
 			`${quotePosixArgv(["cd", dir.path()])} && exec ${quotePosixArgv([
 				"env",
@@ -165,7 +165,6 @@ async function withTern(
 				path.resolve(import.meta.dir, "../src/cli.ts"),
 				"--no-skills",
 				"--no-rules",
-				"--no-lsp",
 				...(entries ? ["--session", sessionPath] : ["--no-session"]),
 				"--model",
 				"smoke/alpha",

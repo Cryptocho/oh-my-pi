@@ -3,8 +3,8 @@
  * the prompts of its tools.
  *
  * Builds the session the way a launch does (settings, model scope, discovered SYSTEM/APPEND_SYSTEM files, skills,
- * rules, context files, extensions, MCP servers), lets MCP discovery and deferred extensions settle so their tools are
- * in the prompt, prints, and disposes the session. Nothing is persisted and nothing is sent to a model.
+ * rules, context files, and MCP servers), lets MCP discovery settle so its tools are in the prompt, prints, and
+ * disposes the session. Nothing is persisted and nothing is sent to a model.
  */
 import { getProjectDir } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
@@ -81,8 +81,7 @@ export async function runRenderSystemCommand(cmd: RenderSystemCommandArgs): Prom
 		cacheWarming: "off",
 	});
 	try {
-		// A first turn waits for both before building its prompt; their tools and instructions belong in it.
-		await session.loadDeferredExtensions();
+		// A first turn waits for MCP discovery before building its prompt so server tools belong in it.
 		await session.startPendingMCPDiscovery();
 		const blocks = cmd.toolPrompts ? toolPrompts(session, cmd.toolPrompts) : session.baseSystemPrompt;
 		if (blocks) process.stdout.write(`${blocks.join("\n\n")}\n`);

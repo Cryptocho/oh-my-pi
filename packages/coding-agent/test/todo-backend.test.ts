@@ -1,40 +1,51 @@
 /** An extension's todo backend mirrors the main session's todo list: omp commits a change, then hands the backend the whole list. */
-import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { Type } from "@oh-my-pi/omptype/typebox";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { bindBuiltinExtension, createExtensionRuntime } from "../src/extensibility/extensions/loader";
 import {
 	EXTENSION_HANDLER_TIMEOUT_MS,
+	ExtensionRunner,
 	SESSION_SHUTDOWN_HANDLER_TIMEOUT_MS,
 	testSetExtensionHandlerTimeoutMs,
 	testSetSessionShutdownHandlerTimeoutMs,
-} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+} from "../src/extensibility/extensions/runner";
 import type {
 	ExtensionFactory,
 	ExtensionUIContext,
 	TodoBackendChange,
 	TodoBackendDefinition,
-} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+} from "../src/extensibility/extensions/types";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
-import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { builtinRunnerFor } from "../src/session/agent-session-internal";
+import type { ToolSession } from "../src/tools";
+import { EventBus } from "../src/utils/event-bus";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgTodoBackend } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { TodoTool, USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/tools/todo";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { createRoot } from "@oh-my-pi/pi-tui";
 import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
 import * as themeLoader from "@oh-my-pi/pi-tui/theme/loader";
 import * as settingsWindowModule from "../src/ui/overlays/settings/settings";
 import type { TodoPhase, TodoToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import {
+	createTestRegistry,
+	createTestSession,
+	disposeTestSessions,
+	harnessDir,
+	type TestSessionOptions,
+} from "./helpers/t-agent-session-7";
 
 /** The settings window `/settings` opens for `session`: what it was given and how it reports changes. */
 async function openSettings(session: AgentSession, settings: Settings) {
@@ -132,60 +143,90 @@ const tasksOf = (backend: Tracker): string[][] =>
 
 describe("todo backend", () => {
 	let dir: TempDir;
-	let sessions: AgentSession[];
 
 	beforeEach(() => {
-		dir = TempDir.createSync("omp-todo-backend-");
-		sessions = [];
+		dir = harnessDir();
 	});
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
+		await disposeTestSessions();
 		resetSettingsForTest();
 		testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
 		testSetSessionShutdownHandlerTimeoutMs(SESSION_SHUTDOWN_HANDLER_TIMEOUT_MS);
-		for (const session of sessions) {
-			await session.dispose();
-			session.modelRegistry.authStorage.close();
-		}
-		dir.removeSync();
 	});
 
 	/** A session with `todo.backend` set to `backend`; `start: false` leaves `session_start` to the test. */
 	async function open(
 		extensions: ExtensionFactory[],
 		backend?: string,
-		options: Partial<CreateAgentSessionOptions> & { start?: boolean } = {},
+		options: Partial<TestSessionOptions> & { start?: boolean } = {},
 	): Promise<{ session: AgentSession; errors: string[] }> {
-		const { start, ...rest } = options;
-		const authStorage = createInMemoryAuthStorage();
-		const { session } = await createAgentSession({
+		const {
+			start,
+			settings: settingsOption,
+			sessionManager: managerOption,
+			registry: registryOption,
+			tools: extraTools = [],
+			config,
+			...rest
+		} = options;
+		const settings =
+			settingsOption instanceof Settings
+				? settingsOption
+				: Settings.isolated({
+						"compaction.enabled": false,
+						"retry.enabled": false,
+						...(backend === undefined ? {} : { "todo.backend": backend }),
+						...settingsOption,
+					});
+		const sessionManager =
+			managerOption === "persisted"
+				? SessionManager.create(dir.path(), path.join(dir.path(), "sessions"))
+				: (managerOption ?? SessionManager.inMemory(dir.path()));
+		const registry = registryOption ?? createTestRegistry(rest.model?.provider);
+		const sessionRef: { current?: AgentSession } = {};
+		const todoTool = new TodoTool({
 			cwd: dir.path(),
-			agentDir: dir.path(),
-			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, path.join(dir.path(), "models.yml")),
-			settings: Settings.isolated(backend === undefined ? {} : { "todo.backend": backend }),
-			sessionManager: SessionManager.inMemory(),
-			extensions,
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-			rules: [],
-			preloadedCustomToolPaths: [],
-			toolNames: ["read", "todo"],
+			hasUI: false,
+			getSessionFile: () => sessionRef.current?.sessionFile ?? null,
+			getSessionSpawns: () => "*",
+			settings,
+			getTodoPhases: () => sessionRef.current?.getTodoPhases() ?? [],
+			setTodoPhases: (phases: TodoPhase[]) => sessionRef.current?.setTodoPhases(phases),
+			applyTodoChange: (...args: Parameters<NonNullable<ToolSession["applyTodoChange"]>>) =>
+				sessionRef.current!.applyTodoChange(...args),
+		} as unknown as ToolSession);
+		const tools: AgentTool[] = [todoTool as unknown as AgentTool, ...extraTools];
+		const toolRegistry = new Map<string, AgentTool>(tools.map(tool => [tool.name, tool]));
+		const runtime = createExtensionRuntime();
+		const eventBus = new EventBus();
+		const bound = await Promise.all(
+			extensions.map((factory, index) =>
+				bindBuiltinExtension(factory, sessionManager.getCwd(), eventBus, runtime, `todo-test-${index}`),
+			),
+		);
+		const runner = new ExtensionRunner(
+			bound,
+			runtime,
+			sessionManager.getCwd(),
+			sessionManager,
+			registry.modelRegistry,
+		);
+		const { session } = createTestSession({
 			...rest,
+			settings,
+			sessionManager,
+			registry,
+			tools,
+			config: { ...config, extensionRunner: runner, toolRegistry },
 		});
-		sessions.push(session);
+		sessionRef.current = session;
 		const errors: string[] = [];
-		session.extensionRunner?.onError(error => {
+		builtinRunnerFor(session)?.onError(error => {
 			if (error.event.startsWith("todo_backend")) errors.push(error.error);
 		});
-		if (start !== false) await session.extensionRunner?.emit({ type: "session_start" });
+		if (start !== false) await builtinRunnerFor(session)?.emit({ type: "session_start" });
 		return { session, errors };
 	}
 
@@ -195,7 +236,7 @@ describe("todo backend", () => {
 		await tool.execute("call", params);
 	}
 
-	const settled = (session: AgentSession) => session.extensionRunner?.todoBackendSettled();
+	const settled = (session: AgentSession) => builtinRunnerFor(session)?.todoBackendSettled();
 
 	it("gets the whole list after a todo call, an edit outside the tool and /new", async () => {
 		const backend = tracker();
@@ -222,7 +263,7 @@ describe("todo backend", () => {
 		const backend = tracker();
 		const other = tracker("other");
 		const native = await open([backend.extension]);
-		const sub = await open([backend.extension], "tracker", { parentTaskPrefix: "0-Task" });
+		const sub = await open([backend.extension], "tracker", { config: { agentKind: "sub" } });
 		const selected = await open([backend.extension, other.extension], "other");
 
 		for (const { session } of [native, sub, selected]) {
@@ -337,8 +378,8 @@ describe("todo backend", () => {
 		await settled(early.session);
 		expect(backend.calls).toEqual([]);
 
-		await early.session.extensionRunner?.emit({ type: "session_start" });
-		await fresh.session.extensionRunner?.emit({ type: "session_start" });
+		await builtinRunnerFor(early.session)?.emit({ type: "session_start" });
+		await builtinRunnerFor(fresh.session)?.emit({ type: "session_start" });
 		await settled(early.session);
 		await settled(fresh.session);
 
@@ -412,7 +453,7 @@ describe("todo backend", () => {
 
 	/** Lets a held backend call finish once dispose has begun closing the backend, which nothing else signals to a test. */
 	function releaseOnClose(session: AgentSession, release: () => void): void {
-		const runner = session.extensionRunner;
+		const runner = builtinRunnerFor(session);
 		if (!runner) throw new Error("the session has no extension runner");
 		const close = runner.closeTodoBackend.bind(runner);
 		spyOn(runner, "closeTodoBackend").mockImplementation(() => {
@@ -469,7 +510,9 @@ describe("todo backend", () => {
 		// A call omp still raced against the handler budget would keep a host's process alive for
 		// the rest of those 30 s.
 		const left = await Promise.race([
-			session.extensionRunner?.todoBackendSettled().then(() => "no call"),
+			builtinRunnerFor(session)
+				?.todoBackendSettled()
+				.then(() => "no call"),
 			// Not a wait: a task queued behind the microtasks of a call chain that has settled.
 			Bun.sleep(0).then(() => "a running call"),
 		]);
@@ -520,73 +563,8 @@ describe("todo backend", () => {
 			"no replace",
 			"apply",
 		]);
-		expect([...(session.extensionRunner?.getTodoBackends().keys() ?? [])]).toEqual(["twice"]);
+		expect([...(builtinRunnerFor(session)?.getTodoBackends().keys() ?? [])]).toEqual(["twice"]);
 		expect(called).toEqual(["second"]);
-	});
-
-	it("an id two extensions registered goes to the first; with that one disabled the next takes it over and gets the list, and with neither it is reported as unregistered", async () => {
-		const first = tracker();
-		const second = tracker();
-		const { session, errors } = await open([first.extension, second.extension], "tracker");
-
-		session.commitTodoPhases(list("a"));
-		await settled(session);
-		const holder = session.extensionRunner?.getTodoBackends().get("tracker")?.extension;
-		session.extensionRunner?.setSuspendedExtensions(extension => extension === holder);
-		session.commitTodoPhases(list("a"));
-		await settled(session);
-		session.extensionRunner?.setSuspendedExtensions(() => true);
-		session.commitTodoPhases(list("a", "b"));
-		await settled(session);
-
-		expect(tasksOf(first)).toEqual([["a"]]);
-		expect(tasksOf(second)).toEqual([["a"]]);
-		expect(errors).toEqual([
-			expect.stringContaining('todo backend "tracker" is ignored'),
-			expect.stringContaining('No enabled extension registers the todo backend "tracker"'),
-		]);
-	});
-
-	it("a backend selected by a settings change that also enables its extension is not reported as unregistered, and gets the list with the next change", async () => {
-		const backend = tracker();
-		const { session, errors } = await open([backend.extension]);
-		session.commitTodoPhases(list("a"));
-		session.extensionRunner?.setSuspendedExtensions(() => true);
-
-		// What a config reload or a move to another project does: the setting lands before the extension.
-		// An approved `cfg://` write can too, and it also runs the settings panel's hook.
-		cfgTodoBackend.set(session.settings, "tracker");
-		const panel = new SelectorController({
-			session,
-			settings: session.settings,
-		} as unknown as InteractiveModeContext);
-		panel.handleSettingChange(cfgTodoBackend.id, "tracker");
-		await settled(session);
-		session.extensionRunner?.setSuspendedExtensions(() => false);
-		await settled(session);
-		const beforeNextChange = tasksOf(backend);
-		session.commitTodoPhases(list("a", "b"));
-		await settled(session);
-
-		expect(errors).toEqual([]);
-		expect(beforeNextChange).toEqual([]);
-		expect(tasksOf(backend)).toEqual([["a", "b"]]);
-	});
-
-	it("two extensions that register one shared backend object are still two holders: on takeover the next one gets the list", async () => {
-		const taken: TodoPhase[][] = [];
-		const shared: TodoBackendDefinition = { id: "tracker", replace: phases => void taken.push(phases) };
-		const register: ExtensionFactory = pi => pi.registerTodoBackend(shared);
-		const { session } = await open([register, register], "tracker");
-
-		session.commitTodoPhases(list("a"));
-		await settled(session);
-		const holder = session.extensionRunner?.getTodoBackends().get("tracker")?.extension;
-		session.extensionRunner?.setSuspendedExtensions(extension => extension === holder);
-		session.commitTodoPhases(list("a"));
-		await settled(session);
-
-		expect(taken).toEqual([list("a"), list("a")]);
 	});
 
 	it("a backend its extension registers again while the session runs gets the list at the next commit, changed or not", async () => {
@@ -774,7 +752,7 @@ describe("todo backend", () => {
 		it("a subagent's call asks no backend; a call from an eval cell is asked like the model's own", async () => {
 			const backend = tracker("tracker", true);
 			backend.refusal = "no";
-			const sub = await open([backend.extension], "tracker", { parentTaskPrefix: "0-Task" });
+			const sub = await open([backend.extension], "tracker", { config: { agentKind: "sub" } });
 			const main = await open([backend.extension], "tracker");
 			// What the eval and shell bridges pass.
 			const context: AgentToolContext = {
@@ -886,42 +864,29 @@ describe("todo backend", () => {
 			expect(backend.calls.at(-1)?.phases).toEqual(session.getTodoPhases());
 		});
 
-		it.each([
-			["is switched", "second"],
-			["changes owner", "tracker"],
-		])(
-			"a backend that %s while apply decides fails the call, saves nothing, and the new one is neither asked nor sent an empty list",
-			async (_label, secondId) => {
-				const first = tracker(secondId === "second" ? "first" : "tracker", true);
-				const second = tracker(secondId, true);
-				second.refusal = "never";
-				const { session } = await open(
-					[first.extension, second.extension],
-					secondId === "second" ? "first" : "tracker",
-				);
-				const gate = Promise.withResolvers<void>();
-				first.applyHold = gate.promise;
+		it("a backend that is switched while apply decides fails the call and saves nothing", async () => {
+			const first = tracker("first", true);
+			const second = tracker("second", true);
+			second.refusal = "never";
+			const { session } = await open([first.extension, second.extension], "first");
+			const gate = Promise.withResolvers<void>();
+			first.applyHold = gate.promise;
 
-				const asked = first.entered();
-				const pending = call(session, { op: "init", items: ["a"] });
-				await asked;
-				if (secondId === "second") cfgTodoBackend.override(session.settings, "second");
-				else {
-					const holder = session.extensionRunner?.getTodoBackends().get("tracker")?.extension;
-					session.extensionRunner?.setSuspendedExtensions(extension => extension === holder);
-				}
-				gate.resolve();
-				const result = await pending;
-				// The resend runs once the answer has settled, on microtasks only.
-				await Bun.sleep(0);
-				await settled(session);
+			const asked = first.entered();
+			const pending = call(session, { op: "init", items: ["a"] });
+			await asked;
+			cfgTodoBackend.override(session.settings, "second");
+			gate.resolve();
+			const result = await pending;
+			// The resend runs once the answer has settled, on microtasks only.
+			await Bun.sleep(0);
+			await settled(session);
 
-				expect(result.isError).toBe(true);
-				expect(textOf(result)).toContain("The todo backend changed");
-				expect(contents(session)).toEqual([]);
-				expect([second.asked, second.calls]).toEqual([[], []]);
-			},
-		);
+			expect(result.isError).toBe(true);
+			expect(textOf(result)).toContain("The todo backend changed");
+			expect(contents(session)).toEqual([]);
+			expect([second.asked, second.calls]).toEqual([[], []]);
+		});
 
 		it("a failed call's resend that finds native selected reaches the backend asked once it is selected again, list unchanged or not", async () => {
 			const backend = tracker("tracker", true);
@@ -988,7 +953,7 @@ describe("todo backend", () => {
 		async function vetoSession(
 			apply: TodoBackendDefinition["apply"],
 			responses: MockResponse[],
-			options: Partial<CreateAgentSessionOptions> = {},
+			options: Partial<TestSessionOptions> = {},
 		) {
 			const opened = await open([pi => pi.registerTodoBackend({ id: "veto", replace() {}, apply })], "veto", {
 				model: getBundledModel("anthropic", "claude-sonnet-4-5"),
@@ -1003,10 +968,19 @@ describe("todo backend", () => {
 		}
 
 		it("todo calls after bash in one message: apply sees the committed list; a refusal and a throw leave no retry reminder, and only the throw is an extension error", async () => {
-			// The bash executor reads the global settings: keep them in memory, off the user's agent.db.
-			await Settings.init({ inMemory: true, cwd: dir.path() });
-			// Written by the bash call itself as it ends: a real signal that it has finished.
+			// Written by the in-process bash stand-in after a deliberate delay.
 			const marker = path.join(dir.path(), "bash-done");
+			const bashTool: AgentTool = {
+				name: "bash",
+				label: "bash",
+				description: "Delayed bash test tool",
+				parameters: Type.Object({ command: Type.String() }),
+				async execute() {
+					await Bun.sleep(200);
+					await Bun.write(marker, "done");
+					return { content: [{ type: "text", text: "done" }] };
+				},
+			};
 			const asked: Array<{ op: string; bashDone: boolean; previous: TodoPhase[] }> = [];
 			const { session, errors, results, reminders } = await vetoSession(
 				async change => {
@@ -1021,7 +995,7 @@ describe("todo backend", () => {
 					{ content: ["ok"] },
 					{
 						content: [
-							// Real time: the bash call must still be running when an unscheduled todo call would be asked.
+							// The tool stays in flight when the model emits the following todo calls.
 							{
 								type: "toolCall",
 								id: "b",
@@ -1035,7 +1009,7 @@ describe("todo backend", () => {
 					},
 					{ content: ["ok"] },
 				],
-				{ toolNames: ["read", "todo", "bash"] },
+				{ tools: [bashTool] },
 			);
 
 			await session.prompt("go");
@@ -1101,7 +1075,7 @@ describe("todo backend", () => {
 				"ask",
 				{ start: false },
 			);
-			const runner = session.extensionRunner;
+			const runner = builtinRunnerFor(session);
 			if (!runner) throw new Error("session has no extension runner");
 			// The handler budget pauses around dialogs only when the session has a UI.
 			let confirmed = false;

@@ -1,7 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { CompactionPreparation } from "@oh-my-pi/pi-agent-core/compaction";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -75,15 +74,6 @@ describe("AgentSession payload-rejection 413 handling", () => {
 			settings?: ExtraSettings;
 		} = {},
 	): Promise<void> {
-		const extensionRunner = {
-			hasHandlers: (type: string) => type === "session_before_compact",
-			emit: async (event: { type: string; preparation?: CompactionPreparation }) => {
-				if (event.type !== "session_before_compact" || !event.preparation) return undefined;
-				const { firstKeptEntryId, tokensBefore } = event.preparation;
-				return { compaction: { summary: "compacted", firstKeptEntryId, tokensBefore, details: {} } };
-			},
-			emitBeforeAgentStart: async () => undefined,
-		};
 		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!bundled) throw new Error("Expected built-in anthropic model to exist");
 		const model = {
@@ -109,9 +99,10 @@ describe("AgentSession payload-rejection 413 handling", () => {
 			...(options.initialMessages ?? []),
 		];
 		for (const message of messages) sessionManager.appendMessage(message as never);
+		const summaryMock = createMockModel({ responses: [{ content: ["compacted"] }] });
 		const agent = new Agent({
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages },
-			...(options.streamFn ? { streamFn: options.streamFn } : {}),
+			streamFn: options.streamFn ?? summaryMock.stream,
 		});
 		session = new AgentSession({
 			agent,
@@ -122,7 +113,6 @@ describe("AgentSession payload-rejection 413 handling", () => {
 				...options.settings,
 			}),
 			modelRegistry,
-			extensionRunner: extensionRunner as never,
 		});
 	}
 

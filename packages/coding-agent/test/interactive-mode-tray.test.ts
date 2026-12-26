@@ -191,7 +191,7 @@ describe("InteractiveMode tray", () => {
 		await term.start();
 		vi.spyOn(term.frame.shell.host!, "feature").mockImplementation(name => name === "tray" && trayFeature());
 		vi.spyOn(term.frame.shell, "native").mockImplementation(() => native());
-		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, eventBus, term.frame);
+		mode = new InteractiveMode(session, "test", undefined, undefined, eventBus, term.frame);
 		await mode.init({ suppressWelcomeIntro: true });
 		return mode;
 	}

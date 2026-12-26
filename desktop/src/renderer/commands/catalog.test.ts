@@ -120,7 +120,7 @@ describe("slash command catalog", () => {
 		expect(findCommand(commands, "fast")?.disabled).toBeUndefined();
 	});
 
-	it("rebuilds from each RPC snapshot and preserves dynamic command metadata", () => {
+	it("rebuilds from each RPC snapshot, omits removed commands, and preserves native command metadata", () => {
 		const first = buildCommandCatalog([
 			rpcCommand({
 				name: "review",
@@ -131,7 +131,10 @@ describe("slash command catalog", () => {
 				source: "skill",
 			}),
 		]);
-		const refreshed = buildCommandCatalog([rpcCommand({ name: "deploy", source: "extension" })]);
+		const refreshed = buildCommandCatalog([
+			rpcCommand({ name: "deploy", source: "file", description: "部署项目" }),
+			rpcCommand({ name: "custom-run", aliases: ["cr"], source: "custom" }),
+		]);
 		const review = findCommand(first, "rv");
 		expect(review).toMatchObject({
 			name: "review",
@@ -140,7 +143,9 @@ describe("slash command catalog", () => {
 			input: { hint: "目标" },
 			subcommands: [{ name: "quick", description: "快速审查" }],
 		});
-		expect(findCommand(refreshed, "deploy")?.source).toBe("extension");
+		expect(findCommand(refreshed, "deploy")).toMatchObject({ source: "file", description: "部署项目" });
+		expect(findCommand(refreshed, "custom-run")).toMatchObject({ source: "custom", aliases: ["cr"] });
+		expect(findCommand(refreshed, "cr")?.name).toBe("custom-run");
 		expect(findCommand(refreshed, "review")).toBeUndefined();
 	});
 

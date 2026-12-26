@@ -24,8 +24,7 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { $env, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
-import type { ToolSession } from "..";
-import type { EffectiveExtensionRoots } from "../capability/types";
+import type { ToolSession } from "../tools/registry";
 import { normalizeModelPatternList, resolveEffectiveAgentModelSelection } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import taskDescriptionTemplate from "../prompts/tools/task.md" with { type: "text" };
@@ -48,7 +47,7 @@ import { AsyncJobError, type AsyncJobManagerApi } from "../async";
 import { cancelAgentRegistration } from "../async/job-control";
 import { AGENT_KILL_LABEL } from "../session/messages";
 import { callerTranscriptStorage, hasResolvableTranscript } from "../internal-urls/registry-helpers";
-import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "./discovery";
+import { type DiscoveryResult, discoverAgents } from "./discovery";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
 import { generateTaskName } from "./name-generator";
@@ -672,7 +671,7 @@ class TaskJobError extends AsyncJobError {}
 
 /**
  * Process-level create-time discovery memo and published reload snapshots,
- * keyed by resolved cwd, effective extension roots and discovery providers.
+ * keyed by resolved cwd.
  *
  * Startup can begin the scan before a ToolSession exists. `TaskTool.create`
  * looks up the session's current identity so it shares that work only if the
@@ -685,30 +684,21 @@ const discoveryMemo = new Map<string, Promise<DiscoveryResult>>();
 const discoverySnapshots = new Map<string, AgentDefinition[]>();
 let discoveryMemoFn: typeof discoverAgents | undefined;
 
-function discoveryCacheKey(
-	cwd: string,
-	extensionRoots?: EffectiveExtensionRoots,
-	sources = getAgentDiscoverySources(),
-): string {
-	return `${path.resolve(cwd)}\0${sources}\0${JSON.stringify(extensionRoots ?? null)}`;
+function discoveryCacheKey(cwd: string): string {
+	return path.resolve(cwd);
 }
 
-function discoverAgentsForCreate(
-	cwd: string,
-	extensionRoots?: EffectiveExtensionRoots,
-	refresh = false,
-): Promise<DiscoveryResult> {
+function discoverAgentsForCreate(cwd: string, refresh = false): Promise<DiscoveryResult> {
 	const fn = discoverAgents;
 	if (discoveryMemoFn !== fn) {
 		discoveryMemoFn = fn;
 		discoveryMemo.clear();
 		discoverySnapshots.clear();
 	}
-	const sources = getAgentDiscoverySources();
-	const key = discoveryCacheKey(cwd, extensionRoots, sources);
+	const key = discoveryCacheKey(cwd);
 	let pending = refresh ? undefined : discoveryMemo.get(key);
 	if (!pending) {
-		pending = fn(cwd, undefined, extensionRoots, sources);
+		pending = fn(cwd);
 		discoveryMemo.set(key, pending);
 		pending.catch(() => {
 			if (discoveryMemo.get(key) === pending) discoveryMemo.delete(key);
@@ -722,8 +712,8 @@ function discoverAgentsForCreate(
 }
 
 /** Rescan one cwd and publish its definitions to existing and future task tools. */
-export async function refreshAgentDiscovery(cwd: string, extensionRoots?: EffectiveExtensionRoots): Promise<void> {
-	await discoverAgentsForCreate(cwd, extensionRoots, true);
+export async function refreshAgentDiscovery(cwd: string): Promise<void> {
+	await discoverAgentsForCreate(cwd, true);
 }
 
 /** A spawn's `assignment`, labelling and displaying the run: its `task`, or every step as one brief. */
@@ -922,7 +912,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		});
 	}
 
-	/** Background-job lifecycle contract; inherited by extension replacements that delegate to Task. */
+	/** Background-job lifecycle contract used by Task and its internal callers. */
 	get delegationGuidance(): string {
 		return prompt.render(taskAsyncContractTemplate, {
 			waitTool: hasWaitTool(this.session),
@@ -932,9 +922,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	/** Dynamic description that reflects current task settings. */
 	get description(): string {
 		const disabledAgents = cfgTaskDisabledAgents.get(this.session.settings);
-		const agents =
-			discoverySnapshots.get(discoveryCacheKey(this.session.cwd, this.session.effectiveExtensionRoots?.())) ??
-			this.#discoveredAgents;
+		const agents = discoverySnapshots.get(discoveryCacheKey(this.session.cwd)) ?? this.#discoveredAgents;
 		const sessionAgents = this.session.advertisedSessionAgents?.() ?? this.session.getSessionAgents?.() ?? [];
 		const planMode = this.session.getPlanModeState?.()?.enabled === true;
 		const isolationEnabled = cfgTaskIsolationEnabled.get(this.session.settings);
@@ -1004,14 +992,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * and lenient argument fallbacks still deliver the field, and honoring it
 	 * would override the agent's configured thinking selector.
 	 */
-	/** Isolation request plus the session's agent block, LSP/IRC switches, and runtime cap, shared by preflight and dispatch. */
+	/** Isolation request plus the session's agent block, IRC switch, and runtime cap, shared by preflight and dispatch. */
 	#sessionRunParams(
 		params: TaskParams,
-	): Pick<StructuredSubagentRequest, "isolation" | "blockedAgent" | "enableLsp" | "enableIrc" | "maxRuntimeMs"> {
+	): Pick<StructuredSubagentRequest, "isolation" | "blockedAgent" | "enableIrc" | "maxRuntimeMs"> {
 		return {
 			...("isolated" in params ? { isolation: { requested: params.isolated } } : {}),
 			blockedAgent: this.#blockedAgent,
-			enableLsp: this.session.enableLsp ?? true,
 			enableIrc: isSessionIrcEnabled(this.session),
 			maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
 		};
@@ -1150,10 +1137,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	}
 
 	/** Start or reuse discovery of the agents a TaskTool will offer for this session scope. */
-	static async discoverAgents(
-		session: Pick<ToolSession, "cwd" | "effectiveExtensionRoots">,
-	): Promise<AgentDefinition[]> {
-		return (await discoverAgentsForCreate(session.cwd, session.effectiveExtensionRoots?.())).agents;
+	static async discoverAgents(session: Pick<ToolSession, "cwd">): Promise<AgentDefinition[]> {
+		return (await discoverAgentsForCreate(session.cwd)).agents;
 	}
 
 	/** Create a TaskTool synchronously from agents found by {@link TaskTool.discoverAgents}. */

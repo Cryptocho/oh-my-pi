@@ -51,7 +51,6 @@ import {
 	buildAggregatedToolCallResult,
 	dropMalformedContextMessages,
 } from "../shared-events";
-import { readonlySkillCopy, type Skill } from "../skills";
 import { startExtensionAgent } from "./agent-run";
 import { startExtensionJob } from "./async-jobs";
 import { aggregateExtensionFlags } from "./flags";
@@ -60,24 +59,15 @@ import { createExtensionModelQuery } from "./model-api";
 import { trackUserWaits, type UserWaitTracker } from "./user-wait";
 import { sanitizeDisplayLine } from "../inventory/display-text";
 import type { TodoApplyOutcome, TodoPhase } from "../../tools/details/todo";
-import { extensionLinkClicksAvailable } from "./link-clicks";
 import { createNoOpUIContext } from "./noop-ui-context";
-import {
-	notifyTranscriptPresentersChanged,
-	readTranscriptPresentation,
-} from "../../session/transcript/transcript-presentation";
 import type {
 	AfterProviderResponseEvent,
 	AssistantMessageRewriteEvent,
 	AssistantMessageRewriteResult,
-	AssistantTextRenderer,
-	AssistantThinkingRenderer,
 	BeforeAgentStartEvent,
 	BeforeAgentStartEventResult,
 	BeforeProviderRequestEvent,
 	BeforeProviderRequestEventResult,
-	BeforeSubagentSpawnEvent,
-	BeforeSubagentSpawnEventResult,
 	CompactOptions,
 	ContextBreakdown,
 	ContextEvent,
@@ -105,12 +95,7 @@ import type {
 	ExtensionWidgetOptions,
 	InputEvent,
 	InputEventResult,
-	CacheWarmingAction,
-	CacheWarmingDecisionEvent,
-	CacheWarmingDecisionEventResult,
-	LinkActivateEvent,
 	McpNotificationEvent,
-	MessageRenderer,
 	RegisteredCommand,
 	RegisteredTool,
 	ResourcesDiscoverEvent,
@@ -131,19 +116,8 @@ import type {
 	ToolRegistrationListener,
 	ToolResultEvent,
 	ToolResultEventResult,
-	TranscriptPresenter,
-	UserBashEvent,
-	UserBashEventResult,
-	UserPythonEvent,
-	UserPythonEventResult,
 } from "./types";
 import type { ExtensionUISearchSource } from "./search-select";
-
-import {
-	cfgExtensionAssistantTextRenderers,
-	cfgExtensionHandlersToolCallTimeoutMs,
-	cfgExtensionTranscriptPresenters,
-} from "../settings";
 
 /** Combined result from all before_agent_start handlers */
 interface BeforeAgentStartCombinedResult {
@@ -507,9 +481,7 @@ type RunnerEmitEvent = Exclude<
 	ExtensionEvent,
 	| ToolCallEvent
 	| ToolResultEvent
-	| UserBashEvent
 	| ContextEvent
-	| CacheWarmingDecisionEvent
 	| BeforeProviderRequestEvent
 	| AfterProviderResponseEvent
 	| BeforeAgentStartEvent
@@ -585,7 +557,7 @@ export async function emitSessionShutdownEvent(extensionRunner: ExtensionRunner 
 
 // A subagent's runner has no UI of its own, yet its links are picked from the interactive screen
 // while its transcript is focused: answer as the interactive UI does.
-const noOpUIContext = createNoOpUIContext(extensionLinkClicksAvailable);
+const noOpUIContext = createNoOpUIContext();
 
 interface ToolRegistrationScope {
 	pending: Set<Promise<void>>;
@@ -671,13 +643,6 @@ export class ExtensionRunner {
 	#getContextUsageFn: () => ContextUsage | undefined = () => undefined;
 	#compactFn: (instructionsOrOptions?: string | CompactOptions) => Promise<void> = async () => {};
 	#getSystemPromptFn: () => string[] = () => [];
-	#getSkillsFn: () => readonly Skill[] = () => [];
-
-	/** The session's skills as frozen copies: an extension can read them but never edit the records `skill://` resolves. */
-	#skillsView(): readonly Readonly<Skill>[] {
-		return this.#getSkillsFn().map(readonlySkillCopy);
-	}
-	#setSkillHiddenFn: ExtensionContextActions["setSkillHidden"] = async () => {};
 	#getContextBreakdownFn: () => Promise<ContextBreakdown | undefined> = async () => undefined;
 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];
 	#startLiveFn?: ExtensionContextActions["startLive"];
@@ -694,23 +659,15 @@ export class ExtensionRunner {
 	#resolvePlanReviewFn: NonNullable<ExtensionContextActions["resolvePlanReview"]> = () => false;
 	#getPendingPlanReviewFn: NonNullable<ExtensionContextActions["getPendingPlanReview"]> = () => undefined;
 	#openPlanReviewFn: NonNullable<ExtensionContextActions["openPlanReview"]> = async () => false;
-	#sessionModes?: ExtensionContextActions["sessionModes"];
 	#keybindings?: ExtensionContextActions["keybindings"];
 	#getMemoryFn?: () => MemoryRuntimeContext | undefined;
 	#createAnnotations?: ExtensionAnnotationsFactory;
 	#commandDiagnostics: Array<{ type: string; message: string; path: string }> = [];
-	/** Link schemes already reported as claimed by more than one extension. */
-	#warnedLinkSchemes = new Set<string>();
 	#toolRegistrationScope = new AsyncLocalStorage<ToolRegistrationScope>();
 	#toolRegistrationBarrier: Promise<void> | undefined;
 	/** Latest pending delivery per extension; see {@link #reserveDeliveryTurns}. Absent while idle. */
 	#deliveryTails = new Map<Extension, Promise<void>>();
 	#initialized = false;
-	/** Full load order, captured on the first {@link setSuspendedExtensions} call. */
-	#loadOrder: Extension[] | undefined;
-	#suspendedExtensions = new Set<Extension>();
-	/** Per-extension listener factories from {@link onToolRegistered}, applied to late-added extensions too. */
-	#toolRegistrationSubscribers = new Set<(extension: Extension) => ToolRegistrationListener>();
 	/**
 	 * What each persisted history message looked like on the previous
 	 * {@link emitContext} pass, keyed by the history message itself: the hash of
@@ -719,8 +676,8 @@ export class ExtensionRunner {
 	 * unchanged across requests, so that message is not per-call.
 	 */
 	#contextProjections = new WeakMap<AgentMessage, number | bigint | null>();
-	/** Latest `session_start` broadcast, replayed to extensions added afterwards. */
-	#sessionStartEvent: RunnerEmitEvent | undefined;
+	/** Whether `session_start` has completed; todo backends only receive lists afterwards. */
+	#sessionStarted = false;
 	/** The newest todo list not yet handed to its backend; see {@link syncTodoBackend}. */
 	#todoPending: TodoBackendList | undefined;
 	/** Tail of the todo backend calls, which run one at a time. Never rejects. */
@@ -751,12 +708,6 @@ export class ExtensionRunner {
 	#reportedTodoBackend: string | undefined;
 	/** Selected todo backend ids whose shadowed registrations were already reported. */
 	#shadowedTodoBackends = new Set<string>();
-	/** Notified after {@link setSuspendedExtensions} suspends or resumes any extension. */
-	#suspensionListeners = new Set<() => void>();
-	/** Fail-open wrappers of transcript presenters, kept so their identity is stable. */
-	#guardedPresenters = new WeakMap<TranscriptPresenter, TranscriptPresenter>();
-	/** Main runner whose suspensions this runner's drawing follows; see {@link followSuspension}. */
-	#suspensionParent: ExtensionRunner | undefined;
 	/**
 	 * Buffer for `credential_disabled` events received via {@link emitCredentialDisabled}
 	 * before {@link initialize} has run. Drained through {@link emit} once initialize sets
@@ -935,7 +886,7 @@ export class ExtensionRunner {
 			depth?: number;
 			/**
 			 * The caller tool's own context. Reused for the native call so metadata the native tool
-			 * reads — `toolCall` (write/edit LSP batch flushing) and provider metadata /
+			 * reads — `toolCall` (write/edit batch flushing) and provider metadata /
 			 * `providerSafetyApproved` (computer) — is preserved. Falls back to a fresh session tool
 			 * context only when the caller had none.
 			 */
@@ -1064,13 +1015,6 @@ export class ExtensionRunner {
 		this.runtime.setServiceTier = actions.setServiceTier ?? throwUnsupportedServiceTierAction;
 		this.runtime.getSessionName = actions.getSessionName;
 		this.runtime.setSessionName = actions.setSessionName;
-		this.runtime.registerProvider = (name, config, sourceId) => {
-			this.modelRegistry.registerProvider(name, config, sourceId);
-		};
-		this.runtime.unregisterProvider = name => {
-			this.modelRegistry.unregisterProvider(name);
-		};
-
 		// Context actions (required)
 		this.#getModel = contextActions.getModel;
 		this.#isIdleFn = contextActions.isIdle;
@@ -1080,14 +1024,10 @@ export class ExtensionRunner {
 		if (contextActions.resolvePlanReview) this.#resolvePlanReviewFn = contextActions.resolvePlanReview;
 		if (contextActions.getPendingPlanReview) this.#getPendingPlanReviewFn = contextActions.getPendingPlanReview;
 		if (contextActions.openPlanReview) this.#openPlanReviewFn = contextActions.openPlanReview;
-		// Assigned unconditionally: a headless rebind must not inherit a previous host's controls.
-		this.#sessionModes = contextActions.sessionModes;
 		this.#keybindings = contextActions.keybindings;
 		this.#getContextUsageFn = contextActions.getContextUsage;
 		this.#compactFn = contextActions.compact;
 		this.#getSystemPromptFn = contextActions.getSystemPrompt;
-		this.#getSkillsFn = contextActions.getSkills;
-		this.#setSkillHiddenFn = contextActions.setSkillHidden;
 		this.#getContextBreakdownFn = contextActions.getContextBreakdown ?? (async () => undefined);
 		this.#runEphemeralTurnFn = contextActions.runEphemeralTurn;
 		this.#startLiveFn = contextActions.startLive;
@@ -1112,12 +1052,10 @@ export class ExtensionRunner {
 		this.#mode = mode;
 		this.#initialized = true;
 
-		// Re-initialize (e.g. a mode switch rewiring UI/runtime actions) must not
-		// accumulate duplicate global registrations — drop the prior generation before
-		// installing this one's trampolines.
+		// Re-initialization can rebind runtime actions; replace the prior global registrations
+		// before installing this generation's fallbacks.
 		this.disposeFileFallbacks();
-		// Suspended extensions keep a (gated) trampoline so resuming them needs no rewire.
-		for (const ext of this.getLoadedExtensions()) this.#installFileFallbacks(ext);
+		for (const ext of this.extensions) this.#installFileFallbacks(ext);
 
 		// Drain events buffered by emitCredentialDisabled() before initialize ran. The
 		// spread adds the `type` discriminator — `event` is the pi-ai shape (no `type`).
@@ -1210,30 +1148,6 @@ export class ExtensionRunner {
 		return await this.emit({ type: "session_stop", ...event });
 	}
 
-	/**
-	 * Asks extensions to override a prompt-cache warming decision. The last
-	 * handler returning an action wins; handler failures are reported through
-	 * the extension error listeners and leave the warmer's decision standing.
-	 */
-	async emitCacheWarmingDecision(event: CacheWarmingDecisionEvent): Promise<CacheWarmingAction> {
-		let action = event.action;
-		for (const ext of this.extensions) {
-			const handlers = ext.handlers.get(event.type);
-			if (!handlers || handlers.length === 0) continue;
-			const ctx = this.createContext();
-			for (const handler of handlers) {
-				const result = (await this.#runHandlerWithTimeout(
-					handler,
-					event,
-					ctx,
-					ext,
-					handlerTimeoutForEvent(event.type),
-				)) as CacheWarmingDecisionEventResult | undefined;
-				if (result?.action !== undefined) action = result.action;
-			}
-		}
-		return action;
-	}
 	/** Registers the interactive transcript gate that must settle before a tool approval is presented. */
 	setToolApprovalPreviewWaiter(waiter: (toolCallId: string) => Promise<void>): () => void {
 		this.#toolApprovalPreviewWaiter = waiter;
@@ -1270,7 +1184,7 @@ export class ExtensionRunner {
 
 	#uiForPath(extensionPath: string): ExtensionUIContext {
 		if (!this.#uiContext.setOwnedWidget) return this.#uiContext;
-		const owner = this.getLoadedExtensions().find(extension => extension.path === extensionPath);
+		const owner = this.extensions.find(extension => extension.path === extensionPath);
 		return owner ? this.#uiForOwner(this.#uiContext, owner.resolvedPath) : this.#uiContext;
 	}
 
@@ -1324,7 +1238,6 @@ export class ExtensionRunner {
 		if (ext.fileWriteFallbackHandlers.length > 0) {
 			this.#fileFallbackDisposers.push(
 				addFileWriteFallback(async req => {
-					if (this.#suspendedExtensions.has(ext)) return false;
 					const ctx = this.createContext();
 					ctx.ui = this.#uiForOwner(this.#uiContext, ext.resolvedPath);
 					for (const handler of ext.fileWriteFallbackHandlers) {
@@ -1344,7 +1257,6 @@ export class ExtensionRunner {
 		if (ext.fileDeleteFallbackHandlers.length > 0) {
 			this.#fileFallbackDisposers.push(
 				addFileDeleteFallback(async req => {
-					if (this.#suspendedExtensions.has(ext)) return false;
 					const ctx = this.createContext();
 					ctx.ui = this.#uiForOwner(this.#uiContext, ext.resolvedPath);
 					for (const handler of ext.fileDeleteFallbackHandlers) {
@@ -1361,109 +1273,6 @@ export class ExtensionRunner {
 				}),
 			);
 		}
-	}
-
-	/**
-	 * Append extensions bound after this runner was built (startup-deferred
-	 * extensions binding into the live session runtime). They join last, so they
-	 * win name collisions as any later-loaded extension does. Tools their
-	 * factories registered reach every {@link onToolRegistered} subscriber, file
-	 * fallbacks install when the runner is already initialized, and a
-	 * `session_start` that already went out is replayed to them alone. Resolves
-	 * once those tool activations and handlers settle.
-	 */
-	async addExtensions(added: readonly Extension[]): Promise<void> {
-		if (added.length === 0) return;
-		this.extensions.push(...added);
-		this.#loadOrder?.push(...added);
-		// Presenters their factories registered before they joined.
-		if (added.some(extension => extension.transcriptPresenters.length > 0)) {
-			notifyTranscriptPresentersChanged();
-		}
-		if (this.#initialized) {
-			for (const extension of added) this.#installFileFallbacks(extension);
-		}
-		for (const extension of added) {
-			const scope: ToolRegistrationScope = {
-				pending: new Set(),
-				closed: false,
-				signal: AbortSignal.timeout(extensionHandlerTimeoutMs),
-			};
-			this.#toolRegistrationScope.run(scope, () => {
-				for (const attach of this.#toolRegistrationSubscribers) {
-					const listener = attach(extension);
-					for (const toolName of extension.tools.keys()) listener(toolName);
-				}
-			});
-			scope.closed = true;
-			try {
-				await this.#flushToolRegistrations(scope.pending);
-			} catch (error) {
-				this.emitError({
-					extensionPath: extension.path,
-					event: "tool_registration",
-					error: error instanceof Error ? error.message : String(error),
-					stack: error instanceof Error ? error.stack : undefined,
-				});
-			}
-		}
-		if (this.#sessionStartEvent) await this.#emitTo(added, this.#sessionStartEvent);
-	}
-
-	getExtensionPaths(): string[] {
-		return this.extensions.map(e => e.path);
-	}
-
-	/** Every extension this runner loaded, in load order, including suspended ones. */
-	getLoadedExtensions(): readonly Extension[] {
-		return this.#loadOrder ?? this.extensions;
-	}
-
-	/** Whether the extension loaded from `extensionPath` is present and not suspended. */
-	isExtensionActive(extensionPath: string): boolean {
-		return this.extensions.some(ext => ext.path === extensionPath);
-	}
-
-	/**
-	 * Suspend or resume loaded extensions in place (e.g. after a live `disabledExtensions`
-	 * edit). A suspended extension keeps its module state but stops contributing event
-	 * handlers, commands, tools, message renderers, link schemes, shortcuts, flags, and file
-	 * fallbacks until resumed. Returns the extensions whose state changed, after notifying
-	 * {@link onSuspensionChange} listeners when there are any.
-	 */
-	setSuspendedExtensions(shouldSuspend: (extension: Extension) => boolean): {
-		suspended: Extension[];
-		resumed: Extension[];
-	} {
-		this.#loadOrder ??= [...this.extensions];
-		const suspended: Extension[] = [];
-		const resumed: Extension[] = [];
-		for (const extension of this.#loadOrder) {
-			const suspend = shouldSuspend(extension);
-			if (suspend === this.#suspendedExtensions.has(extension)) continue;
-			if (suspend) {
-				this.#suspendedExtensions.add(extension);
-				suspended.push(extension);
-			} else {
-				this.#suspendedExtensions.delete(extension);
-				resumed.push(extension);
-			}
-		}
-		if (suspended.length > 0 || resumed.length > 0) {
-			const active = this.#loadOrder.filter(extension => !this.#suspendedExtensions.has(extension));
-			this.extensions.splice(0, this.extensions.length, ...active);
-			for (const listener of this.#suspensionListeners) listener();
-		}
-		return { suspended, resumed };
-	}
-
-	/**
-	 * Call `listener` whenever {@link setSuspendedExtensions} suspends or resumes an extension, so
-	 * a UI can redraw what their renderers and link schemes drew. Returns the unsubscribe.
-	 */
-	onSuspensionChange(listener: () => void): () => void {
-		this.#suspensionListeners.add(listener);
-		return () => this.#suspensionListeners.delete(listener);
 	}
 
 	/** Get all registered tools from all extensions. */
@@ -1540,9 +1349,7 @@ export class ExtensionRunner {
 			return wrapped;
 		};
 		for (const extension of this.extensions) attach(extension);
-		this.#toolRegistrationSubscribers.add(attach);
 		return () => {
-			this.#toolRegistrationSubscribers.delete(attach);
 			for (const subscription of subscriptions) {
 				subscription.extension.toolRegistrationListeners?.delete(subscription.listener);
 			}
@@ -1708,115 +1515,6 @@ export class ExtensionRunner {
 		return false;
 	}
 
-	getMessageRenderer(customType: string): MessageRenderer | undefined {
-		for (const ext of this.extensions) {
-			const renderer = ext.messageRenderers.get(customType);
-			if (renderer) {
-				return renderer;
-			}
-		}
-		return undefined;
-	}
-
-	getAssistantThinkingRenderers(): AssistantThinkingRenderer[] {
-		return this.extensions.flatMap(ext => ext.assistantThinkingRenderers);
-	}
-
-	/**
-	 * Draw with what `parent` (the main session's runner) leaves active: a subagent's runner loads
-	 * its own copies of the extensions, and a live `disabledExtensions` edit suspends only the main
-	 * copies. While this runner's transcript is on screen, its renderers, link schemes and link
-	 * clicks skip every extension `parent` has suspended. `undefined` draws with all of its own.
-	 */
-	followSuspension(parent: ExtensionRunner | undefined): void {
-		this.#suspensionParent = parent === this ? undefined : parent;
-	}
-
-	/** Whether the extension loaded from `resolvedPath` is loaded here and suspended. */
-	isExtensionSuspended(resolvedPath: string): boolean {
-		for (const extension of this.#suspendedExtensions) if (extension.resolvedPath === resolvedPath) return true;
-		return false;
-	}
-
-	/** Active extensions that draw: those {@link followSuspension}'s parent has not suspended. */
-	#drawingExtensions(): Extension[] {
-		const parent = this.#suspensionParent;
-		return parent ? this.extensions.filter(ext => !parent.isExtensionSuspended(ext.resolvedPath)) : this.extensions;
-	}
-
-	/** Registered assistant text renderers; none while `extensionRenderers.assistantText` is off. */
-	getAssistantTextRenderers(): AssistantTextRenderer[] {
-		if (!this.settings || !cfgExtensionAssistantTextRenderers.get(this.settings)) return [];
-		return this.#drawingExtensions().flatMap(ext => ext.assistantTextRenderers);
-	}
-
-	/**
-	 * Transcript presenters in extension load order, skipping suspended extensions; none while
-	 * `extensionRenderers.transcriptPresenters` is off. Each answers plain data read inside its guard
-	 * (see `readTranscriptPresentation`), or `"full"` when it throws or answers something else,
-	 * reporting its first such failure through {@link emitError}.
-	 */
-	getTranscriptPresenters(): TranscriptPresenter[] {
-		if (!this.settings || !cfgExtensionTranscriptPresenters.get(this.settings)) return [];
-		const presenters: TranscriptPresenter[] = [];
-		for (const ext of this.#drawingExtensions()) {
-			for (const presenter of ext.transcriptPresenters) {
-				let guarded = this.#guardedPresenters.get(presenter);
-				if (!guarded) {
-					let reported = false;
-					const report = (failure: { error: string; stack?: string }): void => {
-						reported = true;
-						this.emitError({ extensionPath: ext.path, event: "transcript_presenter", ...failure });
-					};
-					guarded = block => {
-						try {
-							const answer: unknown = presenter(block);
-							const presentation = readTranscriptPresentation(answer);
-							if (presentation !== null) return presentation;
-							// An async presenter: nothing awaits its Promise, so a rejection must not go unhandled.
-							if (answer instanceof Promise) answer.catch(() => {});
-							if (!reported)
-								report({ error: `Unknown transcript presentation ${Bun.inspect(answer, { depth: 1 })}` });
-						} catch (error) {
-							if (!reported) {
-								report(
-									error instanceof Error
-										? { error: error.message, stack: error.stack }
-										: { error: String(error) },
-								);
-							}
-						}
-						return "full";
-					};
-					this.#guardedPresenters.set(presenter, guarded);
-				}
-				presenters.push(guarded);
-			}
-		}
-		return presenters;
-	}
-
-	/** Link schemes claimed with `registerLinkScheme`; none while `extensionRenderers.assistantText` is off. */
-	getLinkSchemes(): string[] {
-		if (!this.settings || !cfgExtensionAssistantTextRenderers.get(this.settings)) return [];
-		const owners = new Map<string, Extension>();
-		for (const ext of this.#drawingExtensions()) {
-			for (const scheme of ext.linkSchemes) {
-				const owner = owners.get(scheme);
-				if (!owner) owners.set(scheme, ext);
-				else if (owner !== ext && !this.#warnedLinkSchemes.has(scheme)) {
-					this.#warnedLinkSchemes.add(scheme);
-					logger.warn("Link scheme claimed by several extensions; the first loaded gets its clicks", {
-						scheme,
-						owner: owner.path,
-						ignored: ext.path,
-					});
-				}
-			}
-		}
-		return [...owners.keys()];
-	}
-
 	/** Todo backends by id. When extensions reuse an id, the first one loaded keeps it. */
 	getTodoBackends(): Map<string, { extension: Extension; definition: TodoBackendDefinition }> {
 		const backends = new Map<string, { extension: Extension; definition: TodoBackendDefinition }>();
@@ -1837,7 +1535,7 @@ export class ExtensionRunner {
 	syncTodoBackend(backend: string, phases: TodoPhase[]): void {
 		if (this.#todoClosed) return;
 		this.#todoPending = { backend, phases, sessionId: this.sessionManager.getSessionId() };
-		if (this.#sessionStartEvent) this.#queueTodoBackendCall();
+		if (this.#sessionStarted) this.#queueTodoBackendCall();
 	}
 
 	/**
@@ -1873,7 +1571,7 @@ export class ExtensionRunner {
 	 * `closeTodoBackend`.
 	 */
 	applyTodoBackend(request: TodoApplyRequest): TodoApplyOutcome | Promise<TodoApplyOutcome> {
-		const owner = this.#sessionStartEvent ? this.getTodoBackends().get(request.backend) : undefined;
+		const owner = this.#sessionStarted ? this.getTodoBackends().get(request.backend) : undefined;
 		if (!owner?.definition.apply) {
 			request.commit();
 			return { kind: "committed" };
@@ -2056,48 +1754,6 @@ export class ExtensionRunner {
 		}
 	}
 
-	/**
-	 * Deliver a click on `url` as `link_activate` to the extension that claimed its scheme (the first
-	 * one in load order, when several did). Returns whether an extension owns the link.
-	 *
-	 * `ui` is the UI that drew the link, for a runner that has none of its own: a subagent's runner
-	 * runs headless, but its transcript can be on screen while that subagent is focused, and the
-	 * handler's `ctx.ui.rerenderMessage` must reach that screen.
-	 *
-	 * Like a command or shortcut, a click is the user's own action, and its handler may open a
-	 * dialog: it runs without the event-handler timeout. A failure is reported, not thrown.
-	 */
-	async emitLinkActivate(url: string, ui?: ExtensionUIContext): Promise<boolean> {
-		if (!this.settings || !cfgExtensionAssistantTextRenderers.get(this.settings)) return false;
-		const colon = url.indexOf(":");
-		if (colon <= 0) return false;
-		const scheme = url.slice(0, colon).toLowerCase();
-		const owner = this.#drawingExtensions().find(ext => ext.linkSchemes.includes(scheme));
-		if (!owner) return false;
-		const handlers = owner.handlers.get("link_activate");
-		if (!handlers || handlers.length === 0) return true;
-		const event: LinkActivateEvent = { type: "link_activate", url, scheme };
-		const base = this.createContext();
-		const ctx: ExtensionContext =
-			ui && ui !== this.#uiContext ? Object.create(base, { hasUI: { value: true } }) : base;
-		ctx.ui = this.#uiForOwner(ui ?? this.#uiContext, owner.resolvedPath);
-		for (const handler of handlers) {
-			try {
-				await this.runScoped(() => handler(event, ctx));
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				logger.warn("link_activate handler failed", { extensionPath: owner.path, url, error: message });
-				this.emitError({
-					extensionPath: owner.path,
-					event: event.type,
-					error: message,
-					stack: error instanceof Error ? error.stack : undefined,
-				});
-			}
-		}
-		return true;
-	}
-
 	getRegisteredCommands(reserved?: ReadonlySet<string>): RegisteredCommand[] {
 		this.#commandDiagnostics = [];
 
@@ -2176,8 +1832,6 @@ export class ExtensionRunner {
 		const sendUserMessage = (text: string, options?: SendUserMessageOptions): void => {
 			void this.runtime.sendUserMessage(text, options);
 		};
-		const getSessionModes = () => this.#sessionModes;
-		const getSkills = () => this.#skillsView();
 		const jobManager = this.#asyncJobs?.manager;
 		const agentAccess = this.#asyncJobs?.agents;
 		// Jobs and agents belong to this runner's session agent, the only owner here with a delivery sink:
@@ -2215,18 +1869,7 @@ export class ExtensionRunner {
 			openPlanReview: () => this.#openPlanReviewFn(),
 			resolveToolApproval: (approvalId, answer) => this.approvalBroker.resolve(approvalId, answer),
 			getPendingToolApprovals: () => this.approvalBroker.list(),
-			// Live: a context saved before or across a host rebind sees the current controls.
-			// Main-session controls: an advisor's handlers share this runner but must not drive them.
-			get sessionModes() {
-				return agent.kind === "sub" ? undefined : getSessionModes();
-			},
 			getSystemPrompt: () => this.#getSystemPromptFn(),
-			// Live: the session's list after a reload or re-point.
-			get skills() {
-				return getSkills();
-			},
-			hideSkill: name => this.#setSkillHiddenFn(name, true),
-			unhideSkill: name => this.#setSkillHiddenFn(name, false),
 			runEphemeralTurn: runEphemeralTurn
 				? async options => {
 						if (this.#ephemeralTurnBlocker.getStore()) {
@@ -2342,13 +1985,8 @@ export class ExtensionRunner {
 
 	/** Build the context for a command or shortcut, attributing widgets when it has an extension owner. */
 	createCommandContext(extensionPath?: string): ExtensionCommandContext {
-		const getSkills = () => this.#skillsView();
 		return {
 			...this.createContext(),
-			// The spread copied a snapshot; keep the list live across `reload()`.
-			get skills() {
-				return getSkills();
-			},
 			ui: extensionPath ? this.#uiForPath(extensionPath) : this.#uiContext,
 			getContextUsage: () => this.#getContextUsageFn(),
 			waitForIdle: () => this.#waitForIdleFn(),
@@ -2464,10 +2102,8 @@ export class ExtensionRunner {
 
 	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
 		const result = await this.#emitTo(this.extensions, event);
-		// Recorded once the broadcast ends: an extension added mid-broadcast is
-		// reached by the live iteration, one added later gets the replay.
 		if (event.type === "session_start") {
-			this.#sessionStartEvent = event;
+			this.#sessionStarted = true;
 			if (this.#todoPending && !this.#todoClosed) this.#queueTodoBackendCall();
 		}
 		return result;
@@ -2805,10 +2441,7 @@ export class ExtensionRunner {
 		agent?: ExtensionAgentIdentity,
 	): Promise<ToolCallEventResult | undefined> {
 		const ctx = this.createContext(undefined, undefined, agent);
-		const timeoutMs = normalizeHandlerTimeout(
-			(this.settings ? cfgExtensionHandlersToolCallTimeoutMs.get(this.settings) : undefined) ??
-				extensionHandlerTimeoutMs,
-		);
+		const timeoutMs = normalizeHandlerTimeout(extensionHandlerTimeoutMs);
 		let result: ToolCallEventResult | undefined;
 		const aggregated = { input: undefined as ToolCallEventResult["input"], additionalContext: [] as string[] };
 
@@ -2847,41 +2480,6 @@ export class ExtensionRunner {
 			return { block: true, reason: `Tool execution was cancelled while an extension handler was pending` };
 		}
 		return buildAggregatedToolCallResult(result, aggregated);
-	}
-
-	async emitUserBash(event: UserBashEvent): Promise<UserBashEventResult | undefined> {
-		return this.emitUserEvent<UserBashEventResult>(event, "user_bash");
-	}
-
-	async emitUserPython(event: UserPythonEvent): Promise<UserPythonEventResult | undefined> {
-		return this.emitUserEvent<UserPythonEventResult>(event, "user_python");
-	}
-
-	private async emitUserEvent<R>(
-		event: UserBashEvent | UserPythonEvent,
-		eventName: "user_bash" | "user_python",
-	): Promise<R | undefined> {
-		const ctx = this.createContext();
-
-		for (const ext of this.extensions) {
-			const handlers = ext.handlers.get(eventName);
-			if (!handlers || handlers.length === 0) continue;
-
-			for (const handler of handlers) {
-				const handlerResult = await this.#runHandlerWithTimeout(
-					handler,
-					event,
-					ctx,
-					ext,
-					extensionHandlerTimeoutMs,
-				);
-				if (handlerResult) {
-					return handlerResult as R;
-				}
-			}
-		}
-
-		return undefined;
 	}
 
 	async emitResourcesDiscover(
@@ -3206,41 +2804,5 @@ export class ExtensionRunner {
 		}
 
 		return undefined;
-	}
-
-	/**
-	 * Runs `before_subagent_spawn` handlers; a `block` short-circuits, the last defined `model` wins.
-	 * `signal` (the spawn's abort signal) cancels an awaiting handler instead of parking until the timeout.
-	 */
-	async emitBeforeSubagentSpawn(
-		event: BeforeSubagentSpawnEvent,
-		signal?: AbortSignal,
-	): Promise<BeforeSubagentSpawnEventResult | undefined> {
-		if (!this.hasHandlers("before_subagent_spawn")) return undefined;
-		const ctx = this.createContext();
-		let chosen: Pick<BeforeSubagentSpawnEventResult, "model" | "note"> | undefined;
-
-		for (const ext of this.extensions) {
-			const handlers = ext.handlers.get("before_subagent_spawn");
-			if (!handlers || handlers.length === 0) continue;
-
-			for (const handler of handlers) {
-				const handlerResult = await this.#runHandlerWithTimeout(
-					handler,
-					event,
-					ctx,
-					ext,
-					extensionHandlerTimeoutMs,
-					undefined,
-					signal,
-				);
-				if (!handlerResult) continue;
-				const result = handlerResult as BeforeSubagentSpawnEventResult;
-				if (result.block) return result;
-				if (result.model !== undefined) chosen = { model: result.model, note: result.note };
-			}
-		}
-
-		return chosen;
 	}
 }

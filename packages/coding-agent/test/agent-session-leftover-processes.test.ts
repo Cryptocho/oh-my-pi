@@ -6,7 +6,6 @@ import { executeBash, heldShellProcesses } from "@oh-my-pi/pi-coding-agent/exec/
 import * as sessionProcessesModule from "@oh-my-pi/pi-coding-agent/exec/session-processes";
 import { BASH_SESSION_ENV, bashSessionTag } from "@oh-my-pi/pi-coding-agent/exec/session-processes";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import * as services from "@oh-my-pi/pi-coding-agent/launch/services";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -64,7 +63,6 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		options: {
 			agentKind?: "sub";
 			backgroundLifecycle?: ToolSession["backgroundLifecycle"];
-			extensionRunner?: ExtensionRunner;
 			asyncJobManager?: AsyncJobManager;
 		} = {},
 	) {
@@ -86,7 +84,6 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 				settings,
 				agentKind: options.agentKind,
 				evalToolSession: toolSession,
-				extensionRunner: options.extensionRunner,
 				asyncJobManager: options.asyncJobManager,
 			},
 		});
@@ -451,23 +448,5 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		const session = createSession({ agentKind: "sub" });
 		await spawnLeftovers();
 		expect(await stopTurn(session)).toEqual([]);
-	});
-
-	it("still runs session_stop hooks when listing the leftovers throws", async () => {
-		// As a native addon built before `listProcessesWithEnvPrefix` existed does.
-		vi.spyOn(sessionProcessesModule, "listLeftoverProcesses").mockImplementation(() => {
-			throw new TypeError("listProcessesWithEnvPrefix is not a function");
-		});
-		const extensionRunner = {
-			emit: vi.fn().mockResolvedValue(undefined),
-			emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
-			hasHandlers: vi.fn((eventType: string) => eventType === "session_stop"),
-			emitSessionStop: vi.fn().mockResolvedValue(undefined),
-		} as unknown as ExtensionRunner;
-		const session = createSession({ extensionRunner });
-
-		expect(await stopTurn(session)).toEqual([]);
-		expect(extensionRunner.emitSessionStop).toHaveBeenCalledTimes(1);
-		await session.dispose();
 	});
 });

@@ -6,7 +6,7 @@
 //! computes per-file diff previews off the JS thread and delivers them via
 //! the `onPreview` callback, and [`EditSession::apply`] stages the finished
 //! edit in memory and writes every file through the host-owned `writer`
-//! callback (LSP writethrough / ACP bridge stay in TypeScript). Internal URL
+//! callback (the ACP bridge stays in TypeScript). Internal URL
 //! targets the engine misses resolve through the host `resolveUrl` callback,
 //! awaited without blocking a thread; previews and apply rerun on the answers.
 //! Apply never reuses a preview's answers: it asks again for every URL target
@@ -45,7 +45,7 @@ use omp_edit::{
 	diff_string::{BlockContextSource, LineDiff, generate_diff_string},
 	modes::{hashline, sloppy},
 	path_policy::{RecoveryGlob, canonical_key},
-	session::{ApplyRequest, EditWriter, PreviewBatch, SessionConfig, WriteRequest, WriteResponse},
+	session::{EditWriter, PreviewBatch, SessionConfig, WriteRequest, WriteResponse},
 	store,
 	stream_json::snapshot_from_text,
 	text::normalize_to_lf,
@@ -192,25 +192,13 @@ pub struct EditWriteRequest {
 	pub move_to:      Option<String>,
 	/// Final bytes as text; null for `delete`.
 	pub content:      Option<String>,
-	/// Last write of this call and the LSP batch requested a flush.
-	pub flush_lsp:    bool,
-	pub lsp_batch_id: Option<String>,
 }
 
 /// Host write response.
 #[napi(object)]
 pub struct EditWriteResponse {
 	/// Text actually persisted (a bridge may reformat); empty for deletes.
-	pub written:          String,
-	/// `FileDiagnosticsResult` serialized by the host; opaque here.
-	pub diagnostics_json: Option<String>,
-}
-
-/// Apply-time knobs.
-#[napi(object)]
-pub struct EditApplyRequest {
-	pub lsp_batch_id: Option<String>,
-	pub lsp_flush:    bool,
+	pub written: String,
 }
 
 /// One file's apply outcome.
@@ -227,7 +215,6 @@ pub struct EditFileOutcome {
 	pub old_text:           Option<String>,
 	pub new_text:           Option<String>,
 	pub snapshots_pruned:   bool,
-	pub diagnostics_json:   Option<String>,
 	/// Engine warnings (already rendered into `text`).
 	pub warnings:           Vec<String>,
 	/// Model-facing text for this file.
@@ -523,8 +510,6 @@ impl EditWriter for TsfnWriter {
 			op:           op.to_owned(),
 			move_to:      request.move_to.map(|p| p.to_string_lossy().into_owned()),
 			content:      request.content,
-			flush_lsp:    request.flush_lsp,
-			lsp_batch_id: request.lsp_batch_id,
 		};
 		let promise = self
 			.tsfn
@@ -532,10 +517,7 @@ impl EditWriter for TsfnWriter {
 			.await
 			.map_err(|err| EditError::Writer(err.reason))?;
 		let response = promise.await.map_err(|err| EditError::Writer(err.reason))?;
-		Ok(WriteResponse {
-			written:          response.written,
-			diagnostics_json: response.diagnostics_json,
-		})
+		Ok(WriteResponse { written: response.written })
 	}
 }
 
@@ -707,7 +689,6 @@ impl EditSession {
 	#[napi]
 	pub async fn apply(
 		&self,
-		request: EditApplyRequest,
 		#[napi(ts_arg_type = "(error: Error | null, request: EditWriteRequest) => \
 		                      Promise<EditWriteResponse>")]
 		writer: WriterCallback,
@@ -717,8 +698,6 @@ impl EditSession {
 		let mut session = shared.session.lock().await;
 		shared.drain_into(&mut session);
 		let writer = TsfnWriter { tsfn: writer };
-		let request =
-			ApplyRequest { lsp_batch_id: request.lsp_batch_id, lsp_flush: request.lsp_flush };
 		// Apply never reuses preview-time answers (resolved before approval,
 		// without this call's abort signal): every URL target the payload names
 		// is asked again, in one pass, before the first stage.
@@ -746,7 +725,7 @@ impl EditSession {
 				}
 				continue;
 			}
-			let outcome = session.apply(request.clone(), &writer).await;
+			let outcome = session.apply(&writer).await;
 			if matches!(outcome, Err(EditError::UnresolvedUrl(_)))
 				&& let Some(resolver) = &resolver
 				&& resolve_misses(&mut session, resolver, &mut resolved).await
@@ -775,7 +754,6 @@ impl EditSession {
 						old_text:           file.old_text,
 						new_text:           file.new_text,
 						snapshots_pruned:   file.snapshots_pruned,
-						diagnostics_json:   file.diagnostics_json,
 						warnings:           file.warnings,
 						text:               file.text,
 						parse_regressed:    file.parse_regressed,

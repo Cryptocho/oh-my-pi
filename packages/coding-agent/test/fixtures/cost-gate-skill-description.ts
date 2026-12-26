@@ -9,7 +9,7 @@ import {
 import { isBunTestRuntime, TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
-import { createAgentSession } from "../../src/sdk";
+import { createAgentSessionForTask } from "../../src/sdk";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { createSkillDescriptionCompressor } from "../../src/extensibility/skill-descriptions";
 import { CostCapError, CostGate } from "../../src/session/cost-gate";
@@ -38,14 +38,12 @@ try {
 		"session.maxCost": 1,
 		// Metered mode's 1.25 response crosses this, so the gate's warning marks the moment it was recorded.
 		"session.warnCost": 1,
-		"marketplace.autoUpdate": "off",
 		// MCP tools present as eval namespaces, so their routing hint is the model request under test.
 		"mcp.evalNamespaces": true,
 		"providers.maxInFlightRequests": mode === "queued" ? { denied: 1 } : {},
 	});
 	settings.setModelRole("default", "denied/probe");
 	settings.setModelRole("smol", "denied/probe");
-	const registry = new ModelRegistry(auth, path.join(dir.path(), "models.yml"), { settings });
 	const api = mode === "metered" || mode === "queued" ? "test-skill-metered" : "openai-completions";
 	const firstStarted = Promise.withResolvers<void>();
 	const releaseFirst = Promise.withResolvers<void>();
@@ -64,22 +62,31 @@ try {
 			return stream;
 		});
 	}
-	registry.registerProvider("denied", {
-		api,
-		baseUrl: "https://provider.invalid/v1",
-		apiKey: "synthetic-not-a-credential",
-		models: [
-			{
-				id: "probe",
-				name: "Probe",
-				reasoning: false,
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 4096,
-				maxTokens: 1024,
+	const modelsPath = path.join(dir.path(), "models.yml");
+	await Bun.write(
+		modelsPath,
+		JSON.stringify({
+			providers: {
+				denied: {
+					api,
+					baseUrl: "https://provider.invalid/v1",
+					auth: "none",
+					models: [
+						{
+							id: "probe",
+							name: "Probe",
+							reasoning: false,
+							input: ["text"],
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							contextWindow: 4096,
+							maxTokens: 1024,
+						},
+					],
+				},
 			},
-		],
-	});
+		}),
+	);
+	const registry = new ModelRegistry(auth, modelsPath, { settings });
 	const model = registry.find("denied", "probe");
 	if (!model) throw new Error("Missing synthetic model");
 	const waiting = Promise.withResolvers<void>();
@@ -123,25 +130,25 @@ try {
 		if (!(await compression)) throw new Error("Queued compression was not refused by its cost gate");
 		console.log(JSON.stringify({ calls, spent: gate.spent }));
 	} else {
-		const { session } = await createAgentSession({
-			cwd: dir.path(),
-			agentDir: dir.path(),
-			sessionManager,
-			authStorage: auth,
-			modelRegistry: registry,
-			settings,
-			model,
-			costGate: gate,
-			disableExtensionDiscovery: true,
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-			cacheWarming: "off",
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			skills: [],
-			customTools: [
+		const { session } = await createAgentSessionForTask(
+			{
+				cwd: dir.path(),
+				agentDir: dir.path(),
+				sessionManager,
+				authStorage: auth,
+				modelRegistry: registry,
+				settings,
+				model,
+				costGate: gate,
+				enableMCP: false,
+				skipPythonPreflight: true,
+				cacheWarming: "off",
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				skills: [],
+			},
+			[
 				{
 					name: "mcp__attribution_check",
 					label: "attribution/check",
@@ -155,7 +162,7 @@ try {
 					},
 				},
 			],
-		});
+		);
 		// Background compression finishes after startup returns; give it a bounded chance to be metered.
 		if (mode === "metered") {
 			const giveUp = setTimeout(() => recorded.resolve(), 5_000);

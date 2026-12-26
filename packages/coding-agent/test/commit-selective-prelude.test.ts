@@ -5,7 +5,7 @@ import { createCommitPrelude } from "@oh-my-pi/pi-coding-agent/commit/selective/
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
 import { executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { evalToolSandbox, PYTHON_INTEGRATION } from "./helpers/codingagen-11";
 import { initRepo } from "./helpers/tcodingagen38";
 

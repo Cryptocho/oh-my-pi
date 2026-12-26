@@ -37,7 +37,7 @@ beforeEach(async () => {
 	session = {
 		cwd: tmpDir,
 		hasUI: false,
-		enableLsp: false,
+
 		getSessionFile: () => path.join(tmpDir, "session.jsonl"),
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => artifactsDir,

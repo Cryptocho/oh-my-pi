@@ -318,7 +318,7 @@ export class App {
 			else if (event.type === "tool_execution_end") gates.executions--;
 		});
 		const eventBus = new EventBus();
-		const mode = new InteractiveMode(session, APP_VERSION, () => {}, undefined, undefined, eventBus, frame);
+		const mode = new InteractiveMode(session, APP_VERSION, () => {}, undefined, eventBus, frame);
 		const app = new App(term, engine, clock, mode, session, authStorage, scripted, gates, eventBus, {
 			columns: options.cols,
 			rows: options.rows,

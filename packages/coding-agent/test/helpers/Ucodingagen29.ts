@@ -60,11 +60,9 @@ export async function initGitWithCommit(dir: string): Promise<void> {
 export function headlessArgs(argv: string[], sessionDir: string) {
 	return {
 		...parseArgs(argv),
-		noExtensions: true,
 		noSkills: true,
 		noRules: true,
 		noTools: true,
-		noLsp: true,
 		sessionDir,
 	};
 }

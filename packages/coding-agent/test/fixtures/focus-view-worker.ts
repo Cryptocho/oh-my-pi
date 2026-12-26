@@ -19,6 +19,7 @@ import { ExtensionRuntime } from "../../src/extensibility/extensions/loader";
 import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
+import { withBuiltinRunner } from "../../src/session/agent-session-internal";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
 import { isThreadId, setCurrentThreadId } from "../../src/thread/identity";
@@ -143,7 +144,7 @@ function textOf(content: unknown): string {
 
 const probe: FocusProbe = {
 	open: async (id, registry, overrides) => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const model = getBundledModel("openai", "gpt-5.2");
 		if (!model) throw new Error("bundled model missing");
 		const agent = new Agent({
 			getApiKey: () => "test-key",
@@ -152,14 +153,18 @@ const probe: FocusProbe = {
 			streamFn: heldStream,
 		});
 		const sessionManager = SessionManager.inMemory();
-		const session = new AgentSession({
-			agent,
-			sessionManager,
-			settings: Settings.isolated(overrides),
-			modelRegistry: registry,
-			extensionRunner: new ExtensionRunner([], new ExtensionRuntime(), process.cwd(), sessionManager, registry),
-			agentId: id,
-		});
+		const session = new AgentSession(
+			withBuiltinRunner(
+				{
+					agent,
+					sessionManager,
+					settings: Settings.isolated(overrides),
+					modelRegistry: registry,
+					agentId: id,
+				},
+				new ExtensionRunner([], new ExtensionRuntime(), process.cwd(), sessionManager, registry),
+			),
+		);
 		sessions.set(id, session);
 		AgentRegistry.global().register({ id, displayName: id, kind: "sub", session, sessionFile: null, status: "idle" });
 		AgentRegistry.global().syncSessionStatus(id, session);
@@ -190,7 +195,7 @@ const probe: FocusProbe = {
 		session.dropQueuedMessages(session.agent.peekFollowUpQueue());
 	},
 	beginRequest: async id => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const model = getBundledModel("openai", "gpt-5.2");
 		if (!model) throw new Error("bundled model missing");
 		local(id).requests.begin(model).instrument({}).onSseEvent?.({ event: "message_start", data: "{}", raw: [] });
 	},

@@ -6,7 +6,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools";
+import type { CustomToolContext } from "../../src/extensibility/custom-tools";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { type ImageGenParams, imageGenTool } from "@oh-my-pi/pi-coding-agent/tools/image-gen";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";

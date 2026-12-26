@@ -1226,7 +1226,7 @@ const ACTIVITY_TAIL_BYTES = 65_536;
  * else a process appends can land long after the last turn without moving it:
  * the `session_exit` record every exiting process writes, the usage of cache
  * refreshes sent while idle, an idle compaction (it only summarizes entries
- * every copy already holds), settings changes, labels and extension state.
+ * every copy already holds), settings changes, labels and legacy extension state.
  */
 const CONVERSATION_ENTRY_TYPES: Record<string, true> = {
 	message: true,

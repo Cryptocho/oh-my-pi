@@ -19,13 +19,13 @@ async function startupModel(args: string[]): Promise<string | undefined> {
 		import { runRootCommand } from ${JSON.stringify(path.join(sourceDir, "main.ts"))};
 		import { Settings } from ${JSON.stringify(path.join(sourceDir, "config/settings.ts"))};
 		import { AuthStorage } from ${JSON.stringify(path.join(sourceDir, "session/auth-storage.ts"))};
-		const args = ["--no-title", "--no-skills", "--no-rules", "--no-lsp", "--no-session",
+		const args = ["--no-title", "--no-skills", "--no-rules", "--no-session",
 			...${JSON.stringify(args)}, "-p", "hello"];
 		const settings = Settings.isolated({
 			enabledModels: [${JSON.stringify(SONNET)}, ${JSON.stringify(OPUS)}],
 			modelPresets: { deep: { modelRoles: { default: ${JSON.stringify(OPUS)} } } },
 			retry: { enabled: false, modelFallback: false }, compaction: { enabled: false },
-			marketplace: { autoUpdate: "off" }, telemetry: { otlpExportEnabled: false }
+			telemetry: { otlpExportEnabled: false }
 		});
 		// Config, not a runtime override (which \`isolated\` writes): a launch override would outrank the preset.
 		settings.setModelRole("default", ${JSON.stringify(SONNET)});
@@ -34,7 +34,7 @@ async function startupModel(args: string[]): Promise<string | undefined> {
 		const stop = new Error("fixture captured the startup options");
 		let observation = {};
 		try {
-			await runRootCommand(parseArgs(args), args, {
+			await runRootCommand(parseArgs(args), {
 				settings, discoverAuthStorage: async () => authStorage,
 				createAgentSession: async options => {
 					observation.model = options.model && options.model.provider + "/" + options.model.id;

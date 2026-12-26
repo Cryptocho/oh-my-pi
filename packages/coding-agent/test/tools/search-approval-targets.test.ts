@@ -19,7 +19,7 @@ import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
 import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { TempDir } from "@oh-my-pi/pi-utils";
 

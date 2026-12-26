@@ -3,7 +3,7 @@
  * submit transform), extension hooks, the shape registry, undo and Vim.
  */
 import { describe, expect, test, vi } from "bun:test";
-import { createRoot, setNativeRenderingForTest, signal } from "@oh-my-pi/pi-tui";
+import { createRoot, signal } from "@oh-my-pi/pi-tui";
 import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
@@ -582,72 +582,12 @@ describe("the completion popup's items", () => {
 	});
 });
 
-describe("btw mode chip", () => {
-	const modeLine = (composer: Composer) => {
-		const line = composer.node.children().find(node => node.key() === "line");
-		const [chip, field] = line?.children() ?? [];
-		return { line, chip, field };
-	};
-
-	test("a composer talking to a /btw note says so in its role and leads with a chip that goes back to the chat", () => {
-		const { composer } = make();
-		composer.setState({ btw: true });
-		expect(composer.node.props()).toMatchObject({ role: "omp.editor.btw" });
-		const { line, chip, field } = modeLine(composer);
-		expect(chip?.props()).toMatchObject({
-			role: "omp.composer.mode",
-			tone: "accent",
-			title: "Asking the side question · back to the chat  esc",
-			actions: { click: "interrupt" },
-		});
-		expect(chip?.children()).toHaveLength(1);
-		expect(chip?.children()[0]?.kind).toBe("icon");
-		expect(chip?.children()[0]?.props()).toMatchObject({ name: "question" });
-		expect(field?.kind).toBe("editor");
-		composer.setState({});
-		expect(composer.node.props()).toMatchObject({ role: "omp.editor" });
-		expect(line?.children()).toHaveLength(1);
-	});
-
-	test("a `?` draft is a btw question: the chip stands in for the sigil, the text stays prose", () => {
-		const { composer } = make({ text: "? what is this" });
-		composer.setState({ shell: { kind: "btw", excluded: false } });
-		expect(composer.node.props()).toMatchObject({ role: "omp.editor.btw-ask" });
-		const { chip, field } = modeLine(composer);
-		expect(chip?.props()).toMatchObject({ role: "omp.composer.mode", title: "Asks a /btw side question" });
-		expect(chip?.children()).toHaveLength(1);
-		expect(chip?.children()[0]?.kind).toBe("icon");
-		expect(chip?.children()[0]?.props()).toMatchObject({ name: "question" });
-		expect(field?.props()).toMatchObject({ decor: [{ from: 0, to: 2, s: "hide" }] });
-		expect(field?.props()).not.toHaveProperty("lang", expect.anything());
-	});
-
-	test("natively the line start is after the hidden `?`, and ⌫ there deletes it whole, the chip with it", () => {
-		const HOME = "\x01";
-		const BACKSPACE = "\x7f";
-		setNativeRenderingForTest(true);
-		try {
-			for (const [text, rest] of [
-				["?do we need it", "do we need it"],
-				["  ? what is this", "what is this"],
-			]) {
-				const { composer, type } = make({ text });
-				composer.setState({ shell: { kind: "btw", excluded: false } });
-				type(HOME);
-				expect(composer.cursor()).toBe(text.length - rest.length);
-				type(BACKSPACE);
-				expect(composer.text()).toBe(rest);
-				expect(composer.cursor()).toBe(0);
-			}
-		} finally {
-			setNativeRenderingForTest(false);
-		}
-		// In the terminal the `?` shows: the caret goes before it and nothing is before the caret.
-		const { composer, type } = make({ text: "?do" });
-		composer.setState({ shell: { kind: "btw", excluded: false } });
-		type(HOME, BACKSPACE);
-		expect(composer.text()).toBe("?do");
-		expect(composer.cursor()).toBe(0);
+describe("plain question-mark input", () => {
+	test("sends `? ...` as an ordinary message without a hidden mode sigil", () => {
+		const { composer, type, sent } = make();
+		type("? what is this", "\r");
+		expect(sent).toEqual(["? what is this"]);
+		expect(composer.text()).toBe("");
 	});
 });
 

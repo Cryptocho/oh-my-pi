@@ -42,7 +42,7 @@ describe("resolveCliArgv", () => {
 		expect(resolveCliArgv([...input])).toEqual({ argv: [...argv] });
 	});
 
-	test("extension-shadowable `--plan` before another flag does not hide a trailing subcommand", () => {
+	test("native `--plan` before another flag does not hide a trailing subcommand", () => {
 		expect(resolveCliArgv(["--plan", "--cwd", "/tmp", "update"])).toEqual({ argv: ["update"] });
 		const acpResolved = resolveCliArgv(["--plan", "--model", "opus", "acp"]);
 		expect(acpResolved).toEqual({ argv: ["acp", "--plan", "--model", "opus"] });

@@ -10,16 +10,6 @@ import {
 import { runModelsListing } from "../../src/cli/models-cli";
 import { ModelRegistry } from "../../src/config/model-registry";
 
-const dynamicModel = (id: string) => ({
-	id,
-	name: id,
-	reasoning: false,
-	input: ["text" as const],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 128000,
-	maxTokens: 4096,
-});
-
 interface ListedModel {
 	provider: string;
 	id: string;
@@ -55,10 +45,7 @@ describe("ModelRegistry", () => {
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	});
 
-	async function listModels(
-		additionalExtensionPaths: string[] = [],
-		action: "ls" | "refresh" = "ls",
-	): Promise<{ models: ListedModel[]; stderr: string }> {
+	async function listModels(action: "ls" | "refresh" = "ls"): Promise<{ models: ListedModel[]; stderr: string }> {
 		const out = { stdout: "", stderr: "" };
 		const spies = (["stdout", "stderr"] as const).map(stream =>
 			vi.spyOn(process[stream], "write").mockImplementation(chunk => {
@@ -69,11 +56,8 @@ describe("ModelRegistry", () => {
 		try {
 			await runModelsListing({
 				modelRegistry: registry,
-				cwd: tmpDir,
 				action,
 				json: true,
-				additionalExtensionPaths,
-				disableExtensionDiscovery: true,
 			});
 		} finally {
 			for (const spy of spies) spy.mockRestore();
@@ -120,7 +104,7 @@ describe("ModelRegistry", () => {
 		expect((await listModels()).stderr).toBe(`${compatWarning("compat.supportsStorre")}\n`);
 	});
 
-	test("warns for nested fixed-field compat keys only, accepting declared keys, open extraBody and extension compat", async () => {
+	test("warns for nested fixed-field compat keys only, accepting declared keys and open extraBody", async () => {
 		const nested = { arbitrary: { nested: true } };
 		const compat = {
 			supportsStore: false,
@@ -140,8 +124,6 @@ describe("ModelRegistry", () => {
 		};
 		await Bun.write(modelsPath, JSON.stringify({ providers: { custom: { compat } } }));
 		await registry.refresh("offline");
-		const extensionCompat = { supportsStore: false, extensionSpecific: true };
-		registry.registerProvider("extension", { compat: extensionCompat, api: "extension-api" });
 		expect(registry.getError()).toBeUndefined();
 		expect((await listModels()).stderr.trim().split("\n")).toEqual(
 			[
@@ -153,37 +135,6 @@ describe("ModelRegistry", () => {
 				"defaultLevel",
 			].map(key => compatWarning(`compat.${key}`)),
 		);
-	});
-
-	test("reports a failed extension provider discovery on stderr and clears it once discovery succeeds (#17925)", async () => {
-		const failMarker = path.join(tmpDir, "fail");
-		const extPath = path.join(tmpDir, "flow-ext.ts");
-		await Bun.write(failMarker, "HTTP 401\nunauthorized");
-		await Bun.write(
-			extPath,
-			`export default function (pi) {
-	pi.registerProvider("flow-api", {
-		baseUrl: "https://flow.example.test/v1",
-		apiKey: "literal-test-key",
-		api: "openai-completions",
-		fetchDynamicModels: async () => {
-			const marker = Bun.file(${JSON.stringify(failMarker)});
-			if (await marker.exists()) throw new Error(await marker.text());
-			return [${JSON.stringify(dynamicModel("flow-model"))}];
-		},
-	});
-}
-`,
-		);
-
-		const failed = await listModels([extPath]);
-		expect(failed.models).not.toContainEqual(expect.objectContaining({ provider: "flow-api" }));
-		expect(failed.stderr).toBe("Warning: flow-api model discovery failed (unavailable): HTTP 401 unauthorized\n");
-
-		fs.rmSync(failMarker);
-		const recovered = await listModels([extPath]);
-		expect(recovered.models).toContainEqual(expect.objectContaining({ provider: "flow-api", id: "flow-model" }));
-		expect(recovered.stderr).toBe("");
 	});
 
 	test("a forced refresh reports why Beijing Token Plan discovery fell back to bundled models", async () => {
@@ -209,7 +160,7 @@ describe("ModelRegistry", () => {
 		});
 
 		await registry.refreshProvider(provider, "online");
-		const failed = await listModels([], "refresh");
+		const failed = await listModels("refresh");
 		const bundled = failed.models.filter(model => model.provider === provider);
 		expect(bundled).toContainEqual(expect.objectContaining({ id: "qwen3.7-plus" }));
 		expect(bundled).not.toContainEqual(expect.objectContaining({ id: "qwen-auto" }));
@@ -219,44 +170,9 @@ describe("ModelRegistry", () => {
 
 		rejectDiscovery = false;
 		await registry.refreshProvider(provider, "online");
-		const recovered = await listModels([], "refresh");
+		const recovered = await listModels("refresh");
 		expect(recovered.models).toContainEqual(expect.objectContaining({ provider, id: "qwen-auto" }));
 		expect(recovered.stderr).toBe("");
-	});
-
-	test("keeps an authHeader extension provider's cached catalog when a forced refresh fails (#18227)", async () => {
-		let fail = false;
-		const register = (target: ModelRegistry) =>
-			target.registerProvider(
-				"auth-ext",
-				{
-					baseUrl: "https://auth-ext.example.test/v1",
-					apiKey: "literal-test-key",
-					authHeader: true,
-					api: "openai-completions",
-					fetchDynamicModels: async () => {
-						if (fail) throw new Error("HTTP 503");
-						return [dynamicModel("auth-model")];
-					},
-				},
-				"ext://auth-ext",
-			);
-		register(registry);
-		await registry.refreshProvider("auth-ext", "online");
-		expect(registry.find("auth-ext", "auth-model")).toBeDefined();
-
-		// Each step runs in a fresh registry, as separate `omp` invocations do.
-		fail = true;
-		const failedRefresh = new ModelRegistry(authStorage, modelsPath);
-		register(failedRefresh);
-		await failedRefresh.refreshProvider("auth-ext", "online");
-		const kept = failedRefresh.find("auth-ext", "auth-model");
-		expect(await kept?.resolveHeaders?.()).toEqual({ Authorization: "Bearer literal-test-key" });
-
-		const nextLaunch = new ModelRegistry(authStorage, modelsPath);
-		register(nextLaunch);
-		await nextLaunch.refreshRuntimeProviders();
-		expect(nextLaunch.find("auth-ext", "auth-model")).toBeDefined();
 	});
 
 	test("awaitBackgroundRefresh settles at once when idle and waits out the single deduplicated in-flight refresh, even a failing one", async () => {

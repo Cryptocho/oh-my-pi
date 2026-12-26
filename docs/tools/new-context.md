@@ -41,7 +41,7 @@ An explicit `new_context` request bypasses the Auto-Compact toggle. Rollover sti
 
 - Disabled, disposed, or mismatched-owner tool sessions fail with a `ToolError`.
 - Cancellation is checked before the request is returned.
-- The maintenance lifecycle handles cancellation, extension hooks, concurrent compaction, and stale session or branch state. A successful tool request is not proof that a later rollover committed.
+- The maintenance lifecycle handles cancellation, concurrent compaction, and stale session or branch state. A successful tool request is not proof that a later rollover committed.
 - This tool does not create a new session, change working files, or delete raw journal history.
 
 See [Compaction and Branch Summaries](../compaction.md) for automatic rollover, notebook reminders, and manual compaction behavior.

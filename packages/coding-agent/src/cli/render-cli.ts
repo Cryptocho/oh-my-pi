@@ -111,7 +111,7 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 		const terminal = memoryTerminal({ columns: width, rows: height });
 		const frame = new AppFrame({ version: VERSION, shape: "band", quiet: true });
 		await frame.start({ resizeScrollback: "rebuild", native: false, driver: terminal.options });
-		mode = new InteractiveMode(session, VERSION, undefined, undefined, undefined, undefined, frame);
+		mode = new InteractiveMode(session, VERSION, undefined, undefined, undefined, frame);
 		await mode.init({ suppressWelcomeIntro: true });
 
 		// Replay: transcript context build + block construction (the phase

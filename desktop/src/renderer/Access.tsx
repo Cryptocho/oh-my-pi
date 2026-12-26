@@ -38,7 +38,6 @@ const intentLabels: Record<string, string> = {
 	ask: "回答问题",
 	model: "切换模型",
 	effort: "调整思考强度",
-	btw: "旁路提问",
 	compact: "压缩上下文",
 	rewind: "回退会话",
 };

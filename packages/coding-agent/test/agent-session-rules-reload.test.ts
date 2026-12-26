@@ -8,7 +8,6 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
@@ -123,33 +122,4 @@ it("re-arms once-mode TTSR rules for a new session but not when clearing the sam
 	expect(newId).not.toBe(firstId);
 	await runProbe();
 	expect(triggered).toEqual([firstId, newId]);
-});
-
-it("keeps a Settings-only extension rule across rebuilds only in the session that enables it", async () => {
-	await using disabledKit = newKit();
-	await using enabledKit = newKit();
-	// The package is named only by the merged `Settings` (as a PI_CONFIG_FILES overlay would), never by an
-	// on-disk config.yml the scopeless discovery fallback could read.
-	const pkgDir = disabledKit.dir.join("kept");
-	await Bun.write(
-		path.join(pkgDir, "rules", "overlay.md"),
-		"---\ndescription: overlay rule\nalwaysApply: true\n---\nOVERLAY_EXT_RULE\n",
-	);
-	const disabled = await disabledKit.start({
-		settings: Settings.isolated({ extensions: [pkgDir], disabledExtensions: ["rule:overlay"] }),
-		disableExtensionDiscovery: false,
-	});
-	const enabled = await enabledKit.start({
-		settings: Settings.isolated({ extensions: [pkgDir] }),
-		disableExtensionDiscovery: false,
-	});
-
-	await enabled.proposeHeadRefresh();
-	expect(enabled.systemPrompt.join("\n")).toContain("OVERLAY_EXT_RULE");
-	expect(await enabled.resetSessionContext()).toBeTruthy();
-	expect(enabled.systemPrompt.join("\n")).toContain("OVERLAY_EXT_RULE");
-
-	// The newer, enabled session still owns the process binding.
-	await disabled.proposeHeadRefresh();
-	expect(disabled.systemPrompt.join("\n")).not.toContain("OVERLAY_EXT_RULE");
 });

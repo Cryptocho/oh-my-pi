@@ -24,7 +24,6 @@ import type {
 import type { postmortem } from "@oh-my-pi/pi-utils";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
 import type { AsyncJob, AsyncJobDeliveryState, AsyncJobManager, AsyncJobManagerApi } from "../async";
-import type { EffectiveExtensionRoots } from "../capability/types";
 import type { AgentDefinition } from "../task/types";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { SessionAccountPoolScope } from "../config/account-pools";
@@ -39,7 +38,6 @@ import type { EvalPreludeDefinition } from "../eval/preludes";
 import type { TtsrManager } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool } from "../extensibility/custom-tools/types";
-import type { ExtensionRunner, PreparedExtension } from "../extensibility/extensions";
 import type { MCPLoadResult } from "../mcp";
 import type { CacheWarmer } from "./cache-warmer";
 import type { ContextUsage } from "../extensibility/extensions/types";
@@ -198,30 +196,6 @@ export interface AgentSessionConfig {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
-	/**
-	 * Live extension-root policy inherited from the owning session. Subagents use
-	 * this provider so explicit roots, discovery mode, configured roots, and
-	 * provenance survive recursive task discovery.
-	 */
-	extensionRoots?: () => EffectiveExtensionRoots;
-	/**
-	 * Parent-imported extension factories rebound to this session's own
-	 * ExtensionAPI. Forwarded by session forks (e.g. `/tan`) so the child
-	 * re-registers the parent's runtime providers before the SDK's
-	 * `syncExtensionSources` prune runs against the shared model registry.
-	 */
-	preparedExtensions?: readonly PreparedExtension[];
-	/**
-	 * Source paths of the parent's loaded extensions. Forwarded alongside
-	 * {@link preparedExtensions} as the fallback the child rebinds from when a
-	 * parent construction path produced no prepared factories (mirrors the task
-	 * subagent forward) — keeps the child from building an empty extension set.
-	 */
-	extensionPaths?: readonly string[];
-	/** Raw SDK `additionalExtensionPaths`; used when no inherited root provider exists. */
-	additionalExtensionPaths?: readonly string[];
-	/** Mirror of `disableExtensionDiscovery`; used when no inherited root provider exists. */
-	disableExtensionDiscovery?: boolean;
 	/** Cost gate of the session tree; refuses this session's model requests at `session.maxCost`. */
 	costGate?: CostGateApi;
 	/** Whether the session spawn policy permits the read-only `scout` subagent. Defaults to true. */
@@ -279,8 +253,6 @@ export interface AgentSessionConfig {
 	promptTemplates?: PromptTemplate[];
 	/** File-based slash commands for expansion. */
 	slashCommands?: FileSlashCommand[];
-	/** Extension runner created with wrapped tools. */
-	extensionRunner?: ExtensionRunner;
 	/**
 	 * Prompt-cache warmer owned by the main agent loop. The session arms it per
 	 * main-loop request, settles it when the agent run finishes, and invalidates
@@ -311,8 +283,6 @@ export interface AgentSessionConfig {
 	skillsSettings?: SkillsSettings;
 	/** Tools are exactly the explicit list (`restrictToolNames` session option); goal and plan mode are unavailable. */
 	restrictToolNames?: boolean;
-	/** A restricted session admits its bound extensions' tools (`allowRestrictedExtensionTools` session option). */
-	allowRestrictedExtensionTools?: boolean;
 	/** Whether this session may start memory backends. Defaults to true. */
 	memoryEnabled?: boolean;
 	/** Agent directory used when changing memory backends in a live session. */
@@ -336,7 +306,7 @@ export interface AgentSessionConfig {
 	 */
 	allowSessionModelFallback?: boolean;
 	/**
-	 * `false` when the extension UI context cannot reach a human: ACP installs one
+	 * `false` when the session UI context cannot reach a human: ACP installs one
 	 * for every client, but without form elicitation its prompts resolve empty.
 	 * Saved-reset consent then takes its no-prompt-UI path. `createAgentSession`
 	 * passes its `interactivePrompts` option. Default: true.
@@ -344,13 +314,13 @@ export interface AgentSessionConfig {
 	interactivePrompts?: boolean;
 	/** Whether the startup model may be replaced by refreshed same-selector registry metadata. */
 	rebindModelAfterDiscovery?: boolean;
-	/** Tool registry for LSP and settings. */
+	/** Session-owned tool registry for settings and built-in tool reconciliation. */
 	toolRegistry?: Map<string, AgentTool>;
 	/** Names whose current registry entry is the built-in implementation. */
 	builtInToolNames?: Iterable<string>;
 	/**
-	 * Whether a native built-in of this name survives behind a same-name
-	 * extension override; the tool-command transport needs one to run commands.
+	 * Whether a native built-in of this name remains available behind a
+	 * same-name runtime wrapper; the tool-command transport needs one to run commands.
 	 */
 	hasNativeTool?: (name: string) => boolean;
 	/** MCP names whose initial registry entries came from the manager snapshot. */
@@ -450,13 +420,6 @@ export interface AgentSessionConfig {
 	/** Builds each advisor's own tool slate against a tool session no other advisor shares. */
 	advisorTools?: AdvisorToolFactory;
 	/**
-	 * Builds the tool slate of a side turn that may read (`EphemeralTurnOptions.readTools`), on its own tool
-	 * session and under its own agent identity, so main's tool state and attribution stay untouched.
-	 */
-	sideTools?: AdvisorToolFactory;
-	/** The execute-time context (approval mode and policies) for side-turn tools; see `advisorGetToolContext`. */
-	sideGetToolContext?: (toolCall?: ToolCallContext) => AgentToolContext | undefined;
-	/**
 	 * The execute-time context for the advisor's loop and bridge tools.
 	 *
 	 * `ExtensionToolWrapper` reads `tools.approvalMode`, per-tool
@@ -525,7 +488,7 @@ export interface PromptOptions {
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
 	/**
-	 * Whether a leading `/` may run an extension or custom TypeScript command
+	 * Whether a leading `/` may run a builtin or custom TypeScript command
 	 * locally instead of prompting the agent (default: true). Headless task
 	 * drivers disable it so an assignment is always delivered to the model.
 	 */
@@ -567,7 +530,7 @@ export interface PromptOptions {
 	 * normalization, or provider dispatch); while streaming, once the message
 	 * is pushed onto its steer/follow-up/aside queue (after image
 	 * normalization and vision-description preprocessing for that prompt); or
-	 * is routed to an extension command, before its handler runs. Admission is
+	 * is routed to a builtin command, before its handler runs. Admission is
 	 * not proof that a model call will occur. A prompt dropped, cancelled, or
 	 * failed before admission still only settles through the returned promise.
 	 */
@@ -582,11 +545,11 @@ export interface PromptOptions {
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 	/**
 	 * Text prompts that must run after this one, in order. The session holds them off the
-	 * queue until this prompt reaches the agent (its run goes live, it lands on a queue, or an
-	 * extension or custom command finishes handling it), then queues them right behind it, so
+	 * queue until this prompt reaches the agent (its run goes live, it lands on a queue, or a
+	 * builtin or custom command finishes handling it), then queues them right behind it, so
 	 * no drain or other run can deliver them first. If this prompt never gets there (dropped,
-	 * refused, its setup throws, or its extension command fails), they are reported with it in
-	 * {@link DroppedPrompt.followUps}. An extension command among them rejects the whole
+	 * refused, its setup throws, or its builtin command fails), they are reported with it in
+	 * {@link DroppedPrompt.followUps}. A builtin command among them rejects the whole
 	 * prompt before anything is sent.
 	 */
 	followUps?: readonly PromptFollowUp[];
@@ -596,7 +559,7 @@ export interface PromptOptions {
  *  before it reached the agent (an abort or usage preflight denial raced turn
  *  setup), so it was never persisted to the session. A prompt carrying
  *  {@link PromptOptions.followUps} is also reported when its setup throws or the
- *  extension command it ran fails, so the follow-ups are never lost with it. */
+ *  builtin command it ran fails, so the follow-ups are never lost with it. */
 export interface DroppedPrompt {
 	/** Original structured draft, when supplied. */
 	richText?: readonly RichTextPart[];
@@ -784,7 +747,7 @@ export interface QueueSnapshot {
 /** A queued message the dequeue key took back, tagged with the queue it left so the editor can restore its delivery. */
 export type DequeuedMessage = RestoredQueuedMessage & { queue: "steering" | "followUp" };
 
-/** Options for the same ephemeral side turn used by /btw. */
+/** Options for a non-transcript side turn. */
 export interface EphemeralTurnOptions {
 	promptText: string;
 	/** Select the request model independently of the active session model and its reasoning defaults. */
@@ -799,21 +762,13 @@ export interface EphemeralTurnOptions {
 	history?: readonly Message[];
 	/** Opaque provider-lineage key for a series of related side turns. Rotate it after cancellation or failure before retrying. */
 	conversationKey?: string;
-	/** Omit tool definitions and request no tool calls. Rejects before inference on transports with mandatory native tools (Cursor). Without `readTools`, tool calls are never executed, even when this option is omitted. */
+	/** Omit tool definitions and request no tool calls. Rejects before inference on transports with mandatory native tools (Cursor). */
 	tools?: false;
-	/**
-	 * Built-in tools the turn may run, for up to `maxRounds` rounds of calls (absent: until the model stops
-	 * calling them or the turn is aborted); each round sends the context
-	 * again. They run from a fresh tool session (the advisor tool factory), so main's tool state (hashline
-	 * snapshots, read counts) is untouched; a call to any other tool is refused. Absent, or with no factory:
-	 * no tool runs. Not with `tools: false`.
-	 */
-	readTools?: { names: readonly string[]; maxRounds?: number };
 	/** Optional positive safe-integer output-token cap. Transports that omit or overwrite caller output limits reject this option before inference. On budget-thinking models a cap disables optional thinking (models that require it reject the cap). */
 	maxTokens?: number;
 	/** Run at the model's lowest effort where the provider carries the change as a per-message control that keeps the prompt cache (Anthropic per-message effort, OpenAI `configuration_update`) and the session thinks. Elsewhere the session's reasoning applies, since changing request-level reasoning forfeits the cache. */
 	minimizeEffort?: boolean;
-	/** Positive safe-integer UTF-8 byte cap. Reject before inference when the serialized post-transform, secret-obfuscated provider context exceeds it. Measured before `before_provider_request` hooks; payload replacements are not re-measured. */
+	/** Positive safe-integer UTF-8 byte cap. Reject before inference when the serialized provider-transformed, secret-obfuscated context exceeds it. */
 	maxContextBytes?: number;
 	/** Awaited in order; a delivery failure rejects the side turn and aborts the request. */
 	onTextDelta?: (delta: string) => void | Promise<void>;
@@ -824,7 +779,7 @@ export interface EphemeralTurnOptions {
 	 */
 	onUsage?: (message: AssistantMessage) => void;
 	/**
-	 * Names the turn in the session journal (`recap`, `btw`). When set and no
+	 * Names the turn in the session journal (for example, `recap`). When set and no
 	 * `onUsage` is given, every billed attempt is written as a `model_usage` entry
 	 * with its reply; the prompt is left out, since the turn reads the conversation.
 	 */
@@ -840,9 +795,8 @@ export interface EphemeralTurnResult {
 	replyText: string;
 	assistantMessage: AssistantMessage;
 	/**
-	 * What the turn added after its prompt, in order: each tool round's call and results (`readTools`), then the
-	 * final reply without tool calls. Replayed as `history` (after the prompt), a later side turn sees what this
-	 * one looked up, not only what it answered.
+	 * What the side turn added after its prompt: its final reply without tool calls.
+	 * Replayed as `history` (after the prompt), a later side turn sees the prior answer.
 	 */
 	messages: Message[];
 }

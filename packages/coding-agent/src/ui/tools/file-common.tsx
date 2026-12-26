@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * Pieces the file-changing tools (write, edit) share: display paths and file
- * links, LSP diagnostics (section and head chip) and line counts.
+ * links, result diagnostics (section and head chip) and line counts.
  */
 import * as os from "node:os";
 import * as path from "node:path";
@@ -13,7 +13,7 @@ import { parseArchivePathCandidates } from "@oh-my-pi/pi-utils/ar";
 import { tryFileUri } from "../../utils/file-links";
 import { cleanText } from "./agent-common";
 
-/** LSP diagnostics a write or edit reports for one file. */
+/** Persisted diagnostics reported alongside one file edit or write. */
 export interface FileDiagnostics {
 	readonly server?: string;
 	readonly messages: readonly string[];
@@ -181,7 +181,7 @@ export function countLines(text: string): number {
 }
 
 /**
- * The LSP diagnostics section: severity icon, `line:col` (with the file when
+ * The diagnostics section: severity icon, `line:col` (with the file when
  * the messages span several files) and message per row, most severe first,
  * five rows then `+N more`. The full report rides on `term.diagnostics` for
  * the terminal's tree.

@@ -10,7 +10,7 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { type ExecutorOptions, runSubprocess } from "../../src/task/executor";
 import { readStepProgress } from "@oh-my-pi/pi-coding-agent/task/steps";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import {

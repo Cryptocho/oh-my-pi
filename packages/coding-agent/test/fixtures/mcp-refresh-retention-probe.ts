@@ -43,7 +43,6 @@ const host: SessionToolsHost = {
 	agent,
 	sessionManager: SessionManager.inMemory(),
 	settings,
-	effectiveExtensionRoots: () => ({}) as never,
 	modelRegistry: {} as never,
 	extensionRunner: () => undefined,
 	clientBridge: () => undefined,

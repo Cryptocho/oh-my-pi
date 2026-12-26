@@ -24,13 +24,12 @@ it("applies code-driven settings to the running agent and rebuilds the prompt on
 		sessionManager: SessionManager.inMemory(),
 		settings,
 		model: getBundledModel("openai", "gpt-4o-mini"),
-		disableExtensionDiscovery: true,
 		skills: [],
 		contextFiles: [],
 		promptTemplates: [],
 		slashCommands: [],
 		enableMCP: false,
-		enableLsp: false,
+
 		rules: [],
 		workspaceTree: {
 			rootPath: dir.path(),

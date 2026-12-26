@@ -169,7 +169,6 @@ describe("task subagent OAuth pin inheritance", () => {
 				settings: resolvedSettings,
 				model,
 				toolNames: ["read"],
-				disableExtensionDiscovery: true,
 				...extra,
 			});
 			sessions.push(session);

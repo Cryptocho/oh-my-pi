@@ -5,18 +5,17 @@ import { overlaysKeepPrepaint } from "../src/modes/startup-composer";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 test.each([
-	[["-e", "empty.ts", "--no-session"], true],
-	[["--extension", "./ext/index.ts"], true],
-	[["--extension=empty.ts"], true],
+	[["-e", "empty.ts"], false],
+	[["--extension", "./ext/index.ts"], false],
+	[["--extension=empty.ts"], false],
 	[["--append-system-prompt", "You are running inside Tern.", "--no-session"], true],
-	[["-e", "empty.ts", "-p", "hello"], false],
 	[["--model", "gpt-5"], false],
 ])("prepaint evaluates flags independently of value-flag values (#20158): %j", (argv, safe) => {
 	expect(scanPrepaintArgv(argv).safe).toBe(safe);
 });
 
 test("collects overlays and applies the last valid prepaint override", () => {
-	expect(scanPrepaintArgv(["--config", "a.yml", "--config=b.yml", "--no-lsp"])).toEqual({
+	expect(scanPrepaintArgv(["--config", "a.yml", "--config=b.yml"])).toEqual({
 		mode: "on",
 		safe: true,
 		overlays: ["a.yml", "b.yml"],
@@ -28,7 +27,7 @@ test("collects overlays and applies the last valid prepaint override", () => {
 });
 
 test.each([
-	["settings unrelated to the first frame", "tui:\n  maxFps: 60\nlsp:\n  diagnosticsOnWrite: false\n", false, true],
+	["settings unrelated to the first frame", "tui:\n  maxFps: 60\n", false, true],
 	["nested prepaint settings", "tui:\n  screen: fullscreen\n", false, false],
 	["legacy scalar", "theme: my-custom-theme\n", false, false],
 	["settings via PI_CONFIG_FILES", "startup:\n  quiet: true\n", true, false],

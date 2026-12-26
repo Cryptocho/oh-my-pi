@@ -72,14 +72,13 @@ export function getExtraHelpText(): string {
   ${chalk.dim("# Search & Tools")}
   EXA_API_KEY                - Exa web search
   BRAVE_API_KEY              - Brave web search
-  PERPLEXITY_API_KEY         - Perplexity web search API key (optional; anonymous fallback)
-  PERPLEXITY_COOKIES         - Perplexity web search (session cookie)
+  PERPLEXITY_API_KEY         - Perplexity model-provider credential (web_search uses its anonymous public path)
   TAVILY_API_KEY             - Tavily web search
   TINYFISH_API_KEY           - TinyFish web search
   KEENABLE_API_KEY           - Keenable web search (optional; keyless public fallback)
-  SOFYA_API_KEY              - Sofya web search
+  JINA_API_KEY               - Jina web search (optional; higher rate limit)
   FIRECRAWL_API_KEY          - Firecrawl web search + fetch reader backend
-  ANTHROPIC_SEARCH_API_KEY   - Anthropic web search (override; isolates search from main ANTHROPIC_API_KEY)
+  OLLAMA_CLOUD_API_KEY       - Ollama web search (free individual tier)
   TYPESAFE_API_KEY           - TypeSafe System One judgments (auto thinking, unexpected-stop, AI staging, eval judge())
 
   ${chalk.dim("# Configuration")}
@@ -102,9 +101,6 @@ ${renderBuiltinTools("optional")}
 
   Browser and computer use run inside eval: toggle with the browser.enabled
   (default on) and computer.enabled (default off) settings.
-
-${chalk.bold("Plugin Options:")}
-  --plugin-dir <path>        Load plugin from directory (repeatable)
 
 ${chalk.bold("Useful Commands:")}
   omp agents unpack           - Export bundled subagents to ~/.omp/agent/agents (default)

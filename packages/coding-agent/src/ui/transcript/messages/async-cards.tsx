@@ -7,8 +7,7 @@
  *   [type] id (duration)` row per finished job, its artifact-error and minimizer rows
  *   beneath; natively a receipt per job (`omp.fleet.receipt`, as a finished
  *   agent leaves) over those notes, task jobs left to their agents' receipts
- *   and task cards. A registered extension renderer owns the card (#14131);
- *   the built-in block stands in while it declines or when it throws.
+ *   and task cards.
  * - `LaunchCompletion` (`launch-completion`): one `Supervised process
  *   completed|failed name (exit N) (duration)` row per exited service.
  * - `AsyncNotify` (`async-notify`): one `Background job output` /
@@ -35,7 +34,6 @@ import type { Receipt } from "../../fleet/types";
 import { type IrcMessage, IrcMessageCard } from "../../tools/irc";
 import { formatMinimized } from "../../tools/run";
 import { notifySourceLabel } from "../../tools/wait";
-import { type FramedMessage, type FrameRenderer, MessageFrame } from "./frame";
 import { Notice, StatusBlock, type StatusRow } from "./notices";
 import { ToolActivity } from "./panel";
 
@@ -208,42 +206,14 @@ function AsyncResultBlock(props: {
 
 /** An `async-result` message (its `details`: {@link AsyncResultDetails}). */
 export interface AsyncResultProps {
-	readonly message: FramedMessage & { readonly details?: unknown };
-	/** The transcript-wide expansion; the renderer is asked again when it changes. */
-	readonly expanded: Reactive<boolean>;
-	/** Tool activity shown; hides the built-in rows (not a renderer's output). */
+	readonly details?: AsyncResultDetails;
+	/** Tool activity shown; hides the built-in rows. */
 	readonly visible: Reactive<boolean>;
-	/** The extension renderer registered for `async-result`: it owns the card. */
-	readonly renderer?: FrameRenderer;
-	readonly onToggle?: (expanded: boolean) => void;
 }
 
-/**
- * Finished background jobs. Without a renderer: the built-in block. With one: an
- * `omp.custom` frame around its output, or around the block while it returns
- * nothing or throws (the frame sets it one cell in, so its rows drop their own pad).
- */
+/** Finished background jobs in the built-in transcript face. */
 export function AsyncResult(props: AsyncResultProps): JSXNode {
-	const details = props.message.details as AsyncResultDetails | undefined;
-	const custom = props.renderer;
-	if (!custom) return <AsyncResultBlock details={details} visible={props.visible} />;
-	const fallback = (): JSXNode => <AsyncResultBlock details={details} indent={0} visible={props.visible} />;
-	const renderer: FrameRenderer = expanded => {
-		try {
-			return custom(expanded) ?? fallback();
-		} catch {
-			return fallback();
-		}
-	};
-	return (
-		<MessageFrame
-			message={props.message}
-			role="omp.custom"
-			renderer={renderer}
-			expanded={props.expanded}
-			onToggle={props.onToggle}
-		/>
-	);
+	return <AsyncResultBlock details={props.details} visible={props.visible} />;
 }
 
 // ─── launch-completion ────────────────────────────────────────────────────────

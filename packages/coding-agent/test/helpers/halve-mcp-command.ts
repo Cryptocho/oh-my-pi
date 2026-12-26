@@ -213,7 +213,7 @@ export function acpRuntime(options: {
 			}
 		},
 		refreshCommands: () => {},
-		reloadPlugins: () => Promise.resolve(),
+		reloadBuiltins: () => Promise.resolve(),
 	} as unknown as SlashCommandRuntime;
 	return {
 		runtime,

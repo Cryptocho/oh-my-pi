@@ -14,7 +14,6 @@ export interface RemoteInstanceStatus {
 	project: string;
 	title: string;
 	state: "working" | "waiting" | "idle";
-	steeringTarget?: "steer" | "aside";
 	model?: string;
 	effort?: string;
 	elapsedMs?: number;
@@ -154,29 +153,14 @@ export interface RemoteRewindTreePage {
 	before?: string;
 }
 
-export interface RemoteBtwTurn {
-	question: string;
-	answer: string;
-	status: "running" | "complete" | "cancelled" | "error" | "interrupted";
-	error?: string;
-}
-
-export interface RemoteBtwTopic {
-	topicId: string;
-	title?: string;
-	status: RemoteBtwTurn["status"];
-	turns: RemoteBtwTurn[];
-}
-
 export interface RemoteOperation {
 	operationId: string;
-	kind: "btw" | "compact" | "rewind";
+	kind: "compact" | "rewind";
 	state: "running" | "complete" | "failed" | "cancelled";
 	actor?: { name: string };
 	message?: string;
 	code?: string;
 	result?: {
-		topicId?: string;
 		blockId?: string;
 		pointId?: string;
 		restoredTo?: "desktop_composer";
@@ -253,7 +237,6 @@ export interface RemoteSessionProjection {
 	models?: string[];
 	efforts?: string[];
 	rewindPoints?: RemoteRewindPoint[];
-	btwTopics?: RemoteBtwTopic[];
 	operations?: RemoteOperation[];
 	compactModes?: string[];
 	branchSummaryEnabled?: boolean;
@@ -278,16 +261,6 @@ export type RemoteAction =
 	| { kind: "model"; model: string }
 	| { kind: "effort"; effort: string }
 	| { kind: "global_fast"; enabled?: boolean }
-	| { kind: "btw"; operation: "history" }
-	| {
-			kind: "btw";
-			operation: "ask" | "follow_up";
-			operationId: string;
-			question: string;
-			topicId?: string;
-			images?: { transferId: string }[];
-	  }
-	| { kind: "btw"; operation: "cancel"; operationId: string; topicId: string }
 	| { kind: "compact"; operationId: string; mode?: string; focus?: string }
 	| {
 			kind: "rewind";
@@ -319,16 +292,6 @@ export type RemoteSessionAction =
 	| { kind: "model"; model: string }
 	| { kind: "effort"; effort: string }
 	| { kind: "global_fast"; enabled?: boolean }
-	| { kind: "btw"; operation: "history" }
-	| {
-			kind: "btw";
-			operation: "ask" | "follow_up";
-			operationId: string;
-			question: string;
-			topicId?: string;
-			images?: RemoteImage[];
-	  }
-	| { kind: "btw"; operation: "cancel"; operationId: string; topicId: string }
 	| { kind: "compact"; operationId: string; mode?: string; focus?: string }
 	| { kind: "rewind"; operation: "tree"; operationId: string; before?: string }
 	| {
@@ -398,7 +361,6 @@ export type RemoteSessionResponse =
 			models?: string[];
 			efforts?: string[];
 			rewindPoints?: RemoteRewindPoint[];
-			btwTopics?: RemoteBtwTopic[];
 			operations?: RemoteOperation[];
 			compactModes?: string[];
 			branchSummaryEnabled?: boolean;
@@ -459,7 +421,6 @@ export type RemoteSessionResponse =
 			models?: string[];
 			efforts?: string[];
 			rewindPoints?: RemoteRewindPoint[];
-			btwTopics?: RemoteBtwTopic[];
 			operations?: RemoteOperation[];
 			compactModes?: string[];
 			branchSummaryEnabled?: boolean;
@@ -506,7 +467,7 @@ export interface RemoteDesktopHost {
 	getStatus(): RemoteInstanceStatus;
 	getBranchRevision?(): number | undefined;
 	getSnapshot(): RemoteSessionProjection;
-	getPrivateSnapshot?(actor: RemoteActor): Partial<Pick<RemoteSessionProjection, "btwTopics" | "operations">>;
+	getPrivateSnapshot?(actor: RemoteActor): Partial<Pick<RemoteSessionProjection, "operations">>;
 	getHistory?(
 		before: string | undefined,
 		limit: number,

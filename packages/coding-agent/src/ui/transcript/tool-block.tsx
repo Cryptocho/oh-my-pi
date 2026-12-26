@@ -62,7 +62,6 @@ import { attachedShellVisualization } from "../../tools/shell-viz";
 import { holdSettle, settledRevision } from "../shell/transcript";
 import { type ShellFrame, presentShellScript, presentShellTrace } from "../tools/shell-viz";
 import { imageBlob, inlineImageTerm } from "./messages/image";
-import { presenterRows } from "./figures/presented-block";
 import { RESULT_IMAGE_ROLE } from "./image-links";
 import { providerDisplayData, providerDisplayText } from "./provider-text";
 import { ShellVizState } from "./shell-viz-state";
@@ -80,19 +79,8 @@ export interface ToolThread {
 	readonly buttons: readonly FleetButton[];
 }
 
-/** An extension presenter's own compact row: its label and the rows below it (theme-token spans kept). */
-export interface CompactRow {
-	readonly label?: TspText;
-	readonly rows?: readonly TspText[];
-}
-
-/**
- * How a call shows: as usual, as an extension presenter's compact line
- * (optionally with its own label and rows), as its recent-activity row
- * (`concise`: `display.toolActivity: concise` when no presenter answered), or
- * not at all.
- */
-export type ToolPresentation = "full" | "compact" | "concise" | "hidden" | { readonly compact: CompactRow };
+/** How a call shows: in full, as its concise activity row, or not at all. */
+export type ToolPresentation = "full" | "concise" | "hidden";
 
 /** A tool result as the transcript receives it (images included). */
 export interface ToolCallResult extends ToolResult {
@@ -959,13 +947,10 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 	const { view, status } = input;
 	const head = view?.head;
 	const presentation = input.presentation ?? "full";
-	const compact = presentation !== "full" && presentation !== "hidden";
-	const compactSpec = typeof presentation === "object" ? presentation.compact : undefined;
-	const hasBody = compactSpec ? (compactSpec.rows?.length ?? 0) > 0 : input.hasBody;
+	const compact = presentation === "concise";
+	const hasBody = input.hasBody;
 	const preview: ToolPreviewProp | undefined = compact
-		? compactSpec
-			? { lines: compactSpec.rows?.length ?? 0 }
-			: "none"
+		? "none"
 		: hasBody
 			? view?.preview === undefined || view.preview === "auto"
 				? view?.inline
@@ -994,14 +979,9 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 		...(input.id !== undefined ? { propKey: input.id } : {}),
 		role: `omp.tool.${input.name}`,
 		// A concise row heads with its summary alone: the command, links and facts stay in the card.
-		...(compactSpec?.label !== undefined
-			? { target: compactSpec.label, targetKind: "text" as const }
-			: concise
-				? { target: concise.summary, targetKind: "text" as const }
-				: {
-						target: head?.target,
-						targetKind: head?.targetKind,
-					}),
+		...(concise
+			? { target: concise.summary, targetKind: "text" as const }
+			: { target: head?.target, targetKind: head?.targetKind }),
 		...(concise
 			? {}
 			: {
@@ -1029,7 +1009,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 			label: input.label,
 			expanded: input.expanded,
 			...(input.startedAt !== undefined ? { startedAt: input.startedAt } : {}),
-			...(compact ? { compact: compactSpec ? "label" : presentation === "concise" ? "concise" : "bare" } : {}),
+			...(compact ? { compact: "concise" as const } : {}),
 			...(input.activity ? { activity: input.activity } : {}),
 			...(input.activityLine ? { activityLine: input.activityLine } : {}),
 			...(input.running ? { running: true } : {}),
@@ -1058,14 +1038,6 @@ function imageNodes(result: ToolCallResult | undefined): JSXNode {
 	});
 }
 
-/** Compact rows of an extension presenter, as the body text. */
-function compactBody(presentation: ToolPresentation): JSXNode {
-	if (typeof presentation !== "object") return undefined;
-	const rows = presentation.compact.rows ?? [];
-	if (rows.length === 0) return undefined;
-	return <text spans={presenterRows(rows)} wrap="none" />;
-}
-
 /** Text a view may carry: a string or spans of strings (presenters pass model args through unchecked). */
 function isText(value: unknown): boolean {
 	return (
@@ -1090,7 +1062,6 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 	const facts = call.facts;
 	const body = structural((): JSXNode => {
 		const presentation = facts.presentation();
-		if (typeof presentation === "object") return compactBody(presentation);
 		// A concise row carries no body: unfolding it presents the full card, which builds its own.
 		if (presentation === "concise") return undefined;
 		const view = call.view();

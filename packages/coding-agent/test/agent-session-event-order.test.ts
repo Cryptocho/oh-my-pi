@@ -1,31 +1,17 @@
 /**
- * Subscriber event-order contract for `AgentSession`: extension emits only await
- * when the event type has handlers, so for a turn whose provider events land in
- * one tick (an instant classifier refusal), a handler-less `message_end` used to
- * overtake its own `message_start` and the TUI never rendered the turn-ending
- * error. Subscribers must see events in emission order.
+ * Session listeners must see provider events in emission order, including an
+ * instant classifier refusal whose start and end arrive in one tick.
  */
-import { afterEach, expect, it, vi } from "bun:test";
+import { expect, it } from "bun:test";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import { useSessionHarness } from "./helpers/agent-session-9";
 
 const h = useSessionHarness();
-afterEach(() => vi.restoreAllMocks());
 
-it("delivers message_start before message_end when extension handlers are asymmetric", async () => {
-	// Handlers exist for message_start only, and each emit burns a burst of microtasks.
-	const extensionRunner = {
-		emit: vi.fn(async () => {
-			for (let hop = 0; hop < 25; hop++) await Promise.resolve();
-		}),
-		emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
-		hasHandlers: vi.fn((eventType: string) => eventType === "message_start"),
-		emitSessionStop: vi.fn().mockResolvedValue(undefined),
-	} as unknown as ExtensionRunner;
+it("delivers message_start before message_end", async () => {
 	const { session } = h.create({
 		mock: {
 			responses: [
@@ -43,7 +29,6 @@ it("delivers message_start before message_end when extension handlers are asymme
 			"retry.modelFallback": false,
 		},
 		defaultRole: true,
-		extensionRunner,
 	});
 	const order: string[] = [];
 	session.subscribe(event => {

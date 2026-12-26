@@ -1,10 +1,9 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseArgs, validateGoalLaunch, validateGoalStartup } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { CliUsageError } from "@oh-my-pi/pi-coding-agent/cli/usage-error";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { createSessionManager, runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -36,7 +35,7 @@ async function launchInteractive(rawArgs: string[]): Promise<{ thrown: unknown; 
 	using authDir = TempDir.createSync("omp-goal-auth-");
 	const authStorage = await AuthStorage.create(path.join(authDir.path(), "auth.db"));
 	const touched: string[] = [];
-	const parsed = { ...parseArgs(rawArgs), noExtensions: true, noSkills: true, noRules: true, noLsp: true };
+	const parsed = { ...parseArgs(rawArgs), noSkills: true, noRules: true };
 	const previousHost = setInteractiveHost(false);
 	const originalIsTTY = process.stdin.isTTY;
 	Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
@@ -46,8 +45,8 @@ async function launchInteractive(rawArgs: string[]): Promise<{ thrown: unknown; 
 	vi.spyOn(process.stdout, "write").mockImplementation(() => true);
 	vi.spyOn(process.stderr, "write").mockImplementation(() => true);
 	try {
-		await runRootCommand(parsed, rawArgs, {
-			settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
+		await runRootCommand(parsed, {
+			settings: Settings.isolated(),
 			discoverAuthStorage: async () => authStorage,
 			selectSession: async () => {
 				touched.push("picker");
@@ -73,9 +72,6 @@ async function launchInteractive(rawArgs: string[]): Promise<{ thrown: unknown; 
 	}
 }
 
-// `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
-afterEach(() => clearOmpExtensionCliRoots());
-
 describe("--goal launch option", () => {
 	it.each([
 		[["--goal=Inspect the importer"], "Inspect the importer"],
@@ -95,7 +91,7 @@ describe("--goal launch option", () => {
 		using dir = TempDir.createSync("omp-goal-fork-print-");
 		const source = writeSourceSession(dir.path());
 		const result = await launch(
-			["--no-extensions", "--session-dir", dir.path(), "--fork", source, "-p", "--goal", "do thing"],
+			["--session-dir", dir.path(), "--fork", source, "-p", "--goal", "do thing"],
 			dir.path(),
 		);
 		expect(result.exitCode, result.stderr).toBe(2);

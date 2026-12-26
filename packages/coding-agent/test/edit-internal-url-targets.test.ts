@@ -19,7 +19,7 @@ function createSession(): ToolSession {
 	return {
 		cwd: tmpDir,
 		hasUI: false,
-		enableLsp: false,
+
 		getSessionFile: () => path.join(tmpDir, "session.jsonl"),
 		getSessionSpawns: () => "*",
 		getArtifactsDir,

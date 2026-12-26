@@ -11,15 +11,12 @@ import {
 } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { COMMITTED_HEAD_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { RewindTool, toolCommandDispatches } from "@oh-my-pi/pi-coding-agent/tools";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const STARTED_AT = "2026-01-01T00:00:00.000Z";
@@ -136,7 +133,7 @@ function rewindToolFor(session: AgentSession): RewindTool {
 async function createHarness(
 	responses: MockResponseSource,
 	tools: AgentTool[] = directTools,
-	onAgentEnd?: (willContinue: boolean | undefined) => void,
+	onRunLifecycle?: (event: "pause" | "end") => void,
 ) {
 	const tempDir = TempDir.createSync("pi-checkpoint-rewind-branch-");
 	const authStorage = await AuthStorage.create(":memory:");
@@ -160,18 +157,6 @@ async function createHarness(
 			"todo.reminders": false,
 		});
 		settings.setModelRole("default", `${mock.provider}/${mock.id}`);
-		let extensionRunner: ExtensionRunner | undefined;
-		if (onAgentEnd && messages.length === 0) {
-			const runtime = new ExtensionRuntime();
-			const extension = await loadExtensionFromFactory(
-				pi => pi.on("agent_end", event => onAgentEnd(event.willContinue)),
-				tempDir.path(),
-				new EventBus(),
-				runtime,
-				"capture-agent-end",
-			);
-			extensionRunner = new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry);
-		}
 		const session = new AgentSession({
 			agent: new Agent({
 				getApiKey: () => "test-key",
@@ -183,8 +168,13 @@ async function createHarness(
 			settings,
 			modelRegistry,
 			toolRegistry: new Map(sessionTools.map(tool => [tool.name, tool])),
-			extensionRunner,
 		});
+		if (onRunLifecycle && messages.length === 0) {
+			session.subscribe(event => {
+				if (event.type === "agent_pause") onRunLifecycle("pause");
+				else if (event.type === "agent_end") onRunLifecycle("end");
+			});
+		}
 		cleanups.push(() => session.dispose());
 		return { session, mock };
 	}
@@ -544,8 +534,8 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		});
 	});
 
-	it("marks extension agent_end willContinue when enforceRewindBeforeYield continues", async () => {
-		const agentEnds: (boolean | undefined)[] = [];
+	it("keeps the session run open while enforcing rewind before yield", async () => {
+		const runEvents: Array<"pause" | "end"> = [];
 		const { session, mock } = await createHarness(
 			[
 				checkpoint(),
@@ -555,16 +545,14 @@ describe("AgentSession checkpoint rewind branch context", () => {
 				{ content: ["terminal after rewind"], stopReason: "stop" },
 			],
 			directTools,
-			willContinue => agentEnds.push(willContinue),
+			event => runEvents.push(event),
 		);
 
 		await session.prompt("investigate with a checkpoint then yield early");
 		await session.waitForIdle();
 
-		// Exactly one intermediate enforceRewindBeforeYield settle continues; the terminal settle does not.
-		expect(agentEnds.filter(willContinue => willContinue === true)).toHaveLength(1);
-		expect(agentEnds.indexOf(true)).toBeLessThan(agentEnds.length - 1);
-		expect(agentEnds.at(-1)).toBeFalsy();
+		expect(runEvents.filter(event => event === "pause")).toHaveLength(1);
+		expect(runEvents.at(-1)).toBe("end");
 		expect(mock.calls.length).toBeGreaterThanOrEqual(3);
 		expect(session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
 	});

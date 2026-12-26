@@ -65,11 +65,6 @@ export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 		return this;
 	}
 
-	diagnostics(summary: string, messages: string[]): this {
-		this.#meta.diagnostics(summary, messages);
-		return this;
-	}
-
 	/** Record the bash minimizer's rewrite of this output, when there was one. */
 	minimized(value: MinimizedMeta | undefined): this {
 		this.#meta.minimized(value);

@@ -6,8 +6,6 @@
  */
 // Import capability definitions (ensures capabilities are defined before providers register)
 import "../capability/context-file";
-import "../capability/extension-module";
-import "../capability/hook";
 import "../capability/instruction";
 import "../capability/mcp";
 import "../capability/prompt";
@@ -17,21 +15,17 @@ import "../capability/skill";
 import "../capability/slash-command";
 import "../capability/ssh";
 import "../capability/system-prompt";
-import "../capability/tool";
 // Import providers (each registers itself on import)
-import "./agent-plugins";
 import "./agents-md";
 import "./claude-md";
 import "./custom-context-files";
 import "./builtin";
 import "./builtin-defaults";
 import "./claude";
-import "./claude-plugins";
 import "./agents";
 import "./codex";
 import "./opencode";
 import "./mcp-json";
-import "./omp-plugins";
 import "./skillshare";
 import "./ssh";
 import "./ssh-config";
@@ -62,8 +56,6 @@ export {
 	setDisabledProviders,
 } from "../capability";
 export type { ContextFile } from "../capability/context-file";
-export type { ExtensionModule } from "../capability/extension-module";
-export type { Hook } from "../capability/hook";
 export type { Instruction } from "../capability/instruction";
 // Re-export capability item types
 export type { MCPServer } from "../capability/mcp";
@@ -74,6 +66,5 @@ export type { Skill, SkillFrontmatter } from "../capability/skill";
 export type { SlashCommand } from "../capability/slash-command";
 export type { SSHHost } from "../capability/ssh";
 export type { SystemPrompt } from "../capability/system-prompt";
-export type { CustomTool } from "../capability/tool";
 // Re-export types
 export type * from "../capability/types";

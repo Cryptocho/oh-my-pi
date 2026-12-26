@@ -179,8 +179,6 @@ export class Transcript {
 	#host: TranscriptHost | undefined;
 	#insertionPoint: TranscriptBlock | undefined;
 
-	/** A `select` no handler inside its block took: an extension link label clicked in Markdown (its href). */
-	onSelect: ((item: string) => void) | undefined;
 	/**
 	 * An action no node inside a block handled (`subagents.focus=<id>` from a task card's agent row,
 	 * a fleet button's `tray.stop`), with the value Tern split off it (`act=value` arrives as both).
@@ -538,7 +536,6 @@ export class Transcript {
 	/** Route `select`s and actions nothing under `node` handled to the transcript's handlers. */
 	#fallback(node: UiNode): void {
 		const handlers = node.handlers as UiHandlers;
-		handlers.onSelect ??= item => this.onSelect?.(item);
 		handlers.onAction ??= (act, event) => this.onAction?.(act, event.value);
 	}
 

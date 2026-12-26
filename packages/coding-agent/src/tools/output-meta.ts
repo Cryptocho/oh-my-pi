@@ -391,13 +391,6 @@ export class OutputMetaBuilder {
 		return this;
 	}
 
-	/** Add LSP diagnostics. No-op if no messages. */
-	diagnostics(summary: string, messages: string[]): this {
-		if (messages.length === 0) return this;
-		this.#meta.diagnostics = { summary, messages };
-		return this;
-	}
-
 	/** Record the bash minimizer's rewrite. No-op when the output was not minimized. */
 	minimized(value: MinimizedMeta | undefined): this {
 		if (value) this.#meta.minimized = value;

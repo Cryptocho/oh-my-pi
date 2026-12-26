@@ -24,11 +24,11 @@ The capability validator only requires `name` and `path`; individual providers i
 
 ### Directory layout
 
-For conventional provider roots (native/Claude/Codex/Agents/plugins), skills are discovered as **one level under `skills/`**:
+For conventional provider roots (native, Claude, and OpenCode), skills are discovered as **one level under `skills/`**:
 
 - `<skills-root>/<skill-name>/SKILL.md`
 
-Nested patterns like `<skills-root>/group/<skill>/SKILL.md` are not discovered recursively. The Claude-plugin provider also accepts manifest-declared skill directories containing `SKILL.md` directly, in addition to their immediate children. Agent Plugins packages use only the fixed `skills/<name>/SKILL.md` layout; registry-installed Skillshare packages have a root `SKILL.md`.
+Nested patterns like `<skills-root>/group/<skill>/SKILL.md` are not discovered recursively. Registry-installed Skillshare packages have a root `SKILL.md`.
 
 For `skills.customDirectories`, scanning uses the same non-recursive layout (`*/SKILL.md`).
 
@@ -60,17 +60,15 @@ Supported frontmatter fields on the skill type:
 - additional keys are preserved as unknown metadata by conventional scanners
 - `enabled: false` skips a skill in conventional scanners and Skillshare discovery
 
-`globs` and `alwaysApply` are metadata here, not automatic skill-invocation controls. Agent Plugins packages use stricter Agent Skills validation instead of the permissive scanner: required name/description, directory-name agreement, valid naming, and a closed frontmatter field set. OMP-specific fields such as `hide` and `enabled` are not accepted there.
+`globs` and `alwaysApply` are metadata here, not automatic skill-invocation controls.
 
 Current runtime behavior:
 
 - `name` defaults to the skill directory name
 - `description` is required for:
    - native `.omp` provider skill discovery (`requireDescription: true`)
-   - `omp-plugins` extension-package skills, which also pass `requireDescription: true`
    - `skills.customDirectories` scans via `scanSkillsFromDir` in `src/discovery/helpers.ts` (non-recursive)
-- the claude/codex/agents/opencode/claude-plugins providers can load skills without description
-- `agent-plugins` validates required `name` and `description` against the Agent Skills specification
+- the Claude and OpenCode providers can load skills without description
 
 ## Discovery pipeline
 
@@ -90,15 +88,9 @@ Current registered skill providers:
 
 1. `native` (priority 100) — `.omp` user/project skills via `src/discovery/builtin.ts`
 2. `skillshare` (priority 95) — packages pinned in project `.omp/skills.lock.json` or the user agent directory's `skills.lock.json`, loaded from the Skillshare store; authored skills still outrank these on name collisions
-3. `omp-plugins` (priority 90) — `skills/` bundled next to extension packages loaded through `extensions:`, `--extension`/`-e`, or installed plugins under `~/.omp/plugins/node_modules`
-4. `claude` (priority 80)
-5. `agent-plugins` (priority 75) — portable packages with a standard root `plugin.json`; conventional plugin providers defer their skills/MCP discovery to this provider
-6. priority 70 group (in registration order):
-   - `claude-plugins`
-   - `agents`
-   - `codex`
-7. `opencode` (priority 55)
-8. `omp-managed` (priority 5) — auto-learn skills under `~/.omp/agent/managed-skills`, registered in `src/discovery/builtin.ts` and discovered unconditionally (only writing/nudging is gated by `autolearn.enabled`); always defers to a same-named authored skill. Each carries `x-omp-provenance` frontmatter (writing tool, created/updated, contributing sessions and projects); `/skills learned` lists them with that provenance, including shadowed ones, and `/skills forget <name>` deletes one
+3. `claude` (priority 80) — project `.claude/skills`
+4. `opencode` (priority 55) — project `.opencode/skills`
+5. `omp-managed` (priority 5) — auto-learn skills under `~/.omp/agent/managed-skills`, registered in `src/discovery/builtin.ts` and discovered unconditionally (only writing/nudging is gated by `autolearn.enabled`); always defers to a same-named authored skill. Each carries `x-omp-provenance` frontmatter (writing tool, created/updated, contributing sessions and projects); `/skills learned` lists them with that provenance, including shadowed ones, and `/skills forget <name>` deletes one
 
 Capability dedup key is skill name; the first item with a given name wins in the deduped `items` view. `loadSkills()` resolves same-name collisions itself (see "Collision and duplicate handling").
 
@@ -106,7 +98,7 @@ Capability dedup key is skill name; the first item with a given name wins in the
 
 `loadSkills()` applies these controls:
 
-- source toggles: `enableClaudeProject`, `enablePiUser`, `enablePiProject`, `enableAgentsUser`, `enableAgentsProject`
+- source toggles: `enableClaudeProject`, `enablePiUser`, `enablePiProject`
 - `disabledExtensions` entries with `skill:<name>`
 - `ignoredSkills` (exclude; glob patterns)
 - `includeSkills` (include allowlist; glob patterns; empty means include all)
@@ -118,7 +110,7 @@ Filter order is:
 3. not ignored
 4. included (if include list present)
 
-The `agents` provider (`.agent[s]/skills`) has its own `enableAgentsUser`/`enableAgentsProject` toggles — disabling Claude/Codex/Pi does **not** turn it off. Claude, Codex, and OpenCode skills load only from project roots (`.claude/skills`, `.codex/skills`, `.opencode/skills`); their home-directory skills are never read. Native OMP sources and marketplace plugins registered under `~/.omp/plugins` load by default.
+Claude and OpenCode skills load only from project roots (`.claude/skills` and `.opencode/skills`); their home-directory skills are never read. Native OMP, Skillshare, and managed skills use their user/project roots as described above.
 
 ### Manual-only skills
 
@@ -130,7 +122,7 @@ skills:
 ```
 
 - Matches stay reachable through `/skill:<name>` (when skill commands are enabled) and `skill://<name>`, and report `hide: true` in `omp skill list --json`.
-- Each pattern is tested against the raw frontmatter name and the final name. Matching the raw name covers every collision alias: `calendar` also hides `second/calendar` and `second/calendar~2`. A `<namespace>/*` pattern matches only collision aliases, because a skill gets a namespace only when its name collides; it does not select every skill of a plugin.
+- Each pattern is tested against the raw frontmatter name and the final name. Matching the raw name covers every collision alias: `calendar` also hides `second/calendar` and `second/calendar~2`. A `<namespace>/*` pattern matches only collision aliases, because a skill gets a namespace only when its name collides; it does not select every skill from a source.
 - `*` does not cross `/`; use `**` to match namespaced names as well.
 - `manualSkills` only adds hiding: frontmatter-hidden skills stay hidden, and `ignoredSkills` still removes a skill entirely.
 - Like other array settings, a project `manualSkills` replaces the global list; project `manualSkills: []` clears it.
@@ -140,8 +132,8 @@ skills:
 - Capability dedup keeps the first skill per name (highest-precedence provider) for the deduped `items` view; `loadSkills()` works from the pre-dedup superset so lower-precedence copies can still be examined.
 - `extensibility/skills.ts` then:
    - de-duplicates identical files by `realpath` (symlink-safe)
-   - drops a later same-named skill silently when its body is identical and its parsed frontmatter is deeply equal to a loaded one (the same skill installed twice, e.g. a plugin copy mirrored into `~/.agents/skills`). When the incoming skill outranks the bare holder (below), the identical copies it supersedes (the bare holder and any namespaced aliases) are dropped instead, so an override never re-admits its own duplicate
-   - when same-named skills differ, the higher-precedence skill keeps the bare name and every other variant receives a `<namespace>/<name>` suffix, with collision warnings naming the paths. Precedence: an authored skill outranks a registry-installed package (the `skillshare` provider, `omp skill install`); a custom-directory skill outranks a provider skill (#7190); otherwise whichever was admitted first — provider-priority order for providers, array order within `skills.customDirectories` for custom directories — keeps the bare name. The namespace is the plugin identity from provider metadata when the provider tracks one (every registry-backed provider supplies one: `claude-plugins` and `agent-plugins` use the plugin name, `omp-plugins` the extension package name, `skillshare` the package name — so an installed plugin namespaces by its own name rather than its cache path's version segment, and the namespace survives plugin updates); otherwise the directory owning the skill's `skills/` tree, or the skill root's directory name, falling back to the provider id for dotted homes such as `~/.claude/skills`. A namespaced slot that is itself already taken by a differing skill gets a `~2`, `~3`, … suffix; no differing skill is dropped without a warning.
+   - drops a later same-named skill silently when its body is identical and its parsed frontmatter is deeply equal to a loaded one. When the incoming skill outranks the bare holder (below), the identical copies it supersedes (the bare holder and any namespaced aliases) are dropped instead, so an override never re-admits its own duplicate
+   - when same-named skills differ, the higher-precedence skill keeps the bare name and every other variant receives a `<namespace>/<name>` suffix, with collision warnings naming the paths. Precedence: an authored skill outranks a registry-installed package (the `skillshare` provider, `omp skill install`); a custom-directory skill outranks a provider skill (#7190); otherwise whichever was admitted first — provider-priority order for providers, array order within `skills.customDirectories` for custom directories — keeps the bare name. The namespace is the source identity when provider metadata supplies one (Skillshare uses the package name); otherwise it is the directory owning the skill's `skills/` tree or the skill root's directory name, falling back to the provider id for dotted homes such as `~/.claude/skills`. A namespaced slot that is itself already taken by a differing skill gets a `~2`, `~3`, … suffix; no differing skill is dropped without a warning.
    - rejects a raw frontmatter `name` containing `/` or `\` (with a warning) for every provider and custom directory: the separator is reserved for the namespaced form and for `skill://<name>/<path>` resolution, so a raw name cannot claim a namespaced address
    - keeps the convenience `loadSkillsFromDir({ dir, source })` API as a thin adapter over `scanSkillsFromDir`
 - Namespaced skills resolve through `skill://<namespace>/<name>[/<path>]` and the `/skill:<namespace>/<name>` token, both leading and mid-prompt (a mid-prompt token accepts exactly one `/`; deeper paths are left as prose). Because skill names never contain `/`, an exact `<host>/<first segment>` match is unambiguous and takes precedence over reading that segment as a path relative to a bare skill of the same name as the namespace.
@@ -220,7 +212,7 @@ Resolution details:
 - absolute paths are rejected
 - path traversal (`..`) is rejected
 - resolved path must remain lexically within `baseDir`
-- Agent Plugins and Skillshare skills also realpath-check containment within their package root, preventing symlink escapes; symlinks to another location inside that package are allowed
+- Skillshare skills also realpath-check containment within their package root, preventing symlink escapes; symlinks to another location inside that package are allowed
 - directories return directory listings
 - missing files return an explicit `File not found` error
 - a name no loaded skill owns rediscovers the main session's skills before failing, so a skill created or installed after the session started resolves (and joins the session's skill list and system prompt); such misses start at most one rediscovery every 2 seconds, and a subagent's inherited list gains no new skills
@@ -241,7 +233,7 @@ MCP-advertised skills:
 - MCP-served text keeps `read`'s normal result limits; only local skill files read whole.
 - `omp read` starts MCP servers only when a read reaches an MCP resource, so reading a local skill never spawns them.
 
-## Skills vs AGENTS.md, commands, tools, hooks
+## Skills, context files, and commands
 
 ### Skills vs AGENTS.md
 
@@ -255,16 +247,6 @@ MCP-advertised skills:
 - **Skills**: model-readable knowledge/workflow content
 - **Slash commands**: user-invoked command entry points
 - `/skill:<name>` is a convenience wrapper that injects skill text; it does not change skill discovery semantics
-
-### Skills vs custom tools
-
-- **Skills**: documentation/workflow content loaded through prompt context and `read`
-- **Custom tools**: executable tool APIs callable by the model with schemas and runtime side effects
-
-### Skills vs hooks
-
-- **Skills**: passive content
-- **Hooks**: event-driven runtime interceptors that can block/modify behavior during execution
 
 ## Practical authoring guidance tied to discovery logic
 

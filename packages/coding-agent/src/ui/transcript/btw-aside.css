@@ -1,19 +1,10 @@
-/*
- * A side answer in Tern (`omp.btw.aside`: a mid-turn aside or a /btw note): the agent's own output face behind a
- * 2px accent rail, so it reads as a reply that is not the agent's turn.
- */
+/* A historical BTW injection card in Tern, kept distinct from a user bubble by its rail. */
 [data-role="omp.btw.aside"] {
 	border-left: 2px solid var(--accent);
 	padding-left: 12px;
 }
 
-/* What it passed reached main: the rail takes the node's tone (`success`). */
+/* The historical request reached Main, so its rail takes the node's success tone. */
 [data-role="omp.btw.aside"][data-tone] {
 	border-left-color: var(--tc);
-}
-
-/* A /btw note's tools sit at the end of its head, whatever the question's length. */
-[data-role="omp.btw.aside.tools"] {
-	flex: none;
-	margin-left: auto;
 }

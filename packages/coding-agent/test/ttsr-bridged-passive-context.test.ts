@@ -12,9 +12,10 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
-import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { ExtensionRuntime } from "../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../src/extensibility/extensions/runner";
+import { ExtensionToolWrapper } from "../src/extensibility/extensions/wrapper";
+import { withBuiltinRunner } from "../src/session/agent-session-internal";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -95,16 +96,20 @@ async function createBridgedHarness(dir: string, rules: Rule[] = [RULE]) {
 		streamFn: mock.stream,
 		convertToLlm,
 	});
-	const session = new AgentSession({
-		agent,
-		sessionManager: manager,
-		settings,
-		modelRegistry,
-		extensionRunner,
-		toolRegistry: new Map([[wrappedWrite.name, wrappedWrite]]),
-		ttsrManager,
-		autoApprove: true,
-	});
+	const session = new AgentSession(
+		withBuiltinRunner(
+			{
+				agent,
+				sessionManager: manager,
+				settings,
+				modelRegistry,
+				toolRegistry: new Map([[wrappedWrite.name, wrappedWrite]]),
+				ttsrManager,
+				autoApprove: true,
+			},
+			extensionRunner,
+		),
+	);
 	const injectedRules = () =>
 		manager
 			.getEntries()

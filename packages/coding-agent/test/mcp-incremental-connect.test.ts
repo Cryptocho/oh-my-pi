@@ -6,10 +6,6 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
-import {
-	applyMcpToggleRuntime,
-	type MCPToggleSession,
-} from "@oh-my-pi/pi-coding-agent/modes/components/extensions/mcp-runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { MANY_TOOL_COUNT, manyToolName } from "./fixtures/many-tools-mcp";
 
@@ -96,37 +92,6 @@ describe("MCP incremental connectServers", () => {
 
 		expect(snapshotTools(result.tools)).toEqual(expectedToolSnapshot([SERVER_A, SERVER_B]));
 		expect(result.connectedServers).toEqual([SERVER_B]);
-	}, 20_000);
-
-	it("applyMcpToggleRuntime enable of B refreshes the A+B union", async () => {
-		await manager.connectServers({ [SERVER_A]: fixtureConfig() }, {}, undefined, 0);
-		await waitForTools(manager, [SERVER_A]);
-		const expectedA = expectedToolSnapshot([SERVER_A]);
-		const expectedAB = expectedToolSnapshot([SERVER_A, SERVER_B]);
-		expect(snapshotTools(manager.getTools())).toEqual(expectedA);
-
-		const refreshed: ToolSnapshot[] = [];
-		const session: MCPToggleSession = { refreshMCPTools: next => void refreshed.push(snapshotTools(next)) };
-		manager.setOnToolsChanged(async tools => session.refreshMCPTools(tools));
-		await applyMcpToggleRuntime({
-			name: SERVER_B,
-			enabled: true,
-			cwd: workDir,
-			manager,
-			session,
-			loadConfigs: async () => ({ configs: { [SERVER_B]: fixtureConfig(400) }, sources: {}, exaApiKeys: [] }),
-		});
-
-		// The toggle's direct refresh must not lose A while delayed B is still starting.
-		expect(refreshed).toEqual([expectedA]);
-		await waitFor(() => manager.getTools().some(tool => tool.mcpServerName === SERVER_B));
-
-		expect(statuses()).toEqual(["connected", "connected"]);
-		expect(snapshotTools(manager.getTools())).toEqual(expectedAB);
-		expect(refreshed.slice(1).map(snapshot => snapshot.filter(tool => tool.mcpServerName === SERVER_A))).toEqual(
-			refreshed.slice(1).map(() => expectedA.filter(tool => tool.mcpServerName === SERVER_A)),
-		);
-		expect(refreshed.at(-1)).toEqual(expectedAB);
 	}, 20_000);
 
 	it("notifies connection-status listeners on connect and transport loss", async () => {

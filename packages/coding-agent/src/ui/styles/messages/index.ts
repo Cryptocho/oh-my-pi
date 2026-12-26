@@ -5,7 +5,6 @@ import "./assistant";
 import "./notice";
 import "./frame";
 import "./summary";
-import "./diagnostics";
 import "./advisor";
 import "./btw-aside";
 import "./skill";

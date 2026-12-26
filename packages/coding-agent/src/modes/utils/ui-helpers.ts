@@ -359,10 +359,6 @@ export class UiHelpers {
 	#replaysInFlight = 0;
 	/** `initialChatRendered` to restore when the latest replay ends without committing. */
 	#chatRenderedBeforeReplay = false;
-	/** Bumped by {@link restartTranscriptReplay}; a replay pass that saw it move rebuilds again. */
-	#textRendererSetVersion = 0;
-	/** The text renderer set changed while a replay was in flight; the commit retires stale scrollback. */
-	#textRendererSetChangedDuringReplay = false;
 	/** The session whose transcript the last commit showed. */
 	#shown: AgentViewSession | undefined;
 	/** Main's view as {@link parkView} took it, for the next focus commit to park. */
@@ -1456,7 +1452,6 @@ export class UiHelpers {
 			ctx.updatePendingMessagesDisplay();
 			let irc: IrcExpiryReplay | undefined;
 			while (true) {
-				const passRendererSetVersion = this.#textRendererSetVersion;
 				irc =
 					parked?.irc && parked.key.sessionId === ctx.session.sessionManager.getSessionId()
 						? parked.irc.beginReplay()
@@ -1475,7 +1470,7 @@ export class UiHelpers {
 				}
 				if (superseded()) return;
 				const entriesChanged = ctx.viewSession.sessionManager.getEntries().length !== replayEntryCount;
-				if (!entriesChanged && passRendererSetVersion === this.#textRendererSetVersion) break;
+				if (!entriesChanged) break;
 				replayAttempts++;
 				if (replayAttempts >= TRANSCRIPT_REPLAY_MAX_ATTEMPTS) {
 					// A source keeps persisting entries faster than a full replay pass
@@ -1488,10 +1483,8 @@ export class UiHelpers {
 					});
 					break;
 				}
-				// An extension persisted a display message, or the extension text renderer set
-				// changed, while the transcript replay yielded. The display callback stayed gated by
-				// initialChatRendered; discard the stale partial tree and replay the current session
-				// once more instead of letting a reentrant synchronous rebuild interleave.
+				// A session persisted a display message while the transcript replay yielded. Discard
+				// the stale partial tree and replay current session state.
 				context = buildContext();
 				replayEntryCount = ctx.viewSession.sessionManager.getEntries().length;
 				await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
@@ -1502,10 +1495,6 @@ export class UiHelpers {
 				ctx.pendingTools.clear();
 			}
 
-			// Rows drawn with the old text renderer set are already in scrollback; retire them as
-			// the direct renderer-change rebuild does.
-			const staleRendererRows = this.#textRendererSetChangedDuringReplay && this.#chatRenderedBeforeReplay;
-			this.#textRendererSetChangedDuringReplay = false;
 			// A focus change away from the view `parkView` took parks its blocks; any other replay
 			// but a focus change between other sessions drops the parked view.
 			const parking = options.focus && this.#parking?.session !== ctx.viewSession ? this.#parking : undefined;
@@ -1517,7 +1506,7 @@ export class UiHelpers {
 				transcript.commit({
 					preserve: options.preserveExistingChat === true,
 					parkExcept: parking && (parking.cursor?.anchors.transientBlocks ?? NO_BLOCKS),
-					history: options.clearTerminalHistory === true || staleRendererRows,
+					history: options.clearTerminalHistory === true,
 					renew: options.renew === true,
 				});
 				irc?.commit();
@@ -1713,10 +1702,6 @@ export class UiHelpers {
 		const spaceIndex = text.indexOf(" ");
 		const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
 		if (!commandName) return false;
-
-		if (this.ctx.session.extensionRunner?.getCommand(commandName)) {
-			return true;
-		}
 
 		for (const command of this.ctx.session.customCommands) {
 			if (command.command.name === commandName) {

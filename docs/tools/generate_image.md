@@ -10,7 +10,7 @@
 - Provider transports: `packages/ai/src/images/`
 - Image role/candidate resolution: `packages/coding-agent/src/config/model-roles.ts`, `packages/coding-agent/src/config/model-resolver.ts`
 
-The custom tool is registered only when `generate_image.enabled=true` (default `false`) and the session's explicit tool filter, if any, requests `generate_image`. Toggling the setting reconciles it in the running session; a same-named extension tool takes precedence. It requests `write` approval, is non-strict, and emits no progress updates.
+The custom tool is registered only when `generate_image.enabled=true` (default `false`) and the session's explicit tool filter, if any, requests `generate_image`. Toggling the setting reconciles it in the running session; another registered tool with the same name takes precedence. It requests `write` approval, is non-strict, and emits no progress updates.
 
 ## Inputs
 

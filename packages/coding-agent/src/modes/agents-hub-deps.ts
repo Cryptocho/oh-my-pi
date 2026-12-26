@@ -5,7 +5,6 @@ import type { Model, ServiceTier } from "@oh-my-pi/pi-ai";
 import { shortenPath } from "../utils/render-utils";
 import { isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
-import type { EffectiveExtensionRoots } from "../capability/types";
 import { getConfigDirs } from "../config";
 import type { ModelRegistry } from "../config/model-registry";
 import {
@@ -48,7 +47,6 @@ export function createAgentsHubDeps(
 	cwd: string,
 	settings: Settings,
 	modelRegistry: ModelRegistry,
-	extensionRoots: () => EffectiveExtensionRoots,
 	activeModelPattern?: string,
 	defaultModelPattern?: string,
 	sessionServiceTier?: (model: Model) => ServiceTier | undefined,
@@ -56,7 +54,7 @@ export function createAgentsHubDeps(
 	return {
 		browserSource: createModelBrowserSource(settings, sessionServiceTier),
 		loadAgents: async () => {
-			const { agents } = await discoverAgents(cwd, undefined, extensionRoots());
+			const { agents } = await discoverAgents(cwd);
 			const disabled = new Set(cfgTaskDisabledAgents.get(settings));
 			const overrides = cfgTaskAgentModelOverrides.get(settings);
 			const advisorOverrides = cfgTaskAgentAdvisor.get(settings);
@@ -135,11 +133,8 @@ export function createAgentsHubDeps(
 				model: selectedModel,
 				systemPrompt: [prompt.render(agentCreationArchitectPrompt, {})],
 				hasUI: false,
-				enableLsp: false,
 				enableMCP: false,
-				disableExtensionDiscovery: true,
 				toolNames: ["__none__"],
-				customTools: [],
 				skills: [],
 				contextFiles: [],
 				promptTemplates: [],
@@ -178,7 +173,7 @@ export function createAgentsHubDeps(
 			}
 			const frontmatter = YAML.stringify({ name: spec.identifier, description: spec.whenToUse }, null, 2).trimEnd();
 			await Bun.write(filePath, `---\n${frontmatter}\n---\n\n${spec.systemPrompt.trim()}\n`);
-			await refreshAgentDiscovery(cwd, extensionRoots());
+			await refreshAgentDiscovery(cwd);
 			return filePath;
 		},
 	};

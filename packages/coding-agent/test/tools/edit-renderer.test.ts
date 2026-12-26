@@ -71,7 +71,7 @@ function makeEditSession(cwd: string) {
 	return {
 		cwd,
 		hasUI: false,
-		enableLsp: false,
+
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => null,

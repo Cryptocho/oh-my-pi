@@ -6,9 +6,9 @@
 import { expect, it, vi } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import * as runtimeInit from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { runSubprocess } from "../../src/task/executor";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
@@ -28,16 +28,17 @@ it.each([
 		const cwd = workspace.join("home", "work");
 		const artifactsDir = workspace.join("artifacts");
 
-		// `session_start` runs after the session is IRC-routable and before the assignment dispatches;
-		// a slow extension start widens that window the way a slow MCP/plugin start does.
+		// Session runtime wiring finishes after the session is IRC-routable and before assignment dispatch.
 		const startup = Promise.withResolvers<void>();
 		const startupEntered = Promise.withResolvers<void>();
-		const slowStart: ExtensionFactory = pi => {
-			pi.on("session_start", async () => {
+		const initialize = runtimeInit.initializeExtensions;
+		const initializeSpy = vi
+			.spyOn(runtimeInit, "initializeExtensions")
+			.mockImplementation(async (session, options) => {
 				startupEntered.resolve();
 				await startup.promise;
+				await initialize(session, options);
 			});
-		};
 
 		const authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("mock", "test-key");
@@ -78,11 +79,7 @@ it.each([
 				parentAgentId: MAIN_AGENT_ID,
 				authStorage,
 				modelRegistry,
-				preloadedPreparedExtensions: [
-					{ path: "<inline-0>", resolvedPath: "<inline-0>", factory: slowStart, error: null },
-				],
 				settings,
-				enableLsp: false,
 				enableMCP: false,
 				enableIrc: false,
 			});
@@ -102,6 +99,8 @@ it.each([
 			expect(requests.every(request => request.assignment)).toBe(true);
 			expect(requests[0]!.irc).toBe(!ownTurn);
 		} finally {
+			startup.resolve();
+			initializeSpy.mockRestore();
 			authStorage.close();
 		}
 	},

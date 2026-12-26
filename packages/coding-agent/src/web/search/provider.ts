@@ -1,4 +1,3 @@
-import type { WebSearchGrounding } from "@oh-my-pi/pi-catalog/types";
 import type { SearchProvider } from "./providers/base";
 import { getSearchProviderLabel, type SearchEngineId, SearchProviderError } from "./types";
 
@@ -7,9 +6,8 @@ export { SearchProvider } from "./providers/base";
 
 /**
  * Search-first-use boundary: every provider module (and its HTTP/MCP/browser
- * dependencies) loads only when a search actually selects it, so the ~40
- * provider modules stay out of interactive startup. Instances are memoized
- * per id, matching the previous singleton-per-provider behavior.
+ * dependencies) loads only when a search actually selects it. Instances are
+ * memoized per id, matching the previous singleton-per-provider behavior.
  */
 type ProviderLoader = () => Promise<SearchProvider>;
 
@@ -17,20 +15,15 @@ type ProviderRegistry<TId extends string> = { [Id in TId]: ProviderLoader };
 
 const PROVIDER_LOADERS: ProviderRegistry<SearchEngineId> = {
 	perplexity: () => import("./providers/perplexity").then(m => new m.PerplexityProvider()),
-	zai: () => import("./providers/zai").then(m => new m.ZaiProvider()),
 	exa: () => import("./providers/exa").then(m => new m.ExaProvider()),
 	tinyfish: () => import("./providers/tinyfish").then(m => new m.TinyFishProvider()),
 	keenable: () => import("./providers/keenable").then(m => new m.KeenableProvider()),
-	sofya: () => import("./providers/sofya").then(m => new m.SofyaProvider()),
 	jina: () => import("./providers/jina").then(m => new m.JinaProvider()),
-	kagi: () => import("./providers/kagi").then(m => new m.KagiProvider()),
 	tavily: () => import("./providers/tavily").then(m => new m.TavilyProvider()),
 	firecrawl: () => import("./providers/firecrawl").then(m => new m.FirecrawlProvider()),
 	brave: () => import("./providers/brave").then(m => new m.BraveProvider()),
 	deepseek: () => import("./providers/deepseek").then(m => new m.DeepSeekProvider()),
-	kimi: () => import("./providers/kimi").then(m => new m.KimiProvider()),
 	parallel: () => import("./providers/parallel").then(m => new m.ParallelProvider()),
-	synthetic: () => import("./providers/synthetic").then(m => new m.SyntheticProvider()),
 	ollama: () => import("./providers/ollama").then(m => new m.OllamaProvider()),
 	searxng: () => import("./providers/searxng").then(m => new m.SearXNGProvider()),
 	duckduckgo: () => import("./providers/duckduckgo").then(m => new m.DuckDuckGoProvider()),
@@ -42,13 +35,10 @@ const PROVIDER_LOADERS: ProviderRegistry<SearchEngineId> = {
 	hackernews: () => import("./providers/hackernews").then(m => new m.HackerNewsProvider()),
 };
 
-const GROUNDED_PROVIDER_LOADERS: ProviderRegistry<WebSearchGrounding> = {
+type FreeSearchGrounding = "gemini";
+
+const GROUNDED_PROVIDER_LOADERS: ProviderRegistry<FreeSearchGrounding> = {
 	gemini: () => import("./providers/gemini").then(m => new m.GeminiProvider()),
-	anthropic: () => import("./providers/anthropic").then(m => new m.AnthropicProvider()),
-	codex: () => import("./providers/codex").then(m => new m.CodexProvider()),
-	xai: () => import("./providers/xai").then(m => new m.XAIProvider()),
-	openrouter: () => import("./providers/openrouter").then(m => new m.OpenRouterGroundedProvider()),
-	openai: () => import("./providers/openai").then(m => new m.OpenAIProvider()),
 };
 
 const providerInstances = new Map<string, Promise<SearchProvider>>();
@@ -71,13 +61,7 @@ export interface SearchProviderFailure {
 /** Format one provider failure for the user-facing fallback summary. */
 export function formatSearchProviderFailure(error: unknown, provider: { id: string; label: string }): string {
 	if (error instanceof SearchProviderError) {
-		if (error.provider === "anthropic" && error.status === 404) {
-			return "Anthropic web search returned 404 (model or endpoint not found).";
-		}
 		if (error.status === 401 || error.status === 403) {
-			if (error.provider === "zai") {
-				return error.message;
-			}
 			return `${getSearchProviderLabel(error.provider)} authorization failed (${error.status}). Check API key or base URL.`;
 		}
 		return error.message;
@@ -103,6 +87,6 @@ export function getSearchProvider(id: string): Promise<SearchProvider> {
 }
 
 /** Resolve the grounding backend declared by a selected chat model. */
-export function getGroundedSearchProvider(grounding: WebSearchGrounding): Promise<SearchProvider> {
+export function getGroundedSearchProvider(grounding: FreeSearchGrounding): Promise<SearchProvider> {
 	return loadProvider(`grounded:${grounding}`, GROUNDED_PROVIDER_LOADERS[grounding]);
 }

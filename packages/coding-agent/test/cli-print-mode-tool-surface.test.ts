@@ -1,17 +1,13 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const STOP = "stop after the first session";
-
-// `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
-afterEach(() => clearOmpExtensionCliRoots());
 
 /**
  * Runs startup for `argv` with `settings` configured, hands the first session's options to `onSession`, then stops
@@ -25,12 +21,12 @@ async function runStartup(
 	const authStorage = createInMemoryAuthStorage();
 	const parsed = parseArgs(argv);
 	// Keep startup in memory: a persistent manager would leave a draft ownership claim behind.
-	Object.assign(parsed, { noExtensions: true, noSkills: true, noRules: true, noLsp: true, noSession: true });
+	Object.assign(parsed, { noSkills: true, noRules: true, noSession: true });
 	try {
 		await expect(
-			runRootCommand(parsed, argv, {
+			runRootCommand(parsed, {
 				discoverAuthStorage: async () => authStorage,
-				settings: Settings.isolated({ "marketplace.autoUpdate": "off", ...settings }),
+				settings: Settings.isolated(settings),
 				createAgentSession: async (options = {}) => {
 					await onSession(options);
 					throw new Error(STOP);

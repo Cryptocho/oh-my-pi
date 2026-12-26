@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { BtwController } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
 import { CleanseCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/cleanse-command-controller";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { OmfgController } from "@oh-my-pi/pi-coding-agent/modes/controllers/omfg-controller";
@@ -12,8 +11,8 @@ describe("InteractiveMode fork placement bridge", () => {
 	it.each([
 		["an in-place fork tears down", undefined, 1],
 		["a pane fork keeps", "pane", 0],
-	] as const)("%s the current session's side controllers", async (_label, placement, disposals) => {
-		const disposers = [BtwController, OmfgController, CleanseCommandController].map(controller =>
+	] as const)("%s the current session's transient controllers", async (_label, placement, disposals) => {
+		const disposers = [OmfgController, CleanseCommandController].map(controller =>
 			vi.spyOn(controller.prototype, "dispose"),
 		);
 		vi.spyOn(CommandController.prototype, "handleForkCommand").mockResolvedValue();

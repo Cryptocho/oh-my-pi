@@ -107,8 +107,12 @@ async function createDeferredSession(options?: { deferStartupWork?: boolean }) {
 		settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, "todo.enabled": false }),
 		enableMCP: true,
 		hasUI: true,
-		extensions: [pi => void pi.on("before_agent_start", () => void turnsStarted++)],
 	});
+	cleanups.push(
+		session.subscribe(event => {
+			if (event.type === "agent_start") turnsStarted++;
+		}),
+	);
 	const systemPrompts: string[] = [];
 	session.agent.streamFn = (model, context, streamOptions) => {
 		systemPrompts.push((context.systemPrompt ?? []).join("\n"));

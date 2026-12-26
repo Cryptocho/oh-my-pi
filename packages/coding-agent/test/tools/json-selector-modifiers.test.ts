@@ -30,7 +30,7 @@ beforeEach(async () => {
 	session = {
 		cwd: dir,
 		hasUI: false,
-		enableLsp: false,
+
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => path.join(dir, "artifacts"),

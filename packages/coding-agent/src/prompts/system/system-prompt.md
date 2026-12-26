@@ -127,9 +127,6 @@ Every turn costs seconds: batch independent reads, searches, and edits into the 
 # Specialized Tools
 {% if "read" in tools %}- File/directory reads: `{{toolRefs.read}}` (directory lists entries).{% endif %}
 {% if "write" in tools %}- Create/overwrite: `{{toolRefs.write}}`.{% endif %}
-{% if "lsp" in tools %}
-- Language server available: MUST use `{{toolRefs.lsp}}` for definitions, type definitions, implementations, references, hover; code actions for refactors/imports/fixes. NEVER text-search/edit for code intelligence.
-{% endif %}
 {% if "find" in tools %}
 - Unknown behavior/location: descriptive `{{toolRefs.find}}` FIRST; NEVER guess `grep`/`glob` targets.
 {% endif %}
@@ -206,9 +203,6 @@ Inline first. Fan out only when 2+ independent slices each cost more than a hand
 - Read relevant {% if skills %}skills{% if rules %} and rules{% endif %}{% else %}rules{% endif %} first.
 {% endif %}
 - Reuse existing patterns; NEVER add a second convention.
-{% if "lsp" in tools %}
-- Exported symbol changes: MUST run `{{toolRefs.lsp}}` references first.
-{% endif %}
 - Tool failed or file changed underneath? Re-read first.
 {% if "todo" in tools %}- Update todos; skip trivial requests.
 {% endif %}

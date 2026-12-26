@@ -10,7 +10,6 @@ import {
 	type PythonResult,
 } from "../eval/py/executor";
 import { defaultEvalSessionId } from "../eval/session-id";
-import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ToolSession } from "../tools";
 import { outputMeta } from "../tools/output-meta";
 import type { PythonExecutionMessage } from "./messages";
@@ -23,7 +22,6 @@ export interface EvalRunnerHost {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
-	extensionRunner(): ExtensionRunner | undefined;
 	evalToolSession?: ToolSession;
 	isStreaming(): boolean;
 	appendSessionMessage(message: PythonExecutionMessage): void;
@@ -58,25 +56,10 @@ export class EvalRunner {
 		onChunk?: (chunk: string) => void,
 		options?: PythonExecuteOptions,
 	): Promise<PythonResult> {
-		const excludeFromContext = options?.excludeFromContext === true;
 		const cwd = this.#host.sessionManager.getCwd();
 		this.assertExecutionAllowed();
 		const abortController = new AbortController();
 		const execution = (async (): Promise<PythonResult> => {
-			const extensionRunner = this.#host.extensionRunner();
-			if (extensionRunner?.hasHandlers("user_python")) {
-				const hookResult = await extensionRunner.emitUserPython({
-					type: "user_python",
-					code,
-					excludeFromContext,
-					cwd,
-				});
-				this.assertExecutionAllowed();
-				if (hookResult?.result) {
-					this.recordPythonResult(code, hookResult.result, options);
-					return hookResult.result;
-				}
-			}
 			const result = await executePythonCommand(code, {
 				cwd,
 				sessionId: namespacePythonSessionId(this.getSessionId()),

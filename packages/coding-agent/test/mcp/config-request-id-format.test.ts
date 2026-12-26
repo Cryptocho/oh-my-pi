@@ -27,17 +27,10 @@ afterEach(() => {
 	else process.env.HOME = originalHome;
 });
 
-async function loadFrom(file: string, mcpServers: Record<string, unknown>, plugin = false) {
+async function loadFrom(file: string, mcpServers: Record<string, unknown>) {
 	await Bun.write(path.join(env.projectDir, file), JSON.stringify({ mcpServers }));
 	clearFsCache();
-	const { configs } = await loadAllMCPConfigs(env.projectDir, {
-		extensionRoots: {
-			explicit: plugin ? [path.join(env.projectDir, "plugin")] : [],
-			mode: "explicit-only",
-			configured: [],
-			configuredLevel: "project",
-		},
-	});
+	const { configs } = await loadAllMCPConfigs(env.projectDir);
 	return configs;
 }
 
@@ -70,30 +63,28 @@ it.each([
 it.each([
 	["native", ".omp/mcp.json"],
 	["standalone", ".mcp.json"],
-	["plugin", "plugin/.mcp.json"],
-] as const)("%s config keeps boolean instructions and warns once about each invalid option", async (provider, file) => {
-	const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
-	const configs = await loadFrom(
-		file,
-		{
+] as const)(
+	"%s config keeps boolean instructions and warns once about each invalid option",
+	async (_provider, file) => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const configs = await loadFrom(file, {
 			disabled: { command: "/bin/echo", args: ["disabled"], instructions: false },
 			enabled: { command: "/bin/echo", args: ["enabled"], instructions: true },
 			"quoted-bool": { command: "/bin/echo", args: ["quoted-bool"], instructions: "false" },
 			"integer-ids": { command: "/bin/echo", args: ["integer-ids"], requestIdFormat: "integer" },
-		},
-		provider === "plugin",
-	);
-	expect(Object.keys(configs).sort()).toEqual(["disabled", "enabled", "integer-ids", "quoted-bool"]);
-	expect(configs.disabled?.instructions).toBe(false);
-	expect(configs.enabled?.instructions).toBe(true);
-	expect(configs["quoted-bool"]?.instructions).toBeUndefined();
-	expect(configs["integer-ids"]?.requestIdFormat).toBeUndefined();
-	const warnings = warn.mock.calls.map(args =>
-		args.map(arg => (typeof arg === "string" ? arg : JSON.stringify(arg))).join(" "),
-	);
-	expect(warnings.filter(text => text.includes("quoted-bool") && text.includes("instructions"))).toHaveLength(1);
-	expect(warnings.filter(text => text.includes("integer-ids") && text.includes("requestIdFormat"))).toHaveLength(1);
-});
+		});
+		expect(Object.keys(configs).sort()).toEqual(["disabled", "enabled", "integer-ids", "quoted-bool"]);
+		expect(configs.disabled?.instructions).toBe(false);
+		expect(configs.enabled?.instructions).toBe(true);
+		expect(configs["quoted-bool"]?.instructions).toBeUndefined();
+		expect(configs["integer-ids"]?.requestIdFormat).toBeUndefined();
+		const warnings = warn.mock.calls.map(args =>
+			args.map(arg => (typeof arg === "string" ? arg : JSON.stringify(arg))).join(" "),
+		);
+		expect(warnings.filter(text => text.includes("quoted-bool") && text.includes("instructions"))).toHaveLength(1);
+		expect(warnings.filter(text => text.includes("integer-ids") && text.includes("requestIdFormat"))).toHaveLength(1);
+	},
+);
 
 it.each([
 	{ type: "stdio", command: "fixture" },

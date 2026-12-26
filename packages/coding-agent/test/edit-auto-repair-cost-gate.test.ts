@@ -74,9 +74,6 @@ async function repairWith(session: ToolSession, respond: (call: number) => Assis
 	const outcome = await attemptEditAutoRepair({
 		session,
 		snapshot: { path: filePath, prev: PREV, next: BROKEN },
-		writethrough: () => {
-			throw new Error("repair wrote a file it should not have");
-		},
 	}).then(
 		repaired => ({ repaired, error: undefined as unknown }),
 		(error: unknown) => ({ repaired: undefined, error }),
@@ -129,7 +126,6 @@ describe("edit auto-repair", () => {
 		using tempDir = TempDir.createSync("omp-edit-repair-");
 		const filePath = path.join(tempDir.path(), "sample.ts");
 		await Bun.write(filePath, BROKEN);
-		let writethroughCalls = 0;
 		const completeSpy = vi
 			.spyOn(ai, "completeSimple")
 			.mockImplementation(() => Promise.resolve(createAssistantMessage(FIXED)));
@@ -137,14 +133,8 @@ describe("edit auto-repair", () => {
 		const outcome = await attemptEditAutoRepair({
 			session,
 			snapshot: { path: filePath, prev: PREV, next: BROKEN },
-			writethrough: async (dst, content) => {
-				writethroughCalls++;
-				await Bun.write(dst, content);
-				return { finalContent: content };
-			},
 		});
 		expect(completeSpy).toHaveBeenCalledTimes(1);
-		expect(writethroughCalls).toBe(1);
 		expect(outcome).toEqual({
 			status: "repaired",
 			model: "llama.cpp/repair-model",
@@ -159,7 +149,6 @@ describe("edit auto-repair", () => {
 		const filePath = path.join(tempDir.path(), "sample.ts");
 		await Bun.write(filePath, BROKEN);
 		const concurrentSave = "export function beta(b: number): number {\n\treturn b * 3;\n}\n";
-		let writethroughCalls = 0;
 		const completeSpy = vi.spyOn(ai, "completeSimple").mockImplementation(async () => {
 			await Bun.write(filePath, concurrentSave);
 			return createAssistantMessage(FIXED);
@@ -168,14 +157,9 @@ describe("edit auto-repair", () => {
 		const outcome = await attemptEditAutoRepair({
 			session,
 			snapshot: { path: filePath, prev: PREV, next: BROKEN },
-			writethrough: () => {
-				writethroughCalls++;
-				throw new Error("repair overwrote a concurrent save");
-			},
 		});
 		expect(completeSpy).toHaveBeenCalledTimes(1);
 		expect(outcome).toEqual({ status: "skipped", reason: "changed" });
-		expect(writethroughCalls).toBe(0);
 		expect(await Bun.file(filePath).text()).toBe(concurrentSave);
 	});
 
@@ -185,7 +169,6 @@ describe("edit auto-repair", () => {
 		const siblingPath = path.join(tempDir.path(), "sample.ts.tmp");
 		await Bun.write(filePath, BROKEN);
 		const replacement = "export function beta(b: number): number {\n\treturn b * 4;\n}\n";
-		let writethroughCalls = 0;
 		vi.spyOn(ai, "completeSimple").mockImplementation(async () => {
 			await Bun.write(siblingPath, replacement);
 			await fs.rename(siblingPath, filePath);
@@ -195,13 +178,8 @@ describe("edit auto-repair", () => {
 		const outcome = await attemptEditAutoRepair({
 			session,
 			snapshot: { path: filePath, prev: PREV, next: BROKEN },
-			writethrough: () => {
-				writethroughCalls++;
-				throw new Error("repair overwrote an atomic rename");
-			},
 		});
 		expect(outcome).toEqual({ status: "skipped", reason: "changed" });
-		expect(writethroughCalls).toBe(0);
 		expect(await Bun.file(filePath).text()).toBe(replacement);
 	});
 
@@ -210,7 +188,6 @@ describe("edit auto-repair", () => {
 		const filePath = path.join(tempDir.path(), "sample.ts");
 		await Bun.write(filePath, BROKEN);
 		const bomBytes = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(BROKEN)]);
-		let writethroughCalls = 0;
 		vi.spyOn(ai, "completeSimple").mockImplementation(async () => {
 			await Bun.write(filePath, bomBytes);
 			return createAssistantMessage(FIXED);
@@ -219,13 +196,8 @@ describe("edit auto-repair", () => {
 		const outcome = await attemptEditAutoRepair({
 			session,
 			snapshot: { path: filePath, prev: PREV, next: BROKEN },
-			writethrough: () => {
-				writethroughCalls++;
-				throw new Error("repair overwrote a BOM change");
-			},
 		});
 		expect(outcome).toEqual({ status: "skipped", reason: "changed" });
-		expect(writethroughCalls).toBe(0);
 		expect(Buffer.compare(new Uint8Array(await Bun.file(filePath).bytes()), bomBytes)).toBe(0);
 	});
 
@@ -233,7 +205,6 @@ describe("edit auto-repair", () => {
 		using tempDir = TempDir.createSync("omp-edit-repair-");
 		const filePath = path.join(tempDir.path(), "sample.ts");
 		await Bun.write(filePath, BROKEN);
-		let writethroughCalls = 0;
 		vi.spyOn(ai, "completeSimple").mockImplementation(async () => {
 			await fs.unlink(filePath);
 			return createAssistantMessage(FIXED);
@@ -242,13 +213,8 @@ describe("edit auto-repair", () => {
 		const outcome = await attemptEditAutoRepair({
 			session,
 			snapshot: { path: filePath, prev: PREV, next: BROKEN },
-			writethrough: () => {
-				writethroughCalls++;
-				throw new Error("repair recreated a deleted file");
-			},
 		});
 		expect(outcome).toEqual({ status: "skipped", reason: "removed" });
-		expect(writethroughCalls).toBe(0);
 		expect(await Bun.file(filePath).exists()).toBe(false);
 	});
 
@@ -264,7 +230,7 @@ describe("edit auto-repair", () => {
 		const session = repairSession(Settings.isolated({ "edit.autoRepair.enabled": true }), {
 			cwd: tempDir.path(),
 			hasUI: false,
-			enableLsp: false,
+
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
 			getArtifactsDir: () => null,
@@ -288,7 +254,6 @@ describe("edit auto-repair", () => {
 		const filePath = path.join(tempDir.path(), "sample.ts");
 		const utf16Bytes = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(PREV, "utf16le")]);
 		await Bun.write(filePath, utf16Bytes);
-		let writethroughCalls = 0;
 		const spy = vi
 			.spyOn(ai, "completeSimple")
 			.mockImplementation(() => Promise.resolve(createAssistantMessage("(((")));
@@ -296,14 +261,9 @@ describe("edit auto-repair", () => {
 		const outcome = await attemptEditAutoRepair({
 			session,
 			snapshot: { path: filePath, prev: PREV, next: BROKEN },
-			writethrough: () => {
-				writethroughCalls++;
-				throw new Error("repair should not run on valid UTF-16LE file");
-			},
 		});
 		expect(outcome).toBeUndefined();
 		expect(spy).not.toHaveBeenCalled();
-		expect(writethroughCalls).toBe(0);
 		expect(Buffer.compare(new Uint8Array(await Bun.file(filePath).bytes()), utf16Bytes)).toBe(0);
 	});
 
@@ -312,7 +272,6 @@ describe("edit auto-repair", () => {
 		const filePath = path.join(tempDir.path(), "sample.ts");
 		await Bun.write(filePath, BROKEN);
 		const concurrentSave = "export function beta(b: number): number {\n\treturn b * 5;\n}\n";
-		let writethroughCalls = 0;
 		vi.spyOn(ai, "completeSimple").mockImplementation(async () => {
 			await Bun.write(filePath, concurrentSave);
 			return createAssistantMessage(PREV);
@@ -321,13 +280,8 @@ describe("edit auto-repair", () => {
 		const outcome = await attemptEditAutoRepair({
 			session,
 			snapshot: { path: filePath, prev: PREV, next: BROKEN },
-			writethrough: () => {
-				writethroughCalls++;
-				throw new Error("repair should not write when file changed on disk");
-			},
 		});
 		expect(outcome).toEqual({ status: "skipped", reason: "changed" });
-		expect(writethroughCalls).toBe(0);
 		expect(await Bun.file(filePath).text()).toBe(concurrentSave);
 	});
 });

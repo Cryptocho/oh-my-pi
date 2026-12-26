@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { CustomTool, CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
+import type { CustomTool, CustomToolContext } from "../src/extensibility/custom-tools/types";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { MCPManager, type MCPToolGrant, type MCPToolScope } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
@@ -609,7 +609,7 @@ describe("a parked subagent's MCP tool view", () => {
 				authStorage,
 				modelRegistry,
 				artifactsDir: path.join(root, "artifacts"),
-				enableLsp: false,
+
 				enableMCP: true,
 				mcpManager: manager,
 				taskDepth: 0,

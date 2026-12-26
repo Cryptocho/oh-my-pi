@@ -6,7 +6,7 @@
 
 import { getMCPConfigPath, logger } from "@oh-my-pi/pi-utils";
 import { mcpCapability } from "../capability/mcp";
-import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
+import type { SourceMeta } from "../capability/types";
 import type { MCPServer } from "../discovery";
 import { loadCapability } from "../discovery";
 import { readMCPConfigFile } from "./config-writer";
@@ -21,8 +21,6 @@ export interface LoadMCPConfigsOptions {
 	filterExa?: boolean;
 	/** Whether to filter out browser MCP servers when the built-in browser capability is enabled (default: false) */
 	filterBrowser?: boolean;
-	/** Session-local extension roots for post-startup rediscovery (explicit + mode + configured). */
-	extensionRoots?: EffectiveExtensionRoots;
 	/**
 	 * What the session offers natively, so built-in transforms (`./transforms`) can drop
 	 * the servers it makes redundant. Omitted: no built-in transform applies.
@@ -226,14 +224,11 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 
 	const result = await loadCapability<MCPServer>(mcpCapability.id, {
 		cwd,
-		extensionRoots: options?.extensionRoots,
 		filter: includeServer,
 		suppress: suppressServer,
 	});
 
-	// Discovery warnings (e.g. a Claude plugin manifest timeout below Claude
-	// Code's 1000ms minimum) must reach the user, not vanish with the
-	// CapabilityResult.
+	// Discovery warnings must reach the user, not vanish with the CapabilityResult.
 	for (const warning of result.warnings) logger.warn(warning);
 
 	// Convert to legacy format and preserve source metadata.

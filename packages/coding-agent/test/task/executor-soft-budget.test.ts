@@ -19,7 +19,7 @@ import {
 	type ExecutorOptions,
 	resolveSoftRequestBudget,
 	runSubprocess,
-} from "@oh-my-pi/pi-coding-agent/task/executor";
+} from "../../src/task/executor";
 import { cfgTaskAgentSoftRequestBudget } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";

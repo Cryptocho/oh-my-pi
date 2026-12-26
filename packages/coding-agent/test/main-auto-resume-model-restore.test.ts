@@ -51,14 +51,6 @@ interface Observation {
 /** Run real CLI/SDK startup in a process whose config, leases and registries cannot escape the fixture. */
 async function runScenario(scenario: Scenario): Promise<Observation> {
 	using temp = TempDir.createSync("omp-auto-resume-model-");
-	const extension = temp.join("provider.ts");
-	await Bun.write(
-		extension,
-		`export default pi => pi.registerProvider("resume-fixture", {
-			baseUrl: process.env.OMP_TEST_BASE_URL, api: "openai-completions", apiKey: "fixture-only",
-			models: [${JSON.stringify(FRESH_MODEL)}]
-		});`,
-	);
 	const script = `
 		const scenario = ${JSON.stringify(scenario)};
 		import { parseArgs } from ${JSON.stringify(path.join(sourceDir, "cli/args.ts"))};
@@ -82,6 +74,14 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 			}
 		});
 		process.env.OMP_TEST_BASE_URL = providerServer.url.origin + "/v1";
+		await Bun.write(process.env.PI_CODING_AGENT_DIR + "/models.yml", JSON.stringify({
+			providers: {
+				"resume-fixture": {
+					baseUrl: process.env.OMP_TEST_BASE_URL, api: "openai-completions", auth: "none",
+					models: [${JSON.stringify(FRESH_MODEL)}]
+				}
+			}
+		}));
 		const readClock = Date.now;
 		const savedModel = scenario === "restorable" ? "resume-fixture/fresh" : "lost/missing";
 		const stamp = "2026-10-22T09:00:00+09:00";
@@ -103,8 +103,7 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } } }
 		];
 		await Bun.write(file, rows.map(row => JSON.stringify(row)).join("\\n") + "\\n");
-		const args = ["--no-title", "--no-skills", "--no-rules", "--no-lsp",
-			"--trusted-extension", ${JSON.stringify(extension)}];
+		const args = ["--no-title", "--no-skills", "--no-rules"];
 		if (scenario === "continue") args.push("-c");
 		if (scenario === "resume") args.push("--resume", file);
 		if (scenario === "rpc-resume") args.push("--mode", "rpc", "--resume", file);
@@ -115,14 +114,14 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 		const settings = Settings.isolated({
 			autoResume: true, modelRoles: { default: "resume-fixture/fresh" },
 			retry: { enabled: false, modelFallback: false }, compaction: { enabled: false },
-			marketplace: { autoUpdate: "off" }, telemetry: { otlpExportEnabled: false }
+			telemetry: { otlpExportEnabled: false }
 		});
 		const authStorage = await AuthStorage.create(":memory:");
 		const stop = new Error("fixture captured session before the mode runner");
 		let observation = {};
 		let manager;
 		try {
-			await runRootCommand(parseArgs(args), args, {
+			await runRootCommand(parseArgs(args), {
 				settings, discoverAuthStorage: async () => authStorage,
 				createAgentSession: async options => {
 					manager = options.sessionManager;
@@ -206,7 +205,7 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 }
 
 describe("implicit auto-resume model restoration", () => {
-	test("starts clean on the preloaded extension default without inheriting history or cache identity", async () => {
+	test("starts clean on the configured default without inheriting history or cache identity", async () => {
 		const result = await runScenario("auto");
 		expect(result.error).toBeUndefined();
 		expect(result.session?.model).toBe("resume-fixture/fresh");
@@ -281,7 +280,6 @@ describe("implicit auto-resume model restoration", () => {
 					retry: { enabled: false, modelFallback: false },
 					compaction: { enabled: false },
 					startup: { showSplash: false, setupWizard: false, changelogMode: "hidden", checkUpdate: false },
-					marketplace: { autoUpdate: "off" },
 					telemetry: { otlpExportEnabled: false },
 				}),
 			);
@@ -356,16 +354,7 @@ describe("implicit auto-resume model restoration", () => {
 				},
 			});
 			const proc = Bun.spawn(
-				[
-					process.execPath,
-					path.join(sourceDir, "cli.ts"),
-					"--no-title",
-					"--no-extensions",
-					"--no-skills",
-					"--no-rules",
-					"--no-tools",
-					"--no-lsp",
-				],
+				[process.execPath, path.join(sourceDir, "cli.ts"), "--no-title", "--no-skills", "--no-rules", "--no-tools"],
 				{ cwd: temp.path(), env, terminal, signal: AbortSignal.timeout(20_000) },
 			);
 			try {

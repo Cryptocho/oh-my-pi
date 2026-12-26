@@ -27,8 +27,6 @@ import type {
 	ProviderSessionState,
 	ServiceTier,
 	ServiceTierByFamily,
-	SimpleStreamOptions,
-	TextContent,
 } from "@oh-my-pi/pi-ai";
 import { getCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import { resolveApiKeyOnce, withRequestServiceTier } from "@oh-my-pi/pi-ai/auth-retry";
@@ -41,7 +39,6 @@ import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/opena
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
-import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { markPerCallContextMessage, markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { writesToolCallsAsText } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
@@ -65,7 +62,7 @@ import {
 import { AsyncJobManager, type AsyncJobManagerApi } from "./async";
 import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/controller";
 import { createAutoresearchExtension } from "./autoresearch";
-import { loadCapability, reset as resetCapabilities } from "./capability";
+import { loadCapability } from "./capability";
 import {
 	MAIN_AGENT_RULE_NAME,
 	type Rule,
@@ -74,7 +71,6 @@ import {
 	SUB_AGENT_RULE_NAME,
 } from "./capability/rule";
 import { bucketRules } from "./capability/rule-buckets";
-import type { EffectiveExtensionRoots } from "./capability/types";
 import { DEFAULT_PROMPT_PRESET, resolvePromptPresetPortrait } from "./prompt-presets";
 import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/account-pools";
 import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mode";
@@ -116,61 +112,36 @@ import { LiveImageUrlService } from "./blob-broker/live-service";
 import { resolveProviderFileCredential } from "./blob-broker/provider-file-credential";
 import { wrapStreamFnWithBlobUrlFallback } from "./blob-broker/stream-fallback";
 import { initializeWithSettings } from "./discovery";
-import { setInvocationConfiguredExtensions, withOmpExtensionRootScope } from "./discovery/omp-extension-roots";
 import { disposeVmContextsByOwner } from "./eval/js/context-manager";
 import { getEnabledEvalPreludes, type EvalPreludeDefinition } from "./eval/preludes";
 import { disposeAllKernelSessions, disposeKernelSessionsByOwner } from "./eval/py/executor";
 import { defaultEvalSessionId } from "./eval/session-id";
 import type { EditMode } from "./tools/details/edit";
-import {
-	type CustomCommandsLoadResult,
-	type LoadedCustomCommand,
-	loadCustomCommands as loadCustomCommandsInternal,
-} from "./extensibility/custom-commands";
+import type { LoadedCustomCommand } from "./extensibility/custom-commands/types";
 import { createAnnotationsAPI } from "./extensibility/custom-commands/bundled/annotate/api";
-import { discoverCustomToolPaths, loadCustomTools, type ToolPathWithSource } from "./extensibility/custom-tools";
-import type {
-	CustomTool,
-	CustomToolContext,
-	CustomToolSessionEvent,
-	LoadedCustomTool,
-} from "./extensibility/custom-tools/types";
+import type { CustomTool, CustomToolContext, CustomToolSessionEvent } from "./extensibility/custom-tools/types";
 import {
-	bindPreparedExtensions,
-	discoverAndLoadExtensions,
-	discoverExtensionPaths,
-	EXTENSION_HANDLER_TIMEOUT_MS,
-	type ExtensionAgentIdentity,
-	type Extension,
-	type ExtensionContext,
-	type ExtensionFactory,
-	ExtensionRunner,
-	ExtensionToolWrapper,
-	type ExtensionUIContext,
+	bindBuiltinExtension,
+	createExtensionRuntime,
 	extensionToolSourceInfo,
-	type LoadExtensionsResult,
-	loadExtensionFromFactory,
-	loadExtensions,
-	type PreparedExtension,
-	type RegisteredTool,
-	type ToolDefinition,
-	wrapRegisteredTools,
-} from "./extensibility/extensions";
+} from "./extensibility/extensions/loader";
+import { ExtensionRunner } from "./extensibility/extensions/runner";
+import { ExtensionToolWrapper, wrapRegisteredTools } from "./extensibility/extensions/wrapper";
+import type {
+	ExtensionAgentIdentity,
+	Extension,
+	ExtensionContext,
+	ExtensionFactory,
+	ExtensionUIContext,
+	ToolDefinition,
+} from "./extensibility/extensions/types";
 import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
-import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
-import {
-	discoverSessionExtensionPaths,
-	type ExtensionDiscoveryOptions,
-	loadSessionExtensions,
-} from "./extensibility/extensions/session-discovery";
-import { recordStartupVerdicts } from "./extensibility/extensions/startup-deferral";
 import {
 	createSkillDescriptionCompressor,
 	openSessionSkillDescriptionStore,
 	type SkillDescriptionStore,
 	sharedSkillDescriptionStore,
 } from "./extensibility/skill-descriptions";
-import { resolvePath } from "./extensibility/utils";
 import {
 	type LoadSkillsOptions,
 	loadSkillPath,
@@ -183,10 +154,8 @@ import {
 import { type FileSlashCommand, loadSlashCommands as loadSlashCommandsInternal } from "./extensibility/slash-commands";
 import { LocalProtocolHandler, type LocalProtocolOptions } from "./internal-urls";
 import { onJudgeRejection } from "./judgment";
-import { holdSharedLsp } from "./lsp/client";
 import { trackPerfSession } from "./perf/sampler";
 import { holdSharedMcp } from "./mcp/host/access";
-import { LSP_STARTUP_EVENT_CHANNEL, type LspStartupEvent } from "./lsp/startup-events";
 import {
 	deduplicateMCPToolsByName,
 	discoverAndLoadMCPTools,
@@ -213,7 +182,6 @@ import { cfgMemoryBackend } from "./memory-backend/settings";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
 import mcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
-import lateDiagnosticTemplate from "./prompts/tools/lsp-late-diagnostic.md" with { type: "text" };
 import { AgentIdOwnedError, AgentLifecycleManager, freeAgentIdForSpawn } from "./registry/agent-lifecycle";
 import { IrcBus } from "./irc/bus";
 import {
@@ -261,7 +229,6 @@ import { PersistentThinking } from "./session/persistent-thinking";
 import {
 	type CustomMessage,
 	convertToLlm,
-	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
 	replaceLlmImagesWithText,
 	USER_INTERRUPT_LABEL,
 	wrapSteeringForModel,
@@ -286,8 +253,10 @@ import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
 import { extractSessionInit, SessionManager } from "./session/session-manager";
+import { testBuiltinFactoriesFor, withBuiltinRunner } from "./session/agent-session-internal";
 import { customSessionStorage } from "./session/session-storage";
 import { cfgOffline } from "./config/auxiliary-model-policy";
+import { createWarpEventBridgeExtension } from "./modes/warp-events";
 import { SHAPE_RULE } from "./spotlight/shape";
 import { buildCallContext } from "./spotlight/context";
 import { type CalledToolShaper, shapeCalledTool } from "./spotlight";
@@ -357,7 +326,6 @@ import {
 import { type ConfiguredThinkingLevel } from "./utils/render-utils";
 import { EditTool } from "./edit";
 import { getEditStore } from "./edit/store";
-import { discoverStartupLspServers, type LspStartupServerInfo, warmupLspServers } from "./lsp/servers";
 import { TaskTool } from "./task";
 import { WebSearchTool } from "./web/search";
 import { BashTool } from "./tools/bash";
@@ -371,7 +339,6 @@ import {
 	BUILTIN_TOOLS,
 	createTools,
 	createToolCommandState,
-	type DeferredDiagnosticsEntry,
 	HIDDEN_TOOLS,
 	isBuiltinTaskPlanned,
 	resolveBuiltinToolPlan,
@@ -410,9 +377,7 @@ import { isIrcEnabled } from "./irc/messaging";
 import { imageGenTool } from "./tools/image-gen";
 import { isFindEnabled } from "./tools/jfind";
 import { wrapToolWithMetaNotice } from "./tools/output-meta";
-import { isFilesystemSourcePath } from "./tools/path-utils";
 import { isAutoQaEnabled } from "./tools/report-tool-issue";
-import { queueResolveHandler } from "./tools/resolve";
 import { ttsTool } from "./tools/tts";
 import type { ActiveRepoContext } from "./modes/view-model/status-line/host";
 import { resolveActiveRepoContext } from "./utils/active-repo-context";
@@ -479,7 +444,6 @@ import {
 	cfgCommandsEnableClaudeProject,
 	cfgCommandsEnableOpencodeProject,
 	cfgDisabledExtensions,
-	cfgExtensions,
 	cfgSkills,
 	type SkillsSettings,
 } from "./extensibility/settings";
@@ -508,7 +472,6 @@ import {
 	cfgTuiRenderEmbeds,
 	cfgTuiRenderSvg,
 } from "./modes/settings";
-import { cfgLspEnabled, cfgLspLazy, cfgLspShared, cfgOperatorLspSources } from "./lsp/settings";
 import {
 	cfgMcpAllowedServers,
 	cfgMcpEnableProjectConfig,
@@ -574,49 +537,10 @@ const cfgSkillsAndCommandsDiscovery = combine({
 	disabledProviders: cfgDisabledProviders,
 });
 
-/** Settings deciding which configured extension sources a session loads. */
-const cfgExtensionSources = combine({ extensions: cfgExtensions, disabledExtensions: cfgDisabledExtensions });
-
 type McpNotificationEntry = {
 	serverName: string;
 	uri: string;
 };
-
-type LateDiagnosticsDetails = {
-	files: Array<{ path: string; summary: string; errored: boolean; messages: string[] }>;
-};
-
-function buildLateDiagnosticsBatchMessage(
-	entries: DeferredDiagnosticsEntry[],
-): CustomMessage<LateDiagnosticsDetails> | null {
-	if (entries.length === 0) return null;
-	const files = entries.map(entry => ({
-		path: entry.path,
-		summary: entry.summary,
-		messages: entry.messages,
-		errored: entry.errored,
-	}));
-	const details: LateDiagnosticsDetails = {
-		files: files.map(file => ({
-			path: file.path,
-			summary: file.summary,
-			errored: file.errored,
-			messages: file.messages,
-		})),
-	};
-	return {
-		role: "custom",
-		customType: LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
-		content: prompt.render(lateDiagnosticTemplate, {
-			multiple: files.length > 1,
-			files,
-		}),
-		display: true,
-		attribution: "agent",
-		details,
-		timestamp: Date.now(),
-	};
-}
 
 function buildMcpNotificationBatchMessage(entries: McpNotificationEntry[]): AgentMessage | null {
 	const resources: McpNotificationEntry[] = [];
@@ -781,8 +705,7 @@ export interface CreateAgentSessionOptions {
 	deferStartupModelCacheHydration?: boolean;
 	/** @internal Leave speculative credential reads and MCP discovery to the interactive host's warmup. */
 	deferInteractiveStartupWork?: boolean;
-	/** Raw model pattern(s) (e.g. from --model CLI flag) to resolve after extensions load.
-	 * Used when model lookup is deferred because extension-provided models aren't registered yet. */
+	/** Raw model pattern(s) (e.g. from --model CLI flag) to resolve after runtime provider discovery. */
 	modelPattern?: string | string[];
 	/**
 	 * Parent model selector a subagent falls back to when its deferred patterns
@@ -895,91 +818,7 @@ export interface CreateAgentSessionOptions {
 	/** Cost gate of the parent session tree; without one the session starts its own from `session.warnCost` / `session.maxCost`. */
 	costGate?: CostGateApi;
 
-	/** Custom tools to register (in addition to built-in tools). Accepts both CustomTool and ToolDefinition. */
-	customTools?: (CustomTool | ToolDefinition)[];
-	/**
-	 * Inline extensions (merged with discovery). In-process child sessions (subagents, `/tan` forks)
-	 * rebind these factories; worker-thread subagents cannot import a closure, so they run without
-	 * them and the parent logs a warning naming each one. Hooks that must also run there belong in an
-	 * extension file ({@link additionalExtensionPaths}).
-	 */
-	extensions?: ExtensionFactory[];
-	/**
-	 * Inline extensions bound to this session only: never rebound in child sessions or sent to
-	 * worker threads. The interactive CLI installs its Warp event bridge here, which belongs to the
-	 * top-level terminal session alone.
-	 *
-	 * @internal
-	 */
-	topLevelExtensions?: ExtensionFactory[];
-	/** Additional extension paths to load (merged with discovery). */
-	additionalExtensionPaths?: string[];
-	/** Disable extension discovery (explicit paths still load). */
-	disableExtensionDiscovery?: boolean;
-	/**
-	 * Live extension-root policy inherited by a child session. Keeps recursive
-	 * sub-discovery aligned with the parent while `preloadedExtensionPaths` only
-	 * optimizes extension-module loading.
-	 *
-	 * @internal
-	 */
-	extensionRoots?: () => EffectiveExtensionRoots;
-	/**
-	 * Pre-loaded extensions (skips file discovery and the per-session factory
-	 * call). Used by the CLI when extensions are loaded early to parse custom
-	 * flags — the same process owns the returned instances, so reusing them is
-	 * safe.
-	 *
-	 * NEVER pass this across session boundaries (e.g. parent → subagent).
-	 * `Extension` instances close over a parent-bound `ExtensionAPI` (cwd,
-	 * eventBus, runtime), and reusing them would route tools/handlers/commands
-	 * back through the parent. For subagents, forward
-	 * {@link preloadedPreparedExtensions} instead.
-	 *
-	 * @internal
-	 */
-	preloadedExtensions?: LoadExtensionsResult;
-	/**
-	 * Extension sources whose binding waits until the session's first
-	 * {@link AgentSession.loadDeferredExtensions} call (the CLI starts it once the
-	 * composer accepts input; every submission and turn awaits it). They bind
-	 * into the session runtime of {@link preloadedExtensions}, after it. Ignored
-	 * for restricted-tool sessions.
-	 *
-	 * @internal
-	 */
-	deferredExtensionPaths?: readonly string[];
-	/**
-	 * Pre-discovered extension source paths. When provided, the filesystem-scan
-	 * inside `discoverExtensionPaths()` is skipped — the session still calls
-	 * `loadExtensions()` itself so each `Extension` is bound to THIS session's
-	 * `ExtensionAPI` (cwd, eventBus, runtime).
-	 *
-	 * Compatibility pass-through for callers that do not have prepared factories.
-	 */
-	preloadedExtensionPaths?: string[];
-	/**
-	 * Session-independent imported extension factories. Child sessions, including
-	 * restricted children, rebind these to their own ExtensionAPI without
-	 * re-evaluating the module graph. Restricted children retain hooks/providers,
-	 * but never expose extension-contributed tools.
-	 * @internal
-	 */
-	preloadedPreparedExtensions?: readonly PreparedExtension[];
-	/**
-	 * Pre-discovered custom-tool source paths from `.omp/tools/`, `.claude/tools/`,
-	 * plugins, etc. When provided, the filesystem-scan inside
-	 * `discoverCustomToolPaths()` is skipped — subagents inherit the parent's
-	 * scan result and call `loadCustomTools()` themselves so each session binds
-	 * tools to its OWN `CustomToolAPI` (cwd, exec, pushPendingAction, UI).
-	 *
-	 * Forwarding the loaded `LoadedCustomTool[]` instances directly would reuse
-	 * the parent's session-bound API and route tool execution back through the
-	 * parent — wrong for isolated tasks and for pending-action routing.
-	 */
-	preloadedCustomToolPaths?: ToolPathWithSource[];
-
-	/** Shared event bus for tool/extension communication. Default: creates new bus. */
+	/** Shared event bus for builtin tool communication. Default: creates new bus. */
 	eventBus?: EventBus;
 
 	/**
@@ -1024,24 +863,7 @@ export interface CreateAgentSessionOptions {
 	 * scoped session never runs its own discovery: it only reuses {@link mcpManager}.
 	 */
 	mcpServers?: readonly string[];
-	/**
-	 * MCP tools minted from a parent's shared manager (subagent proxies). They
-	 * register as manager-owned MCP tools — active from the start and replaced
-	 * wholesale by `refreshMCPTools` — so a parent `/mcp reload` can both add
-	 * and remove them. Passed as `customTools` they would instead be retained as
-	 * extension-owned tools across every refresh. A same-named `customTools`
-	 * entry keeps precedence and drops the proxy. Ignored for restricted sessions.
-	 */
-	mcpTools?: CustomTool[];
-	/** This session's view of {@link mcpManager} when it shares one it does not own (subagents); see `MCPManagerApi.getTools`. */
-	mcpToolScope?: MCPToolScope;
-	/** Refreshes this session's MCP tools from {@link mcpManager}'s current view at once; set by the follower of a shared manager (`ToolSession.syncMCPTools`). */
-	syncMCPTools?: () => Promise<void>;
 
-	/** Enable LSP integration (tool, formatting, diagnostics, warmup). Default: true */
-	enableLsp?: boolean;
-	/** Restrict LSP to navigation and diagnostics even when enabled. Defaults to true for restricted sessions. */
-	lspReadOnly?: boolean;
 	/** Whether this invocation may expose IRC. `false` removes it even for subagents. */
 	enableIrc?: boolean;
 	/** Skip subprocess-kernel availability checks and prelude warmup */
@@ -1052,23 +874,6 @@ export interface CreateAgentSessionOptions {
 	mountedToolNames?: string[];
 	/** Limit the session to explicitly supplied tool names, without discovered extras. */
 	restrictToolNames?: boolean;
-	/**
-	 * Permit only caller-supplied SDK custom tools inside a restricted session.
-	 * They must still be named in {@link toolNames}; discovered extensions, MCP,
-	 * and ambient custom tools remain disabled. Default: false.
-	 */
-	allowRestrictedCustomTools?: boolean;
-	/**
-	 * Admit tools registered by this restricted session's bound extensions
-	 * ({@link preloadedPreparedExtensions}), including same-name overrides of
-	 * built-ins. Extension sources stay restricted (no discovery, inline
-	 * `extensions`, or extension paths). An admitted tool starts active only
-	 * when named in {@link toolNames}; the extension may enable it later via
-	 * `pi.setActiveTools`. Restricted subagents spawned from this session
-	 * (task tool, revival) inherit the opt-in. Default: false.
-	 */
-	allowRestrictedExtensionTools?: boolean;
-
 	/** Output schema for structured completion (subagents). */
 	outputSchema?: unknown;
 	/** Enforcement policy for {@link outputSchema}; defaults to legacy permissive behavior. */
@@ -1107,7 +912,7 @@ export interface CreateAgentSessionOptions {
 	 * @internal
 	 */
 	expectedAgentRef?: AgentRef | null;
-	/** Parent task ID prefix for nested artifact naming (e.g., "Extensions") */
+	/** Parent task ID prefix for nested artifact naming (e.g., "review") */
 	parentTaskPrefix?: string;
 	/** Parent's async jobs and delivery sinks; child sessions never resolve a process-global manager. */
 	asyncJobManager?: AsyncJobManagerApi;
@@ -1152,8 +957,7 @@ export interface CreateAgentSessionOptions {
 	 */
 	settings?: Settings;
 	/**
-	 * Legacy alias for `settings`. Older Pi extensions pass SettingsManager.create(...)
-	 * through this field; accept it so their SDK calls keep the configured settings.
+	 * Legacy alias for `settings`; accepts the previous option name for existing SDK callers.
 	 */
 	settingsManager?: Settings | Promise<Settings>;
 
@@ -1173,8 +977,8 @@ export interface CreateAgentSessionOptions {
 	/**
 	 * A human can answer synchronous prompts even without a terminal UI (e.g. an
 	 * ACP client rendering elicitation forms). Enables `ask` without enabling
-	 * TUI-only session behavior such as eager LSP warmup. An explicit `false` also
-	 * keeps saved-reset consent off the extension UI context. Default: `hasUI`.
+	 * other interactive behavior. An explicit `false` also keeps saved-reset
+	 * consent off the tool UI context. Default: `hasUI`.
 	 */
 	interactivePrompts?: boolean;
 	/** Keep `ask` advertised in a headless fork sharing a parent's tool-schema prefix; calls still fail without UI. */
@@ -1262,23 +1066,19 @@ export interface CreateAgentSessionOptions {
 export interface CreateAgentSessionResult {
 	/** The created session */
 	session: AgentSession;
-	/** Extensions result (loaded extensions + runtime) */
-	extensionsResult: LoadExtensionsResult;
 	/** Update tool UI context (interactive mode) */
 	setToolUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
 	/** MCP manager for server lifecycle management (undefined if MCP disabled) */
 	mcpManager?: MCPManager;
 	/** Warning if session was restored with a different model than saved */
 	modelFallbackMessage?: string;
-	/** LSP servers detected for startup; warmup may continue in the background */
-	lspServers?: LspStartupServerInfo[];
 	/** Start cache-aware online runtime model discovery after the first UI paint. */
 	startBackgroundModelDiscovery?: () => Promise<void>;
 	/** @internal Replay the remaining offline catalog before starting interactive background discovery. */
 	hydrateDeferredModelCaches?: () => Promise<void>;
 	/** @internal Starts deferred MCP discovery and credential prefetch once the composer is live. */
 	startDeferredInteractiveWork?: () => void;
-	/** Shared event bus for tool/extension communication */
+	/** Shared event bus for built-in tool communication */
 	eventBus: EventBus;
 	/** Root-scoped bus carrying this session tree's `task:subagent:*` frames. */
 	subagentEventBus?: EventBus;
@@ -1305,9 +1105,6 @@ export function resolveDialect(
 export type { PromptTemplate } from "./config/prompt-templates";
 export { Settings } from "./config/settings";
 export type { SkillsSettings } from "./extensibility/settings";
-export type { CustomCommand, CustomCommandFactory } from "./extensibility/custom-commands/types";
-export type { CustomTool, CustomToolFactory } from "./extensibility/custom-tools/types";
-export type * from "./extensibility/extensions";
 export type { Skill } from "./extensibility/skills";
 export type { FileSlashCommand } from "./extensibility/slash-commands";
 export type { MCPManager, MCPServerConfig, MCPServerConnection, MCPToolsLoadResult } from "./mcp";
@@ -1340,52 +1137,7 @@ export {
 // Discovery Functions
 
 export { discoverAuthStorage };
-export { discoverSessionExtensionPaths, loadSessionExtensions };
 export { SessionModelRestoreError };
-
-/**
- * Discover extensions from cwd.
- */
-export async function discoverExtensions(cwd?: string): Promise<LoadExtensionsResult> {
-	const resolvedCwd = cwd ?? getProjectDir();
-
-	return discoverAndLoadExtensions([], resolvedCwd);
-}
-
-type CliExtensionProviderOptions = ExtensionDiscoveryOptions & {
-	/** Discover extension model catalogs after registration (default true); usage-only commands skip it. */
-	discoverModels?: boolean;
-};
-
-/**
- * Load discovered/configured extensions and register their providers into
- * `modelRegistry`, then discover the dynamic provider catalogs. One-shot CLIs
- * (`omp bench`, dry-balance) build a bare {@link ModelRegistry} that only knows
- * built-in catalog providers; without this, providers contributed by an
- * extension (e.g. a custom OpenAI-compatible provider under
- * `~/.omp/agent/extensions/`) never reach model resolution. Mirrors the
- * session / `omp models` path: drain the queued provider registrations, then
- * `refreshRuntimeProviders` so dynamically-discovered models exist before
- * selectors are resolved, unless `discoverModels: false` (e.g. `omp usage`,
- * which needs only registered usage providers).
- */
-export async function loadCliExtensionProviders(
-	modelRegistry: ModelRegistry,
-	settings: Settings,
-	cwd: string,
-	options: CliExtensionProviderOptions = {},
-): Promise<void> {
-	const eventBus = new EventBus();
-	const extensionsResult = await loadSessionExtensions(options, cwd, settings, eventBus);
-	const activeSources = extensionsResult.extensions.map(extension => extension.path);
-	modelRegistry.syncExtensionSources(activeSources);
-	modelRegistry.clearSourceRegistrations(new Set(activeSources));
-	for (const { name, config, sourceId } of extensionsResult.runtime.pendingProviderRegistrations) {
-		modelRegistry.registerProvider(name, config, sourceId);
-	}
-	extensionsResult.runtime.pendingProviderRegistrations = [];
-	if (options.discoverModels !== false) await modelRegistry.refreshRuntimeProviders();
-}
 
 /**
  * Discover skills from cwd and agentDir.
@@ -1431,19 +1183,6 @@ export async function discoverPromptTemplates(cwd?: string, agentDir?: string): 
  */
 export async function discoverSlashCommands(cwd?: string): Promise<FileSlashCommand[]> {
 	return loadSlashCommandsInternal({ cwd: cwd ?? getProjectDir() });
-}
-
-/**
- * Discover custom commands (TypeScript slash commands) from cwd and agentDir.
- */
-export async function discoverCustomTSCommands(cwd?: string, agentDir?: string): Promise<CustomCommandsLoadResult> {
-	const resolvedCwd = cwd ?? getProjectDir();
-	const resolvedAgentDir = agentDir ?? getAgentDir();
-
-	return loadCustomCommandsInternal({
-		cwd: resolvedCwd,
-		agentDir: resolvedAgentDir,
-	});
 }
 
 /**
@@ -1518,24 +1257,13 @@ function createCustomToolContext(ctx: ExtensionContext): CustomToolContext {
 		hasQueuedMessages: ctx.hasPendingMessages,
 		abort: ctx.abort,
 		localProtocolOptions: ctx.localProtocolOptions,
-		// The call's own UI, not the extension's: plain RPC mode gives tools none.
+		// The call's own UI: plain RPC mode gives tools none.
 		ui: ctx.toolContext?.ui,
 		hasUI: ctx.toolContext?.hasUI,
 		toolCall: ctx.toolContext?.toolCall,
 	};
 }
 
-function isCustomTool(tool: CustomTool | ToolDefinition): tool is CustomTool {
-	// To distinguish, we mark converted tools with a hidden symbol property.
-	// If the tool doesn't have this marker, it's a CustomTool that needs conversion.
-	return !("__isToolDefinition" in tool);
-}
-
-function isLegacyBuiltinToolDefinition(tool: CustomTool | ToolDefinition): boolean {
-	return !isCustomTool(tool) && "__ompLegacyBuiltinTool" in tool && tool.__ompLegacyBuiltinTool === true;
-}
-
-const TOOL_DEFINITION_MARKER = Symbol("__isToolDefinition");
 /** Matches the truncation applied to per-server instructions inside `rebuildSystemPrompt`. */
 const MAX_MCP_INSTRUCTIONS_LENGTH = 4000;
 /** Built-ins `createTools` force-includes into explicit tool lists; the active set mirrors them. */
@@ -1565,8 +1293,9 @@ function registerEvalCleanup(): void {
 	postmortem.register("python-cleanup", disposeAllKernelSessions);
 }
 
-export function customToolToDefinition(tool: CustomTool, sourcePath?: string): ToolDefinition {
-	const definition: ToolDefinition & { [TOOL_DEFINITION_MARKER]: true } = {
+/** @internal Convert an owned tool into the provider definition used by builtin bridges. */
+export function customToolToDefinition(tool: CustomTool): ToolDefinition {
+	const definition: ToolDefinition = {
 		name: tool.name,
 		label: tool.label,
 		description: tool.description,
@@ -1577,7 +1306,7 @@ export function customToolToDefinition(tool: CustomTool, sourcePath?: string): T
 		deferrable: tool.deferrable,
 		readsSkillUris: tool.readsSkillUris,
 		approval: typeof tool.approval === "function" ? tool.approval.bind(tool) : tool.approval,
-		// Extension tools take part in Ask-and-remember grants through the same bridge.
+		// MCP and task tools take part in Ask-and-remember grants through the same bridge.
 		approvalCacheTargets:
 			typeof tool.approvalCacheTargets === "function"
 				? tool.approvalCacheTargets.bind(tool)
@@ -1591,7 +1320,6 @@ export function customToolToDefinition(tool: CustomTool, sourcePath?: string): T
 		// Forwarded so MCP tools renamed by the digit-keeping mint keep honoring
 		// legacy `deny`/`prompt` policies; RegisteredToolAdapter re-exposes it.
 		legacyName: tool.legacyName,
-		sourcePath,
 		execute: (toolCallId, params, signal, onUpdate, ctx) =>
 			tool.execute(toolCallId, params, onUpdate, createCustomToolContext(ctx), signal),
 		onSession: tool.onSession ? (event, ctx) => tool.onSession?.(event, createCustomToolContext(ctx)) : undefined,
@@ -1604,37 +1332,15 @@ export function customToolToDefinition(tool: CustomTool, sourcePath?: string): T
 						theme,
 					)
 			: undefined,
-		[TOOL_DEFINITION_MARKER]: true,
 	};
 	return definition;
 }
 
-/**
- * Source id of one cwd's file custom tools extension. Distinct from `<inline-N>` so a
- * suspended generation never matches a child runner's own inline source in `followSuspension`.
- */
-function customToolsSourceId(scopeKey: string): string {
-	return `<custom-tools:${scopeKey}>`;
-}
-
-/** One cwd's discovered custom tools as an extension factory; `undefined` when it has none. */
-function createFileCustomToolsExtension(loaded: readonly LoadedCustomTool[]): ExtensionFactory | undefined {
-	if (loaded.length === 0) return undefined;
-	const sourcePaths = new Map<string, string>();
-	for (const entry of loaded) {
-		if (isFilesystemSourcePath(entry.resolvedPath)) sourcePaths.set(entry.tool.name, entry.resolvedPath);
-	}
-	return createCustomToolsExtension(
-		loaded.map(entry => entry.tool),
-		sourcePaths,
-	);
-}
-
-function createCustomToolsExtension(tools: CustomTool[], sourcePaths?: ReadonlyMap<string, string>): ExtensionFactory {
+function createBuiltinCustomToolsExtension(tools: CustomTool[]): ExtensionFactory {
 	const uniqueTools = deduplicateMCPToolsByName(tools);
 	return api => {
 		for (const tool of uniqueTools) {
-			api.registerTool(customToolToDefinition(tool, sourcePaths?.get(tool.name)));
+			api.registerTool(customToolToDefinition(tool));
 		}
 
 		const runOnSession = async (event: CustomToolSessionEvent, ctx: ExtensionContext) => {
@@ -1718,6 +1424,12 @@ function createCustomToolsExtension(tools: CustomTool[], sourcePaths?: ReadonlyM
 				ctx,
 			),
 		);
+	};
+}
+
+function createBuiltinToolDefinitionsExtension(definitions: readonly ToolDefinition[]): ExtensionFactory {
+	return api => {
+		for (const definition of definitions) api.registerTool(definition);
 	};
 }
 
@@ -1826,7 +1538,10 @@ void captureToolKeysSorted;
 
 const CAPTURE_REFUSED = autolearnCaptureRefused.trim();
 
-/** Why the capture runner stopped a capture before the model finished on its own. */
+/**
+ * Why the capture runner stopped a capture before the model finished on its own.
+ * @internal
+ */
 export type AutoLearnCaptureStop =
 	| { reason: "turn-limit"; turns: number }
 	| { reason: "repeated-tool-call"; toolName: string; count: number };
@@ -1848,7 +1563,7 @@ function refusedCaptureTool(tool: AgentTool): AgentTool {
  * The capture turn's tools: the primary turn's list in its order, so the request keeps the primary prompt's cache
  * prefix, with every tool but the capture tools refused; capture tools the primary list lacks go last.
  */
-export function captureToolList(primary: readonly AgentTool[], capture: readonly AgentTool[]): AgentTool[] {
+function captureToolList(primary: readonly AgentTool[], capture: readonly AgentTool[]): AgentTool[] {
 	const allowed = new Map(capture.map(tool => [tool.name, tool]));
 	const tools = primary.map(tool => allowed.get(tool.name) ?? refusedCaptureTool(tool));
 	const advertised = new Set(primary.map(tool => tool.name));
@@ -1856,7 +1571,10 @@ export function captureToolList(primary: readonly AgentTool[], capture: readonly
 	return tools;
 }
 
-/** Dependencies used to construct an isolated auto-learn capture agent. */
+/**
+ * Dependencies used to construct an isolated auto-learn capture agent.
+ * @internal
+ */
 export interface AutoLearnCaptureRunnerOptions {
 	sourceAgent: Agent;
 	/** Read live for `autolearn.maxTurns` and the `model.toolCallLoopGuard.*` bound on the capture loop. */
@@ -1868,8 +1586,6 @@ export interface AutoLearnCaptureRunnerOptions {
 	createAgent: (options: AgentOptions) => Agent;
 	/** The cache key the primary loop sends for `model`; falls back to the source agent's key, then its session id. */
 	primaryPromptCacheKey?: (model: Model) => string | undefined;
-	onPayload?: SimpleStreamOptions["onPayload"];
-	onResponse?: SimpleStreamOptions["onResponse"];
 	createSessionId?: () => string;
 	/**
 	 * Reports a successful skill mutation performed by the capture turn. The capture runs on a
@@ -1905,7 +1621,10 @@ function skillMutationFromDetails(
 	return { name, action };
 }
 
-/** Build a private capture runner over a detached message snapshot and provider session. */
+/**
+ * Build a private capture runner over a detached message snapshot and provider session.
+ * @internal
+ */
 export function createAutoLearnCaptureRunner(
 	options: AutoLearnCaptureRunnerOptions,
 ): (content: string, signal?: AbortSignal) => Promise<void> {
@@ -1985,8 +1704,6 @@ export function createAutoLearnCaptureRunner(
 			sentToolDefinitions: sourceSentToolDefinitions.copy(name => !hostRuns(name)),
 			providerSessionState: captureProviderSessionState,
 			getApiKey: requestModel => options.sourceAgent.getApiKey?.(requestModel),
-			onPayload: options.onPayload,
-			onResponse: options.onResponse,
 		});
 		// The request declares the primary's pinned specs verbatim and in order, so it opens with the primary's
 		// cached prefix; capture-only tools follow. The refused copies above are only what executes.
@@ -2120,14 +1837,75 @@ export function createAutoLearnCaptureRunner(
  * ```
  */
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
-	registerLocalInferenceApi();
-	const extensionRoots = options.extensionRoots?.();
-	const explicit = extensionRoots?.explicit ?? options.additionalExtensionPaths ?? [];
-	const mode = extensionRoots?.mode ?? (options.disableExtensionDiscovery ? "explicit-only" : "merge");
-	return await withOmpExtensionRootScope(explicit, mode, () => createAgentSessionScoped(options));
+	return createAgentSessionWithInternal(options, {});
 }
 
-async function createAgentSessionScoped(options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> {
+/** @internal The CLI may enable only the source-defined builtins listed here. */
+export async function createAgentSessionWithBuiltins(
+	options: CreateAgentSessionOptions,
+	builtins: readonly { id: "warp-events" }[],
+): Promise<CreateAgentSessionResult> {
+	return createAgentSessionWithInternal(options, {
+		builtinIds: builtins.map(builtin => builtin.id),
+	});
+}
+
+/** @internal Task sessions receive tool definitions from the in-process task implementation. */
+export async function createAgentSessionForTask(
+	options: CreateAgentSessionOptions,
+	tools: readonly CustomTool[],
+	mcp?: InternalMcpBindings,
+): Promise<CreateAgentSessionResult> {
+	return createAgentSessionWithBuiltinTools(options, tools, mcp);
+}
+
+/** @internal Builtin callers can provide only the tool definitions they own. */
+export async function createAgentSessionWithBuiltinTools(
+	options: CreateAgentSessionOptions,
+	tools: readonly CustomTool[],
+	mcp?: InternalMcpBindings,
+): Promise<CreateAgentSessionResult> {
+	return createAgentSessionWithInternal(options, { builtinTools: tools, mcp });
+}
+
+/** @internal Builtin callers can provide protocol tool definitions without exposing extension loading. */
+export async function createAgentSessionWithBuiltinDefinitions(
+	options: CreateAgentSessionOptions,
+	definitions: readonly ToolDefinition[],
+): Promise<CreateAgentSessionResult> {
+	return createAgentSessionWithInternal(options, { builtinDefinitions: definitions });
+}
+
+interface InternalMcpBindings {
+	tools?: readonly CustomTool[];
+	scope?: MCPToolScope;
+	sync?: () => Promise<void>;
+}
+
+interface InternalSessionRegistrations {
+	builtinIds?: readonly "warp-events"[];
+	builtinTools?: readonly CustomTool[];
+	builtinDefinitions?: readonly ToolDefinition[];
+	mcp?: InternalMcpBindings;
+	testBuiltinFactories?: readonly { name: string; factory: ExtensionFactory }[];
+}
+
+async function createAgentSessionWithInternal(
+	options: CreateAgentSessionOptions,
+	internal: InternalSessionRegistrations,
+): Promise<CreateAgentSessionResult> {
+	registerLocalInferenceApi();
+	const testBuiltinFactories = testBuiltinFactoriesFor(options);
+	return await createAgentSessionScoped(options, {
+		...internal,
+		...(testBuiltinFactories.length > 0 ? { testBuiltinFactories } : {}),
+	});
+}
+
+async function createAgentSessionScoped(
+	options: CreateAgentSessionOptions,
+	internal: InternalSessionRegistrations,
+): Promise<CreateAgentSessionResult> {
 	if (
 		(options.systemPromptTemplate !== undefined || options.promptFiles?.systemPromptTemplateFile !== undefined) &&
 		(options.customSystemPrompt !== undefined || options.promptFiles?.systemPromptFile !== undefined)
@@ -2167,22 +1945,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	using startupCleanup = new DisposableStack();
 	if (restoreProviderToggles) startupCleanup.defer(restoreProviderToggles);
 	if (unbindSessionEffects) startupCleanup.defer(unbindSessionEffects);
-	// Snapshot this session's effective configured lane onto its invocation scope
-	// so startup sub-discovery sees the same complete policy that post-startup
-	// reloads and recursively spawned children consume.
-	// Inherited child roots stay linked to the owning session; top-level roots
-	// use live settings so later discoveries still see scope changes.
-	const buildSessionExtensionRoots =
-		options.extensionRoots ??
-		((): EffectiveExtensionRoots => ({
-			explicit: options.additionalExtensionPaths ?? [],
-			mode: options.disableExtensionDiscovery ? "explicit-only" : "merge",
-			configured: cfgExtensions.get(settings),
-			configuredLevel: settings.extensionsSourceLevel(),
-		}));
-	const extensionRoots = buildSessionExtensionRoots();
-	setInvocationConfiguredExtensions(extensionRoots.configured, extensionRoots.configuredLevel);
-
 	// Pin authStorage to modelRegistry.authStorage: ModelRegistry.getApiKey() routes refresh
 	// failures through that instance, so any divergent storage handed to the bridge / mcpManager
 	// / session would silently miss credential_disabled events.
@@ -2208,7 +1970,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Subscribe before any getApiKey() call so startup model probes can't fire a
 	// credential_disabled event past us. An embedder's constructor handler makes the
 	// listener set non-empty from construction, which defeats AuthStorage's no-listener
-	// buffer — so we can't rely on it to catch startup events for the extension runner.
+	// buffer — so we can't rely on it to catch startup events for the builtin runner.
 	const startupCredentialDisabledEvents: CredentialDisabledEvent[] = [];
 	let credentialDisabledTarget: ExtensionRunner | undefined;
 	// Set once the session exists; the built-in warning covers disables from then on.
@@ -2308,7 +2070,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	// Independent discoveries that depend only on cwd/agentDir — kicked off in parallel and awaited
 	// at their respective consumer sites. Their work can overlap with model resolution, secret loading,
-	// session-context build, tool creation, MCP discovery, and extension discovery.
+	// session-context build, tool creation, and MCP discovery.
 	const excludeAgentsMd = options.excludeAgentsMd === true;
 	const contextFileFilter = <T extends { path: string }>(files: T[]): T[] =>
 		excludeAgentsMd ? withoutAgentsMd(files) : files;
@@ -2389,11 +2151,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		? Promise.resolve(options.slashCommands)
 		: logger.time("discoverSlashCommands", discoverSlashCommands, cwd);
 	slashCommandsPromise.catch(() => {});
-	const customCommandsPromise =
-		options.disableExtensionDiscovery || options.restrictToolNames === true
-			? Promise.resolve<CustomCommandsLoadResult>({ commands: [], errors: [] })
-			: logger.time("discoverCustomCommands", loadCustomCommandsInternal, { cwd, agentDir });
-	customCommandsPromise.catch(() => {});
 	const skillsSettings = cfgSkills.get(settings);
 	const disabledExtensionIds = cfgDisabledExtensions.get(settings);
 	const discoveredSkillsPromise =
@@ -2405,7 +2162,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			: undefined;
 	discoveredSkillsPromise?.catch(() => {});
 
-	// Agent identity and rule/custom-tool discovery depend only on options/cwd/agentDir;
+	// Agent identity discovery depends only on options/cwd/agentDir;
 	// kick off their filesystem scans in parallel with the other independent discoveries.
 	const isSubagentSession = (options.taskDepth ?? 0) > 0 || Boolean(options.parentTaskPrefix);
 	const agentKind: AgentKind = isSubagentSession ? SUB_AGENT_RULE_NAME : MAIN_AGENT_RULE_NAME;
@@ -2427,32 +2184,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}),
 				);
 	rawRulesPromise.catch(() => {});
-	const customToolPathsPromise =
-		options.restrictToolNames === true
-			? undefined
-			: options.preloadedCustomToolPaths !== undefined
-				? Promise.resolve(options.preloadedCustomToolPaths)
-				: logger.time("discoverCustomToolPaths", () =>
-						discoverCustomToolPaths([], cwd, agentDir, {
-							// Explicit-only sessions keep tools of explicit extension roots only, like custom commands.
-							ambient: !(options.extensionRoots
-								? options.extensionRoots().mode === "explicit-only"
-								: options.disableExtensionDiscovery),
-						}),
-					);
-	customToolPathsPromise?.catch(() => {});
 	if (
 		isBuiltinTaskPlanned(
 			{ settings, taskDepth: options.taskDepth, restrictToolNames: options.restrictToolNames },
 			options.toolNames,
 		)
 	) {
-		// TaskTool.create joins this scan only if its live cwd/extension scope
-		// still matches; the first request never sees a partial agent roster.
+		// TaskTool.create joins this scan only if its live cwd still matches;
+		// the first request never sees a partial agent roster.
 		const taskAgents = logger.time("discoverTaskAgents", () =>
 			TaskTool.discoverAgents({
 				cwd: options.sessionManager?.getCwd() ?? cwd,
-				effectiveExtensionRoots: buildSessionExtensionRoots,
 			}),
 		);
 		taskAgents.catch(() => {});
@@ -2515,8 +2257,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		options.promptFiles?.systemPromptTemplateFile !== undefined ||
 		options.promptFiles?.appendSystemPromptFile !== undefined ||
 		options.toolNames !== undefined ||
-		options.customTools !== undefined ||
-		options.mcpTools !== undefined ||
+		internal.mcp?.tools !== undefined ||
 		options.requireYieldTool === true;
 	const inheritedPromptCacheKey =
 		forkCacheShapeChanged || taskPromptCacheKey !== undefined
@@ -2682,7 +2423,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// session preset's defaultThinkingLevel → selected model's defaultLevel →
 	// global settings default. A global `auto` is always
 	// an explicit user choice (the setting defaults to a concrete level), so it
-	// outranks the model's defaultLevel. Run again after extension role reclaim
+	// outranks the model's defaultLevel. Run again after provider discovery
 	// so the final model's own defaults aren't masked by an earlier fallback
 	// model's.
 	const pickInitialThinkingLevel = (selectedModel: Model | undefined): ConfiguredThinkingLevel | undefined => {
@@ -2749,11 +2490,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		options.deferStartupModelCacheHydration === true &&
 		options.hasUI === true &&
 		options.modelRegistry !== undefined &&
-		options.preloadedExtensions?.extensions.length === 0 &&
-		options.preloadedExtensions.runtime.pendingProviderRegistrations.length === 0 &&
-		!options.deferredExtensionPaths?.length &&
-		!options.extensions?.length &&
-		!options.customTools?.length &&
 		!hasExistingSession &&
 		!fullStartupModelCaches &&
 		model !== undefined &&
@@ -2850,15 +2586,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let hasRegistered = false;
 	const restrictToolNames = options.restrictToolNames === true;
 	const canUseGoalTool = !restrictToolNames && !isSubagentSession;
-	// Unrestricted sessions always admit extension tools; restricted ones only on opt-in.
-	const allowRestrictedExtensionTools = restrictToolNames && options.allowRestrictedExtensionTools === true;
-	const admitsExtensionTools = !restrictToolNames || allowRestrictedExtensionTools;
+	// Restricted task sessions may still receive the in-process task tools explicitly registered for them.
+	const admitsBuiltinExtensions = !restrictToolNames || (internal.builtinTools?.length ?? 0) > 0;
 	// The session tree shares one cost gate: a subagent is given its parent's; a root
 	// session owns one that follows its session file. Read it per request, so a request
 	// lands on the gate of the session file it was sent for.
 	const currentCostGate = (): CostGateApi | undefined => session?.costGate ?? options.costGate;
-	const enableLsp = options.enableLsp ?? !restrictToolNames;
-	const lspReadOnly = options.lspReadOnly ?? restrictToolNames;
 	// Every root owns its jobs and delivery sinks, even when another root is live.
 	// Children use the exact manager passed by their parent; the singleton remains
 	// only a legacy pointer to whichever root first installed it, never a routing fallback.
@@ -2960,10 +2693,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (model) return formatModelStringWithRouting(model);
 			return undefined;
 		};
-		// Per-path mutation counter shared across edit/write tools. Late-diagnostics
-		// entries capture it at fetch time and are dropped at injection if a newer
-		// mutation (any tool) bumped it in the meantime.
-		const fileMutationVersions = new Map<string, number>();
 		const disposeCallbacks = new Set<() => void>();
 		const activeToolNames = new Set<string>();
 		const toolRegistry = new Map<string, Tool & Pick<ToolDefinition, "defaultInactive">>();
@@ -2981,7 +2710,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				toolRepoContext && toolRepoContext.cwd === path.resolve(sessionManager.getCwd())
 					? toolRepoContext.repoRoot
 					: undefined,
-			effectiveExtensionRoots: buildSessionExtensionRoots,
 			get costGate() {
 				return currentCostGate();
 			},
@@ -3007,8 +2735,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			get additionalDirectories() {
 				return sessionManager.getAdditionalDirectories();
 			},
-			enableLsp,
-			lspReadOnly,
 			enableIrc: restrictToolNames ? false : options.enableIrc,
 			/**
 			 * Frozen at the last system-prompt rebuild: a mid-session `/skillful`
@@ -3027,7 +2753,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return session?.getFindHintVisible();
 			},
 			restrictToolNames,
-			allowRestrictedExtensionTools,
 			get hasEditTool() {
 				if (options.hasEditTool !== undefined) return options.hasEditTool;
 				const requestedToolNames = options.toolNames ? normalizeToolNames(options.toolNames) : undefined;
@@ -3110,9 +2835,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getTurnBudget: () => sessionManager.getTurnBudget(),
 			recordEvalSubagentUsage: output => sessionManager.recordEvalSubagentOutput(output),
 			getClientBridge: () => session?.clientBridge,
-			emitBeforeSubagentSpawn: (event, signal) =>
-				session?.extensionRunner?.emitBeforeSubagentSpawn(event, signal) ?? Promise.resolve(undefined),
-			queueDeferredDiagnostics: entry => session?.yieldQueue.enqueue(LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE, entry),
 			openAsyncNotify: job => session?.openAsyncNotify(job) ?? (() => {}),
 			queueServiceNotify: entry => session?.queueServiceNotify(entry),
 			queueLaunchCompletion: notification =>
@@ -3123,12 +2845,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return () => disposeCallbacks.delete(callback);
 			},
 			registerSessionChangeCallback: callback => session?.registerSessionChangeCallback(callback),
-			bumpFileMutationVersion: path => {
-				const next = (fileMutationVersions.get(path) ?? 0) + 1;
-				fileMutationVersions.set(path, next);
-				return next;
-			},
-			getFileMutationVersion: path => fileMutationVersions.get(path) ?? 0,
 			recordFileChange: change => {
 				const journal = changeJournal();
 				// Session artifacts (local:// plans, outputs) are never commit material.
@@ -3333,8 +3049,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const mcpServers = options.mcpServers;
 		const enableMCP = !restrictToolNames && (options.enableMCP ?? true) && mcpServers?.length !== 0;
 		// Daemon-hosted MCP servers (see mcp/host/contract.ts). The mode is process
-		// state read whenever a server is attached, so like the shared-LSP mode below
-		// only a session that binds process state holds it, until disposed. Taken
+		// state read whenever a server is attached, so only a session that binds
+		// process state holds it, until disposed. Taken
 		// before discovery so the first connects already go to the shared host.
 		const sharedMcp = bindsProcessState ? holdSharedMcp(enableMCP && cfgMcpShared.get(settings)) : undefined;
 		if (sharedMcp) {
@@ -3350,9 +3066,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		/** Manager this session created by running discovery (it owns its callbacks); unset when reused. */
 		let ownedMcpManager: MCPManager | undefined;
 		toolSession.mcpManager = mcpManager;
-		toolSession.mcpToolScope = options.mcpToolScope;
+		toolSession.mcpToolScope = internal.mcp?.scope;
 		toolSession.mcpServers = mcpServers;
-		toolSession.syncMCPTools = options.syncMCPTools;
+		toolSession.syncMCPTools = internal.mcp?.sync;
 		toolSession.enableMCP = enableMCP;
 		const ownsMCPDiscovery = enableMCP && !mcpManager && mcpServers === undefined;
 		const deferMCPDiscoveryForUI = ownsMCPDiscovery && options.hasUI === true;
@@ -3377,7 +3093,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			builtinTransforms: resolveMCPTransformContext(settings, {
 				evalActive: toolRegistry.has("eval") && activeToolNames.has("eval"),
 			}),
-			extensionRoots: buildSessionExtensionRoots(),
 			allowedServers: cfgMcpAllowedServers.get(settings),
 		};
 		if (ownsMCPDiscovery && isMainThread()) {
@@ -3461,8 +3176,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					logger.error("MCP tool load failed", { path, error });
 				}
 
-				// MCP tools are LoadedCustomTool, extract the tool property while
-				// retaining their origins for initial registry ownership.
+				// MCP loader records include origin metadata; retain it while extracting the tool definitions.
 				const loadedMcpTools = mcpResult.tools.map(loaded => loaded.tool);
 				initialMcpManagerTools.push(...loadedMcpTools);
 			}
@@ -3474,211 +3188,58 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (mcpManager instanceof MCPManager && !options.parentTaskPrefix) MCPManager.setInstance(mcpManager);
 
 		const builtInToolNames = [...toolRegistry.keys()];
-		let customToolPaths: ToolPathWithSource[] = [];
-		const inlineExtensions: ExtensionFactory[] = [];
-		/** The startup cwd's file custom tools; loaded below as that cwd's custom-tool generation. */
-		let customToolsFactory: ExtensionFactory | undefined;
+		const extensionRuntime = createExtensionRuntime();
+		const builtinExtensions: Extension[] = [];
+		const bindBuiltin = async (factory: ExtensionFactory, sourceId: string): Promise<void> => {
+			builtinExtensions.push(await bindBuiltinExtension(factory, cwd, eventBus, extensionRuntime, sourceId));
+		};
+		if (internal.builtinIds?.includes("warp-events")) {
+			await bindBuiltin(createWarpEventBridgeExtension(), "builtin:warp-events");
+		}
 		if (!restrictToolNames) {
-			// Discover custom tools from `.omp/tools/`, `.claude/tools/`, plugins, etc.
-			// Subagents reuse the parent's scan via `preloadedCustomToolPaths` to skip
-			// the FS walk, but ALWAYS re-call `loadCustomTools` here so factories bind
-			// to THIS session's `CustomToolAPI` (cwd, exec, pushPendingAction, UI).
-			// Forwarding the parent's `LoadedCustomTool[]` directly would route tool
-			// execution back through the parent — wrong for isolated tasks and for
-			// pending-action queueing.
-			customToolPaths = await (customToolPathsPromise ?? Promise.resolve<ToolPathWithSource[]>([]));
-			if (customToolPaths.length > 0) await hydrateFullStartupModelCaches();
-			const customToolsLoadResult = await logger.time("loadCustomTools", () =>
-				loadCustomTools(customToolPaths, cwd, builtInToolNames, action => queueResolveHandler(toolSession, action)),
+			await bindBuiltin(createAutoresearchExtension, "builtin:autoresearch");
+		}
+		if (internal.builtinTools?.length) {
+			await bindBuiltin(createBuiltinCustomToolsExtension([...internal.builtinTools]), "builtin:registered-tools");
+		}
+		if (internal.builtinDefinitions?.length) {
+			await bindBuiltin(
+				createBuiltinToolDefinitionsExtension(internal.builtinDefinitions),
+				"builtin:registered-definitions",
 			);
-			for (const { path, error } of customToolsLoadResult.errors) {
-				logger.error("Custom tool load failed", { path, error });
-			}
-			customToolsFactory = createFileCustomToolsExtension(customToolsLoadResult.tools);
-
-			inlineExtensions.push(...(options.extensions ?? []));
-			inlineExtensions.push(...(options.topLevelExtensions ?? []));
-			inlineExtensions.push(createAutoresearchExtension);
-			// Discovered MCP tools register through their own extension; the file custom
-			// tools stay a separate per-cwd extension so a cwd change can swap them alone.
-			if (initialMcpManagerTools.length > 0) {
-				inlineExtensions.push(createCustomToolsExtension([...initialMcpManagerTools]));
-			}
 		}
-		// Forward the path list (NOT the loaded tools) to subagents so they
-		// re-bind under their own `CustomToolAPI` while skipping the FS scan.
-		toolSession.customToolPaths = customToolPaths;
-
-		// Load extensions. Four paths:
-		//   1. `preloadedExtensions` (CLI): caller already loaded — reuse the
-		//      Extension instances. Shallow-clone `extensions` so the inline
-		//      push below cannot mutate the caller's array. `runtime` is shared
-		//      so flag values set pre-creation flow into the live session.
-		//   2. `preloadedPreparedExtensions` (subagent): caller imported modules;
-		//      re-bind their factories to THIS session's ExtensionAPI without
-		//      evaluating the same module graph again.
-		//   3. `preloadedExtensionPaths`: compatibility fallback for callers that
-		//      only have paths; imports and binds them for this session.
-		//   4. No preload: run the full session discovery.
-		// `disableExtensionDiscovery` is honored implicitly: a caller that set
-		// the flag and pre-resolved the result already reflects that choice.
-		let extensionPaths: string[];
-		let extensionsResult: LoadExtensionsResult;
-		if (!restrictToolNames && options.preloadedExtensions) {
-			extensionsResult = {
-				...options.preloadedExtensions,
-				extensions: [...options.preloadedExtensions.extensions],
-				preparedExtensions: options.preloadedExtensions.preparedExtensions?.slice(),
-			};
-			// Capture paths for downstream forwarding; filter inline-factory
-			// entries (`<inline-N>`) — those are per-session, not source paths.
-			extensionPaths = extensionsResult.extensions.map(ext => ext.resolvedPath).filter(isFilesystemSourcePath);
-		} else if (restrictToolNames || options.preloadedPreparedExtensions) {
-			// Restricted children retain parent hooks, not ambient discovery, new
-			// extension inputs, or parent-bound instances. Their tools are admitted only
-			// with `allowRestrictedExtensionTools`.
-			const preparedExtensions = options.preloadedPreparedExtensions ?? [];
-			// As above, `<inline-N>` source ids are not source paths: a child falling back to
-			// this list would try to import them as modules.
-			extensionPaths = preparedExtensions
-				.filter(prepared => isFilesystemSourcePath(prepared.resolvedPath))
-				.map(prepared => prepared.path);
-			extensionsResult = await logger.time(
-				"bindPreparedExtensions",
-				bindPreparedExtensions,
-				preparedExtensions,
-				cwd,
-				eventBus,
-			);
-			for (const { path, error } of extensionsResult.errors) {
-				logger.error("Failed to bind extension", { path, error });
-			}
-		} else if (options.preloadedExtensionPaths) {
-			extensionPaths = options.preloadedExtensionPaths;
-			extensionsResult = await logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus);
-			for (const { path, error } of extensionsResult.errors) {
-				logger.error("Failed to load extension", { path, error });
-			}
-		} else {
-			extensionPaths = await logger.time("discoverSessionExtensionPaths", () =>
-				discoverSessionExtensionPaths(options, cwd, settings),
-			);
-			extensionsResult = await logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus);
-			for (const { path, error } of extensionsResult.errors) {
-				logger.error("Failed to load extension", { path, error });
-			}
+		for (const { name, factory } of internal.testBuiltinFactories ?? []) {
+			await bindBuiltin(factory, `test:${name}`);
 		}
-		// Forward the source-path list (NOT the loaded instances) so subagents
-		// rebuild their own session-scoped extensions.
-		toolSession.extensionPaths = extensionPaths;
-
-		// Inline source ids must remain stable when caller factories are rebound in
-		// child sessions. Start after any prepared inline sources so SDK-provided
-		// factories (autoresearch/custom tools) keep the same ids as the parent.
-		let nextInlineExtensionIndex = 0;
-		for (const extension of extensionsResult.extensions) {
-			const match = /^<inline-(\d+)>$/.exec(extension.path);
-			if (match) {
-				nextInlineExtensionIndex = Math.max(nextInlineExtensionIndex, Number(match[1]) + 1);
-			}
+		if (!restrictToolNames && initialMcpManagerTools.length > 0) {
+			await bindBuiltin(createBuiltinCustomToolsExtension(initialMcpManagerTools), "builtin:mcp-tools");
 		}
 
-		// Load inline extensions from factories. Only caller-provided `extensions` are
-		// prepared for child sessions: in-process children (`/tan`, subagents) rebind the
-		// factory itself, while worker threads, which cannot import an `<inline-N>` source
-		// id, report it instead (see `thread/services/integrations`). `topLevelExtensions`
-		// and this session's own autoresearch/custom-tool factories stay with this session.
-		const rebindableInlineExtensionCount = options.extensions?.length ?? 0;
-		if (inlineExtensions.length > 0) {
-			for (let i = 0; i < inlineExtensions.length; i++) {
-				const factory = inlineExtensions[i];
-				const sourceId = `<inline-${nextInlineExtensionIndex++}>`;
-				const loaded = await loadExtensionFromFactory(factory, cwd, eventBus, extensionsResult.runtime, sourceId);
-				extensionsResult.extensions.push(loaded);
-				if (i < rebindableInlineExtensionCount) {
-					extensionsResult.preparedExtensions ??= [];
-					extensionsResult.preparedExtensions.push({
-						path: sourceId,
-						resolvedPath: sourceId,
-						factory,
-						error: null,
-					});
-				}
-			}
-		}
-		// File custom tools load per cwd: each cwd this session is scoped to gets one
-		// generation (an extension bound to that cwd), and only the session cwd's stays
-		// active (see the project-scope reconcile below).
-		const customToolGenerations = new Map<
-			string,
-			{ extension: Extension | undefined; paths: ToolPathWithSource[] }
-		>();
-		if (!restrictToolNames) {
-			const scopeKey = path.resolve(cwd);
-			const extension = customToolsFactory
-				? await loadExtensionFromFactory(
-						customToolsFactory,
-						cwd,
-						eventBus,
-						extensionsResult.runtime,
-						customToolsSourceId(scopeKey),
-					)
-				: undefined;
-			if (extension) extensionsResult.extensions.push(extension);
-			customToolGenerations.set(scopeKey, { extension, paths: customToolPaths });
-		}
-		const deferredExtensionPaths = restrictToolNames ? [] : (options.deferredExtensionPaths ?? []);
-		// Deferred extensions append to the forwarded lists after the session
-		// captured them, so subagents and forks still inherit them.
-		if (deferredExtensionPaths.length > 0) extensionsResult.preparedExtensions ??= [];
-		toolSession.preparedExtensions = extensionsResult.preparedExtensions;
-		// Every extension source this session forwards, suspended ones included: the
-		// project-scope reconcile republishes the active subset into the forwarded lists.
-		const forwardableExtensionPaths = [...extensionPaths];
-		const forwardablePreparedExtensions = new Map(
-			(extensionsResult.preparedExtensions ?? []).map(prepared => [prepared.resolvedPath, prepared]),
-		);
-
-		// Process provider registrations queued during extension loading.
-		// This must happen before the runner is created so that models registered by
-		// extensions are available for model selection on session resume / fallback.
-		if (!restrictToolNames) {
-			const activeExtensionSources = extensionsResult.extensions.map(extension => extension.path);
-			modelRegistry.syncExtensionSources(activeExtensionSources);
-			modelRegistry.clearSourceRegistrations(new Set(activeExtensionSources));
-		}
-		if (extensionsResult.runtime.pendingProviderRegistrations.length > 0) {
-			for (const { name, config, sourceId } of extensionsResult.runtime.pendingProviderRegistrations) {
-				modelRegistry.registerProvider(name, config, sourceId);
-			}
-			extensionsResult.runtime.pendingProviderRegistrations = [];
-		}
-		// Hydrate cached runtime (extension) provider catalogs before model
+		// Hydrate cached provider catalogs before model
 		// resolution. Dynamic-only providers have no synchronous registration side
 		// effect, so a cold --model/provider resume must see the same fresh SQLite
 		// cache that `omp models find` uses before the online refresh continues in
 		// the background.
-		await modelRegistry.refreshRuntimeProviders("offline");
-		// Online runtime discovery must not steal the event loop from the first UI
+		await modelRegistry.refresh("offline");
+		// Online model discovery must not steal the event loop from the first UI
 		// frame. Explicit deferred model selectors still start it immediately
 		// because they await it below; normal UI startup receives a one-shot
 		// starter in CreateAgentSessionResult and calls it after mode.init paints.
-		let runtimeDiscoveryPromise: Promise<void> | undefined;
-		const startRuntimeDiscovery = (): Promise<void> => {
-			runtimeDiscoveryPromise ??= modelRegistry.refreshRuntimeProviders().catch(error => {
-				logger.warn("runtime provider discovery failed", {
+		let modelDiscoveryPromise: Promise<void> | undefined;
+		const startModelDiscovery = (): Promise<void> => {
+			modelDiscoveryPromise ??= modelRegistry.refresh().catch(error => {
+				logger.warn("model discovery failed", {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			});
-			return runtimeDiscoveryPromise;
+			return modelDiscoveryPromise;
 		};
 		if (!options.hasUI || deferredModelPatterns.length > 0) {
-			void startRuntimeDiscovery();
+			void startModelDiscovery();
 		}
 
-		// Retry session-model candidates now that extension providers are
-		// registered. The initial restore runs before extensions load, so a role
-		// model supplied by an extension would have either fallen back to the
+		// Retry session-model candidates after runtime provider discovery. The initial restore
+		// runs before those providers finish, so a role model may have fallen back to the
 		// saved default (`restoredSessionModelIndex > 0`) or failed entirely
 		// (`restoredSessionModelIndex === -1`, with the settings default or
 		// downstream fallback filling `model`). Reclaim it here so resume
@@ -3707,8 +3268,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (!restoreSessionModel()) {
 				// The saved candidates weren't in the static+cached catalog. If any
 				// belongs to a discovery-backed provider that hasn't been fetched
-				// yet (models.yml `discovery:` or extension `fetchDynamicModels`),
-				// trigger a cache-aware, provider-scoped discovery pass and retry
+				// yet, trigger a cache-aware, provider-scoped discovery pass and retry
 				// before resume silently downgrades to the default role. The
 				// registry coalesces this with any matching request already running
 				// in the SDK's startup background refresh.
@@ -3728,7 +3288,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 			}
 		}
-		// Exhaust persisted candidates (including configured and extension discovery)
+		// Exhaust persisted candidates, including configured provider discovery,
 		// before permitting a settings-default or first-available substitution.
 		if (
 			sessionModelStrings.length > 0 &&
@@ -3737,53 +3297,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		) {
 			throw new SessionModelRestoreError(sessionModelStrings[0]);
 		}
-		// Resolve deferred --model/subagent patterns now that extension models are
-		// registered. Use the same CLI resolver as the immediate path so bare role
+		// Resolve deferred --model/subagent patterns after provider discovery. Use the same CLI resolver as the immediate path so bare role
 		// names, exact model names, and provider selectors keep one precedence rule.
 		if (!model && deferredModelPatterns.length > 0) {
 			// Deferred `--model` patterns almost always failed at the immediate
-			// path (main.ts:881) precisely because discovery-backed providers
-			// hadn't populated yet. Await the in-flight runtime discovery
-			// already kicked off above (stash + reuse avoids a second concurrent
-			// `#refreshRuntimeDiscoveries` pass for the same runtime model
-			// managers; it resolves instantly when no runtime managers are
-			// registered). `refreshRuntimeProviders()` only covers runtime model
-			// managers, not config-discovery providers (e.g. user-configured
-			// ollama); fall back to a full cache-aware refresh only when the
-			// runtime pass didn't surface a match AND config-discovery providers
-			// exist to fetch from. By then runtime managers short-circuit on the
-			// fresh cache written by the awaited pass, closing the double-fetch
-			// window.
-			await logger.time("resolveModelDiscoveryDeferredRetry", startRuntimeDiscovery);
+			// path (main.ts:881) because discovery-backed providers had not populated yet.
+			await logger.time("resolveModelDiscoveryDeferredRetry", startModelDiscovery);
 			const matchPreferences = getModelMatchPreferences(settings);
 			const disabledProviders = new Set(cfgDisabledProviders.get(settings));
-			const runtimeResolved = deferredModelPatterns.some(pattern =>
-				pattern.split(",").some(selector => {
-					const trimmedSelector = selector.trim();
-					if (!trimmedSelector) return false;
-					const resolved = resolveCliModel({
-						cliModel: trimmedSelector,
-						modelRegistry,
-						settings,
-						preferences: matchPreferences,
-					});
-					// Only a concretely resolved model counts as a runtime match. A role
-					// alias that expanded to `configuredPatterns` but resolved no model
-					// (its discoverable provider hasn't been fetched yet) must NOT
-					// short-circuit the fallback refresh below — otherwise `@role`
-					// selectors pointing at discovery-backed models never trigger the
-					// fetch and fail with `Model "@role" not found`. A disabled provider
-					// is unreachable, so a match on one likewise must not count: otherwise
-					// a disabled first selector suppresses the discovery refresh an enabled
-					// later selector still needs.
-					return resolved.model !== undefined && !disabledProviders.has(resolved.model.provider);
-				}),
-			);
-			if (!runtimeResolved && modelRegistry.getDiscoverableProviders().length > 0) {
-				await logger.time("resolveModelDiscoveryFallbackNonRuntime", () =>
-					modelRegistry.refresh("online-if-uncached"),
-				);
-			}
 			const allEnabledModels =
 				disabledProviders.size === 0
 					? modelRegistry.getAll()
@@ -4088,11 +3609,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (!model && deferredModelPatterns.length === 0) {
 			await hydrateFullStartupModelCaches();
 			// Retry the configured default role against the current catalog,
-			// setting `model` (+ thinking level) when it resolves. Extension
-			// factories register providers AFTER the early `defaultRoleSpec`
-			// resolution, and configured discovery providers may still be
+			// setting `model` (+ thinking level) when it resolves. Configured
+			// discovery providers may still be
 			// mid-discovery, so a role pointing at such a model (an openai-compat
-			// plugin's `posthog/claude-opus-4-8`, a models.yml `openai-models-list`
+			// provider's `posthog/claude-opus-4-8`, a models.yml `openai-models-list`
 			// endpoint) returned `undefined` there. Without this retry the
 			// `pickDefaultAvailableModel` fallback below happily replaces the
 			// user's configured default with a bundled provider's default whenever
@@ -4100,8 +3620,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// (issues #3569, #6162)
 			const tryResolveDefaultRole = async (): Promise<boolean> => {
 				if (hasExplicitModel) return false;
-				// Re-resolve the allowed set: extension factories and discovery
-				// refreshes above may have registered models not visible earlier.
+				// Re-resolve the allowed set after discovery may have added models.
 				const fallbackCandidates = await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences);
 				const reResolvedRoleSpec = resolveModelRoleValue(settings.getModelRole("default"), fallbackCandidates, {
 					settings,
@@ -4291,26 +3810,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		}
 
-		// Discovery started with the other cwd/agentDir-only scans, before model
-		// resolution and tool construction, so command module I/O stays off the
-		// session-creation critical path.
-		const customCommandsResult = await customCommandsPromise;
-		if (!options.disableExtensionDiscovery && !restrictToolNames) {
-			for (const { path, error } of customCommandsResult.errors) {
-				logger.error("Failed to load custom command", { path, error });
-			}
-		}
-
-		// The runner is created unconditionally — even with zero extensions loaded — because the
-		// `ExtensionToolWrapper` installed below is the only place the per-tool approval gate runs.
-		// A conditional runner means the approval system silently disappears for users with no
-		// extensions, contradicting non-yolo `tools.approvalMode` settings without feedback.
-		// (The builtin autoresearch extension is unconditionally loaded above, so this scenario
-		// is unreachable; unconditional runner construction keeps that invariant explicit and
-		// prevents future optional extensions from silently re-opening the hole.)
+		// The runner owns built-in Ask/approval hooks and internal tools.
 		const extensionRunner: ExtensionRunner = new ExtensionRunner(
-			extensionsResult.extensions,
-			extensionsResult.runtime,
+			builtinExtensions,
+			extensionRuntime,
 			cwd,
 			sessionManager,
 			modelRegistry,
@@ -4432,30 +3935,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// re-running the gate. Seeded from the toolCommands registry when present (it retains discoverable
 		// built-ins like `browser` that toolCommands partitioning removes from the active tool array), else
 		// from the built-in registry; captured before the ExtensionToolWrapper pass so the natives
-		// stay unwrapped. The extension runner exposes it to re-registered tools via createContext.
+		// stay unwrapped. The builtin runner exposes it to re-registered tools via createContext.
 		const nativeToolsByName = new Map<string, Tool>(toolSession.toolCommands?.tools ?? undefined);
 
-		const registeredTools = admitsExtensionTools ? extensionRunner.getAllRegisteredTools() : [];
-		const initialRegisteredTools = new WeakSet(registeredTools);
-		// Manager-owned proxies register like SDK custom tools but are classified
-		// as manager tools via their origins. An explicitly supplied custom tool
-		// keeps its name: the proxy is dropped rather than registered as a loser
-		// whose manager classification would let a refresh replace the winner.
-		const explicitCustomTools =
-			restrictToolNames && options.allowRestrictedCustomTools !== true
-				? []
-				: (options.customTools?.filter(tool => !isLegacyBuiltinToolDefinition(tool)) ?? []);
-		const explicitCustomToolNames = new Set(explicitCustomTools.map(tool => tool.name));
-		const sdkMcpTools = restrictToolNames
-			? []
-			: (options.mcpTools ?? []).filter(tool => !explicitCustomToolNames.has(tool.name));
+		const registeredTools = admitsBuiltinExtensions ? extensionRunner.getAllRegisteredTools() : [];
+		const sdkMcpTools = restrictToolNames ? [] : (internal.mcp?.tools ?? []);
 		initialMcpManagerTools.push(...sdkMcpTools);
-		const sdkCustomTools = [...sdkMcpTools, ...explicitCustomTools];
-		const sdkCustomToolNames = new Set(sdkCustomTools.map(tool => tool.name));
+		const sdkCustomTools = sdkMcpTools;
 		const allCustomTools = [
 			...registeredTools,
 			...sdkCustomTools.map(tool => {
-				const definition = isCustomTool(tool) ? customToolToDefinition(tool) : tool;
+				const definition = customToolToDefinition(tool);
 				return { definition, extensionPath: "<sdk>", sourceInfo: extensionToolSourceInfo(definition, "<sdk>") };
 			}),
 		];
@@ -4499,7 +3989,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			builtInRegistryToolNames.delete(tool.name);
 		}
 		// Expose the native built-ins to same-tool `ctx.invokeTool` on re-registered tools. Set after
-		// the override loop so the map holds the natives, not the extension replacements. The context
+		// the override loop so the map holds the natives, not the registered replacements. The context
 		// factory is the loop's own tool context, so a delegated native call sees ordinary session state.
 		extensionRunner.setNativeToolResolver(name => {
 			const tool = nativeToolsByName.get(name);
@@ -4514,16 +4004,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		}
 
-		// Wrap every tool with `ExtensionToolWrapper` so the per-tool approval gate runs on every
-		// call site, regardless of whether any user extensions are loaded. See the runner-construction
-		// comment above for the safety invariant this enforces.
+		// Wrap every tool with `ExtensionToolWrapper` so the per-tool approval gate runs on every call site.
 		for (const tool of toolRegistry.values()) {
 			toolRegistry.set(tool.name, new ExtensionToolWrapper(tool, extensionRunner));
 		}
 		// Image and speech generation are optional custom tools gated by live settings.
-		// They install here, not through the custom-tools extension, so the settings
-		// reconcile can add and remove exactly the entries it owns and never a
-		// same-named extension tool, which keeps precedence over them.
+		// They install here so the settings reconcile can add and remove exactly the entries it owns.
 		const settingsGatedCustomEntries = new Map<string, Tool>();
 		const reconcileSettingsGatedCustomTools = async (): Promise<{ added: Tool[]; removed: string[] }> => {
 			const added: Tool[] = [];
@@ -4624,7 +4110,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// (run on every gating setting change) calls this under the registry lock.
 		// Built-ins re-run the shared `createTools` plan, so explicit lists, restricted
 		// sessions and task depth are honored exactly as at construction; a same-named
-		// extension tool keeps its registry slot and only its native backing changes.
+		// similarly named registered tool keeps its registry slot and only its native backing changes.
 		const reconcileSettingsGatedTools = async (
 			isBuiltIn: (name: string) => boolean,
 		): Promise<SettingsGatedToolDelta> => {
@@ -4892,8 +4378,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// rebuild. The rule buckets are otherwise frozen at
 			// session creation, so a `RULES.md` (or any rule) created or edited while omp
 			// runs never reaches the prompt on /clear or /new until restart (issue #10940).
-			// resetCapabilities() clears the fs cache at those boundaries, so this observes
-			// the current file. TTSR registrations are replaced from the new snapshot while
+			// TTSR registrations are replaced from the new snapshot while
 			// injection state is retained only for rule names that remain registered.
 			// Sessions handed an explicit rule set (subagents inherit the parent's) keep it
 			// but still re-bucket, so live `ttsr.*` filter changes apply to them too.
@@ -4910,14 +4395,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					options.rules ??
 						logger
 							.time("rediscoverRules", () =>
-								// Rebuilds run outside the creation-time invocation scope; pass the
-								// session's effective roots so overlay/runtime `extensions:` survive.
+								// Rebuilds run outside creation and use the active project settings.
 								loadCapability<Rule>(ruleCapability.id, {
 									cwd: promptCwd,
 									agentDir,
 									promptPreset: session.promptPreset,
 									disabledExtensions,
-									extensionRoots: buildSessionExtensionRoots(),
 								}),
 							)
 							.then(result => result.items),
@@ -4983,7 +4466,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// then picks up the mounted routes and any connected-server instructions.
 			const serverInstructions = readMcpServerInstructions();
 			// Drive guidance off the auto-learn BUILTINS currently registered (provenance,
-			// not just an active name): a custom/extension tool that merely shares the
+			// not just an active name): a proxy or registered tool that merely shares the
 			// name is not built-in, and the settings reconcile adds/removes the built-ins
 			// as `autolearn.enabled` flips — so a subagent that filtered them out or a
 			// same-named custom tool while auto-learn is off get no guidance.
@@ -5203,7 +4686,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		// Session-managed builtins may be force-included by createTools. Keep the
 		// active set consistent with that registry decision, using built-in
-		// provenance so same-named extension tools are never force-activated.
+		// provenance so similarly named tools are never force-activated.
 		if (!restrictToolNames && explicitlyRequestedToolNames) {
 			for (const name of SESSION_MANAGED_BUILTIN_TOOL_NAMES) {
 				if (builtInToolNames.includes(name) && !explicitlyRequestedToolNames.includes(name)) {
@@ -5250,7 +4733,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		).filter(name => !SPECIAL_TOOL_NAMES.has(name));
 		let initialToolNames = [...initialRequestedActiveToolNames];
 
-		// Custom tools and extension-registered tools are always included
+		// SDK MCP proxies and registered built-in tools are always included
 		// unless the effective registry winner is hidden / defaultInactive. Restricted callers own the list.
 		const alwaysInclude: string[] = restrictToolNames
 			? []
@@ -5420,8 +4903,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const current = messages.some(isLegacyImageDescription)
 				? messages.filter(message => !isLegacyImageDescription(message))
 				: messages;
-			const withContext = await extensionRunner.emitContext(current, signal, extensions =>
-				session?.noteExtensionPrefixRewrite("context", extensions),
+			const withContext = await extensionRunner.emitContext(current, signal, () =>
+				session?.noteRequestPrefixRewrite("context"),
 			);
 			return wrapSteeringForModel(withContext);
 		};
@@ -5556,12 +5039,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		const mainReminder = new DateCwdReminderInjector(createSessionDateCwdReminderJournal(sessionManager));
 		const transformProviderContext = createTransformProviderContext(mainReminder, sentImages);
-		const onPayload = async (payload: unknown, model?: Model, signal?: AbortSignal) => {
-			return await extensionRunner.emitBeforeProviderRequest(payload, model, signal);
-		};
-		const onResponse: SimpleStreamOptions["onResponse"] = async (response, model, signal) => {
-			await extensionRunner.emitAfterProviderResponse(response, model, signal);
-		};
 
 		const setToolUIContext = (uiContext: ExtensionUIContext, hasUI: boolean) => {
 			toolContextStore.setUIContext(uiContext, hasUI);
@@ -5713,7 +5190,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						stream: (model, context, streamOptions) => conversationStreamFn(model, context, streamOptions),
 						getPromptTokens: () => session.lastPromptTokens(),
 						getMode: () => capCacheWarmingMode(cfgProvidersCacheWarming.get(settings), cacheWarmingCap),
-						decide: event => extensionRunner.emitCacheWarmingDecision(event),
 						bridge: {
 							strategy: () => cfgProvidersCacheWarmingStrategy.get(settings),
 							thresholdTokens: model =>
@@ -5765,8 +5241,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// per turn from the SessionManager.
 			cwdResolver: () => sessionManager.getCwd(),
 			convertToLlm: convertToLlmFinal,
-			onPayload,
-			onResponse,
 			syncContextBeforeModelCall: synchronizeInheritedRequestState
 				? async (_context, _signal, preparedModel) => {
 						if (options.modelRoleSync) await session?.settings.syncMirror();
@@ -5882,17 +5356,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						}
 					}
 				}
-				const content = await session?.extensionRunner?.emitAssistantMessage(message, signal);
-				if (content) {
-					// Same-model Responses replay sends the captured payload items
-					// verbatim; sync the rewrite into them or it never reaches the wire.
-					const texts = content
-						.filter((block): block is TextContent => block.type === "text")
-						.map(block => block.text);
-					const synced = syncOpenAIResponsesHistoryTexts(message.providerPayload, texts);
-					message.content = content;
-					if (synced) message.providerPayload = synced;
-				}
 				const obfuscator = secrets.obfuscator;
 				if (obfuscator?.obfuscates()) {
 					const safe = maskAssistantMessage(obfuscator, message);
@@ -5983,7 +5446,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			sessionManager.appendModelPreset(sessionModelPreset);
 		}
 
-		// Advisors share this session's extension runner (for the approval gate
+		// Advisors share this session's tool runner (for the approval gate
 		// below), so their tool calls must name the advisor as `ctx.agent`; the
 		// runner's own identity would report them as this session's agent.
 		const advisorAgent: ExtensionAgentIdentity = Object.freeze({
@@ -5993,15 +5456,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			depth: 0,
 			parentId: resolvedAgentId,
 		});
-		// A /btw side turn's reads are its own, not the advisor's or this session's agent's.
-		const sideTurnAgent: ExtensionAgentIdentity = Object.freeze({
-			kind: "sub",
-			id: "btw",
-			name: "btw",
-			depth: 0,
-			parentId: resolvedAgentId,
-		});
-
 		// Each advisor is its own conversation and gets its own ToolSession with a
 		// fresh `state`: tools keep what a conversation accumulated there
 		// (snapshots, conflict history, repeat-read counts), so sharing it across
@@ -6088,7 +5542,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				advisorSession.getAgentId = () => agent.id;
 				// Descriptions, schemas, and execute-time gates read this live. A name
 				// is active only once its factory returns a tool, so a grant for an
-				// unavailable built-in (lsp with language servers off) is not advertised.
+				// unavailable built-in is not advertised.
 				const activeToolNames = new Set<string>();
 				advisorSession.isToolActive = name => activeToolNames.has(name);
 				// Cleanup the slate's tools register runs when the slate is released, and goes with it.
@@ -6174,7 +5628,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							builtinTransforms: resolveMCPTransformContext(settings, {
 								evalActive: session.getActiveToolNames().includes("eval"),
 							}),
-							extensionRoots: buildSessionExtensionRoots(),
 						});
 						if (session.isDisposed) {
 							await owningMcpManager.disconnectAll();
@@ -6203,168 +5656,158 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// path below (issue #9553): a large advisor transcript would otherwise
 		// block createAgentSession for tens of seconds while the whole file is
 		// streamed and parsed on the main thread.
-		session = new AgentSession({
-			cacheWarmer,
-			costGate: options.costGate,
-			promptPreset: DEFAULT_PROMPT_PRESET,
-			applyPromptPreset: async preset => {
-				const files = await discoverWatchdogFiles(sessionManager.getCwd(), agentDir, preset);
-				const blocks = [...files];
-				if (toolRepoContext) blocks.push(formatActiveRepoWatchdogPrompt(toolRepoContext));
-				session.setAdvisorWatchdogPrompt(blocks.length > 0 ? blocks.join("\n\n") : undefined);
-			},
-			advisorWatchdogPrompt,
-			advisorContextPrompt,
-			advisorMemoryPrompt,
-			advisorSharedInstructions: discoveredAdvisors.sharedInstructions,
-			advisorSharedMaxNotesPerUpdate: discoveredAdvisors.sharedMaxNotesPerUpdate,
-			advisorConfigs: discoveredAdvisors.advisors,
-			advisorConfigWarnings: discoveredAdvisors.warnings,
-			advisorConfigDir: agentDir,
-			agent,
-			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
-			modelRoleSyncRole: options.modelRoleSync ? options.modelRole : undefined,
-			modelRoleEffortSync: options.modelRoleSync && options.modelRoleEffortSync === true,
-			modelRoleDefaultEffort: options.modelRoleDefaultEffort,
-			modelRoleAllowedProvider: options.modelRoleAllowedProvider,
-			inheritServiceTiers: options.serviceTierInherited === true,
-			thinkingLevelCeiling: options.thinkingLevelCeiling,
-			assertDispatchModel: options.assertDispatchModel,
-			disableModelFallback: options.disableModelFallback,
-			initialRetryFallback,
-			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
-			awaitingAssignment: options.awaitingAssignment,
-			planYolo: options.planYolo,
-			serviceTierByFamily: initialServiceTierByFamily,
-			sessionManager,
-			settings,
-			additionalExtensionPaths: options.additionalExtensionPaths,
-			extensionRoots: buildSessionExtensionRoots,
-			preparedExtensions: extensionsResult.preparedExtensions,
-			extensionPaths,
-			disableExtensionDiscovery: options.disableExtensionDiscovery,
-			autoApprove: options.autoApprove,
-			scoutAllowedBySpawnPolicy: isScoutSpawnable(undefined, options.spawns ?? "*"),
-			evalKernelOwnerId,
-			// Children borrow their parent's manager but never dispose it.
-			ownedAsyncJobManager: asyncJobManager,
-			asyncJobManager: scopedAsyncJobManager,
-			scopedModels: options.scopedModels,
-			scopedModelsFromSettings: options.scopedModelsFromSettings,
-			inheritedSessionAgents: options.inheritedSessionAgents,
-			promptTemplates,
-			slashCommands,
-			extensionRunner,
-			getEvalPreludes,
-			evalToolSession: toolSession,
-			customCommands: customCommandsResult.commands,
-			skills,
-			initialSkillVisibility: options.initialSkillVisibility,
-			explicitSkills,
-			mcpNamespaces,
-			skillWarnings,
-			skillsReloadable: options.skills === undefined,
-			skillsSettings: cfgSkills.get(settings),
-			modelRegistry,
-			allowSessionModelFallback: options.hasUI === true && options.allowSessionModelFallback !== false,
-			interactivePrompts: options.interactivePrompts,
-			rebindModelAfterDiscovery: options.model === undefined || options.rebindModelAfterDiscovery === true,
-			toolRegistry,
-			reconcileBrowserMcpFilter: mcpManager
-				? async enabled => {
-						await mcpManager.reconcileBrowserFilter(enabled);
-						return mcpManager.getTools();
-					}
-				: undefined,
-			restrictToolNames,
-			allowRestrictedExtensionTools,
-			memoryEnabled: !restrictToolNames,
-			memoryAgentDir: agentDir,
-			memoryTaskDepth: taskDepth,
-			createMemoryTools: restrictToolNames
-				? undefined
-				: async () => {
-						const tools = await Promise.all(
-							MEMORY_BACKEND_TOOL_NAMES.map(name => BUILTIN_TOOLS[name](toolSession)),
-						);
-						return tools.filter((tool): tool is AgentTool => tool !== null);
+		session = new AgentSession(
+			withBuiltinRunner(
+				{
+					cacheWarmer,
+					costGate: options.costGate,
+					promptPreset: DEFAULT_PROMPT_PRESET,
+					applyPromptPreset: async preset => {
+						const files = await discoverWatchdogFiles(sessionManager.getCwd(), agentDir, preset);
+						const blocks = [...files];
+						if (toolRepoContext) blocks.push(formatActiveRepoWatchdogPrompt(toolRepoContext));
+						session.setAdvisorWatchdogPrompt(blocks.length > 0 ? blocks.join("\n\n") : undefined);
 					},
-			createThinkTool: async () => (await HIDDEN_TOOLS.think(toolSession)) ?? null,
-			createVideoReadTool: restrictToolNames
-				? undefined
-				: async () => (await HIDDEN_TOOLS.video_read(toolSession)) ?? null,
-			builtInToolNames: builtInRegistryToolNames,
-			hasNativeTool: name => extensionRunner.hasNativeTool(name),
-			mcpManagerToolNames: initialMcpManagerToolNames,
-			transformContext,
-			transformProviderContext,
-			sentImages,
-			persistentThinking,
-			createAdvisorTransformProviderContext: () => createTransformProviderContext(),
-			imageDescriptions,
-			onPayload,
-			onResponse,
-			// Side requests keep the full budget table the main turn sends, so they still
-			// share its prompt cache. Advisors only receive budgets the user has set;
-			// an unset level keeps the model's own budget. Both get Kimi format from
-			// the shared wrapper.
-			sideStreamFn: conversationStreamFn,
-			advisorStreamFn: settingsAwareStreamFn,
-			convertToLlm: convertToLlmFinal,
-			rebuildSystemPrompt,
-			systemPromptSources,
-			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
-			toolCommands: toolSession.toolCommands,
-			presentationPinnedToolNames,
-			bindsMcpToEval,
-			mcpNamespaceThreshold,
-			evalBoundToolNames: initialEvalBoundToolNames,
-			setActiveToolNames: setSessionActiveToolNames,
-			ensureGoalRegistered,
-			reconcileSettingsGatedTools,
-			getMcpServerInstructions: () => {
-				const raw = readMcpServerInstructions();
-				if (!raw || raw.size === 0) return raw;
-				const out = new Map<string, string>();
-				for (const [name, text] of raw) {
-					out.set(
-						name,
-						text.length > MAX_MCP_INSTRUCTIONS_LENGTH ? text.slice(0, MAX_MCP_INSTRUCTIONS_LENGTH) : text,
-					);
-				}
-				return out;
-			},
-			setMcpServerInstructionsSource: source => {
-				hostMcpServerInstructions = source;
-			},
-			disconnectOwnedMcpManager: ownedMcpManager ? () => ownedMcpManager.disconnectAll() : undefined,
-			reloadOwnedMcpServers,
-			ttsrManager,
-			secrets,
-			agentId: resolvedAgentId,
-			agentKind,
-			agentRegistry,
-			providerSessionId: options.providerSessionId,
-			accountPoolScope,
-			providerPromptCacheKeySource,
-			advisorTools,
-			// /btw side turns read through their own slate, named as their own agent to extensions and approvals.
-			sideTools: {
-				names: advisorTools.names,
-				create: granted => advisorTools.create(granted, sideTurnAgent),
-			},
-			sideGetToolContext: toolCall => toolContextStore.getContext(toolCall),
-			// The advisor's bridge tools are wrapped for approval, but the wrapper
-			// reads the mode and per-tool policies only from the execute-time
-			// context — the primary bridge passes the same store.
-			advisorGetToolContext: toolCall => toolContextStore.getContext(toolCall),
-			// Same live connections the primary bridge reads; an advisor's
-			// resource frame would otherwise report every server as empty.
-			advisorMcpResources: cursorMcpResources,
-			titleSystemPrompt: options.titleSystemPrompt,
-			autoTitle: options.autoTitle === true && !isSubagentSession,
-			showsTitle: options.showsTitle === true && !isSubagentSession,
-		});
+					advisorWatchdogPrompt,
+					advisorContextPrompt,
+					advisorMemoryPrompt,
+					advisorSharedInstructions: discoveredAdvisors.sharedInstructions,
+					advisorSharedMaxNotesPerUpdate: discoveredAdvisors.sharedMaxNotesPerUpdate,
+					advisorConfigs: discoveredAdvisors.advisors,
+					advisorConfigWarnings: discoveredAdvisors.warnings,
+					advisorConfigDir: agentDir,
+					agent,
+					thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
+					modelRoleSyncRole: options.modelRoleSync ? options.modelRole : undefined,
+					modelRoleEffortSync: options.modelRoleSync && options.modelRoleEffortSync === true,
+					modelRoleDefaultEffort: options.modelRoleDefaultEffort,
+					modelRoleAllowedProvider: options.modelRoleAllowedProvider,
+					inheritServiceTiers: options.serviceTierInherited === true,
+					thinkingLevelCeiling: options.thinkingLevelCeiling,
+					assertDispatchModel: options.assertDispatchModel,
+					disableModelFallback: options.disableModelFallback,
+					initialRetryFallback,
+					deferRetryFallbackValidation: options.deferRetryFallbackValidation,
+					awaitingAssignment: options.awaitingAssignment,
+					planYolo: options.planYolo,
+					serviceTierByFamily: initialServiceTierByFamily,
+					sessionManager,
+					settings,
+					autoApprove: options.autoApprove,
+					scoutAllowedBySpawnPolicy: isScoutSpawnable(undefined, options.spawns ?? "*"),
+					evalKernelOwnerId,
+					// Children borrow their parent's manager but never dispose it.
+					ownedAsyncJobManager: asyncJobManager,
+					asyncJobManager: scopedAsyncJobManager,
+					scopedModels: options.scopedModels,
+					scopedModelsFromSettings: options.scopedModelsFromSettings,
+					inheritedSessionAgents: options.inheritedSessionAgents,
+					promptTemplates,
+					slashCommands,
+					getEvalPreludes,
+					evalToolSession: toolSession,
+					skills,
+					initialSkillVisibility: options.initialSkillVisibility,
+					explicitSkills,
+					mcpNamespaces,
+					skillWarnings,
+					skillsReloadable: options.skills === undefined,
+					skillsSettings: cfgSkills.get(settings),
+					modelRegistry,
+					allowSessionModelFallback: options.hasUI === true && options.allowSessionModelFallback !== false,
+					interactivePrompts: options.interactivePrompts,
+					rebindModelAfterDiscovery: options.model === undefined || options.rebindModelAfterDiscovery === true,
+					toolRegistry,
+					reconcileBrowserMcpFilter: mcpManager
+						? async enabled => {
+								await mcpManager.reconcileBrowserFilter(enabled);
+								return mcpManager.getTools();
+							}
+						: undefined,
+					restrictToolNames,
+					memoryEnabled: !restrictToolNames,
+					memoryAgentDir: agentDir,
+					memoryTaskDepth: taskDepth,
+					createMemoryTools: restrictToolNames
+						? undefined
+						: async () => {
+								const tools = await Promise.all(
+									MEMORY_BACKEND_TOOL_NAMES.map(name => BUILTIN_TOOLS[name](toolSession)),
+								);
+								return tools.filter((tool): tool is AgentTool => tool !== null);
+							},
+					createThinkTool: async () => (await HIDDEN_TOOLS.think(toolSession)) ?? null,
+					createVideoReadTool: restrictToolNames
+						? undefined
+						: async () => (await HIDDEN_TOOLS.video_read(toolSession)) ?? null,
+					builtInToolNames: builtInRegistryToolNames,
+					hasNativeTool: name => extensionRunner.hasNativeTool(name),
+					mcpManagerToolNames: initialMcpManagerToolNames,
+					transformContext,
+					transformProviderContext,
+					sentImages,
+					persistentThinking,
+					createAdvisorTransformProviderContext: () => createTransformProviderContext(),
+					imageDescriptions,
+					// Side requests keep the full budget table the main turn sends, so they still
+					// share its prompt cache. Advisors only receive budgets the user has set;
+					// an unset level keeps the model's own budget. Both get Kimi format from
+					// the shared wrapper.
+					sideStreamFn: conversationStreamFn,
+					advisorStreamFn: settingsAwareStreamFn,
+					convertToLlm: convertToLlmFinal,
+					rebuildSystemPrompt,
+					systemPromptSources,
+					getToolCommandEntries: () =>
+						toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : [],
+					toolCommands: toolSession.toolCommands,
+					presentationPinnedToolNames,
+					bindsMcpToEval,
+					mcpNamespaceThreshold,
+					evalBoundToolNames: initialEvalBoundToolNames,
+					setActiveToolNames: setSessionActiveToolNames,
+					ensureGoalRegistered,
+					reconcileSettingsGatedTools,
+					getMcpServerInstructions: () => {
+						const raw = readMcpServerInstructions();
+						if (!raw || raw.size === 0) return raw;
+						const out = new Map<string, string>();
+						for (const [name, text] of raw) {
+							out.set(
+								name,
+								text.length > MAX_MCP_INSTRUCTIONS_LENGTH ? text.slice(0, MAX_MCP_INSTRUCTIONS_LENGTH) : text,
+							);
+						}
+						return out;
+					},
+					setMcpServerInstructionsSource: source => {
+						hostMcpServerInstructions = source;
+					},
+					disconnectOwnedMcpManager: ownedMcpManager ? () => ownedMcpManager.disconnectAll() : undefined,
+					reloadOwnedMcpServers,
+					ttsrManager,
+					secrets,
+					agentId: resolvedAgentId,
+					agentKind,
+					agentRegistry,
+					providerSessionId: options.providerSessionId,
+					accountPoolScope,
+					providerPromptCacheKeySource,
+					advisorTools,
+					// The advisor's bridge tools are wrapped for approval, but the wrapper
+					// reads the mode and per-tool policies only from the execute-time
+					// context — the primary bridge passes the same store.
+					advisorGetToolContext: toolCall => toolContextStore.getContext(toolCall),
+					// Same live connections the primary bridge reads; an advisor's
+					// resource frame would otherwise report every server as empty.
+					advisorMcpResources: cursorMcpResources,
+					titleSystemPrompt: options.titleSystemPrompt,
+					autoTitle: options.autoTitle === true && !isSubagentSession,
+					showsTitle: options.showsTitle === true && !isSubagentSession,
+				},
+				extensionRunner,
+			),
+		);
 		hasSession = true;
 		session.seedHeadSignature();
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
@@ -6490,346 +5933,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			spotlightExperiment.client.onAccessDenied = reason =>
 				session.emitNotice("warning", accessDeniedNotice(reason), SPOTLIGHT_NOTICE_SOURCE);
 		}
-		// Extension factories normally register tools before session construction,
-		// but Pi-compatible extensions may discover them asynchronously from a
-		// session_start handler. Install those late registrations into the live
-		// registry and serialize activation so no update can overwrite a sibling.
-		const scheduledToolRegistrations = new WeakMap<RegisteredTool, Promise<void>>();
-		const scheduleToolRegistration = (registered: RegisteredTool, signal?: AbortSignal): Promise<void> => {
-			const scheduled = scheduledToolRegistrations.get(registered);
-			if (scheduled) return scheduled;
-			const activationSignal = signal ?? AbortSignal.timeout(EXTENSION_HANDLER_TIMEOUT_MS);
-
-			const [wrapped] = wrapRegisteredTools([registered], extensionRunner);
-			if (!wrapped) return Promise.resolve();
-			const name = registered.definition.name;
-			const liveTool = new ExtensionToolWrapper(wrapToolWithMetaNotice(wrapped), extensionRunner);
-			// Capture ordinary extension precedence while the listener observes this exact registration.
-			// A later same-name registration may replace the extension map before serialized activation runs.
-			const isEffectiveRegistrant = extensionRunner.getRegisteredTool(name) === registered;
-			const activation = session.runToolRegistryMutation(async () => {
-				activationSignal.throwIfAborted();
-				const existingTool = toolRegistry.get(name);
-				const previousExtensionMcpTool = session.getExtensionMCPTool(name);
-				const wasMcpManagerTool = session.hasMCPManagerTool(name);
-				if (existingTool) {
-					// RPC host tools and SDK custom tools retain their startup precedence when an
-					// extension registers the same name later.
-					if (session.hasRpcHostTool(name) || sdkCustomToolNames.has(name)) return;
-					// Put the replacement first so same-origin MCP re-registration keeps it. Distinct MCP origins still
-					// use the stable winner; ordinary tool collisions retain the extension runner's last-wins precedence.
-					const competingTools = deduplicateMCPToolsByName([liveTool, existingTool]);
-					if (competingTools.length === 1) {
-						if (competingTools[0] !== liveTool) return;
-					} else if (!isEffectiveRegistrant) {
-						return;
-					}
-				} else if (!isEffectiveRegistrant) {
-					return;
-				}
-
-				const enabled = session.getEnabledToolNames();
-				const alreadyEnabled = enabled.includes(name);
-				const explicitlyRequested = explicitlyRequestedToolNameSet?.has(name) === true;
-				const mounted = session.getMountedToolCommandNames();
-				const wasBuiltIn = builtInRegistryToolNames.has(name);
-				// Restricted callers own the active list: an admitted late tool joins the
-				// registry but activates only when named or already enabled.
-				const activates = !restrictToolNames || explicitlyRequested || alreadyEnabled;
-				toolRegistry.set(name, liveTool);
-				builtInRegistryToolNames.delete(name);
-				session.setToolBuiltIn(name, false);
-				session.setExtensionMCPTool(name, liveTool);
-				try {
-					if ((registered.definition.defaultInactive || registered.definition.hidden) && !explicitlyRequested) {
-						if (!alreadyEnabled) return;
-						await session.setActiveToolPresentation(
-							enabled.filter(enabledName => enabledName !== name),
-							mounted.filter(mountedName => mountedName !== name),
-							activationSignal,
-						);
-						return;
-					}
-					// Re-registration refreshes the implementation, but it must not reverse an
-					// explicit setActiveTools() decision that disabled the previous definition.
-					if ((existingTool && !alreadyEnabled) || !activates) return;
-					const shouldMount =
-						!explicitlyRequested &&
-						toolSession.toolCommands !== undefined &&
-						commandHostAvailable() &&
-						enabled.includes("bash") &&
-						isMountableAsToolCommand(liveTool);
-					const nextMounted = shouldMount
-						? mounted.includes(name)
-							? mounted
-							: [...mounted, name]
-						: mounted.filter(mountedName => mountedName !== name);
-					await session.setActiveToolPresentation(
-						alreadyEnabled ? enabled : [...enabled, name],
-						nextMounted,
-						activationSignal,
-					);
-					// A replacement may reword what the head renders (a mounted command's docs) without
-					// changing the applied signature: propose a re-render.
-					if (existingTool) await session.proposeHeadRefresh();
-				} catch (error) {
-					if (existingTool) {
-						toolRegistry.set(name, existingTool);
-					} else {
-						toolRegistry.delete(name);
-					}
-					if (wasBuiltIn) builtInRegistryToolNames.add(name);
-					session.setToolBuiltIn(name, wasBuiltIn);
-					session.setExtensionMCPTool(name, previousExtensionMcpTool);
-					session.setMCPManagerTool(name, wasMcpManagerTool);
-					throw error;
-				}
-			}, activationSignal);
-			scheduledToolRegistrations.set(registered, activation);
-			return activation;
-		};
-		if (admitsExtensionTools) {
-			const unsubscribeToolRegistrations = extensionRunner.onToolRegistered(scheduleToolRegistration);
-			disposeCallbacks.add(unsubscribeToolRegistrations);
-
-			// Close the construction race: a background registration can land after
-			// the initial snapshot but before the live listener above is attached.
-			for (const registered of extensionRunner.getAllRegisteredTools()) {
-				if (!initialRegisteredTools.has(registered)) {
-					await scheduleToolRegistration(registered);
-				}
-			}
-		}
 		if (agentKind === "main") {
-			// Live skills/commands discovery settings: rediscover skills and file slash
-			// commands, rebuild the prompt, and notify command pickers (TUI/RPC/ACP).
-			// `disabledProviders` gates provider sources.
+			// Built-in skills and Markdown commands follow live project settings.
 			cfgSkillsAndCommandsDiscovery.listen(session, () => session.refreshSkillsAndCommands());
-			// Project scope: extensions and file custom tools follow the session cwd (`/move`,
-			// cross-project resume) and the live `extensions` / `disabledExtensions` / `enabledExtensions` settings.
-			// A governed extension whose source leaves the rediscovered set is suspended
-			// (handlers, commands, tools, renderers, shortcuts, file fallbacks), a returning
-			// source resumes, and a newly enabled source is imported and joins the live runner.
-			// Modules are never unloaded. Governed = discoverable, from any cwd this session
-			// was scoped to, with every `extensions` entry seen this session and nothing
-			// disabled; caller-preloaded and inline extensions are never touched. Custom tools
-			// load as one generation per cwd and only the session cwd's generation is active.
-			let extensionReconcile: Promise<void> = Promise.resolve();
-			const seenConfiguredExtensions = new Set(buildSessionExtensionRoots().configured);
-			const governedExtensionsByScope = new Map<string, Set<string>>();
-			// Sources already imported or attempted (startup failures were reported then);
-			// deferred sources load through the session's deferred loader instead.
-			const attemptedExtensionPaths = new Set(
-				[
-					...forwardableExtensionPaths,
-					...deferredExtensionPaths,
-					...extensionsResult.errors.map(failure => failure.path),
-				].map(extensionPath => resolvePath(extensionPath, cwd)),
-			);
-			const discoverGovernedExtensions = async (
-				roots: EffectiveExtensionRoots,
-				scopeCwd: string,
-			): Promise<Set<string>> => {
-				const governedPaths = await discoverExtensionPaths(
-					[...roots.explicit, ...seenConfiguredExtensions],
-					scopeCwd,
-					[],
-				);
-				return new Set(governedPaths.map(extensionPath => resolvePath(extensionPath, scopeCwd)));
-			};
-			const loadCustomToolGeneration = async (
-				scopeCwd: string,
-				scopeKey: string,
-				roots: EffectiveExtensionRoots,
-			): Promise<Extension | undefined> => {
-				const paths = await discoverCustomToolPaths([], scopeCwd, agentDir, {
-					ambient: roots.mode !== "explicit-only",
-					extensionRoots: roots,
-				});
-				const loaded = await loadCustomTools(paths, scopeCwd, builtInToolNames, action =>
-					queueResolveHandler(toolSession, action),
-				);
-				for (const { path: toolPath, error } of loaded.errors) {
-					logger.error("Custom tool load failed", { path: toolPath, error });
-				}
-				const factory = createFileCustomToolsExtension(loaded.tools);
-				const extension = factory
-					? await loadExtensionFromFactory(
-							factory,
-							scopeCwd,
-							eventBus,
-							extensionsResult.runtime,
-							customToolsSourceId(scopeKey),
-						)
-					: undefined;
-				customToolGenerations.set(scopeKey, { extension, paths });
-				return extension;
-			};
-			/** Republish the active extension and custom-tool sources children inherit. */
-			const syncForwardedSources = (scopeKey: string): void => {
-				const suspendedSources = new Set<string>();
-				for (const extension of extensionRunner.getLoadedExtensions()) {
-					if (!extensionRunner.isExtensionSuspended(extension.resolvedPath)) continue;
-					suspendedSources.add(extension.path);
-					suspendedSources.add(extension.resolvedPath);
-				}
-				extensionPaths.splice(
-					0,
-					extensionPaths.length,
-					...forwardableExtensionPaths.filter(
-						extensionPath =>
-							!suspendedSources.has(extensionPath) && !suspendedSources.has(resolvePath(extensionPath, cwd)),
-					),
-				);
-				extensionsResult.preparedExtensions?.splice(
-					0,
-					extensionsResult.preparedExtensions.length,
-					...[...forwardablePreparedExtensions.values()].filter(
-						prepared => !suspendedSources.has(prepared.resolvedPath),
-					),
-				);
-				const generation = customToolGenerations.get(scopeKey);
-				if (generation) toolSession.customToolPaths = generation.paths;
-			};
-			const reconcileProjectScope = async (): Promise<void> => {
-				// Startup-deferred sources join first so a cwd change suspends them like the rest.
-				await session.loadDeferredExtensions();
-				const cwdNow = sessionManager.getCwd();
-				const scopeKey = path.resolve(cwdNow);
-				const roots = buildSessionExtensionRoots();
-				const added: Extension[] = [];
-				let governed: Set<string> | undefined;
-				let enabled: Set<string> | undefined;
-				// Explicit-only sessions (`--no-extensions`, trusted allowlists) ignore discovery and both settings.
-				if (roots.mode !== "explicit-only") {
-					for (const configured of roots.configured) seenConfiguredExtensions.add(configured);
-					resetCapabilities();
-					const startupScopeKey = path.resolve(cwd);
-					const [scopeGoverned, startupGoverned, enabledPaths] = await Promise.all([
-						discoverGovernedExtensions(roots, cwdNow),
-						governedExtensionsByScope.has(startupScopeKey) || startupScopeKey === scopeKey
-							? undefined
-							: discoverGovernedExtensions(roots, cwd),
-						discoverSessionExtensionPaths({ extensionRoots: () => roots }, cwdNow, settings),
-					]);
-					governedExtensionsByScope.set(scopeKey, scopeGoverned);
-					if (startupGoverned) governedExtensionsByScope.set(startupScopeKey, startupGoverned);
-					governed = new Set([...governedExtensionsByScope.values()].flatMap(scope => [...scope]));
-					enabled = new Set(enabledPaths.map(extensionPath => resolvePath(extensionPath, cwdNow)));
-					const loadedPaths = new Set(
-						extensionRunner.getLoadedExtensions().map(extension => extension.resolvedPath),
-					);
-					const unloaded = [...enabled].filter(
-						extensionPath => !loadedPaths.has(extensionPath) && !attemptedExtensionPaths.has(extensionPath),
-					);
-					if (unloaded.length > 0) {
-						for (const extensionPath of unloaded) attemptedExtensionPaths.add(extensionPath);
-						const runtime = extensionsResult.runtime;
-						const loaded = await loadExtensions(unloaded, cwdNow, eventBus, runtime);
-						for (const { path: extensionPath, error } of loaded.errors) {
-							logger.error("Failed to load extension", { path: extensionPath, error });
-						}
-						for (const message of formatExtensionLoadNotifications(loaded.errors)) {
-							session.emitNotice("warning", message, "extensions");
-						}
-						for (const { name, config, sourceId } of runtime.pendingProviderRegistrations.splice(0)) {
-							modelRegistry.registerProvider(name, config, sourceId);
-						}
-						for (const prepared of loaded.preparedExtensions ?? []) {
-							forwardablePreparedExtensions.set(prepared.resolvedPath, prepared);
-						}
-						forwardableExtensionPaths.push(...loaded.extensions.map(extension => extension.resolvedPath));
-						added.push(...loaded.extensions);
-						// Tools, commands and handlers join the live session; shortcuts, renderers,
-						// link schemes and composer shapes are wired into the UI only at startup.
-						const needsRestart = loaded.extensions
-							.filter(
-								extension =>
-									extension.shortcuts.size > 0 ||
-									extension.composerShapes.size > 0 ||
-									extension.assistantTextRenderers.length > 0 ||
-									extension.assistantThinkingRenderers.length > 0 ||
-									extension.linkSchemes.length > 0 ||
-									extension.messageRenderers.size > 0,
-							)
-							.map(extension => extension.path);
-						if (needsRestart.length > 0) {
-							session.emitNotice(
-								"warning",
-								`Loaded extensions that register shortcuts or renderers; restart omp to enable those parts: ${needsRestart.join(", ")}`,
-								"extensions",
-							);
-						}
-					}
-				}
-				if (!restrictToolNames && !customToolGenerations.has(scopeKey)) {
-					const generation = await loadCustomToolGeneration(cwdNow, scopeKey, roots);
-					if (generation) added.push(generation);
-				}
-				if (session.isDisposed) return;
-				// Join before suspending so a tool both scopes define swaps implementations in
-				// place and keeps its selection instead of being dropped and re-added.
-				await extensionRunner.addExtensions(added);
-				const activeGeneration = customToolGenerations.get(scopeKey)?.extension;
-				const generations = new Set<Extension>();
-				for (const { extension } of customToolGenerations.values()) if (extension) generations.add(extension);
-				const { suspended, resumed } = extensionRunner.setSuspendedExtensions(extension =>
-					generations.has(extension)
-						? extension !== activeGeneration
-						: governed !== undefined &&
-							enabled !== undefined &&
-							governed.has(extension.resolvedPath) &&
-							!enabled.has(extension.resolvedPath),
-				);
-				syncForwardedSources(scopeKey);
-				if (restrictToolNames) return;
-				const suspendedToolNames = new Set(suspended.flatMap(extension => [...extension.tools.keys()]));
-				const resumedToolNames = new Set(resumed.flatMap(extension => [...extension.tools.keys()]));
-				for (const name of new Set([...suspendedToolNames, ...resumedToolNames])) {
-					// RPC host, SDK custom, and MCP manager tools keep precedence over extension tools.
-					if (session.hasRpcHostTool(name) || sdkCustomToolNames.has(name) || session.hasMCPManagerTool(name)) {
-						continue;
-					}
-					const effective = extensionRunner.getRegisteredTool(name);
-					if (effective) {
-						// Re-run activation for the surviving registrant, bypassing the once-per-tool cache.
-						scheduledToolRegistrations.delete(effective);
-						await scheduleToolRegistration(effective);
-						continue;
-					}
-					if (!suspendedToolNames.has(name)) continue;
-					await session.runToolRegistryMutation(async () => {
-						const enabledTools = session.getEnabledToolNames();
-						const mounted = session.getMountedToolCommandNames();
-						const native = nativeToolsByName.get(name);
-						session.setExtensionMCPTool(name, undefined);
-						if (native) {
-							// The suspended extension overrode a built-in: restore the native tool.
-							toolRegistry.set(name, new ExtensionToolWrapper(native, extensionRunner));
-							builtInRegistryToolNames.add(name);
-							session.setToolBuiltIn(name, true);
-							await session.setActiveToolPresentation(enabledTools, mounted);
-							return;
-						}
-						toolRegistry.delete(name);
-						await session.setActiveToolPresentation(
-							enabledTools.filter(enabledName => enabledName !== name),
-							mounted.filter(mountedName => mountedName !== name),
-						);
-					});
-				}
-			};
-			const queueProjectScopeReconcile = (): Promise<void> => {
-				const next = extensionReconcile.catch(() => {}).then(reconcileProjectScope);
-				extensionReconcile = next;
-				return next;
-			};
-			cfgExtensionSources.listen(session, () =>
-				queueProjectScopeReconcile().then(() => session.refreshSkillsAndCommands()),
-			);
 			session.setProjectScopeRefresher(async () => {
-				await refreshAgentDiscovery(sessionManager.getCwd(), buildSessionExtensionRoots());
-				await queueProjectScopeReconcile();
+				await refreshAgentDiscovery(sessionManager.getCwd());
+				await session.refreshSkillsAndCommands();
 				if (!reloadOwnedMcpServers || session.isDisposed) return;
 				// Servers reconnect in the background; turns wait for them, bounded, like startup.
 				session.setPendingMCPDiscovery(
@@ -6846,10 +5955,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		session.yieldQueue.register<McpNotificationEntry>("mcp-notification", {
 			build: buildMcpNotificationBatchMessage,
-		});
-		session.yieldQueue.register<DeferredDiagnosticsEntry>(LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE, {
-			build: buildLateDiagnosticsBatchMessage,
-			isStale: entry => entry.isStale(),
 		});
 
 		// Attach the live session to the pre-registered ref so peers can route IRC
@@ -6889,7 +5994,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					if (agentKind === "main") {
 						// Top-level teardown owns the global agent lifecycle: park timers,
 						// adopted subagent sessions, revivers. Tear it down while shared
-						// resources (kernels, MCP, LSP) are still live. Subagent disposal
+						// resources (kernels, MCP) are still live. Subagent disposal
 						// must NOT touch the global lifecycle.
 						await AgentLifecycleManager.global().dispose();
 					}
@@ -6958,7 +6063,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							cacheRetention: cacheRetentionSetting === "auto" ? undefined : cacheRetentionSetting,
 							preferWebsockets: session.preferWebsockets,
 							providerSessionState: session.providerSessionState,
-							captureResponseHeaders: extensionRunner.hasHandlers("after_provider_response"),
 							serviceTier,
 						});
 					} catch (error) {
@@ -6973,89 +6077,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		}
 
-		// Broker-shared language servers (see lsp/mux/protocol.ts). The mode is
-		// process state read on every client cold start, so only a session that binds
-		// process state holds it, until disposed. A subagent or helper session (usually
-		// enableLsp=false) must not switch the parent's later cold starts to private
-		// servers. Re-applied live on `lsp.shared` changes; running clients keep
-		// their transport until they exit or idle out.
-		if (bindsProcessState) {
-			const sharedLsp = holdSharedLsp(enableLsp && cfgLspShared.get(settings));
-			disposeCallbacks.add(sharedLsp.release);
-			if (enableLsp) {
-				cfgLspShared.listen(session, shared => sharedLsp.set(shared));
-			}
-		}
 		// Background CPU sampling (`dev.perfSampling`) runs while a top-level session's run is active.
 		if (bindsProcessState) disposeCallbacks.add(trackPerfSession(session));
 
 		// Re-applied live on `mcp.shared` changes; attached servers stay where they
 		// are until they are reconnected.
 		if (sharedMcp && enableMCP) cfgMcpShared.listen(session, shared => sharedMcp.set(shared));
-
-		// Start LSP warmup in the background so startup does not block on language server initialization.
-		// With `lsp.lazy` (the default) the warmup is skipped: recognized servers are still discovered and
-		// surfaced in the UI as "available", but cold-start on first use — the lsp tool or an edit/write
-		// touching a matching file type — through `getOrCreateClient`.
-		// Print/script invocations (`hasUI=false`) skip it regardless: they don't render the warmup status
-		// indicator AND typically finish before LSP servers would have stabilized — warming them just spends
-		// CPU parsing big `initialize` responses concurrently with the LLM stream consumer, jittering
-		// perceived latency.
-		// Turning `lsp.lazy` off mid-session kicks off the same warmup once.
-		// `lsp.enabled: false` skips discovery and warmup entirely; `lspServers` stays undefined.
-		let lspServers: CreateAgentSessionResult["lspServers"];
-		if (enableLsp && cfgLspEnabled.get(settings) && options.hasUI) {
-			const lspSourcePolicy = cfgOperatorLspSources.get(settings);
-			const startupLspServers = discoverStartupLspServers(
-				cwd,
-				lspSourcePolicy,
-				cfgLspLazy.get(settings) ? "available" : "connecting",
-			);
-			lspServers = startupLspServers;
-			let lspWarmupStarted = false;
-			const startLspWarmup = () => {
-				if (lspWarmupStarted || startupLspServers.length === 0) return;
-				lspWarmupStarted = true;
-				for (const server of startupLspServers) server.status = "connecting";
-				void (async () => {
-					try {
-						const result = await logger.time("warmupLspServers", warmupLspServers, cwd, lspSourcePolicy);
-						const serversByName = new Map(result.servers.map(server => [server.name, server] as const));
-						for (const server of startupLspServers) {
-							const next = serversByName.get(server.name);
-							if (!next) continue;
-							server.status = next.status;
-							server.fileTypes = next.fileTypes;
-							server.error = next.error;
-						}
-						const event: LspStartupEvent = {
-							type: "completed",
-							servers: result.servers,
-						};
-						if (!cfgStartupQuiet.get(settings)) eventBus.emit(LSP_STARTUP_EVENT_CHANNEL, event);
-					} catch (error) {
-						const errorMessage = error instanceof Error ? error.message : String(error);
-						logger.warn("LSP server warmup failed", { cwd, error: errorMessage });
-						for (const server of startupLspServers) {
-							server.status = "error";
-							server.error = errorMessage;
-						}
-						const event: LspStartupEvent = {
-							type: "failed",
-							error: errorMessage,
-						};
-						if (!cfgStartupQuiet.get(settings)) eventBus.emit(LSP_STARTUP_EVENT_CHANNEL, event);
-					}
-				})();
-			};
-			if (cfgLspLazy.get(settings)) {
-				cfgLspLazy.listen(session, lazy => {
-					if (!lazy) startLspWarmup();
-				});
-			} else {
-				startLspWarmup();
-			}
-		}
 
 		const startMemoryBackend = async () => {
 			const memoryBackend = await resolveMemoryBackend(settings);
@@ -7091,8 +6118,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				(["manage_skill", "learn"] as const)
 					.map(name => session.getToolByName(name))
 					.filter((tool): tool is AgentTool => tool !== undefined),
-			onPayload,
-			onResponse,
 			// A stopped capture spent requests nobody saw; say why it ended.
 			onCaptureStopped: stop => {
 				const message =
@@ -7203,7 +6228,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		//     MUST NOT overwrite them. Guarded by `!options.mcpManager`.
 		//   * Notification listener — multi-listener by design. Every session with
 		//     an MCP manager (fresh OR reused) needs its own bridge to its own
-		//     `extensionRunner` so extensions loaded in that session receive frames.
+		//     `extensionRunner` so session-local builtins receive frames.
 		//     Guarded only by `mcpManager` (see the second `if` below).
 		if (ownedMcpManager) {
 			const ownedManager = ownedMcpManager;
@@ -7302,38 +6327,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		}
 
-		if (deferredExtensionPaths.length > 0) {
-			const forwardedPreparedExtensions = extensionsResult.preparedExtensions ?? [];
-			const runtime = extensionsResult.runtime;
-			session.setDeferredExtensionLoader(async () => {
-				const loaded = await logger.time(
-					"loadDeferredExtensions",
-					loadExtensions,
-					[...deferredExtensionPaths],
-					cwd,
-					eventBus,
-					runtime,
-				);
-				const storage = settings.getStorage();
-				if (storage) await recordStartupVerdicts(storage, loaded.extensions);
-				for (const { path, error } of loaded.errors) logger.error("Failed to load extension", { path, error });
-				for (const message of formatExtensionLoadNotifications(loaded.errors)) {
-					session.emitNotice("warning", message, "extensions");
-				}
-				if (session.isDisposed) return;
-				// Providers queue until the runner is initialized; drain them as session creation does.
-				for (const { name, config, sourceId } of runtime.pendingProviderRegistrations.splice(0)) {
-					modelRegistry.registerProvider(name, config, sourceId);
-				}
-				const deferredPrepared = loaded.preparedExtensions ?? [];
-				const deferredPaths = loaded.extensions.map(extension => extension.resolvedPath);
-				forwardedPreparedExtensions.push(...deferredPrepared);
-				extensionPaths.push(...deferredPaths);
-				for (const prepared of deferredPrepared) forwardablePreparedExtensions.set(prepared.resolvedPath, prepared);
-				forwardableExtensionPaths.push(...deferredPaths);
-				await extensionRunner.addExtensions(loaded.extensions);
-			});
-		}
 		if (startDeferredMCPDiscovery) {
 			const startDiscovery = startDeferredMCPDiscovery.bind(undefined, session);
 			session.setPendingMCPDiscovery(options.deferInteractiveStartupWork ? startDiscovery : startDiscovery());
@@ -7342,12 +6335,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		startupCleanup.move();
 		return {
 			session,
-			extensionsResult,
 			setToolUIContext,
 			mcpManager: ownedMcpManager ?? (mcpManager instanceof MCPManager ? mcpManager : undefined),
 			modelFallbackMessage,
-			lspServers,
-			startBackgroundModelDiscovery: startRuntimeDiscovery,
+			startBackgroundModelDiscovery: startModelDiscovery,
 			hydrateDeferredModelCaches: fullStartupModelCaches === undefined ? hydrateFullStartupModelCaches : undefined,
 			startDeferredInteractiveWork: options.deferInteractiveStartupWork
 				? () => {

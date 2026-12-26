@@ -7,16 +7,14 @@
  * their path alike: dim directory, colored file name (a URL whole), muted selectors.
  * At the edge, content previews are framed code or Markdown cells titled
  * `Read <path>`, three rows while folded, each followed by its read's usage.
- * A presenter's compact read keeps its glyph and label at the edge over its rows;
- * a concise read (`display.toolActivity: concise`) is its recent-activity row.
+ * A concise read (`display.toolActivity: concise`) is its recent-activity row.
  * Reads {@link ReadGroupTerm}.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
-import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
-import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
+import { visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { terminalPaddingX } from "../terminal-padding";
 import {
 	READ_PREVIEW_LINES,
@@ -25,7 +23,6 @@ import {
 	type ReadTermPreview,
 	type ReadTermRow,
 } from "../../transcript/read-group";
-import { paintPresenterRows } from "../figures/presented";
 import { recentActivityRow } from "../pickers/agent-hub";
 import { codeCellRows, markdownCellRows } from "../tools/code-cell";
 import { fileLink, webLink } from "../tools/file-common";
@@ -112,16 +109,7 @@ function paintReadGroup(node: UiNode, cx: PaintContext): Block {
 	const term = toolProps(node).term as unknown as ReadGroupTerm;
 	const theme = cx.theme;
 	const width = cx.width;
-	if (term.presented) {
-		const compact = term.presented;
-		if (compact.activityLine) return { rows: [recentActivityRow(theme, compact.activityLine, width)] };
-		const mark = compact.status === "success" ? theme.fg("dim", "•") : glyph(cx, compact.status);
-		const label =
-			compact.label !== undefined
-				? styledText(theme, compact.label)
-				: `${title(cx)}${compact.path ? theme.fg("muted", ` ${compact.path}`) : ""}`;
-		return { rows: [truncate(`${mark} ${label}`, width), ...paintPresenterRows(compact.rows, cx)] };
-	}
+	if (term.activityLine) return { rows: [recentActivityRow(theme, term.activityLine, width)] };
 	const bullet = theme.symbols.symbol("format.bullet");
 	const pad = " ".repeat(terminalPaddingX());
 	const indent = `${pad}  `;

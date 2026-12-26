@@ -13,11 +13,12 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { runUsageCommand } from "@oh-my-pi/pi-coding-agent/cli/usage-cli";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { createExtensionRuntime } from "../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { builtinRunnerFor, withBuiltinRunner } from "../src/session/agent-session-internal";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	type CodexAutoRedeemCoordinator,
@@ -117,7 +118,7 @@ interface SessionOptions {
 	status?: ResetCreditAccountStatus;
 	/** Quota-blocked until a reset restores it; otherwise the model answers at once. */
 	blocked?: boolean;
-	withExtensionRunner?: boolean;
+	withBuiltinUiRunner?: boolean;
 	transientFailures?: number;
 	listFailures?: number;
 	maxDelayMs?: number;
@@ -224,10 +225,10 @@ describe("Claude saved-reset trigger integration", () => {
 			coordinator.resetLockPath = `${tempDir.path()}/auth.db`;
 		}
 		let extensionRunner: ExtensionRunner | undefined;
-		if (options.consent || options.withExtensionRunner) {
+		if (options.consent || options.withBuiltinUiRunner) {
 			extensionRunner = new ExtensionRunner(
 				[],
-				new ExtensionRuntime(),
+				createExtensionRuntime(),
 				tempDir.path(),
 				sessionManager,
 				modelRegistry,
@@ -237,14 +238,18 @@ describe("Claude saved-reset trigger integration", () => {
 			vi.spyOn(extensionRunner, "hasUI").mockReturnValue(true);
 			vi.spyOn(extensionRunner.getUIContext(), "select").mockImplementation(options.consent);
 		}
-		const session = new AgentSession({
-			agent,
-			sessionManager,
-			settings,
-			modelRegistry,
-			codexResetCoordinator: coordinator,
-			extensionRunner,
-		});
+		const session = new AgentSession(
+			withBuiltinRunner(
+				{
+					agent,
+					sessionManager,
+					settings,
+					modelRegistry,
+					codexResetCoordinator: coordinator,
+				},
+				extensionRunner,
+			),
+		);
 		sessions.push(session);
 		const run = async (text: string) => {
 			await session.prompt(text);
@@ -612,7 +617,7 @@ describe("Claude saved-reset trigger integration", () => {
 				return true;
 			});
 			const info = vi.spyOn(logger, "info");
-			await runUsageCommand({ action: "reset", target: `claude/${CREDENTIAL_ID}`, noExtensions: true });
+			await runUsageCommand({ action: "reset", target: `claude/${CREDENTIAL_ID}` });
 			expect(stdout).toContain("Reset applied");
 			expect(targets).toHaveLength(1);
 			expect(info).toHaveBeenCalledWith(
@@ -732,7 +737,7 @@ describe("Claude saved-reset trigger integration", () => {
 			status.report = report;
 			const { session, targets, sweep } = heartbeat(status, {
 				report,
-				withExtensionRunner: true,
+				withBuiltinUiRunner: true,
 				autoRedeem: "unset",
 				salvageHorizonHours: 0,
 			});
@@ -740,7 +745,7 @@ describe("Claude saved-reset trigger integration", () => {
 			await initializeExtensions(session, {
 				reportSendError: () => {},
 				reportRuntimeError: () => {},
-				uiContext: Object.create(session.extensionRunner!.getUIContext(), {
+				uiContext: Object.create(builtinRunnerFor(session)!.getUIContext(), {
 					select: {
 						value: async (question: string) => {
 							questions.push(question);

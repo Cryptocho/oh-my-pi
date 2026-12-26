@@ -11,7 +11,7 @@ import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { legacyTextToRichText } from "@oh-my-pi/pi-coding-agent/atoms/legacy";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionActions, ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { ExtensionActions, ExtensionRunner } from "../../../src/extensibility/extensions";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import type { ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
@@ -27,6 +27,7 @@ import {
 	LIVE_DELEGATION_MESSAGE_TYPE,
 	LIVE_TRANSCRIPT_ENTRY_TYPE,
 	normalizeCustomMessagePayload,
+	type CustomMessagePayload,
 } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
@@ -35,6 +36,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { ZERO_USAGE } from "../../helpers/agent-session-9";
 import { contextDisplay, createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
 import { writeJsonl } from "../../helpers/session-dirs-3";
+import { rememberBuiltinRunner } from "../../../src/session/agent-session-internal";
 
 const restoreTheme = currentTheme();
 
@@ -664,9 +666,6 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 			},
 			onError: () => {},
 			emit: async () => undefined,
-			getMessageRenderer: () => undefined,
-			getAssistantThinkingRenderers: () => undefined,
-			getAssistantTextRenderers: () => [],
 			getComposerShapes: () => [],
 		};
 		const sessionManager = SessionManager.inMemory();
@@ -680,21 +679,22 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 			);
 		}
 		const messages: AgentMessage[] = [];
+		const session = {
+			messages,
+			buildTranscriptSessionContext: () => sessionManager.buildSessionContext(),
+			sendCustomMessage: async (payload: CustomMessagePayload) => {
+				const msg = normalizeCustomMessagePayload(payload);
+				sessionManager.appendCustomMessageEntry(msg.customType, msg.content, msg.display, undefined, "agent");
+				messages.push({ role: "custom", ...msg, attribution: "agent", timestamp: Date.now() });
+				return true;
+			},
+		};
+		rememberBuiltinRunner(session, fakeRunner as unknown as ExtensionRunner);
 		const ctx = createInteractiveModeContext({
 			sessionManager,
 			initialChatRendered: false,
 			setToolUIContext: vi.fn(),
-			session: {
-				messages,
-				extensionRunner: fakeRunner as unknown as ExtensionRunner,
-				buildTranscriptSessionContext: () => sessionManager.buildSessionContext(),
-				sendCustomMessage: async payload => {
-					const msg = normalizeCustomMessagePayload(payload);
-					sessionManager.appendCustomMessageEntry(msg.customType, msg.content, msg.display, undefined, "agent");
-					messages.push({ role: "custom", ...msg, attribution: "agent", timestamp: Date.now() });
-					return true;
-				},
-			},
+			session,
 		});
 		const helpers = new UiHelpers(ctx);
 		ctx.renderSessionContext = (context, options) => helpers.renderSessionContext(context, options);

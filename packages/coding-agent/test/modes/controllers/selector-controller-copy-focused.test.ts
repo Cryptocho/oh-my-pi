@@ -30,7 +30,6 @@ function sessionWithReply(reply: string) {
 		sessionManager: { getBranch: () => entries, getEntries: () => entries, getCwd: () => "/tmp" },
 		getToolByName: () => undefined,
 		hasBuiltInTool: () => false,
-		extensionRunner: undefined,
 	};
 }
 

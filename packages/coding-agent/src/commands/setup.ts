@@ -27,7 +27,7 @@ export async function runOnboardingSetup(deps: OnboardingSetupDependencies = {})
 		(deps.exit ?? process.exit)(1);
 		return;
 	}
-	await (deps.runRoot ?? runRootCommand)(parseArgs([]), [], { forceSetupWizard: true });
+	await (deps.runRoot ?? runRootCommand)(parseArgs([]), { forceSetupWizard: true });
 }
 
 export default class Setup extends Command {

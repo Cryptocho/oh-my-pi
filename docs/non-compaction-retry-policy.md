@@ -235,7 +235,7 @@ Session-level retry events:
 `from`, `to`, and `role` retain their existing selector semantics.
 The optional `reason` explains the decision using the triggering health snapshot
 or provider error. The TUI displays a sanitized, bounded preview below the
-source-to-target warning; extensions and RPC receive the complete reason.
+source-to-target warning; RPC consumers receive the complete reason.
 Usage preflight notices distinguish plan-ineligible accounts, exhausted or
 blocked accounts, and the configured reserve threshold. They include the time
 until the earliest reported future reset when available,
@@ -247,12 +247,11 @@ model kept missing a soft tool requirement) reads `Turn stopped: …` instead of
 `Request failed: …`, since no request failed. Each switch also records its
 cause on the fallback's `model_change` entry (see `docs/session.md`).
 
-On success, `auto_retry_end` also carries additive `retryErrors`: one `RetryErrorUpdate` (`entryId`, `persistenceKey?`, `note`, `retryRecovery`) per persisted error entry left behind by the retry chain, recording how recovery happened (`recovery`: `plain`/`wait`/`credential`/`model`, plus a human-readable `note` such as `rate-limited; switched account; retried`) and which successful message superseded each error (`supersededBy` with timestamp/provider/model/responseId). Extensions and RPC consumers receive the same fields.
+On success, `auto_retry_end` also carries additive `retryErrors`: one `RetryErrorUpdate` (`entryId`, `persistenceKey?`, `note`, `retryRecovery`) per persisted error entry left behind by the retry chain, recording how recovery happened (`recovery`: `plain`/`wait`/`credential`/`model`, plus a human-readable `note` such as `rate-limited; switched account; retried`) and which successful message superseded each error (`supersededBy` with timestamp/provider/model/responseId). RPC consumers receive the same fields.
 
 Propagation:
 
 - emitted through `AgentSession.subscribe(...)`
-- forwarded to extension runner as extension events
 - in RPC mode, forwarded directly as JSON event objects (`session.subscribe(event => output(event))`)
 - in TUI, consumed by `EventController` for loader/error UI
 
@@ -260,7 +259,6 @@ Final failure surfacing:
 
 - On max-exceeded, max-delay failure, or cancellation, `auto_retry_end.success === false`
 - TUI shows: `Retry failed after N attempts: <finalError>`
-- Extensions/hooks receive `auto_retry_end` with same fields
 - RPC consumers receive same event object on stdout stream
 
 ### ACP notifications

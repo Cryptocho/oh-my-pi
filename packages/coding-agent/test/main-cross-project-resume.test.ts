@@ -11,8 +11,6 @@ import * as path from "node:path";
 import { type Args, parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import * as modelResolverModule from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import * as pluginHelpers from "@oh-my-pi/pi-coding-agent/discovery/helpers";
-import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { createSessionManager, runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
@@ -45,8 +43,6 @@ beforeEach(async () => {
 
 afterEach(async () => {
 	vi.restoreAllMocks();
-	// `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
-	clearOmpExtensionCliRoots();
 	for (const [key, value] of savedEnv) {
 		if (value === undefined) delete process.env[key];
 		else process.env[key] = value;
@@ -61,7 +57,6 @@ function buildArgs(resume: string, sessionDir?: string): Args {
 		sessionDir,
 		messages: [],
 		fileArgs: [],
-		unknownFlags: new Map(),
 		unrecognizedFlags: [],
 		invalidFlagValues: [],
 	};
@@ -163,10 +158,10 @@ describe("runRootCommand — cross-project --resume", () => {
 		const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
 		const rawArgs = [...launchArgs, "--resume", "019e84ed", "--print"];
 		const parsed = parseArgs(rawArgs);
-		Object.assign(parsed, { noExtensions: true, noSkills: true, noRules: true, noTools: true, noLsp: true });
+		Object.assign(parsed, { noSkills: true, noRules: true, noTools: true });
 		let manager: SessionManager | undefined;
 		try {
-			await runRootCommand(parsed, rawArgs, {
+			await runRootCommand(parsed, {
 				discoverAuthStorage: async () => authStorage,
 				settings,
 				createAgentSession: async options => {
@@ -183,22 +178,15 @@ describe("runRootCommand — cross-project --resume", () => {
 		}
 		return { parsed, managerCwd: manager?.getCwd() };
 	}
-	const isolatedSettings = (extra = {}) => Settings.isolated({ "marketplace.autoUpdate": "off", ...extra });
+	const isolatedSettings = (extra = {}) => Settings.isolated(extra);
 
 	it("uses the destination cwd after access returns during resume", async () => {
 		const settings = isolatedSettings();
 		const reloadForCwd = vi.spyOn(settings, "reloadForCwd");
-		const preloadedCwds: (string | undefined)[] = [];
-		vi.spyOn(pluginHelpers, "preloadPluginRoots").mockImplementation(async (_home, cwd) => {
-			preloadedCwds.push(cwd);
-		});
 		const denied = denyProbe("access", target => path.basename(target) === "resumed", 2);
 		let sessionOptionsCwd: string | undefined;
-		let preloadedDestinationAtCreation = false;
 		const { parsed, managerCwd } = await resume(settings, ["--cwd", launchProject], cwd => {
 			sessionOptionsCwd = cwd;
-			// The destination preload is awaited during the switch, so it precedes session creation.
-			preloadedDestinationAtCreation = preloadedCwds.includes(resumedProject);
 		});
 		expect(denied.remaining).toBe(0);
 		expect(getProjectDir()).toBe(resumedProject);
@@ -206,7 +194,6 @@ describe("runRootCommand — cross-project --resume", () => {
 		expect(samePath(process.cwd(), resumedProject)).toBe(true);
 		expect(reloadForCwd).toHaveBeenCalledWith(resumedProject);
 		expect([managerCwd, parsed.cwd, sessionOptionsCwd]).toEqual([resumedProject, resumedProject, resumedProject]);
-		expect(preloadedDestinationAtCreation).toBe(true);
 	}, 15_000);
 
 	it("re-scopes Settings back to the launch project when destination rescope fails", async () => {
@@ -214,7 +201,6 @@ describe("runRootCommand — cross-project --resume", () => {
 		vi.spyOn(settings, "reloadForCwd").mockImplementation(async cwd => {
 			if (samePath(cwd, resumedProject)) throw new Error("destination config unreadable");
 		});
-		vi.spyOn(pluginHelpers, "preloadPluginRoots").mockResolvedValue(undefined);
 		const { managerCwd } = await resume(settings);
 		// Otherwise path-derived values and saves would still target the failed resume target.
 		expect(getProjectDir()).toBe(launchProject);

@@ -36,7 +36,7 @@ describe("set_event_filter over RPC", () => {
 			join(home, ".omp/agent/models.yml"),
 			`providers:\n  anthropic:\n    baseUrl: http://127.0.0.1:${server.port}\n    apiKey: test-dummy-key\n`,
 		);
-		const flags = "--mode rpc --no-ui --no-extensions --no-skills --no-rules --provider anthropic --model";
+		const flags = "--mode rpc --no-ui --no-skills --no-rules --provider anthropic --model";
 		const child = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), ...flags.split(" "), model], {
 			cwd: home,
 			env: {

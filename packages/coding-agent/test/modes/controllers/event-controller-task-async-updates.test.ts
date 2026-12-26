@@ -19,7 +19,6 @@ import { type BashToolDetails, formatBackgroundNotice } from "@oh-my-pi/pi-codin
 import type { CoordinationDetails } from "@oh-my-pi/pi-coding-agent/tools/details/wait";
 import { isSettled } from "@oh-my-pi/pi-tui";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
-import { TranscriptPresenter } from "../../../src/modes/interactive/transcript";
 import { initTheme } from "../../../src/ui/theme/service";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 import { assistantMessage, feed, toolStart } from "../../helpers/tcodingagen17";
@@ -279,32 +278,6 @@ describe("EventController async update finalization", () => {
 			transcript.attach(undefined);
 			term.dispose();
 		}
-	});
-
-	it("reports plain-terminal background job results to presenters as final, as omp's own card draws them", async () => {
-		const fixture = setup();
-		const asked = vi.spyOn(TranscriptPresenter.prototype, "presentationOf");
-		const lastPartial = (text: string) =>
-			asked.mock.calls
-				.flatMap(([block]) => (block.type === "toolCall" ? [block] : []))
-				.findLast(block => JSON.stringify(block.result?.content).includes(text))?.isPartial;
-		// Reporting a viewport-only Bash card's frames partial would flip the presentation when the
-		// card freezes in scrollback and rewrite rows history already holds.
-		await fixture.feed(
-			toolStart("tc-bash", "bash", { command: "run benchmark" }),
-			bashEnd(),
-			jobFrame("Running sample"),
-		);
-		expect(lastPartial("Running sample")).toBe(false);
-		// A plain-terminal eval card takes no job frames: its running result is all it will show.
-		await fixture.feed(
-			toolStart("tc-eval", "eval", { language: "py", code: "run()" }),
-			end("tc-eval", "eval", {
-				content: [{ type: "text", text: "Eval backgrounded" }],
-				details: { async: { state: "running", jobId: "eval-1", type: "eval" } },
-			}),
-		);
-		expect(lastPartial("Eval backgrounded")).toBe(false);
 	});
 
 	describe("native rendering", () => {

@@ -235,7 +235,6 @@ async function startup(args: Partial<Args>, inspect?: (manager: SessionManager) 
 	const parsed: Args = {
 		messages: [],
 		fileArgs: [],
-		unknownFlags: new Map(),
 		unrecognizedFlags: [],
 		invalidFlagValues: [],
 		...args,

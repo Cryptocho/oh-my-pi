@@ -3,7 +3,6 @@ import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -35,11 +34,10 @@ function failWrites(): () => void {
 it("reports a first-write persistence failure and exits nonzero without a raw fatal dump", async () => {
 	using dir = TempDir.createSync("pi-headless-shutdown-");
 	const auth = await AuthStorage.create(":memory:");
-	const settings = Settings.isolated({ "marketplace.autoUpdate": "off" });
+	const settings = Settings.isolated();
 	const manager = SessionManager.create(dir.path(), dir.join("sessions"));
 	let disposal: Promise<void> | undefined;
 	const session = {
-		extensionRunner: undefined,
 		model: { provider: "anthropic", id: "test-model" },
 		settings: Settings.isolated(),
 		sessionManager: manager,
@@ -61,7 +59,7 @@ it("reports a first-write persistence failure and exits nonzero without a raw fa
 		dispose: () => (disposal ??= manager.close()),
 	} as unknown as AgentSession;
 
-	const raw = ["--print", "hello", "--no-extensions", "--no-skills", "--no-rules", "--no-tools", "--no-lsp"];
+	const raw = ["--print", "hello", "--no-skills", "--no-rules", "--no-tools"];
 	const parsed = parseArgs(raw);
 	parsed.sessionDir = dir.path();
 	let restoreWrites: (() => void) | undefined;
@@ -76,7 +74,7 @@ it("reports a first-write persistence failure and exits nonzero without a raw fa
 		codes.push(code ?? 0);
 	});
 	try {
-		await runRootCommand(parsed, raw, {
+		await runRootCommand(parsed, {
 			discoverAuthStorage: async () => auth,
 			settings,
 			createAgentSession: async () => {
@@ -91,7 +89,6 @@ it("reports a first-write persistence failure and exits nonzero without a raw fa
 		output.mockRestore();
 		quit.mockRestore();
 		restoreWrites?.();
-		clearOmpExtensionCliRoots();
 		auth.close();
 		await manager.close().catch(() => undefined);
 	}

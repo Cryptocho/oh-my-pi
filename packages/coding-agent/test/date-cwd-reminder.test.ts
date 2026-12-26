@@ -1,19 +1,12 @@
 import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import type { Api, AssistantMessage, Context, Message, Model, ModelSpec } from "@oh-my-pi/pi-ai";
 import { clearCustomApis, registerCustomApi } from "@oh-my-pi/pi-ai";
-import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
-import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
-import { isPerCallContextMessage, markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import {
-	type CreateAgentSessionOptions,
-	createAgentSession,
-	type ExtensionFactory,
-} from "@oh-my-pi/pi-coding-agent/sdk";
+import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
@@ -700,15 +693,6 @@ function pushReadCall(stream: AssistantMessageEventStream, id: string): void {
 	stream.push({ type: "done", reason: "toolUse", message });
 }
 
-/** Tool loop whose first `reads` requests call `read`; request 2 crosses midnight. */
-const midnightToolLoop =
-	(reads: number): Script =>
-	(request, stream) => {
-		if (request > reads) return pushDone(stream);
-		if (request === 2) setSystemTime(new Date(2026, 7, 15, 0, 1));
-		pushReadCall(stream, `read-${request}`);
-	};
-
 describe("date-cwd reminder on the provider wire", () => {
 	const cleanups: Array<() => unknown> = [];
 
@@ -756,13 +740,12 @@ describe("date-cwd reminder on the provider wire", () => {
 				modelRegistry,
 				settings: Settings.isolated({ "compaction.enabled": false }),
 				model,
-				disableExtensionDiscovery: true,
 				skills: [],
 				contextFiles: [],
 				promptTemplates: [],
 				slashCommands: [],
 				enableMCP: false,
-				enableLsp: false,
+
 				skipPythonPreflight: true,
 				taskDepth: 1,
 				agentId: "SubAgent",
@@ -827,174 +810,38 @@ describe("date-cwd reminder on the provider wire", () => {
 		expect(requests[4]!.filter(message => message === reminder)).toHaveLength(1);
 	});
 
-	// Both producers hand the reminder injector new copies of every earlier turn on each request.
-	it.each([
-		{ producer: "a context hook", change: "date" },
-		{ producer: "a context hook", change: "cwd" },
-		{ producer: "secret obfuscation", change: "date" },
-	])(
-		"keeps the first user turn byte-identical when the $change changes under $producer",
-		async ({ producer, change }) => {
-			using tempDir = TempDir.createSync("pi-date-cwd-reminder-");
-			const secret = "s3cret-rollover-token";
-			await Bun.write(
-				tempDir.join("secrets.yml"),
-				`- type: plain\n  content: ${secret}\n  mode: replace\n  replacement: "[redacted]"\n`,
-			);
-			const { contexts, open, sent } = await wireHarness(tempDir, finish);
-			const sessionManager = SessionManager.inMemory(tempDir.path());
-			const contextHook: ExtensionFactory = pi => {
-				pi.on("context", () => undefined);
-			};
-			const session = await open({
-				sessionManager,
-				settings: Settings.isolated({
-					"compaction.enabled": false,
-					"secrets.enabled": producer === "secret obfuscation" ? "on" : "off",
-				}),
-				extensions: producer === "a context hook" ? [contextHook] : [],
-			});
-
-			setSystemTime(new Date(2026, 7, 14, 23, 59));
-			await session.sendUserMessage(`first ${secret}`);
-			let cwd = tempDir.path();
-			if (change === "date") {
-				setSystemTime(new Date(2026, 7, 15, 0, 1));
-			} else {
-				cwd = tempDir.join("moved");
-				sessionManager.setCwdWithoutRelocation(cwd);
-			}
-			await session.sendUserMessage("second");
-
-			expect(contexts).toHaveLength(2);
-			const requests = sent();
-			if (producer === "secret obfuscation") expect(requests[0]![0]).not.toContain(secret);
-			// The turns the provider already saw are resent byte-for-byte; the new value rides on the new turn.
-			expectAppendOnly(requests);
-			expect(contexts[1]!.messages.at(-1)?.content).toEqual([
-				{ type: "text", text: renderDateCwdReminder(change === "date" ? D15 : D14, normalizePromptPath(cwd)) },
-				{ type: "text", text: "second" },
-			]);
-		},
-	);
-
-	it("keeps a first message a context hook re-creates on every request byte-identical when the date rolls over mid-run", async () => {
+	// Secret obfuscation hands the reminder injector a new copy of every earlier turn on each request.
+	it("keeps the first user turn byte-identical when the date changes under secret obfuscation", async () => {
 		using tempDir = TempDir.createSync("pi-date-cwd-reminder-");
-		await Bun.write(tempDir.join("notes.txt"), "notes");
-		const { contexts, open, sent } = await wireHarness(tempDir, midnightToolLoop(3));
-		// superpowers' pi extension: its bootstrap goes first, built afresh and stamped per request.
-		let stamp = 1_000_000;
-		const bootstrapHook: ExtensionFactory = pi => {
-			pi.on("context", event => ({
-				messages: [
-					{ role: "user", content: [{ type: "text", text: "BOOTSTRAP" }], timestamp: stamp++ },
-					...event.messages,
-				],
-			}));
-		};
-		const session = await open({ toolNames: ["read"], extensions: [bootstrapHook] });
-
-		setSystemTime(new Date(2026, 7, 14, 23, 59));
-		await session.sendUserMessage("first");
-		await session.waitForIdle();
-
-		expect(contexts).toHaveLength(4);
-		const requests = sent();
-		expect(requests[0]![0]).toContain("BOOTSTRAP");
-		expectAppendOnly(requests);
-		const reminder = control(D15, normalizePromptPath(tempDir.path()));
-		expect(requests[2]!.at(-1)).toBe(reminder);
-		expect(requests[3]!.filter(message => message === reminder)).toHaveLength(1);
-	});
-
-	it("keeps the Anthropic cache on the history when the date rolls over under per-call messages a context hook adds", async () => {
-		using tempDir = TempDir.createSync("pi-date-cwd-reminder-");
-		await Bun.write(tempDir.join("notes.txt"), "notes");
-		const { contexts, open } = await wireHarness(tempDir, midnightToolLoop(4));
-		// A hook that pins a note after the first turn and appends a status block, both built
-		// afresh on every request with a fixed timestamp, so their keys repeat request to request.
-		const perCallHook: ExtensionFactory = pi => {
-			pi.on("context", event => ({
-				messages: [
-					event.messages[0]!,
-					{ role: "user", content: [{ type: "text", text: "PINNED NOTE" }], timestamp: 0 },
-					...event.messages.slice(1),
-					{ role: "user", content: [{ type: "text", text: "STATUS BLOCK" }], timestamp: 0 },
-				],
-			}));
-		};
-		const session = await open({ toolNames: ["read"], extensions: [perCallHook] });
-
-		setSystemTime(new Date(2026, 7, 14, 23, 59));
-		await session.sendUserMessage("first");
-		await session.waitForIdle();
-		setSystemTime();
-
-		expect(contexts).toHaveLength(5);
-		expect(contexts[0]!.messages.filter(message => isPerCallContextMessage(message))).toHaveLength(2);
-
-		// The same requests as Anthropic bodies: each must cache its history where the next request reads it.
-		const anthropicModel = buildModel({
-			id: "claude-opus-5-5",
-			name: "Claude Opus 5.5",
-			api: "anthropic-messages",
-			provider: "anthropic",
-			baseUrl: "https://api.anthropic.com",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 1_000_000,
-			maxTokens: 64_000,
-		} satisfies ModelSpec<"anthropic-messages">);
-		const bodies: MessageCreateParams[] = [];
-		for (const context of contexts) {
-			const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
-				bodies.push(JSON.parse(requestBodyText(init) ?? "{}") as MessageCreateParams);
-				return Response.json(
-					{ type: "error", error: { type: "invalid_request_error", message: "captured" } },
-					{ status: 400 },
-				);
-			}) as typeof fetch;
-			await streamAnthropic(anthropicModel, context, { apiKey: "sk-ant-api-test", fetch: fetchMock })
-				.result()
-				.catch(() => undefined);
-		}
-		expect(bodies).toHaveLength(contexts.length);
-		const withoutBreakpoints = (message: MessageCreateParams["messages"][number]) =>
-			JSON.stringify(message, (key, value) => (key === "cache_control" ? undefined : value));
-		const hasBlock = (message: MessageCreateParams["messages"][number], test: (block: object) => boolean) =>
-			Array.isArray(message.content) && message.content.some(test);
-		for (let request = 1; request < bodies.length; request++) {
-			const previous = bodies[request - 1]!.messages;
-			const next = bodies[request]!.messages;
-			let repeated = 0;
-			while (
-				repeated < Math.min(previous.length, next.length) &&
-				withoutBreakpoints(previous[repeated]!) === withoutBreakpoints(next[repeated]!)
-			) {
-				repeated++;
-			}
-			const reusable = previous.findLastIndex(
-				(message, index) =>
-					index < repeated && hasBlock(message, block => "cache_control" in block && block.cache_control != null),
-			);
-			const newestToolResult = previous.findLastIndex(message =>
-				hasBlock(message, block => "type" in block && block.type === "tool_result"),
-			);
-			// The next request reads the earlier request's cache at least through its newest tool result.
-			expect({ request, readsThroughNewestToolResult: reusable >= newestToolResult }).toEqual({
-				request,
-				readsThroughNewestToolResult: true,
-			});
-		}
-
-		// What each request sends as conversation history: everything but the hook's per-call messages.
-		const history = contexts.map(context =>
-			wire(context.messages.filter(message => !isPerCallContextMessage(message))),
+		const secret = "s3cret-rollover-token";
+		await Bun.write(
+			tempDir.join("secrets.yml"),
+			`- type: plain\n  content: ${secret}\n  mode: replace\n  replacement: "[redacted]"\n`,
 		);
-		expectAppendOnly(history);
-		const reminder = control(D15, normalizePromptPath(tempDir.path()));
-		expect(history[4]!.filter(message => message === reminder)).toHaveLength(1);
+		const { contexts, open, sent } = await wireHarness(tempDir, finish);
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		const session = await open({
+			sessionManager,
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"secrets.enabled": "on",
+			}),
+		});
+
+		setSystemTime(new Date(2026, 7, 14, 23, 59));
+		await session.sendUserMessage(`first ${secret}`);
+		setSystemTime(new Date(2026, 7, 15, 0, 1));
+		await session.sendUserMessage("second");
+
+		expect(contexts).toHaveLength(2);
+		const requests = sent();
+		expect(requests[0]![0]).not.toContain(secret);
+		// The turns the provider already saw are resent byte-for-byte; the new value rides on the new turn.
+		expectAppendOnly(requests);
+		expect(contexts[1]!.messages.at(-1)?.content).toEqual([
+			{ type: "text", text: renderDateCwdReminder(D15, normalizePromptPath(tempDir.path())) },
+			{ type: "text", text: "second" },
+		]);
 	});
 
 	it("resends the first user turn with its own date when the session is reopened on a later day", async () => {

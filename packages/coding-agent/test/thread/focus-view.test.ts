@@ -60,7 +60,7 @@ async function mainRegistry(): Promise<ModelRegistry> {
 	const modelsPath = path.join(dir, "models.json");
 	await Bun.write(modelsPath, JSON.stringify({ providers: {} }));
 	const authStorage = await AuthStorage.create(":memory:");
-	authStorage.keys.setRuntime("anthropic", "test-key");
+	authStorage.keys.setRuntime("openai", "test-key");
 	cleanups.push(async () => {
 		authStorage.close();
 		await fs.rm(dir, { recursive: true, force: true });
@@ -193,7 +193,7 @@ function composerFor(view: AgentViewSession, focusedAgentId: string) {
 	const ctx = {
 		composer: editor,
 		settings: Settings.isolated(),
-		session: { isStreaming: false, isCompacting: false, extensionRunner: undefined, queuedMessageCount: 0 },
+		session: { isStreaming: false, isCompacting: false, queuedMessageCount: 0 },
 		viewSession: view,
 		focusedAgentId,
 		compactionQueuedMessages: [],
@@ -321,7 +321,7 @@ describe("focused view of a worker-homed agent session", () => {
 				.flatMap(seg => seg.spans.map(span => span.t))
 				.join("");
 		const before = render();
-		expect(before).toContain("Sonnet");
+		expect(before).toContain("GPT-5.2");
 		const selectors = remote.getAvailableEffortSelectors();
 		const expected = selectors[selectors.indexOf(ThinkingLevel.Low) + 1];
 		const next = remote.cycleThinkingLevel();
@@ -340,7 +340,7 @@ describe("focused view of a worker-homed agent session", () => {
 
 		await probe.beginRequest("W1");
 		await waitFor(() => remote.requests.live?.frames === 1);
-		expect(remote.requests.live?.provider).toBe("anthropic");
+		expect(remote.requests.live?.provider).toBe("openai");
 		expect(remote.requests.last?.id).toBe(remote.requests.live?.id);
 
 		// F5 on the mirror asks the worker to fail the attempt, instead of failing a local one twice.

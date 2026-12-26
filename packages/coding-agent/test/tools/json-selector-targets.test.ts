@@ -15,7 +15,6 @@ describe("JSON selector target admission", () => {
 	beforeAll(async () => {
 		dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-json-target-"));
 		const session: ToolSession = toolSession(dir, {
-			enableLsp: false,
 			getSessionSpawns: () => "*",
 		});
 		tool = new ReadTool(session);

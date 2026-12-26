@@ -1,6 +1,6 @@
 import { editInspect } from "@oh-my-pi/pi-natives";
 import { patchInputDialect, patchInputPaths } from "@oh-my-pi/pi-utils/edit-input-paths";
-import type { FileDiagnosticsResult } from "./lsp";
+import type { FileDiagnosticsResult } from "./edit-write-diagnostics";
 import type { OutputMeta } from "../output-meta-format";
 import {
 	HASHLINE_TAG_SUFFIX_RE,

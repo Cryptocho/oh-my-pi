@@ -106,7 +106,6 @@ async function skillParent(): Promise<SkillParent> {
 		modelRegistry,
 		asyncJobManager: manager,
 		enableMCP: false,
-		enableLsp: false,
 		enableIrc: false,
 		getSessionFile: () => workspace.join("parent.jsonl"),
 		getSessionSpawns: () => "*",
@@ -115,8 +114,6 @@ async function skillParent(): Promise<SkillParent> {
 		contextFiles: [],
 		promptTemplates: [],
 		rules: [],
-		extensionPaths: [],
-		customToolPaths: [],
 	};
 	return {
 		session,

@@ -13,7 +13,7 @@ import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { toolSession } from "../helpers/tcodingagen12";
 
 // Approval is pure over its args, and the write selector reject throws before any SSH access.
-const session = toolSession({ enableLsp: false });
+const session = toolSession();
 
 beforeAll(async () => {
 	await Settings.init({ inMemory: true });

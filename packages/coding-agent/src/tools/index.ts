@@ -2,7 +2,6 @@ export * from "./registry";
 export * from "./special-tools";
 export * from "../edit";
 export * from "../goals";
-export * from "../lsp";
 export * from "./streaming-output";
 export * from "../task";
 export * from "../web/search";

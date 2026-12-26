@@ -17,7 +17,7 @@ describe("omp models command-backed credentials", () => {
 		const touch = `!touch ${JSON.stringify(sentinel)}`;
 		await Bun.write(dir.join("agent/models.yml"), `providers:\n  openai:\n    apiKey: ${JSON.stringify(touch)}\n`);
 
-		const result = await runBun([cliEntry, "models", "--json", "--no-extensions"], dir.path(), {
+		const result = await runBun([cliEntry, "models", "--json"], dir.path(), {
 			...process.env,
 			PI_CODING_AGENT_DIR: dir.join("agent"),
 			PI_TEST_RUNTIME: "1",

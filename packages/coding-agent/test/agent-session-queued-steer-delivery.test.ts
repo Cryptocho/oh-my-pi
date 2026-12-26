@@ -349,7 +349,6 @@ describe("AgentSession queued steer delivery", () => {
 					session,
 					sessionManager: session.sessionManager,
 					withLocalSubmission: async (_text, submit) => submit(),
-					hasActiveBtw: () => false,
 					hasActiveOmfg: () => false,
 				});
 				new InputController(ctx).setupEditorSubmitHandler();
@@ -412,7 +411,6 @@ describe("AgentSession queued steer delivery", () => {
 			session,
 			sessionManager: session.sessionManager,
 			withLocalSubmission: async (_text, submit) => submit(),
-			hasActiveBtw: () => false,
 			hasActiveOmfg: () => false,
 		});
 		new InputController(ctx).setupEditorSubmitHandler();

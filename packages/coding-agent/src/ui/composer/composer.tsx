@@ -2,7 +2,7 @@
 /**
  * The composer: the prompt field and its state.
  *
- * One `col` node (role `omp.editor`, `omp.editor.bash|python|btw-ask` in
+ * One `col` node (role `omp.editor`, `omp.editor.bash|python` in
  * a draft mode, tone `pending` while a turn runs) holding the `focus` row
  * (the viewing header, while a subagent is viewed), the `line` row (mode
  * chip and the `editor` field), the `bar` row (status facts the app slots
@@ -164,14 +164,10 @@ export interface ComposerState {
 	/** A turn runs: Stop replaces Send, the composer reads as pending. */
 	readonly running?: boolean;
 	/**
-	 * The draft's mode: code for a shell (`!` bash, `$` python) or a `/btw` side question (`?`).
-	 * Natively a chip stands in for the sigil (hidden: the caret stays after it, ⌫ there deletes it
-	 * whole) and the composer's role names the mode
-	 * (`omp.editor.<kind>`; btw's is `omp.editor.btw-ask`).
+	 * The draft's mode: code for a shell (`!` bash, `$` python). Natively a chip stands in for the sigil
+	 * (hidden: the caret stays after it, ⌫ there deletes it whole) and the composer's role names the mode.
 	 */
-	readonly shell?: { readonly kind: "bash" | "python" | "btw"; readonly excluded?: boolean };
-	/** Drafts go to the `/btw` note the user clicked, as its follow-ups: role `omp.editor.btw`, a `btw` chip that leads back to the chat. */
-	readonly btw?: boolean;
+	readonly shell?: { readonly kind: "bash" | "python"; readonly excluded?: boolean };
 	/** Drafts go to this `/tan` tangent, whose card the user clicked: a `tan <id>` chip that leads back to Main. */
 	readonly tangent?: string;
 	/**
@@ -189,11 +185,11 @@ export interface ComposerState {
 }
 
 /**
- * The draft's mode, as the mode chip names it: a shell or `/btw` sigil's, a `/btw` follow-up's or a
- * tangent's. The terminal's status line shows it in the brand's place ({@link Composer.draftMode}).
+ * The draft's mode, as the mode chip names it: a shell sigil's or a tangent's. The terminal's status
+ * line shows it in the brand's place ({@link Composer.draftMode}).
  */
 export type ComposerDraftMode =
-	| { readonly kind: "bash" | "python" | "btw"; readonly excluded?: boolean }
+	| { readonly kind: "bash" | "python"; readonly excluded?: boolean }
 	| { readonly kind: "tangent"; readonly id: string };
 
 /** The pending compaction's target budget (`<64k`), as Tern's context mark names it. */
@@ -203,7 +199,7 @@ export function pendingCompactionBudget(pending: ComposerPendingCompaction): str
 
 /** Whether two composer states draw the same composer (see {@link ComposerState}). */
 function sameComposerState(a: ComposerState, b: ComposerState): boolean {
-	if (a.running !== b.running || a.btw !== b.btw || a.tangent !== b.tangent || a.skipsAsk !== b.skipsAsk) return false;
+	if (a.running !== b.running || a.tangent !== b.tangent || a.skipsAsk !== b.skipsAsk) return false;
 	if (a.viewing?.length !== b.viewing?.length || a.viewing?.some((id, i) => id !== b.viewing?.[i])) return false;
 	if (a.pendingCompaction !== b.pendingCompaction) {
 		if (
@@ -414,18 +410,16 @@ function isVisionAtomPart(
 }
 
 const KILL_RING_LIMIT = 60;
-const SHELL_SIGIL = /^(\s*)(!!?|\$\$?|\?)[ \t]?/;
-/** Where `text`'s leading shell or `/btw` sigil ends, with the blanks around it (0 without one). */
+const SHELL_SIGIL = /^(\s*)(!!?|\$\$?)[ \t]?/;
+/** Where `text`'s leading shell sigil ends, with the blanks around it (0 without one). */
 const sigilEnd = (text: string): number => SHELL_SIGIL.exec(text)?.[0].length ?? 0;
-const SHELL_TITLES: Record<"bash" | "python" | "btw", string> = {
+const SHELL_TITLES: Record<"bash" | "python", string> = {
 	bash: "Runs in your shell",
 	python: "Runs in Python",
-	btw: "Asks a /btw side question",
 };
-const SHELL_ICONS: Record<"bash" | "python" | "btw", string> = {
+const SHELL_ICONS: Record<"bash" | "python", string> = {
 	bash: "bash",
 	python: "python",
-	btw: "question",
 };
 
 /** A draft's structure and the image slots it refers to. */
@@ -1370,7 +1364,7 @@ export class Composer {
 	}
 
 	/**
-	 * Natively, where the shell or `/btw` sigil the mode chip stands in for ends (0 without one):
+	 * Natively, where the shell sigil the mode chip stands in for ends (0 without one):
 	 * the field hides it, so the caret stays after it and deleting into it deletes all of it.
 	 */
 	#hiddenSigil(): number {
@@ -2525,7 +2519,7 @@ export class Composer {
 			event.from === event.to &&
 			event.cursor === event.from + event.text.length &&
 			isSingleGrapheme(event.text);
-		// ⌫ at the start of a shell or `/btw` draft deletes its hidden sigil whole: the mode chip goes.
+		// ⌫ at the start of a shell draft deletes its hidden sigil whole: the mode chip goes.
 		const sigil = event.text === "" ? this.#hiddenSigil() : 0;
 		const intoSigil = event.from < sigil;
 		const from = intoSigil ? 0 : typed ? this.#settleSpace(event.text, event.from) : event.from;
@@ -2812,8 +2806,7 @@ export class Composer {
 	 */
 	#dismissPendingCompactionOnKey(key: KeyEvent, bindings: KeybindingsManager): boolean {
 		const state = this.#state.peek();
-		if (!state.pendingCompaction || state.shell || state.btw || state.tangent !== undefined || state.skipsAsk)
-			return false;
+		if (!state.pendingCompaction || state.shell || state.tangent !== undefined || state.skipsAsk) return false;
 		if (this.#cursor() !== 0) return false;
 		if (this.field.fieldSelection?.range(0) || this.#vim?.selection()) return false;
 		const isBackwardDelete =
@@ -2921,9 +2914,8 @@ export class Composer {
 
 	/** The draft's mode, if any: the frame names it in the terminal's status line. */
 	draftMode(): ComposerDraftMode | undefined {
-		const { shell, btw, tangent } = this.#state();
+		const { shell, tangent } = this.#state();
 		if (shell) return shell;
-		if (btw) return { kind: "btw" };
 		return tangent !== undefined ? { kind: "tangent", id: tangent } : undefined;
 	}
 
@@ -3090,7 +3082,7 @@ export class Composer {
 			return out.length > 0 ? out.sort((a, b) => a.from - b.from) : undefined;
 		});
 		const termDecor = computed((): EditorTermRange[] => {
-			// A shell draft is code; a btw draft is prose like any other.
+			// A shell draft is code; prose and tangent drafts use the ordinary text face.
 			const mode = shell();
 			const kind = mode?.kind;
 			const text = this.#text();
@@ -3169,22 +3161,6 @@ export class Composer {
 
 		const modeChip = (): JSXNode => {
 			const s = shell();
-			if (!s && this.#state().btw) {
-				const key = formatTooltipKey(getKeybindings().keysFor("app.interrupt")[0] ?? "escape");
-				return (
-					<row
-						key="mode"
-						role="omp.composer.mode"
-						tone="accent"
-						align="center"
-						gap="xs"
-						title={`Asking the side question · back to the chat  ${key}`}
-						actions={{ click: "interrupt" }}
-					>
-						<icon key="icon" name="question" />
-					</row>
-				);
-			}
 			const tangent = this.#state().tangent;
 			if (!s && tangent !== undefined) {
 				const key = formatTooltipKey(getKeybindings().keysFor("app.interrupt")[0] ?? "escape");
@@ -3504,7 +3480,7 @@ export class Composer {
 				}}
 				lang={() => {
 					const kind = shell()?.kind;
-					return kind === "btw" ? undefined : kind;
+					return kind;
 				}}
 				sendable={() => this.#nativeSendable()}
 				hold={() => this.#spaceHold()?.holdKeys()}
@@ -3524,8 +3500,7 @@ export class Composer {
 				key="composer"
 				role={() => {
 					const kind = shell()?.kind;
-					if (kind) return `omp.editor.${kind === "btw" ? "btw-ask" : kind}`;
-					return this.#state().btw ? "omp.editor.btw" : "omp.editor";
+					return kind ? `omp.editor.${kind}` : "omp.editor";
 				}}
 				tone={() => (this.#state().running ? "pending" : undefined)}
 				folded={() => (this.#faint() || this.#options.held?.() ? true : undefined)}

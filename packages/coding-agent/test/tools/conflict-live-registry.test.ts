@@ -28,7 +28,7 @@ describe("registered conflicts follow live marker blocks", () => {
 
 	beforeEach(async () => {
 		cwd = await fs.mkdtemp(path.join(os.tmpdir(), "conflict-live-registry-"));
-		session = toolSession(cwd, { enableLsp: false });
+		session = toolSession(cwd);
 		read = new ReadTool(session);
 		write = new WriteTool(session);
 	});

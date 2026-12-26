@@ -2,7 +2,7 @@
  * Internal URL parser that handles colons in the host segment.
  *
  * Standard `new URL()` interprets colons as port separators, which breaks
- * namespaced internal URLs like `skill://plugin:name`. This parser extracts
+ * namespaced internal URLs like `skill://package:name`. This parser extracts
  * components via regex first, then falls back to a minimal URL-like object
  * when `new URL()` fails.
  *
@@ -48,7 +48,7 @@ export function extractUriScheme(input: string): string | undefined {
 /**
  * Parse an internal URL into an InternalUrl.
  *
- * Handles URLs where `new URL()` would fail (e.g., `skill://plugin:name`
+ * Handles URLs where `new URL()` would fail (e.g., `skill://package:name`
  * where the colon is not a port separator).
  */
 export function parseInternalUrl(input: string): InternalUrl {

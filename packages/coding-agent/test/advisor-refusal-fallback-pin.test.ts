@@ -5,12 +5,9 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -56,26 +53,7 @@ describe("advisor classifier-refusal fallback", () => {
 	});
 
 	async function startSession(primaryFailure: "refusal" | "overloaded", scenario: { fallbackRefuses?: boolean } = {}) {
-		const runtime = new ExtensionRuntime();
-		const extension = await loadExtensionFromFactory(
-			pi => {
-				pi.on("session_before_compact", async event => ({
-					compaction: {
-						summary: "compacted",
-						shortSummary: undefined,
-						firstKeptEntryId: event.preparation.firstKeptEntryId,
-						tokensBefore: event.preparation.tokensBefore,
-						details: {},
-					},
-				}));
-			},
-			tempDir.path(),
-			new EventBus(),
-			runtime,
-			"compaction-short-circuit",
-		);
 		const sessionManager = SessionManager.inMemory(tempDir.path());
-		const extensionRunner = new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry);
 		const primary = createMockModel({ handler: { content: ["primary complete"] } });
 		const advisorMock = createMockModel();
 		const advisorRequests: string[] = [];
@@ -105,7 +83,6 @@ describe("advisor classifier-refusal fallback", () => {
 			sessionManager,
 			settings,
 			modelRegistry,
-			extensionRunner,
 			advisorStreamFn: (model, context, options) => {
 				advisorRequests.push(model.id);
 				const refuses =

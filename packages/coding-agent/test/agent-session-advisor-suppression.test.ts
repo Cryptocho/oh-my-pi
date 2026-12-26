@@ -25,13 +25,6 @@ const SILENT: MockResponse = { content: [], stopReason: "stop" };
 
 type Severity = "nit" | "concern" | "blocker";
 
-interface AdvisorTestExtensionRunner {
-	hasHandlers(eventType: string): boolean;
-	emitBeforeAgentStart(): Promise<undefined>;
-	emit(event: { type: string; message?: AgentMessage }): Promise<void>;
-	emitSessionStop?(): Promise<undefined>;
-}
-
 interface SessionOptions {
 	mock?: MockModelOptions;
 	advisor?: MockModelOptions;
@@ -40,7 +33,6 @@ interface SessionOptions {
 	/** Hands the advisor's tools their loop call context. */
 	advisorToolContext?: boolean;
 	settings?: Record<string, unknown>;
-	extensionRunner?: AdvisorTestExtensionRunner;
 }
 
 const yieldParameters = type({ data: "unknown" });
@@ -145,7 +137,6 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			advisorStreamFn: advisorMock?.stream,
 			advisorTools: opts.advisorTools ? fixedAdvisorTools(...opts.advisorTools) : undefined,
 			advisorGetToolContext: opts.advisorToolContext ? toolCall => ({ toolCall }) as AgentToolContext : undefined,
-			extensionRunner: opts.extensionRunner as never,
 		});
 		// Stands in for a background job result delivered by the yield queue's idle flush.
 		session.yieldQueue.register<string>(BACKGROUND_TYPE, {
@@ -195,11 +186,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 	}
 
 	/** Completed one-answer session whose advisor raises one `severity` note. */
-	function completedAdvisorSession(
-		severity: Severity = "nit",
-		settings: Record<string, unknown> = {},
-		extensionRunner?: AdvisorTestExtensionRunner,
-	) {
+	function completedAdvisorSession(severity: Severity = "nit", settings: Record<string, unknown> = {}) {
 		return createSession({
 			mock: {
 				responses: [
@@ -212,7 +199,6 @@ describe("AgentSession advisor auto-resume suppression", () => {
 				handler: () => SILENT,
 			},
 			settings,
-			extensionRunner,
 		});
 	}
 
@@ -302,42 +288,6 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			expect(mock.calls).toHaveLength(calls);
 			expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(cards);
 			expect(persisted().at(-1)).toContain("Fixture verdict confirmed");
-		},
-	);
-
-	it.each([
-		{ hookEvent: "message_start", persistedWhileHeld: 0 },
-		{ hookEvent: "message_end", persistedWhileHeld: 1 },
-	])(
-		"holds advisor catch-up until the preserved card's $hookEvent hooks settle",
-		async ({ hookEvent, persistedWhileHeld }) => {
-			const hookStarted = Promise.withResolvers<void>();
-			const releaseHook = Promise.withResolvers<void>();
-			const { session, mock, persisted } = await completedAdvisorSession(
-				"nit",
-				{},
-				{
-					hasHandlers: eventType => eventType === hookEvent,
-					emitBeforeAgentStart: async () => undefined,
-					emit: async event => {
-						if (event.type !== hookEvent || !event.message || !isAdvisorCard(event.message)) return;
-						hookStarted.resolve();
-						await releaseHook.promise;
-					},
-				},
-			);
-			expect(session.setAdvisorEnabled(true)).toBe(true);
-			await session.prompt("answer with exactly one line");
-			await hookStarted.promise;
-
-			// Persistence happens at message_end and never waits on its listeners; catch-up does.
-			expect(persisted()).toHaveLength(persistedWhileHeld);
-			expect(await session.waitForAdvisorCatchup(0)).toBe(false);
-			const catchup = session.waitForAdvisorCatchup(1000);
-			releaseHook.resolve();
-			expect(await catchup).toBe(true);
-			expect(persisted()).toEqual([expect.stringContaining("Fixture verdict confirmed")]);
-			expect(mock.calls).toHaveLength(1);
 		},
 	);
 
@@ -676,41 +626,5 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(mock.calls).toHaveLength(3);
 		expect(session.agent.state.messages.at(-1)?.role).toBe("assistant");
 		expect(customMessages(session, BACKGROUND_TYPE)).toHaveLength(2);
-	});
-
-	it("keeps background wakes after an interrupt that lands while the finished turn still settles", async () => {
-		// The session reports streaming through the post-turn unwind (stop hooks, compaction,
-		// advisor drain); an Esc there stops nothing a background completion could restart.
-		const settling = Promise.withResolvers<void>();
-		const releaseSettle = Promise.withResolvers<void>();
-		const { session, mock } = await createSession({
-			mock: { responses: [{ content: ["done"] }, { content: ["reading the background result"] }] },
-			extensionRunner: {
-				hasHandlers: () => true,
-				emitBeforeAgentStart: async () => undefined,
-				emit: async () => {},
-				emitSessionStop: async () => {
-					settling.resolve();
-					await releaseSettle.promise;
-					return undefined;
-				},
-			},
-		});
-		const running = session.prompt("do the thing").catch(() => {});
-		await settling.promise;
-		expect(session.isStreaming).toBe(true);
-		expect(session.agent.state.isStreaming).toBe(false);
-
-		// Arming reads the session synchronously, before abort's first await.
-		const aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
-		releaseSettle.resolve();
-		await aborting;
-		await running;
-		await session.waitForIdle();
-
-		await deliverBackground(session, "hourly job finished");
-
-		expect(mock.calls).toHaveLength(2);
-		expect(session.agent.state.messages.at(-1)?.role).toBe("assistant");
 	});
 });

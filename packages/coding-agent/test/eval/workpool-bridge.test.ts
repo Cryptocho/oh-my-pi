@@ -29,7 +29,6 @@ function makeSession(settings: Record<string, unknown> = {}): ToolSession {
 			"task.maxConcurrency": 2,
 			"task.maxRecursionDepth": 2,
 			"task.isolation.enabled": false,
-			"task.enableLsp": false,
 			...settings,
 		}),
 		asyncJobManager: manager,

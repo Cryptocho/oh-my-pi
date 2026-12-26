@@ -62,7 +62,7 @@ async function dispatchTan() {
 		session,
 		sessionManager: parent,
 		eventBus: new EventBus(),
-		settings: Settings.isolated({ "task.enableLsp": true }),
+		settings: Settings.isolated(),
 		showStatus: vi.fn(),
 		showError: vi.fn(),
 		dispatchTangent: vi.fn(() => ({ start: vi.fn(), [Symbol.dispose]: vi.fn() })),

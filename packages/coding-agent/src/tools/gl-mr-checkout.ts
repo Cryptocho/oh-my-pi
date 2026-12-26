@@ -3,7 +3,7 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { IsoBackendKind, VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { getWorktreeDir, hashPath } from "@oh-my-pi/pi-utils";
-import { parseGitUrl } from "../extensibility/plugins/git-url";
+import { parseGitUrl } from "./git-url";
 import { redactUrlForLog } from "../utils/redact-url";
 import { withRepoLock } from "../utils/repo-lock";
 import type { GlMrCheckoutSummary, GlToolDetails } from "./details/gitlab";

@@ -13,7 +13,7 @@ export function fileToolSession(cwd: string, overrides: Partial<ToolSession> = {
 		getArtifactsDir: () => path.join(cwd, "artifacts"),
 		allocateOutputArtifact: async () => ({ id: "artifact-1", path: path.join(cwd, "artifact-1.log") }),
 		settings: overrides.settings ?? Settings.isolated(),
-		enableLsp: false,
+
 		...overrides,
 	};
 }

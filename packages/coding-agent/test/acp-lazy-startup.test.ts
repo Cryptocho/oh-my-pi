@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -8,14 +8,9 @@ import { formatModelString } from "@oh-my-pi/pi-coding-agent/config/model-resolv
 import { cfgEnabledModels } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { type RunRootCommandDependencies, runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
-import {
-	type CreateAgentSessionOptions,
-	type CreateAgentSessionResult,
-	createAgentSession,
-} from "@oh-my-pi/pi-coding-agent/sdk";
+import { type CreateAgentSessionOptions, type CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -29,12 +24,10 @@ const OPENROUTER = "openrouter/z-ai/glm-4.7";
 const BASE_ARGS: Args = {
 	messages: [],
 	fileArgs: [],
-	unknownFlags: new Map(),
 	unrecognizedFlags: [],
 	invalidFlagValues: [],
 	noSkills: true,
 	noRules: true,
-	noLsp: true,
 };
 
 const TEST_MODEL: Model = buildModel({
@@ -62,9 +55,6 @@ afterAll(async () => {
 	startupAuthStorage.close();
 	await startupDir.remove();
 });
-
-// `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
-afterEach(() => clearOmpExtensionCliRoots());
 
 class TestClient implements Client {
 	readonly updates: SessionNotification[] = [];
@@ -181,12 +171,15 @@ async function observeProtocolStartup<T>(
 		throw new Error(STOP);
 	};
 	await expect(
-		runRootCommand({ ...BASE_ARGS, mode, noTools: true, noExtensions: true, sessionDir: startupDir.path() }, [], {
-			discoverAuthStorage: async () => startupAuthStorage,
-			settings,
-			createAgentSession: async () => stop(),
-			runAcpMode: async () => stop(),
-		}),
+		runRootCommand(
+			{ ...BASE_ARGS, mode, noTools: true, sessionDir: startupDir.path() },
+			{
+				discoverAuthStorage: async () => startupAuthStorage,
+				settings,
+				createAgentSession: async () => stop(),
+				runAcpMode: async () => stop(),
+			},
+		),
 	).rejects.toThrow(STOP);
 	if (observed === undefined) throw new Error("Expected protocol mode to start");
 	return observed;
@@ -225,12 +218,15 @@ async function acpLaunch(launchSelector: string | undefined, keys: Record<string
 			rawArgs: string[],
 			deps: Pick<RunRootCommandDependencies, "createAgentSession" | "runAcpMode">,
 		): Promise<void> {
-			const args = { ...parseArgs(rawArgs), mode: "acp" as const, offline: true, noExtensions: true };
-			return runRootCommand({ ...args, sessionDir: launch.join("sessions") }, rawArgs, {
-				discoverAuthStorage: async () => authStorage,
-				settings,
-				...deps,
-			});
+			const args = { ...parseArgs(rawArgs), mode: "acp" as const, offline: true };
+			return runRootCommand(
+				{ ...args, sessionDir: launch.join("sessions") },
+				{
+					discoverAuthStorage: async () => authStorage,
+					settings,
+					...deps,
+				},
+			);
 		},
 		async [Symbol.asyncDispose]() {
 			for (const session of sessions) if (!session.disposed) await session.dispose();
@@ -483,73 +479,4 @@ describe("ACP lazy startup", () => {
 			stderr.mockRestore();
 		}
 	});
-
-	it("applies CLI runtime API keys after ACP lazy session creation resolves extension models", async () => {
-		using tempDir = TempDir.createSync("omp-acp-lazy-api-key-");
-		const cwd = tempDir.path();
-		await Bun.write(
-			path.join(cwd, "runtime-provider.ts"),
-			`export default function(pi) {
-	pi.registerProvider("runtime-provider", {
-		baseUrl: "https://runtime.example.com/v1",
-		apiKey: "extension-key",
-		api: "openai-completions",
-		models: [{
-			id: "runtime-model",
-			name: "Runtime Model",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128000,
-			maxTokens: 8192,
-		}],
-	});
-}
-`,
-		);
-		const authStorage = createInMemoryAuthStorage();
-		let session: AgentSession | undefined;
-		let options: CreateAgentSessionOptions = {};
-		try {
-			const args: Args = {
-				...BASE_ARGS,
-				mode: "acp",
-				apiKey: "cli-runtime-key",
-				sessionDir: cwd,
-				extensions: [path.join(cwd, "runtime-provider.ts")],
-				model: "runtime-provider/runtime-model",
-			};
-			const stopped = runRootCommand(args, [], {
-				discoverAuthStorage: async () => authStorage,
-				createAgentSession: sessionOptions => {
-					options = sessionOptions ?? {};
-					const rootPath = options.cwd ?? cwd;
-					return createAgentSession({
-						...options,
-						workspaceTree: options.workspaceTree ?? {
-							rootPath,
-							rendered: ".\n",
-							truncated: false,
-							totalLines: 1,
-							agentsMdFiles: [],
-						},
-					});
-				},
-				settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
-				runAcpMode: async createAcpSession => {
-					session = (await createAcpSession(cwd)).session;
-					throw new Error(STOP);
-				},
-			});
-			await expect(stopped).rejects.toThrow(STOP);
-			if (!session?.model) throw new Error("Expected extension model to resolve");
-			expect(session.model.provider).toBe("runtime-provider");
-			expect(await session.modelRegistry.getApiKey(session.model)).toBe("cli-runtime-key");
-			expect(options.hasUI).toBe(false);
-			expect(options.deferUsageReserveConfirmation).toBe(true);
-			await session.dispose();
-		} finally {
-			authStorage.close();
-		}
-	}, 15_000);
 });

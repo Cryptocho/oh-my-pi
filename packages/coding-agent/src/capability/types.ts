@@ -6,25 +6,6 @@
  * a unified array of MCP servers.
  */
 
-/** Extension sub-discovery mode; `explicit-only` suppresses ambient sources. */
-export type ExtensionRootMode = "merge" | "explicit-only";
-
-/**
- * Session-local extension-root inputs for sub-discovery, threaded as one value
- * so no dimension is lost between the construction-time invocation scope and
- * post-startup reloads. `explicit` are the SDK `additionalExtensionPaths` / CLI
- * `--extension` roots (always active, user-level); `configured` is the live
- * `extensions:` setting (ambient, only in `merge` mode); `configuredLevel` is
- * its provenance as resolved by `Settings` (the authority, never re-derived
- * from `.omp` on disk); `mode` gates the ambient/installed sources.
- */
-export interface EffectiveExtensionRoots {
-	explicit: readonly string[];
-	mode: ExtensionRootMode;
-	configured: readonly string[];
-	configuredLevel: "user" | "project";
-}
-
 /**
  * Context passed to every provider loader.
  */
@@ -43,14 +24,6 @@ export interface LoadContext {
 	agentDir?: string;
 	/** Active user prompt preset. Unset means the `default` preset. */
 	promptPreset?: string;
-	/**
-	 * Session-local extension roots for sub-discovery. When set, extension
-	 * discovery uses these lanes instead of the invocation-scoped snapshot or
-	 * the process defaults, so post-startup reloads stay byte-identical to the
-	 * construction-time scoped load. Left unset by {@link loadCapability}; SDK
-	 * sessions carry their value explicitly (or via the invocation scope).
-	 */
-	extensionRoots?: EffectiveExtensionRoots;
 }
 
 /**
@@ -116,13 +89,6 @@ export interface LoadOptions<T = unknown> {
 	/** Explicit disabled extension IDs to apply instead of settings. */
 	disabledExtensions?: string[];
 	/**
-	 * Session-local extension roots for this load, forwarded to
-	 * {@link LoadContext.extensionRoots}. Post-startup reloads MUST pass their
-	 * live session value so explicit roots, discovery mode, and configured
-	 * extensions all survive outside the construction-time invocation scope.
-	 */
-	extensionRoots?: EffectiveExtensionRoots;
-	/**
 	 * Drop items before deduplication as if they never existed (e.g. scope
 	 * exclusions). A dropped item neither survives nor claims its dedupe key,
 	 * so it cannot shadow anything. Receives the item with its attached
@@ -152,28 +118,13 @@ export interface SourceMeta {
 	path: string;
 	/** Whether this came from user-level, project-level, or native config */
 	level: "user" | "project" | "native";
-	/**
-	 * Registry or CLI source that supplied a plugin root, when the provider
-	 * tracks it (currently `claude-plugins`: `"omp"` for omp's own registry,
-	 * `"plugin-dir"` for `--plugin-dir`).
-	 */
+	/** Optional provider-specific source identity, such as a managed package version. */
 	origin?: string;
 	/**
-	 * Plugin or package name supplying this item, for registry-backed providers
-	 * (`claude-plugins` and `agent-plugins` use the plugin name, `omp-plugins`
-	 * the extension package directory name, `skillshare` the package name).
-	 * Preferred by `skillNamespace` in `extensibility/skills.ts` over parsing
-	 * the item's path, since installed plugin caches
-	 * (`~/.omp/plugins/cache/plugins/<marketplace>/<plugin>/<version>/skills/...`)
-	 * put the version, not the plugin name, in the path segment owning `skills/`.
+	 * Package name supplying a Skillshare-managed skill, preferred by
+	 * `skillNamespace` over parsing the package's installed path.
 	 */
 	pluginName?: string;
-	/**
-	 * Filesystem-resolved plugin root supplying this item. Body read paths
-	 * substitute `${CLAUDE_PLUGIN_ROOT}` / `${OMP_PLUGIN_ROOT}` in Markdown
-	 * bodies with it, matching Claude Code's in-body resolution (#20165).
-	 */
-	pluginRoot?: string;
 }
 
 /**

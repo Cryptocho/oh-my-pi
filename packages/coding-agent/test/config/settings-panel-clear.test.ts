@@ -2,7 +2,6 @@ import { afterAll, expect, it } from "bun:test";
 import * as path from "node:path";
 import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSettingsHost } from "@oh-my-pi/pi-coding-agent/config/settings-ui";
-import { createPluginSettingsHost } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/settings-host";
 import { cfgTaskPerCallModelAllow } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { cfgSearxngEndpoint } from "@oh-my-pi/pi-coding-agent/web/settings";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
@@ -25,7 +24,6 @@ it("clearing a settings-panel text field removes the key from config.yml so its 
 		availableThemes: ["dark"],
 		providers: [],
 		settings: host,
-		plugins: createPluginSettingsHost(box.cwd),
 	};
 	const callbacks = { onChange: () => {}, onCancel: () => {} };
 	const term = createTestTerminal(() => ({ layer: SettingsWindow({ context, callbacks }) }), {

@@ -4,19 +4,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import {
-	disableProvider,
-	enableProvider,
-	getDisabledProviders,
-	isProviderEnabled,
-	setDisabledProviders,
-} from "@oh-my-pi/pi-coding-agent/capability";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { BeforeSubagentSpawnEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import {
 	artifactsDirsFromRegistry,
 	resetRegisteredArtifactDirsForTests,
@@ -29,7 +21,7 @@ import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
-import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import * as executorModule from "../../src/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import {
 	buildStructuredSubagentRecoveryHint,
@@ -84,7 +76,6 @@ function session(options: SessionOptions = {}): ToolSession {
 				"task.maxRecursionDepth": 2,
 				"task.isolation.enabled": false,
 				"isolation.backend": "rcopy",
-				"task.enableLsp": true,
 				...options.config,
 			}),
 		getSessionFile: () => null,
@@ -255,11 +246,10 @@ describe("structured subagent policy", () => {
 		["no effort hint for a level-tagged agent", effort("m1"), { effort: undefined }],
 		["the effort hint for others", effort("m2"), { effort: "hi" }],
 		[
-			"read-only tools without LSP or IRC in plan mode",
-			{ session: { planMode: true }, call: { enableLsp: true, enableIrc: true } },
+			"read-only tools without IRC in plan mode",
+			{ session: { planMode: true }, call: { enableIrc: true } },
 			{
 				effectiveAgent: { tools: ["read", "grep", "glob", "web_search", "ast_grep"], spawns: undefined },
-				enableLsp: false,
 				enableIrc: false,
 			},
 		],
@@ -298,35 +288,6 @@ describe("structured subagent policy", () => {
 		],
 	])("rejects %s", async (_name, policyCase, message) => {
 		await expect(resolvePolicy(policyCase)).rejects.toThrow(message);
-	});
-
-	it("rescans agents when a plugin provider is disabled while an earlier discovery is in flight", async () => {
-		const previouslyDisabled = getDisabledProviders();
-		enableProvider("omp-plugins");
-		const firstEntered = Promise.withResolvers<void>();
-		const releaseFirst = Promise.withResolvers<void>();
-		let scans = 0;
-		vi.spyOn(discoveryModule, "discoverAgents").mockImplementation(async () => {
-			const pluginsEnabled = isProviderEnabled("omp-plugins");
-			if (++scans === 1) {
-				firstEntered.resolve();
-				await releaseFirst.promise;
-			}
-			const agents = pluginsEnabled ? [AGENT, { ...AGENT, name: "plugin-worker" }] : [AGENT];
-			return { agents, projectAgentsDir: null };
-		});
-		try {
-			const first = resolveEffectiveSubagentPolicy(request({ agent: "plugin-worker" }));
-			await firstEntered.promise;
-			disableProvider("omp-plugins");
-			const second = resolveEffectiveSubagentPolicy(request({ agent: "plugin-worker" }));
-			releaseFirst.resolve();
-
-			expect((await first).agent.name).toBe("plugin-worker");
-			await expect(second).rejects.toThrow('Unknown agent "plugin-worker"');
-		} finally {
-			setDisabledProviders(previouslyDisabled);
-		}
 	});
 
 	it("rejects recursion, plan-mode isolation controls, and plan-mode eval tools before discovery", async () => {
@@ -397,15 +358,12 @@ describe("structured subagent dispatch", () => {
 		expect(dispatched[0]?.effort).toBeUndefined();
 	});
 
-	it("pins a tagged agent to its model until an operator override or a spawn hook replaces it", async () => {
+	it("pins a tagged agent to its model until an operator override replaces it", async () => {
 		mockDiscovery();
 		const tagged: AgentDefinition = { ...AGENT, name: "m1", model: ["b/y"] };
 		const dispatched = captureDispatch();
-		const spawnTagged = (config: Config = {}, reroute?: string) => {
-			const parent = session({ sessionAgents: [tagged], config });
-			if (reroute) parent.emitBeforeSubagentSpawn = async () => ({ model: reroute });
-			return settle({ session: parent, agent: "m1" });
-		};
+		const spawnTagged = (config: Config = {}, model?: string) =>
+			settle({ session: session({ sessionAgents: [tagged], config }), agent: "m1", ...(model ? { model } : {}) });
 
 		await spawnTagged();
 		await spawnTagged({ "task.agentModelOverrides": { m1: GPT } });
@@ -508,78 +466,16 @@ describe("structured subagent dispatch", () => {
 		expect(trailingExplicit.modelRolePatternEndIndex).toBe(1);
 	});
 
-	it("detaches a concrete before_subagent_spawn reroute from the original role, or blocks before leasing", async () => {
-		mockDiscovery({ ...AGENT, model: ["@definition"] });
-		const OPUS = "anthropic/claude-opus-4-5";
-		const childSession = session({ config: { modelRoles: { definition: OPUS } } });
-		const events: BeforeSubagentSpawnEvent[] = [];
-		childSession.emitBeforeSubagentSpawn = async event => {
-			events.push(event);
-			return events.length === 1 ? { model: GPT, note: "pool test" } : { block: true, reason: "pool exhausted" };
-		};
-		const dispatched = captureDispatch();
-
-		// Frontend preflight is side-effect free: stateful routers must not advance.
-		await resolveEffectiveSubagentPolicy(request({ session: childSession }));
-		expect(events).toEqual([]);
-
-		await runStructuredSubagent(request({ session: childSession }));
-		expect(dispatched[0]).toMatchObject({ modelOverride: [GPT], modelRoute: "pool test" });
-		expect(dispatched[0]?.modelRole).toBeUndefined();
-		expect(events[0]).toEqual({
-			type: "before_subagent_spawn",
-			agent: "worker",
-			invocationKind: "task",
-			modelRole: "definition",
-			patterns: [OPUS],
-		});
-
-		for (const index of [undefined, 2]) {
-			const blocked = request({
-				session: childSession,
-				parentToolCallId: "call_task",
-				index,
-				identity: { label: "Cheap" },
-			});
-			const error = await runStructuredSubagent(blocked).catch((cause: unknown) => cause);
-			expect(error).toBeInstanceOf(StructuredSubagentError);
-			expect(error).toMatchObject({ kind: "preflight", message: "pool exhausted" });
-		}
-		expect(
-			events
-				.slice(1)
-				.map(({ spawnKey, parentToolCallId, itemIndex }) => ({ spawnKey, parentToolCallId, itemIndex })),
-		).toEqual([
-			{ spawnKey: "Cheap", parentToolCallId: "call_task", itemIndex: 0 },
-			{ spawnKey: "Cheap", parentToolCallId: "call_task", itemIndex: 2 },
-		]);
-		expect(dispatched).toHaveLength(1);
-		expect(artifactsDirsFromRegistry()).toEqual([]);
-	});
-
-	it("suppresses plan capability sources while preserving non-plan propagation", async () => {
+	it("suppresses MCP in plan and restricted children while preserving non-plan propagation", async () => {
 		mockDiscovery();
 		const mcpManager = {};
-		const extensionPaths = ["/plugins/example.ts"];
-		const preparedExtensions = [
-			{ path: extensionPaths[0], resolvedPath: extensionPaths[0], factory: () => {}, error: null },
-		];
-		const customToolPaths = [{ path: "/tools/example.ts", source: "project" }];
-		const sources = { mcpManager, extensionPaths, customToolPaths };
-		let explicitRoot = "/plugins/explicit";
-		const extensionRoots = () => ({
-			explicit: [explicitRoot],
-			mode: "explicit-only" as const,
-			configured: ["/plugins/configured"],
-			configuredLevel: "project" as const,
-		});
 		const getApiKey = async () => "exact-account-key";
 		const options = captureDispatch();
 		for (const runSession of [
-			Object.assign(session({ planMode: true }), sources),
-			Object.assign(session(), sources, { preparedExtensions, effectiveExtensionRoots: extensionRoots }),
+			Object.assign(session({ planMode: true }), { mcpManager }),
+			Object.assign(session(), { mcpManager }),
 			Object.assign(session(), { enableMCP: false }),
-			Object.assign(session(), sources, { restrictToolNames: true, getApiKey }),
+			Object.assign(session(), { mcpManager, restrictToolNames: true, getApiKey }),
 		]) {
 			await settle({ session: runSession });
 		}
@@ -587,51 +483,18 @@ describe("structured subagent dispatch", () => {
 		const suppressed = {
 			enableMCP: false,
 			restrictToolNames: true,
-			preloadedExtensionPaths: [],
-			preloadedCustomToolPaths: [],
 		};
 		expect(options[0]).toMatchObject(suppressed);
-		expect(options[1]).toMatchObject({
-			enableMCP: true,
-			restrictToolNames: false,
-			mcpManager,
-			preloadedExtensionPaths: extensionPaths,
-			preloadedPreparedExtensions: preparedExtensions,
-			preloadedCustomToolPaths: customToolPaths,
-		});
-		expect(options[1]?.extensionRoots?.()).toEqual(extensionRoots());
-		explicitRoot = "/plugins/explicit-after-spawn";
-		expect(options[1]?.extensionRoots?.().explicit).toEqual([explicitRoot]);
+		expect(options[1]).toMatchObject({ enableMCP: true, restrictToolNames: false, mcpManager });
 		expect(options[2]).toMatchObject({ enableMCP: false });
 		expect(options[3]).toMatchObject({ ...suppressed, getApiKey });
 		for (const index of [0, 2, 3]) expect(options[index]?.mcpManager).toBeUndefined();
-	});
-
-	it("forwards a restricted parent's extension-tool opt-in to its children (#20291)", async () => {
-		mockDiscovery();
-		const preparedExtensions = [{ path: "<inline-0>", resolvedPath: "<inline-0>", factory: () => {}, error: null }];
-		const options = captureDispatch();
-		for (const runSession of [
-			Object.assign(session(), { preparedExtensions, restrictToolNames: true, allowRestrictedExtensionTools: true }),
-			Object.assign(session(), { preparedExtensions, restrictToolNames: true }),
-		]) {
-			await settle({ session: runSession });
-		}
-
-		expect(options[0]).toMatchObject({
-			restrictToolNames: true,
-			allowRestrictedExtensionTools: true,
-			preloadedPreparedExtensions: preparedExtensions,
-		});
-		expect(options[1]?.allowRestrictedExtensionTools).toBeFalsy();
 	});
 
 	it("keeps nothing of the spawning session alive in what a parked child retains", async () => {
 		// A parked child keeps its spawn options (its revive capture) while revivable. Nothing in them may
 		// hold the spawning session: a lead whose lanes spawn reviewers would keep every finished lane alive.
 		mockDiscovery();
-		const roots = { explicit: [], mode: "merge" as const, configured: [], configuredLevel: "user" as const };
-		const extensionRoots = () => roots;
 		// createAgentSession gives every tool session its own protocol options; the fallback built from a
 		// bare test session would close over that session.
 		const localProtocolOptions = { getArtifactsDir: () => null, getSessionId: () => null };
@@ -653,7 +516,7 @@ describe("structured subagent dispatch", () => {
 		for (let i = 0; i < 3; i++) {
 			const parent = session();
 			cfgEvalToolsEnabled.set(parent.settings, true);
-			Object.assign(parent, { effectiveExtensionRoots: extensionRoots, localProtocolOptions });
+			Object.assign(parent, { localProtocolOptions });
 			spawners.push(new WeakRef(parent));
 			await settle({ session: parent, customTools: createEvalCustomTools(parent, [descriptor]) });
 		}
@@ -664,7 +527,6 @@ describe("structured subagent dispatch", () => {
 		expect(await liveAfterGc(spawners)).toBeLessThanOrEqual(1);
 		expect(kept).toHaveLength(3);
 		for (const options of kept) {
-			expect(options.extensionRoots?.()).toBe(roots);
 			expect(options.customTools?.map(tool => tool.name)).toEqual(["review_echo"]);
 		}
 		// With its spawner gone, the child's kernel-defined tool reports itself unavailable.
@@ -1027,7 +889,6 @@ describe("session upstream routing inheritance", () => {
 			sessionManager: SessionManager.inMemory(dir.path()),
 			model: routedModel,
 			enableMCP: false,
-			enableLsp: false,
 			hasUI: false,
 		});
 
@@ -1074,7 +935,6 @@ describe("session upstream routing inheritance", () => {
 			model: parentModel,
 			thinkingLevel: Effort.Medium,
 			enableMCP: false,
-			enableLsp: false,
 			hasUI: false,
 		});
 

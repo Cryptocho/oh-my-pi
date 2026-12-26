@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
@@ -14,7 +15,9 @@ import type { RpcCommand, RpcPromptStatus } from "@oh-my-pi/pi-coding-agent/mode
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { isRecord, readJsonl, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import type { ExtensionActions } from "../src/extensibility/extensions/types";
+import type { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import { type InitializeExtensionsOptions, initializeExtensions } from "../src/modes/runtime-init";
+import { rememberBuiltinRunner } from "../src/session/agent-session-internal";
 import { type AgentSession, type AgentSessionEvent, PromptDroppedError } from "../src/session/agent-session";
 import type { CostCapRefusal } from "../src/session/cost-gate";
 import { USER_INTERRUPT_LABEL } from "../src/session/messages";
@@ -72,10 +75,15 @@ async function extensionActions(
 	options: Partial<InitializeExtensionsOptions> = {},
 ): Promise<ExtensionActions> {
 	const captured = Promise.withResolvers<ExtensionActions>();
+	const runner = {
+		initialize: captured.resolve,
+		onError: () => {},
+		emit: async () => {},
+	} as unknown as ExtensionRunner;
 	const session = {
-		extensionRunner: { initialize: captured.resolve, onError: () => {}, emit: async () => {} },
 		...members,
 	} as unknown as AgentSession;
+	rememberBuiltinRunner(session, runner);
 	await initializeExtensions(session, {
 		reportSendError: () => {},
 		reportRuntimeError: event => {
@@ -91,6 +99,7 @@ const custom = { customType: "test", content: "context", display: true, details:
 const agentStart: AgentSessionEvent = { type: "agent_start" };
 
 const WAIT_MS = 5_000;
+const TEST_MODEL = getBundledModel("openai", "gpt-4o-mini")!;
 const interrupt = { reason: USER_INTERRUPT_LABEL };
 // The normalization spy holds these bytes before any image decoder sees them.
 const image: ImageContent = { type: "image", mimeType: "image/png", data: "AAAA" };
@@ -417,6 +426,7 @@ describe("reportPromptResult with a real AgentSession", () => {
 		});
 		const laterTurn = hold();
 		const { session, mock } = createTestSession({
+			model: TEST_MODEL,
 			responses: [
 				async () => {
 					await laterTurn.wait();
@@ -446,6 +456,7 @@ describe("reportPromptResult with a real AgentSession", () => {
 		const firstTurn = Promise.withResolvers<void>();
 		const laterTurn = hold();
 		const { session, agent, mock } = createTestSession({
+			model: TEST_MODEL,
 			responses: [
 				() => {
 					firstTurn.resolve();
@@ -493,6 +504,7 @@ describe("reportPromptResult with a real AgentSession", () => {
 
 	test("reports completion only at the retried run's yield", async () => {
 		const { session, mock } = createTestSession({
+			model: TEST_MODEL,
 			settings: {
 				"retry.enabled": true,
 				"retry.baseDelayMs": 5,

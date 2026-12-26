@@ -7,9 +7,10 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as jsContextManager from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { disposeAllKernelSessions } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
-import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { ExtensionRuntime } from "../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../src/extensibility/extensions/runner";
+import { ExtensionToolWrapper } from "../src/extensibility/extensions/wrapper";
+import { withBuiltinRunner } from "../src/session/agent-session-internal";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -99,16 +100,20 @@ async function writeThroughEval(id: string, cwd: string, files: { path: string; 
 		streamFn: mock.stream,
 		convertToLlm,
 	});
-	const session = new AgentSession({
-		agent,
-		sessionManager: manager,
-		settings,
-		modelRegistry,
-		extensionRunner,
-		toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
-		ttsrManager,
-		autoApprove: true,
-	});
+	const session = new AgentSession(
+		withBuiltinRunner(
+			{
+				agent,
+				sessionManager: manager,
+				settings,
+				modelRegistry,
+				toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
+				ttsrManager,
+				autoApprove: true,
+			},
+			extensionRunner,
+		),
+	);
 	sessionRef.current = session;
 	try {
 		await session.prompt("Use eval to write the source files.");

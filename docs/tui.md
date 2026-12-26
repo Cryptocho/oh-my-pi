@@ -1,23 +1,14 @@
-# TUI integration for extensions and custom tools
+# TUI library and debug tool
 
-This document covers the **current** UI contract used by `packages/coding-agent` and `packages/tui` (`@oh-my-pi/pi-tui`) for extension UI, custom tool UI, and custom renderers.
+This document covers the `packages/tui` (`@oh-my-pi/pi-tui`) component model
+and the repository's TUI debug tool.
 
 ## What this subsystem is
 
 The runtime has two layers:
 
 - **UI library (`packages/tui`)**: reactive runtime and JSX, the retained node tree, a native backend (Tern Surface Protocol) and a terminal backend (layout, per-kind painters, focus/input widgets, frame writer), the terminal driver (I/O), text and theme.
-- **Integration layer (`packages/coding-agent/src/ui/**`, `src/modes/**`)**: the interactive shell, screens, tool presenters, and the controllers that mount extension/custom-tool views, wire keybindings/theme, and restore the composer.
-
-## Runtime behavior by mode
-
-| Mode                | `ctx.ui.custom(...)` availability | Notes                                                                                                                          |
-| ------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| Interactive TUI     | Supported                         | View is shown in place of the composer or as an overlay, focused, and must call `done(result)` to resolve.                     |
-| Background/headless | Not interactive                   | UI context is no-op (`hasUI === false`).                                                                                       |
-| RPC mode            | Not mounted                       | `custom()` is implemented as unsupported UI and returns `undefined as never`; do not depend on interactive UI in RPC handlers. |
-
-If your extension/tool can run headless, guard with `ctx.hasUI` / `pi.hasUI`. RPC can expose `hasUI === true` for protocol-backed dialogs while still not supporting `custom()`; `hasUI` alone does not guarantee a component can be mounted.
+- **Integration layer (`packages/coding-agent/src/ui/**`, `src/modes/**`)**: the interactive shell, screens, tool presenters, and controllers for built-in UI.
 
 ## Project-local TUI debug tool
 
@@ -106,15 +97,7 @@ const rows = { render: (width: number) => lines.map(line => truncate(replaceTabs
 
 ### Keys
 
-In the terminal backend a key is offered to `onKey(key)` handlers from the focused node up the focus path (return `true` to stop it), then to the focused kind's widget (an `editor` turns it into `edit` events), then to the host's global `onKey`. `KeyEvent.id` is canonical (`ctrl+c`, `shift+enter`, `up`, `a`); `kind` is `press`, `repeat` or `release`. A rows object in `ctx.ui.custom` receives raw key and paste input in `handleInput(data)` instead.
-
-### Match app keybinding actions
-
-Extension UI factories receive a `KeybindingsManager` (interactive mode; an in-memory instance carrying the default bindings, not the user's `keybindings.yml`) so you can match action ids instead of hardcoding keys:
-
-```ts
-<col onKey={key => (keybindings.matches(key, "app.interrupt") ? (done(undefined), true) : false)}>…</col>
-```
+In the terminal backend a key is offered to `onKey(key)` handlers from the focused node up the focus path (return `true` to stop it), then to the focused kind's widget (an `editor` turns it into `edit` events), then to the host's global `onKey`. `KeyEvent.id` is canonical (`ctrl+c`, `shift+enter`, `up`, `a`); `kind` is `press`, `repeat` or `release`. A canvas node can receive raw key and paste input through its `handleInput(data)` method.
 
 ### Built-in widgets follow the keymap
 
@@ -122,109 +105,20 @@ pi-tui's terminal widgets (`picker`, `prefs`, `menu`, `button`/`buttons`, `edito
 
 ### Mouse
 
-For wheel input in a terminal overlay, open it with `ctx.ui.custom(factory, { overlay: true, mouse: "click" })`. Use `"drag"` to also get button drags or `"any"` for all motion. `"off"` disables reporting; omission inherits the underlying mode. Closing the overlay restores that mode.
-
 A `<canvas>` receives reports over its painted rows through `onMouse(event)`. `row` and `col` are zero-based canvas coordinates. Wheel ticks use `button: "wheel-up"` or `"wheel-down"` (also `"wheel-left"` and `"wheel-right"`) with `action: "press"`. Return `true` to consume the report. Canvas `onMouse` is terminal-only; it does not run in Tern.
 
-## Focus, overlays, and cursor
+## Focus and cursor
 
 - The surface tracks one focused node; both backends draw the caret/focus ring there and route keys to it.
-- `ctx.ui.custom(factory)` without options shows the view in place of the composer (in Tern, right above it: the composer folds to one row under the view while the view holds the keys); `{ overlay: true }` draws it over the transcript, `fullscreen: true` on the alternate screen. `onHandle` receives `{ closed, close(), isFocused() }`; `isFocused()` reports whether keyboard focus is on the overlay or a node inside it.
-- An `editor`/`input` node places the terminal cursor itself; rows objects have no cursor.
+- An `editor`/`input` node places the terminal cursor itself.
 
 ### Built-in full-screen surfaces
 
-The coding-agent integration also mounts built-in full-screen surfaces outside `ctx.ui.custom(...)`. [Agent Hub](./agent-hub.md) is the live roster and control surface for subagents. Its file-backed transcript viewer borrows the alternate screen while it is open, then restores the Hub beneath it on close.
-
-## Mount points and return contracts
-
-## 1) Extension UI (`ExtensionUIContext`)
-
-Current signature (`extensibility/extensions/types.ts`):
-
-```ts
-custom<T>(factory: ExtensionCustomFactory<T>, options?: ExtensionCustomOptions): Promise<T>
-
-type ExtensionCustomFactory<T> = (
-  ui: ExtensionUiHost, // requestRender(), size(), suspend(run)
-  theme: ExtensionTheme,
-  keybindings: KeybindingsManager,
-  done: (result: T) => void,
-) => ExtensionRender | Promise<ExtensionRender>;
-```
-
-`ExtensionRender` (`extensibility/extensions/render-types.ts`) is pi-tui nodes or a rows object (`render(width)`, optional `handleInput(data)`, `dispose()`).
-
-Behavior in interactive mode (`extension-ui-controller.ts`):
-
-- Saves composer text.
-- Without `options.overlay`, shows your view in place of the composer (Tern keeps the composer, folded under it); with it, as an overlay (`fullscreen` for the alternate screen).
-- `options.onHandle` receives the overlay handle.
-- `options.signal` aborts the flow and rejects its promise with the signal's reason (or `AbortError`); a view returned after cancellation is disposed rather than mounted.
-- Focuses your view: a node root takes focus (handle keys with `onKey`); a rows object gets raw input in `handleInput`.
-- On `done(result)`: disposes the view, closes the overlay if present, restores the composer and its text, resolves the promise.
-  Call `done(...)` to complete successfully; factory failures and signal cancellation reject the promise.
-
-## 2) Hook/custom-tool UI context (`HookUIContext`)
-
-`custom(factory)` in `extensibility/hooks/types.ts` takes the same factory as
-`ExtensionUIContext.custom` (no options). Guard terminal-only UI with
-`pi.hasUI` when the hook may also run headless.
-
-## 3) Custom tool call/result renderers
-
-Custom tools and extension tools can return an `ExtensionRender` from:
-
-- `renderCall(args, options, theme)`
-- `renderResult(result, options, theme, args?)`
-
-`options` (`RenderResultOptions`, `tools/details/renderer.ts`) includes `expanded`, `isPartial`, `spinnerFrame?`, and call-state flags such as `argsComplete`.
-
-`packages/coding-agent/src/ui/tools/legacy.ts` runs these hooks and draws their parts inside the custom-tool box. Nodes are drawn by the terminal and by Tern; rows objects by the terminal only (Tern keeps the generic tool card). See [Rendering extension points](./extensions.md#rendering-extension-points).
-
-## Lifecycle and cancellation
-
-- Nodes are disposed with the view; register teardown for timers, subprocesses, watchers or sockets with `onCleanup` inside the view, or `dispose()` on a rows object. Teardown must be idempotent.
-- `done(...)` should be called exactly once from your view.
-- For cancellable long-running UI, pass an `AbortSignal` through `options.signal` or call `done(undefined)` from your own cancel key.
+The coding-agent integration mounts built-in full-screen surfaces. [Agent Hub](./agent-hub.md) is the live roster and control surface for subagents. Its file-backed transcript viewer borrows the alternate screen while it is open, then restores the Hub beneath it on close.
 
 ## Pause status
 
 The `/pause` screen shows the same local turn-and-job state in ANSI and TSP: draining turns and running jobs count, while parked or finished turns do not. When both counts reach zero, it hides the rows and signals readiness. These counts cover OMP-tracked work only, not device-wide idleness.
-
-## Realistic custom view example (extension command)
-
-```tsx
-/** @jsxImportSource @oh-my-pi/pi-tui */
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { signal } from "@oh-my-pi/pi-tui";
-
-export default function extension(pi: ExtensionAPI): void {
-	pi.registerCommand("pick-model", {
-		description: "Pick a model profile",
-		handler: async (_args, ctx) => {
-			if (!ctx.hasUI) return;
-
-			const cursor = signal("fast");
-			const selected = await ctx.ui.custom<string | undefined>((_ui, _theme, keybindings, done) => (
-				<picker
-					items={[
-						{ id: "fast", label: "Fast" },
-						{ id: "balanced", label: "Balanced" },
-						{ id: "quality", label: "Quality" },
-					]}
-					selected={cursor}
-					onSelect={id => cursor.set(id)}
-					onActivate={id => done(id)}
-					onKey={key => (keybindings.matches(key, "app.interrupt") ? (done(undefined), true) : false)}
-				/>
-			));
-
-			if (selected) ctx.ui.notify(`Selected profile: ${selected}`, "info");
-		},
-	});
-}
-```
 
 ## Key implementation files
 
@@ -235,10 +129,4 @@ export default function extension(pi: ExtensionAPI): void {
 - `packages/tui/src/text/width.ts` — width/truncation/wrapping/tab primitives.
 - `packages/coding-agent/src/config/keybindings/keybindings.ts` / `app-keybindings.ts` — action mapping, disk loading, widget keymap fill.
 - `packages/coding-agent/src/ui/shell/*` — the interactive shell (transcript, dock, overlays).
-- `packages/coding-agent/src/modes/controllers/extension-ui-controller.ts` — interactive mounting/unmounting for extension/hook/custom-tool UI.
-- `packages/coding-agent/src/ui/extensions/render-output.tsx` — turning an `ExtensionRender` into nodes (rows → `canvas`).
-- `packages/coding-agent/src/extensibility/extensions/types.ts`, `render-types.ts` — extension UI and renderer contracts.
-- `packages/coding-agent/src/extensibility/hooks/types.ts` — hook UI contract.
-- `packages/coding-agent/src/extensibility/custom-tools/types.ts` — custom tool execute/render contracts.
-- `packages/coding-agent/src/ui/tools/legacy.ts` — running `renderCall`/`renderResult` hooks.
 - `packages/coding-agent/src/tools/context.ts` — tool UI context propagation (`hasUI`, `ui`).

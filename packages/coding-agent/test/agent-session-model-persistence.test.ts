@@ -147,13 +147,12 @@ describe("AgentSession model persistence", () => {
 			modelRegistry: sharedModelRegistry,
 			sessionManager,
 			settings,
-			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
 			promptTemplates: [],
 			slashCommands: [],
 			enableMCP: false,
-			enableLsp: false,
+
 			skipPythonPreflight: true,
 		});
 		session = result.session;

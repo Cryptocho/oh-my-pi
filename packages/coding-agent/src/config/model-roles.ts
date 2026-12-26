@@ -14,6 +14,7 @@ import type { Settings } from "./settings";
 import { cfgCycleOrder, cfgModelTags } from "./model-settings";
 import { isForegroundKey } from "@oh-my-pi/pi-tui/theme/schema";
 import type { ModelBrowserRoleInfo } from "../modes/view-model/overlays/model-browser";
+import { isRegisteredSearchEngine } from "../web/search/provider";
 
 /** Canonical prefix for a configured model role selector. */
 export const MODEL_ROLE_ALIAS_PREFIX = "@";
@@ -45,7 +46,8 @@ function acceptsTinyOrChat(model: Model): boolean {
 
 function acceptsWeb(model: Model): boolean {
 	const kind = modelKind(model);
-	return kind === "search" || (kind === "chat" && model.webSearch !== undefined);
+	if (kind === "search") return model.id === "hosted" || isRegisteredSearchEngine(model.id);
+	return kind === "chat" && model.webSearch === "gemini" && model.api === "google-generative-ai";
 }
 
 function acceptsJudge(model: Model): boolean {

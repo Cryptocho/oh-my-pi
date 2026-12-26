@@ -1,14 +1,12 @@
-import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import { beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-/** `lsp` settings turn LSP on for the session; without them its writes bypass LSP. */
-function createSession(cwd: string, lsp?: Record<string, unknown>): ToolSession {
+function createSession(cwd: string): ToolSession {
 	return {
 		cwd,
 		hasUI: false,
@@ -16,8 +14,7 @@ function createSession(cwd: string, lsp?: Record<string, unknown>): ToolSession 
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => path.join(cwd, "artifacts"),
 		allocateOutputArtifact: async () => ({ id: "artifact-1", path: path.join(cwd, "artifact-1.log") }),
-		settings: Settings.isolated(lsp),
-		enableLsp: lsp !== undefined,
+		settings: Settings.isolated(),
 	};
 }
 
@@ -34,25 +31,16 @@ describe("write tool shebang chmod", () => {
 	beforeAll(async () => {
 		await Settings.init({ inMemory: true });
 	});
-	afterEach(() => vi.restoreAllMocks());
 
-	async function write(path: string, cwd: string, content: string, lsp?: Record<string, unknown>) {
-		const result = await new WriteTool(createSession(cwd, lsp)).execute("write", { path, content });
+	async function write(path: string, cwd: string, content: string) {
+		const result = await new WriteTool(createSession(cwd)).execute("write", { path, content });
 		return { madeExecutable: result.details?.madeExecutable, text: resultText(result) };
 	}
 
-	it.each([
-		["ordinary write", undefined],
-		["LSP without a server", {}],
-		["LSP without format or diagnostics", { "lsp.formatOnWrite": false, "lsp.diagnosticsOnWrite": false }],
-	] as const)("adds executable bits for a shebang on %s", async (_name, lsp) => {
-		if (lsp) {
-			vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
-			vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([]);
-		}
+	it("adds executable bits for a shebang", async () => {
 		await using dir = await TempDir.create("omp-write-shebang-");
 		const file = dir.join("run.sh");
-		const result = await write(file, dir.path(), script, lsp);
+		const result = await write(file, dir.path(), script);
 		if (process.platform === "win32") {
 			expect(result.madeExecutable).toBeUndefined();
 			expect(result.text).not.toContain(notice);

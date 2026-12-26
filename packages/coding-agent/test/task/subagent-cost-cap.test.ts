@@ -15,7 +15,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
-import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { runSubprocess } from "../../src/task/executor";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
@@ -108,7 +108,6 @@ it.each([
 				settings,
 				costGate: gate,
 				outputSchema: structured ? {} : undefined,
-				enableLsp: false,
 				enableMCP: false,
 				enableIrc: false,
 			});

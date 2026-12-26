@@ -6,25 +6,17 @@ import type { NamedSecretEntry } from "../secrets/obfuscator";
 import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { NotifyBatch } from "../async/notify";
 import type { Rule } from "../capability/rule";
-import type { EffectiveExtensionRoots } from "../capability/types";
 import type { EvalPreludeDefinition } from "../eval/preludes";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
 import { EditTool } from "../edit";
 import { checkPythonKernelAvailability } from "../eval/py/kernel";
-import type { ToolPathWithSource } from "../extensibility/custom-tools";
-import type {
-	BeforeSubagentSpawnEvent,
-	BeforeSubagentSpawnEventResult,
-	PreparedExtension,
-	TodoBackendChange,
-} from "../extensibility/extensions/types";
+import type { TodoBackendChange } from "../extensibility/extensions/types";
 import type { Skill, SkillRediscoveryHost } from "../extensibility/skills";
 import type { GoalModeState, GoalRuntime } from "../goals";
 import { GoalTool } from "../goals/tools/goal-tool";
 import type { LocalProtocolOptions } from "../internal-urls";
 import type { DaemonCompletionEvent } from "../daemon/protocol";
-import { LspTool } from "../lsp/tool";
 import type { MCPManagerApi, MCPToolScope } from "../mcp";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import type { PlanModeState } from "../plan-mode/state";
@@ -102,7 +94,6 @@ import { cfgCompactionExperimentalContextManagement } from "../session/context-s
 import { cfgPythonInterpreter } from "../eval/settings";
 import { cfgExternalThinking } from "../session/settings";
 import { cfgGoalEnabled } from "../goals/settings";
-import { cfgLspEnabled } from "../lsp/settings";
 import { cfgMcpNamespaceThreshold } from "../mcp/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgTaskMaxRecursionDepth } from "../task/settings";
@@ -127,29 +118,6 @@ export type ImageAttachmentEntry = {
 	/** Existing content-addressed file path containing the original image bytes. */
 	sourcePath: string;
 };
-
-/**
- * A late LSP diagnostics result that arrived after the edit/write tool already
- * returned. Surfaced to the model and the transcript via
- * {@link ToolSession.queueDeferredDiagnostics}, batched through the session
- * yield queue like background-job results.
- */
-export interface DeferredDiagnosticsEntry {
-	/** Absolute path the diagnostics belong to (the renderer shortens it). */
-	path: string;
-	/** One-line severity summary, e.g. "2 errors". */
-	summary: string;
-	/** Formatted, ready-to-display diagnostic lines. */
-	messages: string[];
-	/** True when any message is error severity. */
-	errored: boolean;
-	/**
-	 * Evaluated at injection time (in the dispatcher's stale check): drop the entry
-	 * when a newer mutation to the same file has superseded it, so the model never
-	 * sees diagnostics for stale content.
-	 */
-	isStale(): boolean;
-}
 
 /** A file write reported through {@link ToolSession.recordFileChange}. */
 export interface FileChangeReport {
@@ -221,7 +189,7 @@ export interface ToolSession {
 	workspaceTree?: WorkspaceTree;
 	/** Pre-loaded skills */
 	skills?: readonly Skill[];
-	/** Skill names an extension hid from the session's `<skills>` listing; subagents inherit them as hidden. */
+	/** Skill names hidden from the session's `<skills>` listing; subagents inherit them as hidden. */
 	hiddenSkillNames?: ReadonlySet<string>;
 	/**
 	 * Frozen skill-URI hint visibility: snapshot taken at the last system-prompt
@@ -255,36 +223,6 @@ export interface ToolSession {
 	 * only from the top-level session's process-global snapshot.
 	 */
 	activeRules?: readonly Rule[];
-	/**
-	 * Pre-discovered extension source paths. Forwarded to subagents so they
-	 * skip the FS scan but still re-bind extensions to their own session-scoped
-	 * `ExtensionAPI` (cwd, eventBus, runtime). Inline extension factories
-	 * (`<inline-N>`) are NOT included — those are session-local.
-	 */
-	extensionPaths?: string[];
-	/** Imported extension factories safe to rebind in child sessions. */
-	preparedExtensions?: PreparedExtension[];
-	/**
-	 * Session-local extension roots for task-tool construction and post-startup
-	 * sub-discovery: explicit SDK roots, discovery mode, and configured
-	 * `extensions:`. A provider (not a stored value) so it is materialized live
-	 * per discovery call — a runtime override or settings reload is reflected,
-	 * never a construction-time snapshot. Keeps the task surface byte-identical
-	 * to the scoped load. A standalone function, never a `this`-bound method:
-	 * subagents forward it as is, and a parked subagent keeps it for revival
-	 * after its parent is gone.
-	 */
-	effectiveExtensionRoots?: () => EffectiveExtensionRoots;
-	/**
-	 * Pre-discovered custom-tool source paths from `.omp/tools/`, `.claude/tools/`,
-	 * plugins, etc. Forwarded to subagents so they skip the FS scan but still
-	 * re-bind tools to their own session-scoped `CustomToolAPI`.
-	 */
-	customToolPaths?: ToolPathWithSource[];
-	/** Whether LSP integrations are enabled */
-	enableLsp?: boolean;
-	/** Whether LSP is limited to navigation and diagnostics. */
-	lspReadOnly?: boolean;
 	/** Whether this invocation may expose IRC. `false` removes it even for subagents. */
 	enableIrc?: boolean;
 	/**
@@ -316,8 +254,6 @@ export interface ToolSession {
 	 * required yield tool). Suppresses automatic tool-set expansion.
 	 */
 	restrictToolNames?: boolean;
-	/** Restricted session that admits its bound extensions' tools; restricted task subagents inherit it. */
-	allowRestrictedExtensionTools?: boolean;
 	/** Task recursion depth (0 = top-level, 1 = first child, etc.) */
 	taskDepth?: number;
 	/**
@@ -445,15 +381,6 @@ export interface ToolSession {
 	getActiveModel?: () => Model | undefined;
 	/** Get the session's live per-family service tiers (undefined = none). Source of truth for subagent `tier.subagent: inherit`. */
 	getServiceTierByFamily?: () => ServiceTierByFamily | undefined;
-	/**
-	 * Fires `before_subagent_spawn` on this session's extensions before a child's
-	 * model resolves. `signal` cancels awaiting handlers. Undefined when the
-	 * session has no extension runner.
-	 */
-	emitBeforeSubagentSpawn?(
-		event: BeforeSubagentSpawnEvent,
-		signal?: AbortSignal,
-	): Promise<BeforeSubagentSpawnEventResult | undefined>;
 	/** Auth storage for passing to subagents (avoids re-discovery) */
 	authStorage?: import("../session/auth-storage").AuthStorage;
 	/** Model registry for passing to subagents (avoids re-discovery) */
@@ -586,15 +513,6 @@ export interface ToolSession {
 	registerDisposeCallback?(callback: () => void): (() => void) | void;
 	/** Register cleanup that runs when this ToolSession adopts a different session ID. */
 	registerSessionChangeCallback?(callback: () => void): (() => void) | void;
-	/** Queue late LSP diagnostics (arrived after an edit/write returned) to be shown
-	 *  in the transcript and delivered to the model at the next yield, like background
-	 *  job results. */
-	queueDeferredDiagnostics?(entry: DeferredDiagnosticsEntry): void;
-	/** Bump and return the session-global mutation counter for `path`. Edit/write
-	 *  tools call this on every file mutation so stale late-diagnostics can be dropped. */
-	bumpFileMutationVersion?(path: string): number;
-	/** Read the current session-global mutation counter for `path` (0 if never mutated). */
-	getFileMutationVersion?(path: string): number;
 	/**
 	 * Journal a file write made by this agent's edit tools (full contents; `null` = file absent),
 	 * so selective commits (`/commit`, the eval `commit` namespace) can attribute its lines.
@@ -638,7 +556,6 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	glob: s => new GlobTool(s, { rootPathAlias: true }),
 	grep: s => new GrepTool(s),
 	find: s => new FindTool(s),
-	lsp: LspTool.createIf,
 	checkpoint: CheckpointTool.createIf,
 	rewind: RewindTool.createIf,
 	context_notes: ContextNotesTool.createIf,
@@ -713,7 +630,6 @@ async function buildBuiltinToolPlan(
 ): Promise<BuiltinToolPlan> {
 	const restrictToolNames = session.restrictToolNames === true;
 	const includeYield = session.requireYieldTool === true;
-	const enableLsp = session.enableLsp ?? true;
 	const mainSession = !restrictToolNames && session.isSubagentSession !== true && (session.taskDepth ?? 0) === 0;
 	const requestedTools = restrictToolNames
 		? normalizeToolNames(toolNames ?? [])
@@ -821,7 +737,6 @@ async function buildBuiltinToolPlan(
 			if (!goalEnabled || !mainSession) return false;
 			return true;
 		}
-		if (name === "lsp") return enableLsp && cfgLspEnabled.get(session.settings);
 		// Without an edit tool, bash is the remaining way to modify existing files.
 		if (name === "edit") return !editDisabled;
 		if (name === "bash") return editDisabled || cfgBashEnabled.get(session.settings);

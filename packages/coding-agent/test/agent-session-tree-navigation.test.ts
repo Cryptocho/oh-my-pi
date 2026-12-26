@@ -1,28 +1,14 @@
 /** E2E: AgentSession tree navigation with branch summarization (needs ANTHROPIC_API_KEY). */
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { createTestSession, e2eApiKey, type TestSessionContext } from "./utilities";
 
 describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e2e", () => {
 	let ctx: TestSessionContext;
-	let observeTreePreparation: boolean;
-	let treePreparationStarted: PromiseWithResolvers<void>;
-
 	beforeEach(async () => {
-		observeTreePreparation = false;
-		treePreparationStarted = Promise.withResolvers<void>();
-		const extensionRunner = {
-			hasHandlers: vi.fn((eventType: string) => observeTreePreparation && eventType === "session_before_tree"),
-			emit: vi.fn().mockImplementation(async () => {
-				treePreparationStarted.resolve();
-				return undefined;
-			}),
-		} as unknown as ExtensionRunner;
 		ctx = await createTestSession({
 			systemPrompt: ["You are a helpful assistant. Reply with just a few words."],
 			settingsOverrides: { compaction: { keepRecentTokens: 1 } },
-			extensionRunner,
 		});
 	});
 
@@ -107,10 +93,8 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 		const entryCount = ctx.sessionManager.getEntries().length;
 		const leafBefore = ctx.sessionManager.getLeafId();
 
-		// At session_before_tree the abort controller exists, so aborting cannot race setup.
-		observeTreePreparation = true;
+		// navigateTree installs its summary abort controller before the first asynchronous lookup.
 		const navigation = ctx.session.navigateTree(users[0].id, { summarize: true });
-		await treePreparationStarted.promise;
 		ctx.session.abortBranchSummary();
 		const result = await navigation;
 

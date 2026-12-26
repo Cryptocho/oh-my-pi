@@ -8,8 +8,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
-// An id the startup catalog lacks may still come from an extension or account discovery, so
-// `--provider p --model id` defers like `--model p/id` instead of exiting before either has run.
+// A known provider may have no model rows until catalog/account discovery, so
+// `--provider p --model id` defers like `--model p/id` instead of exiting too early.
 describe("--provider with a model the startup catalog lacks", () => {
 	const tempDir = TempDir.createSync("pi-cli-provider-deferral-");
 	const authStorage = createInMemoryAuthStorage();
@@ -48,8 +48,8 @@ describe("--provider with a model the startup catalog lacks", () => {
 	});
 });
 
-// A colon inside an id (`auto:eea`, a gateway's region rule) is not a thinking suffix, so an
-// extension-registered id that has one defers too. A real thinking suffix still fails here.
+// A colon inside an id (`auto:eea`, a gateway's region rule) is not a thinking suffix and can
+// still be resolved by the later catalog pass. A real thinking suffix still fails here.
 describe("--model with a colon in a model id the startup catalog lacks", () => {
 	const tempDir = TempDir.createSync("pi-cli-colon-deferral-");
 	const authStorage = createInMemoryAuthStorage();
@@ -68,9 +68,9 @@ describe("--model with a colon in a model id the startup catalog lacks", () => {
 		return buildSessionOptions(parseArgs(args), [], SessionManager.inMemory(), modelRegistry, Settings.isolated());
 	}
 
-	test("defers an extension provider's id with a colon", async () => {
-		const options = await build(["--model", "ext-gateway/auto:eea"]);
-		expect(options.modelPattern).toBe("ext-gateway/auto:eea");
+	test("defers a provider-qualified model id with a colon", async () => {
+		const options = await build(["--model", "configured-gateway/auto:eea"]);
+		expect(options.modelPattern).toBe("configured-gateway/auto:eea");
 	});
 
 	test("defers a --provider id with a colon", async () => {
@@ -81,7 +81,7 @@ describe("--model with a colon in a model id the startup catalog lacks", () => {
 	});
 
 	test("still fails at once on an unknown id with a thinking suffix", async () => {
-		await expect(build(["--model", "ext-gateway/unknown-model:high"])).rejects.toThrow("exited with 1");
+		await expect(build(["--model", "configured-gateway/unknown-model:high"])).rejects.toThrow("exited with 1");
 	});
 });
 
@@ -122,8 +122,6 @@ function spawnPrintCli(home: string, args: string[], env: Record<string, string>
 			process.execPath,
 			path.resolve(import.meta.dir, "../src/cli.ts"),
 			"--no-title",
-			"--no-lsp",
-			"--no-extensions",
 			"--no-tools",
 			"--no-session",
 			"-p",

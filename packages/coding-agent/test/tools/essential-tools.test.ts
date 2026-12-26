@@ -2,10 +2,10 @@
 // `tools.commands` on that unmounts it from the top-level schema and breaks the `bash` command transport.
 import { expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { CustomToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/wrapper";
-import { extensionToolSourceInfo } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { RegisteredToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { CustomToolAdapter } from "../../src/extensibility/custom-tools/wrapper";
+import { extensionToolSourceInfo } from "../../src/extensibility/extensions/loader";
+import type { ExtensionRunner } from "../../src/extensibility/extensions/runner";
+import { RegisteredToolAdapter } from "../../src/extensibility/extensions/wrapper";
 import { BUILTIN_TOOLS } from "@oh-my-pi/pi-coding-agent/tools";
 import {
 	defaultLoadModeForToolName,

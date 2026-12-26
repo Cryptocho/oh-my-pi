@@ -9,9 +9,8 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEnoent, parseFrontmatter } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, parseFrontmatter } from "@oh-my-pi/pi-utils";
 import { SKILL_DEFAULT_IGNORES, SKILL_LIMITS, SKILL_NAME_MAX, SKILL_NAME_RE } from "@oh-my-pi/pi-wire/skillshare";
-import { validateAgentSkillFrontmatter } from "../discovery/agent-plugin-format";
 import { CREDENTIAL_PATTERNS } from "../secrets/patterns";
 import { type TarEntry, writeTar } from "./tar";
 
@@ -75,6 +74,70 @@ function parseSkillFrontmatter(text: string, source: string): Record<string, unk
 	}
 }
 
+/** Closed Agent Skills frontmatter fields accepted by Skillshare. */
+const SKILL_FIELDS: ReadonlySet<string> = new Set([
+	"name",
+	"description",
+	"license",
+	"allowed-tools",
+	"metadata",
+	"compatibility",
+]);
+
+/** Skill names use Unicode letters/digits and hyphens, as in the skills-ref reference validator. */
+const SKILL_NAME_CHARS_RE = /^[\p{L}\p{N}-]+$/u;
+
+function validateSkillName(raw: unknown): string | null {
+	if (typeof raw !== "string" || raw.trim().length === 0) return `missing required "name"`;
+	const name = raw.trim().normalize("NFKC");
+	if (Array.from(name).length > 64) return `"name" exceeds 64 characters`;
+	if (name !== name.toLowerCase()) return `"name" must be lowercase`;
+	if (name.startsWith("-") || name.endsWith("-")) return `"name" cannot start or end with a hyphen`;
+	if (name.includes("--")) return `"name" cannot contain consecutive hyphens`;
+	if (!SKILL_NAME_CHARS_RE.test(name)) return `invalid "name" ${JSON.stringify(name)}`;
+	return null;
+}
+
+/** Validate the closed Agent Skills frontmatter used by a publishable Skillshare package. */
+function validateSkillFrontmatter(frontmatter: Record<string, unknown>): string | null {
+	for (const key in frontmatter) {
+		if (!SKILL_FIELDS.has(key)) return `unexpected frontmatter field "${key}"`;
+	}
+
+	const nameViolation = validateSkillName(frontmatter.name);
+	if (nameViolation !== null) return nameViolation;
+
+	const description = frontmatter.description;
+	if (typeof description !== "string" || description.trim().length === 0) {
+		return `missing required "description"`;
+	}
+	if (description.length > 1024) return `"description" exceeds 1024 characters`;
+
+	const license = frontmatter.license;
+	if (license !== undefined && typeof license !== "string") return `"license" must be a string`;
+
+	const compatibility = frontmatter.compatibility;
+	if (compatibility !== undefined) {
+		if (typeof compatibility !== "string") return `"compatibility" must be a string`;
+		if (compatibility.length > 500) return `"compatibility" exceeds 500 characters`;
+	}
+
+	const metadata = frontmatter.metadata;
+	if (metadata !== undefined) {
+		if (!isRecord(metadata)) return `"metadata" must be a map of string keys to string values`;
+		for (const key in metadata) {
+			if (typeof metadata[key] !== "string") return `"metadata.${key}" must be a string`;
+		}
+	}
+
+	const allowedTools = frontmatter["allowed-tools"];
+	if (allowedTools !== undefined && typeof allowedTools !== "string") {
+		return `"allowed-tools" must be a string`;
+	}
+
+	return null;
+}
+
 interface RegistryFrontmatter {
 	name: string;
 	version: string;
@@ -84,10 +147,8 @@ interface RegistryFrontmatter {
 /** Agent Skills spec validation plus the registry's stricter rules (see `@oh-my-pi/pi-wire/skillshare`). */
 function validateRegistryFrontmatter(frontmatter: Record<string, unknown>): RegistryFrontmatter {
 	const rawName = typeof frontmatter.name === "string" ? frontmatter.name : "";
-	// The package id comes from `name`, not the checkout directory (CI clones
-	// into the repository name), so the spec's directory match is checked
-	// against the name itself.
-	const violation = validateAgentSkillFrontmatter(frontmatter, rawName.trim());
+	// The package id comes from `name`, not the checkout directory (CI clones into the repository name).
+	const violation = validateSkillFrontmatter(frontmatter);
 	if (violation !== null) throw new Error(`${SKILL_FILE}: ${violation}`);
 	if (!SKILL_NAME_RE.test(rawName) || rawName.length > SKILL_NAME_MAX) {
 		throw new Error(

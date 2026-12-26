@@ -70,15 +70,7 @@ describe("InteractiveMode restart", () => {
 			settings: Settings.isolated(),
 			modelRegistry,
 		});
-		const mode = new InteractiveMode(
-			session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			createModeTerminal().frame,
-		);
+		const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, createModeTerminal().frame);
 		process.argv = [originalArgv[0], originalArgv[1], ...argv];
 		await beforeRestart?.(mode);
 		// Stop only at the process replacement boundary; teardown and argv production run for real.

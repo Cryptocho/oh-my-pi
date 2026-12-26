@@ -12,7 +12,6 @@ import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
 	resolveAgentModelSelection,
-	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
 	getModelMatchPreferences,
 	resolveModelOverride,
@@ -25,8 +24,6 @@ import {
 } from "../config/compaction-threshold";
 import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
 import type { Settings } from "../config/settings";
-import { isProviderEnabled } from "../capability";
-import type { EffectiveExtensionRoots } from "../capability/types";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
@@ -184,8 +181,6 @@ export interface StructuredSubagentRequest {
 	onArtifactsRetained?: (cleanup: () => Promise<void>) => void;
 	/** Task UI agents keep live registry references; eval one-shots normally do not. */
 	keepAlive?: boolean;
-	/** Task frontends may inherit LSP; eval frontends normally set this false. */
-	enableLsp?: boolean;
 	/** Explicitly pass false for plan mode or invocation kinds that must not use IRC. */
 	enableIrc?: boolean;
 	/** `0` disables executor wall-clock timeout. Undefined inherits settings. */
@@ -217,8 +212,6 @@ export interface EffectiveSubagentPolicy {
 	modelRolePatternEndIndex?: number;
 	/** The startup selector, rather than the configured role value, explicitly pinned effort. */
 	modelRoleEffortOverride?: boolean;
-	/** Extension routing note explaining a `before_subagent_spawn` model replacement. */
-	modelRoute?: string;
 	/** The agent's tagged tier, else its exact-name `task.agentServiceTierOverrides` entry; applied after model resolution. */
 	serviceTierOverride?: ServiceTierInheritSettingValue;
 	/** Exact-name entry normalized to both child compaction threshold fields. */
@@ -240,7 +233,6 @@ export interface EffectiveSubagentPolicy {
 	isIsolated: boolean;
 	mergeMode: "patch" | "branch";
 	applyChanges: boolean;
-	enableLsp: boolean;
 	enableIrc: boolean;
 	/** Caller `effort` hint to apply; dropped when the agent's level comes from the user's `^model:level` tag. */
 	effort?: TaskEffort;
@@ -467,25 +459,15 @@ function preflightPerCallModel(
 	return grants;
 }
 
-/**
- * In-flight agent discovery, keyed by resolved cwd, the effective extension
- * roots and the provider/source toggles `discoverAgents` consults. Concurrent
- * preflights (task batch items, eval `agent()` fan-out) share one disk scan;
- * the entry is dropped when the scan settles, so any later call rescans and
- * policy resolution stays as fresh as before. A toggle flipped mid-scan changes
- * the key, so later callers rescan under the new policy. The live
- * `discoverAgents` binding is part of the entry so spies swapped mid-flight
- * never receive a stale result.
- */
+/** Concurrent preflights share a native agent scan for the same cwd. */
 const inflightDiscovery = new Map<string, { fn: typeof discoverAgents; promise: Promise<DiscoveryResult> }>();
 
-function discoverAgentsShared(cwd: string, extensionRoots?: EffectiveExtensionRoots): Promise<DiscoveryResult> {
+function discoverAgentsShared(cwd: string): Promise<DiscoveryResult> {
 	const fn = discoverAgents;
-	const policy = [isProviderEnabled("omp-plugins"), isProviderEnabled("claude-plugins")].join(",");
-	const key = `${path.resolve(cwd)}\0${policy}\0${JSON.stringify(extensionRoots ?? null)}`;
+	const key = path.resolve(cwd);
 	const existing = inflightDiscovery.get(key);
 	if (existing && existing.fn === fn) return existing.promise;
-	const promise = fn(cwd, undefined, extensionRoots);
+	const promise = fn(cwd);
 	const entry = { fn, promise };
 	inflightDiscovery.set(key, entry);
 	const clear = () => {
@@ -514,7 +496,7 @@ export async function resolveEffectiveSubagentPolicy(
 	const denial = spawnDenial(request.session, agentName, request.blockedAgent);
 	if (denial) throw new StructuredSubagentError("preflight", denial);
 
-	const discovery = await discoverAgentsShared(request.session.cwd, request.session.effectiveExtensionRoots?.());
+	const discovery = await discoverAgentsShared(request.session.cwd);
 	const sessionAgents = request.session.getSessionAgents?.() ?? [];
 	const agents = [...discovery.agents, ...sessionAgents];
 	const agent = getAgent(agents, agentName);
@@ -656,58 +638,10 @@ export async function resolveEffectiveSubagentPolicy(
 		applyChanges:
 			request.isolation?.apply ??
 			(request.invocationKind === "task" ? cfgTaskIsolationApply.get(request.session.settings) : true),
-		enableLsp: !planMode && (request.enableLsp ?? request.session.enableLsp ?? true),
 		enableIrc:
 			!planMode &&
 			(request.enableIrc ?? (request.session.enableIrc !== false && isSessionIrcEnabled(request.session))),
 		effort: userTaggedEffort ? undefined : request.effort,
-	};
-}
-
-/**
- * Fire `before_subagent_spawn` for an actual child dispatch. Kept out of
- * {@link resolveEffectiveSubagentPolicy} because frontends run that as a
- * side-effect-free preflight too; stateful routing handlers must see exactly
- * one event per spawned child.
- */
-async function applySpawnHook(
-	request: StructuredSubagentRequest,
-	policy: EffectiveSubagentPolicy,
-): Promise<EffectiveSubagentPolicy> {
-	const emit = request.session.emitBeforeSubagentSpawn;
-	if (!emit) return policy;
-	const spawnKey =
-		request.identity?.id ??
-		request.identity?.label ??
-		(request.parentToolCallId !== undefined ? `${request.parentToolCallId}:${request.index ?? 0}` : undefined);
-	const spawnResult = await emit(
-		{
-			type: "before_subagent_spawn",
-			agent: policy.agentName,
-			invocationKind: request.invocationKind,
-			modelRole: policy.modelRole,
-			patterns: policy.modelOverride ?? [],
-			spawnKey,
-			...(request.parentToolCallId !== undefined
-				? { parentToolCallId: request.parentToolCallId, itemIndex: request.index ?? 0 }
-				: {}),
-		},
-		request.signal,
-	);
-	if (spawnResult?.block) {
-		throw new StructuredSubagentError("preflight", spawnResult.reason ?? "Subagent spawn blocked by extension.");
-	}
-	if (spawnResult?.model === undefined) return policy;
-	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
-	if (replacement.length === 0) return policy;
-	return {
-		...policy,
-		modelOverride: replacement,
-		modelRole: undefined,
-		modelRolePatternStartIndex: undefined,
-		modelRolePatternEndIndex: undefined,
-		modelRoleEffortOverride: false,
-		modelRoute: spawnResult.note,
 	};
 }
 
@@ -801,7 +735,7 @@ async function refreshSkillsForAutoload(session: ToolSession, agent: AgentDefini
 }
 
 function resolveAutoloadSkills(session: ToolSession, agent: AgentDefinition) {
-	// Skills an extension hid from this session's listing stay hidden (still loadable) in the child's.
+	// Skills the parent hid from its listing stay hidden (still loadable) in the child's.
 	const hidden = session.hiddenSkillNames;
 	const skills = (session.skills ?? []).map(skill =>
 		hidden?.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill,
@@ -849,7 +783,6 @@ function buildExecutorOptions(
 		modelRolePatternStartIndex: policy.modelRolePatternStartIndex,
 		modelRolePatternEndIndex: policy.modelRolePatternEndIndex,
 		modelRoleEffortOverride: policy.modelRoleEffortOverride,
-		modelRoute: policy.modelRoute,
 		serviceTierOverride: policy.serviceTierOverride,
 		compactionThresholdOverride: policy.compactionThresholdOverride,
 		cacheRetentionOverride: policy.cacheRetentionOverride,
@@ -883,13 +816,9 @@ function buildExecutorOptions(
 		sessionStorage: lease.sessionFile ? session.sessionManager?.getStorage?.() : undefined,
 		persistArtifacts: !lease.temporary,
 		artifactsDir: lease.artifactsDir,
-		enableLsp: policy.enableLsp,
 		enableIrc: policy.enableIrc,
 		maxRuntimeMs: request.maxRuntimeMs,
 		restrictToolNames,
-		// The opt-in belongs to a restricted parent; plan mode restricting an
-		// unrestricted parent's child does not admit extension tools.
-		allowRestrictedExtensionTools: session.allowRestrictedExtensionTools,
 		keepAlive: request.keepAlive,
 		signal: request.signal,
 		eventBus: session.eventBus,
@@ -919,16 +848,6 @@ function buildExecutorOptions(
 		workspaceTree: session.workspaceTree,
 		promptTemplates: session.promptTemplates,
 		rules: session.rules,
-		// Root policy and module paths have separate jobs: the live policy drives
-		// recursive sub-discovery; preloaded paths only avoid re-scanning/reusing
-		// parent-bound extension instances while constructing the child.
-		// Forward the provider itself, never bound to `session`: the child's revive
-		// capture outlives its parking, so a bound copy would keep this parent's
-		// whole session graph alive for as long as the child can be revived.
-		extensionRoots: session.effectiveExtensionRoots,
-		preloadedExtensionPaths: restrictToolNames ? [] : session.extensionPaths,
-		preloadedPreparedExtensions: session.preparedExtensions,
-		preloadedCustomToolPaths: restrictToolNames ? [] : session.customToolPaths,
 		localProtocolOptions,
 		parentArtifactManager: session.getArtifactManager?.() ?? undefined,
 		parentTelemetry: session.getTelemetry?.(),
@@ -1090,7 +1009,7 @@ function describeSalvagedWork(result: SingleResult): string {
  * lease or child dispatch; callers keep responsibility for their result text.
  */
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
-	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
+	const policy = await resolveEffectiveSubagentPolicy(request);
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
 	const temporaryHolds = lease.temporary ? holdTemporaryArtifacts(lease) : undefined;
 	let agentId: string | undefined;

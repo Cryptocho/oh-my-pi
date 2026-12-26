@@ -39,7 +39,7 @@ export function supersedesYield(message: AgentMessage | undefined): boolean {
 }
 
 /**
- * Whether the session's last turn was a deliberate stop (Esc, an extension's `ctx.abort()`, a parent's
+ * Whether the session's last turn was a deliberate stop (Esc, a runtime abort, a parent's
  * kill). A reminder would restart the run it ended and let a later yield hide the stop. The
  * session's own pauses and a budget stop abort without the user-interrupt flag, so they do not count.
  */

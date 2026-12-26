@@ -566,7 +566,7 @@ export interface BuildSystemPromptOptions {
 	excludeAgentsMd?: boolean;
 	/** Skills provided directly to system prompt construction. */
 	skills?: readonly Skill[];
-	/** Skill names extensions hid from the `<skills>` listing (`ctx.hideSkill`); still loadable. */
+	/** Skill names hidden from this session's `<skills>` listing; still loadable. */
 	hiddenSkills?: ReadonlySet<string>;
 	/** Pre-loaded rulebook rules (descriptions, excluding TTSR and always-apply). */
 	rules?: Array<{ name: string; description?: string; path: string; globs?: string[] }>;
@@ -1036,8 +1036,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	const toolListMode = !inlineToolDescriptors && nativeTools;
 	// Build tool descriptions for system prompt rendering.
 	const toolPromptNames = new Map<string, string>(toolNames.map(name => [name, tools?.get(name)?.wireName ?? name]));
-	// Mounted tool commands count as present for prompt gates ({% if "lsp" in tools %})
-	// and are referred to by their bare name, which is also the command to run.
+	// Mounted tool commands are referred to by their bare name, which is also the command to run.
 	// The Tool Inventory list stays limited to tools with a top-level definition.
 	for (const mounted of mountedCommands) {
 		if (!toolPromptNames.has(mounted.name)) toolPromptNames.set(mounted.name, mounted.name);

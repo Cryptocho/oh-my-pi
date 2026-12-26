@@ -33,7 +33,7 @@ beforeEach(() => {
 	session = {
 		cwd: temp.path(),
 		hasUI: false,
-		enableLsp: false,
+
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated({

@@ -61,13 +61,12 @@ describe("Eval first-call guide messages", () => {
 				"tools.artifactTailBytes": 1,
 			}),
 			model: getBundledModel("openai", "gpt-4o-mini"),
-			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
 			promptTemplates: [],
 			slashCommands: [],
 			enableMCP: false,
-			enableLsp: false,
+
 			skipPythonPreflight: true,
 		});
 		sessions.push(session);

@@ -24,7 +24,6 @@ export function parsePrepaintMode(value: string): PrepaintMode | undefined {
  */
 const PREPAINT_SAFE_FLAGS: Record<string, true> = {
 	"--no-session": true,
-	"--no-extensions": true,
 	"--no-skills": true,
 	"--no-rules": true,
 	"--no-context-files": true,
@@ -32,22 +31,18 @@ const PREPAINT_SAFE_FLAGS: Record<string, true> = {
 	"--no-judge": true,
 	"--no-spotlight": true,
 	"--offline": true,
-	"--no-lsp": true,
 	"--no-title": true,
 	"--no-pty": true,
 };
 
 /**
  * Value flags that keep the frame valid; the value follows as the next token or
- * after `=`. `-e`/`--extension` only registers a path and the extension loads
- * later (issue #20158); `--append-system-prompt` only reaches the model, never
- * the first frame (terminal hosts such as Tern pass it on every launch);
+ * after `=`. `--append-system-prompt` only reaches the model, never the first
+ * frame (terminal hosts such as Tern pass it on every launch);
  * `--config` overlays are checked once read (`overlaysKeepPrepaint`);
  * `--prepaint` picks the mode.
  */
 const PREPAINT_VALUE_FLAGS: Record<string, true> = {
-	"-e": true,
-	"--extension": true,
 	"--append-system-prompt": true,
 	"--config": true,
 	"--only-mcp": true,
@@ -77,7 +72,7 @@ export function scanPrepaintArgv(argv: readonly string[]): PrepaintArgv {
 			if (PREPAINT_SAFE_FLAGS[arg] !== true) safe = false;
 			continue;
 		}
-		// A missing `--config`/`--extension` value is a usage error the regular parse reports later.
+		// A missing `--config` value is a usage error the regular parse reports later.
 		const value = eq === -1 ? argv[++index] : arg.slice(eq + 1);
 		if (flag === "--prepaint") mode = parsePrepaintMode(value ?? "") ?? "off";
 		else if (flag === "--config" && value !== undefined) overlays.push(value);

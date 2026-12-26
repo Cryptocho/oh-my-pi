@@ -136,7 +136,7 @@ Batches flow through a bounded `tokio::sync::mpsc::Sender<Vec<Match>>` (each bat
 1. Caller passes `GlobOptions` directly. `pattern` and `path` are required in the generated type.
 2. Rust resolves the search path through `omp_xfs::fs::resolve_dir` using the selected filesystem and runs `omp_xfs::glob::glob`, which normalizes and compiles the pattern into a `omp_xfs::glob::Selector`. An empty/whitespace pattern becomes `"*"`.
 3. Entry source: a `omp_xfs::walk::collect` walk pruned by the selector (no deeper than the pattern reaches, never into subtrees no match can be in). `walk::Options::cache` from `GlobOptions.cache` enables the listing cache on the native filesystem for minimal-detail walks.
-   - Descendant links are not followed by default. `followLinks: true` uses the walker's cycle-safe link following; the filesystem provider owns mount containment. Glob and find enable it only for explicit `skill://` roots and enforce the plugin/skill boundary in their URL filesystem.
+   - Descendant links are not followed by default. `followLinks: true` uses the walker's cycle-safe link following; the filesystem provider owns mount containment. Glob and find enable it only for explicit `skill://` roots and enforce the skill-root boundary in their URL filesystem.
 4. Filtering:
    - skip `.git` always;
    - `includeNodeModules`, when supplied, controls node-module inclusion; when omitted, inclusion is inferred from whether the pattern mentions `node_modules`;

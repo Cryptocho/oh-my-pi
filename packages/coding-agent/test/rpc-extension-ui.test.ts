@@ -1,10 +1,8 @@
 import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type {
-	ExtensionAskDialogQuestion,
-	ExtensionUIDialogOptions,
-} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { ExtensionAskDialogQuestion } from "../src/extensibility/extensions";
+import type { UIDialogOptions } from "../src/ui/dialog-types";
 import { MAX_RPC_FRAME_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import {
 	type PendingExtensionRequest,
@@ -66,8 +64,8 @@ function spawnChild(temp: TempDir, args: string[], timeout = 20_000) {
 	});
 }
 
-/** Spawns an offline SDK runtime with the given inline `extensions` and `runRpcMode` options source. */
-async function spawnRuntime(temp: TempDir, extensions: string, rpcOptions = "") {
+/** Spawns an offline RPC runtime with test-only mode options and no external extension loader. */
+async function spawnRpcRuntime(temp: TempDir, rpcOptions = "") {
 	const fixturePath = temp.join("runtime.ts");
 	await Bun.write(
 		fixturePath,
@@ -75,15 +73,11 @@ async function spawnRuntime(temp: TempDir, extensions: string, rpcOptions = "") 
 import { createAgentSession, Settings } from ${JSON.stringify(path.join(SRC, "sdk.ts"))};
 import { runRpcMode } from ${JSON.stringify(path.join(SRC, "modes/rpc/rpc-mode.ts"))};
 globalThis.fetch = async () => { throw new Error("Offline UI fixture refuses network"); };
-let extensionState;
 const { session } = await createAgentSession({
   cwd: process.cwd(),
   toolNames: [],
   enableMCP: false,
-  enableLsp: false,
-  disableExtensionDiscovery: true,
   settings: Settings.isolated({ "compaction.enabled": false }),
-  extensions: [${extensions}],
 });
 await runRpcMode(session${rpcOptions ? `, ${rpcOptions}` : ""});
 `,
@@ -145,9 +139,8 @@ function rpcClient(child: Child, onUiRequest: (frame: Frame) => object | undefin
 describe("RPC extension UI over a live process", () => {
 	it("notifies the co-resident Remote host after a direct set_todos RPC write", async () => {
 		await using temp = await TempDir.create("rpc-todo-notification-");
-		const child = await spawnRuntime(
+		const child = await spawnRpcRuntime(
 			temp,
-			"",
 			`{
   onTodoChanged() {
     process.stderr.write("todo-bridge-changed");
@@ -178,261 +171,6 @@ describe("RPC extension UI over a live process", () => {
 		expect(await stderr).toContain("todo-bridge-changed");
 	}, 30_000);
 
-	it("keeps extension dialogs headless while tool selections round-trip", async () => {
-		await using temp = await TempDir.create("rpc-headless-tool-ui-");
-		const child = await spawnRuntime(
-			temp,
-			`pi => {
-    pi.on("session_start", async (_event, ctx) => {
-      const confirmed = await ctx.ui.confirm("Extension confirm", "Must not reach the host");
-      ctx.ui.notify("Extension notification");
-      extensionState = { hasUI: ctx.hasUI, confirmed };
-    });
-  }`,
-			`{
-  headless: true,
-  setToolUIContext(ui, hasUI) {
-    void ui.select("Tool choice", ["Keep", "Deploy"]).then(selected => {
-      ui.notify(JSON.stringify({ toolHasUI: hasUI, selected, extension: extensionState }));
-    });
-  },
-}`,
-		);
-		const stderr = new Response(child.stderr).text();
-		const requests: Frame[] = [];
-		let result: unknown;
-		try {
-			for await (const frame of readJsonl<unknown>(child.stdout)) {
-				if (!isRecord(frame) || frame.type !== "extension_ui_request") continue;
-				requests.push(frame);
-				if (frame.method === "select") {
-					await sendFrame(child, {
-						type: "extension_ui_response",
-						id: frame.id,
-						value: "Deploy",
-					});
-				} else if (frame.method === "notify") {
-					result = JSON.parse(String(frame.message));
-					break;
-				} else {
-					throw new Error(`Unexpected extension UI: ${JSON.stringify(frame)}`);
-				}
-			}
-		} finally {
-			child.stdin.end();
-			await child.exited;
-		}
-		expect(result, await stderr).toEqual({
-			toolHasUI: true,
-			selected: "Deploy",
-			extension: { hasUI: false, confirmed: false },
-		});
-		expect(requests.map(frame => frame.method)).toEqual(["select", "notify"]);
-		expect(requests[0]).toMatchObject({
-			title: "Tool choice",
-			options: ["Keep", "Deploy"],
-		});
-	}, 30_000);
-
-	/** An RPC runtime whose extension awaits a form in `session_start` and has a `/probe` command. */
-	const startupDialogRuntime = (temp: TempDir) =>
-		spawnRuntime(
-			temp,
-			`pi => {
-    pi.registerCommand("probe", {
-      // A command's context is built per call, so it sees whether set_ask_dialog took effect.
-      handler: async (_args, ctx) => ctx.ui.notify("askDialog:" + typeof ctx.ui.askDialog),
-    });
-    pi.on("session_start", async (_event, ctx) => {
-      ctx.ui.notify(JSON.stringify((await ctx.ui.formDialog("<form><input name='trust'></form>"))?.data));
-    });
-  }`,
-		);
-
-	it("answers a dialog session_start awaits, running commands sent meanwhile only after startup, in order", async () => {
-		await using temp = await TempDir.create("rpc-startup-dialog-");
-		const child = await startupDialogRuntime(temp);
-		const stderr = new Response(child.stderr).text();
-		const seen: string[] = [];
-		let formId: unknown;
-		for await (const frame of readJsonl<unknown>(child.stdout)) {
-			if (!isRecord(frame)) continue;
-			if (frame.type === "extension_ui_request" && frame.method === "form") {
-				formId = frame.id;
-				// Held until startup finishes; set_ask_dialog is served during startup independently of forms.
-				for (const id of ["s1", "s2"]) child.stdin.write(`${JSON.stringify({ id, type: "get_state" })}\n`);
-				child.stdin.write(`${JSON.stringify({ id: "p", type: "prompt", message: "/probe" })}\n`);
-				child.stdin.write(`${JSON.stringify({ id: "s3", type: "get_state" })}\n`);
-				await sendFrame(child, {
-					id: "ask",
-					type: "set_ask_dialog",
-					enabled: true,
-				});
-			} else if (frame.type === "response" && frame.id === "ask") {
-				seen.push("ask");
-				await sendFrame(child, {
-					type: "extension_ui_response",
-					id: formId,
-					data: { trust: "yes" },
-				});
-			} else if (frame.type === "extension_ui_request" && frame.method === "notify") {
-				seen.push(String(frame.message));
-			} else if (frame.type === "response" && typeof frame.id === "string" && /^(s\d|p)$/.test(frame.id)) {
-				seen.push(`${frame.id}:${frame.success}`);
-				// Drain stdout to its end: closing the reader early would break the child's output pipe.
-				if (frame.id === "s3") child.stdin.end();
-			}
-		}
-		await child.exited;
-		// The probe's own frames race the later state responses; every other frame's order is fixed.
-		expect(
-			seen.filter(entry => entry !== "p:true" && entry !== "askDialog:function"),
-			await stderr,
-		).toEqual(["ask", '{"trust":"yes"}', "s1:true", "s2:true", "s3:true"]);
-		expect(seen).toContain("askDialog:function");
-	}, 30_000);
-
-	it("rejects a dialog session_start awaits when stdin closes, so the process still exits", async () => {
-		await using temp = await TempDir.create("rpc-startup-dialog-eof-");
-		const child = await startupDialogRuntime(temp);
-		const stderr = new Response(child.stderr).text();
-		for await (const frame of readJsonl<unknown>(child.stdout)) {
-			if (isRecord(frame) && frame.type === "extension_ui_request" && frame.method === "form") child.stdin.end();
-		}
-		const exitCode = await child.exited;
-		expect({ exitCode, signal: child.signalCode }, await stderr).toEqual({
-			exitCode: 0,
-			signal: null,
-		});
-	}, 30_000);
-
-	it("rejects secret login input, completes ordinary OAuth input, and logs the stored account out", async () => {
-		await using temp = await TempDir.create("rpc-login-");
-		const extensionPath = temp.join("login.mjs");
-		await Bun.write(
-			extensionPath,
-			`
-export default function(pi) {
-  globalThis.fetch = async () => { throw new Error("Offline login fixture refuses network"); };
-  // rpc-alias is a second login for rpc-ordinary's credentials, like openai-codex-device.
-  for (const [id, secret, storeCredentialsAs] of [["rpc-secret", true], ["rpc-ordinary", false], ["rpc-alias", false, "rpc-ordinary"]]) {
-    pi.registerProvider(id, {
-      baseUrl: "http://127.0.0.1:9/v1",
-      api: "openai-completions",
-      models: [{ id: "fixture", name: "Offline fixture", reasoning: false, input: ["text"], contextWindow: 4096, maxTokens: 512, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
-      oauth: {
-        name: id,
-        storeCredentialsAs,
-        login: async callbacks => {
-          callbacks.onAuth({ url: "https://example.invalid/authorize" });
-          return callbacks.onPrompt({ message: id, ...(secret ? { secret: true } : {}) });
-        }
-      }
-    });
-  }
-}
-`,
-		);
-		const child = spawnChild(temp, [
-			CLI,
-			"--trusted-extension",
-			extensionPath,
-			"--mode",
-			"rpc",
-			"--provider",
-			"anthropic",
-			"--model",
-			"claude-sonnet-4-5",
-		]);
-		const inputTitles: string[] = [];
-		const rpc = rpcClient(child, frame => {
-			if (frame.method !== "input") return undefined;
-			inputTitles.push(String(frame.title));
-			return { value: crypto.randomUUID() };
-		});
-		const providers = (...expected: Array<[string, boolean]>) => ({
-			data: {
-				providers: expect.arrayContaining(
-					expected.map(([id, authenticated]) => expect.objectContaining({ id, authenticated })),
-				),
-			},
-		});
-		try {
-			expect(
-				await rpc.request({
-					type: "login",
-					providerId: "rpc-secret",
-					id: "secret",
-				}),
-			).toMatchObject({
-				command: "login",
-				success: false,
-				error: expect.stringContaining("requires secret input"),
-			});
-			expect(
-				await rpc.request({
-					type: "login",
-					providerId: "rpc-ordinary",
-					id: "ordinary",
-				}),
-			).toMatchObject({
-				command: "login",
-				success: true,
-			});
-			expect(inputTitles).toEqual(["rpc-ordinary"]);
-			// The alias stores under rpc-ordinary, so it is authenticated by the same credential.
-			expect(await rpc.request({ type: "get_login_providers", id: "loggedIn" })).toMatchObject(
-				providers(["rpc-ordinary", true], ["rpc-alias", true]),
-			);
-			const accounts = await rpc.request({
-				type: "get_logout_accounts",
-				providerId: "rpc-alias",
-				id: "accounts",
-			});
-			// Read before matching: Bun's toMatchObject strips fields matched by objectContaining.
-			const credentialId = ((accounts.data as Frame).accounts as Frame[])[0]!.credentialId;
-			expect(accounts).toMatchObject({
-				success: true,
-				data: {
-					accounts: [expect.objectContaining({ provider: "rpc-ordinary", active: true })],
-				},
-			});
-			expect(
-				await rpc.request({
-					type: "logout",
-					providerId: "rpc-alias",
-					credentialId,
-					id: "logout",
-				}),
-			).toEqual({
-				id: "logout",
-				type: "response",
-				command: "logout",
-				success: true,
-				data: {},
-			});
-			expect(
-				await rpc.request({
-					type: "logout",
-					providerId: "rpc-ordinary",
-					credentialId,
-					id: "stale",
-				}),
-			).toMatchObject({
-				success: false,
-				error: expect.stringContaining("is not stored for rpc-ordinary"),
-			});
-			// Without a provider the credential store would list every provider's accounts.
-			expect(await rpc.request({ type: "get_logout_accounts", id: "noProvider" })).toMatchObject({ success: false });
-			expect(await rpc.request({ type: "get_login_providers", id: "providers" })).toMatchObject({
-				success: true,
-				...providers(["rpc-secret", false], ["rpc-ordinary", false], ["rpc-alias", false]),
-			});
-		} finally {
-			await rpc.close();
-		}
-	}, 30_000);
-
 	it.skipIf(process.platform === "win32")(
 		"reports why Antigravity CLI cannot log in over RPC",
 		async () => {
@@ -455,7 +193,6 @@ export default function(pi) {
 				"claude-sonnet-4-5",
 				"--no-session",
 				"--no-tools",
-				"--no-extensions",
 				"--no-skills",
 				"--no-rules",
 			]);
@@ -479,177 +216,6 @@ export default function(pi) {
 		},
 		30_000,
 	);
-
-	it("submits the ask tool's whole form without opt-in, independently of extension ask dialogs", async () => {
-		await using temp = await TempDir.create("rpc-ask-dialog-");
-		const extensionPath = temp.join("scripted-ask.ts");
-		// Scripted model: a user message ending in ask arguments as JSON becomes an ask call; a tool result ends the turn.
-		await Bun.write(
-			extensionPath,
-			`
-import { createAssistantMessageEventStream } from "@oh-my-pi/pi-ai";
-export default function (pi) {
-	pi.registerProvider("scripted", {
-		baseUrl: "http://127.0.0.1:9/v1",
-		apiKey: "scripted-key",
-		api: "scripted-ask",
-		models: [{ id: "ask", name: "Scripted ask", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 32768, maxTokens: 1024 }],
-		streamSimple: (model, context) => {
-			const stream = createAssistantMessageEventStream();
-			const last = context.messages.findLast(entry => entry.role === "user" || entry.role === "toolResult");
-			const text = last?.role === "user" ? last.content.map(part => part.text ?? "").join("") : "";
-			const argsAt = text.indexOf('{"html"');
-			const message = {
-				role: "assistant", api: model.api, provider: model.provider, model: model.id,
-				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-				timestamp: Date.now(), content: [{ type: "text", text: "done" }], stopReason: "stop",
-			};
-			stream.push({ type: "start", partial: message });
-			if (argsAt >= 0) {
-				const toolCall = { type: "toolCall", id: "ask-" + context.messages.length, name: "ask", arguments: JSON.parse(text.slice(argsAt)) };
-				message.content = [toolCall];
-				message.stopReason = "toolUse";
-				stream.push({ type: "toolcall_start", contentIndex: 0, partial: message });
-				stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial: message });
-			}
-			stream.push({ type: "done", reason: message.stopReason, message });
-			return stream;
-		},
-	});
-}
-`,
-		);
-		const child = spawnChild(
-			temp,
-			[CLI, "--trusted-extension", extensionPath, "--mode", "rpc-ui", "--no-session"],
-			30_000,
-		);
-		const rpc = rpcClient(child, frame => {
-			if (frame.method === "select") return { value: "Postgres" };
-			if (frame.method === "ask") return { cancelled: true };
-			if (frame.method === "form") return { data: { db: "pg" } };
-			return undefined;
-		});
-		const html =
-			'<form><p>Which database?</p><label><input type="radio" name="db" value="pg"> Postgres</label><label><input type="radio" name="db" value="sqlite" checked> SQLite</label></form>';
-		const message = JSON.stringify({ html });
-		try {
-			// The provider exists only once the extension loads, so select it over RPC.
-			expect(
-				await rpc.request({
-					type: "set_model",
-					id: "model",
-					provider: "scripted",
-					modelId: "ask",
-				}),
-			).toMatchObject({ success: true });
-			await rpc.request({ type: "prompt", id: "default-form", message }, "prompt_result");
-			expect(
-				await rpc.request({
-					type: "set_ask_dialog",
-					id: "opt-in",
-					enabled: true,
-				}),
-			).toEqual({
-				id: "opt-in",
-				type: "response",
-				command: "set_ask_dialog",
-				success: true,
-				data: { enabled: true },
-			});
-			await rpc.request({ type: "prompt", id: "dialog", message }, "prompt_result");
-		} finally {
-			await rpc.close();
-		}
-		const uiRequests = rpc.frames.filter(
-			frame => frame.type === "extension_ui_request" && ["select", "ask", "form"].includes(String(frame.method)),
-		);
-		expect(uiRequests.map(frame => frame.method)).toEqual(["form", "form"]);
-		expect(uiRequests).toEqual([expect.objectContaining({ html }), expect.objectContaining({ html })]);
-		const answered = expect.objectContaining({
-			details: {
-				answers: [{ name: "db", question: "Which database?", answer: "Postgres" }],
-			},
-		});
-		expect(
-			rpc.frames.filter(frame => frame.type === "tool_execution_end" && frame.toolName === "ask").map(f => f.result),
-		).toEqual([answered, answered]);
-	}, 60_000);
-
-	it("marks a tool approval's select prompt as an approval on the wire", async () => {
-		await using temp = await TempDir.create("rpc-tool-approval-");
-		const extensionPath = temp.join("scripted-bash.ts");
-		// Scripted model: a user message becomes one bash call; its tool result ends the turn.
-		await Bun.write(
-			extensionPath,
-			`
-import { createAssistantMessageEventStream } from "@oh-my-pi/pi-ai";
-export default function (pi) {
-	pi.registerProvider("scripted", {
-		baseUrl: "http://127.0.0.1:9/v1",
-		apiKey: "scripted-key",
-		api: "scripted-bash",
-		models: [{ id: "bash", name: "Scripted bash", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 32768, maxTokens: 1024 }],
-		streamSimple: (model, context) => {
-			const stream = createAssistantMessageEventStream();
-			const last = context.messages.findLast(entry => entry.role === "user" || entry.role === "toolResult");
-			const message = {
-				role: "assistant", api: model.api, provider: model.provider, model: model.id,
-				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-				timestamp: Date.now(), content: [{ type: "text", text: "done" }], stopReason: "stop",
-			};
-			stream.push({ type: "start", partial: message });
-			if (last?.role === "user") {
-				const toolCall = { type: "toolCall", id: "bash-" + context.messages.length, name: "bash", arguments: { command: "echo approval-probe" } };
-				message.content = [toolCall];
-				message.stopReason = "toolUse";
-				stream.push({ type: "toolcall_start", contentIndex: 0, partial: message });
-				stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial: message });
-			}
-			stream.push({ type: "done", reason: message.stopReason, message });
-			return stream;
-		},
-	});
-}
-`,
-		);
-		const child = spawnChild(
-			temp,
-			[
-				CLI,
-				"--trusted-extension",
-				extensionPath,
-				"--mode",
-				"rpc-ui",
-				"--approval-mode",
-				"always-ask",
-				"--no-session",
-			],
-			30_000,
-		);
-		// Denied, so the probe command never runs.
-		const rpc = rpcClient(child, frame => (frame.method === "select" ? { value: "Deny" } : undefined));
-		try {
-			expect(
-				await rpc.request({
-					type: "set_model",
-					id: "model",
-					provider: "scripted",
-					modelId: "bash",
-				}),
-			).toMatchObject({ success: true });
-			await rpc.request({ type: "prompt", id: "run", message: "run the probe" }, "prompt_result");
-		} finally {
-			await rpc.close();
-		}
-		const selects = rpc.frames.filter(frame => frame.type === "extension_ui_request" && frame.method === "select");
-		// The prompt names the same call the host saw start, so it can show the prompt on that call.
-		const started = rpc.frames.filter(frame => frame.type === "tool_execution_start").map(frame => frame.toolCallId);
-		expect(started).toEqual([expect.stringMatching(/^bash-/)]);
-		expect(selects).toEqual([
-			expect.objectContaining({ options: expect.arrayContaining(["Deny"]), approval: true, toolCallId: started[0] }),
-		]);
-	}, 60_000);
 });
 
 describe("RPC select, input, and dialog requests", () => {
@@ -809,7 +375,7 @@ describe("RPC form dialog", () => {
 	/** Opens `html` as a form dialog and answers it with `response`. */
 	const DECK_FORM = `<form><booldeck><card name="fix"><p>Fix it?</p></card><card name="ship"><p>Ship it?</p></card></booldeck></form>`;
 
-	function answerForm(html: string, response: object, options?: ExtensionUIDialogOptions) {
+	function answerForm(html: string, response: object, options?: UIDialogOptions) {
 		const dialog = dialogHarness();
 		const result = requestRpcFormDialog(dialog.pendingRequests, dialog.output, FRAME_LIMIT, html, options);
 		dialog.respond(response);
@@ -1016,7 +582,7 @@ describe("RPC ask dialog", () => {
 		multi: true,
 	};
 
-	function openAsk(options?: ExtensionUIDialogOptions) {
+	function openAsk(options?: UIDialogOptions) {
 		const dialog = dialogHarness();
 		const result = requestRpcAskDialog(
 			dialog.pendingRequests,

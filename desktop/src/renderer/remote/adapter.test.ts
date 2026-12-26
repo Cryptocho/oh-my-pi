@@ -116,9 +116,13 @@ function fakeBridge(
 				case "selectRemoteSession":
 					if (selected && !sameTuple(selected, params as unknown as RemoteTuple)) uploads.clear();
 					selected = params as unknown as RemoteTuple;
-					return { key: `remote:${selected.computerId}:${selected.instanceId}:${selected.sessionId}`, ...selected };
+					return {
+						key: `remote:${selected.computerId}:${selected.instanceId}:${selected.sessionId}`,
+						...selected,
+					};
 				case "subscribe":
-					if (!selected || !sameTuple(selected, params as unknown as RemoteTuple)) throw new Error("wrong selection");
+					if (!selected || !sameTuple(selected, params as unknown as RemoteTuple))
+						throw new Error("wrong selection");
 					emit({ event: "session", data: { ...selected, payload: makeSnapshot(selected.sessionId) } });
 					return { accepted: true };
 				case "unsubscribe":
@@ -181,7 +185,8 @@ function fakeBridge(
 					}
 					if (isObject(params.action) && Array.isArray(params.action.images)) {
 						for (const image of params.action.images) {
-							if (!isObject(image)) throw Object.assign(new Error("invalid image reference"), { code: "invalid_image" });
+							if (!isObject(image))
+								throw Object.assign(new Error("invalid image reference"), { code: "invalid_image" });
 							const upload = uploads.get(String(image.transferId));
 							if (!upload || upload.nextOffset !== upload.size) {
 								throw Object.assign(new Error("incomplete image transfer"), { code: "image_incomplete" });
@@ -196,7 +201,15 @@ function fakeBridge(
 				case "revokeControl":
 					return { id: "request-ack", accepted: true };
 				case "report":
-					return { range: "24h", summary: {}, series: [], models: [], providers: [], attribution: [], costSeries: [] };
+					return {
+						range: "24h",
+						summary: {},
+						series: [],
+						models: [],
+						providers: [],
+						attribution: [],
+						costSeries: [],
+					};
 				default:
 					throw new Error(`Unexpected method ${method}`);
 			}
@@ -221,7 +234,9 @@ function fakeBridge(
 }
 
 function sameTuple(left: RemoteTuple, right: RemoteTuple): boolean {
-	return left.computerId === right.computerId && left.instanceId === right.instanceId && left.sessionId === right.sessionId;
+	return (
+		left.computerId === right.computerId && left.instanceId === right.instanceId && left.sessionId === right.sessionId
+	);
 }
 
 describe("RemoteDataAdapter", () => {
@@ -232,7 +247,13 @@ describe("RemoteDataAdapter", () => {
 		const adapter = new RemoteDataAdapter(remote.bridge, transcript);
 		const discovery = await adapter.getDiscovery();
 		expect(discovery.computers).toEqual([
-			{ computerId: "computer-a", label: "Ada’s workstation", ownerId: "identity-a", ownerName: "Ada", online: true },
+			{
+				computerId: "computer-a",
+				label: "Ada’s workstation",
+				ownerId: "identity-a",
+				ownerName: "Ada",
+				online: true,
+			},
 		]);
 		const connection = await adapter.openSession(tuple, transcript);
 		const events: string[] = [];
@@ -292,7 +313,13 @@ describe("RemoteDataAdapter", () => {
 				payload: {
 					type: "control_request",
 					sessionId: tuple.sessionId,
-					request: { requestId: "request-1", deviceId: "phone-1", name: "Remote phone", action: "send", expiresAt: Date.now() + 60_000 },
+					request: {
+						requestId: "request-1",
+						deviceId: "phone-1",
+						name: "Remote phone",
+						action: "send",
+						expiresAt: Date.now() + 60_000,
+					},
 				},
 			},
 		});
@@ -302,18 +329,22 @@ describe("RemoteDataAdapter", () => {
 			event: "session",
 			data: {
 				...tuple,
-				payload: { type: "control_decision", sessionId: tuple.sessionId, requestId: "request-1", decision: "allow_session" },
+				payload: {
+					type: "control_decision",
+					sessionId: tuple.sessionId,
+					requestId: "request-1",
+					decision: "allow_session",
+				},
 			},
 		});
 		await connection.commands.revokeControl?.("grant-1");
-		const actionCalls = remote.calls.filter(call => ["send", "setSessionOpen", "requestControl", "decideControl", "revokeControl"].includes(call.method));
+		const actionCalls = remote.calls.filter(call =>
+			["send", "setSessionOpen", "requestControl", "decideControl", "revokeControl"].includes(call.method),
+		);
 		expect(actionCalls.every(call => sameTuple(call.params as unknown as RemoteTuple, tuple))).toBe(true);
 		expect(
 			actionCalls.find(
-				call =>
-					call.method === "send" &&
-					isObject(call.params.action) &&
-					call.params.action.kind === "steer",
+				call => call.method === "send" && isObject(call.params.action) && call.params.action.kind === "steer",
 			)?.params.action,
 		).toEqual({ kind: "steer", text: "A steering note" });
 		expect(events).toContain("remote.todos");
@@ -326,16 +357,34 @@ describe("RemoteDataAdapter", () => {
 		});
 		expect(connection.descriptor.connected).toBe(true);
 		expect(connection.getSnapshot()).toMatchObject({ kind: "remote", rights: { mode: "read" } });
-		const readOnlySend = await connection.commands
-			.prompt("Must not send while read-only")
-			.then(() => false, error => {
+		const readOnlySend = await connection.commands.prompt("Must not send while read-only").then(
+			() => false,
+			error => {
 				expect(error).toMatchObject({ code: "read_only" });
 				return true;
-			});
+			},
+		);
 		expect(readOnlySend).toBe(true);
 		const sendsBeforeReadOnlyGlobalFast = remote.calls.filter(call => call.method === "send").length;
 		await expect(connection.commands.runCommand("globalfast", "on")).rejects.toMatchObject({ code: "read_only" });
 		expect(remote.calls.filter(call => call.method === "send")).toHaveLength(sendsBeforeReadOnlyGlobalFast);
+		remote.emit({
+			event: "session",
+			data: {
+				...tuple,
+				payload: {
+					type: "rights",
+					sessionId: tuple.sessionId,
+					rights: {
+						mode: "control",
+						grant: { grantId: "delegated-control", deviceId: "phone-1", name: "Remote phone" },
+					},
+				},
+			},
+		});
+		const sendsBeforeDelegatedGlobalFast = remote.calls.filter(call => call.method === "send").length;
+		await expect(connection.commands.runCommand("globalfast", "on")).rejects.toMatchObject({ code: "owner_only" });
+		expect(remote.calls.filter(call => call.method === "send")).toHaveLength(sendsBeforeDelegatedGlobalFast);
 		remote.emit({ event: "stateChanged", data: { connected: false } });
 		expect(connection.descriptor.connected).toBe(false);
 		expect(connection.getSnapshot()).toMatchObject({ kind: "remote", rights: { mode: "read" }, controlOpen: false });
@@ -348,7 +397,10 @@ describe("RemoteDataAdapter", () => {
 	it("rejects stale session commands and ignores delayed payloads from the old tuple", async () => {
 		const first = { computerId: "computer-a", instanceId: "instance-a", sessionId: "session-a" };
 		const second = { computerId: "computer-a", instanceId: "instance-b", sessionId: "session-b" };
-		const remote = fakeBridge([instance(first.instanceId, first.sessionId), instance(second.instanceId, second.sessionId)]);
+		const remote = fakeBridge([
+			instance(first.instanceId, first.sessionId),
+			instance(second.instanceId, second.sessionId),
+		]);
 		const adapter = new RemoteDataAdapter(remote.bridge);
 		await adapter.getDiscovery();
 		const oldConnection = await adapter.openSession(first);
@@ -360,14 +412,28 @@ describe("RemoteDataAdapter", () => {
 				payload: {
 					type: "control_request",
 					sessionId: first.sessionId,
-					request: { requestId: "stale-request", deviceId: "phone-1", name: "Phone", action: "send", expiresAt: Date.now() + 60_000 },
+					request: {
+						requestId: "stale-request",
+						deviceId: "phone-1",
+						name: "Phone",
+						action: "send",
+						expiresAt: Date.now() + 60_000,
+					},
 				},
 			},
 		});
-		expect(oldConnection.getSnapshot()).toMatchObject({ kind: "remote", rights: { mode: "owner" }, controlRequests: [{ requestId: "stale-request" }] });
+		expect(oldConnection.getSnapshot()).toMatchObject({
+			kind: "remote",
+			rights: { mode: "owner" },
+			controlRequests: [{ requestId: "stale-request" }],
+		});
 		const newConnection = await adapter.openSession(second);
 		await newConnection.loadInitial();
-		expect(oldConnection.getSnapshot()).toMatchObject({ kind: "remote", rights: { mode: "read" }, controlRequests: [] });
+		expect(oldConnection.getSnapshot()).toMatchObject({
+			kind: "remote",
+			rights: { mode: "read" },
+			controlRequests: [],
+		});
 		const sendCount = remote.calls.filter(call => call.method === "send").length;
 		await expect(oldConnection.commands.abort()).rejects.toMatchObject({ code: "stale_selection" });
 		expect(remote.calls.filter(call => call.method === "send")).toHaveLength(sendCount);
@@ -376,11 +442,18 @@ describe("RemoteDataAdapter", () => {
 			event: "session",
 			data: {
 				...first,
-				payload: { type: "delta", sessionId: first.sessionId, seq: 2, todos: [{ id: "stale", text: "Do not show", status: "completed" }] },
+				payload: {
+					type: "delta",
+					sessionId: first.sessionId,
+					seq: 2,
+					todos: [{ id: "stale", text: "Do not show", status: "completed" }],
+				},
 			},
 		});
 		expect(newConnection.getSnapshot()).toBe(current);
-		await expect(adapter.transcript.loadOlder(oldConnection.descriptor.id)).rejects.toMatchObject({ code: "stale_selection" });
+		await expect(adapter.transcript.loadOlder(oldConnection.descriptor.id)).rejects.toMatchObject({
+			code: "stale_selection",
+		});
 		await oldConnection.loadInitial();
 		expect(oldConnection.getSnapshot()).toMatchObject({ kind: "remote", rights: { mode: "owner" } });
 		await oldConnection.commands.abort();
@@ -408,7 +481,9 @@ describe("RemoteDataAdapter", () => {
 			"全局快速模式变更请求已提交，状态将由远端更新。",
 		);
 		expect(remote.calls.filter(call => call.method === "send")).toHaveLength(sendsBefore + 1);
-		expect(remote.calls.filter(call => call.method === "send").at(-1)?.params.action).toEqual({ kind: "global_fast" });
+		expect(remote.calls.filter(call => call.method === "send").at(-1)?.params.action).toEqual({
+			kind: "global_fast",
+		});
 		adapter.dispose();
 	});
 
@@ -464,18 +539,27 @@ describe("RemoteDataAdapter", () => {
 		]);
 
 		remote.failNextImageChunk();
-		await expect(connection.commands.prompt("Keep the draft on upload failure.", undefined, [image])).rejects.toMatchObject({
+		await expect(
+			connection.commands.prompt("Keep the draft on upload failure.", undefined, [image]),
+		).rejects.toMatchObject({
 			code: "invalid_image_chunk",
 		});
 		expect(remote.calls.filter(call => call.method === "cancelImageUpload")).toHaveLength(1);
-		expect(remote.calls.filter(call => call.method === "send" && isObject(call.params.action) && Array.isArray(call.params.action.images))).toHaveLength(3);
+		expect(
+			remote.calls.filter(
+				call => call.method === "send" && isObject(call.params.action) && Array.isArray(call.params.action.images),
+			),
+		).toHaveLength(3);
 		adapter.dispose();
 	});
 
 	it("does not consume an image upload after the selected full tuple changes", async () => {
 		const first = { computerId: "computer-a", instanceId: "instance-a", sessionId: "session-a" };
 		const second = { computerId: "computer-a", instanceId: "instance-b", sessionId: "session-b" };
-		const remote = fakeBridge([instance(first.instanceId, first.sessionId), instance(second.instanceId, second.sessionId)]);
+		const remote = fakeBridge([
+			instance(first.instanceId, first.sessionId),
+			instance(second.instanceId, second.sessionId),
+		]);
 		const adapter = new RemoteDataAdapter(remote.bridge);
 		await adapter.getDiscovery();
 		const oldConnection = await adapter.openSession(first);
@@ -507,7 +591,9 @@ describe("RemoteDataAdapter", () => {
 		releaseChunk();
 		await expect(pending).rejects.toMatchObject({ code: "stale_selection" });
 		expect(
-			remote.calls.filter(call => call.method === "send" && isObject(call.params.action) && Array.isArray(call.params.action.images)),
+			remote.calls.filter(
+				call => call.method === "send" && isObject(call.params.action) && Array.isArray(call.params.action.images),
+			),
 		).toHaveLength(0);
 		adapter.dispose();
 	});
@@ -517,9 +603,14 @@ describe("RemoteDataAdapter", () => {
 		const adapter = new RemoteDataAdapter(remote.bridge);
 		await adapter.getDiscovery();
 		const sources = await adapter.getReportSources();
-		expect(sources).toEqual([{ id: "remote:computer-a:instance-a", label: "Ada’s workstation — Ada", kind: "remote" }]);
+		expect(sources).toEqual([
+			{ id: "remote:computer-a:instance-a", label: "Ada’s workstation — Ada", kind: "remote" },
+		]);
 		await adapter.getReport(sources[0]!.id, { report: "statistics", range: "7d" });
-		expect(remote.calls.at(-1)).toEqual({ method: "report", params: { computerId: "computer-a", instanceId: "instance-a", report: "dashboard", range: "7d" } });
+		expect(remote.calls.at(-1)).toEqual({
+			method: "report",
+			params: { computerId: "computer-a", instanceId: "instance-a", report: "dashboard", range: "7d" },
+		});
 		adapter.dispose();
 	});
 
@@ -530,7 +621,11 @@ describe("RemoteDataAdapter", () => {
 		await adapter.beginPairing();
 		await adapter.cancelPairing();
 		await adapter.setEnabled(false);
-		const unpaired = await adapter.setupHost({ address: "wss://203.0.113.7/v1", activationCode: "fixture-code", label: "Host" });
+		const unpaired = await adapter.setupHost({
+			address: "wss://203.0.113.7/v1",
+			activationCode: "fixture-code",
+			label: "Host",
+		});
 		expect(unpaired.host).toMatchObject({ configured: true, paired: false });
 		expect(unpaired.hostPairing?.code).toBe("fixture-pair-code");
 		await adapter.cancelHostPairing();
@@ -540,7 +635,11 @@ describe("RemoteDataAdapter", () => {
 		await adapter.setHostEnabled(true);
 		expect((await adapter.getSettings()).host.enabled).toBe(true);
 		const setup = remote.calls.find(call => call.method === "setup");
-		expect(setup?.params).toMatchObject({ address: "wss://203.0.113.7/v1", activationCode: "fixture-code", allowFileFallback: false });
+		expect(setup?.params).toMatchObject({
+			address: "wss://203.0.113.7/v1",
+			activationCode: "fixture-code",
+			allowFileFallback: false,
+		});
 		expect(remote.calls.map(call => call.method)).toContain("hostSetup");
 		expect(remote.calls.map(call => call.method)).toContain("hostBeginPairing");
 		expect(remote.calls.map(call => call.method)).toContain("hostSetEnabled");

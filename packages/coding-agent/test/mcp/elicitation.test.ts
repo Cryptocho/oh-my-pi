@@ -1,19 +1,15 @@
 import { describe, expect, it } from "bun:test";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { type } from "@oh-my-pi/omptype";
-import type {
-	ExtensionFormDialogResult,
-	ExtensionFormDismissal,
-	ExtensionUIContext,
-	ExtensionUIDialogOptions,
-} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { FormDialogDismissal, FormDialogResult, UIDialogOptions } from "@oh-my-pi/pi-coding-agent/ui/dialog-types";
+import type { ExtensionUIContext } from "../../src/extensibility/extensions";
 import { elicitHandler } from "@oh-my-pi/pi-coding-agent/mcp/elicitation";
 import { MCPElicitRequest, type MCPElicitResult } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import { defaultFormData, type HtmlFormData, textValue } from "@oh-my-pi/pi-coding-agent/tools/html-form/data";
 import { type ChoiceField, parseHtmlForm } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
 
-type Answer = ExtensionFormDialogResult | ExtensionFormDismissal;
-type Dialog = (html: string, options?: ExtensionUIDialogOptions) => Promise<Answer>;
+type Answer = FormDialogResult | FormDialogDismissal;
+type Dialog = (html: string, options?: UIDialogOptions) => Promise<Answer>;
 
 /** Fills the form as a host would: its defaults with `answers` typed over them. */
 function filled(html: string, answers: Record<string, string | string[]>): HtmlFormData {

@@ -1,10 +1,7 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import type { AgentTool, ToolApproval } from "@oh-my-pi/pi-agent-core";
-import { customToolToDefinition } from "@oh-my-pi/pi-coding-agent/sdk";
-import type {
-	ExtensionUIDialogOptions,
-	ExtensionUISelectItem,
-} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { customToolToDefinition } from "../../src/sdk";
+import type { ExtensionUIDialogOptions, ExtensionUISelectItem } from "../../src/extensibility/extensions";
 import {
 	type ApprovalMode,
 	canToolAllowAvoidPrompt,

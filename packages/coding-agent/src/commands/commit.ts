@@ -32,8 +32,8 @@ export default class Commit extends Command {
 
 		initTheme();
 		// The agentic commit flow opens keep-alive sockets to the model provider
-		// and spins up an AgentSession with background async-job + extension
-		// machinery. `session.dispose()` releases what it can, but Bun's fetch
+		// and spins up an AgentSession with background async-job and resource
+		// state. `session.dispose()` releases what it can, but Bun's fetch
 		// keeps idle connections warm and a few timers (Settings autosave, OAuth
 		// refresh) stay armed long enough to pin the event loop after the commit
 		// is already written. Mirror the `runPrintMode` exit pattern from

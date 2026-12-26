@@ -12,8 +12,10 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import type { ExtensionRunner } from "../../src/extensibility/extensions/runner";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { withBuiltinRunner } from "../../src/session/agent-session-internal";
 import { __resetDirsFromEnvForTests, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
 import { restoreEnvValue } from "./settings-test-state";
@@ -304,7 +306,7 @@ export function account(
 }
 
 export type SessionOptions = Omit<AgentSessionConfig, "sessionManager" | "modelRegistry"> &
-	Partial<Pick<AgentSessionConfig, "sessionManager" | "modelRegistry">>;
+	Partial<Pick<AgentSessionConfig, "sessionManager" | "modelRegistry">> & { builtinRunner?: ExtensionRunner };
 
 export interface FallbackSetup {
 	/** The agent's initial model; default {@link SONNET}. */
@@ -399,11 +401,17 @@ export function useRetryFallbackHarness(): RetryFallbackHarness {
 			registry = value;
 		},
 		session(options) {
-			const session = new AgentSession({
-				sessionManager: SessionManager.inMemory(),
-				modelRegistry: registry,
-				...options,
-			});
+			const { builtinRunner, ...config } = options;
+			const session = new AgentSession(
+				withBuiltinRunner(
+					{
+						sessionManager: SessionManager.inMemory(),
+						modelRegistry: registry,
+						...config,
+					},
+					builtinRunner,
+				),
+			);
 			sessions.push(session);
 			return session;
 		},

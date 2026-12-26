@@ -5,7 +5,7 @@
  */
 
 import { isPromise } from "node:util/types";
-import type { AgentEvent, AgentMessage, AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { AgentEvent, AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { isRecord, ptree, readJsonl, toError } from "@oh-my-pi/pi-utils";
@@ -31,9 +31,6 @@ import {
 import type {
 	RpcAbortAndRestoreQueueResult,
 	RpcAvailableCommandsUpdateFrame,
-	RpcBtwDeltaFrame,
-	RpcBtwHistoryRecord,
-	RpcBtwRecordFrame,
 	RpcAvailableSlashCommand,
 	RpcCommand,
 	RpcDictationFrame,
@@ -41,11 +38,6 @@ import type {
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
 	RpcHandoffResult,
-	RpcHostToolCallRequest,
-	RpcHostToolCancelRequest,
-	RpcHostToolDefinition,
-	RpcHostToolResult,
-	RpcHostToolUpdate,
 	RpcLiveFrame,
 	RpcNavigateTreeResult,
 	RpcOpenSessionResult,
@@ -108,8 +100,6 @@ export interface RpcClientOptions {
 	args?: string[];
 	/** Grace period before escalating process termination (default: process utility default, 1000ms) */
 	terminationGraceMs?: number;
-	/** Custom tools owned by the embedding host and exposed over the RPC transport */
-	customTools?: RpcClientCustomTool[];
 }
 
 export type ModelInfo = Pick<Model, "provider" | "id" | "contextWindow" | "reasoning" | "thinking">;
@@ -124,32 +114,6 @@ export type RpcPromptResultListener = (result: RpcPromptResultFrame) => void;
 export type RpcSessionSettledListener = () => void;
 export type RpcLiveListener = (frame: RpcLiveFrame) => void;
 export type RpcDictationListener = (frame: RpcDictationFrame) => void;
-
-export interface RpcClientToolContext<TDetails = unknown> {
-	toolCallId: string;
-	signal: AbortSignal;
-	sendUpdate(partialResult: RpcClientToolResult<TDetails>): void;
-}
-
-export type RpcClientToolResult<TDetails = unknown> = AgentToolResult<TDetails> | string;
-
-export interface RpcClientCustomTool<
-	TParams extends Record<string, unknown> = Record<string, unknown>,
-	TDetails = unknown,
-> extends Omit<RpcHostToolDefinition, "parameters"> {
-	parameters: Record<string, unknown>;
-	execute(
-		params: TParams,
-		context: RpcClientToolContext<TDetails>,
-	): Promise<RpcClientToolResult<TDetails>> | RpcClientToolResult<TDetails>;
-}
-
-export function defineRpcClientTool<
-	TParams extends Record<string, unknown> = Record<string, unknown>,
-	TDetails = unknown,
->(tool: RpcClientCustomTool<TParams, TDetails>): RpcClientCustomTool<TParams, TDetails> {
-	return tool;
-}
 
 // Exhaustively keyed on the event-type unions so adding a session event without
 // listing it here fails type-checking instead of silently dropping the frame.
@@ -283,47 +247,9 @@ function isRpcAvailableCommandsUpdateFrame(value: unknown): value is RpcAvailabl
 	return value.type === "available_commands_update" && Array.isArray(value.commands);
 }
 
-function isRpcBtwDeltaFrame(value: unknown): value is RpcBtwDeltaFrame {
-	return (
-		isRecord(value) &&
-		value.type === "btw_delta" &&
-		typeof value.recordId === "string" &&
-		typeof value.delta === "string"
-	);
-}
-
-function isRpcBtwRecordFrame(value: unknown): value is RpcBtwRecordFrame {
-	return isRecord(value) && value.type === "btw_record" && isRecord(value.record);
-}
-
-function isRpcHostToolCallRequest(value: unknown): value is RpcHostToolCallRequest {
-	if (!isRecord(value)) return false;
-	return (
-		value.type === "host_tool_call" &&
-		typeof value.id === "string" &&
-		typeof value.toolCallId === "string" &&
-		typeof value.toolName === "string" &&
-		isRecord(value.arguments)
-	);
-}
-
-function isRpcHostToolCancelRequest(value: unknown): value is RpcHostToolCancelRequest {
-	if (!isRecord(value)) return false;
-	return value.type === "host_tool_cancel" && typeof value.id === "string" && typeof value.targetId === "string";
-}
-
 function isRpcExtensionUiRequest(value: unknown): value is RpcExtensionUIRequest {
 	if (!isRecord(value)) return false;
 	return value.type === "extension_ui_request" && typeof value.id === "string" && typeof value.method === "string";
-}
-
-function normalizeToolResult<TDetails>(result: RpcClientToolResult<TDetails>): AgentToolResult<TDetails> {
-	if (typeof result === "string") {
-		return {
-			content: [{ type: "text", text: result }],
-		};
-	}
-	return result;
 }
 
 /** Failed RPC command; `code` mirrors the server's machine-readable error code when present. */
@@ -359,8 +285,6 @@ export class RpcClient {
 	#subagentProgressListeners = new Set<RpcSubagentProgressListener>();
 	#subagentEventListeners = new Set<RpcSubagentEventListener>();
 	#availableCommandsUpdateListeners = new Set<RpcAvailableCommandsUpdateListener>();
-	#btwDeltaListeners = new Set<(frame: RpcBtwDeltaFrame) => void>();
-	#btwRecordListeners = new Set<(record: RpcBtwHistoryRecord, inject?: string) => void>();
 	#promptResultListeners = new Set<RpcPromptResultListener>();
 	#sessionSettledListeners = new Set<RpcSessionSettledListener>();
 	#liveListeners = new Set<RpcLiveListener>();
@@ -371,17 +295,13 @@ export class RpcClient {
 	#promptErrorWaiters = new Map<string, (error: Error) => void>();
 	#pendingRequests: Map<string, { resolve: (response: RpcResponse) => void; reject: (error: Error) => void }> =
 		new Map();
-	#customTools: RpcClientCustomTool[] = [];
-	#pendingHostToolCalls = new Map<string, { controller: AbortController }>();
 	#requestId = 0;
 	#protocolVersion: RpcProtocolVersion = 1;
 	#supportsBashExcludeFromContext = false;
 	#extensionUiListeners: Set<(req: RpcExtensionUIRequest) => void> = new Set();
 	#abortController = new AbortController();
 
-	constructor(private options: RpcClientOptions = {}) {
-		this.#customTools = [...(options.customTools ?? [])];
-	}
+	constructor(private options: RpcClientOptions = {}) {}
 
 	/**
 	 * Start the RPC agent process.
@@ -447,8 +367,6 @@ export class RpcClient {
 			this.#rejectPromptWaiters(error);
 			const pendingRequests = Array.from(this.#pendingRequests.values());
 			this.#pendingRequests.clear();
-			for (const pendingCall of this.#pendingHostToolCalls.values()) pendingCall.controller.abort(error);
-			this.#pendingHostToolCalls.clear();
 
 			try {
 				child.kill(undefined, this.options.terminationGraceMs);
@@ -553,9 +471,6 @@ export class RpcClient {
 					throw new Error("RPC protocol v2 negotiation failed");
 				this.#protocolVersion = 2;
 			}
-			if (this.#customTools.length > 0) {
-				await this.setCustomTools(this.#customTools);
-			}
 		} catch (cause) {
 			// Startup failed after spawning the child. Reap it before returning
 			// so a retry cannot inherit a live worker or its session lock.
@@ -585,10 +500,6 @@ export class RpcClient {
 		this.#rejectPromptWaiters(error);
 		for (const request of this.#pendingRequests.values()) request.reject(error);
 		this.#pendingRequests.clear();
-		for (const pendingCall of this.#pendingHostToolCalls.values()) {
-			pendingCall.controller.abort(error);
-		}
-		this.#pendingHostToolCalls.clear();
 		return this.#waitForExit(child);
 	}
 
@@ -677,21 +588,6 @@ export class RpcClient {
 	onAvailableCommandsUpdate(listener: RpcAvailableCommandsUpdateListener): () => void {
 		this.#availableCommandsUpdateListeners.add(listener);
 		return () => this.#availableCommandsUpdateListeners.delete(listener);
-	}
-
-	/** Subscribe to `btw_delta` frames: text appended to the running side question's answer. */
-	onBtwDelta(listener: (frame: RpcBtwDeltaFrame) => void): () => void {
-		this.#btwDeltaListeners.add(listener);
-		return () => this.#btwDeltaListeners.delete(listener);
-	}
-
-	/**
-	 * Subscribe to `btw_record` frames: a side question's full record on every lifecycle change,
-	 * plus the steering prompt parsed from a completed `inject` turn's `<inject>` block.
-	 */
-	onBtwRecord(listener: (record: RpcBtwHistoryRecord, inject?: string) => void): () => void {
-		this.#btwRecordListeners.add(listener);
-		return () => this.#btwRecordListeners.delete(listener);
 	}
 
 	/** Subscribe to `prompt_result` frames: the terminal outcome of each prompt, correlated by request id. */
@@ -1238,33 +1134,6 @@ export class RpcClient {
 	}
 
 	/**
-	 * Ask a side question (`/btw`), or a follow-up in topic `recordId`. Resolves with the
-	 * running record; the answer streams via {@link onBtwDelta} and {@link onBtwRecord}.
-	 * With `inject`, the turn drafts a steering prompt for the main session in an `<inject>` block.
-	 */
-	async btw(question: string, recordId?: string, inject?: boolean): Promise<RpcBtwHistoryRecord> {
-		const response = await this.#send({
-			type: "btw",
-			question,
-			...(recordId === undefined ? {} : { recordId }),
-			...(inject === undefined ? {} : { inject }),
-		});
-		return this.#getData<{ record: RpcBtwHistoryRecord }>(response).record;
-	}
-
-	/** Cancel the running side question (only if it is `recordId`, when given). */
-	async cancelBtw(recordId?: string): Promise<boolean> {
-		const response = await this.#send({ type: "btw_cancel", ...(recordId === undefined ? {} : { recordId }) });
-		return this.#getData<{ cancelled: boolean }>(response).cancelled;
-	}
-
-	/** This session's side questions, newest first. */
-	async getBtwHistory(): Promise<readonly RpcBtwHistoryRecord[]> {
-		const response = await this.#send({ type: "get_btw_history" });
-		return this.#getData<{ records: readonly RpcBtwHistoryRecord[] }>(response).records;
-	}
-
-	/**
 	 * Summarize the session into a handoff document and compact it in place, or with `local` save a model-free brief
 	 * and leave the session unchanged.
 	 */
@@ -1501,28 +1370,6 @@ export class RpcClient {
 		return this.#getData<{ remainingSource?: string }>(response);
 	}
 
-	/**
-	 * Replace the host-owned custom tools exposed to the RPC session.
-	 * Changes take effect before the next model call.
-	 */
-	async setCustomTools(tools: RpcClientCustomTool[]): Promise<string[]> {
-		this.#customTools = [...tools];
-		if (!this.#process) {
-			return this.#customTools.map(tool => tool.name);
-		}
-		const definitions: RpcHostToolDefinition[] = this.#customTools.map(tool => ({
-			name: tool.name,
-			label: tool.label,
-			description: tool.description,
-			parameters: tool.parameters,
-			hidden: tool.hidden,
-			loadMode: tool.loadMode,
-			readsSkillUris: tool.readsSkillUris,
-		}));
-		const response = await this.#send({ type: "set_host_tools", tools: definitions });
-		return this.#getData<{ toolNames: string[] }>(response).toolNames;
-	}
-
 	// =========================================================================
 	// Helpers
 	// =========================================================================
@@ -1659,20 +1506,10 @@ export class RpcClient {
 			}
 		}
 
-		if (isRpcHostToolCallRequest(data)) {
-			void this.#handleHostToolCall(data);
-			return;
-		}
-
 		if (isRpcExtensionUiRequest(data)) {
 			for (const listener of this.#extensionUiListeners) {
 				listener(data);
 			}
-			return;
-		}
-
-		if (isRpcHostToolCancelRequest(data)) {
-			this.#pendingHostToolCalls.get(data.targetId)?.controller.abort();
 			return;
 		}
 
@@ -1730,16 +1567,6 @@ export class RpcClient {
 			for (const listener of this.#availableCommandsUpdateListeners) {
 				listener(data.commands);
 			}
-			return;
-		}
-
-		if (isRpcBtwDeltaFrame(data)) {
-			for (const listener of this.#btwDeltaListeners) listener(data);
-			return;
-		}
-
-		if (isRpcBtwRecordFrame(data)) {
-			for (const listener of this.#btwRecordListeners) listener(data.record, data.inject);
 			return;
 		}
 
@@ -1804,65 +1631,7 @@ export class RpcClient {
 		return promise;
 	}
 
-	async #handleHostToolCall(request: RpcHostToolCallRequest): Promise<void> {
-		const tool = this.#customTools.find(candidate => candidate.name === request.toolName);
-		if (!tool) {
-			this.#writeFrame({
-				type: "host_tool_result",
-				id: request.id,
-				result: {
-					content: [{ type: "text", text: `Host tool "${request.toolName}" is not registered` }],
-					details: {},
-				},
-				isError: true,
-			} satisfies RpcHostToolResult);
-			return;
-		}
-
-		const controller = new AbortController();
-		this.#pendingHostToolCalls.set(request.id, { controller });
-
-		const sendUpdate = (partialResult: RpcClientToolResult<unknown>): void => {
-			if (controller.signal.aborted) return;
-			this.#writeFrame({
-				type: "host_tool_update",
-				id: request.id,
-				partialResult: normalizeToolResult(partialResult),
-			} satisfies RpcHostToolUpdate);
-		};
-
-		try {
-			const result = await tool.execute(request.arguments, {
-				toolCallId: request.toolCallId,
-				signal: controller.signal,
-				sendUpdate,
-			});
-			if (controller.signal.aborted) return;
-			this.#writeFrame({
-				type: "host_tool_result",
-				id: request.id,
-				result: normalizeToolResult(result),
-			} satisfies RpcHostToolResult);
-		} catch (error) {
-			if (controller.signal.aborted) return;
-			this.#writeFrame({
-				type: "host_tool_result",
-				id: request.id,
-				result: {
-					content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
-					details: {},
-				},
-				isError: true,
-			} satisfies RpcHostToolResult);
-		} finally {
-			this.#pendingHostToolCalls.delete(request.id);
-		}
-	}
-
-	#writeFrame(
-		frame: RpcCommand | RpcExtensionUIResponse | RpcHostToolResult | RpcHostToolUpdate,
-		onError?: (error: Error) => void,
-	): void {
+	#writeFrame(frame: RpcCommand | RpcExtensionUIResponse, onError?: (error: Error) => void): void {
 		if (!this.#process?.stdin) {
 			throw new Error("Client not started");
 		}

@@ -30,7 +30,7 @@ import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { isExcludedModel, roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { resolveBareVariantSelector, resolveVariantSelector } from "@oh-my-pi/pi-catalog/compat/collapse";
-import { cascadeRulesRevision, catalogAxisProviders } from "@oh-my-pi/pi-catalog/compat/cascade";
+import { catalogAxisProviders } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { collapseVariantId, stripThinkingVariantSuffix } from "@oh-my-pi/pi-catalog/compat/taxonomy";
@@ -424,7 +424,6 @@ type ModelsWithProviderIndex = readonly Model<Api>[] & {
 	[key in ProviderIndexKey]?: Map<string, Model<Api> | null>;
 } & {
 	[kRevisionSuffixIndex]?: {
-		revision: number;
 		byId: Map<string, Model<Api>>;
 	};
 };
@@ -541,9 +540,8 @@ function getProviderWireRouteIndex(providerModels: ModelsWithWireRouteIndex): Ma
 
 /** Index only rows whose policy provider could assign a suffix (including custom providerType aliases). */
 function revisionSuffixMatch(pool: ModelsWithProviderIndex, id: string): Model<Api> | undefined {
-	const revision = cascadeRulesRevision();
 	let cache = pool[kRevisionSuffixIndex];
-	if (cache?.revision !== revision) {
+	if (!cache) {
 		const scope = catalogAxisProviders("selectorRevisionSuffix");
 		const byId = new Map<string, Model<Api>>();
 		for (const model of pool) {
@@ -556,7 +554,7 @@ function revisionSuffixMatch(pool: ModelsWithProviderIndex, id: string): Model<A
 			const base = modelId.slice(0, -lowerSuffix.length);
 			if (!byId.has(base)) byId.set(base, model); // first candidate wins, even on a case collision
 		}
-		cache = pool[kRevisionSuffixIndex] = { revision, byId };
+		cache = pool[kRevisionSuffixIndex] = { byId };
 	}
 	return cache.byId.get(id);
 }

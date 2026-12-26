@@ -26,8 +26,8 @@ describe("default web chain", () => {
 
 	function grounded(search: (params: SearchParams) => Promise<SearchResponse>): provider.SearchProvider {
 		return {
-			id: "anthropic",
-			label: "Grounded",
+			id: "gemini",
+			label: "Gemini",
 			isAvailable: () => true,
 			isExplicitlyAvailable: () => true,
 			isKeyless: () => false,
@@ -38,18 +38,8 @@ describe("default web chain", () => {
 	beforeEach(async () => {
 		settings = await Settings.init({ inMemory: true });
 		authStorage = createInMemoryAuthStorage();
-		// Paid credentials the chain must never spend unless the session already runs on them.
-		for (const paid of [
-			"openai",
-			"openai-codex",
-			"anthropic",
-			"xai",
-			"perplexity",
-			"tavily",
-			"kagi",
-			"brave",
-			"zai",
-		]) {
+		// Paid model credentials must not turn hosted search into a paid fallback.
+		for (const paid of ["openai", "openai-codex", "anthropic", "xai", "openrouter"]) {
 			authStorage.keys.setRuntime(paid, `test-${paid}-key`);
 		}
 		modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
@@ -64,54 +54,56 @@ describe("default web chain", () => {
 		authStorage.close();
 	});
 
-	const sessionModel = (host: string, id: string) => modelRegistry.find(host, id)!;
-	const sonnet = () => sessionModel("anthropic", "claude-sonnet-4-5");
+	const sessionModel = (host: string, id: string) => {
+		const model = modelRegistry.find(host, id);
+		if (!model) throw new Error(`Missing test model ${host}/${id}`);
+		return model;
+	};
+	const paidOpenAI = () => sessionModel("openai", "gpt-6-luna");
 
 	function run(query: { query: string; model?: string }, extra: RunSearchQueryOptions = {}) {
 		return runSearchQuery(query, { authStorage, modelRegistry, ...extra });
 	}
 
-	it("offline skips foreign search engines but still tries hosted search on the session provider", async () => {
+	it("offline does not route search through the paid session model", async () => {
 		await run(
 			{ query: "anything" },
-			{ sessionModel: sonnet(), settings: Settings.isolated({ "models.offline": true }) },
+			{ sessionModel: paidOpenAI(), settings: Settings.isolated({ "models.offline": true }) },
 		);
-		expect(attempted).toEqual(["anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-5"]);
+		expect(attempted).toEqual([]);
 	});
 
 	it.each([
-		["anthropic", "claude-sonnet-4-5", "claude-haiku-4-5"],
-		["openai", "gpt-6.1-sol", "gpt-6-luna"],
-		["openai-codex", "gpt-6.1-sol", "gpt-6-luna"],
-	])("keeps hosted search and its fallback on the session's %s provider", async (host, sessionId, searchId) => {
+		["openai", "gpt-6.1-sol"],
+		["openai-codex", "gpt-6.1-sol"],
+		["xai", "grok-4.5"],
+	])("does not add the paid %s session model as a search candidate", async (host, sessionId) => {
 		await run({ query: "anything" }, { sessionModel: sessionModel(host, sessionId) });
-		// The cheaper same-provider swap runs first; its failure falls back to the session model as-is.
-		expect(attempted.slice(0, 3)).toEqual(["web/parallel", `${host}/${searchId}`, `${host}/${sessionId}`]);
-		expect(attempted.filter(selector => !selector.startsWith("web/"))).toEqual([
-			`${host}/${searchId}`,
-			`${host}/${sessionId}`,
-		]);
-		for (const paid of ["web/perplexity", "web/tavily", "web/kagi", "web/brave", "web/zai"])
-			expect(attempted).not.toContain(paid);
+		expect(attempted.every(selector => selector.startsWith("web/"))).toBe(true);
 	});
 
-	it("runs hosted search on a healthcare configuration itself so it reaches the clinical index", async () => {
+	it("does not route the search tool through a paid healthcare model", async () => {
 		await run({ query: "anything" }, { sessionModel: sessionModel("openai", "gpt-6.2-sol-healthcare") });
-		expect(attempted.filter(selector => !selector.startsWith("web/"))).toEqual(["openai/gpt-6.2-sol-healthcare"]);
+		expect(attempted.every(selector => selector.startsWith("web/"))).toBe(true);
 	});
 
-	it("advances past a failing self-targeted hosted model without retrying its registry instance", async () => {
-		await run({ query: "anything" }, { sessionModel: { ...sessionModel("openai-codex", "gpt-6-luna") } });
-		expect(attempted.slice(0, 3)).toEqual(["web/parallel", "openai-codex/gpt-6-luna", "web/exa"]);
-		expect(attempted.filter(selector => !selector.startsWith("web/"))).toEqual(["openai-codex/gpt-6-luna"]);
-	});
-
-	it("uses the session model as-is when its host does not expose the swap target", async () => {
+	it("does not use a paid session model for an explicit hosted placeholder", async () => {
+		const paidModel = paidOpenAI();
+		expect(paidModel.provider).toBe("openai");
 		await run(
 			{ query: "anything", model: "web/hosted" },
-			{ sessionModel: { ...sonnet(), webSearchModel: "not-exposed-here" } },
+			{ sessionModel: { ...paidModel, webSearchModel: "not-exposed-here" } },
 		);
-		expect(attempted).toEqual(["anthropic/claude-sonnet-4-5"]);
+		expect(attempted).toEqual([]);
+	});
+
+	it("expands the free hosted placeholder through a Gemini Developer API session", async () => {
+		authStorage.keys.setRuntime("google", "test-google-key");
+		await run(
+			{ query: "anything", model: "web/hosted" },
+			{ sessionModel: sessionModel("google", "gemini-2.5-flash") },
+		);
+		expect(attempted).toEqual(["google/gemini-2.5-flash"]);
 	});
 
 	it("skips web/hosted when the session model has no search grounding", async () => {
@@ -134,9 +126,13 @@ describe("default web chain", () => {
 
 	it("rejects a grounded answer without sources so a tool-dropping host cannot pass off a plain reply", async () => {
 		vi.spyOn(provider, "getGroundedSearchProvider").mockResolvedValue(
-			grounded(async () => ({ provider: "anthropic", answer: "from weights", sources: [] })),
+			grounded(async () => ({ provider: "gemini", answer: "from weights", sources: [] })),
 		);
-		const result = await run({ query: "anything", model: "web/hosted" }, { sessionModel: sonnet() });
+		authStorage.keys.setRuntime("google", "test-google-key");
+		const result = await run(
+			{ query: "anything", model: "web/hosted" },
+			{ sessionModel: sessionModel("google", "gemini-2.5-flash") },
+		);
 		expect(result.details.error).toContain("returned no sources");
 	});
 
@@ -144,18 +140,19 @@ describe("default web chain", () => {
 		const forum = { title: "Forum", url: "https://forums.example.com/t/1" };
 		vi.spyOn(provider, "getGroundedSearchProvider").mockResolvedValue(
 			grounded(async () => ({
-				provider: "anthropic",
+				provider: "gemini",
 				answer: "ARR was $6.3M",
 				sources: [forum],
 				citations: [forum, { title: "Press", url: "https://press.other.com/release" }],
 			})),
 		);
+		authStorage.keys.setRuntime("google", "test-google-key");
 		const result = await run(
 			{ query: "arr site:forums.example.com", model: "web/hosted" },
-			{ sessionModel: sonnet() },
+			{ sessionModel: sessionModel("google", "gemini-2.5-flash") },
 		);
 		const text = result.content[0]?.text ?? "";
-		expect(text).toStartWith("Note: synthesized answer by anthropic/");
+		expect(text).toStartWith("Note: synthesized answer by google/");
 		expect(text).toContain("removed 1 source outside `site:forums.example.com`");
 		expect(result.details.response.citations?.map(citation => citation.url)).toEqual([forum.url]);
 	});
@@ -169,11 +166,6 @@ describe("default web chain", () => {
 	describe("with providers.webKeyless off", () => {
 		/** Credentials and endpoints that would make a keyless-capable engine count as configured. */
 		const ENGINE_ENV = [
-			"PARALLEL_API_KEY",
-			// A Stencil credential (or a Tern pane that may hold one) carries Parallel through Stencil Cloud.
-			"STENCIL_API_KEY",
-			"TERN_PANE",
-			"TERN_PANE_SOCKET",
 			"EXA_API_KEY",
 			"FIRECRAWL_API_KEY",
 			"FIRECRAWL_BASE_URL",
@@ -200,11 +192,16 @@ describe("default web chain", () => {
 			}
 		});
 
-		it("reaches only engines on the user's credential and hosted search", async () => {
+		it("does not let a Parallel API key bypass the public-search keyless gate", async () => {
+			settings.setModelRole("web", "web/parallel");
+			cfgRetryFallbackChains.set(settings, { web: [] });
 			authStorage.keys.setRuntime("parallel", "test-parallel-key");
-			await run({ query: "anything" }, { sessionModel: sonnet() });
-			// Keyless Exa, Firecrawl, and the scraped engines in the default chain never run.
-			expect(attempted).toEqual(["web/parallel", "anthropic/claude-haiku-4-5", "anthropic/claude-sonnet-4-5"]);
+			vi.spyOn(provider, "getSearchProvider").mockImplementation(async id =>
+				id === "parallel" ? loadSearchProvider(id) : grounded(recordAndFail),
+			);
+			const result = await run({ query: "anything" }, { sessionModel: paidOpenAI() });
+			expect(attempted).toEqual([]);
+			expect(result.details.error).toContain("providers.webKeyless is off");
 		});
 
 		it("skips keyless engines the web role lists and says why nothing ran", async () => {

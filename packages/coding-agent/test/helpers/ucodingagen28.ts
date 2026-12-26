@@ -45,15 +45,7 @@ export function useModeHarness(prefix: string, rows: number, overrides: Record<s
 			modelRegistry,
 		});
 		harness.term = createModeTerminal({ columns: 120, rows });
-		harness.mode = new InteractiveMode(
-			harness.session,
-			"test",
-			() => {},
-			undefined,
-			undefined,
-			undefined,
-			harness.term.frame,
-		);
+		harness.mode = new InteractiveMode(harness.session, "test", () => {}, undefined, undefined, harness.term.frame);
 		cleanup = async () => {
 			harness.mode.stop();
 			await harness.mode.shell.stop();

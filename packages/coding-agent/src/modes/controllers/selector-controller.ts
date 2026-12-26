@@ -4,7 +4,7 @@ import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createRoot, effect, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
-import type { TspSpan } from "@oh-my-pi/pi-wire";
+import type { TspPickerItem, TspSpan } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
@@ -17,7 +17,11 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { ADVISOR_DEFAULT_TOOL_NAMES } from "../../advisor/advise-tool";
 import { loadWatchdogConfigFile, resolveAdvisorConfigEditPath, saveWatchdogConfigFile } from "../../advisor/config";
-import { reset as resetCapabilities } from "../../capability";
+import { loadCapability } from "../../capability";
+import type { MCPServer } from "../../capability/mcp";
+import type { Rule } from "../../capability/rule";
+import type { Skill } from "../../capability/skill";
+import type { SlashCommand } from "../../capability/slash-command";
 import type { AdvisorConfigScope } from "../../advisor/advisor-config-types";
 import { showGitOverlay } from "../../cli/git-tui";
 import { formatLoginIdentity, loginFollowUps } from "../../cli/oauth-terminal";
@@ -39,15 +43,6 @@ import type { ModelSpeed } from "../../config/service-tier";
 import { configuredProviderIconValue, saveProviderIcon } from "../../config/provider-icons";
 import { settings } from "../../config/settings";
 import { createSettingsHost } from "../../config/settings-ui";
-import { createPluginSettingsHost } from "../../extensibility/plugins/settings-host";
-import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
-import {
-	getInstalledPluginsRegistryPath,
-	getMarketplacesCacheDir,
-	getMarketplacesRegistryPath,
-	getPluginsCacheDir,
-	MarketplaceManager,
-} from "../../extensibility/plugins/marketplace";
 import type {
 	AgentHubOpenOptions,
 	InteractiveModeContext,
@@ -113,14 +108,12 @@ import { feedback } from "../view-model/chrome/status-notice";
 import { openPath } from "../../utils/open";
 import { setSessionTerminalTitle } from "../../utils/title-generator";
 import { createAgentsHubDeps } from "../agents-hub-deps";
-import { getEditorCommand, openInEditor } from "../../utils/external-editor";
+import { getEditorCommand, openEditorOnPath, openInEditor } from "../../utils/external-editor";
 import { collapseSharedUsageReports } from "../../session/usage-display";
 import { limitMatchesActiveAccount } from "../../slash-commands/helpers/active-oauth-account";
 import { createAgentHubRuntime } from "../agent-hub-runtime";
 import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import { type AgentRef, MAIN_AGENT_ID } from "../../registry/agent-registry";
-import { listLiveToolRecords, liveToolRecordFromSession } from "../../extensibility/inventory/live-tool-session";
-import { createExtensionDashboardRuntime } from "../components/extensions/dashboard-runtime";
 import { type ModelRoleSelectionScope } from "../view-model/overlays/model-hub";
 import { createModelBrowserSource } from "../model-browser-source";
 import { formatSessionContinuationNotice } from "../persistence-failure";
@@ -129,6 +122,8 @@ import type { BranchVariantPath, RewindOpen } from "../view-model/overlays/rewin
 import type { SubmenuOption } from "../../config/settings-defs";
 import { renderUsageReports } from "./command-controller";
 import type { SessionObserverRegistry } from "../../task/session-observer-registry";
+import { discoverAgents } from "../../task/discovery";
+import type { AgentDefinition } from "../../task/types";
 import type { AdvisorConfigCallbacks, AdvisorConfigDeps } from "../../ui/overlays/advisor-config/model";
 import { presentShellInspector } from "../../ui/apps/shell-visualizer";
 import { AdvisorConfigOverlay } from "../../ui/overlays/advisor-config/advisor-config";
@@ -137,8 +132,6 @@ import {
 	AgentTranscriptViewerModel,
 	type ViewerTranscriptActions,
 } from "../../ui/overlays/panels/agent-transcript-viewer-model";
-import { ExtensionDashboard } from "../../ui/overlays/panels/extensions-dashboard";
-import { ExtensionDashboardModel } from "../../ui/overlays/panels/extensions-dashboard-model";
 import { LoginDialog, LoginDialogState } from "../../ui/overlays/panels/login-dialog";
 import { UsageDashboard } from "../../ui/overlays/panels/usage-dashboard";
 import { UsageDashboardModel } from "../../ui/overlays/panels/usage-dashboard-model";
@@ -167,8 +160,7 @@ import {
 } from "../../ui/overlays/pickers/session-selector";
 import { ThinkingSelector } from "../../ui/overlays/pickers/thinking-selector";
 import { TreeSelector } from "../../ui/overlays/pickers/tree-selector";
-import { PluginSelector } from "../../ui/overlays/plugins/selector";
-import { createPluginSettingsPage } from "../../ui/overlays/plugins/settings";
+import { closeAction, pickerAction, SelectSheet } from "../../ui/overlays/pickers/select-sheet";
 import { SettingsWindow, type StatusLinePreview } from "../../ui/overlays/settings/settings";
 import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell/overlays";
 import { StatusBarPreview } from "../../ui/status/composer-facts";
@@ -302,7 +294,14 @@ function treeSize(roots: readonly SessionTreeNode[]): number {
 }
 
 /** Menus that open at most once: a repeat request focuses the open one. */
-type MenuKind = "settings" | "model-picker" | "model-hub" | "agents-dashboard" | "agent-hub" | "usage-dashboard";
+type MenuKind =
+	| "settings"
+	| "model-picker"
+	| "model-hub"
+	| "agents-dashboard"
+	| "agent-hub"
+	| "usage-dashboard"
+	| "resources-dashboard";
 
 /** An open menu: registered when the request runs, given its overlay once the screen mounts. */
 interface OpenMenu {
@@ -512,11 +511,7 @@ export class SelectorController {
 	showSettingsSelector(): void {
 		if (this.#focusOpenMenu("settings")) return;
 		const menu = this.#claimMenu("settings");
-		// Startup-deferred extensions bind first, so the todo backend row lists their backends.
-		const themes = this.ctx.session.hasPendingDeferredExtensions
-			? Promise.all([listThemes(), this.ctx.session.loadDeferredExtensions()]).then(([names]) => names)
-			: listThemes();
-		themes
+		listThemes()
 			.then(availableThemes => {
 				if (this.#openMenus.get("settings") !== menu) return;
 				// Fullscreen settings editor on the alternate screen: the transcript stays untouched underneath.
@@ -536,7 +531,6 @@ export class SelectorController {
 									...new Set(this.ctx.session.getAvailableModels().map(model => model.provider)),
 								].sort((a, b) => a.localeCompare(b)),
 								settings: createSettingsHost(),
-								plugins: createPluginSettingsHost(getProjectDir()),
 								composerPreviewStatus: {
 									settings: this.ctx.statusLine.settings,
 									facts: this.ctx.statusLine.facts,
@@ -544,23 +538,10 @@ export class SelectorController {
 								model: this.ctx.session.model,
 								graphics: this.ctx.shell.host?.driver.capabilities.images != null,
 							},
-							pluginsPage: createPluginSettingsPage,
 							callbacks: {
 								onChange: (id, value) => {
 									this.handleSettingChange(id, value);
-									// A backend offered here is registered, so it gets the current list at once. An approved
-									// `cfg://` write can name one whose extension is still loading, like a config reload:
-									// those get the list with the next change. The effective value decides: a project or
-									// runtime layer can keep another backend selected over the global one written here.
-									if (id === cfgTodoBackend.id) {
-										const backend = cfgTodoBackend.get(this.ctx.session.settings);
-										if (backend !== NATIVE_TODO_BACKEND) {
-											this.ctx.session.extensionRunner?.syncTodoBackend(
-												backend,
-												this.ctx.session.getTodoPhases(),
-											);
-										}
-									}
+									if (id === cfgTodoBackend.id) this.ctx.session.syncSelectedTodoBackend();
 								},
 								onThemePreview: async themeName => {
 									await previewTheme(themeName);
@@ -568,13 +549,6 @@ export class SelectorController {
 								onStatusLinePreview: preview => this.ctx.statusLine.previewSettings(statusLinePreview(preview)),
 								getStatusLinePreview: () => this.#statusLinePreviewSpans(),
 								describeStatusLinePreview: () => this.#statusLinePreviewView(),
-								onPluginsChanged: async () => {
-									const projectPath = await resolveActiveProjectRegistryPath(this.ctx.sessionManager.getCwd());
-									clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
-									await this.ctx.refreshSkillState();
-									await this.ctx.refreshSlashCommandState();
-									resetCapabilities();
-								},
 								onCancel: () => menu.handle?.close(),
 							},
 						}),
@@ -798,35 +772,206 @@ export class SelectorController {
 		);
 	}
 
-	/**
-	 * Show the Extension Control Center dashboard.
-	 * Replaces /status with a unified view of all providers and extensions.
-	 */
-	async showExtensionsDashboard(): Promise<void> {
-		const dashboard = await ExtensionDashboardModel.create({
-			runtime: createExtensionDashboardRuntime({
-				cwd: getProjectDir(),
-				settings: this.ctx.settings,
-				extensionRoots: () => this.ctx.session.effectiveExtensionRoots,
-				mcpManager: this.ctx.mcpManager,
-				eventBus: this.ctx.eventBus,
-				onMcpToolsChanged: tools => this.ctx.session.refreshMCPTools(tools),
-				browserMcpFilterEnabled: () =>
-					this.ctx.session.getEvalPreludes().some(definition => definition.name === "browser"),
-			}),
-			terminal: { theme: currentTheme, size: this.ctx.shell.size },
-			toolSource: {
-				getLiveTool: name => liveToolRecordFromSession(this.ctx.session, name),
-				listLiveTools: () => listLiveToolRecords(this.ctx.session),
-			},
-			expandKey: this.ctx.keybindings.keysFor("app.tools.expand")[0],
-			onClose: () => overlay?.close(),
-		});
-		// Fullscreen dashboard on the alternate screen (the /settings idiom): the transcript stays untouched underneath.
-		const overlay = this.#showScreen(
-			() => fullscreenMenuView("extensions", ExtensionDashboard({ model: dashboard })),
-			{ focus: layerContent, onClose: () => dashboard.dispose() },
-		);
+	/** Open the native resource browser for Markdown resources, task agents, MCP servers and themes. */
+	async showResourcesDashboard(): Promise<void> {
+		const kind = "resources-dashboard";
+		if (this.#focusOpenMenu(kind)) return;
+		const menu = this.#claimMenu(kind);
+		try {
+			const cwd = this.ctx.sessionManager.getCwd();
+			const [skills, commands, rules, mcps, agents, themes] = await Promise.all([
+				loadCapability<Skill>("skills", { cwd, includeDisabled: true }),
+				loadCapability<SlashCommand>("slash-commands", { cwd, includeDisabled: true }),
+				loadCapability<Rule>("rules", { cwd, includeDisabled: true }),
+				loadCapability<MCPServer>("mcps", { cwd, includeDisabled: true }),
+				discoverAgents(cwd),
+				listThemes(),
+			]);
+			if (this.#openMenus.get(kind) !== menu) return;
+
+			type ResourceEntry = { id: string; label: string; detail: string; path?: string; theme?: true };
+			type ResourceCategory = { id: string; label: string; description: string; entries: ResourceEntry[] };
+			const entry = (id: string, label: string, detail: string, filePath?: string, theme?: true): ResourceEntry => ({
+				id,
+				label: sanitizeText(label),
+				detail: sanitizeText(detail),
+				...(filePath ? { path: filePath } : {}),
+				...(theme ? { theme } : {}),
+			});
+			const sourceDetail = (source: {
+				readonly level: string;
+				readonly providerName: string;
+				readonly path: string;
+			}): string => `${source.level} · ${source.providerName} · ${source.path}`;
+			const categories: ResourceCategory[] = [
+				{
+					id: "skills",
+					label: "Skills",
+					description: "Bundled and managed Markdown skills.",
+					entries: skills.all.map((skill, index) =>
+						entry(
+							`skills:${index}:${skill.name}`,
+							skill.name,
+							[skill._shadowed ? "Shadowed" : "", skill.frontmatter?.description, sourceDetail(skill._source)]
+								.filter(Boolean)
+								.join(" · "),
+							skill._source.path,
+						),
+					),
+				},
+				{
+					id: "commands",
+					label: "Markdown commands",
+					description: "User and project Markdown slash commands.",
+					entries: commands.all.map((command, index) =>
+						entry(
+							`commands:${index}:${command.name}`,
+							`/${command.name}`,
+							[command._shadowed ? "Shadowed" : "", command.description, sourceDetail(command._source)]
+								.filter(Boolean)
+								.join(" · "),
+							command._source.path,
+						),
+					),
+				},
+				{
+					id: "agents",
+					label: "Task agents",
+					description: "Bundled and user/project Markdown task-agent definitions.",
+					entries: agents.agents.map((agent: AgentDefinition, index) =>
+						entry(
+							`agents:${index}:${agent.name}`,
+							agent.name,
+							[agent.source, agent.description, agent.filePath ?? "Bundled definition"]
+								.filter(Boolean)
+								.join(" · "),
+							agent.filePath,
+						),
+					),
+				},
+				{
+					id: "rules",
+					label: "Rules",
+					description: "Bundled, user and project Markdown rules.",
+					entries: rules.all.map((rule, index) =>
+						entry(
+							`rules:${index}:${rule.name}`,
+							rule.name,
+							[rule._shadowed ? "Shadowed" : "", rule.description, sourceDetail(rule._source)]
+								.filter(Boolean)
+								.join(" · "),
+							rule._source.path,
+						),
+					),
+				},
+				{
+					id: "mcps",
+					label: "MCP servers",
+					description: "Configured MCP servers and their source files.",
+					entries: mcps.all.map((server, index) =>
+						entry(
+							`mcps:${index}:${server.name}`,
+							server.name,
+							[
+								server._shadowed ? "Shadowed" : server.enabled === false ? "Disabled" : "Enabled",
+								server.transport ?? (server.command ? "stdio" : server.url ? "http" : "stdio"),
+								sourceDetail(server._source),
+							].join(" · "),
+							server._source.path,
+						),
+					),
+				},
+				{
+					id: "themes",
+					label: "Themes",
+					description: "Available themes. Select one from Settings.",
+					entries: themes.map((theme, index) =>
+						entry(`themes:${index}:${theme}`, theme, "Open Settings to choose this theme.", undefined, true),
+					),
+				},
+			];
+			const categoryItems: TspPickerItem[] = categories.map(category => ({
+				id: `category:${category.id}`,
+				label: category.label,
+				detail: `${category.entries.length} · ${category.description}`,
+			}));
+			const selectedCategory = signal<ResourceCategory | undefined>(undefined);
+			const items = signal<readonly TspPickerItem[]>(categoryItems);
+			const selected = signal<string | null>(categoryItems[0]?.id ?? null);
+			const subtitle = signal("Choose a resource category.");
+
+			this.#showFullscreenMenu(
+				kind,
+				menu,
+				() =>
+					SelectSheet({
+						title: "Native resources",
+						subtitle: () => subtitle(),
+						items: () => items(),
+						selected,
+						confirmLabel: "Open",
+						actions: () => [
+							pickerAction("confirm", "Open", "enter", { primary: true }),
+							closeAction(selectedCategory() ? "Back" : "Close"),
+						],
+						empty: selectedCategory() ? "No resources discovered." : undefined,
+						onPick: id => {
+							const active = selectedCategory();
+							if (!active) {
+								const category = categories.find(candidate => `category:${candidate.id}` === id);
+								if (!category) return;
+								selectedCategory.set(category);
+								const next = category.entries.map(({ id: itemId, label, detail }) => ({
+									id: itemId,
+									label,
+									detail,
+								}));
+								items.set(next);
+								selected.set(next[0]?.id ?? null);
+								subtitle.set(category.description);
+								return;
+							}
+							const resource = active.entries.find(candidate => candidate.id === id);
+							if (!resource) return;
+							menu.handle?.close();
+							if (resource.theme) {
+								this.ctx.showSettingsSelector();
+								return;
+							}
+							if (!resource.path) {
+								this.ctx.showStatus(resource.detail || resource.label);
+								return;
+							}
+							const editor = getEditorCommand();
+							if (!editor) {
+								this.ctx.showWarning("No external editor is configured.");
+								return;
+							}
+							void this.ctx
+								.suspend(() => openEditorOnPath(editor, resource.path!))
+								.then(exitCode => {
+									if (exitCode !== 0) this.ctx.showWarning(`Editor exited with status ${exitCode}.`);
+								})
+								.catch(error => this.ctx.showError(`Could not open resource: ${errorMessage(error)}`));
+						},
+						onCancel: () => {
+							const active = selectedCategory();
+							if (!active) {
+								menu.handle?.close();
+								return;
+							}
+							selectedCategory.set(undefined);
+							items.set(categoryItems);
+							selected.set(categoryItems[0]?.id ?? null);
+							subtitle.set("Choose a resource category.");
+						},
+					}),
+				{ focus: pickerFocus },
+			);
+		} catch (error) {
+			this.#releaseMenu(kind, menu);
+			this.ctx.showError(`Could not load native resources: ${errorMessage(error)}`);
+		}
 	}
 
 	/**
@@ -861,7 +1006,6 @@ export class SelectorController {
 			getProjectDir(),
 			this.ctx.settings,
 			this.ctx.session.modelRegistry,
-			() => this.ctx.session.effectiveExtensionRoots,
 			activeModelPattern,
 			defaultModelPattern,
 			model => this.ctx.session.effectiveServiceTier(model),
@@ -892,14 +1036,13 @@ export class SelectorController {
 		}
 	}
 
-	/** `todo.backend` choices: `Native`, then every backend an enabled extension registered. */
+	/** `todo.backend` choices: `Native`, then registered native backends. */
 	#todoBackendOptions(): SubmenuOption[] {
 		const options: SubmenuOption[] = [
 			{ value: NATIVE_TODO_BACKEND, label: "Native", description: "Keep the todo list in the session only" },
 		];
-		for (const [id, { definition }] of this.ctx.session.extensionRunner?.getTodoBackends() ?? []) {
-			options.push({ value: id, label: definition.label ?? id, description: definition.description });
-		}
+		for (const { id, label, description } of this.ctx.session.getTodoBackendChoices())
+			options.push({ value: id, label: label ?? id, description });
 		return options;
 	}
 
@@ -1527,94 +1670,6 @@ export class SelectorController {
 		}
 	}
 
-	async showPluginSelector(mode: "install" | "uninstall" = "install"): Promise<void> {
-		const mgr = new MarketplaceManager({
-			marketplacesRegistryPath: getMarketplacesRegistryPath(),
-			installedRegistryPath: getInstalledPluginsRegistryPath(),
-			projectInstalledRegistryPath: (await resolveActiveProjectRegistryPath(getProjectDir())) ?? undefined,
-			marketplacesCacheDir: getMarketplacesCacheDir(),
-			pluginsCacheDir: getPluginsCacheDir(),
-			clearPluginRootsCache: clearPluginRootsAndCaches,
-		});
-
-		const [marketplaces, installed] = await Promise.all([mgr.listMarketplaces(), mgr.listInstalledPlugins()]);
-		const installedIds = new Set(installed.map(p => p.id));
-
-		if (mode === "uninstall") {
-			// Show only installed plugins for uninstall
-			const items = installed.map(p => {
-				const entry = p.entries[0];
-				const atIdx = p.id.lastIndexOf("@");
-				const pluginName = atIdx > 0 ? p.id.slice(0, atIdx) : p.id;
-				const mkt = atIdx > 0 ? p.id.slice(atIdx + 1) : "unknown";
-				return {
-					plugin: { name: pluginName, version: entry?.version, description: undefined as string | undefined },
-					marketplace: mkt,
-					scope: p.scope,
-				};
-			});
-			this.#showInEditorArea(done =>
-				PluginSelector({
-					marketplaceCount: marketplaces.length,
-					plugins: items,
-					installedIds: new Set(),
-					callbacks: {
-						onSelect: async (name, marketplace, scope) => {
-							done();
-							const pluginId = `${name}@${marketplace}`;
-							try {
-								const uninstall = mgr.uninstallPlugin(pluginId, scope);
-								this.ctx.showStatus(`Uninstalling ${pluginId}…`, { until: uninstall });
-								await uninstall;
-								this.ctx.showStatus(`Uninstalled ${pluginId}`);
-							} catch (err) {
-								this.ctx.showWarning(`Uninstall failed: ${err}`);
-							}
-						},
-						onCancel: done,
-					},
-				}),
-			);
-			return;
-		}
-
-		// Install mode: show all available plugins from all marketplaces
-		const allPlugins: Array<{
-			plugin: { name: string; version?: string; description?: string };
-			marketplace: string;
-		}> = [];
-		for (const mkt of marketplaces) {
-			const plugins = await mgr.listAvailablePlugins(mkt.name);
-			for (const plugin of plugins) {
-				allPlugins.push({ plugin, marketplace: mkt.name });
-			}
-		}
-
-		this.#showInEditorArea(done =>
-			PluginSelector({
-				marketplaceCount: marketplaces.length,
-				plugins: allPlugins,
-				installedIds,
-				callbacks: {
-					onSelect: async (name, marketplace) => {
-						done();
-						try {
-							const force = installedIds.has(`${name}@${marketplace}`);
-							const install = mgr.installPlugin(name, marketplace, { force });
-							this.ctx.showStatus(`Installing ${name} from ${marketplace}…`, { until: install });
-							await install;
-							this.ctx.showStatus(`Installed ${name} from ${marketplace}`);
-						} catch (err) {
-							this.ctx.showWarning(`Install failed: ${err}`);
-						}
-					},
-					onCancel: done,
-				},
-			}),
-		);
-	}
-
-	/** The rewind selector (Esc Esc), its outline on the latest turn, or on entry `startAt` (a turn's Rewind to here…). */
 	async showUserMessageSelector(options?: RewindOpen): Promise<void> {
 		const entries = this.ctx.sessionManager.getBranch().filter(isTranscriptEntry);
 		if (!hasRewindPoint(entries)) {

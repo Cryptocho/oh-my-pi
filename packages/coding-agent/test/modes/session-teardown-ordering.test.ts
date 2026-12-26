@@ -2,14 +2,13 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, spyOn, vi } fro
 import * as path from "node:path";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { Extension, ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { ExtensionRuntime } from "../../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
+import type { Extension, ExtensionContext } from "../../src/extensibility/extensions/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { RemoteDesktopRuntime } from "@oh-my-pi/pi-coding-agent/remote/runtime";
 import { createRemoteDesktopHost } from "@oh-my-pi/pi-coding-agent/remote/session-host";
 import type { RemoteActionAuthorization, RemoteActor } from "@oh-my-pi/pi-coding-agent/remote/protocol";
@@ -19,6 +18,8 @@ import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { nativeShell } from "../helpers/native-shell";
 import { createModeHarness, type ModeHarness } from "../helpers/tcodingagen19";
 import { useControllerEnv } from "../helpers/ucodingagen14";
+import { withBuiltinRunner } from "../../src/session/agent-session-internal";
+import type { AgentSessionConfig } from "../../src/session/agent-session-types";
 
 useControllerEnv();
 
@@ -28,19 +29,40 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 
-async function createModeWithExtension(on: (pi: ExtensionAPI) => void, model?: Model<Api>): Promise<ModeHarness> {
-	let extension: Extension | undefined;
+async function createModeWithBuiltinHandlers(
+	handlers: Extension["handlers"],
+	model?: Model<Api>,
+): Promise<ModeHarness> {
 	const runtime = new ExtensionRuntime();
 	const h = await createModeHarness({
 		...(model ? { model } : {}),
 		startTerminal: true,
-		setup: async ({ dir }) => {
-			extension = await loadExtensionFromFactory(on, dir, new EventBus(), runtime, "test-extension");
-		},
-		session: ({ dir, modelRegistry, sessionManager }) => ({
-			extensionRunner: new ExtensionRunner([extension!], runtime, dir, sessionManager, modelRegistry),
-			settings: Settings.isolated({ "startup.quiet": true }),
-		}),
+		session: ({ dir, modelRegistry, sessionManager }) =>
+			withBuiltinRunner(
+				{
+					settings: Settings.isolated({ "startup.quiet": true }),
+				} as AgentSessionConfig,
+				new ExtensionRunner(
+					[
+						{
+							path: dir,
+							resolvedPath: dir,
+							handlers,
+							tools: new Map(),
+							fileWriteFallbackHandlers: [],
+							fileDeleteFallbackHandlers: [],
+							composerShapes: new Map(),
+							commands: new Map(),
+							flags: new Map(),
+							shortcuts: new Map(),
+						},
+					],
+					runtime,
+					dir,
+					sessionManager,
+					modelRegistry,
+				),
+			),
 	});
 	await h.mode.init({ suppressWelcomeIntro: true });
 	return h;
@@ -109,27 +131,40 @@ describe("session teardown ordering", () => {
 		}
 	});
 
-	it("accepted /new drops outgoing extension terminal input listeners and widgets while preserving session_switch-registered ones", async () => {
+	it("accepted /new drops outgoing built-in terminal input listeners and widgets while preserving session_switch-registered ones", async () => {
 		const oldSeen: string[] = [];
 		const newSeen: string[] = [];
-		const h = await createModeWithExtension(pi => {
-			pi.on("session_start", (_event, ctx) => {
-				ctx.ui.setWidget("stale", ["stale-line"]);
-				ctx.ui.setWidget("replaced", ["old-replaced"]);
-				ctx.ui.onTerminalInput(data => {
-					oldSeen.push(data);
-					return undefined;
-				});
-			});
-			pi.on("session_switch", (_event, ctx) => {
-				ctx.ui.setWidget("replaced", ["new-replaced"]);
-				ctx.ui.setWidget("fresh", ["fresh-line"]);
-				ctx.ui.onTerminalInput(data => {
-					newSeen.push(data);
-					return undefined;
-				});
-			});
-		});
+		const handlers: Extension["handlers"] = new Map([
+			[
+				"session_start",
+				[
+					async (...args: unknown[]) => {
+						const ctx = args[1] as ExtensionContext;
+						ctx.ui.setWidget("stale", ["stale-line"]);
+						ctx.ui.setWidget("replaced", ["old-replaced"]);
+						ctx.ui.onTerminalInput(data => {
+							oldSeen.push(data);
+							return undefined;
+						});
+					},
+				],
+			],
+			[
+				"session_switch",
+				[
+					async (...args: unknown[]) => {
+						const ctx = args[1] as ExtensionContext;
+						ctx.ui.setWidget("replaced", ["new-replaced"]);
+						ctx.ui.setWidget("fresh", ["fresh-line"]);
+						ctx.ui.onTerminalInput(data => {
+							newSeen.push(data);
+							return undefined;
+						});
+					},
+				],
+			],
+		]);
+		const h = await createModeWithBuiltinHandlers(handlers);
 		try {
 			h.term.type("a");
 			expect(oldSeen).toEqual(["a"]);
@@ -168,22 +203,22 @@ describe("session teardown ordering", () => {
 		}
 	});
 
-	it("rechecks remote new-session authorization after an awaited pre-switch hook", async () => {
-		const enteredHook = Promise.withResolvers<void>();
-		const releaseHook = Promise.withResolvers<void>();
-		let waitForHook = true;
-		const h = await createModeWithExtension(
-			pi => {
-				pi.on("session_before_switch", async () => {
-					if (!waitForHook) return;
-					waitForHook = false;
-					enteredHook.resolve();
-					await releaseHook.promise;
-				});
-			},
-			createMockModel({ provider: "openai", id: "gpt-test" }),
-		);
+	it("rechecks remote new-session authorization after the session flush await", async () => {
+		const enteredFlush = Promise.withResolvers<void>();
+		const releaseFlush = Promise.withResolvers<void>();
+		const handlers: Extension["handlers"] = new Map();
+		const h = await createModeWithBuiltinHandlers(handlers, createMockModel({ provider: "openai", id: "gpt-test" }));
 		const previousSessionId = h.session.sessionManager.getSessionId();
+		const flush = h.session.sessionManager.flush.bind(h.session.sessionManager);
+		let waitForFlush = true;
+		spyOn(h.session.sessionManager, "flush").mockImplementation(async () => {
+			if (waitForFlush) {
+				waitForFlush = false;
+				enteredFlush.resolve();
+				await releaseFlush.promise;
+			}
+			await flush();
+		});
 		let authorized = true;
 		const actor: RemoteActor = {
 			connectionId: "remote-connection",
@@ -200,27 +235,19 @@ describe("session teardown ordering", () => {
 			answerAsk: () => false,
 			getAgents: () => [],
 			getTodos: () => [],
-			createSession: async currentAuthorization => {
-				let createdSessionId: string | undefined;
-				await h.mode.handleNewCommand(
-					sessionId => (createdSessionId = sessionId),
-					() => currentAuthorization?.isAuthorized() ?? true,
-				);
-				return createdSessionId;
-			},
 		});
 		try {
 			const pending = host.createSession(actor, authorization);
-			await enteredHook.promise;
+			await enteredFlush.promise;
 			authorized = false;
-			releaseHook.resolve();
+			releaseFlush.resolve();
 			expect(await pending).toBeUndefined();
 
 			expect(h.session.sessionManager.getSessionId()).toBe(previousSessionId);
 			await h.mode.handleNewCommand();
 			expect(h.session.sessionManager.getSessionId()).not.toBe(previousSessionId);
 		} finally {
-			releaseHook.resolve();
+			releaseFlush.resolve();
 			await h.dispose();
 		}
 	});
@@ -334,22 +361,26 @@ describe("session teardown ordering", () => {
 		}
 	});
 
-	it("vetoed /new preserves outgoing widgets, terminal input listeners, and working row", async () => {
+	it("cancelled /new preserves outgoing widgets, terminal input listeners, and working row", async () => {
 		const oldSeen: string[] = [];
-		const h = await createModeWithExtension(
-			pi => {
-				pi.on("session_start", (_event, ctx) => {
-					ctx.ui.setWidget("keep-me", ["kept-line"]);
-					ctx.ui.onTerminalInput(data => {
-						oldSeen.push(data);
-						return undefined;
-					});
-				});
-				pi.on("session_before_switch", () => ({ cancel: true }));
-			},
-			createMockModel({ provider: "openai", id: "gpt-test" }),
-		);
+		const handlers: Extension["handlers"] = new Map([
+			[
+				"session_start",
+				[
+					async (...args: unknown[]) => {
+						const ctx = args[1] as ExtensionContext;
+						ctx.ui.setWidget("keep-me", ["kept-line"]);
+						ctx.ui.onTerminalInput(data => {
+							oldSeen.push(data);
+							return undefined;
+						});
+					},
+				],
+			],
+		]);
+		const h = await createModeWithBuiltinHandlers(handlers, createMockModel({ provider: "openai", id: "gpt-test" }));
 		try {
+			const newSession = spyOn(h.session, "newSession").mockResolvedValue(false);
 			h.mode.showWorking("turn", { label: "Working…", startedAt: Date.now() });
 
 			let createdSessionId: string | undefined;
@@ -358,6 +389,7 @@ describe("session teardown ordering", () => {
 			});
 
 			expect(createdSessionId).toBeUndefined();
+			expect(newSession).toHaveBeenCalledTimes(1);
 			expect(h.mode.hud.widgets.above().map(entry => entry.key)).toEqual(["keep-me"]);
 			expect(h.mode.working).toBe("turn");
 			h.term.type("z");
@@ -369,17 +401,26 @@ describe("session teardown ordering", () => {
 
 	it("/resume invalidates pending subagent focus, loads the resumed transcript, and clears outgoing listeners and widgets", async () => {
 		const oldSeen: string[] = [];
-		const h = await createModeWithExtension(pi => {
-			pi.on("session_start", (_event, ctx) => {
-				ctx.ui.setWidget("outgoing", ["outgoing-line"]);
-				ctx.ui.onTerminalInput(data => {
-					oldSeen.push(data);
-					return undefined;
-				});
-			});
-		});
+		const handlers: Extension["handlers"] = new Map([
+			[
+				"session_start",
+				[
+					async (...args: unknown[]) => {
+						const ctx = args[1] as ExtensionContext;
+						ctx.ui.setWidget("outgoing", ["outgoing-line"]);
+						ctx.ui.onTerminalInput(data => {
+							oldSeen.push(data);
+							return undefined;
+						});
+					},
+				],
+			],
+		]);
+		const h = await createModeWithBuiltinHandlers(handlers);
 		try {
-			h.authStorage.keys.setRuntime("anthropic", "test-key");
+			const model = h.session.model;
+			if (!model) throw new Error("Expected a session model");
+			h.authStorage.keys.setRuntime(model.provider, "test-key");
 			let targetPath: string;
 			const targetManager = SessionManager.create(h.dir, path.join(h.dir, "sessions"));
 			try {
@@ -387,9 +428,9 @@ describe("session teardown ordering", () => {
 				targetManager.appendMessage({
 					role: "assistant",
 					content: [{ type: "text", text: "saved reply" }],
-					api: "anthropic-messages",
-					provider: "anthropic",
-					model: "claude-sonnet-4-5",
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
 					usage: {
 						input: 1,
 						output: 1,
@@ -429,34 +470,47 @@ describe("session teardown ordering", () => {
 		}
 	});
 
-	it("clears widgets and listeners registered during session_before_switch and across back-to-back /new transitions", async () => {
-		const beforeSwitchSeen: string[] = [];
+	it("clears outgoing widgets and listeners across back-to-back /new transitions", async () => {
+		const outgoingSeen: string[] = [];
 		const switchSeen: Array<{ gen: number; data: string }> = [];
 		let switchGen = 0;
-		const h = await createModeWithExtension(pi => {
-			pi.on("session_before_switch", (_event, ctx) => {
-				ctx.ui.setWidget("before-switch-leak", ["leaked"]);
-				ctx.ui.onTerminalInput(data => {
-					beforeSwitchSeen.push(data);
-					return undefined;
-				});
-			});
-			pi.on("session_switch", (_event, ctx) => {
-				const gen = ++switchGen;
-				ctx.ui.setWidget(`gen-${gen}`, [`gen-${gen}`]);
-				ctx.ui.onTerminalInput(data => {
-					switchSeen.push({ gen, data });
-					return undefined;
-				});
-			});
-		});
+		const handlers: Extension["handlers"] = new Map([
+			[
+				"session_start",
+				[
+					async (...args: unknown[]) => {
+						const ctx = args[1] as ExtensionContext;
+						ctx.ui.setWidget("outgoing", ["outgoing-line"]);
+						ctx.ui.onTerminalInput(data => {
+							outgoingSeen.push(data);
+							return undefined;
+						});
+					},
+				],
+			],
+			[
+				"session_switch",
+				[
+					async (...args: unknown[]) => {
+						const ctx = args[1] as ExtensionContext;
+						const gen = ++switchGen;
+						ctx.ui.setWidget(`gen-${gen}`, [`gen-${gen}`]);
+						ctx.ui.onTerminalInput(data => {
+							switchSeen.push({ gen, data });
+							return undefined;
+						});
+					},
+				],
+			],
+		]);
+		const h = await createModeWithBuiltinHandlers(handlers);
 		try {
 			await h.mode.handleClearCommand();
 			await h.mode.handleClearCommand();
 
 			expect(h.mode.hud.widgets.above().map(entry => entry.key)).toEqual(["gen-2"]);
 			h.term.type("k");
-			expect(beforeSwitchSeen).toEqual([]);
+			expect(outgoingSeen).toEqual([]);
 			expect(switchSeen).toEqual([{ gen: 2, data: "k" }]);
 		} finally {
 			await h.dispose();
@@ -545,24 +599,39 @@ describe("session teardown ordering", () => {
 	it("restores outgoing widgets and terminal input listeners when switchSession fails late and rolls back", async () => {
 		const oldSeen: string[] = [];
 		const newSeen: string[] = [];
-		const h = await createModeWithExtension(pi => {
-			pi.on("session_start", (_event, ctx) => {
-				ctx.ui.setWidget("outgoing", ["outgoing-line"]);
-				ctx.ui.onTerminalInput(data => {
-					oldSeen.push(data);
-					return undefined;
-				});
-			});
-			pi.on("session_switch", (_event, ctx) => {
-				ctx.ui.setWidget("incoming", ["incoming-line"]);
-				ctx.ui.onTerminalInput(data => {
-					newSeen.push(data);
-					return undefined;
-				});
-			});
-		});
+		const handlers: Extension["handlers"] = new Map([
+			[
+				"session_start",
+				[
+					async (...args: unknown[]) => {
+						const ctx = args[1] as ExtensionContext;
+						ctx.ui.setWidget("outgoing", ["outgoing-line"]);
+						ctx.ui.onTerminalInput(data => {
+							oldSeen.push(data);
+							return undefined;
+						});
+					},
+				],
+			],
+			[
+				"session_switch",
+				[
+					async (...args: unknown[]) => {
+						const ctx = args[1] as ExtensionContext;
+						ctx.ui.setWidget("incoming", ["incoming-line"]);
+						ctx.ui.onTerminalInput(data => {
+							newSeen.push(data);
+							return undefined;
+						});
+					},
+				],
+			],
+		]);
+		const h = await createModeWithBuiltinHandlers(handlers);
 		try {
-			h.authStorage.keys.setRuntime("anthropic", "test-key");
+			const model = h.session.model;
+			if (!model) throw new Error("Expected a session model");
+			h.authStorage.keys.setRuntime(model.provider, "test-key");
 			let targetPath: string;
 			const targetManager = SessionManager.create(h.dir, path.join(h.dir, "sessions"));
 			try {

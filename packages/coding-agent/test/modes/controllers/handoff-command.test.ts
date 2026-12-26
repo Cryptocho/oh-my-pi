@@ -61,7 +61,7 @@ async function startHarness() {
 		sideStreamFn: side.stream,
 	});
 	const terminal = createModeTerminal({ columns: 120, rows: 36 });
-	const mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, undefined, terminal.frame);
+	const mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, terminal.frame);
 	await session.prompt("Earlier request");
 	await mode.init({ suppressWelcomeIntro: true });
 	void mode.getUserInput();

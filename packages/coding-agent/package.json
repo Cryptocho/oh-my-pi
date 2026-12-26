@@ -58,6 +58,11 @@
 			"types": "./src/index.ts",
 			"import": "./src/index.ts"
 		},
+		"./sdk": {
+			"types": "./src/index.ts",
+			"import": "./src/index.ts"
+		},
+		"./sdk.js": "./src/index.ts",
 		"./*": {
 			"types": "./src/*.ts",
 			"import": "./src/*.ts"
@@ -222,66 +227,10 @@
 			"types": "./src/extensibility/*.ts",
 			"import": "./src/extensibility/*.ts"
 		},
-		"./extensibility/custom-commands": {
-			"types": "./src/extensibility/custom-commands/index.ts",
-			"import": "./src/extensibility/custom-commands/index.ts"
-		},
-		"./extensibility/custom-commands/*": {
-			"types": "./src/extensibility/custom-commands/*.ts",
-			"import": "./src/extensibility/custom-commands/*.ts"
-		},
-		"./extensibility/custom-commands/bundled/ci-green": {
-			"types": "./src/extensibility/custom-commands/bundled/ci-green/index.ts",
-			"import": "./src/extensibility/custom-commands/bundled/ci-green/index.ts"
-		},
-		"./extensibility/custom-commands/bundled/review": {
-			"types": "./src/extensibility/custom-commands/bundled/review/index.ts",
-			"import": "./src/extensibility/custom-commands/bundled/review/index.ts"
-		},
-		"./extensibility/custom-commands/bundled/annotate": {
-			"types": "./src/extensibility/custom-commands/bundled/annotate/index.ts",
-			"import": "./src/extensibility/custom-commands/bundled/annotate/index.ts"
-		},
-		"./extensibility/custom-tools": {
-			"types": "./src/extensibility/custom-tools/index.ts",
-			"import": "./src/extensibility/custom-tools/index.ts"
-		},
-		"./extensibility/custom-tools/*": {
-			"types": "./src/extensibility/custom-tools/*.ts",
-			"import": "./src/extensibility/custom-tools/*.ts"
-		},
-		"./extensibility/extensions": {
-			"types": "./src/extensibility/extensions/index.ts",
-			"import": "./src/extensibility/extensions/index.ts"
-		},
-		"./extensibility/extensions/*": {
-			"types": "./src/extensibility/extensions/*.ts",
-			"import": "./src/extensibility/extensions/*.ts"
-		},
-		"./extensibility/hooks": {
-			"types": "./src/extensibility/hooks/index.ts",
-			"import": "./src/extensibility/hooks/index.ts"
-		},
-		"./extensibility/hooks/*": {
-			"types": "./src/extensibility/hooks/*.ts",
-			"import": "./src/extensibility/hooks/*.ts"
-		},
-		"./extensibility/plugins": {
-			"types": "./src/extensibility/plugins/index.ts",
-			"import": "./src/extensibility/plugins/index.ts"
-		},
-		"./extensibility/plugins/*": {
-			"types": "./src/extensibility/plugins/*.ts",
-			"import": "./src/extensibility/plugins/*.ts"
-		},
-		"./extensibility/plugins/marketplace": {
-			"types": "./src/extensibility/plugins/marketplace/index.ts",
-			"import": "./src/extensibility/plugins/marketplace/index.ts"
-		},
-		"./extensibility/plugins/marketplace/*": {
-			"types": "./src/extensibility/plugins/marketplace/*.ts",
-			"import": "./src/extensibility/plugins/marketplace/*.ts"
-		},
+		"./extensibility/custom-commands/*": null,
+		"./extensibility/custom-tools/*": null,
+		"./extensibility/extensions/*": null,
+		"./extensibility/hooks/*": null,
 		"./disasm": {
 			"types": "./src/disasm/index.ts",
 			"import": "./src/disasm/index.ts"
@@ -358,22 +307,6 @@
 			"types": "./src/eval/py/*.ts",
 			"import": "./src/eval/py/*.ts"
 		},
-		"./lsp": {
-			"types": "./src/lsp/index.ts",
-			"import": "./src/lsp/index.ts"
-		},
-		"./lsp/*": {
-			"types": "./src/lsp/*.ts",
-			"import": "./src/lsp/*.ts"
-		},
-		"./lsp/clients": {
-			"types": "./src/lsp/clients/index.ts",
-			"import": "./src/lsp/clients/index.ts"
-		},
-		"./lsp/clients/*": {
-			"types": "./src/lsp/clients/*.ts",
-			"import": "./src/lsp/clients/*.ts"
-		},
 		"./judgment": {
 			"types": "./src/judgment/index.ts",
 			"import": "./src/judgment/index.ts"
@@ -434,10 +367,6 @@
 			"types": "./src/modes/components/*.ts",
 			"import": "./src/modes/components/*.ts"
 		},
-		"./modes/components/extensions/*": {
-			"types": "./src/modes/components/extensions/*.ts",
-			"import": "./src/modes/components/extensions/*.ts"
-		},
 		"./modes/controllers/*": {
 			"types": "./src/modes/controllers/*.ts",
 			"import": "./src/modes/controllers/*.ts"
@@ -474,6 +403,8 @@
 			"types": "./src/secrets/*.ts",
 			"import": "./src/secrets/*.ts"
 		},
+		"./session/agent-session-internal": null,
+		"./session/agent-session-internal.js": null,
 		"./session/*": {
 			"types": "./src/session/*.ts",
 			"import": "./src/session/*.ts"
@@ -586,7 +517,6 @@
 		"yaml": "catalog:"
 	},
 	"devDependencies": {
-		"@babel/traverse": "catalog:",
 		"@types/bun": "catalog:",
 		"resedit": "3.1.1"
 	},

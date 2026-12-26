@@ -4,16 +4,16 @@ import * as path from "node:path";
 import type { AgentTool, AgentToolContext, ToolTier } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionRuntime } from "../../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
 import type {
 	ExtensionActions,
 	ExtensionApprovalGrant,
 	ExtensionApprovalPrompt,
 	ExtensionContextActions,
 	ExtensionUIContext,
-} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+} from "../../src/extensibility/extensions/types";
+import { ExtensionToolWrapper } from "../../src/extensibility/extensions/wrapper";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { requestApproval, resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
@@ -119,9 +119,9 @@ describe("always-ask-cached resolution", () => {
 	});
 
 	it("leaves read-tier calls without targets auto-approved and prompts write/exec ones", () => {
-		const glob = { name: "lsp", approval: "read" as const } as AgentTool;
+		const readTool = { name: "read", approval: "read" as const } as AgentTool;
 		const evalTool = { name: "eval", approval: "exec" as const } as AgentTool;
-		expect(cached(glob, {}).policy).toBe("allow");
+		expect(cached(readTool, {}).policy).toBe("allow");
 		expect(cached(evalTool, {})).toMatchObject({
 			policy: "prompt",
 			source: "mode",

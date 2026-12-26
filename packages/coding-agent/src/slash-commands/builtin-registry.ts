@@ -20,11 +20,12 @@ import {
 } from "./builtin-completions";
 import { BUILTIN_CONTROL_SLASH_COMMANDS } from "./builtin-control";
 import { BUILTIN_LIFECYCLE_SLASH_COMMANDS } from "./builtin-lifecycle";
-import { BUILTIN_MARKETPLACE_SLASH_COMMANDS, reloadTuiPluginState } from "./builtin-marketplace";
+import { reloadTuiBuiltins } from "./builtin-reload";
 import { BUILTIN_MODE_SLASH_COMMANDS } from "./builtin-modes";
 import { BUILTIN_MISC_SLASH_COMMANDS } from "./builtin-misc";
 import { BUILTIN_PROMPT_PRESET_SLASH_COMMANDS } from "./builtin-prompt-preset";
 import { BUILTIN_REMOTE_SLASH_COMMANDS } from "./builtin-remote";
+import { BUILTIN_RESOURCES_SLASH_COMMANDS } from "./builtin-resources";
 import { BUILTIN_SESSION_SLASH_COMMANDS } from "./builtin-session";
 import { BUILTIN_SKILLS_SLASH_COMMANDS } from "./builtin-skills";
 import { parseSlashCommand } from "./helpers/parse";
@@ -56,9 +57,9 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	...BUILTIN_SESSION_SLASH_COMMANDS,
 	...BUILTIN_PROMPT_PRESET_SLASH_COMMANDS,
 	...BUILTIN_REMOTE_SLASH_COMMANDS,
+	...BUILTIN_RESOURCES_SLASH_COMMANDS,
 	...BUILTIN_COMMIT_SLASH_COMMANDS,
 	...BUILTIN_LIFECYCLE_SLASH_COMMANDS,
-	...BUILTIN_MARKETPLACE_SLASH_COMMANDS,
 	...BUILTIN_SKILLS_SLASH_COMMANDS,
 	...BUILTIN_CONTROL_SLASH_COMMANDS,
 ];
@@ -265,7 +266,7 @@ function buildTuiSlashCommandRuntime(ctx: InteractiveModeContext, session: Agent
 		warn: text => ctx.showWarning(text),
 		report: (title, text) => ctx.showCommandReport({ title, body: () => reportTextView(text.trim()) }),
 		refreshCommands: () => ctx.refreshSlashCommandState(),
-		reloadPlugins: () => reloadTuiPluginState(ctx),
+		reloadBuiltins: () => reloadTuiBuiltins(ctx),
 		notifySessionPinChanged: (sessionId: string, pinned: boolean) => ctx.applySessionPin(sessionId, pinned),
 	};
 }

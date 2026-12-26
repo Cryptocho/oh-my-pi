@@ -8,11 +8,7 @@ import type { PythonResult } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { PythonKernel as PythonKernelInstance } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import * as pythonKernel from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import {
-	type CreateAgentSessionOptions,
-	createAgentSession,
-	type ExtensionFactory,
-} from "@oh-my-pi/pi-coding-agent/sdk";
+import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -170,7 +166,7 @@ describe("AgentSession python cleanup", () => {
 	});
 
 	function sessionOptions(overrides: Partial<CreateAgentSessionOptions> = {}): CreateAgentSessionOptions {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const model = getBundledModel("openai", "gpt-5.4");
 		if (!model) throw new Error("Expected bundled model");
 		const agentDir = TempDir.createSync("pi-python-cleanup-agentdir-");
 		tempDirs.push(agentDir);
@@ -191,19 +187,9 @@ describe("AgentSession python cleanup", () => {
 		};
 	}
 
-	/** `switchHookCode` installs a session_switch hook that runs that code in the newly adopted session. */
-	async function createSession(
-		options: { extensions?: ExtensionFactory[]; persisted?: boolean; switchHookCode?: string } = {},
-	): Promise<AgentSession> {
-		const { switchHookCode } = options;
-		const switchHook: ExtensionFactory = api => {
-			api.on("session_switch", async () => {
-				await session.executePython(switchHookCode!);
-			});
-		};
+	async function createSession(options: { persisted?: boolean } = {}): Promise<AgentSession> {
 		const { session } = await createAgentSession(
 			sessionOptions({
-				extensions: switchHookCode ? [switchHook] : options.extensions,
 				sessionManager: options.persisted
 					? SessionManager.create(cwd, tempDir.join("sessions"))
 					: SessionManager.inMemory(cwd),
@@ -213,41 +199,31 @@ describe("AgentSession python cleanup", () => {
 		return session;
 	}
 
-	it.each<[string, string, () => Partial<CreateAgentSessionOptions>]>([
-		["before", "Extension init failed", () => ({ extensions: [throwing("Extension init failed")] })],
-		[
-			"after",
+	it("does not dispose unrelated Python owners when Agent registry setup fails", async () => {
+		const unrelatedKernel = new FakeKernel();
+		const freshKernel = new FakeKernel();
+		const startSpy = mockKernelStart(unrelatedKernel, freshKernel);
+		const runUnrelated = () =>
+			executeAs("other-owner", tempDir.join("unrelated"), "unrelated-session", "print('unrelated')");
+		await runUnrelated();
+
+		const agentRegistry = new AgentRegistry();
+		vi.spyOn(agentRegistry, "register").mockImplementation(throwing("Agent registry failed"));
+		const settings = Settings.isolated({ "python.kernelMode": "session", "memory.backend": "local" });
+		await expect(createAgentSession(sessionOptions({ agentRegistry, settings }))).rejects.toThrow(
 			"Agent registry failed",
-			() => {
-				const agentRegistry = new AgentRegistry();
-				vi.spyOn(agentRegistry, "register").mockImplementation(throwing("Agent registry failed"));
-				const settings = Settings.isolated({ "python.kernelMode": "session", "memory.backend": "local" });
-				return { agentRegistry, settings };
-			},
-		],
-	])(
-		"does not dispose unrelated Python owners when createAgentSession fails %s session construction",
-		async (_when, message, overrides) => {
-			const unrelatedKernel = new FakeKernel();
-			const freshKernel = new FakeKernel();
-			const startSpy = mockKernelStart(unrelatedKernel, freshKernel);
-			const runUnrelated = () =>
-				executeAs("other-owner", tempDir.join("unrelated"), "unrelated-session", "print('unrelated')");
-			await runUnrelated();
+		);
+		expect(startSpy).toHaveBeenCalledTimes(1);
+		expect(unrelatedKernel.shutdownCalls).toBe(0);
 
-			await expect(createAgentSession(sessionOptions(overrides()))).rejects.toThrow(message);
-			expect(startSpy).toHaveBeenCalledTimes(1);
-			expect(unrelatedKernel.shutdownCalls).toBe(0);
+		await executeAs("fresh-owner", cwd, `cwd:${cwd}`, "print('fresh')");
+		expect(startSpy).toHaveBeenCalledTimes(2);
+		expect(freshKernel.executeCalls).toEqual(["print('fresh')"]);
 
-			await executeAs("fresh-owner", cwd, `cwd:${cwd}`, "print('fresh')");
-			expect(startSpy).toHaveBeenCalledTimes(2);
-			expect(freshKernel.executeCalls).toEqual(["print('fresh')"]);
-
-			await runUnrelated();
-			expect(startSpy).toHaveBeenCalledTimes(2);
-			expect(unrelatedKernel.executeCalls).toEqual(["print('unrelated')", "print('unrelated')"]);
-		},
-	);
+		await runUnrelated();
+		expect(startSpy).toHaveBeenCalledTimes(2);
+		expect(unrelatedKernel.executeCalls).toEqual(["print('unrelated')", "print('unrelated')"]);
+	});
 
 	it("waits for active SDK session Python work before releasing a shared retained kernel", async () => {
 		const kernel = new FakeKernel();
@@ -371,42 +347,6 @@ describe("AgentSession python cleanup", () => {
 		expect(executeSpy).not.toHaveBeenCalled();
 	});
 
-	it.each([
-		["yields to the executor", undefined],
-		["returns a replacement result", { result: pythonResult("hooked late") }],
-	])(
-		"rejects session Python after an async user_python hook that %s during dispose",
-		async (_label, hookResult) => {
-			const executeSpy = spyUnreachedExecutor();
-			const hookStarted = Promise.withResolvers<void>();
-			const releaseHook = Promise.withResolvers<void>();
-			const session = await createSession({
-				extensions: [
-					api => {
-						api.on("user_python", async () => {
-							hookStarted.resolve();
-							await releaseHook.promise;
-							return hookResult;
-						});
-					},
-				],
-			});
-			const execution = session.executePython("print('late after hook')");
-			await hookStarted.promise;
-			let disposed = false;
-			const disposeSession = session.dispose().then(() => (disposed = true));
-			await Bun.sleep(0);
-			expect(disposed).toBe(false);
-
-			releaseHook.resolve();
-			await expect(execution).rejects.toThrow(DISPOSING_ERROR);
-			await disposeSession;
-			expect(executeSpy).not.toHaveBeenCalled();
-			expect(session.messages.some(message => message.role === "pythonExecution")).toBe(false);
-		},
-		10000,
-	);
-
 	it("aborts every active concurrent Python execution owned by the session during dispose", async () => {
 		const kernel = new FakeKernel();
 		const { started } = kernel.block("print('blocked')", { starts: 2 });
@@ -425,14 +365,11 @@ describe("AgentSession python cleanup", () => {
 		expect(kernel.shutdownCalls).toBe(1);
 	});
 
-	it.each([
-		["", undefined],
-		[", keeping the kernel a session_switch hook starts", "print('hook')"],
-	])("shuts down the previous retained kernel when newSession opens a new file%s", async (_label, switchHookCode) => {
+	it("shuts down the previous retained kernel when newSession opens a new file", async () => {
 		const previousKernel = new FakeKernel();
 		const nextKernel = new FakeKernel();
 		const startSpy = mockKernelStart(previousKernel, nextKernel);
-		const session = await createSession({ persisted: true, switchHookCode });
+		const session = await createSession({ persisted: true });
 
 		await session.executePython("print('previous')");
 		expect(await session.newSession()).toBe(true);
@@ -442,41 +379,9 @@ describe("AgentSession python cleanup", () => {
 		expect(startSpy).toHaveBeenCalledTimes(2);
 		expect(previousKernel.shutdownCalls).toBe(1);
 		expect(nextKernel.shutdownCalls).toBe(0);
-		expect(nextKernel.executeCalls).toEqual([...(switchHookCode ? [switchHookCode] : []), "print('next')"]);
+		expect(nextKernel.executeCalls).toEqual(["print('next')"]);
 		await session.dispose();
 		expect(nextKernel.shutdownCalls).toBe(1);
-	});
-
-	it("releases a kernel started for the target of a switch that rolls back, keeping the restored one", async () => {
-		const originalKernel = new FakeKernel();
-		const targetKernel = new FakeKernel();
-		mockKernelStart(originalKernel, targetKernel);
-		const targetManager = SessionManager.create(cwd, tempDir.join("sessions"));
-		targetManager.appendMessage({ role: "user", content: "target", timestamp: 1 });
-		await targetManager.flush();
-		const targetSessionFile = targetManager.getSessionFile()!;
-		await targetManager.close();
-		const session = await createSession({ persisted: true, switchHookCode: "print('target')" });
-		// Fail the first step after the hook while the target is adopted, forcing rollback.
-		const replaceMessages = session.agent.replaceMessages.bind(session.agent);
-		let failed = false;
-		vi.spyOn(session.agent, "replaceMessages").mockImplementation(messages => {
-			if (!failed && session.sessionFile === targetSessionFile) {
-				failed = true;
-				throw new Error("replace failed");
-			}
-			replaceMessages(messages);
-		});
-
-		await session.executePython("print('original')");
-		await expect(session.switchSession(targetSessionFile)).rejects.toThrow("replace failed");
-		expect(session.sessionFile).not.toBe(targetSessionFile);
-		await targetKernel.whenDead();
-		await session.executePython("print('after')");
-
-		expect(targetKernel.executeCalls).toEqual(["print('target')"]);
-		expect(originalKernel.shutdownCalls).toBe(0);
-		expect(originalKernel.executeCalls).toEqual(["print('original')", "print('after')"]);
 	});
 
 	it("lets a cell running in the previous session's kernel finish before a fork releases it", async () => {

@@ -48,15 +48,7 @@ export function interactiveFixture(prefix: string, dimensions?: { columns: numbe
 		mode?.stop();
 		term?.dispose();
 		term = createModeTerminal(size ? { ...size, settings: session.settings } : undefined);
-		mode = new InteractiveMode(
-			session,
-			"test",
-			size ? () => {} : undefined,
-			undefined,
-			undefined,
-			undefined,
-			term.frame,
-		);
+		mode = new InteractiveMode(session, "test", size ? () => {} : undefined, undefined, undefined, term.frame);
 	}
 	return {
 		get dir() {

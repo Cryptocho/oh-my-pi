@@ -5,7 +5,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
+import * as sdk from "../../src/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -43,9 +43,7 @@ async function fixture(settingOverrides: Record<string, unknown> = {}) {
 		requests.push({ key, sessionId: options?.sessionId, state: options?.providerSessionState, context });
 	});
 	const settings = Settings.isolated({
-		"marketplace.autoUpdate": "off",
 		"compaction.enabled": false,
-		"task.enableLsp": false,
 		...settingOverrides,
 	});
 	async function create(options: sdk.CreateAgentSessionOptions = {}) {
@@ -151,9 +149,9 @@ it.each([false, true])("keeps tan's copied candidate model-gated (explicit=%s)",
 	});
 	await h.request(parent, muse, explicit ? "explicit-cache" : "parent:task");
 	const parentRequest = h.requests.at(-1)!;
-	const realCreate = sdk.createAgentSession;
-	vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
-		const created = await realCreate(options);
+	const realCreate = sdk.createAgentSessionWithBuiltinTools;
+	vi.spyOn(sdk, "createAgentSessionWithBuiltinTools").mockImplementation(async (...args) => {
+		const created = await realCreate(...args);
 		h.sessions.push(created.session);
 		await h.request(created.session, muse, explicit ? "explicit-cache" : "parent:task");
 		expect(h.requests.at(-1)?.sessionId).not.toBe(parentRequest.sessionId);

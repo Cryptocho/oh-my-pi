@@ -8,9 +8,10 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { ExtensionRunner } from "../src/extensibility/extensions";
 import type { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { withBuiltinRunner } from "../src/session/agent-session-internal";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -113,14 +114,18 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 
 	const authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));
 	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
-	const session = new AgentSession({
-		agent,
-		sessionManager,
-		settings,
-		modelRegistry,
-		extensionRunner: options.extensionRunner,
-		obfuscator: options.obfuscator,
-	});
+	const session = new AgentSession(
+		withBuiltinRunner(
+			{
+				agent,
+				sessionManager,
+				settings,
+				modelRegistry,
+				obfuscator: options.obfuscator,
+			},
+			options.extensionRunner,
+		),
+	);
 
 	// Must subscribe to enable session persistence
 	session.subscribe(() => {});

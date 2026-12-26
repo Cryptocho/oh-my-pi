@@ -1,17 +1,18 @@
 /**
  * A real `InteractiveMode` over a real `AgentSession` on an in-memory terminal: temp dir,
- * global settings, auth storage, bundled model registry and `claude-sonnet-4-5`.
+ * global settings, auth storage, bundled model registry and `openai/gpt-5.5`.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, type AgentOptions } from "@oh-my-pi/pi-agent-core";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { ExtensionUIContext } from "../../src/extensibility/extensions/types";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { configuredBuiltinRunner, withBuiltinRunner } from "../../src/session/agent-session-internal";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -62,19 +63,25 @@ export async function createModeHarness(options: ModeHarnessOptions = {}): Promi
 	const authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
 	await options.setup?.({ dir, authStorage });
 	const modelRegistry = new ModelRegistry(authStorage);
-	const model = options.model ?? modelRegistry.find("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected a session model in the registry");
+	const model = options.model ?? modelRegistry.find("openai", "gpt-5.5");
+	if (!model) throw new Error("Expected gpt-5.5 to exist in registry");
 	const sessionManager = options.sessionManager?.(dir) ?? SessionManager.create(dir, dir);
-	const session = new AgentSession({
-		agent: new Agent({
-			...options.agent,
-			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
-		}),
-		sessionManager,
-		settings: Settings.isolated(),
-		modelRegistry,
-		...options.session?.({ dir, modelRegistry, sessionManager }),
-	});
+	const sessionOverrides = options.session?.({ dir, modelRegistry, sessionManager }) ?? {};
+	const session = new AgentSession(
+		withBuiltinRunner(
+			{
+				agent: new Agent({
+					...options.agent,
+					initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+				}),
+				sessionManager,
+				settings: Settings.isolated(),
+				modelRegistry,
+				...sessionOverrides,
+			},
+			configuredBuiltinRunner(sessionOverrides as AgentSessionConfig),
+		),
+	);
 	const term = createModeTerminal(options.terminal);
 	if (options.startTerminal) await term.start();
 	const eventBus = new EventBus();
@@ -82,7 +89,6 @@ export async function createModeHarness(options: ModeHarnessOptions = {}): Promi
 		session,
 		"test",
 		options.setToolUIContext,
-		undefined,
 		undefined,
 		options.eventBus ? eventBus : undefined,
 		term.frame,

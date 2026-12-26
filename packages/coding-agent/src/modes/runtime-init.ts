@@ -10,6 +10,7 @@ import { toError } from "@oh-my-pi/pi-utils";
 import { runExtensionCompact, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
 import type { ExtensionError, ExtensionMode, ExtensionUIContext } from "../extensibility/extensions/types";
+import { builtinRunnerFor } from "../session/agent-session-internal";
 import type { AgentSession } from "../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../session/context-usage-runtime";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
@@ -56,7 +57,7 @@ export interface InitializeExtensionsOptions {
  * No-op when the session was constructed without an extension runner.
  */
 export async function initializeExtensions(session: AgentSession, options: InitializeExtensionsOptions): Promise<void> {
-	const runner = session.extensionRunner;
+	const runner = builtinRunnerFor(session);
 	if (!runner) return;
 
 	const {
@@ -129,7 +130,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			getAllTools: () => session.getAllToolInfos(),
 			setActiveTools: (toolNames: string[]) =>
 				session.setActiveToolsByName(filterActiveTools ? filterActiveTools(toolNames) : toolNames),
-			getCommands: () => getSessionSlashCommands(session),
+			getCommands: () => getSessionSlashCommands(session, runner),
 			setModel: model => runExtensionSetModel(session, model),
 			getThinkingLevel: () => session.thinkingLevel,
 			setThinkingLevel: level => session.setThinkingLevel(level),
@@ -149,8 +150,6 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			shutdown,
 			getContextUsage: () => session.getContextUsage(),
 			getSystemPrompt: () => session.systemPrompt,
-			getSkills: () => session.skills,
-			setSkillHidden: (name, hidden) => session.setSkillHidden(name, hidden),
 			getContextBreakdown: () => computeSessionContextBreakdownWithSavings(session),
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			compact: instructionsOrOptions => runExtensionCompact(session, instructionsOrOptions),

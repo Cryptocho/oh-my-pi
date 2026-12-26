@@ -5,12 +5,13 @@ import type { Message } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockResponseSource } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { CustomTool } from "../src/extensibility/custom-tools/types";
+import type { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { cfgStartupQuiet } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { withBuiltinRunner } from "../src/session/agent-session-internal";
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -231,65 +232,79 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		});
 		const activeToolNames = new Set(agent.state.tools.map(tool => tool.name));
 		let rebuildCount = 0;
-		const session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {
-				getApiKey: async () => "test-key",
-				find: (provider: string, id: string) =>
-					provider === model.provider && id === model.id ? model : undefined,
-				isUsingOAuth: () => false,
-			} as never,
-			toolRegistry,
-			builtInToolNames: [...builtIns, ...extraTools].map(tool => tool.name),
-			setActiveToolNames: names => {
-				activeToolNames.clear();
-				for (const name of names) activeToolNames.add(name);
-			},
-			extensionRunner: options.beforeAgentStartSystemPrompt
-				? ({
-						emitBeforeAgentStart: async (_prompt: string, _images: unknown, systemPrompt: string[]) => {
-							const override = options.beforeAgentStartSystemPrompt;
-							return { systemPrompt: typeof override === "function" ? override(systemPrompt) : override };
-						},
-						emit: async () => undefined,
-					} as unknown as ExtensionRunner)
-				: undefined,
-			rebuildSystemPrompt: async (toolNames, tools, commands) => {
-				rebuildCount++;
-				const base = await (options.rebuild ?? (names => `tools:${names.join(",")}`))(toolNames, tools, commands);
-				const append = options.appendBlock === undefined ? [] : [options.appendBlock];
-				if (options.toolCatalog) {
-					const rendered = toolNames.flatMap(name => {
-						const tool = tools.get(name);
-						return tool ? [[name, tool] as const] : [];
-					});
-					const toolCatalog = {
-						text: "catalog",
-						tools: new Map(
-							rendered.map(([name, tool]) => [
-								name,
-								{ name, description: tool.description, parameters: tool.parameters, examples: tool.examples },
-							]),
-						),
-					};
-					return { systemPrompt: [base, ...append], toolCatalog };
-				}
-				if (!options.exposeToolCommandCatalog) return { systemPrompt: [base, ...append] };
-				const catalog = commands ? [...commands.mountedNames] : [];
-				return {
-					systemPrompt: [`${base}\ntool commands: ${catalog.join(",")}`, ...append],
-					toolCommandCatalogNames: catalog,
-				};
-			},
-			getMcpServerInstructions: options.getMcpServerInstructions,
-			bindsMcpToEval: options.bindsMcpToEval,
-			mcpNamespaceThreshold: options.mcpNamespaceThreshold,
-			toolCommands,
-			skills: options.skills,
-			reconcileSettingsGatedTools: options.reconcileSettingsGatedTools,
-		});
+		const extensionRunner = options.beforeAgentStartSystemPrompt
+			? ({
+					emitBeforeAgentStart: async (_prompt: string, _images: unknown, systemPrompt: string[]) => {
+						const override = options.beforeAgentStartSystemPrompt;
+						return { systemPrompt: typeof override === "function" ? override(systemPrompt) : override };
+					},
+					emit: async () => undefined,
+				} as unknown as ExtensionRunner)
+			: undefined;
+		const session = new AgentSession(
+			withBuiltinRunner(
+				{
+					agent,
+					sessionManager: SessionManager.inMemory(),
+					settings: Settings.isolated({ "compaction.enabled": false }),
+					modelRegistry: {
+						getApiKey: async () => "test-key",
+						find: (provider: string, id: string) =>
+							provider === model.provider && id === model.id ? model : undefined,
+						isUsingOAuth: () => false,
+					} as never,
+					toolRegistry,
+					builtInToolNames: [...builtIns, ...extraTools].map(tool => tool.name),
+					setActiveToolNames: names => {
+						activeToolNames.clear();
+						for (const name of names) activeToolNames.add(name);
+					},
+					rebuildSystemPrompt: async (toolNames, tools, commands) => {
+						rebuildCount++;
+						const base = await (options.rebuild ?? (names => `tools:${names.join(",")}`))(
+							toolNames,
+							tools,
+							commands,
+						);
+						const append = options.appendBlock === undefined ? [] : [options.appendBlock];
+						if (options.toolCatalog) {
+							const rendered = toolNames.flatMap(name => {
+								const tool = tools.get(name);
+								return tool ? [[name, tool] as const] : [];
+							});
+							const toolCatalog = {
+								text: "catalog",
+								tools: new Map(
+									rendered.map(([name, tool]) => [
+										name,
+										{
+											name,
+											description: tool.description,
+											parameters: tool.parameters,
+											examples: tool.examples,
+										},
+									]),
+								),
+							};
+							return { systemPrompt: [base, ...append], toolCatalog };
+						}
+						if (!options.exposeToolCommandCatalog) return { systemPrompt: [base, ...append] };
+						const catalog = commands ? [...commands.mountedNames] : [];
+						return {
+							systemPrompt: [`${base}\ntool commands: ${catalog.join(",")}`, ...append],
+							toolCommandCatalogNames: catalog,
+						};
+					},
+					getMcpServerInstructions: options.getMcpServerInstructions,
+					bindsMcpToEval: options.bindsMcpToEval,
+					mcpNamespaceThreshold: options.mcpNamespaceThreshold,
+					toolCommands,
+					skills: options.skills,
+					reconcileSettingsGatedTools: options.reconcileSettingsGatedTools,
+				},
+				extensionRunner,
+			),
+		);
 		sessions.push(session);
 		if (options.inlineDocs) {
 			cfgToolsCommandDocs.set(session.settings, "builtins");
@@ -1168,7 +1183,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		expect(session.getActiveToolNames()).toContain("bash");
 	});
 
-	it("rolls back MCP and RPC catalog replacements when the prompt rebuild fails", async () => {
+	it("rolls back MCP catalog replacements when the prompt rebuild fails", async () => {
 		let failRebuild = false;
 		const { session } = newSession({
 			toolCommands: true,
@@ -1177,39 +1192,21 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 				return `tools:${toolNames.join(",")}`;
 			},
 		});
-		// Non-discoverable RPC tools stay active top-level, so the replacement alone changes the signature.
-		const replace = async (version: string) => {
-			await session.refreshMCPTools([mcp(version)]);
-			await session.refreshRpcHostTools([basicTool(`rpc_${version}`, `RPC ${version}`)]);
-		};
-		const names = ["mcp__nucleus_old", "rpc_old", "mcp__nucleus_new", "rpc_new"];
-		const [mcpOld, rpcOld, mcpNew, rpcNew] = names;
+		const replace = async (version: string) => session.refreshMCPTools([mcp(version)]);
+		const names = ["mcp__nucleus_old", "mcp__nucleus_new"];
+		const [mcpOld, mcpNew] = names;
 		const surface = () => ({
 			registered: names.filter(name => session.getToolByName(name)),
 			mounted: session.getMountedToolCommandNames().filter(name => names.includes(name)),
-			active: session.getActiveToolNames().filter(name => name.startsWith("rpc_")),
 		});
 		await replace("old");
 		failRebuild = true;
 		await expect(session.refreshMCPTools([mcp("new")])).rejects.toThrow("rebuild failed");
-		await expect(session.refreshRpcHostTools([basicTool(rpcNew!, "RPC new")])).rejects.toThrow("rebuild failed");
-		expect(surface()).toEqual({ registered: [mcpOld, rpcOld], mounted: [mcpOld], active: [rpcOld] });
+		expect(surface()).toEqual({ registered: [mcpOld], mounted: [mcpOld] });
 
 		failRebuild = false;
 		await replace("new");
-		expect(surface()).toEqual({ registered: [mcpNew, rpcNew], mounted: [mcpNew], active: [rpcNew] });
-	});
-
-	it("rebuilds when a direct or mounted RPC reader gains skill URI capability", async () => {
-		// `readsSkillUris` drives skill catalog/URI guidance, even for discoverable tools mounted as commands.
-		const { session, rebuilds } = newSession({ toolCommands: true });
-		for (const plain of [basicTool("rpc_read", "RPC Read"), discoverable("rpc_reader", "RPC Reader")]) {
-			await session.refreshRpcHostTools([plain]);
-			const before = rebuilds();
-			await session.refreshRpcHostTools([{ ...plain, readsSkillUris: true } as AgentTool]);
-			expect(rebuilds()).toBeGreaterThan(before);
-		}
-		expect(session.getMountedToolCommandNames()).toContain("rpc_reader");
+		expect(surface()).toEqual({ registered: [mcpNew], mounted: [mcpNew] });
 	});
 
 	it("skips prompt rebuild on a no-op reconcileBuiltinTools while still rebuilding when live tool metadata changes", async () => {

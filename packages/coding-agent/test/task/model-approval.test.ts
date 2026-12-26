@@ -284,7 +284,6 @@ describe("per-call model advertisement", () => {
 			} as unknown as Agent,
 			sessionManager: SessionManager.inMemory(),
 			settings,
-			effectiveExtensionRoots: () => ({}) as never,
 			modelRegistry: registry as never,
 			extensionRunner: () => undefined,
 			clientBridge: () => undefined,

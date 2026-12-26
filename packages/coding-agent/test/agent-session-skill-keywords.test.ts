@@ -25,7 +25,6 @@ async function skillCommand(name: string, body: string, hide = false): Promise<[
 const cliArgs = (messages: string[]): Args => ({
 	messages,
 	fileArgs: [],
-	unknownFlags: new Map(),
 	unrecognizedFlags: [],
 	invalidFlagValues: [],
 });

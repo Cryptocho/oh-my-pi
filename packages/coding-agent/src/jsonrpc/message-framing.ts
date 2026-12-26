@@ -1,10 +1,9 @@
 /**
  * Shared Content-Length message framing for the JSON byte streams spoken by the
- * LSP and DAP stdio clients. Both protocols use the same base-protocol framing:
- * each message is a `Content-Length: <n>\r\n\r\n` header block followed by `<n>`
- * bytes of UTF-8 JSON. This module owns both directions so the LSP, DAP, and
- * LSP-mux transports don't each reimplement header encoding, chunk accumulation,
- * header scanning, and the mid-message remainder handoff.
+ * DAP stdio client. Each message is a `Content-Length: <n>\r\n\r\n` header block
+ * followed by `<n>` bytes of UTF-8 JSON. This module owns both directions so
+ * DAP doesn't reimplement header encoding, chunk accumulation, header scanning,
+ * and the mid-message remainder handoff.
  */
 
 // Reused for all full (non-streaming) decodes; each decode() resets state, so a
@@ -204,7 +203,7 @@ interface ByteChunkReader {
 
 /**
  * Reads `reader` to its end, yielding the JSON text of each complete message as it arrives; `onResync` sees every
- * dropped non-protocol header block (see {@link MessageFramer.drain}). Shared by the LSP and DAP stdio readers.
+ * dropped non-protocol header block (see {@link MessageFramer.drain}). Used by the DAP stdio reader.
  */
 export async function* readFramedMessages(
 	reader: ByteChunkReader,

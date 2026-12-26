@@ -7,7 +7,7 @@
  *    `Mcp-Session-Id`, and authorization) take precedence over configured
  *    headers with the same case-insensitive name. Configured headers can never
  *    corrupt the MCP wire protocol via casing tricks.
- * 2. Origin-locked servers (Agent Plugins §7.2.1) never forward configured
+ * 2. Origin-locked servers never forward configured
  *    headers to a different origin: redirects are followed manually and
  *    configured headers are attached only when the hop targets the configured
  *    origin. Method-changing redirects of non-GET requests are refused.

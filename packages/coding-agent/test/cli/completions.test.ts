@@ -26,7 +26,6 @@ const spec: CompletionSpec = {
 			flag("tools", "Tools", { kind: "list", values: ["read", "bash"] }),
 			flag("resume", "Resume", { kind: "sessions" }, { char: "r" }),
 			flag("print", "Print", { kind: "flag" }, { char: "p" }),
-			flag("extension", "Ext", { kind: "file" }, { char: "e", repeatable: true }),
 			flag("session-dir", "Dir", { kind: "dir" }),
 		],
 		args: [],
@@ -75,8 +74,6 @@ describe("generateCompletion", () => {
 				"'--tools[Tools]:value:_omp_tools'",
 				"'(-r --resume)'{-r,--resume}'[Resume]:session:_omp_call sessions'",
 				"'--session-dir[Dir]:dir:_files -/'",
-				// A repeatable short+long flag uses the `*{...}` form.
-				"'*'{-e,--extension}'[Ext]:file:_files'",
 				"_omp_tools() { _values -s , 'tools' read bash }",
 				"worktree|wt) _omp_cmd_worktree ;;",
 				"':action:(list clear)'",
@@ -129,7 +126,6 @@ describe.skipIf(!hasBash)("Bash path completion", () => {
 
 	it.each([
 		["--session-dir", "Work", "Work Space"],
-		["--extension", "Note", "Note Draft.ts"],
 		["read", "Note", "Note Draft.ts"],
 	])("preserves spaces in a path candidate for %s", async (arg, prefix, expected) => {
 		await using dir = await TempDir.create("omp-bash-completion-");

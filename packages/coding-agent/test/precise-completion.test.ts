@@ -2,13 +2,10 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import type { EphemeralTurnResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
@@ -26,7 +23,6 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import * as unexpectedStopClassifier from "@oh-my-pi/pi-coding-agent/session/unexpected-stop-classifier";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
-import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 const sharedAuthStorage = createInMemoryAuthStorage();
 sharedAuthStorage.keys.setRuntime("mock", "test-key");
@@ -125,7 +121,6 @@ function createHarness(
 		predictionRole?: boolean;
 		withoutSideTransport?: boolean;
 		agentKind?: "main" | "sub";
-		extensions?: ExtensionFactory[];
 	},
 ) {
 	const tempDir = TempDir.createSync("pi-precise-completion-");
@@ -539,80 +534,6 @@ describe("AgentSession precise completion stop handling", () => {
 		expect(preciseSpy).toHaveBeenCalledTimes(1);
 		expect(mock.calls).toHaveLength(2);
 		expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
-	});
-
-	it("defers extension session_stop hooks until precise completion finishes correcting", async () => {
-		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
-		const mockSource = "test-precise-completion-sdk";
-		registerMockApi(mockSource);
-		cleanups.push(() => unregisterCustomApis(mockSource));
-		const dir = TempDir.createSync("pi-precise-stop-hook-");
-		const stopHookCalls: string[] = [];
-		const ext: ExtensionFactory = pi => {
-			pi.on("session_stop", event => {
-				const last = event.last_assistant_message;
-				const text =
-					last?.role === "assistant"
-						? last.content
-								.filter(block => block.type === "text")
-								.map(block => block.text)
-								.join("")
-						: "";
-				stopHookCalls.push(text);
-				return undefined;
-			});
-		};
-		const mock = createMockModel({
-			responses: [
-				{ content: ["Diagnosed bug, didn't edit."], stopReason: "stop" },
-				{ content: ["fix it"], stopReason: "stop" },
-				{ content: ["Applied fix and verified."], stopReason: "stop" },
-				{ content: ["NO_PREDICTION"], stopReason: "stop" },
-			],
-		});
-		const modelRegistry = new ModelRegistry(sharedAuthStorage, "/nonexistent/precise-hook-models.yml");
-		const getAvailable = modelRegistry.getAvailable.bind(modelRegistry);
-		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind =>
-			kind === "all" ? [mock] : getAvailable(kind),
-		);
-		const modelSelector = `${mock.provider}/${mock.id}`;
-		const { session } = await createAgentSession({
-			cwd: dir.path(),
-			agentDir: dir.path(),
-			authStorage: sharedAuthStorage,
-			modelRegistry,
-			model: mock,
-			sessionManager: SessionManager.inMemory(dir.path()),
-			settings: Settings.isolated({
-				"compaction.enabled": false,
-				"retry.enabled": false,
-				"todo.enabled": false,
-				"todo.reminders": false,
-				"features.unexpectedStopDetection": "smart",
-				modelRoles: { default: modelSelector, judge: modelSelector },
-				"retry.fallbackChains": { judge: [] },
-			}),
-			...bareSessionOptions(),
-			extensions: [ext],
-			rules: [],
-		});
-		cleanups.push(async () => {
-			await session.dispose();
-			dir.removeSync();
-		});
-		vi.spyOn(preciseStopClassifier, "classifyPreciseStop").mockResolvedValueOnce(makeVerdict(true));
-
-		const events: AgentSessionEvent[] = [];
-		const unsub = session.subscribe(event => events.push(event));
-		cleanups.push(unsub);
-
-		await session.prompt("why is it broken?");
-		await session.waitForIdle();
-
-		// session_stop only ran once, on the final fixed turn — never on the intermediate corner-cut turn
-		expect(stopHookCalls).toEqual(["Applied fix and verified."]);
-		expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
-		expect(mock.calls).toHaveLength(4);
 	});
 
 	it("skips when disabled or in subagents, and resets the correction cap on a new prompt", async () => {

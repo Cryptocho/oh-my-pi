@@ -29,7 +29,7 @@ function pushBoth(out: GroupedFilesOutput, line: string): void {
 }
 
 /**
- * Render files as a prefix-folded directory tree (grep, ast-grep, ast-edit, LSP diagnostics):
+ * Render files as a prefix-folded directory tree for search, edits, and diagnostic reports:
  *   # packages/pkg/src/
  *   ## root.ts
  *   …body…

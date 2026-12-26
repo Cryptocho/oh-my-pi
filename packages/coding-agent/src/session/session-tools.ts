@@ -20,13 +20,11 @@ import {
 	VERSION,
 } from "@oh-my-pi/pi-utils";
 import { reset as resetCapabilities } from "../capability";
-import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelString } from "../config/model-resolver";
 import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
 import type { Settings } from "../config/settings";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
-import { clearPluginRootsAndCaches } from "../discovery/helpers";
 import { CustomToolAdapter } from "../extensibility/custom-tools/wrapper";
 import type {
 	ExtensionRunner,
@@ -147,8 +145,6 @@ export interface SessionToolsHost {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
-	/** Session-local extension roots (explicit + mode + configured) for post-startup reloads. */
-	effectiveExtensionRoots(): EffectiveExtensionRoots;
 	modelRegistry: ModelRegistry;
 	extensionRunner(): ExtensionRunner | undefined;
 	clientBridge(): ClientBridge | undefined;
@@ -237,7 +233,7 @@ interface SessionToolsOptions {
 	builtInToolNames?: Iterable<string>;
 	/**
 	 * Whether a native built-in of this name is still available behind a same-name
-	 * extension override; the command transport needs one to run its commands.
+	 * runtime wrapper; the command transport needs one to run its commands.
 	 */
 	hasNativeTool?: (name: string) => boolean;
 	presentationPinnedToolNames?: ReadonlySet<string>;
@@ -662,9 +658,9 @@ export class SessionTools {
 	#createVideoReadTool: SessionToolsOptions["createVideoReadTool"];
 	#builtInToolNames: Set<string>;
 	#hasNativeTool: SessionToolsOptions["hasNativeTool"];
-	#rpcHostToolNames = new Set<string>();
 	#mcpManagerToolNames = new Set<string>();
-	#extensionMcpTools = new Map<string, AgentTool>();
+	/** Task-owned MCP-shaped proxy tools, separate from tools provided by MCPManager. */
+	#reservedMcpTools = new Map<string, AgentTool>();
 	#toolCommands: ToolCommandState | undefined;
 	#pendingToolCommandMountDelta: { added: Set<string>; removed: Set<string> } | undefined;
 	/** Committed head per model (see {@link CommittedHead}); the current model's mirrors the fields below. */
@@ -707,7 +703,7 @@ export class SessionTools {
 	#baseSystemPrompt: string[];
 	#systemPromptSources: SystemPromptSources | undefined;
 	/**
-	 * Per-turn system prompt returned by a `before_agent_start` extension hook
+	 * Per-turn system prompt returned by the builtin `before_agent_start` transform
 	 * ("replace the system prompt for this turn"). While set, base-prompt
 	 * rebuilds keep this override on the agent instead of the rebuilt base, so a
 	 * rebuild landing in the prompt window (compaction/promotion or MCP/RPC tool
@@ -780,7 +776,7 @@ export class SessionTools {
 	#skillsReloadable: boolean;
 	/** Explicit `skillPaths` skills, re-added to every discovery so a reload keeps them. */
 	#explicitSkills: Skill[];
-	/** Skill names extensions hid from the listing (`ctx.hideSkill`); replaced, never mutated, on change. */
+	/** Skill names hidden from the listing for this session; replaced, never mutated, on change. */
 	#hiddenSkillNames: ReadonlySet<string>;
 	/** On warm revival, the parked prompt's hides until the first primary call captures the prompt. */
 	#restoredPromptHiddenSkillNames: ReadonlySet<string> | undefined;
@@ -815,9 +811,7 @@ export class SessionTools {
 			}
 		}
 		for (const [name, tool] of this.#toolRegistry) {
-			if (isMCPToolName(name) && !this.#mcpManagerToolNames.has(name)) {
-				this.#extensionMcpTools.set(name, tool);
-			}
+			if (isMCPToolName(name) && !this.#mcpManagerToolNames.has(name)) this.#reservedMcpTools.set(name, tool);
 		}
 		this.#presentationPinnedToolNames = options.presentationPinnedToolNames;
 		this.#ensureGoalRegistered = options.ensureGoalRegistered;
@@ -961,7 +955,7 @@ export class SessionTools {
 		return this.#skills;
 	}
 
-	/** Skill names extensions hid from the `<skills>` listing and skill notices; still loadable. */
+	/** Skill names hidden from this session's `<skills>` listing and notices; still loadable. */
 	get hiddenSkillNames(): ReadonlySet<string> {
 		return this.#hiddenSkillNames;
 	}
@@ -1049,7 +1043,6 @@ export class SessionTools {
 	 */
 	#adoptNewSkills(): Promise<readonly Skill[]> {
 		return this.runToolRegistryMutation(async () => {
-			clearPluginRootsAndCaches();
 			resetCapabilities();
 			const { discovered, skillsSettings } = await this.#discoverSkills();
 			const held = new Set(this.#skills.map(skill => `${skill.name}\0${skill.filePath}`));
@@ -1076,7 +1069,6 @@ export class SessionTools {
 			...skillsSettings,
 			cwd: this.#host.sessionManager.getCwd(),
 			disabledExtensions: cfgDisabledExtensions.get(this.#host.settings),
-			extensionRoots: this.#host.effectiveExtensionRoots(),
 		});
 		return {
 			discovered: { ...discovered, skills: withExplicitSkills(discovered.skills, this.#explicitSkills) },
@@ -1222,8 +1214,7 @@ export class SessionTools {
 	}
 	/** Enabled top-level and tool command names. */
 	getEnabledToolNames(): string[] {
-		// Union live mounts so commands mounted out-of-band (plugins writing
-		// to toolCommands state directly) survive the next apply.
+		// Union live mounts so runtime-mounted commands survive the next apply.
 		const mountedNames = this.#toolCommands?.mountedNames;
 		const base = this.#enabledToolNames.size > 0 ? [...this.#enabledToolNames] : this.getActiveToolNames();
 		if (!mountedNames || mountedNames.size === 0) return base;
@@ -1309,8 +1300,8 @@ export class SessionTools {
 	 *
 	 * Resolves `customWireName` aliases too: a built-in tool may present on the
 	 * wire under a different name (e.g. `edit` exposes itself as `apply_patch` in
-	 * apply_patch mode), and tool cards render the call under that wire name. An
-	 * extension registering the literal alias name shadows it — the agent loop
+	 * apply_patch mode), and tool cards render the call under that wire name. A
+	 * runtime tool registering the literal alias name shadows it — the agent loop
 	 * routes exact-name matches ahead of wire aliases — so a registered non-built-in
 	 * tool with that name wins and the alias no longer counts as built-in.
 	 */
@@ -1325,41 +1316,6 @@ export class SessionTools {
 			this.#builtInToolNames.add(name);
 		} else {
 			this.#builtInToolNames.delete(name);
-		}
-	}
-
-	/** Whether the live registry entry is owned by the RPC host. */
-	hasRpcHostTool(name: string): boolean {
-		return this.#rpcHostToolNames.has(name);
-	}
-
-	/** Whether the current MCP entry came from the manager snapshot. */
-	hasMCPManagerTool(name: string): boolean {
-		return this.#mcpManagerToolNames.has(name);
-	}
-
-	/** Restores manager ownership after a lifecycle registration rollback. */
-	setMCPManagerTool(name: string, managerOwned: boolean): void {
-		if (managerOwned) {
-			this.#mcpManagerToolNames.add(name);
-		} else {
-			this.#mcpManagerToolNames.delete(name);
-		}
-	}
-
-	/** Current extension-owned MCP entry retained across manager refreshes. */
-	getExtensionMCPTool(name: string): AgentTool | undefined {
-		return this.#extensionMcpTools.get(name);
-	}
-
-	/** Updates extension ownership when a lifecycle registration commits or rolls back. */
-	setExtensionMCPTool(name: string, tool: AgentTool | undefined): void {
-		if (!isMCPToolName(name)) return;
-		if (tool) {
-			this.#extensionMcpTools.set(name, tool);
-			this.#mcpManagerToolNames.delete(name);
-		} else {
-			this.#extensionMcpTools.delete(name);
 		}
 	}
 
@@ -1386,20 +1342,12 @@ export class SessionTools {
 	/**
 	 * Full metadata for every registered tool, including source provenance.
 	 *
-	 * Backs the `getAllTools()` ExtensionAPI method. Returns {@link ToolInfo}
-	 * objects (not bare names) so extensions authored against upstream
-	 * `@earendil-works/pi-coding-agent` — which promises `ToolInfo[]` — can read
-	 * `sourceInfo.source` unchanged.
+	 * Backs the session tool-info views. Returns {@link ToolInfo} objects with
+	 * source provenance and MCP metadata instead of bare names.
 	 */
 	getAllToolInfos(): ToolInfo[] {
 		return Array.from(this.#toolRegistry, ([name, tool]) => {
-			const source = this.#builtInToolNames.has(name)
-				? "builtin"
-				: isMCPToolName(name)
-					? "mcp"
-					: this.#rpcHostToolNames.has(name)
-						? "sdk"
-						: "extension";
+			const source = this.#builtInToolNames.has(name) ? "builtin" : isMCPToolName(name) ? "mcp" : "extension";
 			const sourceInfo: SourceInfo = {
 				path: registeredFilesystemSourcePath(this.#host.extensionRunner(), name) ?? `<${source}:${name}>`,
 				source,
@@ -1426,7 +1374,7 @@ export class SessionTools {
 			};
 			// MCP-backed tools (MCPTool and its adapters) carry the
 			// server, original name and read-only annotation; expose them so
-			// extensions can act on the hint the runtime already keeps.
+			// session hosts can act on the hint the runtime already keeps.
 			const mcp = tool as { mcpServerName?: unknown; mcpToolName?: unknown; mcpReadOnlyHint?: unknown };
 			if (typeof mcp.mcpServerName === "string") info.mcpServerName = mcp.mcpServerName;
 			if (typeof mcp.mcpToolName === "string") info.mcpToolName = mcp.mcpToolName;
@@ -1651,13 +1599,13 @@ export class SessionTools {
 	}
 
 	/**
-	 * Records an ACP permission wait in the session journal and reports it to extensions as
+	 * Records an ACP permission wait in the session journal and reports it to builtin runtime listeners as
 	 * `tool_approval_requested`, returning the reporter for its resolution, so journal readers and
-	 * status/hook extensions see the wait the same way they see the interactive gate in
+	 * status listeners see the wait the same way they see the interactive gate in
 	 * `ExtensionToolWrapper`. The requested record is on disk before this returns, so before the
 	 * client's dialog opens; journal reasons are redacted like the interactive gate's. Neither event
 	 * emission is awaited: a handler that holds its turn must not delay the client's dialog or the
-	 * approved call. The runner's per-extension delivery order still hands each extension the
+	 * approved call. The runner's delivery order still hands each listener the
 	 * resolution after the request. The ACP client owns the dialog, so the event is not `answerable`
 	 * and its prompt is the client's title.
 	 */
@@ -2717,7 +2665,7 @@ export class SessionTools {
 		const liveNames = new Set(live.map(skill => skill.name));
 		const added = live.filter(skill => !known.has(skill.name));
 		const updated = live.filter(skill => known.has(skill.name) && known.get(skill.name) !== skill.description);
-		// A skill an extension hid is still loadable: hiding it never tells the model it is gone.
+		// A skill hidden from the listing is still loadable: hiding it never tells the model it is gone.
 		const stillLoadable = new Set(
 			this.#skills.filter(skill => this.#hiddenSkillNames.has(skill.name)).map(skill => skill.name),
 		);
@@ -3111,7 +3059,7 @@ export class SessionTools {
 	 * rebuilding on true no-ops. With `refreshPrompt: false` (judge rejections,
 	 * role edits) the change is applied as an implicit one: a no-op delta returns
 	 * early, and a warm head stays held while the roster change rides its notices.
-	 * Unrelated selections and MCP/extension tools are preserved.
+	 * Unrelated selections and MCP/runtime tools are preserved.
 	 */
 	reconcileBuiltinTools({ refreshPrompt = true }: { refreshPrompt?: boolean } = {}): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
@@ -3358,8 +3306,7 @@ export class SessionTools {
 			return (extensionRunner ? new ExtensionToolWrapper(wrapped, extensionRunner) : wrapped) as AgentTool;
 		});
 		const managerToolSet = new Set(managerTools);
-		const reconciledTools = deduplicateMCPToolsByName([...this.#extensionMcpTools.values(), ...managerTools]);
-
+		const reconciledTools = deduplicateMCPToolsByName([...this.#reservedMcpTools.values(), ...managerTools]);
 		for (const name of this.#toolRegistry.keys()) {
 			if (isMCPToolName(name)) this.#toolRegistry.delete(name);
 		}
@@ -3369,9 +3316,7 @@ export class SessionTools {
 			if (managerToolSet.has(tool)) this.#mcpManagerToolNames.add(tool.name);
 		}
 
-		// Refresh replaces implementations, not an extension's selection; the
-		// apply below fixes the presentation order (`presentationOrder`).
-		// Names previously supplied by extensions keep their selection if ownership changes.
+		// Refresh replaces manager implementations while preserving the user's current selection.
 		const nextActive = this.#getActiveNonMCPToolNames();
 		for (const name of this.#toolRegistry.keys()) {
 			if (
@@ -3393,67 +3338,6 @@ export class SessionTools {
 			}
 		} catch (error) {
 			restorePreviousMcpTools();
-			throw error;
-		}
-	}
-
-	/** Replaces RPC host-owned tools and refreshes the active set before the next model call. */
-	refreshRpcHostTools(rpcTools: AgentTool[]): Promise<void> {
-		const snapshot = [...rpcTools];
-		return this.runToolRegistryMutation(() => this.#applyRpcHostToolRefresh(snapshot));
-	}
-
-	async #applyRpcHostToolRefresh(rpcTools: AgentTool[]): Promise<void> {
-		const nextToolNames = rpcTools.map(tool => tool.name);
-		const uniqueToolNames = new Set(nextToolNames);
-		if (uniqueToolNames.size !== nextToolNames.length) {
-			throw new Error("RPC host tool names must be unique");
-		}
-
-		for (const name of uniqueToolNames) {
-			if (this.#toolRegistry.has(name) && !this.#rpcHostToolNames.has(name)) {
-				throw new Error(`RPC host tool "${name}" conflicts with an existing tool`);
-			}
-		}
-
-		const previousRpcHostToolNames = new Set(this.#rpcHostToolNames);
-		const previousActiveToolNames = this.getEnabledToolNames();
-		const previousRpcHostTools = new Map(
-			[...previousRpcHostToolNames].flatMap(name => {
-				const tool = this.#toolRegistry.get(name);
-				return tool ? [[name, tool] as const] : [];
-			}),
-		);
-		for (const name of previousRpcHostToolNames) {
-			this.#toolRegistry.delete(name);
-		}
-		this.#rpcHostToolNames.clear();
-
-		const extensionRunner = this.#host.extensionRunner();
-		for (const tool of rpcTools) {
-			const metaWrapped = wrapToolWithMetaNotice(tool);
-			const finalTool = (
-				extensionRunner ? new ExtensionToolWrapper(metaWrapped, extensionRunner) : metaWrapped
-			) as AgentTool;
-			this.#toolRegistry.set(finalTool.name, finalTool);
-			this.#rpcHostToolNames.add(finalTool.name);
-		}
-
-		const activeNonRpcToolNames = previousActiveToolNames.filter(name => !previousRpcHostToolNames.has(name));
-		const preservedRpcToolNames = previousActiveToolNames.filter(
-			name => previousRpcHostToolNames.has(name) && this.#rpcHostToolNames.has(name),
-		);
-		const autoActivatedRpcToolNames = rpcTools
-			.filter(tool => !tool.hidden && !previousRpcHostToolNames.has(tool.name))
-			.map(tool => tool.name);
-		try {
-			await this.#applyActiveToolsByName(
-				Array.from(new Set([...activeNonRpcToolNames, ...preservedRpcToolNames, ...autoActivatedRpcToolNames])),
-			);
-		} catch (error) {
-			for (const name of this.#rpcHostToolNames) this.#toolRegistry.delete(name);
-			this.#rpcHostToolNames = previousRpcHostToolNames;
-			for (const [name, tool] of previousRpcHostTools) this.#toolRegistry.set(name, tool);
 			throw error;
 		}
 	}

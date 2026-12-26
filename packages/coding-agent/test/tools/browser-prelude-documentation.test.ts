@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import {
 	browserDocumentation,
 	createBrowserPreludeDefinition,

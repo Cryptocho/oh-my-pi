@@ -410,9 +410,7 @@ describe("/fork terminal placement", () => {
 		const startupChild = parseArgs(extracted.argv);
 		expect(startupChild.model).toBe("provider/model");
 		expect(startupChild.messages).toEqual([]);
-		const extChild = parseArgs(extracted.argv, new Map([["plan", { type: "boolean" }]]));
-		expect(extChild.unknownFlags.get("plan")).toBe(true);
-		expect(extChild.model).toBe("provider/model");
+		expect(startupChild.plan).toBeUndefined();
 	});
 
 	it("rejects placement forks without a persisted transcript", async () => {

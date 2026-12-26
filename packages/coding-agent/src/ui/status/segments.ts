@@ -182,7 +182,7 @@ const ADVISOR_COLORS = { error: "error", quota_exhausted: "warning", running: "s
 
 /**
  * The draft's mode in its color, in the brand's place: a shell's language icon (dimmed for a `!!` or
- * `$$` run kept from the model), `btw`, a tangent's branch and id. Terminal-only: Tern buds the
+ * `$$` run kept from the model), a tangent's branch and id. Terminal-only: Tern buds the
  * composer's mode chip instead.
  */
 export function draftModeView(draft: ComposerDraftMode): SegView {
@@ -198,7 +198,6 @@ export function draftModeView(draft: ComposerDraftMode): SegView {
 			icon: "branch",
 		};
 	}
-	if (draft.kind === "btw") return { spans: [span("btw", "btwMode")], look: { pieces: [{ t: "btw", s: "btwMode" }] } };
 	const s = draft.excluded ? `${draft.kind}Mode faint` : `${draft.kind}Mode`;
 	const icon = draft.kind === "python" ? "lang.python" : "lang.shell";
 	return { spans: [span(draft.kind, s)], look: { pieces: [{ icon, s, space: "none" }] }, icon };

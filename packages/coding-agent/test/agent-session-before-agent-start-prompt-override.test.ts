@@ -4,7 +4,7 @@
 // `sendCustomMessage(..., { triggerTurn: true })` starts.
 import { expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { useSessionHarness } from "./helpers/agent-session-9";
 
@@ -20,6 +20,13 @@ function createSession(
 ) {
 	const systemPrompts: string[][] = [];
 	let hookCalls = 0;
+	const extensionRunner = {
+		emitBeforeAgentStart: async () => {
+			hookCalls++;
+			return beforeAgentStart();
+		},
+		emit: async () => undefined,
+	} as unknown as ExtensionRunner;
 	const created = h.create({
 		model: buildModel({
 			id: "mock",
@@ -39,13 +46,7 @@ function createSession(
 			return created.mock.stream(model, context, options);
 		},
 		settings: { "compaction.enabled": false, "todo.enabled": false },
-		extensionRunner: {
-			emitBeforeAgentStart: async () => {
-				hookCalls++;
-				return beforeAgentStart();
-			},
-			emit: async () => undefined,
-		} as unknown as ExtensionRunner,
+		extensionRunner,
 		rebuildSystemPrompt: async () => ({ systemPrompt: [rebuiltBase] }),
 	});
 	return { ...created, systemPrompts, hookCalls: () => hookCalls };

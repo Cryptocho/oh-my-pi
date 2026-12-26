@@ -128,7 +128,6 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise
 			path.join(import.meta.dir, "..", "src", "cli.ts"),
 			"--mode",
 			"rpc",
-			"--no-extensions",
 			"--no-skills",
 			"--no-tools",
 			...sessionArgs,

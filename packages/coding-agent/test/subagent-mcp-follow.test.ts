@@ -4,13 +4,13 @@ import { AuthStorage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
+import type { CustomTool } from "../src/extensibility/custom-tools/types";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { createAgentSessionForTask } from "../src/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { followMCPTools } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { followMCPTools } from "../src/task/executor";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { manyToolName } from "./fixtures/many-tools-mcp";
 
@@ -57,25 +57,25 @@ describe("subagent session MCP tools follow the shared manager", () => {
 
 	async function spawnChild(scope: string, customTools: CustomTool[] = []) {
 		const follower = followMCPTools(manager, { scope }, new Set(customTools.map(tool => tool.name)));
-		const { session } = await createAgentSession({
-			cwd: dir.path(),
-			agentDir: dir.path(),
-			modelRegistry: new ModelRegistry(authStorage),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated(),
-			model: getBundledModel("openai", "gpt-4o-mini"),
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableLsp: false,
-			skipPythonPreflight: true,
-			mcpManager: manager,
-			mcpTools: follower.proxyTools(),
-			parentTaskPrefix: scope,
+		const { session } = await createAgentSessionForTask(
+			{
+				cwd: dir.path(),
+				agentDir: dir.path(),
+				modelRegistry: new ModelRegistry(authStorage),
+				sessionManager: SessionManager.inMemory(),
+				settings: Settings.isolated(),
+				model: getBundledModel("openai", "gpt-4o-mini"),
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				skipPythonPreflight: true,
+				mcpManager: manager,
+				parentTaskPrefix: scope,
+			},
 			customTools,
-		});
+			{ tools: follower.proxyTools(), scope: follower.scope, sync: () => follower.sync() },
+		);
 		sessions.push(session);
 		follower.bind(session);
 		return session;

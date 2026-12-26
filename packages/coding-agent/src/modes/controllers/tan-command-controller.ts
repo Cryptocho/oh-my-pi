@@ -29,8 +29,6 @@ import type { TodoPhase } from "../../tools/details/todo";
 import type { InteractiveModeContext } from "../types";
 import { feedback } from "../view-model/chrome/status-notice";
 
-import { cfgTaskEnableLsp } from "../../task/settings";
-
 /** What a tan's observer frames name it: the registry's `tan` type, with the runtime-neutral source a revived tan reports. */
 const TAN_AGENT: Pick<AgentDefinition, "name" | "source"> = { name: "tan", source: "user" };
 const TAN_LABEL_PREVIEW_LENGTH = 80;
@@ -182,17 +180,6 @@ export class TanCommandController {
 		// The clone renders its tools headless; it sends the owner's wording to keep the owner's cached prefix.
 		const ownerWire = session.agent.wireTools;
 		const modelRegistry = session.modelRegistry;
-		// Snapshot the parent's rebindable extensions and root policy at dispatch.
-		// The child rebinds these (skipping discovery) so it re-registers the
-		// parent's runtime providers on the shared model registry before the SDK's
-		// syncExtensionSources prune runs — without this the child builds an empty
-		// extension set and unregisters the parent's provider auth (no-key error).
-		const parentPreparedExtensions = session.preparedExtensions;
-		// Path-list fallback for the (rare) parent build path that produced no
-		// prepared factories; the child rebinds from paths so it still re-registers
-		// providers rather than pruning the shared registry from an empty set.
-		const parentExtensionPaths = session.extensionPaths;
-		const parentExtensionRoots = session.effectiveExtensionRoots;
 		const ownerId = session.getAgentId() ?? MAIN_AGENT_ID;
 		const mcpManager = this.ctx.mcpManager;
 		const eventBus = this.ctx.eventBus;
@@ -221,7 +208,6 @@ export class TanCommandController {
 		// artifacts in place — no copy needed.
 		const sessionDir = parentFile.slice(0, -6);
 		const settings = createSubagentSettings(this.ctx.settings);
-		const enableLsp = cfgTaskEnableLsp.get(this.ctx.settings) !== false;
 		const agentRegistry = AgentRegistry.global();
 		const label = `/tan ${previewWork(trimmedWork)}`;
 		const naming = generateTanName(session, trimmedWork);
@@ -286,51 +272,49 @@ export class TanCommandController {
 						: undefined;
 					try {
 						try {
-							const created = await sdk.createAgentSession({
-								cwd,
-								costGate: session.costGate,
-								backgroundLifecycle: session.backgroundLifecycle,
-								timedPromotion: session.timedPromotion,
-								sessionManager: cloneManager,
-								model,
-								thinkingLevel,
-								systemPrompt,
-								toolNames,
-								mountedToolNames,
-								advertiseHeadlessAsk: activeToolNames.includes("ask"),
-								hasEditTool,
-								providerSessionId: `${parentSessionId}:tan:${Snowflake.next()}`,
-								providerPromptCacheKey: parentPromptCacheKey,
-								persistentThinkingSource: session.persistentThinking,
-								taskPromptCacheKey,
-								modelRegistry,
-								authStorage: modelRegistry.authStorage,
-								settings,
-								hasUI: false,
-								enableMCP: false,
-								mcpTools: mcpFollower?.proxyTools(),
-								mcpToolScope: mcpFollower?.scope,
-								syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,
-								enableLsp,
-								agentId: cloneId,
-								agentDisplayName: TAN_AGENT.name,
-								parentTaskPrefix: cloneId,
-								tanFork: true,
-								asyncJobManager: manager,
-								parentAgentId: ownerId,
-								// The clone's own spawns join the owner's subagent tree, as their transcripts nest in it.
-								rootSessionId: parentLocalSessionId,
-								agentRegistry,
-								disableExtensionDiscovery: true,
-								// `[]` is truthy and would make the child pick bindPreparedExtensions([])
-								// over a populated path fallback, so collapse an empty list to undefined.
-								preloadedPreparedExtensions: parentPreparedExtensions?.length
-									? parentPreparedExtensions
+							const created = await sdk.createAgentSessionWithBuiltinTools(
+								{
+									cwd,
+									costGate: session.costGate,
+									backgroundLifecycle: session.backgroundLifecycle,
+									timedPromotion: session.timedPromotion,
+									sessionManager: cloneManager,
+									model,
+									thinkingLevel,
+									systemPrompt,
+									toolNames,
+									mountedToolNames,
+									advertiseHeadlessAsk: activeToolNames.includes("ask"),
+									hasEditTool,
+									providerSessionId: `${parentSessionId}:tan:${Snowflake.next()}`,
+									providerPromptCacheKey: parentPromptCacheKey,
+									persistentThinkingSource: session.persistentThinking,
+									taskPromptCacheKey,
+									modelRegistry,
+									authStorage: modelRegistry.authStorage,
+									settings,
+									hasUI: false,
+									enableMCP: false,
+									agentId: cloneId,
+									agentDisplayName: TAN_AGENT.name,
+									parentTaskPrefix: cloneId,
+									tanFork: true,
+									asyncJobManager: manager,
+									parentAgentId: ownerId,
+									// The clone's own spawns join the owner's subagent tree, as their transcripts nest in it.
+									rootSessionId: parentLocalSessionId,
+									agentRegistry,
+									localProtocolOptions,
+								},
+								[],
+								mcpFollower
+									? {
+											tools: mcpFollower.proxyTools(),
+											scope: mcpFollower.scope,
+											sync: () => mcpFollower.sync(),
+										}
 									: undefined,
-								preloadedExtensionPaths: parentExtensionPaths?.length ? [...parentExtensionPaths] : undefined,
-								extensionRoots: () => parentExtensionRoots,
-								localProtocolOptions,
-							});
+							);
 							clone = created.session;
 							await clone.setActiveToolPresentation(toolNames, mountedToolNames);
 						} catch (error) {

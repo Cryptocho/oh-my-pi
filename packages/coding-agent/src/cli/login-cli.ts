@@ -2,9 +2,8 @@
  * `omp login [provider]` — the terminal counterpart of the in-session `/login`.
  *
  * Authenticates against the same credential store sessions read (local
- * `agent.db`, or the configured auth broker), including OAuth providers
- * contributed by extensions, then re-runs that provider's model discovery so
- * the next session sees the models the credential unlocked.
+ * `agent.db`, or the configured auth broker), then re-runs that provider's model discovery so the next session sees
+ * the models the credential unlocked.
  */
 import * as readline from "node:readline";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai";
@@ -14,7 +13,7 @@ import chalk from "@oh-my-pi/pi-utils/chalk";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
-import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
+import { discoverAuthStorage } from "../sdk";
 import { credentialStoreLabel } from "../session/auth-broker-config";
 import { formatLoginIdentity, loginFollowUps, pickOAuthProvider, runTerminalOAuthLogin } from "./oauth-terminal";
 
@@ -30,9 +29,7 @@ export async function runLoginCommand(provider: string | undefined): Promise<voi
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 	try {
-		const modelRegistry = new ModelRegistry(authStorage);
-		// Extensions may register OAuth providers; load them so they are listed.
-		await loadCliExtensionProviders(modelRegistry, settings, cwd);
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
 
 		const providers = getOAuthProviders().filter(p => p.available);
 		// The picker offers listed logins; an id given outright may name any of them.

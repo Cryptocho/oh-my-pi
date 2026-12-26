@@ -5,14 +5,7 @@ import type { ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { imageAttachmentSource, tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
-import {
-	assistantMessage,
-	inlineExtensionRunner,
-	stubTool,
-	useSessionHarness,
-	userMessage,
-	writeLocalUrl,
-} from "./helpers/agent-session-8";
+import { assistantMessage, stubTool, useSessionHarness, userMessage, writeLocalUrl } from "./helpers/agent-session-8";
 import { createPrefixBindingModel } from "./helpers/Ucodingagen19";
 
 const harness = useSessionHarness();
@@ -183,21 +176,6 @@ describe("AgentSession branching", () => {
 				.getBranch()
 				.some(entry => entry.type === "custom_message" && entry.customType === "tool-roster-notice"),
 		).toBe(false);
-	});
-
-	it("summarizes the abandoned prompt and its prelude, even when nothing precedes them", async () => {
-		const manager = SessionManager.inMemory(harness.cwd);
-		const extensionRunner = await inlineExtensionRunner(harness, manager, api => {
-			api.on("session_before_tree", event => ({
-				summary: { summary: event.preparation.entriesToSummarize.map(entry => entry.id).join(" ") },
-			}));
-		});
-		const { session } = harness.create({ sessionManager: manager, config: { extensionRunner } });
-		const prelude = manager.appendCustomMessageEntry("ultrathink-notice", "think", false, undefined, "user");
-		const request = manager.appendMessage(userMessage("discard"));
-		const reply = manager.appendMessage(assistantMessage("discarded reply"));
-		const result = await session.navigateTree(request, { summarize: true });
-		expect(result.summaryEntry).toMatchObject({ parentId: null, summary: `${prelude} ${request} ${reply}` });
 	});
 
 	it.each([

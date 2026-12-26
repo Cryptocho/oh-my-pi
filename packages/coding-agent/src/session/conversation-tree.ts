@@ -147,7 +147,7 @@ function walkEntryTree(roots: readonly SessionTreeLike[], currentLeafId: string 
 			unvisited.push({ node: node.children[index]!, parent: node.entry.id });
 	}
 	// Children before parents: an entry carries the conversation on when it is not bookkeeping, is the current
-	// leaf, or has such an entry under it. Bookkeeping journaled off the branch (usage records, extension state)
+	// leaf, or has such an entry under it. Bookkeeping journaled off the branch (usage records, legacy extension state)
 	// ends no branch of its own.
 	const live = new Set<SessionTreeLike>();
 	for (let index = order.length - 1; index >= 0; index--) {

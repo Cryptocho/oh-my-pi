@@ -468,31 +468,6 @@ describe("ModelRegistry", () => {
 			}
 		});
 
-		test("runtime models preserve explicit WebSocket preferences before and after materialization", () => {
-			for (const materialized of [false, true]) {
-				const registry = create();
-				const base = registry.find("openai", "gpt-5-mini");
-				if (!base) throw new Error("Expected bundled Responses model");
-				if (materialized) registry.getAll();
-				const preferences = [undefined, false, true];
-				registry.registerProvider("runtime-ws", {
-					api: "openai-responses",
-					baseUrl: "https://runtime.example.com/v1",
-					apiKey: "test-key",
-					models: wsIds.map((id, index) => ({
-						...base,
-						id,
-						contextWindow: 32000,
-						maxTokens: 1024,
-						preferWebsockets: preferences[index],
-					})),
-				});
-				expect(wsPrefs(registry, "runtime-ws")).toEqual(preferences);
-				registry.unregisterProvider("runtime-ws");
-				expect(registry.find("runtime-ws", "default")).toBeUndefined();
-			}
-		});
-
 		test("models.yml model-level WebSocket and stateful-chaining settings beat provider defaults", async () => {
 			const registry = await createFromYaml({
 				"responses-proxy": {
@@ -962,7 +937,6 @@ describe("ModelRegistry", () => {
 		const headerScenarios = [
 			["provider", { "X-Shared": "provider" }],
 			["modelOverride", { "X-Shared": "model", "X-Model": "model" }],
-			["runtimeProvider", { "X-Shared": "runtime", "X-Runtime": "runtime" }],
 		] as const;
 		test.each(
 			headerScenarios.flatMap(([scenario, expected]) =>
@@ -979,7 +953,6 @@ describe("ModelRegistry", () => {
 				};
 				const registry = create({ proxy }, { fetch });
 				if (materialized) registry.getAll();
-				if (scenario === "runtimeProvider") registry.registerProvider("proxy", { headers: expected });
 				// Every nested resolver layer re-resolves its sources, each behind one
 				// abort listener; the count is the resolver's depth.
 				const resolveCountingListeners = async () => {
@@ -2221,7 +2194,6 @@ describe("ModelRegistry", () => {
 
 	describe("a models.yml entry that fails validation", () => {
 		const gateway = "https://gateway.example/v1";
-		const onVendorHost = (model: Model<Api>) => new URL(model.baseUrl).host !== new URL(gateway).host;
 		const listing: FetchImpl = async input => {
 			const url = new URL(String(input));
 			if (url.host === "catalog.stencil.so") return Response.json({});
@@ -2289,31 +2261,6 @@ describe("ModelRegistry", () => {
 				'Provider broken-gateway: "api" or "type" is required when discovery is enabled at provider level.',
 			);
 			expect(registry.getDiscoverableProviders()).not.toContain("broken-gateway");
-		});
-
-		test("never puts a key an extension registers after a file error on a vendor-host row", async () => {
-			const extensionKey = "EXTENSION_KEY";
-			const registry = create({ openai: withInvalidModels() });
-			registry.registerProvider("openai", {
-				api: "openai-responses",
-				baseUrl: gateway,
-				apiKey: extensionKey,
-				models: [
-					{
-						id: "gpt-extension-1",
-						name: "GPT Extension 1",
-						input: ["text"],
-						cost: ZERO_COST,
-						contextWindow: 200_000,
-						maxTokens: 8_192,
-					},
-				],
-			});
-			const rows = providerModels(registry, "openai");
-			expect(rows.some(row => !onVendorHost(row))).toBe(true);
-			for (const row of rows) {
-				if (onVendorHost(row)) expect(await registry.getApiKey(row)).not.toBe(extensionKey);
-			}
 		});
 
 		test("control: a provider at its own endpoint keeps it when a declared model is invalid", () => {

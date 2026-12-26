@@ -7,7 +7,6 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { AgentSession, SessionBusyError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { isTranscriptEntry } from "@oh-my-pi/pi-coding-agent/session/session-context";
@@ -36,10 +35,10 @@ describe("AgentSession.fork(entryId)", () => {
 	});
 
 	/** A persisted session seeded with [user, assistant(spill URL), user, assistant]; returns the assistant entry to fork at. */
-	async function createSeededSession(extensionRunner?: ExtensionRunner) {
+	async function createSeededSession() {
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
+			initialState: { model: getBundledModel("openai-codex", "gpt-6.1-sol")!, systemPrompt: ["Test"], tools: [] },
 			streamFn: createMockModel({
 				handler: () => {
 					providerStarted.resolve();
@@ -48,13 +47,12 @@ describe("AgentSession.fork(entryId)", () => {
 			}).stream,
 		});
 		authStorage = await AuthStorage.create(":memory:");
-		authStorage.keys.setRuntime("anthropic", "test-key");
+		authStorage.keys.setRuntime("openai-codex", "test-key");
 		session = new AgentSession({
 			agent,
 			sessionManager: SessionManager.create(tempDir, path.join(tempDir, "sessions")),
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml")),
-			extensionRunner,
 		});
 		const manager = session.sessionManager;
 		const artifactId = await manager.saveArtifact("kept tool output");
@@ -73,13 +71,6 @@ describe("AgentSession.fork(entryId)", () => {
 		const run = Promise.withResolvers<void>();
 		controller.signal.addEventListener("abort", () => run.resolve(), { once: true });
 		void target.trackEvalExecution(run.promise, controller);
-	}
-
-	function branchHook(emit: (event: { type: string }) => Promise<unknown>): ExtensionRunner {
-		return {
-			hasHandlers: (eventType: string) => eventType === "session_before_branch",
-			emit,
-		} as unknown as ExtensionRunner;
 	}
 
 	/** The fork left `sourceFile` as the session's only transcript. */
@@ -118,23 +109,6 @@ describe("AgentSession.fork(entryId)", () => {
 		expect(session.messages.at(-1)).toMatchObject({ role: "custom", customType: "async-result" });
 	});
 
-	it("leaves the session file and live messages untouched when session_before_branch vetoes", async () => {
-		const emit = vi.fn(async (event: { type: string }) =>
-			event.type === "session_before_branch" ? { cancel: true } : undefined,
-		);
-		const { session, forkAt } = await createSeededSession(branchHook(emit));
-		const sourceFile = session.sessionFile!;
-		const sourceRaw = await Bun.file(sourceFile).text();
-		const sourceMessages = structuredClone(session.messages);
-
-		expect(await session.fork(forkAt)).toBe(false);
-
-		expect(emit).toHaveBeenCalledWith({ type: "session_before_branch", reason: "fork", entryId: forkAt });
-		expect(session.messages).toEqual(sourceMessages);
-		expect(await Bun.file(sourceFile).text()).toBe(sourceRaw);
-		await expectNoNewSessionFile(session, sourceFile);
-	});
-
 	it("refuses while a turn is streaming and keeps the session in place", async () => {
 		const { session, forkAt } = await createSeededSession();
 		const sourceFile = session.sessionFile;
@@ -146,21 +120,6 @@ describe("AgentSession.fork(entryId)", () => {
 
 		await session.abort({ goalReason: "internal", reason: "test cleanup" });
 		await turn;
-	});
-
-	it("refuses when user work starts while session_before_branch awaits", async () => {
-		// The hook admits user eval work, which keeps running after the hook returns.
-		const userEval = new AbortController();
-		const { session: seeded, forkAt } = await createSeededSession(
-			branchHook(async () => startUserEval(session!, userEval)),
-		);
-		const sourceFile = seeded.sessionFile!;
-		expect(seeded.isBusyForSnapshot).toBe(false);
-
-		await expect(seeded.fork(forkAt)).rejects.toBeInstanceOf(SessionBusyError);
-
-		await expectNoNewSessionFile(seeded, sourceFile);
-		userEval.abort();
 	});
 
 	it.each([
@@ -233,8 +192,7 @@ describe("AgentSession.fork(entryId)", () => {
 		["the assistant tool-call message", "batch"],
 		["a mid-batch tool result", "firstResult"],
 	] as const)("extends a cut at %s through the batch's recorded results", async (_label, cutAt) => {
-		const emit = vi.fn(async (_event: { type: string }) => undefined);
-		const { session } = await createSeededSession(branchHook(emit));
+		const { session } = await createSeededSession();
 		const manager = session.sessionManager;
 		const toolResult = (toolCallId: string) => ({
 			role: "toolResult" as const,
@@ -267,7 +225,6 @@ describe("AgentSession.fork(entryId)", () => {
 		const kept = session.sessionManager.getBranch().filter(entry => entry.type === "message");
 		expect(kept.at(-1)?.id).toBe(lastResult);
 		expect(session.messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "call-b" });
-		expect(emit).toHaveBeenCalledWith({ type: "session_before_branch", reason: "fork", entryId: lastResult });
 	});
 
 	it.each(["before", "after"])("keeps batch results across an in-context custom notice when cut %s it", async side => {

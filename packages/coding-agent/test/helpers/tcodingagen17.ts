@@ -1,4 +1,4 @@
-/** Shared builders for the event/btw controller tests. */
+/** Shared builders for event-controller and interactive-mode tests. */
 import { afterAll, afterEach, beforeAll, beforeEach, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
@@ -79,15 +79,7 @@ export function useInteractiveMode(options: { streaming?: boolean; initialized?:
 			modelRegistry,
 		});
 		if (options.streaming) vi.spyOn(session, "hasBuiltInTool").mockReturnValue(true);
-		mode = new InteractiveMode(
-			session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			createModeTerminal().frame,
-		);
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, createModeTerminal().frame);
 		if (options.initialized) mode.isInitialized = true;
 		if (options.streaming) Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
 	});

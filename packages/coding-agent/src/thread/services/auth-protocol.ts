@@ -15,10 +15,7 @@ import type {
 	AnthropicSlowModeFailure,
 	AnthropicSlowModeRetry,
 	AnthropicSlowModeSignal,
-	Api,
 	ApiKeyResolver,
-	AssistantMessage,
-	AssistantMessageEvent,
 	AuthAccountPolicy,
 	AuthAccountPolicyConfig,
 	AuthApiKeyOptions,
@@ -32,7 +29,6 @@ import type {
 	AuthStorage,
 	AuthStorageData,
 	CheckCredentialsOptions,
-	Context,
 	ClientUsageReport,
 	ClientUsageSummary,
 	CredentialBlockStatus,
@@ -44,7 +40,6 @@ import type {
 	ListResetCreditsOptions,
 	MarkServiceTierUnavailableOptions,
 	MarkUsageLimitOptions,
-	Model,
 	ModelUsageHealth,
 	ModelUsageHealthOptions,
 	OAuthAccess,
@@ -73,20 +68,12 @@ import type {
 	UsageLimitMarkResult,
 	UsageProvider,
 	UsageReport,
-	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
-import type {
-	ImageGenerationOptions,
-	ImageGenerationRequest,
-	ImageGenerationResult,
-} from "@oh-my-pi/pi-ai/images/types";
 import type { ModelRefreshStrategy } from "@oh-my-pi/pi-catalog/model-manager";
 import type {
 	ModelRegistryMirrorBatch,
-	ModelRegistryMirrorChange,
 	ModelRegistryMirrorInputs,
 	ModelRegistryRefreshOptions,
-	ProviderConfigInput,
 } from "../../config/model-registry";
 import type {
 	AnthropicSlowModeAvailability,
@@ -95,8 +82,6 @@ import type {
 	AnthropicSlowModeLane,
 } from "../../session/anthropic-slow-mode";
 import type { UsageLimitState } from "../../session/usage-limit";
-import type { SearchParams } from "../../web/search/providers/base";
-import type { SearchResponse } from "../../web/search/types";
 import type { RpcMethod } from "../rpc";
 
 /** Exported-class kind of `AuthStorage`. */
@@ -309,110 +294,8 @@ export type AuthStorageProtocol = {
 	setAccountPolicies: RpcMethod<[config: AuthAccountPolicyConfig], void>;
 };
 
-/**
- * A provider's `streamSimple` run on the main thread: it iterates the real
- * stream, hands each event to the worker's `sink` in order, and resolves the
- * stream's final message (undefined when it ended without one). It rejects
- * with the error the stream threw.
- */
-export type MainStreamSimple = (
-	model: Model<Api>,
-	context: Context,
-	options: WireStreamOptions | undefined,
-	sink: (event: AssistantMessageEvent) => void,
-) => Promise<AssistantMessage | undefined>;
-
-/**
- * `ProviderConfigInput` on the wire. `streamSimple` stays on main behind
- * {@link streamOnMain}; `usage` stays on main (main's `AuthStorage` already
- * serves it); OAuth `getApiKey`/`modifyModels` are `rpcSync`.
- */
-export interface WireProviderConfig extends Omit<
-	ProviderConfigInput,
-	"streamSimple" | "stream" | "generateImage" | "webSearch" | "discoverModels" | "usage" | "credentials"
-> {
-	streamOnMain?: MainStreamSimple;
-	/** The provider `stream` hook, run on main like {@link streamOnMain}. */
-	streamHookOnMain?: MainStreamSimple;
-	/** The provider `generateImage` hook, run on main with the worker's `fetch` bridged. */
-	generateImageOnMain?: MainGenerateImage;
-	/** The provider `webSearch` hook, run on main against main's `AuthStorage` and registry. */
-	webSearchOnMain?: MainWebSearch;
-}
-
-/** Image options as a main-side `generateImage` hook receives them; `fetch` crosses as {@link WorkerFetch}. */
-export interface WireImageOptions extends Omit<ImageGenerationOptions, "fetch"> {
-	fetchOnWorker?: WorkerFetch;
-}
-
-/** A provider `generateImage` hook run on main for a worker. */
-export type MainGenerateImage = (
-	model: Model<Api>,
-	request: ImageGenerationRequest,
-	options: WireImageOptions,
-) => Promise<ImageGenerationResult>;
-
-/**
- * Search parameters as a main-side `webSearch` hook receives them: main
- * supplies its own `AuthStorage` and registry; `fetch` crosses as {@link WorkerFetch}.
- */
-export interface WireSearchParams extends Omit<SearchParams, "authStorage" | "modelRegistry" | "fetch"> {
-	fetchOnWorker?: WorkerFetch;
-}
-
-/** A provider `webSearch` hook run on main for a worker. */
-export type MainWebSearch = (params: WireSearchParams) => Promise<SearchResponse>;
-
-/**
- * A worker's stream options as a main-side `streamSimple` receives them.
- * `fetch` crosses as {@link WorkerFetch} (main rebuilds a `fetch` over it);
- * `anthropicSlowMode` stays behind, since its synchronous `isActive` cannot be
- * answered by a worker.
- */
-export interface WireStreamOptions extends Omit<SimpleStreamOptions, "fetch" | "anthropicSlowMode"> {
-	fetchOnWorker?: WorkerFetch;
-}
-
-/** A request a main-side provider sends through the worker's `fetch`. */
-export interface WireFetchRequest {
-	url: string;
-	method: string;
-	headers: [string, string][];
-	body?: Uint8Array;
-	redirect: Request["redirect"];
-	signal?: AbortSignal;
-}
-
-/** The worker response body, one chunk per `read` (undefined once done). */
-export interface WireFetchBody {
-	read(): Promise<Uint8Array | undefined>;
-	cancel(reason?: unknown): Promise<void>;
-}
-
-/** A worker `fetch` response as main rebuilds it. */
-export interface WireFetchResponse {
-	status: number;
-	statusText: string;
-	headers: [string, string][];
-	url: string;
-	redirected: boolean;
-	body?: WireFetchBody;
-}
-
-/** The worker's `fetch`, run for main: resolves the response head; the body streams on demand. */
-export type WorkerFetch = (request: WireFetchRequest) => Promise<WireFetchResponse>;
-
-/** A `ModelRegistryMirrorChange` on the wire. */
-export type WireMirrorChange =
-	| Exclude<ModelRegistryMirrorChange, { kind: "register" }>
-	| (Omit<Extract<ModelRegistryMirrorChange, { kind: "register" }>, "config"> & {
-			readonly config: WireProviderConfig;
-	  });
-
-/** A `ModelRegistryMirrorBatch` on the wire. */
-export interface WireMirrorBatch extends Omit<ModelRegistryMirrorBatch, "changes"> {
-	readonly changes: readonly WireMirrorChange[];
-}
+/** Registry model-state changes are data-only and share the registry batch shape on the wire. */
+export type WireMirrorBatch = ModelRegistryMirrorBatch;
 
 /** What a worker needs to build its mirror of a main-thread `ModelRegistry`. */
 export interface ModelRegistryMirrorWire extends ModelRegistryMirrorInputs {
@@ -432,7 +315,6 @@ export type ModelRegistryProtocol = {
 		void
 	>;
 	refreshDiscoverableProviders: RpcMethod<[providerIds: string[], strategy: ModelRefreshStrategy], void>;
-	refreshRuntimeProviders: RpcMethod<[strategy: ModelRefreshStrategy], void>;
 	hydrateCredentialScopedModelCaches: RpcMethod<[providers?: readonly string[]], void>;
 	reapplyModelPolicies: RpcMethod<[], void>;
 	refreshInBackground: RpcMethod<[strategy: ModelRefreshStrategy], void>;

@@ -12,7 +12,7 @@ const spillContext = (settings: Settings, saveArtifact: (text: string) => Promis
 function reader(threshold: number) {
 	const settings = Settings.isolated({ "edit.mode": "hashline", "read.summarize.enabled": false });
 	cfgToolsArtifactSpillThreshold.set(settings, threshold);
-	const session = { cwd: "/tmp", settings, enableLsp: false } as ToolSession;
+	const session = { cwd: "/tmp", settings } as ToolSession;
 	return { settings, session };
 }
 

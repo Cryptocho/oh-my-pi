@@ -9,12 +9,6 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import {
-	type ExtensionFactory,
-	ExtensionRunner,
-	loadExtensionFromFactory,
-	loadExtensions,
-} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
@@ -27,7 +21,6 @@ import {
 	cfgCompactionMethodOrder,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 
@@ -129,17 +122,10 @@ describe("AgentSession handoff", () => {
 		for (const message of history) sessionManager.appendMessage(message);
 	}
 
-	/** Replace the session with a fresh one; `extension` installs a real extension runner. */
-	async function rebuild({ extension, ...options }: BuildOptions & { extension?: ExtensionFactory } = {}) {
+	/** Replace the session with a fresh one. */
+	async function rebuild(options: BuildOptions = {}) {
 		await session.dispose();
 		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
-		if (extension) {
-			const { runtime } = await loadExtensions([], tempDir.path());
-			const cwd = tempDir.path();
-			const loaded = await loadExtensionFromFactory(extension, cwd, new EventBus(), runtime, "test-extension");
-			const extensionRunner = new ExtensionRunner([loaded], runtime, cwd, sessionManager, modelRegistry);
-			options.config = { ...options.config, extensionRunner };
-		}
 		build(options);
 	}
 
@@ -429,33 +415,6 @@ describe("AgentSession handoff", () => {
 		});
 	});
 
-	it.each(["compact", "runIdleCompaction"] as const)(
-		"strips hook-supplied snapcompact data when persisting context-full compaction via %s",
-		async method => {
-			const promptCacheKey = "inherited-parent-cache";
-			await rebuild({
-				agent: { promptCacheKey },
-				settings: { "compaction.methodOrder": ["soft"], "compaction.idleMethodOrder": ["soft"] },
-				extension: pi => {
-					pi.on("session.compacting", () => ({
-						preserveData: {
-							otherState: "keep-me",
-							[snapcompact.PRESERVE_KEY]: { frames: [], totalChars: 0, truncatedChars: 0 },
-						},
-					}));
-				},
-			});
-			mockPreparation({ settings: { ...compactionModule.DEFAULT_COMPACTION_SETTINGS, strategy: "context-full" } });
-			const compactSpy = mockCompact("context-full summary", { preserveData: { resultState: "keep-result" } });
-
-			await session[method]();
-
-			expect(compactSpy).toHaveBeenCalledTimes(1);
-			expect(compactSpy.mock.calls[0]?.[5]?.promptCacheKey).toBe(promptCacheKey);
-			expect(lastCompaction().preserveData).toEqual({ otherState: "keep-me", resultState: "keep-result" });
-		},
-	);
-
 	describe("pre-prompt context-full checks", () => {
 		async function rebuildOpenAI(
 			responses: MockModelOptions["responses"],
@@ -628,7 +587,6 @@ describe("AgentSession handoff", () => {
 	it.each([false, true])(
 		"completes a threshold auto-handoff after a final answer and ends the run (autoContinue=%p)",
 		async autoContinue => {
-			const extensionAgentEnds: string[] = [];
 			await rebuild({
 				settings: {
 					"compaction.autoContinue": autoContinue,
@@ -636,11 +594,10 @@ describe("AgentSession handoff", () => {
 					"compaction.thresholdPercent": 1,
 					"contextPromotion.enabled": false,
 				},
-				extension: pi => {
-					pi.on("agent_end", event => {
-						extensionAgentEnds.push(event.type);
-					});
-				},
+			});
+			const agentEnds: string[] = [];
+			session.subscribe(event => {
+				if (event.type === "agent_end") agentEnds.push(event.type);
 			});
 			const mock = useMock([{ content: ["maintenance trigger"], stopReason: "stop", usage: usage(190_000, 1_000) }]);
 			const spy = mockHandoff();
@@ -650,7 +607,7 @@ describe("AgentSession handoff", () => {
 
 			expect(mock.calls).toHaveLength(1);
 			expect(spy).toHaveBeenCalledTimes(1);
-			expect(extensionAgentEnds).toEqual(["agent_end"]);
+			expect(agentEnds).toEqual(["agent_end"]);
 			const endEvents = events.filter(event => event.type === "auto_compaction_end");
 			expect(endEvents).toEqual([expect.objectContaining({ action: "handoff", aborted: false })]);
 			expect(endEvents[0]).not.toMatchObject({ errorMessage: expect.any(String) });

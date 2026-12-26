@@ -14,11 +14,9 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, logger, withTimeout } from "@oh-my-pi/pi-utils";
 import { resolveContainedPath } from "../discovery/contained-path";
-import { substitutePluginRoot } from "../discovery/substitute-plugin-root";
 import {
 	findStaleSkillStandIn,
 	getActiveSkills,
-	isSkillSuperseded,
 	rediscoverSkills,
 	type Skill,
 	type SkillRediscoveryHost,
@@ -77,7 +75,7 @@ function findUrlSkill(url: InternalUrl, skills: readonly Skill[]): UrlSkill {
 	let urlPath = url.pathname;
 	let skill: Skill | undefined;
 	if (urlPath.length > 1) {
-		// A namespaced skill (`<plugin>/<name>`) spans the host and the first
+		// A namespaced skill (`<package>/<name>`) spans the host and the first
 		// path segment. Skill names never contain `/`, so an exact match here
 		// is unambiguous and wins over reading `<name>` as a path relative to
 		// a bare skill that happens to share the namespace's name.
@@ -96,10 +94,10 @@ function findUrlSkill(url: InternalUrl, skills: readonly Skill[]): UrlSkill {
 }
 
 /**
- * Path `urlPath` addresses inside `skill`, after traversal and plugin-root containment
+ * Path `urlPath` addresses inside `skill`, after traversal and optional package containment
  * checks. An empty path addresses the skill's instruction file, or its base
  * directory when `directory` is set. The path may not exist; with `create`, a
- * missing plugin-skill target is only returned when writing it stays in the plugin root.
+ * missing packaged-skill target is only returned when writing it stays in the package root.
  */
 async function skillTargetPath(
 	url: InternalUrl,
@@ -120,8 +118,7 @@ async function skillTargetPath(
 			throw new Error("Path traversal is not allowed");
 		}
 	}
-	// Agent Plugin skills (§4.1): every target, including the bare instruction
-	// file and base directory, must canonically resolve within the plugin root.
+	// Skills with a package containment root must keep every target inside it.
 	// Symlinks may target other files inside the same package.
 	if (!skill.containRoot && !contain) return { skill, path: resolvedPath };
 	const containRoot = skill.containRoot ?? (await fs.realpath(skill.baseDir));
@@ -130,7 +127,7 @@ async function skillTargetPath(
 	const containmentPath = skill.containRoot
 		? resolvedPath
 		: path.resolve(containRoot, path.relative(path.resolve(skill.baseDir), resolvedPath));
-	const escape = `skill:// path resolves outside the ${skill.containRoot ? "plugin" : "skill"} root: ${url.href}`;
+	const escape = `skill:// path resolves outside the ${skill.containRoot ? "package" : "skill"} root: ${url.href}`;
 	const contained = await resolveContainedPath(containRoot, containmentPath);
 	if (contained.status === "outside") throw new UrlContainmentError(escape);
 	if (contained.status === "ok") return { skill, path: contained.realPath };
@@ -138,7 +135,7 @@ async function skillTargetPath(
 		try {
 			await ensureCreatableWithinRoot(containmentPath, containRoot, "skill", url.href);
 		} catch (error) {
-			// Same wording as the read path: the plugin root, not a per-skill root, bounds the package.
+			// Use the same wording as the read path: the package root bounds this skill.
 			throw error instanceof UrlContainmentError ? new UrlContainmentError(escape) : error;
 		}
 	}
@@ -175,7 +172,6 @@ function contextRediscoveryHost(skills: readonly Skill[], context: ResolveContex
 				: undefined,
 		settings: context?.settings ?? session?.settings,
 		cwd: session?.cwd ?? context?.cwd,
-		extensionRoots: session?.effectiveExtensionRoots?.(),
 	};
 }
 
@@ -187,16 +183,14 @@ interface LocatedSkillTarget {
 }
 
 /**
- * Whether `target` must be resolved again: it is missing and so is its skill's own file, or the
- * holder follows the plugin registries and they now install the skill's plugin elsewhere.
+ * Whether `target` must be resolved again: it is missing and so is its skill's own file.
  */
 async function isStaleTarget(
 	target: SkillTarget,
 	stats: fsTypes.Stats | null,
-	host: SkillRediscoveryHost,
+	_host: SkillRediscoveryHost,
 ): Promise<boolean> {
-	if (!stats && !(await statIfExists(target.skill.filePath))) return true;
-	return isSkillSuperseded(target.skill, host);
+	return !stats && !(await statIfExists(target.skill.filePath));
 }
 
 /** {@link findUrlSkill}, or undefined for a name no skill in `skills` owns. */
@@ -230,8 +224,8 @@ async function findUrlSkillAnew(
 
 /**
  * {@link skillTargetPath}, resolved once more when the skill that owns the target is stale. Its
- * stand-in is the same skill of the same plugin ({@link findStaleSkillStandIn}), which a collision
- * can list under another name, at the same path inside it: first from the holder's current list,
+ * stand-in is the current skill with the same name ({@link findStaleSkillStandIn}) at the same path
+ * inside it: first from the holder's current list,
  * when it moved on since `context.skills` was taken (a copied tool session, a read that began
  * before a rediscovery), and only if that is stale too from rediscovered skills
  * ({@link rediscoverSkills}). A name no loaded skill owns is looked up anew ({@link findUrlSkillAnew}).
@@ -263,7 +257,7 @@ async function locateSkillTarget(
 				return { path: heldTarget.path, stats: heldStats, skill: heldTarget.skill };
 		}
 		const rediscovered = findStaleSkillStandIn(named.skill, await rediscoverSkills(host));
-		// Not an UnknownSkillError: when an upgrade dropped the skill, another plugin's colliding skill
+		// Not an UnknownSkillError: when an upgrade dropped the skill, another colliding skill
 		// can own its name now, and neither an MCP server nor a second lookup (`resolve` after `locate`
 		// defers) may answer for the dropped one with it.
 		if (!rediscovered) throw new Error(`Unknown skill: ${named.skill.name}`);
@@ -275,7 +269,7 @@ async function locateSkillTarget(
 
 /** The file or directory resource at a located target; a target removed since it was located rejects with ENOENT. */
 async function readSkillTarget(url: InternalUrl, target: LocatedSkillTarget): Promise<InternalResource> {
-	const { skill, path: targetPath, stats } = target;
+	const { path: targetPath, stats } = target;
 	if (!stats) throw new Error(`File not found: ${targetPath}`);
 
 	if (stats.isDirectory()) {
@@ -286,18 +280,11 @@ async function readSkillTarget(url: InternalUrl, target: LocatedSkillTarget): Pr
 	}
 
 	const content = await Bun.file(targetPath).text();
-	// Claude Code parity (#20165): plugin skills resolve ${CLAUDE_PLUGIN_ROOT} /
-	// ${OMP_PLUGIN_ROOT} in Markdown content when it is loaded, not in bash.
-	// Non-Markdown files (bundled scripts, data) are served verbatim.
-	let substituted = content;
-	if (skill.pluginRoot !== undefined && contentTypeForPath(targetPath) === "text/markdown") {
-		substituted = substitutePluginRoot(content, skill.pluginRoot);
-	}
 	return {
 		url: url.href,
-		content: substituted,
+		content,
 		contentType: contentTypeForPath(targetPath),
-		size: Buffer.byteLength(substituted, "utf-8"),
+		size: Buffer.byteLength(content, "utf-8"),
 		sourcePath: targetPath,
 		notes: [],
 	};
@@ -364,7 +351,7 @@ export class SkillProtocolHandler implements ProtocolHandler {
 			return await readSkillTarget(url, target);
 		} catch (error) {
 			if (!isEnoent(error)) throw error;
-			// The target was removed after it was located: an upgrade published the plugin's new
+			// The target was removed after it was located: a managed-skill upgrade published a new
 			// version and deleted the old directory between the check and the read. Locate it again,
 			// which now finds the old skill gone and rediscovers it.
 			return readSkillTarget(url, await locateSkillTarget(url, context, false));
@@ -373,7 +360,7 @@ export class SkillProtocolHandler implements ProtocolHandler {
 
 	/**
 	 * Skill file or directory; `options.directory` maps a bare `skill://<name>` to the skill base dir.
-	 * Null for a missing entry (or dangling symlink) without `create`, plugin skill or not, and for a
+	 * Null for a missing entry (or dangling symlink) without `create`, packaged skill or not, and for a
 	 * name no loaded skill owns while MCP is available unless `options.localOnly`: an MCP server may
 	 * advertise the URL, which {@link resolve} settles (its servers may still be connecting).
 	 */

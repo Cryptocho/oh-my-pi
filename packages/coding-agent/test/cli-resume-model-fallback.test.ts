@@ -42,7 +42,7 @@ async function setupModels(temp: TempDir, url: URL, includeLocal = false): Promi
 
 function spawnCli(temp: TempDir, ...args: string[]) {
 	const home = temp.join("home");
-	return Bun.spawn([process.execPath, cliEntry, "--no-title", "--no-lsp", "--no-extensions", "--no-tools", ...args], {
+	return Bun.spawn([process.execPath, cliEntry, "--no-title", "--no-tools", ...args], {
 		cwd: temp.path(),
 		env: {
 			PATH: Bun.env.PATH,

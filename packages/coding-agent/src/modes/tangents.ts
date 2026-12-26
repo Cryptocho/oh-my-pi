@@ -6,7 +6,7 @@
  * moment the user sends it ({@link TangentFeed.dispatch}): named by pulsing dots until the small
  * model names its agent, then the agent's own, under the same key so it does not arrive twice.
  *
- * A click on a card's head points the composer at the tangent, as a `/btw` note's does: plain
+ * A click on a card's head points the composer at the tangent: plain
  * drafts go to it as the user's messages (it revives when parked) until Esc, a press outside the
  * card or another click on its head. When the run such a message started ends, its reply lands at
  * the end of Main's transcript as a card of its own (a display-only `tan-result` row).

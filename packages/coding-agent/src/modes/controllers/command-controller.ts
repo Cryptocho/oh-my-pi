@@ -296,7 +296,7 @@ export class CommandController {
 
 	/**
 	 * Show a read-only report, replacing the previous one. In text mode one that
-	 * fits the rows above the editor shows there like `/btw`: the editor keeps
+	 * fits the rows above the editor shows there: the editor keeps
 	 * focus and its Esc takes the report away. A taller one (any one in
 	 * fullscreen mode, which leaves it no rows there) opens as a
 	 * full-screen page on the terminal's alternate screen, scrolled with the
@@ -755,23 +755,6 @@ export class CommandController {
 				info += `${currentTheme().fg("dim", "Credits:")} ${formatCreditValue(stats.credits.cost)}\n`;
 				info += `${currentTheme().fg("dim", "Committed Credits:")} ${formatCreditValue(stats.credits.committedCost)}\n`;
 				info += `${currentTheme().fg("dim", "Committed ACU:")} ${formatCreditValue(stats.credits.acuCost)}\n`;
-			}
-		}
-
-		if (this.ctx.lspServers && this.ctx.lspServers.length > 0) {
-			info += `\n${bold("LSP Servers")}\n`;
-			for (const server of this.ctx.lspServers) {
-				const statusColor =
-					server.status === "ready"
-						? "success"
-						: server.status === "available"
-							? "dim"
-							: server.status === "connecting"
-								? "warning"
-								: "error";
-				const statusText =
-					server.status === "error" && server.error ? `${server.status}: ${server.error}` : server.status;
-				info += `${currentTheme().fg("dim", `${server.name}:`)} ${currentTheme().fg(statusColor, statusText)} ${currentTheme().fg("dim", `(${server.fileTypes.join(", ")})`)}\n`;
 			}
 		}
 
@@ -1676,7 +1659,7 @@ export class CommandController {
 		for (const warning of warnings) this.ctx.showWarning(warning);
 	}
 
-	/** Save source settings before acquiring the gate for a complete relocation operation. */
+	/** Save source settings before preparing the session for a complete relocation operation. */
 	async #withSessionMove(operation: () => Promise<boolean>): Promise<boolean> {
 		try {
 			await this.ctx.settings.flush();
@@ -1685,10 +1668,11 @@ export class CommandController {
 			return false;
 		}
 
-		return this.ctx.withBtwSessionMove(operation);
+		await this.ctx.prepareSessionSwitch();
+		return operation();
 	}
 
-	/** Relocate only while #withSessionMove holds the BTW gate; false means no successful move. */
+	/** Relocate the session; false means no successful move. */
 	async #relocateSession(resolvedPath: string): Promise<boolean> {
 		if (resolvedPath === path.resolve(this.ctx.sessionManager.getCwd())) return false;
 

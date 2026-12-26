@@ -14,8 +14,8 @@
  *   the last published state, whenever an event, run-state transition, or
  *   command may have changed something (a forwarded event first flushes any
  *   pending patch so main never sees an event ahead of the state it implies).
- *   Capturing it never reads main: what does (subagent tree credits, a
- *   main-owned extension-root provider) main derives itself;
+ *   Capturing it never reads main: what does (subagent tree credits) main
+ *   derives itself;
  * - message-list deltas (`append` for messages added after the last
  *   published one, `replace` when the list was rebuilt: compaction, branch
  *   switch, `replaceMessages`);
@@ -98,7 +98,6 @@ const STREAM_BATCH_LIMIT = 32;
 
 /** Full state of a local session, as published to main (see {@link PublishedSessionState}). */
 export function captureSessionState(session: AgentSession): PublishedSessionState {
-	const extensionRoots = session.extensionRootsProvider;
 	return {
 		isStreaming: read.isStreaming(session),
 		runStartedAt: read.runStartedAt(session),
@@ -124,7 +123,6 @@ export function captureSessionState(session: AgentSession): PublishedSessionStat
 		ownSessionStats: toWireData(session.getSessionStatsWithoutAiu()),
 		advisorOverview: read.advisorOverview(session),
 		sessionAgents: read.sessionAgents(session),
-		extensionRoots: isRpcProxy(extensionRoots) ? extensionRoots : toWireData(extensionRoots()),
 	};
 }
 

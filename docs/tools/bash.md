@@ -194,16 +194,14 @@ An anchored rule such as `^\s*git\s+commit\b` can therefore match the `git commi
 
 ### Evaluation order and interaction
 
-For a `bash` tool call, `ExtensionToolWrapper` (`packages/coding-agent/src/extensibility/extensions/wrapper.ts`) and `BashTool.approval` (`packages/coding-agent/src/tools/bash.ts`) evaluate interceptor, deny, and approval rules in this order:
+For a `bash` tool call, `BashTool.approval` (`packages/coding-agent/src/tools/bash.ts`) evaluates interceptor, deny, and approval rules in this order:
 
 1. **Pre-emit `resolveApproval` (`deny` short-circuit)**:
    1. **`bashInterceptor.patterns`** (when `bashInterceptor.enabled` is `true`): tests both the raw command and the command after a leading `cd <dir> &&` (skipping `tool: "bash"` rules when `name` is set, and skipping rules whose replacement `tool` is not active in the session). A match immediately resolves to `policy: "deny"` (`source: "tool"`).
    2. **`bash.patterns` `deny` rules**: evaluates operator-authority (`Settings.grantAuthority()`) and session `bash.patterns` (whole command and compound segments). Any matching `deny` immediately resolves to `policy: "deny"`.
    3. **User per-tool `deny`**: `tools.approval.bash: deny` resolves to `policy: "deny"` (`source: "user"`).
-2. **Extension `tool_call` handlers and preflight rules**: extensions may block execution or rewrite `params` into `effectiveParams`.
-3. **Post-emit `resolveApproval` on `effectiveParams`**: re-runs step 1 against `effectiveParams` in case an extension handler modified the command, and checks `tools.restrictedFolders`. Any `deny` throws immediately.
-4. **`toolInterceptor.rules` (`pattern` + batched `judge` `question` rules)**: when `toolInterceptor.enabled` is `true`, evaluates rules matching `"bash"` on `effectiveParams` (in ACP sessions, also checked on raw inputs before `requestPermission`). Rules with `whenPolicy: prompt` are skipped if the call is already permitted without a prompt (for example, matched by a `bash.patterns` `allow` rule or an active session grant). Surviving `question` rules use `pattern` (if present) as a `0ms` prefilter, batch their questions into a single `judge` model request, and deny before any user prompt when `P(yes) >= threshold` (default `0.7`).
-5. **Policy and tier resolution**: if not denied or intercepted, the non-deny decision from step 3 determines whether to prompt:
+2. **`toolInterceptor.rules` (`pattern` + batched `judge` `question` rules)**: when `toolInterceptor.enabled` is `true`, evaluates rules matching `"bash"` on the command (in ACP sessions, also checked on raw inputs before `requestPermission`). Rules with `whenPolicy: prompt` are skipped if the call is already permitted without a prompt (for example, matched by a `bash.patterns` `allow` rule or an active session grant). Surviving `question` rules use `pattern` (if present) as a `0ms` prefilter, batch their questions into a single `judge` model request, and deny before any user prompt when `P(yes) >= threshold` (default `0.7`).
+3. **Policy and tier resolution**: if not denied or intercepted, the non-deny decision from step 1 determines whether to prompt:
    1. **`tools.restrictedFolders`**: touching a restricted folder forces a per-call `prompt` (`source: "restriction"`), overriding modes, policies, and cached grants.
    2. **Explicit tool override (`override: true`)**: a `bash.patterns` `prompt` rule sets `policy: "prompt"` and forces a prompt even in `yolo` mode, whereas a `CRITICAL_BASH_PATTERNS` match sets `override: true` without `policy: "prompt"` and forces `prompt` in all modes except `yolo`.
    3. **Explicit user policy (`tools.approval.bash`)**: `allow` or `prompt` overrides the mode tier comparison.

@@ -1,14 +1,10 @@
 /**
- * Framed extension and hook messages (`card` roles `omp.custom`,
- * `omp.hook`): a rounded outline in the border
+ * Framed persisted custom and legacy hook messages (`card` roles
+ * `omp.custom`, `omp.hook`): a rounded outline in the border
  * color around a `customMessageBg` fill, one row and one cell of padding
  * inside; the bold `customMessageLabel` type tag (with its glyph) and a blank
  * row, then the body as Markdown in `customMessageText`, folded to its first
  * lines and a `…` row while collapsed.
- *
- * An extension renderer's nodes (`col` with the same roles) are drawn one
- * cell in from the left, like other transcript text; a rows object (`canvas`)
- * keeps the full width, flush at the left edge.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
@@ -92,10 +88,7 @@ function paintFrameCustom(node: UiNode, cx: PaintContext): Block {
 	return { rows: block.rows };
 }
 
-for (const role of ["omp.custom", "omp.hook"]) {
-	defineRolePainter("card", role, paintFrameCard);
-	defineRolePainter("col", role, paintFrameCustom);
-}
+for (const role of ["omp.custom", "omp.hook"]) defineRolePainter("card", role, paintFrameCard);
 defineRolePainter("col", "omp.custom.delegation", paintFrameCustom);
 
 defineRolePainter("row", "omp.user.spoken", (node, cx): Block => {

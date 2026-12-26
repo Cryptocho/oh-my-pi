@@ -1,15 +1,15 @@
 /**
  * Skillshare install manifest (`skills.json`) and lockfile (`skills.lock.json`).
  *
- * Project files live in the active project's `.omp/` directory (the same root
- * the plugin registry uses); user-global files live in the agent dir. Unpacked
- * packages live in a shared store: `<config root>/skillshare/@scope/name/<version>/`.
+ * Project files live in the active project's `.omp/` directory; user-global
+ * files live in the agent dir. Unpacked packages live in a shared store:
+ * `<config root>/skillshare/@scope/name/<version>/`.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { OmpErrors, type } from "@oh-my-pi/omptype";
 import { getAgentDir, hasFsCode, isEnoent } from "@oh-my-pi/pi-utils";
-import { resolveOrDefaultProjectRegistryPath } from "../discovery/helpers";
+import { resolveProjectConfigDir } from "../discovery/project-config";
 import { replaceFileAtomically } from "../utils/atomic-file";
 
 export const SKILLS_MANIFEST_FILE = "skills.json";
@@ -73,12 +73,11 @@ export function getGlobalSkillsInstallPaths(): SkillsInstallPaths {
  * a discovery ceiling or a user config root rather than a project root.
  */
 export async function getProjectSkillsInstallPaths(cwd: string): Promise<SkillsInstallPaths> {
-	const registryPath = await resolveOrDefaultProjectRegistryPath(cwd);
-	if (!registryPath) {
+	const configDir = await resolveProjectConfigDir(cwd);
+	if (!configDir) {
 		throw new Error("This directory is not a project root; pass --global to install for your user.");
 	}
-	// `<root>/.omp/plugins/installed_plugins.json` → `<root>/.omp`
-	return installPathsIn(path.dirname(path.dirname(registryPath)));
+	return installPathsIn(configDir);
 }
 
 export function getSkillsInstallPaths(opts: { global: boolean; cwd: string }): Promise<SkillsInstallPaths> {

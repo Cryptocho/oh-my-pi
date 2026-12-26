@@ -15,9 +15,10 @@ import { AgentSession } from "../../src/session/agent-session";
 import type { AgentSessionConfig } from "../../src/session/agent-session-types";
 import type { AuthStorage } from "../../src/session/auth-storage";
 import { SessionManager } from "../../src/session/session-manager";
+import { withBuiltinRunner } from "../../src/session/agent-session-internal";
 import { createInMemoryAuthStorage } from "./agent-session-setup";
 import type { CompactionPreparation, CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
-import { ExtensionRuntime, loadExtensionFromFactory } from "../../src/extensibility/extensions/loader";
+import { bindBuiltinExtension, createExtensionRuntime } from "../../src/extensibility/extensions/loader";
 import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
 import type { ExtensionFactory } from "../../src/extensibility/extensions/types";
 import { EventBus } from "../../src/utils/event-bus";
@@ -27,14 +28,14 @@ export function compactionResult(preparation: CompactionPreparation, summary = "
 	return { summary, firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore };
 }
 
-/** A real ExtensionRunner over one inline extension, on the harness cwd and model registry. */
+/** A real ExtensionRunner over one internal builtin factory, on the harness cwd and model registry. */
 export async function inlineExtensionRunner(
 	harness: SessionHarness,
 	sessionManager: SessionManager,
 	factory: ExtensionFactory,
 ): Promise<ExtensionRunner> {
-	const runtime = new ExtensionRuntime();
-	const extension = await loadExtensionFromFactory(factory, harness.cwd, new EventBus(), runtime, "test-extension");
+	const runtime = createExtensionRuntime();
+	const extension = await bindBuiltinExtension(factory, harness.cwd, new EventBus(), runtime, "test-extension");
 	return new ExtensionRunner([extension], runtime, harness.cwd, sessionManager, harness.modelRegistry);
 }
 
@@ -129,6 +130,7 @@ export interface TestSessionOptions {
 	modelRegistry?: ModelRegistry;
 	agent?: Partial<AgentOptions>;
 	config?: Partial<AgentSessionConfig>;
+	builtinRunner?: ExtensionRunner;
 }
 
 export interface TestSession {
@@ -174,14 +176,19 @@ export class SessionHarness {
 			...options.agent,
 		});
 		const sessionManager = options.sessionManager ?? SessionManager.inMemory(this.cwd);
-		const session = new AgentSession({
-			agent,
-			sessionManager,
-			settings,
-			modelRegistry: options.modelRegistry ?? this.modelRegistry,
-			toolRegistry: options.tools && new Map(tools.map(tool => [tool.name, tool])),
-			...options.config,
-		});
+		const session = new AgentSession(
+			withBuiltinRunner(
+				{
+					agent,
+					sessionManager,
+					settings,
+					modelRegistry: options.modelRegistry ?? this.modelRegistry,
+					toolRegistry: options.tools && new Map(tools.map(tool => [tool.name, tool])),
+					...options.config,
+				},
+				options.builtinRunner,
+			),
+		);
 		this.#sessions.push(session);
 		return { session, agent, mock, settings, sessionManager };
 	}

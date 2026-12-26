@@ -1,53 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveAgentServiceTierOverride } from "@oh-my-pi/pi-coding-agent/config/service-tier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import {
-	type CreateAgentSessionOptions,
-	createAgentSession,
-	type ExtensionFactory,
-} from "@oh-my-pi/pi-coding-agent/sdk";
+import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
-
-function providerExtension(provider: string, api: string, baseUrl: string, modelIdent: string): ExtensionFactory {
-	return pi => {
-		pi.registerProvider(provider, {
-			baseUrl,
-			apiKey: "RUNTIME_KEY",
-			api,
-			models: [
-				{
-					id: modelIdent,
-					name: modelIdent,
-					reasoning: false,
-					input: ["text"],
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-					contextWindow: 128000,
-					maxTokens: 8192,
-				},
-			],
-		});
-	};
-}
-
-const runtimeProviderExtension = providerExtension(
-	"runtime-provider",
-	"openai-completions",
-	"https://runtime.example.com/v1",
-	"runtime-model",
-);
-const deferredCodexProviderExtension = providerExtension(
-	"openai-codex",
-	"openai-codex-responses",
-	"https://chatgpt.com/backend-api",
-	"deferred-model",
-);
 
 const originalNoTitle = Bun.env.PI_NO_TITLE;
 const originalWebSocket = globalThis.WebSocket;
@@ -172,7 +135,6 @@ describe.serial("createAgentSession resolveServiceTierByFamily", () => {
 			settings,
 			sessionManager: SessionManager.inMemory(),
 			rules: [],
-			preloadedCustomToolPaths: [],
 			toolNames: ["read"],
 			...extra,
 		};
@@ -193,16 +155,17 @@ describe.serial("createAgentSession resolveServiceTierByFamily", () => {
 		"routes Codex prewarm and the first turn from the final model with $name",
 		async ({ tiers, override, expected }) => {
 			installCapturingWebSocket();
+			const codexModel = getBundledModel("openai-codex", "gpt-5.6-sol");
+			if (!codexModel) throw new Error("Expected bundled Codex model");
 			const { session } = await createAgentSession(
 				sessionOptions(
 					Settings.isolated({
 						"providers.openaiWebsockets": "on",
-						enabledModels: ["openai-codex/deferred-model"],
 						...tiers,
 					}),
 					{
-						extensions: [deferredCodexProviderExtension],
-						modelPattern: "openai-codex/deferred-model",
+						model: codexModel,
+						getApiKey: async () => "test-key",
 						...(override
 							? { resolveServiceTierByFamily: model => resolveAgentServiceTierOverride(override, model, {}) }
 							: {}),
@@ -211,14 +174,14 @@ describe.serial("createAgentSession resolveServiceTierByFamily", () => {
 			);
 			try {
 				const socket = await waitForPrewarmSocket();
-				expect(session.model?.id).toBe("deferred-model");
+				expect(session.model?.id).toBe(codexModel.id);
 				expect(session.serviceTierByFamily).toEqual(expected ? { openai: expected } : {});
 				expect(socket.headers["x-codex-routing-hint"]).toBe(
-					expected ? `model=deferred-model;tier=${expected}` : "model=deferred-model",
+					expected ? `model=${codexModel.id};tier=${expected}` : `model=${codexModel.id}`,
 				);
 				await session.prompt("first turn");
 				const firstFrame = socket.frames.find(frame => frame.type === "response.create");
-				expect(firstFrame?.model).toBe("deferred-model");
+				expect(firstFrame?.model).toBe(codexModel.id);
 				expect(firstFrame?.service_tier).toBe(expected);
 				expect(CapturingWebSocket.instances).toHaveLength(1);
 			} finally {
@@ -227,13 +190,14 @@ describe.serial("createAgentSession resolveServiceTierByFamily", () => {
 		},
 	);
 
-	it("evaluates the resolver against the model resolved from a deferred pattern and replaces the configured tiers", async () => {
+	it("evaluates the resolver against the selected model and replaces the configured tiers", async () => {
 		const resolvedModels: Array<Model | undefined> = [];
+		const codexModel = getBundledModel("openai-codex", "gpt-5.6-sol");
+		if (!codexModel) throw new Error("Expected bundled Codex model");
 		const { session } = await createAgentSession(
 			sessionOptions(Settings.isolated({ "tier.anthropic": "priority" }), {
-				extensions: [runtimeProviderExtension],
-				// Only the extension can resolve this pattern, so dispatch-time resolution would see no model.
-				modelPattern: "runtime-provider/runtime-model",
+				model: codexModel,
+				getApiKey: async () => "test-key",
 				resolveServiceTierByFamily: model => {
 					resolvedModels.push(model);
 					return { openai: "scale" };
@@ -242,7 +206,7 @@ describe.serial("createAgentSession resolveServiceTierByFamily", () => {
 		);
 		try {
 			expect(resolvedModels.map(model => model && `${model.provider}/${model.id}`)).toEqual([
-				"runtime-provider/runtime-model",
+				"openai-codex/gpt-5.6-sol",
 			]);
 			expect(session.serviceTierByFamily).toEqual({ openai: "scale" });
 		} finally {

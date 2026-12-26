@@ -8,7 +8,6 @@ import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-model
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { COPILOT_API_HEADERS } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -27,7 +26,6 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-	clearOmpExtensionCliRoots();
 	if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 	else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
 	__resetDirsFromEnvForTests();
@@ -71,9 +69,9 @@ it("--model resolves a cached-only Copilot model exactly instead of its bundled 
 
 	let observedOptions: CreateAgentSessionOptions | undefined;
 	try {
-		await runRootCommand(parsed, rawArgs, {
+		await runRootCommand(parsed, {
 			discoverAuthStorage: async () => authStorage,
-			settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
+			settings: Settings.isolated(),
 			createAgentSession: async options => {
 				observedOptions = options;
 				throw new Error("stop after session options");

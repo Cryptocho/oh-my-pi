@@ -283,26 +283,30 @@ describe("provider endpoint type detection", () => {
 		expect(registry.find("gpu-box", DEEPSEEK)?.providerType).toBeUndefined();
 	});
 
-	test("a runtime-registered provider is typed by detection too", async () => {
+	test("a models.yml provider is typed by detection too", async () => {
 		const ollama = serve(url =>
 			url === `${HOST}/` ? new Response("Ollama is running") : new Response("not found", { status: 404 }),
 		);
-		const registry = await open({}, ollama.fetch);
-		registry.registerProvider("gpu-runtime", {
-			baseUrl: `${HOST}/v1`,
-			api: "openai-completions",
-			apiKey: "none",
-			models: [
-				{
-					id: DEEPSEEK,
-					name: DEEPSEEK,
-					input: ["text"],
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-					contextWindow: 131_072,
-					maxTokens: 8192,
+		const registry = await open(
+			{
+				"gpu-runtime": {
+					baseUrl: `${HOST}/v1`,
+					api: "openai-completions",
+					apiKey: "none",
+					models: [
+						{
+							id: DEEPSEEK,
+							name: DEEPSEEK,
+							input: ["text"],
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							contextWindow: 131_072,
+							maxTokens: 8192,
+						},
+					],
 				},
-			],
-		});
+			},
+			ollama.fetch,
+		);
 		await registry.refresh("online-if-uncached");
 		expect(registry.find("gpu-runtime", DEEPSEEK)).toMatchObject({
 			providerType: "ollama",

@@ -12,7 +12,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { runSubprocess } from "../../src/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { cfgTaskMaxEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { TaskEffort } from "@oh-my-pi/pi-coding-agent/thinking/levels";
@@ -82,7 +82,6 @@ async function spawnSubagent(id: string, effort: TaskEffort | undefined, overrid
 			authStorage,
 			modelRegistry,
 			settings,
-			enableLsp: false,
 			enableMCP: false,
 			enableIrc: false,
 		});
@@ -106,14 +105,12 @@ async function spawnSubagent(id: string, effort: TaskEffort | undefined, overrid
 				getArtifactManager: () => undefined,
 				getSessionId: () => "live-session",
 			},
-			effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 		} as unknown as AgentSession;
 		const reviver = await createPersistedSubagentReviverFactory({
 			session: owner,
 			authStorage,
 			modelRegistry,
 			settings,
-			enableLsp: false,
 		})(parked);
 		if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
 		const session = localSession(await reviver(parked));

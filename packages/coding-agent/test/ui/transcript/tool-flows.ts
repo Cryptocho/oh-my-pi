@@ -2,7 +2,7 @@
  * Corpus checks for `transcript/tool/<id>`: one {@link ToolCall} driven
  * through the recorded lifecycle (args streaming, start, partial and final
  * results, expand/fold, seal, error, cancel, viewport allocations, hidden
- * activity, extension presentations, images), its {@link ToolBlock} described
+ * and concise activity, images), its {@link ToolBlock} described
  * against each stage's native tree and painted against its rows.
  */
 import * as fs from "node:fs";
@@ -27,7 +27,7 @@ import type { ToolPresenter } from "../../../src/ui/tools/contract";
 import { defaultPresenter } from "../../../src/ui/tools/default";
 import type { ExtensionRows } from "../../../src/extensibility/extensions/render-types";
 import { type LegacyToolRenderer, legacyPresenter } from "../../../src/ui/tools/legacy";
-import { ToolBlock, ToolCall, type ToolCallResult, type ToolPresentation } from "../../../src/ui/transcript/tool-block";
+import { ToolBlock, ToolCall, type ToolCallResult } from "../../../src/ui/transcript/tool-block";
 
 /** What a transcript tool case records about its flow. */
 export interface FlowInputs {
@@ -47,7 +47,6 @@ export interface FlowInputs {
 	readonly result: ToolCallResult;
 	readonly errorResult?: ToolCallResult;
 	readonly preview?: unknown;
-	readonly presenterAnswer?: unknown;
 }
 
 /** Row hooks of flows whose tool drew its own rows (the corpus recorded them as functions). */
@@ -95,12 +94,6 @@ interface Driver {
 	frame: number;
 	/** Rows the transcript allocates (undefined: unlimited). */
 	allocation: number | undefined;
-}
-
-function presentation(answer: unknown): ToolPresentation {
-	if (answer === "compact" || answer === "hidden" || answer === "full") return answer;
-	if (answer && typeof answer === "object" && "compact" in answer) return answer as ToolPresentation;
-	return "full";
 }
 
 /** Apply one recorded step. */
@@ -184,12 +177,6 @@ function step(driver: Driver, label: string, flow: FlowInputs): void {
 		case "images hidden":
 			call.setShowImages(false);
 			return;
-		case "presenter full":
-			call.setPresentation("full");
-			return;
-		case "presenter again":
-			call.setPresentation(presentation(flow.presenterAnswer));
-			return;
 		default:
 			throw new Error(`tool flows: unknown step ${JSON.stringify(label)}`);
 	}
@@ -230,7 +217,6 @@ export function checkFlowCase(corpusCase: CorpusCase, hooks?: FlowHooks): FlowSt
 				now: () => driver.appNow,
 			});
 			if (flow.tool?.mode) call.setRenderContext({ editMode: flow.tool.mode });
-			if (flow.presenterAnswer !== undefined) call.setPresentation(presentation(flow.presenterAnswer));
 			const tree = ToolBlock({ call });
 			if (!isUiNode(tree)) throw new Error("tool flows: ToolBlock must build one node");
 			Object.assign(driver, { call, tree });

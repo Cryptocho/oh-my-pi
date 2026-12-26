@@ -1,5 +1,4 @@
 {
 	"extends": "../tsconfig.workspace.json",
-	"include": ["src", "test", "scripts", "examples"],
-	"exclude": ["examples/extensions/with-deps"]
+	"include": ["src", "test", "scripts", "examples"]
 }

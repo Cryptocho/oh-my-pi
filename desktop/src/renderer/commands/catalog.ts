@@ -167,7 +167,7 @@ function mergeAliases(...groups: (readonly string[] | undefined)[]): string[] | 
 
 /**
  * Builds the catalog from the current session's RPC snapshot every time. The RPC list
- * owns dynamic skill, extension, custom, MCP, file, and callable builtin entries.
+ * owns dynamic skill, custom, MCP, file, and callable builtin entries.
  */
 export function buildCommandCatalog(
 	rpcCommands: readonly RpcAvailableSlashCommand[],
@@ -305,7 +305,7 @@ export function commandBlockReason(command: DesktopCommand, args: string, runnin
 	const subcommand = args.trimStart().split(/\s/u, 1)[0]?.toLowerCase();
 	if (name === "session" && subcommand === "delete") return SESSION_DELETE_BLOCK_REASON;
 	if (!running) return undefined;
-	if (["skill", "extension", "custom", "mcp_prompt", "file"].includes(command.source))
+	if (["skill", "custom", "mcp_prompt", "file"].includes(command.source))
 		return "该动态命令可能发起新的模型回合，请等待当前生成结束。";
 	if (name === "commit" || name === "ratchet" || name === "retry")
 		return "该命令会发起新的模型回合，请等待当前生成结束。";

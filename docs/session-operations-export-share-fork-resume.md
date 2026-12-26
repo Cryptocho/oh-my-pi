@@ -62,7 +62,7 @@ Behavior details:
 - Tool calls use `<omp-tool-view>` (shared with the export viewer); traces use `<omp-session-trace>` (shared with stats). `bun gen:export-viewer` bundles these with the shell, styles and default themes. A source checkout inlines the generated viewer into each export; packaged releases load their versioned viewer from `build.stencil.so`. Both load shared Markdown and highlighting libraries from content-addressed `stencil.so/assets/omp/` URLs, pinned with Subresource Integrity. Only viewer code is uploaded, never session data.
 - Packaged exports add roughly 2 KiB of fixed HTML overhead; source exports also contain the generated viewer. `--themes` embeds the selected TUI theme overrides in addition to the session data.
 - No session entries are appended during export.
-- The default filename is `omp-session-<session-file-stem>.html` in the current directory. HTML export is not secret-redacted or encrypted; it can contain raw context, image data, and extension payloads.
+- The default filename is `omp-session-<session-file-stem>.html` in the current directory. HTML export is not secret-redacted or encrypted; it can contain raw context, image data, and opaque custom payloads.
 
 Caveat:
 
@@ -168,7 +168,7 @@ For headless execution, or in the TUI only when no custom share handler is found
    `systemPrompt` and tool descriptions from agent state), omitting header
    `previousSessionFiles`. Unlike HTML export, this flow does not collect
    subagent transcript files.
-2. If `share.redactSecrets` is enabled (default) and the obfuscator has configured or regex-discovered secrets, a typed per-field redaction pass rewrites text-bearing header, prompt, tool, entry, sub-session, and message fields. Inline image bytes remain for the later size pass. Opaque provider replay fields and untyped extension payloads (`details`, `data`, `outputSchema`, compaction preserve data) are dropped rather than traversed.
+2. If `share.redactSecrets` is enabled (default) and the obfuscator has configured or regex-discovered secrets, a typed per-field redaction pass rewrites text-bearing header, prompt, tool, entry, sub-session, and message fields. Inline image bytes remain for the later size pass. Opaque provider replay fields and untyped opaque custom payloads (`details`, `data`, `outputSchema`, compaction preserve data) are dropped rather than traversed.
 3. The JSON is gzipped and sealed with a fresh AES-256-GCM key
    (`[12B IV][ciphertext+tag]`).
 4. Upload target is chosen by `share.store`:
@@ -203,8 +203,7 @@ Cancellation/abort semantics in share:
 ## New and delete
 
 Interactive `/new` starts a new conversation identity. The TUI first aborts any
-active compaction; `AgentSession.newSession()` emits the cancellable
-`session_before_switch` event, aborts the old run, cancels owned async jobs,
+active compaction; `AgentSession.newSession()` aborts the old run, cancels owned async jobs,
 closes provider state, and drains outgoing writes/advisor recorders. Persistent
 `SessionManager.newSession()` writes the new header before returning, even
 before the first assistant response.
@@ -219,8 +218,8 @@ The TUI leaves a focused subagent view and clears its transcript.
 path, attempts to delete the old JSONL and artifact tree instead of retaining
 them, and still starts a new session if deletion fails. Unlike `/new`, that
 successor is lazy: no header is written until it has content, so quitting
-without a message leaves no zero-turn session behind. A before-switch hook can
-cancel either operation.
+without a message leaves no zero-turn session behind. A refused transition
+leaves the current session active.
 
 ## Fresh
 
@@ -270,22 +269,11 @@ command aborts it and waits for it to stop before resetting.
   session retains the marker in memory. The collapsed live transcript and
   rebuilt model context begin after the latest boundary, while persisted JSONL
   and full-transcript export retain the pre-reset history.
-- After the reset and system-prompt refresh succeed, awaits the `session_clear`
-  notification to hooks/extensions so they can invalidate context-dependent
-  caches. Empty successful clears also notify; busy/rejected resets do not.
-  This does not emit `session_switch` or allow handlers to cancel the clear.
-
 The TUI clears its rendered transcript after a successful clear. This differs
 from `/fresh`, which rotates provider stream state without clearing the
 conversation; `/new`, which creates a new session identity and transcript file;
 and `/delete`, which attempts to delete the old persisted session before starting
 a new one.
-
-## BTW history
-
-`/btw` history is stored alongside session artifacts and remains outside the main
-conversation. See the [BTW command reference](slash-command-internals.md#11-built-in-command-note-btw)
-for keyboard controls, follow-ups, persistence, and migration safety.
 
 ## Fork
 
@@ -357,12 +345,10 @@ visible tab.
 
 The original bare `/fork` uses `AgentSession.fork()`:
 
-1. Emits `session_before_switch` with `reason: "fork"` (cancellable).
-2. Flushes pending bash/session writes and drains/detaches advisor recorders.
-3. Calls `SessionManager.fork()`, preserving the conversation and its usage attribution.
-4. Copies artifacts directory from old session namespace to new namespace (best-effort; non-ENOENT copy failures are logged, not fatal).
-5. Updates `agent.sessionId` and inherits the previous provider prompt-cache key unless an explicit prompt-cache key is already pinned.
-6. Emits `session_switch` with `reason: "fork"`.
+1. Flushes pending bash/session writes and drains/detaches advisor recorders.
+2. Calls `SessionManager.fork()`, preserving the conversation and its usage attribution.
+3. Copies artifacts directory from old session namespace to new namespace (best-effort; non-ENOENT copy failures are logged, not fatal).
+4. Updates `agent.sessionId` and inherits the previous provider prompt-cache key unless an explicit prompt-cache key is already pinned.
 
 `SessionManager.fork()` behavior:
 
@@ -387,12 +373,12 @@ The original bare `/fork` uses `AgentSession.fork()`:
 `AgentSession.fork(entryId)` forks from a transcript point instead of the whole session. The RPC `fork` command calls it when `entryId` is given and plain `fork()` otherwise.
 
 - `entryId` must be a `message` entry (user, assistant, or any other message role); anything else throws `Invalid entry ID for forking`.
-- It throws `SessionBusyError` while `AgentSession.isBusyForSnapshot` is true (a response is streaming, or user bash/eval, compaction, handoff, or retry work is running). The check runs before `session_before_branch`, again after it, and once more after pending bash output and session writes flush. That last check comes before anything of the old session is discarded (pending next-turn messages, async jobs, the auto-learn capture), so a refused fork leaves the session as it was. A prompt admitted during the remaining drain awaits is dropped by the prompt-generation bump at the cut, as for `branch()`. `/btw` branches use the same predicate.
+- It throws `SessionBusyError` while `AgentSession.isBusyForSnapshot` is true (a response is streaming, or user bash/eval, compaction, handoff, or retry work is running). The check runs before the branch cut and again after pending bash output and session writes flush. That last check comes before anything of the old session is discarded (pending next-turn messages, async jobs, the auto-learn capture), so a refused fork leaves the session as it was. A prompt admitted during the remaining drain awaits is dropped by the prompt-generation bump at the cut, as for `branch()`.
 - When `entryId` sits inside an assistant tool-call batch, the fork keeps the batch's recorded results on the active branch, never a sibling answer or a result beyond the current leaf. For an entry outside the active branch, the fork follows the newest recorded results. Selecting a particular result explicitly keeps that result.
-- The transition is the one `AgentSession.branch()` uses, cut at the resolved entry rather than before it: `session_before_branch` with reason `"fork"` (cancellable; `entryId` is the last kept entry, not a dropped one as for `branch()`), `SessionManager.createBranchedSession(leafId, { trigger: "fork", copyArtifacts: true })` (`trigger: "rewind"` when the rewind selector cuts at a reply), rebuilt agent messages, then `session_branch` with reason `"fork"`.
+- The transition is the one `AgentSession.branch()` uses, cut at the resolved entry rather than before it: `SessionManager.createBranchedSession(leafId, { trigger: "fork", copyArtifacts: true })` (`trigger: "rewind"` when the rewind selector cuts at a reply), followed by rebuilt agent messages.
 - The new file keeps the root-to-entry path including the resolved entry, carries labels for kept entries, keeps the title, and sets `parentSession` to the previous session file. The whole artifact directory is copied in the background (including artifacts only cited by dropped entries), and the new session's artifact manager waits for the copy before allocating ids or resolving spills, so kept `local://N.log` references still resolve and new spills get fresh ids. As for the whole-session fork, the provider prompt-cache key is inherited from the previous header (or the previous session id) unless an explicit key is pinned; the same holds for `branch()`. A Task sibling cache candidate is not carried over.
 - Works in non-persistent mode (in-memory replacement), unlike the whole-session fork.
-- `AgentSession.fork(undefined, { requireIdle: true })` applies the same idle rule to the whole-session fork (before `session_before_switch` and again after the flushes). RPC `fork` passes it for both variants, so both reject with `code: "session_busy"`. Interactive `/fork` does not, so it can still carry a running bash command into the new session.
+- `AgentSession.fork(undefined, { requireIdle: true })` applies the same idle rule to the whole-session fork before and after flushes. RPC `fork` passes it for both variants, so both reject with `code: "session_busy"`. Interactive `/fork` does not, so it can still carry a running bash command into the new session.
 
 ### CLI `--fork <id|path>`
 
@@ -434,7 +420,7 @@ With an argument:
 ### `--resume` (no value)
 
 - `main.ts` uses `SessionManager.listForPicker()` for the current cwd/sessionDir and opens the picker in current-folder scope. When that list is empty it preloads `SessionManager.listAllForPicker()` so a user-initiated Tab switch is immediate; it does not auto-switch scopes. `No sessions found` is printed only when the global picker list is also empty.
-- Selected path is opened with `SessionManager.open(selectedPath)` before session creation; the process/project scope then switches to the resumed session's cwd (`switchToResumedProject`), reloading cwd-scoped settings and plugin caches and re-resolving scoped models.
+- Selected path is opened with `SessionManager.open(selectedPath)` before session creation; the process/project scope then switches to the resumed session's cwd (`switchToResumedProject`), reloading cwd-scoped settings and discovery caches and re-resolving scoped models.
 
 ### `--resume <value>`
 
@@ -456,7 +442,7 @@ Id/filename-prefix match behavior (local or global):
    - On no, startup is cancelled. In non-TTY mode, startup fails with an error directing the user to run interactively.
    - Under `--mode rpc`, `--mode rpc-ui` and `--mode acp` no question is asked, because the protocol owns standard input and standard output: the session opens where it is stored, with the launch directory as its working directory, as a path-valued resume does.
    - A session recorded in a since-removed worktree of the launch checkout's repository is moved into the launch directory without a question, in every mode.
-- If the recorded directory still exists, the matched session is opened directly. Startup later changes the process/project scope to the resumed session's cwd and reloads cwd-scoped settings and plugin caches. It is not implicitly forked.
+- If the recorded directory still exists, the matched session is opened directly. Startup later changes the process/project scope to the resumed session's cwd and reloads cwd-scoped settings and discovery caches. It is not implicitly forked.
 
 Path-valued resume opens directly rather than using the missing-directory move
 prompt. If its recorded cwd is missing or permission-blocked, startup retains
@@ -552,19 +538,17 @@ POSIX exec falls back to spawning with inherited terminal streams.
 
 `AgentSession.switchSession(sessionPath)` does the runtime transition used by resume-like operations:
 
-1. Emit `session_before_switch` with `reason: "resume"` and `targetSessionFile` (cancellable).
-2. Disconnect the agent event subscription, abort in-flight work, and run the optional pre-switch reconciler.
-3. Flush pending bash/session writes and capture rollback state: session manager state; agent messages and all queues; model/thinking/service tiers; tools and prompts; provider/cache ids; memory promotion; and checkpoint rewind state.
-4. Clear agent and next-turn queues. For a different file, drain/detach advisor recorders.
-5. `sessionManager.setSessionFile(sessionPath)`, update provider-cache/session ids and memory keys, build the display context, resolve the recorded model, and rehydrate checkpoint state. When no recorded model can be restored for a different file, the switch fails here with `Could not restore model <provider/id>` (see below).
-6. Emit `session_switch` with `reason: "resume"`.
-7. Replace agent messages, reset advisor state, and synchronize todos. Close cached provider sessions for a different file, or for a same-file reload whose replay messages changed.
-8. Apply the resolved (or explicitly requested) model. If the loaded branch ended with an interrupted turn, append its synthetic abort message and rebuild context.
-9. Restore configured/effective thinking and per-family service tiers, falling back to current settings when the target branch has no corresponding entries.
-10.   For a different transcript, reset memory context; for any conversation rewrite, clear session-scoped tool state.
-11.   Reconnect agent events, run the optional session-switch reconciler (interactive mode uses it to re-enter persisted modes such as plan), and best-effort refresh the workspace-root system-prompt block. Reconciler/prompt-refresh errors are logged rather than rolling back the committed switch.
-12.   Restore target advisor cost state, finish the bash transition, notify session-change callbacks when the session id changed, and return `true`.
-      `switchSession()` returns `false` when a before-switch hook cancels or cwd policy rejects the transition. A cross-project switch without a cwd-change callback is rejected rather than silently adopting the target cwd; callback rejection is also cancellation. The interactive selector checks this result and leaves the existing session/UI unchanged.
+1. Disconnect the agent event subscription, abort in-flight work, and run the optional pre-switch reconciler.
+2. Flush pending bash/session writes and capture rollback state: session manager state; agent messages and all queues; model/thinking/service tiers; tools and prompts; provider/cache ids; memory promotion; and checkpoint rewind state.
+3. Clear agent and next-turn queues. For a different file, drain/detach advisor recorders.
+4. `sessionManager.setSessionFile(sessionPath)`, update provider-cache/session ids and memory keys, build the display context, resolve the recorded model, and rehydrate checkpoint state. When no recorded model can be restored for a different file, the switch fails here with `Could not restore model <provider/id>` (see below).
+5. Replace agent messages, reset advisor state, and synchronize todos. Close cached provider sessions for a different file, or for a same-file reload whose replay messages changed.
+6. Apply the resolved (or explicitly requested) model. If the loaded branch ended with an interrupted turn, append its synthetic abort message and rebuild context.
+7. Restore configured/effective thinking and per-family service tiers, falling back to current settings when the target branch has no corresponding entries.
+8. For a different transcript, reset memory context; for any conversation rewrite, clear session-scoped tool state.
+9. Reconnect agent events, run the optional session-switch reconciler (interactive mode uses it to re-enter persisted modes such as plan), and best-effort refresh the workspace-root system-prompt block. Reconciler/prompt-refresh errors are logged rather than rolling back the committed switch.
+10. Restore target advisor cost state, finish the bash transition, and return `true`.
+      `switchSession()` returns `false` when cwd policy rejects the transition. A cross-project switch without a cwd-change callback is rejected rather than silently adopting the target cwd; callback rejection is also cancellation. The interactive selector checks this result and leaves the existing session/UI unchanged.
 
 If a throwing step in the guarded transition fails, `switchSession()` restores the captured session, agent queues/messages, tools/prompts, model/thinking/service-tier, provider/cache, memory, and checkpoint state; it reconnects the prior agent subscription and re-runs mode reconciliation before rethrowing.
 
@@ -575,32 +559,6 @@ new session at that path; malformed non-empty headers are rejected.
 Model restoration fails closed, like startup resume: a switch never silently moves a transcript to a model it did not record. Only a session created with `hasUI` and `allowSessionModelFallback` (the TUI), with `retry.modelFallback` on, keeps its current model instead, and warns `Could not restore model <provider/id>. Using <provider/id>`. An explicit `model` option (RPC `open_session`/`switch_session` with `provider`/`modelId`) replaces the recorded model, and a same-file reload keeps the current one.
 
 ## Event emissions and cancellation points
-
-### Switch/fork lifecycle hooks
-
-For `newSession`, `fork`, and `switchSession`:
-
-- Before event: `session_before_switch`
-   - reasons: `new`, `fork`, `resume`
-   - cancellable by returning `{ cancel: true }`
-- After event: `session_switch`
-   - same reason set
-   - includes `previousSessionFile`
-
-`ExtensionRunner.emit()` returns early on the first cancelling before-event result.
-When a before-switch hook cancels, `switchSession()` returns `false` and does not emit the after-switch event.
-
-### Custom tool `onSession` behavior
-
-SDK bridges extension session events to custom tool `onSession` callbacks:
-
-- `session_switch` -> `onSession({ reason: "switch", previousSessionFile })`
-- `session_branch` -> `reason: "branch"`
-- `session_start` -> `reason: "start"`
-- `session_tree` -> `reason: "tree"`
-- `session_shutdown` -> `reason: "shutdown"`
-
-These callbacks are observational; they do not cancel switch/fork.
 
 ### Other cancellation surfaces relevant to this doc
 

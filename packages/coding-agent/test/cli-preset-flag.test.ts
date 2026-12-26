@@ -13,11 +13,9 @@ async function launch(args: string[]): Promise<{ exitCode: number; stderr: strin
 }
 
 describe("--preset launch option", () => {
-	it("takes one value and reserves the flag against same-named extensions", () => {
-		const extensionFlags = new Map([["preset", { type: "string" as const }]]);
-		const args = parseArgs(["--preset", "deep", "hello"], extensionFlags);
+	it("takes one value without treating the following prompt as a flag value", () => {
+		const args = parseArgs(["--preset", "deep", "hello"]);
 		expect(args).toMatchObject({ preset: "deep", messages: ["hello"], unrecognizedFlags: [] });
-		expect(args.unknownFlags.has("preset")).toBe(false);
 	});
 
 	it("rejects a flag-looking preset value", () => {

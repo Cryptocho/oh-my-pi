@@ -25,7 +25,7 @@ function makeToolSession(...tools: AgentTool[]): ToolSession {
 		hasUI: false,
 		settings: Settings.isolated(),
 		taskDepth: 0,
-		enableLsp: false,
+
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getActiveModelString: () => "p/active",

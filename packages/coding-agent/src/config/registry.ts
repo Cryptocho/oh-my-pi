@@ -7,21 +7,20 @@
  * layers change, so reads are safe on hot paths. {@link Derived.map} and {@link combine} build
  * memoized derivations; {@link Derived.listen} observes changes of a handle or derivation.
  *
+ * Declaration order is significant: the settings panel lists a tab's settings in registration order
+ * (sections follow `TAB_GROUPS`), and `config/all-settings.ts` imports every domain in that order.
+ *
  * @example
- * // lsp/settings.ts
- * export const cfgLspDiagnosticsOnWrite = register({
- * 	id: "lsp.diagnosticsOnWrite",
+ * export const cfgFeatureEnabled = register({
+ * 	id: "feature.enabled",
  * 	type: "boolean",
- * 	default: true,
- * 	ui: { tab: "files", group: "LSP", label: "Diagnostics on Write", description: "…" },
+ * 	default: false,
+ * 	ui: { tab: "general", group: "Feature", label: "Enabled", description: "…" },
  * });
  *
  * // consumer
- * if (cfgLspDiagnosticsOnWrite.get(session)) …
- * cfgLspDiagnosticsOnWrite.listen(session, enabled => …);
- *
- * Declaration order is significant: the settings panel lists a tab's settings in registration order
- * (sections follow `TAB_GROUPS`), and `config/all-settings.ts` imports every domain in that order.
+ * if (cfgFeatureEnabled.get(session)) …
+ * cfgFeatureEnabled.listen(session, enabled => …);
  */
 import { logger, parseFlag } from "@oh-my-pi/pi-utils";
 import type { AnyUiMetadata, SubmenuOption, UiBase } from "./settings-defs";
@@ -88,7 +87,7 @@ export type SettingEnv<T> =
 export type ProtocolHost = "rpc" | "acp";
 
 interface DefinitionBase {
-	/** Dotted setting path as written in config files, e.g. `"lsp.diagnosticsOnWrite"`. */
+	/** Dotted setting path as written in config files, e.g. `"models.default"`. */
 	id: string;
 	/**
 	 * Marks a credential: never printed or exported without an explicit request. Drives both CLI
@@ -490,9 +489,9 @@ class CombinedValue<R extends Record<string, Derived<unknown>>, T> extends Deriv
  * Combines several handles/derivations into one memoized value.
  *
  * @example
- * const cfgLspWritethrough = combine(
- * 	{ format: cfgLspFormatOnWrite, diagnostics: cfgLspDiagnosticsOnWrite },
- * 	({ format, diagnostics }) => (format || diagnostics ? { format, diagnostics } : undefined),
+ * const derivedConfig = combine(
+ * 	{ first: cfgFirst, second: cfgSecond },
+ * 	({ first, second }) => (first || second ? { first, second } : undefined),
  * );
  */
 export function combine<R extends Record<string, Derived<unknown>>>(parts: R): Derived<DerivedValues<R>>;

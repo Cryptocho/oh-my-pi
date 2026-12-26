@@ -23,7 +23,6 @@ import {
 } from "./transcript/messages";
 export {
 	SKILL_PROMPT_MESSAGE_TYPE,
-	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
 	TAN_RESULT_MESSAGE_TYPE,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
@@ -1682,7 +1681,7 @@ export function isUserAuthoredMessage(message: AgentMessage): boolean {
  * This is used by:
  * - Agent's transormToLlm option (for prompt calls and queued messages)
  * - Compaction's generateSummary (for summarization)
- * - Custom extensions and tools
+ * - Builtin commands and tools
  *
  * Settled history converts once and is reused per message identity: an
  * append-only turn on the same array re-pays only the new suffix, and an

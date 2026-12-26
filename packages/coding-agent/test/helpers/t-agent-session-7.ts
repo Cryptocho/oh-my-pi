@@ -4,11 +4,12 @@ import { createMockModel, type MockModel, type MockModelOptions } from "@oh-my-p
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { bindBuiltinExtension, createExtensionRuntime } from "../../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
+import type { ExtensionFactory } from "../../src/extensibility/extensions/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { withBuiltinRunner } from "../../src/session/agent-session-internal";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
@@ -62,7 +63,7 @@ export interface TestSessionOptions {
 	/** Defaults to `SessionManager.inMemory()`; `"persisted"` creates one under the harness dir. Seeds `messages`. */
 	sessionManager?: SessionManager | "persisted";
 	agent?: Omit<AgentOptions, "initialState">;
-	config?: Partial<AgentSessionConfig>;
+	config?: Partial<AgentSessionConfig> & { extensionRunner?: ExtensionRunner };
 	/** Reuse an existing auth/registry pair instead of creating one. */
 	registry?: { authStorage: AuthStorage; modelRegistry: ModelRegistry };
 }
@@ -94,7 +95,10 @@ export function createTestSession(options: TestSessionOptions = {}): TestSession
 		options.settings instanceof Settings
 			? options.settings
 			: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, ...options.settings });
-	const session = new AgentSession({ agent, sessionManager, settings, modelRegistry, ...options.config });
+	const { extensionRunner, ...config } = options.config ?? {};
+	const session = new AgentSession(
+		withBuiltinRunner({ agent, sessionManager, settings, modelRegistry, ...config }, extensionRunner),
+	);
 	onDispose(() => session.dispose());
 	return { session, agent, mock, sessionManager, authStorage, modelRegistry, settings };
 }
@@ -104,16 +108,16 @@ function resolveSessionManager(manager: TestSessionOptions["sessionManager"]): S
 	return manager ?? SessionManager.inMemory();
 }
 
-/** {@link createTestSession} with a real ExtensionRunner over one inline extension. */
+/** {@link createTestSession} with a real ExtensionRunner over one internal builtin factory. */
 export async function createExtensionSession(
 	factory: ExtensionFactory,
 	options: TestSessionOptions = {},
 ): Promise<TestSession> {
 	const sessionManager = resolveSessionManager(options.sessionManager);
 	const registry = options.registry ?? createTestRegistry(options.model?.provider);
-	const runtime = new ExtensionRuntime();
+	const runtime = createExtensionRuntime();
 	const cwd = sessionManager.getCwd();
-	const extension = await loadExtensionFromFactory(factory, cwd, new EventBus(), runtime, "test-extension");
+	const extension = await bindBuiltinExtension(factory, cwd, new EventBus(), runtime, "test-extension");
 	const extensionRunner = new ExtensionRunner([extension], runtime, cwd, sessionManager, registry.modelRegistry);
 	return createTestSession({ ...options, sessionManager, registry, config: { extensionRunner, ...options.config } });
 }

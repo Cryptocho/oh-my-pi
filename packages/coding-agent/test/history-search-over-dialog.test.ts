@@ -32,7 +32,7 @@ describe("Ctrl+R over an editor-area dialog", () => {
 		testSession = await createTestSession();
 		disableStartupChrome(testSession.session.settings);
 		term = createModeTerminal({ columns: 120, rows: 40 });
-		mode = new InteractiveMode(testSession.session, "test", undefined, undefined, undefined, undefined, term.frame);
+		mode = new InteractiveMode(testSession.session, "test", undefined, undefined, undefined, term.frame);
 		await mode.init({ suppressWelcomeIntro: true });
 		await term.settle();
 	});

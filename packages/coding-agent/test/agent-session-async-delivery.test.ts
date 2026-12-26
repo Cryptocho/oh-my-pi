@@ -18,9 +18,6 @@ import { collectElapsedTails, tailCursors } from "@oh-my-pi/pi-coding-agent/asyn
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { DaemonCompletionEvent } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -40,7 +37,6 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { formatOutputNotice, type OutputMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection, SessionNotification } from "@oh-my-pi/pi-utils/acp";
 import "../src/ui/styles/messages";
@@ -65,7 +61,6 @@ interface StartOptions {
 	mock?: MockModel;
 	sessionManager?: SessionManager;
 	settings?: Settings;
-	extension?: (api: ExtensionAPI, manager: AsyncJobManager) => void;
 	/** Retention of a borrowed manager's settled rows; the manager's default when omitted. */
 	retentionMs?: number;
 }
@@ -84,20 +79,6 @@ async function startSession(options: StartOptions = {}) {
 	const sessionManager = options.sessionManager ?? SessionManager.inMemory();
 	// The registry shares the session's isolated settings, including the model provider's test key.
 	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
-	let extensionRunner: ExtensionRunner | undefined;
-	if (options.extension) {
-		const register = options.extension;
-		const cwd = sessionManager.getCwd();
-		const runtime = new ExtensionRuntime();
-		const extension = await loadExtensionFromFactory(
-			api => register(api, manager),
-			cwd,
-			new EventBus(),
-			runtime,
-			"test-extension",
-		);
-		extensionRunner = new ExtensionRunner([extension], runtime, cwd, sessionManager, modelRegistry);
-	}
 	session = new AgentSession({
 		agent: new Agent({
 			getApiKey: () => "test-key",
@@ -109,7 +90,6 @@ async function startSession(options: StartOptions = {}) {
 		settings,
 		modelRegistry,
 		agentId: options.agentId,
-		extensionRunner,
 		...(jobs === "owned"
 			? { ownedAsyncJobManager: manager }
 			: jobs === "borrowed"
@@ -155,10 +135,10 @@ function contextText(mock: MockModel, from = 0): string {
 		.join("\n");
 }
 
-function asyncResultMessages(): CustomMessage[] {
+function asyncResultMessages(): CustomMessage<AsyncResultDetails>[] {
 	return session.agent.state.messages.filter(
 		(message): message is CustomMessage => message.role === "custom" && message.customType === "async-result",
-	);
+	) as CustomMessage<AsyncResultDetails>[];
 }
 
 function sessionEntriesContain(needle: string): boolean {
@@ -166,8 +146,8 @@ function sessionEntriesContain(needle: string): boolean {
 }
 
 /** The transcript's async-result card for `message`, as text. */
-function asyncResultText(message: Parameters<typeof AsyncResult>[0]["message"], width: number): string {
-	return Bun.stripANSI(printRows(() => AsyncResult({ message, expanded: false, visible: true }), width).join("\n"));
+function asyncResultText(message: CustomMessage<AsyncResultDetails>, width: number): string {
+	return Bun.stripANSI(printRows(() => AsyncResult({ details: message.details, visible: true }), width).join("\n"));
 }
 
 function makeJob(overrides: Partial<AsyncJob> = {}): AsyncJob {
@@ -734,7 +714,7 @@ describe("AgentSession owner-routed async delivery", () => {
 		expect(allocate).not.toHaveBeenCalled();
 		const [custom] = asyncResultMessages();
 		if (!custom) throw new Error("Expected async delivery message");
-		for (const message of [custom, JSON.parse(JSON.stringify(custom)) as CustomMessage]) {
+		for (const message of [custom, JSON.parse(JSON.stringify(custom)) as CustomMessage<AsyncResultDetails>]) {
 			expect(asyncResultText(message, 100)).toContain("not saved completely");
 		}
 	});
@@ -1000,7 +980,7 @@ describe("AgentSession owner-routed async delivery", () => {
 	});
 
 	describe("session switching", () => {
-		async function startResumableSession(tempDir: TempDir, extension?: StartOptions["extension"]) {
+		async function startResumableSession(tempDir: TempDir) {
 			const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
 			sessionManager.appendMessage({ role: "user", content: "outgoing session", timestamp: 1 });
 			await sessionManager.flush();
@@ -1009,7 +989,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			await target.flush();
 			const targetSessionFile = target.getSessionFile()!;
 			await target.close();
-			const started = await startSession({ agentId: "Main", jobs: "owned", sessionManager, extension });
+			const started = await startSession({ agentId: "Main", jobs: "owned", sessionManager });
 			return { ...started, targetSessionFile };
 		}
 
@@ -1074,24 +1054,6 @@ describe("AgentSession owner-routed async delivery", () => {
 			expect(manager.getJob("kept-job")?.status).toBe("running");
 			gate.resolve();
 			await manager.waitForAll();
-		});
-
-		it("keeps a job that a session_switch hook starts for the resumed session", async () => {
-			using tempDir = TempDir.createSync("pi-resume-hook-job-");
-			const { gate, run } = gatedJob("RESUMED SESSION RESULT");
-			const { manager, targetSessionFile } = await startResumableSession(tempDir, (pi, jobs) => {
-				pi.on("session_switch", () => {
-					jobs.register("bash", "resumed session job", run, { id: "resumed-session-job", ownerId: "Main" });
-				});
-			});
-
-			expect(await session.switchSession(targetSessionFile)).toBe(true);
-			expect(manager.getJob("resumed-session-job")?.status).toBe("running");
-			gate.resolve();
-			await manager.waitForAll();
-			await settleOwnedJobs(manager);
-
-			expect(sessionEntriesContain("RESUMED SESSION RESULT")).toBe(true);
 		});
 	});
 });

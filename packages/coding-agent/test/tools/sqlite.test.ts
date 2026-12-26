@@ -22,7 +22,7 @@ function createSession(cwd: string, overrides: Partial<ToolSession> = {}): ToolS
 	return {
 		cwd,
 		hasUI: false,
-		enableLsp: false,
+
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated(),

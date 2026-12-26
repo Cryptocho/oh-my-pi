@@ -38,7 +38,6 @@ describe("advisor watchdog prompt discovery", () => {
 				modelRegistry,
 				settings,
 				model: getBundledModel("openai", "gpt-4o-mini"),
-				disableExtensionDiscovery: true,
 				skills: [],
 				contextFiles: [],
 				workspaceTree: {
@@ -51,7 +50,6 @@ describe("advisor watchdog prompt discovery", () => {
 				promptTemplates: [],
 				slashCommands: [],
 				enableMCP: false,
-				enableLsp: false,
 			});
 			session = result.session;
 

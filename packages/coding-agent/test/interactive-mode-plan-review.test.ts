@@ -14,9 +14,10 @@ import type {
 	ExtensionEvent,
 	PlanReviewRequestedEvent,
 	PlanReviewResolvedEvent,
-} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+} from "../src/extensibility/extensions";
+import { ExtensionRuntime } from "../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../src/extensibility/extensions/runner";
+import { rememberBuiltinRunner } from "../src/session/agent-session-internal";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -99,7 +100,7 @@ function observeExtensionEvents(session: AgentSession, onEvent?: (event: Extensi
 		onEvent?.(event);
 		return Promise.resolve();
 	};
-	Object.defineProperty(session, "extensionRunner", { configurable: true, get: () => ({ emit }) });
+	rememberBuiltinRunner(session, { emit } as unknown as ExtensionRunner);
 	return events;
 }
 
@@ -119,13 +120,8 @@ function planReviewExtension(
 			["plan_review_resolved", [handle]],
 		]),
 		tools: new Map(),
-		assistantThinkingRenderers: [],
-		assistantTextRenderers: [],
-		transcriptPresenters: [],
-		linkSchemes: [],
 		fileWriteFallbackHandlers: [],
 		fileDeleteFallbackHandlers: [],
-		messageRenderers: new Map(),
 		composerShapes: new Map(),
 		commands: new Map(),
 		flags: new Map(),
@@ -201,7 +197,7 @@ describe("InteractiveMode plan review rendering", () => {
 	async function createMode(): Promise<void> {
 		term = createModeTerminal({ columns: 100, rows: 40 });
 		await term.start();
-		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, term.frame);
 	}
 
 	beforeEach(async () => {
@@ -258,7 +254,7 @@ describe("InteractiveMode plan review rendering", () => {
 			session.sessionManager,
 			modelRegistry,
 		);
-		Object.defineProperty(session, "extensionRunner", { configurable: true, get: () => runner });
+		rememberBuiltinRunner(session, runner);
 		await mode.initHooksAndCustomTools();
 		return runner;
 	}
@@ -614,11 +610,7 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(remoteAccepted).toBe(false);
 		expect(prompt).not.toHaveBeenCalledWith("late feedback");
 		expect(prompt.mock.calls.some(isPlanApprovedCall)).toBe(true);
-		// `mode_changed` also fires (plan mode was flipped on directly); only review order matters.
-		expect(events.map(event => event.type).filter(type => type !== "mode_changed")).toEqual([
-			"plan_review_requested",
-			"plan_review_resolved",
-		]);
+		expect(events.map(event => event.type)).toEqual(["plan_review_requested", "plan_review_resolved"]);
 		expect(events.find(event => event.type === "plan_review_resolved")).toMatchObject({
 			choice: "execute",
 			by: "local",

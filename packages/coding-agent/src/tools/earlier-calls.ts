@@ -12,10 +12,9 @@
  * ```
  */
 import * as path from "node:path";
-import type { AgentToolContext, EarlierToolCall, ToolCallContext } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolContext, EarlierToolCall } from "@oh-my-pi/pi-agent-core";
 import { effectWaitsFor, type ToolEffect } from "@oh-my-pi/pi-ai";
 import { untilAborted } from "@oh-my-pi/pi-utils";
-import { getLspBatchRequest, LSP_BATCH_TOOLS } from "../lsp/batch";
 
 /** The earlier calls a call doing each effect waits for. */
 export const OBSERVED_BY: Record<ToolEffect, (call: EarlierToolCall) => boolean> = {
@@ -92,16 +91,10 @@ export function fileOrder(
 }
 
 /**
- * The earlier calls an `edit`/`write` of `files` waits for: {@link fileOrder}, so writes to other files run alongside;
- * the batch's last edit/write also waits for every other one, since its LSP flush formats and diagnoses their files.
+ * The earlier calls an `edit`/`write` of `files` waits for; writes to other files run alongside.
  */
-export function fileWriteOrder(
-	files: readonly string[] | undefined,
-	toolCall: ToolCallContext | undefined,
-): (call: EarlierToolCall) => boolean {
-	const order = fileOrder("write", files);
-	if (!getLspBatchRequest(toolCall)?.flush) return order;
-	return call => LSP_BATCH_TOOLS.has(call.name) || order(call);
+export function fileWriteOrder(files: readonly string[] | undefined): (call: EarlierToolCall) => boolean {
+	return fileOrder("write", files);
 }
 
 /**

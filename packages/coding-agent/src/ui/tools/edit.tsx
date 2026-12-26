@@ -7,7 +7,7 @@
  * envelope, the streamed JSON) and shows the streamed preview: a computed
  * diff, the replacement text, per-file previews of a multi-file payload, or
  * a magic payload's described changes. The result shows each file's diff
- * (or error) with its LSP diagnostics; several files read as one section
+ * (or error) with its reported diagnostics; several files read as one section
  * each, plus a spinner for files still pending.
  *
  * The terminal look (`src/ui/styles/tools/edit.ts`) draws from `term.edit`:

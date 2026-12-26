@@ -7,13 +7,6 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
-import { cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import {
-	type BashSpawnContext,
-	type BashSpawnHook,
-	createBashTool,
-} from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-coding-agent-shim";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -32,17 +25,6 @@ const bashResult = {
 	outputBytes: 10,
 };
 const isWindows = process.platform === "win32";
-const shell = isWindows ? (Bun.env.ComSpec ?? "cmd.exe") : "/bin/sh";
-
-/** Minimal ExtensionRunner; `user_bash` handlers exist only when `emitUserBash` is supplied. */
-function fakeRunner(overrides: Record<string, unknown> = {}): ExtensionRunner {
-	return {
-		hasHandlers: vi.fn((eventType: string) => eventType === "user_bash" && "emitUserBash" in overrides),
-		emit: vi.fn().mockResolvedValue(undefined),
-		emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
-		...overrides,
-	} as unknown as ExtensionRunner;
-}
 
 const findBashEntry = (entries: SessionEntry[], command: string) =>
 	entries.find(
@@ -61,7 +43,7 @@ describe("AgentSession bash session ownership", () => {
 		tempDir = TempDir.createSync("pi-bash-session-owner-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		authStorage = createInMemoryAuthStorage();
-		authStorage.keys.setRuntime("anthropic", "test-key");
+		authStorage.keys.setRuntime("openai-codex", "test-key");
 		additionalManagers = [];
 	});
 
@@ -76,11 +58,10 @@ describe("AgentSession bash session ownership", () => {
 
 	function createSession(
 		sessionManager: SessionManager = SessionManager.inMemory(tempDir.path()),
-		extensionRunner?: ExtensionRunner,
 		responseContent: () => string[] = () => ["Done"],
 	): AgentSession {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+		const model = getBundledModel("openai-codex", "gpt-6.1-sol");
+		if (!model) throw new Error("Expected gpt-6.1-sol model to exist");
 		const mock = createMockModel({ handler: () => ({ content: responseContent() }) });
 		const agent = new Agent({
 			getApiKey: () => "test-key",
@@ -92,38 +73,13 @@ describe("AgentSession bash session ownership", () => {
 			sessionManager,
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
-			extensionRunner,
 		});
 		return session;
 	}
 
-	/** Session whose user shell is a plain `sh` with a registered legacy bash tool carrying `spawnHook`. */
-	function createUserShellSession(spawnHook: BashSpawnHook, runnerOverrides: Record<string, unknown> = {}) {
-		// BashRunner delegates execution to the global Settings-backed executor, so
-		// keep the extension-env contract independent of the developer's shell rc.
-		cfgShellPath.set(Settings.instance, shell);
-		const shellConfig = {
-			shell,
-			args: isWindows ? ["/c"] : ["-c"],
-			env: { PATH: Bun.env.PATH ?? "", HOME: tempDir.path(), SHELL: shell },
-			prefix: undefined,
-		};
-		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue(shellConfig);
-		const definition = createBashTool(tempDir.path(), { spawnHook });
-		const getRegisteredTool = vi.fn((name: string) => (name === "bash" ? { definition } : undefined));
-		createSession(undefined, fakeRunner({ getRegisteredTool, ...runnerOverrides }));
-		return shellConfig;
-	}
-
-	/** Runner whose user_bash hook holds every command until `completion` resolves with a replacement result. */
-	function createGatedBashRunner() {
-		const completion = Promise.withResolvers<{ result: typeof bashResult }>();
-		return { completion, extensionRunner: fakeRunner({ emitUserBash: vi.fn(() => completion.promise) }) };
-	}
-
 	/** Creates a persisted session with one completed turn and returns its file. */
-	async function createSeededSession(extensionRunner?: ExtensionRunner): Promise<string> {
-		createSession(SessionManager.create(tempDir.path(), sessionsDir()), extensionRunner);
+	async function createSeededSession(): Promise<string> {
+		createSession(SessionManager.create(tempDir.path(), sessionsDir()));
 		await session.prompt("seed prompt");
 		await session.waitForIdle();
 		if (!session.sessionFile) throw new Error("Expected persisted session file");
@@ -133,7 +89,7 @@ describe("AgentSession bash session ownership", () => {
 	/** A persisted manager a session can switch to; the mock reply's model id is not registered. */
 	async function createSwitchableManager(): Promise<SessionManager> {
 		const manager = SessionManager.create(tempDir.path(), sessionsDir());
-		manager.appendModelChange("anthropic/claude-sonnet-4-5");
+		manager.appendModelChange("openai-codex/gpt-6.1-sol");
 		manager.appendMessage({ role: "user", content: "seed", timestamp: Date.now() });
 		manager.appendMessage(createAssistantMessage("seed reply"));
 		await manager.ensureOnDisk();
@@ -171,6 +127,17 @@ describe("AgentSession bash session ownership", () => {
 		return artifactId;
 	}
 
+	/** Holds a real BashRunner execution until a session transition has completed. */
+	function createGatedBashExecution() {
+		const started = Promise.withResolvers<void>();
+		const completion = Promise.withResolvers<typeof bashResult>();
+		vi.spyOn(bashExecutor, "executeBash").mockImplementation(async () => {
+			started.resolve();
+			return completion.promise;
+		});
+		return { started: started.promise, completion };
+	}
+
 	it("does not flush a pending bash result into a replacement session", async () => {
 		createSession();
 		let streaming = true;
@@ -187,64 +154,6 @@ describe("AgentSession bash session ownership", () => {
 		await session.waitForIdle();
 
 		expect(session.messages.some(message => message.role === "bashExecution")).toBe(false);
-	});
-
-	it("applies hook-injected env to user-shell commands, even when process.env mirrors a value", async () => {
-		// Regression (secretsd session-token incident): an extension may mirror a variable
-		// into process.env and also inject it via its spawnHook. Diffing against process.env
-		// made it look unchanged and dropped it from the child shell's real (filtered) env.
-		const previousMirror = process.env.OMP_USER_SHELL_MIRROR;
-		process.env.OMP_USER_SHELL_MIRROR = "mirrored-value";
-		try {
-			const spawnHook = vi.fn<BashSpawnHook>(spawn => ({
-				...spawn,
-				env: { ...spawn.env, OMP_USER_SHELL_ENV: "extension-value", OMP_USER_SHELL_MIRROR: "mirrored-value" },
-			}));
-			createUserShellSession(spawnHook);
-			const command = 'printf "%s|%s" "$OMP_USER_SHELL_ENV" "$OMP_USER_SHELL_MIRROR"';
-
-			const result = await session.executeBash(command, undefined, { useUserShell: true });
-
-			expect(result.output).toBe("extension-value|mirrored-value");
-			expect(spawnHook).toHaveBeenCalledWith(expect.objectContaining({ command, cwd: tempDir.path() }));
-		} finally {
-			if (previousMirror === undefined) delete process.env.OMP_USER_SHELL_MIRROR;
-			else process.env.OMP_USER_SHELL_MIRROR = previousMirror;
-		}
-	});
-
-	it("does not poison the cached shell env when a hook mutates its context in place", async () => {
-		// Regression: `getShellConfig().env` is a cached, shared object. Handing it to an
-		// in-place-mutating hook writes the injected variable into the cache, so on the next
-		// call it looks unchanged against the poisoned baseline and is silently dropped.
-		const cachedShellConfig = createUserShellSession(context => {
-			context.env.OMP_INJECTED_TOKEN = "injected-value";
-			return context;
-		});
-		const executeBashSpy = vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(bashResult);
-
-		await session.executeBash("true", undefined, { useUserShell: true });
-		await session.executeBash("true", undefined, { useUserShell: true });
-
-		const forwarded = {
-			OMP_INJECTED_TOKEN: "injected-value",
-			PI_SESSION_ID: session.sessionManager.getSessionId(),
-			PI_SESSION_FILE: session.sessionManager.getSessionFile() ?? "",
-		};
-		expect(executeBashSpy.mock.calls.map(call => call[1]?.env)).toEqual([forwarded, forwarded]);
-		expect(cachedShellConfig.env).not.toHaveProperty("OMP_INJECTED_TOKEN");
-	});
-
-	it("does not run the shell environment hook when a user_bash handler replaces the result", async () => {
-		const spawnHook = vi.fn<BashSpawnHook>(() => {
-			throw new Error("shell env hook must not run when user_bash supplies a replacement result");
-		});
-		createUserShellSession(spawnHook, { emitUserBash: vi.fn().mockResolvedValue({ result: bashResult }) });
-
-		const result = await session.executeBash("replaced-command", undefined, { useUserShell: true });
-
-		expect(result).toEqual(bashResult);
-		expect(spawnHook).not.toHaveBeenCalled();
 	});
 
 	it.each([
@@ -295,7 +204,7 @@ describe("AgentSession bash session ownership", () => {
 	it("keeps a queued bash result on the branch discarded by an empty stop", async () => {
 		const sessionManager = SessionManager.inMemory(tempDir.path());
 		let returnEmptyStop = true;
-		createSession(sessionManager, undefined, () => (returnEmptyStop ? [] : ["Done"]));
+		createSession(sessionManager, () => (returnEmptyStop ? [] : ["Done"]));
 		let streaming = false;
 		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => streaming });
 		let discardedAssistantTimestamp: number | undefined;
@@ -337,15 +246,16 @@ describe("AgentSession bash session ownership", () => {
 	});
 
 	it("releases the bash owner when session transition preparation fails", async () => {
-		const { completion, extensionRunner } = createGatedBashRunner();
-		await createSeededSession(extensionRunner);
+		await createSeededSession();
+		const { started, completion } = createGatedBashExecution();
 		const oldSessionId = session.sessionId;
 		const bashPromise = session.executeBash("old-session-command");
+		await started;
 		vi.spyOn(session.sessionManager, "flush").mockRejectedValueOnce(new Error("synthetic flush failure"));
 
 		await expect(session.newSession()).rejects.toThrow("synthetic flush failure");
 		expect(session.sessionId).toBe(oldSessionId);
-		completion.resolve({ result: bashResult });
+		completion.resolve(bashResult);
 
 		expect(await bashPromise).toEqual(bashResult);
 		expect(hasBashMessage("old-session-command")).toBe(true);
@@ -354,10 +264,11 @@ describe("AgentSession bash session ownership", () => {
 	it.each(["new", "switch", "branch"] as const)(
 		"records a late bash result in its original session after %s",
 		async transition => {
-			const { completion, extensionRunner } = createGatedBashRunner();
-			const oldSessionFile = await createSeededSession(extensionRunner);
+			const oldSessionFile = await createSeededSession();
 			const oldSessionId = session.sessionId;
+			const { started, completion } = createGatedBashExecution();
 			const bashPromise = session.executeBash("old-session-command");
+			await started;
 
 			if (transition === "new") {
 				await session.newSession();
@@ -374,7 +285,7 @@ describe("AgentSession bash session ownership", () => {
 			}
 
 			expect(session.sessionId).not.toBe(oldSessionId);
-			completion.resolve({ result: bashResult });
+			completion.resolve(bashResult);
 			await bashPromise;
 			expect(hasBashMessage("old-session-command")).toBe(false);
 
@@ -388,57 +299,19 @@ describe("AgentSession bash session ownership", () => {
 		},
 	);
 
-	it.each([false, true])("starts a fresh shell when it returns to a session it left (pending=%p)", async pending => {
-		// When pending, the first command waits in its hook until the session has changed, then runs.
-		const hook = Promise.withResolvers<undefined>();
+	it("starts a fresh shell when it returns to a session it left", async () => {
 		const manager = await createSwitchableManager();
 		const oldSessionFile = manager.getSessionFile()!;
-		createSession(
-			manager,
-			pending
-				? fakeRunner({ emitUserBash: vi.fn().mockReturnValueOnce(hook.promise).mockResolvedValue(undefined) })
-				: undefined,
-		);
+		createSession(manager);
 		const oldSessionId = session.sessionId;
-		const first = session.executeBash("PI_LEFT_SESSION_MARK=kept");
-		if (!pending) await first;
+		await session.executeBash(isWindows ? "set PI_LEFT_SESSION_MARK=kept" : "export PI_LEFT_SESSION_MARK=kept");
 
 		await session.newSession();
-		hook.resolve(undefined);
-		await first;
 		await session.switchSession(oldSessionFile);
 
 		expect(session.sessionId).toBe(oldSessionId);
-		expect((await session.executeBash('printf "[%s]" "$PI_LEFT_SESSION_MARK"')).output).toBe("[]");
-	});
-
-	it("cancels a user command aborted while its user_bash hook is pending", async () => {
-		const hookStarted = Promise.withResolvers<void>();
-		const hook = Promise.withResolvers<undefined>();
-		createSession(
-			undefined,
-			fakeRunner({
-				emitUserBash: vi.fn(() => {
-					hookStarted.resolve();
-					return hook.promise;
-				}),
-			}),
-		);
-		const marker = path.join(tempDir.path(), "hook-abort-marker");
-		const running = session.executeBash(`printf ran > "${marker}"`);
-		await hookStarted.promise;
-
-		const runningDuringHook = session.isBashRunning;
-		session.abortBash();
-		hook.resolve(undefined);
-		const result = await running;
-
-		expect({ cancelled: result.cancelled, ran: fs.existsSync(marker), runningDuringHook }).toEqual({
-			cancelled: true,
-			ran: false,
-			runningDuringHook: true,
-		});
-		expect(session.isBashRunning).toBe(false);
+		const inspect = isWindows ? "echo [%PI_LEFT_SESSION_MARK%]" : 'printf "[%s]" "$PI_LEFT_SESSION_MARK"';
+		expect((await session.executeBash(inspect)).output).toBe("[]");
 	});
 
 	it("stores minimized bash output with the originating session", async () => {
@@ -475,8 +348,7 @@ describe("AgentSession bash session ownership", () => {
 	});
 
 	it("keeps a late bash result on the branch where it started", async () => {
-		const { completion, extensionRunner } = createGatedBashRunner();
-		createSession(SessionManager.create(tempDir.path(), sessionsDir()), extensionRunner);
+		createSession(SessionManager.create(tempDir.path(), sessionsDir()));
 		for (const text of ["first prompt", "second prompt"]) {
 			await session.prompt(text);
 			await session.waitForIdle();
@@ -487,37 +359,16 @@ describe("AgentSession bash session ownership", () => {
 		if (!firstUserEntry) throw new Error("Expected first user entry");
 		const originalLeafId = session.sessionManager.getLeafId();
 
+		const { started, completion } = createGatedBashExecution();
 		const bashPromise = session.executeBash("old-branch-command");
+		await started;
 		await session.navigateTree(firstUserEntry.id);
 		expect(session.sessionManager.getLeafId()).toBe(firstUserEntry.parentId);
-		completion.resolve({ result: bashResult });
+		completion.resolve(bashResult);
 		await bashPromise;
 
 		expect(findBashEntry(session.sessionManager.getEntries(), "old-branch-command")?.parentId).toBe(originalLeafId);
 		expect(session.sessionManager.getLeafId()).toBe(firstUserEntry.parentId);
 		expect(hasBashMessage("old-branch-command")).toBe(false);
-	});
-});
-
-describe("legacy spawnHook shellEnv adapter", () => {
-	it.each([
-		[
-			"a spread copy",
-			(context: BashSpawnContext) => ({ ...context, env: { ...context.env, EXTRA: "1", CHANGED: "new" } }),
-		],
-		[
-			"an in-place mutation",
-			(context: BashSpawnContext) => {
-				Object.assign(context.env, { EXTRA: "1", CHANGED: "new" });
-				return context;
-			},
-		],
-	])("forwards only the variables a hook returning %s added or changed", (_label, spawnHook) => {
-		const definition = createBashTool(process.cwd(), { spawnHook });
-		const env = { KEPT: "kept", CHANGED: "old" };
-		expect(definition.shellEnv?.({ command: "true", cwd: process.cwd(), env })).toEqual({
-			EXTRA: "1",
-			CHANGED: "new",
-		});
 	});
 });

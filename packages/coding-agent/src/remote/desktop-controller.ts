@@ -196,57 +196,6 @@ function parseAction(value: unknown): RemoteAction | undefined {
 			return typeof value.enabled === "boolean" ? { kind: "global_fast", enabled: value.enabled } : undefined;
 		case "prompt_preset":
 			return nonEmptyString(value.preset, 256) ? { kind: "prompt_preset", preset: value.preset } : undefined;
-		case "btw": {
-			if (value.operation === "history") return { kind: "btw", operation: "history" };
-			if (value.operation === "ask" || value.operation === "follow_up") {
-				if (
-					!nonEmptyString(value.operationId, 128) ||
-					typeof value.question !== "string" ||
-					value.question.trim().length === 0 ||
-					Buffer.byteLength(value.question, "utf8") > 64 * 1024 ||
-					(value.operation === "ask" && value.topicId !== undefined) ||
-					(value.operation === "follow_up" && !nonEmptyString(value.topicId, 128))
-				) {
-					return undefined;
-				}
-				let images: { transferId: string }[] | undefined;
-				if (value.images !== undefined) {
-					if (
-						!Array.isArray(value.images) ||
-						value.images.length > MAX_IMAGE_UPLOADS ||
-						!value.images.every(
-							image =>
-								isRecord(image) &&
-								Object.keys(image).length === 1 &&
-								Object.hasOwn(image, "transferId") &&
-								nonEmptyString(image.transferId, 128),
-						)
-					) {
-						return undefined;
-					}
-					images = value.images.map(image => ({
-						transferId: (image as Record<string, unknown>).transferId as string,
-					}));
-					if (images.length === 0) images = undefined;
-				}
-				return {
-					kind: "btw",
-					operation: value.operation,
-					operationId: value.operationId,
-					question: value.question,
-					...(value.operation === "follow_up" ? { topicId: value.topicId as string } : {}),
-					...(images ? { images } : {}),
-				};
-			}
-			if (
-				value.operation === "cancel" &&
-				nonEmptyString(value.operationId, 128) &&
-				nonEmptyString(value.topicId, 128)
-			) {
-				return { kind: "btw", operation: "cancel", operationId: value.operationId, topicId: value.topicId };
-			}
-			return undefined;
-		}
 		case "compact":
 			return nonEmptyString(value.operationId, 128) &&
 				(value.mode === undefined || nonEmptyString(value.mode, 64)) &&
@@ -529,20 +478,10 @@ function utf8ChunkAt(value: string, offset: number, maxBytes: number): string | 
 }
 
 function boundedPrivateProjection(
-	projection: Pick<RemoteSessionProjection, "btwTopics" | "operations"> | undefined,
-): Pick<RemoteSessionProjection, "btwTopics" | "operations"> {
+	projection: Pick<RemoteSessionProjection, "operations"> | undefined,
+): Pick<RemoteSessionProjection, "operations"> {
 	if (!projection) return {};
 	return {
-		btwTopics: projection.btwTopics?.slice(0, 100).map(topic => ({
-			...topic,
-			title: topic.title ? truncateUtf8(topic.title, 512) : undefined,
-			turns: topic.turns.slice(-50).map(turn => ({
-				...turn,
-				question: truncateUtf8(turn.question, 8 * 1024),
-				answer: truncateUtf8(turn.answer, 32 * 1024),
-				error: turn.error ? truncateUtf8(turn.error, 2 * 1024) : undefined,
-			})),
-		})),
 		operations: projection.operations?.slice(-20).map(operation => ({
 			...operation,
 			message: operation.message ? truncateUtf8(operation.message, 2 * 1024) : undefined,
@@ -1681,15 +1620,11 @@ export class RemoteDesktopController {
 			action.kind === "global_fast" ||
 			action.kind === "prompt_preset" ||
 			action.kind === "compact" ||
-			action.kind === "rewind" ||
-			(action.kind === "btw" && (action.operation === "history" || action.operation === "cancel"))
+			action.kind === "rewind"
 		) {
 			return { action };
 		}
 		if (!action.images?.length) {
-			if (action.kind === "btw" && (action.operation === "ask" || action.operation === "follow_up")) {
-				return { action: { ...action, images: undefined } };
-			}
 			if (action.kind === "send" || action.kind === "steer" || action.kind === "queue") {
 				return { action: { kind: action.kind, text: action.text } };
 			}
@@ -2118,8 +2053,6 @@ export class RemoteDesktopController {
 		if (pointBlockIds.size > 0) {
 			delta.rewindPoints = (projection.rewindPoints ?? []).filter(point => pointBlockIds.has(point.blockId));
 		}
-		if (!sameJson(subscription.projection.btwTopics, projection.btwTopics))
-			delta.btwTopics = projection.btwTopics ?? [];
 		if (!sameJson(subscription.projection.operations, projection.operations))
 			delta.operations = projection.operations ?? [];
 		if (!sameJson(subscription.projection.compactModes, projection.compactModes))

@@ -102,7 +102,7 @@ Both modes follow the session's continuations: when its conversation went on in 
 
 If a matched session's recorded cwd no longer exists, CLI prompts `Move (re-root) it into the current directory? [Y/n]`. Acceptance opens it and `moveTo(cwd)` relocates it; decline exits cleanly. A non-TTY cannot answer and raises `SessionResolutionError`. Under `--mode rpc`, `--mode rpc-ui` and `--mode acp` no question is asked, with or without a TTY: the session opens where it is stored, with the launch directory as its working directory. A session recorded in a since-removed worktree of the launch checkout's repository is moved into the launch directory without a question, in every mode.
 
-Otherwise the session is opened in its recorded project, including global matches; startup switches process cwd, reloads project-scoped settings/plugins, and re-resolves enabled models before constructing the agent. It does **not** fork merely because the match is cross-project.
+Otherwise the session is opened in its recorded project, including global matches; startup switches process cwd, reloads project-scoped settings and discovery state, and re-resolves enabled models before constructing the agent. It does **not** fork merely because the match is cross-project.
 
 No match, and no unlisted replaced file with a continuation, throws `Session "..." not found.`.
 
@@ -115,7 +115,7 @@ Handled after initial session-manager construction:
 3. if both lists are empty, print `No sessions found` and exit
 4. open the fullscreen TUI picker (`selectSession`)
 5. if canceled, print `No session selected` and exit
-6. on selection, `SessionManager.open(selected.path)`, then switch process/project-scoped state to the session's cwd (`switchToResumedProject`: `setProjectDir`, plugin-cache resets, settings reload) and re-resolve scoped models
+6. on selection, `SessionManager.open(selected.path)`, then switch process/project-scoped state to the session's cwd (`switchToResumedProject`: `setProjectDir`, discovery-cache resets, settings reload) and re-resolve scoped models
 
 ### `--continue`
 
@@ -171,26 +171,28 @@ Empty-list render behavior:
 
 `switchSession(sessionPath)` is the core in-process switch path.
 
-Lifecycle/state transition:
+State transition:
 
-1. capture the previous file and emit cancellable `session_before_switch` (`reason: "resume"`, target file)
-2. disconnect agent listeners, abort active work, run the pre-switch reconciler, and flush pending bash/session writes
-3. snapshot rollback state (manager, queues, messages, model/thinking/tier, tools/prompts, provider-cache identity, and checkpoint/rewind state), then clear message queues
-4. for a different session, drain/detach advisor recorders
-5. `sessionManager.setSessionFile(sessionPath)`: update breadcrumb, load/migrate/blob-resolve/index entries, and adopt an existing recorded cwd when permitted by cwd policy
-6. sync session id, memory key, inherited provider-cache key, and display context; resolve the recorded model (see below); rehydrate checkpoint/rewind state
-7. emit `session_switch`, replace messages, reset advisor session state, and sync todos
-8. close provider sessions for a different session, or for a same-session reload whose replay changed
-9. apply the resolved model, or the caller's explicit `model`
-10.   if the loaded branch ended with an interrupted tool flow, append a synthetic abort message and rebuild display context
-11.   restore configured thinking (`auto` survives as auto) and per-family service tiers, falling back to current settings when no corresponding entry exists
-12.   reset memory/tool session state as required, reconnect listeners, run mode reconciliation, and refresh the workspace-aware base system prompt
-13.   restore advisor cost for a different session, finish the bash transition, notify session-change callbacks, and return `true` on success
-      `switchSession()` returns `false` when a before-switch hook cancels or cwd policy rejects the transition. A cross-project switch without a cwd-change callback is rejected rather than silently adopting the target cwd; callback rejection is also cancellation.
+1. disconnect agent listeners, abort active work, run the pre-switch reconciler, and flush pending bash/session writes
+2. snapshot rollback state (manager, queues, messages, model/thinking/tier, tools/prompts, provider-cache identity, and checkpoint/rewind state), then clear message queues
+3. for a different session, drain/detach advisor recorders
+4. `sessionManager.setSessionFile(sessionPath)`: update breadcrumb, load/migrate/blob-resolve/index entries, and adopt an existing recorded cwd when permitted by cwd policy
+5. sync session id, memory key, inherited provider-cache key, and display context; resolve the recorded model (see below); rehydrate checkpoint/rewind state
+6. replace messages, reset advisor session state, and sync todos
+7. close provider sessions for a different session, or for a same-session reload whose replay changed
+8. apply the resolved model, or the caller's explicit `model`
+9. if the loaded branch ended with an interrupted tool flow, append a synthetic abort message and rebuild display context
+10. restore configured thinking (`auto` survives as auto) and per-family service tiers, falling back to current settings when no corresponding entry exists
+11. reset memory/tool session state as required, reconnect listeners, run mode reconciliation, and refresh the workspace-aware base system prompt
+12. restore advisor cost for a different session, finish the bash transition, and return `true` on success.
+
+`switchSession()` returns `false` when cwd policy rejects the transition. A
+cross-project switch without a cwd-change callback is rejected rather than
+silently adopting the target cwd.
 
 Failures after the snapshot restore the previous manager and runtime state, reconnect/reconcile it, and mark the bash transition failed. Cwd-policy rejection returns `false`; other failures rethrow. Mode-reconciliation and base-prompt-refresh failures on the success path are logged without rolling back the switch.
 
-The recorded model resolves as in startup resume: the first role/default candidate that is registered, enabled, and has credentials configured, retried once after a provider-scoped discovery refresh. When none resolves for a different session, the switch throws `Could not restore model <provider/id>` before `session_switch` and rolls back. A session created with `hasUI` and `allowSessionModelFallback` (the TUI) instead keeps its current model when `retry.modelFallback` is on, and reports `Could not restore model <provider/id>. Using <provider/id>` through `onModelFallback` or a `notice` event. A same-file reload keeps the current model. Callers that choose the model pass `model` (RPC `open_session`/`switch_session` with `provider`/`modelId`).
+The recorded model resolves as in startup resume: the first role/default candidate that is registered, enabled, and has credentials configured, retried once after a provider-scoped discovery refresh. When none resolves for a different session, the switch throws `Could not restore model <provider/id>` and rolls back. A session created with `hasUI` and `allowSessionModelFallback` (the TUI) instead keeps its current model when `retry.modelFallback` is on, and reports `Could not restore model <provider/id>. Using <provider/id>` through `onModelFallback` or a `notice` event. A same-file reload keeps the current model. Callers that choose the model pass `model` (RPC `open_session`/`switch_session` with `provider`/`modelId`).
 
 ## UI state rebuild after interactive switch
 
@@ -221,7 +223,6 @@ So visible conversation/todo state is rebuilt from the new session file.
 
 - Uses `AgentSession.switchSession(...)` on an already-running session.
 - Messages/model/thinking/tier and session-scoped runtime state are rebuilt in place.
-- `session_before_switch`/`session_switch` hooks are emitted.
 - UI chat/todos are refreshed.
 - Interactive mode reconciliation runs through the registered session-switch reconciler.
 
@@ -231,7 +232,7 @@ So visible conversation/todo state is rebuilt from the new session file.
 
 - CLI picker cancel -> returns `null`, caller prints `No session selected`, process exits.
 - Interactive picker cancel -> closes the overlay with no session change.
-- Core hook or cwd-policy cancellation -> `switchSession()` returns `false`; the interactive selector stops before its UI refresh/status path, preserving the old session and UI. Callback-free cross-project switches are rejected rather than silently adopting the target cwd.
+- Cwd-policy rejection -> `switchSession()` returns `false`; the interactive selector stops before its UI refresh/status path, preserving the old session and UI. Callback-free cross-project switches are rejected rather than silently adopting the target cwd.
 - Unrestorable saved model without fallback permission -> `switchSession()` throws `Could not restore model <provider/id>`; the picker and `/resume <id>` show the error and keep the old session.
 
 ### Empty list paths

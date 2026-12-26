@@ -20,12 +20,11 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { __resetDirsFromEnvForTests, setAgentDir, setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
+import * as sdk from "../../src/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
-import type { ExecutorOptions } from "@oh-my-pi/pi-coding-agent/task/executor";
+import type { ExecutorOptions } from "../../src/task/executor";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -46,15 +45,14 @@ export function executorOptions(id: string, overrides?: Partial<ExecutorOptions>
 		index: 0,
 		id,
 		modelRegistry: { refresh: async () => {} } as unknown as ModelRegistry,
-		enableLsp: false,
+
 		...overrides,
 	};
 }
 
 export function mockCreateAgentSession(session: AgentSession) {
-	return vi.spyOn(sdk, "createAgentSession").mockResolvedValue({
+	return vi.spyOn(sdk, "createAgentSessionForTask").mockResolvedValue({
 		session,
-		extensionsResult: { extensions: [], errors: [] } as unknown as LoadExtensionsResult,
 		setToolUIContext: () => {},
 		eventBus: new EventBus(),
 	});
@@ -303,13 +301,12 @@ export async function openMockSession(dir: TempDir, authStorage: AuthStorage, op
 		authStorage,
 		model: muse,
 		toolNames: [],
-		disableExtensionDiscovery: true,
 		skills: [],
 		contextFiles: [],
 		promptTemplates: [],
 		rules: [],
 		enableMCP: false,
-		enableLsp: false,
+
 		...options,
 	});
 	return session;

@@ -282,22 +282,6 @@ export class StreamingRevealController {
 		this.#syncTimer(total);
 	}
 
-	/**
-	 * Re-read whether smooth streaming applies; when it no longer does (e.g. extension text renderers
-	 * were just enabled), drop the typing reveal and draw the whole target now rather than leaving the
-	 * running tick to keep drawing partial prefixes until the next provider delta.
-	 */
-	resyncSmoothStreaming(): void {
-		this.#smoothStreaming = this.#options.getSmoothStreaming();
-		const target = this.#target;
-		const component = this.#component;
-		if (this.#smoothStreaming || !target || !component) return;
-		this.#stopTimer();
-		this.#targetDirty = false;
-		this.#revealed = this.#visibleUnits(target);
-		this.#show(component, target, this.#revealed);
-	}
-
 	/** Make `message` the reveal target and re-read the settings it renders with. */
 	#adopt(message: AssistantMessage): AssistantMessage {
 		// Reveal counts narration as answer text, matching how the component renders it.

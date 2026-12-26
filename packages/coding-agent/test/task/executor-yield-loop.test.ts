@@ -9,7 +9,7 @@ import {
 	PromptDroppedError,
 	type PromptOptions,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { runSubprocess } from "../../src/task/executor";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { drive } from "../helpers/fake-clock";
 import {

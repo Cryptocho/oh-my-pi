@@ -1,5 +1,5 @@
 import { type DelegationBias, resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
-import type { ToolSession } from "..";
+import type { ToolSession } from "../tools/registry";
 
 /**
  * Delegation bias of the session's active model, for tool descriptions that

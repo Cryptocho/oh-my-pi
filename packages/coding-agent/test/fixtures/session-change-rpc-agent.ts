@@ -4,9 +4,10 @@ import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mo
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { ExtensionCommandContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { bindBuiltinExtension, createExtensionRuntime } from "../../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
+import type { ExtensionCommandContext } from "../../src/extensibility/extensions/types";
+import { withBuiltinRunner } from "../../src/session/agent-session-internal";
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -14,11 +15,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 
 // Real RPC mode and a file-backed AgentSession (so `/session delete` has a file to drop) with a
-// scripted model and an extension. Each hold below notifies the client and waits for a release;
+// scripted model and internal test commands. Each hold notifies the client and waits for a release;
 // `abort_branch_summary`, which overtakes the serialized commands, releases the oldest open hold.
-// - Every `session_before_switch` holds ("change held"): it runs inside the change's session transition,
-//   before a live run is detached. With SESSION_CHANGE_HOLD=switch, every `session_switch` holds instead:
-//   it runs at the end of the transition, after the live run was detached and aborted.
+// - The first session-file transition holds ("change held") after any live run is detached.
 // - `/new-session-now` starts a new session while the command runs, inside its prompt's admitted submission.
 // - `/keep-context` keeps its command context and returns. The next `abort_branch_summary` that finds no
 //   hold open starts `newSession({ setup })` from that kept context; `setup` runs after the transition has
@@ -28,10 +27,10 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 // SESSION_CHANGE_PROVIDER_SESSION_ID=<id> pins AgentSession's providerSessionId.
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
-authStorage.keys.setRuntime("anthropic", "test-key");
+authStorage.keys.setRuntime("openai", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
 const sessionManager = SessionManager.create(cwd, cwd);
-const runtime = new ExtensionRuntime();
+const runtime = createExtensionRuntime();
 
 function nextMacrotask(): Promise<void> {
 	const { promise, resolve } = Promise.withResolvers<void>();
@@ -48,16 +47,8 @@ async function holdUntilReleased(notice: string): Promise<void> {
 }
 
 let keptContext: ExtensionCommandContext | undefined;
-const extension = await loadExtensionFromFactory(
+const extension = await bindBuiltinExtension(
 	pi => {
-		if (Bun.env.SESSION_CHANGE_HOLD === "switch") {
-			pi.on("session_switch", () => holdUntilReleased("change held"));
-		} else {
-			pi.on("session_before_switch", async () => {
-				await holdUntilReleased("change held");
-				return undefined;
-			});
-		}
 		pi.registerCommand("new-session-now", {
 			handler: async (_args, ctx) => {
 				await ctx.newSession();
@@ -75,7 +66,7 @@ const extension = await loadExtensionFromFactory(
 	cwd,
 	new EventBus(),
 	runtime,
-	"session-change",
+	"test:session-change",
 );
 const extensionRunner = new ExtensionRunner([extension], runtime, cwd, sessionManager, modelRegistry);
 const held: MockResponse = { content: ["Held"], delayMs: 600_000 };
@@ -90,18 +81,32 @@ const mock = createMockModel({
 });
 const agent = new Agent({
 	getApiKey: () => "test-key",
-	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
+	initialState: { model: getBundledModel("openai", "gpt-4o-mini")!, systemPrompt: ["Test"], tools: [] },
 	streamFn: mock.stream,
 });
 const providerSessionId = Bun.env.SESSION_CHANGE_PROVIDER_SESSION_ID || undefined;
-const session = new AgentSession({
-	agent,
-	sessionManager,
-	settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-	modelRegistry,
-	extensionRunner,
-	...(providerSessionId ? { providerSessionId } : {}),
-});
+const session = new AgentSession(
+	withBuiltinRunner(
+		{
+			agent,
+			sessionManager,
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			modelRegistry,
+			...(providerSessionId ? { providerSessionId } : {}),
+		},
+		extensionRunner,
+	),
+);
+const newSession = sessionManager.newSession.bind(sessionManager);
+sessionManager.newSession = async (...args) => {
+	await holdUntilReleased("change held");
+	return await newSession(...args);
+};
+const setSessionFile = sessionManager.setSessionFile.bind(sessionManager);
+sessionManager.setSessionFile = async sessionFile => {
+	await holdUntilReleased("change held");
+	await setSessionFile(sessionFile);
+};
 /** The kept context's `setup` step: it runs after AgentSession's transition has ended. */
 async function setupAfterTransition(): Promise<void> {
 	for (let hop = 0; hop < 8; hop++) await nextMacrotask();

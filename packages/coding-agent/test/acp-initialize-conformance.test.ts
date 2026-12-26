@@ -60,8 +60,8 @@ describe("ACP initialize conformance", () => {
 	});
 
 	it.each([[["--mode", "acp"]], [["--mode=acp"]]])("strips ACP mode from terminal setup (%j)", mode => {
-		expect(prepareAcpTerminalAuthArgs([...mode, "--no-extensions", ACP_TERMINAL_AUTH_FLAG])).toEqual({
-			args: ["--no-extensions"],
+		expect(prepareAcpTerminalAuthArgs([...mode, "--no-tools", ACP_TERMINAL_AUTH_FLAG])).toEqual({
+			args: ["--no-tools"],
 			terminalAuth: true,
 		});
 	});

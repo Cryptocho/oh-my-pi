@@ -66,7 +66,6 @@ describe("--no-context-files", () => {
 	async function createSession(flags: string[]) {
 		const settings = Settings.isolated({
 			"task.isolation.enabled": false,
-			"task.enableLsp": false,
 			"advisor.enabled": false,
 			"compaction.enabled": false,
 			"retry.enabled": false,
@@ -81,7 +80,7 @@ describe("--no-context-files", () => {
 			modelRegistry,
 			settings,
 			model: getBundledModel("openai", "gpt-4o-mini"),
-			enableLsp: false,
+
 			skipPythonPreflight: true,
 		});
 		return session;

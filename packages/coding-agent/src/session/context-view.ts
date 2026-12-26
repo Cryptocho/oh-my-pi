@@ -124,7 +124,7 @@ function changedPromptNotice(left: readonly SystemPromptSource[]): string | unde
 		skills ? `${skills} skill${skills === 1 ? "" : "s"}` : undefined,
 	].filter(Boolean);
 	if (counts.length === 0) return undefined;
-	return `${counts.join(" and ")} ${left.length === 1 ? "stays" : "stay"} in System Prompt: the system prompt changed after it was built (e.g. by an extension hook or SDK callback).`;
+	return `${counts.join(" and ")} ${left.length === 1 ? "stays" : "stay"} in System Prompt: the system prompt changed after it was built (e.g. by a session or SDK callback).`;
 }
 
 /**

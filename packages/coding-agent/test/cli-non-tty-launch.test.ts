@@ -23,11 +23,7 @@ interface LaunchRun {
 	stderr: string;
 }
 
-async function launchWithoutTerminal(
-	tempDir: TempDir,
-	args: string[],
-	{ extensionDiscovery = false }: { extensionDiscovery?: boolean } = {},
-): Promise<LaunchRun> {
+async function launchWithoutTerminal(tempDir: TempDir, args: string[]): Promise<LaunchRun> {
 	const home = tempDir.join("home");
 	fs.mkdirSync(home, { recursive: true });
 	// An isolated home, minimal environment, and explicit authenticated model
@@ -47,8 +43,7 @@ async function launchWithoutTerminal(
 		// Test runtime: keeps the child off the OS keychain.
 		PI_TEST_RUNTIME: "1",
 	};
-	const discoveryArgs = extensionDiscovery ? [] : ["--no-extensions"];
-	const proc = Bun.spawn([process.execPath, cliEntry, "--no-session", ...discoveryArgs, ...MODEL_ARGS, ...args], {
+	const proc = Bun.spawn([process.execPath, cliEntry, "--no-session", ...MODEL_ARGS, ...args], {
 		cwd: tempDir.path(),
 		env,
 		stdin: "ignore",
@@ -63,42 +58,12 @@ async function launchWithoutTerminal(
 	return { exitCode, stdout, stderr };
 }
 
-/**
- * Write an extension registering flag `name` that reports the value it received
- * at session start or exit — usage failures exit before any session event fires.
- */
-async function writeFlagExtension(
-	tempDir: TempDir,
-	name: string,
-	type: "string" | "boolean" = "string",
-): Promise<string> {
-	const extensionPath = tempDir.join(`${name}-extension.ts`);
-	await Bun.write(
-		extensionPath,
-		`export default function (pi) {
-			pi.registerFlag(${JSON.stringify(name)}, { type: ${JSON.stringify(type)} });
-			let reported = false;
-			const report = () => {
-				if (reported) return;
-				reported = true;
-				process.stderr.write("EXT_FLAG=" + pi.getFlag(${JSON.stringify(name)}) + "\\n");
-			};
-			pi.on("session_start", report);
-			process.once("exit", report);
-		}`,
-	);
-	return extensionPath;
-}
-
 interface LaunchCase {
 	name: string;
 	args: string[];
 	code: number;
 	includes?: string[];
 	excludes?: string[];
-	extension?: [string, ("string" | "boolean")?];
-	flagReport?: string;
-	discovery?: boolean;
 	stdout?: "empty" | "ready" | "no export";
 }
 
@@ -106,42 +71,6 @@ const cases: LaunchCase[] = [
 	{ name: "bare launch", args: [], code: 2, includes: [NOT_A_TTY], stdout: "empty" },
 	{ name: "prompt runs headless", args: ["say ok"], code: 1, includes: [NO_API_KEY], excludes: [TTY_ERROR] },
 	{ name: "invalid mode", args: ["--mode", "bogus"], code: 2, includes: [BAD_MODE], excludes: [TTY_ERROR] },
-	{
-		name: "extension-owned mode",
-		args: ["--mode", "compact"],
-		extension: ["mode"],
-		code: 2,
-		includes: [NOT_A_TTY],
-		excludes: ["Invalid --mode value"],
-		flagReport: "compact",
-	},
-	{
-		name: "extension flag value is not a prompt",
-		args: ["--spawn-peer", "reviewer"],
-		extension: ["spawn-peer"],
-		code: 2,
-		includes: [NOT_A_TTY],
-		excludes: [NO_API_KEY],
-		flagReport: "reviewer",
-	},
-	{
-		name: "file-looking flag stays data and binds once",
-		args: ["--spawn-peer", "@missing.md", "say ok"],
-		extension: ["spawn-peer"],
-		code: 1,
-		includes: [NO_API_KEY],
-		excludes: [TTY_ERROR],
-		flagReport: "@missing.md",
-	},
-	{
-		name: "boolean extension flag leaves a prompt",
-		args: ["--mode", "compact"],
-		extension: ["mode", "boolean"],
-		code: 1,
-		includes: [NO_API_KEY],
-		excludes: [TTY_ERROR, "Invalid --mode value"],
-		flagReport: "true",
-	},
 	{
 		name: "RPC UI accepts --no-ui",
 		args: ["--mode", "rpc-ui", "--no-ui"],
@@ -158,25 +87,11 @@ const cases: LaunchCase[] = [
 	},
 	{ name: "JSON mode rejects --no-ui", args: ["--mode", "json", "--no-ui"], code: 1, includes: [NO_UI] },
 	{
-		name: "ACP rejects invalid thinking with discovery off",
+		name: "ACP rejects invalid thinking",
 		args: ["--mode", "acp", "--thinking", "bogus"],
 		code: 2,
 		includes: [BAD_THINKING],
 		stdout: "empty",
-	},
-	{
-		name: "ACP does not bind explicit extensions at startup",
-		args: ["--mode", "acp", "--thinking", "bogus"],
-		extension: ["thinking"],
-		code: 0,
-		excludes: ["Invalid --thinking value", "EXT_FLAG="],
-	},
-	{
-		name: "ACP defers extension flags to session cwd discovery",
-		args: ["--mode", "acp", "--thinking", "bespoke"],
-		discovery: true,
-		code: 0,
-		excludes: ["Invalid --thinking value"],
 	},
 	{
 		name: "export validates thinking first",
@@ -193,15 +108,10 @@ for (const fixture of cases) {
 		fixture.name,
 		async () => {
 			using tmp = TempDir.createSync("omp-non-tty-");
-			const extension = fixture.extension ? ["-e", await writeFlagExtension(tmp, ...fixture.extension)] : [];
-			const { exitCode, stdout, stderr } = await launchWithoutTerminal(tmp, [...extension, ...fixture.args], {
-				extensionDiscovery: fixture.discovery,
-			});
+			const { exitCode, stdout, stderr } = await launchWithoutTerminal(tmp, fixture.args);
 			expect(exitCode, stderr).toBe(fixture.code);
 			for (const text of fixture.includes ?? []) expect(stderr).toContain(text);
 			for (const text of fixture.excludes ?? []) expect(stderr).not.toContain(text);
-			if (fixture.flagReport !== undefined)
-				expect(stderr.match(/^EXT_FLAG=.*$/gm)).toEqual([`EXT_FLAG=${fixture.flagReport}`]);
 			if (fixture.stdout === "empty") expect(stdout).toBe("");
 			if (fixture.stdout === "no export") expect(stdout).not.toContain("Exported to:");
 			if (fixture.stdout === "ready") {

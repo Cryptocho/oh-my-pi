@@ -8,7 +8,7 @@ import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/moc
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { runSubprocess } from "../../src/task/executor";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
@@ -91,7 +91,6 @@ async function spawnKeptAliveChild(options?: { handler?: MockHandler; structured
 				"todo.enabled": false,
 				modelRoles: { default: "mock/mock-model" },
 			}),
-			enableLsp: false,
 			enableMCP: false,
 			enableIrc: options?.enableIrc ?? false,
 		});

@@ -32,7 +32,6 @@ describe("buildAvailableSlashCommands", () => {
 		const mcpPrompt = custom("server:prompt", "MCP prompt", "mcp:server/prompt");
 		const { byName, loaded } = await build(
 			{
-				extensionRunner: { getRegisteredCommands: () => [{ name: "ext:hello", description: "Extension hello" }] },
 				customCommands: [
 					mcpPrompt,
 					custom("other:prompt", "Classified by path", "mcp:other/prompt"),
@@ -63,22 +62,13 @@ describe("buildAvailableSlashCommands", () => {
 		expect(byName.notes.input).toBeUndefined();
 
 		const sources = Object.fromEntries(
-			[
-				"model",
-				"skill:reviewer",
-				"ext:hello",
-				"server:prompt",
-				"other:prompt",
-				"custom:hello",
-				"green",
-				"legacy",
-				"notes",
-			].map(name => [name, byName[name].source]),
+			["model", "skill:reviewer", "server:prompt", "other:prompt", "custom:hello", "green", "legacy", "notes"].map(
+				name => [name, byName[name].source],
+			),
 		);
 		expect(sources).toEqual({
 			model: "builtin",
 			"skill:reviewer": "skill",
-			"ext:hello": "extension",
 			"server:prompt": "mcp_prompt",
 			"other:prompt": "mcp_prompt",
 			"custom:hello": "custom",
@@ -100,12 +90,9 @@ describe("buildAvailableSlashCommands", () => {
 
 	test("does not advertise custom or file commands shadowed by a builtin alias", async () => {
 		// ACP resolves builtin aliases before custom/file commands run, so advertising them would mislead.
-		const { byName } = await build({ customCommands: [custom("plugin", "My plugin helper")] }, [
+		const { byName } = await build({ customCommands: [custom("models", "My model helper")] }, [
 			{ name: "models", description: "My models note", content: "body", source: "test" },
 		]);
-		expect(byName.plugin).toBeUndefined();
 		expect(byName.models).toBeUndefined();
-		expect(byName.plugins.source).toBe("builtin");
-		expect(byName.plugins.aliases).toEqual(["plugin"]);
 	});
 });

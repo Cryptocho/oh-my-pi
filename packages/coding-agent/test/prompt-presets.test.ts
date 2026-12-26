@@ -268,7 +268,6 @@ describe("prompt presets", () => {
 				"compaction.enabled": false,
 				"todo.enabled": false,
 			}),
-			extensions: [],
 			toolNames: ["read"],
 			model,
 		});
@@ -366,7 +365,6 @@ describe("prompt presets", () => {
 			cwd,
 			agentDir,
 			settings,
-			extensions: [],
 			toolNames: ["read"],
 		});
 		const { session } = result;

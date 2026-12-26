@@ -5,7 +5,6 @@ import * as path from "node:path";
 import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import type { EffectiveExtensionRoots } from "../../src/capability/types";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
@@ -19,7 +18,6 @@ import { SessionManager } from "../../src/session/session-manager";
 import { collectIrcPeerRoster } from "../../src/task/executor";
 import { cfgTaskAgentModelOverrides } from "../../src/task/settings";
 import type { AgentDefinition } from "../../src/task/types";
-import { rpcSync } from "../../src/thread/rpc";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { identityThreadService } from "../../src/thread/services/identity";
@@ -164,17 +162,11 @@ describe("agent bridging across subagent workers", () => {
 		expect(events).toContain("agent_end");
 	});
 
-	it("reports a worker session's tree credits and inherited extension roots on main as the session itself does, live", async () => {
+	it("reports a worker session's tree credits on main as the session itself does, live", async () => {
 		const { probe } = await startWorker();
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bridge-spend-"));
 		cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
-		let roots: EffectiveExtensionRoots = {
-			explicit: ["/ext/a.ts"],
-			mode: "merge",
-			configured: [],
-			configuredLevel: "user",
-		};
-		await probe.open("W1", { sessionDir: dir, extensionRoots: rpcSync(() => roots) });
+		await probe.open("W1", { sessionDir: dir });
 		const remote = mirrorOf(liveRef("W1").session);
 		const sessionFile = remote.sessionFile;
 		if (!sessionFile) throw new Error("expected a persisted worker session");
@@ -201,16 +193,13 @@ describe("agent bridging across subagent workers", () => {
 			expect(remote.getSessionStats().aiu).toEqual(aiu);
 			const local = await probe.localSpend("W1");
 			expect(local.aiu).toEqual(aiu);
-			expect(remote.effectiveExtensionRoots).toEqual(local.extensionRoots);
 		};
 		await agree({ nano: 3000, unknownCalls: 1 });
 
 		registry.unregister("C1");
 		registry.setHistory("C2", { directCost: 2, directAiu: { nano: 5000, unknownCalls: 2 } });
 		child("C3", 700, 0);
-		roots = { explicit: [], mode: "explicit-only", configured: ["/cfg"], configuredLevel: "project" };
 		await agree({ nano: 5700, unknownCalls: 2 });
-		expect(remote.effectiveExtensionRoots).toEqual(roots);
 	});
 
 	it("republishes the message mirror after a history rewrite that keeps both endpoints", async () => {

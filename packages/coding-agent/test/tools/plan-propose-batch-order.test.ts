@@ -35,7 +35,7 @@ async function createSession(overrides: Partial<ToolSession> = {}): Promise<Tool
 		getSessionFile: () => null,
 		getSessionId: () => "plan-propose-order",
 		getSessionSpawns: () => "*",
-		settings: Settings.isolated({ "lsp.enabled": false }),
+		settings: Settings.isolated(),
 		getArtifactsDir: () => path.join(directory, "artifacts"),
 		...overrides,
 	} as unknown as ToolSession;

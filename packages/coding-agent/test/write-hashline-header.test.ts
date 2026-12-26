@@ -17,7 +17,6 @@ function createSession(cwd: string): ToolSession {
 		getArtifactsDir: () => path.join(cwd, "artifacts"),
 		allocateOutputArtifact: async () => ({ id: "artifact-1", path: path.join(cwd, "artifact-1.log") }),
 		settings: Settings.isolated(),
-		enableLsp: false,
 	};
 }
 

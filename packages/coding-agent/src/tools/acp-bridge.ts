@@ -1,7 +1,5 @@
 /** Routes file writes through an ACP client's `fs.writeTextFile` so open editor buffers update; OMP artifacts stay on disk. */
 import { InternalUrlRouter } from "../internal-urls";
-import { notifyWorkspaceWatchedFiles } from "../lsp/client";
-import { FileChangeType } from "../lsp/types";
 import type { ToolSession } from ".";
 import { resolvePlanPath, targetsLocalSandbox } from "./plan-mode-guard";
 import { ToolError } from "./tool-errors";
@@ -30,8 +28,8 @@ export interface BridgeWriteResult {
 }
 
 /**
- * Route a file write through the ACP client bridge, then notify LSP watchers and bump the
- * session's mutation version. `undefined` when the bridge is unavailable or the path must not
+ * Route a file write through the ACP client bridge and bump the session's mutation version.
+ * `undefined` when the bridge is unavailable or the path must not
  * use it: the caller falls back to writing directly.
  */
 export async function routeWriteThroughBridge(
@@ -56,12 +54,6 @@ export async function routeWriteThroughBridge(
 	} catch (error) {
 		throw new ToolError(error instanceof Error ? error.message : String(error));
 	}
-	if (session.enableLsp ?? true) {
-		const type = existed ? FileChangeType.Changed : FileChangeType.Created;
-		await notifyWorkspaceWatchedFiles(session.cwd, [{ filePath: absolutePath, type }], signal);
-	}
-	session.bumpFileMutationVersion?.(absolutePath);
-
 	// Best effort: a client may ack before its async formatter settles, and an unreadable file
 	// falls back to trusting `content` rather than failing a reported-successful write.
 	const actualText = await Bun.file(absolutePath)

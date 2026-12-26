@@ -14,22 +14,12 @@
  * - **`LocalProtocolOptions`** (`"local-protocol-options"`): a main-side options object reaches a
  *   worker with synchronous getters (`rpcSync`), since `resolveLocalRoot` reads them synchronously;
  *   a worker-side one reaches main as a snapshot of its current values.
- * - **Prepared extensions** (`"prepared-extension"`): a module-backed `PreparedExtension` crosses as
- *   its module path; the receiver re-imports the module on first bind, so the factory runs in the
- *   receiving thread against that thread's `ExtensionAPI`. An inline factory has no module to import
- *   (its `<inline-N>` path is only a source id): it crosses without a factory, and the sender warns
- *   once per extension that worker-thread subagents run without it. Model providers such factories
- *   register in a worker are dropped by the worker's model-registry mirror: the parent bound the same
- *   prepared extensions to main's registry, which the mirror follows (see `./auth`).
- *
  * Main-side values that are plain functions (no type to match a codec on) are converted by
  * {@link bridgeIntegrationOptions} before an `ExecutorOptions` object crosses a link.
  */
 import type { TSchema } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { CustomTool } from "../../extensibility/custom-tools/types";
-import { importExtensionModule } from "../../extensibility/extensions/loader";
-import type { ExtensionFactory, PreparedExtension } from "../../extensibility/extensions/types";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import {
 	MCPManager,
@@ -43,7 +33,6 @@ import type { ExecutorOptions } from "../../task/executor";
 import { isMainThread } from "../identity";
 import type { MainThreadLink, WorkerThreadLink } from "../protocol";
 import { type RpcCodec, type RpcServe, rpcSync } from "../rpc";
-import { isFilesystemSourcePath } from "../../tools/path-utils";
 import { trackWorkerSubscription } from "./support";
 import type { ThreadService, WorkerPeer } from "../services";
 import { MCP_MANAGER_KIND, type McpManagerProtocol, type McpToolsReply, RemoteMCPManager } from "./mcp-remote";
@@ -52,8 +41,6 @@ import { toolContextCodec } from "./tool-context";
 
 /** Codec kind of `LocalProtocolOptions`. */
 export const LOCAL_PROTOCOL_OPTIONS_KIND = "local-protocol-options";
-/** Codec kind of `PreparedExtension`. */
-export const PREPARED_EXTENSION_KIND = "prepared-extension";
 
 /** Boot globals of {@link integrationsThreadService}. */
 export interface IntegrationsThreadGlobals {
@@ -128,19 +115,16 @@ export function toWorkerCustomTool<TParams extends TSchema, TDetails>(
  * behave identically in a worker. Call once on the options a main-thread caller hands to a
  * worker-hosted `runSubprocess`; returns a shallow copy (other fields are untouched).
  *
- * - `extensionRoots`: called synchronously by the child → `rpcSync`.
  * - `customTools`: {@link toWorkerCustomTool} views.
  * - `parentTelemetry`: `toWorkerTelemetryConfig` (captures the active span as the child's parent, so
  *   call this inside the parent's `execute_tool task` context).
  *
  * Everything else in this module's scope crosses automatically through codecs and exported
- * classes (`mcpManager`, `localProtocolOptions`, `preloadedPreparedExtensions`, tool contexts);
+ * classes (`mcpManager`, `localProtocolOptions`, tool contexts);
  * `perCallModelGrants` crosses intact (its `settings` becomes the worker's live mirror).
  */
 export function bridgeIntegrationOptions(options: ExecutorOptions): ExecutorOptions {
 	const bridged: ExecutorOptions = { ...options };
-	const extensionRoots = options.extensionRoots;
-	if (extensionRoots) bridged.extensionRoots = rpcSync(() => extensionRoots());
 	if (options.customTools) bridged.customTools = options.customTools.map(tool => toWorkerCustomTool(tool));
 	if (options.parentTelemetry) bridged.parentTelemetry = toWorkerTelemetryConfig(options.parentTelemetry);
 	return bridged;
@@ -205,93 +189,6 @@ const localProtocolOptionsCodec: RpcCodec<LocalProtocolOptions> = {
 	is: isLocalProtocolOptions,
 	encode: encodeLocalProtocolOptions,
 	decode: decodeLocalProtocolOptions,
-};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Prepared extensions
-// ─────────────────────────────────────────────────────────────────────────────
-
-interface WirePreparedExtension {
-	readonly path: string;
-	readonly resolvedPath: string;
-	readonly error: string | null;
-	readonly loadable: boolean;
-}
-
-/** This thread's import of each extension module, by resolved path. */
-const extensionImports = new Map<string, Promise<PreparedExtension>>();
-
-function isPreparedExtension(value: unknown): value is PreparedExtension {
-	if (typeof value !== "object" || value === null || Object.getPrototypeOf(value) !== Object.prototype) return false;
-	const factory: unknown = Reflect.get(value, "factory");
-	const error: unknown = Reflect.get(value, "error");
-	return (
-		typeof Reflect.get(value, "path") === "string" &&
-		typeof Reflect.get(value, "resolvedPath") === "string" &&
-		(factory === null || typeof factory === "function") &&
-		(error === null || typeof error === "string")
-	);
-}
-
-/** A factory that imports `resolvedPath` in the calling thread on first use and runs its export. */
-function threadLocalFactory(resolvedPath: string): ExtensionFactory {
-	return async api => {
-		let pending = extensionImports.get(resolvedPath);
-		if (!pending) {
-			pending = importExtensionModule(resolvedPath, resolvedPath);
-			extensionImports.set(resolvedPath, pending);
-		}
-		const prepared = await pending;
-		if (!prepared.factory) throw new Error(prepared.error ?? `Extension ${resolvedPath} exports no factory`);
-		await prepared.factory(api);
-	};
-}
-
-function isWirePreparedExtension(value: unknown): value is WirePreparedExtension {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		typeof Reflect.get(value, "path") === "string" &&
-		typeof Reflect.get(value, "resolvedPath") === "string" &&
-		typeof Reflect.get(value, "loadable") === "boolean"
-	);
-}
-
-/** Inline prepared extensions this thread already reported as missing from worker-thread subagents. */
-const reportedInlineExtensions = new WeakSet<PreparedExtension>();
-
-/**
- * An inline factory is a closure of the session that created it: no other thread can rebuild it, so
- * only in-process child sessions rebind it. Warn once per extension, by source id and function name,
- * instead of silently binding the receiver without its hooks.
- */
-function reportInlineTransfer(prepared: PreparedExtension): void {
-	if (reportedInlineExtensions.has(prepared)) return;
-	reportedInlineExtensions.add(prepared);
-	logger.warn("Inline extension unavailable in worker-thread subagents; use an extension file to inherit it", {
-		extension: prepared.path,
-		factory: prepared.factory?.name || undefined,
-	});
-}
-
-const preparedExtensionCodec: RpcCodec<PreparedExtension> = {
-	kind: PREPARED_EXTENSION_KIND,
-	is: isPreparedExtension,
-	encode: prepared => {
-		// Only a module path can be re-imported by the receiver; an `<inline-N>` source id never can.
-		const loadable = prepared.factory !== null && isFilesystemSourcePath(prepared.resolvedPath);
-		if (prepared.factory !== null && !loadable) reportInlineTransfer(prepared);
-		return { path: prepared.path, resolvedPath: prepared.resolvedPath, error: prepared.error, loadable };
-	},
-	decode: data => {
-		if (!isWirePreparedExtension(data)) throw new Error("prepared-extension: malformed wire value");
-		return {
-			path: data.path,
-			resolvedPath: data.resolvedPath,
-			error: data.error,
-			factory: data.loadable ? threadLocalFactory(data.resolvedPath) : null,
-		};
-	},
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -458,10 +355,9 @@ function installMcpGlobal(mcp: Record<string, unknown>): void {
 function registerCodecs(link: MainThreadLink | WorkerThreadLink): void {
 	link.codec(toolContextCodec);
 	link.codec(localProtocolOptionsCodec);
-	link.codec(preparedExtensionCodec);
 }
 
-/** MCP, tool-context, local-protocol and prepared-extension bridging for subagent workers. */
+/** MCP, tool-context, and local-protocol bridging for subagent workers. */
 export const integrationsThreadService: ThreadService = {
 	name: "integrations",
 

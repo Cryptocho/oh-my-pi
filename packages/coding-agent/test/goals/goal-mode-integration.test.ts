@@ -1,12 +1,11 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent, AgentBusyError } from "@oh-my-pi/pi-agent-core";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgGoalEnabled } from "@oh-my-pi/pi-coding-agent/goals/settings";
 import { GoalTool } from "@oh-my-pi/pi-coding-agent/goals/tools/goal-tool";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
@@ -64,7 +63,7 @@ describe("InteractiveMode goal mode integration", () => {
 		resetSettingsForTest();
 		tempDir = TempDir.createSync("pi-goal-mode-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
-		// goal.enabled stays at its default (true) so tests can flip it with cfgGoalEnabled.set.
+		// Keep goal.enabled at its default for each isolated session.
 		const settings = Settings.isolated({ "compaction.enabled": false, "plan.enabled": true });
 		const cwd = tempDir.path();
 		const baseToolSession: ToolSession = {
@@ -86,7 +85,7 @@ describe("InteractiveMode goal mode integration", () => {
 			rebuildSystemPrompt: async () => ({ systemPrompt: ["Test"] }),
 		});
 		const frame = createModeTerminal().frame;
-		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, frame);
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, frame, undefined, true);
 		toolSession = {
 			...baseToolSession,
 			getGoalModeState: () => session.getGoalModeState(),
@@ -391,7 +390,7 @@ describe("InteractiveMode goal mode integration", () => {
 	});
 
 	// The 800ms continuation timer armed by getUserInput() can outlive the idle window when a turn
-	// starts between schedule and fire; firing anyway resurfaces AgentBusyError. A run paused on
+	// starts between schedule and fire; firing anyway resurfaces a busy error. A run paused on
 	// background work (`agent_pause`) streams nothing yet still owns the continuation until `agent_end`.
 	it.each(["isStreaming", "isRunActive"] as const)("drops a goal continuation tick while %s", async busyFlag => {
 		await startGoal();
@@ -441,7 +440,7 @@ describe("InteractiveMode goal mode integration", () => {
 		vi.spyOn(postmortem, "quit").mockResolvedValue(undefined);
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		vi.spyOn(session, "confirmClose").mockImplementation(async () => {
+		vi.spyOn(mode, "showHookConfirm").mockImplementation(async () => {
 			entered.resolve();
 			await release.promise;
 			return true;
@@ -518,13 +517,13 @@ describe("InteractiveMode goal mode integration", () => {
 		await waiter.done;
 	});
 
-	// `confirmClose()` runs with the close already claimed, so a tick firing under that prompt is dropped;
+	// The managed-instance close prompt runs with the close already claimed, so a tick firing under it is dropped;
 	// refusing the close returns to the idle prompt and must re-arm the continuation, or the goal stalls.
 	it("re-arms a goal continuation dropped while a refused close prompt was open", async () => {
 		await startGoal();
 		const shown = Promise.withResolvers<void>();
 		const answer = Promise.withResolvers<boolean>();
-		vi.spyOn(session, "confirmClose").mockImplementation(() => {
+		vi.spyOn(mode, "showHookConfirm").mockImplementation(() => {
 			shown.resolve();
 			return answer.promise;
 		});
@@ -801,5 +800,4 @@ describe("InteractiveMode goal mode integration", () => {
 			expect(submitted).toEqual(["just plan the migration"]);
 		});
 	});
-
 });

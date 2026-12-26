@@ -15,7 +15,7 @@ import { type MCPServer, mcpCapability } from "../capability/mcp";
 import { type Skill, skillCapability } from "../capability/skill";
 import type { LoadContext, LoadResult } from "../capability/types";
 import { createSourceMeta, getProjectPath, scanSkillsFromDir } from "./helpers";
-import { resolvePluginStdioPaths } from "./substitute-plugin-root";
+import { resolveMCPStdioPaths } from "../mcp/stdio-paths";
 
 const PROVIDER_ID = "codex";
 const DISPLAY_NAME = "OpenAI Codex";
@@ -92,7 +92,7 @@ function extractMCPServersFromToml(
 		// spawns the process with the resolved cwd, so a relative command is
 		// resolved by the OS from there — pass "cwd" so e.g. cwd="server",
 		// command="./bin/mcp" resolves to <configDir>/server/bin/mcp.
-		const rooted = resolvePluginStdioPaths({ command: config.command, cwd: config.cwd }, configDir, "cwd");
+		const rooted = resolveMCPStdioPaths({ command: config.command, cwd: config.cwd }, configDir, "cwd");
 		const server: Partial<MCPServer> = {
 			// Carry `enabled: false` through rather than dropping the entry: the
 			// central MCP loader (`loadAllMCPConfigs`) suppresses disabled servers

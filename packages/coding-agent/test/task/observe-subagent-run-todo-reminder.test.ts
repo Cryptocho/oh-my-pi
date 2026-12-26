@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from "bun:test";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { observeSubagentRun } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { observeSubagentRun } from "../../src/task/executor";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import { createTestSession, disposeTestSessions, harnessDir } from "../helpers/t-agent-session-7";
 

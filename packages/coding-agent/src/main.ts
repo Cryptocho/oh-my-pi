@@ -1,6 +1,5 @@
 import * as fsSync from "node:fs";
 import * as path from "node:path";
-import * as os from "node:os";
 import * as tty from "node:tty";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { AudioContent, ImageContent, Model } from "@oh-my-pi/pi-ai";
@@ -34,7 +33,6 @@ import {
 	validateRestorePrompt,
 	validateToolNames,
 } from "./cli/args";
-import { applyExtensionFlags, type ExtensionFlagSink } from "./cli/extension-flags";
 import { isSessionPathArg } from "./cli/flag-tables";
 import type * as FileProcessor from "./cli/file-processor";
 import { buildInitialMessage } from "./cli/initial-message";
@@ -76,25 +74,7 @@ import { modelSpeedError, serviceTierSettingToTier } from "./config/service-tier
 import { all, combine, type ProtocolHost } from "./config/registry";
 import { Settings, settings } from "./config/settings";
 import { initializeWithSettings } from "./discovery";
-import {
-	clearPluginRootsAndCaches,
-	injectPluginDirRoots,
-	preloadPluginRoots,
-	resolveActiveProjectRegistryPath,
-} from "./discovery/helpers";
-import { injectOmpExtensionCliRoots } from "./discovery/omp-extension-roots";
-import { aggregateExtensionFlags } from "./extensibility/extensions/flags";
-import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
-import {
-	loadSessionExtensions,
-	loadTrustedSessionExtensions,
-	resolveTrustedExtensionPaths,
-} from "./extensibility/extensions/session-discovery";
 import type { ExtensionUIContext } from "./extensibility/extensions/types";
-import {
-	scheduleMarketplaceAutoUpdate,
-	type MarketplaceAutoUpdateOptions,
-} from "./extensibility/plugins/marketplace-auto-update";
 import type { MCPManager } from "./mcp";
 import { cfgMcpAllowedServers } from "./mcp/settings";
 import type { InteractiveMode } from "./modes/interactive-mode";
@@ -114,7 +94,6 @@ import {
 	takeStartupComposerLease,
 } from "./modes/startup-frame";
 import type { SubmittedUserInput } from "./modes/types";
-import { createWarpEventBridgeExtension } from "./modes/warp-events";
 import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "./registry/agent-lifecycle";
 import { projectRpcUiAgents, subscribeRpcUiAgentChanges } from "./remote/rpc-ui-projection";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, createAgentSession } from "./sdk";
@@ -153,13 +132,8 @@ import { createTelemetryExportConfig, initTelemetryExport, isTelemetryExportEnab
 import { cfgTelemetryOtlpExportEnabled } from "./telemetry-settings";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
 import { automaticThinkingLevel, concreteThinkingLevel, parseConfiguredThinkingLevel } from "./thinking/levels";
-import type { LspStartupServerInfo } from "./tools";
 import { EventBus } from "./utils/event-bus";
-import {
-	OUTPUT_SCHEMA_MODE_REQUIRES_SCHEMA,
-	OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE,
-	resolveOutputSchema,
-} from "./cli/output-schema";
+import { OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE, resolveOutputSchema } from "./cli/output-schema";
 import { CliUsageError } from "./cli/usage-error";
 import type * as GcAutoCompress from "./cli/gc-auto-compress";
 import { cfgGcAutoCompress } from "./cli/gc-settings";
@@ -176,7 +150,6 @@ import {
 	cfgColorBlindMode,
 	cfgComposerShape,
 	cfgImagesNoAutoResize,
-	cfgMarketplaceAutoUpdate,
 	cfgMotionResolved,
 	cfgSetupVersion,
 	cfgStartupCheckUpdate,
@@ -539,11 +512,7 @@ export interface AcpSessionFactoryOptions {
 	/** Provider selected at launch, even when the workspace will select a different model. */
 	apiKeyProvider?: string;
 	modelRegistry: ModelRegistry;
-	parsedArgs: Pick<
-		Args,
-		"apiKey" | "trustedExtensions" | "tools" | "invalidFlagValues" | "model" | "models" | "thinking"
-	>;
-	rawArgs: string[];
+	parsedArgs: Pick<Args, "apiKey" | "tools" | "model" | "models" | "thinking">;
 	createSession: (options: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult>;
 }
 
@@ -582,12 +551,6 @@ async function resolveAcpApiKeyProvider(
 		return { error: "--api-key requires exactly one enabled provider in the launch scope" };
 	}
 	return { provider };
-}
-
-function assertTrustedExtensionsLoaded(errors: ReadonlyArray<{ error: string }>): void {
-	if (errors.length > 0) {
-		throw new Error(`Trusted extension failed to load: ${errors.map(item => item.error).join("; ")}`);
-	}
 }
 
 /**
@@ -639,10 +602,6 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 		// The launch-cwd title prompt does not apply: re-discover `TITLE_SYSTEM.md` for this workspace (PR #3736).
 		const titleSystemPrompt = await resolvePromptInput(discoverTitleSystemPromptFile(cwd), "title system prompt");
 		const eventBus = new EventBus();
-		const trustedExtensions = args.parsedArgs.trustedExtensions?.length
-			? await loadTrustedSessionExtensions(args.baseOptions, cwd, eventBus)
-			: undefined;
-		if (trustedExtensions) assertTrustedExtensionsLoaded(trustedExtensions.errors);
 		// Like every top-level session, it holds process-wide effects on its own project's settings until disposed.
 		const { session: nextSession, setToolUIContext } = await args.createSession({
 			...nextOptions,
@@ -658,25 +617,9 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			enableMCP: false,
 			titleSystemPrompt,
 			eventBus,
-			preloadedExtensions: trustedExtensions,
 		});
-		const runner = nextSession.extensionRunner;
-		const reparsedArgs = applyExtensionFlags(
-			runner && {
-				getFlags: () => runner.getFlags(),
-				setFlagValue: (name, value) => {
-					runner.setFlagValue(name, value);
-				},
-			},
-			args.rawArgs,
-		);
 		try {
-			const effectiveArgs = reparsedArgs ?? args.parsedArgs;
-			if (effectiveArgs.invalidFlagValues.length > 0) {
-				throw new CliUsageError(effectiveArgs.invalidFlagValues.join("\n"));
-			}
-			const requestedTools = reparsedArgs?.tools ?? args.parsedArgs.tools;
-			if (requestedTools) validateToolNames(requestedTools, nextSession.getAllToolNames());
+			if (args.parsedArgs.tools) validateToolNames(args.parsedArgs.tools, nextSession.getAllToolNames());
 			if (apiKey && !nextOptions.model) bindApiKey(nextSession.model?.provider, apiKey);
 		} catch (error) {
 			await nextSession.dispose();
@@ -719,7 +662,6 @@ async function runInteractiveMode(
 	versionCheckPromise: Promise<string | undefined>,
 	initialMessages: string[],
 	setExtensionUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void,
-	lspServers: LspStartupServerInfo[] | undefined,
 	mcpManager: MCPManager | undefined,
 	resuming: boolean,
 	forceSetupWizard: boolean,
@@ -752,7 +694,6 @@ async function runInteractiveMode(
 			session,
 			version,
 			setExtensionUIContext,
-			lspServers,
 			mcpManager,
 			eventBus,
 			startupLease?.frame,
@@ -1154,7 +1095,6 @@ type ResumedProjectResult = { cwd: string; chdirFailed?: string };
 async function switchToResumedProject(
 	resumedCwd: string | undefined,
 	activeSettings: Settings,
-	pluginPreloadPromise: Promise<unknown>,
 	sessionManager: SessionManager,
 ): Promise<ResumedProjectResult> {
 	const launchCwd = getProjectDir();
@@ -1166,8 +1106,6 @@ async function switchToResumedProject(
 		return { cwd: launchCwd };
 	}
 
-	// Let the launch-cwd preload settle before clearing and re-warming its caches.
-	await pluginPreloadPromise.catch(() => {});
 	try {
 		setProjectDir(resumedCwd);
 	} catch (error) {
@@ -1175,13 +1113,9 @@ async function switchToResumedProject(
 		sessionManager.setCwdWithoutRelocation(launchCwd);
 		return { cwd: launchCwd, chdirFailed: resumedCwd };
 	}
-	clearPluginRootsAndCaches();
 	resetCapabilities();
 	const cwd = getProjectDir();
-	// The clear only kicks off an unawaited re-warm: await a fresh destination preload so sync
-	// consumers (plugin LSP/DAP config) never read the launch project's roots during session creation.
 	try {
-		await preloadPluginRoots(os.homedir(), cwd);
 		await activeSettings.reloadForCwd(cwd);
 		if (normalizePathForComparison(sessionManager.getCwd()) !== normalizePathForComparison(cwd)) {
 			sessionManager.adoptRecordedCwd();
@@ -1193,8 +1127,7 @@ async function switchToResumedProject(
 		try {
 			setProjectDir(launchCwd);
 			sessionManager.setCwdWithoutRelocation(launchCwd);
-			clearPluginRootsAndCaches();
-			await preloadPluginRoots(os.homedir(), launchCwd);
+			resetCapabilities();
 			await activeSettings.reloadForCwd(launchCwd);
 		} catch (rollbackError) {
 			throw new SessionResolutionError(
@@ -1209,7 +1142,7 @@ async function switchToResumedProject(
 /**
  * Resolve the model allow-list from `--models` or the active project's `enabledModels`, hydrating
  * credential-scoped catalogs first. A collapsed scope gets one cache-aware discovery pass so an
- * all-discovery scope does not start on an unrelated static model; extension-only scopes stay empty
+ * all-discovery scope does not start on an unrelated static model; unresolved patterns stay empty
  * here and defer to the SDK's `modelPattern` resolution ({@link buildSessionOptions}).
  */
 export async function resolveScopedModels(
@@ -1292,7 +1225,7 @@ export async function rebuildScopedModelsAfterDiscovery(
 /**
  * Re-resolve the `--models`/`enabledModels` scope against the registry as it is now and push a changed,
  * non-empty set into the session. Returns the new scope, or `undefined` when the session keeps its own.
- * Extension providers register inside `createSession`, so the CLI calls this right after it (#6694).
+ * Configured provider discovery may settle inside `createSession`, so the CLI calls this right after it.
  */
 export async function rebuildScopedModels(
 	session: ScopedModelSink,
@@ -1341,15 +1274,12 @@ export function watchScopedModelSettings(
 
 const SESSION_ID_ARG_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export function normalizeContinueSessionArgs(parsed: Args, rawArgs?: readonly string[]): void {
+export function normalizeContinueSessionArgs(parsed: Args): void {
 	if (!parsed.continue || parsed.resume || parsed.fork) return;
 
 	let message: string | undefined;
 	if (parsed.unrecognizedFlags.length === 0 && parsed.messages.length === 1) {
 		message = parsed.messages[0]?.trim();
-	} else if (rawArgs) {
-		const continueIndex = rawArgs.findIndex(arg => arg === "--continue" || arg === "-c");
-		message = rawArgs[continueIndex + 1]?.trim();
 	}
 	if (!message || !SESSION_ID_ARG_RE.test(message)) return;
 
@@ -1369,7 +1299,6 @@ function validateSessionPersistenceArgs(parsed: Pick<Args, "continue" | "noSessi
 /**
  * Resolves CLI session flags into an existing, forked, in-memory, new (named by `--session-id`), or cancelled
  * session manager.
- * `"preliminary"` flag ownership is the startup parse, before extensions may claim a built-in-named flag;
  * `onSessionContinuation` hears when the chosen session's conversation went on in a newer file.
  */
 export async function createSessionManager(
@@ -1378,7 +1307,6 @@ export async function createSessionManager(
 	activeSettings: Settings = settings,
 	askToMoveSession: SessionPrompt = promptMoveSession,
 	options: {
-		nativeFlagOwnership?: "preliminary" | "resolved";
 		onSessionContinuation?: (continuation: SessionContinuation) => void;
 	} = {},
 ): Promise<SessionManager | undefined> {
@@ -1404,7 +1332,7 @@ export async function createSessionManager(
 
 	normalizeContinueSessionArgs(parsed);
 	if (parsed.noSession) {
-		if (options.nativeFlagOwnership !== "preliminary") validateSessionPersistenceArgs(parsed);
+		validateSessionPersistenceArgs(parsed);
 		return SessionManager.inMemory(undefined, undefined, { sessionId });
 	}
 
@@ -1479,7 +1407,7 @@ function applyStartupScopedModels(
 	const cliModelThinking = parsed.model !== undefined && options.thinkingLevel !== undefined;
 	const first = scopedModels[0];
 	const cliScope = (parsed.models?.length ?? 0) > 0;
-	// A configured `default` role left for createAgentSession's post-extension resolution (#6694);
+	// A configured `default` role left for catalog resolution after provider discovery;
 	// the scoped thinking-level seed is deferred along with the model.
 	let deferredDefaultRole = false;
 	if (!parsed.model && !options.model && !restoringSession) {
@@ -1502,17 +1430,18 @@ function applyStartupScopedModels(
 					}
 				}
 			}
-			// A `default` role unresolved within the startup scope may name an extension-registered model, so
-			// it is deferred to createAgentSession instead of pinning `scopedModels[0]` (#6694). Only for a
-			// settings-derived scope: the SDK never sees CLI `--models`, which the saved default would escape.
+			// A `default` role unresolved within the startup scope may name a model not yet present in a
+			// configured provider catalog, so it is deferred to createAgentSession instead of pinning
+			// `scopedModels[0]`. This applies only to a settings-derived scope: the SDK never sees CLI
+			// `--models`, which the saved default would escape.
 			deferredDefaultRole = !options.model && Boolean(remembered) && !cliScope;
 			if (!options.model && !deferredDefaultRole) {
 				options.model = first.model;
 				options.rebindModelAfterDiscovery = true;
 			}
 		} else if (cliScope) {
-			// A CLI scope that matched nothing yet names extension/discovery models: defer the choice to
-			// the SDK's post-extension `modelPattern` resolution (#6694, #9220).
+			// A CLI scope that matched nothing yet may gain models from catalog discovery: defer the choice
+			// to the SDK's `modelPattern` resolution.
 			options.modelPattern = parsed.models;
 		}
 	}
@@ -1527,7 +1456,7 @@ function applyStartupScopedModels(
 	} else if (
 		startScoped?.explicitThinkingLevel === true &&
 		!cliModelThinking &&
-		// A deferred default role resolves its own thinking suffix after extensions register.
+		// A deferred default role resolves its own thinking suffix after catalog discovery.
 		!deferredDefaultRole &&
 		!restoringSession
 	) {
@@ -1553,9 +1482,9 @@ async function promptFileArg(value: string | undefined): Promise<string | undefi
 }
 
 /**
- * A missed `--model` defers to post-extension resolution unless it ends in a
+ * A missed `--model` defers to provider-catalog resolution unless it ends in a
  * thinking suffix (`id:high`). A colon that is part of the id (`auto:eea`,
- * `org/model:tag`) does not block it: an extension may register that id.
+ * `org/model:tag`) does not block it: a configured provider may discover that id.
  */
 function thinkingSuffixBlocksDeferral(selector: string): boolean {
 	return selector.includes(":") && splitThinkingSuffix(selector, -1, MAX_THINKING_SUFFIX_OPTIONS).level !== undefined;
@@ -1665,12 +1594,12 @@ export async function buildSessionOptions(
 				preferences: modelMatchPreferences,
 			});
 		if (resolved.warning) warn(resolved.warning);
-		// Deferring a disabled pin to post-extension resolution would let it through (#13079).
+		// Deferring a disabled pin to provider discovery would let it through (#13079).
 		if (resolved.disabledProvider !== undefined) {
 			exitWithError(resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`);
 		}
 		if ((resolved.configuredPatternIndex ?? 0) > 0) {
-			// Extensions may register an earlier configured role candidate.
+			// Provider discovery may add an earlier configured role candidate.
 			options.modelPattern = selector;
 		} else if (resolved.error) {
 			if (
@@ -1679,7 +1608,7 @@ export async function buildSessionOptions(
 				// Provider-level knowledge: a discovery provider may hold no rows until refresh.
 				(modelRegistry.hasProvider(parsed.provider) || modelRegistry.hasProvider(parsed.provider.toLowerCase()))
 			) {
-				// Extensions and account discovery may still add the id; an unknown `--provider` fails here.
+				// Catalog discovery may still add the id; an unknown `--provider` fails here.
 				options.modelPattern = selector.toLowerCase().startsWith(`${parsed.provider.toLowerCase()}/`)
 					? selector
 					: `${parsed.provider}/${selector}`;
@@ -1687,7 +1616,7 @@ export async function buildSessionOptions(
 				!parsed.provider &&
 				((resolved.configuredPatterns?.length ?? 0) > 0 || !thinkingSuffixBlocksDeferral(selector))
 			) {
-				// Extensions may still register the model: defer resolution until they load.
+				// A configured provider catalog may add the model on the normal discovery pass.
 				options.modelPattern = selector;
 			} else {
 				exitWithError(resolved.error);
@@ -1737,11 +1666,10 @@ export async function buildSessionOptions(
 	if (titleSystemPrompt) options.titleSystemPrompt = titleSystemPrompt;
 
 	if (parsed.noTools) {
-		// `--tools` is the whole tool surface (no MCP, extensions, custom tools, memory, auto-learn or
-		// Auto-QA; subagents inherit it), so extension factories do not run either.
+		// `--tools` is the whole tool surface (no MCP, custom tools, memory, auto-learn or Auto-QA;
+		// subagents inherit it).
 		options.toolNames = parsed.tools && parsed.tools.length > 0 ? parsed.tools : [];
 		options.restrictToolNames = true;
-		options.disableExtensionDiscovery = true;
 	} else if (parsed.tools) {
 		options.toolNames = parsed.tools;
 	}
@@ -1750,7 +1678,6 @@ export async function buildSessionOptions(
 		options.outputSchemaMode = parsed.outputSchemaMode ?? "strict";
 		options.requireYieldTool = true;
 	}
-	if (parsed.noLsp) options.enableLsp = false;
 	if (parsed.noSkills) {
 		options.skills = [];
 	} else if (parsed.skills && parsed.skills.length > 0) {
@@ -1759,16 +1686,6 @@ export async function buildSessionOptions(
 	if (parsed.skillPaths && parsed.skillPaths.length > 0) options.skillPaths = parsed.skillPaths;
 	if (parsed.noRules) options.rules = [];
 	if (parsed.noContextFiles) options.noContextFiles = true;
-
-	// Trusted extension paths are an exact allowlist for extension modules.
-	if (parsed.trustedExtensions && parsed.trustedExtensions.length > 0) {
-		options.disableExtensionDiscovery = true;
-		options.additionalExtensionPaths = resolveTrustedExtensionPaths(parsed.trustedExtensions);
-	} else {
-		const cliExtensionPaths = [...(parsed.extensions ?? []), ...(parsed.hooks ?? [])];
-		if (cliExtensionPaths.length > 0) options.additionalExtensionPaths = cliExtensionPaths;
-		if (parsed.noExtensions) options.disableExtensionDiscovery = true;
-	}
 	return options;
 }
 
@@ -1796,11 +1713,7 @@ export async function disposeSessionQuietly(session: AgentSession): Promise<void
 	await session.dispose().catch(() => undefined);
 }
 
-export async function runRootCommand(
-	parsedArgs: Args,
-	rawArgs: string[],
-	deps: RunRootCommandDependencies = {},
-): Promise<void> {
+export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDependencies = {}): Promise<void> {
 	logger.startTiming();
 	startStartupWatchdog();
 	try {
@@ -1830,9 +1743,11 @@ export async function runRootCommand(
 			process.exit(0);
 		}
 
+		const invalidFlagValues = reportInvalidFlagValues(parsedArgs);
+		const unrecognizedFlags = reportUnrecognizedFlags(parsedArgs);
+		if (invalidFlagValues || unrecognizedFlags) process.exit(2);
+
 		if (parsedArgs.export) {
-			// Export loads no extensions, so none can own a value the bootstrap parse rejected.
-			if (reportInvalidFlagValues(parsedArgs)) process.exit(2);
 			let result: string;
 			try {
 				const { exportFromFile } = await import("./export/html");
@@ -1847,37 +1762,15 @@ export async function runRootCommand(
 		if (isRpcMode(parsedArgs.mode) && parsedArgs.fileArgs.length > 0) {
 			exitWithError("Error: @file arguments are not supported in RPC mode");
 		}
-		// A pending invalid `--mode` leaves `mode` unset: the post-extension recheck reports it first.
-		if (parsedArgs.invalidFlagValues.length === 0) rejectNoUiWithoutRpc(parsedArgs);
+		rejectNoUiWithoutRpc(parsedArgs);
 		if (!parsedArgs.help && !isBunTestRuntime()) {
 			syncRelayInstallsOnStartup();
 			// Sessions answer `omp debug <action> <pid>`; one-shot subcommands never advertise it.
 			registerDebugSignal();
 		}
 		const mode = parsedArgs.mode || "text";
-		// RPC owns stdin. Claim its singleton stream before plugin/extension discovery can load an in-process consumer.
+		// RPC owns stdin. Claim its singleton stream before session initialization.
 		const rpcInput = isRpcMode(mode) ? claimRpcInput() : undefined;
-
-		const home = os.homedir();
-		const pluginPreloadPromise = parsedArgs.pluginDirs?.length
-			? logger.time("injectPluginDirRoots", injectPluginDirRoots, home, parsedArgs.pluginDirs, getProjectDir())
-			: logger.time("preloadPluginRoots", preloadPluginRoots, home, getProjectDir());
-		pluginPreloadPromise.catch(() => {});
-
-		// Trusted files load as exact module paths, never as package roots with implicitly discovered siblings.
-		if (!parsedArgs.trustedExtensions?.length) {
-			// CLI extension packages expose their sub-trees to discovery; explicit roots stay
-			// authorized under `--no-extensions`.
-			injectOmpExtensionCliRoots(
-				[...(parsedArgs.extensions ?? []), ...(parsedArgs.hooks ?? [])],
-				home,
-				getProjectDir(),
-				{
-					mode: parsedArgs.noExtensions ? "explicit-only" : "merge",
-					replace: true,
-				},
-			);
-		}
 
 		let cwd = getProjectDir();
 		// Classified before opening storage so database connections pick the right busy timeout.
@@ -1895,19 +1788,10 @@ export async function runRootCommand(
 		// Before session resolution, so a usage error leaves no forked/imported transcript behind.
 		validateGoalLaunch(parsedArgs, isInteractive);
 		validateRestoreLaunch(parsedArgs, isInteractive);
-		// Built-in schema flags are judged on the startup parse, as --goal and --restore are, so a bad schema exits
-		// before --fork or an import writes anything. An extension that registers the flag owns it: once extensions
-		// load, that takes the run out of schema mode (or, for the mode flag alone, back to the default mode).
+		// Schema flags are judged before --fork or an import writes anything.
 		const outputSchema = await resolveOutputSchema(parsedArgs, isInteractive, isProtocolMode);
-		// An argv prompt is settled only by the post-extension reparse; fail early only when unambiguous.
 		const autoPrintNeedsArgPrompt = autoPrint && pipedInput === undefined;
-		if (
-			autoPrintNeedsArgPrompt &&
-			parsedArgs.messages.length === 0 &&
-			parsedArgs.fileArgs.length === 0 &&
-			parsedArgs.unrecognizedFlags.length === 0 &&
-			parsedArgs.invalidFlagValues.length === 0
-		) {
+		if (autoPrintNeedsArgPrompt && parsedArgs.messages.length === 0 && parsedArgs.fileArgs.length === 0) {
 			exitWithoutTerminal();
 		}
 		setInteractiveHost(isInteractive);
@@ -2022,7 +1906,7 @@ export async function runRootCommand(
 				: resolveScopedModels(parsedArgs, modelRegistry, settingsInstance, hydrateLaunchModelCaches);
 		let scopedModels = await logger.time("resolveModelScope", resolveStartupScopedModels);
 
-		normalizeContinueSessionArgs(parsedArgs, rawArgs);
+		normalizeContinueSessionArgs(parsedArgs);
 		await exitOnSessionResolutionError(() => normalizeSessionIdArg(parsedArgs, cwd));
 
 		const explicitSessionSelection = Boolean(
@@ -2093,7 +1977,6 @@ export async function runRootCommand(
 							? keepSessionInPlace
 							: session => promptMoveSession(session, startupNoticeStream(parsedArgs)),
 						{
-							nativeFlagOwnership: "preliminary",
 							onSessionContinuation: continuation => resumedContinuations.push(continuation),
 						},
 					),
@@ -2103,12 +1986,7 @@ export async function runRootCommand(
 		/** Moves startup into a resumed session's recorded project, re-resolving its settings-derived scope. */
 		const adoptResumedProject = async (manager: SessionManager, recordedCwd: string | undefined) => {
 			const previousCwd = cwd;
-			const resumedProject = await switchToResumedProject(
-				recordedCwd,
-				settingsInstance,
-				pluginPreloadPromise,
-				manager,
-			);
+			const resumedProject = await switchToResumedProject(recordedCwd, settingsInstance, manager);
 			cwd = resumedProject.cwd;
 			if (resumedProject.chdirFailed) {
 				const notice = `Could not switch to resumed project ${resumedProject.chdirFailed}; staying in ${cwd}.`;
@@ -2201,10 +2079,7 @@ export async function runRootCommand(
 				startupNotice(pendingToolWarning);
 			}
 		}
-		await pluginPreloadPromise;
-
 		let startupTelemetry: CreateAgentSessionOptions["telemetry"];
-		let startupTopLevelExtensions: CreateAgentSessionOptions["topLevelExtensions"];
 		// SQLite runs on OFD locks; without them reading a live store in-process can corrupt it (#15586).
 		if (process.platform === "linux" && !ensureSqliteLockShim()) {
 			startupWarning(
@@ -2244,15 +2119,9 @@ export async function runRootCommand(
 				deferHintCompression: isInteractive,
 				settings: settingsInstance,
 				telemetry: startupTelemetry,
-				topLevelExtensions: startupTopLevelExtensions,
 			});
 		};
 		let sessionOptions = await buildStartupSessionOptions(sessionManager);
-		const marketplaceAutoUpdateOptions: MarketplaceAutoUpdateOptions = {
-			autoUpdate: cfgMarketplaceAutoUpdate.get(settingsInstance),
-			resolveActiveProjectRegistryPath,
-			clearPluginRootsCache: clearPluginRootsAndCaches,
-		};
 
 		// OTEL: register global OTLP exporters when configured and turn on the agent loop's telemetry hooks.
 		await logger.time(
@@ -2295,9 +2164,23 @@ export async function runRootCommand(
 				"loadStartupSdk",
 				async () => (await import("./sdk")).createAgentSession,
 			));
-		const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
-			const createAgentSessionImpl = deps.createAgentSession ?? (await loadStartupSessionCreator());
-			const result = await logger.time("createAgentSession", createAgentSessionImpl, options);
+		const createSession = async (
+			options: CreateAgentSessionOptions,
+			builtins?: readonly { id: "warp-events" }[],
+		): Promise<CreateAgentSessionResult> => {
+			let result: CreateAgentSessionResult;
+			if (builtins?.length && !deps.createAgentSession) {
+				const { createAgentSessionWithBuiltins } = await import("./sdk");
+				result = await logger.time(
+					"createAgentSessionWithBuiltins",
+					createAgentSessionWithBuiltins,
+					options,
+					builtins,
+				);
+			} else {
+				const createAgentSessionImpl = deps.createAgentSession ?? (await loadStartupSessionCreator());
+				result = await logger.time("createAgentSession", createAgentSessionImpl, options);
+			}
 			// Background discovery would contend with createAgentSession's parallel arms; interactive startup
 			// defers it further, behind the first frame.
 			if (!isInteractive) modelRegistry.refreshInBackground();
@@ -2305,15 +2188,6 @@ export async function runRootCommand(
 		};
 
 		if (mode === "acp") {
-			// Per-session factories settle pending invalid flag values, since any extension may own the flag.
-			// With no extension able to load, fail the launch now instead of every `session/new`.
-			if (
-				sessionOptions.disableExtensionDiscovery &&
-				(sessionOptions.additionalExtensionPaths?.length ?? 0) === 0 &&
-				reportInvalidFlagValues(parsedArgs)
-			) {
-				process.exit(2);
-			}
 			const createAcpSession = createAcpSessionFactory({
 				baseOptions: sessionOptions,
 				apiKeyProvider,
@@ -2322,11 +2196,9 @@ export async function runRootCommand(
 				authStorage,
 				modelRegistry,
 				parsedArgs,
-				rawArgs,
 				createSession,
 			});
 			const runAcpMode = deps.runAcpMode ?? (await import("./modes/acp/acp-mode")).runAcpMode;
-			scheduleMarketplaceAutoUpdate(marketplaceAutoUpdateOptions);
 			stopStartupWatchdog();
 			// Stop recording spans, or every later session appends to the timing tree for the server's life.
 			logger.endTiming();
@@ -2334,78 +2206,26 @@ export async function runRootCommand(
 			return;
 		}
 
-		// Extension flags resolve before the session exists, so a bad `@file` leaves no junk session and
-		// `@file` classification is extension-aware; the result is reused via `preloadedExtensions`.
-		if (isInteractive && !parsedArgs.trustedExtensions?.length) {
-			// Top-level only: subagents, `/tan` forks, and worker threads never inherit the bridge.
-			startupTopLevelExtensions = sessionOptions.topLevelExtensions = [
-				...(sessionOptions.topLevelExtensions ?? []),
-				createWarpEventBridgeExtension(),
-			];
-		}
-
 		const eventBus = new EventBus();
 		const subagentEventBus = new EventBus();
-		// Interactive launches bind startup-safe extensions after the composer accepts input, unless argv may
-		// carry extension flags, `--tools` must validate extension tools, or a restored transcript needs renderers.
-		const deferStartupSafeExtensions =
-			isInteractive &&
-			parsedArgs.unrecognizedFlags.length === 0 &&
-			!parsedArgs.tools?.length &&
-			!(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || parsedArgs.restore || foreignSource);
-		const extensionsResult = parsedArgs.trustedExtensions?.length
-			? { ...(await loadTrustedSessionExtensions(sessionOptions, cwd, eventBus)), deferredPaths: [] }
-			: await loadSessionExtensions(sessionOptions, cwd, settingsInstance, eventBus, {
-					deferStartupSafe: deferStartupSafeExtensions,
-				});
-		const extensionFlagSink: ExtensionFlagSink = {
-			getFlags: () => aggregateExtensionFlags(extensionsResult.extensions),
-			setFlagValue: (name, value) => {
-				extensionsResult.runtime.flagValues.set(name, value);
-			},
-		};
-		const initialArgs = applyExtensionFlags(extensionFlagSink, rawArgs) ?? parsedArgs;
-		{
-			const ownedFlags = extensionFlagSink.getFlags();
-			if (ownedFlags.has("output-schema")) {
-				// Without the schema the built-in mode flag has nothing to qualify, as on a launch without extensions.
-				if (initialArgs.outputSchemaMode !== undefined && !ownedFlags.has("output-schema-mode")) {
-					throw new CliUsageError(OUTPUT_SCHEMA_MODE_REQUIRES_SCHEMA);
-				}
-				delete sessionOptions.outputSchema;
-				delete sessionOptions.outputSchemaMode;
-				delete sessionOptions.requireYieldTool;
-			} else if (ownedFlags.has("output-schema-mode") && sessionOptions.outputSchema !== undefined) {
-				sessionOptions.outputSchemaMode = "strict";
-			}
-		}
-		normalizeContinueSessionArgs(initialArgs, rawArgs);
-		await exitOnSessionResolutionError(() => validateSessionPersistenceArgs(initialArgs));
-		if (parsedArgs.trustedExtensions?.length) assertTrustedExtensionsLoaded(extensionsResult.errors);
-		for (const message of formatExtensionLoadNotifications(extensionsResult.errors)) startupNotice(message);
-		// With the real extension flag set known, fail fast on unknown flags and invalid enum values: an
-		// unrecognized token would otherwise leak a positional as the prompt and start a real session (#2459).
-		const invalidValues = reportInvalidFlagValues(initialArgs);
-		const unknownFlags = reportUnrecognizedFlags(initialArgs);
-		if (invalidValues || unknownFlags) process.exit(2);
-		rejectNoUiWithoutRpc(parsedArgs);
-		validateRestorePrompt(initialArgs);
-		if (initialArgs.goal !== undefined) {
+		normalizeContinueSessionArgs(parsedArgs);
+		validateRestorePrompt(parsedArgs);
+		if (parsedArgs.goal !== undefined) {
 			validateGoalStartup(
-				initialArgs,
+				parsedArgs,
 				cfgGoalEnabled.get(settingsInstance),
 				pipedInput,
 				cfgPlanDefaultOnStartup.get(settingsInstance) && cfgPlanEnabled.get(settingsInstance),
 			);
 		}
-		if (autoPrintNeedsArgPrompt && initialArgs.messages.length === 0 && initialArgs.fileArgs.length === 0) {
+		if (autoPrintNeedsArgPrompt && parsedArgs.messages.length === 0 && parsedArgs.fileArgs.length === 0) {
 			exitWithoutTerminal();
 		}
 		const processedFiles =
-			initialArgs.fileArgs.length > 0
+			parsedArgs.fileArgs.length > 0
 				? await logger.time("processFileArguments", () => {
 						const { processFileArguments } = require("./cli/file-processor") as typeof FileProcessor;
-						return processFileArguments(initialArgs.fileArgs, {
+						return processFileArguments(parsedArgs.fileArgs, {
 							autoResizeImages: !cfgImagesNoAutoResize.get(settingsInstance),
 						});
 					})
@@ -2416,7 +2236,7 @@ export async function runRootCommand(
 			initialAudios,
 			commandStart: initialCommandStart,
 		} = buildInitialMessage({
-			parsed: initialArgs,
+			parsed: parsedArgs,
 			fileText: processedFiles?.text,
 			fileImages: processedFiles?.images,
 			fileAudios: processedFiles?.audios,
@@ -2434,13 +2254,9 @@ export async function runRootCommand(
 			stdoutIsTTY: process.stdout.isTTY,
 		});
 
-		const preloadProviderRegistrations =
-			isInteractive && autoResumed ? extensionsResult.runtime.pendingProviderRegistrations.slice() : [];
 		const startupContext = {
 			eventBus,
 			subagentEventBus,
-			preloadedExtensions: extensionsResult,
-			deferredExtensionPaths: extensionsResult.deferredPaths,
 			deferRetryFallbackValidation: true,
 			deferInteractiveStartupWork: isInteractive,
 			deferStartupModelCacheHydration:
@@ -2449,7 +2265,10 @@ export async function runRootCommand(
 				!(cfgPlanEnabled.get(settingsInstance) && cfgPlanDefaultOnStartup.get(settingsInstance)),
 		};
 		const createStartupSession = () =>
-			createSession({ ...sessionOptions, ...startupContext, hydrateStartupModelCaches: hydrateLaunchModelCaches });
+			createSession(
+				{ ...sessionOptions, ...startupContext, hydrateStartupModelCaches: hydrateLaunchModelCaches },
+				isInteractive ? [{ id: "warp-events" }] : undefined,
+			);
 		let createdSession: CreateAgentSessionResult;
 		try {
 			createdSession = await createStartupSession();
@@ -2463,8 +2282,6 @@ export async function runRootCommand(
 			await sessionManager.close();
 			sessionManager = undefined;
 			parsedArgs.continue = false;
-			// The failed SDK attempt consumed this queue; the fresh attempt clears source registrations again.
-			extensionsResult.runtime.pendingProviderRegistrations.unshift(...preloadProviderRegistrations);
 			const startupDeadline = sessionOptions.deadline;
 			hydrateLaunchModelCaches = modelRegistry.createStartupModelCacheHydrator();
 			sessionOptions = await buildStartupSessionOptions(undefined);
@@ -2479,7 +2296,6 @@ export async function runRootCommand(
 			session,
 			setToolUIContext,
 			modelFallbackMessage,
-			lspServers,
 			mcpManager,
 			startBackgroundModelDiscovery,
 			hydrateDeferredModelCaches,
@@ -2493,13 +2309,13 @@ export async function runRootCommand(
 
 		const sessionToolNames = session.getAllToolNames();
 		try {
-			validateToolNames(initialArgs.tools, sessionToolNames);
+			validateToolNames(parsedArgs.tools, sessionToolNames);
 		} catch (error) {
 			await session.dispose();
 			const maxRecursionDepth = cfgTaskMaxRecursionDepth.get(settingsInstance);
 			if (
 				error instanceof CliUsageError &&
-				initialArgs.tools?.includes("task") &&
+				parsedArgs.tools?.includes("task") &&
 				!sessionToolNames.includes("task") &&
 				!canSpawnAtDepth(maxRecursionDepth, 0)
 			) {
@@ -2510,7 +2326,6 @@ export async function runRootCommand(
 			throw error;
 		}
 		recordSessionActivation(session.sessionManager);
-		scheduleMarketplaceAutoUpdate(marketplaceAutoUpdateOptions);
 
 		// Cold revive: a `parked` subagent restored from disk has no in-memory reviver, so install one bound to
 		// this top-level session that rebuilds it from its JSONL. Not in ACP: one global factory cannot serve
@@ -2520,7 +2335,6 @@ export async function runRootCommand(
 			authStorage,
 			modelRegistry,
 			settings: settingsInstance,
-			enableLsp: sessionOptions.enableLsp ?? true,
 			eventBus,
 			subagentEventBus,
 		};
@@ -2540,7 +2354,7 @@ export async function runRootCommand(
 		}
 
 		const configuredScope = parsedArgs.models ?? cfgEnabledModels.get(settingsInstance);
-		// Extension providers registered inside createSession: pick their models up before the first frame (#6694).
+		// Pick up models from configured provider catalogs before the first frame.
 		if (configuredScope.length > 0) {
 			const rebuilt = await logger.time(
 				"rebuildScopedModels",
@@ -2552,11 +2366,10 @@ export async function runRootCommand(
 			);
 			if (rebuilt) scopedModels = rebuilt;
 		}
-		// Interactive-only warmup runs after the live composer has had time to handle input; first-turn
-		// dependencies (deferred extensions and MCP) also start on demand.
+		// Interactive-only warmup runs after the live composer has had time to handle input; deferred MCP
+		// discovery and other first-turn work also start on demand.
 		const startDeferredStartupWork = (_interactive: InteractiveMode): void => {
 			startDeferredInteractiveWork?.();
-			void session.loadDeferredExtensions();
 			const startCatalogDependentWork = () => {
 				session.startHintCompression();
 				session.validateRetryFallbackChains();
@@ -2830,9 +2643,8 @@ export async function runRootCommand(
 					VERSION,
 					notifs,
 					versionCheckPromise,
-					initialArgs.messages,
+					parsedArgs.messages,
 					setToolUIContext,
-					lspServers,
 					mcpManager,
 					// An auto-resume that failed to restore its model started fresh.
 					Boolean(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || foreignSource),
@@ -2845,7 +2657,7 @@ export async function runRootCommand(
 					initialCommandStart,
 					startDeferredStartupWork,
 					startupLease,
-					initialArgs.goal,
+					parsedArgs.goal,
 					parsedArgs.restore
 						? async () => {
 								const { restoreSession } = await import("./task/restore");
@@ -2866,12 +2678,12 @@ export async function runRootCommand(
 			const { runPrintMode } = await import("./modes/print-mode");
 			const exitCode = await runPrintMode(session, {
 				mode,
-				messages: initialArgs.messages,
+				messages: parsedArgs.messages,
 				initialMessage,
 				initialImages,
 				initialAudios,
 				initialCommandStart,
-				printThoughts: initialArgs.printThoughts,
+				printThoughts: parsedArgs.printThoughts,
 				planYolo: parsedArgs.planYolo,
 				mcpManager,
 				deadline: sessionOptions.deadline,

@@ -31,7 +31,6 @@ describe("InputController Python prompt prefix", () => {
 			expect(t.fn.startPendingSubmission).toHaveBeenCalledWith(submission, { clearEditor: false });
 			expect(t.onInput.mock.calls).toEqual([[expect.objectContaining(submission)]]);
 			expect(t.handlePythonCommand).not.toHaveBeenCalled();
-			expect(t.fn.handleBtwCommand).not.toHaveBeenCalled();
 		},
 	);
 
@@ -41,13 +40,6 @@ describe("InputController Python prompt prefix", () => {
 	])("keeps space-separated Python shortcut %p available", async (text, excluded) => {
 		const t = await submit(text);
 		expect(t.handlePythonCommand).toHaveBeenCalledWith("print(1)", excluded);
-		expect(t.onInput).not.toHaveBeenCalled();
-	});
-
-	it("runs a `?` draft as the /btw side question it stands for", async () => {
-		const t = await submit("? what does this do");
-		expect(t.fn.handleBtwCommand.mock.calls.map(call => call[0])).toEqual(["what does this do"]);
-		expect(t.handlePythonCommand).not.toHaveBeenCalled();
 		expect(t.onInput).not.toHaveBeenCalled();
 	});
 });

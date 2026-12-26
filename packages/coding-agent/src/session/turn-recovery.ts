@@ -370,7 +370,7 @@ export interface TurnRecoveryHost {
 	 */
 	unexpectedStopAbortSignal?(): AbortSignal;
 	sessionId(): string;
-	emitSessionEvent(event: AgentSessionEvent, options?: { detachExtensions?: boolean }): Promise<void>;
+	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	scheduleAgentContinue(
 		options: AgentContinueOptions & {
 			source: string;
@@ -4096,7 +4096,7 @@ export class TurnRecovery {
 			// A dropped continuation (cancel, newer prompt, abort, compaction) leaves nothing to end the saga.
 			onSkip: () => {
 				if (this.#retryContinuation !== continuation || this.#retryAttempt === 0) return;
-				void this.#endCancelledRetry({ detachExtensions: true }).catch(error =>
+				void this.#endCancelledRetry().catch(error =>
 					logger.error("Closing a retry saga after its continuation was skipped threw", {
 						error: error instanceof Error ? error.message : String(error),
 					}),
@@ -4126,15 +4126,17 @@ export class TurnRecovery {
 	}
 
 	/** Closes the retry saga after a cancel; a no-op once another path closed it. */
-	async #endCancelledRetry(options?: { detachExtensions?: boolean }): Promise<false> {
+	async #endCancelledRetry(): Promise<false> {
 		const attempt = this.#retryAttempt;
 		if (attempt === 0) return false;
 		this.#retryAttempt = 0;
 		this.#retryAbortController = undefined;
-		await this.#host.emitSessionEvent(
-			{ type: "auto_retry_end", success: false, attempt, finalError: "Retry cancelled" },
-			options,
-		);
+		await this.#host.emitSessionEvent({
+			type: "auto_retry_end",
+			success: false,
+			attempt,
+			finalError: "Retry cancelled",
+		});
 		this.#clearPendingRetryErrors();
 		this.resolveRetry();
 		return false;
@@ -4220,7 +4222,7 @@ export class TurnRecovery {
 		await this.#closingRetry?.settled;
 		// An interrupted wait owns its end event.
 		if (this.#retryAttempt > 0 && !this.#retryAbortController) {
-			await this.#endCancelledRetry({ detachExtensions: true });
+			await this.#endCancelledRetry();
 		}
 	}
 

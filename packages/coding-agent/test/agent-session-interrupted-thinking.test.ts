@@ -3,7 +3,6 @@ import { type AgentMessage, agentLoop } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import {
 	type CustomMessage,
 	convertToLlm,
@@ -13,13 +12,7 @@ import {
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-import {
-	createExtensionSession,
-	createTestSession,
-	disposeTestSessions,
-	sonnet,
-	type TestSession,
-} from "./helpers/t-agent-session-7";
+import { createTestSession, disposeTestSessions, sonnet, type TestSession } from "./helpers/t-agent-session-7";
 import { until } from "./helpers/until";
 
 const REASONING_TEXT = "I have partly reasoned through the implementation and should preserve this.";
@@ -60,9 +53,9 @@ describe("convertToLlm empty user-interrupted assistant", () => {
 });
 
 describe("AgentSession interrupted thinking persistence", () => {
-	async function createSession(model: Model = GPT, extension?: ExtensionFactory): Promise<TestSession> {
+	async function createSession(model: Model = GPT): Promise<TestSession> {
 		const options = { model, agent: { convertToLlm }, settings: { "advisor.enabled": false, "todo.enabled": false } };
-		const harness = extension ? await createExtensionSession(extension, options) : createTestSession(options);
+		const harness = createTestSession(options);
 		harness.settings.setModelRole("default", `${model.provider}/${model.id}`);
 		return harness;
 	}
@@ -162,24 +155,6 @@ describe("AgentSession interrupted thinking persistence", () => {
 		expect(messages.some(isHidden)).toBe(kept);
 		// Without continuity nothing replays the reasoning: the thinking-only assistant drops out of the request.
 		expect(JSON.stringify(convertToLlm(messages, GPT)).includes(reasoning)).toBe(kept);
-	});
-
-	it("makes hidden continuity available in agent state before awaited message_end delivery finishes", async () => {
-		const release = Promise.withResolvers<void>();
-		const entered = Promise.withResolvers<void>();
-		const harness = await createSession(GPT, pi => {
-			pi.on("message_end", async () => {
-				entered.resolve();
-				await release.promise;
-			});
-		});
-		const persisted = entryAppended(harness.sessionManager, isHiddenEntry);
-		emit(harness, thinking());
-		await entered.promise;
-
-		expect(harness.session.agent.state.messages.some(isHidden)).toBe(true);
-		release.resolve();
-		await persisted;
 	});
 
 	it.each([

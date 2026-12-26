@@ -31,14 +31,15 @@ import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { peakBuckets, sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { errorMessage, formatDuration, formatNumber, getProjectDir, sanitizeText } from "@oh-my-pi/pi-utils";
+import { errorMessage, formatDuration, formatNumber, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { ModelRegistry } from "../config/model-registry";
 import { isManagedMCPOAuthCredentialId } from "../mcp/oauth-flow";
 import { Settings } from "../config/settings";
-import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
+import { discoverAuthStorage } from "../sdk";
 import { resolveAuthBrokerConfig } from "../session/auth-broker-config";
 import { resetAccountLockKey } from "../session/codex-auto-reset";
+import { getGlobalFastCoordinator } from "../session/global-fast";
 import {
 	checkCodexBalance,
 	logResetSpend,
@@ -98,10 +99,6 @@ export interface UsageCommandArgs {
 	history?: boolean;
 	/** History window in days (with `history` or the `clients` action). */
 	days?: number;
-	/** CLI `-e <path>` extension paths to load before fetching live reports. */
-	extensions?: string[];
-	/** Skip extension discovery; only load explicit `extensions`. */
-	noExtensions?: boolean;
 }
 
 export interface UsagePolicyDiagnosticsOptions {
@@ -1201,26 +1198,11 @@ export function formatUsageHistory(
 	return lines.join("\n");
 }
 
-/**
- * Load extension usage providers and refresh broker credentials, so usage
- * lookups see every provider and account the live session would.
- */
-async function loadUsageSources(
-	cmd: UsageCommandArgs,
-	settings: Settings,
-	authStorage: AuthStorage,
-): Promise<ModelRegistry> {
+/** Build the configured model registry and refresh broker credentials for usage lookups. */
+async function createUsageRegistry(settings: Settings, authStorage: AuthStorage): Promise<ModelRegistry> {
 	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
-	// Extensions contribute usage providers via `registerProvider(name, { usage })`;
-	// without loading them their accounts land in `accountsWithoutUsage`.
-	await loadCliExtensionProviders(modelRegistry, settings, getProjectDir(), {
-		additionalExtensionPaths: cmd.extensions,
-		disableExtensionDiscovery: cmd.noExtensions,
-		includeAmbientHooks: false,
-		discoverModels: false,
-	});
 	// The broker may serve reports for credentials newer than the local
-	// snapshot. Refresh before probing extension providers with local keys
+	// snapshot. Refresh before probing configured providers with local keys
 	// and before labeling accounts; offline brokers keep the cached snapshot.
 	try {
 		await authStorage.credentials.revalidate();
@@ -1528,7 +1510,7 @@ async function runUsageResetCommand(
 		}
 		providers = [provider];
 	}
-	const modelRegistry = await loadUsageSources(cmd, settings, authStorage);
+	const modelRegistry = await createUsageRegistry(settings, authStorage);
 	const baseUrlResolver = (provider: string) => modelRegistry.getProviderBaseUrl(provider);
 	// Codex's listing requests carry no timeout of their own (Claude's discovery
 	// bounds each request), so a stalled endpoint cannot hang a script.
@@ -1707,6 +1689,23 @@ async function runUsageResetCommand(
 	});
 	const message = oneLine(describeRedeemOutcome({ ...result, reason: maskOptionalText(result.reason) }, label));
 	if (result.ok) {
+		if (provider === "openai-codex") {
+			try {
+				const coordinator = getGlobalFastCoordinator(settings.getAgentDir());
+				await coordinator.noteCodexResetMarker(lockKey, Date.now());
+				if (authStorage.usage.reports) {
+					const reports = await authStorage.usage.reports({
+						provider,
+						baseUrlResolver,
+						background: true,
+						signal: AbortSignal.timeout(30_000),
+					});
+					if (reports) await coordinator.observeUsageReports(reports);
+				}
+			} catch (error) {
+				logger.debug("Manual Codex reset usage refresh failed", { error: String(error) });
+			}
+		}
 		process.stdout.write(`${message}\n`);
 	} else {
 		failUsageReset(message);
@@ -1720,9 +1719,8 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 		if (cmd.action === "invalidate") {
 			const provider = cmd.provider?.toLowerCase();
 			if (provider) {
-				// Usage providers registered by extensions and broker credentials newer than
-				// the cached snapshot count too, so load both before rejecting the id.
-				await loadUsageSources(cmd, settings, authStorage);
+				// Broker credentials newer than the cached snapshot count too, so refresh before rejecting the id.
+				await createUsageRegistry(settings, authStorage);
 				const storedAccounts = collectStoredAccounts(authStorage);
 				const known =
 					authStorage.usage.providerFor(provider) !== undefined ||
@@ -1845,7 +1843,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			globalReservePct: cfgRetryUsageReservePct.get(settings),
 			getAccountPolicy: (provider, identity) => authStorage.oauth.policy(provider, identity),
 		};
-		const modelRegistry = await loadUsageSources(cmd, settings, authStorage);
+		const modelRegistry = await createUsageRegistry(settings, authStorage);
 		const reports =
 			(await authStorage.usage.reports({
 				baseUrlResolver: provider => modelRegistry.getProviderBaseUrl(provider),

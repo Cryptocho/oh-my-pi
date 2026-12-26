@@ -24,7 +24,7 @@ function createSession(): { session: ToolSession; dispose(): void } {
 	const session = {
 		cwd: tmpDir,
 		hasUI: false,
-		enableLsp: false,
+
 		getSessionFile: () => path.join(tmpDir, "session.jsonl"),
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => path.join(tmpDir, "artifacts"),

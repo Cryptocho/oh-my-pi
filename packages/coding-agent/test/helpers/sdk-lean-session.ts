@@ -14,15 +14,14 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./agent-session-setup";
 import { asGlobalFetch } from "./fetch-mock";
 
-/** Startup options that skip every ambient scan; spread before per-test overrides. */
+/** Startup options that skip ambient resources unrelated to a focused SDK test. */
 export const LEAN_STARTUP = {
-	disableExtensionDiscovery: true,
 	skills: [],
 	contextFiles: [],
 	promptTemplates: [],
 	slashCommands: [],
 	enableMCP: false,
-	enableLsp: false,
+
 	skipPythonPreflight: true,
 } satisfies Partial<CreateAgentSessionOptions>;
 

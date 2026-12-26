@@ -82,15 +82,7 @@ describe("InteractiveMode todo HUD", () => {
 	async function reopen(): Promise<void> {
 		await session.sessionManager.flush();
 		session = newSession(await SessionManager.open(session.sessionManager.getSessionFile()!));
-		mode = new InteractiveMode(
-			session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			createModeTerminal().frame,
-		);
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, createModeTerminal().frame);
 		extraModes.push(mode);
 		await mode.reloadTodos();
 	}

@@ -9,48 +9,32 @@
  *
  * Because of that, this preparser must respect the same value-consumption
  * contract as `args.ts`: known string-valued flags usually consume the next
- * token even when it starts with `-`, except for string flags that can be
- * shadowed by preloaded boolean extensions (currently `--plan`). Optional-value
- * flags (`--resume`, `--session`, `-r`) consume the next token only when it
- * doesn't look like another flag. Without this, `omp --system-prompt --profile
- * foo` silently activates profile `foo`
- * instead of passing the literal `--profile` to the system prompt and `foo`
- * as a positional message.
+ * token even when it starts with `-`, except `--plan`, which only accepts a
+ * value-like token. Optional-value flags (`--resume`, `--session`, `-r`)
+ * consume the next token only when it doesn't look like another flag. Without
+ * this, `omp --system-prompt --profile foo` would activate profile `foo`
+ * instead of passing the literal `--profile` to the system prompt.
  *
  * The shared classification lives in {@link ./flag-tables}, imported below,
  * so the bootstrap and `args.ts` reference one source of truth instead of
  * maintaining parallel constants.
  *
- * An unclassified bare long option (one not in any flag table) is treated as a
- * possible extension string flag, but the bootstrap mirrors `parseArgs`'
- * extension-flag rules ({@link ./args}): a string extension flag consumes its
- * successor ONLY when that successor is value-like (does not start with `-`), and
- * a boolean extension flag consumes nothing. So the successor is forwarded
- * untouched (and never read as a global `--profile`/`--alias`) only when it is
- * value-like; a flag-looking successor is left for normal processing, so
- * `omp --some-ext-flag --profile work` still selects a profile. Known value-less
- * launch flags ({@link VALUELESS_FLAGS}) are exempt so a trailing profile after
- * them also activates (`omp --print --profile work`).
+ * Unknown flags have no value-consumption semantics. A trailing profile after a
+ * known value-less launch flag still activates (`omp --print --profile work`).
  */
 
 import { isSubcommand, LAUNCH_FLAG_COMMANDS } from "../cli-commands";
 import {
-	EXTENSION_SHADOWABLE_STRING_FLAGS,
-	isUnknownLongValueCandidate,
 	OPTIONAL_FLAGS,
 	OPTIONAL_VALUE_FLAGS,
 	PROFILE_BOOTSTRAP_BOUNDARY_ARG,
 	STRING_VALUE_FLAGS,
+	VALUE_LIKE_STRING_FLAGS,
 } from "./flag-tables";
 
 function needsBoundaryAfterGlobalStrip(stripped: readonly string[]): boolean {
 	const previous = stripped[stripped.length - 1];
-	return (
-		previous !== undefined &&
-		(OPTIONAL_VALUE_FLAGS.has(previous) ||
-			EXTENSION_SHADOWABLE_STRING_FLAGS.has(previous) ||
-			isUnknownLongValueCandidate(previous))
-	);
+	return previous !== undefined && (OPTIONAL_VALUE_FLAGS.has(previous) || VALUE_LIKE_STRING_FLAGS.has(previous));
 }
 
 export interface ProfileBootstrapResult {
@@ -148,30 +132,9 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 			continue;
 		}
 
-		// Known string flags normally consume flag-looking values (for example
-		// `--system-prompt --profile foo` means the system prompt is literally
-		// `--profile`). A small allow-list of built-ins can be shadowed by boolean
-		// extensions before extension metadata is loaded; those mirror extension
-		// consumption here so `--plan --profile work` still activates `work`.
-		//
-		// An unclassified bare long option (`--xxx` with no `=`) may be an extension
-		// string flag that consumes the next token as its value. The bootstrap runs
-		// before extensions load, so it cannot consult the extension flag table; it
-		// therefore mirrors the value-consumption rule `parseArgs` applies to
-		// extension flags (./args.ts): a string extension flag consumes its successor
-		// ONLY when that successor is value-like (does not start with `-`), and a
-		// boolean extension flag consumes nothing. So protect (forward + skip) the
-		// successor only when it is value-like — `omp --bar val --profile work` keeps
-		// `val` with `--bar` and still extracts the trailing profile — and otherwise
-		// forward just the flag, letting the loop process a flag-looking successor so
-		// a trailing global flag still applies (`omp --some-ext-bool --profile work`
-		// selects profile `work`). A `--` successor is deliberately NOT protected
-		// here: it falls through to the end-of-options arm above, keeping `--` a
-		// single, consistent meaning instead of being swallowed as a flag value.
-		// Known value-less launch flags are exempt so a trailing profile still
-		// activates (`omp --print --profile work`). Unknown candidates exclude the
-		// known string and optional-value flags, so checking them first is safe.
-		if (EXTENSION_SHADOWABLE_STRING_FLAGS.has(arg) || isUnknownLongValueCandidate(arg)) {
+		// `--plan` accepts only a value-like successor, so let a following
+		// `--profile` be extracted rather than consumed as its value.
+		if (VALUE_LIKE_STRING_FLAGS.has(arg)) {
 			canDispatchSubcommand = false;
 			stripped.push(arg);
 			const next = argv[index + 1];

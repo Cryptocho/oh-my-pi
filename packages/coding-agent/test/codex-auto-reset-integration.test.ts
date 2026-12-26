@@ -5,11 +5,12 @@ import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { createExtensionRuntime } from "../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import { createAcpExtensionUiContext } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { builtinRunnerFor, withBuiltinRunner } from "../src/session/agent-session-internal";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { createCodexAutoRedeemCoordinator } from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -144,18 +145,21 @@ describe("Codex saved-reset automation", () => {
 		managers.push(sessionManager);
 		const coordinator = createCodexAutoRedeemCoordinator();
 		coordinator.resetLockPath = options.resetLockPath ?? `${tempDir.path()}/agent.db`;
-		const session = new AgentSession({
-			agent,
-			sessionManager,
-			settings,
-			modelRegistry: registry,
-			codexResetCoordinator: coordinator,
-			extensionRunner:
+		const session = new AgentSession(
+			withBuiltinRunner(
+				{
+					agent,
+					sessionManager,
+					settings,
+					modelRegistry: registry,
+					codexResetCoordinator: coordinator,
+					interactivePrompts: acpForm,
+				},
 				acpForm === undefined
 					? undefined
-					: new ExtensionRunner([], new ExtensionRuntime(), tempDir.path(), sessionManager, registry),
-			interactivePrompts: acpForm,
-		});
+					: new ExtensionRunner([], createExtensionRuntime(), tempDir.path(), sessionManager, registry),
+			),
+		);
 		sessions.push(session);
 		const notices: string[] = [];
 		session.subscribe(event => {
@@ -164,7 +168,7 @@ describe("Codex saved-reset automation", () => {
 		return { session, targets, notices, coordinator };
 	}
 
-	/** Initializes extensions with ACP's elicitation-bridged UI context, installed whether or not the client can show forms. */
+	/** Initializes the builtin runtime with ACP's elicitation-bridged UI context. */
 	async function attachAcpClient(session: AgentSession, form: boolean): Promise<string[]> {
 		const elicitations: string[] = [];
 		const connection = {
@@ -272,7 +276,7 @@ describe("Codex saved-reset automation", () => {
 		await session.fetchUsageReports(undefined, true);
 		await coordinator.sweepPromise;
 		// Expiry salvage is consent-free; it does not ask an ACP client that cannot display forms.
-		expect(session.extensionRunner?.hasUI()).toBe(true);
+		expect(builtinRunnerFor(session)?.hasUI()).toBe(true);
 		expect(elicitations).toEqual([]);
 		expect(targets).toHaveLength(1);
 		expect(notices).toEqual([]);

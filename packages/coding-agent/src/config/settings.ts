@@ -2171,25 +2171,6 @@ export class Settings {
 		return this.#configPath ?? path.join(this.#agentDir, MAIN_CONFIG_FILENAMES[0]);
 	}
 
-	/**
-	 * Provenance of the effective `extensions` array for extension-root
-	 * sub-discovery. `"project"` only when a project settings provider owns it
-	 * (`.omp/config.yml` or `.omp/settings.json`, both merged into the project
-	 * layer) and no higher user-level layer (a `--config` overlay or a runtime
-	 * override) replaces it; otherwise `"user"`.
-	 * Callers pass this into {@link EffectiveExtensionRoots.configuredLevel} so
-	 * discovery labels roots by the authority that produced them rather than
-	 * re-deriving provenance from a partial disk scan. An {@link overlay} whose
-	 * own layers leave `extensions` alone reports its parent's level.
-	 */
-	extensionsSourceLevel(): "user" | "project" {
-		if (Object.hasOwn(this.#overrides, "extensions")) return "user";
-		if (Object.hasOwn(this.#configOverlay, "extensions")) return "user";
-		if (Object.hasOwn(this.#project, "extensions")) return "project";
-		if (this.#parent && !Object.hasOwn(this.#global, "extensions")) return this.#parent.extensionsSourceLevel();
-		return "user";
-	}
-
 	#modelRolesFromLayer(layer: RawSettings): Record<string, string> {
 		const value = getByPath(layer, ["modelRoles"]);
 		if (!isRecord(value)) return {};
@@ -4117,21 +4098,11 @@ export class Settings {
 				}
 				return undefined;
 			};
-			const webSearchSelector = (provider: string): string[] => {
-				const selector = bundledSelector(provider, model => model.webSearchModel);
-				return selector ? [selector] : [];
-			};
 			const geminiSelectors = (model: string): string[] => [`google/${model}`];
 			const webSelectors = (provider: string, geminiModel: string): string[] => {
 				switch (provider) {
 					case "gemini":
 						return geminiSelectors(geminiModel);
-					case "anthropic":
-						return webSearchSelector("anthropic");
-					case "codex":
-						return webSearchSelector("openai-codex");
-					case "xai":
-						return webSearchSelector("xai");
 					case "auto":
 						return [];
 					default:
@@ -4152,11 +4123,6 @@ export class Settings {
 			);
 			const isWebSelectorExcluded = (selector: string): boolean => {
 				if (excludedWebProviders.has("gemini") && geminiSelectors(geminiModel).includes(selector)) return true;
-				if (excludedWebProviders.has("anthropic") && selector.startsWith("anthropic/")) return true;
-				if (excludedWebProviders.has("codex") && selector.startsWith("openai-codex/")) return true;
-				if (excludedWebProviders.has("xai") && (selector.startsWith("xai/") || selector.startsWith("xai-oauth/"))) {
-					return true;
-				}
 				for (const provider of excludedWebProviders) {
 					if (selector === `web/${provider}`) return true;
 				}

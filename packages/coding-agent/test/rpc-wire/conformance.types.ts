@@ -26,9 +26,6 @@ import type {
 	RpcAskDialogQuestion,
 	RpcAvailableCommandsUpdateFrame,
 	RpcAvailableSlashCommand,
-	RpcBtwDeltaFrame,
-	RpcBtwHistoryRecord,
-	RpcBtwRecordFrame,
 	RpcCommand,
 	RpcControlOpenStateFrame,
 	RpcControlRequestsUpdateFrame,
@@ -37,15 +34,6 @@ import type {
 	RpcDictationTranscriptFrame,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
-	RpcHostToolCallRequest,
-	RpcHostToolCancelRequest,
-	RpcHostToolDefinition,
-	RpcHostToolResult,
-	RpcHostToolUpdate,
-	RpcHostUriCancelRequest,
-	RpcHostUriRequest,
-	RpcHostUriResult,
-	RpcHostUriSchemeDefinition,
 	RpcLiveEndFrame,
 	RpcLiveLevelsFrame,
 	RpcLivePhaseFrame,
@@ -66,7 +54,6 @@ import type {
 import type * as Wire from "@oh-my-pi/pi-coding-agent/modes/rpc/wire/rpc-wire.generated";
 import type { RestoredQueuedMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { SessionStats } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { BtwHistoryTurn } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import type { UsageLimitState } from "@oh-my-pi/pi-coding-agent/session/usage-limit";
 import type { ContextUsage } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/types";
 import type { LogoutAccount } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/logout-account-selector";
@@ -223,21 +210,9 @@ export type Frames = Assert<
 		dictationState: Outbound<RpcDictationStateFrame, Wire.DictationStateEvent>;
 		dictationTranscript: Outbound<RpcDictationTranscriptFrame, Wire.DictationTranscriptEvent>;
 		dictationEnd: Outbound<RpcDictationEndFrame, Wire.DictationEndEvent>;
-		btwDelta: Outbound<RpcBtwDeltaFrame, Wire.BtwDeltaEvent>;
-		btwRecord: Outbound<RpcBtwRecordFrame, Wire.BtwRecordEvent>;
-		hostToolCall: Outbound<RpcHostToolCallRequest, Wire.HostToolCallRequest>;
-		hostToolCancel: Outbound<RpcHostToolCancelRequest, Wire.HostToolCancelRequest>;
-		hostUriRequest: Outbound<RpcHostUriRequest, Wire.HostUriRequest>;
-		hostUriCancel: Outbound<RpcHostUriCancelRequest, Wire.HostUriCancelRequest>;
 		askQuestion: Outbound<RpcAskDialogQuestion, Wire.AskQuestion>;
 		askOption: Outbound<RpcAskDialogQuestion["options"][number], Wire.AskOption>;
 		askAnswer: Inbound<Wire.AskAnswer, Extract<RpcExtensionUIResponse, { answers: unknown }>["answers"][number]>;
-		hostToolDefinition: Inbound<Wire.HostToolDefinition, RpcHostToolDefinition>;
-		hostUriScheme: Inbound<Wire.HostUriSchemeDefinition, RpcHostUriSchemeDefinition>;
-		hostToolUpdate: Inbound<Wire.HostToolUpdate, RpcHostToolUpdate>;
-		hostToolResult: Inbound<Wire.HostToolResult, RpcHostToolResult>;
-		hostToolPayload: Inbound<Wire.HostToolResultPayload, RpcHostToolResult["result"]>;
-		hostUriResult: Inbound<Wire.HostUriResult, RpcHostUriResult>;
 		uiValue: Inbound<Wire.ValueUiResponse, Extract<RpcExtensionUIResponse, { value: unknown }>>;
 		uiConfirm: Inbound<Wire.ConfirmUiResponse, Extract<RpcExtensionUIResponse, { confirmed: unknown }>>;
 		uiCancel: Inbound<Wire.CancelUiResponse, Extract<RpcExtensionUIResponse, { cancelled: unknown }>>;
@@ -247,12 +222,7 @@ export type Frames = Assert<
 	}>
 >;
 /** Every inbound frame type the server reads is a wire inbound frame. */
-export type InboundSet = Assert<
-	Same<
-		Wire.RpcInbound["type"],
-		RpcExtensionUIResponse["type"] | RpcHostToolUpdate["type"] | RpcHostToolResult["type"] | RpcHostUriResult["type"]
-	>
->;
+export type InboundSet = Assert<Same<Wire.RpcInbound["type"], RpcExtensionUIResponse["type"]>>;
 
 // --- State and results --------------------------------------------------------
 
@@ -290,10 +260,7 @@ export type State = Assert<
 		slashSubcommand: Outbound<NonNullable<RpcAvailableSlashCommand["subcommands"]>[number], Wire.SlashSubcommand>;
 		subagentSnapshot: Outbound<RpcSubagentSnapshot, Wire.SubagentSnapshot>;
 		subagentMessages: Outbound<RpcSubagentMessagesResult, Wire.SubagentMessages>;
-		btwHistoryRecord: Outbound<RpcBtwHistoryRecord, Wire.BtwHistoryRecord>;
-		btwHistoryTurn: Outbound<BtwHistoryTurn, Wire.BtwHistoryTurn>;
 		logoutAccount: Outbound<LogoutAccount, Wire.LogoutAccount>;
-		btwStatuses: Same<BtwHistoryTurn["status"], Wire.BtwStatus>;
 		model: OutboundSubset<Model, Wire.ModelInfo>;
 		modelCost: OutboundSubset<Model["cost"], Wire.ModelCost>;
 		thinkingConfig: OutboundSubset<NonNullable<Model["thinking"]>, Wire.ThinkingConfig>;

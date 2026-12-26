@@ -12,8 +12,8 @@ it("retains the discovered config and source for reauth even after connection fa
 	const manager = new MCPManager(dir.path());
 	const config: MCPStdioServerConfig = { type: "stdio", command: process.execPath, args: ["-e", "process.exit(0)"] };
 	const source: SourceMeta = {
-		provider: "claude-plugins",
-		providerName: "Claude Code Marketplace",
+		provider: "mcp-json",
+		providerName: "MCP config",
 		path: dir.join(".mcp.json"),
 		level: "user",
 	};

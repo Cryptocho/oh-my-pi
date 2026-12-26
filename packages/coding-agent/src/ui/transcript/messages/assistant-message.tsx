@@ -51,7 +51,7 @@ import {
 import { holdPartialTableRow, speculativeStreamingSource } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { formatDuration, formatNumber, logger } from "@oh-my-pi/pi-utils";
+import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { RichTextTermChip } from "../../../atoms";
 import type { SecretObfuscator } from "../../../secrets/obfuscator";
@@ -74,8 +74,6 @@ import {
 	assistantShowsError,
 	resolveAssistantErrorPresentation,
 } from "../../../session/transcript/transcript-render-helpers";
-import type { AssistantTextRenderer, AssistantThinkingRenderer } from "../../../extensibility/extensions/render-types";
-import { extensionTheme, renderExtension } from "../../extensions/render-output";
 import type { WireReferenceResolver } from "../../../atoms";
 import { type EmbedHost, EmbedFigure, parseEmbed } from "../figures/embed";
 import { figureSegments, holdPartialEmbed, mightHaveFigures, SvgFence } from "../figures/figure-markdown";
@@ -172,43 +170,10 @@ export interface AssistantMessageModel {
 	readonly reacts?: boolean;
 	/** `retry`, `copy-error`, `switch-model`, `copy-answer` and turn hold-menu actions. */
 	readonly onAction?: (act: string, copyText?: string) => void;
-	/** Extension text renderers: display-only transforms of each text block's Markdown, in order. */
-	readonly textRenderers?: Reactive<readonly AssistantTextRenderer[]>;
-	/** Extension thinking renderers: drawn under each shown thinking block, in order. */
-	readonly thinkingRenderers?: Reactive<readonly AssistantThinkingRenderer[]>;
 	/** Index in the full reply of this segment's first block (a segment drawn after a tool call). */
 	readonly contentOffset?: number;
 	/** The session's fleet: `agent://<id>` / `proc://<id>` references in the prose are live chips (`md` marks). */
 	readonly fleet?: FleetView;
-}
-
-/** Renderers that threw once: reported once, then their input is drawn. */
-const failedTextRenderers = new WeakSet<AssistantTextRenderer>();
-
-/**
- * `text` through the extension text renderers (`message` is a deep copy: renderers are
- * display-only); a renderer that throws or returns nothing leaves its input.
- */
-/** Text part `contentIndex` of `message` as the extensions' text renderers draw it (in order). */
-export function renderAssistantText(
-	renderers: readonly AssistantTextRenderer[],
-	message: AssistantMessage,
-	contentIndex: number,
-	text: string,
-	streaming: boolean,
-): string {
-	let out = text;
-	for (const renderer of renderers) {
-		try {
-			const rendered = renderer({ message, contentIndex, text: out, streaming });
-			if (typeof rendered === "string") out = rendered;
-		} catch (error) {
-			if (failedTextRenderers.has(renderer)) continue;
-			failedTextRenderers.add(renderer);
-			logger.warn("Assistant text renderer failed; drawing its input", { error: String(error) });
-		}
-	}
-	return out;
 }
 
 /** One rendered part of the reply, by slot (its node key). */
@@ -248,13 +213,6 @@ type Part =
 			hidden: boolean;
 			spaceAfter: boolean;
 	  }
-	| {
-			kind: "thinkingExtension";
-			/** The thinking block's index in the full reply, and among the reply's thinking blocks. */
-			contentIndex: number;
-			thinkingIndex: number;
-			text: string;
-	  }
 	| { kind: "image"; image: ImageContent; tool: boolean; path?: string }
 	| { kind: "reads"; media: ReadonlyMap<string, ToolResultMedia> }
 	| { kind: "error"; error: ErrorPart };
@@ -290,7 +248,6 @@ interface ThinkingRun {
 	took?: number;
 	start?: number;
 	tokens: number;
-	extensions?: Extract<Part, { kind: "thinkingExtension" }>[];
 }
 
 function hasVisibleText(content: AssistantMessage["content"][number]): boolean {
@@ -465,16 +422,11 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const liveThought = live && tail !== undefined ? tailIndex : -1;
 		const toggles = toggled();
 		const tokens = answer.usage.reasoningTokens ?? answer.usage.output;
-		const textRenderers = read(model.textRenderers) ?? [];
-		const thinkingRenderers = read(model.thinkingRenderers) ?? [];
-		const offset = model.contentOffset ?? 0;
-		let view: AssistantMessage | undefined;
-		let thinkingIndex = 0;
 		let run: ThinkingRun | undefined;
 		const finishThinking = () => {
 			if (!run) return;
 			// Keep the first key (and any fold choice) as the provider opens more reasoning items.
-			const { first, last, text, took, start, tokens, extensions } = run;
+			const { first, last, text, took, start, tokens } = run;
 			run = undefined;
 			const streaming = live && last === tailIndex;
 			const thinkingLive = last === liveThought;
@@ -493,9 +445,6 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				hidden: hide,
 				spaceAfter: lastVisible > last,
 			});
-			if (extensions) {
-				for (const extension of extensions) out.set(`x${extension.contentIndex - offset}`, extension);
-			}
 		};
 		for (let i = 0; i < displayed.content.length; i++) {
 			const content = displayed.content[i]!;
@@ -503,16 +452,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 			if (content.type === "text" && !canonicalizeMessage(content.text)) continue;
 			if (content.type !== "thinking") finishThinking();
 			if (content.type === "text") {
-				const rendered =
-					textRenderers.length > 0
-						? renderAssistantText(
-								textRenderers,
-								(view ??= structuredClone(current.raw)),
-								offset + i,
-								content.text,
-								streaming,
-							)
-						: content.text;
+				const rendered = content.text;
 				if (model.spoken) {
 					const text = providerDisplayText(rendered.trim(), obfuscator, streaming, wireRefs);
 					out.set(`t${i}`, { kind: "spoken", text: replaceTabs(text) });
@@ -605,7 +545,6 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					} else if (figure.kind !== "chart") out.set(`${figure.kind}:${slot()}`, figure);
 				}
 			} else if (content.type === "thinking") {
-				const ordinal = thinkingIndex++;
 				const text = thinkingText(content, proseOnly);
 				if (!text) continue;
 				const thinkingLive = i === liveThought;
@@ -628,15 +567,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					if (took !== undefined) run.took = (run.took ?? 0) + took;
 					run.tokens = count || run.tokens;
 				}
-				if (thinkingRenderers.length > 0) {
-					(run.extensions ??= []).push({
-						kind: "thinkingExtension",
-						contentIndex: offset + i,
-						thinkingIndex: ordinal,
-						text: providerDisplayText(content.thinking, obfuscator, streaming),
-					});
-				}
-				// Plain terminals render independent Markdown blocks, with extension output beneath each.
+				// Plain terminals render independent Markdown blocks.
 				if (!native) finishThinking();
 			} else if (content.type === "image" && content.data && content.mimeType && showImages) {
 				out.set(`i${i}`, { kind: "image", image: content, tool: false });
@@ -762,7 +693,6 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 						embedHost={model.embedHost}
 						showFigureImages={showFigureImages}
 						rate={() => read(model.thinkingRate) ?? 0}
-						thinkingRenderers={() => read(model.thinkingRenderers) ?? []}
 						fleet={model.fleet}
 					/>
 				)}
@@ -875,7 +805,6 @@ function ReplyPart(props: {
 	embedHost?: EmbedHost;
 	showFigureImages: () => boolean;
 	rate: () => number;
-	thinkingRenderers: () => readonly AssistantThinkingRenderer[];
 	fleet: FleetView | undefined;
 }): JSXNode {
 	const initial = untrack(props.part);
@@ -1055,28 +984,6 @@ function ReplyPart(props: {
 					term={() => ({ source: thinking()?.text, chips: thinking()?.termChips })}
 				/>
 			</section>
-		);
-	}
-	if (kind === "thinkingExtension") {
-		// A renderer's `requestRender` draws it again.
-		const revision = signal(0);
-		const requestRender = (): void => revision.set(untrack(revision) + 1);
-		return (
-			<col key={slot} role="omp.thinking.extension">
-				{() => {
-					revision();
-					const part = props.part();
-					if (part?.kind !== "thinkingExtension") return undefined;
-					const theme = extensionTheme(currentTheme());
-					const context = {
-						contentIndex: part.contentIndex,
-						thinkingIndex: part.thinkingIndex,
-						text: part.text,
-						requestRender,
-					};
-					return props.thinkingRenderers().map(renderer => renderExtension(() => renderer(context, theme)));
-				}}
-			</col>
 		);
 	}
 	if (initial?.kind === "reads") {

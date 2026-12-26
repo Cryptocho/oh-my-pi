@@ -8,8 +8,6 @@ import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import {
 	CustomMessageBlock,
 	type FramedMessage,
-	type FrameRenderer,
-	HookMessageBlock,
 	MessageFrame,
 	SpokenTurnBlock,
 } from "../../../../src/ui/transcript/messages/frame";
@@ -36,26 +34,6 @@ interface FrameInputs {
 	collapseAfterLines?: number;
 	icon?: string;
 	borderColor?: string;
-	customRenderer?: string;
-}
-
-/** The capture's renderers, by how the inputs describe them. */
-function renderer(doc: string | undefined): FrameRenderer | undefined {
-	if (!doc || doc.startsWith("returns undefined")) return undefined;
-	if (doc.startsWith("throws")) {
-		return () => {
-			throw new Error("boom");
-		};
-	}
-	if (doc.startsWith("always")) {
-		const same = <text spans={[{ t: "custom same" }]} wrap="word" />;
-		return () => same;
-	}
-	const flip = doc.startsWith("undefined while collapsed");
-	return expanded =>
-		flip && !expanded ? undefined : (
-			<text spans={[{ t: `custom ${expanded ? "expanded" : "collapsed"}`, s: "accent" }]} wrap="word" />
-		);
 }
 
 /** Stage labels of the frame cases. */
@@ -77,7 +55,6 @@ screenSuite("message-frame", corpusCase => {
 				{...icon}
 				borderColor={inputs.borderColor}
 				collapseAfterLines={inputs.collapseAfterLines}
-				renderer={renderer(inputs.customRenderer)}
 				expanded={expanded}
 				onToggle={open => expanded.set(open)}
 			/>,
@@ -101,7 +78,7 @@ screenSuite("hook-message", corpusCase => {
 	const inputs = corpusCase.inputs as { message: FramedMessage };
 	const expanded = signal(false);
 	return {
-		node: region(<HookMessageBlock message={inputs.message} expanded={expanded} />),
+		node: region(<CustomMessageBlock message={{ ...inputs.message, role: "hookMessage" }} expanded={expanded} />),
 		apply: label => frameStage(expanded, label),
 	};
 });

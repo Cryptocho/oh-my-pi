@@ -115,18 +115,6 @@ describe("web search directive pipeline", () => {
 		);
 	});
 
-	it.each<[string, string, SearchProviderId]>([
-		["routes an X-only query to xAI ahead of the role's engine", "tern site:x.com", "xai"],
-		["keeps the role's engine for queries that are not X-only", "tern site:x.com site:github.com", "brave"],
-	])("%s", async (_name, query, expected) => {
-		const context = await roleChain(answering("brave"));
-		context.authStorage.keys.setRuntime("xai", "test-xai-key");
-		vi.spyOn(provider, "getGroundedSearchProvider").mockResolvedValue(
-			answering("xai", [{ title: "Post", url: "https://x.com/jack/status/20" }]),
-		);
-		expect((await runSearchQuery({ query }, context)).details.response.provider).toBe(expected);
-	});
-
 	it.each<[string, SearchQueryParams, SearchProviderId]>([
 		[
 			"routes a Hacker News-only query to the HN engine ahead of the role's engine",

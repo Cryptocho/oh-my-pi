@@ -8,8 +8,9 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgApplyToolChangesImmediately } from "@oh-my-pi/pi-coding-agent/session/context-settings";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { ExtensionRunner } from "../src/extensibility/extensions";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { withBuiltinRunner } from "../src/session/agent-session-internal";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -136,30 +137,34 @@ function newSession(options: SessionOptions = {}): TestSession {
 			return mocks.get(requestModel.id)!.stream(requestModel, context, streamOptions);
 		},
 	});
-	const session = new AgentSession({
-		agent,
-		sessionManager: options.sessionManager ?? SessionManager.inMemory(),
-		settings: Settings.isolated({ "compaction.enabled": false }),
-		agentKind: options.agentKind,
-		modelRegistry: {
-			getApiKey: async () => "test-key",
-			find: (provider: string, id: string) =>
-				MODELS.find(candidate => candidate.provider === provider && candidate.id === id),
-			isUsingOAuth: () => false,
-		} as never,
-		toolRegistry,
-		builtInToolNames: ["read", "bash"],
-		providerPromptCacheKeySource: options.forkPromptCacheKey ? "fork" : undefined,
-		extensionRunner: options.beforeAgentStartSystemPrompt
-			? ({
-					emitBeforeAgentStart: async () => ({ systemPrompt: options.beforeAgentStartSystemPrompt }),
-					emit: async () => undefined,
-				} as unknown as ExtensionRunner)
-			: undefined,
-		rebuildSystemPrompt: async toolNames => ({
-			systemPrompt: [await rebuilder.rebuildSystemPrompt(toolNames)],
-		}),
-	});
+	const session = new AgentSession(
+		withBuiltinRunner(
+			{
+				agent,
+				sessionManager: options.sessionManager ?? SessionManager.inMemory(),
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				agentKind: options.agentKind,
+				modelRegistry: {
+					getApiKey: async () => "test-key",
+					find: (provider: string, id: string) =>
+						MODELS.find(candidate => candidate.provider === provider && candidate.id === id),
+					isUsingOAuth: () => false,
+				} as never,
+				toolRegistry,
+				builtInToolNames: ["read", "bash"],
+				providerPromptCacheKeySource: options.forkPromptCacheKey ? "fork" : undefined,
+				rebuildSystemPrompt: async toolNames => ({
+					systemPrompt: [await rebuilder.rebuildSystemPrompt(toolNames)],
+				}),
+			},
+			options.beforeAgentStartSystemPrompt
+				? ({
+						emitBeforeAgentStart: async () => ({ systemPrompt: options.beforeAgentStartSystemPrompt }),
+						emit: async () => undefined,
+					} as unknown as ExtensionRunner)
+				: undefined,
+		),
+	);
 	return {
 		session,
 		contexts,

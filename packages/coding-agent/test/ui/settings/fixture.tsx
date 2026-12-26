@@ -4,19 +4,16 @@ import { createRoot, type UiNode } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { CorpusCase } from "@oh-my-pi/pi-tui/testing/corpus";
 import type { SettingsDisplayEntry, SettingsHost } from "../../../src/config/settings-defs";
-import type { PluginSettingsHost } from "../../../src/modes/view-model/overlays/plugin-settings";
-import { createPluginSettingsPage } from "../../../src/ui/overlays/plugins/settings";
 import { SettingsWindow } from "../../../src/ui/overlays/settings/settings";
 import type { Driven } from "./harness";
 
 interface Fixture {
 	readonly entries: SettingsDisplayEntry[];
-	readonly options: { initial?: Record<string, unknown>; describePreview?: boolean; plugins?: boolean };
+	readonly options: { initial?: Record<string, unknown>; describePreview?: boolean };
 	readonly host: {
 		availableThemes: string[];
 		runtimeOptions: Record<string, { value: string; label: string; description?: string }[]>;
 		providers: string[];
-		plugin: { name: string; version: string; path: string; enabled: boolean };
 	};
 }
 
@@ -48,33 +45,14 @@ export function buildSettings(corpus: CorpusCase): Driven {
 		normalizeProviderLimits: normalize,
 		validateProviderLimits: normalize,
 	};
-	const plugin = { ...fixture.host.plugin, manifest: {}, enabledFeatures: null };
-	const plugins = {
-		manager: {
-			list: async () => (o.plugins ? [plugin] : []),
-			getPlugin: async () => (o.plugins ? plugin : undefined),
-			getPluginSettings: async () => ({}),
-			setEnabled: async () => {},
-			getEnabledFeatures: async () => null,
-			setEnabledFeatures: async () => {},
-			setPluginSetting: async () => {},
-		},
-		createMarketplaceManager: async () => ({
-			listInstalledPlugins: async () => [],
-			setPluginEnabled: async () => {},
-		}),
-		parsePluginId: () => null,
-	} as PluginSettingsHost;
 	let preview = "status";
 	const runtimeOptions = new Map(Object.entries(fixture.host.runtimeOptions));
 	const root = createRoot(
 		() =>
 			(
 				<SettingsWindow
-					pluginsPage={createPluginSettingsPage}
 					context={{
 						settings,
-						plugins,
 						availableThinkingLevels: [],
 						availableThemes: fixture.host.availableThemes,
 						runtimeOptions,

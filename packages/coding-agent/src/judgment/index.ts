@@ -52,7 +52,6 @@ import {
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
-import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { collapsedVariantAliasRevision } from "@oh-my-pi/pi-catalog/compat/collapse";
 import type { JudgmentImageInput } from "@oh-my-pi/pi-catalog/compat/judgment-images";
 import { calculateCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
@@ -391,7 +390,6 @@ interface GateRoleChain {
 	settingsRevision: number;
 	usageOrder: readonly string[] | undefined;
 	catalogRevision: object | undefined;
-	rulesRevision: number;
 	aliasRevision: number;
 	pool: Model[];
 	list: RoleChainCandidate[];
@@ -410,15 +408,13 @@ function judgeRoleChain(settings: SettingsWithGateChain, registry: ModelRegistry
 	const catalogRevision = registry.availableCatalogRevision;
 	const sameSnapshot = cached && catalogRevision !== undefined && cached.catalogRevision === catalogRevision;
 	const pool = sameSnapshot ? cached.pool : roleCandidatePool("judge", settings, registry);
-	// A lazy pool can change without a catalog revision (e.g. a credential-aware extension).
+	// A lazy pool can change before its catalog slice is materialized.
 	// Composition can also register new selector aliases; read their revision after the pool.
-	const rulesRevision = cascadeRulesRevision();
 	const aliasRevision = collapsedVariantAliasRevision();
 	const usageOrder = settings.getStorage()?.getModelUsageOrder();
 	if (
 		cached &&
 		cached.settingsRevision === settingsRevision &&
-		cached.rulesRevision === rulesRevision &&
 		cached.aliasRevision === aliasRevision &&
 		(cached.usageOrder === usageOrder ||
 			(usageOrder &&
@@ -437,7 +433,6 @@ function judgeRoleChain(settings: SettingsWithGateChain, registry: ModelRegistry
 		registry,
 		settingsRevision,
 		catalogRevision,
-		rulesRevision,
 		aliasRevision,
 		usageOrder,
 		pool,

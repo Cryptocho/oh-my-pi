@@ -83,11 +83,9 @@ describe("--model role override thinking suffix", () => {
 				agentDir: tempDir,
 				authStorage,
 				modelRegistry,
-				disableExtensionDiscovery: true,
 				skills: [],
 				contextFiles: [],
 				enableMCP: false,
-				enableLsp: false,
 			});
 			try {
 				const recovery = new TurnRecovery({

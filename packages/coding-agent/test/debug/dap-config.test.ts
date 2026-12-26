@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { Process } from "@oh-my-pi/pi-natives";
 import * as piUtils from "@oh-my-pi/pi-utils";
@@ -12,13 +11,7 @@ import {
 	selectAttachAdapter,
 	selectLaunchAdapter,
 } from "../../src/dap/config";
-import { injectPluginDirRoots } from "../../src/discovery/helpers";
 import { cleanupTempDirs, tempDir } from "../helpers/tcodingagen38";
-
-const ORIGINAL_ENV = {
-	OMP_PLUGIN_DIR: process.env.OMP_PLUGIN_DIR,
-	OMP_MARKETPLACE_DIR: process.env.OMP_MARKETPLACE_DIR,
-};
 const EXECUTABLE = process.platform === "win32" ? "@echo off\r\n" : "#!/bin/sh\n";
 const GO_MAIN = "package main\n\nfunc main() {}\n";
 const goMod = (module: string) => `module ${module}\n\ngo 1.22\n`;
@@ -43,11 +36,6 @@ function selectedCommand(selection: LaunchAdapterSelection): string {
 
 afterEach(async () => {
 	vi.restoreAllMocks();
-	for (const key of ["OMP_PLUGIN_DIR", "OMP_MARKETPLACE_DIR"] as const) {
-		if (ORIGINAL_ENV[key] === undefined) delete process.env[key];
-		else process.env[key] = ORIGINAL_ENV[key];
-	}
-	await injectPluginDirRoots(os.homedir(), []);
 	await cleanupTempDirs();
 });
 
@@ -122,21 +110,6 @@ describe("DAP adapter configuration", () => {
 			command: relative,
 			resolvedCommand: path.join(cwd, relative),
 		});
-	});
-
-	it("loads plugin DAP adapters from plugin config files", async () => {
-		const cwd = await project({
-			"app.rb": "puts 'hi'\n",
-			"plugins/acme-debug/.claude-plugin/plugin.json": { name: "acme-debug" },
-			"plugins/acme-debug/.dap.json": {
-				adapters: { "acme-ruby": { command: "ruby-debug-adapter", fileTypes: [".rb"] } },
-			},
-		});
-		process.env.OMP_PLUGIN_DIR = path.join(cwd, "plugins");
-		process.env.OMP_MARKETPLACE_DIR = path.join(cwd, "marketplaces");
-		await injectPluginDirRoots(cwd, [path.join(cwd, "plugins", "acme-debug")], cwd);
-
-		expect(getAdapterConfigs(cwd)["acme-ruby"]?.command).toBe("ruby-debug-adapter");
 	});
 
 	it("ignores invalid custom adapters without discarding valid configs", async () => {

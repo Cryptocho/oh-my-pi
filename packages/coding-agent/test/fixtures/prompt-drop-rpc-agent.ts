@@ -4,8 +4,9 @@ import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mo
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { bindBuiltinExtension, createExtensionRuntime } from "../../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
+import { withBuiltinRunner } from "../../src/session/agent-session-internal";
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -30,10 +31,10 @@ const holdFirstSetup = Bun.argv[2] === "hold-first-setup";
 const skillPath = path.join(cwd, "SKILL.md");
 await Bun.write(skillPath, "---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code.\n");
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
-authStorage.keys.setRuntime("anthropic", "test-key");
+authStorage.keys.setRuntime("openai", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
 const sessionManager = SessionManager.inMemory(cwd);
-const runtime = new ExtensionRuntime();
+const runtime = createExtensionRuntime();
 
 let nextStart = Promise.withResolvers<void>();
 let nextEnd = Promise.withResolvers<void>();
@@ -66,7 +67,7 @@ modelRegistry.getApiKey = async (...args) => {
 	}
 	return getApiKey(...args);
 };
-const extension = await loadExtensionFromFactory(
+const extension = await bindBuiltinExtension(
 	pi => {
 		pi.on("input", async (event, ctx) => {
 			if (event.text.startsWith("hold-input:")) {
@@ -89,7 +90,7 @@ const extension = await loadExtensionFromFactory(
 	cwd,
 	new EventBus(),
 	runtime,
-	"prompt-drop",
+	"test:prompt-drop",
 );
 const extensionRunner = new ExtensionRunner([extension], runtime, cwd, sessionManager, modelRegistry);
 const held: MockResponse = { content: ["Held"], delayMs: 600_000 };
@@ -104,19 +105,25 @@ const mock = createMockModel({
 });
 const agent = new Agent({
 	getApiKey: () => "test-key",
-	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
+	initialState: { model: getBundledModel("openai", "gpt-4o-mini")!, systemPrompt: ["Test"], tools: [] },
 	streamFn: mock.stream,
 });
-const session = new AgentSession({
-	agent,
-	sessionManager,
-	settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-	modelRegistry,
-	extensionRunner,
-	costGate,
-	skills: [{ name: "reviewer", description: "Review code", source: "project", filePath: skillPath, baseDir: cwd }],
-	skillsSettings: { enableSkillCommands: true },
-});
+const session = new AgentSession(
+	withBuiltinRunner(
+		{
+			agent,
+			sessionManager,
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			modelRegistry,
+			costGate,
+			skills: [
+				{ name: "reviewer", description: "Review code", source: "project", filePath: skillPath, baseDir: cwd },
+			],
+			skillsSettings: { enableSkillCommands: true },
+		},
+		extensionRunner,
+	),
+);
 if (holdFirstSetup) notifySetupHeld = () => session.emitNotice("info", "setup held");
 session.subscribe(event => {
 	if (event.type === "agent_start") {

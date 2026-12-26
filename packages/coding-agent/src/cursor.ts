@@ -919,14 +919,6 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		return bridgeContext.attach(createToolResultMessage(toolCallId, toolName, result, isError));
 	}
 
-	async diagnostics(args: Parameters<NonNullable<ICursorExecHandlers["diagnostics"]>>[0]) {
-		const toolCallId = decodeToolCallId(args.toolCallId);
-		const toolResultMessage = await executeTool(this.options, "lsp", toolCallId, {
-			action: "diagnostics",
-			file: args.path,
-		});
-		return toolResultMessage;
-	}
 	/**
 	 * Modern Cursor CLI Pi tool frames (`ExecServerMessage` 45-51).
 	 *

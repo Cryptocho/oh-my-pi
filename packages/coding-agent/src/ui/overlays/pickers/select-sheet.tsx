@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The selector sheet (thinking level, queue mode, theme, accounts, plugins, …): a `picker` keyed
+ * The selector sheet (thinking level, queue mode, theme, accounts, …): a `picker` keyed
  * {@link PICKER_KEY} in a column. It owns the selection: `select` moves it (previewed through `onHighlight`),
  * `activate` or the `confirm` action picks, `close`/`cancel` cancels; other keypaths' events are not its own.
  */

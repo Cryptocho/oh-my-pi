@@ -5,8 +5,9 @@ import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { ExtensionRunner } from "../../src/extensibility/extensions/runner";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { withBuiltinRunner } from "../../src/session/agent-session-internal";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { computeNonMessageTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -127,16 +128,20 @@ export function useSnapcompactSessions() {
 			return modelRegistry;
 		},
 		create(model: Model, settings: Record<string, unknown>, spec: SessionSpec = {}): AgentSession {
-			const session = new AgentSession({
-				agent: new Agent({
-					initialState: { model, systemPrompt: ["Test"], tools: [], messages: spec.messages ?? [] },
-					streamFn: spec.streamFn,
-				}),
-				sessionManager: spec.sessionManager ?? SessionManager.inMemory(),
-				settings: Settings.isolated(settings),
-				modelRegistry,
-				extensionRunner: spec.extensionRunner,
-			});
+			const session = new AgentSession(
+				withBuiltinRunner(
+					{
+						agent: new Agent({
+							initialState: { model, systemPrompt: ["Test"], tools: [], messages: spec.messages ?? [] },
+							streamFn: spec.streamFn,
+						}),
+						sessionManager: spec.sessionManager ?? SessionManager.inMemory(),
+						settings: Settings.isolated(settings),
+						modelRegistry,
+					},
+					spec.extensionRunner,
+				),
+			);
 			sessions.push(session);
 			return session;
 		},

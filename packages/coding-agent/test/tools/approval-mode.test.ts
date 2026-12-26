@@ -41,14 +41,13 @@ describe("tools.approvalMode setting", () => {
 			sessionManager,
 			settings: Settings.isolated(BASE_SETTINGS),
 			model: getBundledModel("openai", "gpt-4o-mini"),
-			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
 			workspaceTree: emptyWorkspaceTree(cwd),
 			promptTemplates: [],
 			slashCommands: [],
 			enableMCP: false,
-			enableLsp: false,
+
 			toolNames: ["bash"],
 		});
 		session = created.session;

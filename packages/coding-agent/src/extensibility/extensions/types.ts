@@ -9,36 +9,21 @@
  */
 
 import type {
-	AssistantTextRenderer,
-	AssistantThinkingRenderer,
 	ExtensionRender,
 	ExtensionTheme,
 	ExtensionUiFactory,
 	ExtensionUiHost,
 	ExtensionWidgetContent,
-	MessageRenderer,
-	TranscriptPresenter,
 } from "./render-types";
 export type {
-	AssistantThinkingRenderer,
 	ExtensionRender,
 	ExtensionRows,
 	ExtensionTheme,
 	ExtensionUiFactory,
 	ExtensionUiHost,
 	ExtensionWidgetContent,
-	MessageRenderer,
 } from "./render-types";
-export {
-	type MessageRenderOptions,
-	type AssistantThinkingRenderContext,
-	type AssistantTextRenderContext,
-	type AssistantTextRenderer,
-	type TranscriptBlock,
-	type TranscriptEvent,
-	type TranscriptPresentation,
-	type TranscriptPresenter,
-} from "./render-types";
+export { type TranscriptBlock, type TranscriptEvent } from "./render-types";
 import type { type as ArkType } from "@oh-my-pi/omptype";
 import type * as TypeBox from "@oh-my-pi/omptype/typebox";
 import type * as zod from "@oh-my-pi/omptype/zod";
@@ -53,32 +38,24 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ContextUsage } from "../../modes/view-model/status-line/types";
-import type { LoopConditionConfig } from "../../modes/view-model/status-line/loop";
 import type { LivePhase } from "../../modes/view-model/apps/live-visualizer";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { ContextBreakdown } from "../../session/context-usage";
 import type {
-	Api,
 	AssistantMessage,
 	AssistantMessageEvent,
-	AssistantMessageEventStream,
-	Context,
 	ImageContent,
 	Model,
-	ModelSpec,
 	ProviderResponseMetadata,
 	ServiceTier,
 	ServiceTierByFamily,
 	ServiceTierFamily,
-	SimpleStreamOptions,
 	Static,
 	TextContent,
 	ToolResultMessage,
 	TSchema,
-	UsageProvider,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
-import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
 import type { KeyEvent } from "@oh-my-pi/pi-tui";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -99,14 +76,11 @@ export type {
 	ComposerRowRender,
 	ComposerShape,
 } from "../../ui/styles/composer/shapes";
-import type { ModelRegistry, ProviderConfigInput } from "../../config/model-registry";
-import type { PythonResult } from "../../eval/py/executor";
-import type { BashResult } from "../../exec/bash-executor";
+import type { ModelRegistry } from "../../config/model-registry";
 import type { LiveTranscript } from "../../live/controller";
 import type { ExecOptions, ExecResult } from "../../exec/exec";
 import type * as PiCodingAgent from "../../index";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
-import type { LoopLimitConfig } from "../../modes/loop-limit";
 import type { MemoryRuntimeContext } from "../../memory-backend";
 import type { AsyncJobManagerApi } from "../../async/job-manager";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
@@ -127,8 +101,6 @@ import type {
 	AutoCompactionStartEvent,
 	AutoRetryEndEvent,
 	AutoRetryStartEvent,
-	CacheWarmingDecisionEvent,
-	CacheWarmingDecisionEventResult,
 	ContextEvent,
 	GoalUpdatedEvent,
 	RetryFallbackAppliedEvent,
@@ -165,7 +137,6 @@ import type {
 	TurnStartEvent,
 } from "../shared-events";
 import type { SessionControlContext } from "../session-handler-types";
-import type { Skill } from "../skills";
 import type { SlashCommandInfo } from "../slash-commands";
 import type { TerminalLaunchRequest, TerminalLaunchResult } from "../../subprocess/terminal-launch";
 
@@ -207,7 +178,7 @@ export type {
 	ExtensionAskDialogResult,
 } from "../../modes/view-model/overlays/ask-dialog";
 
-import type { HtmlFormResult } from "../../tools/html-form/data";
+import type { FormDialogDismissal, FormDialogResult, UIDialogOptions } from "../../ui/dialog-types";
 export type { FormImages, HtmlFormData, HtmlFormResult, HtmlFormValue, OptionNote } from "../../tools/html-form/data";
 
 /**
@@ -215,12 +186,10 @@ export type { FormImages, HtmlFormData, HtmlFormResult, HtmlFormValue, OptionNot
  * whether its countdown ran out before they were given. Notes, images and `timedOut` come only from
  * the interactive form dialog; ACP elicitation and field-by-field hosts never set them.
  */
-export interface ExtensionFormDialogResult extends HtmlFormResult {
-	timedOut?: boolean;
-}
+export type ExtensionFormDialogResult = FormDialogResult;
 
 /** How a {@link ExtensionUIContext.declinableFormDialog} ended without a submit: refused, or closed without a choice. */
-export type ExtensionFormDismissal = "decline" | "cancel";
+export type ExtensionFormDismissal = FormDialogDismissal;
 
 export function getExtensionUISelectOptionLabel(option: ExtensionUISelectItem): string {
 	return typeof option === "string" ? option : option.label;
@@ -247,68 +216,7 @@ export function timedOutAskDialogResult(questions: ExtensionAskDialogQuestion[])
 	};
 }
 
-/**
- * UI dialog options for extensions.
- */
-export interface ExtensionUIDialogOptions {
-	signal?: AbortSignal;
-	timeout?: number;
-	/** Invoked when the UI times out while waiting for a selection/input */
-	onTimeout?: () => void;
-	/** Invoked when the UI-managed timeout countdown starts */
-	onTimeoutStart?: () => void;
-	/** Invoked when user input resets a UI-managed timeout countdown */
-	onTimeoutReset?: () => void;
-	/**
-	 * Form dialogs: invoked when `signal` closes the form before a submit (a message the user sent
-	 * instead), with the answers the user changed from the form's defaults and their option notes.
-	 */
-	onAbandon?: (given: ExtensionFormDialogResult) => void;
-	/**
-	 * Host hint to mask entered characters in `input` dialogs.
-	 * Enforced by the interactive TUI (masked as bullets), forwarded on RPC `input`
-	 * requests for hosts that honor it, and rejected (`undefined`) in ACP mode where
-	 * form elicitation does not support secret masking.
-	 */
-	secret?: boolean;
-	/** Initial cursor position for select dialogs (0-indexed) */
-	initialIndex?: number;
-	/** Render an outlined list for select dialogs */
-	outline?: boolean;
-	/** Invoked when user presses left arrow in select dialogs */
-	onLeft?: () => void;
-	/** Invoked when user presses right arrow in select dialogs */
-	onRight?: () => void;
-	/** Invoked when user presses the external editor shortcut in select dialogs */
-	onExternalEditor?: () => void;
-	/** Optional footer hint text rendered by interactive selector */
-	helpText?: string;
-	/** Render a leading radio/checkbox marker before each markable option in
-	 *  select dialogs (matches the ask transcript). "radio" fills the cursor row
-	 *  for single-choice; "checkbox" reflects `checkedIndices` per row for
-	 *  multi-select. Options beyond `markableCount` keep the plain cursor. */
-	selectionMarker?: "radio" | "checkbox";
-	/** For `selectionMarker: "checkbox"`: option indices currently checked. */
-	checkedIndices?: readonly number[];
-	/** Number of leading options that receive a selection marker; the remaining
-	 *  trailing options (e.g. "Other"/"Done" actions) keep the plain cursor.
-	 *  Defaults to all options when `selectionMarker` is set. */
-	markableCount?: number;
-	/** Allow image pastes in rich ask-dialog custom-answer prompts and in `formDialog` notes and free-text answers (text fields, Other). */
-	acceptImages?: boolean;
-	/**
-	 * Select dialogs: the prompt asks for permission (such as a tool approval) rather than a plain
-	 * answer, so hosts can render it as one. Forwarded on RPC `select` requests as `approval: true`.
-	 */
-	approval?: boolean;
-	/**
-	 * Approval dialogs: the tool call the prompt gates, so hosts can show it on that call.
-	 * Forwarded on RPC `select` requests.
-	 */
-	toolCallId?: string;
-	/** Approval dialogs: the eval or `bash` call that dispatched the gated call, when there is one. Forwarded on RPC `select` requests. */
-	parentToolCallId?: string;
-}
+export type ExtensionUIDialogOptions = UIDialogOptions;
 
 /** Raw terminal input listener for extensions. */
 export type TerminalInputHandler = (data: string) => { consume?: boolean; data?: string } | undefined;
@@ -427,14 +335,9 @@ export type ExtensionApprovalAnswer =
 	| { grant: ExtensionApprovalGrant["scope"]; always: boolean };
 
 /**
- * UI context for extensions to request interactive UI.
+ * UI context for built-in extensions to request interactive UI.
  * Each mode (interactive, RPC, print) provides its own implementation.
  */
-// fallow-ignore-next-line code-duplication
-// Parallel to HookUIContext: extensions expose a strictly larger UI surface
-// (composer hooks, header/footer, widgets, theming, terminal input)
-// and may be invoked from event handlers that have already taken the agent
-// loop's lock — hooks intentionally cannot.
 export interface ExtensionUIContext {
 	/** True when selector timeouts start only after the dialog is presented. */
 	timeoutStartsOnPresentation?: boolean;
@@ -508,32 +411,6 @@ export interface ExtensionUIContext {
 	/** Listen to raw terminal input (interactive mode only). Returns an unsubscribe function. */
 	onTerminalInput(handler: TerminalInputHandler): () => void;
 
-	/**
-	 * Draw the assistant reply sent at `timestamp` (`message.timestamp`) again, re-running the
-	 * assistant text renderers, e.g. after a click changed what they return. Interactive mode only,
-	 * and only while `extensionRenderers.assistantText` is on; a no-op elsewhere.
-	 */
-	rerenderMessage(timestamp: number): void;
-
-	/**
-	 * Ask the transcript presenters again for the blocks with these ids (`TranscriptBlock.id`)
-	 * and redraw those whose display changed. omp re-asks on its own only when a block's data
-	 * changes; call this when the presenter's own state changes (an `agent_end` handler marking a
-	 * run's calls done, say). A changed block with rows already in terminal scrollback replays the
-	 * transcript once. Interactive mode only; a no-op elsewhere.
-	 */
-	refreshTranscript(ids: readonly string[]): void;
-
-	/**
-	 * True while a link whose scheme an extension registered can be picked to raise `link_activate`:
-	 * interactive mode in a plain terminal with `extensionRenderers.assistantText` on, and either the
-	 * link-hint key (`app.links.hint`, Alt+O by default) bound or `tui.mouse` on. Changing the setting,
-	 * or `tui.mouse` while the hint key is unbound, redraws the transcript and re-runs the assistant
-	 * text renderers, so a renderer can read this on each call, e.g. to show content inline instead of
-	 * behind a link nobody can pick. False everywhere else.
-	 */
-	getLinkClicksAvailable(): boolean;
-
 	/** Set status text in the footer/status bar. Pass undefined to clear. */
 	setStatus(key: string, text: string | undefined): void;
 
@@ -551,9 +428,6 @@ export interface ExtensionUIContext {
 
 	/** Set a custom header (pi-tui nodes or rows), or undefined to restore the built-in header. */
 	setHeader(factory: ExtensionUiFactory | undefined): void;
-
-	/** Set the terminal window/tab title. */
-	setTitle(title: string): void;
 
 	/**
 	 * Show a custom view with keyboard focus until `done` is called: pi-tui nodes (one root node,
@@ -1096,11 +970,6 @@ export interface ExtensionContext {
 	 */
 	openPlanReview(): Promise<boolean>;
 	/**
-	 * Query and control the built-in plan, goal, and loop modes. Interactive (TUI) sessions
-	 * only: `undefined` in print, JSON, RPC, and ACP modes and in subagents.
-	 */
-	sessionModes?: ExtensionSessionModes;
-	/**
 	 * Identity of the agent this session runs: the top-level session or a subagent. Always
 	 * populated on every context (`tool_call`/`tool_result` and other handlers, commands, tool
 	 * execution) in every session kind, so security gates may rely on `agent.kind`.
@@ -1116,22 +985,6 @@ export interface ExtensionContext {
 	isProjectTrusted(): boolean;
 	/** Get the current effective system prompt. */
 	getSystemPrompt(): string[];
-	/**
-	 * The session's skills, read-only and live: reflects reloads and re-pointing. Skills hidden from
-	 * the listing (frontmatter `hide`, `skills.manualSkills`, {@link hideSkill}) are included.
-	 */
-	readonly skills: readonly Readonly<Skill>[];
-	/**
-	 * Hide skill `name` (exact name) from the system prompt's `<skills>` listing and the skill notices,
-	 * for this session only (not persisted). The skill stays loadable: `/skill:<name>` and
-	 * `skill://<name>` still work. Subagents spawned afterwards inherit it as hidden. Before the
-	 * first message the system prompt is rebuilt at once; mid-session the prompt stays byte-stable
-	 * (cache-safe) and the change shows from its next rebuild.
-	 */
-	hideSkill(name: string): Promise<void>;
-	/** Undo {@link hideSkill}; mid-session the skill notice announces the skill again. */
-	unhideSkill(name: string): Promise<void>;
-
 	/** Run a /btw-style side turn without appending to history or executing tool calls.
 	 * Pass tools: false to omit tool definitions; existing context/provider hooks still run.
 	 * Inherits event-handler and registered-tool cancellation, combined with options.signal.
@@ -1244,9 +1097,7 @@ export interface ExtensionContext {
  * Extended context for command handlers.
  * Includes session control methods only safe in user-initiated commands.
  */
-// Beyond HookCommandContext, extension commands additionally permit
-// `switchSession` and `reload`, which hooks must not call to avoid
-// deadlocking the agent loop.
+// Built-in extension commands additionally permit `switchSession` and `reload`.
 export interface ExtensionCommandContext extends ExtensionContext, SessionControlContext {
 	/** Get current context usage for the active model. */
 	getContextUsage(): ContextUsage | undefined;
@@ -1461,20 +1312,6 @@ export type {
 
 export type { ContextEvent } from "../shared-events";
 
-// ============================================================================
-// Cache Warming Events
-// ============================================================================
-
-export type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../shared-events";
-export type {
-	CacheWarmingAction,
-	CacheWarmingDecision,
-	CacheWarmingMode,
-	CacheWarmingRentMethod,
-	CacheWarmingStatus,
-	CacheWarmingStrategy,
-} from "../../session/cache-warmer";
-
 /** Fired before a provider request is sent. Can replace the payload. */
 export interface BeforeProviderRequestEvent {
 	type: "before_provider_request";
@@ -1499,24 +1336,6 @@ export interface BeforeAgentStartEvent {
 	/** Already-normalized user images in delivery order. */
 	images?: ImageContent[];
 	systemPrompt: string[];
-}
-
-/** Fired in the parent session before a subagent (task tool or eval `agent()`) resolves its model. */
-export interface BeforeSubagentSpawnEvent {
-	type: "before_subagent_spawn";
-	/** Agent definition name being spawned. */
-	agent: string;
-	invocationKind: "task" | "eval";
-	/** Pre-expansion role alias the patterns came from (`@task` -> "task"); undefined for explicit selectors. */
-	modelRole?: string;
-	/** Expanded model patterns core would spawn with, in attempt order. */
-	patterns: string[];
-	/** Stable per-spawn key for deterministic selection, when the caller supplies one. */
-	spawnKey?: string;
-	/** ID of the `task` tool call that dispatched this child; absent for eval and direct SDK spawns. */
-	parentToolCallId?: string;
-	/** Position of this child's item in that call's `tasks[]` (0 for the flat shape); set with `parentToolCallId`. */
-	itemIndex?: number;
 }
 
 export type {
@@ -1654,54 +1473,6 @@ export interface McpNotificationEvent {
 }
 
 // ============================================================================
-// Link Activation Events
-// ============================================================================
-
-/**
- * The user picked a link whose scheme this extension registered with `pi.registerLinkScheme()`,
- * by its hint tag or a click. Interactive mode only; delivered to the owning extension only, and
- * run without the event-handler timeout, like a command. The URL is untrusted: the model can write
- * such a link with any URL behind any label, so validate it like user input.
- */
-export interface LinkActivateEvent {
-	type: "link_activate";
-	/** The link's full URL as drawn, e.g. `cc-stretch:open/1792/0/2`. Untrusted. */
-	url: string;
-	/** The registered scheme the URL uses, lowercase and without `:`. */
-	scheme: string;
-}
-
-// ============================================================================
-// User Bash Events
-// ============================================================================
-
-/** Fired when user executes a bash command via ! or !! prefix */
-export interface UserBashEvent {
-	type: "user_bash";
-	/** The command to execute */
-	command: string;
-	/** True if !! prefix was used (excluded from LLM context) */
-	excludeFromContext: boolean;
-	/** Current working directory */
-	cwd: string;
-}
-
-// ============================================================================
-// User Python Events
-// ============================================================================
-
-/** Fired when user executes Python code via $ or $$ prefix */
-export interface UserPythonEvent {
-	type: "user_python";
-	/** The Python code to execute */
-	code: string;
-	/** True if $$ prefix was used (excluded from LLM context) */
-	excludeFromContext: boolean;
-	/** Current working directory */
-	cwd: string;
-}
-
-// ============================================================================
 // Input Events
 // ============================================================================
 
@@ -1817,56 +1588,6 @@ export interface PlanReviewResolvedEvent {
 }
 
 /**
- * An explicit, idempotent mode transition. Requesting a state that already holds succeeds with
- * `changed: false`. No transition submits a prompt; send one separately (e.g. `pi.sendUserMessage`).
- * Plan `exit` leaves plan mode fully without approving the plan or deleting its draft. Loop `prompt`
- * sets the text repeated after each turn ends (otherwise the user's next typed prompt); on an active
- * loop it replaces that text, and on a paused loop `enter` resumes it.
- */
-export type SessionModeRequest =
-	| { mode: "plan"; action: "enter" | "exit" }
-	| { mode: "goal"; action: "enter"; objective: string; tokenBudget?: number }
-	| { mode: "goal"; action: "pause" | "resume" | "drop" }
-	| { mode: "loop"; action: "enter"; prompt?: string; limit?: LoopLimitConfig; condition?: LoopConditionConfig }
-	| { mode: "loop"; action: "exit" };
-
-/** Detached snapshot of the built-in session modes. */
-export interface SessionModeState {
-	plan: { status: "inactive" | "active"; planFilePath?: string };
-	goal: { status: "inactive" | "active" | "paused"; objective?: string; tokenBudget?: number };
-	loop: { status: "inactive" | "active" | "paused" };
-}
-
-/**
- * Outcome of `ctx.sessionModes.set()`. `busy`: a turn, compaction, or another mode transition is
- * running, the session is still restoring its saved modes (startup or a session switch), or a
- * completed goal is still being torn down — retry once idle. `conflict`: another mode blocks this one
- * (exit it first). `disabled`: a setting gates it (`extensionHandlers.modeControl`, `plan.enabled`,
- * `goal.enabled`). `invalid_request`: malformed or not applicable now.
- */
-export type SessionModeResult =
-	| { ok: true; changed: boolean; state: SessionModeState }
-	| {
-			ok: false;
-			code: "busy" | "conflict" | "disabled" | "invalid_request";
-			message: string;
-			state: SessionModeState;
-	  };
-
-/** Direct built-in mode control, without slash commands or dialogs. */
-export interface ExtensionSessionModes {
-	getState(): SessionModeState;
-	set(request: SessionModeRequest): Promise<SessionModeResult>;
-}
-
-/** A built-in session mode changed, from any source: `ctx.sessionModes`, a slash command, a tool, or session restore. */
-export interface ModeChangedEvent {
-	type: "mode_changed";
-	previous: SessionModeState;
-	state: SessionModeState;
-}
-
-/**
  * The interactive TUI switched the session it shows: focused a subagent, hopped to another one,
  * or returned to the main session. Fires on the main session once the new view is attached.
  */
@@ -1979,11 +1700,9 @@ export type ExtensionEvent =
 	| ResourcesDiscoverEvent
 	| SessionEvent
 	| ContextEvent
-	| CacheWarmingDecisionEvent
 	| BeforeProviderRequestEvent
 	| AfterProviderResponseEvent
 	| BeforeAgentStartEvent
-	| BeforeSubagentSpawnEvent
 	| AgentStartEvent
 	| AgentEndEvent
 	| SessionStopEvent
@@ -2007,9 +1726,6 @@ export type ExtensionEvent =
 	| GoalUpdatedEvent
 	| CredentialDisabledEvent
 	| McpNotificationEvent
-	| LinkActivateEvent
-	| UserBashEvent
-	| UserPythonEvent
 	| InputEvent
 	| ToolCallEvent
 	| ToolResultEvent
@@ -2017,7 +1733,6 @@ export type ExtensionEvent =
 	| ToolApprovalResolvedEvent
 	| PlanReviewRequestedEvent
 	| PlanReviewResolvedEvent
-	| ModeChangedEvent
 	| AgentViewChangedEvent;
 
 // ============================================================================
@@ -2057,35 +1772,12 @@ export interface InputEventResult {
 	images?: ImageContent[];
 }
 
-/** Result from user_bash event handler */
-export interface UserBashEventResult {
-	/** Full replacement: extension handled execution, use this result */
-	result?: BashResult;
-}
-
-/** Result from user_python event handler */
-export interface UserPythonEventResult {
-	/** Full replacement: extension handled execution, use this result */
-	result?: PythonResult;
-}
-
 export type { ToolResultEventResult } from "../shared-events";
 
 export interface BeforeAgentStartEventResult {
 	message?: CustomMessagePayload;
 	/** Replace policy for the next request and its continuations, until the next preparation. Extensions chain in order. */
 	systemPrompt?: string[];
-}
-
-export interface BeforeSubagentSpawnEventResult {
-	/** Replacement model patterns in attempt order (selectors or role aliases). Role identity is preserved. */
-	model?: string | string[];
-	/** Refuse the spawn. */
-	block?: boolean;
-	/** Refusal reason surfaced to the caller. */
-	reason?: string;
-	/** Human-readable routing explanation surfaced with the resolved model. */
-	note?: string;
 }
 
 export type {
@@ -2098,16 +1790,9 @@ export type {
 } from "../shared-events";
 
 // ============================================================================
-// Message Rendering
-// ============================================================================
-
-// ============================================================================
 // Command Registration
 // ============================================================================
 
-// fallow-ignore-next-line code-duplication
-// Parallel to HookAPI's RegisteredCommand: extensions add
-// `getArgumentCompletions` and bind handlers to ExtensionCommandContext.
 export interface RegisteredCommand {
 	name: string;
 	/** Path of the extension that registered the command. */
@@ -2246,10 +1931,6 @@ export interface ExtensionAPI {
 		handler: ExtensionHandler<SessionBeforeCompactEvent, SessionBeforeCompactResult>,
 	): void;
 	on(event: "session.compacting", handler: ExtensionHandler<SessionCompactingEvent, SessionCompactingResult>): void;
-	on(
-		event: "cache_warming_decision",
-		handler: ExtensionHandler<CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult>,
-	): void;
 	on(event: "session_compact", handler: ExtensionHandler<SessionCompactEvent>): void;
 	on(
 		event: "session_before_shutdown",
@@ -2265,10 +1946,6 @@ export interface ExtensionAPI {
 	): void;
 	on(event: "after_provider_response", handler: ExtensionHandler<AfterProviderResponseEvent>): void;
 	on(event: "before_agent_start", handler: ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>): void;
-	on(
-		event: "before_subagent_spawn",
-		handler: ExtensionHandler<BeforeSubagentSpawnEvent, BeforeSubagentSpawnEventResult>,
-	): void;
 	on(event: "agent_start", handler: ExtensionHandler<AgentStartEvent>): void;
 	on(event: "agent_end", handler: ExtensionHandler<AgentEndEvent>): void;
 	on(event: "session_stop", handler: ExtensionHandler<SessionStopEvent, SessionStopEventResult>): void;
@@ -2299,15 +1976,10 @@ export interface ExtensionAPI {
 	on(event: "tool_approval_resolved", handler: ExtensionHandler<ToolApprovalResolvedEvent>): void;
 	on(event: "plan_review_requested", handler: ExtensionHandler<PlanReviewRequestedEvent>): void;
 	on(event: "plan_review_resolved", handler: ExtensionHandler<PlanReviewResolvedEvent>): void;
-	on(event: "mode_changed", handler: ExtensionHandler<ModeChangedEvent>): void;
 	on(event: "agent_view_changed", handler: ExtensionHandler<AgentViewChangedEvent>): void;
 	on(event: "tool_call", handler: ExtensionHandler<ToolCallEvent, ToolCallEventResult>): void;
 	on(event: "tool_result", handler: ExtensionHandler<ToolResultEvent, ToolResultEventResult>): void;
-	on(event: "user_bash", handler: ExtensionHandler<UserBashEvent, UserBashEventResult>): void;
-	on(event: "user_python", handler: ExtensionHandler<UserPythonEvent, UserPythonEventResult>): void;
 	on(event: "mcp_notification", handler: ExtensionHandler<McpNotificationEvent>): void;
-	on(event: "link_activate", handler: ExtensionHandler<LinkActivateEvent>): void;
-
 	// =========================================================================
 	// Tool Registration
 	// =========================================================================
@@ -2424,55 +2096,6 @@ export interface ExtensionAPI {
 	/** Get the value of a registered CLI flag. */
 	getFlag(name: string): boolean | string | undefined;
 
-	// =========================================================================
-	// Message Rendering
-	// =========================================================================
-
-	/** Register a custom renderer for CustomMessageEntry. */
-	registerMessageRenderer<T = unknown>(customType: string, renderer: MessageRenderer<T>): void;
-
-	/** Register a renderer for assistant thinking blocks. Rendered after the original thinking text. */
-	registerAssistantThinkingRenderer(renderer: AssistantThinkingRenderer): void;
-
-	/**
-	 * Register a display-only transform for assistant text blocks: it returns the markdown to draw.
-	 * Called with the full text so far each time a streaming update is drawn (replies skip the
-	 * smooth-streaming reveal while renderers are active) and once more when the text is final.
-	 * The session, exports and model context keep the original text. Interactive mode only, and
-	 * only while the `extensionRenderers.assistantText` setting is on.
-	 */
-	registerAssistantTextRenderer(renderer: AssistantTextRenderer): void;
-
-	/**
-	 * Choose how the main session's transcript blocks are drawn (see {@link TranscriptBlock}).
-	 * Presenters are asked in extension load order, the first answer other than `undefined` wins;
-	 * a suspended extension's presenter is skipped. One that throws or answers anything but a
-	 * {@link TranscriptPresentation} (a Promise included) is reported once and draws the block in
-	 * full. Never mutate the block's `args` or `result`: they are omp's live objects. omp may ask
-	 * again at any time (a transcript rebuild, a data change) and keeps no earlier answer: answer
-	 * from the block and the extension's own state only, keyed by block id rather than by run. A
-	 * block the user expanded is always drawn in full, and `display.toolActivity: hidden` still hides
-	 * tool activity; a tool call no presenter answers for draws as `display.toolActivity` says (one
-	 * activity row under `concise`). A focused subagent and the transcript overlays draw stock
-	 * cards. Display only: the session, exports and model context are unchanged. Returns a
-	 * disposer that removes the presenter. Presenters run synchronously while the transcript draws,
-	 * so keep them cheap. Interactive mode only, and only while the
-	 * `extensionRenderers.transcriptPresenters` setting is on; elsewhere the presenter is registered
-	 * but never asked.
-	 */
-	registerTranscriptPresenter(presenter: TranscriptPresenter): () => void;
-
-	/**
-	 * Claim a link scheme (e.g. `"cc-stretch"` for `cc-stretch:…` links). In a plain terminal,
-	 * Markdown links using it draw without the ` (url)` suffix and are never handed to the terminal
-	 * or browser to open; picking one (its `app.links.hint` tag, or a click with `tui.mouse` on)
-	 * raises `link_activate` for this extension. Tern's native view draws them as its own links and
-	 * does not route their clicks back. Interactive mode only, and only while the
-	 * `extensionRenderers.assistantText` setting is on. Throws for an invalid scheme (fewer than two
-	 * characters, or not URL scheme syntax) or a reserved one (`http`, `https`, `file`, `mailto`, …).
-	 */
-	registerLinkScheme(scheme: string): void;
-
 	/**
 	 * Register a composer shape for the interactive editor: the chrome drawn around the
 	 * composer's text rows (see {@link ComposerShape}). It joins the shape picker under its
@@ -2575,166 +2198,8 @@ export interface ExtensionAPI {
 	/** Set the session name. Persists to the session file. */
 	setSessionName(name: string): Promise<void>;
 
-	// =========================================================================
-	// Provider Registration
-	// =========================================================================
-
-	/**
-	 * Register or override a model provider.
-	 *
-	 * If `models` is provided: replaces all existing models for this provider.
-	 * If only `baseUrl` is provided: overrides the URL for existing models.
-	 * If `streamSimple` is provided: registers a custom API stream handler.
-	 * If `stream`/`generateImage`/`webSearch`/`rules` are provided: takes over those parts of the provider.
-	 *
-	 * @example
-	 * // Own an existing provider's wire requests and flip a KDL rule for its models
-	 * pi.registerProvider("google-generative-ai", {
-	 *   stream: myGeminiStream,
-	 *   rules: { "requires-native-tools": true },
-	 * });
-	 *
-	 * @example
-	 * // Register a new provider with custom models and streaming
-	 * pi.registerProvider("google-vertex-claude", {
-	 *   baseUrl: "https://us-east5-aiplatform.googleapis.com",
-	 *   apiKey: "GOOGLE_CLOUD_PROJECT",
-	 *   api: "vertex-claude-api",
-	 *   streamSimple: myStreamFunction,
-	 *   models: [
-	 *     {
-	 *       id: "claude-sonnet-4@20250514",
-	 *       name: "Claude Sonnet 4 (Vertex)",
-	 *       reasoning: true,
-	 *       thinking: { mode: "anthropic-adaptive", efforts: ["minimal", "low", "medium", "high"] },
-	 *       input: ["text", "image"],
-	 *       cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
-	 *       contextWindow: 200000,
-	 *       maxTokens: 64000,
-	 *   ]
-	 * });
-	 *
-	 * @example
-	 * // Override baseUrl for an existing provider
-	 * pi.registerProvider("anthropic", {
-	 *   baseUrl: "https://proxy.example.com"
-	 * });
-	 */
-	registerProvider(name: string, config: ProviderConfig): void;
-
-	/**
-	 * Unregister a provider previously registered by an extension.
-	 *
-	 * Removes extension-provided models and restores overridden built-in models.
-	 * Has no effect when the provider is not registered.
-	 */
-	unregisterProvider(name: string): void;
-
 	/** Shared event bus for extension communication. */
 	events: EventBus;
-}
-
-// ============================================================================
-// Provider Registration Types
-// ============================================================================
-
-/**
- * Configuration for registering a provider via pi.registerProvider().
- *
- * `stream`, `generateImage`, `webSearch`, `discoverModels`, and `rules` take
- * over a built-in provider without redefining its models: they replace its
- * request adapter, image generation, grounded web search request, and roster
- * fetch, and set KDL rule directives for its models. `credentials` lends its
- * pool OAuth logins kept fresh elsewhere, beside the stored ones. Removed again
- * when the extension unloads.
- */
-export interface ProviderConfig extends Pick<
-	ProviderConfigInput,
-	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "credentials"
-> {
-	/** Base URL for the API endpoint. Required when defining models. */
-	baseUrl?: string;
-	/**
-	 * API key or environment variable name. Required when defining models unless oauth is provided.
-	 *
-	 * Without `oauth`, this overrides stored OAuth and `/login` credentials for the provider. With
-	 * `oauth`, it is a fallback: a key saved by `/login` wins, and this value is used only when no
-	 * stored login credential exists.
-	 */
-	apiKey?: string;
-	/** API type identifier. Required when registering streamSimple or when models don't specify one. */
-	api?: Api;
-	/** Custom streaming function for non-built-in APIs. */
-	streamSimple?: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => AssistantMessageEventStream;
-	/** Custom headers to include in requests. */
-	headers?: Record<string, string>;
-	/** If true, adds Authorization: Bearer header with the resolved API key. */
-	authHeader?: boolean;
-	/** Models to register. If provided, replaces all existing models for this provider. */
-	models?: ProviderModelConfig[];
-	/** Optional normalized usage fetcher used by AuthStorage for this provider. */
-	usage?: UsageProvider;
-	/** OAuth provider for /login support. */
-	oauth?: {
-		/** Display name in login UI. */
-		name: string;
-		/** Run the provider login flow and return credentials (or a plain API key) to persist. */
-		login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials | string>;
-		/** Refresh expired credentials. */
-		refreshToken?(credentials: OAuthCredentials): Promise<OAuthCredentials>;
-		/** Convert credentials to an API key string for requests. */
-		getApiKey?(credentials: OAuthCredentials): string;
-		/** Optional model rewrite hook for credential-aware routing (e.g., enterprise URLs). */
-		modifyModels?(models: Model<Api>[], credentials: OAuthCredentials): Model<Api>[];
-	};
-	/**
-	 * Async factory that fetches the live model list from the provider endpoint.
-	 * Runs through the same SQLite model-cache as built-in providers (keyed by
-	 * provider name): a successful roster is reused for two hours, a failed or partial
-	 * one is retried after five minutes. Receives the resolved API key (undefined
-	 * when unauthenticated). When combined with `models`, the static models remain as fallbacks
-	 * alongside the live catalog.
-	 */
-	fetchDynamicModels?: (apiKey: string | undefined) => Promise<readonly ProviderModelConfig[]>;
-}
-
-/** Configuration for a model within a provider. */
-export interface ProviderModelConfig {
-	/** Model ID (e.g., "claude-sonnet-4@20250514"). */
-	id: string;
-	/** Display name (e.g., "Claude Sonnet 4 (Vertex)"). */
-	name: string;
-	/** API type override for this model. */
-	api?: Api;
-	/**
-	 * Catalog kind; omitted means the api's kind (`image` for `openai-images`, …) or `chat`.
-	 * Must be a kind the api serves, as in `models.yml`.
-	 */
-	kind?: Model["kind"];
-	/** Reviewed thinking capability; omitted when request-time discovery should determine support. */
-	reasoning?: boolean;
-	/** Optional canonical thinking capability metadata for per-model effort support. */
-	thinking?: Model["thinking"];
-	/** Supported input types. */
-	input: ("text" | "image" | "audio")[];
-	/** Snapcompact frame shape for this model, replacing the model line's default (see `Model.snapcompactShape`). */
-	snapcompactShape?: Model["snapcompactShape"];
-	/** Cost per million tokens. */
-	cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
-	/** Premium Copilot requests charged per user-initiated request. */
-	premiumMultiplier?: number;
-	/** Maximum context window size in tokens. */
-	contextWindow: number;
-	/** Optional larger window selected by the extended-context policy. */
-	maxContextWindow?: number;
-	/** Maximum output tokens. */
-	maxTokens: number;
-	/** WebSocket preference within catalog policy; explicit false disables transport selection. */
-	preferWebsockets?: boolean;
-	/** Custom headers for this model. */
-	headers?: Record<string, string>;
-	/** OpenAI compatibility settings. */
-	compat?: ModelSpec<Api>["compat"];
 }
 
 /** Extension factory function type. Supports both sync and async initialization. */
@@ -2818,12 +2283,6 @@ export type SetServiceTierHandler = (family: ServiceTierFamily, tier: ServiceTie
 /** Shared state created by loader, used during registration and runtime. */
 export interface ExtensionRuntimeState {
 	flagValues: Map<string, boolean | string>;
-	/** Provider registrations queued during extension loading, processed during session initialization */
-	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; sourceId: string }>;
-	/** Queue a provider registration until initialization, then apply it immediately. */
-	registerProvider(name: string, config: ProviderConfig, sourceId: string): void;
-	/** Remove a queued or initialized provider registration. */
-	unregisterProvider(name: string, sourceId: string): void;
 	/** What holds `shortcut` for the extension at `extensionPath`; answered by the runner once it exists. */
 	getShortcutConflict(shortcut: KeyId, extensionPath: string): ShortcutConflict | undefined;
 }
@@ -2861,14 +2320,11 @@ export interface ExtensionContextActions {
 	) => boolean;
 	getPendingPlanReview?: () => PlanReviewRequestedEvent | undefined;
 	openPlanReview?: () => Promise<boolean>;
-	sessionModes?: ExtensionSessionModes;
 	/** The host's effective keymap, user remaps included; omitted outside the TUI, where omp's default keymap applies. */
 	keybindings?: KeybindingsManager;
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (instructionsOrOptions?: string | CompactOptions) => Promise<void>;
 	getSystemPrompt: () => string[];
-	getSkills: () => readonly Skill[];
-	setSkillHidden: (name: string, hidden: boolean) => Promise<void>;
 	getContextBreakdown?: () => Promise<ContextBreakdown | undefined>;
 	runEphemeralTurn?: (options: EphemeralTurnOptions) => Promise<EphemeralTurnResult>;
 	startLive?: (options: ExtensionLiveStartOptions) => Promise<ExtensionLiveSession>;
@@ -2903,44 +2359,14 @@ export interface Extension {
 	handlers: Map<string, HandlerFn[]>;
 	tools: Map<string, RegisteredTool<any, any>>;
 	toolRegistrationListeners?: Set<ToolRegistrationListener>;
-	assistantThinkingRenderers: AssistantThinkingRenderer[];
-	assistantTextRenderers: AssistantTextRenderer[];
-	/** Presenters registered with `registerTranscriptPresenter`, in registration order. */
-	transcriptPresenters: TranscriptPresenter[];
-	/** Link schemes claimed with `registerLinkScheme`, lowercase. */
-	linkSchemes: string[];
 	fileWriteFallbackHandlers: FileWriteFallbackHandler[];
 	fileDeleteFallbackHandlers: FileDeleteFallbackHandler[];
-	messageRenderers: Map<string, MessageRenderer>;
 	composerShapes: Map<string, ComposerShape>;
 	/** Backends registered with `registerTodoBackend`, by id; absent until the first one. */
 	todoBackends?: Map<string, TodoBackendDefinition>;
 	commands: Map<string, RegisteredCommand>;
 	flags: Map<string, ExtensionFlag>;
 	shortcuts: Map<KeyId, ExtensionShortcut>;
-	/** Set once the extension calls `registerProvider`; providers feed startup model resolution. */
-	registersProviders?: boolean;
-}
-
-/**
- * Imported extension factory detached from any session runtime. The same
- * prepared module may be rebound to multiple session-scoped ExtensionAPI
- * instances without evaluating its module graph again.
- */
-export interface PreparedExtension {
-	path: string;
-	resolvedPath: string;
-	factory: ExtensionFactory | null;
-	error: string | null;
-}
-
-/** Result of loading extensions. */
-export interface LoadExtensionsResult {
-	extensions: Extension[];
-	errors: Array<{ path: string; error: string }>;
-	runtime: ExtensionRuntime;
-	/** Session-independent imported factories safe to rebind in child sessions. */
-	preparedExtensions?: PreparedExtension[];
 }
 
 // ============================================================================

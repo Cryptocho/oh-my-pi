@@ -3,11 +3,10 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
-import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
+import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../../src/sdk";
+import * as sdkModule from "../../src/sdk";
 import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { type ExecutorOptions, runSubprocess } from "../../src/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { createSessionDefaults } from "./session-defaults";
@@ -67,7 +66,6 @@ export function fakeSession(hooks: FakeSessionHooks = {}): FakeSession {
 		state: { messages: [] },
 		agent: { state: { systemPrompt: ["test"] } },
 		model: undefined,
-		extensionRunner: undefined,
 		sessionManager: { appendSessionInit: () => {} },
 		getActiveToolNames: () => tools,
 		getEnabledToolNames: () => tools,
@@ -145,20 +143,19 @@ export function yieldingSession(tools?: string[]): FakeSession {
 export function sessionResult(session: AgentSession): CreateAgentSessionResult {
 	return {
 		session,
-		extensionsResult: { extensions: [], errors: [], runtime: {} } as unknown as LoadExtensionsResult,
 		setToolUIContext: () => {},
 		eventBus: new EventBus(),
 	};
 }
 
-/** Route `createAgentSession` to `session`, or to whatever `build` returns for the call's options. */
+/** Route task-session creation to `session`, or to whatever `build` returns for its SDK options. */
 export function mockCreateAgentSession(
 	session: AgentSession | ((options: CreateAgentSessionOptions) => AgentSession | Promise<AgentSession>),
 ) {
-	const spy = vi.spyOn(sdkModule, "createAgentSession");
+	const spy = vi.spyOn(sdkModule, "createAgentSessionForTask");
 	if (typeof session === "function")
-		return spy.mockImplementation(async (options = {}) => sessionResult(await session(options)));
-	return spy.mockResolvedValue(sessionResult(session));
+		return spy.mockImplementation(async (options, _tools) => sessionResult(await session(options)));
+	return spy.mockImplementation(async (_options, _tools) => sessionResult(session));
 }
 
 export function fakeModelRegistry(
@@ -196,14 +193,21 @@ export function executorOptions(overrides: Partial<ExecutorOptions> = {}): Execu
 		id: `subagent-${++spawnSeq}`,
 		settings: Settings.isolated(),
 		modelRegistry: { refresh: async () => {} } as unknown as ModelRegistry,
-		enableLsp: false,
+
 		...overrides,
 	};
 }
 
-/** Run a subagent against `fake` and return the run plus the options handed to `createAgentSession`. */
+/** Run a subagent against `fake` and return the options/tools handed to the task session factory. */
 export async function spawnWith(overrides: Partial<ExecutorOptions> = {}, fake: FakeSession = yieldingSession()) {
 	const spy = mockCreateAgentSession(fake.session);
 	const result = await runSubprocess(executorOptions(overrides));
-	return { result, forwarded: spy.mock.calls.at(-1)?.[0], spy, fake };
+	return {
+		result,
+		forwarded: spy.mock.calls.at(-1)?.[0],
+		forwardedTools: spy.mock.calls.at(-1)?.[1],
+		forwardedMcpTools: spy.mock.calls.at(-1)?.[2]?.tools,
+		spy,
+		fake,
+	};
 }

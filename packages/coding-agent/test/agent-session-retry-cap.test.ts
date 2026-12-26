@@ -28,7 +28,6 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -1100,29 +1099,20 @@ describe("AgentSession retry delay cap", () => {
 		});
 	});
 
-	it("marks extension agent_end willContinue when auto-retry schedules a continue", async () => {
-		const extensionEmits: Array<{ type: string; willContinue?: boolean }> = [];
-		// Partial ExtensionRunner double: only the emit surfaces used on the auto-retry path.
-		const extensionRunner = {
-			emit: async (event: { type: string; willContinue?: boolean }) => {
-				extensionEmits.push({ type: event.type, willContinue: event.willContinue });
-			},
-			emitBeforeAgentStart: async () => undefined,
-			hasHandlers: () => false,
-			emitSessionStop: async () => undefined,
-		} as unknown as ExtensionRunner;
-		const { session } = await run({
+	it("emits a pause while automatic retry keeps the session run open", async () => {
+		const { session } = retrySession({
 			model: GPT5,
 			replies: [{ throw: "Error Code stream_read_error: stream_read_error" }, { content: ["recovered"] }],
 			settings: TRANSIENT,
-			session: { extensionRunner },
 		});
+		const loopEvents: Array<"pause" | "end"> = [];
+		session.subscribe(event => {
+			if (event.type === "agent_pause") loopEvents.push("pause");
+			else if (event.type === "agent_end") loopEvents.push("end");
+		});
+		await turn(session);
 
-		const agentEnds = extensionEmits.filter(event => event.type === "agent_end");
-		expect(agentEnds.length).toBeGreaterThanOrEqual(2);
-		// First settle is the failed attempt that scheduled continue; final settle is terminal.
-		expect(agentEnds[0]?.willContinue).toBe(true);
-		expect(agentEnds.at(-1)?.willContinue).toBeFalsy();
+		expect(loopEvents).toEqual(["pause", "end"]);
 		expect(lastAssistant(session).stopReason).toBe("stop");
 	});
 

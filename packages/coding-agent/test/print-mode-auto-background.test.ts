@@ -69,23 +69,20 @@ async function runSlowBashCall(
 				...settings,
 			}),
 		);
-		const proc = Bun.spawn(
-			[process.execPath, cliEntry, "--no-title", "--no-lsp", "--no-extensions", "-p", ...extraArgs, "run it"],
-			{
-				cwd: tempDir.path(),
-				env: {
-					PATH: process.env.PATH,
-					HOME: tempDir.join("home"),
-					USERPROFILE: tempDir.join("home"),
-					TMPDIR: process.env.TMPDIR,
-					NO_COLOR: "1",
-					PI_TEST_RUNTIME: "1",
-				},
-				stdin: "ignore",
-				stdout: "ignore",
-				stderr: "ignore",
+		const proc = Bun.spawn([process.execPath, cliEntry, "--no-title", "-p", ...extraArgs, "run it"], {
+			cwd: tempDir.path(),
+			env: {
+				PATH: process.env.PATH,
+				HOME: tempDir.join("home"),
+				USERPROFILE: tempDir.join("home"),
+				TMPDIR: process.env.TMPDIR,
+				NO_COLOR: "1",
+				PI_TEST_RUNTIME: "1",
 			},
-		);
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "ignore",
+		});
 		const exitCode = await proc.exited;
 		return { exitCode, toolResult };
 	} finally {

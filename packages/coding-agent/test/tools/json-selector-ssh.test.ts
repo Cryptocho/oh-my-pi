@@ -18,7 +18,6 @@ describe("JSON selectors over SSH resources", () => {
 		vi.spyOn(capability, "loadCapability").mockResolvedValue(hosts);
 		vi.spyOn(fileTransfer, "statRemotePath").mockResolvedValue("file");
 		const session: ToolSession = toolSession(os.tmpdir(), {
-			enableLsp: false,
 			getSessionSpawns: () => "*",
 		});
 		tool = new ReadTool(session);

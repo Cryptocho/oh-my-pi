@@ -1,11 +1,10 @@
 /**
  * Judge for commands that run outside an agent session (`omp find`, `omp stats`,
- * the git TUI's AI staging): project settings, a fresh auth store, the model
- * registry, and CLI extension providers, resolved the same way everywhere.
+ * the git TUI's AI staging): project settings, a fresh auth store, and the model registry.
  */
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
-import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
+import { discoverAuthStorage } from "../sdk";
 import { type ChainJudge, type JudgeDeps, resolveJudge, sharedJudgmentCache } from ".";
 
 export interface StandaloneJudge {
@@ -19,7 +18,7 @@ export interface StandaloneJudge {
 }
 
 /**
- * Resolve the `judge` role chain for `cwd`'s project settings and extensions.
+ * Resolve the `judge` role chain for `cwd`'s project settings.
  * No session ledger exists here, so `purpose` only labels telemetry; native
  * answers still go through the shared answer cache.
  */
@@ -29,7 +28,6 @@ export async function openStandaloneJudge(cwd: string, purpose: string): Promise
 	try {
 		const registry = new ModelRegistry(authStorage);
 		await registry.refresh();
-		await loadCliExtensionProviders(registry, settings, cwd);
 		const deps: JudgeDeps = {
 			settings,
 			registry,

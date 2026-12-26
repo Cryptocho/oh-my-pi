@@ -13,10 +13,12 @@ import { createMockModel, type MockModel, type MockModelOptions } from "@oh-my-p
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { AgentSession, type AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { ExtensionFactory } from "../../src/extensibility/extensions";
+import { bindBuiltinExtension, createExtensionRuntime } from "../../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { withBuiltinRunner } from "../../src/session/agent-session-internal";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -83,6 +85,7 @@ export interface SessionOptions extends Partial<Omit<AgentSessionConfig, "agent"
 	/** Pin the `default` model role to the session model. */
 	defaultRole?: boolean;
 	agent?: Partial<AgentOptions>;
+	extensionRunner?: ExtensionRunner;
 }
 
 export interface CreatedSession {
@@ -152,6 +155,7 @@ export function useSessionHarness(keys: Record<string, string> = { anthropic: "t
 				settings: settingsOption = { "compaction.enabled": false },
 				defaultRole,
 				agent: agentOptions,
+				extensionRunner,
 				...config
 			} = options;
 			const mock = createMockModel(mockOptions ?? { handler: { content: ["Done"] } });
@@ -165,25 +169,30 @@ export function useSessionHarness(keys: Record<string, string> = { anthropic: "t
 			});
 			const settings = settingsOption instanceof Settings ? settingsOption : Settings.isolated(settingsOption);
 			if (defaultRole) settings.setModelRole("default", `${model.provider}/${model.id}`);
-			const session = new AgentSession({
-				...config,
-				agent,
-				sessionManager: config.sessionManager ?? SessionManager.inMemory(getDir().path()),
-				modelRegistry: config.modelRegistry ?? getRegistry(),
-				settings,
-			});
+			const session = new AgentSession(
+				withBuiltinRunner(
+					{
+						...config,
+						agent,
+						sessionManager: config.sessionManager ?? SessionManager.inMemory(getDir().path()),
+						modelRegistry: config.modelRegistry ?? getRegistry(),
+						settings,
+					},
+					extensionRunner,
+				),
+			);
 			cleanups.push(() => session.dispose());
 			return { session, agent, mock, settings };
 		},
-		/** An extension runner loaded from one inline factory. */
+		/** An extension runner with one internal builtin factory bound. */
 		async extensions(
 			factory: ExtensionFactory,
 			sessionManager: SessionManager,
 			modelRegistry: ModelRegistry = getRegistry(),
 		): Promise<ExtensionRunner> {
-			const runtime = new ExtensionRuntime();
+			const runtime = createExtensionRuntime();
 			const cwd = getDir().path();
-			const extension = await loadExtensionFromFactory(factory, cwd, new EventBus(), runtime, "test-extension");
+			const extension = await bindBuiltinExtension(factory, cwd, new EventBus(), runtime, "test-extension");
 			return new ExtensionRunner([extension], runtime, cwd, sessionManager, modelRegistry);
 		},
 	};

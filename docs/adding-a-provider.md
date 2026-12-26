@@ -23,7 +23,7 @@ A built-in provider is described in two halves:
 `model.provider`. A new built-in wire protocol also needs its transport and
 registration in `packages/ai/src/providers/register-builtins.ts`, dispatch in
 `stream.ts`, reserved API registration in `api-registry.ts`, and catalog API
-and compat/compiler definitions. Extensions can instead register a custom API.
+and compat/compiler definitions.
 
 ## Shape
 
@@ -159,10 +159,6 @@ format for built-ins.
   `ProviderTransport` and an entry in `registry.ts`'s `TRANSPORTS` table. Hooks
   include `prepareModel`, `prepareRequest`, `mapSimpleOptions`, and
   `prepareModelDiscovery`.
-- Extensions register an `OAuthProviderInterface` through
-  `registerOAuthProvider`, not a built-in KDL policy or transport definition.
-  Built-in and extension logins use the same `AuthStorage.oauth.login`
-  dispatcher; extension model/API registration is handled separately.
 - Exercise login against its actual credential-protected surface, model
   discovery, and inference with tools/reasoning where supported. Check the
   [endpoint constraints](./provider-endpoint-constraints.md) before reusing a

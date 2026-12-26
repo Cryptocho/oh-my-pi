@@ -8,8 +8,8 @@
  * provider's outbound fetch (via the shared `withHardTimeout` helper), and
  * an abort re-throw in the provider-fallback loop so the session sees a real
  * cancellation instead of "all providers failed". The provider wiring is
- * spot-checked on anthropic (LLM-backed) and brave (pure search API); the
- * helper itself is exercised directly.
+ * spot-checked on Brave (pure search API); the helper itself is exercised
+ * directly.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
@@ -22,7 +22,6 @@ import {
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { runSearchQuery } from "@oh-my-pi/pi-coding-agent/web/search";
 import * as provider from "@oh-my-pi/pi-coding-agent/web/search/provider";
-import { searchAnthropic } from "@oh-my-pi/pi-coding-agent/web/search/providers/anthropic";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
 import { searchBrave } from "@oh-my-pi/pi-coding-agent/web/search/providers/brave";
 import { withHardTimeout } from "@oh-my-pi/pi-coding-agent/web/search/providers/utils";
@@ -77,38 +76,7 @@ describe("withHardTimeout", () => {
 });
 
 describe("provider hard-timeout wiring", () => {
-	it("hands Anthropic's fetch a composed signal, with or without a caller signal", async () => {
-		const storage = authStorage();
-		storage.keys.setRuntime("anthropic", "sk-test");
-		const modelRegistry = new ModelRegistry(storage);
-		const context = {
-			authStorage: storage,
-			modelRegistry,
-			model: modelRegistry.find("anthropic", "claude-sonnet-4-5")!,
-		};
-		const body = { content: [{ type: "text", text: "ok" }], usage: {} };
-
-		// Without the wrapper, fetch would get no signal at all on a stalled WinHTTP connection.
-		const bare = signalCapture(body);
-		await searchAnthropic({ query: "ping", systemPrompt: "", fetch: bare.fetch, ...context });
-		expect(bare.seen.signal).toBeInstanceOf(AbortSignal);
-		expect(bare.seen.signal?.aborted).toBe(false);
-
-		// A composed signal, not the raw caller one, guarantees the hard timeout fires.
-		const caller = new AbortController();
-		const composed = signalCapture(body);
-		await searchAnthropic({
-			query: "ping",
-			systemPrompt: "",
-			signal: caller.signal,
-			fetch: composed.fetch,
-			...context,
-		});
-		expect(composed.seen.signal).toBeInstanceOf(AbortSignal);
-		expect(composed.seen.signal).not.toBe(caller.signal);
-	});
-
-	it("reaches non-Anthropic providers: Brave's fetch gets a composed signal", async () => {
+	it("hands Brave's fetch a composed signal", async () => {
 		const storage = authStorage();
 		storage.keys.setRuntime("brave", "brave-test-key");
 		const { fetch, seen } = signalCapture({ web: { results: [] } });

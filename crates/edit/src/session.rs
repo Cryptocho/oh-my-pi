@@ -56,39 +56,27 @@ pub struct PreviewBatch {
 /// Host write request. Rust never touches disk for writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteRequest {
-	pub absolute:     PathBuf,
-	pub display:      String,
-	pub op:           FileOp,
+	pub absolute: PathBuf,
+	pub display:  String,
+	pub op:       FileOp,
 	/// Absolute destination for a rename; the host writes `content` there
 	/// and deletes `absolute`.
-	pub move_to:      Option<PathBuf>,
+	pub move_to:  Option<PathBuf>,
 	/// Final bytes as text; `None` for deletes.
-	pub content:      Option<String>,
-	/// Last write of this call && the LSP batch requested a flush.
-	pub flush_lsp:    bool,
-	pub lsp_batch_id: Option<String>,
+	pub content:  Option<String>,
 }
 
 /// Host write response.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WriteResponse {
 	/// Text actually persisted (a bridge may reformat); empty for deletes.
-	pub written:          String,
-	/// Diagnostics payload serialized by the host; opaque here.
-	pub diagnostics_json: Option<String>,
+	pub written: String,
 }
 
 /// Host-side byte owner.
 #[async_trait]
 pub trait EditWriter: Send + Sync {
 	async fn write(&self, request: WriteRequest) -> EditResult<WriteResponse>;
-}
-
-/// Apply-time knobs.
-#[derive(Debug, Clone, Default)]
-pub struct ApplyRequest {
-	pub lsp_batch_id: Option<String>,
-	pub lsp_flush:    bool,
 }
 
 /// Per-file apply outcome.
@@ -105,7 +93,6 @@ pub struct FileOutcome {
 	/// `old_text`/`new_text` were dropped because their combined size
 	/// exceeded [`MAX_EDIT_SNAPSHOT_TEXT_CHARS`].
 	pub snapshots_pruned:   bool,
-	pub diagnostics_json:   Option<String>,
 	/// Engine warnings (also rendered in the `Warnings:` block).
 	pub warnings:           Vec<String>,
 	/// Rendered model-facing text for this file.
@@ -340,11 +327,7 @@ impl Session {
 	/// Staging and plan-mode failures, all raised before the first write —
 	/// including [`EditError::UnresolvedUrl`], after which the host may
 	/// [`Self::provide`] the URL and retry — or the writer's error.
-	pub async fn apply(
-		&mut self,
-		request: ApplyRequest,
-		writer: &dyn EditWriter,
-	) -> EditResult<ApplyOutcome> {
+	pub async fn apply(&mut self, writer: &dyn EditWriter) -> EditResult<ApplyOutcome> {
 		self.begin_apply();
 		self.files.clear();
 		let snapshot = self.args.snapshot();
@@ -360,22 +343,19 @@ impl Session {
 			)?;
 		}
 
-		let last_write = staged.iter().rposition(|file| file.op != FileOp::Noop);
 		let mut files = Vec::with_capacity(staged.len());
-		for (index, mut file) in staged.into_iter().enumerate() {
+		for mut file in staged {
 			let canonical = file.location.canonical_key();
 			let response = if file.op == FileOp::Noop {
 				WriteResponse::default()
 			} else {
 				writer
 					.write(WriteRequest {
-						absolute:     file.location.writer_path(),
-						display:      file.display.clone(),
-						op:           file.op,
-						move_to:      file.move_to.as_ref().map(|m| m.location.writer_path()),
-						content:      file.persisted.clone(),
-						flush_lsp:    request.lsp_flush && last_write == Some(index),
-						lsp_batch_id: request.lsp_batch_id.clone(),
+						absolute: file.location.writer_path(),
+						display:  file.display.clone(),
+						op:       file.op,
+						move_to:  file.move_to.as_ref().map(|m| m.location.writer_path()),
+						content:  file.persisted.clone(),
 					})
 					.await?
 			};
@@ -402,8 +382,8 @@ impl Session {
 					if file.record_snapshot {
 						let recorded = recorded_view(&file, &response.written);
 						if recorded != file.after {
-							// The host reformatted the write (LSP format-on-write,
-							// editor format-on-save): render the result from what
+							// The host reformatted the write (for example, editor
+							// format-on-save): render the result from what
 							// landed so the rows match the tag minted below.
 							if dest_canonical.is_none() {
 								file.warnings.push(write_drift_warning(&file.display));
@@ -484,7 +464,6 @@ impl Session {
 				old_text,
 				new_text,
 				snapshots_pruned,
-				diagnostics_json: response.diagnostics_json,
 				warnings: file.warnings.clone(),
 				text,
 				parse_regressed,
@@ -595,13 +574,13 @@ pub fn source_parses(code: &str, path: &str) -> bool {
 		.is_ok_and(|language| language.is_some())
 }
 
-/// The persisted bytes differ from what was sent (LSP format-on-write or an
-/// editor's format-on-save); the result rows and tag reflect the real file.
+/// The persisted bytes differ from what was sent (for example, an editor's
+/// format-on-save); the result rows and tag reflect the real file.
 pub fn write_drift_warning(path: &str) -> String {
 	format!(
 		"{path}: the file on disk after this write differs from what was sent — it was reformatted \
-		 on write (LSP format-on-write, or the client editor's format-on-save). The lines and tag \
-		 above reflect the file as written; anchor further edits on them."
+		 on write (for example, by the client editor's format-on-save). The lines and tag above \
+		 reflect the file as written; anchor further edits on them."
 	)
 }
 

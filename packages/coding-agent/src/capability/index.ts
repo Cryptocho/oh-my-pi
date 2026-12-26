@@ -377,7 +377,6 @@ export async function loadCapability<T>(
 	const ctx: LoadContext = { cwd, home, repoRoot };
 	if (options.agentDir !== undefined) ctx.agentDir = options.agentDir;
 	if (options.promptPreset !== undefined) ctx.promptPreset = options.promptPreset;
-	if (options.extensionRoots !== undefined) ctx.extensionRoots = options.extensionRoots;
 	const providers = filterProviders(capability, options);
 
 	return await loadImpl(capability, providers, ctx, options);

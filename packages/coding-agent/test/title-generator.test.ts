@@ -12,7 +12,6 @@ import {
 	disposeTerminalTitleState,
 	generateSessionTitle,
 	initTerminalTitleState,
-	setExtensionTerminalTitle,
 	setSessionTerminalTitle,
 	setTerminalTitlePrefix,
 	setTerminalTitlePullRequest,
@@ -30,8 +29,9 @@ function bundled(provider: GeneratedProvider, id: string): Model<Api> {
 	return model;
 }
 
-const anthropic = (id: string) => bundled("anthropic", id);
-const sonnet = () => anthropic("claude-sonnet-4-5");
+const paidModel = () => bundled("openai", "gpt-5");
+const paidMini = () => bundled("openai", "gpt-4.1-mini");
+const paidAlternative = () => bundled("openai", "gpt-4.1");
 const ref = (model: Model<Api>) => `${model.provider}/${model.id}`;
 const tinySettings = (model: Model<Api>) => Settings.isolated({ modelRoles: { tiny: ref(model) } });
 
@@ -70,7 +70,7 @@ describe("title generator", () => {
 	it("sends a single user turn without forcing a tool call and returns the marker-wrapped title", async () => {
 		const complete = mockComplete("<title>Structured Title</title>");
 
-		expect(await titleWith(sonnet(), "Investigate the resolver")).toBe("Structured Title");
+		expect(await titleWith(paidModel(), "Investigate the resolver")).toBe("Structured Title");
 		const [, request, options] = complete.mock.calls[0]!;
 		expect((request as { tools?: unknown }).tools).toBeUndefined();
 		expect(options).toMatchObject({ disableReasoning: true });
@@ -88,7 +88,7 @@ describe("title generator", () => {
 
 		const title = await generateSessionTitle(
 			"Investigate the resolver",
-			registry([localModel, anthropic("claude-haiku-4-5")]),
+			registry([localModel, paidMini()]),
 			tinySettings(localModel),
 		);
 
@@ -157,46 +157,46 @@ describe("title generator", () => {
 	it.each([
 		[
 			"leaked <thinking>",
-			"sonnet",
+			"openai",
 			`<thinking>${scratchpad}</thinking>\n<title>Fix login button</title>`,
 			"Fix login button",
 		],
-		["leaked <think>", "sonnet", `<think>${scratchpad}</think>\n<title>Fix login button</title>`, "Fix login button"],
+		["leaked <think>", "openai", `<think>${scratchpad}</think>\n<title>Fix login button</title>`, "Fix login button"],
 		[
 			"leaked <reasoning>",
-			"sonnet",
+			"openai",
 			`<reasoning>${scratchpad}</reasoning>\n<title>Fix login button</title>`,
 			"Fix login button",
 		],
 		[
 			"leaked ```reasoning",
-			"sonnet",
+			"openai",
 			"```reasoning\n" + scratchpad + "```\n<title>Fix login button</title>",
 			"Fix login button",
 		],
 		[
 			"in-band <think> inside the title",
-			"sonnet",
+			"openai",
 			"<title>Fix <think> tag parsing</title>",
 			"Fix <think> tag parsing",
 		],
-		["JSON object", "sonnet", '{"title": "Optimize CNPG kernel reports"}', "Optimize CNPG kernel reports"],
+		["JSON object", "openai", '{"title": "Optimize CNPG kernel reports"}', "Optimize CNPG kernel reports"],
 		[
 			"code-fenced JSON",
-			"sonnet",
+			"openai",
 			'```json\n{"title": "Fix login button on mobile"}\n```',
 			"Fix login button on mobile",
 		],
 		[
 			"JSON inside <title>",
-			"sonnet",
+			"openai",
 			'<title>{"title": "Add OAuth authentication"}</title>',
 			"Add OAuth authentication",
 		],
-		["truncated JSON", "sonnet", '{"title": "Debug failing CI tests"', "Debug failing CI tests"],
-		["none sentinel", "sonnet", "<title>none</title>", null],
-		["self-closing <title/>", "sonnet", "<title/>", null],
-		["bare <title>", "sonnet", "<title>", null],
+		["truncated JSON", "openai", '{"title": "Debug failing CI tests"', "Debug failing CI tests"],
+		["none sentinel", "openai", "<title>none</title>", null],
+		["self-closing <title/>", "openai", "<title/>", null],
+		["bare <title>", "openai", "<title>", null],
 		["markerless plain sentence", "deepseek", "Fix login button on mobile", "Fix login button on mobile"],
 		["markerless prose preamble (Here's)", "deepseek", "Here's a thinking process:", null],
 		["markerless prose preamble (Thinking)", "deepseek", "Thinking process:", null],
@@ -215,7 +215,7 @@ describe("title generator", () => {
 			"Refactor API client error handling",
 		],
 	] as const)("parses a %s reply (%s)", async (_shape, family, reply, expected) => {
-		const model = family === "sonnet" ? sonnet() : bundled("deepseek", "deepseek-v4-pro");
+		const model = family === "openai" ? paidModel() : bundled("deepseek", "deepseek-v4-pro");
 		const complete = mockComplete(reply);
 
 		expect(await titleWith(model, "I have a quick question about the login button")).toBe(expected);
@@ -223,7 +223,7 @@ describe("title generator", () => {
 	});
 
 	it("appends the marker instruction after a resolved TITLE_SYSTEM.md prompt", async () => {
-		const model = sonnet();
+		const model = paidModel();
 		const customPrompt = "Generate lowercase colon-delimited session names.";
 		const complete = mockComplete("<title>fix:resolver</title>");
 
@@ -246,15 +246,15 @@ describe("title generator", () => {
 
 	it("defers titling for a greeting without invoking the model", async () => {
 		const complete = mockComplete("<title>Unexpected</title>");
-		expect(await titleWith(sonnet(), "hi")).toBeNull();
+		expect(await titleWith(paidModel(), "hi")).toBeNull();
 		expect(complete).not.toHaveBeenCalled();
 	});
 
 	it.each(["<title>none</title>", "<title/>", '<title>"None."</title>'])(
 		"stops before the next paid model when the first model declines with %s",
 		async reply => {
-			const primary = anthropic("claude-haiku-4-5");
-			const fallback = sonnet();
+			const primary = paidMini();
+			const fallback = paidModel();
 			const complete = mockComplete(model =>
 				textReply(model.id === primary.id ? reply : "<title>Unwanted fallback title</title>"),
 			);
@@ -275,8 +275,8 @@ describe("title generator", () => {
 		["an empty reply", []],
 		["a reply cut off after an opening <title>", [{ type: "text", text: "<title>" }]],
 	])("tries the next title model after %s", async (_shape, primaryContent) => {
-		const primary = anthropic("claude-haiku-4-5");
-		const fallback = sonnet();
+		const primary = paidMini();
+		const fallback = paidModel();
 		const complete = mockComplete(model =>
 			model.id === primary.id
 				? { stopReason: "stop", content: primaryContent }
@@ -299,8 +299,8 @@ describe("title generator", () => {
 	})();
 
 	it("tries the next title model when a reply copies a title-prompt example", async () => {
-		const primary = anthropic("claude-haiku-4-5");
-		const fallback = sonnet();
+		const primary = paidMini();
+		const fallback = paidModel();
 		const complete = mockComplete(model =>
 			textReply(
 				model.id === primary.id
@@ -347,7 +347,7 @@ describe("title generator", () => {
 			{ reason: "exception", error: "credential lookup failed" },
 		],
 	])("logs and returns null when title credentials are %s", async (_label, getApiKey, logMessage, fields) => {
-		const model = sonnet();
+		const model = paidModel();
 		const complete = mockComplete("<title>Unexpected</title>");
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 
@@ -367,8 +367,8 @@ describe("title generator", () => {
 	});
 
 	it("stops title fallback traversal after cancellation", async () => {
-		const primary = anthropic("claude-haiku-4-5");
-		const fallback = sonnet();
+		const primary = paidMini();
+		const fallback = paidModel();
 		const controller = new AbortController();
 		let apiKeyCalls = 0;
 		const complete = mockComplete(() => {
@@ -406,7 +406,7 @@ describe("title generator", () => {
 		async reasoning => {
 			const complete = mockComplete("<title>Budget Title</title>");
 
-			expect(await titleWith({ ...sonnet(), reasoning } as Model<Api>, "Investigate the resolver")).toBe(
+			expect(await titleWith({ ...paidModel(), reasoning } as Model<Api>, "Investigate the resolver")).toBe(
 				"Budget Title",
 			);
 			expect((complete.mock.calls[0]![2] as { maxTokens?: number }).maxTokens).toBeGreaterThanOrEqual(1024);
@@ -417,7 +417,7 @@ describe("title generator", () => {
 		const complete = mockComplete("<title>Setup Screen</title>");
 
 		await titleWith(
-			sonnet(),
+			paidModel(),
 			"plan a setup screen\n```\nWelcome to Claude Code v2.1.158\n```\npick provider then theme",
 		);
 
@@ -427,9 +427,9 @@ describe("title generator", () => {
 	});
 
 	it("resolves the model roles in precedence order: tiny -> commit -> smol", async () => {
-		const tiny = anthropic("claude-haiku-4-5");
-		const commit = sonnet();
-		const smol = anthropic("claude-opus-4-8");
+		const tiny = paidMini();
+		const commit = paidModel();
+		const smol = paidAlternative();
 		const complete = mockComplete("<title>Test Title</title>");
 
 		for (const [roles, expected] of [
@@ -448,7 +448,7 @@ describe("title generator", () => {
 	});
 
 	it("does not attempt the current model when no registry models are available", async () => {
-		const model = sonnet();
+		const model = paidModel();
 		const complete = mockComplete("<title>Unexpected</title>");
 
 		expect(await generateSessionTitle("Investigate", registry([]), tinySettings(model), undefined, model)).toBeNull();
@@ -484,8 +484,8 @@ describe("title generator", () => {
 	});
 
 	it("expands appended currentModel fallbackChains without merging role chains", async () => {
-		const current = anthropic("claude-opus-4-8");
-		const currentFallback = sonnet();
+		const current = paidAlternative();
+		const currentFallback = paidModel();
 		const roleOnly = bundled("openai", "gpt-4o-mini");
 		const complete = mockComplete(model =>
 			model.id === current.id ? errorReply("Model unavailable") : textReply(`<title>From ${model.id}</title>`),
@@ -512,8 +512,8 @@ describe("title generator", () => {
 	});
 
 	it.each([true, false])("honors modelFallback=%s when the title model returns a provider error", async enabled => {
-		const smol = anthropic("claude-opus-4-8");
-		const fallback = sonnet();
+		const smol = paidAlternative();
+		const fallback = paidModel();
 		const complete = mockComplete(model =>
 			model.id === smol.id ? errorReply("Model unavailable") : textReply("<title>Recovered Title</title>"),
 		);
@@ -535,10 +535,9 @@ describe("title generator", () => {
 	});
 });
 
-// The terminal title runtime is a module-global composing the emitted title from an extension override, a run-state
-// separator (spinner frame, static WSL `:`, `>` or `!`) and the session label. These tests pin what reaches the sink
-// (OSC `ESC]0;<title>BEL` on stdout, or the native `SetConsoleTitleW` mock on win32). `isTerminalHeadless()` defaults
-// to true under `bun test` and `setTerminalTitle` needs `process.stdout.isTTY`, so both are forced open.
+// The terminal title runtime composes the run-state separator (spinner frame, static WSL `:`, `>` or `!`)
+// and session label. These tests capture writes to the terminal sink (OSC on stdout or native SetConsoleTitleW)
+// by mocking stdout and the native binding, and enabling the TTY path in-process.
 
 const OSC_TITLE_RE = /\x1b\]0;([\s\S]*?)\x07/;
 const SPINNER_FRAMES = TERMINAL_TITLE_SPINNER_STYLES.centered;
@@ -589,11 +588,6 @@ describe("terminal title runtime", () => {
 		native.titles.length = 0;
 	}
 
-	function expectOnlyOverride(override: string): void {
-		for (const title of emittedTitles()) expect(title).toBe(override);
-		for (const payload of writes) for (const frame of SPINNER_FRAMES) expect(payload).not.toContain(frame);
-	}
-
 	beforeEach(() => {
 		vi.useFakeTimers();
 		savedHostTerminalEnv = Object.fromEntries(hostTerminalEnvKeys.map(key => [key, Bun.env[key]]));
@@ -629,43 +623,6 @@ describe("terminal title runtime", () => {
 			if (value === undefined) delete Bun.env[key];
 			else Bun.env[key] = value;
 		}
-	});
-
-	it("keeps an extension override verbatim across run-state changes and real spinner ticks", () => {
-		setExtensionTerminalTitle("Deploying prod");
-		expect(emittedTitles().at(-1)).toBe("Deploying prod");
-		setTerminalTitleState("working");
-		vi.advanceTimersByTime(400);
-		setTerminalTitleState("attention");
-		setTerminalTitleState("idle");
-		expectOnlyOverride("Deploying prod");
-	});
-
-	it("clears the override when an authoritative session title is set", () => {
-		setExtensionTerminalTitle("Stale extension title");
-		resetEmitted();
-		setSessionTerminalTitle("my-session");
-		const last = emittedTitles().at(-1);
-		expect(last).toContain("my-session");
-		expect(last).not.toContain("Stale extension title");
-	});
-
-	// An empty or blank title renders as the bare brand, so it must release ownership back to the run-state composer
-	// instead of latching as a live override that strands the run state.
-	it.each(["", "   "])("releases the override when an extension sets %p, keeping the run state live", title => {
-		setSessionTerminalTitle("my-session");
-		setExtensionTerminalTitle("Deploying prod");
-		resetEmitted();
-
-		setExtensionTerminalTitle(title);
-		const released = emittedTitles().at(-1);
-		expect(released).toContain("my-session");
-		expect(released).not.toContain("Deploying prod");
-
-		setTerminalTitleState("working");
-		const last = emittedTitles().at(-1);
-		expect(last).toContain("my-session");
-		expectWorkingSeparator(last, "my-session");
 	});
 
 	it("animates the working title on Windows", () => {

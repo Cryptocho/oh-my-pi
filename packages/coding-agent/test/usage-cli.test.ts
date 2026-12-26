@@ -26,6 +26,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/cli/usage-cli";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resetAccountLockKey } from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
+import { GlobalFastCoordinator } from "@oh-my-pi/pi-coding-agent/session/global-fast";
 import { claimResetExpiryNotice } from "@oh-my-pi/pi-coding-agent/session/reset-expiry";
 import { resetLockPath } from "@oh-my-pi/pi-coding-agent/session/reset-fence";
 import {
@@ -1197,7 +1198,7 @@ describe("omp usage account policy", () => {
 		useUsageEnv(authStorage, Settings.isolated({ "retry.usageReservePct": 10 }));
 		const out = captureOutput();
 
-		await runUsageCommand({ json: true, redact, noExtensions: true });
+		await runUsageCommand({ json: true, redact });
 
 		const payload: {
 			reports: Array<{ provider: string; policy?: unknown; limits: Array<{ amount: { usedFraction?: number } }> }>;
@@ -1250,7 +1251,7 @@ describe("omp usage account policy", () => {
 		useUsageEnv(authStorage);
 		const out = captureOutput();
 
-		await runUsageCommand({ json, redact, noExtensions: true });
+		await runUsageCommand({ json, redact });
 
 		const { stdout } = out;
 		expect(stdout.match(/rejected by org policy/g)).toHaveLength(1);
@@ -1383,7 +1384,7 @@ describe("omp usage reset", () => {
 
 	const consumes = () => requests.filter(request => request.method === "POST");
 	const reset = (options: { target?: string; provider?: string; json?: boolean; redact?: boolean } = {}) =>
-		runUsageCommand({ action: "reset", noExtensions: true, ...options });
+		runUsageCommand({ action: "reset", ...options });
 	const listedAccounts = (): ListedAccount[] => {
 		const parsed: { accounts: ListedAccount[] } = JSON.parse(out.stdout);
 		return parsed.accounts;
@@ -1530,6 +1531,36 @@ describe("omp usage reset", () => {
 			["openai-codex", team, "co*", undefined, teamCredits],
 			["anthropic", claude, "sa*", "saved-reset", [["saved-reset", soon]]],
 		]);
+	});
+
+	it("turns manually enabled global Fast off after standalone CLI confirms a weekly Codex reset", async () => {
+		await authStorage.credentials.set("openai-codex", [
+			oauth("codex-team", { email: "dev@example.test", accountId: "acct-team", orgId: "acct-team" }),
+			oauth("codex-spare", { email: "spare@example.test", accountId: "acct-spare", orgId: "acct-spare" }),
+		]);
+		const coordinator = new GlobalFastCoordinator(tempDir.path());
+		const beforeAt = Date.now() - 60_000;
+		const before = codexResetReport("acct-team", 0.1, [], beforeAt);
+		const beforeWeekly = before.limits.find(limit => limit.id === "openai-codex:secondary");
+		if (!beforeWeekly?.window) throw new Error("expected Codex weekly window");
+		beforeWeekly.window.resetsAt = beforeAt + 168 * HOUR;
+		await coordinator.observeUsageReports([before], beforeAt);
+		await coordinator.setGlobalFastMode(true);
+
+		vi.spyOn(authStorage.usage, "reports").mockImplementation(async () => {
+			const afterAt = Date.now();
+			const after = codexResetReport("acct-team", 0, [12 * HOUR], afterAt);
+			const afterWeekly = after.limits.find(limit => limit.id === "openai-codex:secondary");
+			if (!afterWeekly?.window) throw new Error("expected Codex weekly window");
+			afterWeekly.window.resetsAt = beforeAt + 168 * HOUR;
+			return [after];
+		});
+
+		await reset({ target: `codex/${credentialIds().team}` });
+		await coordinator.refreshFromDisk();
+
+		expect(coordinator.snapshot).toMatchObject({ enabled: false, source: "reset" });
+		expect(consumes()).toHaveLength(1);
 	});
 
 	it.each([
@@ -1755,7 +1786,7 @@ describe("omp usage saved-reset expiry banner", () => {
 		vi.spyOn(authStorage.usage, "reports").mockResolvedValue(reports);
 		useUsageEnv(authStorage);
 		const out = captureOutput();
-		await runUsageCommand({ noExtensions: true, redact });
+		await runUsageCommand({ redact });
 		return { lines: stripVTControlCharacters(out.stdout).split("\n"), ids };
 	}
 

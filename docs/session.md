@@ -102,7 +102,7 @@ Notes:
    - Each request decides consumption against its own model: an explicit session key wins; otherwise the family key applies only on opted-in models.
    - The stash does not survive a fork, move, branch, new-session reset, or switch to a different session; a rolled-back move or switch restores it.
 - `parentSession` is an opaque lineage string. Current code writes either a session id or a session path depending on flow (`fork`, `forkFrom`, `createBranchedSession`, or explicit `newSession({ parentSession })`). Treat it as metadata, not a typed foreign key.
-- `forkTrigger` records what made the session from `parentSession`: `rewind`, `edit`, `retry` (automatic: going back in a conversation) or `fork`, `btw`, `tan`, `transfer`, `task`, `linked` (deliberate). Sessions written before it was recorded have none. The `/resume` picker folds automatic forks into one row per conversation.
+- `forkTrigger` records what made the session from `parentSession`: `rewind`, `edit`, `retry` (automatic: going back in a conversation) or `fork`, `tan`, `transfer`, `task`, `linked` (deliberate). Sessions written before it was recorded have none. The `/resume` picker folds automatic forks into one row per conversation.
 - `forkedAt` and `branchOf` are set on automatic forks only. `forkedAt` is the last entry kept (null when the fork went back to the start). `branchOf` is the session whose own turns the fork went back into: where it branches off in the conversation, which can be an ancestor of `parentSession` when the session it was made from had itself gone back past that point. A new fork finds it by walking up the `branchOf` chain, reading each session's header from the session directory, while the kept entry lies in that session's copied prefix; a header it cannot read ends the walk there. A lease move-off keeps all three fork fields.
 
 - `titleSource` is `auto` or `user`; automatic renames cannot overwrite a user title.
@@ -180,7 +180,7 @@ Stores an `AgentMessage` directly.
 ```
 
 The persisted `message.role` discriminant is **camelCase**, not the snake_case used by
-the LLM wire format or extension hook names. Ordinary conversation records use these
+the LLM wire format. Ordinary conversation records use these
 roles under `type: "message"`:
 
 | Persisted `message.role` | Owner package | Notes                                                                             |
@@ -195,8 +195,8 @@ roles under `type: "message"`:
 | `fileMention`            | coding-agent  | Inlined `@file` mention contents.                                                 |
 
 Branch and compaction summary roles are synthesized from dedicated top-level entries
-during session-context reconstruction. Extension messages sent through `pi.sendMessage`
-likewise persist as `custom_message` entries and reconstruct as `custom`:
+during session-context reconstruction. Older `custom_message` entries likewise
+reconstruct as `custom`:
 
 | Persisted entry type | Reconstructed role  |
 | -------------------- | ------------------- |
@@ -208,7 +208,7 @@ Internal callers can append a `custom` message directly, so readers must discrim
 `entry.type` rather than infer the persisted shape from the reconstructed role.
 
 `toolCall` is a **content-block type inside an `assistant` message's `content` array**, not
-a message role. An extension keying off `message.role` that matches snake_case constants
+a message role. Code keying off `message.role` that matches snake_case constants
 (`tool_result`, `tool_call`) or lowercases the role before comparing will silently skip
 `toolResult` (and every other camelCase role) — no error is raised. Match the camelCase
 values above verbatim. The base roles are `Message` in `packages/ai/src/types.ts`; the rest
@@ -246,7 +246,7 @@ identified by `purpose`.
 - `completion`: a text side channel (title generation, recaps, commit
   messages, memory extraction, …). `prompt` is the dynamic user-turn text the
   model was sent; it is absent when the request read the conversation at the
-  entry's `parentId` (`title-fork`, `recap`, `btw`). `reply` is the raw reply
+  entry's `parentId` (`title-fork`, `recap`). `reply` is the raw reply
   before parsing, or the tool arguments as JSON when the call answered through
   a forced tool call. Either side is left out, never truncated, when it exceeds
   4,000 characters (a diff, a transcript). Calls whose content or result the
@@ -389,8 +389,8 @@ can echo request content.
 
 Optional compaction metadata includes `tokensAfter`, `method`,
 `providerReplayThroughEntryId`, and `warning`. `preserveData` can carry native
-OpenAI/Anthropic replay state or a snapcompact archive; it is not just extension
-state. `providerReplayThroughEntryId` marks the last entry represented by native
+OpenAI/Anthropic replay state or a snapcompact archive.
+`providerReplayThroughEntryId` marks the last entry represented by native
 replacement history so later entries still replay normally.
 
 ### `branch_summary`
@@ -416,7 +416,7 @@ A payload-free marker appended by `/clear`. The collapsed live transcript and re
 
 ### `custom`
 
-Opaque, non-LLM records owned by core subsystems or extensions. `buildSessionContext` does not directly turn them into model messages, but subsystem-specific replay code can consume `customType` values to restore runtime state or diagnose an interrupted turn.
+Opaque, non-LLM records owned by core subsystems. `buildSessionContext` does not directly turn them into model messages, but subsystem-specific replay code can consume `customType` values to restore runtime state or diagnose an interrupted turn. Older transcripts may also contain namespaced records from removed integrations; unknown types remain opaque.
 
 ```json
 {
@@ -435,7 +435,7 @@ Current core-owned values include:
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `tool_execution_start`   | `{ toolCallId: string, toolName: string, startedAt: string, args?: { command?: string, path?: string }, intent?: string }`                                                                                                                               | `AgentSession` writes a marker immediately before a tool implementation starts. Exit diagnostics combine it with assistant tool calls and tool results to reconstruct calls left pending. Argument summaries are truncated projections; older full argument objects are accepted on read.                                                                                                                                                                              |
 | `session_exit`           | `{ reason: string, kind: "normal" \| "signal" \| "fatal" \| "process_exit", recordedAt: string, pendingToolCalls?: Array<{ toolCallId?: string, toolName: string, args?: unknown, intent?: string, assistantTimestamp?: number, startedAt?: string }> }` | Normal disposal and postmortem teardown record the exit when the session has assistant history or pending tool calls. The writer immediately calls `flushSync()` so a subsequent process can inspect the last durable turn; a flush failure is logged. Resume diagnostics consume the latest valid record.                                                                                                                                                             |
-| `tool_approval_requested` | `{ toolCallId: string, parentToolCallId?: string, toolName: string, approvalMode: string, reason?: string, requestedAt: string }` | The extension tool wrapper writes it to disk before the approval prompt opens, whether or not an extension listens to the matching event, creating the session file if there is no assistant message yet. The call is still waiting until a `tool_approval_resolved` or a tool result for its `toolCallId` follows, or, when an eval cell or kernel-defined tool dispatched it, a tool result for its `parentToolCallId` (fork and resume repair close an interrupted assistant call with a tool result, but never the nested calls an eval made), so another process reading the file can tell a session blocked on the user from one still working. |
+| `tool_approval_requested` | `{ toolCallId: string, parentToolCallId?: string, toolName: string, approvalMode: string, reason?: string, requestedAt: string }` | The tool wrapper writes it to disk before the approval prompt opens, creating the session file if there is no assistant message yet. The call is still waiting until a `tool_approval_resolved` or a tool result for its `toolCallId` follows, or, when an eval cell or kernel-defined tool dispatched it, a tool result for its `parentToolCallId` (fork and resume repair close an interrupted assistant call with a tool result, but never the nested calls an eval made), so another process reading the file can tell a session blocked on the user from one still working. |
 | `tool_approval_resolved` | `{ toolCallId: string, toolName: string, approved: boolean, reason?: string, resolvedAt: string }` | Ends that wait: approved, denied (`reason: "denied by user"`), aborted, or refused because no interactive UI is available. |
 | `user_todo_edit`         | `{ phases: TodoPhase[] }`                                                                                                                                                                                                                                | SDK/UI todo editing persists the complete phase snapshot. Todo restoration scans backward for the latest snapshot (or a successful `todo` tool result) and restores its phases.                                                                                                                                                                                                                                                                                        |
 | `scheduled_prompts`      | Latest-wins snapshot `{ nextId, prompts: { id, text, dueAt, createdAt }[] }` of the prompts `/schedule` will send (epoch ms); the newest entry anywhere in the file wins.                                                                                |
@@ -446,11 +446,14 @@ Current core-owned values include:
 
 On resume, a valid latest `session_exit` after a non-terminal conversation tail causes `AgentSession`/SDK initialization to append a synthetic assistant message with `stopReason: "aborted"` and rebuild the display/agent context. A normal exit only triggers that transition when it recorded pending tool calls; abnormal exit kinds can trigger it without that list. This prevents the restored transcript from presenting an interrupted turn as still live.
 
-The strings in the table are reserved for their core consumers. Extensions MUST NOT use them. Use a namespaced identifier such as a reverse-domain or package-qualified name for extension records; a collision can cause core replay logic to interpret extension data as lifecycle state. Unknown namespaced values remain opaque to core session-context reconstruction.
+The strings in the table are reserved for their core consumers. Unknown namespaced values from older transcripts remain opaque to core session-context reconstruction.
 
-### `custom_message`
+### Legacy `custom_message` entries
 
-Extension-provided message that participates in LLM context unless `excludeFromContext` is `true` (then it is only drawn and saved, like a `!!` bash row). `content` can be a string or text/image content blocks, and `attribution` records whether the user or agent initiated it.
+Older transcripts may contain a `custom_message` that participates in LLM
+context unless `excludeFromContext` is `true` (then it is only drawn and saved,
+like a `!!` bash row). `content` can be a string or text/image content blocks,
+and `attribution` records whether the user or agent initiated it.
 
 ```json
 {

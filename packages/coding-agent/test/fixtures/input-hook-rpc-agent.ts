@@ -4,8 +4,9 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { bindBuiltinExtension, createExtensionRuntime } from "../../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
+import { withBuiltinRunner } from "../../src/session/agent-session-internal";
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -23,12 +24,12 @@ async function ioDetour(): Promise<void> {
 	for (let index = 0; index < 50; index++) await Bun.file(import.meta.path).text();
 }
 const authStorage = await AuthStorage.create(path.join(process.cwd(), "auth.db"));
-authStorage.keys.setRuntime("anthropic", "test-key");
+authStorage.keys.setRuntime("openai", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(process.cwd(), "models.yml"));
 const sessionManager = SessionManager.inMemory(process.cwd());
-const runtime = new ExtensionRuntime();
+const runtime = createExtensionRuntime();
 const clearing = Promise.withResolvers<void>();
-const extension = await loadExtensionFromFactory(
+const extension = await bindBuiltinExtension(
 	pi => {
 		pi.on("input", async event => {
 			if (event.source !== "rpc") throw new Error(`unexpected input source ${event.source}`);
@@ -38,10 +39,6 @@ const extension = await loadExtensionFromFactory(
 			if (event.text.startsWith("hold:")) await clearing.promise;
 			return undefined;
 		});
-		pi.on("session_clear", async () => {
-			clearing.resolve();
-			await ioDetour();
-		});
 		pi.on("session_before_switch", async () => {
 			await ioDetour();
 			return undefined;
@@ -50,20 +47,30 @@ const extension = await loadExtensionFromFactory(
 	process.cwd(),
 	new EventBus(),
 	runtime,
-	"input-hook",
+	"test:input-hook",
 );
 const extensionRunner = new ExtensionRunner([extension], runtime, process.cwd(), sessionManager, modelRegistry);
 const mock = createMockModel({ handler: { content: ["ok"] } });
 const agent = new Agent({
 	getApiKey: () => "test-key",
-	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
+	initialState: { model: getBundledModel("openai", "gpt-4o-mini")!, systemPrompt: ["Test"], tools: [] },
 	streamFn: mock.stream,
 });
-const session = new AgentSession({
-	agent,
-	sessionManager,
-	settings: Settings.isolated({ "compaction.enabled": false }),
-	modelRegistry,
-	extensionRunner,
-});
+const session = new AgentSession(
+	withBuiltinRunner(
+		{
+			agent,
+			sessionManager,
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			modelRegistry,
+		},
+		extensionRunner,
+	),
+);
+const resetSessionContext = session.resetSessionContext.bind(session);
+session.resetSessionContext = async () => {
+	clearing.resolve();
+	await ioDetour();
+	return await resetSessionContext();
+};
 await runRpcMode(session);

@@ -10,7 +10,6 @@ Source of truth in code:
 - Standalone `mcp.json` discovery: `packages/coding-agent/src/discovery/mcp-json.ts`
 - Schema: `packages/coding-agent/src/config/mcp-schema.json`
 - Managed credential lookup: `packages/coding-agent/src/mcp/oauth-credentials.ts`
-- Portable plugin MCP discovery: `packages/coding-agent/src/discovery/agent-plugins.ts`
 
 ## Preferred config locations
 
@@ -37,7 +36,6 @@ OMP also translates these project-level tool-native sources (other tools' home-d
 - Claude Code: `<cwd>/.claude/.mcp.json` / `<cwd>/.claude/mcp.json`
 - Codex: `<cwd>/.codex/config.toml` (`[mcp_servers.*]`)
 - OpenCode: `opencode.json` / `opencode.jsonc` in the project root and project `.opencode/` (the `mcp` map; `{env:}` / `{file:}` substitution supported)
-- installed marketplace plugins, OMP extension packages, and portable Agent Plugins (`plugin.json` plus root `mcp.json`) that declare MCP servers
 
 OpenCode deep-merges each server across layers: `.opencode/` overrides the project root, and `.jsonc` overrides `.json` within a directory. Partial overrides inherit fields from lower layers. Cross-provider priority is listed in [Discovery and precedence](#discovery-and-precedence).
 
@@ -100,7 +98,7 @@ Shared fields for every transport:
 
 - `enabled?: boolean` — skip this server when `false`, unless the active-profile user `enabledServers` allowlist names it
 - `timeout?: number` — MCP request timeout in milliseconds; `0` disables client-side MCP timeouts
-- `requestIdFormat?: "number" | "string"` — outgoing JSON-RPC request-id encoding; defaults to per-transport integers. `"string"` uses collision-resistant snowflake IDs. This OMP-specific field is read only from OMP-native files, root `mcp.json` / `.mcp.json`, and OMP extension packages; configs translated from other tools ignore it.
+- `requestIdFormat?: "number" | "string"` — outgoing JSON-RPC request-id encoding; defaults to per-transport integers. `"string"` uses collision-resistant snowflake IDs. This OMP-specific field is read only from OMP-native files and root `mcp.json` / `.mcp.json`; configs translated from other tools ignore it.
 - `platforms?: string[]` — `process.platform` values the server runs on, such as `["win32"]` or `["darwin", "linux"]`; omit to run everywhere. See [Platform-scoped servers](#platform-scoped-servers). OMP-specific, like `requestIdFormat`.
 - `instructions?: boolean` — include server-provided instructions in the system prompt (default: `true`). Set `false` to omit that server's instructions without disabling its tools. Like `requestIdFormat`, this is OMP-specific and is ignored in configs translated from other tools.
 - `auth?: { ... }` — stored-credential metadata; managed credential injection is implemented for OAuth
@@ -110,13 +108,11 @@ Disable instructions when a server's guidance conflicts with your tool policy or
 
 `OMP_MCP_TIMEOUT_MS` has process-wide precedence over every per-server `timeout`. Set it to `0` to disable client-side timeouts, or to a positive millisecond value such as `120000`. If it is unset or invalid, OMP uses the server value and then the default (10 minutes for tool calls, 30 seconds otherwise); invalid values are logged and ignored.
 
-Claude marketplace plugins follow [Claude Code's per-server timeout rule](https://code.claude.com/docs/en/mcp): their `.mcp.json` values are milliseconds, and values below `1000` are ignored with a discovery warning so OMP's normal timeout fallback applies. This restriction does not change OMP-native configurations, where `0` still disables timeouts.
-
 These request deadlines also govern subagent MCP calls over borrowed parent connections. The proxy adds no independent timeout; caller cancellation still stops the subagent's wait.
 
 Initial MCP discovery returns after a 250 ms window while slower connections continue in the background. Set `mcp.startupTimeoutMs` or override it with `OMP_MCP_STARTUP_TIMEOUT_MS` to change the window; `0` waits for the initial connection attempts to settle. In print mode (`-p`, `--mode text|json`), OMP additionally waits for all configured servers to load tools or fail before the first turn, up to `OMP_MCP_TIMEOUT_MS` (default 30 seconds). `OMP_MCP_TIMEOUT_MS=0` disables this barrier deadline too, so an unresponsive server can block print mode indefinitely. Servers still unavailable at the deadline are named on stderr; `OMP_MCP_REQUIRE_READY=1` instead exits with code 1 before the turn. These print-mode waits do not affect interactive, RPC, or ACP startup. In interactive and `--mode rpc-ui` sessions, which connect MCP servers in the background, the first turn waits up to 1.5 s for MCP startup, so its system prompt includes servers connected by then; slower servers register later and change the next turn's prompt.
 
-Client-generated remote protocol headers take precedence over configured headers case-insensitively. Streamable HTTP owns `MCP-Protocol-Version` (and `Mcp-Method`/`Mcp-Name` for servers on the 2026-07-28 revision): configured copies are ignored. Portable Agent Plugins' configured headers are origin-locked and are not forwarded to another origin on redirects.
+Client-generated remote protocol headers take precedence over configured headers case-insensitively. Streamable HTTP owns `MCP-Protocol-Version` (and `Mcp-Method`/`Mcp-Name` for servers on the 2026-07-28 revision): configured copies are ignored.
 
 Remote HTTP and SSE transports do not impose an additional socket-idle timeout. Without an applicable MCP deadline, a silent connection can wait indefinitely; cancel the call or close the transport to stop it. A quiet stream alone does not prove that its peer is still reachable.
 
@@ -429,8 +425,6 @@ Example:
 
 ### Pre-connect env/header resolution
 
-Portable Agent Plugins use different secret semantics: only `${PLUGIN_ROOT}` and `${PLUGIN_DATA}` are expanded. Their environment/header values remain literal, including empty strings; `!command` and bare environment-variable names are not evaluated. Provider-expanded marketplace environment keys also stay literal.
-
 Before OMP launches a stdio server or makes an HTTP/SSE request, it resolves stdio `env` values and HTTP/SSE `headers` values like this:
 
 1. If a value starts with `!`, OMP runs the rest as a shell command in the project directory with a 10s timeout and uses trimmed stdout. Successful results are process-cached; concurrent resolutions share the same command execution. A server's commands run again when it reconnects (`/mcp reconnect`, an automatic reconnect, `/mcp reload`) and, for HTTP/SSE `headers`, when the server answers 401/403 — the request is then retried once with the new values. This keeps commands that mint short-lived tokens working past expiry.
@@ -482,7 +476,7 @@ OMP recognizes some MCP servers and changes how it treats them without being ask
 | --- | --- | --- |
 | Codex Desktop's bundled Node REPL (Codex registers it as `node_repl` in `~/.codex/config.toml`) | a stdio command whose file name is `node_repl` or `node_repl.exe`, under any server name | the `eval` tool is active and `eval.js` is on |
 
-A drop is decided from the server's config at discovery (startup and `/mcp reload`), before the server starts. `/mcp list` shows dropped servers under **Replaced by built-ins** with the reason and the file each came from, and the `/extensions` dashboard shows them as disabled.
+A drop is decided from the server's config at discovery (startup and `/mcp reload`), before the server starts. `/mcp list` shows dropped servers under **Replaced by built-ins** with the reason and the file each came from, and `/resources` shows them as disabled.
 
 An explicit enable always wins:
 
@@ -504,13 +498,13 @@ One user `mcp.json` synced across machines can hold servers that exist only on s
 }
 ```
 
-On any other platform discovery skips the server: it does not start, contributes no tools or instructions, and reports no error. `/mcp list` shows it under **Other platforms** with its platform list and file, and the `/extensions` dashboard shows it as disabled. Valid values are `aix`, `android`, `cygwin`, `darwin`, `freebsd`, `haiku`, `linux`, `netbsd`, `openbsd`, `sunos`, and `win32`; a list naming anything else is ignored with a warning, so the server runs everywhere.
+On any other platform discovery skips the server: it does not start, contributes no tools or instructions, and reports no error. `/mcp list` shows it under **Other platforms** with its platform list and file, and `/resources` shows it as disabled. Valid values are `aix`, `android`, `cygwin`, `darwin`, `freebsd`, `haiku`, `linux`, `netbsd`, `openbsd`, `sunos`, and `win32`; a list naming anything else is ignored with a warning, so the server runs everywhere.
 
 `enabled: true` on the entry does not override `platforms`. `/mcp enable <name>` (or the name in the user `enabledServers` list) does: the server then starts regardless of `platforms`.
 
 ## Scoping a session to named servers
 
-`mcp.allowedServers` lists the MCP servers a session loads; while it is non-empty, every other discovered server is skipped, whatever source defines it (OMP, other tools' configs, plugins, `-e` packages). `--only-mcp <names>` sets it for one run:
+`mcp.allowedServers` lists the MCP servers a session loads; while it is non-empty, every other discovered server is skipped, whatever source defines it (OMP or another tool's config). `--only-mcp <names>` sets it for one run:
 
 ```sh
 omp --only-mcp cauldron,project
@@ -567,12 +561,10 @@ These rules apply to direct configs passed to the validator/writer. Discovery fi
 OMP loads providers in descending priority. The MCP-capable order is:
 
 1. OMP native config
-2. OMP extension packages
-3. Claude Code
-4. Agent Plugins
-5. marketplace plugins and Codex
-6. OpenCode
-7. root `mcp.json` / `.mcp.json` fallback files
+2. Claude Code
+3. Codex
+4. OpenCode
+5. root `mcp.json` / `.mcp.json` fallback files
 
 Across providers, the first definition wins. Duplicate names are not merged; OpenCode's internal config layers are the exception described above. A differently named definition is also shadowed when its transport, endpoint/command inputs, auth, and request-id mode are equivalent to a higher-priority definition.
 
@@ -614,7 +606,7 @@ A [built-in transform](#built-in-transforms) drops it while `eval` can run JavaS
 
 OMP drops recognized browser-automation servers at config load, before any connection attempt, whenever the built-in browser prelude is callable: `browser.enabled` is true (the default), Eval is registered and active, and the session is not restricted to explicitly named tools. The filter matches servers named `playwright`, `puppeteer`, `browserbase`, `browser-tools`, `browser-use` or `browser`, stdio servers whose command or args match one of a fixed set of recognized browser-MCP package patterns (`@playwright/mcp`, `@modelcontextprotocol/server-puppeteer`, `@browserbasehq/mcp-server-browserbase`, `@agentdeskai/browser-tools-mcp`, `@agent-infra/mcp-server-browser`, `puppeteer-mcp`, `playwright-mcp`, `pptr-mcp`, `browser-use-mcp`, `mcp-browser-use`), or HTTP/SSE servers whose URL points at browserbase.com or browser-use.com. Any other package (for example `chrome-devtools-mcp` under a server name outside the list above) is not matched. This filter is separate from `disabledServers`.
 
-The drop is quiet, but not equally visible everywhere: servers from any source other than the two primary files (`~/.omp/agent/mcp.json` and `.omp/mcp.json`) never reach `/mcp list`. Third-party configs, root `mcp.json` / `.mcp.json` fallbacks, and servers from OMP extension packages all vanish once filtered. An entry in one of the two primary files still shows up there as `not connected`, so a missing server with a primary-file entry may have been filtered. No error or warning is recorded either way.
+The drop is quiet, but not equally visible everywhere: servers from any source other than the two primary files (`~/.omp/agent/mcp.json` and `.omp/mcp.json`) never reach `/mcp list`. Third-party configs and root `mcp.json` / `.mcp.json` fallbacks vanish once filtered. An entry in one of the two primary files still shows up there as `not connected`, so a missing server with a primary-file entry may have been filtered. No error or warning is recorded either way.
 
 To run a browser MCP server instead of the native browser tool, set `browser.enabled: false` in your settings. `omp read` does not apply this filter.
 

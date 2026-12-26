@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -8,16 +8,27 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AUTO_THINKING, toReasoningEffort } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 describe("advisor auto thinking level", () => {
 	let modelRegistry: ModelRegistry;
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+	let modelsPath: string;
+	let authStorage: ReturnType<typeof createInMemoryAuthStorage>;
+	let tempDir: TempDir;
+	const model = getBundledModel("openai", "gpt-5.4")!;
 
-	beforeAll(() => {
-		const authStorage = createInMemoryAuthStorage();
-		for (const provider of ["anthropic", "google"]) authStorage.keys.setRuntime(provider, "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
+	beforeAll(async () => {
+		authStorage = createInMemoryAuthStorage();
+		for (const provider of ["openai", "google"]) authStorage.keys.setRuntime(provider, "test-key");
+		tempDir = TempDir.createSync("advisor-auto-thinking-");
+		modelsPath = tempDir.join("models.yml");
+		modelRegistry = new ModelRegistry(authStorage, modelsPath);
+	});
+
+	afterAll(() => {
+		authStorage.close();
+		tempDir.removeSync();
 	});
 
 	let session: AgentSession | undefined;
@@ -149,23 +160,31 @@ describe("advisor auto thinking level", () => {
 	] as const) {
 		it(`a fixed-effort advisor on an :auto fallback ${name}`, async () => {
 			const provider = "meta";
-			modelRegistry.registerProvider(provider, {
-				api: "openai-completions",
-				apiKey: "test-key",
-				baseUrl: "https://test.example.com",
-				models: [
-					{
-						id: "fallback",
-						name: "Auto fallback",
-						reasoning: unverified ? undefined : true,
-						input: ["text"],
-						supportsTools: true,
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-						contextWindow: 200_000,
-						maxTokens: 64_000,
+			await Bun.write(
+				modelsPath,
+				JSON.stringify({
+					providers: {
+						[provider]: {
+							api: "openai-completions",
+							apiKey: "test-key",
+							baseUrl: "https://test.example.com",
+							models: [
+								{
+									id: "fallback",
+									name: "Auto fallback",
+									reasoning: unverified ? undefined : true,
+									input: ["text"],
+									supportsTools: true,
+									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+									contextWindow: 200_000,
+									maxTokens: 64_000,
+								},
+							],
+						},
 					},
-				],
-			});
+				}),
+			);
+			await modelRegistry.reapplyModelPolicies();
 			const { s, wire, fellBack } = retryingAdvisor(`${provider}/fallback:auto`, revertPolicy);
 			s.settings.setModelRole("advisor", `${model.provider}/${model.id}:low`);
 			const advisor = enable(s, Effort.High);

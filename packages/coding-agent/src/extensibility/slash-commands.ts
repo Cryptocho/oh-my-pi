@@ -1,7 +1,6 @@
 import { parseFrontmatter } from "@oh-my-pi/pi-utils";
 import { slashCommandCapability } from "../capability/slash-command";
 import { slashCommandFrontmatterDisplay } from "./inventory/inspector-model";
-import type { EffectiveExtensionRoots } from "../capability/types";
 import { renderArgTemplate, templateDescription } from "../config/prompt-templates";
 import type { SlashCommand } from "../discovery";
 import { loadCapability } from "../discovery";
@@ -61,8 +60,6 @@ function parseCommandTemplate(
 export interface LoadSlashCommandsOptions {
 	/** Working directory for project-local commands. Default: getProjectDir() */
 	cwd?: string;
-	/** Session-local extension roots for post-startup reloads (explicit + mode + configured). */
-	extensionRoots?: EffectiveExtensionRoots;
 }
 
 /**
@@ -72,7 +69,6 @@ export interface LoadSlashCommandsOptions {
 export async function loadSlashCommands(options: LoadSlashCommandsOptions = {}): Promise<FileSlashCommand[]> {
 	const result = await loadCapability<SlashCommand>(slashCommandCapability.id, {
 		cwd: options.cwd,
-		extensionRoots: options.extensionRoots,
 	});
 
 	const fileCommands: FileSlashCommand[] = result.items.map(cmd => {

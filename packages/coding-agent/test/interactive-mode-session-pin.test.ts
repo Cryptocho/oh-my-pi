@@ -38,20 +38,19 @@ describe("InteractiveMode session pin indicator", () => {
 			model: getBundledModel("openai", "gpt-4o-mini"),
 			sessionManager: SessionManager.create(dir.path(), dir.path()),
 			settings: Settings.isolated({ "compaction.enabled": false, ...(band && { "composer.shape": "band" }) }),
-			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
 			promptTemplates: [],
 			slashCommands: [],
 			rules: [],
 			enableMCP: false,
-			enableLsp: false,
+
 			cacheWarming: "off",
 			workspaceTree: { rootPath: dir.path(), rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 		});
 		cleanups.push(() => session.dispose());
 		const term = createModeTerminal({ columns: 80, rows: 24, settings });
-		const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
+		const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, term.frame);
 		cleanups.push(async () => {
 			mode.stop();
 			await mode.shell.stop();

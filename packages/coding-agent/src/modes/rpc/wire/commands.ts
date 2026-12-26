@@ -192,20 +192,6 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		unwrap: "todoPhases",
 	},
 	{
-		name: "set_host_tools",
-		doc: "Replace the host-owned tools the server may call back into.",
-		params: { tools: "HostToolDefinition[]" },
-		result: { toolNames: "string[]" },
-		unwrap: "toolNames",
-	},
-	{
-		name: "set_host_uri_schemes",
-		doc: "Replace the host-owned URI schemes.",
-		params: { schemes: "HostUriSchemeDefinition[]" },
-		result: { schemes: "string[]" },
-		unwrap: "schemes",
-	},
-	{
 		name: "set_subagent_subscription",
 		doc: "Select which subagent frames are forwarded.",
 		params: { level: "SubagentSubscriptionLevel" },
@@ -481,32 +467,5 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		name: "predict_word_feedback",
 		doc: "Report a shown suggestion as accepted or typed past.",
 		params: { text: "string", cursor: "number.integer", suggestion: "string", accepted: "boolean" },
-	},
-	{
-		name: "btw",
-		doc: "Ask a side question, or a follow-up in topic `recordId`; returns the record once it is running.",
-		params: {
-			question: "string",
-			"recordId?": "string",
-			"inject?": doc(
-				"boolean",
-				"Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting.",
-			),
-		},
-		result: { record: "BtwHistoryRecord" },
-		unwrap: "record",
-	},
-	{
-		name: "btw_cancel",
-		doc: "Cancel the running side question (only topic `recordId` when given); false when none matches.",
-		params: { "recordId?": "string" },
-		result: { cancelled: "boolean" },
-		unwrap: "cancelled",
-	},
-	{
-		name: "get_btw_history",
-		doc: "List the session's side-question records, newest first.",
-		result: { records: "BtwHistoryRecord[]" },
-		unwrap: "records",
 	},
 ];

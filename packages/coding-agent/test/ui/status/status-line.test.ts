@@ -173,7 +173,7 @@ test("the draft's mode takes the brand's place, or leads a bar without one; nati
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }));
 	const { symbols } = env.theme();
 	const brand = symbols.icon("omp");
-	const facts: StatusFacts = { ...corpusStatusFacts(), draft: { kind: "btw" } };
+	const facts: StatusFacts = { ...corpusStatusFacts(), draft: { kind: "tangent", id: "a1b2" } };
 	const keys = (leftSegments: StatusLineSegmentId[]) =>
 		statusSegs({ preset: "custom", leftSegments, rightSegments: [] }, facts).map(seg => seg.key);
 	expect(keys(["model", "pi"])).toEqual(["model", "pi"]);
@@ -194,8 +194,8 @@ test("the draft's mode takes the brand's place, or leads a bar without one; nati
 			const raw = line(["pi", "model"]);
 			const row = () => Bun.stripANSI(raw());
 			const unbranded = line(["model"]);
-			expect(row()).toMatch(/^ ?btw\W+Opus/);
-			expect(Bun.stripANSI(unbranded())).toMatch(/^ ?btw\W+Opus/);
+			expect(row()).toMatch(/^ ?⑂ a1b2\W+Opus/);
+			expect(Bun.stripANSI(unbranded())).toMatch(/^ ?⑂ a1b2\W+Opus/);
 			shown.set({ ...facts, draft: { kind: "tangent", id: "a1b2" } });
 			expect(row()).toMatch(/^ ?⑂ a1b2\W+Opus/);
 			shown.set({ ...facts, draft: undefined });

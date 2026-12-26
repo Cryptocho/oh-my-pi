@@ -13,7 +13,7 @@
  * ({@link TaskLaunchSession.adopt}); anything unadopted is aborted when the
  * agent loop discards the session (blocked call, changed arguments, aborted
  * turn). Launches require host authorization (`authorizeLaunch`), which denies
- * whenever approval is not auto-allow or extension lifecycle handlers could
+ * whenever approval is not auto-allow or active tool lifecycle handlers could
  * veto the call.
  */
 import {

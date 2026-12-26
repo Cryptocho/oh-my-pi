@@ -8,8 +8,6 @@ import type { Context, ImageContent } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -21,7 +19,6 @@ import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advis
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { TempDir, untilAborted } from "@oh-my-pi/pi-utils";
 
@@ -573,64 +570,8 @@ describe("AgentSession aside delivery", () => {
 		expect(irc.hasPending()).toBe(false);
 	});
 
-	it("drops a queued aside before a committed newSession() hook finishes", async () => {
-		const started = Promise.withResolvers<void>();
-		const hookReached = Promise.withResolvers<void>();
-		const releaseHook = Promise.withResolvers<void>();
-		const sessionManager = SessionManager.inMemory(tempDir.path());
-		const runtime = new ExtensionRuntime();
-		const extension = await loadExtensionFromFactory(
-			pi => {
-				pi.on("session_switch", async () => {
-					hookReached.resolve();
-					await releaseHook.promise;
-				});
-			},
-			tempDir.path(),
-			new EventBus(),
-			runtime,
-			"held-new-session-hook",
-		);
-		const extensionRunner = new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry);
-		const { session } = createSession({ responses: [stall(started)], config: { sessionManager, extensionRunner } });
-		const run = session.prompt("go");
-		await started.promise;
-
-		const normalize = holdNormalize();
-		let asideError: unknown;
-		const aside = session.sendUserMessage("GENERATION_RACE_ASIDE", { deliverAs: "aside" }).catch(error => {
-			asideError = error;
-		});
-		await normalize.started.promise;
-		const previousId = session.sessionId;
-		const created = session.newSession();
-		await hookReached.promise;
-		expect(session.sessionId).not.toBe(previousId);
-		let ready = false;
-		const waiting = session.waitForSessionTransition().then(() => {
-			ready = true;
-		});
-
-		// newSession never rolls its generation back: the aside drops while the readiness hook is held.
-		normalize.release.resolve();
-		await setImmediate();
-		expect(asideError).toBeInstanceOf(PromptDroppedError);
-		expect(session.isSessionTransitioning).toBe(true);
-		expect(ready).toBe(false);
-		expect(transcriptCount(session, "GENERATION_RACE_ASIDE")).toBe(0);
-
-		releaseHook.resolve();
-		expect(await created).toBe(true);
-		await waiting;
-		await session.waitForIdle();
-		expect(session.isSessionTransitioning).toBe(false);
-		expect(transcriptCount(session, "GENERATION_RACE_ASIDE")).toBe(0);
-		await aside;
-		await run.catch(() => {});
-	});
-
 	it("routes a custom aside folded in plan mode through the event-emitting path so message_end fires", async () => {
-		// The interactive extension sender relies on message_end to rebuild its transcript; plan mode
+		// The interactive transcript relies on message_end to rebuild its view; plan mode
 		// reaches the fold branch deterministically.
 		const { session } = createSession();
 		session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });

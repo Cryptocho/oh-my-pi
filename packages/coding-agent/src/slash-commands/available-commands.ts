@@ -1,15 +1,12 @@
 import type { AvailableCommand } from "@oh-my-pi/pi-utils/acp";
-import type { EffectiveExtensionRoots } from "../capability/types";
 import type { SkillsSettings } from "../extensibility/settings";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
-import type { ExtensionRunner } from "../extensibility/extensions";
 import { getSkillSlashCommandName, type Skill } from "../extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
-import { ACP_BUILTIN_RESERVED_NAMES, isAcpBuiltinShadowedName } from "./acp-builtins";
 import { compactInputHint } from "./builtin-lifecycle";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL } from "./builtin-registry";
 
-export type AvailableSlashCommandSource = "builtin" | "skill" | "extension" | "custom" | "mcp_prompt" | "file";
+export type AvailableSlashCommandSource = "builtin" | "skill" | "custom" | "mcp_prompt" | "file";
 
 export interface InternalAvailableSlashCommand {
 	name: string;
@@ -21,12 +18,10 @@ export interface InternalAvailableSlashCommand {
 }
 
 export interface AvailableCommandsSession {
-	readonly extensionRunner?: ExtensionRunner;
 	readonly customCommands: ReadonlyArray<LoadedCustomCommand>;
 	readonly mcpPromptCommands?: ReadonlyArray<LoadedCustomCommand>;
 	readonly skills: ReadonlyArray<Skill>;
 	readonly skillsSettings?: SkillsSettings;
-	readonly effectiveExtensionRoots?: EffectiveExtensionRoots;
 	setSlashCommands(slashCommands: FileSlashCommand[]): void;
 	sessionManager: { getCwd(): string };
 	/** Whether Spotlight may serve the session; `/compact` advertises its `spotlight` mode only then. */
@@ -35,8 +30,7 @@ export interface AvailableCommandsSession {
 
 export async function buildAvailableSlashCommands(
 	session: AvailableCommandsSession,
-	loadFileCommands: (cwd: string) => Promise<FileSlashCommand[]> = cwd =>
-		loadSlashCommands({ cwd, extensionRoots: session.effectiveExtensionRoots }),
+	loadFileCommands: (cwd: string) => Promise<FileSlashCommand[]> = cwd => loadSlashCommands({ cwd }),
 ): Promise<InternalAvailableSlashCommand[]> {
 	const commands: InternalAvailableSlashCommand[] = [];
 	const seenNames = new Set<string>();
@@ -77,19 +71,6 @@ export async function buildAvailableSlashCommands(
 				description: skill.description || `Run ${skill.name} skill`,
 				input: { hint: "arguments" },
 				source: "skill",
-			});
-		}
-	}
-
-	const runner = session.extensionRunner;
-	if (runner) {
-		for (const command of runner.getRegisteredCommands(ACP_BUILTIN_RESERVED_NAMES)) {
-			if (isAcpBuiltinShadowedName(command.name)) continue;
-			appendCommand({
-				name: command.name,
-				description: command.description ?? "(extension command)",
-				input: { hint: "arguments" },
-				source: "extension",
 			});
 		}
 	}

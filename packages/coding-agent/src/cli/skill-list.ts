@@ -3,9 +3,8 @@ import * as path from "node:path";
 import { isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 import { CliUsageError } from "@oh-my-pi/pi-utils/cli";
 import { Settings } from "../config/settings";
-import type { EffectiveExtensionRoots } from "../capability/types";
 import { initializeWithSettings } from "../discovery";
-import { cfgDisabledExtensions, cfgExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
+import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
 import { loadSkills, type SkillWarning } from "../extensibility/skills";
 import { expandTilde } from "../tools/path-utils";
 
@@ -38,23 +37,15 @@ export async function runSkillsCommand(
 	const cwd = options.cwd ?? process.cwd();
 	let skillsSettings: Partial<SkillsSettings>;
 	let disabledExtensions: string[];
-	let extensionRoots: EffectiveExtensionRoots;
 	if (options.skillsSettings) {
 		// Test seam: fully isolated from ambient configuration.
 		skillsSettings = options.skillsSettings;
 		disabledExtensions = [];
-		extensionRoots = { explicit: [], mode: "merge", configured: [], configuredLevel: "user" };
 	} else {
 		const settings = await Settings.init({ cwd });
 		initializeWithSettings(settings);
 		skillsSettings = cfgSkills.get(settings);
 		disabledExtensions = [...cfgDisabledExtensions.get(settings)];
-		extensionRoots = {
-			explicit: [],
-			mode: "merge",
-			configured: cfgExtensions.get(settings),
-			configuredLevel: settings.extensionsSourceLevel(),
-		};
 	}
 	if (skillsSettings.customDirectories?.length) {
 		// Relative entries are config-relative to the inspected directory, not
@@ -74,7 +65,6 @@ export async function runSkillsCommand(
 		...skillsSettings,
 		cwd,
 		disabledExtensions,
-		extensionRoots,
 	});
 	return {
 		skills: skills.map(skill => ({

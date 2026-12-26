@@ -37,9 +37,8 @@ it("lists /add-dir and live workspace.additionalDirectories roots in the system 
 			model,
 			settings,
 			sessionManager,
-			disableExtensionDiscovery: true,
 			enableMCP: false,
-			enableLsp: false,
+
 			skills: [],
 			rules: [],
 			contextFiles: [],

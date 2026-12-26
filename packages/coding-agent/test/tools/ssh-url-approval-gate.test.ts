@@ -36,14 +36,13 @@ describe("ssh:// tools are exec-gated through the production approval wrapper", 
 			sessionManager,
 			settings: Settings.isolated(BASE_SETTINGS),
 			model: getBundledModel("openai", "gpt-4o-mini"),
-			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
 			workspaceTree: { rootPath: cwd, rendered: ".\n", truncated: false, totalLines: 1, agentsMdFiles: [] },
 			promptTemplates: [],
 			slashCommands: [],
 			enableMCP: false,
-			enableLsp: false,
+
 			toolNames: ["read", "grep", "glob", "write"],
 		});
 		session = created.session;

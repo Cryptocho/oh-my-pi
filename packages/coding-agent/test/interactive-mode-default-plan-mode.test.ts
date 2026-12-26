@@ -160,15 +160,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		});
 
 		mode.stop();
-		const resumed = new InteractiveMode(
-			session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			createModeTerminal().frame,
-		);
+		const resumed = new InteractiveMode(session, "test", undefined, undefined, undefined, createModeTerminal().frame);
 		await resumed.init({ suppressWelcomeIntro: true });
 		expect(resumed.planModeEnabled).toBe(true);
 		await resumed.handlePlanModeCommand();

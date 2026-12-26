@@ -4,7 +4,6 @@ import * as path from "node:path";
 import { loadAllMCPConfigs } from "@oh-my-pi/pi-coding-agent/mcp/config";
 import "@oh-my-pi/pi-coding-agent/discovery";
 import { useMcpConfigFixture } from "./helpers/Ucodingagen29";
-import { TempDir } from "@oh-my-pi/pi-utils";
 
 const CONNECTION = { type: "http", url: "https://mcp.example/mcp" } as const;
 
@@ -64,22 +63,4 @@ describe("MCP scope filtering precedes connection-equivalence deduplication", ()
 			expect(result.sources.project?.level).toBe("project");
 		},
 	);
-
-	test("effective extension roots survive scopeless MCP rediscovery", async () => {
-		await using extension = await TempDir.create("omp-mcp-extension-");
-		const extensionDir = extension.path();
-		await fs.writeFile(
-			path.join(extensionDir, ".mcp.json"),
-			JSON.stringify({ mcpServers: { extensionserver: { command: "extension-mcp" } } }),
-		);
-
-		const withEffectiveRoots = await loadAllMCPConfigs(dirs.project, {
-			filterExa: false,
-			extensionRoots: { explicit: [extensionDir], mode: "merge", configured: [], configuredLevel: "user" },
-		});
-		expect(withEffectiveRoots.configs.extensionserver).toMatchObject({ command: "extension-mcp" });
-
-		const diskOnly = await loadAllMCPConfigs(dirs.project, { filterExa: false });
-		expect(diskOnly.configs.extensionserver).toBeUndefined();
-	});
 });

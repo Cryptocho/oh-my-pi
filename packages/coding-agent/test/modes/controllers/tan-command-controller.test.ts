@@ -3,9 +3,7 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { AsyncJobRegisterOptions, AsyncJobRunResult } from "@oh-my-pi/pi-coding-agent/async/job-manager";
-import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -129,9 +127,6 @@ interface ContextOptions {
 	parentPromptCacheKey?: string;
 	activeToolNames?: string[];
 	enabledToolNames?: string[];
-	preparedExtensions?: unknown;
-	effectiveExtensionRoots?: unknown;
-	extensionPaths?: unknown;
 	messages?: AgentMessage[];
 	generateTitle?: (context: string) => Promise<string | null>;
 }
@@ -164,9 +159,6 @@ function createContext(overrides: ContextOptions = {}) {
 		getEnabledToolNames: vi.fn(() => overrides.enabledToolNames ?? activeToolNames),
 		getMountedToolCommandNames: vi.fn(() => []),
 		modelRegistry: { authStorage: { marker: "auth" } },
-		preparedExtensions: overrides.preparedExtensions,
-		effectiveExtensionRoots: overrides.effectiveExtensionRoots,
-		extensionPaths: overrides.extensionPaths,
 		getAgentId: vi.fn(() => overrides.agentId),
 		messages: overrides.messages ?? [],
 		generateTitle,
@@ -199,7 +191,7 @@ function createContext(overrides: ContextOptions = {}) {
 		session,
 		sessionManager,
 		eventBus,
-		settings: Settings.isolated({ "task.enableLsp": true }),
+		settings: Settings.isolated(),
 		showStatus: vi.fn(),
 		showWarning: vi.fn(),
 		showError: vi.fn(),
@@ -430,37 +422,6 @@ describe("TanCommandController", () => {
 			}
 		});
 	});
-
-	// Regression: the clone shares the parent's ModelRegistry; built without the parent's extensions,
-	// the SDK's syncExtensionSources prune would unregister extension providers from it ("No API key
-	// found for <provider>"). An empty prepared list collapses to undefined so the path fallback wins.
-	it.each([
-		[
-			"prepared extensions",
-			[{ path: "/ext/provider.ts", resolvedPath: "/ext/provider.ts", factory: null, error: null }],
-		],
-		["an empty prepared list", []],
-	] as [string, PreparedExtension[]][])(
-		"forwards the parent's %s and root policy so the child rebinds runtime providers",
-		async (_label, prepared) => {
-			const effectiveExtensionRoots: EffectiveExtensionRoots = {
-				explicit: ["/ext/provider.ts"],
-				mode: "explicit-only",
-				configured: [],
-				configuredLevel: "user",
-			};
-			const extensionPaths = ["/ext/provider.ts"];
-			const tan = await dispatch("chase the tangent", {
-				context: { preparedExtensions: prepared, effectiveExtensionRoots, extensionPaths },
-			});
-			await tan.run();
-			const opts = tan.created();
-			expect(opts?.preloadedPreparedExtensions).toBe(prepared.length ? prepared : undefined);
-			expect(opts?.preloadedExtensionPaths).toEqual(extensionPaths);
-			expect(opts?.extensionRoots?.()).toBe(effectiveExtensionRoots);
-			expect(opts?.disableExtensionDiscovery).toBe(true);
-		},
-	);
 
 	it("aborts the cloned agent when the background job signal aborts", async () => {
 		const promptStarted = Promise.withResolvers<void>();

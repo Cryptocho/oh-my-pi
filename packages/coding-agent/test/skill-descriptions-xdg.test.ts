@@ -25,6 +25,7 @@ import { CostCapError, type CostGateApi } from "../src/session/cost-gate";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const ENV_KEYS = ["PI_CONFIG_DIR", "PI_CODING_AGENT_DIR", "XDG_DATA_HOME"] as const;
+const modelConfigPaths: string[] = [];
 
 describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 	"skill description cache under XDG",
@@ -429,34 +430,43 @@ describe("previewSkillDescription", () => {
 	});
 });
 
-function registerModel(registry: ModelRegistry, provider: string, id: string) {
-	registry.registerProvider(provider, {
+async function configureModel(registry: ModelRegistry, modelsPath: string, provider: string, id: string) {
+	type Config = { providers: Record<string, Record<string, unknown>> };
+	const config: Config = fs.existsSync(modelsPath)
+		? (JSON.parse(fs.readFileSync(modelsPath, "utf8")) as Config)
+		: { providers: {} };
+	const providers = config.providers;
+	const previous = providers[provider];
+	const model = {
+		id,
+		name: id,
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 8192,
+		maxTokens: 1024,
+	};
+	providers[provider] = {
 		baseUrl: "https://example.invalid/v1",
 		api: "openai-completions",
 		apiKey: "test-key",
-		models: [
-			{
-				id,
-				name: id,
-				reasoning: false,
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 8192,
-				maxTokens: 1024,
-			},
-		],
-	});
+		...previous,
+		models: [model],
+	};
+	fs.writeFileSync(modelsPath, JSON.stringify({ ...config, providers }));
+	await registry.reapplyModelPolicies();
 }
 
 function modelFixture(authStorages: AuthStorage[], modelRoles: Record<string, string>) {
 	const authStorage = createInMemoryAuthStorage();
 	authStorages.push(authStorage);
 	authStorage.keys.setRuntime("anthropic", "test-key");
+	authStorage.keys.setRuntime("openai", "test-key");
 	const settings = Settings.isolated({ modelRoles });
-	const registry = new ModelRegistry(authStorage, path.join(os.tmpdir(), `omp-skill-models-${Snowflake.next()}.yml`), {
-		settings,
-	});
-	return { registry, settings };
+	const modelsPath = path.join(os.tmpdir(), `omp-skill-models-${Snowflake.next()}.yml`);
+	modelConfigPaths.push(modelsPath);
+	const registry = new ModelRegistry(authStorage, modelsPath, { settings });
+	return { registry, settings, modelsPath };
 }
 
 describe("skill description compressor model selection", () => {
@@ -465,11 +475,12 @@ describe("skill description compressor model selection", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
 		for (const storage of authStorages.splice(0)) storage.close();
+		for (const modelsPath of modelConfigPaths.splice(0)) fs.rmSync(modelsPath, { force: true });
 	});
 
 	function fixture(modelRoles: Record<string, string>) {
-		const { registry, settings } = modelFixture(authStorages, modelRoles);
-		return { registry, settings, compressor: createSkillDescriptionCompressor(registry, settings) };
+		const { registry, settings, modelsPath } = modelFixture(authStorages, modelRoles);
+		return { registry, settings, modelsPath, compressor: createSkillDescriptionCompressor(registry, settings) };
 	}
 
 	it("does not materialize unrelated catalogs for the first exact role selection", () => {
@@ -484,9 +495,9 @@ describe("skill description compressor model selection", () => {
 		expect(all).not.toHaveBeenCalled();
 	});
 
-	it("keeps complete selector and fallback precedence when a scoped exact match misses", () => {
-		const { registry, settings, compressor } = fixture({});
-		registerModel(registry, "skill-custom", "anthropic/claude-opus-4-5:high");
+	it("keeps complete selector and fallback precedence when a scoped exact match misses", async () => {
+		const { registry, settings, compressor, modelsPath } = fixture({});
+		await configureModel(registry, modelsPath, "skill-custom", "anthropic/claude-opus-4-5:high");
 		for (const selector of [
 			"anthropic/claude-opus-4-5:high",
 			"missing-provider/missing,anthropic/claude-haiku-4-5",
@@ -505,26 +516,26 @@ describe("skill description compressor model selection", () => {
 		expect(compressor.modelKey()).toBe("skill-custom/anthropic/claude-opus-4-5:high");
 	});
 
-	it("observes live role, disabled-provider and runtime catalog changes after a scoped lookup", () => {
-		const { registry, settings, compressor } = fixture({ smol: "anthropic/claude-haiku-4-5" });
-		expect(compressor.modelKey()).toBe("anthropic/claude-haiku-4-5");
-		settings.setModelRole("smol", "anthropic/claude-opus-4-5");
-		expect(compressor.modelKey()).toBe("anthropic/claude-opus-4-5");
-		cfgDisabledProviders.set(settings, ["anthropic"]);
+	it("observes live role, disabled-provider and configured catalog changes after a scoped lookup", async () => {
+		const { registry, settings, compressor, modelsPath } = fixture({ smol: "openai/gpt-4o-mini" });
+		expect(compressor.modelKey()).toBe("openai/gpt-4o-mini");
+		settings.setModelRole("smol", "openai/gpt-4.1");
+		expect(compressor.modelKey()).toBe("openai/gpt-4.1");
+		cfgDisabledProviders.set(settings, ["openai"]);
 		const available = registry.getAvailable();
 		const expected =
 			resolveRoleChain("smol", settings, available)[0]?.model ??
 			resolveRoleSelection(["tiny"], settings, available)?.model;
 		expect(compressor.modelKey()).toBe(expected ? `${expected.provider}/${expected.id}` : undefined);
 		cfgDisabledProviders.set(settings, []);
-		expect(compressor.modelKey()).toBe("anthropic/claude-opus-4-5");
+		expect(compressor.modelKey()).toBe("openai/gpt-4.1");
 
-		settings.setModelRole("smol", "skill-runtime/first");
-		registerModel(registry, "skill-runtime", "first");
-		expect(compressor.modelKey()).toBe("skill-runtime/first");
-		registerModel(registry, "skill-runtime", "second");
-		settings.setModelRole("smol", "skill-runtime/second");
-		expect(compressor.modelKey()).toBe("skill-runtime/second");
+		settings.setModelRole("smol", "skill-config/first");
+		await configureModel(registry, modelsPath, "skill-config", "first");
+		expect(compressor.modelKey()).toBe("skill-config/first");
+		await configureModel(registry, modelsPath, "skill-config", "second");
+		settings.setModelRole("smol", "skill-config/second");
+		expect(compressor.modelKey()).toBe("skill-config/second");
 	});
 
 	it("prefers a configured smol role over the configured default", () => {
@@ -533,9 +544,9 @@ describe("skill description compressor model selection", () => {
 		).toBe("anthropic/claude-haiku-4-5");
 	});
 
-	it("keeps offline requests on the session model's provider, and sends none without one", () => {
-		const { registry, settings } = fixture({ smol: "skill-offline/probe" });
-		registerModel(registry, "skill-offline", "probe");
+	it("keeps offline requests on the session model's provider, and sends none without one", async () => {
+		const { registry, settings, modelsPath } = fixture({ smol: "skill-offline/probe" });
+		await configureModel(registry, modelsPath, "skill-offline", "probe");
 		let sessionProvider: string | undefined = "anthropic";
 		const compressor = createSkillDescriptionCompressor(registry, settings, {
 			getSessionProvider: () => sessionProvider,
@@ -564,11 +575,12 @@ describe("skill description compressor cost gate", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
 		for (const storage of authStorages.splice(0)) storage.close();
+		for (const modelsPath of modelConfigPaths.splice(0)) fs.rmSync(modelsPath, { force: true });
 	});
 
 	it("ends at the first provider attempt refused after admission, without transport retries", async () => {
-		const { registry, settings } = modelFixture(authStorages, { smol: "skill-gate/probe" });
-		registerModel(registry, "skill-gate", "probe");
+		const { registry, settings, modelsPath } = modelFixture(authStorages, { smol: "skill-gate/probe" });
+		await configureModel(registry, modelsPath, "skill-gate", "probe");
 		const sent = spyOn(globalThis, "fetch").mockRejectedValue(new Error("network refused by test"));
 		let checks = 0;
 		// Another request reaches the cap between this request's admission and its HTTP attempt.

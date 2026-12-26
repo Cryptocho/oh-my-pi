@@ -61,7 +61,7 @@ export const stateDefs = {
 	TodoStatus: "'pending' | 'in_progress' | 'completed' | 'abandoned'",
 	GoalOp: "'get' | 'create' | 'resume' | 'pause' | 'drop'",
 	GoalStatus: "'active' | 'paused' | 'budget-limited' | 'complete' | 'dropped'",
-	SlashCommandSource: "'builtin' | 'skill' | 'extension' | 'custom' | 'mcp_prompt' | 'file'",
+	SlashCommandSource: "'builtin' | 'skill' | 'custom' | 'mcp_prompt' | 'file'",
 	SubagentSubscriptionLevel: doc(
 		"'off' | 'progress' | 'events'",
 		"Forwarded subagent frames: none, lifecycle and progress, or also raw session events.",
@@ -493,37 +493,6 @@ export const stateDefs = {
 			messages: "AgentMessage[]",
 		},
 		"Incremental subagent transcript read.",
-	),
-	BtwStatus: doc(
-		"'running' | 'complete' | 'cancelled' | 'error' | 'interrupted'",
-		"Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran.",
-	),
-	BtwHistoryTurn: doc(
-		{
-			question: "string",
-			"images?": doc("ImageContent[]", "Images attached to the question."),
-			answer: "string",
-			status: "BtwStatus",
-			createdAt: "number.integer",
-			updatedAt: "number.integer",
-			"error?": "string",
-		},
-		"One question and its answer within a side-question topic.",
-	),
-	BtwHistoryRecord: doc(
-		{
-			question: "string",
-			"images?": doc("ImageContent[]", "Images attached to the question."),
-			answer: "string",
-			status: "BtwStatus",
-			createdAt: "number.integer",
-			updatedAt: "number.integer",
-			"error?": "string",
-			id: "string",
-			leafId: "string | null",
-			"followUps?": "BtwHistoryTurn[]",
-		},
-		"A side-question topic: its first turn's fields plus follow-ups; the latest turn is the last follow-up, else the record.",
 	),
 	LoginProvider: { id: "string", name: "string", available: "boolean", authenticated: "boolean" },
 	LogoutAccount: doc(

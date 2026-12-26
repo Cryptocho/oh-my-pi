@@ -56,14 +56,9 @@ type ResponsesState = ProviderSessionState & { chains: Map<string, unknown> };
 /** Overrides the reply to the `n`th request (1-based); `undefined` answers with a completed stream. */
 type Respond = (n: number, init?: RequestInit) => Response | undefined | Promise<Response | undefined>;
 
-it.each([
-	[ThinkingLevel.Persistent, false],
-	// A `context` handler makes the extension runner clone the history it hands back.
-	[ThinkingLevel.Persistent, true],
-	[ThinkingLevel.Max, false],
-] as const)(
-	"keeps the Codex main input prefix on composer predictions at %s effort (context handler: %p)",
-	async (thinkingLevel, contextHandler) => {
+it.each([ThinkingLevel.Persistent, ThinkingLevel.Max] as const)(
+	"keeps the Codex main input prefix on composer predictions at %s effort",
+	async thinkingLevel => {
 		const bodies: RequestBody[] = [];
 		using server = Bun.serve({
 			hostname: "127.0.0.1",
@@ -80,7 +75,6 @@ it.each([
 			settings: Settings.isolated({ "providers.openaiWebsockets": "off" }),
 			thinkingLevel,
 			cacheWarming: "off",
-			extensions: contextHandler ? [api => api.on("context", () => undefined)] : [],
 		});
 		await session.agent.prompt("What is the first step?");
 		await session.agent.prompt("What is next?");

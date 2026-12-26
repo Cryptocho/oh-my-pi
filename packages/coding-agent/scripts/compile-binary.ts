@@ -7,7 +7,6 @@ import { author } from "../package.json" with { type: "json" };
 import { buildDocsIndexPayload } from "./generate-docs-index";
 import { embeddedRelayExtensionFiles } from "./embed-relay-extension";
 import { createJsonParsePlugin } from "./json-parse-plugin";
-import { createLegacyPiVirtualModulePlugin } from "./legacy-pi-virtual-module";
 import { brandWindowsExecutable, type WindowsBranding } from "./windows-branding";
 
 /** Native runtime dependencies always resolved from the on-demand install instead of embedded into compiled binaries. */
@@ -55,8 +54,7 @@ const OMP_WINDOWS_BRANDING: WindowsBranding = {
 };
 
 /**
- * Compile the coding-agent executable with its legacy Pi compatibility module
- * graph supplied by an in-memory build plugin rather than generated files.
+ * Compile the coding-agent executable.
  * Windows executables get omp's icon and version resources in place of Bun's.
  */
 export async function compileCodingAgent(options: CodingAgentCompileOptions): Promise<void> {
@@ -98,16 +96,12 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			format: "esm",
 			bytecode: true,
 			splitting: true,
-			// The legacy Pi registry lazily imports every exported module, so side-effect-only
-			// modules (e.g. tui `painters/input.ts` and `widgets/input.ts`) become facade chunks
-			// holding only identical imports of shared chunks: same content, same hash. Mirror
-			// each source path so same-named modules in different directories never collide.
 			naming: { chunk: "chunks/[dir]/[name]-[hash].[ext]" },
 			minify: {
 				identifiers: options.minifyIdentifiers ?? false,
 				keepNames: true,
 			},
-			plugins: [createJsonParsePlugin(), await createLegacyPiVirtualModulePlugin()],
+			plugins: [createJsonParsePlugin()],
 			compile: {
 				// Bun's process-wide fetch User-Agent default. Any explicit
 				// provider fingerprint (Anthropic/Codex OAuth) still wins.

@@ -1,4 +1,4 @@
-/** Gallery fixtures for the ask, ssh, and github tools. */
+/** Gallery fixtures for ask, SSH, GitHub, and generic tool fallbacks. */
 import type { GalleryFixture } from "./types";
 
 export const miscFixtures: Record<string, GalleryFixture> = {
@@ -95,10 +95,10 @@ export const miscFixtures: Record<string, GalleryFixture> = {
 	// (`#formatToolExecution`) path so its padded, state-tinted block is QA'd.
 	report_tool_issue: {
 		label: "Report Tool Issue",
-		streamingArgs: { tool: "lsp" },
+		streamingArgs: { tool: "bash" },
 		args: {
-			tool: "lsp",
-			report: "Rename returned no edit for an exported symbol that has 12 references",
+			tool: "bash",
+			report: "Command exited unexpectedly while checking the build output",
 		},
 		result: { content: [{ type: "text", text: "Noted, thanks!" }] },
 		errorResult: {
@@ -107,8 +107,8 @@ export const miscFixtures: Record<string, GalleryFixture> = {
 		},
 	},
 
-	// Stand-in for a custom/extension tool that ships no renderer — same generic
-	// fallback path most MCP/extension tools take.
+	// Stand-in for an MCP tool that ships no dedicated renderer — exercises the
+	// generic fallback path used by MCP tools.
 	custom: {
 		label: "Custom Tool",
 		streamingArgs: { query: "weather" },

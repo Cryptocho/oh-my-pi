@@ -25,7 +25,7 @@ test.each([
 	["omp usage --provider", undefined, "claude"],
 	["omp usage invalidate", "invalidate" as const, "nosuch"],
 ])("%s with no stored credentials names the providers that have them", async (_name, action, provider) => {
-	await runUsageCommand({ action, provider, noExtensions: true });
+	await runUsageCommand({ action, provider });
 	const message = Bun.stripANSI(out.stderr);
 	expect(message).toContain(`"${provider}"`);
 	expect(message).toContain("groq");
@@ -45,7 +45,7 @@ test.each([
 	await writer.credentials.reload();
 	await writer.credentials.set("xai", { type: "api_key", key: "xai-test" });
 
-	await runUsageCommand({ action: "invalidate", provider, noExtensions: true });
+	await runUsageCommand({ action: "invalidate", provider });
 	expect(out.stderr).toBe("");
 	expect(out.stdout).toBe(`Invalidated cached usage reports for provider "${provider}".\n`);
 	expect(process.exitCode).toBe(0);

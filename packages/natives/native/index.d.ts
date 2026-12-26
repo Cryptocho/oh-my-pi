@@ -369,7 +369,7 @@ export declare class EditSession {
    * engine failures: those come back as `isError` outcomes carrying the
    * model-facing message.
    */
-  apply(request: EditApplyRequest, writer: (error: Error | null, request: EditWriteRequest) => Promise<EditWriteResponse>): Promise<EditApplyOutcome>
+  apply(writer: (error: Error | null, request: EditWriteRequest) => Promise<EditWriteResponse>): Promise<EditApplyOutcome>
   /** Stop the preview pump and release buffers. */
   close(): void
 }
@@ -2945,12 +2945,6 @@ export interface EditApplyOutcome {
   errorKind?: string
 }
 
-/** Apply-time knobs. */
-export interface EditApplyRequest {
-  lspBatchId?: string
-  lspFlush: boolean
-}
-
 /**
  * Auto-generated-file guard: the rejection message when `absolutePath`
  * (displayed as `displayPath`) must not be edited, else null. Missing or
@@ -3000,7 +2994,6 @@ export interface EditFileOutcome {
   oldText?: string
   newText?: string
   snapshotsPruned: boolean
-  diagnosticsJson?: string
   /** Engine warnings (already rendered into `text`). */
   warnings: Array<string>
   /** Model-facing text for this file. */
@@ -3110,17 +3103,12 @@ export interface EditWriteRequest {
   moveTo?: string
   /** Final bytes as text; null for `delete`. */
   content?: string
-  /** Last write of this call and the LSP batch requested a flush. */
-  flushLsp: boolean
-  lspBatchId?: string
 }
 
 /** Host write response. */
 export interface EditWriteResponse {
   /** Text actually persisted (a bridge may reformat); empty for deletes. */
   written: string
-  /** `FileDiagnosticsResult` serialized by the host; opaque here. */
-  diagnosticsJson?: string
 }
 
 /** Ellipsis strategy for [`truncate_to_width`]. */

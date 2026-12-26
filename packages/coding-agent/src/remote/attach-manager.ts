@@ -446,7 +446,7 @@ export async function runManagedInstanceChild(instanceId: string): Promise<void>
 		if (launch.effort) rawArgs.push("--thinking", launch.effort);
 		const [{ parseArgs }, { runRootCommand }] = await Promise.all([import("../cli/args"), import("../main")]);
 		const parsed = parseArgs(rawArgs);
-		await runRootCommand(parsed, rawArgs, {
+		await runRootCommand(parsed, {
 			managedInstance: {
 				projectIdentity: launch.projectIdentity,
 				onReady: async (sessionId, state, remoteInstanceId) => {

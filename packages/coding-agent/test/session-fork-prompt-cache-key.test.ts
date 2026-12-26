@@ -60,15 +60,13 @@ async function withSession(
 			agentDir: tempDir.path(),
 			authStorage,
 			model: isFork ? options.model : (options.model ?? OPENAI_TEST_MODEL),
-			settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
-			disableExtensionDiscovery: true,
+			settings: Settings.isolated(),
 			skills: [],
 			contextFiles: [],
 			promptTemplates: [],
 			slashCommands: [],
 			workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 			enableMCP: false,
-			enableLsp: false,
 		}));
 		await check(session);
 	} finally {
@@ -134,7 +132,7 @@ describe("provider prompt-cache key session affinity", () => {
 				[{ model: OPENAI_TEST_MODEL, explicitThinkingLevel: false }],
 				manager,
 				new ModelRegistry(authStorage, tempDir.join("models.yml")),
-				Settings.isolated({ "marketplace.autoUpdate": "off" }),
+				Settings.isolated(),
 			);
 			expect(options.model).toBe(OPENAI_TEST_MODEL);
 			expect(options.providerPromptCacheKey).toBeUndefined();
@@ -153,7 +151,7 @@ describe("provider prompt-cache key session affinity", () => {
 				[],
 				manager,
 				new ModelRegistry(authStorage, tempDir.join("models.yml")),
-				Settings.isolated({ "marketplace.autoUpdate": "off" }),
+				Settings.isolated(),
 				undefined,
 				undefined,
 				{ type: "object" },

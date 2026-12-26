@@ -11,7 +11,7 @@
 - Model-facing prompt: `packages/coding-agent/src/prompts/tools/eval.md`
 - Shared contracts: `packages/coding-agent/src/eval/backend.ts`, `types.ts`, `executor-base.ts`, `kernel-base.ts`
 - Host bridges: `packages/coding-agent/src/eval/agent-bridge.ts`, `completion-bridge.ts`, `handle-bridge.ts`, `workpool-bridge.ts`, `judgment-bridge.ts`, `judgment-batch-bridge.ts`, `budget-bridge.ts`
-- File/percent-command preparation: `packages/coding-agent/src/eval/input.ts`; extension preludes: `packages/coding-agent/src/eval/preludes.ts`
+- File/percent-command preparation: `packages/coding-agent/src/eval/input.ts`; prelude definitions: `packages/coding-agent/src/eval/preludes.ts`
 - JavaScript: `packages/coding-agent/src/eval/js/`
 - Python: `packages/coding-agent/src/eval/py/`
 - Output/truncation: `packages/coding-agent/src/tools/streaming-output.ts`
@@ -104,7 +104,7 @@ The renderer merges call and result inline, syntax-highlights from the declared 
 
 ## Dedicated-tool routing (`toolInterceptor`)
 
-`toolInterceptor` is an opt-in routing layer (`toolInterceptor.enabled` defaults to `false`). When enabled, `ExtensionToolWrapper` checks `toolInterceptor.rules` before prompting for approval and before executing the cell. Matching cells are refused with a guidance message redirecting the model to the appropriate tool.
+`toolInterceptor` is an opt-in routing layer (`toolInterceptor.enabled` defaults to `false`). When enabled, the tool wrapper checks `toolInterceptor.rules` before prompting for approval and before executing the cell. Matching cells are refused with a guidance message redirecting the model to the appropriate tool.
 
 ```yaml
 toolInterceptor:
@@ -178,7 +178,10 @@ Bridge restrictions and bookkeeping use the resolved canonical tool, not the req
 
 Printing an image or figure attaches it to the result for both the model and the user. Images from a nested `tool.<name>()` call attach to the Eval result when that call returns, even without printing, and the nested result's `images` field holds only a placeholder. Printed data frames, `console.table`, Markdown objects, and large structured values also carry a pretty view for the user; the model sees the printed text.
 
-Enabled extension preludes add globals (such as `browser`) with documentation at `help://eval/<name>`. Their host calls resolve approval and availability against the live session; disabling a prelude also prevents previously captured functions from retaining host access.
+Enabled preludes add globals (such as `browser`) with documentation at
+`help://eval/<name>`. Their host calls resolve approval and availability
+against the live session; disabling a prelude also prevents previously
+captured functions from retaining host access.
 
 ### `judge()` and judgment batches
 

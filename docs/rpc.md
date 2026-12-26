@@ -2,8 +2,8 @@
 
 RPC mode runs the coding agent as a newline-delimited JSON protocol over stdio.
 
-- **stdin**: commands (`RpcCommand`), extension UI responses, host-tool updates/results, and host-URI results
-- **stdout**: a ready frame, command responses (`RpcResponse`), session/agent events, extension UI requests, and host-tool/host-URI requests and cancellations
+- **stdin**: commands (`RpcCommand`) and tool UI responses (`extension_ui_response`)
+- **stdout**: a ready frame, command responses (`RpcResponse`), session/agent events, and tool UI requests (`extension_ui_request`)
 
 This is a custom JSONL protocol, not JSON-RPC 2.0.
 
@@ -25,14 +25,13 @@ omp --mode rpc [regular CLI options]
 Behavior notes:
 
 - `@file` CLI arguments are rejected in RPC mode.
-- `--no-ui` (with `--mode rpc` or `--mode rpc-ui`) runs extensions headless: `ctx.hasUI` is `false`, dialogs resolve to their defaults, and extension presentation updates are dropped. With `rpc-ui`, tool UI such as `ask` remains enabled. With `rpc`, no UI requests are emitted except for a host-issued `login`. See [Extension UI Sub-Protocol](#extension-ui-sub-protocol) for the exact boundaries.
+- `--no-ui` (with `--mode rpc` or `--mode rpc-ui`) suppresses host-directed dialogs and presentation updates. With `rpc-ui`, tool UI such as `ask` remains enabled. With `rpc`, no UI requests are emitted except for a host-issued `login`. See [Tool UI Sub-Protocol](#tool-ui-sub-protocol) for the exact boundaries.
 - CLI RPC modes disable automatic session title generation (`PI_NO_TITLE=1`) to avoid an extra model call. `rpc-ui` also sets `PI_NO_PTY=1`.
 - RPC/ACP pin neutral defaults for settings declaring the corresponding `protocolDefault`, including task isolation/execution, memory, advisor, and advisor tier settings. RPC additionally pins async-job and bash/eval auto-background defaults. Explicit project/global config, `--config`, and isolated settings remain authoritative; on-disk config changes are watched in long-lived CLI RPC processes. Todo settings are not host-defaulted.
-- The process claims stdin before extension discovery, then parses it one non-empty JSONL line at a time. Malformed JSON emits a recoverable `command: "parse"` failure and does not terminate the loop.
+- The process claims stdin before session startup, then parses it one non-empty JSONL line at a time. Malformed JSON emits a recoverable `command: "parse"` failure and does not terminate the loop.
 - At startup it writes a `ready` frame before processing commands. The frame advertises supported protocol versions and transport limits.
 - A startup resume (`--continue`, `--resume`) whose saved models can no longer be resolved (a provider was renamed or removed, a model id changed, or credentials are missing) fails closed rather than send the transcript to another model: the process writes `{ type: "notice", level: "error", message: "Could not restore model <provider/id>", source: "session-model-restore" }` to stdout, then exits with code `1` without a `ready` frame. `--model` at startup picks the model explicitly and skips the check. A host that needs to recover in-process should start without `--continue`/`--resume` and bind the session with [`open_session`](#open_session-payload) or `switch_session`, which fail as a recoverable command error on the same condition and accept an explicit `provider`/`modelId`.
-- Extension startup (`session_start`) runs after `ready`. While it runs, only `extension_ui_response` (an extension may be waiting on a dialog) and `set_ask_dialog` are handled; every other valid frame is read and waits, in order, until startup finishes (a malformed line still gets its `parse` failure at once). If stdin closes during startup, dialogs the extension awaits are rejected so startup can finish.
-- When stdin closes, pending extension UI, host-tool, and host-URI requests are rejected; accepted commands are drained, the session is disposed, pending stdout is delivered, and normal shutdown exits with code `0`. A session-persistence failure still latched at disposal exits with code `1` after delivering its `notice` frame.
+- When stdin closes, pending tool UI requests are rejected; accepted commands are drained, the session is disposed, pending stdout is delivered, and normal shutdown exits with code `0`. A session-persistence failure still latched at disposal exits with code `1` after delivering its `notice` frame.
 - Responses/events are written as one JSON object per line.
 
 ## Transport and Framing
@@ -81,7 +80,7 @@ Legacy clients may ignore the added ready fields and remain on v1. In v1, an ove
 
 Output goes directly to stdout while the reader keeps up. Under backpressure, the server spills pending bytes to private temporary files and drains them in 64 KiB blocks, preserving frame order. At most **128 MiB** of undelivered output is spooled; a reader that keeps draining is never cut off however much output passes through, because each spool file stops taking appends at 16 MiB and is removed once delivered. A frame that would take the undelivered backlog past the limit is not written: the spool is removed and output fails instead of silently dropping protocol events. While the backlog lasts, consecutive `text_delta`, `thinking_delta`, and `toolcall_delta` updates of the same content block (in the session's `message_update` frames and in `subagent_event` payloads) are merged into one `message_update` whose `delta` is their concatenation and whose `message`/`partial` snapshots are the latest, so the spool does not store a full snapshot per token. Merging never crosses another frame of the same stream or any non-delta frame; updates of different streams (the session's message, each subagent) may arrive reordered relative to each other. The files are also removed when the process shuts down. Output or spool failures are logged, dispose the session, and exit with code `1`.
 
-Clients MUST keep reading stdout, including after closing stdin. Normal EOF and extension-requested shutdown wait for pending output delivery as long as the reader keeps accepting it; once no write completes for **30 seconds**, delivery fails (exit code `1`). The deadline applies only to output delivery at shutdown, not to active output, accepted commands or session disposal.
+Clients MUST keep reading stdout, including after closing stdin. Normal EOF and process-requested shutdown wait for pending output delivery as long as the reader keeps accepting it; once no write completes for **30 seconds**, delivery fails (exit code `1`). The deadline applies only to output delivery at shutdown, not to active output, accepted commands or session disposal.
 
 ### Outbound frame categories (stdout)
 
@@ -89,18 +88,14 @@ Clients MUST keep reading stdout, including after closing stdin. Normal EOF and 
 2. `RpcResponse` (`{ type: "response", ... }`)
 3. `AgentSessionEvent` objects (`agent_start`, `message_update`, etc.)
 4. `RpcExtensionUIRequest` (`{ type: "extension_ui_request", ... }`)
-5. Host tool requests/cancellations (`host_tool_call`, `host_tool_cancel`)
-6. Host URI requests/cancellations (`host_uri_request`, `host_uri_cancel`)
-7. Extension errors (`{ type: "extension_error", extensionPath, event, error }`)
-8. Available-commands updates (`{ type: "available_commands_update", commands }`), emitted at startup and whenever command metadata changes
-9. Prompt completion (`{ type: "prompt_result", id?, agentInvoked, status, error?, sessionSettled }`), unless the response already completed the prompt locally; see [`prompt` payload](#prompt-payload)
-10.   Session quiescence (`{ type: "session_settled" }`); see [Yield vs settled](#yield-vs-settled)
-11.   Subagent frames (`subagent_lifecycle`, `subagent_progress`, `subagent_event`), gated by `set_subagent_subscription`
-12.   Side-question frames (`btw_delta`, `btw_record`); see [Side questions](#side-questions-btw)
-13.   Builtin slash-command side channels (`command_output`, `session_info_update`, `config_update`)
-14.   Transport overflow notifications (`rpc_frame_error`), when an event cannot fit within the transport limits
-15.   Live voice frames (`live_phase`, `live_levels`, `live_transcript`, `live_end`); see [Live Voice Sub-Protocol](#live-voice-sub-protocol)
-16.   Draft-only dictation frames (`dictation_state`, `dictation_transcript`, `dictation_end`); see [Dictation Sub-Protocol](#dictation-sub-protocol)
+5. Available-commands updates (`{ type: "available_commands_update", commands }`), emitted at startup and whenever command metadata changes
+6. Prompt completion (`{ type: "prompt_result", id?, agentInvoked, status, error?, sessionSettled }`), unless the response already completed the prompt locally; see [`prompt` payload](#prompt-payload)
+7. Session quiescence (`{ type: "session_settled" }`); see [Yield vs settled](#yield-vs-settled)
+8. Subagent frames (`subagent_lifecycle`, `subagent_progress`, `subagent_event`), gated by `set_subagent_subscription`
+9. Builtin slash-command side channels (`command_output`, `session_info_update`, `config_update`)
+10. Transport overflow notifications (`rpc_frame_error`), when an event cannot fit within the transport limits
+11. Live voice frames (`live_phase`, `live_levels`, `live_transcript`, `live_end`); see [Live Voice Sub-Protocol](#live-voice-sub-protocol)
+12. Draft-only dictation frames (`dictation_state`, `dictation_transcript`, `dictation_end`); see [Dictation Sub-Protocol](#dictation-sub-protocol)
 
 Protocol v2 may wrap oversized logical frames from these categories in `rpc_chunk` frames.
 
@@ -108,8 +103,6 @@ Protocol v2 may wrap oversized logical frames from these categories in `rpc_chun
 
 1. `RpcCommand`
 2. `RpcExtensionUIResponse` (`{ type: "extension_ui_response", ... }`)
-3. Host tool updates/results (`host_tool_update`, `host_tool_result`)
-4. Host URI results (`host_uri_result`)
 
 ## Request/Response Correlation
 
@@ -122,7 +115,7 @@ Important edge behavior from runtime:
 
 - Unknown command responses echo the request `id` when one was provided.
 - Malformed JSON and synchronous dispatch failures emit `command: "parse"` without an `id`. Exceptions while handling a recognized command emit a failure with that command's `type` and `id`.
-- Ordinary `prompt` handling acknowledges after the message is admitted (queued, given an idle turn slot, or routed to an extension command), not before native `input` handlers or image preparation finish, and without waiting for the agent run. `abort_and_prompt` first awaits the abort, then acknowledges. A failure before admission is the command's error response. A failure after admission can still emit a later error response with the same `id`.
+- Ordinary `prompt` handling acknowledges after the message is admitted (queued, given an idle turn slot, or routed to a slash command), not before native `input` handlers or image preparation finish, and without waiting for the agent run. `abort_and_prompt` first awaits the abort, then acknowledges. A failure before admission is the command's error response. A failure after admission can still emit a later error response with the same `id`.
 - An accepted `prompt` or `abort_and_prompt` completes exactly once: either its success response carries `data.agentInvoked: false` (finished locally), or a later `prompt_result` frame with the same `id` reports how its work ended. `prompt_result` is always written after the response for that `id`.
 
 ## Command Schema (canonical)
@@ -142,7 +135,7 @@ Important edge behavior from runtime:
 - `{ id?, type: "abort_and_deliver_queue" }`
 - `{ id?, type: "resume" }`
 - `{ id?, type: "new_session", parentSession?: string, sessionId?: string }` — `sessionId` names the new session in place of a minted ID: a lowercase UUID that no saved or running session carries, else the request fails and the current session stays. Launch with `--session-id <uuid>` to name the first session.
-- `{ id?, type: "clear_context" }` — clears the conversation in place like the TUI's `/clear`: session ID, title, model, settings and transcript file are kept, a reset boundary is appended, and extensions receive `session_clear`. On success, earlier queued input does not run in the cleared conversation and outstanding prompts settle. Returns `{ droppedCount }`; fails with `session_busy` while a response streams or a foreground bash/eval runs.
+- `{ id?, type: "clear_context" }` — clears the conversation in place like the TUI's `/clear`: session ID, title, model, settings and transcript file are kept, a reset boundary is appended. On success, earlier queued input does not run in the cleared conversation and outstanding prompts settle. Returns `{ droppedCount }`; fails with `session_busy` while a response streams or a foreground bash/eval runs.
 - `{ id?, type: "open_session", sessionDir?: string, sessionId?: string, provider?: string, modelId?: string }`
 
 ### Protocol
@@ -160,8 +153,6 @@ Important edge behavior from runtime:
 - `{ id?, type: "get_entries", since?: string }`
 - `{ id?, type: "get_tree" }`
 - `{ id?, type: "set_todos", phases: TodoPhase[] }`
-- `{ id?, type: "set_host_tools", tools: RpcHostToolDefinition[] }`
-- `{ id?, type: "set_host_uri_schemes", schemes: RpcHostUriSchemeDefinition[] }`
 - `{ id?, type: "set_subagent_subscription", level: "off" | "progress" | "events" }`
 - `{ id?, type: "set_event_filter", events: string[] | null, messageUpdates?: "full" | "delta" }`
 - `{ id?, type: "get_subagents" }`
@@ -232,7 +223,7 @@ The TypeScript client exposes `setCacheWarming(mode): Promise<CacheWarmingMode>`
 
 `excludeFromContext: true` keeps the run out of model context, like terminal
 `!!`: the output is still returned and recorded in the transcript, where
-extensions and `get_messages` see it. Non-boolean values are rejected.
+`get_messages` can retrieve it. Non-boolean values are rejected.
 
 Older runtimes ignore unknown fields and would share the output, so send
 `excludeFromContext: true` only when the `ready` frame has
@@ -262,11 +253,11 @@ correlate it via `id`. Ordering across concurrent commands is not guaranteed
 - `{ id?, type: "set_session_name", name: string }`
 - `{ id?, type: "handoff", customInstructions?: string, local?: boolean }`
 
-The model `handoff` fails while a response is streaming; on success its payload is `{ savedPath? }`, or `null` when no handoff was produced. `local: true` runs `/handoff --local` instead: without calling a model it saves a continuation brief of the active branch as it stands, even mid-stream, leaves the session unchanged, and returns `{ savedPath }`, or `null` when the session has no recorded task. It refuses non-empty `customInstructions`. Session transitions (`new_session`, `switch_session`, `branch`, `fork`, `open_session`) report cancellation when an extension prevents the transition.
+The model `handoff` fails while a response is streaming; on success its payload is `{ savedPath? }`, or `null` when no handoff was produced. `local: true` runs `/handoff --local` instead: without calling a model it saves a continuation brief of the active branch as it stands, even mid-stream, leaves the session unchanged, and returns `{ savedPath }`, or `null` when the session has no recorded task. It refuses non-empty `customInstructions`.
 
-`fork` moves the process onto a new session file and returns `{ cancelled }`; read the new `sessionFile`/`sessionId` with `get_state`. With `entryId` (any `message` entry from `get_entries`, such as a user or assistant message), the new file holds the root-to-entry path including that entry plus the session's artifacts (spills included), so kept `local://N.log` references still resolve, and its header's `parentSession` is the old session file. Inside an assistant tool-call batch, the cut includes its recorded results on the active branch, up to that branch's leaf; off the active branch it follows the newest recorded results. This runs `session_before_branch`/`session_branch` hooks with reason `"fork"`, and the hook's `entryId` is the last kept entry. Without `entryId` it copies the whole session and its artifacts (`/fork`), records the old session id as `parentSession`, runs `session_before_switch`/`session_switch` with reason `"fork"`, and reports `cancelled: true` when the session is not persisted. A non-message `entryId` fails. Both variants fail with `code: "session_busy"` while a response is streaming or bash, eval, compaction, handoff, or retry work is running, including work that starts while the fork's hooks or flushes are awaited; a refused fork keeps the current session, its transcript, and its queued next-turn messages and background jobs. The Python client exposes `fork(entry_id=None) -> CancellationResult`.
+`fork` moves the process onto a new session file and returns `{ cancelled }`; read the new `sessionFile`/`sessionId` with `get_state`. With `entryId` (any `message` entry from `get_entries`, such as a user or assistant message), the new file holds the root-to-entry path including that entry plus the session's artifacts (spills included), so kept `local://N.log` references still resolve, and its header's `parentSession` is the old session file. Inside an assistant tool-call batch, the cut includes its recorded results on the active branch, up to that branch's leaf; off the active branch it follows the newest recorded results. Without `entryId` it copies the whole session and its artifacts (`/fork`), records the old session id as `parentSession`, and reports `cancelled: true` when the session is not persisted. A non-message `entryId` fails. Both variants fail with `code: "session_busy"` while a response is streaming or bash, eval, compaction, handoff, or retry work is running, including work that starts while flushes are awaited; a refused fork keeps the current session, its transcript, and its queued next-turn messages and background jobs. The Python client exposes `fork(entry_id=None) -> CancellationResult`.
 
-`navigate_tree` moves the session's leaf to `entryId` in the same session file, as the interactive `/tree` selector does: a user message rewinds past itself (the leaf moves to its parent and `editorText` carries its text), any other entry becomes the leaf. With `summarize`, the abandoned branch is summarized by the session's model (with `customInstructions`, if given) and the summary entry lands at the target. A refusal never moves the leaf or writes to the transcript. An unknown `entryId` (`code: "entry_not_found"`) and a session already busy when the command runs (`code: "session_busy"`, as for `fork`) are refused before any side effect, so a running `btw` question and a waiting goal continuation are left alone. Two refusals come after the navigation has started, so they still cancel a running `btw` question (a waiting goal continuation is held and then resumes): `code: "session_busy"` when work started while the summary was generated, and `code: "ask_reanswer_unsupported"` for an `ask` tool result whose questions the interactive picker could reopen, since re-answering needs that picker (an `ask` result whose original questions cannot be recovered is a plain leaf move). A goal continuation waiting to start is held until the navigation ends and then runs on the new leaf. Read the new transcript with `get_messages`. `abort_branch_summary` stops a running summary: that `navigate_tree` answers `{ cancelled: true, aborted: true }` and nothing moves; it skips the command queue, which would otherwise hold it behind the `navigate_tree` it stops.
+`navigate_tree` moves the session's leaf to `entryId` in the same session file, as the interactive `/tree` selector does: a user message rewinds past itself (the leaf moves to its parent and `editorText` carries its text), any other entry becomes the leaf. With `summarize`, the abandoned branch is summarized by the session's model (with `customInstructions`, if given) and the summary entry lands at the target. A refusal never moves the leaf or writes to the transcript. An unknown `entryId` (`code: "entry_not_found"`) and a session already busy when the command runs (`code: "session_busy"`, as for `fork`) are refused before any side effect, so a waiting goal continuation is left alone. Two refusals come after the navigation has started (a waiting goal continuation is held and then resumes): `code: "session_busy"` when work started while the summary was generated, and `code: "ask_reanswer_unsupported"` for an `ask` tool result whose questions the interactive picker could reopen, since re-answering needs that picker (an `ask` result whose original questions cannot be recovered is a plain leaf move). A goal continuation waiting to start is held until the navigation ends and then runs on the new leaf. Read the new transcript with `get_messages`. `abort_branch_summary` stops a running summary: that `navigate_tree` answers `{ cancelled: true, aborted: true }` and nothing moves; it skips the command queue, which would otherwise hold it behind the `navigate_tree` it stops.
 
 `set_label` sets an entry's label, or clears it when `label` is omitted; it fails for an unknown `entryId`.
 
@@ -290,7 +281,7 @@ Login forwards ordinary OAuth input prompts only after the provider emits an
 authorization URL. Prompts marked `secret: true` are always rejected with a
 failed `login` response directing the user to the terminal UI; no ordinary
 `input` request is emitted because RPC does not negotiate whether a host masks
-`secret` inputs. (Extension and tool `input` dialogs may still attach an
+`secret` inputs. (Tool `input` dialogs may still attach an
 unnegotiated `secret?: boolean` hint on `extension_ui_request`; see below.)
 
 Logout works per stored credential, as `/logout` does in the TUI, because one
@@ -328,14 +319,6 @@ Send `predict_word_feedback` with the `text` and `cursor` at which a
 suggestion was shown: `accepted: true` when the user took it, `false` when
 they typed past it. Feedback tunes the engine's learned state.
 
-### Side questions
-
-- `{ id?, type: "btw", question: string, recordId?: string, inject?: boolean }` → `data: { record: BtwHistoryRecord }`
-- `{ id?, type: "btw_cancel", recordId?: string }` → `data: { cancelled: boolean }`
-- `{ id?, type: "get_btw_history" }` → `data: { records: BtwHistoryRecord[] }`
-
-See [Side questions (`/btw`)](#side-questions-btw).
-
 ## Response Schema
 
 All command results use `RpcResponse`:
@@ -347,7 +330,7 @@ Data payloads are command-specific and defined in `rpc-types.ts`.
 
 ### `prompt` payload
 
-`prompt` is acknowledged once the message is admitted — an idle turn has started for it, it has been pushed onto the steer/follow-up/aside queue while the agent is busy, or it has been routed to a registered extension command (before that command's handler runs) — not after a model turn finishes. Admission runs any image normalization first (and, for a text-only model with vision description enabled, the vision-description call), so those complete before the acknowledgement. The vision-description call is capped at 20 seconds, which keeps the acknowledgement inside the bundled clients' 30-second request timeout; past the cap the image is still saved and the model is told its description is unavailable. The same applies to a `/skill:` invocation sent through `prompt`. A prompt that settles without ever being admitted (dropped by an `abort`, or failing first) is acknowledged once it settles. Gating the acknowledgement does not change completion: the prompt still completes exactly once, through `data.agentInvoked: false` or its `prompt_result` (below).
+`prompt` is acknowledged once the message is admitted — an idle turn has started for it, it has been pushed onto the steer/follow-up/aside queue while the agent is busy, or it has been routed to a local command — not after a model turn finishes. Admission runs any image normalization first (and, for a text-only model with vision description enabled, the vision-description call), so those complete before the acknowledgement. The vision-description call is capped at 20 seconds, which keeps the acknowledgement inside the bundled clients' 30-second request timeout; past the cap the image is still saved and the model is told its description is unavailable. The same applies to a `/skill:` invocation sent through `prompt`. A prompt that settles without ever being admitted (dropped by an `abort`, or failing first) is acknowledged once it settles. Gating the acknowledgement does not change completion: the prompt still completes exactly once, through `data.agentInvoked: false` or its `prompt_result` (below).
 
 `prompt` starts after previously received ordinary commands, such as `new_session` or `set_model`, have completed. Its admission then runs in the background: the RPC server keeps handling later commands — `abort`, `steer`, `follow_up`, `get_state`, and so on — without waiting for slow image normalization or vision description. An `abort` that lands while a prompt's images are still being prepared cancels the vision-description call and drops the prompt, whether it would have started an idle turn or been queued with `streamingBehavior`.
 
@@ -367,7 +350,7 @@ Data payloads are command-specific and defined in `rpc-types.ts`.
 { "type": "prompt_result", "id": "req_1", "agentInvoked": true, "status": "completed", "sessionSettled": true }
 ```
 
-- `agentInvoked: false`: the prompt finished locally (an extension or custom command that started no turn) or failed before reaching the agent.
+- `agentInvoked: false`: the prompt finished locally (a command that started no turn) or failed before reaching the agent.
 - `agentInvoked: true`: the prompt was dispatched or queued for agent work. Normal completion reports when the agent **yielded** — see [Yield vs settled](#yield-vs-settled). An abort that wins before dispatch can still report `true` with `status: "aborted"`. A prompt dispatched as a fresh turn reports the first run that started after it was accepted, at that run's own yield. A late `agent_end` from an earlier run never completes it. A later run never completes it either, also when a steer or follow-up is still queued at its yield. A prompt queued into a live run (`streamingBehavior`) reports at the first yield after its own message left the queue. Other queued messages do not delay it. If `remove_queued_message` or `abort_and_restore_queue` takes its message back before the agent reads it, it reports `status: "aborted"`. After a plain `abort`, a queued prompt whose message stays held waits until that message runs or the host takes it back. An `agent_end` with `yielded: false` (the agent is retrying, compacting, or answering a stop-time reminder) never completes a prompt.
 - `status`: `"completed"`, `"aborted"` (interrupted by `abort`, `abort_and_prompt`, or a session transition, dropped by an abort before dispatch, or taken back from the queue by `remove_queued_message` or `abort_and_restore_queue` before the agent read it), or `"error"`.
 - `error` (only with `status: "error"`): `{ message, provider?, model?, httpStatus?, retryable, code? }`. `message` is the provider's error text with OMP-local diagnostics (such as saved request-dump paths) removed. `retryable` marks a transient failure; OMP's own automatic retries have already been exhausted. `code: "cost_cap"` means the session reached `session.maxCost` and OMP did not send the next request; the server keeps running, and later prompts end the same way until the cap is raised. A prompt that fails before reaching the agent also gets the legacy error response with the same `id` before its `prompt_result`.
@@ -384,7 +367,7 @@ For agent-invoking work, a prompt's `prompt_result` reports the **agent yield**:
 - `session_settled` is written once per stretch of agent activity, when the session becomes done. A stretch opens at `agent_start`, and also at any `get_state.isSettled` or `prompt_result.sessionSettled` that reported `false`, so a busy report is always closed, even when the work it saw ends before dispatch (an admitted prompt that is dropped, fails or completes locally). If background work was pending at the yield, OMP waits it out; any follow-up runs it triggers stream normally (`agent_start` … `agent_end`) before `session_settled`. It always follows the `prompt_result` frames of the final yield. A prompt that never reached the agent emits no `session_settled` when no stretch was open.
 - `prompt_result.sessionSettled` answers the same question at the yield, so a host can tear down immediately when it is `true`.
 - `get_state` reports `isSettled` (same predicate) and `hasPendingAsyncWork`, for hosts that attach mid-stream.
-- While a session change runs, `get_state.isSettled` and `prompt_result.sessionSettled` answer `false`, even when nothing else is busy. A session change is a session transition (a new, switched, forked or branched session, a tree navigation or a context reset), or an RPC command or extension action that changes the session or moves in its tree, or a builtin slash command that a `prompt` runs (such as `/session delete`), from its start to its end. `session_settled` closes that answer once the change has ended and the session is done, after the `prompt_result` of each prompt that the change ends.
+- While a session change runs, `get_state.isSettled` and `prompt_result.sessionSettled` answer `false`, even when nothing else is busy. A session change is a session transition (a new, switched, forked or branched session, a tree navigation or a context reset), or another RPC action that changes the session or moves in its tree, or a builtin slash command that a `prompt` runs (such as `/session delete`), from its start to its end. `session_settled` closes that answer once the change has ended and the session is done, after the `prompt_result` of each prompt that the change ends.
 
 Wait on `prompt_result` to present a turn's answer; wait on `session_settled` (or `isSettled`) before treating the conversation as finished, e.g. before pausing or recycling a sandbox.
 
@@ -467,7 +450,7 @@ Take queued user input back and abort, atomically — the RPC equivalent of pres
 {"id":"req_4","type":"response","command":"abort_and_restore_queue","success":true,"data":{"steering":[{"text":"Use the existing parser"}],"followUp":[{"text":"Then run the tests","images":[{"type":"image","mimeType":"image/png","data":"..."}]}]}}
 ```
 
-Before aborting, the server withdraws every user-authored steering and follow-up message, including input the run already took from the queue but never recorded in the transcript: steering the aborted response claimed live, and steering or follow-ups dequeued for its next model call. Visible queued messages that an extension or agent sent (extension cards from `pi.sendMessage`, a parent agent's steer, agent-attributed prompts with their hidden companions, advisor cards) are not returned and not lost: once the run stops, the abort records them in the transcript without starting a turn, so the model sees them with the next prompt. Other hidden queued context is dropped: `display: false` custom messages (goal/plan/budget notices) and synthetic developer directives. The abort starts no turn from the old queue; if another source started a turn while it was finishing, the visible messages join that turn as follow-ups. A plain `abort` instead requeues stranded steers and drains them into a fresh turn; withdrawing them first with `remove_queued_message` races the agent loop.
+Before aborting, the server withdraws every user-authored steering and follow-up message, including input the run already took from the queue but never recorded in the transcript: steering the aborted response claimed live, and steering or follow-ups dequeued for its next model call. Visible queued messages sent by the agent (parent-agent steers, agent-attributed prompts with their hidden companions, advisor cards) are not returned and not lost: once the run stops, the abort records them in the transcript without starting a turn, so the model sees them with the next prompt. Other hidden queued context is dropped: `display: false` custom messages (goal/plan/budget notices) and synthetic developer directives. The abort starts no turn from the old queue; if another source started a turn while it was finishing, the visible messages join that turn as follow-ups. A plain `abort` instead requeues stranded steers and drains them into a fresh turn; withdrawing them first with `remove_queued_message` races the agent loop.
 
 `data.steering` and `data.followUp` list the withdrawn messages oldest first, as `{ text, images? }` with `text` being the queue-chip text, so a client can put them back in its editor. The command otherwise behaves like `abort`: it stops goal continuation, cancels input received before it that is not yet admitted (that input is dropped, not returned), and responds after the abort completes. Older runtimes reject this command. The TypeScript client exposes `abortAndRestoreQueue(): Promise<{ steering, followUp }>`.
 
@@ -623,9 +606,8 @@ The agent invokes a mounted tool by running it as a command in a `bash` call:
 
 These are **agent tool calls**, not additional RPC command types, so the outer
 `tool_execution_start` / `tool_execution_end` events and result name `bash`. A
-host tool mounted as a command is identified by the `host_tool_call` request it
-triggers and by the dispatch record in `details.toolCommands` on the bash
-result. Use the tool's actual name; MCP runtime names are sanitized and may
+The dispatch record in `details.toolCommands` identifies each mounted
+command in the bash result. Use the tool's actual name; MCP runtime names are sanitized and may
 differ from the server's original tool name. For invocation verification,
 inspect the current turn's frames and result, not just assistant text or an
 earlier transcript entry.
@@ -679,7 +661,7 @@ turn, sent as a hidden `goal-continuation` message.
   for example) re-arms it.
 - A session change leaves the previous goal and its tool behind and restores a goal
   journaled in the target session. This covers `new_session`, `switch_session`,
-  `branch`, `fork` and `open_session`, and the same changes made by extension commands. As
+  `branch`, `fork` and `open_session`, and the same changes made by slash commands. As
   in the TUI, an active goal stays active across such a change and continues; a goal
   restored when the process starts is paused until `goal resume`. A change is
   detected by the transcript id, so a host-pinned `--provider-session-id` does not
@@ -793,7 +775,7 @@ The corresponding `get_state` result reports the same computed state:
 
 ### `set_ask_dialog` payload
 
-`set_ask_dialog` opts the host in to the `ask` extension UI request for extension `ui.askDialog` calls (see [Extension UI Sub-Protocol](#extension-ui-sub-protocol)). It is off by default; until enabled, those calls use `select` and `editor`. This setting does not affect the `ask` tool, which always sends a whole `form`. Builds without the command answer with a failed `response`, so hosts should keep handling extension dialogs through `select` and `editor` when enabling fails.
+`set_ask_dialog` opts the host in to the structured native Ask UI request (see [Tool UI Sub-Protocol](#tool-ui-sub-protocol)). It is off by default; until enabled, Ask dialogs use `select` and `editor`. This setting does not affect the `ask` tool's whole-form request. Builds without the command answer with a failed `response`, so hosts should keep handling Ask dialogs through `select` and `editor` when enabling fails.
 
 ```json
 { "id": "req_ask", "type": "set_ask_dialog", "enabled": true }
@@ -841,92 +823,6 @@ task `details` and `notes`.
 
 This is useful for hosts that want to pre-seed a plan before the first prompt.
 
-### `set_host_tools` payload
-
-Replaces the current set of host-owned tools that the RPC server may call back
-into over stdio:
-
-```json
-{
-	"id": "req_3",
-	"type": "set_host_tools",
-	"tools": [
-		{
-			"name": "echo_host",
-			"label": "Echo Host",
-			"description": "Echo a value from the embedding host",
-			"parameters": {
-				"type": "object",
-				"properties": {
-					"message": { "type": "string" }
-				},
-				"required": ["message"],
-				"additionalProperties": false
-			}
-		}
-	]
-}
-```
-
-The response payload is:
-
-```json
-{
-	"toolNames": ["echo_host"]
-}
-```
-
-These tools are registered before the next model call. New non-hidden tools
-are enabled automatically; new hidden tools are registered without being enabled.
-Re-sending `set_host_tools` replaces the previous host-owned set, preserving the
-enabled state of surviving host tools. Names must be unique and cannot conflict
-with an existing non-host tool.
-
-Definitions also accept `hidden?: boolean`,
-`loadMode?: "essential" | "discoverable"`, and `readsSkillUris?: boolean`.
-Set `readsSkillUris: true` when the tool can read `skill://` instruction content;
-prompt builders use this capability to decide whether to include skill guidance.
-An explicit load mode wins. When omitted, known essential built-in names remain
-`"essential"`; other host tools default to `"discoverable"`. `toolNames` in the
-response lists the registered names.
-
-### `set_host_uri_schemes` payload
-
-Replaces the current set of host-owned URL schemes the RPC server should
-dispatch reads/writes through:
-
-```json
-{
-	"id": "req_4",
-	"type": "set_host_uri_schemes",
-	"schemes": [
-		{
-			"scheme": "db",
-			"description": "Virtual db row files",
-			"writable": true,
-			"immutable": false
-		}
-	]
-}
-```
-
-The response payload is:
-
-```json
-{
-	"schemes": ["db"]
-}
-```
-
-Scheme names are trimmed and lowercased and must match `[a-z][a-z0-9+.-]*`.
-`writable` and `immutable` default to `false`. Re-sending `set_host_uri_schemes`
-replaces the entire previous set — schemes missing from the new list are
-unregistered; an empty list clears all host schemes.
-
-Every built-in scheme (`local://`, `skill://`, `security://`,
-`mcp://`, …) is reserved: RPC hosts cannot register or shadow one, and the
-request fails with `Host URI scheme is reserved by OMP: <scheme>://`.
-
 ## Event Stream Schema
 
 RPC mode forwards `AgentSessionEvent` objects from `AgentSession.subscribe(...)`.
@@ -968,22 +864,11 @@ transcript, even after they cease to be removable. Render the queue from this
 event rather than tracking chips independently, and treat removal replies as
 confirmation of a change rather than independent queue state.
 
-Extension runner errors are emitted separately as:
-
-```json
-{
-	"type": "extension_error",
-	"extensionPath": "...",
-	"event": "...",
-	"error": "..."
-}
-```
-
 `message_update` includes streaming deltas in `assistantMessageEvent` (text/thinking/toolcall deltas).
 
 `message_start`, `message_update`, and `message_end` carry a `messageId` string assigned by RPC mode. One message keeps the same id from its start through every update to its end; ids are unique within the process. Records injected mid-stream (advisor cards, IRC messages) get their own id and do not disturb the id of the reply streaming around them.
 
-`set_event_filter` restricts which session event frames are written: pass the event `type` strings to forward, or `null` to forward everything (the default). The response echoes the active selection as `{ events, messageUpdates }`. The filter applies to all events emitted through the session subscription, not just the common types listed above; every other outbound category (responses, `prompt_result`, `session_settled`, extension UI and host tool/URI requests, `extension_error`, `available_commands_update`, subagent frames, side-question frames, builtin slash-command side channels, and session-persistence and `btw-history` `notice` frames) is unaffected by this filter. Hosts that fail closed on unknown event kinds can pin the set they understand here instead of breaking when OMP adds an event.
+`set_event_filter` restricts which session event frames are written: pass the event `type` strings to forward, or `null` to forward everything (the default). The response echoes the active selection as `{ events, messageUpdates }`. The filter applies to `AgentSessionEvent` frames, not other outbound protocol categories such as responses, tool UI requests, available-command updates, or subagent frames.
 
 The optional `messageUpdates: "delta"` projects only `message_update` frames to `{ type: "message_update", messageId, message: { role }, assistantMessageEvent }`: `assistantMessageEvent.partial` is omitted, while all other event fields (including subtype, `delta`, and `contentIndex`) are preserved, and enough is added to rebuild the message client-side. `text_start`, `thinking_start`, and `toolcall_start` carry `block`: the shell of the content block at `contentIndex`, with its streamed content emptied (`text` and `thinking` are `""`, a tool call's `arguments` are `{}`; its `id`, `name`, and other metadata are kept), so the deltas that follow always apply from empty. The server snapshots a block when it handles the event, not when the model emitted it, so a start's snapshot can already hold text that a later delta delivers; hence the emptying. `text_end` and `thinking_end` keep `content` and add `block`: the same block without its text, so its signature and other metadata (`textSignature`, `thinkingSignature`, ...) are available; rebuild the block as `{ ...block, text: content }` or `{ ...block, thinking: content }`. `image_end` carries the whole image as `content` and `toolcall_end` the whole tool call as `toolCall`; each is the block at `contentIndex`. A `start` (a restart of the streaming message within a turn) carries `message`: the whole message to restart from; that snapshot can likewise be ahead of the deltas that follow, so treat each block's `*_end` as authoritative for its final content. `text_delta` and `thinking_delta` carry the text to append to the block at `contentIndex`; `toolcall_delta` carries a fragment of the tool call's arguments JSON, and the arguments are complete only in `toolcall_end`'s `toolCall`. Rebuilding covers the message's `content`: `usage`, `responseId`, `stopReason`, and the other message fields arrive only in `message_end`. `message_start`, `message_end`, and all other frames are unchanged; `message_end` still carries the full message and is authoritative: it can differ from the rebuilt content, for example when inline-edit recovery lifts edit payload text out of a text block and synthesizes an `edit` tool call just before it. Block kinds with no start event also arrive only in full there. Hosts must still accept chunked protocol-v2 frames for large blocks and full messages. Switching modes mid-message does not change its `messageId`. The projection applies to the session's own frames only: `subagent_event` payloads forwarded under `set_subagent_subscription` level `"events"` keep their full `message_update` snapshots.
 
@@ -1021,7 +906,7 @@ report a manual compaction only through the `compact` response.
 
 | Event                                          | When                                                                                                                               | Payload                                                                                                                                        |
 | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `manual_compaction_start`                      | A manual compaction began: the `compact` command, `/compact`, or an extension's `ctx.compact()`. The live turn is already aborted. | `mode?`: the `/compact <mode>` subcommand                                                                                                      |
+| `manual_compaction_start`                      | A manual compaction began: the `compact` command or `/compact`. The live turn is already aborted. | `mode?`: the `/compact <mode>` subcommand                                                                                                      |
 | `manual_compaction_end`                        | That compaction ended.                                                                                                             | `aborted`, and one of: `result` (committed), `skipped: true` with `errorMessage` (nothing to compact), or `errorMessage` (failed or cancelled) |
 | `auto_compaction_start`, `auto_compaction_end` | An automatic compaction (threshold, overflow, idle, incomplete response) began or ended. Never sent for a manual compaction.       | `reason`, `action`; `result?`, `aborted`, `willRetry`, `errorMessage?`, `skipped?`                                                             |
 | `retry_fallback_applied`                       | A retryable failure switched the session to the next model of a `retry.fallbackChains` chain.                                      | `from`, `to` (model selectors), `role`, `reason?` (the error)                                                                                  |
@@ -1078,8 +963,7 @@ is active** to observe complete refresh lifecycles:
 - `aborted`: the run was cancelled or replaced while the refresh was in flight.
 
 `usage` is present only when the refresh was recorded as a `model_usage` entry
-(`purpose: "cache-warm"`, or `"cache-warm:extension-override"` when an extension
-forced it). This includes paid misses, errors, and `aborted` refreshes the
+with `purpose: "cache-warm"`. This includes paid misses, errors, and `aborted` refreshes the
 provider had already accepted (usage reported before the cancellation); an
 abort before the provider responded has no usage. Summing `usage.cost.total`
 attributes the warming costs already included in `get_session_stats`, rather
@@ -1102,7 +986,7 @@ changes. Each command has `name`, `source`, and optional `aliases`,
 `description`, `input.hint`, and `subcommands`.
 
 Command discovery is intentionally an OMP dialect: Pi's `get_commands` (a
-`RpcSlashCommand[]` projection over extensions → prompt templates → skills) is
+`RpcSlashCommand[]` projection over prompt templates and skills) is
 not served because OMP's richer catalog (builtins/custom/MCP/file commands,
 broader `source` enum, no Pi `sourceInfo`) is not wire-compatible with it.
 
@@ -1135,8 +1019,8 @@ Lifecycle stays OMP: `agent_end` carries `isTerminal`, `yielded`, and optional
 `awaitingAsyncWork`; `prompt_result` correlates prompt completion and
 `session_settled` reports quiescence. There is no Pi `agent_settled` frame.
 These, `agentInvoked`, `open_session`, `set_event_filter`, `messageId`, `ready`,
-negotiation, chunking, host tools, and subagents are OMP extensions a
-Pi-family adapter must dialect around.
+negotiation, chunking, and subagents are OMP-specific additions a Pi-family
+adapter must dialect around.
 
 ### Subagent subscriptions
 
@@ -1174,15 +1058,6 @@ When `set_subagent_subscription` is `"progress"` or `"events"`, a
 { "id": "req_1", "type": "response", "command": "cancel_subagent", "success": true, "data": { "cancelled": true } }
 ```
 
-An agent an extension runs elsewhere (`ctx.startAgent`, see
-[extensions](./extensions.md#agents-that-run-elsewhere-ctxstartagent)) is listed
-by `get_subagents` and readable through `get_subagent_messages`. It has no local
-session: `cancel_subagent` kills it the same way (its `aborted` tombstone stops
-the job running it), and `steer_subagent` hands the message to the extension
-while a turn runs, returning the extension's refusal as the error. Like a local
-subagent whose result was accepted, one idle between turns is not reachable
-through `steer_subagent`.
-
 `cancelled` is `false` when the id is not a running subagent of this session:
 unknown, another session's same-name agent, finished (including a subagent
 whose result the parent already accepted, even before its terminal lifecycle
@@ -1209,7 +1084,7 @@ turn, or the subagent's new turn started. It does not wait for the turn to
 finish. Like `prompt`, the command starts in queue order but waits for
 acceptance in the background, so later commands (including `abort`) are not
 held behind it. As in Agent Hub chat (not RPC `steer`), the message goes
-through the subagent's `prompt()`: extension, custom and file slash commands
+through the subagent's `prompt()`: file slash commands
 run and prompt templates expand.
 
 Failure responses:
@@ -1222,96 +1097,11 @@ Failure responses:
   an abort or a usage-limit preflight denial lands first) →
   `error: "Subagent refused the message: <reason>"`
 
-### Side questions (`/btw`)
-
-`btw` asks the TUI's `/btw` side question: one ephemeral model turn over the
-current session's context (including a turn still streaming), answered as
-text with no tool use. The question and answer are never added to the
-transcript; they are checkpointed in the session's BTW history sidecar, which
-the TUI `/btw` history reads too. With `recordId`, the question is a follow-up
-in that topic and its earlier turns are replayed as context.
-
-An inject turn asks the model, like the TUI, to draft a steering prompt for the main session in one `<inject>…</inject>` block when the question calls for one. Omitting `inject` follows the user's `btw.inject` setting, read on each call; `true` or `false` overrides it for that `btw` call only, so a follow-up that omits it falls back to the setting again. When such a turn completes with a closed, non-blank block, its `btw_record` frame carries the block's text in `inject`, formatted exactly as the TUI sends it; send it to the main session with `prompt` or `steer`.
-
-```json
-{ "type": "btw_record", "record": { "id": "1596…", "answer": "Fix the build first.\n<inject>Pause the refactor and fix the failing build first.</inject>", "status": "complete", … }, "inject": "Pause the refactor and fix the failing build first." }
-```
-
-```ts
-type BtwStatus = "running" | "complete" | "cancelled" | "error" | "interrupted";
-interface BtwHistoryTurn {
-	question: string;
-	answer: string;
-	status: BtwStatus;
-	createdAt: number;
-	updatedAt: number;
-	error?: string;
-}
-interface BtwHistoryRecord extends BtwHistoryTurn {
-	id: string;
-	leafId: string | null;
-	followUps?: BtwHistoryTurn[];
-}
-```
-
-A record's latest turn is its last follow-up, else the record itself.
-`interrupted` marks a turn whose process died while it ran.
-
-```json
-{ "id": "req_1", "type": "btw", "question": "why does this test need a lock?" }
-{ "type": "btw_record", "record": { "id": "1596…", "question": "why does this test need a lock?", "answer": "", "status": "running", "leafId": "a1b2c3d4", … } }
-{ "id": "req_1", "type": "response", "command": "btw", "success": true, "data": { "record": { … } } }
-{ "type": "btw_delta", "recordId": "1596…", "delta": "Two workers " }
-{ "type": "btw_record", "record": { "id": "1596…", "answer": "Two workers …", "status": "complete", … } }
-```
-
-The `btw_record` frame for the started turn and then the response arrive once
-the question is checkpointed as running; the turn starts only after that, so
-every `btw_delta` and later `btw_record` follows the response. A `btw_record`
-frame carries the full record at every lifecycle change (started, complete,
-cancelled, error); the last one for an id wins. Side questions run beside the
-main agent: they neither wait for nor block a running prompt.
-
-One side question runs at a time per session. `btw_cancel` bypasses the
-command queue and cancels the running question, or a `btw` still starting
-(which then fails), only if it is topic `recordId` when given. It answers
-`cancelled: false` when nothing matching is running, including for a `btw`
-still queued behind other commands. `new_session`, `switch_session`,
-`branch`, `fork`, `open_session`, extension-initiated session changes and shutdown
-cancel a running question and wait for its checkpoint first, even if the
-change is then vetoed.
-
-`get_btw_history` lists the current session's records newest first; a running
-record carries its partial answer, so a host that reconnects can rebuild its
-view. While nothing runs it re-reads the history from disk, so topics the TUI
-added are listed and can take follow-ups; a topic another process is still
-answering reads as `interrupted`. The list is not paged: a history larger than
-the transport limit fails like any oversized response (protocol v2 chunks it).
-
-Failure responses for `btw`:
-
-- blank `question`
-- another side question is still running or starting
-- `recordId` is unknown
-- no active model
-- the history cannot be saved (including a topic another process still holds)
-- cancelled by `btw_cancel` or a session change before it started
-
-A checkpoint that fails after the response is reported as a
-`{ type: "notice", level: "error", source: "btw-history", message }` frame.
-The answer is kept in memory: the next `btw` and every session change retry
-it first, and while it still cannot be saved they fail with
-`/btw history could not be saved: …` and the session stays where it is. At
-shutdown the process exits anyway and reports the loss as another such notice.
-If the retry finds the topic deleted or rewritten on disk (for example by
-another process), it can never succeed: the answer is reported lost as another
-such notice and dropped, and the `btw` or session change proceeds.
-
 ## Prompt/Queue Concurrency and Ordering
 
-Ordinary commands run on a serialized queue. Extension UI responses and host
-tool/URI updates/results bypass that queue, so they can complete a request
-while its command handler is waiting. `bash` also bypasses the serial queue and
+Ordinary commands run on a serialized queue. Tool UI responses bypass that
+queue, so they can complete a request while its command handler is waiting.
+`bash` also bypasses the serial queue and
 is tracked as background command work; its response may arrive out of order.
 `prompt` and `steer_subagent` start in queue order but await admission in the
 background, so their responses may also arrive after later commands'.
@@ -1370,19 +1160,35 @@ they do not write global `config.yml`. `set_auto_compaction` and
    - `"wait"`: omit that cooperative steering signal and let side-effecting work finish before injecting steering at the tool-batch boundary
    - In both modes, interruptible waits are cancelled or skipped when steering arrives. This setting is not equivalent to `abort`.
 
-## Extension UI Sub-Protocol
+## Tool UI Sub-Protocol
 
-Extensions in RPC mode use request/response UI frames. `--no-ui` disables the extension runner's UI in both RPC modes: extensions see `ctx.hasUI === false`, dialogs resolve to their defaults without emitting frames, and presentation updates (`notify`, `setStatus`, `setWidget`, `setTitle`, `set_editor_text`) are dropped.
+Native tool dialogs use request/response UI frames. `--no-ui` makes the
+session-side UI context headless: dialogs resolve to their defaults without
+emitting frames, and presentation updates (`notify`, `setStatus`, `setWidget`,
+`set_editor_text`) are dropped. `--mode rpc-ui` independently
+enables the tool UI context, including with `--no-ui`:
 
-`--mode rpc-ui` independently enables the tool UI context, including with `--no-ui`:
-
-- The `ask` tool sends one `form` request carrying the complete HTML form, without an enable command. Hosts must render the form and reply with submitted `data` or cancellation; the tool no longer walks fields through `select`, `input` or `editor` over RPC. Extension `ui.formDialog` calls send the same `form` request in both RPC modes.
-- Other callers using the tool UI context retain its supported dialog methods (`select`, `confirm`, `input`, `editor`, and cancellation) and presentation methods (`notify`, `setStatus`, string-array `setWidget`, `set_editor_text`, and opt-in `setTitle`). `--no-ui` is not a transport-level filter on these methods.
-- Tool approval prompts use the extension runner, not the tool UI context. Under `--no-ui`, tools requiring approval fail closed with a no-interactive-UI error rather than sending an approval dialog, just as with `--mode rpc --no-ui`.
+- The built-in `ask` tool sends one `form` request carrying the complete HTML
+  form. Hosts must render the form and reply with submitted `data` or
+  cancellation. The tool does not walk fields through `select`, `input` or
+  `editor` over RPC.
+- `set_ask_dialog` opts the host in to the structured native Ask request. Until
+  enabled, Ask dialogs use `select` and `editor`.
+- Other native callers using the tool UI context retain its supported dialog
+  methods (`select`, `confirm`, `input`, `editor`, and cancellation) and
+  presentation methods (`notify`, `setStatus`, string-array `setWidget`, and
+  `set_editor_text`). `--no-ui` is not a transport-level
+  filter on these methods.
+- Tool approval prompts use the session-side UI context, not the tool UI
+  context. Under `--no-ui`, tools requiring approval fail closed with a
+  no-interactive-UI error rather than sending an approval dialog, just as with
+  `--mode rpc --no-ui`.
 - MCP authentication challenges do not gain an RPC UI handler in either mode; the interactive-mode MCP auth handler is not installed.
 - A host-issued `login` is independent of both UI settings: it can emit `open_url`, progress `notify`, and non-secret `input` requests after the authorization URL. Provider login prompts marked `secret: true` and prompts before an authorization URL remain unsupported.
 
-Use `--mode rpc --no-ui` for a host without a tool UI surface; use `--mode rpc-ui --no-ui` to answer tool dialogs while keeping extensions headless. Plain `--mode rpc-ui` enables both extension and tool UI.
+Use `--mode rpc --no-ui` for a host without a tool UI surface; use
+`--mode rpc-ui --no-ui` to answer tool dialogs while keeping session-side
+dialogs headless. Plain `--mode rpc-ui` enables both session and tool UI.
 
 ### Outbound request
 
@@ -1399,8 +1205,7 @@ Use `--mode rpc --no-ui` for a host without a tool UI surface; use `--mode rpc-u
      list) and `markableCount?: number` (leading options that get a marker;
      trailing ones are actions; absent means every option when
      `selectionMarker` is set). `checkedIndices` is the authoritative checked state.
-     `approval?: boolean` is `true` on tool-approval selects (and when an
-     extension passes `approval: true`), so hosts can render the prompt as a
+     `approval?: boolean` is `true` on tool-approval selects, so hosts can render the prompt as a
      permission request; it is omitted otherwise and never sent as `false`.
      A tool-approval select also carries `toolCallId?: string`, the id of the
      gated call, so hosts can show the prompt on that call. A call dispatched
@@ -1421,23 +1226,23 @@ Use `--mode rpc --no-ui` for a host without a tool UI surface; use `--mode rpc-u
      plan.
    - `input` carries `title: string` and optional `placeholder?: string`,
      `timeout?: number`, and `secret?: boolean`. `secret` is an unnegotiated
-     host hint from `ExtensionUIDialogOptions.secret`; hosts that support
+     host hint from the dialog options; hosts that support
      masked input should hide typed characters when `secret: true`.
    - `ask` is emitted only after `set_ask_dialog` enables it. It carries every
-     question of one extension `ui.askDialog` call (the `ask` tool instead sends a `form` request):
+     question in one native Ask dialog request (the `ask` tool sends a `form` request):
      `questions: Array<{ id: string, question: string, header?: string, options: Array<{ label: string, description?: string, preview?: string }>, multi?: boolean, recommended?: number }>`
      plus `timeout?: number`. `options` never include an "Other" entry; hosts
      always offer free text.
-   - `form` requires no opt-in. It carries the HTML `<form>` of one `ui.formDialog` call as `html: string`, plus `timeout?: number`. Hosts render the form whole; radio and checkbox groups of two or more options offer a free-text "Other" answer, unless the group already has an option labelled `Other`. Hosts must answer every `form` request with submitted `data` or `{ cancelled: true }`; a host without a form renderer must cancel. An unanswered `form` can block the `ask` call indefinitely, because plan mode disables the ask timeout.
-- `notify`, `setStatus`, `setWidget`, `setTitle`, `set_editor_text`
+   - `form` requires no opt-in. It carries the built-in `ask` tool's HTML
+     `<form>` as `html: string`, plus `timeout?: number`. Hosts render the form
+     whole; radio and checkbox groups of two or more options offer a free-text
+     "Other" answer, unless the group already has an option labelled `Other`.
+     Hosts must answer every `form` request with submitted `data` or
+     `{ cancelled: true }`; a host without a form renderer must cancel. An
+     unanswered `form` can block the `ask` call indefinitely, because plan
+     mode disables the ask timeout.
+- `notify`, `setStatus`, `setWidget`, `set_editor_text`
 - `open_url` (emitted by RPC login flows): includes `url`, optional `launchUrl`, and optional `instructions`. When present, `launchUrl` is a short loopback redirect and is the recommended copy target so terminal truncation cannot corrupt OAuth query parameters.
-
-Runtime note:
-
-- Automatic session title generation is disabled in RPC mode, and `setTitle` UI
-  requests are also suppressed by default because most hosts do not have a
-  meaningful terminal-title surface. Set `PI_RPC_EMIT_TITLE=1` to opt back in to
-  the UI event only.
 
 Example:
 
@@ -1534,70 +1339,13 @@ headers/footers/editors, raw terminal input, autocomplete composition, theme
 switching, and tool expansion. `getEditorText()` returns `""`;
 `pasteToEditor()` falls back to `set_editor_text`.
 
-## Host Tool Sub-Protocol
-
-RPC hosts can expose custom tools to the agent by sending `set_host_tools`, then
-serving execution requests over the same transport.
-
-### Outbound request
-
-When the agent wants the host to execute one of those tools, RPC mode emits:
-
-```json
-{
-	"type": "host_tool_call",
-	"id": "host_1",
-	"toolCallId": "toolu_123",
-	"toolName": "echo_host",
-	"arguments": { "message": "hello" }
-}
-```
-
-If the tool execution is later aborted, RPC mode emits:
-
-```json
-{
-	"type": "host_tool_cancel",
-	"id": "host_cancel_1",
-	"targetId": "host_1"
-}
-```
-
-### Inbound updates and completion
-
-Hosts can optionally stream progress:
-
-```json
-{
-	"type": "host_tool_update",
-	"id": "host_1",
-	"partialResult": {
-		"content": [{ "type": "text", "text": "working" }]
-	}
-}
-```
-
-Completion uses:
-
-```json
-{
-	"type": "host_tool_result",
-	"id": "host_1",
-	"result": {
-		"content": [{ "type": "text", "text": "done" }]
-	}
-}
-```
-
-Set top-level `isError: true` on `host_tool_result` to reject the pending host tool call and surface the returned text content as a tool error.
-
 ## Live Voice Sub-Protocol
 
 RPC hosts can run a GPT live voice session (the realtime surface behind the
 terminal's `/live`) bound to the RPC session. The realtime model talks to the
 user through the machine's microphone and speakers and delegates work into the
 RPC session as ordinary turns, so delegated work runs with the session's model
-and any host tools registered through `set_host_tools`. At most one live
+. At most one live
 session runs per RPC server.
 
 ### Commands
@@ -1658,7 +1406,7 @@ ChatGPT (Codex) sign-in, or Stencil Cloud with the Stencil account, billed to th
 omp pass (`auto`, the default, uses Codex when signed in to OpenAI Codex, else
 Stencil Cloud). Set `live.endpoint` to a server's base URL (for example
 `http://127.0.0.1:8080/v1`) to run every live session (`/live`, `live_start`,
-`live_connect`, extension `startLive`) on that server instead; no Codex or Stencil
+`live_connect`) on that server instead; no Codex or Stencil
 sign-in is needed, and offline mode (`models.offline`) allows it. Empty uses
 `live.provider`. The server speaks the public
 OpenAI Realtime WebRTC API relative to the base:
@@ -1709,91 +1457,10 @@ These unsolicited frames bypass `set_event_filter`:
 - `{ type: "dictation_transcript", captureId, text }` — full accumulated preview; replace the prior preview for this capture rather than appending it.
 - `{ type: "dictation_end", captureId, text, error? }` — exactly one terminal frame for a started capture, with its accumulated result and an optional error. The stop result and terminal frame describe the same text; insert it only once into the draft that initiated the capture.
 
-Session changes stop and flush dictation before changing sessions, including
-extension-initiated transitions. A transcription failure is reported in the
+Session changes stop and flush dictation before changing sessions. A transcription failure is reported in the
 terminal frame but does not veto the session change once capture has been
 released. On stdin EOF, RPC output failure, or process shutdown, active capture
 is disposed and the microphone is closed without waiting for transcription.
-
-## Host URI Sub-Protocol
-
-RPC hosts can also own custom URL schemes (virtual files). After
-`set_host_uri_schemes`, every read of `<scheme>://…` and write of
-`<scheme>://…` (when registered as `writable`) is bounced back to the host
-over the same transport.
-
-### Outbound request
-
-When a session tool resolves a host-owned URL, RPC mode emits:
-
-```json
-{
-	"type": "host_uri_request",
-	"id": "uri_1",
-	"operation": "read",
-	"url": "db://users/42"
-}
-```
-
-Writes look the same with `"operation": "write"` and an additional
-`"content": "..."` field carrying the full replacement text.
-
-If the request is later aborted (caller cancels, session ends), RPC mode
-emits:
-
-```json
-{
-	"type": "host_uri_cancel",
-	"id": "uri_cancel_1",
-	"targetId": "uri_1"
-}
-```
-
-### Inbound result
-
-For successful reads:
-
-```json
-{
-	"type": "host_uri_result",
-	"id": "uri_1",
-	"content": "id=42\nname=Alice\n",
-	"contentType": "text/plain",
-	"notes": ["fresh from cache"],
-	"immutable": false
-}
-```
-
-For successful writes, omit content:
-
-```json
-{ "type": "host_uri_result", "id": "uri_1" }
-```
-
-To reject the request, set `isError: true` and either populate `error` with
-a message or fall back to `content` for textual error surfacing:
-
-```json
-{
-	"type": "host_uri_result",
-	"id": "uri_1",
-	"isError": true,
-	"error": "row 42 not found"
-}
-```
-
-### Constraints
-
-- The agent's `edit` tool does not target host URIs. Hosts that want to
-  mutate virtual files expose `write` and let the model use the `write` tool
-  with replacement content.
-- Schemes are global to the process; `set_host_uri_schemes` replaces the
-  previous set, unregistering anything not in the new list.
-- Schemes are normalized to lowercase before registration.
-- Send `content` for successful reads; the current bridge treats an omitted
-  value as an empty string. `contentType` defaults to `text/plain` and its
-  declared values are `"text/plain"`, `"text/markdown"`, or `"application/json"`.
-  A result-level `immutable` overrides the registered scheme's value for that read.
 
 ## Error Model and Recoverability
 
@@ -1816,8 +1483,8 @@ Failures are `success: false` with string `error`.
 - Most command failures are recoverable; process remains alive.
 - Malformed JSONL / parse-loop exceptions emit a `parse` error response and continue reading subsequent lines.
 - Empty `set_session_name` is rejected (`Session name cannot be empty`).
-- Extension UI responses and valid host-tool/host-URI updates/results with unknown `id` are ignored. These side-channel frames do not receive command response frames.
-- Normal termination occurs on stdin close or extension-triggered shutdown. Output/spool failures and unrecovered session-persistence failures are fatal.
+- Tool UI responses with an unknown `id` are ignored; these side-channel frames do not receive command response frames.
+- Normal termination occurs on stdin close or a server-requested shutdown. Output/spool failures and unrecovered session-persistence failures are fatal.
 - A startup resume whose saved model cannot be restored is fatal before `ready`; its `notice` frame has `source: "session-model-restore"` (see [Startup](#startup)).
 - Session-persistence errors emit an unfiltered `{ type: "notice", level: "error", message, source: "session-persistence" }` frame and a stderr mirror. A recovered failure can still shut down normally; a failure still latched during disposal exits with code `1` after draining stdout.
 
@@ -1865,7 +1532,7 @@ stdin:
 { "id": "q3", "type": "set_interrupt_mode", "mode": "wait" }
 ```
 
-### 4) Extension UI round trip
+### 4) Tool UI round trip
 
 stdout:
 
@@ -1926,9 +1593,9 @@ Current helper characteristics:
 - Spawns `bun <cliPath> --mode rpc` by default (`cliPath` defaults to `dist/cli.js`). A `command` argv prefix receives generated agent arguments; a command builder returns complete argv. A custom `spawn` transport takes precedence.
 - Correlates responses by generated `req_<n>` ids, negotiates v2, reassembles chunks, and pages message history
 - Dispatches recognized core `AgentEvent` types through `onEvent()` and recognized session events through `onSessionEvent()`; the raw server stream can include additional event types
-- Exposes `onPromptResult()`, `onSessionSettled()`, command-availability and subagent listeners, plus extension UI requests
-- Supports host-owned custom tools via `setCustomTools()` and automatic handling of `host_tool_call` / `host_tool_cancel`
+- Exposes `onPromptResult()`, `onSessionSettled()`, command-availability and subagent listeners, plus tool UI requests
+
 - Drives live voice sessions with `liveStart()`, `liveStop()`, `liveMute()`, and delivers live frames through `onLive()`
 - Drives draft-only speech input with `dictationStart(captureId)`, `dictationStop()`, and `onDictation()`
 - `promptAndWait()` waits for that prompt's result (or synchronous local completion); `waitForSettled()` also waits for session quiescence. `waitForIdle()` and `collectEvents()` stop at the next `agent_end`, including a non-terminal one, and are not settle barriers.
-- Wraps common protocol commands including OAuth `getLoginProviders()` / `login(...)` and `getLogoutAccounts(...)` / `logout(...)`; use raw protocol frames for unwrapped surfaces such as host-URI registration or delta-only message updates.
+- Wraps common protocol commands including OAuth `getLoginProviders()` / `login(...)` and `getLogoutAccounts(...)` / `logout(...)`; use raw protocol frames for unwrapped surfaces such as delta-only message updates.

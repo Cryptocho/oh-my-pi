@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import { inferCopilotInitiator } from "@oh-my-pi/pi-ai/providers/github-copilot-headers";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { ExtensionRunner } from "../src/extensibility/extensions";
 import type { PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { useSessionHarness } from "./helpers/agent-session-9";

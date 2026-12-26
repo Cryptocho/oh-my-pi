@@ -79,19 +79,17 @@ export const launchHelp = {
 			description: `Comma-separated model patterns for ${formatKey("ctrl+p", { preset: "ascii", platform: keyHintPlatform() })} cycling`,
 		}),
 		"no-tools": Flags.boolean({
-			description:
-				"Allow only the built-in tools named in --tools; load no MCP, LSP, extensions, custom tools or memory",
+			description: "Allow only the built-in tools named in --tools; load no MCP or custom tools or memory",
 		}),
 		"no-judge": Flags.boolean({ description: "Restrict judge calls to the active model's provider" }),
 		"no-spotlight": Flags.boolean({ description: "Restrict Spotlight calls to the active model's provider" }),
 		offline: Flags.boolean({
 			description: "Restrict auxiliary services to the active model's provider (not a network firewall)",
 		}),
-		"no-lsp": Flags.boolean({ description: "Disable LSP tools, formatting, and diagnostics" }),
 		"no-pty": Flags.boolean({ description: "Disable PTY-based interactive bash execution" }),
 		tools: Flags.string({
 			description:
-				"Comma-separated built-in or extension tool names to enable (default: tools enabled in settings; see Built-in Tools)",
+				"Comma-separated built-in or MCP tool names to enable (default: tools enabled in settings; see Built-in Tools)",
 		}),
 		thinking: Flags.string({
 			description: `Set thinking level: ${CLI_THINKING_LEVELS.join(", ")}`,
@@ -114,15 +112,6 @@ export const launchHelp = {
 		"external-thinking": Flags.boolean({
 			description:
 				"Use a private scratchpad while disabling supported GPT, Claude, and Gemini reasoning (at your own risk: providers have flagged this request shape as abuse)",
-		}),
-		hook: Flags.string({ description: "Load a hook/extension file (can be used multiple times)", multiple: true }),
-		extension: Flags.string({
-			char: "e",
-			description: "Load an extension file (can be used multiple times)",
-			multiple: true,
-		}),
-		"no-extensions": Flags.boolean({
-			description: "Disable extension discovery (explicit -e paths still work)",
 		}),
 		"no-skills": Flags.boolean({ description: "Disable skills discovery and loading" }),
 		skills: Flags.string({ description: "Comma-separated glob patterns to filter skills (e.g., git-*,docker)" }),
@@ -155,7 +144,7 @@ export const launchHelp = {
 			options: [...PREPAINT_MODES],
 		}),
 		"no-ui": Flags.boolean({
-			description: "With --mode rpc or rpc-ui: run extensions headless (rpc-ui tool UI remains enabled)",
+			description: "With --mode rpc or rpc-ui: run headless (rpc-ui tool UI remains enabled)",
 		}),
 		"print-thoughts": Flags.boolean({ description: "Include thinking blocks in print mode text output" }),
 		"max-time": Flags.string({ description: "Stop the session after this duration (e.g., 600, 10m, 1h)" }),

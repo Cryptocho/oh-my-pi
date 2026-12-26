@@ -38,7 +38,6 @@ const THREE_BLOCKS = [
 
 function createSession(directory: string): ToolSession {
 	return toolSession(directory, {
-		enableLsp: false,
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated({ "edit.mode": "hashline" }),
 	});

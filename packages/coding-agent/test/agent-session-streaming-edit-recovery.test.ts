@@ -45,7 +45,7 @@ describe("AgentSession streaming edit preview recovery", () => {
 		const editTool = new EditTool(
 			{
 				cwd: harness.cwd,
-				enableLsp: false,
+
 				settings,
 				getSessionFile: () => null,
 				getArtifactsDir: () => null,

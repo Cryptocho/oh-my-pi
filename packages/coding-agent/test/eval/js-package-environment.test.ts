@@ -20,10 +20,9 @@ function evalOptions(cwd: string, prefix: string, autoProvision = true): JsExecu
 		settings: Settings.isolated({
 			"eval.autoProvision": autoProvision,
 			"task.isolation.enabled": false,
-			"task.enableLsp": true,
 		}),
 		taskDepth: 0,
-		enableLsp: true,
+
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getActiveModelString: () => "p/active",

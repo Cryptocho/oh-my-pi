@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "bun:test";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
-import type { TranscriptEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { TranscriptEvent } from "../../src/extensibility/extensions";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
@@ -90,7 +90,7 @@ describe("turn states", () => {
 		session.setThinkingLevel(Effort.High);
 		cfgHideThinkingBlock.set(settings, true);
 		const term = createModeTerminal({ columns: 120, rows: 32 });
-		const mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, new EventBus(), term.frame);
+		const mode = new InteractiveMode(session, "test", () => {}, undefined, new EventBus(), term.frame);
 		try {
 			mode.presentAssistant(message);
 			await using ui = await nativeShell(mode.shell);
@@ -177,26 +177,17 @@ describe("turn states", () => {
 		expect(mode.hud.status.row()).toBeUndefined();
 	});
 
-	it("names a `?` draft’s mode on the composer and leads it with the btw chip", async () => {
+	it("keeps a `?` draft as plain composer text", async () => {
 		const { mode } = harness;
 		await using ui = await nativeShell(mode.shell);
 		mode.composer.setText("? what is this");
-		mode.isBtwMode = true;
 		mode.updateEditorBorderColor();
 		const editor = ui.node("editor");
 		const line = ui.get(parentOf(editor));
-		expect(ui.get(parentOf(line)).p.role).toBe("omp.editor.btw-ask");
-		const chip = ui.get(line.c[0]!);
-		expect(chip.p).toMatchObject({ role: "omp.composer.mode", title: "Asks a /btw side question" });
-		expect(ui.get(chip.c[0]!).k).toBe("icon");
-		expect(ui.get(chip.c[0]!).p).toMatchObject({ name: "question" });
-		// The chip stands in for the sigil; the question stays prose.
-		expect(editor.p.decor).toEqual([{ from: 0, to: 2, s: "hide" }]);
-		expect(editor.p.lang).toBeUndefined();
-		mode.isBtwMode = false;
-		mode.updateEditorBorderColor();
-		expect(ui.get(parentOf(ui.node("editor"))).c).toHaveLength(1);
 		expect(ui.get(parentOf(line)).p.role).toBe("omp.editor");
+		expect(ui.get(parentOf(ui.node("editor"))).c).toHaveLength(1);
+		expect(mode.composer.text()).toBe("? what is this");
+		expect(editor.p.decor).toBeUndefined();
 	});
 
 	it("reports manual snapcompaction once, in the token divider", async () => {

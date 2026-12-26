@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent, CompactionCancelledError, type AgentOptions } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentOptions } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model, UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -16,9 +16,6 @@ import {
 	SKILL_PROMPT_MESSAGE_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { computeNonMessageTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
@@ -127,7 +124,6 @@ describe("experimental context management", () => {
 			streamFn?: AgentOptions["streamFn"];
 			convertToLlm?: AgentOptions["convertToLlm"];
 			systemPrompt?: string[];
-			extensionRunner?: ExtensionRunner;
 		} = {},
 	) {
 		const { manager = SessionManager.inMemory(), messages = history(), model = bundledModel() } = options;
@@ -162,33 +158,11 @@ describe("experimental context management", () => {
 			modelRegistry,
 			builtInToolNames: BUILTIN_TOOL_NAMES,
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
-			extensionRunner: options.extensionRunner,
 		});
 		return { session, manager, agent, readTool, contextNotes, tools };
 	}
 
-	async function compactionHook(
-		manager: SessionManager,
-		cwd: string,
-		callback: (manager: SessionManager) => void | Promise<void>,
-	) {
-		const runtime = new ExtensionRuntime();
-		const extension = await loadExtensionFromFactory(
-			pi => {
-				pi.on("session_before_compact", async () => {
-					await callback(manager);
-					return {};
-				});
-			},
-			cwd,
-			new EventBus(),
-			runtime,
-			"experimental-rollover-hook",
-		);
-		return new ExtensionRunner([extension], runtime, cwd, manager, modelRegistry);
-	}
-
-	async function createRolloverSession(hookDir?: TempDir, hook?: (manager: SessionManager) => void) {
+	async function createRolloverSession() {
 		const mock = createMockModel({
 			responses: [
 				{
@@ -204,7 +178,6 @@ describe("experimental context management", () => {
 			streamFn: mock.stream,
 			messages: [user("old task"), assistant("old result")],
 			overrides: { "compaction.keepRecentTokens": 128, "compaction.midTurnEnabled": false },
-			extensionRunner: hookDir && hook ? await compactionHook(manager, hookDir.path(), hook) : undefined,
 		});
 		await fixture.session.setActiveToolsByName(fixture.tools.map(tool => tool.name));
 		return { ...fixture, mock };
@@ -521,49 +494,5 @@ describe("experimental context management", () => {
 			agent.tokenizer.countMessages(convertToLlm(manager.buildSessionContext().messages));
 		expect(entry.tokensAfter).toBe(expected);
 		expect(entry.tokensAfter).toBeGreaterThan(agent.tokenizer.countMessages(manager.buildSessionContext().messages));
-	});
-
-	it("commits no boundary when the run aborts mid-rollover while the compaction hook is parked", async () => {
-		using tempDir = TempDir.createSync("pi-experimental-abort-");
-		const manager = SessionManager.inMemory(tempDir.path());
-		const enteredHook = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const extensionRunner = await compactionHook(manager, tempDir.path(), async () => {
-			enteredHook.resolve();
-			await release.promise;
-		});
-		const { session } = setup({ manager, extensionRunner });
-		const compacted = session.compact();
-		await enteredHook.promise;
-		session.abort();
-		release.resolve();
-		await expect(compacted).rejects.toThrow(CompactionCancelledError);
-		expect(boundaries(manager)).toHaveLength(0);
-	});
-
-	it.each([
-		{
-			kind: "non-message (#20063)",
-			rollsOver: true,
-			append: (manager: SessionManager) => manager.appendModeChange("goal", { goal: "racemode" }),
-		},
-		{
-			kind: "transcript message",
-			rollsOver: false,
-			append: (manager: SessionManager) => manager.appendMessage(user("a message that must survive the boundary")),
-		},
-	])("handles $kind writes during the compaction hook", async ({ rollsOver, append }) => {
-		using hookDir = TempDir.createSync("pi-experimental-rollover-hook-");
-		const { session, manager } = await createRolloverSession(hookDir, append);
-		const events = observe(session);
-		await session.prompt("Implement the task.");
-		await session.waitForIdle();
-		expect(boundaries(manager)).toHaveLength(rollsOver ? 1 : 0);
-		if (rollsOver) {
-			expect(events.some(event => event.type === "auto_compaction_end" && event.skipped)).toBe(false);
-			expect(events.some(event => event.type === "notice")).toBe(false);
-		} else {
-			expect(events.some(event => event.type === "notice" && event.source === "compaction")).toBe(true);
-		}
 	});
 });

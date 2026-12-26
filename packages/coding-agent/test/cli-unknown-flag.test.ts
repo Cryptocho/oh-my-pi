@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
 import { parseArgs, reportUnrecognizedFlags } from "@oh-my-pi/pi-coding-agent/cli/args";
-import { applyExtensionFlags } from "@oh-my-pi/pi-coding-agent/cli/extension-flags";
 
 describe("parseArgs — unrecognized flag tracking (#2459)", () => {
 	it.each([
@@ -18,6 +17,14 @@ describe("parseArgs — unrecognized flag tracking (#2459)", () => {
 		expect(parsed.model).toBeUndefined();
 	});
 
+	it("treats the removed extension flag as unknown instead of consuming its path", () => {
+		expect(parseArgs(["--extension", "./ext.ts", "--print", "hello"])).toMatchObject({
+			unrecognizedFlags: ["--extension"],
+			print: true,
+			messages: ["./ext.ts", "hello"],
+		});
+	});
+
 	it("recognizes built-ins but treats tokens after -- as literal positionals (#2461)", () => {
 		expect(parseArgs(["-p", "--model", "opus", "--", "--explain-this", "-x", "@notes.md", "plain"])).toMatchObject({
 			print: true,
@@ -26,31 +33,6 @@ describe("parseArgs — unrecognized flag tracking (#2459)", () => {
 			fileArgs: [],
 			messages: ["--explain-this", "-x", "@notes.md", "plain"],
 		});
-	});
-
-	it("clears extension-registered flags from unrecognizedFlags on the post-extension reparse", () => {
-		const argv = ["--spawn-peer", "reviewer", "review the diff"];
-
-		// Startup parse: extensions not loaded yet → unknown.
-		const startup = parseArgs(argv);
-		expect(startup.unrecognizedFlags).toEqual(["--spawn-peer"]);
-
-		// Extension-aware reparse: now recognized → unrecognizedFlags clear.
-		const reparsed = parseArgs(argv, new Map([["spawn-peer", { type: "string" }]]));
-		expect(reparsed.unrecognizedFlags).toEqual([]);
-		expect(reparsed.unknownFlags.get("spawn-peer")).toBe("reviewer");
-		expect(reparsed.messages).toEqual(["review the diff"]);
-	});
-
-	it("propagates unrecognizedFlags through applyExtensionFlags so callers can surface them", () => {
-		const runner = {
-			getFlags: () => new Map<string, { type: "boolean" | "string" }>([["spawn-peer", { type: "string" }]]),
-			setFlagValue: () => {},
-		};
-		const parsed = applyExtensionFlags(runner, ["--spawn-peer", "reviewer", "--typo"]);
-
-		expect(parsed).not.toBeNull();
-		expect(parsed?.unrecognizedFlags).toEqual(["--typo"]);
 	});
 });
 

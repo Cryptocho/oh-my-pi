@@ -295,11 +295,6 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 				rendered ||= frame.rows.length > 0;
 			}
 			if (term.spaceAfter) rows.push("");
-		} else if (role === "omp.thinking.extension") {
-			// Extension thinking renderers draw under their thinking block.
-			const extension = cx.paint(child, cx.width).rows;
-			rows.push(...extension);
-			rendered ||= extension.length > 0;
 		} else if (child.kind === "image" && key.startsWith("i")) {
 			if (rendered) rows.push("");
 			rows.push(...imageRows(cx, child));

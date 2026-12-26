@@ -18,7 +18,7 @@
  * {@link toWireData}, which strips functions and flattens foreign class
  * instances so a session's state never drags live objects across a link. The
  * exceptions are main-owned objects a worker session was built over (its
- * model registry, async job manager, settings, extension-root provider), which
+ * model registry, async job manager, settings), which
  * travel back to main as references to the originals.
  */
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -31,7 +31,6 @@ import type { AsyncJobManagerApi } from "../async";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { PendingWake } from "../session/owner-wake";
 import type { Rule } from "../capability/rule";
-import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
 import type { OverlayLayers, Settings } from "../config/settings";
 import type { ContextUsage } from "../extensibility/extensions/types";
@@ -267,7 +266,6 @@ export interface SessionMirrorState {
 	sessionStats: SessionStats;
 	advisorOverview: AgentSessionAdvisorOverview;
 	sessionAgents: AgentDefinition[];
-	effectiveExtensionRoots: EffectiveExtensionRoots;
 }
 
 /**
@@ -275,22 +273,13 @@ export interface SessionMirrorState {
  * {@link SessionMirrorState} minus what main derives from its own data, so a
  * flush never reads main synchronously. The mirror adds the subagent tree's AI
  * credits to `ownSessionStats` from main's registry, and reads main-owned wake
- * sources and extension roots on main.
+ * sources on main.
  */
-export interface PublishedSessionState extends Omit<
-	SessionMirrorState,
-	"sessionStats" | "effectiveExtensionRoots" | "hasPendingWake"
-> {
+export interface PublishedSessionState extends Omit<SessionMirrorState, "sessionStats" | "hasPendingWake"> {
 	/** Locally decided, or which of main's wake sources can make the session act again. */
 	pendingWake: PendingWake;
 	/** `getSessionStats()` without `aiu`, whose subagent-tree part main sums from its registry. */
 	ownSessionStats: SessionStats;
-	/**
-	 * The session's extension roots: the provider itself when it is main's own
-	 * (a worker spawn's or revive's inherited policy, sent back as the original),
-	 * otherwise the value the worker-local provider returned.
-	 */
-	extensionRoots: EffectiveExtensionRoots | (() => EffectiveExtensionRoots);
 }
 
 /** One field of {@link SessionMirrorState}. */
@@ -582,7 +571,6 @@ export const SESSION_STATE_READERS: {
 	sessionStats: session => toWireData(session.getSessionStats()),
 	advisorOverview: session => toWireData(session.getAdvisorStatusOverview()),
 	sessionAgents: session => toWireData(session.getSessionAgents()),
-	effectiveExtensionRoots: session => toWireData(session.effectiveExtensionRoots),
 };
 
 /** Read `fields` of `session` into a partial state. */

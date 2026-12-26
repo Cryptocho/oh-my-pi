@@ -65,7 +65,7 @@ const mainDoc = (): WatchdogConfigDoc => ({
 		{
 			name: "Architect",
 			model: "anthropic/claude-sonnet-4-5:high",
-			tools: ["read", "lsp"],
+			tools: ["read"],
 			instructions:
 				"Watch the architecture. Flag layering violations, cyclic imports and hidden global state; prefer boring designs — 日本語のテキストも折り返す。",
 			reviewMode: "agent-end",
@@ -160,7 +160,7 @@ export function buildAdvisorConfig(
 		mruOrder: ["anthropic/claude-haiku"],
 		defaultToolNames: new Set(["read", "grep", "glob"]),
 		scopedModels: [],
-		availableToolNames: ["read", "grep", "glob", "lsp", "web_search"],
+		availableToolNames: ["read", "grep", "glob", "web_search"],
 		syncBacklog: "3",
 		defaultModelLabel: "anthropic/claude-haiku",
 		...options.deps,
@@ -347,7 +347,6 @@ export const STEPS: Record<string, Record<string, Step>> = {
 		"activate reviewMode": ev({ type: "activate", item: "reviewMode" }),
 		"picker activate agent-end": picker({ type: "activate", item: "agent-end" }),
 		"activate tools": ev({ type: "activate", item: "tools" }),
-		"picker toggle lsp": picker({ type: "activate", item: "lsp" }),
 		"picker apply": picker({ type: "action", act: "apply", mods: [] }),
 		"activate model": ev({ type: "activate", item: "model" }),
 		"picker select model": picker({ type: "select", item: "anthropic/claude-haiku" }),

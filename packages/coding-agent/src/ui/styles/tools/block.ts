@@ -3,8 +3,6 @@
  * every tool shares around its look.
  *
  * - Hidden activity paints nothing (handled by the paint cache).
- * - An extension presenter's compact line (`term.compact`): the status glyph
- *   and the label, then the presenter's rows; a bare one says what runs.
  * - A concise row (`display.toolActivity: concise`): the Agent Hub's
  *   recent-activity row (clock, status, tool, intent) and the elapsed time.
  * - A viewport allocation (the transcript paints the block at a fixed
@@ -29,7 +27,6 @@ import { imageLabel, paintImage } from "@oh-my-pi/pi-tui/term/painters/image";
 import { terminalPaddingX } from "../terminal-padding";
 import { tint, tintRow } from "./default";
 import { imageLink, resultPictures } from "./file-common";
-import { bodySpans, paintPresenterRows } from "../figures/presented";
 import { type HubRecentLine, recentActivityRow } from "../pickers/agent-hub";
 import { isActive } from "./frame";
 import { lookFor, type ToolProps, toolProps } from "./look";
@@ -88,8 +85,7 @@ function compactText(props: ToolProps, cx: PaintContext): string {
 /** The compact row's lead glyph: the muted spinner while running, else a dim bullet. */
 function compactGlyph(node: UiNode, props: ToolProps, cx: PaintContext, allocated = false): string {
 	const theme = cx.theme;
-	// A viewport allocation's row spins while the call runs. A presenter's compact row: a view that
-	// says whether it spins decides, else running animated looks spin.
+	// A viewport allocation's row spins while the call runs.
 	const spins = allocated
 		? props.term?.running === true
 		: (props.term?.spinning ?? (props.term?.running === true && lookFor(node).animated === true));
@@ -197,25 +193,10 @@ function headAndTail(block: Block, rows: number): Block | undefined {
 	};
 }
 
-/** An extension presenter's compact presentation: glyph and label (or the summary), then its rows. */
-function paintCompact(node: UiNode, cx: PaintContext): Block {
-	const props = toolProps(node);
-	const line = props.term?.activityLine;
-	if (props.term?.compact === "concise" && line) return paintConcise(props, line, cx);
-	const glyph = compactGlyph(node, props, cx);
-	const withLabel = props.term?.compact === "label";
-	const shown = withLabel ? styledText(cx.theme, props.target) : compactText(props, cx);
-	const rows = [truncate(`${glyph} ${shown}`, cx.width)];
-	if (withLabel) rows.push(...paintPresenterRows(bodySpans(node), cx));
-	const limit = cx.height;
-	return {
-		rows: limit === undefined ? rows : rows.slice(0, Math.max(0, limit)),
-	};
-}
-
 function paintToolBlock(node: UiNode, cx: PaintContext): Block {
 	const props = toolProps(node);
-	if (props.term?.compact) return paintCompact(node, cx);
+	if (props.term?.compact === "concise" && props.term.activityLine)
+		return paintConcise(props, props.term.activityLine, cx);
 	if (cx.height !== undefined) return paintAllocated(node, cx, cx.height);
 	const block = paintLook(node, cx);
 	// A view may override its look's margins (`term.margin`).

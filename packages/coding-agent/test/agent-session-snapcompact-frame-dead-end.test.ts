@@ -2,12 +2,9 @@ import { describe, expect, it, vi } from "bun:test";
 import { RESCUE_SHAKE_CONFIG } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { computeNonMessageTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import {
 	archiveResult,
@@ -72,8 +69,6 @@ interface Setup {
 	/** The stale archive keeps text edges but no source text (written before `Archive.text`). */
 	textless?: boolean;
 	model?: Model;
-	/** Seed no archive; a `session_before_compact` hook writes one (post-pass dead-end). */
-	hookArchive?: boolean;
 	/** A kept tool result after the archive, or before it (still re-emitted by buildSessionContext). */
 	kept?: { text: string; beforeArchive?: boolean };
 	/** Context usage stays over the band even after a rebuild. */
@@ -85,26 +80,6 @@ interface Setup {
 /** A session whose branch ends on a stale snapcompact archive, with turn/shake/usage stubs and notice capture. */
 async function setup(options: Setup = {}) {
 	const sessionManager = SessionManager.inMemory();
-	let extensionRunner: ExtensionRunner | undefined;
-	if (options.hookArchive) {
-		const runtime = new ExtensionRuntime();
-		const extension = await loadExtensionFromFactory(
-			pi => {
-				pi.on("session_before_compact", async ({ preparation }) => ({
-					compaction: {
-						summary: "compacted",
-						firstKeptEntryId: preparation.firstKeptEntryId,
-						tokensBefore: preparation.tokensBefore,
-						preserveData: archiveData(options.frameCount, options.text, options.frame, options.textless),
-					},
-				}));
-			},
-			process.cwd(),
-			new EventBus(),
-			runtime,
-		);
-		extensionRunner = new ExtensionRunner([extension], runtime, process.cwd(), sessionManager, harness.modelRegistry);
-	}
 	const userId = sessionManager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
 	const { kept } = options;
 	const appendKept = () =>
@@ -118,12 +93,10 @@ async function setup(options: Setup = {}) {
 			timestamp: Date.now(),
 		});
 	if (kept?.beforeArchive) appendKept();
-	if (!options.hookArchive) {
-		const legend = "- `¶user:`, `¶think:`, `¶ai:`, `¶call:`: user, assistant reasoning, assistant reply, tool call.";
-		sessionManager.appendCompaction(legend, "stale", userId, 150_000, {
-			preserveData: archiveData(options.frameCount, options.text, options.frame, options.textless),
-		});
-	}
+	const legend = "- `¶user:`, `¶think:`, `¶ai:`, `¶call:`: user, assistant reasoning, assistant reply, tool call.";
+	sessionManager.appendCompaction(legend, "stale", userId, 150_000, {
+		preserveData: archiveData(options.frameCount, options.text, options.frame, options.textless),
+	});
 	if (!kept?.beforeArchive) appendKept();
 
 	const session = harness.create(
@@ -134,18 +107,16 @@ async function setup(options: Setup = {}) {
 			// Fixed trigger: the 0.8 × 60k band leaves well under 16 frames, so the rebuild must shrink.
 			"compaction.thresholdTokens": options.thresholdTokens ?? 60_000,
 		},
-		{ sessionManager, extensionRunner },
+		{ sessionManager },
 	);
 	const prompt = vi.spyOn(session.agent, "prompt").mockResolvedValue();
 	const resume = vi.spyOn(session.agent, "continue").mockResolvedValue();
 	// Over the band until a rebuilt archive lands: the rescue only counts when it creates real headroom.
-	const usage = vi
-		.spyOn(session, "getContextUsage")
-		.mockImplementation(() =>
-			!options.stuck && compactions(session).length > 1
-				? { tokens: 30000, contextWindow: 200000, percent: 15 }
-				: { tokens: 190000, contextWindow: 200000, percent: 95 },
-		);
+	vi.spyOn(session, "getContextUsage").mockImplementation(() =>
+		!options.stuck && compactions(session).length > 1
+			? { tokens: 30000, contextWindow: 200000, percent: 15 }
+			: { tokens: 190000, contextWindow: 200000, percent: 95 },
+	);
 	const shake = vi
 		.spyOn(session, "shake")
 		.mockResolvedValue({ mode: "elide", toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 });
@@ -155,7 +126,7 @@ async function setup(options: Setup = {}) {
 		if (event.type === "notice" && event.source === "compaction") notices.push(event);
 	});
 	const noticesWith = (fragment: string) => notices.filter(notice => notice.message.includes(fragment));
-	return { session, userId, prompt, resume, usage, shake, compact, noticesWith };
+	return { session, userId, prompt, resume, shake, compact, noticesWith };
 }
 
 describe("AgentSession snapcompact frame dead-end rescue", () => {
@@ -257,68 +228,40 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 
 	const promptOf = (lines: number) => "Please keep reviewing the loop bounds.\n".repeat(lines);
 	// `renders`: dense text needs one cut-back; a pending prompt's room is planned before the first render.
-	it.each(
-		[
-			{ name: "after a turn", renders: 2 },
-			// ~11.7k tokens: at the after-turn rebuild's 44.1k the request would reach 55.8k of the 48k band.
-			{ name: "before a prompt that shares the band", prompt: promptOf(1_200), renders: 1 },
-			// A 200k trigger leaves room for enough frames that the planned rebuild still overshoots what the
-			// ~39k-token prompt leaves of the band, so the cut-back must count the prompt too.
-			{
-				name: "before a prompt, when the dense text still overshoots the room the prompt leaves",
-				prompt: promptOf(4_000),
-				renders: 2,
-				turns: 1_200,
-				keptLines: 10_000,
-				thresholdTokens: 200_000,
-				contextWindow: 1_000_000,
-			},
-			// ~17.6k tokens: no rebuild fits beside it, so the rescue (and the dead-end tiers' retry of it) declines.
-			{ name: "before a prompt no rebuild fits beside", prompt: promptOf(1_800), renders: 0, declined: true },
-			// The pass's own (hook-written) archive leaves the session under the band as read (46.1k of 48k), but not
-			// with the ~14.6k-token prompt; the post-commit headroom check and its rescue count it too.
-			{
-				name: "after a pre-prompt pass commits its own archive",
-				prompt: promptOf(1_500),
-				renders: 1,
-				hook: true,
-				hookLines: 2_500,
-			},
-			// The pass's own archive holds one frame in front of the text DeepSeek is sent: with the ~2.9k-token prompt
-			// 20.7k of the 48k band as frames, 51.2k as read, so the post-commit check finds no headroom, and no
-			// rebuild can shrink a single frame.
-			{
-				name: "after a pre-prompt pass commits a one-frame archive",
-				prompt: promptOf(300),
-				renders: 0,
-				hook: true,
-				frameCount: 1,
-				declined: true,
-			},
-			// A pass inside a running turn commits an archive of 80 full-size frames holding ~190 tokens of text; session
-			// stats rebase the turn's usage onto the rebuilt messages, pricing the frames (~72k of the 48k band), but
-			// DeepSeek reads the text, so the session has headroom and nothing is re-rendered.
-			{
-				name: "after a turn in flight commits an archive whose text is small",
-				renders: 0,
-				hook: true,
-				hookLines: 500,
-				inFlight: true,
-			},
-			// The same, with usage reporting ~60k tokens of the in-flight request past the stored messages: beside the text
-			// DeepSeek reads it is over the band, so the session has no headroom; the rescue's rebuild cannot make any, and
-			// maintenance stops on the dead-end warning.
-			{
-				name: "after a turn in flight commits an archive whose text is small, beside a large request",
-				renders: 1,
-				hook: true,
-				hookLines: 500,
-				inFlight: true,
-				unstoredTokens: 60_000,
-			},
-			// A row that commits a rebuilt archive needs the CJK text drawn; declined and in-flight rows never commit one.
-		].filter(row => CJK_DRAWABLE || row.declined || row.inFlight),
-	)(
+	type CutBackCase = {
+		name: string;
+		renders: number;
+		turns?: number;
+		keptLines?: number;
+		thresholdTokens?: number;
+		contextWindow?: number;
+		prompt?: string;
+		declined?: boolean;
+		inFlight?: boolean;
+		unstoredTokens?: number;
+		frameCount?: number;
+	};
+	const allCutBackCases: CutBackCase[] = [
+		{ name: "after a turn", renders: 2 },
+		// ~11.7k tokens: at the after-turn rebuild's 44.1k the request would reach 55.8k of the 48k band.
+		{ name: "before a prompt that shares the band", prompt: promptOf(1_200), renders: 1 },
+		// A 200k trigger leaves room for enough frames that the planned rebuild still overshoots what the
+		// ~39k-token prompt leaves of the band, so the cut-back must count the prompt too.
+		{
+			name: "before a prompt, when the dense text still overshoots the room the prompt leaves",
+			prompt: promptOf(4_000),
+			renders: 2,
+			turns: 1_200,
+			keptLines: 10_000,
+			thresholdTokens: 200_000,
+			contextWindow: 1_000_000,
+		},
+		// ~17.6k tokens: no rebuild fits beside it, so the rescue (and the dead-end tiers' retry of it) declines.
+		{ name: "before a prompt no rebuild fits beside", prompt: promptOf(1_800), renders: 0, declined: true },
+		// A row that commits a rebuilt archive needs the CJK text drawn; declined and in-flight rows never commit one.
+	];
+	const cutBackCases = allCutBackCases.filter(row => CJK_DRAWABLE || row.declined || row.inFlight);
+	it.each(cutBackCases)(
 		"cuts a reader of the archive's text back under the band when its frames hold more text than their price: $name",
 		async ({
 			prompt,
@@ -327,10 +270,8 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 			keptLines = 4_000,
 			thresholdTokens = 60_000,
 			contextWindow = 200_000,
-			hook = false,
 			frameCount = 40,
 			declined = false,
-			hookLines = 3_000,
 			inFlight = false,
 			unstoredTokens = 0,
 		}) => {
@@ -352,7 +293,6 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 			const {
 				session,
 				prompt: agentPrompt,
-				usage,
 				compact,
 				noticesWith,
 			} = await setup({
@@ -361,22 +301,10 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 					? { frameCount: 80, frame, text: "¶user: Archived question. ¶ai: Archived answer." }
 					: { frameCount, text }),
 				thresholdTokens,
-				hookArchive: hook,
-				...(hook ? {} : { kept: { text: "kept output line\n".repeat(keptLines), beforeArchive: true } }),
+				kept: { text: "kept output line\n".repeat(keptLines), beforeArchive: true },
 			});
 			harness.modelRegistry.authStorage.keys.setRuntime("openrouter", "test-key");
-			if (hook) {
-				for (let turn = 0; turn < 5; turn++) {
-					session.sessionManager.appendMessage({
-						role: "user",
-						content: "kept output line\n".repeat(hookLines),
-						timestamp: Date.now(),
-					});
-					session.sessionManager.appendMessage(assistant(model, "reply"));
-				}
-				// Real usage (counting the committed archive's frames; an in-flight request rebases onto them), plus any
-				// the row reports past the stored messages.
-				usage.mockRestore();
+			if (unstoredTokens > 0) {
 				const realUsage = session.getContextUsage.bind(session);
 				vi.spyOn(session, "getContextUsage").mockImplementation(options => {
 					const reported = realUsage(options);
@@ -411,31 +339,6 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 			);
 		},
 	);
-
-	it("rebuilds the just-written archive when a completed pass dead-ends on its own frames", async () => {
-		// POST-PASS shape (seen live on 17.0.8): the archive the pass just wrote is itself the over-budget cost.
-		const { session, userId, shake, compact, noticesWith } = await setup({ hookArchive: true });
-		compact.mockResolvedValue(archiveResult(userId, 4));
-		const emit = vi.spyOn(ExtensionRunner.prototype, "emit");
-		await maintain(session, false);
-
-		expect(compact).toHaveBeenCalledTimes(1);
-		const [hookWritten, rebuilt, ...rest] = compactions(session);
-		expect(rest).toHaveLength(0);
-		expect(hookWritten.summary).toBe("compacted");
-		expect(snapcompact.getPreservedArchive(hookWritten.preserveData)?.frames.length).toBe(SEEDED);
-		expect(snapcompact.getPreservedArchive(rebuilt.preserveData)?.frames.length).toBe(4);
-		// Extensions hear about the entry now active, not only the superseded hook-written one.
-		expect(emit).toHaveBeenCalledWith(
-			expect.objectContaining({
-				type: "session_compact",
-				compactionEntry: expect.objectContaining({ id: rebuilt.id }),
-			}),
-		);
-		expect(shake).not.toHaveBeenCalled();
-		expect(noticesWith(NO_PROGRESS)).toHaveLength(0);
-		expect(noticesWith("dead-end recovery")).toHaveLength(1);
-	});
 
 	it("still runs the elide tiers and warns when the frame rebuild frees too little", async () => {
 		// #6362: the latest archive may not be the oversized tail, so a frame shrink alone is not success.

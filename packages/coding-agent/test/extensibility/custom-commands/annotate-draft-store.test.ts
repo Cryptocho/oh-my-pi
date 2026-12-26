@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AnnotationReviewModel } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/annotation-review-model";
-import type { AnnotationOverlayDraft } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/annotate/annotation-types";
+import type { AnnotationOverlayDraft } from "../../../src/extensibility/custom-commands/bundled/annotate/annotation-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	annotationDraftKey,

@@ -36,7 +36,6 @@ const POLICY = {
 	isIsolated: false,
 	mergeMode: "patch",
 	applyChanges: true,
-	enableLsp: false,
 	enableIrc: true,
 } satisfies EffectiveSubagentPolicy;
 

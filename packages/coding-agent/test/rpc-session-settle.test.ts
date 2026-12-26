@@ -3,13 +3,14 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { RpcSessionSettleWatcher } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-settle";
 import type { RpcPromptResultFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 import { fakeSettleSession } from "./helpers/settle-session";
-import { createExtensionSession, disposeTestSessions } from "./helpers/t-agent-session-7";
+import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
 const agentStart: AgentSessionEvent = { type: "agent_start" };
 const yieldedPause: AgentSessionEvent = { type: "agent_pause", messages: [], yielded: true, awaiting: true };
@@ -278,20 +279,26 @@ describe("AgentSession settle waits on dispose", () => {
 		await disposeTestSessions();
 	});
 
-	test("waitForStreamEnd resolves when a session is disposed while a prompt is held in before_agent_start", async () => {
+	test("waitForStreamEnd resolves when a session is disposed during a held provider stream", async () => {
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		const { session } = await createExtensionSession(pi => {
-			pi.on("before_agent_start", async () => {
-				entered.resolve();
-				await release.promise;
-				return undefined;
-			});
+		const { session } = createTestSession({
+			model: getBundledModel("openai", "gpt-4o-mini")!,
+			mock: {
+				handler: async (_context, options) => {
+					entered.resolve();
+					const aborted = Promise.withResolvers<void>();
+					if (options?.signal?.aborted) aborted.resolve();
+					else options?.signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+					await Promise.race([release.promise, aborted.promise]);
+					return { content: ["Done"] };
+				},
+			},
 		});
 
-		const prompt = session.prompt("hold in before_agent_start");
+		const prompt = session.prompt("hold in provider stream");
 		try {
-			await withTimeout(entered.promise, 5_000, "before_agent_start never ran");
+			await withTimeout(entered.promise, 5_000, "provider stream never started");
 			expect(session.isStreaming).toBe(true);
 
 			const streamEnded = session.waitForStreamEnd();
@@ -688,10 +695,9 @@ describe("RPC session settlement over RpcClient", () => {
 		}
 	}, 30_000);
 
-	// A switch adopts the target's journaled goal after AgentSession's transition has ended: the goal
-	// reconcile notifies extensions (goal_updated) before the handler closes the detached run's prompt.
-	// A re-check armed by the busy answer must not settle the session while that hook holds the switch.
-	test("waitForSettled after a switch_session that a goal_updated hook holds sees the detached prompt's aborted prompt_result first", async () => {
+	// A test-only session-file gate holds the switch after detaching the old run.
+	// A re-check armed by the busy answer must not settle the session while it waits.
+	test("waitForSettled during a held switch sees the detached prompt's aborted prompt_result first", async () => {
 		const target = SessionManager.create(await fs.realpath(directory), path.join(directory, "saved-sessions"));
 		target.appendMessage({ role: "user", content: "target", timestamp: 1 });
 		target.appendModeChange("goal_paused", {
@@ -714,7 +720,12 @@ describe("RPC session settlement over RpcClient", () => {
 		client = new RpcClient({
 			command: [process.execPath, path.join(import.meta.dir, "fixtures", "settle-hold-rpc-agent.ts")],
 			cwd: directory,
-			env: { PI_CODING_AGENT_DIR: directory, PI_NO_TITLE: "1", SETTLE_HOLD_PERSIST: "1" },
+			env: {
+				PI_CODING_AGENT_DIR: directory,
+				PI_NO_TITLE: "1",
+				SETTLE_HOLD_PERSIST: "1",
+				SETTLE_HOLD_GOAL_HOOK: "1",
+			},
 		});
 		await client.start();
 		const turnStarted = Promise.withResolvers<void>();
@@ -747,7 +758,7 @@ describe("RPC session settlement over RpcClient", () => {
 			const switched = client.switchSession({ sessionPath: targetFile });
 			void switched.catch(() => {});
 			// The fixture's hook notifies only after a settle check due when it began could have written its frame.
-			await withTimeout(goalHookHeld.promise, 10_000, "the adopted goal's goal_updated hook never ran");
+			await withTimeout(goalHookHeld.promise, 10_000, "the test fixture did not hold the session-file transition");
 			// abort_branch_summary overtakes the serialized switch and releases the hook.
 			await client.abortBranchSummary();
 			expect(await switched).toEqual({ cancelled: false });

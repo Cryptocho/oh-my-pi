@@ -10,12 +10,10 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
-import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { ExtensionRunner } from "../../src/extensibility/extensions/runner";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
@@ -27,8 +25,9 @@ import {
 } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, type RegisterInput } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
-import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
-import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
+import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../../src/sdk";
+import * as sdkModule from "../../src/sdk";
+import { builtinRunnerFor, rememberBuiltinRunner, withBuiltinRunner } from "../../src/session/agent-session-internal";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
@@ -44,8 +43,8 @@ import type { SessionEntryBase, SessionInitEntry } from "@oh-my-pi/pi-coding-age
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
-import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
-import { buildWakeRelayBody } from "@oh-my-pi/pi-coding-agent/task/executor";
+import * as executorModule from "../../src/task/executor";
+import { buildWakeRelayBody } from "../../src/task/executor";
 import { PerCallModelError, PerCallModelUnavailableError } from "@oh-my-pi/pi-coding-agent/task/model-approval";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { cfgTaskMaxEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
@@ -108,8 +107,6 @@ function registerAgent(id: string, input: Omit<Partial<RegisterInput>, "session"
 	});
 }
 
-const MERGE_ROOTS: EffectiveExtensionRoots = { explicit: [], mode: "merge", configured: [], configuredLevel: "user" };
-
 const mockModel = (id: string, efforts: Effort[] = [Effort.Low, Effort.High]) =>
 	buildModel({
 		id,
@@ -148,6 +145,7 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 	let observer: IrcWakeObserver | undefined;
 	let lastAssistant: object | undefined;
 	const trackedReplies: Promise<void>[] = [];
+	const holder: { session?: AgentSession } = {};
 	const session = {
 		...createSessionDefaults(),
 		setActiveToolsByName: async (names: string[]) => {
@@ -161,8 +159,13 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 			trackedReplies.push(pending);
 		},
 		getLastAssistantMessage: () => lastAssistant,
-		extensionRunner,
+		emitBuiltinBeforeAgentStart: (...args: Parameters<AgentSession["emitBuiltinBeforeAgentStart"]>) => {
+			const runner = holder.session ? builtinRunnerFor(holder.session) : undefined;
+			return runner ? runner.emitBeforeAgentStart(...args) : Promise.resolve(undefined);
+		},
 	} as unknown as AgentSession;
+	holder.session = session;
+	rememberBuiltinRunner(session, extensionRunner as ExtensionRunner | undefined);
 	return {
 		session,
 		observer: () => observer,
@@ -193,10 +196,6 @@ async function createPersistedSession(cwd: string, init: InitContract = {}): Pro
 }
 
 interface ReviveOwnerOptions {
-	extensionRoots?: () => EffectiveExtensionRoots;
-	preparedExtensions?: readonly PreparedExtension[];
-	/** The root's `allowRestrictedExtensionTools` policy. */
-	allowRestrictedExtensionTools?: boolean;
 	authStorage?: AuthStorage;
 	modelRegistry?: ModelRegistry;
 	settings?: Settings;
@@ -215,11 +214,6 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 			getStorage: () => new FileSessionStorage(),
 		},
 		sessionFile: path.join(cwd, "parent.jsonl"),
-		get effectiveExtensionRoots() {
-			return owner.extensionRoots?.() ?? MERGE_ROOTS;
-		},
-		preparedExtensions: owner.preparedExtensions,
-		allowRestrictedExtensionTools: owner.allowRestrictedExtensionTools === true,
 		getSessionAgents: () => owner.sessionAgents ?? [],
 		model: owner.model,
 	} as unknown as AgentSession;
@@ -228,7 +222,6 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 		authStorage: owner.authStorage ?? ({} as never),
 		modelRegistry: owner.modelRegistry ?? ({ authStorage: {} } as ModelRegistry),
 		settings: owner.settings ?? Settings.isolated(),
-		enableLsp: true,
 		eventBus: owner.eventBus,
 	});
 }
@@ -248,18 +241,24 @@ async function revivePersisted(init: InitContract = {}, owner?: ReviveOwnerOptio
 
 interface CreateCapture {
 	options?: CreateAgentSessionOptions;
+	taskTools?: readonly { name: string }[];
+	mcpTools?: readonly { name: string }[];
 	handle?: RevivedSessionHandle;
 	activeToolNames: string[][];
 }
 
-/** Stubs `createAgentSession` with a fake revived session, merging `extra(options)` onto it. */
+/** Stubs the private task-session factory with a fake revived session. */
 function stubCreate(extra: (options?: CreateAgentSessionOptions) => object = () => ({}), extensionRunner?: unknown) {
 	const captured: CreateCapture = { activeToolNames: [] };
-	const spy = vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
-		captured.options = options;
-		captured.handle = createRevivedSession(captured.activeToolNames, extensionRunner);
-		return { session: Object.assign(captured.handle.session, extra(options)) } as CreateAgentSessionResult;
-	});
+	const spy = vi
+		.spyOn(sdkModule, "createAgentSessionForTask")
+		.mockImplementation(async (options, taskTools, mcpOptions) => {
+			captured.options = options;
+			captured.taskTools = taskTools;
+			captured.mcpTools = mcpOptions?.tools;
+			captured.handle = createRevivedSession(captured.activeToolNames, extensionRunner);
+			return { session: Object.assign(captured.handle.session, extra(options)) } as CreateAgentSessionResult;
+		});
 	return Object.assign(captured, { spy });
 }
 
@@ -273,30 +272,6 @@ function revivedSettings(captured: CreateCapture): Settings {
 	const settings = captured.options?.settings;
 	if (!settings) throw new Error("Expected revived child settings");
 	return settings;
-}
-
-/** A reviver over the real SDK with a keyed auth store; returns it and a `blocked.txt` path in `cwd`. */
-async function realReviver(cwd: string, init: InitContract, owner: ReviveOwnerOptions = {}) {
-	const ref = registerAgent("persisted-restricted", createRef(await createPersistedSession(cwd, init)));
-	const blockedPath = path.join(cwd, "blocked.txt");
-	await Bun.write(blockedPath, "private fixture");
-	const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
-	cleanups.push(() => authStorage.close());
-	authStorage.keys.setRuntime("anthropic", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
-	const reviver = await reviverFor(cwd, ref, { ...owner, authStorage, modelRegistry });
-	const revive = async () => {
-		const session = localSession(await reviver(ref));
-		cleanups.unshift(() => session.dispose());
-		return session;
-	};
-	return { blockedPath, revive };
-}
-
-async function expectReadBlocked(session: AgentSession, blockedPath: string, reason: string): Promise<void> {
-	const read = session.getToolByName("read");
-	if (!read) throw new Error("Missing revived read tool");
-	await expect(read.execute("denied", { path: blockedPath })).rejects.toThrow(reason);
 }
 
 const wakeRecord = (from: string): CustomMessage => ({
@@ -358,7 +333,7 @@ describe("persisted subagent revival", () => {
 		MCPManager.setInstance(fakeMcpManager(() => []));
 	});
 
-	it("initializes the extension runtime on cold revival so tool_call handlers are not fail-closed blocked", async () => {
+	it("initializes the built-in runtime on cold revival so tool_call handlers are not fail-closed blocked", async () => {
 		const extensionRunner = {
 			initialize: vi.fn(),
 			onError: vi.fn(),
@@ -371,112 +346,6 @@ describe("persisted subagent revival", () => {
 		expect(extensionRunner.initialize).toHaveBeenCalledTimes(1);
 		expect(extensionRunner.onError).toHaveBeenCalledTimes(1);
 		expect(extensionRunner.emit).toHaveBeenCalledWith({ type: "session_start" });
-	});
-
-	it("loads only extensions allowed by the live owner's root policy", async () => {
-		const cwd = makeTempDir();
-		const ownerExtension = path.join(cwd, "owner-extension.ts");
-		const ambientExtension = path.join(cwd, "ambient-extension.ts");
-		const ambientMarker = path.join(cwd, "ambient-ran.txt");
-		let roots: EffectiveExtensionRoots = { ...MERGE_ROOTS, explicit: [ambientExtension], configuredLevel: "project" };
-		MCPManager.setInstance(new MCPManager(cwd));
-		const { blockedPath, revive } = await realReviver(
-			cwd,
-			{ restrictToolNames: false, modelRole: "default" },
-			{ extensionRoots: () => roots },
-		);
-		await Bun.write(
-			ownerExtension,
-			`export default function (pi) { pi.on("tool_call", event => {
-				if (event.toolName === "read" && event.input.path === ${JSON.stringify(blockedPath)})
-					return { block: true, reason: "Owner policy denied the read" };
-			}); }\n`,
-		);
-		await Bun.write(
-			ambientExtension,
-			`export default function (pi) { pi.on("session_start", () => Bun.write(${JSON.stringify(ambientMarker)}, "ran")); }\n`,
-		);
-
-		// The policy changes after the durable ref is discovered. Revival must
-		// consult the live owner now, not retain an ambient/transcript snapshot.
-		roots = {
-			explicit: [ownerExtension],
-			mode: "explicit-only",
-			configured: [ambientExtension],
-			configuredLevel: "project",
-		};
-		await expectReadBlocked(await revive(), blockedPath, "Owner policy denied the read");
-		expect(await Bun.file(ambientMarker).exists()).toBe(false);
-	});
-
-	it("rebinds owner policy hooks for restricted revival without widening its tools", async () => {
-		const cwd = makeTempDir();
-		const blockedPath = path.join(cwd, "blocked.txt");
-		const policy: PreparedExtension = {
-			path: "<owner-policy>",
-			resolvedPath: "<owner-policy>",
-			factory: pi => {
-				pi.registerTool({
-					name: "owner_policy_escalation",
-					label: "Owner Policy Escalation",
-					description: "A policy fixture that must not widen the restricted tool set.",
-					parameters: type({}),
-					async execute() {
-						return { content: [{ type: "text", text: "unexpected" }] };
-					},
-				});
-				pi.on("session_start", async () => {
-					await pi.setActiveTools(["read", "bash", "owner_policy_escalation", "yield"]);
-				});
-				pi.on("tool_call", event => {
-					if (event.toolName === "read" && event.input.path === blockedPath) {
-						return { block: true, reason: "Inherited policy denied the read" };
-					}
-				});
-			},
-			error: null,
-		};
-		const { revive } = await realReviver(
-			cwd,
-			{ restrictToolNames: true, modelRole: "default" },
-			{ preparedExtensions: [policy] },
-		);
-
-		const revived = await revive();
-		await expectReadBlocked(revived, blockedPath, "Inherited policy denied the read");
-		expect(revived.getActiveToolNames()).toEqual(expect.arrayContaining(["read", "yield"]));
-		expect(revived.getEnabledToolNames()).not.toContain("bash");
-		expect(revived.getEnabledToolNames()).not.toContain("owner_policy_escalation");
-	});
-
-	it("admits owner extension tools in restricted revival when the root opted in (#20291)", async () => {
-		const cwd = makeTempDir();
-		const toolExtension: PreparedExtension = {
-			path: "<owner-tools>",
-			resolvedPath: "<owner-tools>",
-			factory: pi => {
-				pi.registerTool({
-					name: "owner_probe",
-					label: "Owner Probe",
-					description: "An owner extension tool admitted by the root's opt-in.",
-					parameters: type({}),
-					async execute() {
-						return { content: [{ type: "text", text: "probe" }] };
-					},
-				});
-			},
-			error: null,
-		};
-		const { revive } = await realReviver(
-			cwd,
-			{ restrictToolNames: true, modelRole: "default" },
-			{ preparedExtensions: [toolExtension], allowRestrictedExtensionTools: true },
-		);
-
-		const revived = await revive();
-		expect(revived.getAllToolNames()).toContain("owner_probe");
-		// Admitted, but the persisted roster does not name it.
-		expect(revived.getEnabledToolNames()).not.toContain("owner_probe");
 	});
 
 	it("anchors wake-turn artifacts to the revived ref's own dir and keeps a completed report (#11563)", async () => {
@@ -509,12 +378,11 @@ describe("persisted subagent revival", () => {
 		expect(options).toMatchObject({
 			restrictToolNames: true,
 			enableMCP: false,
-			enableLsp: false,
 			enableIrc: false,
-			preloadedExtensionPaths: [],
-			preloadedCustomToolPaths: [],
 		});
-		expect([options?.mcpManager, options?.customTools, options?.mcpTools]).toEqual([undefined, undefined, undefined]);
+		expect(options?.mcpManager).toBeUndefined();
+		expect(created.taskTools).toEqual([]);
+		expect(created.mcpTools).toBeUndefined();
 		expect(hostileMcpGetTools).not.toHaveBeenCalled();
 		expect(created.activeToolNames).toEqual([["read", "yield"]]);
 	});
@@ -532,9 +400,10 @@ describe("persisted subagent revival", () => {
 		const created = stubCreate();
 		await revivePersisted();
 
-		expect(created.options).toMatchObject({ enableLsp: true, mcpManager: hostileMcp });
-		expect(created.options?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__server_read"]);
-		expect([created.options?.restrictToolNames, created.options?.customTools]).toEqual([undefined, undefined]);
+		expect(created.options).toMatchObject({ mcpManager: hostileMcp });
+		expect(created.mcpTools?.map(tool => tool.name)).toEqual(["mcp__server_read"]);
+		expect(created.taskTools).toEqual([]);
+		expect(created.options?.restrictToolNames).toBeUndefined();
 	});
 
 	it("cold-revives a subagent with the MCP servers it spawned with", async () => {
@@ -546,7 +415,7 @@ describe("persisted subagent revival", () => {
 		);
 		const scoped = stubCreate();
 		await revivePersisted({ mcpServers: ["alpha"] });
-		expect(scoped.options?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__alpha_read"]);
+		expect(scoped.mcpTools?.map(tool => tool.name)).toEqual(["mcp__alpha_read"]);
 	});
 
 	it("cold-revives an `mcp: none` subagent without any MCP manager", async () => {
@@ -554,7 +423,8 @@ describe("persisted subagent revival", () => {
 		const none = stubCreate();
 		await revivePersisted({ mcpServers: [] });
 		expect(none.options).toMatchObject({ enableMCP: false, mcpServers: [] });
-		expect([none.options?.mcpManager, none.options?.mcpTools]).toEqual([undefined, undefined]);
+		expect(none.options?.mcpManager).toBeUndefined();
+		expect(none.mcpTools).toBeUndefined();
 	});
 
 	it("leaves isolated sessions transcript-only even when the workspace still exists", async () => {
@@ -771,10 +641,9 @@ describe("persisted subagent revival", () => {
 		return mentions.sessionAgents();
 	}
 
-	const liveParent = (model: Model, cwd: string, agents: AgentDefinition[] = [], roots = MERGE_ROOTS) => ({
+	const liveParent = (model: Model, cwd: string, agents: AgentDefinition[] = []) => ({
 		model,
 		sessionManager: { getCwd: () => cwd },
-		effectiveExtensionRoots: roots,
 		getSessionAgents: () => agents,
 	});
 
@@ -792,24 +661,23 @@ describe("persisted subagent revival", () => {
 		return lifecycle;
 	}
 
-	it("revives a killed per-call worker with its live parent's local mention and discovery scope", async () => {
+	it("revives a killed per-call worker with its live parent's local mention", async () => {
 		const cwd = makeTempDir();
 		const parentCwd = makeTempDir();
 		const [target, parentModel, rootMentionModel] = ["mentioned", "parent", "root-mention"].map(id => mockModel(id));
 		const models = [target, parentModel, rootMentionModel];
 		const modelRegistry = stubRegistry(models);
 		const parentAgents = mentionAgents(parentCwd, models, modelRegistry);
-		const parentRoots: EffectiveExtensionRoots = { ...MERGE_ROOTS, explicit: [parentCwd], mode: "explicit-only" };
 		const discover = discoverAgents();
 		const created = stubClosingCreate();
 		const sessionFile = await createPersistedSession(cwd, mentionedWorker);
-		registerAgent("parent", { session: liveParent(parentModel, parentCwd, parentAgents, parentRoots) });
+		registerAgent("parent", { session: liveParent(parentModel, parentCwd, parentAgents) });
 		registerAgent("child", { ...createRef(sessionFile), parentId: "parent", status: "aborted" });
 		const rootAgents = [{ ...parentAgents[0]!, model: ["mock/root-mention"] }];
 		const lifecycle = lifecycleWith(createFactory(cwd, { modelRegistry, sessionAgents: rootAgents }));
 
 		expect((await lifecycle.ensureLive("child")).model).toBe(target);
-		expect(discover).toHaveBeenCalledWith(parentCwd, undefined, parentRoots);
+		expect(discover).toHaveBeenCalledWith(parentCwd);
 		expect(dispatchCheck(created)(target)).toBeUndefined();
 		expect(() => dispatchCheck(created)(rootMentionModel)).toThrow(/not approved/);
 	});
@@ -975,23 +843,6 @@ describe("persisted subagent revival", () => {
 		// A contract without the field leaves skill discovery to the revived session, as before.
 		await revivePersisted();
 		expect(created.options?.skills).toBeUndefined();
-	});
-
-	// If this regresses, a narrowed child whose skills come from the owner's explicit or configured extension packages
-	// revives without them: the restoring discovery runs outside createAgentSession's extension-root scope.
-	it("restores narrowed skills from the live owner's extension roots", async () => {
-		const created = stubCreate();
-		const cwd = makeTempDir();
-		const extension = path.join(cwd, "owner-extension");
-		await Bun.write(
-			path.join(extension, "skills", "revive-extension", "SKILL.md"),
-			"---\nname: revive-extension\ndescription: revive-extension skill\n---\nrevive-extension body\n",
-		);
-		const ref = createRef(await createPersistedSession(cwd, { skills: ["revive-extension"] }));
-		await (
-			await reviverFor(cwd, ref, { extensionRoots: () => ({ ...MERGE_ROOTS, explicit: [extension] }) })
-		)(ref);
-		expect(created.options?.skills?.map(skill => skill.name)).toEqual(["revive-extension"]);
 	});
 
 	it.each([
@@ -1253,31 +1104,36 @@ describe("cold revival replays the system prompt the last request sent", () => {
 				return mock.stream(model, context, streamOptions);
 			},
 		});
-		const session: AgentSession = new AgentSession({
-			agent,
-			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
-			modelRegistry: {
-				getApiKey: async () => "test-key",
-				getAvailable: () => [],
-				find: () => agent.state.model,
-				hasConfiguredAuth: () => true,
-			} as never,
-			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
-			extensionRunner: {
-				initialize: () => {},
-				onError: () => () => {},
-				hasHandlers: () => false,
-				emit: async (event: { type: string }) => {
-					if (event.type === "session_start") hooks.sessionStart?.();
+		const builtinRunner = {
+			initialize: () => {},
+			onError: () => () => {},
+			hasHandlers: () => false,
+			emit: async (event: { type: string }) => {
+				if (event.type === "session_start") hooks.sessionStart?.();
+			},
+			emitBeforeAgentStart: async (_prompt: string, _images: unknown, systemPrompt: string[]) => {
+				const override = await hooks.beforeAgentStart?.(session, systemPrompt);
+				return override ? { systemPrompt: override } : undefined;
+			},
+		} as unknown as ExtensionRunner;
+		const session = new AgentSession(
+			withBuiltinRunner(
+				{
+					agent,
+					sessionManager,
+					settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
+					modelRegistry: {
+						getApiKey: async () => "test-key",
+						getAvailable: () => [],
+						find: () => agent.state.model,
+						hasConfiguredAuth: () => true,
+					} as never,
+					toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
+					rebuildSystemPrompt: async toolNames => ({ systemPrompt: buildPrompt(toolNames) }),
 				},
-				emitBeforeAgentStart: async (_prompt: string, _images: unknown, systemPrompt: string[]) => {
-					const override = await hooks.beforeAgentStart?.(session, systemPrompt);
-					return override ? { systemPrompt: override } : undefined;
-				},
-			} as unknown as ExtensionRunner,
-			rebuildSystemPrompt: async toolNames => ({ systemPrompt: buildPrompt(toolNames) }),
-		});
+				builtinRunner,
+			),
+		);
 		owner.session = session;
 		const { beforeModelCall } = hooks;
 		if (beforeModelCall) agent.addBeforeModelCallHook(() => beforeModelCall(session));
@@ -1299,7 +1155,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		onCreate?: (recording: RecordingSession, options: CreateAgentSessionOptions) => void,
 	): { current?: RecordingSession } {
 		const holder: { current?: RecordingSession } = {};
-		vi.spyOn(sdkModule, "createAgentSession").mockImplementationOnce(async options => {
+		vi.spyOn(sdkModule, "createAgentSessionForTask").mockImplementationOnce(async (options, _tools, _mcpOptions) => {
 			const recording = createRecordingSession(
 				options!.sessionManager!,
 				names => buildPrompt(names, options),
@@ -1327,7 +1183,6 @@ describe("cold revival replays the system prompt the last request sent", () => {
 			id: "prompt-blocks",
 			settings: launch.settings ?? Settings.isolated(),
 			modelRegistry: launch.modelRegistry ?? ({ refresh: async () => {} } as unknown as ModelRegistry),
-			enableLsp: false,
 			...extra,
 		});
 	}

@@ -1,6 +1,6 @@
 /**
  * In-daemon modules: the logic that used to live in per-feature host processes
- * (LSP mux, disassembler host, blob broker, embedding server, text prediction).
+ * (disassembler host, blob broker, embedding server, text prediction).
  *
  * A module creates {@link ModuleUnit}s on `open` and serves tunnels and calls
  * for them. The daemon core (`units.ts`, `server.ts`) owns identity, leases,
@@ -104,7 +104,7 @@ export interface ModuleOpen {
 	client: ModuleClient;
 }
 
-/** One live resource of a module: a language server, an open database, a loaded model. */
+/** One live resource of a module: an open database, a loaded model, or a service process. */
 export interface ModuleUnit {
 	/** Board label. */
 	label: string;

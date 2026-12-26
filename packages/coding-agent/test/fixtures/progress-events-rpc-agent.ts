@@ -9,14 +9,12 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 // Real SDK session and RPC dispatch for the progress-event tests; the model always answers "pong".
-// A `session_before_compact` hook supplies the summary, so a manual compaction commits without a
-// summarizer call.
-const MODEL = getBundledModel("anthropic", "claude-sonnet-4-5");
+const MODEL = getBundledModel("openai", "gpt-4o-mini");
 if (!MODEL) throw new Error("bundled test model missing");
 
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
-authStorage.keys.setRuntime("anthropic", "test-key");
+authStorage.keys.setRuntime("openai", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
 const settings = Settings.isolated({ "compaction.keepRecentTokens": 1 });
 
@@ -28,27 +26,12 @@ const { session } = await createAgentSession({
 	modelRegistry,
 	settings,
 	model: MODEL,
-	disableExtensionDiscovery: true,
 	skills: [],
 	contextFiles: [],
 	workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 	promptTemplates: [],
 	slashCommands: [],
 	enableMCP: false,
-	enableLsp: false,
-	extensions: [
-		pi => {
-			pi.on("session_before_compact", async event => ({
-				compaction: {
-					summary: "compacted by the test hook",
-					shortSummary: undefined,
-					firstKeptEntryId: event.preparation.firstKeptEntryId,
-					tokensBefore: event.preparation.tokensBefore,
-					details: {},
-				},
-			}));
-		},
-	],
 });
 
 const mock = createMockModel();

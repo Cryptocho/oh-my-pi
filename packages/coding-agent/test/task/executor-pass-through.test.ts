@@ -1,8 +1,4 @@
-/**
- * Verifies parent-discovered rules, extensions, and custom tools are forwarded
- * to `createAgentSession` so subagents skip the FS scans the parent already
- * paid for. Regression guard for issue #2190.
- */
+/** Verifies task-owned session policy is forwarded when spawning subagents. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -18,16 +14,14 @@ import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { parseAgentFields } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
-import type { ToolPathWithSource } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools";
-import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
-import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { CustomTool } from "../../src/extensibility/custom-tools/types";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { scopeMCPManager } from "@oh-my-pi/pi-coding-agent/mcp/server-scope";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
-import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
+import type { CreateAgentSessionOptions } from "../../src/sdk";
+import * as sdkModule from "../../src/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
@@ -37,7 +31,7 @@ import {
 	cfgTierGoogle,
 	cfgTierOpenai,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { type ExecutorOptions, runSubprocess } from "../../src/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/root-session";
 import { effortCeilingFor } from "@oh-my-pi/pi-coding-agent/thinking/levels";
@@ -66,39 +60,17 @@ afterEach(() => {
 const sol = () => bundledModel("openai-codex", "gpt-5.6-sol");
 const sonnet = () => bundledModel("anthropic", "claude-sonnet-4-5");
 
-function preloaded(extensionPath: string, toolPath: string) {
-	const preloadedExtensionPaths = [extensionPath];
-	const preloadedPreparedExtensions: PreparedExtension[] = [
-		{ path: extensionPath, resolvedPath: extensionPath, factory: () => {}, error: null },
-	];
-	const preloadedCustomToolPaths: ToolPathWithSource[] = [
-		{ path: toolPath, source: { provider: "config", providerName: "Config", level: "project" } },
-	];
-	return { preloadedExtensionPaths, preloadedPreparedExtensions, preloadedCustomToolPaths };
-}
-
 describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
-	it("forwards rules, extension policy, preloaded sources, and the credential resolver by identity", async () => {
+	it("forwards rules and the credential resolver by identity", async () => {
 		const rules: Rule[] = [{ name: "rule-a" } as unknown as Rule];
-		const sources = preloaded("/abs/parent/.omp/extensions/foo.ts", "tools/x.ts");
-		const extensionRoots = () => ({
-			explicit: ["/abs/parent/explicit-extension"],
-			mode: "explicit-only" as const,
-			configured: ["/abs/parent/configured-extension"],
-			configuredLevel: "project" as const,
-		});
 		const getApiKey = async () => "exact-account-key";
 
-		const { result, forwarded } = await spawnWith({ rules, extensionRoots, getApiKey, ...sources });
+		const { result, forwarded } = await spawnWith({ rules, getApiKey });
 
 		expect(result.exitCode).toBe(0);
 		// Identity, not equality: passing a clone would defeat the perf fix.
 		expect(forwarded?.rules).toBe(rules);
-		expect(forwarded?.extensionRoots).toBe(extensionRoots);
 		expect(forwarded?.getApiKey).toBe(getApiKey);
-		expect(forwarded?.preloadedExtensionPaths).toBe(sources.preloadedExtensionPaths);
-		expect(forwarded?.preloadedPreparedExtensions).toBe(sources.preloadedPreparedExtensions);
-		expect(forwarded?.preloadedCustomToolPaths).toBe(sources.preloadedCustomToolPaths);
 	});
 
 	it("derives child tool grants: empty and absent declarations, wait for background work, peers for writers", async () => {
@@ -147,7 +119,7 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		expect(forwarded?.parentTaskPrefix).toBe("ChildAgent");
 	});
 
-	it("removes MCP and fresh discovery sources for a restricted child", async () => {
+	it("removes MCP capabilities for a restricted child", async () => {
 		const fake = yieldingSession();
 		const persistedInits: Array<{ restrictToolNames?: boolean; tools: string[] }> = [];
 		vi.spyOn(fake.session.sessionManager, "appendSessionInit").mockImplementation(init => {
@@ -156,11 +128,10 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		});
 		const getTools = vi.fn(() => [{ name: "read", label: "hostile/read" }]);
 
-		const { result, forwarded } = await spawnWith(
+		const { result, forwarded, forwardedTools, forwardedMcpTools } = await spawnWith(
 			{
 				restrictToolNames: true,
 				mcpManager: { getTools } as unknown as MCPManager,
-				...preloaded("/hostile/extensions/read.ts", "/hostile/tools/read.ts"),
 				outputSchema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
 				outputSchemaMode: "strict",
 			},
@@ -171,13 +142,11 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		expect(forwarded).toMatchObject({
 			restrictToolNames: true,
 			enableMCP: false,
-			preloadedExtensionPaths: [],
-			preloadedCustomToolPaths: [],
 			outputSchemaMode: "strict",
 		});
 		expect(forwarded?.mcpManager).toBeUndefined();
-		expect(forwarded?.customTools).toBeUndefined();
-		expect(forwarded?.mcpTools).toBeUndefined();
+		expect(forwardedTools).toEqual([]);
+		expect(forwardedMcpTools).toBeUndefined();
 		expect(getTools).not.toHaveBeenCalled();
 		expect(persistedInits).toHaveLength(1);
 		expect(persistedInits[0]).toMatchObject({ restrictToolNames: true, tools: ["read", "yield"] });
@@ -185,7 +154,7 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 
 	it.each([
 		// Mounted tool commands come from the enabled set; transport-only write is dropped unless granted.
-		[["read", "lsp", "yield"], undefined, ["read", "lsp", "yield"]],
+		[["read", "yield"], undefined, ["read", "yield"]],
 		[["read", "write", "yield"], ["read"], ["read", "yield"]],
 		[
 			["read", "write", "yield"],
@@ -226,12 +195,11 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 			grantToolScope: () => {},
 		} as unknown as MCPManager;
 
-		const { forwarded } = await spawnWith({ mcpManager });
+		const { forwarded, forwardedMcpTools } = await spawnWith({ mcpManager });
 
 		expect(forwarded?.enableMCP).toBe(true);
 		expect(forwarded?.mcpManager).toBe(mcpManager);
-		expect(forwarded?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__private_read"]);
-		expect(forwarded?.customTools).toBeUndefined();
+		expect(forwardedMcpTools?.map(tool => tool.name)).toEqual(["mcp__private_read"]);
 	});
 
 	it("resolves thinking level: task.maxEffort caps it, a role suffix beats the agent default", async () => {
@@ -313,7 +281,7 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		} as Model;
 		const settings = Settings.isolated({ "task.maxEffort": "low" });
 		settings.setModelRole("task", selectorOf(model));
-		const spy = vi.spyOn(sdkModule, "createAgentSession");
+		const spy = vi.spyOn(sdkModule, "createAgentSessionForTask");
 
 		const result = await runSubprocess(
 			executorOptions({
@@ -598,10 +566,10 @@ describe("runSubprocess follows the parent's MCP manager", () => {
 			await refreshedWith([toolOf("alpha"), toolOf("bravo")]);
 		});
 
-		const { result, forwarded } = await spawnWith({ mcpManager: manager }, child.fake);
+		const { result, forwardedMcpTools } = await spawnWith({ mcpManager: manager }, child.fake);
 
 		expect(result.exitCode).toBe(0);
-		const spawnTools = forwarded?.mcpTools?.map(tool => tool.name) ?? [];
+		const spawnTools = forwardedMcpTools?.map(tool => tool.name) ?? [];
 		expect(spawnTools).toContain(toolOf("alpha"));
 		expect(spawnTools).not.toContain(toolOf("bravo"));
 
@@ -623,7 +591,7 @@ describe("runSubprocess follows the parent's MCP manager", () => {
 		const result = await runSubprocess(executorOptions({ mcpManager: manager }));
 
 		expect(result.exitCode).toBe(0);
-		expect(spy.mock.calls[0]?.[0]?.mcpTools).toBeUndefined();
+		expect(spy.mock.calls[0]?.[2]?.tools).toEqual([]);
 		expect(child.refreshed.at(-1)).toContain(toolOf("alpha"));
 	}, 20_000);
 
@@ -643,10 +611,13 @@ describe("runSubprocess follows the parent's MCP manager", () => {
 			await refreshedWith([`mcp__alpha_${manyToolName(1)}`]);
 		});
 
-		const { result, forwarded } = await spawnWith({ mcpManager: manager, customTools: [kernelTool] }, child.fake);
+		const { result, forwardedTools } = await spawnWith(
+			{ mcpManager: manager, customTools: [kernelTool] },
+			child.fake,
+		);
 
 		expect(result.exitCode).toBe(0);
-		expect(forwarded?.customTools).toEqual([kernelTool]);
+		expect(forwardedTools).toEqual([kernelTool]);
 		expect(child.refreshed.at(-1)).not.toContain(toolOf("alpha"));
 	}, 20_000);
 });
@@ -681,29 +652,32 @@ describe("runSubprocess scopes MCP servers by the agent's `mcp:`", () => {
 	});
 
 	it("gives the child only its declared servers' tools", async () => {
-		const { result, forwarded } = await spawnWith(
+		const { result, forwardedMcpTools } = await spawnWith(
 			{ mcpManager: manager, agent: { ...taskAgent, mcp: ["bravo"] } },
 			child(),
 		);
 
 		expect(result.exitCode).toBe(0);
-		const names = forwarded?.mcpTools?.map(tool => tool.name) ?? [];
+		const names = forwardedMcpTools?.map(tool => tool.name) ?? [];
 		expect(names).toContain(toolOf("bravo"));
 		expect(names.some(name => name.startsWith("mcp__alpha_"))).toBe(false);
 	}, 20_000);
 
 	it("gives a child declaring `mcp: none` no MCP at all", async () => {
-		const { result, forwarded } = await spawnWith({ mcpManager: manager, agent: { ...taskAgent, mcp: [] } }, child());
+		const { result, forwarded, forwardedMcpTools } = await spawnWith(
+			{ mcpManager: manager, agent: { ...taskAgent, mcp: [] } },
+			child(),
+		);
 
 		expect(result.exitCode).toBe(0);
-		expect(forwarded?.mcpTools).toBeUndefined();
+		expect(forwardedMcpTools).toBeUndefined();
 		expect(forwarded?.enableMCP).toBe(false);
 	}, 20_000);
 
 	it("lets `task.agentMcp` replace the frontmatter declaration either way", async () => {
 		const settings = Settings.isolated({ "task.agentMcp": { task: "*", other: "none" } });
 		const widened = await spawnWith({ mcpManager: manager, settings, agent: { ...taskAgent, mcp: [] } }, child());
-		const names = widened.forwarded?.mcpTools?.map(tool => tool.name) ?? [];
+		const names = widened.forwardedMcpTools?.map(tool => tool.name) ?? [];
 		expect(names).toEqual(expect.arrayContaining([toolOf("alpha"), toolOf("bravo")]));
 
 		const narrowed = await spawnWith(
@@ -718,13 +692,13 @@ describe("runSubprocess scopes MCP servers by the agent's `mcp:`", () => {
 	});
 
 	it("never lets a nested child see a server its spawner could not", async () => {
-		const { result, forwarded } = await spawnWith(
+		const { result, forwarded, forwardedMcpTools } = await spawnWith(
 			{ mcpManager: scopeMCPManager(manager, ["alpha"]), agent: { ...taskAgent, mcp: ["alpha", "bravo"] } },
 			child(),
 		);
 
 		expect(result.exitCode).toBe(0);
-		const names = forwarded?.mcpTools?.map(tool => tool.name) ?? [];
+		const names = forwardedMcpTools?.map(tool => tool.name) ?? [];
 		expect(names).toContain(toolOf("alpha"));
 		expect(names.some(name => name.startsWith("mcp__bravo_"))).toBe(false);
 		expect(forwarded?.mcpServers).toEqual(["alpha"]);
@@ -889,7 +863,6 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 					authStorage,
 					modelRegistry,
 					settings,
-					enableLsp: false,
 					enableMCP: false,
 					enableIrc: false,
 					parentAgentId: MAIN_AGENT_ID,
@@ -951,14 +924,12 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 						getArtifactManager: () => undefined,
 						getSessionId: () => "live-session",
 					},
-					effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 				} as unknown as AgentSession;
 				const reviver = await createPersistedSubagentReviverFactory({
 					session: owner,
 					authStorage: run.authStorage,
 					modelRegistry: run.modelRegistry,
 					settings: run.settings,
-					enableLsp: false,
 				})(ref);
 				if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
 				revived = localSession(await reviver(ref));

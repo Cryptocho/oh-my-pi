@@ -1,8 +1,7 @@
-/** The transcript figure family: Spotlight notices, presented blocks, the browser, figures. */
+/** The transcript figure family: Spotlight notices, the browser, and figures. */
 import "../../styles/figures";
 
 export * from "./browser";
-export * from "./presented-block";
 export * from "./spotlight";
 export * from "./embed";
 export * from "./figure-markdown";

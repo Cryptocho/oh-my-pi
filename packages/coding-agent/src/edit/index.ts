@@ -41,12 +41,6 @@ import {
 } from "../internal-urls";
 import { unwrapHashlineHeaderPath } from "../tools/hashline-header-path";
 import { isRemoteTextWritable, remoteMirrorPath, remoteMirrorUrl, writeRemoteMirror } from "./remote-mirror";
-import { createLspWritethrough, flushLspWritethroughBatch, type WritethroughCallback, writethroughNoop } from "../lsp";
-import { type FileDiagnosticsResult } from "../tools/details/lsp";
-import { notifyWorkspaceWatchedFiles } from "../lsp/client";
-import { FileChangeType } from "../lsp/types";
-import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
-import { getDiagnosticsLedger } from "../lsp/diagnostics-ledger";
 import type { ToolSession } from "../tools";
 import { routeWriteThroughBridge } from "../tools/acp-bridge";
 import { earlierCalls, type FileTouchingTool, fileWriteOrder } from "../tools/earlier-calls";
@@ -58,7 +52,7 @@ import {
 	isPermissionDeniedError,
 	writeFileWithFallback,
 } from "../tools/file-write-fallback";
-import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
+import { resolveOutputMaxColumns } from "../tools/output-meta";
 import { ToolError } from "../tools/tool-errors";
 import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
 import { type EditMode, getPatchInputMode } from "../tools/details/edit";
@@ -69,7 +63,6 @@ import { createCheckoutNotice } from "./checkout-notice";
 import hashlineCompactPrompt from "./hashline-compact.md" with { type: "text" };
 import { MAGIC_EDIT_GRAMMAR, magicEditPaths, runMagicEdit } from "./magic";
 import magicEditDescription from "../prompts/tools/magic-edit.md" with { type: "text" };
-import { getLspBatchRequest } from "../lsp/batch";
 import {
 	type EditToolDetails,
 	type EditToolPerFileResult,
@@ -99,14 +92,6 @@ import {
 	cfgEditFuzzyMatch,
 	cfgEditFuzzyThreshold,
 } from "./settings";
-import {
-	cfgLspDiagnosticsDeduplicate,
-	cfgLspDiagnosticsOnEdit,
-	cfgLspEnabled,
-	cfgLspFormatOnWrite,
-	cfgLspRequestTimeout,
-	cfgOperatorLspSources,
-} from "../lsp/settings";
 
 export type {
 	EditRenderContext,
@@ -205,25 +190,6 @@ export function resolveEditToolDescription(
 	return prompt.render(source);
 }
 
-/** Builds the LSP writethrough from the current `lsp.*` settings; called per write so changes apply immediately. */
-function createEditWritethrough(session: ToolSession): WritethroughCallback {
-	const enableLsp = (session.enableLsp ?? true) && cfgLspEnabled.get(session.settings);
-	const enableDiagnostics = enableLsp && cfgLspDiagnosticsOnEdit.get(session.settings);
-	const enableFormat = enableLsp && cfgLspFormatOnWrite.get(session.settings);
-	const deduplicate = enableDiagnostics && cfgLspDiagnosticsDeduplicate.get(session.settings);
-	return enableLsp
-		? createLspWritethrough(session.cwd, {
-				enableFormat,
-				enableDiagnostics,
-				transformDiagnostics: deduplicate
-					? (filePath, result) => getDiagnosticsLedger(session).reduce(filePath, result)
-					: undefined,
-				requestTimeoutSec: cfgLspRequestTimeout.get(session.settings),
-				sourcePolicy: cfgOperatorLspSources.get(session.settings),
-			})
-		: writethroughNoop;
-}
-
 function operationFromNative(op: string): Operation | undefined {
 	return op === "create" || op === "delete" || op === "update" ? op : undefined;
 }
@@ -237,48 +203,13 @@ function displayMaxColumns(settings: ToolSession["settings"]): number {
 	return readMaxColumns > 0 ? Math.min(readMaxColumns, DEFAULT_MAX_COLUMN) : DEFAULT_MAX_COLUMN;
 }
 
-function parseDiagnostics(json: string | undefined): FileDiagnosticsResult | undefined {
-	if (!json) return undefined;
-	try {
-		return JSON.parse(json) as FileDiagnosticsResult;
-	} catch {
-		return undefined;
-	}
-}
-
-function mergeDiagnosticsWithWarnings(
-	diagnostics: FileDiagnosticsResult | undefined,
-	warnings: readonly string[],
-): FileDiagnosticsResult | undefined {
-	if (warnings.length === 0) return diagnostics;
-	const warningMessages = warnings.map(warning => `patch: ${warning}`);
-	if (!diagnostics) {
-		return {
-			server: "patch",
-			messages: warningMessages,
-			summary: `Patch warnings: ${warnings.length}`,
-			errored: false,
-		};
-	}
-	return {
-		...diagnostics,
-		messages: [...warningMessages, ...diagnostics.messages],
-		summary: `${diagnostics.summary}; Patch warnings: ${warnings.length}`,
-	};
-}
-
-function toPerFileResult(file: EditFileOutcome, mode: EditMode, checkoutNotice?: string): EditToolPerFileResult {
-	let diagnostics = parseDiagnostics(file.diagnosticsJson);
-	if (mode === "patch" || mode === "apply_patch") {
-		diagnostics = mergeDiagnosticsWithWarnings(diagnostics, file.warnings);
-	}
+function toPerFileResult(file: EditFileOutcome, checkoutNotice?: string): EditToolPerFileResult {
 	const resultPath = file.moveTo ?? file.path;
 	return {
 		path: resultPath,
 		checkoutNotice,
 		diff: file.diff,
 		firstChangedLine: file.firstChangedLine,
-		diagnostics,
 		op: operationFromNative(file.op),
 		move: file.moveTo,
 		sourcePath: file.moveTo ? file.path : undefined,
@@ -286,9 +217,6 @@ function toPerFileResult(file: EditFileOutcome, mode: EditMode, checkoutNotice?:
 		newText: file.newText,
 		snapshotsPruned: file.snapshotsPruned || undefined,
 		...(file.rejection ? { rejected: file.rejection } : {}),
-		meta: outputMeta()
-			.diagnostics(diagnostics?.summary ?? "", diagnostics?.messages ?? [])
-			.get(),
 	};
 }
 
@@ -298,12 +226,11 @@ function mutationKey(sourcePath: string, moveTo?: string): string {
 
 function aggregateDetails(
 	files: readonly EditFileOutcome[],
-	mode: EditMode,
 	checkoutNotices: ReadonlyMap<string, string>,
 ): EditToolDetails | undefined {
 	if (files.length === 0) return undefined;
 	const perFileResults = files.map(file =>
-		toPerFileResult(file, mode, checkoutNotices.get(mutationKey(file.path, file.moveTo))),
+		toPerFileResult(file, checkoutNotices.get(mutationKey(file.path, file.moveTo))),
 	);
 	const rejections = files.filter(file => file.rejection);
 	const rejected =
@@ -318,7 +245,6 @@ function aggregateDetails(
 			...(rejected ? { rejected } : {}),
 			diff: file.diff,
 			firstChangedLine: file.firstChangedLine,
-			diagnostics: file.diagnostics,
 			op: file.op,
 			move: file.move,
 			sourcePath: file.sourcePath,
@@ -327,7 +253,6 @@ function aggregateDetails(
 			oldText: file.oldText,
 			newText: file.newText,
 			snapshotsPruned: file.snapshotsPruned,
-			meta: file.meta,
 		};
 	}
 	return {
@@ -574,7 +499,6 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	readonly strict = true;
 
 	readonly #editMode?: EditMode;
-	readonly #deferredDiagnostics: DeferredDiagnostics;
 	readonly #sessions = new Map<string, OpenEditSession>();
 
 	constructor(
@@ -582,7 +506,6 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		mode?: EditMode,
 	) {
 		this.#editMode = mode;
-		this.#deferredDiagnostics = new DeferredDiagnostics(session);
 		// A call that streamed its arguments but never executed (blocked, denied) is closed by nothing
 		// else, and an open native session roots the resolver that captures this tool and its session.
 		// Over the map alone: the session keeps this callback until it ends, and must not keep a tool
@@ -801,28 +724,24 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		_onUpdate?: AgentToolUpdateCallback<EditToolDetails, TInput>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<EditToolDetails, TInput>> {
-		// After the batch's earlier commands and its earlier calls on these files (or on files they cannot name);
-		// edits to other files run alongside. The batch's last edit/write waits for all the others first: its LSP
-		// flush covers their files.
-		const earlier = earlierCalls(context, signal, fileWriteOrder(this.touchedFiles(params), context?.toolCall));
+		// Preserve the same per-file ordering as write so overlapping edits do not race.
+		const earlier = earlierCalls(context, signal, fileWriteOrder(this.touchedFiles(params)));
 		if (earlier) await earlier;
 		if (this.#magic && "input" in params) {
 			return runMagicEdit({
 				session: this.session,
 				input: params.input,
 				signal,
-				apply: (path, edits, rawSnapshot) =>
-					this.#execute(toolCallId, { path, edits }, signal, context, rawSnapshot),
+				apply: (path, edits, rawSnapshot) => this.#execute(toolCallId, { path, edits }, signal, rawSnapshot),
 			});
 		}
-		return this.#execute(toolCallId, params, signal, context);
+		return this.#execute(toolCallId, params, signal);
 	}
 
 	async #execute(
 		toolCallId: string,
 		params: EditParams,
 		signal?: AbortSignal,
-		context?: AgentToolContext,
 		rawSnapshot?: string,
 	): Promise<AgentToolResult<EditToolDetails, TInput>> {
 		let open = this.#sessions.get(toolCallId);
@@ -849,37 +768,27 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		open.applying = true;
 		const current = open;
 		const editSession = open.native;
-		const batch = getLspBatchRequest(context?.toolCall);
 		const resolveCheckoutNotice = createCheckoutNotice(this.session.cwd);
 		const checkoutNotices = new Map<string, string>();
 		let outcome;
 		try {
-			outcome = await editSession.apply(
-				{ lspBatchId: batch?.id, lspFlush: batch?.flush ?? false },
-				async (_error, request) => {
-					if (rawSnapshot !== undefined && (await Bun.file(request.path).text()) !== rawSnapshot) {
-						throw new ToolError("The file changed while the edit was being prepared; re-read and retry.", {
-							path: request.path,
-						});
-					}
-					const response = await this.#write(request, current, signal);
-					const notice = resolveCheckoutNotice?.({
+			outcome = await editSession.apply(async (_error, request) => {
+				if (rawSnapshot !== undefined && (await Bun.file(request.path).text()) !== rawSnapshot) {
+					throw new ToolError("The file changed while the edit was being prepared; re-read and retry.", {
 						path: request.path,
-						moveTo: request.moveTo,
-						followSymlinks: request.op !== "delete",
 					});
-					if (notice !== undefined) {
-						checkoutNotices.set(mutationKey(request.path, request.moveTo), notice);
-					}
-					return response;
-				},
-			);
-			if (outcome.isError && batch?.flush) {
-				await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
-			}
-		} catch (error) {
-			if (batch?.flush) await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
-			throw error;
+				}
+				const response = await this.#write(request, current, signal);
+				const notice = resolveCheckoutNotice?.({
+					path: request.path,
+					moveTo: request.moveTo,
+					followSymlinks: request.op !== "delete",
+				});
+				if (notice !== undefined) {
+					checkoutNotices.set(mutationKey(request.path, request.moveTo), notice);
+				}
+				return response;
+			});
 		} finally {
 			editSession.close();
 			if (this.#sessions.get(toolCallId) === open) this.#sessions.delete(toolCallId);
@@ -893,7 +802,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			};
 		}
 
-		const details = aggregateDetails(outcome.files, this.mode, checkoutNotices);
+		const details = aggregateDetails(outcome.files, checkoutNotices);
 		// Rejected operations beside applied ones: the result is an error,
 		// though its diff landed.
 		const result: AgentToolResult<EditToolDetails, TInput> = {
@@ -930,7 +839,6 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 				repaired = await attemptEditAutoRepair({
 					session: this.session,
 					snapshot,
-					writethrough: createEditWritethrough(this.session),
 					signal,
 				});
 				if (repaired) getEditStore(this.session).invalidate(snapshot.path);
@@ -1295,22 +1203,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		if (request.op === "delete") {
 			await deleteFileWithFallback(request.path, Bun.file(request.path));
 			journal(request.path, null);
-			if (this.session.enableLsp ?? true) {
-				await notifyWorkspaceWatchedFiles(
-					this.session.cwd,
-					[{ filePath: request.path, type: FileChangeType.Deleted }],
-					signal,
-				);
-			}
-			this.session.bumpFileMutationVersion?.(request.path);
-			const diagnostics =
-				request.flushLsp && request.lspBatchId
-					? await flushLspWritethroughBatch(request.lspBatchId, this.session.cwd, signal)
-					: undefined;
-			return {
-				written: "",
-				diagnosticsJson: diagnostics ? JSON.stringify(diagnostics) : undefined,
-			};
+			return { written: "" };
 		}
 
 		if (request.content === undefined) {
@@ -1329,26 +1222,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			await deleteFileWithFallback(request.path, Bun.file(request.path));
 			journal(request.path, null);
 			journal(request.moveTo, request.content, destination);
-			if (this.session.enableLsp ?? true) {
-				await notifyWorkspaceWatchedFiles(
-					this.session.cwd,
-					[
-						{ filePath: request.path, type: FileChangeType.Deleted },
-						{ filePath: request.moveTo, type: FileChangeType.Created },
-					],
-					signal,
-				);
-			}
-			this.session.bumpFileMutationVersion?.(request.path);
-			this.session.bumpFileMutationVersion?.(request.moveTo);
-			const diagnostics =
-				request.flushLsp && request.lspBatchId
-					? await flushLspWritethroughBatch(request.lspBatchId, this.session.cwd, signal)
-					: undefined;
-			return {
-				written: request.content,
-				diagnosticsJson: diagnostics ? JSON.stringify(diagnostics) : undefined,
-			};
+			return { written: request.content };
 		}
 
 		const bridge = await routeWriteThroughBridge(
@@ -1376,35 +1250,14 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			await mkdirAllowingFallback(path.dirname(request.path));
 		}
 
-		// `begin()` claims this mutation's version; only bump when the writethrough
-		// never began a deferred fetch for the path (LSP off, unflushed batch).
-		let began = false;
-		const diagnostics = await createEditWritethrough(this.session)(
-			request.path,
-			request.content,
-			signal,
-			Bun.file(request.path),
-			request.lspBatchId
-				? {
-						id: request.lspBatchId,
-						flush: request.flushLsp,
-						onFormatted: (formattedFrom, formatted) =>
-							journal(request.path, formatted, before && { text: formattedFrom }),
-					}
-				: undefined,
-			destination => {
-				if (destination !== request.path) return undefined;
-				began = true;
-				return this.#deferredDiagnostics.begin(request.path);
-			},
-		);
+		await writeFileWithFallback(request.path, request.content);
 
 		if (preWriteBytes !== undefined) {
 			// Fail when a content-changing write left disk at the pre-image. Compare
 			// post vs pre first (native memcmp, usually a length mismatch) so the
 			// expected final content is only encoded when disk really is unchanged.
 			// A formatter may restore the pre-image even though the request changed it.
-			const expectedContent = diagnostics.formatted ? diagnostics.finalContent : request.content;
+			const expectedContent = request.content;
 			let postWriteBytes: Uint8Array | undefined;
 			try {
 				postWriteBytes = await Bun.file(request.path).bytes();
@@ -1424,11 +1277,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			}
 		}
 
-		if (!began) this.session.bumpFileMutationVersion?.(request.path);
-		journal(request.path, diagnostics.finalContent);
-		return {
-			written: diagnostics.finalContent,
-			diagnosticsJson: diagnostics.diagnostics ? JSON.stringify(diagnostics.diagnostics) : undefined,
-		};
+		journal(request.path, request.content);
+		return { written: request.content };
 	}
 }

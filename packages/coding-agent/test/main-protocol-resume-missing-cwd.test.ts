@@ -5,7 +5,6 @@ import * as readlinePromises from "node:readline/promises";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import * as rpcInputModule from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-input";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -43,7 +42,7 @@ class StopSignal extends Error {
 	}
 }
 
-const QUIET_FLAGS = ["--no-extensions", "--no-skills", "--no-rules", "--no-tools", "--no-lsp"];
+const QUIET_FLAGS = ["--no-skills", "--no-rules", "--no-tools"];
 
 /** Variables a test or `runRootCommand` sets; each is put back after every test. */
 const ENV_KEYS = [
@@ -126,8 +125,6 @@ afterEach(async () => {
 	else Reflect.deleteProperty(process.stdin, "isTTY");
 	setInteractiveHost(originalInteractiveHost);
 	themeService.stopThemeWatcher();
-	// `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
-	clearOmpExtensionCliRoots();
 	setProjectDir(originalProject);
 	for (const key of ENV_KEYS) restoreEnvValue(key, originalEnv[key]);
 	__resetDirsFromEnvForTests();
@@ -195,9 +192,9 @@ async function runCli(argv: string[], isTTY: boolean): Promise<CliRun> {
 	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
 	const run: CliRun = { error: undefined, manager: undefined };
 	try {
-		await runRootCommand(parsed, rawArgs, {
+		await runRootCommand(parsed, {
 			discoverAuthStorage: async () => authStorage,
-			settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
+			settings: Settings.isolated(),
 			createAgentSession: async options => {
 				run.manager = options?.sessionManager;
 				if (run.manager) managers.add(run.manager);

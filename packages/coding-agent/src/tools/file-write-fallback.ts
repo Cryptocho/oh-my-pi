@@ -17,8 +17,7 @@
  * ## What is routed
  *
  * Ordinary writes from `write`, `edit` and `apply_patch` pass through
- * {@link writeFileWithFallback}, either via the LSP writethrough callback
- * (`lsp/writethrough.ts`) or directly for a move destination (`edit/index.ts`).
+ * {@link writeFileWithFallback}.
  *
  * `apply_patch` also creates a missing parent directory before writing, via its
  * filesystem's `mkdir`. That `mkdir` consults {@link hasFileWriteFallback} so a
@@ -28,7 +27,7 @@
  * The unlink that `edit` and `apply_patch` perform routes to the separate delete
  * seam ({@link deleteFileWithFallback}) at four sites: `HashlineFilesystem.delete`
  * (`edit`'s `REM`) and `HashlineFilesystem.move`'s source unlink, plus
- * `LspFileSystem.delete` and `defaultFileSystem.delete` for `apply_patch`.
+ * `defaultFileSystem.delete` for `apply_patch`.
  *
  * ## What is NOT routed
  *
@@ -46,10 +45,6 @@
  * - Removing a DIRECTORY is never the intent: the delete seam refuses to divert a
  *   target it can confirm is one, and reports `confirmedFile: false` when the
  *   target's metadata is behind the same boundary and the check cannot be resolved.
- * - The `lsp` tool's own writes: applying a workspace edit or a code action
- *   (`lsp/edits.ts`), and the Biome formatter, which writes the buffer and then
- *   shells out to `biome format --write` (`lsp/clients/biome-client.ts`) — a
- *   subprocess write no in-process seam can reach anyway.
  *
  * ## Diverting
  *
@@ -269,11 +264,6 @@ const mutationSessionStorage = new AsyncLocalStorage<string>();
  * `ExtensionRunner` exists — so the component that owns the handlers is the one
  * naming its own session, and no caller has to thread an `AgentToolContext`
  * through for attribution to work.
- *
- * That covers the deferred LSP write batch too: a batch id belongs to one
- * assistant turn of one session, and its flush is awaited inside a tool call of
- * that same session, so a write performed during a later call of the group is
- * still attributed to the session that issued it.
  *
  * Deliberately NOT a general "current session" accessor: nothing else enters this
  * scope, so outside a tool call it is empty by design — an external `applyPatch`

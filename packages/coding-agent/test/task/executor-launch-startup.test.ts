@@ -1,11 +1,10 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
+import * as sdkModule from "../../src/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { runSubprocess } from "../../src/task/executor";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createSessionDefaults } from "../helpers/session-defaults";
@@ -40,7 +39,6 @@ it("overlaps registry refresh with session-file opening and session setup", asyn
 			state: { messages: [] },
 			agent: { state: { systemPrompt: ["test"] } },
 			model: undefined,
-			extensionRunner: undefined,
 			sessionManager: { appendSessionInit: () => {} },
 			getActiveToolNames: () => ["yield"],
 			getEnabledToolNames: () => ["yield"],
@@ -54,11 +52,10 @@ it("overlaps registry refresh with session-file opening and session setup", asyn
 			},
 		} as unknown as AgentSession;
 		const sessionCreated = Promise.withResolvers<void>();
-		const createSpy = vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
+		const createSpy = vi.spyOn(sdkModule, "createAgentSessionForTask").mockImplementation(async () => {
 			sessionCreated.resolve();
 			return {
 				session,
-				extensionsResult: { extensions: [], errors: [], runtime: new ExtensionRuntime() },
 				setToolUIContext: () => {},
 				eventBus: new EventBus(),
 			};
@@ -72,7 +69,6 @@ it("overlaps registry refresh with session-file opening and session setup", asyn
 			index: 0,
 			id: "task-launch-overlap",
 			authStorage,
-			enableLsp: false,
 			enableIrc: false,
 		});
 		await openStarted.promise;

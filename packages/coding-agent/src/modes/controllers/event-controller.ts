@@ -13,6 +13,7 @@ import { extractTextContent } from "../../commit/utils";
 import { settings } from "../../config/settings";
 import type { PlanApprovalDetails } from "../../plan-mode/approved-plan";
 import type { AgentSessionEvent } from "../../session/agent-session";
+import { builtinRunnerFor } from "../../session/agent-session-internal";
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
 import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod, getCompactionPresentation } from "../../session/compaction/presentation";
@@ -606,7 +607,7 @@ export class EventController {
 		// vocalizer falls back to mechanical cleanup when unset. Tolerates
 		// partial contexts (tests, minimal embeddings) by wiring null.
 		const session = ctx.session;
-		this.#detachToolApprovalPreviewWaiter = session?.extensionRunner?.setToolApprovalPreviewWaiter(toolCallId =>
+		this.#detachToolApprovalPreviewWaiter = builtinRunnerFor(session)?.setToolApprovalPreviewWaiter(toolCallId =>
 			this.#waitForToolApprovalPreview(toolCallId),
 		);
 		vocalizer.setModelSource(
@@ -632,13 +633,9 @@ export class EventController {
 				: null,
 		);
 		this.#streamingReveal = new StreamingRevealController({
-			// Extension text renderers get the full text so far on each drawn update (deltas within one
-			// frame are coalesced), never a partly revealed prefix from the typing reveal. A terminal that
-			// paces streamed `md` itself (Tern) gets the text as it arrives: pacing it here too is wasted work.
-			getSmoothStreaming: () =>
-				cfgDisplaySmoothStreaming.get(this.ctx.settings) &&
-				!this.ctx.shell.native() &&
-				!this.ctx.viewSession.extensionRunner?.getAssistantTextRenderers?.().length,
+			// A terminal that paces streamed `md` itself (Tern) gets the text as it arrives:
+			// pacing it here too is wasted work.
+			getSmoothStreaming: () => cfgDisplaySmoothStreaming.get(this.ctx.settings) && !this.ctx.shell.native(),
 			getHideThinkingBlock: () => this.ctx.effectiveHideThinkingBlock,
 			getProseOnlyThinking: () => this.ctx.proseOnlyThinking,
 		});
@@ -904,13 +901,6 @@ export class EventController {
 		return segments;
 	}
 
-	/**
-	 * The setting enabling extension text renderers changed. Rendered replies pick the renderers up
-	 * by themselves; renderers take the full text, so a running typing reveal is dropped.
-	 */
-	applyAssistantTextRenderers(): void {
-		this.#streamingReveal.resyncSmoothStreaming();
-	}
 	#approvalPreviewGate(toolCallId: string): ApprovalPreviewGate {
 		let gate = this.#approvalPreviewGates.get(toolCallId);
 		if (!gate) {
@@ -1071,7 +1061,7 @@ export class EventController {
 		// A collapsed read renders into a shared group keyed by id; rename its
 		// entry so the row isn't duplicated under the new id.
 		pending?.group?.renameEntry(oldId, newId);
-		// A card now owning `newId` hands presenters (and refreshTranscript) that id.
+		// Update a card that now owns `newId`.
 		if (pending && !pending.group && this.ctx.pendingTools.get(newId) === pending) pending.rename?.(newId);
 		// A fast completion can land under `newId` while the card is still keyed
 		// by `oldId`. Consume it now that the card owns the final id; the normal

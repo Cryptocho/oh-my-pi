@@ -6,7 +6,6 @@ import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mo
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -68,7 +67,6 @@ async function createHarness(
 	responses: MockResponse[],
 	options: {
 		settings?: Record<string, unknown>;
-		extensionRunner?: ExtensionRunner;
 		model?: { provider: string; id: string };
 		ownedAsyncJobManager?: AsyncJobManager;
 	} = {},
@@ -96,7 +94,6 @@ async function createHarness(
 		settings,
 		modelRegistry: sharedModelRegistry,
 		toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
-		extensionRunner: options.extensionRunner,
 		agentId: options.ownedAsyncJobManager ? "Main" : undefined,
 		ownedAsyncJobManager: options.ownedAsyncJobManager,
 	});
@@ -227,31 +224,13 @@ describe("AgentSession empty stop guard", () => {
 		expect(h.mock.calls).toHaveLength(5);
 	});
 
-	it("discards the capped empty stop durably without waiting on a stalled message_end hook", async () => {
-		const releaseMessageEnd = Promise.withResolvers<void>();
-		const finalMessageEndEntered = Promise.withResolvers<void>();
-		let assistantMessageEnds = 0;
-		const extensionRunner = {
-			hasHandlers: vi.fn((eventType: string) => eventType === "message_end"),
-			emitBeforeAgentStart: vi.fn(async () => undefined),
-			emit: vi.fn(async (event: { type: string; message?: AgentMessage }) => {
-				if (event.type === "message_end" && event.message?.role === "assistant" && ++assistantMessageEnds === 4) {
-					finalMessageEndEntered.resolve();
-					await releaseMessageEnd.promise;
-				}
-			}),
-		} as unknown as ExtensionRunner;
-		const { session } = await createHarness(times(4, emptyStop), { extensionRunner });
+	it("discards the capped empty stop durably", async () => {
+		const { session } = await createHarness(times(4, emptyStop));
 
-		// Persistence and the capped-stop cleanup run in emission order and must not be owned by extension
-		// listeners: a held message_end hook cannot stall the prompt, and the discard already waited for persistence.
-		const prompt = session.prompt("answer while the final hook is held");
-		await finalMessageEndEntered.promise;
-		await withTimeout(prompt, 2_000, "Prompt stalled behind a held message_end hook");
+		await session.prompt("answer after repeated empty stops");
 		expect(blankTurns(branchMessages(session))).toEqual([]);
 		expect(session.sessionManager.getEntries().at(-1)).toMatchObject(discardMarker);
 
-		releaseMessageEnd.resolve();
 		await session.waitForIdle();
 		expect(blankTurns(branchMessages(session))).toEqual([]);
 	});

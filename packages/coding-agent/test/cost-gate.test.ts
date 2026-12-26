@@ -17,7 +17,6 @@ import { runCli } from "@oh-my-pi/pi-coding-agent/cli";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { PRINT_MODE_COST_CAP_EXIT_CODE, runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -75,11 +74,6 @@ function streamOf(message: AssistantMessage): AssistantMessageEventStream {
 	);
 	return stream;
 }
-
-// `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
-afterEach(() => {
-	clearOmpExtensionCliRoots();
-});
 
 describe("CostGate", () => {
 	function gateWith(values: Record<string, unknown>, recordedSpend = 0) {
@@ -247,21 +241,18 @@ describe("--warn-cost / --max-cost", () => {
 		using tempDir = TempDir.createSync("omp-cost-gate-");
 		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		const settings = Settings.isolated({
-			"marketplace.autoUpdate": "off",
 			"session.warnCost": 1,
 			"session.maxCost": 2,
 		});
 		const argv = ["--warn-cost", "8", "--max-cost", "10", "--print", "hello"];
 		const parsed = parseArgs(argv);
-		parsed.noExtensions = true;
 		parsed.noSkills = true;
 		parsed.noRules = true;
 		parsed.noTools = true;
-		parsed.noLsp = true;
 		parsed.sessionDir = tempDir.path();
 		let sessionSettings: Settings | undefined;
 		try {
-			await runRootCommand(parsed, argv, {
+			await runRootCommand(parsed, {
 				discoverAuthStorage: async () => authStorage,
 				settings,
 				createAgentSession: async options => {
@@ -313,12 +304,15 @@ describe("cost gate in a running session", () => {
 	}
 
 	function enableRegistryModel(session: AgentSession) {
-		session.modelRegistry.registerProvider("llama.cpp", {
-			api,
-			baseUrl: "http://127.0.0.1:8080/v1",
-			apiKey: "test-key",
-			models: [costModelSpec],
-		});
+		// models.yml only accepts supported transports. Keep this cost test's
+		// synthetic transport out of production config and expose its model to lookup.
+		const model = createCostModel(api);
+		const registry = session.modelRegistry;
+		const find = registry.find.bind(registry);
+		vi.spyOn(registry, "find").mockImplementation((provider, id) =>
+			provider === model.provider && id === model.id ? model : find(provider, id),
+		);
+		vi.spyOn(registry, "getAvailable").mockReturnValue([model]);
 	}
 
 	async function createSession(
@@ -328,21 +322,21 @@ describe("cost gate in a running session", () => {
 		const tempDir = sessionDirectory();
 		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		authStorages.push(authStorage);
+		const modelsPath = path.join(tempDir.path(), "models.yml");
+		const modelRegistry = new ModelRegistry(authStorage, modelsPath);
 		const { session } = await createAgentSession({
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
+			modelRegistry,
 			settings: Settings.isolated({ "compaction.enabled": false, ...values }),
 			model: createCostModel(api),
-			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
 			promptTemplates: [],
 			slashCommands: [],
 			enableMCP: false,
-			enableLsp: false,
 			skipPythonPreflight: true,
 			...extra,
 		});

@@ -681,9 +681,8 @@ function getFallbackTerminalTitle(cwd: string | undefined): string | undefined {
  * When `recomposeStaticOnFailure` is set (only the composed working title
  * passes it), a native-path failure on Windows re-composes the title with the
  * failure latched — the static `:` separator — instead of emitting the
- * animated frame that just failed as OSC. Direct titles always preserve
- * verbatim: the caller's own sanitized title is the OSC fallback. The latch
- * check runs on every failure, not just the first: a direct write may latch
+ * animated frame that just failed as OSC. The latch check runs on every
+ * failure, not just the first: a non-animated write may latch
  * first, and a later working emit must still collapse to static rather than
  * emit one animated OSC frame.
  */
@@ -704,21 +703,19 @@ function writeTerminalTitle(title: string, recomposeStaticOnFailure = false): vo
 				stopTerminalTitleSpinner();
 			}
 			if (recomposeStaticOnFailure) {
-				const latched =
-					terminalTitleRuntime.extensionOverride ??
-					prefixTerminalTitle(
-						terminalTitleRuntime.prefix,
-						buildTerminalTitleWithState(
-							terminalTitleRuntime.label,
-							terminalTitleRuntime.state,
-							terminalTitleRuntime.frame,
-							terminalTitleRuntime.enabled,
-							process.platform,
-							terminalTitleRuntime.style,
-							$env as NodeJS.ProcessEnv,
-							true,
-						),
-					);
+				const latched = prefixTerminalTitle(
+					terminalTitleRuntime.prefix,
+					buildTerminalTitleWithState(
+						terminalTitleRuntime.label,
+						terminalTitleRuntime.state,
+						terminalTitleRuntime.frame,
+						terminalTitleRuntime.enabled,
+						process.platform,
+						terminalTitleRuntime.style,
+						$env as NodeJS.ProcessEnv,
+						true,
+					),
+				);
 				if (latched === lastTerminalTitle) return;
 				writeTerminalSequence(`\x1b]0;${latched}\x07`);
 				lastTerminalTitle = latched;
@@ -736,20 +733,12 @@ function writeTerminalTitle(title: string, recomposeStaticOnFailure = false): vo
  * parked panes by, else the cwd.
  */
 export function setSessionTerminalTitle(sessionName: string | undefined, cwd?: string): void {
-	// An authoritative session title (rename, new session, focus swap) supersedes
-	// any extension override so the base title tracks the real session again.
-	//
-	// It does NOT release the teardown latch. Every caller here is a routine
+	// This does NOT release the teardown latch. Every caller here is a routine
 	// session update, and several arrive from async transitions that can resume
-	// AFTER teardown restored the shell's title (an extension `newSession()`
-	// continuing past its `await`, a host update) — work `stop()` cannot
+	// AFTER teardown restored the shell's title — work `stop()` cannot
 	// cancel. Releasing here would let the emit below, and a re-armed spinner,
 	// write into the parent shell's tab. Only `initTerminalTitleState()`, the
 	// explicit terminal-ownership path, releases the latch.
-	const hadOverride = terminalTitleRuntime.extensionOverride !== undefined;
-	terminalTitleRuntime.extensionOverride = undefined;
-	if (hadOverride && terminalTitleRuntime.state === "working" && terminalTitleRuntime.enabled)
-		startTerminalTitleSpinner();
 	terminalTitleRuntime.sessionName = sanitizeTerminalTitlePart(sessionName);
 	terminalTitleRuntime.label = terminalTitleRuntime.sessionName ?? getFallbackTerminalTitle(cwd);
 	emitTerminalTitle();
@@ -829,26 +818,6 @@ export function setTerminalTitlePullRequest(pr: number | undefined): void {
 	emitTerminalTitle();
 }
 
-/**
- * Set a terminal title from an extension's `setTitle()`. Unlike the session base
- * title, this owns the terminal verbatim: periodic and run-state updates will not
- * rewrite it. Cleared when the app next sets an authoritative session title via
- * {@link setSessionTerminalTitle}, or when the extension passes an empty or blank
- * title to release its claim.
- */
-export function setExtensionTerminalTitle(title: string): void {
-	// A title that renders to nothing RELEASES the override rather than owning the
-	// terminal with it: `emitTerminalTitle` falls through on nullish only, so a
-	// latched blank would strand the title at the bare brand and silence every
-	// subsequent run-state change. Reuse the sink's own emptiness predicate so
-	// "releases its claim" means the same thing here as it does at the sink, and
-	// so the stored override is the value that will actually render.
-	terminalTitleRuntime.extensionOverride = sanitizeTerminalTitlePart(title);
-	if (terminalTitleRuntime.extensionOverride !== undefined) stopTerminalTitleSpinner();
-	else if (terminalTitleRuntime.state === "working" && terminalTitleRuntime.enabled) startTerminalTitleSpinner();
-	emitTerminalTitle();
-}
-
 export type TerminalTitleState = "idle" | "working" | "attention";
 
 export type TerminalTitleSpinnerStyle = "braille" | "centered" | "pulse" | "dots" | "line";
@@ -899,11 +868,6 @@ const terminalTitleRuntime: {
 	/** Spinner period in ms; `SPINNER_INTERVAL_STATIC` (0) pins the working separator to `:`. */
 	intervalMs: number;
 	timer: NodeJS.Timeout | undefined;
-	/** A title an extension set via `setTitle()`. While set, it owns the terminal
-	 *  title verbatim: the run-state separator never rewrites it. Cleared when the
-	 *  app next establishes an authoritative session title (rename, new session,
-	 *  focus swap) via `setSessionTerminalTitle`. */
-	extensionOverride: string | undefined;
 	/** Set by `disposeTerminalTitleState()` at teardown. While set, nothing may
 	 *  re-arm the spinner or emit an OSC title — teardown restores the shell's own
 	 *  title, so a later write would land in the parent shell's tab. Cleared only
@@ -938,7 +902,6 @@ const terminalTitleRuntime: {
 	prefix: "",
 	intervalMs: DEFAULT_TITLE_SPINNER_INTERVAL_MS,
 	timer: undefined,
-	extensionOverride: undefined,
 	disposed: false,
 	nativeTitleFailed: false,
 	handoff: false,
@@ -1004,33 +967,27 @@ export function prefixTerminalTitle(prefix: string, title: string): string {
 function emitTerminalTitle(): void {
 	// The teardown latch lives at the sink (`writeTerminalTitle`), so every path
 	// here is covered without a second check.
-	// An extension override owns the terminal verbatim; the terminal sink
-	// deduplicates repeated state updates.
 	const native = untrack(nativeRendering) && !terminalTitleRuntime.handoff;
-	const next =
-		terminalTitleRuntime.extensionOverride ??
-		prefixTerminalTitle(
-			terminalTitleRuntime.prefix,
-			native
-				? buildNativeTerminalTitle(terminalTitleRuntime.sessionName, terminalTitleRuntime.pullRequest)
-				: buildTerminalTitleWithState(
-						terminalTitleRuntime.label,
-						terminalTitleRuntime.state,
-						terminalTitleRuntime.frame,
-						terminalTitleRuntime.enabled,
-						process.platform,
-						terminalTitleRuntime.style,
-						$env as NodeJS.ProcessEnv,
-						(process.platform === "win32" && terminalTitleRuntime.nativeTitleFailed) ||
-							terminalTitleRuntime.intervalMs === SPINNER_INTERVAL_STATIC,
-					),
-		);
+	const next = prefixTerminalTitle(
+		terminalTitleRuntime.prefix,
+		native
+			? buildNativeTerminalTitle(terminalTitleRuntime.sessionName, terminalTitleRuntime.pullRequest)
+			: buildTerminalTitleWithState(
+					terminalTitleRuntime.label,
+					terminalTitleRuntime.state,
+					terminalTitleRuntime.frame,
+					terminalTitleRuntime.enabled,
+					process.platform,
+					terminalTitleRuntime.style,
+					$env as NodeJS.ProcessEnv,
+					(process.platform === "win32" && terminalTitleRuntime.nativeTitleFailed) ||
+						terminalTitleRuntime.intervalMs === SPINNER_INTERVAL_STATIC,
+				),
+	);
 	// The composed working title is the only write that can fail into an
-	// animated OSC frame: on native failure it re-pins static (`:`), while a
-	// direct `setTerminalTitle` preserves its caller's title verbatim.
+	// animated OSC frame: on native failure it re-pins static (`:`).
 	const recomposeStaticOnFailure =
 		!native &&
-		terminalTitleRuntime.extensionOverride === undefined &&
 		terminalTitleRuntime.state === "working" &&
 		terminalTitleRuntime.enabled &&
 		terminalTitleRuntime.intervalMs !== SPINNER_INTERVAL_STATIC &&
@@ -1049,7 +1006,6 @@ function startTerminalTitleSpinner(): void {
 		isStaticTitleHost() ||
 		terminalTitleRuntime.disposed ||
 		terminalTitleRuntime.timer ||
-		terminalTitleRuntime.extensionOverride !== undefined ||
 		terminalTitleRuntime.nativeTitleFailed ||
 		terminalTitleRuntime.intervalMs === SPINNER_INTERVAL_STATIC ||
 		!process.stdout.isTTY

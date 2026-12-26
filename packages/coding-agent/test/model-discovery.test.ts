@@ -684,30 +684,6 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("openai-codex", "official-live-model")).toBeDefined();
 	});
 
-	test("Codex discovery keeps a live OAuth token off a runtime provider's custom baseUrl despite a command key", async () => {
-		// An extension provider that owns /login installs its command apiKey as a
-		// fallback, so `peek` still returns the unexpired ChatGPT OAuth token.
-		await setOAuth("openai-codex", "chatgpt-oauth-token");
-		const fetch = routes({ [`${CODEX_MODELS}*`]: codexRoster("official-live-model") });
-		const registry = newRegistry(fetch);
-		const sourceId = "ext://codex-proxy";
-		try {
-			registry.registerProvider(
-				"openai-codex",
-				{
-					baseUrl: "https://codex-proxy.example/backend-api",
-					apiKey: "!printf sk-proxy-command",
-					oauth: { name: "Codex Proxy", login: async () => "proxy-login-token" },
-				},
-				sourceId,
-			);
-			await registry.refreshProvider("openai-codex", "online");
-			expect(requests(fetch)).toEqual([[CODEX_MODELS_URL, "Bearer chatgpt-oauth-token"]]);
-		} finally {
-			registry.clearSourceRegistrations(sourceId);
-		}
-	});
-
 	test("Codex discovery aborts (keeps bundled models) when any account credential fails to refresh", async () => {
 		// A partial union would be cached as the authoritative catalog and hide the failed account's models.
 		authStorage.close();
@@ -1671,48 +1647,13 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("llama.cpp", "explicit-model-default")?.contextWindow).toBe(128000);
 	});
 
-	test("llama.cpp router preset refresh honors --ctx-size when the child hasn't been loaded yet", async () => {
-		// First `/model` switch to a preset: the child is not spawned (no meta.n_ctx), but its configured window applies.
+	test("llama.cpp router preset refresh honors --ctx-size when the child has not been loaded yet", async () => {
 		cacheModels("llama.cpp", [localModel("llama.cpp", "cold-preset")]);
 		const status = { value: "unloaded", args: ["--model", "/models/c.gguf", "--ctx-size", "16384"] };
 		const registry = newRegistry(routes(llamaRoutes([{ id: "cold-preset", status }], { params: {}, n_ctx: 0 })));
 		const refreshed = await registry.refreshSelectedModelMetadata(registry.find("llama.cpp", "cold-preset")!);
 		expect(refreshed).toMatchObject({ contextWindow: 16384, maxTokens: 16384 });
 		expect(registry.find("llama.cpp", "cold-preset")?.contextWindow).toBe(16384);
-
-		// The patched metadata survives a later registry projection (an extension provider registering).
-		await setOAuth("projection-provider", "access-token", 60_000);
-		try {
-			registry.registerProvider(
-				"projection-provider",
-				{
-					api: "anthropic-messages",
-					baseUrl: "https://example.invalid/",
-					models: [
-						{
-							id: "projection-model",
-							name: "Projection Model",
-							reasoning: false,
-							input: ["text"],
-							cost: ZERO_COST,
-							contextWindow: 128000,
-							maxTokens: 8192,
-						},
-					],
-					oauth: {
-						name: "Projection OAuth",
-						login: async () => ({ access: "a", refresh: "r", expires: Date.now() + 60_000 }),
-						refreshToken: async credentials => credentials,
-						getApiKey: credentials => credentials.access,
-						modifyModels: models => models,
-					},
-				},
-				"ext://metadata-projection",
-			);
-			expect(registry.find("llama.cpp", "cold-preset")?.contextWindow).toBe(16384);
-		} finally {
-			registry.clearSourceRegistrations("ext://metadata-projection");
-		}
 	});
 
 	const loadedMeta = { meta: { n_ctx: 239104 } };

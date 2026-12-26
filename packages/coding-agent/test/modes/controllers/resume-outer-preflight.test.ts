@@ -41,15 +41,7 @@ async function createMode(opts: { flushFails?: boolean } = {}) {
 		toolRegistry,
 		rebuildSystemPrompt: async () => ({ systemPrompt: ["Test"] }),
 	});
-	const mode = new InteractiveMode(
-		session,
-		"test",
-		undefined,
-		undefined,
-		undefined,
-		undefined,
-		createModeTerminal().frame,
-	);
+	const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, createModeTerminal().frame);
 	vi.spyOn(mode, "addMessageToChat").mockReturnValue([]);
 	vi.spyOn(mode, "ensureWorkingRow").mockImplementation(() => {});
 

@@ -208,13 +208,17 @@ describe("session server-compaction UX", () => {
 				model: "gpt-5.4",
 			}),
 		);
-		const fetch = vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
-			const signal = init?.signal ?? undefined;
-			if (signal?.aborted) return Promise.reject(signal.reason);
-			return new Promise<Response>((_resolve, reject) => {
-				signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
-			});
-		});
+		const blockedFetch = Object.assign(
+			(_input: string | Request | URL, init?: RequestInit) => {
+				const signal = init?.signal ?? undefined;
+				if (signal?.aborted) return Promise.reject(signal.reason);
+				return new Promise<Response>((_resolve, reject) => {
+					signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+				});
+			},
+			{ preconnect: () => {} },
+		) as typeof globalThis.fetch;
+		const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(blockedFetch);
 		const progress: RemoteCompactionProgress[] = [];
 		const autoEvents: string[] = [];
 		session.subscribeServerCompactionProgress(update => {

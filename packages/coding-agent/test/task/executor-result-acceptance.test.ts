@@ -25,7 +25,7 @@ import {
 	type IrcWakeTurnMonitorOptions,
 	runSubagentFollowUpTurn,
 	runSubprocess,
-} from "@oh-my-pi/pi-coding-agent/task/executor";
+} from "../../src/task/executor";
 import {
 	SessionObserverRegistry,
 	type SubagentLifecyclePayload,

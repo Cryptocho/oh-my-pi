@@ -351,7 +351,6 @@ export class MCPCommandController {
 			{ initialName },
 		);
 		// The wizard takes the composer's place until it completes or is cancelled.
-		this.#ctx.closeLinkBrowser();
 		const wizard = this.#ctx.showEditorAreaDialog(() => MCPAddWizard({ model }), {
 			focus: root => findNode(root, node => node.kind === "picker" || node.kind === "list") ?? root,
 		});
@@ -1082,7 +1081,6 @@ export class MCPCommandController {
 		const manager = this.#ctx.mcpManager;
 		if (!manager) return;
 		const { configs, sources } = await loadAllMCPConfigs(getProjectDir(), {
-			extensionRoots: this.#ctx.session.effectiveExtensionRoots,
 			allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
 		});
 		const config = configs[name];
@@ -1121,7 +1119,6 @@ export class MCPCommandController {
 			builtinTransforms: resolveMCPTransformContext(this.#ctx.settings, {
 				evalActive: session.getActiveToolNames().includes("eval"),
 			}),
-			extensionRoots: session.effectiveExtensionRoots,
 			allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
 		});
 		this.#showMCPConnectionErrors(result.errors);

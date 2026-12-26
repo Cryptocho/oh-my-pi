@@ -18,7 +18,7 @@ available model, but prompting cannot.
 
 ## Entry points
 
-The package root, `@oh-my-pi/pi-coding-agent`, is the complete embedding surface. It includes `createAgentSession` and the focused `/sdk` exports, plus lower-level session, auth, model, mode, extension, and tool APIs.
+The package root, `@oh-my-pi/pi-coding-agent`, is the complete embedding surface. It includes `createAgentSession` and the focused `/sdk` exports, plus lower-level session, auth, model, mode, and built-in tool APIs.
 
 Import these core embedding APIs from the package root:
 
@@ -29,12 +29,12 @@ Import these core embedding APIs from the package root:
 - `ModelRegistry`
 - `AgentRegistry`
 - `discoverAuthStorage`
-- Discovery helpers (`discoverExtensions`, `discoverSkills`, `discoverContextFiles`, `discoverPromptTemplates`, `discoverSlashCommands`, `discoverCustomTSCommands`, `discoverMCPServers`)
+- Discovery helpers (`discoverSkills`, `discoverContextFiles`, `discoverPromptTemplates`, `discoverSlashCommands`, `discoverMCPServers`)
 - Tool factory surface (`createTools`, `BUILTIN_TOOLS`, tool classes)
 
-The narrower `@oh-my-pi/pi-coding-agent/sdk` subpath exports `createAgentSession`, its option/result types, `Settings`, `AgentRegistry`, discovery and system-prompt helpers, workspace-tree helpers, selected extension/MCP/tool types, and selected tool classes/factories. It does **not** export `SessionManager`, `AuthStorage`, or `ModelRegistry`; import those three from the package root as the examples below do.
+The narrower `@oh-my-pi/pi-coding-agent/sdk` subpath exports `createAgentSession`, its option/result types, `Settings`, `AgentRegistry`, discovery and system-prompt helpers, workspace-tree helpers, selected MCP/tool types, and selected built-in tool classes/factories. It does **not** export `SessionManager`, `AuthStorage`, or `ModelRegistry`; import those three from the package root as the examples below do.
 
-The injected `api.pi` in extensions, hooks, custom commands, and custom tools resolves the host SDK on first access. Registering callbacks or loading bundled commands does not eagerly load the full SDK and interactive composer.
+Bundled command discovery does not eagerly load the full SDK and interactive composer.
 
 ## Quick start (auto-discovery defaults)
 
@@ -74,10 +74,9 @@ If omitted, it resolves:
 - `modelRegistry`: a `ModelRegistry` using that auth store, `<agentDir>/models.yml`, effective settings, and the agent-directory model cache; background `refreshInBackground()` when the registry is not provided
 - `settings`: `await (await Settings.init({ cwd, agentDir })).cloneForCwd(cwd)`, one per session: its model preset (`/modelpreset switch`, `modelPreset`) stays with that session. Changes made later on the `Settings.init` instance itself do not reach it.
 - `sessionManager`: `SessionManager.create(cwd, SessionManager.getDefaultSessionDir(cwd, agentDir))` (file-backed)
-- skills/rules/context files/prompt templates/slash commands/extensions/custom TS commands
+- skills/rules/context files/prompt templates/Markdown slash commands
 - built-in tools via `createTools(...)`
 - MCP tools (enabled by default; Exa MCP servers are folded into native Exa integration, and browser automation MCP servers are filtered when the built-in Eval browser prelude is enabled)
-- LSP integration (enabled by default)
 - `eventBus`: new `EventBus()` unless supplied
 
 ### Required vs optional inputs
@@ -220,7 +219,7 @@ const unsubscribe = session.subscribe(event => {
 `AgentSessionEvent` includes core `AgentEvent` plus session-level events:
 
 - `auto_compaction_start` / `auto_compaction_end`
-- `manual_compaction_start` / `manual_compaction_end` (`compact()`, `/compact`, extension `ctx.compact()`)
+- `manual_compaction_start` / `manual_compaction_end` (`compact()`, `/compact`)
 - `auto_retry_start` / `auto_retry_end`
 - `retry_fallback_applied` / `retry_fallback_succeeded`
 - `model_changed`
@@ -248,10 +247,8 @@ on queued input, a peer message, a background job or a child agent, with
 `session.isRunActive`, `session.wakeSources` and `session.waitForRunEnd()` to
 inspect or await the run.
 
-The RPC and JSON print streams and the extension `agent_end` keep their
-per-loop shape: every stopped loop is an `agent_end`, with
-`isTerminal: false` (RPC/JSON) or `willContinue: true` (extensions) while
-the run goes on.
+The RPC and JSON print streams keep their per-loop shape: every stopped loop
+is an `agent_end`, with `isTerminal: false` while the run goes on.
 
 ## Prompt lifecycle
 
@@ -259,11 +256,10 @@ the run goes on.
 
 Behavior:
 
-1. optional command/template expansion (`/` commands, custom commands, file slash commands, prompt templates)
+1. optional command/template expansion (`/` built-ins, Markdown slash commands, prompt templates)
 2. if currently streaming:
    - `streamingBehavior: "steer" | "followUp"` chooses how `prompt()` queues
    - without it, a turn the agent started on its own (an IRC wake, a background-job delivery, a scheduled continuation) is waited out and the prompt runs next; it is rejected while another client prompt is in flight
-   - extension `sendUserMessage(content)` defaults to steer when `deliverAs` is omitted
    - queued messages are preserved instead of throwing work away
 3. if idle:
    - validates model + API key
@@ -300,11 +296,11 @@ async function closeEmbeddedSession(session: AgentSession, closeHostInputAndUi: 
 }
 ```
 
-During asynchronous disposal, the session records and synchronously flushes its exit diagnostic, emits `session_shutdown` once, stops extension fallback timers, aborts retries, compaction, and the active agent turn, and gives post-prompt and auto-learn work bounded time to settle. It then tears down session-owned async jobs, eval kernels, browser tabs, native computer sessions, MCP connections, advisor state, and memory state concurrently. These subsystem drains are best-effort and bounded where applicable; failures are logged rather than preventing the remaining subsystem cleanup.
+During asynchronous disposal, the session records and synchronously flushes its exit diagnostic, emits `session_shutdown` once, aborts retries, compaction, and the active agent turn, and gives post-prompt and auto-learn work bounded time to settle. It then tears down session-owned async jobs, eval kernels, browser tabs, native computer sessions, MCP connections, advisor state, and memory state concurrently. These subsystem drains are best-effort and bounded where applicable; failures are logged rather than preventing the remaining subsystem cleanup.
 
 Only after work capable of appending session entries has settled does disposal clean up an empty moved session, close the `SessionManager`, close provider session state, disconnect the agent, and remove listeners. A failure from the final persistence cleanup or `SessionManager.close()` rejects the shared disposal promise; individual provider-session close failures are logged.
 
-## Tools and extension integration
+## Built-in tools and MCP
 
 ### Built-ins and filtering
 
@@ -312,23 +308,7 @@ Only after work capable of appending session entries has settled does disposal c
 - `toolNames` requests named tools and can enable tools that are disabled by
   default; by itself it is **not** an allowlist.
 - Set `restrictToolNames: true` to limit the session to the names in
-  `toolNames`. Restricted sessions disable ambient MCP, extensions, custom
-  commands, and LSP by default.
-- Restricted children retain hooks/providers from the parent's
-  `preloadedPreparedExtensions`, rebound to their own session. Their contributed
-  tools cannot extend or replace the restricted tool set, even when registered
-  later, unless `allowRestrictedExtensionTools: true`.
-- `allowRestrictedExtensionTools: true` admits tools registered by those bound
-  extensions, including same-name overrides of built-ins (for example a
-  sandboxed `bash`). An admitted tool starts active only when its name appears
-  in `toolNames`; the extension can enable or hide tools afterwards with
-  `pi.setActiveTools(...)`. Extension sources stay restricted (no discovery,
-  inline `extensions`, or extension paths). Restricted task subagents of the
-  session, including revived ones, inherit the opt-in. Isolated (worktree)
-  subagents bind no parent extensions, so nothing is admitted there.
-- In a restricted session, SDK-supplied `customTools` are excluded unless
-  `allowRestrictedCustomTools: true` and their names also appear in
-  `toolNames`.
+  `toolNames`. Restricted sessions skip ambient MCP discovery.
 - Hidden tools (for example `yield`) are opt-in unless required by options.
 
 ```ts
@@ -338,25 +318,6 @@ const { session } = await createAgentSession({
 	requireYieldTool: true,
 });
 ```
-
-### Extensions
-
-- `extensions`: inline `ExtensionFactory[]`. In-process child sessions rebind
-  them; worker-thread subagents cannot import a closure and run without them
-  (see [Extension loading](./extension-loading.md#restricted-children-and-revival)).
-  Hooks that must run there belong in an extension file.
-- `additionalExtensionPaths`: load extra extension files
-- `disableExtensionDiscovery`: disable ambient scanning; explicit paths and
-  inline factories still load
-- `preloadedExtensions`: reuse an extension set loaded early by the same
-  session-owning process. Never pass loaded extension instances from a parent
-  to another session; use `preloadedPreparedExtensions` so each session gets its
-  own `ExtensionAPI` binding.
-- `preloadedPreparedExtensions`: already-imported factories to rebind, including
-  in restricted children; does not reevaluate the module graph.
-- `extensionRoots`: a live owner-root provider for child discovery and revival.
-  Its explicit roots, discovery mode, and configured roots take precedence over
-  the child's local extension-loading inputs.
 
 ### Runtime tool set changes
 
@@ -374,12 +335,10 @@ System prompt is rebuilt to reflect active tool changes.
 Use these when you want partial control without recreating internal discovery logic:
 
 - `discoverAuthStorage(agentDir?, options?)` (effective settings/cwd and credential-discovery options)
-- `discoverExtensions(cwd?)`
 - `discoverSkills(cwd?, _agentDir?, settings?)`
 - `discoverContextFiles(cwd?, _agentDir?, disabledExtensions?)`
 - `discoverPromptTemplates(cwd?, agentDir?)`
 - `discoverSlashCommands(cwd?)`
-- `discoverCustomTSCommands(cwd?, agentDir?)`
 - `discoverMCPServers(cwd?)`
 - `buildSystemPrompt(options?)`
 
@@ -387,8 +346,7 @@ Use these when you want partial control without recreating internal discovery lo
 
 - `hasUI` defaults to `false`; enable it only for hosts with interactive UI.
 - `interactivePrompts` defaults to `hasUI`. A non-TUI host that can answer
-  synchronous prompts can set it to `true` to enable `ask` without enabling
-  UI-only startup behavior such as LSP warmup.
+  synchronous prompts can set it to `true` to enable `ask`.
 - `telemetry: {}` enables agent-loop OpenTelemetry spans. Without a registered
   host OpenTelemetry SDK, the API uses a no-op tracer.
 - `additionalDirectories` adds absolute or cwd-relative workspace roots.
@@ -419,23 +377,17 @@ Process-wide state that follows one settings instance — setting effects (theme
 ```ts
 type CreateAgentSessionResult = {
 	session: AgentSession;
-	extensionsResult: LoadExtensionsResult;
 	setToolUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
 	mcpManager?: MCPManager;
 	modelFallbackMessage?: string;
-	lspServers?: Array<{
-		name: string;
-		status: "connecting" | "ready" | "error" | "available";
-		fileTypes: string[];
-		error?: string;
-	}>;
 	startBackgroundModelDiscovery?: () => Promise<void>;
 	eventBus: EventBus;
 	subagentEventBus?: EventBus;
 };
 ```
 
-Use `setToolUIContext(...)` only if your embedder provides UI capabilities that tools/extensions should call into.
+`setToolUIContext(...)` provides the host's dialog UI to built-in tools such as
+`ask`; `hasUI` indicates whether interactive prompts are available.
 
 `subagentEventBus` carries `task:subagent:*` observability frames across the session tree. UI hosts can call `startBackgroundModelDiscovery()` after their first paint to start cache-aware online model discovery.
 
@@ -444,12 +396,6 @@ Use `setToolUIContext(...)` only if your embedder provides UI capabilities that 
 `createAgentSession()` runs two background optimizations to overlap I/O with the rest of session setup:
 
 - **Model-host warm-up.** `prewarmModelConnection(model)` (`packages/ai/src/providers/connection-prewarm.ts`) sends a credential-less `HEAD` to the model's API origin through the same transport (proxy, extra CA, TLS options) real requests use, so the next request reuses the pooled socket instead of paying DNS + TCP + TLS. The SDK fires it as soon as the model is resolved, overlapping session setup; the interactive UI repeats it while idle (first frame, model change, typing), throttled to once per 30 s per origin. First-party Anthropic resolves its official endpoint up front and probes Claude Code's `/api/hello`; every other model warms only the origin its last inference request actually reached, so dispatch-time rewrites (Copilot plan hosts, `MOONSHOT_BASE_URL`, regional hosts) are never guessed and nothing is warmed before the first request. The origin must be the provider's own endpoint (its bundled base URL host or a KDL `endpoint-hosts` entry): custom `models.yml` providers, built-in provider ids routed to a gateway, and `ANTHROPIC_BASE_URL`/Foundry gateways are never probed. Failures are silently skipped. Applies to every mode (interactive, print, RPC, ACP).
-- **Conditional LSP warmup.** Startup LSP servers (those returned by `discoverStartupLspServers(cwd)`) are only warmed when **all** of these hold:
-   - LSP integration is enabled on the session options and `lsp.enabled` is `true`, **and**
-   - `options.hasUI === true` (interactive TUI), **and**
-   - the `lsp.lazy` setting is disabled (it defaults to `true`).
-
-   With `lsp.lazy` enabled — the default — no language servers are launched at startup at all; each server cold-starts on first use, i.e. when the agent invokes the `lsp` tool or an edit/write touches a file whose extension matches the server's `fileTypes`. Print / script / RPC / ACP invocations (`hasUI=false`) skip the warmup regardless of the setting: they don't render the warmup status indicator and typically finish before the language servers would stabilize, so warming them just spends CPU parsing big `initialize` responses concurrently with the LLM stream consumer and jitters perceived latency. Tools that actually need an LSP server still spin one up on demand through `getOrCreateClient()` — only the _startup_ warmup is skipped. The returned `lspServers` field in `CreateAgentSessionResult` is still populated for UI sessions in lazy mode — recognized servers are discovered (no processes spawned) and reported with status `"available"` so the welcome screen and `/status` can list them; it is `undefined` when LSP integration or `lsp.enabled` is disabled, or `hasUI` is false. Turning `lsp.lazy` off mid-session (via `/settings` or any `settings.set()`/reload) runs the same warmup once for those servers, updating their status in place and emitting the usual `lsp:startup` event.
 
 ## Minimal controlled embed example
 
@@ -479,7 +425,6 @@ const { session } = await createAgentSession({
 	toolNames: ["read", "grep", "glob", "edit", "write"],
 	restrictToolNames: true,
 	enableMCP: false,
-	enableLsp: true,
 });
 
 session.subscribe(event => {

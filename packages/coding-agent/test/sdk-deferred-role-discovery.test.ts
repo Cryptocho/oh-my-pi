@@ -2,30 +2,11 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { CreateAgentSessionOptions, ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 const ENV_KEYS = ["LM_STUDIO_BASE_URL", "OLLAMA_BASE_URL", "OLLAMA_HOST", "OLLAMA_CONTEXT_LENGTH"] as const;
 const savedEnv = ENV_KEYS.map(key => [key, Bun.env[key]] as const);
-
-const runtimeProvider: ExtensionFactory = pi => {
-	pi.registerProvider("runtime-provider", {
-		baseUrl: "https://runtime.example.com/v1",
-		apiKey: "RUNTIME_KEY",
-		api: "openai-completions",
-		models: [
-			{
-				id: "runtime-model",
-				name: "Runtime Model",
-				reasoning: false,
-				input: ["text"],
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-				contextWindow: 128000,
-				maxTokens: 8192,
-			},
-		],
-	});
-};
 
 interface RoleCase {
 	issue: string;
@@ -42,11 +23,19 @@ interface RoleCase {
 // cases) a stray bundled-provider key would win `pickDefaultAvailableModel` and mask the still-unresolved role.
 const CASES: RoleCase[] = [
 	{
-		// Extensions register their providers after the SDK's early `defaultRoleSpec` resolution.
-		issue: "#3569 default role on an extension-registered provider",
+		// A configured discovery provider is not in the early cached catalog yet.
+		issue: "#3569 default role on a configured provider",
+		providers: {
+			"runtime-provider": {
+				baseUrl: "https://runtime.example.com/v1",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "openai-models-list" },
+			},
+		},
+		routes: { "https://runtime.example.com/v1/models": { data: [{ id: "runtime-model" }] } },
 		keys: ["openai"],
 		role: ["default", "runtime-provider/runtime-model"],
-		options: { extensions: [runtimeProvider] },
 	},
 	{
 		// Discovery-only local providers ship no bundled models; main.ts discovers only after createAgentSession.

@@ -1,7 +1,7 @@
 /**
  * Session factory for `omp compress`.
  *
- * Deliberately minimal: two custom tools, no extensions, no MCP, no IRC, no LSP,
+ * Deliberately minimal: two custom tools, no extensions, no MCP, no IRC,
  * no file or shell access. Everything the agent needs arrives in the conversation,
  * so nothing outside the source text can influence the output.
  */
@@ -9,7 +9,7 @@ import { getProjectDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../config/model-registry";
 import { formatModelString, resolveCliModel } from "../config/model-resolver";
 import { Settings } from "../config/settings";
-import { createAgentSession, discoverAuthStorage } from "../sdk";
+import { createAgentSessionWithBuiltinDefinitions, discoverAuthStorage } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import systemPrompt from "./prompts/system.md" with { type: "text" };
 import type { CompressProtocol } from "./protocol";
@@ -39,36 +39,35 @@ export async function createCompressSession(options: {
 	if (resolved && (resolved.error || !resolved.model)) {
 		throw new Error(resolved.error ?? `Model "${options.model}" not found`);
 	}
-	const { session } = await createAgentSession({
-		cwd,
-		settings,
-		authStorage,
-		modelRegistry,
-		cacheWarming: "off",
-		...(resolved?.model ? { model: resolved.model } : {}),
-		customTools: [options.protocol.rewriteTool(), options.protocol.approveTool()],
-		toolNames: ["rewrite", "approve"],
-		restrictToolNames: true,
-		allowRestrictedCustomTools: true,
-		// Replace the default blocks outright: a compressor needs its own contract, not
-		// the coding-agent workflow. Every discovery source below defaults to ON when
-		// omitted, and each one would inject instruction-shaped project text into a
-		// session whose only legitimate input is the source document.
-		systemPrompt: [systemPrompt.trim()],
-		skills: [],
-		rules: [],
-		contextFiles: [],
-		promptTemplates: [],
-		slashCommands: [],
-		disableExtensionDiscovery: true,
-		enableMCP: false,
-		enableIrc: false,
-		enableLsp: false,
-		hasUI: false,
-		autoApprove: true,
-		agentId: options.agentId ?? "Compress",
-		agentDisplayName: "compress",
-	});
+	const { session } = await createAgentSessionWithBuiltinDefinitions(
+		{
+			cwd,
+			settings,
+			authStorage,
+			modelRegistry,
+			cacheWarming: "off",
+			...(resolved?.model ? { model: resolved.model } : {}),
+			toolNames: ["rewrite", "approve"],
+			restrictToolNames: true,
+			// Replace the default blocks outright: a compressor needs its own contract, not
+			// the coding-agent workflow. Every discovery source below defaults to ON when
+			// omitted, and each one would inject instruction-shaped project text into a
+			// session whose only legitimate input is the source document.
+			systemPrompt: [systemPrompt.trim()],
+			skills: [],
+			rules: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableIrc: false,
+			hasUI: false,
+			autoApprove: true,
+			agentId: options.agentId ?? "Compress",
+			agentDisplayName: "compress",
+		},
+		[options.protocol.rewriteTool(), options.protocol.approveTool()],
+	);
 	const active = resolved?.model ?? session.model;
 	return { session, model: active ? formatModelString(active) : "session default" };
 }

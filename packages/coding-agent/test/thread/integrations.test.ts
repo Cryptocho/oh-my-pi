@@ -1,13 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
-import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import type { CustomTool, CustomToolContext } from "../../src/extensibility/custom-tools/types";
-import { bindPreparedExtensions, importExtensionModule } from "../../src/extensibility/extensions/loader";
-import type { PreparedExtension } from "../../src/extensibility/extensions/types";
 import { type LocalProtocolOptions, resolveLocalRoot } from "../../src/internal-urls/local-protocol";
 import { IrcBus } from "../../src/irc/bus";
 import { MCPManager } from "../../src/mcp/manager";
@@ -118,7 +116,6 @@ describe("integrations thread service", () => {
 	});
 
 	afterEach(async () => {
-		vi.restoreAllMocks();
 		await fixture.stop();
 		MCPManager.resetForTests();
 		await manager.disconnectAll();
@@ -234,14 +231,12 @@ describe("integrations thread service", () => {
 	it("makes bridged executor options and local-protocol getters synchronous in the worker", async () => {
 		let artifacts = path.join(dir, "artifacts-a");
 		const local: LocalProtocolOptions = { getArtifactsDir: () => artifacts, getSessionId: () => "parent" };
-		const roots = { explicit: ["/ext"], mode: "merge" as const, configured: [], configuredLevel: "user" as const };
 		const options: ExecutorOptions = {
 			cwd: dir,
 			agent: { name: "probe", description: "probe", systemPrompt: "", source: "bundled" },
 			task: "t",
 			index: 0,
 			id: "probe-0",
-			extensionRoots: () => roots,
 			localProtocolOptions: local,
 			customTools: [
 				{
@@ -256,7 +251,6 @@ describe("integrations thread service", () => {
 		};
 		const read = await probe.readOptions(bridgeIntegrationOptions(options));
 		expect(read).toEqual({
-			roots,
 			localRoot: resolveLocalRoot(local),
 			approvalTargets: ["a.txt"],
 		});
@@ -264,39 +258,6 @@ describe("integrations thread service", () => {
 		expect(await probe.localRoot(local)).toBe(resolveLocalRoot(local));
 		artifacts = path.join(dir, "artifacts-b");
 		expect(await probe.localRoot(local)).toBe(resolveLocalRoot(local));
-	}, 20_000);
-
-	it("re-binds a parent-prepared extension against the worker's own ExtensionAPI", async () => {
-		const prepared = await importExtensionModule(path.join(FIXTURES, "integrations-extension.ts"), dir);
-		expect(prepared.error).toBeNull();
-		const local = await bindPreparedExtensions([prepared], dir);
-		expect(local.extensions.flatMap(extension => [...extension.commands.keys()])).toEqual(["thread-main"]);
-
-		expect(await probe.bindExtensions([prepared], dir)).toEqual({ commands: ["thread-worker"], errors: [] });
-	}, 20_000);
-
-	it("binds module-backed extensions in the worker and reports, once, an inline factory it cannot import", async () => {
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const inline: PreparedExtension = {
-			path: "<inline-0>",
-			resolvedPath: "<inline-0>",
-			factory: function sdkInlineFactory(pi) {
-				pi.registerCommand("inline-hook", { description: "SDK inline factory", handler: async () => {} });
-			},
-			error: null,
-		};
-		const fileBacked = await importExtensionModule(path.join(FIXTURES, "integrations-extension.ts"), dir);
-
-		// Two worker-hosted spawns: neither treats the `<inline-0>` source id as a module to import.
-		for (let spawn = 0; spawn < 2; spawn++) {
-			expect(await probe.bindExtensions([inline, fileBacked], dir)).toEqual({
-				commands: ["thread-worker"],
-				errors: [],
-			});
-		}
-		// The lost hooks are reported by the parent once, naming the extension, not dropped silently.
-		const reports = warn.mock.calls.filter(([, context]) => context?.extension === inline.path);
-		expect(reports.map(([, context]) => context)).toEqual([{ extension: "<inline-0>", factory: "sdkInlineFactory" }]);
 	}, 20_000);
 });
 

@@ -42,6 +42,7 @@ describe("AgentSession advisor provider-options parity", () => {
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
 	let model: Model;
+	let modelsPath: string;
 	let cacheDir: TempDir;
 	let tempDir: TempDir;
 	let session: AgentSession;
@@ -49,13 +50,14 @@ describe("AgentSession advisor provider-options parity", () => {
 
 	beforeAll(() => {
 		authStorage = createInMemoryAuthStorage();
-		authStorage.keys.setRuntime("anthropic", "test-key");
+		authStorage.keys.setRuntime("google", "test-key");
 		// Isolated discovery cache keeps the bundled catalog authoritative.
 		cacheDir = TempDir.createSync("pi-advisor-parity-cache-");
-		modelRegistry = new ModelRegistry(authStorage, cacheDir.join("models.yml"), {
+		modelsPath = cacheDir.join("models.yml");
+		modelRegistry = new ModelRegistry(authStorage, modelsPath, {
 			cacheDbPath: cacheDir.join("models.db"),
 		});
-		model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		model = getBundledModel("google", "gemini-3.5-flash")!;
 	});
 
 	afterAll(() => {
@@ -103,7 +105,7 @@ describe("AgentSession advisor provider-options parity", () => {
 			advisorStreamFn: capture,
 			...options.config,
 		});
-		session.settings.setModelRole("advisor", options.role ?? "anthropic/claude-sonnet-4-5");
+		session.settings.setModelRole("advisor", options.role ?? `${model.provider}/${model.id}`);
 		options.beforeEnable?.(session);
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		const advisor = session.getAdvisorAgent();
@@ -121,7 +123,7 @@ describe("AgentSession advisor provider-options parity", () => {
 				transformProviderContext: async <T>(context: T): Promise<T> => context,
 			},
 		});
-		// A live Codex global opt-in must not opt this Anthropic advisor into WebSockets.
+		// A live Codex global opt-in must not opt this Google advisor into WebSockets.
 		cfgProvidersOpenaiWebsockets.set(session.settings, "on");
 		await advisor.prompt("ping").catch(() => {});
 
@@ -167,14 +169,20 @@ describe("AgentSession advisor provider-options parity", () => {
 		const fixture = responsesEndpoint();
 		const advisorModel = getBundledModel("openai", "gpt-5.4");
 		const baseUrl = `${fixture.server.url.origin}/v1`;
-		authStorage.keys.setRuntime("openai", "test-key");
-		modelRegistry.registerProvider("openai", {
-			api: "openai-responses",
-			apiKey: "test-key",
-			baseUrl,
-			models: [{ ...advisorModel, baseUrl, contextWindow: 128_000, maxTokens: 16_000, preferWebsockets }],
-		});
 		try {
+			await Bun.write(
+				modelsPath,
+				JSON.stringify({
+					providers: {
+						openai: {
+							baseUrl,
+							apiKey: "test-key",
+							modelOverrides: { [advisorModel.id]: { preferWebsockets } },
+						},
+					},
+				}),
+			);
+			await modelRegistry.reapplyModelPolicies();
 			const { advisor } = startAdvisor({
 				config: { advisorStreamFn: undefined },
 				role: `openai/${advisorModel.id}`,
@@ -184,7 +192,9 @@ describe("AgentSession advisor provider-options parity", () => {
 			expect(fixture.requests).toHaveLength(preferWebsockets ? 1 : 0);
 			expect(fixture.httpRequests).toHaveLength(preferWebsockets ? 0 : 1);
 		} finally {
-			modelRegistry.unregisterProvider("openai");
+			await Bun.write(modelsPath, JSON.stringify({ providers: {} }));
+			await modelRegistry.reapplyModelPolicies();
+			authStorage.keys.removeConfig("openai");
 			await fixture.server.stop(true);
 		}
 	});
@@ -227,7 +237,7 @@ describe("AgentSession advisor provider-options parity", () => {
 	it("propagates the advisor's own provider session id via metadata.user_id, distinct from the main agent (#6625)", async () => {
 		const { mainAgent, advisor, captured } = startAdvisor();
 		await advisor.prompt("ping").catch(() => {});
-		const mainSessionId = metadataSessionId({ metadata: mainAgent.metadataForProvider("anthropic") });
+		const mainSessionId = metadataSessionId({ metadata: mainAgent.metadataForProvider(model.provider) });
 		expect(metadataSessionId(captured[0])).toBe(advisor.sessionId!);
 		expect(mainSessionId).toBeTruthy();
 		expect(metadataSessionId(captured[0])).not.toBe(mainSessionId);
@@ -257,7 +267,7 @@ describe("AgentSession advisor provider-options parity", () => {
 		const pooledStorage = createInMemoryAuthStorage();
 		try {
 			await pooledStorage.credentials.set(
-				"anthropic",
+				"google",
 				["a", "b", "c"].map(suffix => ({
 					type: "oauth" as const,
 					access: `access-${suffix}`,
@@ -268,10 +278,10 @@ describe("AgentSession advisor provider-options parity", () => {
 					orgId: `org-${suffix}`,
 				})),
 			);
-			pooledStorage.keys.setRuntime("anthropic", "runtime-key");
+			pooledStorage.keys.setRuntime("google", "runtime-key");
 			const accountPoolScope = new SessionAccountPoolScope(
 				pooledStorage,
-				{ anthropic: ["email:c@example.com|org:org-c"] },
+				{ google: ["email:c@example.com|org:org-c"] },
 				sessionManager.getSessionId(),
 			);
 			const registry = new ModelRegistry(pooledStorage, tempDir.join("models.yml"), {
@@ -286,11 +296,11 @@ describe("AgentSession advisor provider-options parity", () => {
 			});
 			const ids = [advisor.sessionId!, mainAgent.sessionId!];
 			expect(await resolveApiKeyOnce(await advisor.getApiKey!(model))).toBe("access-c");
-			for (const id of ids) expect(await pooledStorage.keys.get("anthropic", id)).toBe("access-c");
+			for (const id of ids) expect(await pooledStorage.keys.get("google", id)).toBe("access-c");
 
 			// Dispose lifts the pool from every provider session id the session restricted.
 			await session.dispose();
-			for (const id of ids) expect(await pooledStorage.keys.get("anthropic", id)).toBe("runtime-key");
+			for (const id of ids) expect(await pooledStorage.keys.get("google", id)).toBe("runtime-key");
 		} finally {
 			await session.dispose();
 			pooledStorage.close();

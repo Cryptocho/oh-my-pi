@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -12,7 +11,6 @@ import { createSessionDefaults } from "./helpers/session-defaults";
 import { headlessArgs } from "./helpers/Ucodingagen29";
 
 afterEach(() => {
-	clearOmpExtensionCliRoots();
 	logger.endTiming();
 });
 
@@ -29,7 +27,6 @@ describe("startup timing after a headless runner starts", () => {
 		let recordedDuringPrompt: boolean | undefined;
 		const session = {
 			...createSessionDefaults(),
-			extensionRunner: undefined,
 			model: { provider: "anthropic", id: "test-model" },
 			settings: Settings.isolated(),
 			sessionManager: manager,
@@ -49,9 +46,9 @@ describe("startup timing after a headless runner starts", () => {
 		const savedTiming = process.env.PI_TIMING;
 		delete process.env.PI_TIMING;
 		try {
-			await runRootCommand(headlessArgs(["--print", "hello"], dir.path()), ["--print", "hello"], {
+			await runRootCommand(headlessArgs(["--print", "hello"], dir.path()), {
 				discoverAuthStorage: async () => authStorage,
-				settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
+				settings: Settings.isolated(),
 				createAgentSession: async () => ({ session }) as unknown as CreateAgentSessionResult,
 			});
 		} finally {
@@ -70,9 +67,9 @@ describe("startup timing after a headless runner starts", () => {
 		// The ACP server never returns; the stub stops it with a sentinel once it has observed.
 		const stopServing = new Error("stop ACP server");
 		try {
-			await runRootCommand(headlessArgs(["--mode", "acp"], dir.path()), ["--mode", "acp"], {
+			await runRootCommand(headlessArgs(["--mode", "acp"], dir.path()), {
 				discoverAuthStorage: async () => authStorage,
-				settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
+				settings: Settings.isolated(),
 				runAcpMode: async () => {
 					recordedWhileServing = spanRecorded();
 					throw stopServing;

@@ -88,7 +88,6 @@ async function runEvalAgentAndWait(args: unknown, options: EvalAgentBridgeOption
 function settings(overrides: Record<string, unknown> = {}): Settings {
 	return Settings.isolated({
 		"task.isolation.enabled": false,
-		"task.enableLsp": true,
 		"task.perCallModel": "on",
 		...overrides,
 	});
@@ -117,7 +116,7 @@ function makeSession(options: SessionOptions = {}): ToolSession {
 		settings: options.settings ?? settings(),
 		asyncJobManager,
 		taskDepth: options.depth ?? 0,
-		enableLsp: true,
+
 		agentOutputManager: options.outputManager,
 		getSessionFile: () => options.sessionFile ?? null,
 		getSessionSpawns: () => options.spawns ?? "*",
@@ -311,7 +310,7 @@ describe("runEvalAgent", () => {
 			description: "My Agent",
 			// No per-call override: the agent's own frontmatter model applies.
 			modelOverride: ["p/current"],
-			enableLsp: true,
+
 			enableIrc: true,
 			keepAlive: true,
 		});

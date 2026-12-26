@@ -21,9 +21,6 @@ import type {
 	RpcDesktopStatusSnapshot,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
-	RpcHostToolResult,
-	RpcHostToolUpdate,
-	RpcHostUriResult,
 	RpcPromptResultFrame,
 	RpcSessionState,
 	RpcSubagentSnapshot,
@@ -32,7 +29,7 @@ import type { RpcGoalCommand, RpcGoalResult } from "../../../packages/coding-age
 import type { TodoPhase } from "../../../packages/coding-agent/src/tools/details/todo";
 import type { Goal } from "../../../packages/coding-agent/src/tools/details/goal";
 import type { SubagentRunEnd } from "../../../packages/coding-agent/src/task/session-observer-registry";
-import type { DesktopAppBridge, ProjectBridge, ProjectRef, RpcDesktopFrame } from "../bridge";
+import type { DesktopAppBridge, ProjectBridge, ProjectRef } from "../bridge";
 import type { DraftStore } from "./draft-store";
 import type { RemoteDataAdapter } from "./remote/adapter";
 export {
@@ -151,10 +148,6 @@ export type SessionEvent =
 	  }
 	| { type: "prompt.result"; result: RpcPromptResultFrame }
 	| { type: "extension.request"; request: RpcExtensionUIRequest }
-	| { type: "host.tool"; request: Extract<RpcDesktopFrame, { type: "host_tool_call" }> }
-	| { type: "host.tool.cancel"; request: Extract<RpcDesktopFrame, { type: "host_tool_cancel" }> }
-	| { type: "host.uri"; request: Extract<RpcDesktopFrame, { type: "host_uri_request" }> }
-	| { type: "host.uri.cancel"; request: Extract<RpcDesktopFrame, { type: "host_uri_cancel" }> }
 	| { type: "connection"; connected: boolean; error?: string };
 
 export interface ToolActivity {
@@ -410,9 +403,6 @@ export interface SessionCommandAPI {
 	setTodos?(phases: TodoPhase[]): Promise<TodoPhase[]>;
 	cancelSubagent?(subagentId: string): Promise<void>;
 	steerSubagent?(subagentId: string, message: string): Promise<void>;
-	sendHostToolResult?(result: RpcHostToolResult): Promise<void>;
-	sendHostToolUpdate?(update: RpcHostToolUpdate): Promise<void>;
-	sendHostUriResult?(result: RpcHostUriResult): Promise<void>;
 }
 
 export interface SessionConnection {

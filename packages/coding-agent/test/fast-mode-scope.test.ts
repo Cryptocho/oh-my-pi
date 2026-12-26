@@ -301,7 +301,7 @@ describe("/fast targets the current model's service-tier family", () => {
 				outputs.push(message);
 			},
 			refreshCommands: () => {},
-			reloadPlugins: async () => {},
+			reloadBuiltins: async () => {},
 		});
 		return { result, outputs };
 	}

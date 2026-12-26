@@ -153,40 +153,6 @@ describe("ModelRegistry lazy bundled composition", () => {
 		expect(await canRuleOut((await startupJudgeFixture({ unreadableCache: true })).registry)).toBe(false);
 	});
 
-	test("does not mistake an OAuth catalog modifier's bootstrap chat row for the live roster", async () => {
-		const { registry, authStorage } = await startupJudgeFixture();
-		const provider = "startup-judge-projection";
-		const sourceId = "ext://startup-judge-projection";
-		const judge = nativeJudgeFixture(provider);
-		let calls = 0;
-		const access = { access: "test-access", refresh: "test-refresh", expires: Date.now() + 60_000 };
-		registry.registerProvider(
-			provider,
-			{
-				api: "openai-completions",
-				baseUrl: "https://example.invalid/v1",
-				models: [{ ...textModel, id: "bootstrap", name: "Bootstrap" }],
-				oauth: {
-					name: "Startup Judge Projection",
-					login: async () => access,
-					refreshToken: async credentials => credentials,
-					getApiKey: credentials => credentials.access,
-					modifyModels: models => {
-						calls++;
-						return models.map(model => (model.provider === provider ? judge : model));
-					},
-				},
-			},
-			sourceId,
-		);
-		cleanup.push(() => registry.clearSourceRegistrations(sourceId));
-		expect(await canRuleOut(registry)).toBe(true);
-		await authStorage.credentials.set(provider, { type: "oauth", ...access });
-		expect(await canRuleOut(registry)).toBe(false);
-		expect(calls).toBe(0);
-		expect(availableApi(registry, model => model.provider === provider)).toBe("typesafe");
-	});
-
 	test.each([false, true])(
 		"background refresh tracks startup cache replay even after a replay error (refresh already queued: %s)",
 		async alreadyQueued => {
@@ -231,7 +197,7 @@ describe("ModelRegistry lazy bundled composition", () => {
 		},
 	);
 
-	test.each(["literal-id", "registration"] as const)("startup role fallback identifies %s", async reason => {
+	test("startup role fallback identifies a competitor literal id", async () => {
 		const { dir, authStorage } = await fixtureDir("role-fallback");
 		const [provider, competitor] = ["role-fixture", "other-fixture"];
 		const pattern = `${provider}/example:high`;
@@ -242,27 +208,24 @@ describe("ModelRegistry lazy bundled composition", () => {
 			auth: "none" as const,
 			models: [{ id: "example", name: "Example" }],
 		};
-		const competitorId = reason === "literal-id" ? pattern : "other";
 		await Bun.write(
 			configPath,
 			JSON.stringify({
 				providers: {
 					[provider]: config,
-					[competitor]: { ...config, models: [{ id: competitorId, name: "Other" }] },
+					[competitor]: { ...config, models: [{ id: pattern, name: "Other" }] },
 				},
 			}),
 		);
 		const registry = new ModelRegistry(authStorage, configPath, { settings: Settings.isolated() });
-		if (reason === "registration") registry.registerProvider(competitor, { baseUrl: config.baseUrl });
 		const timing = track(spyOn(logger, "time"));
 		const result = await tryResolveStartupModelRole({ provider, pattern }, registry, undefined, () =>
 			registry.hydrateCredentialScopedModelCaches(new Set([competitor])),
 		);
 		expect(result).toBeUndefined();
-		const label = reason === "literal-id" ? "collision:literal-id" : "conservative:registration";
-		expect(timing).toHaveBeenCalledWith(`resolveDefaultModelRole:scope:${label}:${competitor}`);
+		expect(timing).toHaveBeenCalledWith(`resolveDefaultModelRole:scope:collision:literal-id:${competitor}`);
 		const pool = registry.getAvailableForProviders(new Set([provider, competitor]));
-		expect(parseModelPattern(pattern, pool).model?.provider).toBe(reason === "literal-id" ? competitor : provider);
+		expect(parseModelPattern(pattern, pool).model?.provider).toBe(competitor);
 	});
 
 	test("resolves a configured effort with a synthesized competitor roster that cannot shadow it", async () => {
@@ -279,19 +242,26 @@ describe("ModelRegistry lazy bundled composition", () => {
 	test("scoped snapshots retain live availability and cannot be mutated through returned arrays", async () => {
 		const { dir, authStorage } = await fixtureDir("scoped-snapshot");
 		const settings = Settings.isolated();
-		const registry = new ModelRegistry(authStorage, path.join(dir, "models.yml"), { settings });
+		const modelsPath = path.join(dir, "models.yml");
 		const provider = "snapshot-fixture";
 		const providers = new Set([provider]);
+		const writeConfig = (baseUrl: string, id: string, contextWindow: number) =>
+			Bun.write(
+				modelsPath,
+				JSON.stringify({
+					providers: {
+						[provider]: {
+							api: "openai-completions",
+							baseUrl,
+							auth: "none",
+							models: [{ ...textModel, id, name: id, contextWindow }],
+						},
+					},
+				}),
+			);
+		await writeConfig("https://example.invalid/v1", "first", 8192);
+		const registry = new ModelRegistry(authStorage, modelsPath, { settings });
 		const ids = (kind?: "all") => registry.getAvailableForProviders(providers, kind).map(model => model.id);
-		const definition = { ...textModel, id: "first", name: "First" };
-		const register = (baseUrl: string, model: typeof definition) =>
-			registry.registerProvider(provider, {
-				api: "openai-completions",
-				baseUrl,
-				apiKey: "test-key",
-				models: [model],
-			});
-		register("https://example.invalid/v1", definition);
 		const first = registry.getAvailableForProviders(providers, "all");
 		expect(first.map(model => model.id)).toEqual(["first"]);
 		expect(registry.find(provider, "first")).toBe(first[0]);
@@ -302,7 +272,8 @@ describe("ModelRegistry lazy bundled composition", () => {
 		cfgDisabledProviders.set(settings, []);
 		expect(ids()).toEqual(["first"]);
 
-		register("https://example.invalid/v2", { ...definition, id: "second", contextWindow: 16384 });
+		await writeConfig("https://example.invalid/v2", "second", 16384);
+		await registry.reapplyModelPolicies();
 		expect(registry.find(provider, "first")).toBeUndefined();
 		const [second] = registry.getAvailableForProviders(providers);
 		expect(ids()).toEqual(["second"]);
@@ -342,28 +313,33 @@ describe("ModelRegistry lazy bundled composition", () => {
 		expect(registry.find("refresh-fixture", "fixture")).toBe(after);
 	});
 
-	test("a scoped listing follows replaced overlays, new providers and newly available credentials", async () => {
-		const { dir, authStorage } = await fixtureDir("scoped-registration");
-		const registry = new ModelRegistry(authStorage, path.join(dir, "models.yml"));
+	test("a scoped listing follows replaced and newly configured providers", async () => {
+		const { dir, authStorage } = await fixtureDir("scoped-config");
+		const configPath = path.join(dir, "models.yml");
 		const providers = new Set(["scoped-a", "scoped-b", "scoped-c"]);
-		const register = (provider: string, id: string) =>
-			registry.registerProvider(provider, {
-				api: "openai-completions",
-				apiKey: "test-key",
-				baseUrl: "https://example.invalid/v1",
-				models: [{ ...textModel, id, name: id }],
-			});
+		const providerConfig = (id: string) => ({
+			api: "openai-completions",
+			baseUrl: "https://example.invalid/v1",
+			auth: "none",
+			models: [{ ...textModel, id, name: id }],
+		});
+		const writeConfig = (models: Record<string, ReturnType<typeof providerConfig>>) =>
+			Bun.write(configPath, JSON.stringify({ providers: models }));
+		await writeConfig({
+			"scoped-a": providerConfig("old"),
+			"scoped-b": providerConfig("unchanged"),
+		});
+		const registry = new ModelRegistry(authStorage, configPath);
 		const ids = () => registry.getAvailableForProviders(providers).map(model => model.id);
-		register("scoped-a", "old");
-		register("scoped-b", "unchanged");
 		expect(ids()).toEqual(["old", "unchanged"]);
-		register("scoped-a", "replacement");
-		expect(ids().sort()).toEqual(["replacement", "unchanged"]);
-		register("scoped-c", "newly-available");
-		authStorage.keys.removeConfig("scoped-c");
-		expect(ids().sort()).toEqual(["replacement", "unchanged"]);
-		authStorage.keys.setRuntime("scoped-c", "test-key");
-		expect(ids().sort()).toEqual(["newly-available", "replacement", "unchanged"]);
+
+		await writeConfig({
+			"scoped-a": providerConfig("replacement"),
+			"scoped-b": providerConfig("unchanged"),
+			"scoped-c": providerConfig("newly-configured"),
+		});
+		await registry.reapplyModelPolicies();
+		expect(ids().sort()).toEqual(["newly-configured", "replacement", "unchanged"]);
 	});
 
 	test("query order preserves ordering, snapshots, and model identity", async () => {

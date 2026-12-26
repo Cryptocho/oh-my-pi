@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * Pieces the search tools (grep, glob, find, lsp) share: the file row, the
+ * Pieces the search tools (grep, glob, find) share: the file row, the
  * file chip, the inline error view, count wording and highlighted head text.
  */
 import * as nodePath from "node:path";

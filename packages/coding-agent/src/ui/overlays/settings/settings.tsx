@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * The settings window: every setting the host declares, as a `prefs` page
- * set (one page per settings tab plus the installed plugins).
+ * set (one page per settings tab).
  *
  * The window's state lives here: the page, the focused row (or section),
  * the open editor and its draft, the search query and its ranked results.
@@ -24,7 +24,6 @@ import {
 	signal,
 	type UiEvent,
 	nativeRendering,
-	type UiNode,
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -44,7 +43,6 @@ import {
 	type SubmenuOption,
 } from "../../../config/settings-defs";
 import { sanitizeDisplayLineField, sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
-import type { PluginSettingsHost } from "../../../modes/view-model/overlays/plugin-settings";
 import { fuzzyFilter, fuzzyRank } from "../../../utils/fuzzy";
 import { editLine, editSearchLine, type LineState } from "./line-edit";
 import { createProviderLimitsEditor, type ProviderLimitsEditor } from "./provider-limits";
@@ -60,8 +58,6 @@ import type { StatusLineSettings } from "../../../modes/view-model/status-line/t
 import { ComposerShapePreview, PREVIEW_TITLE } from "../composer-shape-preview";
 import { SnapcompactSamples, SnapcompactShapePreview } from "../panels/snapcompact-shape-preview";
 
-/** The plugins page id. */
-const PLUGINS_PAGE = "plugins";
 /** Role of the status-line preview child. */
 const PREVIEW_ROLE = "omp.prefs.preview.status";
 /** Role of an editor drawn in place of the rows. */
@@ -83,12 +79,9 @@ const AUTO_THINKING = "auto";
 /** A menu's filter before anything is typed. */
 const EMPTY_LINE: LineState = { text: "", cursor: 0 };
 
-type PageId = SettingTab | typeof PLUGINS_PAGE;
-
 /** Runtime facts the settings need beyond the schema. */
 export interface SettingsContext {
 	readonly settings: SettingsHost;
-	readonly plugins?: PluginSettingsHost;
 	/** Thinking levels the current model supports. */
 	readonly availableThinkingLevels: readonly string[];
 	readonly availableThemes: readonly string[];
@@ -122,34 +115,8 @@ export interface SettingsCallbacks {
 	getStatusLinePreview?(): readonly TspSpan[];
 	/** The native status bar for the preview (a Tern terminal docks it). */
 	describeStatusLinePreview?(): JSXNode;
-	onPluginsChanged?(): void | Promise<void>;
 	onCancel(): void;
 }
-
-/** The plugins page as `prefs` props. */
-export interface SettingsPluginsPrefs {
-	readonly lead: string;
-	readonly sections: readonly TspPrefsSection[];
-	readonly focus: string | null;
-	readonly editing: TspPrefsProps["editing"];
-}
-
-/** A plugins page the window shows as its last page (see `../plugins/settings`). */
-export interface SettingsPluginsPage {
-	/** Terminal body drawn in place of the rows. */
-	readonly view: UiNode;
-	/** The page as prefs rows for a Tern terminal. */
-	readonly prefs: Accessor<SettingsPluginsPrefs>;
-	key(key: KeyEvent): boolean;
-	event(event: UiEvent): void;
-	dispose(): void;
-}
-
-/** Builds the plugins page (the window passes its own close). */
-export type SettingsPluginsPageFactory = (
-	host: PluginSettingsHost,
-	options: { onClose(): void; onChanged(): void },
-) => SettingsPluginsPage;
 
 /** One drawn entry: a heading or a setting. */
 interface Item {
@@ -257,11 +224,7 @@ function sidebarWidth(settings: SettingsHost): number {
 const LIST_KEYS: ReadonlySet<string> = new Set(["up", "down", "pageUp", "pageDown", "enter"]);
 
 /** The settings window. */
-export function SettingsWindow(props: {
-	context: SettingsContext;
-	callbacks: SettingsCallbacks;
-	pluginsPage?: SettingsPluginsPageFactory;
-}): JSXNode {
+export function SettingsWindow(props: { context: SettingsContext; callbacks: SettingsCallbacks }): JSXNode {
 	const { context, callbacks } = props;
 	const settings = context.settings;
 	const entries = settings.entries;
@@ -276,8 +239,8 @@ export function SettingsWindow(props: {
 	 * page's changed count follow when it closes.
 	 */
 	const live = signal(0);
-	const tab = signal<PageId>("appearance");
-	const preSearchTab = signal<PageId>("appearance");
+	const tab = signal<SettingTab>("appearance");
+	const preSearchTab = signal<SettingTab>("appearance");
 	const query = signal<LineState>({ text: "", cursor: 0 });
 	const selected = signal<string | undefined>(undefined);
 	const sectionFocus = signal(false);
@@ -301,7 +264,6 @@ export function SettingsWindow(props: {
 		: undefined;
 	/** Sample pages of the snapcompact shape preview, rendered once each for this window. */
 	const snapcompactSamples = new SnapcompactSamples();
-	const pluginsPage = signal<SettingsPluginsPage | null>(null);
 	const searching = (): boolean => query().text !== "";
 	/** The page the strip highlights while searching: the selected result's, kept while nothing matches. */
 	const searchPage = signal<string | undefined>(undefined);
@@ -492,7 +454,7 @@ export function SettingsWindow(props: {
 		const text = query().text;
 		if (text !== "") return searchItems(text).items;
 		const id = tab();
-		return id === PLUGINS_PAGE ? [] : tabItems(id);
+		return tabItems(id);
 	});
 
 	const rows = (): Item[] => items().filter(item => !item.heading);
@@ -795,37 +757,22 @@ export function SettingsWindow(props: {
 
 	// ── Pages and search ────────────────────────────────────────────────
 
-	const showTab = (id: PageId): void => {
+	const showTab = (id: SettingTab): void => {
 		batch(() => {
 			editing.set(null);
 			sectionFocus.set(false);
 			selected.set(undefined);
 			tab.set(id);
-			const page = untrack(pluginsPage);
-			if (id !== PLUGINS_PAGE && page) {
-				page.dispose();
-				pluginsPage.set(null);
-			}
-			if (id === PLUGINS_PAGE && context.plugins && props.pluginsPage) {
-				page?.dispose();
-				pluginsPage.set(
-					props.pluginsPage(context.plugins, {
-						onClose: () => callbacks.onCancel(),
-						onChanged: () => void callbacks.onPluginsChanged?.(),
-					}),
-				);
-			}
 		});
 	};
 
 	const showPage = (id: string): void => {
 		if (searching()) endSearch(false);
-		if (id !== tab() && (id === PLUGINS_PAGE || (SETTING_TABS as readonly string[]).includes(id)))
-			showTab(id as PageId);
+		if (id !== tab() && (SETTING_TABS as readonly string[]).includes(id)) showTab(id as SettingTab);
 	};
 
 	const stepTab = (delta: -1 | 1): void => {
-		const ids: PageId[] = [...SETTING_TABS, PLUGINS_PAGE];
+		const ids = SETTING_TABS;
 		const at = ids.indexOf(tab());
 		showTab(ids[(at + delta + ids.length) % ids.length]!);
 	};
@@ -910,7 +857,7 @@ export function SettingsWindow(props: {
 			editing.set({ kind: "text", row: open.row, line: insert(open.line) });
 			return true;
 		}
-		if (open || untrack(pluginsPage) || text === "") return false;
+		if (open || text === "") return false;
 		setQuery(insert(query()));
 		return true;
 	};
@@ -948,22 +895,6 @@ export function SettingsWindow(props: {
 			return true;
 		}
 
-		if (tab() === PLUGINS_PAGE) {
-			if (key.id === "tab") {
-				stepTab(1);
-				return true;
-			}
-			if (key.id === "shift+tab") {
-				stepTab(-1);
-				return true;
-			}
-			if (key.id === "left" || key.id === "right") return false;
-			const page = pluginsPage();
-			if (page) return page.key(key);
-			if (nav === "escape") callbacks.onCancel();
-			return true;
-		}
-
 		if (key.id === "tab" || key.id === "shift+tab") {
 			if (runs().length >= 2) sectionFocus.set(!sectionFocus());
 			else stepTab(key.id === "tab" ? 1 : -1);
@@ -993,21 +924,6 @@ export function SettingsWindow(props: {
 	// ── Events ──────────────────────────────────────────────────────────
 
 	const onEvent = (event: UiEvent): void => {
-		if (tab() === PLUGINS_PAGE && !searching()) {
-			const page = pluginsPage();
-			if (event.type === "action" && event.act === "page" && event.value === PLUGINS_PAGE) {
-				showTab(PLUGINS_PAGE);
-				return;
-			}
-			const window =
-				(event.type === "action" &&
-					(event.act === "page" || (event.act === "close" && event.value === undefined))) ||
-				event.key === "tabs";
-			if (page && !window) {
-				page.event(event);
-				return;
-			}
-		}
 		if (event.key === "tabs") {
 			if ((event.type === "select" || event.type === "activate") && !editing()) {
 				if (searching()) {
@@ -1149,12 +1065,10 @@ export function SettingsWindow(props: {
 	};
 
 	const pages = computed((): TspPrefsProps["pages"] => {
-		const out: TspPrefsProps["pages"][number][] = SETTING_TABS.map(id => {
+		return SETTING_TABS.map(id => {
 			const changed = changedCount(id);
 			return { id, label: SETTINGS_PAGES[id].label, icon: id, changed: changed > 0 ? changed : undefined };
 		});
-		out.push({ id: PLUGINS_PAGE, label: "Installed", icon: "plugins", group: "Plugins" });
-		return out;
 	});
 
 	const control = (item: Item): TspPrefsControl | undefined => {
@@ -1293,7 +1207,6 @@ export function SettingsWindow(props: {
 			break;
 		}
 		const open = editing();
-		const page = pluginsPage();
 		return {
 			title: "Settings",
 			values,
@@ -1306,7 +1219,6 @@ export function SettingsWindow(props: {
 			hints,
 			menuPreview: { rows: ["theme.dark", "theme.light"], line: previewLine() },
 			error: open?.kind === "text" ? open.error : undefined,
-			body: tab() === PLUGINS_PAGE && !searching() ? page?.view : undefined,
 		};
 	};
 
@@ -1314,9 +1226,6 @@ export function SettingsWindow(props: {
 		version();
 		return callbacks.getStatusLinePreview?.() ?? [{ s: "dim", t: "(preview not available)" }];
 	};
-
-	const plugins = (): SettingsPluginsPrefs | undefined =>
-		tab() === PLUGINS_PAGE && !searching() ? pluginsPage()?.prefs() : undefined;
 
 	const children = (): JSXNode[] => {
 		const out: JSXNode[] = [];
@@ -1357,13 +1266,12 @@ export function SettingsWindow(props: {
 		return out;
 	};
 
-	/** An open editor, or the plugins page, has the keys: the search field steps aside. */
-	const searchAside = computed(() => editing() !== null || (tab() === PLUGINS_PAGE && !searching()));
+	/** An open editor has the keys: the search field steps aside. */
+	const searchAside = computed(() => editing() !== null);
 
 	/**
 	 * The search field, last among the children so an editor card's field takes the terminal's
-	 * focus first. Absent while an editor or the plugins page has the keys (Tern then shows the
-	 * query as text), so native selection never acts on it meanwhile.
+	 * focus first. Absent while an editor has the keys, so native selection never acts on it meanwhile.
 	 */
 	const searchField = (): JSXNode =>
 		searchAside() ? null : (
@@ -1389,21 +1297,12 @@ export function SettingsWindow(props: {
 			page={() => (searching() ? preSearchTab() : tab())}
 			lead={() => {
 				if (searching()) return undefined;
-				const id = tab();
-				if (id === PLUGINS_PAGE) return plugins()?.lead ?? "Loading installed plugins…";
-				return SETTINGS_PAGES[id].lead;
+				return SETTINGS_PAGES[tab()].lead;
 			}}
 			query={() => (searching() ? query().text : undefined)}
-			sections={() => plugins()?.sections ?? (tab() === PLUGINS_PAGE && !searching() ? [] : sections())}
-			focus={() => {
-				const page = plugins();
-				if (page) return page.focus;
-				return tab() === PLUGINS_PAGE && !searching() ? null : focus();
-			}}
-			editing={() => {
-				const page = plugins();
-				return page ? page.editing : nativeEditing();
-			}}
+			sections={sections}
+			focus={focus}
+			editing={nativeEditing}
 			term={term}
 			onKey={onKey}
 			onPaste={onPaste}

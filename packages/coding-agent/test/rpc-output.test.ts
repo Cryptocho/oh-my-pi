@@ -17,7 +17,6 @@ it("drains RPC command responses after stdin EOF while the real stdout pipe is b
 			path.join(import.meta.dir, "../src/cli.ts"),
 			"--mode",
 			"rpc",
-			"--no-extensions",
 			"--no-skills",
 			"--no-tools",
 			"--no-session",

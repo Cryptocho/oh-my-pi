@@ -22,7 +22,6 @@ import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-st
 const args = (overrides: Partial<Args>): Args => ({
 	messages: [],
 	fileArgs: [],
-	unknownFlags: new Map(),
 	unrecognizedFlags: [],
 	invalidFlagValues: [],
 	...overrides,
@@ -174,17 +173,6 @@ describe("createSessionManager — missing session (#2084)", () => {
 			});
 		},
 	);
-
-	it("defers --resume + --no-session rejection while extension flag ownership is unresolved", async () => {
-		const manager = await createSessionManager(
-			args({ resume: "019ea530", noSession: true }),
-			"/current/project",
-			stubSettings,
-			async () => "unavailable",
-			{ nativeFlagOwnership: "preliminary" },
-		);
-		expect(manager?.getEntries()).toEqual([]);
-	});
 
 	it.each(["path", "selector"] as const)(
 		"preserves an unknown started-tool outcome in a CLI --fork via %s",

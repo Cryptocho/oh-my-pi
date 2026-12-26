@@ -84,15 +84,15 @@ interface MCPServerConfigBase {
 	 * ids instead of per-transport integers. See `RequestIdAllocator` in
 	 * `./request-id`.
 	 *
-	 * OMP-specific, so only the OMP-owned discovery providers parse it (native,
-	 * standalone `mcp.json`, OMP plugins). Providers that translate another
-	 * tool's config do not, since the key is not part of those formats.
+	 * OMP-specific, so only OMP-owned discovery providers parse it (native and
+	 * standalone `mcp.json`). Providers that translate another tool's config
+	 * do not, since the key is not part of those formats.
 	 */
 	requestIdFormat?: MCPRequestIdFormat;
 	/**
 	 * Include server-provided instructions in the system prompt (default: true).
-	 * OMP-specific: only native config, standalone `mcp.json`, and OMP plugins
-	 * parse this option; providers for other tools' formats ignore it.
+	 * OMP-specific: only native config and standalone `mcp.json` parse this
+	 * option; providers for other tools' formats ignore it.
 	 */
 	instructions?: boolean;
 	/**
@@ -123,13 +123,11 @@ export interface MCPStdioServerConfig extends MCPServerConfigBase {
 	args?: string[];
 	env?: Record<string, string>;
 	/**
-	 * `literal`: env values are opaque plugin package data (Agent Plugins
-	 * §§4.1/9.2) — no env-name lookup, no `!command` execution, no dropping of
-	 * empty values. The provider already applied the only permitted expansion
-	 * (`${PLUGIN_ROOT}`/`${PLUGIN_DATA}`).
+	 * `literal`: env values are opaque data — no env-name lookup, no `!command`
+	 * execution, and no dropping of empty values.
 	 */
 	envPolicy?: "literal";
-	/** Env keys whose values are final package data; auth resolution keeps them verbatim. */
+	/** Env keys whose values are opaque data; auth resolution keeps them verbatim. */
 	envLiteralKeys?: string[];
 	cwd?: string;
 }
@@ -140,9 +138,8 @@ export interface MCPHttpServerConfig extends MCPServerConfigBase {
 	url: string;
 	headers?: Record<string, string>;
 	/**
-	 * `origin-locked`: configured headers are literal package data pinned to the
-	 * configured URL's origin (Agent Plugins §7.2.1) — never expanded, never
-	 * forwarded cross-origin, and client-generated headers win case-insensitively.
+	 * `origin-locked`: configured headers are literal data pinned to the
+	 * configured URL's origin — never expanded or forwarded cross-origin.
 	 */
 	headerPolicy?: "origin-locked";
 }

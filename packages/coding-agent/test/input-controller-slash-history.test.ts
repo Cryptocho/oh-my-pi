@@ -15,7 +15,6 @@ import {
 import { createInputContext, gate, pngImage, submitDraft } from "./helpers/tcodingagen16";
 
 const HISTORY: AgentMessage[] = [{ role: "user", content: "hi", timestamp: 0 }];
-const ID_RUNNER = { getCommand: (name: string) => (name === "id" ? { name } : undefined), hasHandlers: () => false };
 
 // Drives the real editor submit handler through the builtin slash dispatch path.
 function makeCtx(isStreaming = false, messages: AgentMessage[] = [], session: object = {}) {
@@ -159,23 +158,6 @@ describe("input controller — slash command history (#3148)", () => {
 		expect(t.addToHistory.mock.calls.map(([text]) => text)).toEqual(["/hotkeys", "/mcp list"]);
 	});
 
-	it("executes extension commands without rendering them as user prompts or retaining image drafts", async () => {
-		const t = makeCtx(false, [], { extensionRunner: ID_RUNNER });
-		const image = pngImage("image-data");
-		t.editor.pendingImages.push(image);
-		t.editor.pendingImageLinks.push("file:///draft.png");
-		await t.submit("/id [Image #1]");
-
-		expect(t.session.prompt).toHaveBeenCalledWith("/id [Image #1]", {
-			images: [image],
-			richText: ["/id ", { type: "image", n: 1, link: "file:///draft.png" }],
-		});
-		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/id [Image #1]");
-		expect(t.onInput).not.toHaveBeenCalled();
-		expect(t.editor.pendingImages).toEqual([]);
-		expect(t.editor.pendingImageLinks).toEqual([]);
-	});
-
 	it.each([
 		["/queue inspect the final result", ["inspect the final result"]],
 		[
@@ -269,13 +251,6 @@ describe("input controller — bare slash commands opt-in", () => {
 		await t.submit(word);
 		expect(t.ctx.handleHotkeysCommand).toHaveBeenCalledTimes(1);
 		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/hotkeys");
-		expect(t.onInput).not.toHaveBeenCalled();
-	});
-
-	it("runs a bare extension command locally", async () => {
-		const t = makeCtx(false, [], { extensionRunner: ID_RUNNER });
-		await t.submit("id");
-		expect(t.session.prompt).toHaveBeenCalledWith("/id", expect.objectContaining({ images: undefined }));
 		expect(t.onInput).not.toHaveBeenCalled();
 	});
 

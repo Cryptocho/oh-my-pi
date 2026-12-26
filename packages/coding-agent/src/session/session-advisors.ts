@@ -497,7 +497,7 @@ export interface AdvisorToolFactory {
 	/** Every tool name a slate can hold. */
 	names(): readonly string[];
 	/**
-	 * Build the granted `names` against a new tool session. `agent` names who calls them for extension hooks and
+	 * Build the granted `names` against a new tool session. `agent` names who calls them for internal hooks and
 	 * approvals (default: the advisor).
 	 */
 	create(names: ReadonlySet<string>, agent?: ExtensionAgentIdentity): AdvisorToolSlate;
@@ -1172,7 +1172,7 @@ export class SessionAdvisors {
 
 	/**
 	 * Re-prime the advisor across a conversation boundary: `/new`, `/branch`,
-	 * `/btw`, `/tree`, and session switch/resume. Beyond {@link AdvisorRuntime.reset}
+	 * `/tree` and session switch/resume. Beyond {@link AdvisorRuntime.reset}
 	 * (which only re-primes the advisor's transcript view and is also fired by
 	 * within-conversation rewrites like compaction/shake/rewind), this clears the
 	 * session-level interrupt latches so the prior conversation's cooldown cannot
@@ -3313,8 +3313,7 @@ export class SessionAdvisors {
 	/**
 	 * The names of the tools available to advisors this session (the pool a
 	 * `/advisor configure` editor lists). The advisor is a full agent, so this is the
-	 * full built tool set; a tool whose optional factory returns null (e.g. lsp with
-	 * no servers) is absent.
+	 * full built tool set; a tool whose optional factory returns null is absent.
 	 */
 	getAdvisorAvailableToolNames(): string[] {
 		return [...(this.#advisorTools?.names() ?? [])];

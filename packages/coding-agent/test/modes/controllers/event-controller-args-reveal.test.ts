@@ -12,6 +12,8 @@ import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/eve
 import { STREAMING_REVEAL_FRAME_MS } from "@oh-my-pi/pi-coding-agent/modes/controllers/streaming-reveal";
 import { cfgDisplaySmoothStreaming } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { ExtensionRunner } from "../../../src/extensibility/extensions/runner";
+import { rememberBuiltinRunner } from "../../../src/session/agent-session-internal";
 import { initTheme } from "../../../src/ui/theme/service";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 import { assistantMessage, feed, messageUpdate, toolStart } from "../../helpers/tcodingagen17";
@@ -44,10 +46,12 @@ function setup(message: AssistantMessage, tool?: AgentTool) {
 			};
 		},
 	};
+	const session = { getToolByName: () => tool };
+	rememberBuiltinRunner(session, extensionRunner as unknown as ExtensionRunner);
 	const ctx = createInteractiveModeContext({
 		streamingMessage: message,
 		pendingTools,
-		session: { getToolByName: () => tool, extensionRunner },
+		session,
 	});
 	ctx.streaming = ctx.presentAssistant();
 	// Every args frame a card receives after it mounts (its first args come with the spec).

@@ -21,14 +21,14 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { disposeKernelSessionsByOwner } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
-import { ExtensionRuntime, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { bindBuiltinExtension, ExtensionRuntime } from "../src/extensibility/extensions/loader";
 import {
 	EXTENSION_HANDLER_TIMEOUT_MS,
 	ExtensionRunner,
 	SESSION_SHUTDOWN_HANDLER_TIMEOUT_MS,
 	testSetExtensionHandlerTimeoutMs,
 	testSetSessionShutdownHandlerTimeoutMs,
-} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+} from "../src/extensibility/extensions/runner";
 import type {
 	ContextEvent,
 	Extension,
@@ -37,16 +37,16 @@ import type {
 	ExtensionCustomFactory,
 	ExtensionCustomOptions,
 	ExtensionError,
+	ExtensionFactory,
 	ExtensionMode,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
 	InputEvent,
 	InputEventResult,
-	LoadExtensionsResult,
 	SessionStopEvent,
 	ToolResultEvent,
-} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+} from "../src/extensibility/extensions/types";
+import { ExtensionToolWrapper } from "../src/extensibility/extensions/wrapper";
 import type { MemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import {
 	deobfuscateToolArguments,
@@ -64,6 +64,7 @@ import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
+import { EventBus } from "../src/utils/event-bus";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 /** Extension source: `body` runs inside the default export with `pi` in scope. */
@@ -109,8 +110,6 @@ const contextActions = (overrides: Partial<ExtensionContextActions> = {}): Exten
 	getContextUsage: () => undefined,
 	compact: async () => {},
 	getSystemPrompt: () => [],
-	getSkills: () => [],
-	setSkillHidden: async () => {},
 	...overrides,
 });
 
@@ -248,28 +247,37 @@ describe("ExtensionRunner", () => {
 
 	const extPath = (name: string) => path.join(extensionsDir, name);
 
-	const loadTestExtensions = async (configuredPaths: string[] = []): Promise<LoadExtensionsResult> => {
+	type LoadedTestExtensions = {
+		extensions: Extension[];
+		errors: Array<{ path: string; error: string }>;
+		runtime: ExtensionRuntime;
+	};
+
+	const loadTestExtensions = async (configuredPaths: string[] = []): Promise<LoadedTestExtensions> => {
 		const discoveredPaths = fs
 			.readdirSync(extensionsDir, { withFileTypes: true })
 			.filter(entry => entry.isFile() && (entry.name.endsWith(".ts") || entry.name.endsWith(".js")))
 			.map(entry => path.join(extensionsDir, entry.name))
 			.sort();
 		const explicitPaths = configuredPaths.map(configuredPath => path.resolve(tempDir.path(), configuredPath));
-		const result = await loadExtensions([...discoveredPaths, ...explicitPaths], tempDir.path());
-		const testRoots = [extensionsDir, ...explicitPaths];
-		const isTestScoped = (candidate: string): boolean =>
-			testRoots.some(root => {
-				const relative = path.relative(path.resolve(root), path.resolve(candidate));
-				return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-			});
-		return {
-			...result,
-			extensions: result.extensions.filter(extension => isTestScoped(extension.path)),
-			errors: result.errors.filter(error => isTestScoped(error.path)),
-		};
+		const runtime = new ExtensionRuntime();
+		const eventBus = new EventBus();
+		const extensions: Extension[] = [];
+		const errors: Array<{ path: string; error: string }> = [];
+		for (const extensionPath of [...discoveredPaths, ...explicitPaths]) {
+			try {
+				const source = fs.readFileSync(extensionPath, "utf8").replace(/^\s*export\s+default\s+/, "");
+				const factory = new Function(`return (${source});`)() as ExtensionFactory;
+				extensions.push(await bindBuiltinExtension(factory, tempDir.path(), eventBus, runtime, extensionPath));
+			} catch (error) {
+				const detail = error instanceof Error ? error.message : String(error);
+				errors.push({ path: extensionPath, error: `Failed to load extension ${extensionPath}: ${detail}` });
+			}
+		}
+		return { extensions, errors, runtime };
 	};
 
-	const makeRunner = (loaded: LoadExtensionsResult, options: RunnerOptions = {}) =>
+	const makeRunner = (loaded: LoadedTestExtensions, options: RunnerOptions = {}) =>
 		new ExtensionRunner(
 			loaded.extensions,
 			loaded.runtime,
@@ -307,13 +315,8 @@ describe("ExtensionRunner", () => {
 				]),
 			),
 			tools: new Map(),
-			assistantThinkingRenderers: [],
-			assistantTextRenderers: [],
-			transcriptPresenters: [],
-			linkSchemes: [],
 			fileWriteFallbackHandlers: [],
 			fileDeleteFallbackHandlers: [],
-			messageRenderers: new Map(),
 			composerShapes: new Map(),
 			commands: new Map(),
 			flags: new Map(),
@@ -406,7 +409,7 @@ describe("ExtensionRunner", () => {
 	});
 
 	describe("registrations", () => {
-		it("collects tools, commands, flags, and renderers from every extension", async () => {
+		it("collects tools, commands, and flags from every builtin", async () => {
 			const register = (name: string) =>
 				ext(`
 				pi.registerTool({
@@ -417,20 +420,15 @@ describe("ExtensionRunner", () => {
 					execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
 				});
 				pi.registerCommand("cmd-${name}", { description: "Test command", handler: async () => {} });
-				pi.registerFlag("--flag-${name}", { description: "Test flag", handler: async () => {} });
-				pi.registerMessageRenderer("type-${name}", () => null);
-				pi.registerAssistantThinkingRenderer(() => null);`);
+				pi.registerFlag("--flag-${name}", { description: "Test flag", handler: async () => {} });`);
 			const { runner } = await setup({ "a.ts": register("a"), "b.ts": register("b") });
 
 			expect(runner.getAllRegisteredTools().map(t => t.definition.name)).toEqual(["tool_a", "tool_b"]);
 			expect(runner.getRegisteredCommands().map(c => c.name)).toEqual(["cmd-a", "cmd-b"]);
 			expect(runner.getFlags().has("--flag-a") && runner.getFlags().has("--flag-b")).toBe(true);
-			expect(runner.getMessageRenderer("type-b")).toBeDefined();
-			expect(runner.getMessageRenderer("not-exists")).toBeUndefined();
-			expect(runner.getAssistantThinkingRenderers()).toHaveLength(2);
 		});
 
-		it("prefers later-loaded explicit extensions for conflicting commands", async () => {
+		it("prefers later-registered builtins for conflicting commands", async () => {
 			const deploy = (description: string) =>
 				ext(`pi.registerCommand("deploy", { description: "${description}", handler: async () => {} });`);
 			fs.writeFileSync(extPath("discovered-deploy.ts"), deploy("Discovered deploy"));
@@ -473,86 +471,6 @@ describe("ExtensionRunner", () => {
 			expect(errors).toMatchObject([
 				{ event: "context", error: expect.stringContaining("1 message(s) without valid content") },
 			]);
-		});
-	});
-
-	describe("assistant text renderers and links", () => {
-		const assistantTextOn = () => Settings.isolated({ "extensionRenderers.assistantText": true });
-
-		it("hands out assistant text renderers only while extensionRenderers.assistantText is on", async () => {
-			const { loaded } = await setup({
-				"text-renderer.ts": ext(`pi.registerAssistantTextRenderer(context => context.text.toUpperCase());`),
-			});
-			expect(makeRunner(loaded, { settings: Settings.isolated() }).getAssistantTextRenderers()).toEqual([]);
-			expect(makeRunner(loaded).getAssistantTextRenderers()).toEqual([]);
-			const [renderer] = makeRunner(loaded, { settings: assistantTextOn() }).getAssistantTextRenderers();
-			expect(
-				renderer?.({ message: createAssistantMessage("hi"), contentIndex: 0, text: "hi", streaming: false }),
-			).toBe("HI");
-		});
-
-		it("fails an extension's load when it registers an assistant text renderer that is not a function", async () => {
-			const { loaded } = await setup({ "bad-text-renderer.ts": ext(`pi.registerAssistantTextRenderer("upper");`) });
-			expect(loaded.extensions).toEqual([]);
-			expect(loaded.errors).toHaveLength(1);
-			expect(loaded.errors[0]?.error).toContain("registerAssistantTextRenderer expects a function, got string");
-			expect(loaded.errors[0]?.error).toContain("bad-text-renderer.ts");
-		});
-
-		it("routes a claimed link's click to its claimant only, while extensionRenderers.assistantText is on", async () => {
-			const { loaded } = await setup({
-				"link-owner.ts": ext(`pi.registerLinkScheme("Demo");
-					pi.on("link_activate", event => { globalThis.__rec.push("owner " + event.scheme + " " + event.url); });`),
-				"link-bystander.ts": ext(
-					`pi.on("link_activate", event => { globalThis.__rec.push("bystander " + event.url); });`,
-				),
-				"link-hijack.ts": ext(`pi.registerLinkScheme("https");`),
-				"link-internal-hijack.ts": ext(`pi.registerLinkScheme("Security");`),
-				"link-drive-letter.ts": ext(`pi.registerLinkScheme("C");`),
-			});
-			const loadError = (name: string) => loaded.errors.find(error => error.path.endsWith(name))?.error;
-			// Web and omp-internal schemes are reserved; a one-letter scheme would claim Windows paths like `C:/notes.md`.
-			expect(loadError("link-hijack.ts")).toContain("reserved");
-			expect(loadError("link-internal-hijack.ts")).toContain("reserved");
-			expect(loadError("link-drive-letter.ts")).toContain("two or more characters");
-
-			const off = makeRunner(loaded, { settings: Settings.isolated() });
-			expect(off.getLinkSchemes()).toEqual([]);
-			expect(await off.emitLinkActivate("demo:open/1")).toBe(false);
-
-			const on = makeRunner(loaded, { settings: assistantTextOn() });
-			expect(on.getLinkSchemes()).toEqual(["demo"]);
-			expect(await on.emitLinkActivate("DEMO:open/2")).toBe(true);
-			expect(await on.emitLinkActivate("https://example.com")).toBe(false);
-			expect(rec).toEqual(["owner demo DEMO:open/2"]);
-		});
-
-		it("lets a link_activate handler run past the event-handler timeout, as a command would", async () => {
-			const release = Promise.withResolvers<void>();
-			Reflect.set(globalThis, "__linkRelease", release.promise);
-			try {
-				const { runner, errors } = await setup(
-					{
-						"link-dialog.ts": ext(`pi.registerLinkScheme("demo");
-							pi.on("link_activate", async event => {
-								await globalThis.__linkRelease;
-								globalThis.__rec.push(event.url);
-							});`),
-					},
-					{ settings: assistantTextOn() },
-				);
-				vi.useFakeTimers();
-				testSetExtensionHandlerTimeoutMs(10);
-				// The handler waits on the user (a dialog) far longer than the handler timeout.
-				const emission = runner.emitLinkActivate("demo:open/1");
-				vi.advanceTimersByTime(1_000);
-				release.resolve();
-				expect(await emission).toBe(true);
-				expect(rec).toEqual(["demo:open/1"]);
-				expect(errors).toEqual([]);
-			} finally {
-				Reflect.deleteProperty(globalThis, "__linkRelease");
-			}
 		});
 	});
 
@@ -689,12 +607,20 @@ describe("ExtensionRunner", () => {
 				"non-text blocks",
 			],
 		] as const)("rejects a rewrite with %s", async (_case, content, rewrite, reason) => {
-			const { runner, errors } = await setup({
-				"invalid.ts": `export default pi => pi.on("assistant_message", () => ({ content: ${JSON.stringify(rewrite)} }));`,
+			const { runner } = await setup({
+				"invalid.ts": ext(`pi.on("assistant_message", () => ({ content: ${JSON.stringify(rewrite)} }));`),
 			});
+			expect(runner.hasHandlers("assistant_message")).toBe(true);
+			const emitError = vi.spyOn(runner, "emitError");
 			expect(await runner.emitAssistantMessage(message(...content))).toBeUndefined();
-			expect(errors).toHaveLength(1);
-			expect(errors[0]?.error).toContain(reason);
+			expect(emitError).toHaveBeenCalledTimes(1);
+			expect(emitError).toHaveBeenCalledWith(
+				expect.objectContaining({
+					extensionPath: extPath("invalid.ts"),
+					event: "assistant_message",
+					error: expect.stringContaining(reason),
+				}),
+			);
 		});
 
 		it("returns completed rewrites without awaiting or accepting a handler after abort", async () => {
@@ -1209,58 +1135,6 @@ describe("ExtensionRunner", () => {
 					event: "session_shutdown",
 					timeoutMs: 100,
 				});
-			}
-		});
-
-		it("uses the configured tool_call timeout and fails closed so a hung extension cannot block execution (#3948)", async () => {
-			const { runner, errors } = await setup(
-				{ "hang.ts": hang("tool_call") },
-				{ settings: Settings.isolated({ "extensionHandlers.toolCallTimeoutMs": 10 }) },
-			);
-			const executed: unknown[] = [];
-
-			const startedAt = performance.now();
-			await expect(exec(guarded(executed), runner, { command: "x" })).rejects.toThrow(
-				`Extension ${extPath("hang.ts")} timed out after 10ms`,
-			);
-			const elapsedMs = performance.now() - startedAt;
-
-			expect(elapsedMs).toBeGreaterThanOrEqual(8);
-			expect(elapsedMs).toBeLessThan(500);
-			expect(executed).toEqual([]);
-			expect(errors).toEqual([timedOut(extPath("hang.ts"), "tool_call", 10)]);
-		});
-
-		it("falls back to the default tool_call timeout for invalid configured values", async () => {
-			const { loaded } = await setup({ "hang.ts": hang("tool_call") });
-			// Configured through a config file: writes reject NaN/Infinity, but a file carrying them must still load.
-			for (const [index, yamlValue] of ["0", "-1", ".nan", ".inf"].entries()) {
-				const overlayPath = path.join(tempDir.path(), `invalid-timeout-${index}.yml`);
-				fs.writeFileSync(overlayPath, `extensionHandlers:\n  toolCallTimeoutMs: ${yamlValue}\n`);
-				const settings = await Settings.loadIsolated({
-					inMemory: true,
-					cwd: tempDir.path(),
-					configFiles: [overlayPath],
-				});
-				vi.useFakeTimers();
-				let settled = false;
-				const decision = makeRunner(loaded, { settings })
-					.emitToolCall({ type: "tool_call", toolName: "guarded", toolCallId: "invalid-timeout-call", input: {} })
-					.then(result => {
-						settled = true;
-						return result;
-					});
-				vi.advanceTimersByTime(EXTENSION_HANDLER_TIMEOUT_MS - 1);
-				expect(settled).toBe(false);
-				vi.advanceTimersByTime(1);
-				await Promise.resolve();
-				await Promise.resolve();
-				vi.advanceTimersByTime(0);
-				expect(await decision).toEqual({
-					block: true,
-					reason: `Extension ${extPath("hang.ts")} timed out after ${EXTENSION_HANDLER_TIMEOUT_MS}ms`,
-				});
-				vi.useRealTimers();
 			}
 		});
 

@@ -9,7 +9,7 @@
  * - Responses: JSON objects with `type: "response"`, `command`, `success`, and optional `data`/`error`
  * - Events: AgentSessionEvent objects streamed as they occur (message frames stamped with `messageId`)
  * - Prompt completion: one `prompt_result` per accepted prompt, correlated by the command `id`
- * - Extension UI: Extension UI requests are emitted, client responds with extension_ui_response
+ * - Native UI: requests are emitted, client responds with extension_ui_response
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -19,16 +19,15 @@ import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { $env, isRecord, logger, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
-import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
+import { isRecord, logger, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
+import { reset as resetCapabilities } from "../../capability";
 import { COMPUTER_PRELUDE } from "../../eval/mentionable-preludes";
+import type { FormDialogResult, UIDialogOptions } from "../../ui/dialog-types";
 import {
 	type ExtensionAskDialogQuestion,
 	type ExtensionAskDialogResult,
 	type ExtensionAskDialogSubmitResult,
-	type ExtensionFormDialogResult,
 	type ExtensionUIContext,
-	type ExtensionUIDialogOptions,
 	type ExtensionUISelectItem,
 	type ExtensionWidgetOptions,
 	getExtensionUISelectOptionLabel,
@@ -61,12 +60,14 @@ import {
 } from "../view-model/prompt/word-completion";
 import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
 import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
+import { refreshAgentDiscovery } from "../../task";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { agentMesh } from "../../irc/mesh";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
 import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
+import { builtinRunnerFor } from "../../session/agent-session-internal";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import { saveLocalHandoff } from "../../session/compaction/local-handoff";
 import { cfgExtendedContext } from "../../session/context-settings";
@@ -85,7 +86,6 @@ import { buildAvailableSlashCommands } from "../../slash-commands/available-comm
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { cfgSttEnabled } from "../../stt/settings";
 import { isDictationAvailable } from "../../stt/stt-controller";
-import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type { EventBus } from "../../utils/event-bus";
 import { selectRpcEntries } from "./rpc-compat";
 import { calculateTokensPerSecond } from "../../utils/token-rate";
@@ -96,13 +96,10 @@ import {
 	writeStderrLineFlushed,
 } from "../persistence-failure";
 import { initializeExtensions } from "../runtime-init";
-import { cfgBtwInject, cfgContinueShortcuts, cfgSpellingAutocomplete } from "../settings";
-import { isRpcHostToolResult, isRpcHostToolUpdate, RpcHostToolBridge } from "./host-tools";
-import { isRpcHostUriResult, RpcHostUriBridge } from "./host-uris";
+import { cfgContinueShortcuts, cfgSpellingAutocomplete } from "../settings";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from "./rpc-frame";
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
 import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
-import { RpcBtwController } from "./rpc-btw";
 import { RpcGoalController } from "./rpc-goal";
 import { RpcPlanController } from "./rpc-plan";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
@@ -151,16 +148,9 @@ import type {
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
 	RpcExtensionUISelectOptionDetail,
-	RpcHostToolCallRequest,
-	RpcHostToolCancelRequest,
-	RpcHostToolDefinition,
-	RpcHostToolResult,
-	RpcHostToolUpdate,
-	RpcHostUriCancelRequest,
-	RpcHostUriRequest,
-	RpcHostUriResult,
 	RpcControlOpenStateFrame,
 	RpcGlobalFastModeState,
+	RpcAvailableSlashCommand,
 	RpcRemoteAskBridge,
 	RpcOpenSessionResult,
 	RpcRemoveQueuedMessageResult,
@@ -270,7 +260,7 @@ export interface RpcDialogLifecycle {
 	onSettled(id: string): void;
 }
 
-/** Pending extension UI request map that can fail closed when the RPC client disconnects. */
+/** Pending native UI request map that can fail closed when the RPC client disconnects. */
 export class RpcPendingExtensionRequests extends Map<string, PendingExtensionRequest> {
 	#closedError: Error | undefined;
 
@@ -282,7 +272,7 @@ export class RpcPendingExtensionRequests extends Map<string, PendingExtensionReq
 		return super.set(id, request);
 	}
 
-	/** Reject every active and future extension UI request. */
+	/** Reject every active and future native UI request. */
 	rejectAll(message: string): void {
 		if (!this.#closedError) this.#closedError = new Error(message);
 		const requests = Array.from(this.values());
@@ -293,16 +283,7 @@ export class RpcPendingExtensionRequests extends Map<string, PendingExtensionReq
 	}
 }
 
-type RpcOutput = (
-	obj:
-		| RpcResponse
-		| RpcExtensionUIRequest
-		| RpcHostToolCallRequest
-		| RpcHostToolCancelRequest
-		| RpcHostUriRequest
-		| RpcHostUriCancelRequest
-		| object,
-) => void;
+type RpcOutput = (obj: object) => void;
 
 /** A session-changing command, with `switch_session` resolved to the file it opens. */
 export type RpcSessionChangeCommand =
@@ -449,13 +430,10 @@ export interface RpcInputFrameDeps {
 	errorResponse: (id: string | undefined, command: string, message: string) => RpcResponse;
 	trackBackgroundTask?: (task: Promise<void>) => void;
 	pendingExtensionRequests: Map<string, PendingExtensionRequest>;
-	onHostToolResult: (frame: RpcHostToolResult) => void;
-	onHostToolUpdate: (frame: RpcHostToolUpdate) => void;
-	onHostUriResult: (frame: RpcHostUriResult) => void;
 }
 
 /**
- * Structural guard for a well-formed extension UI response frame. Mirrors the
+ * Structural guard for a well-formed native UI response frame. Mirrors the
  * shape declared in {@link RpcExtensionUIResponse} — a truthy record with
  * `type === "extension_ui_response"` and a string `id`. Payload variants (value,
  * confirmed, cancelled) are validated at the read site.
@@ -473,29 +451,13 @@ export function dispatchRpcControlFrame(parsed: unknown, deps: RpcInputFrameDeps
 		return true;
 	}
 
-	if (isRpcHostToolResult(parsed)) {
-		deps.onHostToolResult(parsed);
-		return true;
-	}
-
-	if (isRpcHostToolUpdate(parsed)) {
-		deps.onHostToolUpdate(parsed);
-		return true;
-	}
-
-	if (isRpcHostUriResult(parsed)) {
-		deps.onHostUriResult(parsed);
-		return true;
-	}
-
 	return false;
 }
 
 /**
  * Commands that skip the serial queue entirely; see {@link dispatchRpcInputFrame}.
  * (`prompt`, `steer_subagent`, and `handoff` also run in the background, but start through
- * the serial tail.) `btw_cancel` is synchronous and must overtake a `btw` still
- * starting or a long serial command; `abort_branch_summary` likewise overtakes
+ * the serial tail.) `abort_branch_summary` overtakes
  * the `navigate_tree` whose summary it stops.
  * A Set, not a Record: `type` is untrusted input and must not hit prototype keys.
  */
@@ -504,7 +466,6 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"predict_word",
 	"live_start",
 	"live_connect",
-	"btw_cancel",
 	"abort_branch_summary",
 ]);
 
@@ -530,7 +491,7 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
  * concurrent commands is not guaranteed and clients MUST match on `id`.
  *
  * @returns `undefined` when the frame was routed to a side-channel handler
- *   (extension UI response, host tool/URI frames) or dispatched in the
+ *   (native UI response) or dispatched in the
  *   background. Otherwise a promise that
  *   resolves once the response for the command has been emitted via `output`.
  *   Errors from `handleCommand` on a command dispatched inline propagate; the
@@ -1188,35 +1149,9 @@ async function resolveRequestedRpcModel(
 	return model;
 }
 
-function normalizeHostToolDefinitions(tools: RpcHostToolDefinition[]): RpcHostToolDefinition[] {
-	return tools.map((tool, index) => {
-		const name = typeof tool.name === "string" ? tool.name.trim() : "";
-		if (!name) {
-			throw new Error(`Host tool at index ${index} must provide a non-empty name`);
-		}
-		const description = typeof tool.description === "string" ? tool.description.trim() : "";
-		if (!description) {
-			throw new Error(`Host tool "${name}" must provide a non-empty description`);
-		}
-		if (!tool.parameters || typeof tool.parameters !== "object" || Array.isArray(tool.parameters)) {
-			throw new Error(`Host tool "${name}" must provide a JSON Schema object`);
-		}
-		const label = typeof tool.label === "string" && tool.label.trim() ? tool.label.trim() : name;
-		return {
-			name,
-			label,
-			description,
-			parameters: tool.parameters,
-			hidden: tool.hidden === true,
-			loadMode: defaultLoadModeForToolName(name, tool.loadMode),
-			readsSkillUris: tool.readsSkillUris,
-		};
-	});
-}
-
 function parseValueDialogResponse(
 	response: RpcExtensionUIResponse,
-	dialogOptions: ExtensionUIDialogOptions | undefined,
+	dialogOptions: UIDialogOptions | undefined,
 ): string | undefined {
 	if ("cancelled" in response && response.cancelled) {
 		if (response.timedOut) dialogOptions?.onTimeout?.();
@@ -1224,13 +1159,6 @@ function parseValueDialogResponse(
 	}
 	if ("value" in response) return response.value;
 	return undefined;
-}
-
-function shouldEmitRpcTitles(): boolean {
-	const raw = $env.PI_RPC_EMIT_TITLE;
-	if (!raw) return false;
-	const normalized = raw.trim().toLowerCase();
-	return normalized === "1" || normalized === "true" || normalized === "yes" || normalized === "on";
 }
 
 function isSubagentSubscriptionLevel(value: unknown): value is RpcSubagentSubscriptionLevel {
@@ -1243,7 +1171,7 @@ export function requestRpcSelect(
 	output: RpcOutput,
 	title: string,
 	options: ExtensionUISelectItem[],
-	dialogOptions?: ExtensionUIDialogOptions,
+	dialogOptions?: UIDialogOptions,
 ): Promise<string | undefined> {
 	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
 	const labels = new Array<string>(options.length);
@@ -1287,7 +1215,7 @@ export function requestRpcInput(
 	output: RpcOutput,
 	title: string,
 	placeholder?: string,
-	dialogOptions?: ExtensionUIDialogOptions,
+	dialogOptions?: UIDialogOptions,
 ): Promise<string | undefined> {
 	return requestRpcDialog(
 		pendingRequests,
@@ -1309,7 +1237,7 @@ export function requestRpcInput(
 function parseAskDialogResponse(
 	response: RpcExtensionUIResponse,
 	questions: ExtensionAskDialogQuestion[],
-	dialogOptions: ExtensionUIDialogOptions,
+	dialogOptions: UIDialogOptions,
 ): ExtensionAskDialogSubmitResult | undefined {
 	if ("cancelled" in response && response.cancelled) {
 		if (response.timedOut) dialogOptions.onTimeout?.();
@@ -1372,11 +1300,11 @@ export async function requestRpcAskDialog(
 	pendingRequests: Map<string, PendingExtensionRequest>,
 	output: RpcOutput,
 	questions: ExtensionAskDialogQuestion[],
-	dialogOptions?: ExtensionUIDialogOptions,
+	dialogOptions?: UIDialogOptions,
 	lifecycle?: RpcDialogLifecycle,
 ): Promise<ExtensionAskDialogResult | undefined> {
 	let timedOut = false;
-	const opts: ExtensionUIDialogOptions = {
+	const opts: UIDialogOptions = {
 		...dialogOptions,
 		onTimeout: () => {
 			timedOut = true;
@@ -1470,8 +1398,8 @@ function parseFormText(field: TextField, value: unknown): HtmlFormValue {
 function parseFormDialogResponse(
 	response: RpcExtensionUIResponse,
 	form: HtmlForm,
-	dialogOptions: ExtensionUIDialogOptions,
-): ExtensionFormDialogResult | undefined {
+	dialogOptions: UIDialogOptions,
+): FormDialogResult | undefined {
 	if ("cancelled" in response && response.cancelled) {
 		if (response.timedOut) dialogOptions.onTimeout?.();
 		return undefined;
@@ -1541,9 +1469,9 @@ export async function requestRpcFormDialog(
 	output: RpcOutput,
 	maxFrameBytes: number,
 	html: string,
-	dialogOptions?: ExtensionUIDialogOptions,
+	dialogOptions?: UIDialogOptions,
 	lifecycle?: RpcDialogLifecycle,
-): Promise<ExtensionFormDialogResult | undefined> {
+): Promise<FormDialogResult | undefined> {
 	// Protocol v1 shrinks an oversized frame and cuts the HTML, so the host could not answer the controls past the cut.
 	const request = { method: "form", html, timeout: dialogOptions?.timeout };
 	// A throwaway id measures the frame: Snowflake ids are always 16 characters, so it encodes to the real id's length.
@@ -1556,7 +1484,7 @@ export async function requestRpcFormDialog(
 
 	const form = parseHtmlForm(html);
 	let timedOut = false;
-	const opts: ExtensionUIDialogOptions = {
+	const opts: UIDialogOptions = {
 		...dialogOptions,
 		onTimeout: () => {
 			timedOut = true;
@@ -1580,7 +1508,7 @@ export function requestRpcEditor(
 	output: RpcOutput,
 	title: string,
 	prefill?: string,
-	dialogOptions?: ExtensionUIDialogOptions,
+	dialogOptions?: UIDialogOptions,
 	editorOptions?: { promptStyle?: boolean },
 ): Promise<string | undefined> {
 	if (dialogOptions?.signal?.aborted) return Promise.resolve(undefined);
@@ -1644,7 +1572,7 @@ export function requestRpcEditor(
 export function requestRpcDialog<T>(
 	pendingRequests: Map<string, PendingExtensionRequest>,
 	output: RpcOutput,
-	opts: ExtensionUIDialogOptions | undefined,
+	opts: UIDialogOptions | undefined,
 	defaultValue: T,
 	request: Record<string, unknown>,
 	parseResponse: (response: RpcExtensionUIResponse) => T,
@@ -1864,8 +1792,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		if (isRecord(obj) && obj.type === "response" && obj.command === "negotiate_protocol" && obj.success === true)
 			frameEncoder.setProtocolVersion(2);
 	};
-	const emitRpcTitles = shouldEmitRpcTitles();
-
 	const success = <T extends RpcCommand["type"]>(
 		id: string | undefined,
 		command: T,
@@ -1883,7 +1809,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	const extensionUserMessageTracker = new RpcExtensionUserMessageTracker();
 	const wordPredictor = new RpcWordPredictor();
-	const btw = new RpcBtwController(session, output);
 	// A continuation abandoned while waiting leaves nothing to end the activity stretch: re-check settlement.
 	const goalController = new RpcGoalController(session, () => void settleWatcher.check());
 	// A scheduled or held goal turn will start a turn: every settle report treats it as busy,
@@ -1917,8 +1842,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			response => parseValueDialogResponse(response, undefined),
 		),
 	);
-	const hostToolBridge = new RpcHostToolBridge(output);
-	const hostUriBridge = new RpcHostUriBridge(output);
 	// Live frames go straight to `output`, so `set_event_filter` (session events only) never drops them.
 	const liveBridge = new RpcLiveBridge(session, output, createLiveSession);
 	let lastDictationError: { message: string } | undefined;
@@ -2037,12 +1960,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const shutdownState = { requested: false };
 
 	/**
-	 * Extension UI context that uses the RPC protocol.
+	 * Native UI context that uses the RPC protocol.
 	 */
 	class RpcExtensionUIContext implements ExtensionUIContext {
 		readonly supportsEditor = true;
 		readonly #remoteAskBridge = new RpcRemoteAskBridgeController(() => session.sessionManager.getSessionId());
-		/** Set by `set_ask_dialog`; extension ask dialogs use select/editor until the host opts in. */
+		/** Set by `set_ask_dialog`; rich Ask dialogs use select/editor until the host opts in. */
 		askDialogEnabled = false;
 
 		constructor(
@@ -2130,12 +2053,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		select(
 			title: string,
 			options: ExtensionUISelectItem[],
-			dialogOptions?: ExtensionUIDialogOptions,
+			dialogOptions?: UIDialogOptions,
 		): Promise<string | undefined> {
 			return requestRpcSelect(this.pendingRequests, this.output, title, options, dialogOptions);
 		}
 
-		confirm(title: string, message: string, dialogOptions?: ExtensionUIDialogOptions): Promise<boolean> {
+		confirm(title: string, message: string, dialogOptions?: UIDialogOptions): Promise<boolean> {
 			return requestRpcDialog(
 				this.pendingRequests,
 				this.output,
@@ -2153,29 +2076,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			);
 		}
 
-		input(
-			title: string,
-			placeholder?: string,
-			dialogOptions?: ExtensionUIDialogOptions,
-		): Promise<string | undefined> {
+		input(title: string, placeholder?: string, dialogOptions?: UIDialogOptions): Promise<string | undefined> {
 			return requestRpcInput(this.pendingRequests, this.output, title, placeholder, dialogOptions);
 		}
 
 		onTerminalInput(): () => void {
 			// Raw terminal input not supported in RPC mode
 			return () => {};
-		}
-
-		rerenderMessage(): void {
-			// No transcript is drawn in RPC mode
-		}
-
-		refreshTranscript(): void {
-			// No transcript is drawn in RPC mode
-		}
-
-		getLinkClicksAvailable(): boolean {
-			return false;
 		}
 
 		notify(message: string, type?: "info" | "warning" | "error"): void {
@@ -2227,17 +2134,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// Custom header not supported in RPC mode - requires TUI access
 		}
 
-		setTitle(title: string): void {
-			// Title updates are low-value noise for most RPC hosts; opt in via PI_RPC_EMIT_TITLE=1.
-			if (!emitRpcTitles) return;
-			this.output({
-				type: "extension_ui_request",
-				id: Snowflake.next() as string,
-				method: "setTitle",
-				title,
-			} as RpcExtensionUIRequest);
-		}
-
 		async custom(): Promise<never> {
 			// Custom UI not supported in RPC mode
 			return undefined as never;
@@ -2267,7 +2163,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		async editor(
 			title: string,
 			prefill?: string,
-			dialogOptions?: ExtensionUIDialogOptions,
+			dialogOptions?: UIDialogOptions,
 			editorOptions?: { promptStyle?: boolean },
 		): Promise<string | undefined> {
 			return requestRpcEditor(this.pendingRequests, this.output, title, prefill, dialogOptions, editorOptions);
@@ -2304,7 +2200,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 	}
 
-	// Wire up UI context for tool execution (ask tool, etc.) and extensions.
+	// Wire up the native UI context for tools and built-in dialog handlers.
 	// A single shared instance routes all responses received on stdin to the
 	// correct waiting promise regardless of which code path created the request.
 	const rpcUiContext = new RpcExtensionUIContext(pendingExtensionRequests, output);
@@ -2341,17 +2237,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	};
 	inputRead.then(rejectStartupDialogs, rejectStartupDialogs);
 
-	// Set up extensions with RPC-based UI context
+	// Initialize internal handlers with the RPC UI context.
 	await initializeExtensions(session, {
 		mode: "rpc",
-		// Extension-initiated session changes get the same goal quiesce/reattach as the commands below.
+		// UI-initiated session changes get the same goal quiesce/reattach as the commands below.
 		wrapSessionChange: <T extends { cancelled: boolean }>(
 			change: () => Promise<T>,
 			{ detachesRun }: { detachesRun: boolean },
 		): Promise<T> =>
 			withSessionChange(async () => {
 				await stopDictationForSessionChange();
-				await btw.close();
 				await goalController.beginSessionChange();
 				using runEnd = watchRunEnd(session);
 				let result: T | undefined;
@@ -2382,7 +2277,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			output(error(undefined, action, err.message));
 		},
 		reportRuntimeError: err => {
-			output({ type: "extension_error", extensionPath: err.extensionPath, event: err.event, error: err.error });
+			logger.error("Built-in runtime error", { event: err.event, error: err.error });
 		},
 		onShutdown: () => {
 			shutdownState.requested = true;
@@ -2427,12 +2322,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	 */
 	const disposeAndExit = async (): Promise<never> => {
 		try {
-			// The process ends regardless; report an unsaved side answer instead of skipping dispose.
-			await btw.close().catch(btwError => {
-				const message = toError(btwError).message;
-				logger.error(message);
-				output({ type: "notice", level: "error", message, source: "btw-history" });
-			});
 			// Close the realtime call (microphone, socket) before the session it delegates into.
 			dictationBridge.dispose();
 			await liveBridge.stop();
@@ -2461,11 +2350,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		process.exit(0);
 	};
 
-	const getAvailableCommands = async () => buildAvailableSlashCommands(session);
-	const reloadPluginState = async () => {
+	const getAvailableCommands = async (): Promise<RpcAvailableSlashCommand[]> => buildAvailableSlashCommands(session);
+	const reloadBuiltins = async () => {
 		const cwd = session.sessionManager.getCwd();
-		const projectPath = await resolveActiveProjectRegistryPath(cwd);
-		clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
+		resetCapabilities();
+		await refreshAgentDiscovery(cwd);
 		await session.refreshSkillsAndCommands();
 		await emitAvailableCommandsUpdate();
 	};
@@ -2478,8 +2367,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	await emitAvailableCommandsUpdate();
 
 	const inputGate = new RpcUserInputGate();
-	// A pre-clear hook or queued admission can finish *during* reset (e.g. while session_clear
-	// extensions run). Wait for its outcome before admitting that frame or discarding it.
+	// A queued admission can finish *during* reset. Wait for its outcome before admitting that
+	// frame or discarding it.
 	let clearingContext: Promise<void> | undefined;
 	const isCurrentInput = async (command: RpcCommand): Promise<boolean> => {
 		if (clearingContext) await clearingContext;
@@ -2500,7 +2389,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			let images = command.images;
 			// The client's user is attending: peers this instance is talking to get a fresh wake budget.
 			if (text.trim() || images?.length) agentMesh()?.noteUserInput();
-			const runner = session.extensionRunner;
+			const runner = builtinRunnerFor(session);
 			if (runner?.hasHandlers("input")) {
 				const result = await runner.emitInput(text, images, "rpc");
 				if (!(await isCurrent())) return "cancelled";
@@ -2548,7 +2437,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						cwd: session.sessionManager.getCwd(),
 						output: commandOutput => output({ type: "command_output", text: commandOutput }),
 						refreshCommands: emitAvailableCommandsUpdate,
-						reloadPlugins: reloadPluginState,
+						reloadBuiltins,
 						mcpManager: options.mcpManager,
 						reconnectMcpServer: options.mcpManager
 							? async (mcpName, selected) => {
@@ -2802,9 +2691,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (command.type === "new_session" && command.sessionId !== undefined) {
 					await session.sessionManager.assertSessionIdAvailable(command.sessionId);
 				}
-				// Validation first: a refused change must not cancel the running side question.
+				// Validate the target before stopping dictation or changing the goal continuation.
 				await stopDictationForSessionChange();
-				await btw.close();
 				await goalController.beginSessionChange();
 				using runEnd = watchRunEnd(session);
 				let result: RpcSessionChangeResult | undefined;
@@ -2840,7 +2728,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "navigate_tree": {
 				if (typeof command.entryId !== "string") return error(id, "navigate_tree", "entryId must be a string");
-				// Validation first: a refused navigation must not cancel the running side question or touch the goal.
+				// Validate the target before changing the goal continuation or session tree.
 				if (!session.sessionManager.getEntry(command.entryId)) {
 					return error(id, "navigate_tree", `Entry ${command.entryId} not found`, "entry_not_found");
 				}
@@ -2852,7 +2740,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// Held from the first await to the response, as a session change holds it.
 				const releaseSettle = settleWatcher.hold();
 				try {
-					await btw.close();
 					// A goal continuation waiting to start is held until the navigation ends, then resumes (same session).
 					await goalController.beginSessionChange();
 					let result: NavigateTreeResult;
@@ -2913,7 +2800,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const target = await findRpcOpenSessionTarget(session, command);
 				await stopDictationForSessionChange();
 				const fileBeforeOpen = session.sessionFile;
-				await btw.close();
 				await goalController.beginSessionChange();
 				let result: RpcOpenSessionResult | undefined;
 				try {
@@ -3223,13 +3109,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				return success(id, "set_todos", { todoPhases: phases });
 			}
 
-			case "set_host_tools": {
-				const tools = normalizeHostToolDefinitions(command.tools);
-				const rpcTools = hostToolBridge.setTools(tools);
-				await session.refreshRpcHostTools(rpcTools);
-				return success(id, "set_host_tools", { toolNames: tools.map(tool => tool.name) });
-			}
-
 			case "live_start":
 			case "live_connect": {
 				const sdpOffer = command.type === "live_connect" ? command.sdpOffer : undefined;
@@ -3276,15 +3155,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "dictation_stop": {
 				return success(id, "dictation_stop", await dictationBridge.stop());
-			}
-
-			case "set_host_uri_schemes": {
-				try {
-					const schemes = hostUriBridge.setSchemes(command.schemes);
-					return success(id, "set_host_uri_schemes", { schemes });
-				} catch (err) {
-					return error(id, "set_host_uri_schemes", err instanceof Error ? err.message : String(err));
-				}
 			}
 
 			case "set_subagent_subscription": {
@@ -3711,25 +3581,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			// =================================================================
-			// Side questions (/btw)
-			// =================================================================
-
-			case "btw": {
-				const record = await btw.ask(
-					command.question,
-					command.recordId,
-					typeof command.inject === "boolean" ? command.inject : cfgBtwInject.get(session.settings),
-				);
-				return success(id, "btw", { record });
-			}
-
-			case "btw_cancel":
-				return success(id, "btw_cancel", { cancelled: btw.cancel(command.recordId) });
-
-			case "get_btw_history":
-				return success(id, "get_btw_history", { records: await btw.history() });
-
-			// =================================================================
 			// Word prediction
 			// =================================================================
 
@@ -3802,9 +3653,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		errorResponse: error,
 		trackBackgroundTask: task => shutdownCoordinator.track(task),
 		pendingExtensionRequests,
-		onHostToolResult: frame => hostToolBridge.handleResult(frame),
-		onHostToolUpdate: frame => hostToolBridge.handleUpdate(frame),
-		onHostUriResult: frame => hostUriBridge.handleResult(frame),
 	};
 
 	const inputDispatcher = new RpcInputDispatcher({
@@ -3825,9 +3673,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	// stdin closed — RPC client is gone. Fail pending side-channel requests
 	// first so active/queued commands can settle, then drain accepted work.
-	pendingExtensionRequests.rejectAll("RPC client disconnected before extension UI response completed");
-	hostToolBridge.close("RPC client disconnected before host tool execution completed");
-	hostUriBridge.clear("RPC client disconnected before host URI request completed");
+	pendingExtensionRequests.rejectAll("RPC client disconnected before native UI response completed");
 	dictationBridge.dispose();
 	await liveBridge.stop();
 	await inputDispatcher.drain();

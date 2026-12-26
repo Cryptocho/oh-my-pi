@@ -4,10 +4,11 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { type CustomTool, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { CustomTool } from "../src/extensibility/custom-tools/types";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { createAgentSessionForTask } from "../src/sdk";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -28,7 +29,7 @@ describe("/tan prompt-cache tool presentation", () => {
 		it(`preserves the parent's request tools with tool commands ${toolCommands ? "enabled" : "disabled"}`, async () => {
 			using dir = TempDir.createSync("omp-tan-tools-");
 			const cwd = dir.path();
-			const settings = Settings.isolated({ "tools.commands": toolCommands, "marketplace.autoUpdate": "off" });
+			const settings = Settings.isolated({ "tools.commands": toolCommands });
 			const auth = createInMemoryAuthStorage();
 			auth.keys.setRuntime("openai", "test-key");
 			const base = {
@@ -40,33 +41,39 @@ describe("/tan prompt-cache tool presentation", () => {
 				contextFiles: [],
 				promptTemplates: [],
 				slashCommands: [],
-				enableLsp: false,
+
 				enableMCP: false,
-				disableExtensionDiscovery: true,
 				skipPythonPreflight: true,
-				mcpTools: [mcpTool],
 			};
-			const { session: parent } = await createAgentSession({
-				...base,
-				settings,
-				hasUI: true,
-				sessionManager: SessionManager.inMemory(cwd),
-			});
-			try {
-				const { session: child } = await createAgentSession({
+			const { session: parent } = await createAgentSessionForTask(
+				{
 					...base,
-					settings: createSubagentSettings(settings),
-					hasUI: false,
-					systemPrompt: [...parent.systemPrompt],
-					toolNames: parent.getEnabledToolNames(),
-					mountedToolNames: parent.getMountedToolCommandNames(),
-					advertiseHeadlessAsk: parent.getActiveToolNames().includes("ask"),
-					parentTaskPrefix: "Tan-fixture",
-					// As the real /tan spawn: with an owner, the default `task.pendingJobs` (handoff)
-					// leaves the job scope as loose as the parent's, so `bash` reads the same.
-					parentAgentId: parent.getAgentId() ?? MAIN_AGENT_ID,
+					settings,
+					hasUI: true,
 					sessionManager: SessionManager.inMemory(cwd),
-				});
+				},
+				[],
+				{ tools: [mcpTool] },
+			);
+			try {
+				const { session: child } = await createAgentSessionForTask(
+					{
+						...base,
+						settings: createSubagentSettings(settings),
+						hasUI: false,
+						systemPrompt: [...parent.systemPrompt],
+						toolNames: parent.getEnabledToolNames(),
+						mountedToolNames: parent.getMountedToolCommandNames(),
+						advertiseHeadlessAsk: parent.getActiveToolNames().includes("ask"),
+						parentTaskPrefix: "Tan-fixture",
+						// As the real /tan spawn: with an owner, the default `task.pendingJobs` (handoff)
+						// leaves the job scope as loose as the parent's, so `bash` reads the same.
+						parentAgentId: parent.getAgentId() ?? MAIN_AGENT_ID,
+						sessionManager: SessionManager.inMemory(cwd),
+					},
+					[],
+					{ tools: [mcpTool] },
+				);
 				await child.setActiveToolPresentation(parent.getEnabledToolNames(), parent.getMountedToolCommandNames());
 				try {
 					const advertised = (session: typeof parent) =>

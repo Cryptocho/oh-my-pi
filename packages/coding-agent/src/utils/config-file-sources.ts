@@ -2,7 +2,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getConfigDirPaths } from "../config";
-import { type ClaudePluginRoot, getPreloadedPluginRoots } from "../discovery/helpers";
 
 /** Turns raw file content (from `filePath`) into a config, or `null` to skip the file. */
 export type ConfigFileAdapter<T> = (content: string, filePath: string) => T | null;
@@ -27,24 +26,21 @@ export function readConfigFile<T>(filePath: string, adapt: ConfigFileAdapter<T>)
 	}
 }
 
-export interface ConfigFileSourcesOptions<T> {
-	/** Extra source emitted right after each plugin root's config files (e.g. its marketplace catalog). */
-	pluginRootSource?: (root: ClaudePluginRoot) => ConfigFileSource<T>;
-	/** Include project sources: cwd files, project config dirs and project-scoped plugin roots. Default true. */
+export interface ConfigFileSourcesOptions {
+	/** Include project sources: cwd files and project config dirs. Default true. */
 	project?: boolean;
 }
 
 /**
- * Config sources for base name `base` — `"lsp"` covers `lsp.json`/`.lsp.json`/`lsp.yaml`/`.lsp.yaml`/
- * `lsp.yml`/`.lsp.yml` — in priority order: cwd files, project config dirs, user config dirs,
- * plugin roots (plus {@link ConfigFileSourcesOptions.pluginRootSource} per root), then home-directory
- * files. Lowest priority comes last, so callers merge over a reversed list.
+ * Config sources for base name `base` in priority order: cwd files, project
+ * config dirs, user config dirs, then home-directory files. Lowest priority
+ * comes last, so callers merge over a reversed list.
  */
 export function configFileSources<T>(
 	base: string,
 	cwd: string,
 	adapt: ConfigFileAdapter<T>,
-	options: ConfigFileSourcesOptions<T> = {},
+	options: ConfigFileSourcesOptions = {},
 ): ConfigFileSource<T>[] {
 	const filenames = [`${base}.json`, `.${base}.json`, `${base}.yaml`, `.${base}.yaml`, `${base}.yml`, `.${base}.yml`];
 	const sources: ConfigFileSource<T>[] = [];
@@ -61,13 +57,6 @@ export function configFileSources<T>(
 	}
 
 	for (const dir of getConfigDirPaths("", { user: true, project: false })) addDir(dir);
-
-	for (const root of getPreloadedPluginRoots()) {
-		if (!project && root.scope === "project") continue;
-		addDir(root.path);
-		const extra = options.pluginRootSource?.(root);
-		if (extra) sources.push(extra);
-	}
 
 	addDir(os.homedir());
 

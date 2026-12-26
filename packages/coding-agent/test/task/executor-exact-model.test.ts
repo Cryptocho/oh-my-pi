@@ -7,7 +7,7 @@ import type { ThinkingConfig } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
+import * as sdk from "../../src/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
@@ -35,7 +35,6 @@ async function runWorker(options: {
 	models?: Model[];
 	agentModelPatterns?: string[];
 	effort?: TaskEffort;
-	spawnHookModel?: string;
 	settings?: Settings;
 	assignment?: string;
 	setup?: (modelRegistry: ModelRegistry) => void;
@@ -80,10 +79,8 @@ async function runWorker(options: {
 		modelRegistry,
 		restrictToolNames: true,
 		enableMCP: false,
-		enableLsp: false,
 		enableIrc: false,
 		getSessionAgents: () => [],
-		emitBeforeSubagentSpawn: options.spawnHookModel ? async () => ({ model: options.spawnHookModel }) : undefined,
 	});
 	const execution = await runStructuredSubagent({
 		session,
@@ -129,11 +126,11 @@ describe("per-call exact selection after background discovery", () => {
 				vi.spyOn(modelRegistry, "awaitBackgroundRefresh").mockImplementation(async () => {
 					warm = true;
 				});
-				const createAgentSession = sdk.createAgentSession;
-				vi.spyOn(sdk, "createAgentSession").mockImplementation(created => {
+				const createAgentSession = sdk.createAgentSessionForTask;
+				vi.spyOn(sdk, "createAgentSessionForTask").mockImplementation((created, tools) => {
 					warm = true;
 					options ??= created;
-					return createAgentSession(created);
+					return createAgentSession(created, tools);
 				});
 			},
 		});
@@ -184,10 +181,10 @@ describe("per-call exact selection after background discovery", () => {
 			modelRoles: { task: `mock/${role.id}` },
 		});
 		let created: sdk.CreateAgentSessionOptions | undefined;
-		const createAgentSession = sdk.createAgentSession;
-		vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
+		const createAgentSession = sdk.createAgentSessionForTask;
+		vi.spyOn(sdk, "createAgentSessionForTask").mockImplementation(async (options, tools) => {
 			created = options;
-			return createAgentSession(options);
+			return createAgentSession(options, tools);
 		});
 
 		const result = await runWorker({
@@ -212,10 +209,10 @@ describe("per-call exact selection after background discovery", () => {
 			modelRoles: { task: "mock/unavailable-role" },
 		});
 		let created: sdk.CreateAgentSessionOptions | undefined;
-		const createAgentSession = sdk.createAgentSession;
-		vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
+		const createAgentSession = sdk.createAgentSessionForTask;
+		vi.spyOn(sdk, "createAgentSessionForTask").mockImplementation(async (options, tools) => {
 			created = options;
-			return createAgentSession(options);
+			return createAgentSession(options, tools);
 		});
 
 		const result = await runWorker({
@@ -254,23 +251,18 @@ describe("per-call exact selection after background discovery", () => {
 
 	it.each([
 		{ suffix: ":medium", reasoning: Effort.Medium },
-		{ suffix: "", hookSuffix: ":low", reasoning: Effort.High },
 		{ suffix: "", reasoning: Effort.High },
 		{ suffix: ":auto", reasoning: Effort.High },
-	])(
-		"resolves caller suffix '$suffix' and effort: hi against routing hooks",
-		async ({ suffix, hookSuffix, reasoning }) => {
-			const model = reasoningModel("hinted", [Effort.Low, Effort.Medium, Effort.High]);
-			const result = await runWorker({
-				model,
-				perCallModel: `mock/${model.id}${suffix}`,
-				spawnHookModel: hookSuffix ? `mock/${model.id}${hookSuffix}` : undefined,
-				effort: "hi",
-			});
-			expect(result.exitCode).toBe(0);
-			expect(model.calls.map(call => call.options?.reasoning)).toEqual([reasoning]);
-		},
-	);
+	])("resolves caller suffix '$suffix' and effort: hi", async ({ suffix, reasoning }) => {
+		const model = reasoningModel("hinted", [Effort.Low, Effort.Medium, Effort.High]);
+		const result = await runWorker({
+			model,
+			perCallModel: `mock/${model.id}${suffix}`,
+			effort: "hi",
+		});
+		expect(result.exitCode).toBe(0);
+		expect(model.calls.map(call => call.options?.reasoning)).toEqual([reasoning]);
+	});
 
 	it.each([
 		{ id: "coding-router", selector: "mock/coding-router:low", identity: "mock/coding-router", level: Effort.Low },

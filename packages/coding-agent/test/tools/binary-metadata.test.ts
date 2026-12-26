@@ -4,7 +4,7 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as client from "@oh-my-pi/pi-coding-agent/disasm/client";
 import { readBinaryMetadata } from "@oh-my-pi/pi-coding-agent/disasm/metadata";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { readBinary } from "@oh-my-pi/pi-coding-agent/tools/read-binary";
 import { parseSel } from "@oh-my-pi/pi-coding-agent/tools/read-selector";

@@ -139,7 +139,7 @@ describe("startup prepaint frame", () => {
 	async function adopt(lease: ComposerLease, options: Parameters<typeof createTestSession>[0] = {}, version = "test") {
 		const fixture = await createTestSession({ inMemory: true, ...options });
 		cleanup = fixture.cleanup;
-		mode = new InteractiveMode(fixture.session, version, undefined, undefined, undefined, undefined, lease.frame);
+		mode = new InteractiveMode(fixture.session, version, undefined, undefined, undefined, lease.frame);
 		lease.adopt();
 		return { ...fixture, mode };
 	}

@@ -359,7 +359,7 @@ export const cfgTaskSpeculativeLaunch = register({
 		group: "Subagents",
 		label: "Speculative Task Launch",
 		description:
-			"Start each batch subagent as soon as its tasks[] item finishes streaming instead of waiting for the whole task call. Launched agents are aborted if the finished call fails validation, is blocked, or its arguments change. Requires auto-allowed task approval and no extension tool lifecycle handlers.",
+			"Start each batch subagent as soon as its tasks[] item finishes streaming instead of waiting for the whole task call. Launched agents are aborted if the finished call fails validation, is blocked, or its arguments change. Requires auto-allowed task approval and no active tool lifecycle handlers.",
 	},
 });
 
@@ -496,19 +496,6 @@ export const cfgTaskWorkerThreads = register({
 			{ value: "4", label: "Up to 4 workers", description: "Default" },
 			{ value: "8", label: "Up to 8 workers" },
 		],
-	},
-});
-
-export const cfgTaskEnableLsp = register({
-	id: "task.enableLsp",
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "tasks",
-		group: "Subagents",
-		label: "LSP Edit Checks in Subagents",
-		description:
-			"Run LSP formatting and diagnostics on subagent edits. Off by default to keep subagents cheap; the lsp tool stays available to them either way.",
 	},
 });
 

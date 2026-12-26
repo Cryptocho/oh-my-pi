@@ -472,11 +472,9 @@ async function main() {
 	}
 	lines.push("\n## Junk drawers (domain-less names; sanctioned central utils are fine — judge contents)");
 	for (const j of junkDrawers) lines.push(`- ${j.file} — ${j.loc} loc, ${j.exports} exports`);
-	lines.push(
-		"\n## Dead-export candidates (zero non-test refs in repo — CANDIDATES ONLY, prove with lsp + barrel trace)",
-	);
+	lines.push("\n## Dead-export candidates (zero non-test refs — verify references and exports)");
 	lines.push("   barrel-public = re-exported via explicit entry point: PROTECTED, do not delete.");
-	lines.push("   wildcard-only = deep-importable only: deletable if lsp references confirms.");
+	lines.push("   wildcard-only = deep-importable only: verify callers before deleting.");
 	for (const d of deadExports)
 		lines.push(`- [${d.tier}]${d.testOnly ? "[test-only-refs]" : ""} ${d.file} → ${d.name}`);
 	lines.push("\n## Deep relative imports (../../.. — module likely lives in the wrong place)");

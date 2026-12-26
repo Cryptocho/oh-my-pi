@@ -45,9 +45,8 @@ describe("settings-gated tools in a live session", () => {
 			sessionManager: SessionManager.inMemory(),
 			settings,
 			model: getBundledModel("openai", "gpt-4o-mini"),
-			disableExtensionDiscovery: true,
 			enableMCP: false,
-			enableLsp: false,
+
 			skills: [],
 			contextFiles: [],
 			promptTemplates: [],

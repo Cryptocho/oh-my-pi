@@ -35,7 +35,7 @@ export interface WebSearchSource {
 /** A provider's response. */
 export interface WebSearchResponse {
 	readonly provider?: string;
-	/** How the provider was reached (`api_key`, `oauth`). */
+	/** How the provider was reached, when useful to show (`api_key`, `keyless`, `anonymous`). */
 	readonly authMode?: string;
 	readonly answer?: string;
 	readonly searchQueries?: readonly string[];
@@ -103,7 +103,7 @@ const PROVIDER_NAMES: Readonly<Record<string, string>> = {
 	tavily: "Tavily",
 };
 
-const AUTH_MODES: Readonly<Record<string, string>> = { api_key: "API", oauth: "OAuth" };
+const AUTH_MODES: Readonly<Record<string, string>> = { api_key: "API" };
 
 const EXCERPT_LINES = PREVIEW_LIMITS.COLLAPSED_LINES;
 

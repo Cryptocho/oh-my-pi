@@ -22,11 +22,11 @@ describe("extractProfileFlags", () => {
 		["positional launch text", ["hello", "grep", ...profile], ["hello", "grep"], "work"],
 		["implicit launch flag", ["--model", "opus", "grep", ...profile], ["--model", "opus", "grep"], "work"],
 		["subcommand-like profile name", ["--profile", "config", "later"], ["later"], "config"],
-		["extension value", ["--ext", "config", ...profile], ["--ext", "config"], "work"],
-		["flag-looking extension successor", ["--ext", ...profile], ["--ext"], "work"],
-		["alias after an extension flag", ["--ext", ...alias], ["--ext"], undefined, "omp-work"],
-		["end-of-options after an extension flag", ["--ext", ...end], ["--ext", ...end]],
-		["inline extension value", ["--ext=x", ...profile], ["--ext=x"], "work"],
+		["unknown flag with a positional successor", ["--future", "config", ...profile], ["--future", "config"], "work"],
+		["flag-looking unknown successor", ["--future", ...profile], ["--future"], "work"],
+		["alias after an unknown flag", ["--future", ...alias], ["--future"], undefined, "omp-work"],
+		["end-of-options after an unknown flag", ["--future", ...end], ["--future", ...end]],
+		["inline unknown option", ["--future=x", ...profile], ["--future=x"], "work"],
 	])("handles %s", (_case, input, argv, profile = undefined, aliasName = undefined) => {
 		expect(extractProfileFlags(input)).toEqual({ argv, profile, aliasName });
 	});
@@ -62,24 +62,20 @@ describe("extractProfileFlags", () => {
 		}
 	});
 
-	it.each(["resume", "plan", "some-ext-flag"])("preserves the prompt boundary after --%s", name => {
+	it.each(["resume", "plan", "some-future-flag"])("preserves the prompt boundary after --%s", name => {
 		const flag = `--${name}`;
 		const extracted = extractProfileFlags([flag, ...profile, "follow up"]);
+		const expectedArgv =
+			name === "some-future-flag" ? [flag, "follow up"] : [flag, PROFILE_BOOTSTRAP_BOUNDARY_ARG, "follow up"];
 		expect(extracted).toEqual({
-			argv: [flag, PROFILE_BOOTSTRAP_BOUNDARY_ARG, "follow up"],
+			argv: expectedArgv,
 			profile: "work",
 			aliasName: undefined,
 		});
-		const parsed = parseArgs(extracted.argv, new Map([["some-ext-flag", { type: "string" }]]));
+		const parsed = parseArgs(extracted.argv);
 		expect(parsed.messages).toEqual(["follow up"]);
-		expect(parsed.unknownFlags.has("some-ext-flag")).toBe(false);
+		expect(parsed.unrecognizedFlags).toEqual(name === "some-future-flag" ? [flag] : []);
 		if (name === "resume") expect(parsed.resume).toBe(true);
-		if (name === "plan") {
-			expect(parsed.plan).toBeUndefined();
-			const shadowed = parseArgs(extracted.argv, new Map([["plan", { type: "boolean" }]]));
-			expect(shadowed.unknownFlags.get("plan")).toBe(true);
-			expect(shadowed.plan).toBeUndefined();
-			expect(shadowed.messages).toEqual(["follow up"]);
-		}
+		if (name === "plan") expect(parsed.plan).toBeUndefined();
 	});
 });

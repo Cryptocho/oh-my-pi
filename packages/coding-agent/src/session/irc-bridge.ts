@@ -152,7 +152,7 @@ export class IrcBridge {
 
 	/** Snapshots and discards every queued IRC record — used when a session-boundary transition
 	 *  (new/switch) begins, since an aborted turn skips its final aside poll and would otherwise
-	 *  leak the outgoing transcript's extension/peer content into the next session via the first
+	 *  leak the outgoing transcript's peer content into the next session via the first
 	 *  ordinary prompt's `flushPending()`. Deferred wakes ride along: without them a later
 	 *  contract clear could wake the new transcript with a peer message belonging to the
 	 *  previous session; idle wakes likewise. Pass the snapshot to `restorePending` to undo
@@ -184,7 +184,7 @@ export class IrcBridge {
 	}
 
 	/** Queues records for the next step-boundary aside injection: IRC wakes deferred by a
-	 *  session transition, and extension `deliverAs: "aside"` sends. */
+	 *  session transition, and other queued aside deliveries. */
 	queueAside(records: AgentMessage[]): void {
 		this.#asides.push(...records);
 	}

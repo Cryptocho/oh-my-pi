@@ -4,7 +4,6 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { RpcHostToolBridge } from "@oh-my-pi/pi-coding-agent/modes/rpc/host-tools";
 import {
 	dispatchRpcInputFrame,
 	type PendingExtensionRequest,
@@ -13,13 +12,7 @@ import {
 	RpcPendingExtensionRequests,
 	RpcShutdownCoordinator,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
-import type {
-	RpcCommand,
-	RpcExtensionUIResponse,
-	RpcHostToolCallRequest,
-	RpcHostToolCancelRequest,
-	RpcResponse,
-} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import type { RpcCommand, RpcExtensionUIResponse, RpcResponse } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -58,9 +51,6 @@ function makeDeps(
 		},
 		errorResponse: (id, command, message) => failed(id ?? "", command, message) as RpcResponse,
 		pendingExtensionRequests: pendingExtensionRequests ?? new Map<string, PendingExtensionRequest>(),
-		onHostToolResult: () => {},
-		onHostToolUpdate: () => {},
-		onHostUriResult: () => {},
 	};
 	const ids = () => outputs.map(frame => (frame as RpcResponse).id);
 	return { deps, outputs, started, ids, dispatcher: new RpcInputDispatcher({ deps }) };
@@ -146,7 +136,7 @@ describe("dispatchRpcInputFrame", () => {
 });
 
 describe("RpcInputDispatcher", () => {
-	test("control frames resolve extension UI requests while an ordinary command is active", async () => {
+	test("control frames resolve native UI requests while an ordinary command is active", async () => {
 		const { deps, outputs, dispatcher } = makeDeps({
 			get_state: async () => {
 				const response = await requestExtensionInput(deps, "ui-active", "Continue?");
@@ -264,43 +254,8 @@ describe("RpcInputDispatcher", () => {
 		]);
 	});
 
-	test("drain after EOF rejects active and queued host tool requests without emitting new calls", async () => {
-		const disconnect = "RPC client disconnected before host tool execution completed";
-		const hostToolFrames: Array<RpcHostToolCallRequest | RpcHostToolCancelRequest> = [];
-		const bridge = new RpcHostToolBridge(frame => {
-			hostToolFrames.push(frame);
-		});
-		const [tool] = bridge.setTools([
-			{
-				name: "host_wait",
-				description: "Waits for host process",
-				parameters: { type: "object", properties: {}, additionalProperties: false },
-			},
-		]);
-		const { started, outputs, dispatcher } = makeDeps({
-			get_state: command => tool.execute(`toolu_${command.id}`, {}),
-		});
-		dispatcher.dispatch({ id: "active", type: "get_state" });
-		dispatcher.dispatch({ id: "queued", type: "get_state" });
-		await flushMicrotasks();
-		expect(started).toEqual(["active"]);
-		expect(hostToolFrames).toEqual([
-			expect.objectContaining({
-				type: "host_tool_call",
-				toolCallId: "toolu_active",
-				toolName: "host_wait",
-				arguments: {},
-			}),
-		]);
-		bridge.close(disconnect);
-		await dispatcher.drain();
-		expect(started).toEqual(["active", "queued"]);
-		expect(hostToolFrames).toHaveLength(1);
-		expect(outputs).toEqual([failed("active", "get_state", disconnect), failed("queued", "get_state", disconnect)]);
-	});
-
-	test("drain after EOF rejects active and future extension UI requests", async () => {
-		const disconnect = "RPC client disconnected before extension UI response completed";
+	test("drain after EOF rejects active and future native UI requests", async () => {
+		const disconnect = "RPC client disconnected before native UI response completed";
 		const pending = new RpcPendingExtensionRequests();
 		const { deps, started, outputs, dispatcher } = makeDeps(
 			{ get_state: command => requestExtensionInput(deps, `${command.id}-dialog`, `${command.id} dialog`) },

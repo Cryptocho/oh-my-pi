@@ -67,7 +67,7 @@ async function setup(files: Record<string, string> = {}, overrides: Partial<Tool
 	const session = {
 		cwd: tempDir,
 		hasUI: false,
-		enableLsp: false,
+
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated({ "edit.mode": "hashline" }),

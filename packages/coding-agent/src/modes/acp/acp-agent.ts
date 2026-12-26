@@ -55,20 +55,15 @@ import {
 	type SetSessionModeResponse,
 	type Usage,
 } from "@oh-my-pi/pi-utils/acp";
-import { disableProvider, enableProvider } from "../../capability";
+import { reset as resetCapabilities } from "../../capability";
 import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
 import { formatModelStringWithRouting, resolveExactModelIdentity } from "../../config/model-resolver";
-import { Settings } from "../../config/settings";
-import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
+import type { FormDialogDismissal, FormDialogResult, UIDialogOptions } from "../../ui/dialog-types";
 import {
-	type ExtensionFormDialogResult,
-	type ExtensionFormDismissal,
 	type ExtensionUIContext,
-	type ExtensionUIDialogOptions,
 	getExtensionUISelectOptionLabel,
 	timedOutAskDialogResult,
 } from "../../extensibility/extensions";
-import { runExtensionCompact } from "../../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { parseSkillInvocation } from "../../extensibility/skills";
 import { PYTHON_KERNEL_CANCEL_BUDGET_MS } from "../../eval/py/kernel";
@@ -76,12 +71,12 @@ import { loadAllMCPConfigs } from "../../mcp/config";
 import { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { MCPServerConfig } from "../../mcp/types";
-import { loadAllExtensions } from "../../modes/components/extensions/state-manager";
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
 import { prePlanJournalData, readPrePlanJournalData } from "../../plan-mode/journal";
 import { resolvePlanModelTransition } from "../../plan-mode/model-transition";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
+import { builtinRunnerFor } from "../../session/agent-session-internal";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
@@ -130,7 +125,6 @@ import {
 	normalizeReplayToolArguments,
 } from "./acp-event-mapper";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
-import { cfgDisabledExtensions, cfgExtensions } from "../../extensibility/settings";
 import {
 	cfgMcpAcpServers,
 	cfgMcpAllowedServers,
@@ -601,8 +595,8 @@ async function elicitFormFromAcpClient(
 	message: string,
 	properties: Record<string, ElicitationPropertySchema>,
 	required: string[] | undefined,
-	dialogOptions: ExtensionUIDialogOptions | undefined,
-): Promise<Record<string, ElicitationContentValue> | ExtensionFormDismissal | undefined> {
+	dialogOptions: UIDialogOptions | undefined,
+): Promise<Record<string, ElicitationContentValue> | FormDialogDismissal | undefined> {
 	const signal = dialogOptions?.signal;
 	if (signal?.aborted) {
 		return undefined;
@@ -673,7 +667,7 @@ async function elicitFromAcpClient(
 	method: "select" | "confirm" | "input" | "editor",
 	message: string,
 	property: ElicitationPropertySchema,
-	dialogOptions: ExtensionUIDialogOptions | undefined,
+	dialogOptions: UIDialogOptions | undefined,
 ): Promise<ElicitationContentValue | undefined> {
 	try {
 		const content = await elicitFormFromAcpClient(
@@ -862,8 +856,8 @@ export function createAcpExtensionUiContext(
 	/** An HTML form as one ACP form elicitation: its data, the client's explicit decline or cancel, or `undefined` once aborted. */
 	const formFromAcpClient = async (
 		html: string,
-		dialogOptions: ExtensionUIDialogOptions | undefined,
-	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal | undefined> => {
+		dialogOptions: UIDialogOptions | undefined,
+	): Promise<FormDialogResult | FormDialogDismissal | undefined> => {
 		const form = parseHtmlForm(html);
 		const { properties, required } = formElicitationSchema(form);
 		let timedOut = false;
@@ -1026,15 +1020,11 @@ export function createAcpExtensionUiContext(
 			logger.debug("ACP extension notification", { message, type });
 		},
 		onTerminalInput: () => () => {},
-		rerenderMessage: () => {},
-		refreshTranscript: () => {},
-		getLinkClicksAvailable: () => false,
 		setStatus: () => {},
 		setWorkingMessage: () => {},
 		setWidget: () => {},
 		setFooter: () => {},
 		setHeader: () => {},
-		setTitle: () => {},
 		custom: async () => undefined as never,
 		pasteToEditor: () => {},
 		setEditorText: () => {},
@@ -1510,7 +1500,7 @@ export class AcpAgent implements Agent {
 			signal: promptTurn.abortController.signal,
 			output: output => this.#emitCommandOutput(record, promptTurn, output),
 			refreshCommands: () => this.#trackCommandDelivery(promptTurn, () => this.#emitAvailableCommandsUpdate(record)),
-			reloadPlugins: () => this.#reloadPluginState(record, promptTurn),
+			reloadBuiltins: () => this.#reloadBuiltins(record, promptTurn),
 			// `/mcp reauth` writes config-file credentials: reconnect the live
 			// manager's entry (with its client-supplied auth surface cleared, a
 			// pending automatic attempt superseded, and a name-collision with a
@@ -1833,28 +1823,6 @@ export class AcpAgent implements Agent {
 				}
 				const reports = await requestUsageReports(target);
 				return { reports: reports ?? [] };
-			}
-			case "_omp/extensions": {
-				const cwd = typeof params.cwd === "string" ? (params.cwd as string) : undefined;
-				const sm = cwd ? await Settings.loadReadOnly({ cwd }) : await Settings.init();
-				const disabledIds = cfgDisabledExtensions.get(sm);
-				const extensions = await loadAllExtensions(cwd, disabledIds, {
-					explicit: [],
-					mode: "merge",
-					configured: cfgExtensions.get(sm),
-					configuredLevel: sm.extensionsSourceLevel(),
-				});
-				return { extensions: extensions as unknown as Array<{ [key: string]: unknown }> };
-			}
-			case "_omp/extensions/toggle": {
-				const providerId = params.providerId;
-				if (typeof providerId !== "string") throw new Error("providerId required");
-				if (params.enabled === false) {
-					disableProvider(providerId);
-					return { enabled: false };
-				}
-				enableProvider(providerId);
-				return { enabled: true };
 			}
 			case SESSION_STEERING_METHOD:
 				return await this.#handleSessionSteering(params);
@@ -3185,17 +3153,13 @@ export class AcpAgent implements Agent {
 	}
 
 	/**
-	 * Reload plugin/registry state for an ACP session. Mirrors the interactive
-	 * `/reload keep` flow: invalidates the plugin-roots cache,
-	 * refreshes task agents, resets the capability cache, refreshes the
-	 * session's slash-command state, then re-advertises commands so the client
-	 * sees newly installed/disabled plugins.
+	 * Reload built-in resources for an ACP session and re-advertise available
+	 * commands after refreshing the session's command state.
 	 */
-	async #reloadPluginState(record: ManagedSessionRecord, turn: PromptTurnState): Promise<void> {
+	async #reloadBuiltins(record: ManagedSessionRecord, turn: PromptTurnState): Promise<void> {
 		const cwd = record.session.sessionManager.getCwd();
-		const projectPath = await resolveActiveProjectRegistryPath(cwd);
-		clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
-		await refreshAgentDiscovery(cwd, record.session.effectiveExtensionRoots);
+		resetCapabilities();
+		await refreshAgentDiscovery(cwd);
 		await record.session.refreshSkillsAndCommands();
 		await this.#trackCommandDelivery(turn, () => this.#emitAvailableCommandsUpdate(record));
 	}
@@ -3611,7 +3575,7 @@ export class AcpAgent implements Agent {
 			});
 		}
 
-		const extensionRunner = record.session.extensionRunner;
+		const extensionRunner = builtinRunnerFor(record.session);
 		if (!extensionRunner) {
 			record.extensionsConfigured = true;
 			return;
@@ -3638,7 +3602,15 @@ export class AcpAgent implements Agent {
 				getActiveTools: () => record.session.getEnabledToolNames(),
 				getAllTools: () => record.session.getAllToolInfos(),
 				setActiveTools: toolNames => record.session.setActiveToolsByName(toolNames),
-				getCommands: () => getSessionSlashCommands(record.session),
+				getCommands: () =>
+					getSessionSlashCommands(
+						{
+							customCommands: record.session.customCommands,
+							skills: record.session.skills,
+							skillsSettings: record.session.skillsSettings,
+						},
+						builtinRunnerFor(record.session),
+					),
 				setModel: async model => {
 					const apiKey = await record.session.modelRegistry.getApiKey(model);
 					if (!apiKey) {
@@ -3666,11 +3638,15 @@ export class AcpAgent implements Agent {
 				shutdown: () => {},
 				getContextUsage: () => record.session.getContextUsage(),
 				getSystemPrompt: () => record.session.systemPrompt,
-				getSkills: () => record.session.skills,
-				setSkillHidden: (name, hidden) => record.session.setSkillHidden(name, hidden),
 				getContextBreakdown: () => computeSessionContextBreakdownWithSavings(record.session),
 				runEphemeralTurn: args => record.session.runEphemeralTurn(args),
-				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
+				compact: async instructionsOrOptions => {
+					if (typeof instructionsOrOptions === "string") {
+						await record.session.compact(instructionsOrOptions);
+					} else {
+						await record.session.compact(undefined, instructionsOrOptions);
+					}
+				},
 			},
 			{
 				getContextUsage: () => record.session.getContextUsage(),
@@ -3697,7 +3673,13 @@ export class AcpAgent implements Agent {
 				reload: async () => {
 					await record.session.reload();
 				},
-				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
+				compact: async instructionsOrOptions => {
+					if (typeof instructionsOrOptions === "string") {
+						await record.session.compact(instructionsOrOptions);
+					} else {
+						await record.session.compact(undefined, instructionsOrOptions);
+					}
+				},
 			},
 			uiContext,
 			"rpc",

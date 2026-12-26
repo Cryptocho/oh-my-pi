@@ -4,8 +4,8 @@ import { runCommitAgentSession } from "@oh-my-pi/pi-coding-agent/commit/agentic/
 import type { CommitAgentState } from "@oh-my-pi/pi-coding-agent/commit/agentic/state";
 import * as tools from "@oh-my-pi/pi-coding-agent/commit/agentic/tools";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import type { PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import * as sdk from "../src/sdk";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -27,12 +27,14 @@ it("attributes generated messages to the agent and completes the proposal before
 		subscribe: () => () => {},
 		dispose: async () => void events.push("dispose"),
 	};
-	vi.spyOn(sdk, "createAgentSession").mockResolvedValue({ session } as unknown as sdk.CreateAgentSessionResult);
+	vi.spyOn(sdk, "createAgentSessionWithBuiltinTools").mockResolvedValue({
+		session,
+	} as unknown as sdk.CreateAgentSessionResult);
 	vi.spyOn(tools, "createCommitTools").mockImplementation(options => {
 		state = options.state;
 		return [];
 	});
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	const model = getBundledModel("openai", "gpt-4o-mini");
 	if (!model) throw new Error("Missing bundled model");
 
 	await runCommitAgentSession({

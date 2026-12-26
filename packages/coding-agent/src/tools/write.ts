@@ -33,18 +33,6 @@ import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { readSnapshot } from "../commit/selective/journal";
 import { detectLineEnding, normalizeToLF, restoreLineEndings } from "../edit/normalize";
 import { InternalUrlRouter, sessionResolveContext, sessionWriteContext } from "../internal-urls";
-import { createLspWritethrough, type WritethroughCallback, writethroughNoop } from "../lsp";
-import { getLspBatchRequest } from "../lsp/batch";
-import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
-import { getDiagnosticsLedger } from "../lsp/diagnostics-ledger";
-import {
-	cfgLspDiagnosticsDeduplicate,
-	cfgLspDiagnosticsOnWrite,
-	cfgLspEnabled,
-	cfgLspFormatOnWrite,
-	cfgLspRequestTimeout,
-	cfgOperatorLspSources,
-} from "../lsp/settings";
 import writeDescription from "../prompts/tools/write.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
 import { shortenPath } from "../utils/render-utils";
@@ -59,10 +47,10 @@ import type { WriteToolDetails } from "./details/write";
 import { docTopicsReadable } from "./doc-topics";
 import { isReadTruncationNotice } from "./hashline-format";
 import { unwrapHashlineHeaderPath } from "./hashline-header-path";
-import { outputMeta } from "./output-meta";
 import { hasColumnTruncationClause, isColumnTruncationNotice } from "./output-meta-format";
 import { formatPathRelativeToCwd, probeLiteralPathExists, resolveToCwd, specialFileKind } from "./path-utils";
 import { enforcePlanModeWrite, resolvePlanPath } from "./plan-mode-guard";
+import { writeFileWithFallback } from "./file-write-fallback";
 import { decodeUtf8Text } from "./read-format";
 import { routeReadThroughBridge } from "./read-summary";
 import {
@@ -387,7 +375,7 @@ function writeSqliteRow(db: Database, table: string, key: string | undefined, co
 	return updated > 0 ? `Updated row '${key}' in ${table}` : `No row updated in ${table} for key '${key}'`;
 }
 
-/** Creates or overwrites files (and archive members / SQLite rows) with optional LSP formatting and diagnostics. */
+/** Creates or overwrites files, archive members, and SQLite rows. */
 export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails>, FileTouchingTool {
 	readonly name = "write";
 	readonly approval = (args: unknown): ToolApprovalDecision => {
@@ -444,31 +432,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		return stringArg(args, "content");
 	}
 
-	readonly #deferredDiagnostics: DeferredDiagnostics | undefined;
-
-	constructor(private readonly session: ToolSession) {
-		this.#deferredDiagnostics = session.queueDeferredDiagnostics ? new DeferredDiagnostics(session) : undefined;
-	}
-
-	/** Resolves the LSP writethrough from the current `lsp.*` settings so changes apply to the next write. */
-	#lspWritethrough(): { writethrough: WritethroughCallback; deferred: DeferredDiagnostics | undefined } {
-		const { settings } = this.session;
-		if (!(this.session.enableLsp ?? true) || !cfgLspEnabled.get(settings)) {
-			return { writethrough: writethroughNoop, deferred: undefined };
-		}
-		const enableDiagnostics = cfgLspDiagnosticsOnWrite.get(settings);
-		const dedup = enableDiagnostics && cfgLspDiagnosticsDeduplicate.get(settings);
-		const writethrough = createLspWritethrough(this.session.cwd, {
-			enableFormat: cfgLspFormatOnWrite.get(settings),
-			enableDiagnostics,
-			transformDiagnostics: dedup
-				? (path, result) => getDiagnosticsLedger(this.session).reduce(path, result)
-				: undefined,
-			requestTimeoutSec: cfgLspRequestTimeout.get(settings),
-			sourcePolicy: cfgOperatorLspSources.get(settings),
-		});
-		return { writethrough, deferred: enableDiagnostics ? this.#deferredDiagnostics : undefined };
-	}
+	constructor(private readonly session: ToolSession) {}
 
 	/** First `archive:member` split whose archive exists as a file, else the last split as a new archive. */
 	async #resolveArchiveWritePath(writePath: string, signal?: AbortSignal): Promise<ResolvedArchiveWritePath | null> {
@@ -613,14 +577,8 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		onUpdate?: AgentToolUpdateCallback<WriteToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<WriteToolDetails>> {
-		// After the batch's earlier commands and its earlier calls on this file (or on files they cannot name);
-		// writes to other files run alongside. The batch's last edit/write waits for all the others first: its LSP
-		// flush covers their files.
-		const earlier = earlierCalls(
-			context,
-			signal,
-			fileWriteOrder(this.touchedFiles({ path: rawPath }), context?.toolCall),
-		);
+		// Keep writes to the same file ordered while allowing independent files to proceed concurrently.
+		const earlier = earlierCalls(context, signal, fileWriteOrder(this.touchedFiles({ path: rawPath })));
 		if (earlier) await earlier;
 		// Downstream decisions must see one target: unwrap a pasted `[path#TAG]` header, peel a read selector,
 		// and normalize `<file>:conflict://N` to its URL.
@@ -725,8 +683,6 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			const absolutePath = await resolvePlanPath(this.session, path, signal);
 			// A located URL write keeps its URL identity in progress, results, and the hashline header.
 			const displayPath = target ? path : formatPathRelativeToCwd(absolutePath, this.session.cwd);
-			const batchRequest = getLspBatchRequest(context?.toolCall);
-
 			const existing = await fs.stat(absolutePath).catch(() => undefined);
 			if (target && existing?.isDirectory()) {
 				throw new ToolError(`${target.url.protocol}// URL must resolve to a file: ${path}`);
@@ -771,7 +727,6 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				bytes: number,
 				madeExecutable: boolean,
 				conventionNote?: string,
-				diagnostics?: WriteToolDetails["diagnostics"],
 			): AgentToolResult<WriteToolDetails> => {
 				if (before) {
 					this.session.recordFileChange?.({
@@ -793,12 +748,6 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 					details: {
 						resolvedPath: absolutePath,
 						madeExecutable: madeExecutable || undefined,
-						...(diagnostics && {
-							diagnostics,
-							meta: outputMeta()
-								.diagnostics(diagnostics.summary, diagnostics.messages ?? [])
-								.get(),
-						}),
 					},
 				};
 			};
@@ -814,41 +763,10 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				return fileResult(bridgeWrite.text, bridgeBytes, madeExecutable);
 			}
 
-			const { writethrough, deferred } = this.#lspWritethrough();
-			// Linters read a shebang's execute bits (Ruff's EXE001), so they are set once the final
-			// bytes land, before the writethrough collects diagnostics for them.
-			let madeExecutable = false;
-			const result = await writethrough(
-				absolutePath,
-				writeContent,
-				signal,
-				undefined,
-				batchRequest && {
-					...batchRequest,
-					onFormatted: (formattedFrom, formatted) => {
-						if (!before) return;
-						this.session.recordFileChange?.({
-							path: absolutePath,
-							tool: "write",
-							before: formattedFrom,
-							after: formatted,
-						});
-					},
-				},
-				dst => deferred?.begin(dst),
-				async committed => {
-					madeExecutable = await maybeMarkExecutableForShebang(absolutePath, committed);
-				},
-			);
-			if (!deferred || batchRequest?.flush === false) {
-				this.session.bumpFileMutationVersion?.(absolutePath);
-			}
-			const { finalContent } = result;
-			const finalBytes = finalContent === writeContent ? writeBytes : Buffer.byteLength(finalContent, "utf8");
-			// A non-final batch entry returns before the batch's formatter runs: claim nothing yet.
-			const conventionNote =
-				batchRequest?.flush === false ? undefined : textFileConventionNote(applied, finalContent);
-			return fileResult(finalContent, finalBytes, madeExecutable, conventionNote, result.diagnostics);
+			await writeFileWithFallback(absolutePath, writeContent);
+			const madeExecutable = await maybeMarkExecutableForShebang(absolutePath, writeContent);
+			const conventionNote = textFileConventionNote(applied, writeContent);
+			return fileResult(writeContent, writeBytes, madeExecutable, conventionNote);
 		});
 	}
 }

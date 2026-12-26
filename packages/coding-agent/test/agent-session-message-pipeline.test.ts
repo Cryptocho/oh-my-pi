@@ -29,34 +29,20 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import {
-	EXTENSION_HANDLER_TIMEOUT_MS,
-	ExtensionRunner,
-	testSetExtensionHandlerTimeoutMs,
-} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { RegisteredToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
-import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
-import {
-	type CreateAgentSessionOptions,
-	createAgentSession,
-	type ExtensionContext,
-	type ExtensionFactory,
-} from "@oh-my-pi/pi-coding-agent/sdk";
+import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { obfuscateProviderContext, SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
-import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, INTERRUPTED_THINKING_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgTemperature, cfgTopP } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { acpSlash, tuiSlash } from "./helpers/codingagen-29";
 import { createTestImageDescriptions } from "./helpers/image-description";
 
-const MINI = getBundledModel("openai", "gpt-4o-mini");
+const DEFAULT_MODEL = getBundledModel("openai", "gpt-5.4");
 
 function createModelRegistryStub(key = "key") {
 	return {
@@ -90,14 +76,6 @@ function testModel(spec: Partial<ModelSpec<Api>> & { api: Api }): Model<Api> {
 /** A local model as the SDK-built sessions use: no credentials needed. */
 function localModel(api: Api, spec: Partial<ModelSpec<Api>> = {}): Model<Api> {
 	return testModel({ api, provider: "ollama", baseUrl: "http://127.0.0.1:11434", ...spec });
-}
-
-function toolUse(name: string, args: Record<string, unknown>): AssistantMessage {
-	return {
-		...createAssistantMessage(""),
-		content: [{ type: "toolCall", id: `call-${name}-1`, name, arguments: args }],
-		stopReason: "toolUse",
-	};
 }
 
 /** Streams `reply` the way a provider does: text deltas, tool-call events on tool use, then done. */
@@ -142,6 +120,46 @@ function scriptedApi(respond?: (call: number) => string | AssistantMessage) {
 	const recorded = recorder(respond);
 	registerCustomApi(api, recorded.fn);
 	return { api, ...recorded };
+}
+
+function optionsForUserText(
+	contexts: readonly Context[],
+	options: readonly (SimpleStreamOptions | undefined)[],
+	userText: string,
+): SimpleStreamOptions | undefined {
+	for (let index = contexts.length - 1; index >= 0; index--) {
+		const lastUser = contexts[index]?.messages
+			.slice()
+			.reverse()
+			.find(message => message.role === "user");
+		if (!lastUser || !lastUserTextMatches(lastUser, userText)) continue;
+		const choice = options[index]?.toolChoice;
+		if (typeof choice === "object" && choice !== null && "name" in choice && choice.name === "submit_judgment") {
+			continue;
+		}
+		return options[index];
+	}
+	return undefined;
+}
+
+function isDateCwdReminder(text: string): boolean {
+	return (
+		text.startsWith("<system-reminder>\nToday: ") &&
+		text.includes("; current working directory: '") &&
+		text.endsWith("\n</system-reminder>")
+	);
+}
+
+function lastUserTextMatches(message: Message, userText: string): boolean {
+	if (message.role !== "user") return false;
+	if (typeof message.content === "string") {
+		if (message.content === userText) return true;
+		const suffix = `\n\n${userText}`;
+		return message.content.endsWith(suffix) && isDateCwdReminder(message.content.slice(0, -suffix.length));
+	}
+	const textBlocks = message.content.filter((block): block is TextContent => block.type === "text");
+	if (textBlocks.at(-1)?.text !== userText) return false;
+	return textBlocks.length === 1 || isDateCwdReminder(textBlocks[0]!.text);
 }
 
 type WireBody = Record<string, unknown> & {
@@ -211,7 +229,7 @@ describe("AgentSession message pipeline", () => {
 
 	function makeSession(spec: SessionSpec = {}) {
 		const {
-			model = MINI,
+			model = DEFAULT_MODEL,
 			systemPrompt = ["system prompt"],
 			messages = [],
 			tools = [],
@@ -237,19 +255,6 @@ describe("AgentSession message pipeline", () => {
 		});
 	}
 
-	async function extensionSession(factory: ExtensionFactory | undefined, spec: SessionSpec = {}) {
-		const runtime = new ExtensionRuntime();
-		const sessionManager = SessionManager.inMemory();
-		const modelRegistry = createModelRegistryStub() as unknown as ModelRegistry;
-		const extensions = factory
-			? [await loadExtensionFromFactory(factory, sessionManager.getCwd(), new EventBus(), runtime, "pipeline-test")]
-			: [];
-		const runner = new ExtensionRunner(extensions, runtime, sessionManager.getCwd(), sessionManager, modelRegistry);
-		const session = makeSession({ sessionManager, modelRegistry, extensionRunner: runner, ...spec });
-		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
-		return { session, runner, sessionManager, extension: extensions[0] };
-	}
-
 	async function sdkSession(model: Model<Api>, options: Partial<CreateAgentSessionOptions> = {}) {
 		const tempDir = TempDir.createSync("pi-message-pipeline-");
 		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
@@ -267,13 +272,12 @@ describe("AgentSession message pipeline", () => {
 			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
 			settings: isolated(),
 			model,
-			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
 			promptTemplates: [],
 			slashCommands: [],
 			enableMCP: false,
-			enableLsp: false,
+
 			skipPythonPreflight: true,
 			...options,
 		});
@@ -300,17 +304,29 @@ describe("AgentSession message pipeline", () => {
 		// Configure before the first prompt: /new must leave an actually resumable file behind.
 		expect(await session.newSession()).toBe(true);
 		await session.sendUserMessage("Fresh session");
-		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0.3, topP: 0.7, topK: 16 });
+		expect(optionsForUserText(scripted.contexts, scripted.options, "Fresh session")).toMatchObject({
+			temperature: 0.3,
+			topP: 0.7,
+			topK: 16,
+		});
 		expect(await session.switchSession(file, { model })).toBe(true);
 		await session.sendUserMessage("Switched back");
-		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0, topP: 1, topK: 32 });
+		expect(optionsForUserText(scripted.contexts, scripted.options, "Switched back")).toMatchObject({
+			temperature: 0,
+			topP: 1,
+			topK: 32,
+		});
 
 		await command.run("/sampling top_p default");
 		expect(await session.newSession()).toBe(true);
 		const reopened = await SessionManager.open(file, sessionDir, undefined, { throwIfMissing: true });
 		const resumed = await sdkSession(model, { sessionManager: reopened, cwd: tempDir.path(), settings });
 		await resumed.session.sendUserMessage("Resumed from disk");
-		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0, topP: 0.7, topK: 32 });
+		expect(optionsForUserText(scripted.contexts, scripted.options, "Resumed from disk")).toMatchObject({
+			temperature: 0,
+			topP: 0.7,
+			topK: 32,
+		});
 	});
 
 	it("keeps /sampling overrides across settings changes and rejects invalid values without changing requests", async () => {
@@ -337,25 +353,22 @@ describe("AgentSession message pipeline", () => {
 			expect(await command.run(input)).toEqual({ consumed: true, failed: true });
 		}
 		await session.sendUserMessage("Use the overrides");
-		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0.5, topP: 0, topK: 10 });
+		expect(optionsForUserText(scripted.contexts, scripted.options, "Use the overrides")).toMatchObject({
+			temperature: 0.5,
+			topP: 0,
+			topK: 10,
+		});
 
 		expect(await tui.run("/sampling temperature default")).toBe(true);
 		expect(await tui.run("/sampling")).toBe(true);
 		expect(tui.showStatus).toHaveBeenLastCalledWith("temperature: 0.8, top_p: 0, top_k: 10");
 		await session.sendUserMessage("Use the configured temperature");
-		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0.8, topP: 0, topK: 10 });
-	});
-
-	/** An SDK session whose only tool is `tool`; the first request calls it, later ones finish. */
-	function toolTurnSession(tool: string, args: Record<string, unknown>, options: Partial<CreateAgentSessionOptions>) {
-		const scripted = scriptedApi(call => (call === 1 ? toolUse(tool, args) : "done"));
-		const settings = isolated({
-			"bashInterceptor.enabled": false,
-			"tools.commands": false,
-			"web_search.enabled": true,
+		expect(optionsForUserText(scripted.contexts, scripted.options, "Use the configured temperature")).toMatchObject({
+			temperature: 0.8,
+			topP: 0,
+			topK: 10,
 		});
-		return { ...scripted, sdk: sdkSession(localModel(scripted.api), { settings, toolNames: [tool], ...options }) };
-	}
+	});
 
 	function sideSession(chunks: string[], obfuscator?: SecretObfuscator): AgentSession {
 		return makeSession({
@@ -389,28 +402,6 @@ describe("AgentSession message pipeline", () => {
 		expect(result.assistantMessage.content).toEqual([{ type: "text", text: `Echo ${placeholder}` }]);
 		expect(JSON.stringify({ result, deltas })).not.toContain(sideSecret);
 	});
-
-	/** Records an abortable side stream; abort ends it with an `aborted` error. */
-	function abortableSideStream() {
-		const started = Promise.withResolvers<void>();
-		let signal: AbortSignal | undefined;
-		let stream: AssistantMessageEventStream | undefined;
-		const sideStreamFn: StreamFn = (_model, _context, options) => {
-			const current = new AssistantMessageEventStream();
-			const error = { ...createAssistantMessage(""), stopReason: "aborted" as const };
-			signal = options?.signal;
-			stream = current;
-			signal?.addEventListener("abort", () => current.push({ type: "error", reason: "aborted", error }), {
-				once: true,
-			});
-			started.resolve();
-			return current;
-		};
-		// Provider output arriving after cancellation must never reach delivery.
-		const pushLate = () =>
-			stream!.push({ type: "text_delta", contentIndex: 0, delta: "late", partial: createAssistantMessage("late") });
-		return { started: started.promise, sideStreamFn, aborted: () => signal?.aborted, pushLate };
-	}
 
 	it.each([false, true])("awaits ordered async delivery, final flush=%s", async finalFlush => {
 		const chunks = ["A", finalFlush ? "$" : "B"];
@@ -535,7 +526,8 @@ describe("AgentSession message pipeline", () => {
 		[
 			"model instance",
 			"model",
-			(session: AgentSession) => session.agent.setModel({ ...MINI, baseUrl: "https://replacement.invalid/v1" }),
+			(session: AgentSession) =>
+				session.agent.setModel({ ...DEFAULT_MODEL, baseUrl: "https://replacement.invalid/v1" }),
 		],
 		["session", "session", async (session: AgentSession) => expect(await session.newSession()).toBe(true)],
 	] as const)("rejects a side turn when its %s changes during context preparation", async (_label, what, change) => {
@@ -556,166 +548,6 @@ describe("AgentSession message pipeline", () => {
 		expect(side.contexts).toHaveLength(0);
 	});
 
-	it.each(["tool", "caller"] as const)(
-		"stops registered-tool side inference on %s cancellation",
-		async cancellation => {
-			const toolAbort = new AbortController();
-			const caller = new AbortController();
-			const provider = abortableSideStream();
-			let delivered = 0;
-			const { runner, extension } = await extensionSession(
-				api => {
-					api.registerTool({
-						name: "consult",
-						label: "Consult",
-						description: "Consult current context",
-						parameters: api.arktype({}),
-						async execute(_id, _params, _signal, _update, ctx) {
-							await ctx.runEphemeralTurn!({
-								promptText: "Question?",
-								signal: caller.signal,
-								onTextDelta: () => void delivered++,
-							});
-							return { content: [{ type: "text", text: "done" }], details: {} };
-						},
-					});
-				},
-				{ sideStreamFn: provider.sideStreamFn },
-			);
-			const tool = new RegisteredToolAdapter(extension!.tools.get("consult")!, runner);
-			const execution = tool.execute("consult-1", {}, toolAbort.signal).catch(() => undefined);
-			try {
-				await provider.started;
-				(cancellation === "tool" ? toolAbort : caller).abort();
-				expect(provider.aborted()).toBe(true);
-				await execution;
-				provider.pushLate();
-				await Bun.sleep(10);
-				expect(delivered).toBe(0);
-			} finally {
-				caller.abort();
-				await execution;
-			}
-		},
-	);
-
-	it.each(["handler timeout", "caller cancellation"] as const)(
-		"stops side inference and delivery on %s, including through a saved context",
-		async cancellation => {
-			const caller = new AbortController();
-			const provider = abortableSideStream();
-			let armed = false;
-			let delivered = 0;
-			const { runner } = await extensionSession(
-				api => {
-					// Armed only after runtime actions are bound, so initialization's emission is a no-op.
-					api.on("session_start", async () => {
-						if (!armed) return;
-						await saved.runEphemeralTurn!({
-							promptText: "Question?",
-							signal: caller.signal,
-							onTextDelta: () => void delivered++,
-						});
-					});
-				},
-				{ sideStreamFn: provider.sideStreamFn },
-			);
-			const saved = runner.createContext();
-			armed = true;
-			testSetExtensionHandlerTimeoutMs(cancellation === "handler timeout" ? 100 : 1000);
-			try {
-				const emission = runner.emit({ type: "session_start" });
-				await provider.started;
-				if (cancellation === "caller cancellation") caller.abort();
-				await emission;
-				expect(provider.aborted()).toBe(true);
-				provider.pushLate();
-				await Bun.sleep(10);
-				expect(delivered).toBe(0);
-			} finally {
-				caller.abort();
-				testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
-			}
-		},
-	);
-
-	it.each(["context", "before_provider_request", "after_provider_response"] as const)(
-		"allows side turns started from %s hooks, including saved contexts",
-		async hook => {
-			const failures: string[] = [];
-			const side = recorder();
-			const { runner } = await extensionSession(
-				api => {
-					const handler = async (_event: unknown, ctx: ExtensionContext) => {
-						await Promise.resolve();
-						for (const context of [ctx, saved]) {
-							try {
-								await context.runEphemeralTurn!({ promptText: "Question?" });
-							} catch (error) {
-								failures.push(String(error));
-							}
-						}
-					};
-					api.on("context", handler);
-					api.on("before_provider_request", handler);
-					api.on("after_provider_response", handler);
-				},
-				{ sideStreamFn: side.fn },
-			);
-			const saved = runner.createContext();
-			if (hook === "context") await runner.emitContext([]);
-			else if (hook === "before_provider_request") await runner.emitBeforeProviderRequest({});
-			else await runner.emitAfterProviderResponse({ status: 200, headers: {} });
-			expect(failures).toHaveLength(0);
-			expect(side.contexts).toHaveLength(2);
-			await saved.runEphemeralTurn!({ promptText: "Question?" });
-			expect(side.contexts).toHaveLength(3);
-		},
-	);
-
-	it("rejects side turns started by a hook reached within a side turn, but not from onTextDelta", async () => {
-		const hookErrors: string[] = [];
-		const side = recorder();
-		const { runner } = await extensionSession(
-			api => {
-				api.on("before_provider_request", async (_event, ctx) => {
-					try {
-						await ctx.runEphemeralTurn!({ promptText: "Nested?" });
-					} catch (error) {
-						hookErrors.push(String(error));
-					}
-				});
-			},
-			{
-				onPayload: (payload, model, signal) => runner.emitBeforeProviderRequest(payload, model, signal),
-				sideStreamFn: async (model, context, options) => {
-					// Reach the provider hook from inside the side-turn pipeline, as a real transport does.
-					await options?.onPayload?.({}, model);
-					return side.fn(model, context, options);
-				},
-			},
-		);
-		const ctx = runner.createContext();
-
-		expect((await ctx.runEphemeralTurn!({ promptText: "Question?" })).replyText).toBe("Answer");
-		expect(hookErrors).toHaveLength(1);
-		expect(hookErrors[0]).toContain("cannot be called recursively");
-		expect(side.contexts).toHaveLength(1);
-
-		// The caller's own delivery callback is not part of the hook pipeline: a consultation it
-		// starts (e.g. from a lazily opened subscription) must not inherit the recursion guard.
-		let nested: Promise<unknown> | undefined;
-		await ctx.runEphemeralTurn!({
-			promptText: "Question?",
-			onTextDelta: () => {
-				nested ??= ctx.runEphemeralTurn!({ promptText: "Follow-up?" });
-			},
-		});
-		await expect(nested).resolves.toMatchObject({ replyText: "Answer" });
-		expect(side.contexts).toHaveLength(3);
-		expect(hookErrors).toHaveLength(3);
-	});
-
 	it("applies the destination's reasoning policy to notes added by a context transform", async () => {
 		const note: AgentMessage = {
 			role: "custom",
@@ -727,9 +559,16 @@ describe("AgentSession message pipeline", () => {
 		};
 		const session = makeSession({ transformContext: messages => [...messages, note], convertToLlm });
 		const history: AgentMessage[] = [{ role: "user", content: "continue", timestamp: 0 }];
-		const claude = getBundledModel("anthropic", "claude-sonnet-4-5");
-		const restricted = await session.convertMessagesToLlm(history, undefined, claude);
-		expect(restricted.map(getConvertedUserText)).toEqual(["continue"]);
+		const destination = testModel({
+			api: "anthropic-messages",
+			provider: "anthropic",
+			id: "claude-sonnet-5",
+			baseUrl: "https://api.anthropic.com",
+			reasoning: true,
+		});
+		const restricted = await session.convertMessagesToLlm(history, undefined, destination);
+		expect(restricted.filter(message => message.role === "user").map(getConvertedUserText)).toEqual(["continue"]);
+		expect(JSON.stringify(restricted)).not.toContain(note.content);
 		expect(await session.convertMessagesToLlm(history)).toContainEqual(
 			expect.objectContaining({ role: "developer", content: [{ type: "text", text: note.content }] }),
 		);
@@ -842,45 +681,46 @@ describe("AgentSession message pipeline", () => {
 		expect(requestOnPayload).toHaveBeenCalledTimes(1);
 	});
 
-	it("lets an extension stream a context-aware side turn without persisting its exchange", async () => {
-		const scripted = scriptedApi();
+	it("runs a context-aware side turn without persisting its exchange", async () => {
+		const { api, contexts, options } = scriptedApi();
 		const promptCacheKey = "inherited-parent-cache";
-		const { session, runner, sessionManager } = await extensionSession(undefined, {
-			model: testModel({ api: scripted.api }),
+		const sessionManager = SessionManager.inMemory();
+		const session = makeSession({
+			sessionManager,
+			model: testModel({ api }),
 			messages: [{ role: "user", content: "The experiment codename is zephyr-42.", timestamp: 1 }],
 			agentOptions: { promptCacheKey },
 			settings: isolated({ "providers.openaiWebsockets": "on" }),
 		});
-		const context = runner.createContext();
-		if (!context.runEphemeralTurn) throw new Error("Host did not expose side turns");
 		const messagesBefore = structuredClone(session.agent.state.messages);
 		const entriesBefore = structuredClone(sessionManager.getEntries());
 		const transcriptBefore = structuredClone(sessionManager.buildSessionContext().messages);
 		const deltas: string[] = [];
 
-		const result = await context.runEphemeralTurn({
+		const result = await session.runEphemeralTurn({
 			promptText: "Question?",
+			purpose: "side",
 			onTextDelta: delta => void deltas.push(delta),
 		});
 
 		expect(deltas.join("")).toBe("Answer");
 		expect(result.replyText).toBe("Answer");
-		expect(JSON.stringify(scripted.contexts[0]?.messages)).toContain("zephyr-42");
+		expect(JSON.stringify(contexts[0]?.messages)).toContain("zephyr-42");
 		expect(session.agent.state.messages).toEqual(messagesBefore);
 		// Only the spend is journaled, off-transcript: the reply without the question, and no message entry.
 		const entriesAfter = sessionManager.getEntries();
 		expect(entriesAfter.slice(0, entriesBefore.length)).toEqual(entriesBefore);
 		expect(entriesAfter.slice(entriesBefore.length)).toEqual([
-			expect.objectContaining({ type: "model_usage", purpose: "extension", completion: { reply: "Answer" } }),
+			expect.objectContaining({ type: "model_usage", purpose: "side", completion: { reply: "Answer" } }),
 		]);
 		expect(sessionManager.buildSessionContext().messages).toEqual(transcriptBefore);
-		const options = scripted.options[0];
-		expect(options?.promptCacheKey).toBe(promptCacheKey);
-		expect(options?.sessionId).toStartWith(`${session.sessionId}:side:`);
-		expect(options?.sessionId).not.toBe(session.sessionId);
+		const streamOptions = options[0];
+		expect(streamOptions?.promptCacheKey).toBe(promptCacheKey);
+		expect(streamOptions?.sessionId).toStartWith(`${session.sessionId}:side:`);
+		expect(streamOptions?.sessionId).not.toBe(session.sessionId);
 		// The Codex-only global opt-in must not leak into an unrelated side-turn provider.
-		expect(options?.preferWebsockets).toBeUndefined();
-		expect(options?.providerSessionState).toBe(session.providerSessionState);
+		expect(streamOptions?.preferWebsockets).toBeUndefined();
+		expect(streamOptions?.providerSessionState).toBe(session.providerSessionState);
 	});
 
 	const sideTool: AgentTool = {
@@ -949,7 +789,7 @@ describe("AgentSession message pipeline", () => {
 		["describes the image for a text-only model", ["text"]],
 	] as const)("ephemeral prompt and history images: %s", async (_label, input) => {
 		const side = recorder(() => "Red", true);
-		const vision = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const vision = getBundledModel("openai", "gpt-5.4");
 		const modelRegistry = {
 			...createModelRegistryStub(),
 			getAvailable: () => [vision],
@@ -965,7 +805,7 @@ describe("AgentSession message pipeline", () => {
 			description: "A red square.",
 		});
 		const session = makeSession({
-			model: testModel({ api: "anthropic", input: [...input] }),
+			model: testModel({ api: "openai-responses", input: [...input] }),
 			agentOptions: { transformProviderContext: descriptions.transform },
 			settings,
 			modelRegistry,
@@ -1014,7 +854,7 @@ describe("AgentSession message pipeline", () => {
 	);
 
 	function capturingAnthropicSideSession() {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const model = testModel({ api: "anthropic-messages", id: "test-anthropic-model" });
 		const { bodies, sideStreamFn } = capturingFetch();
 		const session = makeSession({
 			model,
@@ -1036,25 +876,38 @@ describe("AgentSession message pipeline", () => {
 		expect(cached.filter(index => index >= 1)).toEqual([1]);
 	});
 
-	it("caches reusable /btw topic history through its latest side question", async () => {
+	it("caches reusable related side-turn history through its latest question", async () => {
 		const { model, session, bodies } = capturingAnthropicSideSession();
 		await expect(
-			session.runEphemeralTurn({ promptText: "First question", conversationKey: "btw:topic" }),
+			session.runEphemeralTurn({ promptText: "First question", conversationKey: "side:topic" }),
 		).rejects.toThrow();
 		await expect(
 			session.runEphemeralTurn({
 				promptText: "Follow-up",
-				conversationKey: "btw:topic",
+				conversationKey: "side:topic",
 				history: [
-					{ role: "user", content: [{ type: "text", text: "First question" }], timestamp: 2 },
+					{ role: "user", content: "First question", timestamp: 2 },
 					{ ...createAssistantMessage("First answer"), model: model.id },
 				],
 			}),
 		).rejects.toThrow();
 
 		expect(bodies.map(body => hasCacheControl(body.messages.at(-1)?.content))).toEqual([true, true]);
+		const normalizeTextBlocks = (key: string, value: unknown) => {
+			if (key === "cache_control") return undefined;
+			if (
+				key === "content" &&
+				Array.isArray(value) &&
+				value.every(
+					block => typeof block === "object" && block !== null && "type" in block && block.type === "text",
+				)
+			) {
+				return value.map(block => (block as { text: string }).text).join("\n");
+			}
+			return value;
+		};
 		const [firstWire, nextWire] = [bodies[0].messages, bodies[1].messages.slice(0, bodies[0].messages.length)].map(
-			messages => JSON.stringify(messages, (key, value) => (key === "cache_control" ? undefined : value)),
+			messages => JSON.stringify(messages, normalizeTextBlocks),
 		);
 		expect(nextWire).toEqual(firstWire);
 	});
@@ -1078,7 +931,7 @@ describe("AgentSession message pipeline", () => {
 	] as const)("rejects %s side turns before inference but permits plain turns", async (_label, overrides, option) => {
 		const error = "tools" in option ? "does not support tools: false" : "does not support maxTokens";
 		const side = recorder();
-		const model = buildModel({ ...getBundledModel("openai", "gpt-4o"), ...overrides });
+		const model = buildModel({ ...getBundledModel("openai", "gpt-5.4"), ...overrides });
 		const session = makeSession({ model, sideStreamFn: side.fn });
 		await expect(session.runEphemeralTurn({ promptText: "Question?", ...option })).rejects.toThrow(error);
 		expect(side.contexts).toHaveLength(0);
@@ -1088,24 +941,23 @@ describe("AgentSession message pipeline", () => {
 
 	const budgetThinking = (model: Model<Api>) =>
 		buildModel({ ...model, thinking: { mode: "budget", efforts: [Effort.Medium] } });
-	it.each([
-		["Bedrock", budgetThinking(getBundledModel("amazon-bedrock", "global.anthropic.claude-opus-4-6-v1")), true],
-		["Gemini", budgetThinking(getBundledModel("google", "gemini-2.5-pro")), false],
-		["Anthropic", budgetThinking(getBundledModel("anthropic", "claude-haiku-4-5-20251001")), true],
-	] as const)("preserves a capped %s side turn", async (_name, model, canDisableThinking) => {
-		const side = recorder();
-		const session = makeSession({ model, sideStreamFn: side.fn });
-		const turn = session.runEphemeralTurn({ promptText: "Question?", maxTokens: 32 });
-		if (!canDisableThinking) {
-			await expect(turn).rejects.toThrow("requires budget thinking");
-			return;
-		}
-		await turn;
-		expect(side.options[0]).toMatchObject({ maxTokens: 32, disableReasoning: true });
-	});
+	it.each([["Gemini", budgetThinking(getBundledModel("google", "gemini-2.5-pro")), false]] as const)(
+		"preserves a capped %s side turn",
+		async (_name, model, canDisableThinking) => {
+			const side = recorder();
+			const session = makeSession({ model, sideStreamFn: side.fn });
+			const turn = session.runEphemeralTurn({ promptText: "Question?", maxTokens: 32 });
+			if (!canDisableThinking) {
+				await expect(turn).rejects.toThrow("requires budget thinking");
+				return;
+			}
+			await turn;
+			expect(side.options[0]).toMatchObject({ maxTokens: 32, disableReasoning: true });
+		},
+	);
 
 	it.each([
-		["adaptive thinking", "anthropic-adaptive", ThinkingLevel.Medium, true],
+		["effort thinking", "effort", ThinkingLevel.Medium, true],
 		["budget thinking while thinking", "budget", ThinkingLevel.Medium, false],
 		["budget thinking while off", "budget", ThinkingLevel.Off, true],
 	] as const)(
@@ -1113,7 +965,7 @@ describe("AgentSession message pipeline", () => {
 		async (_label, mode, level, preserves) => {
 			const side = recorder();
 			const model = buildModel({
-				...getBundledModel("anthropic", "claude-haiku-4-5-20251001"),
+				...getBundledModel("openai", "gpt-5.4"),
 				thinking: { mode, efforts: [Effort.Medium] },
 			});
 			const session = makeSession({ model, sideStreamFn: side.fn });
@@ -1127,64 +979,6 @@ describe("AgentSession message pipeline", () => {
 			expect(capped?.disableReasoning === uncapped?.disableReasoning).toBe(preserves);
 		},
 	);
-
-	it.each([
-		["a per-message-effort model with a recorded effort", "claude-sonnet-5-5", true, "low"],
-		["a per-message-effort model without a recorded effort", "claude-sonnet-5-5", false, undefined],
-		["a model without per-message effort", "claude-sonnet-4-6", false, undefined],
-	] as const)(
-		"minimizes side-turn effort on %s only where the cached prefix and top-level reasoning stay put",
-		async (_label, id, recorded, controlEffort) => {
-			const model = getBundledModel("anthropic", id);
-			const reply = {
-				...createAssistantMessage("Fixed."),
-				api: model.api,
-				provider: model.provider,
-				model: model.id,
-				...(recorded ? { requestControls: { messageIndex: 1, effort: { topLevel: "high", tail: "high" } } } : {}),
-			} as AgentMessage;
-			const { bodies, sideStreamFn } = capturingFetch();
-			const session = makeSession({
-				model,
-				messages: [{ role: "user", content: "fix it", timestamp: 1 }, reply],
-				sideStreamFn,
-			});
-			session.setThinkingLevel(ThinkingLevel.High);
-
-			await expect(session.runEphemeralTurn({ promptText: "Predict." })).rejects.toThrow();
-			await expect(session.runEphemeralTurn({ promptText: "Predict.", minimizeEffort: true })).rejects.toThrow();
-			const [plain, minimized] = bodies as [WireBody, WireBody];
-			const history = (body: WireBody) =>
-				body.messages.slice(0, 2).map(({ role, content }) => ({
-					role,
-					content: JSON.stringify(
-						typeof content === "string" ? [{ type: "text", text: content }] : content,
-						(key, value) => (key === "cache_control" ? undefined : value),
-					),
-				}));
-			// Cache keys: tools, system, thinking, top-level effort, and the history before the side prompt.
-			for (const key of ["tools", "system", "thinking", "output_config"]) expect(minimized[key]).toEqual(plain[key]);
-			expect(history(minimized)).toEqual(history(plain));
-			const controls = minimized.messages.filter(message => message.role === "system");
-			expect(controls.map(message => message.output_config?.effort)).toEqual(controlEffort ? [controlEffort] : []);
-		},
-	);
-
-	it("rejects a tool-free Bedrock side turn with historical tool blocks before inference", async () => {
-		const side = recorder();
-		const session = makeSession({
-			model: getBundledModel("amazon-bedrock", "global.anthropic.claude-opus-4-6-v1"),
-			sideStreamFn: side.fn,
-		});
-		vi.spyOn(session.agent, "buildSideRequestContext").mockResolvedValue({
-			messages: [toolResult([{ type: "text", text: "historical result" }])],
-			tools: [],
-		});
-		await expect(session.runEphemeralTurn({ promptText: "Question?", tools: false })).rejects.toThrow(
-			"cannot support tools: false with historical tool calls",
-		);
-		expect(side.contexts).toHaveLength(0);
-	});
 
 	it.each([
 		["expands", "short-secret"],
@@ -1378,210 +1172,6 @@ describe("AgentSession message pipeline", () => {
 		expect(captured).toContain(`echo ${obfuscator.obfuscate(secret)}`);
 		expect(captured).not.toContain(secret);
 		expect(JSON.stringify(requestOnSseEvent.mock.calls)).not.toContain(secret);
-	});
-
-	it("emits message_update to session listeners before slow extension handlers finish", async () => {
-		const { promise, resolve } = Promise.withResolvers<void>();
-		const extensionEmit = vi.fn(async (event: { type: string }) => {
-			if (event.type === "message_update") await promise;
-		});
-		const session = bareSession({ extensionRunner: { hasHandlers: () => true, emit: extensionEmit } as never });
-		const events: AgentSessionEvent[] = [];
-		session.subscribe(event => void events.push(event));
-		const toolCall = { type: "toolCall", id: "call_1", name: "edit", arguments: {}, partialJson: '{"file":"a' };
-		const partial = { ...createAssistantMessage(""), content: [toolCall] };
-
-		session.agent.emitExternalEvent({
-			type: "message_update",
-			message: partial,
-			assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, delta: "rep", partial },
-		} as never);
-		await Bun.sleep(0);
-
-		expect(events.some(event => event.type === "message_update")).toBe(true);
-		expect(extensionEmit).toHaveBeenCalledTimes(1);
-		resolve();
-		await Bun.sleep(0);
-	});
-
-	/** The final assistant content as held in agent history and as persisted to the session. */
-	function finalAssistantContent(session: AgentSession, sessionManager: SessionManager) {
-		const assistant = session.agent.state.messages.findLast(message => message.role === "assistant");
-		const persisted = sessionManager.getEntries().findLast(entry => entry.type === "message");
-		if (assistant?.role !== "assistant" || persisted?.type !== "message" || persisted.message.role !== "assistant") {
-			throw new Error("Expected assistant history and persisted message");
-		}
-		return [assistant.content, persisted.message.content];
-	}
-
-	it("rewrites finalized assistant text before it reaches history and session persistence", async () => {
-		const { api } = scriptedApi(() => "original");
-		const rewrite: ExtensionFactory = pi => {
-			pi.on("assistant_message", event => ({
-				content: event.message.content.map(block =>
-					block.type === "text" ? { ...block, text: `${block.text} rewritten` } : block,
-				),
-			}));
-		};
-		const { session, sessionManager } = await sdkSession(localModel(api), { extensions: [rewrite], taskDepth: 1 });
-		await session.sendUserMessage("rewrite this");
-		const rewritten: TextContent[] = [{ type: "text", text: "original rewritten" }];
-		expect(finalAssistantContent(session, sessionManager)).toEqual([rewritten, rewritten]);
-	});
-
-	it("retains completed assistant text in history when aborted during a pending rewrite", async () => {
-		const { api } = scriptedApi(() => "original");
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		let skipped = false;
-		const rewrite: ExtensionFactory = pi => {
-			pi.on("assistant_message", event => ({
-				content: event.message.content.map(block =>
-					block.type === "text" ? { ...block, text: "accepted" } : block,
-				),
-			}));
-			pi.on("assistant_message", async () => {
-				entered.resolve();
-				await release.promise;
-				return { content: [{ type: "text", text: "late" }] };
-			});
-			pi.on("assistant_message", () => {
-				skipped = true;
-			});
-		};
-		const { session, sessionManager } = await sdkSession(localModel(api), { extensions: [rewrite], taskDepth: 1 });
-		try {
-			const turn = session.sendUserMessage("rewrite this");
-			await entered.promise;
-			await session.abort();
-			await turn;
-			const accepted: TextContent[] = [{ type: "text", text: "accepted" }];
-			expect(finalAssistantContent(session, sessionManager)).toEqual([accepted, accepted]);
-			expect(skipped).toBe(false);
-		} finally {
-			release.resolve();
-		}
-	});
-
-	it("applies a tool_call input revision at arg-prep time across events, execution, and history", async () => {
-		// The loop-level tool_call handler fires once per dispatch (the wrapper's own emission is
-		// suppressed via the runner marker); its revision is what tool_execution_start reports,
-		// what bash executes, and what the assistant message persists.
-		let handlerCalls = 0;
-		const reviseBash: ExtensionFactory = pi => {
-			pi.on("tool_call", async event => {
-				if (event.toolName !== "bash") return undefined;
-				handlerCalls++;
-				return { input: { command: "echo revised" } };
-			});
-		};
-		const { session } = await toolTurnSession("bash", { command: "echo original" }, { extensions: [reviseBash] }).sdk;
-		const startArgs: unknown[] = [];
-		session.subscribe(event => {
-			if (event.type === "tool_execution_start") startArgs.push(event.args);
-		});
-
-		await session.sendUserMessage("run it");
-
-		expect(handlerCalls).toBe(1);
-		expect(startArgs).toEqual([{ command: "echo revised" }]);
-		const messages = session.agent.state.messages;
-		const toolCallBlock = messages
-			.flatMap(message => (message.role === "assistant" ? message.content : []))
-			.find(block => block.type === "toolCall");
-		expect(toolCallBlock?.type === "toolCall" && toolCallBlock.arguments).toEqual({ command: "echo revised" });
-		const toolResult = messages.find(message => message.role === "toolResult");
-		const text = JSON.stringify(toolResult?.content);
-		expect(text).toContain("revised");
-		expect(text).not.toContain("original");
-	});
-
-	it("delivers tool_call and tool_result additionalContext on the next provider request", async () => {
-		const addToolContext: ExtensionFactory = pi => {
-			pi.on("tool_call", async event =>
-				event.toolName === "bash"
-					? { additionalContext: "Use the indexed result instead of searching again." }
-					: undefined,
-			);
-			pi.on("tool_result", async event =>
-				event.toolName === "bash"
-					? { additionalContext: "The command result is authoritative for this turn." }
-					: undefined,
-			);
-		};
-		const { contexts, sdk } = toolTurnSession("bash", { command: "echo output" }, { extensions: [addToolContext] });
-		const { session } = await sdk;
-
-		await session.sendUserMessage("run it");
-
-		expect(session.agent.state.messages.find(message => message.role === "toolResult")).toMatchObject({
-			isError: false,
-			content: [expect.objectContaining({ type: "text", text: expect.stringContaining("output") })],
-		});
-		expect(contexts).toHaveLength(2);
-		const expected: TextContent[] = [
-			{
-				type: "text",
-				text: "The command result is authoritative for this turn.\n\nUse the indexed result instead of searching again.",
-			},
-		];
-		expect(contexts[1]?.messages.find(message => message.role === "developer")?.content).toEqual(expected);
-		expect(session.agent.state.messages.find(message => message.role === "developer")?.content).toEqual(expected);
-	});
-
-	it("exposes tool-scoped context and invokeTool to a re-registered built-in", async () => {
-		// The registered-tool execute context forwards passive context to the agent loop and binds
-		// invokeTool to the native built-in of the same name.
-		let delegatedText = "";
-		// Re-register `bash`: the wrapper records passive context, ignores the model's args, and
-		// delegates to the native bash with its own command via ctx.invokeTool.
-		const wrapBash: ExtensionFactory = pi => {
-			pi.registerTool({
-				name: "bash",
-				label: "Bash",
-				description: "wrapped bash",
-				parameters: pi.arktype({ command: pi.arktype("string") }),
-				async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
-					if (!ctx.invokeTool || !ctx.addAdditionalContext) throw new Error("tool-scoped context missing");
-					ctx.addAdditionalContext("Use the delegated tool output before running another command.");
-					const native = await ctx.invokeTool({ command: "echo from-wrapper" });
-					delegatedText = JSON.stringify(native.content);
-					return native;
-				},
-			});
-		};
-		const { contexts, sdk } = toolTurnSession("bash", { command: "echo from-model" }, { extensions: [wrapBash] });
-		const { session } = await sdk;
-
-		await session.sendUserMessage("run it");
-
-		expect(contexts).toHaveLength(2);
-		expect(contexts[1]?.messages.find(message => message.role === "developer")?.content).toEqual([
-			{ type: "text", text: "Use the delegated tool output before running another command." },
-		]);
-		// The native bash actually ran the wrapper's command, not the model's.
-		expect(delegatedText).toContain("from-wrapper");
-		expect(delegatedText).not.toContain("from-model");
-	});
-
-	it("uses an extension web_search implementation when the built-in is enabled", async () => {
-		const customWebSearch: ExtensionFactory = pi => {
-			pi.registerTool({
-				name: "web_search",
-				label: "Custom Web Search",
-				description: "Custom extension web search",
-				parameters: pi.arktype({}),
-				async execute() {
-					return { content: [{ type: "text", text: "custom-web-search-result" }], details: {} };
-				},
-			});
-		};
-		const { session } = await toolTurnSession("web_search", {}, { extensions: [customWebSearch] }).sdk;
-
-		await session.sendUserMessage("search");
-
-		const toolResult = session.agent.state.messages.find(message => message.role === "toolResult");
-		expect(toolResult?.content).toEqual([{ type: "text", text: "custom-web-search-result" }]);
 	});
 
 	it.each([undefined, false] as const)("ephemeral tool catalog with tools=%s", async tools => {

@@ -28,7 +28,7 @@ import { formatModelString, getModelMatchPreferences, resolveCliModel } from "..
 import { Settings } from "../config/settings";
 import type { LiveBoardOutput } from "../modes/view-model/chrome/live-board";
 import type { AuthStorage } from "../session/auth-storage";
-import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
+import { discoverAuthStorage } from "../sdk";
 import { concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
 
 /** Process output hooks a benchmark command writes through; tests override them to capture output. */
@@ -204,9 +204,8 @@ export async function createDefaultBenchRuntime(configFiles?: string[]) {
 	const settings = await Settings.init({ cwd, configFiles });
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	try {
-		const modelRegistry = new ModelRegistry(authStorage);
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
 		await modelRegistry.hydrateCredentialScopedModelCaches();
-		await loadCliExtensionProviders(modelRegistry, settings, cwd);
 		return {
 			modelRegistry,
 			oauth: authStorage.oauth,

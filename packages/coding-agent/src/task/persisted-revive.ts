@@ -2,7 +2,6 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
-import type { EffectiveExtensionRoots } from "../capability/types";
 import { validateAgentAccountPools } from "../config/account-pools";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { assertModelFitsTaskEffortCeiling } from "../thinking/levels";
@@ -21,12 +20,11 @@ import { MCPManager } from "../mcp/manager";
 import { scopeMCPManager } from "../mcp/server-scope";
 import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
-import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
 import { loadSkills, type Skill } from "../extensibility/skills";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { createAgentSession } from "../sdk";
+import { createAgentSessionForTask } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { ArtifactManagerApi } from "../session/artifacts";
@@ -34,7 +32,6 @@ import type { CostGateApi } from "../session/cost-gate";
 import { installRetryFallbackRole } from "../session/retry-fallback-chains";
 import type { AuthStorage } from "../session/auth-storage";
 import { revivePersistedPlaced } from "../thread/executor-routing";
-import { rpcSync } from "../thread/rpc";
 import { subagentWorkerPool } from "../thread/subagent-worker";
 import type { PersistedSessionInit } from "../session/session-entries";
 import { extractSessionInit, hasConversationalHistory, SessionManager } from "../session/session-manager";
@@ -50,7 +47,6 @@ import {
 	recordMCPToolGrants,
 	replayRevivedAgentStart,
 	softRequestBudgetFor,
-	subagentLspWritethroughSettings,
 	subagentRetryFallbackRole,
 	usesYield,
 } from "./executor";
@@ -77,8 +73,6 @@ export interface PersistedSubagentReviveContext {
 	authStorage: AuthStorage;
 	modelRegistry: ModelRegistry;
 	settings: Settings;
-	/** LSP policy of the top-level session; revived subagents inherit it rather than defaulting on. */
-	enableLsp: boolean;
 	/**
 	 * Shared event bus feeding RPC subagent subscriptions. Passed through to
 	 * the wake-turn monitor so an IRC send to a cold-revived subagent emits
@@ -105,15 +99,10 @@ export interface PersistedReviveSpec {
 	readonly taskDepth: number;
 	readonly backgroundLifecycle?: AgentSession["backgroundLifecycle"];
 	readonly timedPromotion?: boolean;
-	/** The live top-level session revived agents join (cwd, extension roots, parent grants). */
+	/** The live top-level session revived agents join (cwd and parent grants). */
 	readonly root: AgentSessionHandle;
 	/** Registry id of {@link root}. */
 	readonly rootAgentId: string;
-	/**
-	 * {@link root}'s live extension-root policy, which revived agents inherit: a main-thread
-	 * function a worker calls synchronously, and the mirror of a worker-homed revival evaluates on main.
-	 */
-	readonly extensionRoots: () => EffectiveExtensionRoots;
 	/**
 	 * Id of the main session whose subagent tree the revived agent and its spawns join: the one its record names
 	 * (a restored agent's, or one spawned before a `/new`), else {@link root}'s.
@@ -123,13 +112,9 @@ export interface PersistedReviveSpec {
 	readonly asyncJobManager: AsyncJobManagerApi | undefined;
 	/** The root's artifact manager at revive time; a revived agent adopts it. */
 	readonly artifactManager: ArtifactManagerApi | undefined;
-	readonly preparedExtensions: readonly PreparedExtension[] | undefined;
-	/** {@link root}'s `allowRestrictedExtensionTools` policy, applied when the revived contract is restricted. */
-	readonly allowRestrictedExtensionTools: boolean;
 	readonly authStorage: AuthStorage;
 	readonly modelRegistry: ModelRegistry;
 	readonly settings: Settings;
-	readonly enableLsp: boolean;
 	readonly eventBus: EventBus | undefined;
 	readonly subagentEventBus: EventBus | undefined;
 }
@@ -234,17 +219,13 @@ export function createPersistedSubagentReviverFactory(
 				backgroundLifecycle: root.backgroundLifecycle,
 				timedPromotion: root.timedPromotion,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
-				extensionRoots: rpcSync(() => root.effectiveExtensionRoots),
 				rootSessionId: expectedRef.history?.rootSessionId ?? ctx.session.sessionManager.getSessionId(),
 				costGate: ctx.session.costGate,
 				asyncJobManager: ctx.session.asyncJobManager,
 				artifactManager: ctx.session.sessionManager.getArtifactManager() ?? undefined,
-				preparedExtensions: ctx.session.preparedExtensions,
-				allowRestrictedExtensionTools: ctx.session.allowRestrictedExtensionTools,
 				authStorage: ctx.authStorage,
 				modelRegistry: ctx.modelRegistry,
 				settings: ctx.settings,
-				enableLsp: ctx.enableLsp,
 				eventBus: ctx.eventBus,
 				subagentEventBus: ctx.subagentEventBus,
 			};
@@ -260,14 +241,12 @@ export function createPersistedSubagentReviverFactory(
 /**
  * The fixed skill list of a revived subagent whose spawn narrowed it with an agent `skills` allowlist: the skills a
  * fresh discovery finds under the names recorded in `session_init.skills`, with those in `hiddenSkills` kept
- * unlisted. A skill removed since the spawn is dropped. The discovery runs outside createAgentSession's
- * extension-root scope, so it takes the live owner's roots, as `rediscoverHostSkills` does, to find skills of
- * explicit and configured extension packages.
+ * unlisted. A skill removed since the spawn is dropped.
  */
 async function narrowedSkills(
 	names: readonly string[],
 	hidden: readonly string[] | undefined,
-	discovery: { cwd: string; settings: Settings; extensionRoots: EffectiveExtensionRoots },
+	discovery: { cwd: string; settings: Settings },
 ): Promise<Skill[]> {
 	if (names.length === 0) return [];
 	const kept = new Set(names);
@@ -276,7 +255,6 @@ async function narrowedSkills(
 		...cfgSkills.get(discovery.settings),
 		cwd: discovery.cwd,
 		disabledExtensions: cfgDisabledExtensions.get(discovery.settings),
-		extensionRoots: discovery.extensionRoots,
 	});
 	return skills
 		.filter(skill => kept.has(skill.name))
@@ -334,19 +312,13 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 					`Cannot revive subagent "${ref.id}": its per-call model ${init.perCallModelIdentity} is no longer available. A per-call worker revives only on its exact saved model.`,
 				);
 			}
-			// File definitions follow the live parent's discovery scope; a missing parent
-			// can use current root file discovery, never unrelated root-local pseudonyms.
+			// File definitions follow the live parent's cwd; a missing parent can use
+			// current root discovery, never unrelated root-local pseudonyms.
 			const discoverySession = parentSession ?? spec.root;
 			const configuredAgent = init.agent
 				? getAgent(
 						[
-							...(
-								await discoverAgents(
-									discoverySession.sessionManager.getCwd(),
-									undefined,
-									discoverySession.effectiveExtensionRoots,
-								)
-							).agents,
+							...(await discoverAgents(discoverySession.sessionManager.getCwd())).agents,
 							...(parentSession?.getSessionAgents() ?? []),
 						],
 						init.agent,
@@ -412,7 +384,6 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const subagentSettings = createSubagentSettings(
 		spec.settings,
 		{
-			...subagentLspWritethroughSettings(spec.settings),
 			...(init.readSummarize === false ? { "read.summarize.enabled": false } : undefined),
 			...(init.memory === false ? MEMORY_OFF_SETTINGS : undefined),
 			...(init.advisor
@@ -434,8 +405,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	if (init.retryFallback) {
 		installRetryFallbackRole(subagentSettings, subagentRetryFallbackRole(ref.id), init.retryFallback);
 	}
-	// Account pools are owner policy, like the extension roots below: take the
-	// live exact-name `task.agentAccountPools` entry, never a transcript copy.
+	// Account pools are owner policy: take the live exact-name `task.agentAccountPools` entry,
+	// never a transcript copy.
 	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(spec.settings));
 	const oauthAccountPools =
 		init.agent && Object.hasOwn(agentAccountPools, init.agent) ? agentAccountPools[init.agent] : undefined;
@@ -486,94 +457,87 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			(await narrowedSkills(init.skills, init.hiddenSkills, {
 				cwd,
 				settings: subagentSettings,
-				extensionRoots: spec.extensionRoots(),
 			}));
-		({ session } = await createAgentSession({
-			cwd,
-			costGate: spec.costGate,
-			authStorage: spec.authStorage,
-			// Revived agents join the root session tree, so their observability
-			// frames ride the same bus the RPC surfaces subscribed to.
-			subagentEventBus: spec.subagentEventBus,
-			modelRegistry: spec.modelRegistry,
-			modelRole: modelRoleSync ? init.modelRole : undefined,
-			modelRoleSync,
-			modelRoleEffortSync,
-			modelRoleDefaultEffort: init.modelRoleDefaultEffort,
-			modelRoleAllowedProvider,
-			serviceTierInherited,
-			...(perCallModel ? { model: perCallModel, thinkingLevel: init.perCallThinkingLevel ?? undefined } : {}),
-			...(persistedModelPattern ? { modelPattern: persistedModelPattern } : {}),
-			modelPatternParentFallback: init.perCallModel ? undefined : init.resolvedModel,
-			settings: subagentSettings,
-			sessionManager: reopened,
-			agentId: ref.id,
-			agentDisplayName: ref.displayName,
-			// `agents` rule scoping keys on the durable definition name (see `persistedAgentName`).
-			agentName: persistedAgentName(ref.displayName, init),
-			parentTaskPrefix: ref.id,
-			asyncJobManager: spec.asyncJobManager,
-			backgroundLifecycle: spec.backgroundLifecycle,
-			timedPromotion: spec.timedPromotion,
-			parentAgentId: ref.parentId,
-			rootSessionId: spec.rootSessionId,
-			oauthAccountPools,
-			// A spawn whose `effort` hint was held to task.maxEffort / task.maxEffortByModel keeps the live ceiling,
-			// so a later level change or retry fallback stops there, as before the revive. Older files carry no mark.
-			...(init.taskEffortCeiling ? { thinkingLevelCeiling: taskEffortCeiling(spec.settings) } : {}),
-			// A per-call model is held to the operator's current grants, not the transcript's,
-			// never switches models, and keeps the live task.maxEffort / task.maxEffortByModel ceiling the spawn ran under.
-			...(assertApprovedModel
-				? {
-						thinkingLevelCeiling: taskEffortCeiling(spec.settings),
-						disableModelFallback: true,
-						disableServerSideFallback: true,
-						assertDispatchModel: (model: Model) => {
-							assertApprovedModel(model);
-							assertModelFitsTaskEffortCeiling(model, taskEffortCeiling(spec.settings));
-						},
-					}
-				: {}),
-			expectedAgentRef: expectedRef,
-			taskDepth,
-			// Same cap as a fresh spawn: bridge long tool waits, never warm after the subagent settles.
-			cacheWarming: "streaming",
-			toolNames: init.tools,
-			// The persisted enabled set includes tool commands: keep them as commands,
-			// or they come back as top-level tools and change the replayed tool list.
-			mountedToolNames: init.mountedTools,
-			outputSchema: init.outputSchema,
-			outputSchemaMode: init.outputSchemaMode,
-			restrictToolNames: restrictToolNames || undefined,
-			allowRestrictedExtensionTools: spec.allowRestrictedExtensionTools,
-			requireYieldTool: usesYield(init.outputSchema),
-			systemPrompt: () => [...init.systemPrompt],
-			skills,
-			// Inherit current owner policy, never extension authority from a transcript.
-			extensionRoots: spec.extensionRoots,
-			preloadedPreparedExtensions: spec.preparedExtensions,
-			// Old files predate persisted spawns: deny re-spawning rather than let
-			// createAgentSession default to wildcard ("*").
-			spawns: init.spawns ?? "",
-			hasUI: false,
-			enableLsp: restrictToolNames ? false : spec.enableLsp,
-			...(restrictToolNames
-				? {
-						enableIrc: false,
-						enableMCP: false,
-						preloadedExtensionPaths: [],
-						preloadedCustomToolPaths: [],
-					}
-				: {
-						// Own discovery would connect every configured server; a scoped subagent only reuses the process manager.
-						enableMCP: !mcpManager && mcpServers === undefined,
-						mcpManager,
-						mcpServers,
-						mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,
-						mcpToolScope: mcpFollower?.scope,
-						syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,
-					}),
-		}));
+		({ session } = await createAgentSessionForTask(
+			{
+				cwd,
+				costGate: spec.costGate,
+				authStorage: spec.authStorage,
+				// Revived agents join the root session tree, so their observability
+				// frames ride the same bus the RPC surfaces subscribed to.
+				subagentEventBus: spec.subagentEventBus,
+				modelRegistry: spec.modelRegistry,
+				modelRole: modelRoleSync ? init.modelRole : undefined,
+				modelRoleSync,
+				modelRoleEffortSync,
+				modelRoleDefaultEffort: init.modelRoleDefaultEffort,
+				modelRoleAllowedProvider,
+				serviceTierInherited,
+				...(perCallModel ? { model: perCallModel, thinkingLevel: init.perCallThinkingLevel ?? undefined } : {}),
+				...(persistedModelPattern ? { modelPattern: persistedModelPattern } : {}),
+				modelPatternParentFallback: init.perCallModel ? undefined : init.resolvedModel,
+				settings: subagentSettings,
+				sessionManager: reopened,
+				agentId: ref.id,
+				agentDisplayName: ref.displayName,
+				// `agents` rule scoping keys on the durable definition name (see `persistedAgentName`).
+				agentName: persistedAgentName(ref.displayName, init),
+				parentTaskPrefix: ref.id,
+				asyncJobManager: spec.asyncJobManager,
+				backgroundLifecycle: spec.backgroundLifecycle,
+				timedPromotion: spec.timedPromotion,
+				parentAgentId: ref.parentId,
+				rootSessionId: spec.rootSessionId,
+				oauthAccountPools,
+				// A spawn whose `effort` hint was held to task.maxEffort / task.maxEffortByModel keeps the live ceiling,
+				// so a later level change or retry fallback stops there, as before the revive. Older files carry no mark.
+				...(init.taskEffortCeiling ? { thinkingLevelCeiling: taskEffortCeiling(spec.settings) } : {}),
+				// A per-call model is held to the operator's current grants, not the transcript's,
+				// never switches models, and keeps the live task.maxEffort / task.maxEffortByModel ceiling the spawn ran under.
+				...(assertApprovedModel
+					? {
+							thinkingLevelCeiling: taskEffortCeiling(spec.settings),
+							disableModelFallback: true,
+							disableServerSideFallback: true,
+							assertDispatchModel: (model: Model) => {
+								assertApprovedModel(model);
+								assertModelFitsTaskEffortCeiling(model, taskEffortCeiling(spec.settings));
+							},
+						}
+					: {}),
+				expectedAgentRef: expectedRef,
+				taskDepth,
+				// Same cap as a fresh spawn: bridge long tool waits, never warm after the subagent settles.
+				cacheWarming: "streaming",
+				toolNames: init.tools,
+				// The persisted enabled set includes tool commands: keep them as commands,
+				// or they come back as top-level tools and change the replayed tool list.
+				mountedToolNames: init.mountedTools,
+				outputSchema: init.outputSchema,
+				outputSchemaMode: init.outputSchemaMode,
+				restrictToolNames: restrictToolNames || undefined,
+				requireYieldTool: usesYield(init.outputSchema),
+				systemPrompt: () => [...init.systemPrompt],
+				skills,
+				// Old files predate persisted spawns: deny re-spawning rather than let
+				// createAgentSession default to wildcard ("*").
+				spawns: init.spawns ?? "",
+				hasUI: false,
+				...(restrictToolNames
+					? {
+							enableIrc: false,
+							enableMCP: false,
+						}
+					: {
+							// Own discovery would connect every configured server; a scoped subagent only reuses the process manager.
+							enableMCP: !mcpManager && mcpServers === undefined,
+							mcpManager,
+							mcpServers,
+						}),
+			},
+			[],
+			mcpFollower ? { tools: mcpProxyTools, scope: mcpFollower.scope, sync: () => mcpFollower.sync() } : undefined,
+		));
 	} catch (error) {
 		mcpFollower?.dispose();
 		throw error;
@@ -611,21 +575,21 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	}
 	mcpFollower?.bind(session);
 	// Clamp the active set to the persisted list: createAgentSession's
-	// `alwaysInclude` can re-add non-defaultInactive extension/custom tools
-	// the original run didn't carry. Unknown/missing names are ignored.
+	// `alwaysInclude` can re-add tools the original run didn't carry.
+	// Unknown/missing names are ignored.
 	await session.setActiveToolsByName([...init.tools, ...session.getMountedToolCommandNames()]);
 	// The yield tool's schema carries the last batch's items; the replayed prefix must match it.
 	if (init.workPoolYieldItems) await session.setWorkPoolYieldItems(init.workPoolYieldItems);
-	// Wire the extension runtime exactly as the live executor does. Without
+	// Wire the internal runtime exactly as the live executor does. Without
 	// this the runner stays pre-init, every action method throws
-	// `ExtensionRuntimeNotInitializedError`, and a `tool_call` handler that
+	// `ExtensionRuntimeNotInitializedError`, and a built-in `tool_call` handler that
 	// touches a runtime action trips the fail-closed gate in `emitToolCall`,
 	// blocking every tool — including the hidden `yield` — in the revived
-	// agent. `session_start` also re-runs so extensions restore per-session
+	// agent. `session_start` also re-runs so built-ins restore per-session
 	// state (issue #8824).
 	await initializeExtensions(session, {
-		reportSendError: (action, err) => logger.error("Extension send failed", { action, error: err.message }),
-		reportRuntimeError: err => logger.error("Extension error", { path: err.extensionPath, error: err.error }),
+		reportSendError: (action, err) => logger.error("Runtime send failed", { action, error: err.message }),
+		reportRuntimeError: err => logger.error("Runtime handler error", { path: err.extensionPath, error: err.error }),
 	});
 	await replayRevivedAgentStart(session);
 	// Cold revives must drive registry status themselves — createAgentSession

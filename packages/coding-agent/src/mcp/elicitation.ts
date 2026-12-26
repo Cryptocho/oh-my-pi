@@ -16,11 +16,7 @@ import { fromJsonSchema, type } from "@oh-my-pi/omptype";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import { Lexer, type Token } from "@oh-my-pi/pi-utils/marked";
 import { decodeEntities } from "@oh-my-pi/pi-tui/text/markdown/inline";
-import type {
-	ExtensionFormDialogResult,
-	ExtensionFormDismissal,
-	ExtensionUIDialogOptions,
-} from "../extensibility/extensions/types";
+import type { FormDialogDismissal, FormDialogResult, UIDialogOptions } from "../ui/dialog-types";
 import type { HtmlFormData, HtmlFormValue } from "../tools/html-form/data";
 import type { MCPElicitFieldSchema, MCPElicitRequest, MCPElicitResult, MCPElicitValue } from "./protocol";
 import type { MCPElicitHandler } from "./types";
@@ -42,8 +38,8 @@ type ElicitContext = Pick<AgentToolContext, "ui" | "hasUI" | "toolCall">;
 /** Shows a form; a string or `undefined` means it was not submitted. */
 type AskForm = (
 	html: string,
-	dialogOptions: ExtensionUIDialogOptions,
-) => Promise<ExtensionFormDialogResult | ExtensionFormDismissal | undefined>;
+	dialogOptions: UIDialogOptions,
+) => Promise<FormDialogResult | FormDialogDismissal | undefined>;
 
 /**
  * The elicitation handler of a request made for `ctx`, or undefined when it

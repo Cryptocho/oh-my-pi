@@ -9,16 +9,10 @@
  *   mirror per main registry (`ModelRegistry` `owner` option) from the same
  *   construction inputs (models.yml, model cache db, `ignoreLocalModelConfig`,
  *   settings) over the worker `AuthStorage`, then subscribes to main's runtime
- *   state: a snapshot at build, then every change batch in order (see
- *   `./model-registry-mirror`). Runtime providers main registers or drops
- *   (extensions, SDK callers) replay in the mirror — custom stream APIs stream
- *   through main, OAuth and `modifyModels` hooks run on main, runtime API keys
- *   resolve through main's `AuthStorage` — and main's in-memory discovery layer
- *   replaces the mirror's own. Discovery and refresh calls on the mirror run on
- *   main; runtime registration calls on it are dropped (worker-side extension
- *   instances repeat what the parent registered on main), so main stays the one
- *   source of truth. The mirror never installs key config into the shared
- *   `AuthStorage` and forwards `!command` cache invalidations to main.
+ *   state: a snapshot at build, then every data-only model-state change batch.
+ *   Discovery, refresh, credential-scoped model caches, and command-cache
+ *   invalidations continue through main as the registry owner. The mirror never
+ *   installs key config into shared `AuthStorage`.
  *   {@link prewarmModelRegistryMirror} builds and composes a mirror eagerly.
  * - The Anthropic slow-mode lane registry: the worker's process singleton takes
  *   its lanes from main's, so every thread shares one state per account.
@@ -67,7 +61,7 @@ import {
 	RemoteSlowModeLane,
 	RemoteSlowModeLanes,
 } from "./auth-remote";
-import { fromWireMirrorBatch, RemoteModelRegistryOwner, toWireMirrorBatch } from "./model-registry-mirror";
+import { RemoteModelRegistryOwner } from "./model-registry-mirror";
 import { trackWorkerSubscription, type WireCallback } from "./support";
 
 /** Worker function that builds, composes, and keeps its mirror of a main registry. */
@@ -377,14 +371,12 @@ function serveSlowModeLane(state: PeerAuthState): RpcServe<AnthropicSlowModeCont
 function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, ModelRegistryProtocol> {
 	return {
 		mirror: (registry, listener) => {
-			const { snapshot, unsubscribe } = registry.subscribeMirror(batch =>
-				settleQuietly(listener(toWireMirrorBatch(batch, registry))),
-			);
+			const { snapshot, unsubscribe } = registry.subscribeMirror(batch => settleQuietly(listener(batch)));
 			trackWorkerSubscription(state.subscriptions, unsubscribe);
 			return {
 				...registry.mirrorInputs(),
 				authStorage: registry.authStorage,
-				snapshot: toWireMirrorBatch(snapshot, registry),
+				snapshot,
 			};
 		},
 		invalidateCommandConfigs: (registry, provider) => registry.invalidateCommandConfigs(provider),
@@ -393,7 +385,6 @@ function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, Model
 			registry.refreshProvider(providerId, strategy, options),
 		refreshDiscoverableProviders: (registry, providerIds, strategy) =>
 			registry.refreshDiscoverableProviders(providerIds, strategy),
-		refreshRuntimeProviders: (registry, strategy) => registry.refreshRuntimeProviders(strategy),
 		hydrateCredentialScopedModelCaches: (registry, providers) =>
 			registry.hydrateCredentialScopedModelCaches(providers === undefined ? undefined : new Set(providers)),
 		reapplyModelPolicies: registry => registry.reapplyModelPolicies(),
@@ -411,7 +402,7 @@ function mirrorModelRegistry(remote: RemoteObject<ModelRegistryProtocol>): Model
 	const wire = remote.callSync("mirror", batch => {
 		// A replay that reads keys must see main's updated models.yml/runtime config.
 		invalidateRemoteAuthAvailability(registry.authStorage);
-		registry.applyMirrorBatch(fromWireMirrorBatch(batch));
+		registry.applyMirrorBatch(batch);
 	});
 	const registry = new ModelRegistry(wire.authStorage, wire.modelsPath, {
 		ignoreLocalModelConfig: wire.ignoreLocalModelConfig,
@@ -419,7 +410,7 @@ function mirrorModelRegistry(remote: RemoteObject<ModelRegistryProtocol>): Model
 		settings: wire.settings,
 		owner: new RemoteModelRegistryOwner(remote),
 	});
-	registry.applyMirrorBatch(fromWireMirrorBatch(wire.snapshot));
+	registry.applyMirrorBatch(wire.snapshot);
 	return registry;
 }
 

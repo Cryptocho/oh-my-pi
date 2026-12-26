@@ -7,6 +7,7 @@ import { cfgGoalContinuationModes } from "@oh-my-pi/pi-coding-agent/goals/settin
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-hub-types";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { withTestBuiltinFactories } from "../../src/session/agent-session-internal";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
@@ -29,7 +30,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 // stalls until /goaltest-release-hook.
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
-authStorage.keys.setRuntime("anthropic", "test-key");
+authStorage.keys.setRuntime("openai", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
 const settings = await Settings.init({ inMemory: true, cwd });
 cfgGoalContinuationModes.set(settings, Bun.env.GOAL_RPC_CONTINUATION === "1" ? ["rpc"] : ["interactive"]);
@@ -41,118 +42,125 @@ let hookStallPending = false;
 const hookRelease = Promise.withResolvers<void>();
 // GOAL_RPC_PERSIST=1: a file-backed session, so /goaltest-reload really reopens it.
 const sessionManager = Bun.env.GOAL_RPC_PERSIST === "1" ? SessionManager.create(cwd) : SessionManager.inMemory(cwd);
-const { session } = await createAgentSession({
-	cwd,
-	agentDir: cwd,
-	sessionManager,
-	authStorage,
-	modelRegistry,
-	settings,
-	model: getBundledModel("anthropic", "claude-sonnet-4-5"),
-	disableExtensionDiscovery: true,
-	skills: [],
-	contextFiles: [],
-	workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
-	promptTemplates: [],
-	slashCommands: [],
-	enableMCP: false,
-	enableLsp: false,
-	...(Bun.env.GOAL_RPC_RESTRICT === "1" ? { restrictToolNames: true, toolNames: ["read"] } : {}),
-	// The host's system prompt callback: it keeps the default prompt, and fails while a `goaltest-prompt-fails` file
-	// is open, as a prompt rebuild that cannot complete would.
-	systemPrompt: defaultPrompt => {
-		if (path.basename(sessionManager.getSessionFile() ?? "").startsWith("goaltest-prompt-fails")) {
-			throw new Error("goaltest: the system prompt rebuild failed");
-		}
-		return defaultPrompt;
-	},
-	// Extension commands that change the session (/goaltest-new-session), navigate within it (/goaltest-navigate-here),
-	// end the "slow" script's stalled turn (/goaltest-release) or wait for it (/goaltest-await-stall), hold a run open
-	// on a background job (/goaltest-hold-job, /goaltest-release-job), start a turn nobody prompted (/goaltest-wake), or have the
-	// next session_switch hook start one (/goaltest-hook-turn, /goaltest-release-hook).
-	extensions: [
-		pi => {
-			pi.registerCommand("goaltest-await-stall", {
-				description: "answer once the slow script's first model call is stalled",
-				handler: async () => {
-					await slowTurnStalled.promise;
-				},
-			});
-			pi.registerCommand("goaltest-wake", {
-				description: "start a turn nobody prompted, as a delivery or job wake does",
-				handler: async () => {
-					const wake = { customType: "goaltest-wake", content: "Wake up.", display: false };
-					pi.sendMessage(wake, { triggerTurn: true });
-				},
-			});
-			pi.registerCommand("goaltest-new-session", {
-				description: "start a new session from an extension; any argument text is then sent as a prompt",
-				handler: async (args, ctx) => {
-					try {
-						await ctx.newSession();
-					} catch (error) {
-						// Tell the test what refused the change, then fail the command as before.
-						const message = error instanceof Error ? error.message : String(error);
-						await Bun.write(path.join(cwd, "goaltest-new-session-error.txt"), message);
-						throw error;
-					}
-					if (args.trim()) pi.sendUserMessage(args.trim());
-				},
-			});
-			pi.registerCommand("goaltest-reload", {
-				description: "reload the session from disk",
-				handler: async (_args, ctx) => {
-					await ctx.reload();
-				},
-			});
-			pi.registerCommand("goaltest-release", {
-				description: "let the stalled first turn of the slow script finish",
-				handler: async () => {
-					slowTurnRelease.resolve();
-				},
-			});
-			pi.registerCommand("goaltest-navigate-here", {
-				description: "navigate to the current leaf (no session change)",
-				handler: async (_args, ctx) => {
-					const leaf = ctx.sessionManager.getLeafId();
-					if (leaf) await ctx.navigateTree(leaf);
-				},
-			});
-			pi.registerCommand("goaltest-hold-job", {
-				description: "start a background job of the session that runs until /goaltest-release-job",
-				handler: async () => {
-					const jobs = session.asyncJobManager;
-					if (!jobs) throw new Error("goaltest: the session has no background job manager");
-					jobs.register("bash", "goaltest held job", () => heldJob.promise, { ownerId: MAIN_AGENT_ID });
-				},
-			});
-			pi.registerCommand("goaltest-release-job", {
-				description: "let the held background job finish",
-				handler: async () => {
-					heldJob.resolve("goaltest held job done");
-				},
-			});
-			pi.registerCommand("goaltest-hook-turn", {
-				description: "make the next session_switch hook start a turn whose model call stalls",
-				handler: async () => {
-					hookTurnArmed = true;
-				},
-			});
-			pi.registerCommand("goaltest-release-hook", {
-				description: "let the hook-started turn's stalled model call finish",
-				handler: async () => {
-					hookRelease.resolve();
-				},
-			});
-			pi.on("session_switch", async () => {
-				if (!hookTurnArmed) return;
-				hookTurnArmed = false;
-				hookStallPending = true;
-				const hookMessage = { customType: "goaltest-hook", content: "goaltest hook turn", display: false };
-				pi.sendMessage(hookMessage, { triggerTurn: true });
-			});
+const { session } = await createAgentSession(
+	withTestBuiltinFactories(
+		{
+			cwd,
+			agentDir: cwd,
+			sessionManager,
+			authStorage,
+			modelRegistry,
+			settings,
+			model: getBundledModel("openai", "gpt-4o-mini"),
+			skills: [],
+			contextFiles: [],
+			workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+
+			...(Bun.env.GOAL_RPC_RESTRICT === "1" ? { restrictToolNames: true, toolNames: ["read"] } : {}),
+			// Test commands that change the session (/goaltest-new-session), navigate within it (/goaltest-navigate-here),
+			// end the "slow" script's stalled turn (/goaltest-release) or wait for it (/goaltest-await-stall), hold a run open
+			// on a background job (/goaltest-hold-job, /goaltest-release-job), start a turn nobody prompted (/goaltest-wake), or have the
+			// next session_switch hook start one (/goaltest-hook-turn, /goaltest-release-hook).
 		},
-	],
+		[
+			{
+				name: "goal-rpc-agent",
+				factory: pi => {
+					pi.registerCommand("goaltest-await-stall", {
+						description: "answer once the slow script's first model call is stalled",
+						handler: async () => {
+							await slowTurnStalled.promise;
+						},
+					});
+					pi.registerCommand("goaltest-wake", {
+						description: "start a turn nobody prompted, as a delivery or job wake does",
+						handler: async () => {
+							const wake = { customType: "goaltest-wake", content: "Wake up.", display: false };
+							pi.sendMessage(wake, { triggerTurn: true });
+						},
+					});
+					pi.registerCommand("goaltest-new-session", {
+						description: "start a new session; any argument text is then sent as a prompt",
+						handler: async (args, ctx) => {
+							try {
+								await ctx.newSession();
+							} catch (error) {
+								// Tell the test what refused the change, then fail the command as before.
+								const message = error instanceof Error ? error.message : String(error);
+								await Bun.write(path.join(cwd, "goaltest-new-session-error.txt"), message);
+								throw error;
+							}
+							if (args.trim()) pi.sendUserMessage(args.trim());
+						},
+					});
+					pi.registerCommand("goaltest-reload", {
+						description: "reload the session from disk",
+						handler: async (_args, ctx) => {
+							await ctx.reload();
+						},
+					});
+					pi.registerCommand("goaltest-release", {
+						description: "let the stalled first turn of the slow script finish",
+						handler: async () => {
+							slowTurnRelease.resolve();
+						},
+					});
+					pi.registerCommand("goaltest-navigate-here", {
+						description: "navigate to the current leaf (no session change)",
+						handler: async (_args, ctx) => {
+							const leaf = ctx.sessionManager.getLeafId();
+							if (leaf) await ctx.navigateTree(leaf);
+						},
+					});
+					pi.registerCommand("goaltest-hold-job", {
+						description: "start a background job of the session that runs until /goaltest-release-job",
+						handler: async () => {
+							const jobs = session.asyncJobManager;
+							if (!jobs) throw new Error("goaltest: the session has no background job manager");
+							jobs.register("bash", "goaltest held job", () => heldJob.promise, { ownerId: MAIN_AGENT_ID });
+						},
+					});
+					pi.registerCommand("goaltest-release-job", {
+						description: "let the held background job finish",
+						handler: async () => {
+							heldJob.resolve("goaltest held job done");
+						},
+					});
+					pi.registerCommand("goaltest-hook-turn", {
+						description: "make the next session_switch hook start a turn whose model call stalls",
+						handler: async () => {
+							hookTurnArmed = true;
+						},
+					});
+					pi.registerCommand("goaltest-release-hook", {
+						description: "let the hook-started turn's stalled model call finish",
+						handler: async () => {
+							hookRelease.resolve();
+						},
+					});
+					pi.on("session_switch", async () => {
+						if (!hookTurnArmed) return;
+						hookTurnArmed = false;
+						hookStallPending = true;
+						const hookMessage = { customType: "goaltest-hook", content: "goaltest hook turn", display: false };
+						pi.sendMessage(hookMessage, { triggerTurn: true });
+					});
+				},
+			},
+		],
+	),
+);
+session.onBeforeSessionSwitchHooks(() => {
+	const shouldFail = path.basename(sessionManager.getSessionFile() ?? "").startsWith("goaltest-prompt-fails");
+	return {
+		commit() {
+			if (shouldFail) throw new Error("goaltest: injected session switch failure");
+		},
+		rollback() {},
+	};
 });
 const turns: MockResponse[] =
 	Bun.env.GOAL_RPC_SCRIPT === "complete" || Bun.env.GOAL_RPC_SCRIPT === undefined

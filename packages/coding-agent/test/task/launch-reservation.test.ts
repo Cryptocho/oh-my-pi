@@ -8,7 +8,7 @@ import {
 	releaseLaunchAfter,
 } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { runSubprocess } from "../../src/task/executor";
 import { runIsolatedSubprocess } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import { taskResult } from "../helpers/Ucodingagen10";
 import { executorOptions, fakeSession, mockCreateAgentSession } from "../helpers/ucodingagen9";

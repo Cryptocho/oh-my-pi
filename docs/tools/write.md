@@ -11,7 +11,6 @@
    - `packages/coding-agent/src/tools/sqlite-reader.ts` — detect SQLite paths and perform row insert/update/delete.
    - `packages/coding-agent/src/tools/conflict-detect.ts` / `conflict-uri.ts` — register/validate conflict regions, expand side tokens, and resolve writes through the internal URL handler.
    - `packages/coding-agent/src/internal-urls/router.ts` — built-in internal resources and their write semantics.
-   - `packages/coding-agent/src/lsp/writethrough.ts` — format-on-write and diagnostics writethrough.
    - `packages/coding-agent/src/tools/auto-generated-guard.ts` — block overwriting generated files.
    - `packages/coding-agent/src/tools/plan-mode-guard.ts` — resolve paths and enforce plan-mode write policy.
 
@@ -52,7 +51,7 @@ Single-shot result.
 - During execution, `onUpdate` may emit `Writing <bytes> bytes to <path>...` using UTF-8 byte length.
 - If hashline prefixes were copied from `read` output and stripped first, the first text block gets an extra note.
 - In hashline display mode, plain file writes (including ACP bridge writes) and conflict resolutions prepend a fresh `[<relative-path>#TAG]` header (`[<url>#TAG]` for file-backed URL writes). The snapshot has no seen-line provenance: anchored edits still need to read their anchor lines. Bulk conflict resolutions append a `Snapshots:` block listing one header per successfully written file.
-- Plain file writes may also return `details.diagnostics` plus `details.meta.diagnostics` when LSP diagnostics-on-write is enabled, and `details.madeExecutable` when a shebang file gains execute bits.
+- Plain file writes may return `details.madeExecutable` when a shebang file gains execute bits.
 - Plain/archive/single-conflict results set `details.resolvedPath` when backed by a file. SQLite writes additionally set `details.meta.source` through `sourcePath(...)`. Handler-owned URL writes preserve handler details (for example `details.proc`); generic handler receipts use empty details.
 
 ## Flow
@@ -81,10 +80,10 @@ Single-shot result.
 - It rejects high-confidence mis-dispatched read targets: a missing selector-shaped filename with empty content, or a missing semicolon-joined list of selector paths. Existing literal paths win; non-empty content is the escape hatch for a single deliberate selector-shaped filename.
 - Plan-mode policy and path resolution run before mutation. An existing target that is neither a regular file nor a directory (including through a symlink) is refused; existing regular files then pass the generated-file guard, which opens and reads the file head on the main thread and could block forever on such a target.
 - If submitted content ends in an OMP read-truncation notice and covers less than the current source, the overwrite is refused; a missing target is refused too, since the new file would be an incomplete copy. This also applies to text handler-owned resources.
-- ACP bridge `writeTextFile` is tried first when available; otherwise the session writethrough writes the content. LSP settings may format, synchronize, and diagnose the write.
-- When the written (post-format) content starts with `#!` and not `#![`, adds execute bits (`mode | 0o111`, `chmod a+x`) once those bytes are on disk — after ACP `writeTextFile`, or in the writethrough before `textDocument/didSave` and LSP diagnostics (returned in the result or delivered late).
+- ACP bridge `writeTextFile` is tried first when available; otherwise the session writes the content.
+- When the written content starts with `#!` and not `#![`, adds execute bits (`mode | 0o111`, `chmod a+x`) once those bytes are on disk.
 
-11. The tool returns text plus optional diagnostics, executable, or resolved-path metadata.
+11. The tool returns text plus optional executable or resolved-path metadata.
 
 ## Modes / Variants
 
@@ -167,7 +166,7 @@ content: ""
 - A line exactly equal to `@ours`, `@theirs`, `@base`, or `@both` expands to the recorded side (`@both` is ours then theirs). `@base` requires a diff3 base. Other content is literal.
 - `conflict://*` with ordinary content applies the same replacement/token expansion to every registered conflict. Per-id directive content such as `1: @ours\n2: @theirs` resolves only the listed ids; every non-empty directive line must use one side token and ids may not repeat.
 - Bulk processing is all-or-nothing per file, applied bottom-up. Other files can still succeed; partial cross-file success returns `isError: true`, while an all-failed pass throws. Successful ids are invalidated and failed-file ids remain registered for retry.
-- Conflict writes bypass LSP formatting/diagnostics while markers remain; distinct identical blocks remain separately addressable.
+- Conflict writes preserve remaining markers; distinct identical blocks remain separately addressable.
 - `/ours`, `/theirs`, and `/base` URI scopes are read-only. Read line selectors do not change the write directive grammar.
 
 ## Side Effects
@@ -178,24 +177,22 @@ content: ""
    - Explicitly creates parent directories for archive files; the plain-file backend also supports missing parents.
    - Mutates existing SQLite databases; never creates a new SQLite DB.
    - Resolves conflict markers in files for `conflict://...` writes.
-   - Adds execute bits (`mode | 0o111`, `chmod a+x`) on plain-file writes whose final content starts with `#!` (not `#![`) when the filesystem supports chmod, before LSP diagnostics are collected.
+   - Adds execute bits (`mode | 0o111`, `chmod a+x`) on plain-file writes whose final content starts with `#!` (not `#![`) when the filesystem supports chmod.
 - Subprocesses / native bindings
    - Uses Bun SQLite bindings via `bun:sqlite`.
    - Uses the unified archive utilities in `packages/utils/src/ar`: tar serialization plus gzip/zstd framing for compressed tars, `node:zlib`-backed DEFLATE framing for ZIP, and an ASAR encoder.
-   - May talk to configured LSP servers through `packages/coding-agent/src/lsp/index.ts`.
 - Session state
    - Enforces plan-mode write restrictions before mutating the target.
    - Updates file mutation/snapshot state for plain files and conflict resolutions; resolved conflict ids are invalidated.
 - Background work / cancellation
-   - Before writing, waits (`ctx.toolCall.earlierSettled`) for the batch's earlier commands and its earlier calls on the same file or on files they cannot name; writes to different files run in parallel, and the batch's last edit or write waits for all the others, since its LSP flush covers their files.
-   - The write body is wrapped with `untilAborted`; LSP writethrough can deliver diagnostics late when its inline wait expires or schedule a deferred fetch after its `5_000` ms operation timeout, in both cases after writing the final content and applying any shebang `chmod a+x`.
+   - Before writing, waits (`ctx.toolCall.earlierSettled`) for the batch's earlier commands and its earlier calls on the same file or on files they cannot name; writes to different files run in parallel, and the batch's last edit or write waits for all the others to settle.
+   - The write body is wrapped with `untilAborted` so an aborted write call can stop before completion.
 
 ## Limits & Caps
 
 - Plain/internal file content has no tool-level byte cap beyond in-memory handling. Archive readers default to `256 MiB` in-memory input and `64 MiB` per member. ZIP output emits ZIP64 records for large entry counts, but member sizes and central-directory/member offsets remain below the 32-bit sentinel.
 - The generated-file guard delegates to `editAutoGeneratedMessage` in `crates/natives/src/edit.rs`, reading at most `1024` bytes; `crates/edit/src/path_policy.rs` checks at most `40` header lines. `edit.blockAutoGenerated` controls the guard.
 - SQLite writes set `PRAGMA busy_timeout = 3000`.
-- LSP writethrough (`packages/coding-agent/src/lsp/writethrough.ts`) uses a `5_000` ms operation timeout in `runLspWritethrough()` and may schedule deferred diagnostics with `AbortSignal.timeout(25_000)`.
 - Shebang executable handling depends on host filesystem chmod support.
 
 ## Errors
@@ -218,7 +215,6 @@ content: ""
 - Incomplete read projections that would discard unseen source, or create a new file from one, are rejected; re-read omitted ranges and replace the whole file, or use `edit` for a partial change.
 - Conflict scope writes are read-only; invalid/stale ids, malformed bulk directives, missing `@base`, and stale marker locations surface `ToolError`.
 - Archive read/write failures and unexpected SQLite exceptions are wrapped in `ToolError(error.message)`.
-- If no LSP server matches or LSP formatting/diagnostics times out, file writes still complete; diagnostics may be omitted.
 
 ## Notes
 

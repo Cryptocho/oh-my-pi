@@ -57,11 +57,11 @@ describe("web_search provider choice", () => {
 	beforeEach(async () => {
 		settings = await Settings.init({ inMemory: true });
 		authStorage = createInMemoryAuthStorage();
-		for (const paid of ["kagi", "brave"]) authStorage.keys.setRuntime(paid, `test-${paid}-key`);
+		authStorage.keys.setRuntime("brave", "test-brave-key");
 		modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
 		attempted = [];
 		settings.setModelRole("web", "web/brave");
-		cfgRetryFallbackChains.set(settings, { web: ["web/kagi"] });
+		cfgRetryFallbackChains.set(settings, { web: ["web/duckduckgo"] });
 		cfgProvidersWebSearchProviderChoice.set(settings, true);
 		vi.spyOn(provider, "getSearchProvider").mockResolvedValue(engine());
 		vi.spyOn(provider, "getGroundedSearchProvider").mockResolvedValue(engine());
@@ -78,18 +78,18 @@ describe("web_search provider choice", () => {
 		cfgProvidersWebSearchProviderChoice.set(settings, false);
 		expect(advertised()).toBeUndefined();
 
-		const result = await tool().execute("call", { query: "anything", provider: "kagi" });
+		const result = await tool().execute("call", { query: "anything", provider: "duckduckgo" });
 		expect(attempted).toEqual(["web/brave"]);
 		expect(result.details?.error).toBeUndefined();
 	});
 
 	it("offers auto plus the configured chain's families, nothing else", () => {
-		expect(advertised()?.enum?.toSorted()).toEqual(["auto", "brave", "kagi"]);
+		expect(advertised()?.enum?.toSorted()).toEqual(["auto", "brave", "duckduckgo"]);
 	});
 
 	it("queries only the picked family, ahead of the chain's primary", async () => {
-		const result = await run({ query: "anything", provider: "kagi" });
-		expect(attempted).toEqual(["web/kagi"]);
+		const result = await run({ query: "anything", provider: "duckduckgo" });
+		expect(attempted).toEqual(["web/duckduckgo"]);
 		expect(result.details.error).toBeUndefined();
 	});
 
@@ -105,7 +105,7 @@ describe("web_search provider choice", () => {
 			),
 		);
 		await run({ query: "anything", provider: "auto" });
-		expect(attempted).toEqual(["web/brave", "web/kagi"]);
+		expect(attempted).toEqual(["web/brave", "web/duckduckgo"]);
 	});
 
 	it("refuses a family outside the chain without querying anything", async () => {
@@ -117,22 +117,23 @@ describe("web_search provider choice", () => {
 	it("fails instead of falling back when the picked family fails", async () => {
 		vi.spyOn(provider, "getSearchProvider").mockImplementation(async id =>
 			engine(
-				id === "kagi"
+				id === "duckduckgo"
 					? async params => {
 							attempted.push(`${params.model.provider}/${params.model.id}`);
-							throw new Error("kagi is down");
+							throw new Error("DuckDuckGo is down");
 						}
 					: recordAndAnswer,
 			),
 		);
-		const result = await run({ query: "anything", provider: "kagi" });
-		expect(attempted).toEqual(["web/kagi"]);
-		expect(result.details.error).toContain("kagi is down");
+		const result = await run({ query: "anything", provider: "duckduckgo" });
+		expect(attempted).toEqual(["web/duckduckgo"]);
+		expect(result.details.error).toContain("DuckDuckGo is down");
 	});
 
-	it("falls back within a family across its chain entries", async () => {
-		for (const xai of ["xai", "xai-oauth"]) authStorage.keys.setRuntime(xai, `test-${xai}-key`);
-		cfgRetryFallbackChains.set(settings, { web: ["xai/grok-4.6", "xai-oauth/grok-4.6", "web/kagi"] });
+	it("falls back within the free Gemini family across its chain entries", async () => {
+		authStorage.keys.setRuntime("google", "test-google-key");
+		settings.setModelRole("web", "google/gemini-3.5-flash");
+		cfgRetryFallbackChains.set(settings, { web: ["google/gemini-2.5-flash"] });
 		let first = true;
 		vi.spyOn(provider, "getGroundedSearchProvider").mockResolvedValue(
 			engine(async params => {
@@ -144,11 +145,11 @@ describe("web_search provider choice", () => {
 				return recordAndAnswer(params);
 			}),
 		);
-		expect(advertised()?.enum?.toSorted()).toEqual(["auto", "brave", "kagi", "xai"]);
+		expect(advertised()?.enum?.toSorted()).toEqual(["auto", "gemini"]);
 
-		const result = await run({ query: "anything", provider: "xai" });
+		const result = await run({ query: "anything", provider: "gemini" });
 		expect(result.details.error).toBeUndefined();
-		expect(attempted.toSorted()).toEqual(["xai-oauth/grok-4.6", "xai/grok-4.6"]);
+		expect(attempted).toEqual(["google/gemini-3.5-flash", "google/gemini-2.5-flash"]);
 	});
 
 	it("keeps a picked engine inside its rate-limit cooldown", async () => {
@@ -158,50 +159,50 @@ describe("web_search provider choice", () => {
 			engine(async params => {
 				if (!limited) return recordAndAnswer(params);
 				attempted.push(`${params.model.provider}/${params.model.id}`);
-				throw new SearchProviderError("kagi", "slow down", 429);
+				throw new SearchProviderError("brave", "slow down", 429);
 			}),
 		);
 		try {
-			await run({ query: "anything", provider: "kagi" });
+			await run({ query: "anything", provider: "duckduckgo" });
 			limited = false;
-			const skipped = await run({ query: "anything", provider: "kagi" });
-			expect(attempted).toEqual(["web/kagi"]);
+			const skipped = await run({ query: "anything", provider: "duckduckgo" });
+			expect(attempted).toEqual(["web/duckduckgo"]);
 			expect(skipped.details.error).toContain("rate-limited");
 
 			// The one-shot CLI selector still retries inside the cooldown.
 			const cli = await runSearchQuery(
-				{ query: "anything", model: "web/kagi" },
+				{ query: "anything", model: "web/duckduckgo" },
 				{ authStorage, modelRegistry, settings },
 			);
 			expect(cli.details.error).toBeUndefined();
-			expect(attempted).toEqual(["web/kagi", "web/kagi"]);
+			expect(attempted).toEqual(["web/duckduckgo", "web/duckduckgo"]);
 		} finally {
 			// Past the cooldown the engine runs again, which also clears its entry for later tests.
 			setSystemTime(new Date("2026-01-01T00:06:00Z"));
 			limited = false;
-			const resumed = await run({ query: "anything", provider: "kagi" });
+			const resumed = await run({ query: "anything", provider: "duckduckgo" });
 			expect(resumed.details.error).toBeUndefined();
 		}
 	});
 
-	it("pins hosted search to the session model's grounding", async () => {
-		authStorage.keys.setRuntime("xai", "test-xai-key");
+	it("pins hosted search to the free Gemini session grounding", async () => {
+		authStorage.keys.setRuntime("google", "test-google-key");
 		settings.setModelRole("web", "web/hosted");
-		cfgRetryFallbackChains.set(settings, { web: ["web/kagi"] });
-		const sessionModel = modelRegistry.find("xai", "grok-4.6")!;
+		cfgRetryFallbackChains.set(settings, { web: ["web/duckduckgo"] });
+		const sessionModel = modelRegistry.find("google", "gemini-2.5-flash")!;
 		const result = await runSearchQuery(
 			{ query: "anything", provider: "hosted" },
 			{ authStorage, modelRegistry, settings, sessionModel },
 		);
 		expect(result.details.error).toBeUndefined();
 		expect(attempted).toHaveLength(1);
-		expect(attempted[0]).toStartWith("xai/");
+		expect(attempted[0]).toStartWith("google/");
 	});
 
 	it("keeps a keyless family behind providers.webKeyless", async () => {
 		cfgProvidersWebKeyless.set(settings, false);
 		vi.spyOn(provider, "getSearchProvider").mockResolvedValue(engine(recordAndAnswer, { keyless: true }));
-		const result = await run({ query: "anything", provider: "kagi" });
+		const result = await run({ query: "anything", provider: "duckduckgo" });
 		expect(attempted).toEqual([]);
 		expect(result.details.error).toContain("providers.webKeyless is off");
 	});

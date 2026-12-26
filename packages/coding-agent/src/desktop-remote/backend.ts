@@ -2002,7 +2002,7 @@ function parseRemoteAction(value: unknown): RemoteAction {
 			throw new DesktopRemoteError("Global Fast needs an on/off value.", "invalid_action");
 		return { kind: "global_fast", enabled: value.enabled };
 	}
-	if (["interrupt", "new_session", "ask", "model", "effort", "btw", "compact", "rewind"].includes(value.kind)) {
+	if (["interrupt", "new_session", "ask", "model", "effort", "compact", "rewind"].includes(value.kind)) {
 		return value as unknown as RemoteAction;
 	}
 	throw new DesktopRemoteError("Unsupported remote action.", "invalid_action");
@@ -2020,7 +2020,6 @@ function parseControlRequestAction(value: unknown): string {
 		"model",
 		"effort",
 		"prompt_preset",
-		"btw",
 		"compact",
 		"rewind",
 	]);

@@ -6,7 +6,8 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionActions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { ExtensionActions } from "../src/extensibility/extensions";
+import type { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
@@ -18,6 +19,7 @@ import { jsx } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
+import { rememberBuiltinRunner } from "../src/session/agent-session-internal";
 
 const IDLE_NOTICE = "IDLE_EXTENSION_NOTICE";
 
@@ -73,7 +75,6 @@ function createInteractiveTranscript(history: Message[] = []) {
 		initialChatRendered: false,
 		setToolUIContext: vi.fn(),
 		syncComposerShape: vi.fn(),
-		syncExtensionLinks: vi.fn(),
 	});
 	const helpers = new UiHelpers(ctx);
 	ctx.addMessageToChat = helpers.addMessageToChat.bind(helpers);
@@ -156,15 +157,9 @@ it.each([true, false])("keeps existing transcript blocks when an extension sends
 		emit: async () => undefined,
 		hasHandlers: () => false,
 		setToolApprovalPreviewWaiter: () => () => {},
-		getMessageRenderer: () => undefined,
-		getAssistantThinkingRenderers: () => undefined,
-		getAssistantTextRenderers: () => [],
 		getComposerShapes: () => [],
 	};
-	Object.defineProperty(created, "extensionRunner", {
-		value: fakeRunner,
-		configurable: true,
-	});
+	rememberBuiltinRunner(created, fakeRunner as unknown as ExtensionRunner);
 
 	const rebuild = vi.fn();
 	ctx.rebuildChatFromMessages = rebuild;

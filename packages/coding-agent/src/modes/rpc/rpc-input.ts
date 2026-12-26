@@ -2,10 +2,7 @@ import { MAX_RPC_REASSEMBLED_BYTES } from "./rpc-frame";
 
 const LF = 0x0a;
 
-/**
- * Claims Bun's singleton stdin reader immediately and exposes a separately readable stream.
- * RPC startup uses this before extension discovery so in-process modules cannot steal protocol input.
- */
+/** Claims Bun's singleton stdin reader immediately and exposes a separately readable stream. */
 export function claimRpcInput(): ReadableStream<Uint8Array> {
 	const reader = Bun.stdin.stream().getReader();
 	let released = false;

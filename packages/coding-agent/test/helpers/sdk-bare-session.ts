@@ -1,20 +1,15 @@
-import type {
-	ExtensionActions,
-	ExtensionContextActions,
-	ExtensionRunner,
-} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { ExtensionActions, ExtensionContextActions, ExtensionRunner } from "../../src/extensibility/extensions";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 
-/** Options that switch off every ambient discovery source (extensions, skills, context, MCP, LSP, Python). */
+/** Options that skip ambient skills, context, MCP, and Python preflight discovery. */
 export function bareSessionOptions(): CreateAgentSessionOptions {
 	return {
-		disableExtensionDiscovery: true,
 		skills: [],
 		contextFiles: [],
 		promptTemplates: [],
 		slashCommands: [],
 		enableMCP: false,
-		enableLsp: false,
+
 		skipPythonPreflight: true,
 	};
 }
@@ -44,8 +39,6 @@ export const noopContextActions = (): ExtensionContextActions => ({
 	getContextUsage: () => undefined,
 	compact: async () => {},
 	getSystemPrompt: () => [],
-	getSkills: () => [],
-	setSkillHidden: async () => {},
 });
 
 /** Stands in for a mode controller's `initialize` so handlers bind and buffered events flush. */

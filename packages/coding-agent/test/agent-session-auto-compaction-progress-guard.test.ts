@@ -5,6 +5,7 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { type CompactionPreparation, resolveThresholdTokens, shouldCompact } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -109,8 +110,6 @@ describe("AgentSession auto-compaction progress guard", () => {
 	let sessionManager: SessionManager;
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
-	let compactHookEnabled = true;
-	let compactEvents: { fromExtension?: boolean; compactionEntry?: CompactionEntry }[] = [];
 	const tempDirs: TempDir[] = [];
 
 	beforeAll(async () => {
@@ -120,50 +119,24 @@ describe("AgentSession auto-compaction progress guard", () => {
 	});
 
 	function createTestSession(manager: SessionManager): AgentSession {
-		// Production hook boundary with a canned `session_before_compact` summary,
-		// without compiling a temporary extension per test.
-		const extensionRunner = {
-			initialize: () => {},
-			onError: () => {},
-			hasHandlers: (type: string) => compactHookEnabled && type === "session_before_compact",
-			emit: async (event: {
-				type: string;
-				preparation?: CompactionPreparation;
-				fromExtension?: boolean;
-				compactionEntry?: CompactionEntry;
-			}) => {
-				if (event.type === "session_compact") compactEvents.push(event);
-				if (event.type !== "session_before_compact" || !event.preparation) return undefined;
-				const { firstKeptEntryId, tokensBefore } = event.preparation;
-				return {
-					compaction: {
-						summary: "compacted",
-						shortSummary: undefined,
-						firstKeptEntryId,
-						tokensBefore,
-						details: {},
-					},
-				};
-			},
-			emitBeforeAgentStart: async () => undefined,
-		};
 		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!bundled) throw new Error("Expected built-in anthropic model to exist");
 		// Pin window/output: every usage figure below is tuned to a 200k/64k threshold.
 		const model = { ...bundled, contextWindow: 200_000, maxTokens: 64_000 };
-		const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
+		const mock = createMockModel({ responses: [{ content: ["compacted"] }] });
+		const agent = new Agent({
+			streamFn: mock.stream,
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+		});
 		return new AgentSession({
 			agent,
 			sessionManager: manager,
 			settings: Settings.isolated({ "compaction.autoContinue": true }),
 			modelRegistry,
-			extensionRunner: extensionRunner as never,
 		});
 	}
 
 	beforeEach(() => {
-		compactHookEnabled = true;
-		compactEvents = [];
 		sessionManager = SessionManager.inMemory();
 		// Seed a minimal branch so prepareCompaction() returns a preparation.
 		sessionManager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
@@ -366,10 +339,6 @@ describe("AgentSession auto-compaction progress guard", () => {
 
 		expect(prompt).toHaveBeenCalledTimes(goal ? 1 : 0);
 		expect(notices()).toHaveLength(0);
-		// The hook-provided summary is reported to `session_compact` as extension-owned.
-		expect(compactEvents).toHaveLength(1);
-		expect(compactEvents[0]?.fromExtension).toBe(true);
-		expect(compactEvents[0]?.compactionEntry).toMatchObject({ summary: "compacted", fromExtension: true });
 	});
 
 	it("rebases the in-flight prompt snapshot so mid-run compaction is not misread as a dead-end", async () => {
@@ -582,7 +551,6 @@ describe("AgentSession auto-compaction progress guard", () => {
 		cfgCompactionThresholdTokens.set(session.settings, 5_000);
 		cfgCompactionKeepRecentTokens.set(session.settings, 1);
 		cfgContextPromotionEnabled.set(session.settings, false);
-		compactHookEnabled = false;
 		sessionManager.appendMessage(
 			assistant({ content: [{ type: "text", text: "completed seed" }], usage: usage(1, 1) }),
 		);
@@ -596,18 +564,13 @@ describe("AgentSession auto-compaction progress guard", () => {
 		expect(resume).toHaveBeenCalledTimes(1);
 		expect(sessionManager.getBranch().at(-1)).toMatchObject({ type: "compaction" });
 		expect(branchHasAssistant("length")).toBe(false);
-		// Native (handoff) compaction is not extension-owned.
-		expect(compactEvents).toHaveLength(1);
-		expect(compactEvents[0]?.fromExtension).toBe(false);
-		expect(compactEvents[0]?.compactionEntry?.type).toBe("compaction");
-		expect(compactEvents[0]?.compactionEntry?.fromExtension).toBeFalsy();
+		// Handoff compaction remains a native recovery path.
 	});
 
 	describe("length stop below the compaction threshold", () => {
 		beforeEach(() => {
 			cfgCompactionMethodOrder.set(session.settings, ["handoff", "soft"]);
 			cfgContextPromotionEnabled.set(session.settings, false);
-			compactHookEnabled = false;
 		});
 
 		const expectLengthHintRetry = () =>
@@ -706,7 +669,6 @@ describe("AgentSession auto-compaction progress guard", () => {
 		cfgCompactionMethodOrder.set(session.settings, ["shake"]);
 		cfgCompactionKeepRecentTokens.set(session.settings, 1);
 		cfgContextPromotionEnabled.set(session.settings, false);
-		compactHookEnabled = false;
 		const { resume } = spyLoop();
 		const errorNotices: string[] = [];
 		session.subscribe(event => {
@@ -755,7 +717,6 @@ describe("AgentSession auto-compaction progress guard", () => {
 			cfgCompactionThresholdTokens.set(session.settings, 150_000);
 			cfgCompactionKeepRecentTokens.set(session.settings, 1);
 			cfgContextPromotionEnabled.set(session.settings, false);
-			compactHookEnabled = false;
 			const { resume } = spyLoop();
 			const started = Promise.withResolvers<void>();
 			vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(async () => {

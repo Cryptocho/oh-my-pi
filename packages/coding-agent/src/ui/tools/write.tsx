@@ -2,7 +2,7 @@
 /**
  * Write: the file's content as numbered code under `Write path · N lines`
  * (executable and diagnostics chips once written), a drawing for figure
- * files (svg, mermaid, 3D) above the source, and LSP diagnostics. Writes to
+ * files (svg, mermaid, 3D) above the source, and reported diagnostics. Writes to
  * `agent://`, `proc://` and `cfg://` URLs are a peer message, process input
  * or a setting change instead.
  *

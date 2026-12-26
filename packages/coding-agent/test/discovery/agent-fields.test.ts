@@ -82,7 +82,7 @@ describe("parseAgentFields", () => {
 				settings: Settings.isolated(),
 				taskDepth: 1,
 				requireYieldTool: true,
-				enableLsp: false,
+
 				skipPythonPreflight: true,
 			},
 			parse({ tools: 42 })?.tools,

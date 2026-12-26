@@ -13,14 +13,15 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { ExtensionRunner } from "../src/extensibility/extensions/runner";
+import { ExtensionRuntime } from "../src/extensibility/extensions/loader";
+import { ExtensionToolWrapper } from "../src/extensibility/extensions/wrapper";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { createAcpClientBridge } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-client-bridge";
 import { mapAgentSessionEventToAcpSessionUpdates } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
 import { AgentSideConnection, type AnyMessage, type RequestPermissionRequest } from "@oh-my-pi/pi-utils/acp";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { withBuiltinRunner } from "../src/session/agent-session-internal";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type {
 	ClientBridge,
@@ -43,11 +44,7 @@ import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
-import {
-	dispatchToolCommand,
-	resolveMountedToolCommandExecutable,
-	type ToolCommandState,
-} from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
+import { dispatchToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 
@@ -94,7 +91,7 @@ function makeToolSession(bridge: ClientBridge): ToolSession {
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
-		enableLsp: false,
+
 		settings: Settings.isolated({ "edit.mode": "apply_patch" }),
 		getArtifactsDir: () => null,
 		getSessionId: () => null,
@@ -299,20 +296,24 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 	for (const tool of tools) toolRegistry.set(tool.name, tool);
 	const authStorage = await AuthStorage.create(":memory:");
 	authStorages.push(authStorage);
-	session = new AgentSession({
-		agent,
-		sessionManager:
-			options.sessionManager ??
-			(options.persist
-				? SessionManager.create(tempDir.path(), `${tempDir.path()}/sessions`)
-				: SessionManager.inMemory(tempDir.path())),
-		settings: Settings.isolated({ "compaction.enabled": false, ...options.settings }),
-		modelRegistry: mock ? ({ getApiKey } as never) : new ModelRegistry(authStorage, tempDir.join("models.yml")),
-		toolRegistry,
-		toolCommands: options.toolCommands,
-		builtInToolNames: options.builtInToolNames,
-		extensionRunner: options.extensionRunner,
-	});
+	session = new AgentSession(
+		withBuiltinRunner(
+			{
+				agent,
+				sessionManager:
+					options.sessionManager ??
+					(options.persist
+						? SessionManager.create(tempDir.path(), `${tempDir.path()}/sessions`)
+						: SessionManager.inMemory(tempDir.path())),
+				settings: Settings.isolated({ "compaction.enabled": false, ...options.settings }),
+				modelRegistry: mock ? ({ getApiKey } as never) : new ModelRegistry(authStorage, tempDir.join("models.yml")),
+				toolRegistry,
+				toolCommands: options.toolCommands,
+				builtInToolNames: options.builtInToolNames,
+			},
+			options.extensionRunner,
+		),
+	);
 	if (options.bridge) session.setClientBridge(options.bridge);
 	return session;
 }
@@ -392,20 +393,24 @@ async function advisorSession(
 	const env = await makeRunner(options.config ?? PROMPT_READ);
 	const wrapped = new ExtensionToolWrapper(tool, env.runner) as AgentTool;
 	const primary = createMockModel({ provider: "anthropic", responses: options.primary ?? [] });
-	session = new AgentSession({
-		agent: new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model: primary, systemPrompt: [], tools: [] },
-			streamFn: primary.stream,
-		}),
-		sessionManager: env.manager,
-		settings: env.settings,
-		modelRegistry: env.registry,
-		extensionRunner: env.runner,
-		advisorTools: fixedAdvisorTools(wrapped),
-		advisorStreamFn: createMockModel({ provider: "anthropic", responses: options.advisor }).stream,
-		advisorGetToolContext: toolCall => testToolContext(env.settings, { toolCall }),
-	});
+	session = new AgentSession(
+		withBuiltinRunner(
+			{
+				agent: new Agent({
+					getApiKey: () => "test-key",
+					initialState: { model: primary, systemPrompt: [], tools: [] },
+					streamFn: primary.stream,
+				}),
+				sessionManager: env.manager,
+				settings: env.settings,
+				modelRegistry: env.registry,
+				advisorTools: fixedAdvisorTools(wrapped),
+				advisorStreamFn: createMockModel({ provider: "anthropic", responses: options.advisor }).stream,
+				advisorGetToolContext: toolCall => testToolContext(env.settings, { toolCall }),
+			},
+			env.runner,
+		),
+	);
 	session.setClientBridge(bridge);
 	env.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
 	expect(session.setAdvisorEnabled(true)).toBe(true);
@@ -1168,17 +1173,17 @@ it("eval applies direct-only restrictions to the resolved tool rather than its w
 });
 
 it("eval resolves canonical and Claude Code MCP spellings over enabled tools only", async () => {
-	const tools = ["read", "mcp__srv_active", "mcp__srv_idle", "lsp", "ast_grep"].map(makeFakeTool);
+	const tools = ["read", "mcp__srv_active", "mcp__srv_idle", "inspect", "ast_grep"].map(makeFakeTool);
 	const toolCommands = commandState(tools, name => session?.getActiveToolNames().includes(name) ?? false);
 	await createSession(tools, { toolCommands });
 	await session!.setActiveToolsByName(["read", "mcp__srv_active"]);
-	toolCommands.mountedNames.add("lsp");
+	toolCommands.mountedNames.add("inspect");
 	const toolSession = evalToolSession();
 	toolSession.getToolByName = name => session!.getToolByName(name);
 	const call = (name: string) => callSessionTool(name, {}, { session: toolSession });
 
 	await call("mcp__srv__active");
-	await call("lsp");
+	await call("inspect");
 	await call("read");
 	expect(tools.map(tool => tool.executeCalls)).toEqual([1, 1, 0, 1, 0]);
 	await expect(call("mcp__srv__idle")).rejects.toThrow("registered but not available");
@@ -1512,43 +1517,6 @@ it("apply_patch custom-wire delete requests ACP permission through agent dispatc
 	expect(bridge.requests.map(({ toolCallId, title, locations }) => ({ toolCallId, title, locations }))).toEqual([
 		{ toolCallId: "call-custom-apply-patch", ...del(GONE) },
 	]);
-});
-
-// Mounted (discoverable) destructive tools
-
-async function mountedDeleteSession(mountedAtStartup: boolean) {
-	const builtIn = ["read", "write", "bash"];
-	const deleteTool = makeFakeTool("delete");
-	deleteTool.loadMode = "discoverable";
-	const registered = [...builtIn.map(makeFakeTool), ...(mountedAtStartup ? [deleteTool] : [])];
-	const bridge = makeBridge();
-	const toolCommands = commandState(registered, name => builtIn.includes(name), builtIn);
-	if (mountedAtStartup) toolCommands.mountedNames.add("delete");
-	await createSession(registered, { bridge, toolCommands, builtInToolNames: builtIn });
-	return { deleteTool, bridge, toolCommands };
-}
-
-it("top-level fallback preserves ACP permission for mounted destructive tools", async () => {
-	const { deleteTool, bridge, toolCommands } = await mountedDeleteSession(false);
-
-	await session!.refreshRpcHostTools([deleteTool]);
-	expect(toolCommands.mountedNames.has("delete")).toBe(true);
-	expect(session!.getActiveToolNames()).not.toContain("delete");
-	await resolveMountedToolCommandExecutable(toolCommands, "delete")!.execute("call-mounted-delete", { path: GONE });
-
-	expect(bridge.requests).toHaveLength(1);
-	expect(deleteTool.executeCalls).toBe(1);
-});
-
-it("startup-mounted destructive tools gain the ACP permission gate when the bridge attaches", async () => {
-	const { deleteTool, bridge, toolCommands } = await mountedDeleteSession(true);
-
-	const { result, dispatch } = await dispatchToolCommand(toolCommands, "delete", { path: GONE }, "call-delete");
-
-	expect(result.isError).toBeUndefined();
-	expect(dispatch).toMatchObject({ tool: "delete", mode: "execute", exitCode: 0 });
-	expect(bridge.requests).toHaveLength(1);
-	expect(deleteTool.executeCalls).toBe(1);
 });
 
 // Bridge lifecycle and decisions

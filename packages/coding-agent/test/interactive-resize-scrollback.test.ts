@@ -29,7 +29,7 @@ it("live resize settings take effect on the next terminal resize", async () => {
 		modelRegistry: new ModelRegistry(auth),
 	});
 	const term = createModeTerminal({ columns: 100, rows: 24, settings });
-	const mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, undefined, term.frame);
+	const mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, term.frame);
 	try {
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();

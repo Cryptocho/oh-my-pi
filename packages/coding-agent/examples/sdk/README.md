@@ -10,8 +10,6 @@ Programmatic usage of omp-coding-agent via `createAgentSession()`.
 | `02-custom-model.ts`       | Select model and thinking level                         |
 | `03-custom-prompt.ts`      | Replace or modify system prompt                         |
 | `04-skills.ts`             | Discover, filter, or replace skills                     |
-| `06-extensions.ts`         | Load extensions and register tools                      |
-| `06-hooks.ts`              | Log and block events with extension factories           |
 | `07-context-files.ts`      | AGENTS.md context files                                 |
 | `08-prompt-templates.ts`   | File-based prompt templates                             |
 | `08-slash-commands.ts`     | Migrate file-based slash commands to prompt templates   |
@@ -90,7 +88,6 @@ const { session: controlledSession } = await createAgentSession({
 	modelRegistry: customRegistry,
 	systemPrompt: ["You are helpful."],
 	toolNames: ["read", "bash"],
-	extensions: [pi => pi.on("session_start", () => console.log("session started"))],
 	skills: [],
 	contextFiles: [],
 	slashCommands: [],
@@ -138,10 +135,6 @@ await resolveTool.execute("call-1", {
 | `systemPrompt`             | Discovered                    | Strings or `(default) => modified strings` |
 | `toolNames`                | All built-in tools            | Filter which tools to include              |
 | `restrictToolNames`        | `false`                       | Allow only the listed tools                |
-| `customTools`              | `[]`                          | Additional inline custom tools             |
-| `extensions`               | `[]`                          | Inline extensions merged with discovery    |
-| `additionalExtensionPaths` | `[]`                          | Merge with extension discovery             |
-| `disableExtensionDiscovery` | `false`                      | Skip discovered extension files            |
 | `skills`                   | Discovered                    | Skills for prompt                          |
 | `contextFiles`             | Discovered                    | AGENTS.md files                            |
 | `slashCommands`            | Discovered                    | File commands                              |

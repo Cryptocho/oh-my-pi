@@ -1,7 +1,7 @@
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
-import type { DesktopBridge, LocalSessionOptions, ProjectRef, RpcDesktopFrame, RpcHostFrame } from "../bridge";
+import type { DesktopBridge, LocalSessionOptions, ProjectRef, RpcDesktopFrame } from "../bridge";
 import type {
 	RpcCommand,
 	RpcControlDecision,
@@ -218,9 +218,6 @@ export class LocalRpcSession implements SessionConnection {
 			cancelSubagent: subagentId =>
 				this.#data<{ cancelled: boolean }>({ type: "cancel_subagent", subagentId }).then(() => undefined),
 			steerSubagent: (subagentId, message) => this.#sendCommand({ type: "steer_subagent", subagentId, message }),
-			sendHostToolResult: result => this.#sendHostFrame(result),
-			sendHostToolUpdate: update => this.#sendHostFrame(update),
-			sendHostUriResult: result => this.#sendHostFrame(result),
 		};
 	}
 
@@ -552,12 +549,6 @@ export class LocalRpcSession implements SessionConnection {
 			case "extension_ui_request":
 				this.#handleUIRequest(frame);
 				return;
-			case "host_tool_call":
-				this.#emit({ type: "host.tool", request: frame });
-				return;
-			case "host_uri_request":
-				this.#emit({ type: "host.uri", request: frame });
-				return;
 			case "control_open_state":
 				if (this.#snapshot && frame.sessionId === this.descriptor.sessionId)
 					this.#replaceSnapshot({ controlOpen: frame.open });
@@ -650,12 +641,6 @@ export class LocalRpcSession implements SessionConnection {
 				this.#emit({ type: "command.output", text: frame.text });
 				return;
 			}
-			case "host_tool_cancel":
-				this.#emit({ type: "host.tool.cancel", request: frame });
-				return;
-			case "host_uri_cancel":
-				this.#emit({ type: "host.uri.cancel", request: frame });
-				return;
 			default:
 				return;
 		}
@@ -914,7 +899,7 @@ export class LocalRpcSession implements SessionConnection {
 	}
 
 	async #respondUI(response: RpcExtensionUIResponse): Promise<void> {
-		await this.#sendHostFrame(response);
+		await this.#sendUIResponse(response);
 		this.#asks.delete(response.id);
 		this.#updateAsks();
 	}
@@ -925,7 +910,7 @@ export class LocalRpcSession implements SessionConnection {
 		if (this.#snapshot) this.#replaceSnapshot({ asks: this.#asksSnapshot });
 	}
 
-	async #sendHostFrame(frame: RpcHostFrame): Promise<void> {
+	async #sendUIResponse(frame: RpcExtensionUIResponse): Promise<void> {
 		if (!this.#connectionId) throw new Error("Session is not connected");
 		await this.bridge.local.send(this.#connectionId, frame);
 	}

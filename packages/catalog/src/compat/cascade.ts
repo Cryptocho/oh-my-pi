@@ -1,5 +1,5 @@
 /**
- * Runtime compat cascade: resolves per-axis wire/thinking/catalog assignments
+ * Static compat cascade: resolves per-axis wire/thinking/catalog assignments
  * for one structured model target from the compiled rule tree.
  *
  * Faithful port of the o2 reference resolver (`cascade.rs`): rules are
@@ -8,13 +8,8 @@
  * constrained-dimension count, priority)` tuple wins, and an equal-tuple
  * same-axis contest throws {@link AmbiguousOverlapError}. Declaration and
  * file order are never semantic.
- *
- * Runtime rules ({@link setRuntimeProviderRule}) join the bundled tree as a
- * second layer: the layer is the last rank component, so a runtime rule wins
- * a tie with a bundled rule and still loses to a more specific one.
  */
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
-import { compileRuleDirectives } from "./axes";
 import { parseRevision, type Revision, type RevisionTerm, revisionSatisfies } from "./revision";
 import rules from "./rules.json";
 import type { CompiledCascade, CompiledRule, CompiledSelector, ResolvedAxes, ResolveTarget } from "./types";
@@ -116,15 +111,14 @@ interface PreparedTarget {
 	modelTokens?: readonly string[];
 }
 
-/** `(model-selector exactness, constrained dimensions, priority, layer)`; layer 1 is a runtime rule. */
-type Rank = readonly [number, number, number, number];
+/** `(model-selector exactness, constrained dimensions, priority)`. */
+type Rank = readonly [number, number, number];
 
 interface RankedRule {
 	rule: IndexedRule;
 	rank: Rank;
 }
 
-let bundledRuleIndex: RuleIndex | undefined;
 let ruleIndex: RuleIndex | undefined;
 /** Nesting depth of {@link bypassCascadeMemoForTesting}. */
 let cascadeMemoBypassDepth = 0;
@@ -135,7 +129,7 @@ function appendRule(map: Map<string, IndexedRule[]>, key: string, rule: IndexedR
 	else map.set(key, [rule]);
 }
 
-function indexCompiledRule(compiled: CompiledRule, order: number, layer: number): IndexedRule {
+function indexCompiledRule(compiled: CompiledRule, order: number): IndexedRule {
 	const revision = compiled.revision?.map(term => {
 		const parsed = parseRevision(term.revision);
 		if (!parsed) throw new Error(`invalid compiled revision term in ${compiled.source}`);
@@ -160,7 +154,7 @@ function indexCompiledRule(compiled: CompiledRule, order: number, layer: number)
 		ranked,
 	};
 	for (let exactness = 0; exactness <= 2; exactness++) {
-		ranked.push({ rule, rank: [exactness, dimensions, priority, layer] });
+		ranked.push({ rule, rank: [exactness, dimensions, priority] });
 	}
 	if (compiled.models !== undefined) {
 		let exact: Set<string> | undefined;
@@ -206,56 +200,21 @@ function insertIndexedRule(index: RuleIndex, rule: IndexedRule): void {
 	}
 }
 
-function buildRuleIndex(bundled: readonly CompiledRule[], runtime: readonly CompiledRule[] = []): RuleIndex {
+function buildRuleIndex(compiledRules: readonly CompiledRule[]): RuleIndex {
 	const index: RuleIndex = {
 		globals: [],
 		byClass: new Map(),
 		byProvider: new Map(),
 		byClassProvider: new Map(),
 	};
-	for (let order = 0; order < bundled.length; order++) {
-		insertIndexedRule(index, indexCompiledRule(bundled[order], order, 0));
-	}
-	for (let i = 0; i < runtime.length; i++) {
-		insertIndexedRule(index, indexCompiledRule(runtime[i], bundled.length + i, 1));
-	}
-	return index;
-}
-
-function cloneRuleIndexWithRuntime(base: RuleIndex, baseCount: number, runtime: readonly CompiledRule[]): RuleIndex {
-	const byProvider = new Map<string, IndexedRule[]>(base.byProvider);
-	const index: RuleIndex = {
-		globals: base.globals,
-		byClass: base.byClass,
-		byProvider,
-		byClassProvider: base.byClassProvider,
-	};
-	for (let i = 0; i < runtime.length; i++) {
-		const rule = indexCompiledRule(runtime[i], baseCount + i, 1);
-		const providers = rule.compiled.providers;
-		if (rule.compiled.class === undefined && providers !== undefined) {
-			const unique = providers.length === 1 ? providers : new Set(providers);
-			for (const provider of unique) {
-				const existing = byProvider.get(provider);
-				byProvider.set(provider, existing ? [...existing, rule] : [rule]);
-			}
-		} else {
-			// Fallback for any non-provider-only runtime rule.
-			return buildRuleIndex(rules.cascade.rules, runtime);
-		}
+	for (let order = 0; order < compiledRules.length; order++) {
+		insertIndexedRule(index, indexCompiledRule(compiledRules[order], order));
 	}
 	return index;
 }
 
 function getRuleIndex(): RuleIndex {
-	if (ruleIndex !== undefined) return ruleIndex;
-	bundledRuleIndex ??= buildRuleIndex(rules.cascade.rules);
-	if (runtimeRules.size === 0) {
-		ruleIndex = bundledRuleIndex;
-	} else {
-		ruleIndex = cloneRuleIndexWithRuntime(bundledRuleIndex, rules.cascade.rules.length, [...runtimeRules.values()]);
-	}
-	return ruleIndex;
+	return (ruleIndex ??= buildRuleIndex(rules.cascade.rules));
 }
 
 /** Rules bucketed under the target's class and provider, merged back into rule order. */
@@ -397,7 +356,7 @@ function rankRule(rule: IndexedRule, prepared: PreparedTarget): Rank | undefined
 type WinnerTable = Record<string, { rank: Rank; rule: IndexedRule }>;
 
 function rankCompare(a: Rank, b: Rank): number {
-	return a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3];
+	return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
 }
 
 function contestAxis(winners: WinnerTable, axis: string, rank: Rank, rule: IndexedRule, target: ResolveTarget): void {
@@ -444,77 +403,23 @@ function collect(winners: WinnerTable, pick: (rule: CompiledRule) => Record<stri
  */
 const resolveCache = new LRUCache<string, ResolvedAxes>({ max: 16384 });
 
-/** Runtime rule per provider id, in registration order ({@link setRuntimeProviderRule}). */
-const runtimeRules = new Map<string, CompiledRule>();
-const rulesChangeListeners: Array<() => void> = [];
-let rulesRevision = 0;
 const catalogAxisScopes = new Map<string, ReadonlySet<string> | null>();
-
-/** Identity of the current rules for consumers caching a resolved model reference. */
-export function cascadeRulesRevision(): number {
-	return rulesRevision;
-}
 
 /** Possible target providers for a catalog axis, or null if a rule is not provider-scoped. */
 export function catalogAxisProviders(axis: string): ReadonlySet<string> | null {
 	const cached = catalogAxisScopes.get(axis);
 	if (cached !== undefined) return cached;
 	const providers = new Set<string>();
-	for (const source of [rules.cascade.rules, runtimeRules.values()]) {
-		for (const rule of source) {
-			if (rule.catalog?.[axis] === undefined) continue;
-			if (!rule.providers) {
-				catalogAxisScopes.set(axis, null);
-				return null;
-			}
-			for (const provider of rule.providers) providers.add(provider);
+	for (const rule of rules.cascade.rules) {
+		if (rule.catalog?.[axis] === undefined) continue;
+		if (!rule.providers) {
+			catalogAxisScopes.set(axis, null);
+			return null;
 		}
+		for (const provider of rule.providers) providers.add(provider);
 	}
 	catalogAxisScopes.set(axis, providers);
 	return providers;
-}
-
-/** Runtime rules are process-local and must never be baked into a cross-launch catalog. */
-export function hasRuntimeProviderRules(): boolean {
-	return runtimeRules.size !== 0;
-}
-
-/**
- * Adds, replaces, or (with `undefined`) removes the runtime rule assigning
- * `directives` to every model of `provider`: what a KDL `provider "<id>" { … }`
- * block's axis lines would set, keyed by directive (`{ "requires-native-tools": true }`).
- * The rule ranks as a provider-scoped rule in the runtime layer, so it
- * overrides bundled provider-wide assignments but not model-scoped ones.
- * Clears every memo derived from rule resolution.
- *
- * @throws Error from {@link compileRuleDirectives} when a directive is unknown or its value invalid.
- */
-export function setRuntimeProviderRule(
-	provider: string,
-	directives: Readonly<Record<string, unknown>> | undefined,
-): void {
-	if (directives === undefined) {
-		if (!runtimeRules.delete(provider)) return;
-	} else {
-		runtimeRules.set(provider, {
-			source: `runtime:${provider}`,
-			providers: [provider],
-			...compileRuleDirectives(directives),
-		});
-	}
-	if (bundledRuleIndex !== undefined && ruleIndex === bundledRuleIndex) {
-		bundledRuleIndex.plans = undefined;
-	}
-	ruleIndex = undefined;
-	resolveCache.clear();
-	rulesRevision++;
-	catalogAxisScopes.clear();
-	for (const listener of rulesChangeListeners) listener();
-}
-
-/** Calls `listener` after every runtime rule change; modules memoizing rule resolution clear their caches there. */
-export function onCascadeRulesChange(listener: () => void): void {
-	rulesChangeListeners.push(listener);
 }
 
 function keyPart(value: string | undefined): string {

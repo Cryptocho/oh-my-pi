@@ -40,8 +40,6 @@ it("stores SDK task transcripts in the parent backend and revives them without a
 		settings,
 		toolNames: ["task"],
 		enableMCP: false,
-		enableLsp: false,
-		disableExtensionDiscovery: true,
 	});
 	const pool = new SubagentWorkerPool({ maxWorkers: () => 1, hostsOnMain: false });
 	setSubagentWorkerPoolForTests(pool);
@@ -73,7 +71,6 @@ it("stores SDK task transcripts in the parent backend and revives them without a
 			authStorage,
 			modelRegistry,
 			settings,
-			enableLsp: false,
 		});
 		const revive = await factory(ref);
 		if (typeof revive !== "function") throw new Error("Child transcript could not be cold revived");

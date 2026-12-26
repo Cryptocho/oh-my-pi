@@ -16,6 +16,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import type { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
+import * as internalSdk from "../../src/sdk";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { localSession } from "../helpers/local-session";
 
@@ -107,7 +108,6 @@ describe("task sibling prompt-cache routing", () => {
 		if (online) await modelRegistry.refreshProvider(online[0], "online");
 		const settings = Settings.isolated({
 			"task.structured": true,
-			"marketplace.autoUpdate": "off",
 			"compaction.enabled": false,
 		});
 		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({
@@ -125,6 +125,12 @@ describe("task sibling prompt-cache routing", () => {
 		const realCreateSession = sdk.createAgentSession;
 		vi.spyOn(sdk, "createAgentSession").mockImplementation(async sessionOptions => {
 			const result = await realCreateSession(sessionOptions);
+			sessions.push(result.session);
+			return result;
+		});
+		const realCreateTaskSession = internalSdk.createAgentSessionForTask;
+		vi.spyOn(internalSdk, "createAgentSessionForTask").mockImplementation(async (...args) => {
+			const result = await realCreateTaskSession(...args);
 			sessions.push(result.session);
 			return result;
 		});
@@ -168,13 +174,11 @@ describe("task sibling prompt-cache routing", () => {
 				authStorage,
 				modelRegistry,
 				settings,
-				disableExtensionDiscovery: true,
 				skills: [],
 				contextFiles: [],
 				promptTemplates: [],
 				rules: [],
 				enableMCP: false,
-				enableLsp: false,
 				...sessionOptions,
 			});
 			return session;

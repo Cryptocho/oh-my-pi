@@ -50,7 +50,7 @@ function runtime(): SlashCommandRuntime {
 			output.push(text);
 		},
 		refreshCommands: () => undefined,
-		reloadPlugins: async () => undefined,
+		reloadBuiltins: async () => undefined,
 	};
 }
 

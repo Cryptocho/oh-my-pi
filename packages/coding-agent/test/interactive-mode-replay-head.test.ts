@@ -16,7 +16,7 @@ describe("InteractiveMode transcript replay", () => {
 	it("keeps the welcome card and config warnings above a history-clearing replay", async () => {
 		const { session, term } = h;
 		session.configWarnings.push("theme.dark names a missing theme");
-		const mode = new InteractiveMode(session, "9.9.9", undefined, undefined, undefined, undefined, term.frame);
+		const mode = new InteractiveMode(session, "9.9.9", undefined, undefined, undefined, term.frame);
 		try {
 			await mode.init();
 			session.sessionManager.appendMessage({ role: "user", content: "kept prompt", timestamp: Date.now() });

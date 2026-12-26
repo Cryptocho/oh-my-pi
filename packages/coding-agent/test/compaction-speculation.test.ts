@@ -85,7 +85,6 @@ describe("async speculative compaction", () => {
 			| "convertToLlmForSideRequest"
 			| "persistTurnMessagesForMidRunCompaction"
 			| "generateHandoffDocument"
-			| "extensionRunner"
 		>
 	>;
 
@@ -111,7 +110,6 @@ describe("async speculative compaction", () => {
 			sessionManager,
 			settings: maintenanceSettings,
 			modelRegistry,
-			extensionRunner: undefined,
 			sideStreamFn: async () => {
 				throw new Error("The compact seam should be used instead of the side stream");
 			},
@@ -623,13 +621,8 @@ describe("async speculative compaction", () => {
 		billed = true;
 		expect(await maintenance.startBridgeCompaction()).toBe("failed-accepted");
 
-		// Soft summaries read nothing from the prompt cache; compaction hooks keep exact blocking semantics.
+		// Soft summaries read nothing from the prompt cache.
 		expect(createMaintenance({ methodOrder: ["soft"] }).bridgeCompactionEstimate(80_000)).toBeUndefined();
-		const hooked = createMaintenance({
-			methodOrder: ["handoff"],
-			extensionRunner: { hasHandlers: (event: string) => event === "session_before_compact" } as never,
-		});
-		expect(hooked.bridgeCompactionEstimate(80_000)).toBeUndefined();
 	});
 
 	it.each([

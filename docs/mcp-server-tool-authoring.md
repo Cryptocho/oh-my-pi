@@ -28,7 +28,7 @@ Config sources (.omp/.claude/.codex/opencode.json, mcp.json, etc.)
 `timeout` is in milliseconds, defaults to 30,000, and accepts `0` to disable
 client-side timeouts. A valid `OMP_MCP_TIMEOUT_MS` environment value overrides
 the per-server timeout. `requestIdFormat` and `instructions` are OMP-specific;
-native configs, standalone MCP JSON, and OMP plugins parse them, while foreign
+native configs and standalone MCP JSON parse them, while foreign
 tool-format providers generally do not.
 
 `validateServerConfig()` (`src/mcp/config.ts`) enforces transport basics:
@@ -148,18 +148,11 @@ Before connect, manager normally resolves stdio `env` values and HTTP/SSE `heade
 - failed, timed-out, or whitespace-only commands produce `undefined`, so that entry is omitted
 - otherwise, use a non-empty exact-name environment value, falling back to the literal value; empty resolved entries are omitted
 
-Plugin-origin policy markers change this behavior: `envPolicy: "literal"` keeps
-all env values verbatim, and `envLiteralKeys` preserves specified keys (including
-empty values). `headerPolicy: "origin-locked"` keeps configured headers literal
-and limits them to the configured URL's origin; client-generated headers win
-case-insensitively. Discovery supplies these markers for applicable package
-formats, rather than applying ordinary secret-command resolution to package data.
-
 Operational caveat: a mistyped `!` secret command can silently remove that header/env entry, producing downstream 401/403 or server startup failures. A mistyped environment variable name is sent literally unless that literal happens to be meaningful to the server.
 
 ## 4) Tool bridge: MCP -> agent-callable tools
 
-`src/mcp/tool-bridge.ts` converts MCP tool definitions into `CustomTool`s.
+`src/mcp/tool-bridge.ts` converts MCP tool definitions into callable tool definitions.
 
 ### Naming and collision domain
 
@@ -193,7 +186,7 @@ policies keyed on such a legacy name still apply to the renamed tool
 
 ### Schema mapping
 
-`tool-bridge.ts` passes each MCP `inputSchema` through `normalizeSchemaForMCP()` before registering it as a `CustomTool` schema. MCP tools declare `strict: false` and approval tier `"write"`; this disables provider strict-output grammar, not the shared runtime argument validator.
+`tool-bridge.ts` passes each MCP `inputSchema` through `normalizeSchemaForMCP()` before registering it. MCP tools declare `strict: false` and approval tier `"write"`; this disables provider strict-output grammar, not the shared runtime argument validator.
 
 Before dispatch, shared tool-argument validation prefers an already matching
 `anyOf`/`oneOf` branch when normalizing null placeholders. Required nullable
@@ -274,17 +267,15 @@ Full reloads use `MCPCommandController.reloadServers()`:
 
 1. `mcpManager.disconnectAll()`
 2. clear MCP prompt commands and capability filesystem caches
-3. `mcpManager.discoverAndConnect()` with current project/browser filters and session extension roots
+3. `mcpManager.discoverAndConnect()` with current project and browser filters
 4. `session.refreshMCPTools(mcpManager.getTools())`
 
 Some mutations reconnect or disconnect only the affected server and then refresh
-tools. `refreshMCPTools()` serializes registry mutations, reconciles
-manager-owned and extension-owned MCP tools, and enables connected manager
-tools immediately (mounted as a bash tool command when the `bash` tool is
-active, listed in the system-prompt catalog by its bare
+tools. `refreshMCPTools()` serializes registry mutations, reconciles connected
+MCP server tools, and enables them immediately (mounted as a bash tool command
+when the `bash` tool is active, listed in the system-prompt catalog by its bare
 `mcp__<server>__<tool>` name with a one-line summary, and `<name> --help`
-prints schema-derived usage). Extension-owned MCP tools retain their prior
-selection. Changes take effect without restarting.
+prints schema-derived usage). Changes take effect without restarting.
 
 ### Mode differences
 

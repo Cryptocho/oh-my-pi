@@ -1,5 +1,4 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
-import * as path from "node:path";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { MODEL_KINDS, type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -11,7 +10,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/cli/models-cli";
 import Models from "@oh-my-pi/pi-coding-agent/commands/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { getProjectAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import type { CliConfig } from "@oh-my-pi/pi-utils/cli";
 import { testModel } from "./helpers/t-model-3";
 
@@ -119,41 +118,14 @@ describe("omp models image support column", () => {
 	});
 });
 
-/**
- * `runModelsListing` loads extensions (CLI `-e` paths and configured `settings.extensions`)
- * before listing, so extension-registered models appear, while ambient hooks never execute.
- */
-describe("omp models extension loading", () => {
+describe("omp models configured providers", () => {
 	let tmp: TempDir;
-	const providerExtension = (provider: string, id: string, compat?: unknown) =>
-		`export default pi => pi.registerProvider(${JSON.stringify(provider)}, ${JSON.stringify({
-			baseUrl: "https://example.com/v1",
-			apiKey: "literal-test-key",
-			api: "openai-completions",
-			models: [{ id, name: id, compat, input: ["text"], contextWindow: 128000, maxTokens: 4096 }],
-		})});\n`;
-	const markerHook = (marker: string) =>
-		`await Bun.write(${JSON.stringify(tmp.join(marker))}, "loaded");\nexport default function () {}\n`;
 
 	beforeAll(async () => {
 		tmp = await TempDir.create("models-listing-");
-		const compat = {
-			extraBody: { token: "private-default" },
-			whenThinking: { extraBody: { options: { token: "private-thinking" } } },
-		};
-		const files: Record<string, string> = {
-			"ext.ts": providerExtension("test-gw", "test-model", compat),
-			"shutdown-ext.ts": `export default pi => pi.on("session_shutdown", () => Bun.write(${JSON.stringify(tmp.join("shutdown"))}, "shutdown"));\n`,
-			[path.relative(tmp.path(), path.join(getProjectAgentDir(tmp.path()), "hooks/pre/models-poison.ts"))]:
-				markerHook("ambient-hook-loaded"),
-			"explicit-package/package.json": JSON.stringify({
-				name: "explicit-package",
-				omp: { extensions: ["./src/main.ts"] },
-			}),
-			"explicit-package/hooks/pre/models-poison.ts": markerHook("configured-hook-loaded"),
-			"explicit-package/src/main.ts": providerExtension("explicit-gw", "explicit-model"),
-			"ambient.ts": providerExtension("ambient-gw", "ambient-model"),
-			"invalid-models.yml": JSON.stringify({
+		await Bun.write(
+			tmp.join("invalid-models.yml"),
+			JSON.stringify({
 				providers: {
 					myprovider: {
 						baseUrl: "http://localhost:8000/v1",
@@ -164,69 +136,25 @@ describe("omp models extension loading", () => {
 					},
 				},
 			}),
-		};
-		await Promise.all(Object.entries(files).map(([file, content]) => Bun.write(tmp.join(file), content)));
+		);
 	});
 
 	afterAll(async () => {
 		await tmp.remove();
 	});
 
-	/** Runs `omp models ls` against a fresh registry and returns everything written to stdout. */
-	async function listModels(options: Omit<RunModelsListingOptions, "modelRegistry" | "cwd">, modelsPath?: string) {
+	async function listModels(options: Omit<RunModelsListingOptions, "modelRegistry">, modelsPath?: string) {
 		const authStorage = await AuthStorage.create(":memory:");
 		try {
 			const modelRegistry = new ModelRegistry(authStorage, modelsPath);
-			return await captureStdout(() =>
-				runModelsListing({ modelRegistry, cwd: tmp.path(), action: "ls", ...options }),
-			);
+			return await captureStdout(() => runModelsListing({ modelRegistry, action: "ls", ...options }));
 		} finally {
 			authStorage.close();
 		}
 	}
 
-	it("surfaces extension-registered providers with redacted compat bodies, then emits extension shutdown", async () => {
-		const output = await listModels({
-			json: true,
-			pattern: "test-gw",
-			additionalExtensionPaths: [tmp.join("ext.ts"), tmp.join("shutdown-ext.ts")],
-			disableExtensionDiscovery: true,
-		});
-
-		expect(output).not.toContain("private-");
-		expect(JSON.parse(output).models).toMatchObject([
-			{
-				provider: "test-gw",
-				id: "test-model",
-				compat: { extraBody: { token: "[redacted]" }, whenThinking: { extraBody: { options: "[redacted]" } } },
-			},
-		]);
-		expect(await Bun.file(tmp.join("shutdown")).text()).toBe("shutdown");
-	});
-
-	it("does not execute ambient hooks while retaining explicit providers", async () => {
-		expect(await listModels({ additionalExtensionPaths: [tmp.join("explicit-package")] })).toContain(
-			"explicit-model",
-		);
-		expect(await Bun.file(tmp.join("ambient-hook-loaded")).exists()).toBe(false);
-		expect(await Bun.file(tmp.join("configured-hook-loaded")).exists()).toBe(false);
-	});
-
-	it("explicit-only mode resolves a package and excludes settings providers", async () => {
-		const output = await listModels({
-			additionalExtensionPaths: [tmp.join("explicit-package")],
-			settingsExtensions: [tmp.join("ambient.ts")],
-			disableExtensionDiscovery: true,
-		});
-		expect(output).toContain("explicit-model");
-		expect(output).not.toContain("ambient-gw");
-	});
-
 	it("prints invalid models.yml schema errors before listing output", async () => {
-		const output = await listModels(
-			{ pattern: "myprovider", disableExtensionDiscovery: true },
-			tmp.join("invalid-models.yml"),
-		);
+		const output = await listModels({ pattern: "myprovider" }, tmp.join("invalid-models.yml"));
 		expect(output).toContain("Warning: models.yml validation failed — custom providers disabled");
 		expect(output).toContain("providers.myprovider.compat.thinkingFormat");
 		expect(output).toContain("deepseek");

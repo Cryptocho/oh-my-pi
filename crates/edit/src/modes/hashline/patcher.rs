@@ -1194,7 +1194,7 @@ mod lifecycle {
 	use crate::{
 		EditMode, EditResult, EditWriter, Location, WriteRequest, WriteResponse,
 		path_policy::{PathPolicy, canonical_key},
-		session::{ApplyRequest, Session, SessionConfig},
+		session::{Session, SessionConfig},
 		store::EditStore,
 	};
 
@@ -1212,7 +1212,7 @@ mod lifecycle {
 						std::fs::create_dir_all(parent).unwrap();
 					}
 					std::fs::write(&request.absolute, &content).unwrap();
-					Ok(WriteResponse { written: content, diagnostics_json: None })
+					Ok(WriteResponse { written: content })
 				},
 				None => Ok(WriteResponse::default()),
 			}
@@ -1294,7 +1294,7 @@ mod lifecycle {
 			session.push(patch);
 			session.finish();
 			session
-				.apply(ApplyRequest::default(), &DiskWriter)
+				.apply(&DiskWriter)
 				.await
 				.map(|_| ())
 				.map_err(|err| err.to_string())

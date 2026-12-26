@@ -29,15 +29,6 @@ function writeSkill(dir: string, name: string, body = "body"): void {
 	fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: ${name} test skill\n---\n${body}\n`);
 }
 
-function createExtensionSkill(packageDir: string, skillName: string): void {
-	writeSkill(path.join(packageDir, "skills", skillName), skillName);
-	fs.writeFileSync(
-		path.join(packageDir, "package.json"),
-		JSON.stringify({ name: path.basename(packageDir), omp: { extensions: ["./extension.ts"] } }),
-	);
-	fs.writeFileSync(path.join(packageDir, "extension.ts"), "export default function extension() {}\n");
-}
-
 const hasSkill = (skills: readonly Skill[], name: string) => skills.some(skill => skill.name === name);
 
 describe("createAgentSession skills option", () => {
@@ -117,7 +108,7 @@ describe("createAgentSession skills option", () => {
 		fs.mkdirSync(path.join(tempHomeDir, ".omp", "agent", "skills"), { recursive: true });
 	});
 
-	// Every session binds process state (discovery toggles, effects, the shared-LSP mode) until disposed.
+	// Every session binds process state (discovery toggles and effects) until disposed.
 	const sessions: AgentSession[] = [];
 	async function createSession(options: Partial<CreateAgentSessionOptions> = {}): Promise<AgentSession> {
 		const { session } = await createAgentSession({
@@ -159,44 +150,6 @@ describe("createAgentSession skills option", () => {
 		const session = await createSession();
 		expect(hasSkill(session.skills, "test-skill")).toBe(true);
 		expect(hasSkill(session.skills, "symlinked-skill")).toBe(true);
-	});
-
-	it("SDK invocation root scope isolates disabled discovery and merges normal discovery", async () => {
-		const explicitPackage = path.join(tempDir, "sdk-explicit-extension");
-		const settingsPackage = path.join(tempDir, "sdk-settings-extension");
-		const pluginsDir = path.join(tempHomeDir, ".omp", "plugins");
-		createExtensionSkill(explicitPackage, "sdk-explicit-skill");
-		createExtensionSkill(settingsPackage, "sdk-settings-skill");
-		createExtensionSkill(path.join(pluginsDir, "node_modules", "sdk-installed-extension"), "sdk-installed-skill");
-		fs.writeFileSync(
-			path.join(pluginsDir, "package.json"),
-			JSON.stringify({ name: "omp-plugins", dependencies: { "sdk-installed-extension": "1.0.0" } }),
-		);
-		const base: Partial<CreateAgentSessionOptions> = {
-			agentDir: useHomeAgentDir(),
-			additionalExtensionPaths: [explicitPackage],
-			enableMCP: false,
-			enableLsp: false,
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			rules: [],
-		};
-
-		const isolated = await createSession({
-			...base,
-			settings: skillsSettings({ extensions: [settingsPackage] }),
-			disableExtensionDiscovery: true,
-		});
-		const isolatedNames = isolated.skills.map(skill => skill.name);
-		expect(isolatedNames).toContain("sdk-explicit-skill");
-		expect(isolatedNames).not.toEqual(expect.arrayContaining(["sdk-settings-skill", "sdk-installed-skill"]));
-		await isolated.dispose();
-
-		const merged = await createSession({ ...base, settings: skillsSettings({ extensions: [settingsPackage] }) });
-		expect(merged.skills.map(skill => skill.name)).toEqual(
-			expect.arrayContaining(["sdk-explicit-skill", "sdk-settings-skill"]),
-		);
 	});
 
 	it("refreshSkills reloads project skills on an existing session", async () => {

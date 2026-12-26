@@ -9,11 +9,11 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { isEnoent, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
 import { flattenRichText, type RichText, type RichTextAtom, type RichTextPart } from "@oh-my-pi/pi-wire";
 import {
+	legacyTextToRichText,
 	compactAudioAtoms,
 	compactImageAtoms,
 	decodeRichTextJson,
 	encodeRichTextClipboard,
-	legacyTextToRichText,
 	numberedChipLabel,
 	obfuscateRichText,
 	richTextToLlmText,
@@ -34,7 +34,6 @@ import { resolveModelRoleValue } from "../../config/model-resolver";
 import { formatModelRoleAlias, roleCandidatePool } from "../../config/model-roles";
 import { cfgCycleOrder } from "../../config/model-settings";
 import { isSettingsInitialized, settings } from "../../config/settings";
-import { parseFileSlashInvocation, renderFileSlashCommand } from "../../extensibility/slash-commands";
 import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
 import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
@@ -106,7 +105,6 @@ import {
 	cfgPasteLargeMenuThreshold,
 	cfgSpellingAutocorrect,
 	cfgSpellingTypoDetection,
-	cfgSteeringTarget,
 	isContinueShortcut,
 	TOOL_ACTIVITY_MODES,
 } from "../settings";
@@ -223,7 +221,7 @@ const SHELL_PROMPT_OPERATOR_RE = /(?:^|\s)(?:&&|\|\||\||2>&1|[<>]{1,2})(?:\s|$)/
 const OMP_STATUS_LINE_RE = /^\s*in:\s+\d+\s+out:\s+\d+(?:\s+cache\s+\S+)?\s+t:\s+\S+\s+tok\/s:\s+\S+/m;
 
 /** Commands whose handler owns the submitted draft, images included: Enter takes it out of the editor first. */
-const DETACHED_DRAFT_COMMANDS = new Set(["plan", "goal", "tan", "btw", "omfg", "handoff", "cleanse"]);
+const DETACHED_DRAFT_COMMANDS = new Set(["plan", "goal", "tan", "omfg", "handoff", "cleanse"]);
 
 function looksLikePastedShellPrompt(code: string): boolean {
 	const firstLine = code.split("\n", 1)[0]?.trimStart() ?? "";
@@ -244,12 +242,6 @@ function pythonCommandPrefixLength(trimmedText: string): 0 | 1 | 2 {
 	const prefixLength = trimmedText.charCodeAt(1) === 36 /* $ */ ? 2 : 1;
 	const next = trimmedText.charCodeAt(prefixLength);
 	return next === 32 || next === 9 || next === 10 || next === 13 ? prefixLength : 0;
-}
-
-/** The side question after a single leading `?`, or undefined when the draft has no such sigil. */
-function parseBtwShortcutInput(text: string): string | undefined {
-	const trimmed = text.trimStart();
-	return trimmed[0] === "?" && trimmed[1] !== "?" ? trimmed.slice(1).trim() : undefined;
 }
 
 /** Whether the draft leads with `!!` or `$$`: a shell run kept from the model. */
@@ -363,13 +355,6 @@ export class InputController {
 	#draftText: string | undefined;
 	/** Removals of the key, input and draft hooks {@link setupKeyHandlers} installed. */
 	#keyHooks: (() => void)[] = [];
-	/** Extension shortcuts by canonical key id; the composer consults them after the app bindings. */
-	#extensionShortcuts = new Map<string, () => void>();
-	/**
-	 * Settles when the latest submission (Enter or the follow-up key) has passed its input hooks.
-	 * Each submission awaits the previous one's, so queue placement follows submission order.
-	 */
-	#submissionHookOrder: Promise<void> = Promise.resolve();
 	/** Submissions (Enter or the follow-up key) the session has not admitted yet and that still dispatch locally. */
 	readonly #submissionDispatches = new Set<Promise<void>>();
 
@@ -715,11 +700,6 @@ export class InputController {
 		return result === true ? undefined : result;
 	}
 
-	/** Whether the composer's field holds keyboard focus. */
-	#composerFocused(): boolean {
-		return this.ctx.shell.focused() === this.ctx.composer.field;
-	}
-
 	/** Whether an extension select, input or editor dialog in the composer's place holds focus. */
 	#hookDialogFocused(): boolean {
 		const focused = this.ctx.shell.focused();
@@ -731,7 +711,7 @@ export class InputController {
 
 	/**
 	 * Wire the composer's key bindings and paste handling, the app-wide shortcuts, input
-	 * interception (link hints, enhanced paste) and draft tracking. Re-running replaces the
+	 * interception (enhanced paste) and draft tracking. Re-running replaces the
 	 * earlier wiring.
 	 */
 	setupKeyHandlers(): void {
@@ -746,8 +726,6 @@ export class InputController {
 			composer.addPasteHandler(paste => this.#onComposerPaste(paste)),
 			this.ctx.addGlobalKeyHandler(key => this.#onGlobalKey(key)),
 			this.ctx.interceptInput(event => this.#stagePendingPaste(event)),
-			// Newest interceptor first: a tag letter typed in link-hint mode reaches nothing else.
-			this.ctx.interceptInput(event => this.#handleLinkHintInput(event)),
 			// Input arriving while an image paste lands waits for it, ahead of every other hook.
 			this.ctx.interceptInput(this.#holdInput),
 			composer.addActionHandler(act => this.#onComposerAction(act)),
@@ -796,7 +774,6 @@ export class InputController {
 			this.ctx.keybindings.keysFor("app.stt.pushToTalk").map(canonicalKeyId),
 			this.ctx.dictationSpaceHold(composer),
 		);
-		this.registerExtensionShortcuts();
 		this.#setupEnhancedPaste();
 	}
 
@@ -815,20 +792,6 @@ export class InputController {
 		if (key.id === "left" && empty) {
 			this.#handleLeftAtStart();
 			return true;
-		}
-		if (empty && key.kind === "press") {
-			if (key.id === "b" && this.ctx.handlesBtwBranchKey()) {
-				void this.ctx.handleBtwBranchKey();
-				return true;
-			}
-			if (key.id === "f" && this.ctx.canFollowUpBtw()) {
-				this.ctx.handleBtwFollowUpKey();
-				return true;
-			}
-			if (key.id === "c" && this.ctx.canCopyBtw()) {
-				void this.ctx.handleBtwCopyKey();
-				return true;
-			}
 		}
 		if (km.matches(key, "app.clipboard.pasteImage")) {
 			void this.handleImagePaste();
@@ -913,7 +876,7 @@ export class InputController {
 		return false;
 	}
 
-	/** The app's action shortcuts and the extension shortcuts, in precedence order. */
+	/** The app's action shortcuts, in precedence order. */
 	#customKeyHandler(key: KeyEvent): (() => void) | undefined {
 		const km = this.ctx.keybindings;
 		const actions: [Keybinding, () => void][] = [
@@ -926,14 +889,11 @@ export class InputController {
 			["app.stt.toggle", () => void this.ctx.handleSTTToggle()],
 			["app.live.toggle", () => void this.ctx.handleLiveCommand()],
 			["app.clipboard.copyLine", () => this.handleCopyCurrentLine()],
-			// A modifier chord, not a bare letter: it sends text into the main session, mid-run if it is working.
-			["app.btw.inject", () => this.ctx.handleBtwInjectKey()],
-			["app.btw.fold", () => this.ctx.handleBtwFoldKey()],
 			["app.agents.hub", () => this.ctx.showAgentHub({ trayFirst: true })],
 			["app.session.observe", () => this.ctx.showAgentHub()],
 		];
 		for (const [action, handler] of actions) if (km.matches(key, action)) return handler;
-		return key.kind === "release" ? undefined : this.#extensionShortcuts.get(key.id);
+		return undefined;
 	}
 
 	/** Vim keeps Esc while it means "leave Insert/Visual mode"; a quiet Normal mode gives it back. */
@@ -1254,9 +1214,6 @@ export class InputController {
 		// was #2819. The auto-maintenance loaders relabel their hint to match
 		// (see EventController). Main-session maintenance still owns Esc and
 		// stays cancellable from the main view (manual compaction is main-only).
-		if (this.ctx.hasActiveBtw() && this.ctx.handleBtwEscape()) {
-			return;
-		}
 		if (this.ctx.handleTangentEscape()) {
 			return;
 		}
@@ -1373,10 +1330,6 @@ export class InputController {
 			this.ctx.composer.setText("");
 			this.ctx.isPythonMode = false;
 			this.ctx.updateEditorBorderColor();
-		} else if (this.ctx.isBtwMode) {
-			this.ctx.composer.setText("");
-			this.ctx.isBtwMode = false;
-			this.ctx.updateEditorBorderColor();
 		} else if (awaitingAsyncWork) {
 			if (!hasTurnToStop && requiresDoubleEscape && !this.#confirmWorkingEscape()) return;
 			// End the wait: the run ends now. The jobs keep running; their results
@@ -1440,16 +1393,10 @@ export class InputController {
 		if (wasComposing !== (text.trim() !== "")) this.ctx.syncIdleMaintenanceView();
 		const wasBashMode = this.ctx.isBashMode;
 		const wasPythonMode = this.ctx.isPythonMode;
-		const wasBtwMode = this.ctx.isBtwMode;
 		const trimmed = text.trimStart();
 		this.ctx.isBashMode = trimmed.startsWith("!");
 		this.ctx.isPythonMode = parsePythonCommandInput(trimmed) !== undefined;
-		this.ctx.isBtwMode = parseBtwShortcutInput(trimmed) !== undefined;
-		if (
-			wasBashMode !== this.ctx.isBashMode ||
-			wasPythonMode !== this.ctx.isPythonMode ||
-			wasBtwMode !== this.ctx.isBtwMode
-		) {
+		if (wasBashMode !== this.ctx.isBashMode || wasPythonMode !== this.ctx.isPythonMode) {
 			this.ctx.updateEditorBorderColor();
 		} else if ((this.ctx.isBashMode || this.ctx.isPythonMode) && wasExcluded !== excludedShellRun(text)) {
 			// `!` ↔ `!!` (or `$` ↔ `$$`) keeps the mode but flips whether its run reaches the model.
@@ -1461,47 +1408,6 @@ export class InputController {
 		if (this.#detectLeftDoubleTap()) {
 			void this.ctx.unfocusSession();
 		}
-	}
-
-	/**
-	 * Keyboard link picking. `app.links.hint` enters link-hint mode, which then owns the keyboard
-	 * while the composer has focus: a lowercase letter narrows the tags, the hint key again or Page Up
-	 * opens the fullscreen link browser (for links scrolled into terminal scrollback), and any other
-	 * key cancels and is swallowed so a stray Esc or Enter does nothing else. Ctrl+C and a paste
-	 * cancel and still do what they always do. Key releases and repeats (the hint key's own) are
-	 * ignored; mouse reports pass through untouched.
-	 */
-	#handleLinkHintInput(event: InputEvent): boolean {
-		// Overlays and editor-area dialogs (ask, selectors, hook input) own the keyboard.
-		const composerFocused = () => !this.ctx.shell.overlays.open() && this.#composerFocused();
-		if (!this.ctx.linkHintsActive) {
-			if (event.type !== "key" || !this.ctx.keybindings.matches(event.key, "app.links.hint")) return false;
-			if (!composerFocused()) return false;
-			return this.ctx.startLinkHints();
-		}
-		if (!composerFocused()) {
-			this.ctx.cancelLinkHints();
-			return false;
-		}
-		if (event.type === "paste") {
-			this.ctx.cancelLinkHints();
-			return false;
-		}
-		if (event.type !== "key") return false;
-		const key = event.key;
-		if (key.kind !== "press") return true;
-		if (key.id === "ctrl+c") {
-			this.ctx.cancelLinkHints();
-			return false;
-		}
-		if (this.ctx.keybindings.matches(key, "app.links.hint") || key.id === "pageUp") {
-			// Leaves link-hint mode whether or not the browser opens.
-			if (!this.ctx.openLinkBrowser()) this.ctx.showStatus("No extension links in the transcript");
-			return true;
-		}
-		if (/^[a-z]$/.test(key.id)) this.ctx.typeLinkHint(key.id);
-		else this.ctx.cancelLinkHints();
-		return true;
 	}
 
 	/** Focus a resolved agent id, ignoring already-viewing and surfacing errors as status. */
@@ -1652,48 +1558,15 @@ export class InputController {
 		}
 	}
 
-	async #runInputHandlers(
-		text: string,
-		images?: ImageContent[],
-		imageLinks?: (string | undefined)[],
-		richText?: readonly RichTextPart[],
-	): Promise<
-		| {
-				text: string;
-				images?: ImageContent[];
-				imageLinks?: (string | undefined)[];
-				richText?: readonly RichTextPart[];
-		  }
-		| undefined
-	> {
-		const masked = this.ctx.session.obfuscator?.obfuscate(text) ?? text;
-		const result = await this.ctx.session.extensionRunner?.emitInput(masked, images, "interactive");
-		if (result?.handled) return undefined;
-		if (result?.text !== undefined && result.text !== masked) {
-			text = result.text.trim();
-			// Extension input hooks still exchange provider-style media references.
-			richText = images?.length ? flattenRichText(legacyTextToRichText(text)) : undefined;
-		}
-		if (result?.images !== undefined) {
-			images = result.images;
-			imageLinks = await materializeImageChipLinks(images, this.ctx.sessionManager);
-		}
-		if (!text && !images?.length && !richText?.length) return undefined;
-		return { text, images, imageLinks, richText };
-	}
-
 	setupEditorSubmitHandler(): void {
 		const submit = async (raw: string, document: readonly RichTextPart[]) => {
 			const submittedText = raw;
 			const submittedImages = [...this.ctx.composer.pendingImages];
 			const submittedAudios = [...this.ctx.composer.pendingAudios];
 			const captured = this.#captureDraft(raw.trim(), document);
-			let { text, richText, images: inputImages, imageLinks: inputImageLinks } = captured;
-			const inputAudios = captured.audios;
+			let { text, richText } = captured;
+			const { images: inputImages, imageLinks: inputImageLinks, audios: inputAudios } = captured;
 			this.#dropSubmittedPending(submittedImages, submittedAudios);
-			// The composer resets its text before calling onSubmit, so this is normally empty;
-			// different editor text after an await below is a newer draft.
-			const draftText = this.ctx.composer.text();
 			const armed = this.#armedBareCommand;
 			this.#armedBareCommand = undefined;
 			const armedBareCommand =
@@ -1709,23 +1582,6 @@ export class InputController {
 				text = expandEmoticons(text);
 				richText = [text];
 			}
-			// `? <question>` is the `/btw` shortcut: it runs as the slash command it stands for.
-			const btwQuestion = parseBtwShortcutInput(text);
-			if (btwQuestion) text = `/btw ${btwQuestion}`;
-
-			// A `/btw` note the composer talks to takes plain drafts as its follow-ups (an empty
-			// Enter does nothing); commands and shell drafts run as usual.
-			if (this.ctx.isBtwFocused && !text.startsWith("/") && !isCommandDraft(text, richText)) {
-				if (text || richText?.length)
-					await this.#submitBtwFollowUp(
-						richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
-						richText,
-						inputImages,
-						inputImageLinks,
-					);
-				return;
-			}
-
 			// A tangent the composer talks to takes plain drafts as the user's messages to it (an empty
 			// Enter does nothing); commands and shell drafts run as usual.
 			if (this.ctx.tangentFocus !== undefined && !text.startsWith("/") && !isCommandDraft(text, richText)) {
@@ -1810,33 +1666,7 @@ export class InputController {
 				return;
 			}
 
-			const runner = this.ctx.session.extensionRunner;
-			let hasInputImages = Boolean(inputImages?.length);
-
-			// Input hooks pass in submission order with the follow-up key's (see `#submissionHookOrder`):
-			// `/queue` placement behind a queued `/compact` must follow the order the user sent them.
-			const earlier = this.#submissionHookOrder;
-			const hooksDone = Promise.withResolvers<void>();
-			this.#submissionHookOrder = hooksDone.promise;
-			try {
-				await earlier;
-				// A startup-deferred extension's input hook must see the first submission.
-				if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
-				if (runner?.hasHandlers("input")) {
-					const input = await this.#runInputHandlers(text, inputImages, inputImageLinks, richText);
-					if (!input) {
-						// The handler consumed the submission. The editor text was reset
-						// before this callback ran, so anything in it now is a newer draft;
-						// only the submitted attachments are dropped, and only while they
-						// are still the live prefix.
-						return;
-					}
-					({ text, richText, images: inputImages, imageLinks: inputImageLinks } = input);
-					hasInputImages = (inputImages?.length ?? 0) > 0;
-				}
-			} finally {
-				hooksDone.resolve();
-			}
+			const hasInputImages = Boolean(inputImages?.length);
 			const submittedMode = parseSlashCommand(text)?.name;
 			const draftDetached = submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode);
 
@@ -1893,19 +1723,6 @@ export class InputController {
 						: undefined;
 					text = remaining;
 				}
-			}
-
-			// `side: true` file commands answer as a /btw side question: off the
-			// transcript and runnable mid-turn, so they never steer the running work.
-			// The side question carries text only, so the submitted attachments drop.
-			if (
-				await this.#runSideFileCommand(text, {
-					detach: () => this.#detachSideSubmission(draftText, submittedImages),
-					restore: () =>
-						restoreDetachedDraft(this.ctx.composer, richText ?? submittedText, inputImages, inputImageLinks),
-				})
-			) {
-				return;
 			}
 
 			// Handle skill commands (/skill:name [args]). Enter ⇒ steer (matches the
@@ -1980,52 +1797,17 @@ export class InputController {
 			if (this.ctx.session.isCompacting) {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				this.ctx.queueCompactionMessage(text, "steer", images, { richText });
-				// An inline `/loop` body queued here arms the loop only when it is
-				// an actual model prompt. Skill/bash/python bodies never reach this
-				// branch, but an extension-command body would otherwise be retained
-				// as loopPrompt while the drain executes it locally — and idle
-				// submissions never arm commands.
-				if (submittedMode === "loop" && !this.#isLocalExtensionCommand(text)) this.ctx.setLoopPrompt(text);
-				return;
-			}
-
-			// Extension commands are local actions. Execute them before the normal
-			// submission path creates an optimistic user message; otherwise a
-			// consumed command remains rendered like a prompt sent to the model.
-			if (this.#isLocalExtensionCommand(text)) {
-				this.#clearDraft(text, richText);
-				try {
-					await this.ctx.session.prompt(text, { images: inputImages, audios: inputAudios, richText });
-				} catch (error) {
-					this.#restoreFailedSubmission(richText ?? text, inputImages, inputImageLinks, error);
-				}
+				if (submittedMode === "loop") this.ctx.setLoopPrompt(text);
 				return;
 			}
 
 			// If streaming, use prompt() with steer behavior
-			// This handles extension commands (execute immediately), prompt template expansion, and queueing
+			// This handles prompt template expansion and queueing
 			if (this.ctx.session.isStreaming) {
 				this.ctx.composer.addToHistory(text, richText);
 				// Enter already cleared the editor synchronously. A later clear here
 				// can erase the tail of an unbracketed paste arriving after Enter.
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				// `steeringTarget: aside`: a plain message goes to the run's /btw side conversation, which
-				// answers without interrupting and steers the agent only with what it must act on.
-				// Commands, `/loop` bodies, audio (a side turn cannot hear it), and a message no side
-				// turn took steer as usual.
-				if (
-					cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
-					submittedMode !== "loop" &&
-					!inputAudios?.length &&
-					!text.startsWith("/") &&
-					!isCommandDraft(text, richText) &&
-					(await this.ctx.askBtwWhileWorking({
-						question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
-						images,
-						draft: { text, richText, imageLinks: inputImageLinks },
-					}))
-				)
-					return;
 				// Record the signature so the queued message's eventual delivery
 				// (a user-role `message_start` event) leaves any draft the user has
 				// typed since queuing intact. Same protection as #783, applied to
@@ -2153,74 +1935,20 @@ export class InputController {
 		return undefined;
 	}
 
-	/** Whether `token` names a skill, file, extension, custom, or prompt-template command. */
+	/** Whether `token` names a skill, native Markdown, custom, or prompt-template command. */
 	#isKnownNonBuiltinSlashCommandToken(token: string): boolean {
 		const session = this.ctx.session;
 		return (
 			this.ctx.skillCommands.has(token) ||
 			this.ctx.fileSlashCommands.has(token) ||
-			session.extensionRunner?.getCommand(token) !== undefined ||
 			session.customCommands.some(loaded => loaded.command.name === token) ||
 			session.promptTemplates.some(template => template.name === token)
 		);
 	}
 
-	/**
-	 * Answer `text` as a /btw side question when it invokes a `side: true` file command.
-	 * Extension, custom and skill commands keep precedence over a file command of the same name.
-	 * `draft.detach` releases the submission's remaining editor state before the side question
-	 * runs; `draft.restore` hands the submission back when its template fails to render.
-	 */
-	async #runSideFileCommand(text: string, draft: { detach?: () => void; restore: () => void }): Promise<boolean> {
-		const invocation = parseFileSlashInvocation(text);
-		if (!invocation || !this.ctx.fileSlashCommands.has(invocation.name)) return false;
-		const session = this.ctx.session;
-		if (session.extensionRunner?.getCommand(invocation.name) !== undefined) return false;
-		if (session.customCommands.some(loaded => loaded.command.name === invocation.name)) return false;
-		if (isKnownSkillCommand(this.ctx, text)) return false;
-		const command = session.slashCommands.find(cmd => cmd.name === invocation.name);
-		if (!command?.side) return false;
-		let question: string;
-		try {
-			question = renderFileSlashCommand(command, invocation.args);
-		} catch (error) {
-			draft.restore();
-			this.ctx.showError(error instanceof Error ? error.message : String(error));
-			return true;
-		}
-		this.ctx.composer.addToHistory(text);
-		draft.detach?.();
-		const args = invocation.args.trim();
-		await this.ctx.handleBtwCommand(question, undefined, args ? `/${command.name} ${args}` : `/${command.name}`);
-		return true;
-	}
-
-	/** Sends a draft (and its attachments) to the focused `/btw` note's topic; gives it back when none started. */
-	async #submitBtwFollowUp(
-		text: string,
-		richText?: readonly RichTextPart[],
-		images?: ImageContent[],
-		imageLinks?: (string | undefined)[],
-	): Promise<void> {
-		this.#clearDraft();
-		if (await this.ctx.submitBtwFollowUp(text, images)) return;
-		restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
-	}
-
 	/** Put back a submission the editor reset on Enter, unless a newer draft took its place. */
 	#restoreResetSubmission(rich: RichText): void {
 		if (!this.ctx.composer.text()) this.ctx.composer.setRichText(rich);
-	}
-
-	/**
-	 * Detach a side command's submission without erasing input that arrived while it
-	 * awaited dispatch: the whole draft clears only while the editor still holds
-	 * `draftText`; otherwise only the submitted attachments drop, and only while they
-	 * are still the live prefix.
-	 */
-	#detachSideSubmission(draftText: string, images: ImageContent[] | undefined): void {
-		if (this.ctx.composer.text() === draftText) this.#clearDraft();
-		else this.#dropSubmittedPending(images);
 	}
 
 	/** Whether `text` dispatches to a builtin, matching executeBuiltinSlashCommand(). */
@@ -2229,17 +1957,6 @@ export class InputController {
 		if (!parsed) return false;
 		const builtin = lookupBuiltinSlashCommand(parsed.name);
 		return builtin !== undefined && (builtin.allowArgs === true || !parsed.args);
-	}
-
-	/** Whether `text` invokes a registered extension command, which runs locally instead of prompting the model. */
-	#isLocalExtensionCommand(text: string): boolean {
-		const extensionCommandSpace = text.indexOf(" ");
-		return (
-			text.startsWith("/") &&
-			this.ctx.session.extensionRunner?.getCommand(
-				extensionCommandSpace === -1 ? text.slice(1) : text.slice(1, extensionCommandSpace),
-			) !== undefined
-		);
 	}
 
 	#showMainSessionRequired(): void {
@@ -2270,7 +1987,6 @@ export class InputController {
 		imageLinks?: (string | undefined)[],
 	): Promise<void> {
 		const target = this.ctx.viewSession;
-		const draftText = this.ctx.composer.text();
 		if (!text && !images?.length && !richText?.length) {
 			if (target.isStreaming && target.hasInterruptibleInput) {
 				const aborting = target.abort({
@@ -2299,19 +2015,9 @@ export class InputController {
 				}
 			}
 		}
-		// Builtins keep precedence over side file commands, matching the main
-		// dispatch; non-viewer builtins fall through to the "return first" gate.
-		if (
-			text &&
-			!this.#matchesBuiltinSlashCommand(text) &&
-			(await this.#runSideFileCommand(text, {
-				detach: () => this.#detachSideSubmission(draftText, images),
-				restore: () => restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks),
-			}))
-		) {
-			return;
-		}
-		if (text && (text.startsWith("/") || isCommandDraft(text, richText))) {
+		const fileCommandName = parseSlashCommand(text)?.name;
+		const isFileSlashCommand = fileCommandName !== undefined && this.ctx.fileSlashCommands.has(fileCommandName);
+		if (text && !isFileSlashCommand && (text.startsWith("/") || isCommandDraft(text, richText))) {
 			this.#showMainSessionRequired();
 			// Enter took the draft; give it back so the user can return to main and send it there.
 			restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
@@ -2851,7 +2557,7 @@ export class InputController {
 		if (this.ctx.composer.afterAttachments(() => void this.handleFollowUp())) return;
 		const composer = this.ctx.composer;
 		const captured = this.#captureDraft(composer.expandedText().trim(), composer.richText());
-		let { text, richText, images, imageLinks } = captured;
+		const { text, richText, images, imageLinks } = captured;
 		const audios = captured.audios;
 		if (!text && !images && !audios && !richText?.length) return;
 
@@ -2866,44 +2572,21 @@ export class InputController {
 		this.#clearDraft();
 		// The conversation this was sent in; a queued `/compact` must not land in another one.
 		const origin = conversationPosition(this.ctx.sessionManager);
-		// Until this submission reaches the session (`prompt()` admits it synchronously) or finishes
-		// locally, the session cannot see it; a queued `/compact` waits for it (`waitForSubmissionDispatches`).
+		// Until this submission reaches the session (`prompt()` admits it synchronously), the session
+		// cannot see it; a queued `/compact` waits for it (`waitForSubmissionDispatches`).
 		const dispatch = Promise.withResolvers<void>();
 		this.#submissionDispatches.add(dispatch.promise);
 		const admitted = () => {
 			if (this.#submissionDispatches.delete(dispatch.promise)) dispatch.resolve();
 		};
 		try {
-			// Input hooks pass in submission order (shared with Enter, see `#submissionHookOrder`), so a
-			// slow hook on a queued `/compact` cannot let later input reach the queues first. Dispatch past
-			// this point decides queue placement synchronously.
-			const earlier = this.#submissionHookOrder;
-			const hooksDone = Promise.withResolvers<void>();
-			this.#submissionHookOrder = hooksDone.promise;
-			try {
-				await earlier;
-				if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
-				if (this.ctx.session.extensionRunner?.hasHandlers("input")) {
-					try {
-						const input = await this.#runInputHandlers(text, images, imageLinks, richText);
-						if (!input) return;
-						({ text, richText, images, imageLinks } = input);
-					} catch (error) {
-						restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
-						this.ctx.showError(error instanceof Error ? error.message : String(error));
-						return;
-					}
-				}
-			} finally {
-				hooksDone.resolve();
-			}
 			await this.#dispatchFollowUp(text, richText, images, imageLinks, origin, admitted, audios);
 		} finally {
 			admitted();
 		}
 	}
 
-	/** Dispatch a follow-up-key submission that passed its input hooks. `admitted` fires once the session holds it. */
+	/** Dispatch a follow-up-key submission. `admitted` fires once the session holds it. */
 	async #dispatchFollowUp(
 		text: string,
 		richText: readonly RichTextPart[] | undefined,
@@ -2913,19 +2596,11 @@ export class InputController {
 		admitted: () => void,
 		audios?: AudioContent[],
 	): Promise<void> {
-		// Ctrl+Enter detached the draft before the first await, so a side command
-		// has no editor state left to release; a render failure hands it back.
-		const restoreSideDraft = {
-			restore: () => restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks),
-		};
-
 		// Compaction first: while compacting, free text gets queued via
 		// `queueCompactionMessage`, and `/skill:*` rides the same queue so a
 		// skill typed during compaction is not lost or short-circuited through
 		// `promptCustomMessage`. The compaction-resume path re-parses the
 		// queued text into a user-attributed skill invocation before delivery.
-		// Side commands answer now instead: the queue would deliver them as a
-		// main-turn prompt. Builtins keep precedence, as in the dispatch below.
 		// A compaction queued for the next yield holds later follow-ups the same
 		// way, so they run after it.
 		this.releaseStaleYieldCompaction();
@@ -2934,13 +2609,6 @@ export class InputController {
 			!shouldSkipHistory(text) &&
 			parseSlashCommand(text)?.name !== "secrets"
 		) {
-			if (
-				text &&
-				!this.#matchesBuiltinSlashCommand(text) &&
-				(await this.#runSideFileCommand(text, restoreSideDraft))
-			) {
-				return;
-			}
 			this.ctx.queueCompactionMessage(text, "followUp", images, { preserveDraft: true, richText });
 			return;
 		}
@@ -2968,8 +2636,6 @@ export class InputController {
 				return;
 			}
 		}
-
-		if (text && (await this.#runSideFileCommand(text, restoreSideDraft))) return;
 
 		// Skill commands invoke through the custom-message path regardless of
 		// which keybinding submitted them. Enter routes them as `steer`;
@@ -4337,31 +4003,5 @@ export class InputController {
 	/** Alt+G: the `/local` picker. */
 	openLocalFilePicker(): Promise<void> {
 		return openLocalFileInEditor(this.ctx);
-	}
-
-	/** Bind the extension shortcuts (again after an extension reload), replacing the earlier set. */
-	registerExtensionShortcuts(): void {
-		this.#extensionShortcuts.clear();
-		const runner = this.ctx.session.extensionRunner;
-		if (!runner) return;
-
-		for (const [keyId, shortcut] of runner.getShortcuts()) {
-			const id = canonicalKeyId(keyId);
-			// The first registration of a chord wins.
-			if (this.#extensionShortcuts.has(id)) continue;
-			this.#extensionShortcuts.set(id, () => {
-				// Bound once at startup; a live `disabledExtensions` edit may have suspended the owner since.
-				if (!runner.isExtensionActive(shortcut.extensionPath)) return;
-				const ctx = runner.createCommandContext(shortcut.extensionPath);
-				void Promise.try(() => runner.runScoped(() => shortcut.handler(ctx))).catch(err => {
-					runner.emitError({
-						extensionPath: shortcut.extensionPath,
-						event: "shortcut",
-						error: err instanceof Error ? err.message : String(err),
-						stack: err instanceof Error ? err.stack : undefined,
-					});
-				});
-			});
-		}
 	}
 }

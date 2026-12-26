@@ -1,14 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import {
-	getProjectDir,
-	isEnoent,
-	normalizePathForComparison,
-	parseFrontmatter,
-	prompt,
-	relativePathWithinNormalizedRoot,
-} from "@oh-my-pi/pi-utils";
+import { getProjectDir, isEnoent, parseFrontmatter, prompt } from "@oh-my-pi/pi-utils";
 import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { richTextToPlainCopy } from "../atoms/format";
 import {
@@ -18,22 +11,15 @@ import {
 } from "../autolearn/managed-skills";
 import { reset as resetCapabilities } from "../capability";
 import { skillCapability } from "../capability/skill";
-import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
+import type { SourceMeta } from "../capability/types";
 import type { Settings } from "../config/settings";
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "./settings";
 import { type Skill as CapabilitySkill, loadCapability, type SkillFrontmatter } from "../discovery";
-import {
-	clearPluginRootsAndCaches,
-	compareSkillOrder,
-	isSupersededPluginPath,
-	registeredPluginRootOf,
-	scanSkillsFromDir,
-} from "../discovery/helpers";
+import { compareSkillOrder, scanSkillsFromDir } from "../discovery/helpers";
 import { allowsSkillTokens, SKILL_TOKEN_RE } from "./skill-tokens";
 import autoloadTemplate from "../prompts/skills/autoload.md" with { type: "text" };
 import userInvocationTemplate from "../prompts/skills/user-invocation.md" with { type: "text" };
 import { SKILLSHARE_PROVIDER_ID } from "../discovery/skillshare";
-import { substitutePluginRoot } from "../discovery/substitute-plugin-root";
 import type { SkillPromptDetails } from "../session/messages";
 import { expandTilde } from "../tools/path-utils";
 
@@ -55,16 +41,10 @@ export interface Skill {
 	 */
 	hide?: boolean;
 	/**
-	 * Filesystem-resolved plugin root for Agent Plugin skills (spec §4.1):
-	 * every `skill://` resource access must realpath-resolve within it.
+	 * Filesystem-resolved managed package root for Skillshare installs; every
+	 * `skill://` resource access must realpath-resolve within it.
 	 */
 	containRoot?: string;
-	/**
-	 * Plugin install path supplying this skill (Claude marketplace plugins).
-	 * `${CLAUDE_PLUGIN_ROOT}` / `${OMP_PLUGIN_ROOT}` in the skill's Markdown
-	 * body are substituted with it when the body is read (#20165).
-	 */
-	pluginRoot?: string;
 	/** Source metadata for display */
 	_source?: SourceMeta;
 }
@@ -92,15 +72,6 @@ export function filterSkillsByAllowlist<T extends readonly Skill[]>(
 	return skills.filter(skill => patterns.some(pattern => pattern.match(skill.name)));
 }
 
-/**
- * A frozen copy of `skill`, its source metadata included, for extension contexts: an extension can read it
- * but never edit the records `skill://` and the provenance checks resolve.
- */
-export function readonlySkillCopy(skill: Skill): Readonly<Skill> {
-	const source = skill._source && Object.freeze({ ...skill._source });
-	return Object.freeze({ ...skill, _source: source });
-}
-
 export interface SkillWarning {
 	skillPath: string;
 	message: string;
@@ -112,28 +83,18 @@ export interface LoadSkillsResult {
 }
 
 /**
- * Namespace a skill takes when its bare name is already claimed by a different
- * skill. Prefers the provider-supplied plugin identity (`_source.pluginName`,
- * set by every registry-backed provider) when present, since installed plugin
- * caches (`<marketplace>/<plugin>/<version>/skills/...`) put a version string,
- * not the plugin name, in the path segment owning `skills/` — path parsing
- * alone would namespace by version and change on every plugin update.
- * Otherwise derived from the path so every other provider gets one without
- * plumbing: the directory owning `skills/` (a plugin or package root), else
- * the directory holding the skill (a custom skills root), else the provider.
- * Dotted homes (`.claude/skills`, `~/.agents/skills`) are not meaningful names.
+ * Namespace a skill whose bare name is claimed by a different skill. Skillshare
+ * supplies its stable managed-package name; other skills use the directory
+ * owning `skills/`, the custom-skill root, or their provider.
  */
 function skillNamespace(skill: Pick<CapabilitySkill, "path" | "_source">): string {
 	let root = skill._source.pluginName;
 	if (root === undefined) {
 		const segments = skill.path.split(/[\\/]/);
 		const skillsIndex = segments.lastIndexOf("skills");
-		// `<root>/skills/**/SKILL.md` → root; marketplace caches name the root
-		// `<marketplace>___<plugin>___<version>` → plugin.
+		// `<root>/skills/**/SKILL.md` → root.
 		// `<root>/<skill>/SKILL.md` (no `skills/` segment) → root.
-		const pathRoot = skillsIndex > 0 ? segments[skillsIndex - 1] : segments[segments.length - 3];
-		const cached = pathRoot?.split("___");
-		root = cached?.length === 3 ? cached[1] : pathRoot;
+		root = skillsIndex > 0 ? segments[skillsIndex - 1] : segments[segments.length - 3];
 	}
 	if (!root || root.startsWith(".")) return skill._source.provider;
 	// Namespaces are addressed through `/skill:<ns>/<name>` and `skill://<ns>/<name>`,
@@ -298,7 +259,17 @@ export async function loadSkillPath(skillPath: string, cwd: string): Promise<Loa
 		return { skills: [], warnings: [{ skillPath: resolved, message: "Skill file must be named SKILL.md" }] };
 	}
 	const dir = stat.isDirectory() ? resolved : path.dirname(resolved);
-	return loadSkillsFromDir({ dir, source: "custom:user", includeSelf: true });
+	const skillFile = stat.isDirectory() ? path.join(dir, "SKILL.md") : resolved;
+	const ownSkill = await fs.stat(skillFile).catch(() => undefined);
+	if (!ownSkill?.isFile()) return loadSkillsFromDir({ dir, source: "custom:user" });
+
+	const parent = path.dirname(dir);
+	const result = await loadSkillsFromDir({ dir: parent, source: "custom:user" });
+	const target = path.resolve(skillFile);
+	return {
+		skills: result.skills.filter(skill => path.resolve(skill.filePath) === target),
+		warnings: result.warnings.filter(warning => warning.message.includes(target)),
+	};
 }
 
 /** `skills` plus the explicit `--skill` ones, which replace a discovered skill of the same name. */
@@ -313,8 +284,6 @@ export interface LoadSkillsFromDirOptions {
 	dir: string;
 	/** Source identifier for these skills */
 	source: string;
-	/** Also load `<dir>/SKILL.md` when `dir` is itself a skill directory. */
-	includeSelf?: boolean;
 }
 
 export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Promise<LoadSkillsResult> {
@@ -328,7 +297,6 @@ export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Prom
 			providerId,
 			level,
 			requireDescription: true,
-			includeSelf: options.includeSelf,
 		},
 	);
 
@@ -340,7 +308,6 @@ export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Prom
 			baseDir: capSkill.path.replace(/[\\/]SKILL\.md$/, ""),
 			source: options.source,
 			...(capSkill.containRoot !== undefined && { containRoot: capSkill.containRoot }),
-			...(capSkill._source?.pluginRoot !== undefined && { pluginRoot: capSkill._source.pluginRoot }),
 			hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
 			_source: capSkill._source,
 		})),
@@ -353,12 +320,6 @@ export interface LoadSkillsOptions extends SkillsSettings {
 	cwd?: string;
 	/** Disabled extension ids (`disabledExtensions`); `skill:<name>` entries hide those skills. */
 	disabledExtensions?: string[];
-	/**
-	 * Session-local extension roots. Post-startup reloads pass their live
-	 * session value so explicit roots, discovery mode, and configured
-	 * extensions all survive outside the construction-time invocation scope.
-	 */
-	extensionRoots?: EffectiveExtensionRoots;
 }
 
 /**
@@ -379,7 +340,6 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 		manualSkills = [],
 		includeSkills = [],
 		disabledExtensions = [],
-		extensionRoots,
 	} = options;
 
 	// Early return if skills are disabled
@@ -404,7 +364,6 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 	const result = await loadCapability<CapabilitySkill>(skillCapability.id, {
 		cwd,
 		disabledExtensions,
-		extensionRoots,
 	});
 
 	const skillMap = new Map<string, Skill>();
@@ -528,7 +487,6 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 			baseDir: capSkill.path.replace(/[\\/]SKILL\.md$/, ""),
 			source: `${capSkill._source.provider}:${capSkill.level}`,
 			...(capSkill.containRoot !== undefined && { containRoot: capSkill.containRoot }),
-			...(capSkill._source?.pluginRoot !== undefined && { pluginRoot: capSkill._source.pluginRoot }),
 			hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
 			_source: capSkill._source,
 		};
@@ -572,7 +530,6 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 					baseDir: capSkill.path.replace(/[\\/]SKILL\.md$/, ""),
 					source: "custom:user",
 					...(capSkill.containRoot !== undefined && { containRoot: capSkill.containRoot }),
-					...(capSkill._source?.pluginRoot !== undefined && { pluginRoot: capSkill._source.pluginRoot }),
 					hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
 					_source: { ...capSkill._source, providerName: "Custom" },
 				},
@@ -656,7 +613,6 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 			baseDir: capSkill.path.replace(/[\\/]SKILL\.md$/, ""),
 			source: `${capSkill._source.provider}:${capSkill.level}`,
 			...(capSkill.containRoot !== undefined && { containRoot: capSkill.containRoot }),
-			...(capSkill._source?.pluginRoot !== undefined && { pluginRoot: capSkill._source.pluginRoot }),
 			hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
 			_source: capSkill._source,
 		});
@@ -700,7 +656,6 @@ export interface SkillRediscoveryHost {
 	/** Settings for a one-off discovery; without them a fixed list cannot be re-pointed. */
 	settings?: Settings;
 	cwd?: string;
-	extensionRoots?: EffectiveExtensionRoots;
 }
 
 /**
@@ -711,17 +666,7 @@ export interface SkillRediscoverySource {
 	skillRediscoveryHost?(): SkillRediscoveryHost;
 }
 
-/**
- * Skills to use again after one of them went stale: its instruction file is gone (`omp plugin
- * upgrade` installed the new version in a new cache directory and deleted the old one), or the
- * registries now install its plugin elsewhere ({@link isSkillSuperseded}). The plugin-root cache
- * and the discovery file cache still name the old directory, so both are dropped first. A holder
- * that rediscovers its own skills refreshes in place, so its list, its prompt and the process
- * snapshot follow. A fixed list (a subagent given its parent's) keeps every entry whose file still
- * exists; an entry whose file is gone is re-pointed, under the name and listing it already has, at a
- * fresh discovery's same skill of the same plugin ({@link findStaleSkillStandIn}), or dropped when
- * there is none. The holder stores the result, so the next lookup needs no new pass.
- */
+/** Refresh or re-point native skill lists after a skill file disappears. */
 export function rediscoverSkills(host: SkillRediscoveryHost): Promise<readonly Skill[]> {
 	const rediscover = () => rediscoverHostSkills(host);
 	return host.shareRediscovery ? host.shareRediscovery(rediscover) : rediscover();
@@ -738,7 +683,6 @@ async function isMissingFile(filePath: string): Promise<boolean> {
 }
 
 async function rediscoverHostSkills(host: SkillRediscoveryHost): Promise<readonly Skill[]> {
-	clearPluginRootsAndCaches();
 	resetCapabilities();
 	if (host.refreshSkills) return host.refreshSkills();
 	if (!host.settings) return host.skills;
@@ -746,7 +690,6 @@ async function rediscoverHostSkills(host: SkillRediscoveryHost): Promise<readonl
 		...cfgSkills.get(host.settings),
 		cwd: host.cwd,
 		disabledExtensions: cfgDisabledExtensions.get(host.settings),
-		extensionRoots: host.extensionRoots,
 	});
 	const repointed: Skill[] = [];
 	for (const skill of host.skills) {
@@ -770,80 +713,21 @@ async function rediscoverHostSkills(host: SkillRediscoveryHost): Promise<readonl
 	return repointed;
 }
 
-/**
- * The skill in `skills`, found by a rediscovery, that stands in for `stale`: one from the same
- * registered plugin that is the same skill there, by name or else by its file's path inside the
- * plugin (a collision can list a plugin's skill under another name: the upgrade that rewrites the
- * registry moves the plugin after one with a same-named skill, which then keeps the bare name).
- * A skill outside any plugin stands in only for a same-named one outside any plugin. A same-named
- * skill from elsewhere has other instructions: another plugin's colliding skill takes the bare name
- * when an upgrade drops it, and a worktree subagent's discovery, which runs in its own cwd, finds
- * that project's skills.
- */
-export function findStaleSkillStandIn(
-	stale: Pick<Skill, "name" | "filePath">,
-	skills: readonly Skill[],
-): Skill | undefined {
-	const staleRoot = registeredPluginRootOf(stale.filePath);
-	const staleRelativePath = staleRoot && pathInsidePluginRoot(staleRoot.root, stale.filePath);
-	let samePath: Skill | undefined;
-	for (const candidate of skills) {
-		const candidateRoot = registeredPluginRootOf(candidate.filePath);
-		if (candidateRoot?.pluginId !== staleRoot?.pluginId) continue;
-		if (candidate.name === stale.name) return candidate;
-		if (
-			candidateRoot &&
-			typeof staleRelativePath === "string" &&
-			staleRelativePath === pathInsidePluginRoot(candidateRoot.root, candidate.filePath)
-		) {
-			samePath ??= candidate;
-		}
-	}
-	return samePath;
+/** A same-named skill found by native rediscovery. */
+export function findStaleSkillStandIn(stale: Pick<Skill, "name">, skills: readonly Skill[]): Skill | undefined {
+	return skills.find(candidate => candidate.name === stale.name);
 }
 
 /**
- * `filePath` relative to the registered plugin `root` holding it. A root is registered under its
- * path and its real path, and either can match a file named through the other (`/var` vs
- * `/private/var` on macOS), so both sides are compared in normalized form.
- */
-function pathInsidePluginRoot(root: string, filePath: string): string | null {
-	return relativePathWithinNormalizedRoot(normalizePathForComparison(root), normalizePathForComparison(filePath));
-}
-
-/**
- * Whether `holder` must rediscover before it reads `skill` although the skill's file is still there:
- * the plugin registries now install the skill's plugin elsewhere (an upgrade that kept the old
- * version's directory, a project-scope install shadowing a user-scope one). Only a holder that
- * rediscovers its own skills asks: its list follows the registries for its cwd, while a fixed list
- * keeps what its creator gave it for as long as those files exist.
- */
-export async function isSkillSuperseded(
-	skill: Pick<Skill, "filePath">,
-	holder: SkillRediscoveryHost,
-): Promise<boolean> {
-	return (
-		holder.refreshSkills !== undefined && (await isSupersededPluginPath(skill.filePath, os.homedir(), holder.cwd))
-	);
-}
-
-/**
- * The skill to read instead of `skill`, which went stale ({@link findStaleSkillStandIn}): the holder's
- * own entry when an earlier rediscovery already moved it and that entry is current, otherwise one
- * from a new {@link rediscoverSkills} pass (the holder's entry can be stale too, after a second
- * upgrade). The pass's entry can name `skill`'s own file, when discovery still finds the skill there.
+ * The skill to read instead of `skill` when its file disappeared: first use a
+ * current held entry, then refresh native skills and look for the same source/name.
  */
 async function findRediscoveredSkill(
 	skill: Pick<Skill, "name" | "filePath">,
 	host: SkillRediscoveryHost,
 ): Promise<Skill | undefined> {
 	const held = findStaleSkillStandIn(skill, host.skills);
-	if (
-		held &&
-		held.filePath !== skill.filePath &&
-		!(await isMissingFile(held.filePath)) &&
-		!(await isSkillSuperseded(held, host))
-	) {
+	if (held && held.filePath !== skill.filePath && !(await isMissingFile(held.filePath))) {
 		return held;
 	}
 	return findStaleSkillStandIn(skill, await rediscoverSkills(host));
@@ -1006,15 +890,11 @@ export type SkillPromptInput = Pick<ParsedSkillInvocation, "args"> &
 	};
 
 /** Read a skill's instruction body before rendering user-provided arguments. */
-export async function loadSkillPromptBody(skill: Pick<Skill, "filePath" | "pluginRoot">): Promise<string> {
+export async function loadSkillPromptBody(skill: Pick<Skill, "filePath">): Promise<string> {
 	const content = await Bun.file(skill.filePath).text();
 	// Only the body is used: keep HTML comments (`repair: false`) and leave YAML
 	// diagnostics to the loader, which already parsed this frontmatter.
-	let body = parseFrontmatter(content, { source: skill.filePath, repair: false, level: "off" }).body.trim();
-	// Claude Code parity (#20165): plugin skills resolve ${CLAUDE_PLUGIN_ROOT} /
-	// ${OMP_PLUGIN_ROOT} in the Markdown body when the content is loaded.
-	if (skill.pluginRoot !== undefined) body = substitutePluginRoot(body, skill.pluginRoot);
-	return body;
+	return parseFrontmatter(content, { source: skill.filePath, repair: false, level: "off" }).body.trim();
 }
 
 /** A skill's instruction body and the skill it was read from. */
@@ -1023,26 +903,12 @@ export interface LoadedSkillPrompt {
 	body: string;
 }
 
-/**
- * Reads a skill's instruction body. With `source`, a stale skill (its instruction file is gone, or
- * for a session that rediscovers its own skills, its plugin install was replaced; see
- * {@link rediscoverSkills}) is replaced by the same skill of the same plugin from a rediscovery
- * ({@link findStaleSkillStandIn}); the returned `skill` names the file actually read, so render
- * with it.
- */
+/** Reads a skill body, re-pointing a missing file through native skill rediscovery when available. */
 export async function loadSkillPrompt(
 	skill: Pick<Skill, "name" | "filePath" | "baseDir">,
 	source?: SkillRediscoverySource,
 ): Promise<LoadedSkillPrompt> {
 	const host = source?.skillRediscoveryHost?.();
-	if (host && (await isSkillSuperseded(skill, host))) {
-		// The registries install the skill's plugin elsewhere: read what they expose for it now. A
-		// new version that dropped the skill, or renamed it and moved its file, leaves nothing to read,
-		// even when another plugin's same-named skill took the bare name.
-		const current = await findRediscoveredSkill(skill, host);
-		if (!current) throw new Error(`Unknown skill: ${skill.name}`);
-		skill = current;
-	}
 	try {
 		return { skill, body: await loadSkillPromptBody(skill) };
 	} catch (error) {

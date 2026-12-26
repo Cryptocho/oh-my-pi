@@ -9,7 +9,7 @@ import { cfgDisasmBackend } from "@oh-my-pi/pi-coding-agent/disasm/active";
 import { DISASM_BACKENDS, type DisasmBackendId } from "@oh-my-pi/pi-coding-agent/disasm/backend";
 import * as client from "@oh-my-pi/pi-coding-agent/disasm/client";
 import { locateDatabase, prepareStoreDir } from "@oh-my-pi/pi-coding-agent/disasm/store";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { readBinary } from "@oh-my-pi/pi-coding-agent/tools/read-binary";
 import { parseSel } from "@oh-my-pi/pi-coding-agent/tools/read-selector";

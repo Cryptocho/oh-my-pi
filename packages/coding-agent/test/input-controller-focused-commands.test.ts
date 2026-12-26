@@ -1,6 +1,6 @@
 /**
- * Focused subagent views run the commands that act on the viewed session: `/btw`
- * asks about the focused transcript, `/copy` picks from it, `/export` writes it,
+ * Focused subagent views run the commands that act on the viewed session: `/copy`
+ * picks from it, `/export` writes it,
  * `/jobs` lists its background jobs, `/usage` reports account-wide limits, and the
  * model and thinking controls (`/model`, `/effort`, their keys) and `/retry` act on
  * it. Session reports (`/tools`, `/dump`, `/context`, `/session info`, `/stats`,
@@ -60,7 +60,7 @@ function createFocused<V extends object = object, S extends object = object>(
 		t.editor.submit();
 		await controller.waitForSubmissionDispatches();
 	};
-	const mocks = { ...handlers, handleBtwCommand: t.fn.handleBtwCommand, showModelSelector: t.fn.showModelSelector };
+	const mocks = { ...handlers, showModelSelector: t.fn.showModelSelector };
 	return { ...t, controller, view: viewSession, mocks, submit };
 }
 
@@ -94,7 +94,6 @@ describe("focused subagent view slash commands", () => {
 		["/jobs", "handleJobsCommand", [{ full: false }]],
 		["/jobs full", "handleJobsCommand", [{ full: true }]],
 		["/export out.html", "handleExportCommand", ["/export out.html"]],
-		["/btw what is it doing?", "handleBtwCommand", ["what is it doing?", undefined]],
 		["/models", "showModelSelector", []],
 	] as const)("runs %p from the focused view instead of steering the agent", async (text, handler, args) => {
 		const t = await submitFocused(text);
@@ -130,32 +129,20 @@ describe("focused subagent view slash commands", () => {
 		expect(t.view.prompt).not.toHaveBeenCalled();
 	});
 
-	it("answers a side file command from the focused view, but not one that shadows a main-only builtin", async () => {
-		const side = (name: string, content: string) => ({
-			name,
-			description: "",
-			content,
-			side: true,
+	it("submits a native Markdown file command to the focused session", async () => {
+		const command = {
+			name: "sitrep",
+			description: "Situation report",
+			content: "Report. Focus: $ARGUMENTS",
 			source: "via OMP User",
-		});
-		const t = createFocused(
-			{},
-			{ fileSlashCommands: new Set(["sitrep", "clear"]) },
-			{ slashCommands: [side("sitrep", "Report. Focus: $ARGUMENTS"), side("clear", "Side")] },
-		);
+		};
+		const t = createFocused({ slashCommands: [command] }, { fileSlashCommands: new Set(["sitrep"]) });
 		await t.submit("/sitrep the migration");
-		expect(t.ctx.handleBtwCommand).toHaveBeenCalledWith(
-			"Report. Focus: the migration",
-			undefined,
+		expect(t.view.prompt).toHaveBeenCalledWith(
 			"/sitrep the migration",
+			expect.objectContaining({ streamingBehavior: "steer" }),
 		);
-		expect(t.editor.text()).toBe("");
-
-		await t.submit("/clear");
-		expect(t.ctx.handleBtwCommand).toHaveBeenCalledTimes(1);
-		expect(t.ctx.showStatus).toHaveBeenCalledTimes(1);
-		expect(t.editor.text()).toBe("/clear");
-		expect(t.view.prompt).not.toHaveBeenCalled();
+		expect(t.session.prompt).not.toHaveBeenCalled();
 	});
 
 	it("sets the focused agent's thinking level with /effort, leaving the main session alone", async () => {

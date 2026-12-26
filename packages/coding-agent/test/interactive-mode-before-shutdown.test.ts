@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "bun:test";
-import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionRuntime } from "../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import type {
 	Extension,
 	ExtensionActions,
@@ -9,13 +9,15 @@ import type {
 	ExtensionHandler,
 	SessionBeforeShutdownEvent,
 	SessionBeforeShutdownResult,
-} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+} from "../src/extensibility/extensions/types";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { postmortem } from "@oh-my-pi/pi-utils";
+import { rememberBuiltinRunner, withBuiltinRunner } from "../src/session/agent-session-internal";
+import type { AgentSessionConfig } from "../src/session/agent-session-types";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
 describe("InteractiveMode pre-quit extension gate", () => {
@@ -56,13 +58,8 @@ describe("InteractiveMode pre-quit extension gate", () => {
 		resolvedPath: "/test/before-shutdown.ts",
 		handlers,
 		tools: new Map(),
-		assistantThinkingRenderers: [],
-		assistantTextRenderers: [],
-		transcriptPresenters: [],
-		linkSchemes: [],
 		fileWriteFallbackHandlers: [],
 		fileDeleteFallbackHandlers: [],
-		messageRenderers: new Map(),
 		composerShapes: new Map(),
 		commands: new Map(),
 		flags: new Map(),
@@ -72,9 +69,11 @@ describe("InteractiveMode pre-quit extension gate", () => {
 	const h = useModeHarness({
 		startTerminal: true,
 		sessionManager: dir => SessionManager.inMemory(dir),
-		session: ({ dir, modelRegistry, sessionManager }) => ({
-			extensionRunner: new ExtensionRunner([extension], new ExtensionRuntime(), dir, sessionManager, modelRegistry),
-		}),
+		session: ({ dir, modelRegistry, sessionManager }) =>
+			withBuiltinRunner(
+				{} as AgentSessionConfig,
+				new ExtensionRunner([extension], new ExtensionRuntime(), dir, sessionManager, modelRegistry),
+			),
 	});
 
 	beforeEach(async () => {
@@ -285,36 +284,36 @@ async function createShutdownHost() {
 		onError() {},
 		async emit() {},
 	};
+	const session = {
+		get isStreaming() {
+			return state.streaming;
+		},
+		get queuedMessageCount() {
+			return state.queued;
+		},
+		get hasAdmittedSubmission() {
+			return state.admitted > 0;
+		},
+		get isRunActive() {
+			return state.runActive;
+		},
+		async waitForIdle() {},
+		onBeforeSessionSwitchHooks: () => () => {},
+		waitForAdmittedSubmissions() {
+			if (state.admitted === 0) return Promise.resolve();
+			const settled = Promise.withResolvers<void>();
+			state.settleAdmitted = settled.resolve;
+			return settled.promise;
+		},
+	};
+	rememberBuiltinRunner(session, runner as unknown as ExtensionRunner);
 	// Own data properties shadow the mode's accessors (which read private state this fake never has).
 	const host = Object.create(
 		InteractiveMode.prototype,
 		Object.getOwnPropertyDescriptors({
 			shutdownRequested: false,
 			syncComposerShape() {},
-			syncExtensionLinks() {},
-			session: {
-				extensionRunner: runner,
-				get isStreaming() {
-					return state.streaming;
-				},
-				get queuedMessageCount() {
-					return state.queued;
-				},
-				get hasAdmittedSubmission() {
-					return state.admitted > 0;
-				},
-				get isRunActive() {
-					return state.runActive;
-				},
-				async waitForIdle() {},
-				onBeforeSessionSwitchHooks: () => () => {},
-				waitForAdmittedSubmissions() {
-					if (state.admitted === 0) return Promise.resolve();
-					const settled = Promise.withResolvers<void>();
-					state.settleAdmitted = settled.resolve;
-					return settled.promise;
-				},
-			},
+			session,
 			hasPendingSubmission: () => state.pendingSubmission,
 			async shutdown() {
 				state.closed = true;

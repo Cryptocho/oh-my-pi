@@ -1,19 +1,14 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * Framed extension and hook messages: a card headed by the message's type
- * with its text as Markdown, or whatever the extension's renderer returns.
+ * Persisted custom messages: a card headed by the message's type with its
+ * text rendered as Markdown.
  *
- * - The renderer is asked again whenever the expansion changes; when it
- *   returns nothing or throws, the card shows (a broken renderer must not
- *   hide its persisted message).
- * - With `collapseAfterLines`, the card is collapsible and clamps the body
- *   while collapsed.
  * - `/live` delegations show as a compact callout; the user's finished spoken
  *   turn ({@link SpokenTurnBlock}) reads as a right-aligned bubble.
  *
- * Terminal look: `omp.custom*` / `omp.hook` (`src/ui/styles/messages/frame.ts`).
+ * Terminal look: `omp.custom*` (`src/ui/styles/messages/frame.ts`).
  */
-import { computed, type JSXNode, type Reactive, untrack } from "@oh-my-pi/pi-tui";
+import type { JSXNode, Reactive } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { TspTone } from "@oh-my-pi/pi-wire";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "../../../session/transcript/messages";
@@ -21,14 +16,12 @@ import { cardExpansion } from "../expansion";
 
 /** The message a frame shows. */
 export interface FramedMessage {
+	readonly role?: string;
 	readonly customType: string;
 	readonly content:
 		| string
 		| readonly ({ readonly type: string; readonly text?: string } | { readonly type: string })[];
 }
-
-/** An extension's renderer: nodes for the message, or undefined for the default card. */
-export type FrameRenderer = (expanded: boolean) => JSXNode | undefined;
 
 /** How a framed message is presented. */
 export interface MessageFrameProps {
@@ -42,7 +35,6 @@ export interface MessageFrameProps {
 	readonly borderColor?: string;
 	/** Clamp the body to this many lines while collapsed (and make the card collapsible). */
 	readonly collapseAfterLines?: number;
-	readonly renderer?: FrameRenderer;
 	readonly expanded: Reactive<boolean>;
 	readonly onToggle?: (expanded: boolean) => void;
 }
@@ -71,31 +63,11 @@ export function messageText(content: FramedMessage["content"]): string {
 /** A framed message. */
 export function MessageFrame(props: MessageFrameProps): JSXNode {
 	const { expanded, toggle } = cardExpansion(props.expanded, props.onToggle);
-	const rendered = computed(() => {
-		const renderer = props.renderer;
-		if (!renderer) return undefined;
-		const open = expanded();
-		return untrack(() => {
-			try {
-				return renderer(open) ?? undefined;
-			} catch {
-				return undefined;
-			}
-		});
-	});
 	const text = messageText(props.message.content);
 	const collapse = props.collapseAfterLines;
 	const tag = props.message.customType;
 	return () => {
-		const custom = rendered();
-		if (custom !== undefined) {
-			return untrack(() => (
-				<col role={props.role} onToggle={toggle}>
-					{custom}
-				</col>
-			));
-		}
-		return untrack(() => (
+		return (
 			<card
 				role={props.role}
 				tone={props.borderColor ? BORDER_TONE[props.borderColor] : undefined}
@@ -114,17 +86,12 @@ export function MessageFrame(props: MessageFrameProps): JSXNode {
 			>
 				<md text={text} />
 			</card>
-		));
+		);
 	};
 }
 
-/** An extension's custom message (`custom` role; legacy hook messages and live delegations included). */
-export function CustomMessageBlock(props: {
-	message: FramedMessage & { readonly role?: string };
-	expanded: Reactive<boolean>;
-	renderer?: FrameRenderer;
-	onToggle?: (expanded: boolean) => void;
-}): JSXNode {
+/** A persisted custom message. */
+export function CustomMessageBlock(props: { message: FramedMessage; expanded: Reactive<boolean> }): JSXNode {
 	if (props.message.customType === LIVE_DELEGATION_MESSAGE_TYPE) {
 		const text = replaceTabs(messageText(props.message.content));
 		return (
@@ -140,15 +107,14 @@ export function CustomMessageBlock(props: {
 			</col>
 		);
 	}
-	const hook = props.message.role === "hookMessage";
+	const legacyHook = props.message.role === "hookMessage";
 	return (
 		<MessageFrame
 			message={props.message}
-			role={hook ? "omp.hook" : "omp.custom"}
-			icon={hook ? "icon.extensionHook" : "icon.package"}
-			renderer={props.renderer}
+			role={legacyHook ? "omp.hook" : "omp.custom"}
+			icon={legacyHook ? "icon.extensionHook" : "icon.package"}
+			collapseAfterLines={legacyHook ? 5 : undefined}
 			expanded={props.expanded}
-			onToggle={props.onToggle}
 		/>
 	);
 }
@@ -159,27 +125,5 @@ export function SpokenTurnBlock(props: { text: string }): JSXNode {
 		<row role="omp.user.spoken" justify="end">
 			<text wrap="word" spans={[{ t: replaceTabs(props.text), s: "customMessageLabel em" }]} />
 		</row>
-	);
-}
-
-/** Lines of a hook message's body shown before the fold while collapsed. */
-const HOOK_COLLAPSED_LINES = 5;
-
-/** A hook's message. */
-export function HookMessageBlock(props: {
-	message: FramedMessage;
-	expanded: Reactive<boolean>;
-	renderer?: FrameRenderer;
-	onToggle?: (expanded: boolean) => void;
-}): JSXNode {
-	return (
-		<MessageFrame
-			message={props.message}
-			role="omp.hook"
-			collapseAfterLines={HOOK_COLLAPSED_LINES}
-			renderer={props.renderer}
-			expanded={props.expanded}
-			onToggle={props.onToggle}
-		/>
 	);
 }

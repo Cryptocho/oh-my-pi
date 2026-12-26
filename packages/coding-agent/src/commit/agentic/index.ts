@@ -7,7 +7,7 @@ import { resolvePrimaryModel } from "../../commit/model-selection";
 import type { CommitCommandArgs, ConventionalAnalysis, NumstatEntry } from "../../commit/types";
 import { ModelRegistry } from "../../config/model-registry";
 import { Settings } from "../../config/settings";
-import { discoverAuthStorage, discoverContextFiles, loadCliExtensionProviders } from "../../sdk";
+import { discoverAuthStorage, discoverContextFiles } from "../../sdk";
 import type { AuthStorage } from "../../session/auth-storage";
 import { abortOnGitFailure, pushOrAbort } from "../execute";
 import { runCommitAgentSession } from "./agent";
@@ -48,7 +48,6 @@ async function runAgenticCommitWithAuth(
 	process.stdout.write("● Resolving model...\n");
 	const modelRegistry = new ModelRegistry(authStorage);
 	await modelRegistry.refresh();
-	await loadCliExtensionProviders(modelRegistry, settings, cwd);
 	const stagedFilesPromise = (async () => {
 		let stagedFiles = await repo.changedFiles({ cached: true });
 		if (stagedFiles.length === 0) {

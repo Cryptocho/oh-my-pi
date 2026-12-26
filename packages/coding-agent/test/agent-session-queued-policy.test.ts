@@ -6,11 +6,12 @@ import { createMockModel, type MockResponseSource } from "@oh-my-pi/pi-ai/provid
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { BeforeAgentStartEvent, Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { createExtensionRuntime } from "../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../src/extensibility/extensions/runner";
+import type { BeforeAgentStartEvent, Extension } from "../src/extensibility/extensions/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { withBuiltinRunner } from "../src/session/agent-session-internal";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
@@ -29,13 +30,8 @@ function extension(name: string, handler: (event: BeforeAgentStartEvent) => Prom
 			["before_agent_start", [async (...args: unknown[]) => handler(args[0] as BeforeAgentStartEvent)]],
 		]),
 		tools: new Map(),
-		assistantThinkingRenderers: [],
-		assistantTextRenderers: [],
-		transcriptPresenters: [],
-		linkSchemes: [],
 		fileWriteFallbackHandlers: [],
 		fileDeleteFallbackHandlers: [],
-		messageRenderers: new Map(),
 		composerShapes: new Map(),
 		commands: new Map(),
 		flags: new Map(),
@@ -116,7 +112,7 @@ describe("queued user delivery policy", () => {
 				options.policy === false ? undefined : { systemPrompt: [...event.systemPrompt, "independent policy"] },
 			),
 		];
-		const runner = new ExtensionRunner(extensions, new ExtensionRuntime(), manager.getCwd(), manager, registry);
+		const runner = new ExtensionRunner(extensions, createExtensionRuntime(), manager.getCwd(), manager, registry);
 		const model = buildModel({
 			id: "mock",
 			name: "mock",
@@ -142,16 +138,20 @@ describe("queued user delivery policy", () => {
 				return mock.stream(model, context, options);
 			},
 		});
-		session = new AgentSession({
-			agent,
-			sessionManager: manager,
-			modelRegistry: registry,
-			extensionRunner: runner,
-			settings: options.settings ?? Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
-			toolRegistry: new Map(options.tools?.map(tool => [tool.name, tool])),
-			builtInToolNames: options.tools?.map(tool => tool.name),
-			rebuildSystemPrompt,
-		});
+		session = new AgentSession(
+			withBuiltinRunner(
+				{
+					agent,
+					sessionManager: manager,
+					modelRegistry: registry,
+					settings: options.settings ?? Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
+					toolRegistry: new Map(options.tools?.map(tool => [tool.name, tool])),
+					builtInToolNames: options.tools?.map(tool => tool.name),
+					rebuildSystemPrompt,
+				},
+				runner,
+			),
+		);
 		session.subscribe(event => {
 			if (event.type === "message_end") delivered.push(event.message);
 		});

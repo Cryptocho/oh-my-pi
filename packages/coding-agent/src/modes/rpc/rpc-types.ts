@@ -4,7 +4,7 @@
  * Commands are sent as JSON lines on stdin.
  * Responses and events are emitted as JSON lines on stdout.
  */
-import type { AgentMessage, AgentToolResult, ThinkingLevel, ToolLoadMode } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	AssistantMessage,
@@ -36,7 +36,6 @@ import type { LivePhase } from "../view-model/apps/live-visualizer";
 import type { RpcMessagesPage } from "./rpc-messages";
 import type { GoalModeState } from "../../goals/state";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
-import type { BtwHistoryRecord } from "../../session/btw-history";
 import type { StatusFacts } from "../../ui/status/facts";
 import type { EffectiveStatusSettings } from "../../ui/status/segments";
 import type { DashboardReportRange, RemoteDashboardReport, RemoteUsageReport } from "../../remote/report-provider";
@@ -119,8 +118,6 @@ export type RpcCommand =
 	| { id?: string; type: "get_entries"; since?: string }
 	| { id?: string; type: "get_tree" }
 	| { id?: string; type: "set_todos"; phases: TodoPhase[] }
-	| { id?: string; type: "set_host_tools"; tools: RpcHostToolDefinition[] }
-	| { id?: string; type: "set_host_uri_schemes"; schemes: RpcHostUriSchemeDefinition[] }
 	| { id?: string; type: "set_subagent_subscription"; level: RpcSubagentSubscriptionLevel }
 	| { id?: string; type: "set_event_filter"; events: string[] | null; messageUpdates?: RpcMessageUpdates }
 	| { id?: string; type: "get_subagents" }
@@ -216,12 +213,7 @@ export type RpcCommand =
 			cursor: number;
 			suggestion: string;
 			accepted: boolean;
-	  }
-
-	// Side questions (/btw); answers stream as `btw_delta` / `btw_record` frames
-	| { id?: string; type: "btw"; question: string; recordId?: string; inject?: boolean }
-	| { id?: string; type: "btw_cancel"; recordId?: string }
-	| { id?: string; type: "get_btw_history" };
+	  };
 
 // ============================================================================
 // RPC State
@@ -671,8 +663,6 @@ export type RpcResponse =
 			data: { tree: SessionTreeNode[]; leafId: string | null };
 	  }
 	| { id?: string; type: "response"; command: "set_todos"; success: true; data: { todoPhases: TodoPhase[] } }
-	| { id?: string; type: "response"; command: "set_host_tools"; success: true; data: { toolNames: string[] } }
-	| { id?: string; type: "response"; command: "set_host_uri_schemes"; success: true; data: { schemes: string[] } }
 	| {
 			id?: string;
 			type: "response";
@@ -850,44 +840,8 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "predict_word"; success: true; data: { suffix: string | null } }
 	| { id?: string; type: "response"; command: "predict_word_feedback"; success: true }
 
-	// Side questions (/btw)
-	| { id?: string; type: "response"; command: "btw"; success: true; data: { record: RpcBtwHistoryRecord } }
-	| { id?: string; type: "response"; command: "btw_cancel"; success: true; data: { cancelled: boolean } }
-	| {
-			id?: string;
-			type: "response";
-			command: "get_btw_history";
-			success: true;
-			data: { records: readonly RpcBtwHistoryRecord[] };
-	  }
-
 	// Error response (any command can fail); `code` is an optional machine-readable reason.
 	| { id?: string; type: "response"; command: string; success: false; error: string; code?: string };
-
-// ============================================================================
-// Side question (/btw) frames (stdout)
-// ============================================================================
-
-/**
- * A BTW topic as sent to RPC hosts. The TUI-only `title` heading is never on the wire,
- * which keeps the released record shape: hosts show the topic's opening question.
- */
-export type RpcBtwHistoryRecord = Omit<BtwHistoryRecord, "title">;
-
-/** Text appended to the running side question's latest answer. */
-export interface RpcBtwDeltaFrame {
-	type: "btw_delta";
-	recordId: string;
-	delta: string;
-}
-
-/** Full record snapshot on every lifecycle change: started, complete, cancelled, error. */
-export interface RpcBtwRecordFrame {
-	type: "btw_record";
-	record: RpcBtwHistoryRecord;
-	/** Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`. */
-	inject?: string;
-}
 
 // ============================================================================
 // Subagent Events (stdout)
@@ -959,7 +913,7 @@ export type RpcProjectedSessionEventFrame = RpcAgentSessionEventFrame | RpcDelta
 export type RpcSessionEventFrame = RpcAgentSessionEventFrame | RpcSubagentFrame;
 
 // ============================================================================
-// Extension UI Events (stdout)
+// Native UI Events (stdout)
 // ============================================================================
 /** Positional presentation metadata for an RPC select option. */
 export interface RpcExtensionUISelectOptionDetail {
@@ -1055,7 +1009,6 @@ export type RpcExtensionUIRequest =
 			widgetLines: string[] | undefined;
 			widgetPlacement?: "aboveEditor" | "belowEditor";
 	  }
-	| { type: "extension_ui_request"; id: string; method: "setTitle"; title: string }
 	| { type: "extension_ui_request"; id: string; method: "set_editor_text"; text: string }
 	| {
 			type: "extension_ui_request";
@@ -1072,112 +1025,10 @@ export type RpcExtensionUIRequest =
 	  };
 
 // ============================================================================
-// Host Tool Frames (bidirectional)
+// Native UI Commands (stdin)
 // ============================================================================
 
-export interface RpcHostToolDefinition {
-	name: string;
-	label?: string;
-	description: string;
-	parameters: Record<string, unknown>;
-	hidden?: boolean;
-	/** How this host tool is presented when enabled; omission normalizes to `"discoverable"` at the adapter boundary. */
-	loadMode?: ToolLoadMode;
-	/** Whether this host tool can read `skill://` instruction content. */
-	readsSkillUris?: boolean;
-}
-
-/** Emitted by the RPC server when it needs the host to execute a registered tool. */
-export interface RpcHostToolCallRequest {
-	type: "host_tool_call";
-	id: string;
-	toolCallId: string;
-	toolName: string;
-	arguments: Record<string, unknown>;
-}
-
-/** Emitted by the RPC server when a pending host tool call should be aborted. */
-export interface RpcHostToolCancelRequest {
-	type: "host_tool_cancel";
-	id: string;
-	targetId: string;
-}
-
-/** Sent by the host to stream partial tool updates back to the RPC server. */
-export interface RpcHostToolUpdate {
-	type: "host_tool_update";
-	id: string;
-	partialResult: AgentToolResult<unknown>;
-}
-
-/** Sent by the host to complete a pending tool call. */
-export interface RpcHostToolResult {
-	type: "host_tool_result";
-	id: string;
-	result: AgentToolResult<unknown>;
-	isError?: boolean;
-}
-
-// ============================================================================
-// Host URI Frames (bidirectional)
-// ============================================================================
-
-export interface RpcHostUriSchemeDefinition {
-	/** URL scheme without trailing `://` (e.g. `db`, `notion`). */
-	scheme: string;
-	/** Optional human-readable description for logs/diagnostics. */
-	description?: string;
-	/** When true, the write tool is allowed to dispatch writes to this scheme. */
-	writable?: boolean;
-	/** When true, downstream callers suppress hashline anchors for resolved content. */
-	immutable?: boolean;
-}
-
-export type RpcHostUriOperation = "read" | "write";
-
-/** Emitted by the RPC server when it needs the host to satisfy a URI operation. */
-export interface RpcHostUriRequest {
-	type: "host_uri_request";
-	id: string;
-	operation: RpcHostUriOperation;
-	url: string;
-	/** Present for write operations. */
-	content?: string;
-}
-
-/** Emitted by the RPC server when a pending URI request should be aborted. */
-export interface RpcHostUriCancelRequest {
-	type: "host_uri_cancel";
-	id: string;
-	targetId: string;
-}
-
-/** Sent by the host to complete a pending URI request. */
-export interface RpcHostUriResult {
-	type: "host_uri_result";
-	id: string;
-	/**
-	 * Required for successful `read` results. Ignored for `write` success.
-	 * Set on errors when a textual explanation accompanies `isError`.
-	 */
-	content?: string;
-	/** Defaults to `text/plain` when omitted. */
-	contentType?: "text/markdown" | "application/json" | "text/plain";
-	/** Optional resolution notes propagated to the read tool. */
-	notes?: string[];
-	/** Overrides the scheme-level `immutable` flag for this single resolution. */
-	immutable?: boolean;
-	/** When true, surface the result content as an error to the caller. */
-	isError?: boolean;
-	/** Optional error message; preferred over `content` for error surfacing. */
-	error?: string;
-}
-
-// ============================================================================
-// Extension UI Commands (stdin)
-// ============================================================================
-
-/** Response to an extension UI request */
+/** Response to an active native UI request */
 export type RpcExtensionUIResponse =
 	| { type: "extension_ui_response"; id: string; value: string }
 	| { type: "extension_ui_response"; id: string; confirmed: boolean }

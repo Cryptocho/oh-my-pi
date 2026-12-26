@@ -6,7 +6,7 @@ import { cfgDoubleEscapeAction } from "@oh-my-pi/pi-coding-agent/modes/settings"
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { vocalizer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 import * as logger from "@oh-my-pi/pi-utils/logger";
-import { createInputContext, type InputContextOptions, pngImage, submitDraft } from "./helpers/tcodingagen16";
+import { createInputContext, type InputContextOptions, submitDraft } from "./helpers/tcodingagen16";
 
 const INTERRUPT = { reason: USER_INTERRUPT_LABEL };
 
@@ -91,166 +91,19 @@ describe("InputController escape behavior", () => {
 		expect(t.onInput).toHaveBeenCalledTimes(1);
 	});
 
-	it("runs /btw as a builtin side request instead of steering the active stream", async () => {
-		const t = setup({ session: { isStreaming: true } });
-		await t.submit("/btw why is it doing that?");
-		expect(t.fn.handleBtwCommand).toHaveBeenCalledWith("why is it doing that?", undefined);
-		expect(t.session.prompt).not.toHaveBeenCalled();
-		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/btw why is it doing that?");
-	});
-
-	describe("side file commands", () => {
-		const sitrep: FileSlashCommand = {
-			name: "sitrep",
-			description: "Situation report",
-			content: "Situation report. Focus: $ARGUMENTS",
-			side: true,
+	it("sends a Markdown file command through the normal user-submission path", async () => {
+		const command: FileSlashCommand = {
+			name: "plain",
+			description: "Plain command",
+			content: "A plain command body",
 			source: "via OMP User",
 		};
-		const plain: FileSlashCommand = { ...sitrep, name: "plain", side: undefined };
-		const malformed = "Report {% if focus %} unclosed";
-
-		function withCommands(commands: FileSlashCommand[], options: InputContextOptions = {}) {
-			const t = setup({
-				...options,
-				ctx: { fileSlashCommands: new Set(commands.map(cmd => cmd.name)), ...options.ctx },
-				session: { slashCommands: commands, ...options.session },
-			});
-			const followUp = (text: string) => {
-				t.editor.setText(text);
-				return t.controller.handleFollowUp();
-			};
-			return { ...t, followUp };
-		}
-
-		/** Compacting, with a `queueCompactionMessage` spy. */
-		function compacting(commands: FileSlashCommand[]) {
-			const queueCompactionMessage = vi.fn();
-			const t = withCommands(commands, { ctx: { queueCompactionMessage }, session: { isCompacting: true } });
-			return { ...t, queued: () => queueCompactionMessage.mock.calls.map(call => call[0]) };
-		}
-
-		it("answers a bare side command as a /btw side question while a turn streams", async () => {
-			const t = withCommands([sitrep], { session: { isStreaming: true } });
-			t.editor.setText("/sitrep");
-			await t.submit("/sitrep");
-
-			expect(t.fn.handleBtwCommand).toHaveBeenCalledWith("Situation report. Focus:", undefined, "/sitrep");
-			expect(t.session.prompt).not.toHaveBeenCalled();
-			expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/sitrep");
-			expect(t.editor.expandedText()).toBe("");
+		const t = setup({
+			ctx: { fileSlashCommands: new Set([command.name]) },
+			session: { slashCommands: [command] },
 		});
-
-		it("passes arguments into the side question, routing namespaced commands by their full name", async () => {
-			for (const name of ["sitrep", "acme:sitrep"]) {
-				const t = withCommands([{ ...sitrep, name }]);
-				await t.submit(`/${name} the migration`);
-				expect(t.fn.handleBtwCommand).toHaveBeenCalledWith(
-					"Situation report. Focus: the migration",
-					undefined,
-					`/${name} the migration`,
-				);
-				expect(t.onInput).not.toHaveBeenCalled();
-			}
-		});
-
-		it("sends a non-side file command to the main session, even with a malformed template", async () => {
-			for (const command of [plain, { ...plain, content: malformed }]) {
-				const t = withCommands([command]);
-				await t.submit("/plain");
-				expect(t.fn.handleBtwCommand).not.toHaveBeenCalled();
-				expect(t.onInput).toHaveBeenCalledTimes(1);
-			}
-		});
-
-		it("reports a malformed side template and hands the submission back on Enter and Ctrl+Enter", async () => {
-			const t = withCommands([{ ...sitrep, content: malformed }]);
-			await t.submit("/sitrep the migration");
-			expect(t.editor.expandedText()).toBe("/sitrep the migration");
-			await t.followUp("/sitrep again");
-			expect(t.editor.expandedText()).toBe("/sitrep again");
-
-			expect(t.ctx.showError).toHaveBeenCalledTimes(2);
-			expect(t.fn.handleBtwCommand).not.toHaveBeenCalled();
-			expect(t.onInput).not.toHaveBeenCalled();
-			expect(t.editor.addToHistory).not.toHaveBeenCalled();
-		});
-
-		it("lets a skill win over a side file command registered under its /skill: name", async () => {
-			const t = compacting([{ ...sitrep, name: "skill:foo" }]);
-			t.fn.skillCommands.set("skill:foo", {});
-			await t.submit("/skill:foo");
-			await t.followUp("/skill:foo");
-			expect(t.fn.handleBtwCommand).not.toHaveBeenCalled();
-			expect(t.queued()).toEqual(["/skill:foo", "/skill:foo"]);
-		});
-
-		it("lets an extension command of the same name win over a side file command", async () => {
-			const extensionRunner = {
-				getShortcuts: () => new Map(),
-				getCommand: (name: string) => (name === "sitrep" ? { name } : undefined),
-				hasHandlers: () => false,
-			};
-			const t = withCommands([sitrep], { session: { extensionRunner } });
-			await t.submit("/sitrep");
-			expect(t.fn.handleBtwCommand).not.toHaveBeenCalled();
-			expect(t.session.prompt).toHaveBeenCalledWith("/sitrep", { images: undefined, richText: ["/sitrep"] });
-		});
-
-		it("answers Enter and Ctrl+Enter side commands during compaction instead of queueing them", async () => {
-			const t = compacting([sitrep]);
-			await t.followUp("/sitrep the migration");
-			expect(t.editor.expandedText()).toBe("");
-			await t.submit("/sitrep");
-			expect(t.fn.handleBtwCommand.mock.calls).toEqual([
-				["Situation report. Focus: the migration", undefined, "/sitrep the migration"],
-				["Situation report. Focus:", undefined, "/sitrep"],
-			]);
-			expect(t.queued()).toEqual([]);
-		});
-
-		it("still queues Ctrl+Enter non-side and builtin-named commands during compaction", async () => {
-			const t = compacting([plain, { ...sitrep, name: "compact" }]);
-			await t.followUp("/plain");
-			await t.followUp("/compact");
-			expect(t.fn.handleBtwCommand).not.toHaveBeenCalled();
-			expect(t.queued()).toEqual(["/plain", "/compact"]);
-		});
-
-		it("does not carry an Enter side command's attached image into the next submission", async () => {
-			const t = withCommands([sitrep]);
-			t.editor.pendingImages.push(pngImage());
-			t.editor.pendingImageLinks.push(undefined);
-			await t.submit("/sitrep [Image #1]");
-			expect(t.fn.handleBtwCommand).toHaveBeenCalledTimes(1);
-			expect(t.editor.pendingImages).toEqual([]);
-
-			await t.submit("next message");
-			expect(t.fn.startPendingSubmission).toHaveBeenCalledWith(
-				expect.objectContaining({ text: "next message", images: undefined }),
-				expect.anything(),
-			);
-		});
-
-		it("keeps text typed while an input hook delays a side command", async () => {
-			const extensionRunner = {
-				getShortcuts: () => new Map(),
-				getCommand: () => undefined,
-				hasHandlers: (event: string) => event === "input",
-				emitInput: vi.fn(async () => {
-					t.editor.setText("typed while the hook ran");
-					return undefined;
-				}),
-			};
-			const t = withCommands([sitrep], { session: { extensionRunner } });
-			t.editor.pendingImages.push(pngImage());
-			t.editor.pendingImageLinks.push(undefined);
-			await t.submit("/sitrep [Image #1]");
-
-			expect(t.fn.handleBtwCommand).toHaveBeenCalledTimes(1);
-			expect(t.editor.expandedText()).toBe("typed while the hook ran");
-			expect(t.editor.pendingImages).toEqual([]);
-		});
+		await t.submit("/plain");
+		expect(t.onInput).toHaveBeenCalledTimes(1);
 	});
 
 	it("requires a double-Esc to abort the turn, backgrounding running tools only when a message was queued", () => {
@@ -351,21 +204,6 @@ describe("InputController escape behavior", () => {
 		expect(t.session.abort).not.toHaveBeenCalled();
 		t.esc();
 		expect(t.session.abort).toHaveBeenCalledWith(INTERRUPT);
-	});
-
-	it("dismisses an active /btw panel before the stream, pending submission, bash, loop and maintenance", () => {
-		const t = setup({
-			ctx: { working: "turn", loopModeEnabled: true },
-			session: { isStreaming: true, isBashRunning: true, isCompacting: true },
-		});
-		t.fn.hasActiveBtw.mockReturnValue(true);
-		t.esc();
-
-		expect(t.fn.handleBtwEscape).toHaveBeenCalledTimes(1);
-		expect(t.fn.cancelPendingSubmission).not.toHaveBeenCalled();
-		for (const abort of ["clearQueue", "abort", "abortBash", "abortCompaction"] as const)
-			expect(t.session[abort]).not.toHaveBeenCalled();
-		expect(t.ctx.loopModeEnabled).toBe(true);
 	});
 
 	it("requires a second Esc to abort a streaming turn, including one just submitted", async () => {

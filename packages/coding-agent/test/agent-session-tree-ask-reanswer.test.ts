@@ -7,13 +7,12 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Agent, AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { AskToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
 
-const TEST_MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const TEST_MODEL = getBundledModel("openai-codex", "gpt-6.1-sol")!;
 const ASK_ID = "ask-call-1";
 const READ_ID = "read-call-1";
 const ORIGINAL_HTML = `<form>
@@ -36,7 +35,7 @@ afterEach(async () => {
 	for (const session of sessions.splice(0)) await session.dispose();
 });
 
-function createTestSession(options: { extensionRunner?: ExtensionRunner; obfuscator?: SecretObfuscator } = {}) {
+function createTestSession(options: { obfuscator?: SecretObfuscator } = {}) {
 	const session = new AgentSession({
 		agent: new Agent({
 			getApiKey: () => "test-key",
@@ -213,35 +212,6 @@ describe("AgentSession tree navigation onto an ask toolResult", () => {
 		expect(sm.getLeafId()).toBe(targetId);
 		await session.waitForIdle();
 		expect(continueSpy).not.toHaveBeenCalled();
-	});
-
-	it("summarizes the abandoned branch, including the replaced answer, on a re-answer completion", async () => {
-		const capturedEntryIds: string[][] = [];
-		const extensionRunner = {
-			hasHandlers: vi.fn((eventType: string) => eventType === "session_before_tree"),
-			emit: vi.fn(async (event: { type: string; preparation?: { entriesToSummarize: Array<{ id: string }> } }) => {
-				if (event.type !== "session_before_tree" || !event.preparation) return undefined;
-				capturedEntryIds.push(event.preparation.entriesToSummarize.map(e => e.id));
-				// Stub summary skips the model-backed summarizer.
-				return { summary: { summary: "stub summary" } };
-			}),
-		} as unknown as ExtensionRunner;
-		const { session, sm } = createTestSession({ extensionRunner });
-		const { askCallEntryId, tr1Id } = seedAsk(sm);
-
-		await session.navigateTree(tr1Id, { allowAskReopen: true });
-		const result = await session.navigateTree(tr1Id, {
-			allowAskReopen: true,
-			summarize: true,
-			reanswerAskResult: answer("production"),
-		});
-
-		expect(result.cancelled).toBe(false);
-		expect(result.summaryEntry).toBeDefined();
-		// The staging answer is neither on the new leaf's path nor the branch point; omitting it loses that choice.
-		expect(capturedEntryIds).toHaveLength(1);
-		expect(capturedEntryIds[0]).toContain(tr1Id);
-		expect(capturedEntryIds[0]).not.toContain(askCallEntryId);
 	});
 
 	it("keeps recovered ask arguments masked when secret obfuscation is active", async () => {

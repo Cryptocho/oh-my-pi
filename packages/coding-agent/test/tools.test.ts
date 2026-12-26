@@ -360,8 +360,8 @@ describe("Coding Agent Tools", () => {
 			expect(text).toContain("print('old')");
 			expect(text).not.toContain('"cell_type"');
 
-			const noLspEditTool = wrapToolWithMetaNotice(new EditTool({ ...session, enableLsp: false }));
-			await noLspEditTool.execute("edit", {
+			const editTool = wrapToolWithMetaNotice(new EditTool(session));
+			await editTool.execute("edit", {
 				path: notebookPath,
 				old_string: "print('old')",
 				new_string: "print('new')",

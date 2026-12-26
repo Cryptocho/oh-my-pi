@@ -12,7 +12,8 @@ import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
-import { AgentSession, type AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { parseTypedRichText, richTextToLlmText } from "@oh-my-pi/pi-coding-agent/atoms";
 import {
@@ -212,7 +213,7 @@ describe("model mentions", () => {
 					{
 						path: "review.ts",
 						resolvedPath: "/review.ts",
-						source: "project",
+						source: "bundled",
 						command: { name: "review", description: "Review", execute: (_args, _ctx, raw) => `Review (${raw})` },
 					},
 				],

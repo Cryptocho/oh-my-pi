@@ -14,10 +14,10 @@ import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { type ResolvedModelRoleValue, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import type { ExtensionAskDialogResult, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
-import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { ExtensionAskDialogResult, ExtensionUIContext } from "../src/extensibility/extensions";
+import { ExtensionRuntime } from "../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../src/extensibility/extensions/runner";
+import { builtinRunnerFor, rememberBuiltinRunner } from "../src/session/agent-session-internal";
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
@@ -171,7 +171,6 @@ class FakeAgentSession {
 	model: Model | undefined;
 	thinkingLevel: ConfiguredThinkingLevel | undefined;
 	customCommands: unknown[] = [];
-	extensionRunner: ExtensionRunner | undefined = undefined;
 	isStreaming = false;
 	queuedMessageCount = 0;
 	systemPrompt = "system";
@@ -500,7 +499,7 @@ interface HarnessOptions {
 	sessionUpdateHook?: (notification: SessionNotification) => Promise<void> | void;
 	permissionHandler?: (request: RequestPermissionRequest) => void;
 	/** Gives each session the factory creates a real extension runner with no extensions. */
-	extensionRunners?: boolean;
+	withBuiltinRunner?: boolean;
 	/** Exposed to each created session's `modelRegistry` for MCP credential round-trips. */
 	authStorage?: AuthStorage;
 	/** Models each created session only lists after its background model refresh. */
@@ -618,14 +617,15 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 		const session = new FakeAgentSession(cwd);
 		if (options.undiscoveredModels) session.undiscoveredModels = [...options.undiscoveredModels];
 		if (options.authStorage) session.authStorage = options.authStorage;
-		if (options.extensionRunners) {
-			session.extensionRunner = new ExtensionRunner(
+		if (options.withBuiltinRunner) {
+			const runner = new ExtensionRunner(
 				[],
 				new ExtensionRuntime(),
 				cwd,
 				session.sessionManager,
 				{} as ModelRegistry,
 			);
+			rememberBuiltinRunner(session, runner);
 		}
 		const setToolUIContext = vi.fn();
 		sessions.push(session);
@@ -858,7 +858,7 @@ describe("ACP agent", () => {
 		const elicitations: CreateElicitationRequest[] = [];
 		const permissions: RequestPermissionRequest[] = [];
 		const { harness, sessionId, session } = await openSession({
-			extensionRunners: true,
+			withBuiltinRunner: true,
 			elicitationHandler: async request => {
 				elicitations.push(request);
 				return { action: "accept", content: { value: "Yes" } };
@@ -874,7 +874,7 @@ describe("ACP agent", () => {
 		expect(chunkTexts(harness).length).toBeGreaterThan(0);
 		expect(harness.updates.every(update => update.sessionId === sessionId)).toBe(true);
 
-		expect(await session.extensionRunner?.getUIContext().select("Continue?", ["Yes", "No"])).toBe("Yes");
+		expect(await builtinRunnerFor(session)?.getUIContext().select("Continue?", ["Yes", "No"])).toBe("Yes");
 		expect(elicitations.map(request => request.sessionId)).toEqual([sessionId]);
 		await session.clientBridge?.requestPermission?.({ toolCallId: "call", toolName: "test", title: "Run tool" }, []);
 		expect(permissions.map(request => request.sessionId)).toEqual([sessionId]);
@@ -1509,35 +1509,6 @@ describe("ACP agent", () => {
 		await expect(harness.agent.extMethod("omp/sessions/listAll", { limit: 2 })).rejects.toThrow(
 			"Unknown ACP ext method",
 		);
-	});
-
-	it("lists extension modules configured for the requested project, not the ACP process", async () => {
-		const harness = await createHarness();
-		const other = path.join(harness.cwdA, "other");
-		const target = path.join(harness.cwdB, "fleet");
-		await Bun.write(path.join(other, "package.json"), JSON.stringify({ omp: { extensions: ["./wrong.ts"] } }));
-		await Bun.write(path.join(other, "wrong.ts"), "export default function wrong() {}\n");
-		await Bun.write(path.join(target, "package.json"), JSON.stringify({ omp: { extensions: ["./hello.ts"] } }));
-		await Bun.write(path.join(target, "hello.ts"), "export default function hello() {}\n");
-		await Bun.write(path.join(harness.cwdA, ".omp", "config.yml"), "extensions:\n  - ./other\n");
-		await Bun.write(
-			path.join(harness.cwdB, ".omp", "config.yml"),
-			"extensions:\n  - ./fleet\ndisabledExtensions:\n  - extension-module:hello\n",
-		);
-		cfgExtensions.set(Settings.instance, [other]);
-
-		const result = await harness.agent.extMethod("_omp/extensions", { cwd: harness.cwdB });
-		const ids = (result.extensions as Array<{ id: string }>).map(extension => extension.id);
-		expect(result.extensions).toContainEqual(
-			expect.objectContaining({
-				id: "extension-module:hello",
-				path: path.join(target, "hello.ts"),
-				state: "disabled",
-				disabledReason: "item-disabled",
-				source: expect.objectContaining({ level: "project" }),
-			}),
-		);
-		expect(ids).not.toContain("extension-module:wrong");
 	});
 
 	const steer = (harness: AgentHarness, params: unknown) =>
@@ -2201,31 +2172,9 @@ describe("ACP agent", () => {
 
 		const names = advertisedCommands(harness, sessionId).map(command => command.name);
 		expect(names).toEqual(expect.arrayContaining(["fast", "plan", "retry", "force", "handoff", "skill:sample"]));
-		const hidden = ["settings", "copy", "loop", "login", "new", "fork", "btw", "delete", "resume"];
-		hidden.push("agents", "extensions", "hotkeys");
+		const hidden = ["settings", "copy", "loop", "login", "new", "fork", "delete", "resume"];
+		hidden.push("agents", "hotkeys");
 		expect(names.filter(name => hidden.includes(name))).toEqual([]);
-	});
-
-	it("includes extension-registered commands in available_commands_update and excludes ACP-builtin collisions", async () => {
-		const { harness, sessionId, session } = await openSession();
-		// Extension command colliding with a custom TS command; extension wins (dispatch order).
-		session.customCommands = [{ command: { name: "my-ext-cmd", description: "Custom TS version" } }];
-		// "fast" collides with an ACP builtin; "model:foo" would dispatch to the `/model` builtin.
-		(session as { extensionRunner: unknown }).extensionRunner = {
-			getRegisteredCommands: (reserved?: Set<string>) =>
-				[
-					{ name: "my-ext-cmd", description: "Extension command", handler: async () => {} },
-					{ name: "fast", description: "Would shadow builtin", handler: async () => {} },
-					{ name: "model:foo", description: "Colon-shadowed by /model", handler: async () => {} },
-				].filter(cmd => !reserved?.has(cmd.name)),
-		};
-		await promptText(harness, sessionId, "/reload keep");
-
-		const commands = advertisedCommands(harness, sessionId);
-		const names = commands.map(command => command.name);
-		expect(commands.find(command => command.name === "my-ext-cmd")?.description).toBe("Extension command");
-		expect(names.filter(name => name === "fast")).toHaveLength(1);
-		expect(names).not.toContain("model:foo");
 	});
 
 	it("executes skill commands through custom skill messages", async () => {
@@ -3316,15 +3265,15 @@ describe("ACP agent", () => {
 			const messages: string[] = [];
 			const { session } = await openSession({
 				clientCapabilities,
-				extensionRunners: true,
+				withBuiltinRunner: true,
 				elicitationHandler: async request => {
 					messages.push(request.message);
 					return { action: "accept", content: { value: "Yes" } };
 				},
 			});
 			// Commands such as /review branch on hasUI and cancel when the selector answers nothing.
-			expect(session.extensionRunner?.hasUI()).toBe(true);
-			expect(await session.extensionRunner?.getUIContext().select("Spend a saved reset?", ["Yes", "No"])).toBe(
+			expect(builtinRunnerFor(session)?.hasUI()).toBe(true);
+			expect(await builtinRunnerFor(session)?.getUIContext().select("Spend a saved reset?", ["Yes", "No"])).toBe(
 				answer,
 			);
 			expect(messages).toEqual([...asked]);

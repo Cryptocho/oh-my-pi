@@ -36,7 +36,6 @@ import {
 	cfgComposerPredictionTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { DEFAULT_USAGE_ITEMS, USAGE_ITEMS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
-import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import {
 	cfgProvidersMaxInFlightRequests,
 	cfgRetryFallbackChains,
@@ -1325,6 +1324,7 @@ describe("Settings", () => {
 			["stt.modelName", "fast", { dictation: "local/whisper-base" }, {}],
 			["stt.modelName", "balanced", { dictation: "local/whisper-small" }, {}],
 			["stt.modelName", "turbo", { dictation: "local/whisper-large-v3-turbo" }, {}],
+			chainCase("providers.webSearch", "deepseek", "web", ["web/deepseek"]),
 			chainCase("providers.webSearch", "exa", "web", webExaCandidates),
 			chainCase("providers.image", "xai", "image", prioritized("image", ["xai/grok-imagine-image"])),
 		];
@@ -1571,20 +1571,6 @@ describe("Settings", () => {
 				),
 			).rejects.toThrow("Provider request limits must be positive numbers: openai");
 		});
-	});
-
-	it("reports the extensions source level: user for user settings and overrides, project for project settings.json", async () => {
-		await writeSettings({ extensions: ["../user-ext"] });
-		const settings = await init();
-		expect(settings.extensionsSourceLevel()).toBe("user");
-		cfgExtensions.override(settings, ["../override-ext"]);
-		expect(settings.extensionsSourceLevel()).toBe("user");
-
-		cfgExtensions.clearOverride(settings);
-		await Bun.write(projectSettingsJson(), JSON.stringify({ extensions: ["../project-ext"] }));
-		await settings.reloadFromDisk();
-		expect(cfgExtensions.get(settings)).toContain("../project-ext");
-		expect(settings.extensionsSourceLevel()).toBe("project");
 	});
 
 	describe("project settings.json parse warnings", () => {

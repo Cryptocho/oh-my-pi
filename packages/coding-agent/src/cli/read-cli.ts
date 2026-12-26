@@ -15,7 +15,7 @@ import { loadSkills } from "../extensibility/skills";
 import { closeDaemonClient } from "../daemon/client";
 import { discoverAndLoadMCPTools } from "../mcp/loader";
 import { MCPManager } from "../mcp/manager";
-import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
+import { discoverAuthStorage } from "../sdk";
 import type { AuthStorage } from "../session/auth-storage";
 import type { ToolSession } from "../tools";
 import { parseReadUrlTarget } from "../tools/fetch";
@@ -24,7 +24,7 @@ import { ReadTool, splitImageQuestionTarget } from "../tools/read";
 import { renderError } from "../tools/tool-errors";
 import { parseXUrl } from "../web/x";
 
-import { cfgDisabledExtensions, cfgExtensions, cfgSkills } from "../extensibility/settings";
+import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
 import { cfgMcpAllowedServers, cfgMcpEnableProjectConfig } from "../mcp/settings";
 
 export interface ReadCommandArgs {
@@ -66,12 +66,6 @@ export async function runReadCommand(cmd: ReadCommandArgs): Promise<void> {
 				...cfgSkills.get(settings),
 				cwd,
 				disabledExtensions: cfgDisabledExtensions.get(settings),
-				extensionRoots: {
-					explicit: [],
-					mode: "merge",
-					configured: cfgExtensions.get(settings),
-					configuredLevel: settings.extensionsSourceLevel(),
-				},
 			});
 			session.skills = discovered.skills;
 		}
@@ -103,9 +97,8 @@ export async function runReadCommand(cmd: ReadCommandArgs): Promise<void> {
 		const urlTarget = parseReadUrlTarget(cmd.path);
 		if (splitImageQuestionTarget(cmd.path).question || (urlTarget && parseXUrl(urlTarget.path))) {
 			authStorage ??= await discoverAuthStorage(undefined, { settings });
-			const modelRegistry = new ModelRegistry(authStorage);
+			const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
 			await modelRegistry.hydrateCredentialScopedModelCaches();
-			await loadCliExtensionProviders(modelRegistry, settings, cwd);
 			session.modelRegistry = modelRegistry;
 		}
 

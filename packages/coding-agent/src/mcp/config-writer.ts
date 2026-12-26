@@ -91,12 +91,10 @@ export function validateServerName(name: string): string | undefined {
 		return "Server name is too long (max 100 characters)";
 	}
 	// Check for invalid characters. Colons and spaces are allowed so namespaced
-	// plugin servers (e.g. "cloudflare:cloudflare-api" from a Claude Code
-	// marketplace plugin) and human display labels (e.g. "MaaS Slack") can be
-	// persisted: the runtime already accepts them in server names (tool names
-	// sanitize them via createMCPToolName, ownership matches on the raw name) and
-	// `/mcp reauth` writes such names back as a user-config override that shadows
-	// the discovered entry.
+	// imported servers (e.g. "cloudflare:cloudflare-api") and human display
+	// labels (e.g. "MaaS Slack") can be persisted: the runtime accepts them in
+	// server names (tool names are sanitized by createMCPToolName, ownership
+	// matches the raw name) and `/mcp reauth` writes overrides under that name.
 	if (!/^[a-zA-Z0-9_.:-]+(?: [a-zA-Z0-9_.:-]+)*$/.test(name)) {
 		return "Server name can only contain letters, numbers, dash, underscore, dot, colon, and single spaces";
 	}

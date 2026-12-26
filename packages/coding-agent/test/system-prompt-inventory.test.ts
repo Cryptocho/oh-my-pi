@@ -285,16 +285,6 @@ describe("system prompt tool inventory", () => {
 		},
 	);
 
-	it("references mounted-only tools by their bare command name", async () => {
-		const { text } = await prompt({
-			toolNames: ["read", "bash"],
-			tools: TOOLS,
-			mountedCommands: [{ name: "lsp", summary: "Language server." }],
-		});
-		expect(text).toContain("MUST use `lsp` for definitions");
-		expect(text).toContain("MUST run `lsp` references first");
-	});
-
 	it.each([
 		{ toolNames: ["bash"], mountedCommands: [], expected: null },
 		{ toolNames: ["edit"], mountedCommands: [], expected: "`apply_patch`" },

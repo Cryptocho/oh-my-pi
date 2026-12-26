@@ -1,14 +1,4 @@
-import {
-	app,
-	BrowserWindow,
-	clipboard,
-	dialog,
-	ipcMain,
-	Menu,
-	nativeImage,
-	shell,
-	Tray,
-} from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, shell, Tray } from "electron";
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
@@ -26,7 +16,6 @@ import type {
 	ProjectFileTarget,
 	ProjectRef,
 	RpcDesktopFrame,
-	RpcHostFrame,
 } from "./bridge";
 import {
 	importClipboardImage,
@@ -35,7 +24,7 @@ import {
 	resolveProjectTarget,
 	searchProjectFiles,
 } from "./native/project-files";
-import type { RpcCommand } from "../../packages/coding-agent/src/modes/rpc/rpc-types";
+import type { RpcCommand, RpcExtensionUIResponse } from "../../packages/coding-agent/src/modes/rpc/rpc-types";
 
 const fsConstants = nodeFs.constants;
 const MAX_RPC_LINE_BYTES = 1024 * 1024;
@@ -46,13 +35,7 @@ const MAX_PROJECT_PAGE = 200;
 const MAX_STORED_PROJECTS = 32;
 const RPC_REQUEST_TIMEOUT_MS = 120_000;
 const REMOTE_REQUEST_TIMEOUT_MS = 120_000;
-const CLIPBOARD_IMAGE_MIME_TYPES = [
-	"image/png",
-	"image/jpeg",
-	"image/gif",
-	"image/webp",
-	"image/bmp",
-] as const;
+const CLIPBOARD_IMAGE_MIME_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"] as const;
 type ClipboardImageMimeType = (typeof CLIPBOARD_IMAGE_MIME_TYPES)[number];
 const CSP = [
 	"default-src 'self'",
@@ -513,7 +496,7 @@ function registerIpcHandlers(): void {
 		assertTrustedRenderer(event);
 		const connection = requireLocalConnection(connectionId);
 		if (!isRecord(frame) || typeof frame.type !== "string") throw new Error("无效的 OMP RPC frame。");
-		await writeLocalFrame(connection, frame as RpcHostFrame | RpcCommand);
+		await writeLocalFrame(connection, frame as RpcExtensionUIResponse | RpcCommand);
 	});
 
 	ipcMain.handle("local:subscribe", (event, connectionId: unknown) => {
@@ -799,7 +782,10 @@ async function startLocalConnection(project: StoredProject, args: string[]): Pro
 
 function appendLocalOutput(connection: LocalConnection, chunk: Buffer): void {
 	connection.stdoutBuffer += connection.stdoutDecoder.write(chunk);
-	if (Buffer.byteLength(connection.stdoutBuffer, "utf8") > MAX_RPC_LINE_BYTES && !connection.stdoutBuffer.includes("\n")) {
+	if (
+		Buffer.byteLength(connection.stdoutBuffer, "utf8") > MAX_RPC_LINE_BYTES &&
+		!connection.stdoutBuffer.includes("\n")
+	) {
 		emitLocalFrame(connection, { type: "process_error", message: "OMP RPC frame exceeded the transport limit." });
 		requestProcessStop(connection.child);
 		connection.stdoutBuffer = "";
@@ -853,7 +839,10 @@ function receiveLocalLine(connection: LocalConnection, line: string): void {
 	}
 }
 
-function reassembleRpcChunk(connection: LocalConnection, frame: Record<string, unknown>): Record<string, unknown> | undefined {
+function reassembleRpcChunk(
+	connection: LocalConnection,
+	frame: Record<string, unknown>,
+): Record<string, unknown> | undefined {
 	if (frame.type !== "rpc_chunk") {
 		if (connection.pendingChunks) throw new Error("OMP interrupted an RPC chunk sequence.");
 		return frame;
@@ -898,7 +887,8 @@ function reassembleRpcChunk(connection: LocalConnection, frame: Record<string, u
 	pending.nextIndex++;
 	if (pending.receivedBytes > pending.byteLength) throw new Error("OMP RPC chunk exceeded its declared size.");
 	if (pending.nextIndex < pending.count) return undefined;
-	if (pending.receivedBytes !== pending.byteLength) throw new Error("OMP RPC chunk size did not match its declaration.");
+	if (pending.receivedBytes !== pending.byteLength)
+		throw new Error("OMP RPC chunk size did not match its declaration.");
 	connection.pendingChunks = undefined;
 	const reassembled = Buffer.concat(pending.chunks, pending.byteLength).toString("utf8");
 	const value: unknown = JSON.parse(reassembled);
@@ -916,7 +906,7 @@ function emitLocalFrame(connection: LocalConnection, frame: RpcDesktopFrame): vo
 	connection.bufferedFrames.push(frame);
 }
 
-async function writeLocalFrame(connection: LocalConnection, frame: RpcHostFrame | RpcCommand): Promise<void> {
+async function writeLocalFrame(connection: LocalConnection, frame: RpcExtensionUIResponse | RpcCommand): Promise<void> {
 	if (connection.closed || !connection.child.stdin.writable) throw new Error("Local session process is not running.");
 	const json = JSON.stringify(frame);
 	const byteLength = Buffer.byteLength(json, "utf8");
@@ -1106,8 +1096,7 @@ async function resolveOmpLauncher(): Promise<{ command: string; args: string[] }
 
 async function findExecutable(name: string): Promise<string | undefined> {
 	const pathValue = process.env.PATH ?? "";
-	const extensions =
-		process.platform === "win32" ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";") : [""];
+	const extensions = process.platform === "win32" ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";") : [""];
 	for (const directory of pathValue.split(path.delimiter)) {
 		if (!directory) continue;
 		for (const extension of extensions) {

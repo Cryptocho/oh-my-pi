@@ -12,7 +12,7 @@
  *    publisher, JIT tiers) are paid here. It is sealed off from shared state:
  *    a private agent registry (nothing reaches main's), an in-memory session
  *    manager, a derived settings overlay with the memory backend and
- *    auto-learn off, no extensions, MCP, LSP, IRC, or UI, and no prompt.
+ *    auto-learn off, no extensions, MCP, IRC, or UI, and no prompt.
  */
 import { getAgentDir, logger } from "@oh-my-pi/pi-utils";
 import { discoverAdvisorConfigs } from "../advisor/config";
@@ -55,9 +55,7 @@ export async function warmUpSubagentWorker({ cwd, settings, modelRegistry }: Sub
 			agentId: WARM_UP_AGENT_ID,
 			bindProcessState: false,
 			taskDepth: 1,
-			disableExtensionDiscovery: true,
 			enableMCP: false,
-			enableLsp: false,
 			enableIrc: false,
 			hasUI: false,
 			cacheWarming: "off",

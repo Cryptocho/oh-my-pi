@@ -68,7 +68,7 @@ describe("InteractiveMode live settings", () => {
 			glyphs = supported;
 			for (const notify of listeners) notify();
 		};
-		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, term.frame);
 		await mode.init({ suppressWelcomeIntro: true });
 	});
 

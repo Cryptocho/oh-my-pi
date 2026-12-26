@@ -48,9 +48,6 @@ import { claudeCacheKeepaliveHeldUntil } from "@oh-my-pi/pi-ai/providers/anthrop
 import { type PromptCacheRefresh, promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
-import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../extensibility/shared-events";
-
-export type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult };
 
 /** Warming mode: "off" disables it, "streaming" protects active runs, "idle" also covers gaps between runs. */
 export type CacheWarmingMode = "off" | "streaming" | "idle";
@@ -108,8 +105,6 @@ const CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS = 0.05;
  * per-session estimates were not better than this constant.
  */
 const IDLE_CONTINUATION_PROBABILITY = 0.15;
-/** Extension decide calls must answer inside the ten-second expiry margin. */
-const CACHE_WARMING_DECIDE_TIMEOUT_MS = 2_000;
 /**
  * Billed output tokens a replay is priced at before the session observed one
  * for the model: deliberately pessimistic until a billed replay replaces it.
@@ -322,8 +317,6 @@ export interface CacheWarmingStatus {
 	stopsAt?: number;
 	/** The pending decision, or the decision that stopped warming or started a bridge compaction. */
 	decision?: CacheWarmingDecision;
-	/** True when an extension changed `decision.action`. */
-	extensionOverride?: boolean;
 }
 
 /** The request whose prompt cache entry should be kept warm, exactly as it was sent. */
@@ -378,12 +371,10 @@ interface ActiveRun extends CacheWarmRequest {
 	controller: AbortController;
 	phase: "streaming" | "idle";
 	nextWarmAt: number;
-	/** Set while a refresh or bridge compaction that an extension forced is in flight. */
-	extensionOverride: boolean;
 	timer?: NodeJS.Timeout;
 	/**
 	 * When the provider sent the refresh in progress (its `onPayload`); undefined while it waits for
-	 * an in-flight slot or an extension's decision, when nothing has reached the provider yet.
+	 * an in-flight slot, when nothing has reached the provider yet.
 	 */
 	refreshSentAt?: number;
 	warmingStopReason?: string;
@@ -484,8 +475,6 @@ export interface CacheWarmerDeps {
 	getPromptTokens: () => number;
 	/** Current warming mode, read live so setting changes apply without re-arming. */
 	getMode: () => CacheWarmingMode;
-	/** Extension override hook; failures fall back to the warmer's own decision. */
-	decide?: (event: CacheWarmingDecisionEvent) => Promise<CacheWarmingAction>;
 	/** Bridge compaction; without it a streaming wait is only rented or left to expire. */
 	bridge?: CacheBridgeCompactor;
 }
@@ -525,8 +514,8 @@ export class CacheWarmer {
 	 * `refresh` is set when the response answered for the conversation as it still stands (not an error, not
 	 * replaced or outdated): when it was sent, the moment a hit restarts the entry's lifetime, and whether it hit.
 	 */
-	onWarmed?: (message: AssistantMessage, extensionOverride: boolean, refresh: CacheRefreshOutcome | undefined) => void;
-	/** Called when a refresh is handed to the stream; stop decisions, compactions and extension vetoes send nothing and skip it. */
+	onWarmed?: (message: AssistantMessage, refresh: CacheRefreshOutcome | undefined) => void;
+	/** Called when a refresh is handed to the stream; a stopped decision or compaction sends nothing and skips it. */
 	onRefreshStart?: (refresh: CacheWarmingRefreshStart) => void;
 	/** Called exactly once after each onRefreshStart, unless the host cleared it (dispose) while the refresh was in flight. */
 	onRefreshEnd?: (refresh: CacheWarmingRefreshEnd) => void;
@@ -565,7 +554,6 @@ export class CacheWarmer {
 				state: "inactive",
 				reason: BRIDGE_IN_PROGRESS_REASON,
 				decision: run.bridging,
-				extensionOverride: run.extensionOverride,
 			};
 		}
 		const { decision } = this.#evaluate(run, run.nextWarmAt);
@@ -582,7 +570,6 @@ export class CacheWarmer {
 			...(sentAt !== undefined ? { sentAt } : {}),
 			...(stopsAt !== undefined ? { stopsAt } : {}),
 			decision,
-			extensionOverride: run.extensionOverride,
 		};
 	}
 
@@ -698,7 +685,6 @@ export class CacheWarmer {
 			controller: new AbortController(),
 			phase: "streaming",
 			nextWarmAt: 0,
-			extensionOverride: false,
 			replayable: isReplayable(request.model, request.options),
 			spent: 0,
 			decisions: 0,
@@ -822,7 +808,7 @@ export class CacheWarmer {
 		run.controller.abort();
 	}
 
-	#stop(reason: string, stopped?: Pick<CacheWarmingStatus, "decision" | "extensionOverride">): void {
+	#stop(reason: string, stopped?: Pick<CacheWarmingStatus, "decision">): void {
 		if (this.#run) this.#run.warmingStopReason = reason;
 		this.#clearRun();
 		this.#inactive = { state: "inactive", reason, ...stopped };
@@ -834,7 +820,6 @@ export class CacheWarmer {
 	 * ahead stops here.
 	 */
 	#schedule(run: ActiveRun): void {
-		run.extensionOverride = false;
 		const now = Date.now();
 		// Anchor the refresh to when the entry was written, not to when the
 		// schedule is armed: expiry counts from the entry write (touchedAt), so
@@ -865,41 +850,6 @@ export class CacheWarmer {
 		run.timer.unref?.();
 	}
 
-	async #decide({ decision, compactNow }: Evaluation): Promise<CacheWarmingAction> {
-		const decide = this.#deps.decide;
-		if (!decide) return decision.action;
-		// A slow extension must not push the refresh past the expiry margin: on
-		// timeout the warmer's own decision stands.
-		const { promise: timedOut, resolve } = Promise.withResolvers<undefined>();
-		const timer = setTimeout(resolve, CACHE_WARMING_DECIDE_TIMEOUT_MS, undefined);
-		try {
-			const decided = await Promise.race([
-				decide({
-					type: "cache_warming_decision",
-					...(decision.method !== undefined ? { method: decision.method } : {}),
-					warmCost: decision.warmCost,
-					missCost: decision.missCost,
-					...(decision.compactCost !== undefined ? { compactCost: decision.compactCost } : {}),
-					spentCost: decision.spentCost,
-					continuationProbability: decision.continuationProbability,
-					action: decision.action,
-				}).then(override => ({ override })),
-				timedOut,
-			]);
-			if (!decided) return decision.action;
-			// An override the request cannot carry out leaves the warmer's decision standing.
-			const override = decided.override;
-			if (override === "warm" && decision.method === undefined) return decision.action;
-			if (override === "compact" && !compactNow) return decision.action;
-			return override;
-		} catch {
-			// Extension failures fall back to the warmer's own decision.
-			return decision.action;
-		} finally {
-			clearTimeout(timer);
-		}
-	}
-
 	async #decideAt(run: ActiveRun): Promise<void> {
 		run.timer = undefined;
 		run.refreshSentAt = undefined;
@@ -917,20 +867,16 @@ export class CacheWarmer {
 		const evaluation = this.#evaluate(run, run.nextWarmAt);
 		const { decision, stopReason } = evaluation;
 		run.decisions++;
-		const action = await this.#decide(evaluation);
-		if (!this.#validateRun(run)) return;
-		const extensionOverride = action !== decision.action;
-		if (action === "stop") {
-			this.#stop(extensionOverride ? "stopped by extension" : stopReason, { decision, extensionOverride });
+		if (decision.action === "stop") {
+			this.#stop(stopReason, { decision });
 			return;
 		}
-		if (action === "compact") {
-			await this.#bridge(run, decision, extensionOverride);
+		if (decision.action === "compact") {
+			await this.#bridge(run, decision);
 			return;
 		}
-		// "warm" is only ever decided, or accepted from an extension, with a method.
-		if (decision.method) await this.#send(run, decision.method, extensionOverride);
-		else this.#stop("request cannot be refreshed", { decision, extensionOverride });
+		if (decision.method) await this.#send(run, decision.method);
+		else this.#stop("request cannot be refreshed", { decision });
 	}
 
 	/**
@@ -938,9 +884,8 @@ export class CacheWarmer {
 	 * one more lifetime either way; one that never reached the provider is replaced by a single refresh while
 	 * the entry can still be refreshed.
 	 */
-	async #bridge(run: ActiveRun, decision: CacheWarmingDecision, extensionOverride: boolean): Promise<void> {
+	async #bridge(run: ActiveRun, decision: CacheWarmingDecision): Promise<void> {
 		run.bridging = decision;
-		run.extensionOverride = extensionOverride;
 		let outcome: CacheBridgeOutcome;
 		try {
 			outcome = (await this.#deps.bridge?.compact()) ?? "failed-unaccepted";
@@ -950,23 +895,22 @@ export class CacheWarmer {
 		if (this.#run !== run) return;
 		run.bridging = undefined;
 		if (outcome === "armed") {
-			this.#stop("bridged by compaction", { decision, extensionOverride });
+			this.#stop("bridged by compaction", { decision });
 			return;
 		}
 		run.bridgeFailed = true;
 		if (outcome === "failed-unaccepted" && this.#validateRun(run)) {
 			const method = this.#rentMethod(run);
 			if (method) {
-				await this.#send(run, method, extensionOverride);
+				await this.#send(run, method);
 				return;
 			}
 		}
-		if (this.#run === run) this.#stop("bridge compaction failed", { decision, extensionOverride });
+		if (this.#run === run) this.#stop("bridge compaction failed", { decision });
 	}
 
 	/** Sends a refresh and settles the run on its outcome. */
-	async #send(run: ActiveRun, method: CacheWarmingRentMethod, extensionOverride: boolean): Promise<void> {
-		run.extensionOverride = extensionOverride;
+	async #send(run: ActiveRun, method: CacheWarmingRentMethod): Promise<void> {
 		run.refreshSentAt = undefined;
 		const refresh: CacheWarmingRefreshStart = {
 			phase: run.phase,
@@ -996,7 +940,6 @@ export class CacheWarmer {
 					const answered = message.stopReason !== "error" && this.#run === run && run.change() === undefined;
 					this.onWarmed(
 						message,
-						extensionOverride,
 						answered ? { sentAt, hit: message.usage.cacheRead > 0 && message.usage.cacheWrite === 0 } : undefined,
 					);
 					usage = message.usage;

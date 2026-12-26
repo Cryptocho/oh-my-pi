@@ -52,36 +52,40 @@ async function gatewayIndex(providers: string[], settingsOverrides: Record<strin
 }
 
 describe("indexModelsByRequestId (auth-gateway catalog)", () => {
-	test("resolves a discovery-only model absent from the bundled catalog", async () => {
+	test("resolves a configured model absent from the bundled catalog", async () => {
 		using tempDir = TempDir.createSync("omp-auth-gateway-catalog-");
-		const registry = new ModelRegistry(await createAuthStorage(), tempDir.join("models.yml"));
-		// Simulate a model reached via provider discovery but not compiled into
-		// the bundle (e.g. a post-release id). registerProvider merges it into
-		// getAll() exactly as runtime discovery does.
-		registry.registerProvider("anthropic", {
-			baseUrl: "https://api.anthropic.com",
-			api: "anthropic-messages",
-			apiKey: "test-key",
-			models: [
-				{
-					id: "claude-opus-5-repro",
-					name: "Claude Opus 5 (repro)",
-					reasoning: false,
-					input: ["text"],
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-					contextWindow: 200000,
-					maxTokens: 8192,
+		const modelsPath = tempDir.join("models.yml");
+		const provider = "auth-gateway-fixture";
+		await Bun.write(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					[provider]: {
+						baseUrl: "https://gateway-fixture.example.invalid/v1",
+						api: "openai-completions",
+						auth: "none",
+						models: [
+							{
+								id: "post-release-model",
+								name: "Post-release model",
+								reasoning: false,
+								input: ["text"],
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+								contextWindow: 200_000,
+								maxTokens: 8_192,
+							},
+						],
+					},
 				},
-			],
-		});
-		expect(getBundledModels("anthropic").map(m => m.id)).not.toContain("claude-opus-5-repro");
+			}),
+		);
+		const registry = new ModelRegistry(await createAuthStorage(), modelsPath);
+		expect(getBundledModels("anthropic").map(m => m.id)).not.toContain("post-release-model");
 
-		const index = indexModelsByRequestId(registry.getAll(), new Set(["anthropic"]));
+		const index = indexModelsByRequestId(registry.getAll(), new Set([provider]));
 
-		// The gateway can now resolve it by qualified id and bare id — was
-		// "Unknown model" when the index was built from getBundledModels only.
-		expect(resolveGatewayModel("anthropic/claude-opus-5-repro", index)?.id).toBe("claude-opus-5-repro");
-		expect(resolveGatewayModel("claude-opus-5-repro", index)?.id).toBe("claude-opus-5-repro");
+		expect(resolveGatewayModel(`${provider}/post-release-model`, index)?.id).toBe("post-release-model");
+		expect(resolveGatewayModel("post-release-model", index)?.id).toBe("post-release-model");
 	});
 
 	test("gateway registry ignores local models.yml credential and routing overrides", async () => {

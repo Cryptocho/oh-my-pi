@@ -42,10 +42,9 @@ import type {
 	TerminalInputHandler,
 } from "../../extensibility/extensions";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
-import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
-import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
+import { builtinRunnerFor } from "../../session/agent-session-internal";
 import { cfgToolsApprovalKeys } from "../../tools/settings";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
 import type { SessionUiTeardown } from "../../session/agent-session";
@@ -92,7 +91,7 @@ import { registerComposerShape } from "../../ui/styles/composer/shapes";
 import { getAvailableThemesWithPaths, getThemeByName, setTheme } from "../../ui/theme/service";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { type DialogKind, holdBlockedStatus } from "../../utils/run-status";
-import { setExtensionTerminalTitle, setSessionTerminalTitle } from "../../utils/title-generator";
+import { setSessionTerminalTitle } from "../../utils/title-generator";
 import {
 	type AskDialogPrompt,
 	type AskDialogPromptDraft,
@@ -436,32 +435,15 @@ export class ExtensionUiController {
 
 	#syncExtensionComposerShapes(): void {
 		this.disposeComposerShapes();
-		for (const definition of this.ctx.session.extensionRunner?.getComposerShapes() ?? []) {
+		for (const definition of builtinRunnerFor(this.ctx.session)?.getComposerShapes() ?? []) {
 			this.#composerShapeDisposers.push(registerComposerShape(definition));
 		}
 		this.ctx.syncComposerShape();
-		this.ctx.syncExtensionLinks();
 	}
 
 	/** Remove extension-owned composer styles from the process registries. */
 	disposeComposerShapes(): void {
 		for (const dispose of this.#composerShapeDisposers.splice(0)) dispose();
-	}
-
-	/**
-	 * Redraw every transcript block of the reply sent at `timestamp` (and the link browser's copy) so
-	 * the assistant text renderers run anew; rows already in scrollback rebuild it.
-	 */
-	#rerenderAssistantMessage(timestamp: number): void {
-		if (!cfgExtensionAssistantTextRenderers.get(this.ctx.settings)) return;
-		this.ctx.rerenderInLinkBrowser(timestamp);
-		this.ctx.redrawTranscriptBlocks(this.ctx.shell.transcript.blocks(), (_block, entry) => {
-			if (entry?.kind !== "assistant") return false;
-			const message = entry.view.message.peek();
-			if (message?.timestamp !== timestamp) return false;
-			entry.view.message.set({ ...message });
-			return true;
-		});
 	}
 
 	async #reloadTranscript(): Promise<void> {
@@ -484,14 +466,10 @@ export class ExtensionUiController {
 			approve: (prompt, dialogOptions) => this.showApproval(prompt, dialogOptions),
 			notify: (message, type) => this.showHookNotify(message, type),
 			onTerminalInput: handler => this.addExtensionTerminalInputListener(handler),
-			rerenderMessage: timestamp => this.#rerenderAssistantMessage(timestamp),
-			refreshTranscript: ids => this.ctx.refreshTranscriptPresentation(new Set(ids)),
-			getLinkClicksAvailable: extensionLinkClicksAvailable,
 			setStatus: (key, text) => this.setHookStatus(key, text),
 			setWorkingMessage: message => this.ctx.setWorkingMessage(message),
 			setWidget: (key, content, options) => this.setHookWidget(key, content, options),
 			setOwnedWidget: (owner, key, content, options) => this.setHookWidget(key, content, options, owner),
-			setTitle: title => setExtensionTerminalTitle(title),
 			custom: (factory, options) => this.showHookCustom(factory, options),
 			setEditorText: text => this.ctx.composer.setText(text),
 			pasteToEditor: text => {
@@ -587,7 +565,7 @@ export class ExtensionUiController {
 			this.#stageSessionSwitchTeardown(),
 		);
 
-		const extensionRunner = this.ctx.session.extensionRunner;
+		const extensionRunner = builtinRunnerFor(this.ctx.session);
 		this.#syncExtensionComposerShapes();
 		if (!extensionRunner) return;
 
@@ -615,7 +593,7 @@ export class ExtensionUiController {
 			setThinkingLevel: level => session.setThinkingLevel(level),
 			getServiceTiers: () => session.serviceTierByFamily,
 			setServiceTier: (family, tier) => session.setServiceTierFamily(family, tier),
-			getCommands: () => getSessionSlashCommands(session),
+			getCommands: () => getSessionSlashCommands(session, extensionRunner),
 			getSessionName: () => sessionManager.getSessionName(),
 			setSessionName: async name => {
 				await sessionManager.setSessionName(name, "user");
@@ -630,13 +608,10 @@ export class ExtensionUiController {
 			resolvePlanReview: (reviewId, choice, input) => this.ctx.resolvePlanReview(reviewId, choice, input),
 			getPendingPlanReview: () => this.ctx.getPendingPlanReview(),
 			openPlanReview: () => this.ctx.openPlanReview({ fromExtension: true }),
-			sessionModes: this.ctx.sessionModes,
 			keybindings: this.ctx.keybindings,
 			getContextUsage: () => session.getContextUsage(),
 			compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
 			getSystemPrompt: () => session.systemPrompt,
-			getSkills: () => session.skills,
-			setSkillHidden: (name, hidden) => session.setSkillHidden(name, hidden),
 			getContextBreakdown: () => computeSessionContextBreakdownWithSavings(session),
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			startLive: options => this.ctx.startRemoteLive(options),
@@ -774,7 +749,7 @@ export class ExtensionUiController {
 		reason: "start" | "switch" | "branch" | "tree" | "shutdown",
 		previousSessionFile?: string,
 	): Promise<void> {
-		const runner = this.ctx.session.extensionRunner;
+		const runner = builtinRunnerFor(this.ctx.session);
 		const ui = runner?.getUIContext();
 		if (!runner || !ui) return;
 		for (const { definition } of runner.getAllRegisteredTools()) {
@@ -862,7 +837,6 @@ export class ExtensionUiController {
 							focus: node => this.ctx.shell.focus(node),
 							pageRows: this.ctx.shell.size().rows,
 						});
-					this.ctx.closeLinkBrowser();
 					// Right over the composer, which stays and takes the typing the dialog hands it.
 					const slot = this.ctx.shell.dock.slot("approval");
 					let node: UiNode | undefined;
@@ -974,10 +948,10 @@ export class ExtensionUiController {
 
 	/**
 	 * What the composer shows about the ask waiting above it: `pending` while one waits, `skip` while
-	 * sending its draft would skip it; undefined with no ask or with the composer talking to a `/btw` note.
+	 * sending its draft would skip it; undefined with no ask or with the composer focused elsewhere.
 	 */
 	composerAsk(): "pending" | "skip" | undefined {
-		if (!this.#ask() || this.ctx.isBtwFocused) return undefined;
+		if (!this.#ask()) return undefined;
 		return this.#draftSkipsAsk() ? "skip" : "pending";
 	}
 
@@ -1033,11 +1007,10 @@ export class ExtensionUiController {
 
 	/**
 	 * Whether sending the composer's draft now skips the ask shown: a plain message, which reaches the
-	 * agent as the user's and closes the ask, not a command, a shell run or a `/btw` follow-up.
+	 * agent as the user's and closes the ask, not a command or shell run.
 	 */
 	#draftSkipsAsk(): boolean {
-		if (!this.#ask() || this.ctx.isBtwFocused || this.ctx.isBashMode || this.ctx.isPythonMode || this.ctx.isBtwMode)
-			return false;
+		if (!this.#ask() || this.ctx.isBashMode || this.ctx.isPythonMode) return false;
 		const draft = this.ctx.composer.text().trim();
 		return draft.length > 0 && !draft.startsWith("/");
 	}
@@ -1062,7 +1035,6 @@ export class ExtensionUiController {
 		setFocused?: (focused: boolean) => void,
 		keyHints?: () => string,
 	): () => void {
-		this.ctx.closeLinkBrowser();
 		const slot = this.ctx.shell.dock.slot("ask");
 		let node: UiNode | undefined;
 		slot.set(() => (node = singleNode(view())));
@@ -1422,9 +1394,8 @@ export class ExtensionUiController {
 		});
 	}
 
-	/** A dialog in the composer's place, the link browser closed first. */
+	/** A dialog in the composer's place. */
 	#showEditorAreaDialog(view: () => JSXNode, options?: OverlayOptions): OverlayHandle {
-		this.ctx.closeLinkBrowser();
 		return this.ctx.showEditorAreaDialog(view, options);
 	}
 

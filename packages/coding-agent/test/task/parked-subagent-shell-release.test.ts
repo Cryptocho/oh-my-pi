@@ -8,7 +8,7 @@ import { expect, it, vi } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { runSubprocess } from "../../src/task/executor";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
@@ -64,7 +64,6 @@ it("releases a parked subagent's persistent shell so a revive starts a fresh one
 				"todo.enabled": false,
 				modelRoles: { default: "mock/mock-model" },
 			}),
-			enableLsp: false,
 			enableMCP: false,
 			enableIrc: false,
 		});

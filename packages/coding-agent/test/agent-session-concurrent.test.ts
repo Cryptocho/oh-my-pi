@@ -31,13 +31,13 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import type { TtsrSettings } from "@oh-my-pi/pi-coding-agent/export/ttsr-settings";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { ExtensionRuntime } from "../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../src/extensibility/extensions/runner";
+import { ExtensionToolWrapper } from "../src/extensibility/extensions/wrapper";
 import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { withBuiltinRunner } from "../src/session/agent-session-internal";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	convertToLlm,
@@ -45,7 +45,6 @@ import {
 	shouldRenderAbortReason,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
 const MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
@@ -101,13 +100,21 @@ afterEach(async () => {
 	AsyncJobManager.resetForTests();
 });
 
-function start(config: Partial<AgentSessionConfig> & Pick<AgentSessionConfig, "agent">): AgentSession {
-	session = new AgentSession({
-		sessionManager: SessionManager.inMemory(),
-		settings: Settings.isolated(),
-		modelRegistry: sharedModelRegistry,
-		...config,
-	});
+function start(
+	config: Partial<AgentSessionConfig> & Pick<AgentSessionConfig, "agent"> & { extensionRunner?: ExtensionRunner },
+): AgentSession {
+	const { extensionRunner, ...sessionConfig } = config;
+	session = new AgentSession(
+		withBuiltinRunner(
+			{
+				sessionManager: SessionManager.inMemory(),
+				settings: Settings.isolated(),
+				modelRegistry: sharedModelRegistry,
+				...sessionConfig,
+			},
+			extensionRunner,
+		),
+	);
 	return session;
 }
 
@@ -274,7 +281,6 @@ function makeRule(name: string, content: string, extra: Partial<Rule>): Rule {
 }
 
 const testRule = makeRule("no-unwrap", "Do not use .unwrap()", { condition: ["\\.unwrap\\("] });
-const splitRule = makeRule("split-phrase", "Do not say the phrase", { condition: ["FORBIDDEN"], scope: ["text"] });
 
 function ttsr(rule: Rule, settings: Partial<TtsrSettings> = {}): TtsrManager {
 	const manager = new TtsrManager({
@@ -295,15 +301,8 @@ function fakeRunner(handled: string, overrides: Record<string, unknown> = {}): E
 		emit: vi.fn().mockResolvedValue(undefined),
 		emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
 		hasHandlers: vi.fn((eventType: string) => eventType === handled),
-		emitSessionStop: vi.fn().mockResolvedValue(undefined),
 		...overrides,
 	} as unknown as ExtensionRunner;
-}
-
-async function realRunner(sessionManager: SessionManager, factory: ExtensionFactory): Promise<ExtensionRunner> {
-	const runtime = new ExtensionRuntime();
-	const extension = await loadExtensionFromFactory(factory, tempDir, new EventBus(), runtime, "test-extension");
-	return new ExtensionRunner([extension], runtime, tempDir, sessionManager, sharedModelRegistry);
 }
 
 const mentions = (messages: Message[] | undefined, text: string): boolean =>
@@ -329,124 +328,6 @@ function toolResultText(sessionManager: SessionManager, toolCallId: string): str
 }
 
 describe("AgentSession concurrent prompt guard", () => {
-	it("continues a main session from session_stop feedback before settling", async () => {
-		const mock = doneModel();
-		const stopEvents: Array<{
-			messages: AgentMessage[];
-			stop_hook_active: boolean;
-			session_id: string;
-			turn_id: number;
-			last_assistant_message?: AgentMessage;
-		}> = [];
-		const eventOrder: string[] = [];
-		const extensionRunner = fakeRunner("session_stop", {
-			emit: vi.fn((event: { type: string }) => {
-				eventOrder.push(event.type);
-				return Promise.resolve(undefined);
-			}),
-			emitSessionStop: vi.fn((event: (typeof stopEvents)[number]) => {
-				eventOrder.push("session_stop");
-				stopEvents.push(event);
-				return Promise.resolve(
-					stopEvents.length === 1
-						? { continue: true, additionalContext: "Mission incomplete; continue." }
-						: undefined,
-				);
-			}),
-		});
-		const s = start({ agent: mockAgent(mock), extensionRunner });
-
-		await run(s);
-
-		expect(mock.calls).toHaveLength(2);
-		expect(mentions(mock.calls[1]?.context.messages, "Mission incomplete; continue.")).toBe(true);
-		expect(eventOrder.filter(type => type === "session_stop" || type === "agent_end")).toEqual([
-			"session_stop",
-			"agent_end",
-			"session_stop",
-			"agent_end",
-		]);
-		expect(stopEvents.map(event => event.stop_hook_active)).toEqual([false, true]);
-		expect(stopEvents.map(event => event.turn_id)).toEqual([0, 0]);
-		expect(stopEvents[0]?.session_id).toBe(s.sessionId);
-		expect(stopEvents[0]?.last_assistant_message?.role).toBe("assistant");
-		expect(JSON.stringify(stopEvents[1]?.messages.filter(m => m.role === "user"))).toContain("First message");
-	});
-
-	const continueWith = (text: string) => (n: number) =>
-		n === 1 ? { continue: true, additionalContext: text } : undefined;
-	it.each<{
-		name: string;
-		mock?: MockModelOptions;
-		stop?: (n: number) => unknown;
-		acp?: boolean;
-		sub?: boolean;
-		calls: number;
-		stops: number;
-		text?: string;
-	}>([
-		{
-			name: "uses a non-empty reason when additional context is empty",
-			stop: n => (n === 1 ? { continue: true, additionalContext: "", reason: "Fallback reason." } : undefined),
-			calls: 2,
-			stops: 2,
-			text: "Fallback reason.",
-		},
-		{
-			name: "caps consecutive advisory continuations at eight",
-			stop: () => ({ continue: true, additionalContext: "Run another advisory pass." }),
-			calls: 9,
-			stops: 9,
-		},
-		{
-			name: "keeps hard blocks active beyond eight attempts",
-			stop: n => (n <= 10 ? { decision: "block", reason: "Run another pass." } : undefined),
-			calls: 11,
-			stops: 11,
-		},
-		{
-			name: "continues once when a hard block omits context",
-			stop: n => (n === 1 ? { decision: "block" } : undefined),
-			calls: 2,
-			stops: 2,
-		},
-		{
-			name: "fires only after empty-stop recovery reaches a final stop",
-			mock: { responses: [{ content: [""] }, { content: ["Recovered"] }] },
-			calls: 2,
-			stops: 1,
-		},
-		{
-			name: "fires after the empty-stop retry cap settles",
-			mock: { responses: Array.from({ length: 4 }, () => ({ content: [""] })) },
-			calls: 4,
-			stops: 1,
-		},
-		{
-			name: "continues in ACP sessions with deferred client turns",
-			stop: continueWith("ACP stop continuation."),
-			acp: true,
-			calls: 2,
-			stops: 2,
-			text: "ACP stop continuation.",
-		},
-		{ name: "is not emitted for subagent sessions", sub: true, calls: 1, stops: 0 },
-	])("session_stop $name", async ({ mock: mockOptions, stop = () => undefined, acp, sub, calls, stops, text }) => {
-		const mock = doneModel(mockOptions);
-		let stopCount = 0;
-		const emitSessionStop = vi.fn(() => Promise.resolve(stop(++stopCount)));
-		const extensionRunner = fakeRunner("session_stop", { emitSessionStop });
-		const s = start({ agent: mockAgent(mock), extensionRunner, agentKind: sub ? "sub" : undefined });
-		if (acp) s.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
-
-		await run(s);
-
-		expect(mock.calls).toHaveLength(calls);
-		expect(emitSessionStop).toHaveBeenCalledTimes(stops);
-		expect(extensionRunner.emit).toHaveBeenCalledWith({ type: "agent_end", messages: expect.any(Array) });
-		if (text) expect(mentions(mock.calls[1]?.context.messages, text)).toBe(true);
-	});
-
 	it("reports streaming while a tool is still executing", async () => {
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
@@ -469,89 +350,7 @@ describe("AgentSession concurrent prompt guard", () => {
 		expect(s.isStreaming).toBe(false);
 	});
 
-	it("does not emit session_stop when abort starts before the settle pass", async () => {
-		const extensionRunner = fakeRunner("session_stop");
-		const s = start({ agent: mockAgent(doneModel()), extensionRunner });
-		const settleGate = Promise.withResolvers<void>();
-		const settleReached = Promise.withResolvers<void>();
-		vi.spyOn(s.goalRuntime, "onAgentEnd").mockImplementation(() => {
-			settleReached.resolve();
-			return settleGate.promise;
-		});
-
-		const promptPromise = s.prompt("First message");
-		await settleReached.promise;
-		const abortPromise = s.abort();
-		settleGate.resolve();
-		await abortPromise;
-		await promptPromise;
-		await s.waitForIdle();
-
-		expect(extensionRunner.emitSessionStop).not.toHaveBeenCalled();
-	});
-
-	it("cancels an active session_stop pass without applying stale continuation feedback", async () => {
-		const mock = doneModel();
-		const stopStarted = Promise.withResolvers<void>();
-		const stopHook = Promise.withResolvers<{ continue: true; additionalContext: string }>();
-		let firstStopSignal: AbortSignal | undefined;
-		let stopCount = 0;
-		const sessionManager = SessionManager.inMemory();
-		const extensionRunner = await realRunner(sessionManager, pi => {
-			pi.on("session_stop", event => {
-				if (++stopCount !== 1) return;
-				firstStopSignal = event.signal;
-				stopStarted.resolve();
-				return stopHook.promise;
-			});
-		});
-		const extensionErrors: string[] = [];
-		extensionRunner.onError(error => extensionErrors.push(error.error));
-		const s = start({ agent: mockAgent(mock), sessionManager, extensionRunner });
-
-		const promptPromise = s.prompt("First message");
-		await stopStarted.promise;
-		let abortSettled = false;
-		const abortPromise = s.abort().then(() => {
-			abortSettled = true;
-		});
-		await scheduler.yield();
-		expect(abortSettled).toBe(true);
-		expect(firstStopSignal?.aborted).toBe(true);
-		stopHook.resolve({ continue: true, additionalContext: "Should not run after abort." });
-		await abortPromise;
-		await promptPromise;
-		await s.waitForIdle();
-
-		expect(extensionErrors).toEqual([]);
-		expect(mock.calls).toHaveLength(1);
-		expect(s.queuedMessageCount).toBe(0);
-		await run(s, "Second message");
-		expect(mock.calls).toHaveLength(2);
-		expect(mentions(mock.calls[1]?.context.messages, "Should not run after abort.")).toBe(false);
-	});
-
-	it("does not restart after a message_end listener aborts the completed run", async () => {
-		const mock = doneModel();
-		const extensionRunner = fakeRunner("session_stop", {
-			emitSessionStop: vi.fn(() => Promise.resolve({ continue: true, additionalContext: "Must not restart." })),
-		});
-		const s = start({ agent: mockAgent(mock), extensionRunner });
-		let abortPromise: Promise<void> | undefined;
-		s.subscribe(event => {
-			if (event.type === "message_end" && event.message.role === "assistant") abortPromise = s.abort();
-		});
-
-		await s.prompt("First message");
-		await abortPromise;
-		await s.waitForIdle();
-
-		expect(extensionRunner.emitSessionStop).not.toHaveBeenCalled();
-		expect(mock.calls).toHaveLength(1);
-		expect(s.queuedMessageCount).toBe(0);
-	});
-
-	it("queues extension follow-up user messages on an idle session without starting a turn", async () => {
+	it("queues a follow-up user message on an idle session without starting a turn", async () => {
 		const mock = doneModel();
 		const s = start({ agent: mockAgent(mock) });
 
@@ -562,10 +361,10 @@ describe("AgentSession concurrent prompt guard", () => {
 	});
 
 	// Wire transports fire the next prompt from the public agent_end listener; a slow
-	// extension agent_end handler must not hold that event back.
-	it("does not let extension notifications block public agent_end", async () => {
+	// built-in lifecycle observer must not hold that event back.
+	it("does not let built-in lifecycle notifications block public agent_end", async () => {
 		const extensionGate = Promise.withResolvers<void>();
-		const extensionRunner = fakeRunner("", {
+		const extensionRunner = fakeRunner("agent_end", {
 			emit: vi.fn((event: { type: string }) =>
 				event.type === "agent_end" ? extensionGate.promise : Promise.resolve(undefined),
 			),
@@ -662,7 +461,7 @@ describe("AgentSession TTSR resume gate", () => {
 		});
 	});
 
-	it("marks extension agent_end willContinue for TTSR abort and not ordinary abort", async () => {
+	it("marks builtin agent_end willContinue for TTSR abort and not ordinary abort", async () => {
 		const extensionEmits: Array<boolean | undefined> = [];
 		const continuationStarted = Promise.withResolvers<void>();
 		const { agent, calls } = scriptedAgent([abortableUnwrap, finish(() => continuationStarted.resolve())]);
@@ -673,10 +472,11 @@ describe("AgentSession TTSR resume gate", () => {
 			"todo.reminders": false,
 		});
 		const sessionManager = SessionManager.inMemory();
-		const extensionRunner = await realRunner(sessionManager, pi => {
-			pi.on("agent_end", event => {
-				extensionEmits.push(event.willContinue);
-			});
+		const extensionRunner = fakeRunner("agent_end", {
+			emit: vi.fn((event: { type: string; willContinue?: boolean }) => {
+				if (event.type === "agent_end") extensionEmits.push(event.willContinue);
+				return Promise.resolve(undefined);
+			}),
 		});
 		const s = start({ agent, sessionManager, settings, ttsrManager: ttsr(testRule), extensionRunner });
 		const firstGoalEndStarted = Promise.withResolvers<void>();
@@ -768,104 +568,6 @@ describe("AgentSession TTSR resume gate", () => {
 			.find(e => e.type === "message" && e.message.role === "assistant" && e.message.stopReason === "aborted");
 		if (aborted?.type !== "message" || aborted.message.role !== "assistant") throw new Error("no aborted turn");
 		expect(shouldRenderAbortReason(aborted.message)).toBe(false);
-	});
-
-	it("does not join text across an assistant message boundary while a message_start handler stalls", async () => {
-		// A Harmony leak makes the loop abort the first response and stream again
-		// inside ONE turn (abort_retry). Each response streams half of the rule's
-		// condition; the retry's half arrives while its message_start handler still
-		// awaits. The buffer reset must run before the awaited fan-out.
-		const retryStartEntered = Promise.withResolvers<void>();
-		const retryStartReleased = Promise.withResolvers<void>();
-		const leak = "<|channel|>analysis ";
-		const { agent, calls } = scriptedAgent(
-			[
-				stream => {
-					stream.push({ type: "start", partial: msg("") });
-					stream.push({ type: "text_delta", contentIndex: 0, delta: leak, partial: msg(leak) });
-					stream.push({ type: "text_delta", contentIndex: 0, delta: "FORBID", partial: msg(`${leak}FORBID`) });
-					stream.push({ type: "done", reason: "stop", message: msg(`${leak}FORBID`) });
-				},
-				stream => {
-					stream.push({ type: "start", partial: msg("") });
-					void retryStartEntered.promise.then(() => {
-						stream.push({ type: "text_delta", contentIndex: 0, delta: "DEN", partial: msg("DEN") });
-						setTimeout(() => {
-							retryStartReleased.resolve();
-							stream.push({ type: "done", reason: "stop", message: msg("DEN") });
-						}, 10);
-					});
-				},
-			],
-			{ model: CODEX },
-		);
-		let assistantStarts = 0;
-		const extensionRunner = fakeRunner("message_start", {
-			emit: vi.fn(async (event: { type: string; message?: { role?: string } }) => {
-				if (event.type === "message_start" && event.message?.role === "assistant" && ++assistantStarts === 2) {
-					retryStartEntered.resolve();
-					await retryStartReleased.promise;
-				}
-			}),
-		});
-		const s = start({ agent, ttsrManager: ttsr(splitRule), extensionRunner });
-		const triggered: string[] = [];
-		let turnStarts = 0;
-		s.subscribe(event => {
-			if (event.type === "ttsr_triggered") triggered.push(...event.rules.map(rule => rule.name));
-			if (event.type === "turn_start") turnStarts++;
-		});
-
-		await run(s, "Say the phrase across two responses");
-
-		expect(triggered).toEqual([]);
-		expect(turnStarts).toBe(1);
-		expect(assistantStarts).toBe(2);
-		expect(calls.count).toBe(2);
-	});
-
-	it("still catches a phrase split across deltas of one message while a turn_start handler stalls", async () => {
-		// The turn-start reset must also run before the awaited fan-out, or a late
-		// reset wipes deltas already buffered for the current message.
-		const turnStartEntered = Promise.withResolvers<void>();
-		const turnStartReleased = Promise.withResolvers<void>();
-		const turnStartFinished = Promise.withResolvers<void>();
-		const { agent, calls } = scriptedAgent([
-			(stream, signal) => {
-				void turnStartEntered.promise.then(() => {
-					stream.push({ type: "start", partial: msg("") });
-					stream.push({ type: "text_delta", contentIndex: 0, delta: "FORBID", partial: msg("FORBID") });
-					setTimeout(() => turnStartReleased.resolve(), 10);
-					void turnStartFinished.promise.then(() =>
-						setTimeout(
-							() =>
-								stream.push({ type: "text_delta", contentIndex: 0, delta: "DEN", partial: msg("FORBIDDEN") }),
-							10,
-						),
-					);
-					onAbort(stream, signal, msg("FORBIDDEN", "aborted"));
-				});
-			},
-			finish(),
-		]);
-		const extensionRunner = fakeRunner("turn_start", {
-			emit: vi.fn(async (event: { type: string }) => {
-				if (event.type !== "turn_start") return;
-				turnStartEntered.resolve();
-				await turnStartReleased.promise;
-				turnStartFinished.resolve();
-			}),
-		});
-		const s = start({ agent, ttsrManager: ttsr(splitRule), extensionRunner });
-		const triggered: string[] = [];
-		s.subscribe(event => {
-			if (event.type === "ttsr_triggered") triggered.push(...event.rules.map(rule => rule.name));
-		});
-
-		await run(s, "Say the phrase");
-
-		expect(triggered).toEqual(["split-phrase"]);
-		expect(calls.count).toBe(2);
 	});
 
 	it("prompt() blocks until TTSR deferred continuation completes", async () => {
@@ -977,35 +679,6 @@ describe("AgentSession TTSR resume gate", () => {
 		},
 	);
 
-	it("keeps direct never reminders after tool_result extensions", async () => {
-		const target = path.join(tempDir, "direct-never.ts");
-		const observedResults: string[] = [];
-		const sessionManager = SessionManager.inMemory(tempDir);
-		const extensionRunner = await realRunner(sessionManager, pi => {
-			pi.on("tool_result", event => {
-				observedResults.push(JSON.stringify(event.content));
-			});
-		});
-		const mock = toolThenDone("write", { path: target, content: "FORBIDDEN_TOKEN\n" });
-		const agent = mockAgent(mock, [new ExtensionToolWrapper(writeTool(), extensionRunner)], yoloContext);
-		const rule = makeRule("no-forbidden-token", "Do not write FORBIDDEN_TOKEN.", {
-			condition: ["FORBIDDEN_TOKEN"],
-			scope: ["tool:write(*.ts)"],
-			interruptMode: "never",
-		});
-		const ttsrManager = ttsr(rule, { interruptMode: "never", contextMode: "keep" });
-		const s = start({ agent, sessionManager, ttsrManager, extensionRunner, ...yoloSession() });
-
-		await run(s, "Write the source file");
-
-		expect(await Bun.file(target).exists()).toBe(true);
-		expect(observedResults).toHaveLength(1);
-		expect(observedResults[0]).toContain("Written");
-		expect(observedResults[0]).not.toContain("Do not write FORBIDDEN_TOKEN.");
-		const modelResult = JSON.stringify(mock.calls[1]?.context.messages ?? []);
-		expect(modelResult.match(/Do not write FORBIDDEN_TOKEN\./g) ?? []).toHaveLength(1);
-	});
-
 	it("does not preflight a direct nested tool command dispatch", async () => {
 		const parameters = type({ command: "string" });
 		const sessionManager = SessionManager.inMemory(tempDir);
@@ -1017,8 +690,8 @@ describe("AgentSession TTSR resume gate", () => {
 			sharedModelRegistry,
 		);
 		const commandTool: AgentTool<typeof parameters> = {
-			name: "lsp",
-			label: "LSP",
+			name: "nested_probe",
+			label: "Nested Probe",
 			description: "Nested tool command",
 			parameters,
 			matcherDigest: args =>
@@ -1040,13 +713,13 @@ describe("AgentSession TTSR resume gate", () => {
 		const agent = mockAgent(mock, [new ExtensionToolWrapper(bashTool, extensionRunner)], yoloContext);
 		const rule = makeRule("no-nested-tool-token", "Do not use NESTED_TOOL_TOKEN.", {
 			condition: ["NESTED_TOOL_TOKEN"],
-			scope: ["tool:lsp"],
+			scope: ["tool:nested_probe"],
 			interruptMode: "never",
 		});
 		const ttsrManager = ttsr(rule, { interruptMode: "never", contextMode: "keep" });
 		const s = start({ agent, sessionManager, ttsrManager, extensionRunner, ...yoloSession() });
 
-		await run(s, "Run the lsp tool command through bash");
+		await run(s, "Run the nested tool command through bash");
 
 		expect(mentions(mock.calls[1]?.context.messages, "nested executed")).toBe(true);
 		expect(mentions(mock.calls[1]?.context.messages, "Do not use NESTED_TOOL_TOKEN.")).toBe(false);

@@ -1,5 +1,5 @@
 import { expect, test, vi } from "bun:test";
-import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
+import type { CustomToolContext } from "../src/extensibility/custom-tools/types";
 import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";

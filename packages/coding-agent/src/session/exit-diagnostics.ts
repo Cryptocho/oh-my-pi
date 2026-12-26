@@ -183,9 +183,9 @@ interface UnfinishedTurn {
  * pruning) persists one after a finished turn without starting another, so the answer
  * is the tail. Any other snapshot stays the tail, so a request that overflow recovery
  * was retrying (after Esc and `/retry`) still counts as unfinished, and so does a custom
- * message prompt (an extension's `triggerTurn`, which is a `custom_message` entry, not a
- * `message`) before or after the snapshot. A custom message after an answer with no
- * snapshot is not the tail, as before. A command the user ran (`!`, `$`) is never the
+ * message prompt (a `custom_message` entry, not a `message`) before or after the snapshot.
+ * A custom message after an answer with no snapshot is not the tail, as before.
+ * A command the user ran (`!`, `$`) is never the
  * tail: it neither starts nor ends a turn, so a turn that had finished before it stays
  * finished (`!omp update` then `/restart` reruns nothing). A `/clear` boundary ends the
  * scan like such a finished answer: earlier entries never form the tail.

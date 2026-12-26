@@ -665,7 +665,6 @@ describe("InteractiveMode subagent observer UI sync", () => {
 			"test",
 			undefined,
 			undefined,
-			undefined,
 			eventBus,
 			createModeTerminal({ columns: 120, rows: 40 }).frame,
 		);

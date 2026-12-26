@@ -2,8 +2,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Process } from "@oh-my-pi/pi-natives";
-import { isRecord, logger, WhichCachePolicy } from "@oh-my-pi/pi-utils";
-import { hasRootMarkers, parseConfigContent, resolveCommand } from "../lsp/config";
+import { $which, isRecord, logger, WhichCachePolicy, type WhichOptions } from "@oh-my-pi/pi-utils";
+import { YAML } from "bun";
 import { type ConfigFileAdapter, configFileSources } from "../utils/config-file-sources";
 import DEFAULTS from "./defaults.json" with { type: "json" };
 import type { DapAdapterConfig, DapResolvedAdapter } from "./types";
@@ -11,6 +11,94 @@ import type { DapAdapterConfig, DapResolvedAdapter } from "./types";
 const EXTENSIONLESS_DEBUGGER_ORDER: readonly string[] = ["gdb", "lldb-dap"];
 const JS_DEBUG_SERVER_ENV = "JS_DEBUG_DAP_SERVER";
 const DAP_PORT_ARGUMENT = "$" + "{port}";
+
+/** Parse DAP config as YAML (`.yaml`/`.yml`) or JSON. */
+function parseConfigContent(content: string, filePath: string): unknown {
+	const extension = path.extname(filePath).toLowerCase();
+	return extension === ".yaml" || extension === ".yml" ? (YAML.parse(content) as unknown) : JSON.parse(content);
+}
+
+function hasRootMarkers(cwd: string, markers: readonly string[]): boolean {
+	let entries: string[] | null = null;
+	for (const marker of markers) {
+		if (marker.includes("*")) {
+			if (entries === null) {
+				try {
+					entries = fs.readdirSync(cwd);
+				} catch {
+					entries = [];
+					logger.warn("Failed to list directory for DAP root marker.", { marker, cwd });
+				}
+			}
+			const glob = new Bun.Glob(marker);
+			for (const entry of entries) {
+				if (glob.match(entry)) return true;
+			}
+			continue;
+		}
+		if (fs.existsSync(path.join(cwd, marker))) return true;
+	}
+	return false;
+}
+
+const PYTHON_ROOT_MARKERS = [
+	"pyproject.toml",
+	"ty.toml",
+	"requirements.txt",
+	"setup.py",
+	"setup.cfg",
+	"Pipfile",
+	"pyrightconfig.json",
+	"ruff.toml",
+	".ruff.toml",
+];
+const LOCAL_BIN_PATHS: Array<{ markers: string[]; binDir: string }> = [
+	{ markers: ["package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml"], binDir: "node_modules/.bin" },
+	{ markers: PYTHON_ROOT_MARKERS, binDir: ".venv/bin" },
+	{ markers: PYTHON_ROOT_MARKERS, binDir: ".venv/Scripts" },
+	{ markers: PYTHON_ROOT_MARKERS, binDir: "venv/bin" },
+	{ markers: PYTHON_ROOT_MARKERS, binDir: "venv/Scripts" },
+	{ markers: PYTHON_ROOT_MARKERS, binDir: ".env/bin" },
+	{ markers: PYTHON_ROOT_MARKERS, binDir: ".env/Scripts" },
+	{ markers: ["Gemfile", "Gemfile.lock"], binDir: "vendor/bundle/bin" },
+	{ markers: ["Gemfile", "Gemfile.lock"], binDir: "bin" },
+	{ markers: ["go.mod", "go.sum", "go.work"], binDir: "bin" },
+];
+const WINDOWS_LOCAL_EXECUTABLE_EXTENSIONS = [".exe", ".cmd", ".bat"] as const;
+
+function resolveLocalCommand(basePath: string): string | null {
+	if (fs.existsSync(basePath)) return basePath;
+	if (process.platform !== "win32") return null;
+	for (const extension of WINDOWS_LOCAL_EXECUTABLE_EXTENSIONS) {
+		const candidate = `${basePath}${extension}`;
+		if (fs.existsSync(candidate)) return candidate;
+	}
+	return null;
+}
+
+function resolveCommandFromLocalRoot(command: string, cwd: string): string | null {
+	for (const { markers, binDir } of LOCAL_BIN_PATHS) {
+		if (!hasRootMarkers(cwd, markers)) continue;
+		const resolved = resolveLocalCommand(path.join(cwd, binDir, command));
+		if (resolved) return resolved;
+	}
+	return null;
+}
+
+interface ResolveCommandOptions extends Pick<WhichOptions, "cache" | "PATH"> {
+	localRoots?: readonly string[];
+}
+
+function resolveCommand(command: string, cwd: string, options?: ResolveCommandOptions): string | null {
+	if (!command.includes("/") && !command.includes("\\")) {
+		for (const root of options?.localRoots ?? [cwd]) {
+			const resolved = resolveCommandFromLocalRoot(command, root);
+			if (resolved) return resolved;
+		}
+	}
+	if (!options) return $which(command);
+	return $which(command, { cache: options.cache, PATH: options.PATH });
+}
 
 interface NormalizedConfig {
 	adapters: Record<string, unknown>;

@@ -18,11 +18,8 @@ export type DockSlot =
 	/** `!`/`$` runs started while the agent streams, until they move into the transcript. */
 	| "pendingShell"
 	| "pendingMessages"
-	/** The latest mid-turn /btw answer (`steeringTarget: aside`), held at the transcript's end until main yields. */
-	| "btwAside"
 	| "todo"
 	| "subagents"
-	| "btw"
 	/** A docked command report; Esc clears it. */
 	| "report"
 	| "omfg"
@@ -56,11 +53,9 @@ export type DockSlot =
 /** Terminal order, top to bottom. */
 export const TERMINAL_DOCK: readonly DockSlot[] = [
 	"pendingShell",
-	"btwAside",
 	"pendingMessages",
 	"todo",
 	"subagents",
-	"btw",
 	"report",
 	"omfg",
 	"cleanse",
@@ -81,7 +76,6 @@ export const TERMINAL_DOCK: readonly DockSlot[] = [
 /** Tern order, top to bottom. */
 export const NATIVE_DOCK: readonly DockSlot[] = [
 	"pills",
-	"btw",
 	"omfg",
 	"cleanse",
 	"errorBanner",
@@ -98,7 +92,7 @@ export const NATIVE_DOCK: readonly DockSlot[] = [
 ];
 
 /** Slots Tern shows at the transcript's end rather than in the dock. */
-export const NATIVE_TAIL: readonly DockSlot[] = ["pendingShell", "btwAside", "tangents", "ask"];
+export const NATIVE_TAIL: readonly DockSlot[] = ["pendingShell", "tangents", "ask"];
 
 /**
  * Slots drawn over the live transcript in a plain terminal. The live rows they

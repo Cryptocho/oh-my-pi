@@ -279,7 +279,7 @@ describe("omp setup onboarding trigger", () => {
 		await runOnboardingSetup({
 			stdinIsTTY: true,
 			stdoutIsTTY: true,
-			runRoot: async (_parsed, _rawArgs, deps) => {
+			runRoot: async (_parsed, deps) => {
 				forceSetupWizard = deps?.forceSetupWizard;
 			},
 		});

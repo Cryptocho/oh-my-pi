@@ -97,7 +97,6 @@ const OP_ICONS: Readonly<Record<string, string>> = {
 	ask: "tool.ask",
 	task: "tool.task",
 	web_search: "tool.webSearch",
-	lsp: "tool.lsp",
 	debug: "tool.debug",
 	github: "tool.gh",
 	gitlab: "tool.gl",

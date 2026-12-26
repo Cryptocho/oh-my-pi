@@ -646,12 +646,12 @@ describe("receipts", () => {
 		setNativeRenderingForTest(true);
 		try {
 			createRoot(dispose => {
-				const mixed = AsyncResult({ message: delivery(task, bash), expanded: false, visible: true });
+				const mixed = AsyncResult({ details: delivery(task, bash).details, visible: true });
 				expect(byRole(mixed, "omp.fleet.receipt").map(node => propsOf(node).ref)).toEqual(["bg_4"]);
 				expect(byRole(mixed, "omp.fleet.receipt.line").map(node => propsOf(node).text)).toEqual(["Clippy"]);
 				// Show unfolds the job's tool card; a failed job is re-run.
 				expect(clicks(mixed)).toEqual(["tray.thread=bg_4", "tray.retry=bg_4"]);
-				const tasks = AsyncResult({ message: delivery(task), expanded: false, visible: true });
+				const tasks = AsyncResult({ details: delivery(task).details, visible: true });
 				expect(byRole(tasks, "omp.activity").map(node => propsOf(node).hidden)).toEqual([true]);
 				dispose();
 			});

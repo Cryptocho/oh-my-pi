@@ -1,15 +1,9 @@
-import { afterEach, expect, it, vi } from "bun:test";
+import { expect, it, vi } from "bun:test";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-
-// `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
-afterEach(() => {
-	clearOmpExtensionCliRoots();
-});
 
 it("rejects bare --resume with --no-session before opening the picker (#12008)", async () => {
 	using dir = TempDir.createSync("omp-no-session-resume-");
@@ -21,11 +15,9 @@ it("rejects bare --resume with --no-session before opening the picker (#12008)",
 		"--no-session",
 		"--resume",
 		"--print",
-		"--no-extensions",
 		"--no-skills",
 		"--no-rules",
 		"--no-tools",
-		"--no-lsp",
 		"--session-dir",
 		sessionDir,
 	];
@@ -38,9 +30,9 @@ it("rejects bare --resume with --no-session before opening the picker (#12008)",
 	const selectSession = vi.fn(async () => null);
 	try {
 		await expect(
-			runRootCommand(parseArgs(args), args, {
+			runRootCommand(parseArgs(args), {
 				discoverAuthStorage: async () => auth,
-				settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
+				settings: Settings.isolated(),
 				selectSession,
 			}),
 		).rejects.toBe(exit);

@@ -6,7 +6,6 @@ import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPToolDefinition } from "@oh-my-pi/pi-coding-agent/mcp/types";
-import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
 import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
@@ -99,11 +98,10 @@ describe("createAgentSession MCP deferral (B1)", () => {
 
 interface FundServer {
 	server: Bun.Server<undefined>;
-	/** Swaps the served tools and notifies every notification stream. */
 	announce(next: MCPToolDefinition[]): void;
 }
 
-/** A streamable-HTTP MCP server whose `tools/list` serves `tools`. */
+/** A streamable-HTTP MCP server whose `tools/list` changes through its normal notification stream. */
 function serveFundTools(tools: MCPToolDefinition[]): FundServer {
 	const encoder = new TextEncoder();
 	const listChanged = encoder.encode(
@@ -117,7 +115,6 @@ function serveFundTools(tools: MCPToolDefinition[]): FundServer {
 		idleTimeout: 0,
 		async fetch(request) {
 			if (request.method === "GET") {
-				// Announce a changed catalog on every notification stream, including one opened after the change.
 				let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
 				const body = new ReadableStream<Uint8Array>({
 					start(controller) {
@@ -147,7 +144,7 @@ function serveFundTools(tools: MCPToolDefinition[]): FundServer {
 	});
 	return {
 		server,
-		announce(next: MCPToolDefinition[]) {
+		announce(next) {
 			tools = next;
 			changed = true;
 			for (const stream of streams) stream.enqueue(listChanged);
@@ -155,9 +152,7 @@ function serveFundTools(tools: MCPToolDefinition[]): FundServer {
 	};
 }
 
-// Contract: on the non-deferred (SDK/RPC) path, MCP tools that change while extension factories load, before the
-// session installs its catalog listener, are adopted before `createAgentSession` returns.
-describe("createAgentSession MCP catalog handoff", () => {
+describe("createAgentSession MCP catalog updates", () => {
 	const INITIAL_TOOL: MCPToolDefinition = {
 		name: "probe",
 		description: "Initial fund tool",
@@ -167,46 +162,34 @@ describe("createAgentSession MCP catalog handoff", () => {
 
 	afterEach(() => fund?.server.stop(true));
 
-	// Replacement keeps the catalog size, so only a per-tool comparison sees it; removal shrinks it, so only a size
-	// comparison sees it.
 	it.each<{ change: string; next: MCPToolDefinition[]; expected: string | undefined }>([
 		{
-			change: "replaced",
+			change: "replacement",
 			next: [{ ...INITIAL_TOOL, description: "Replacement fund tool" }],
 			expected: "Replacement fund tool",
 		},
-		{ change: "removed", next: [], expected: undefined },
-	])(
-		"exposes the tool list after the server $change a tool while extensions loaded",
-		async ({ next, expected }) => {
-			fund = serveFundTools([INITIAL_TOOL]);
-			fs.writeFileSync(
-				kit.dir.join(".mcp.json"),
-				JSON.stringify({ mcpServers: { fund: { type: "http", url: `${fund.server.url}mcp` } } }),
-			);
-			const changeToolsDuringLoad: ExtensionFactory = async () => {
-				const manager = MCPManager.instance();
-				if (!(manager instanceof MCPManager)) throw new Error("MCP manager is not installed while extensions load");
-				// Return only once the manager holds the changed catalog, so the change lands inside the covered window.
-				const adopted = Promise.withResolvers<void>();
-				const unsubscribe = manager.addToolsChangedListener(() => {
-					const probe = manager.getTools().find(tool => tool.name === "mcp__fund_probe");
-					if (probe?.description === expected) adopted.resolve();
-				});
-				fund!.announce(next);
-				await adopted.promise;
-				unsubscribe();
-			};
-			const session = await kit.start({
-				// A zero startup window waits for the fixture to connect, so its change lands while extensions load.
-				settings: Settings.isolated({ "mcp.enableProjectConfig": true, "mcp.startupTimeoutMs": 0 }),
-				hasUI: false,
-				enableMCP: true,
-				extensions: [changeToolsDuringLoad],
-				rules: [],
-			});
-			expect(session.getToolByName("mcp__fund_probe")?.description).toBe(expected);
-		},
-		20_000,
-	);
+		{ change: "removal", next: [], expected: undefined },
+	])("tracks MCP tool $change through its manager", async ({ next, expected }) => {
+		const server = serveFundTools([INITIAL_TOOL]);
+		fund = server;
+		fs.writeFileSync(
+			kit.dir.join(".mcp.json"),
+			JSON.stringify({ mcpServers: { fund: { type: "http", url: `${server.server.url}mcp` } } }),
+		);
+		const session = await kit.start({
+			settings: Settings.isolated({ "mcp.enableProjectConfig": true, "mcp.startupTimeoutMs": 1_000 }),
+			hasUI: false,
+			enableMCP: true,
+			rules: [],
+		});
+		expect(session.getToolByName("mcp__fund_probe")?.description).toBe("Initial fund tool");
+
+		server.announce(next);
+		const deadline = Date.now() + 5_000;
+		while (session.getToolByName("mcp__fund_probe")?.description !== expected) {
+			if (Date.now() >= deadline) throw new Error("Session did not adopt the MCP manager's updated catalog");
+			await new Promise<void>(resolve => setTimeout(resolve, 10));
+		}
+		expect(session.getToolByName("mcp__fund_probe")?.description).toBe(expected);
+	});
 });

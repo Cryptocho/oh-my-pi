@@ -9,6 +9,7 @@ import {
 	type RegistryEvent,
 } from "../../registry/agent-registry";
 import { type AgentViewSession, isAgentViewSession } from "../../session/agent-session-handle";
+import { builtinRunnerFor } from "../../session/agent-session-internal";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { sameMessageContent, sessionMessagePersistenceKey } from "../../session/turn-persistence";
 import type { InteractiveModeContext } from "../types";
@@ -329,13 +330,13 @@ export class SessionFocusController {
 		}
 	}
 
-	/** Tell the main session's extensions which agent the view now shows, once per actual change. */
+	/** Tell the builtin runtime which agent the view now shows, once per actual change. */
 	#reportViewChange(target: AgentViewSession): void {
 		const agentId = this.#focusedAgentId;
 		const previousAgentId = this.#shownAgentId;
 		if (agentId === previousAgentId) return;
 		this.#shownAgentId = agentId;
-		void this.ctx.session.extensionRunner?.emit({
+		void builtinRunnerFor(this.ctx.session)?.emit({
 			type: "agent_view_changed",
 			agentId,
 			previousAgentId,

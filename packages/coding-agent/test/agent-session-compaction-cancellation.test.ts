@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { Settings } from "../src/config/settings";
 import { type AsyncResultEntry, buildAsyncResultBatchMessage } from "../src/session/async-job-delivery";
@@ -9,13 +10,7 @@ import { convertToLlm, USER_INTERRUPT_LABEL } from "../src/session/messages";
 import { SessionMaintenance } from "../src/session/session-maintenance";
 import { SessionManager } from "../src/session/session-manager";
 import { ContextNotesTool, GrepTool, NewContextTool, ReadTool, type ToolSession } from "../src/tools";
-import {
-	assistantMessage,
-	compactionResult,
-	inlineExtensionRunner,
-	useSessionHarness,
-	userMessage,
-} from "./helpers/agent-session-8";
+import { assistantMessage, compactionResult, useSessionHarness, userMessage } from "./helpers/agent-session-8";
 
 async function cancellationFrom(promise: Promise<unknown>): Promise<CompactionCancelledError> {
 	try {
@@ -30,25 +25,22 @@ async function cancellationFrom(promise: Promise<unknown>): Promise<CompactionCa
 describe.each([false, true])("AgentSession compaction cancellation source (experimental=%s)", experimental => {
 	const harness = useSessionHarness();
 
-	/** Two-turn session; its compaction hook vetoes or answers "compacted" (gated: resolves `started`, awaits `release`). */
-	async function createSession(hook: "veto" | "gated" | "pass" = "pass") {
+	/** Two-turn session; gate the built-in summarizer when requested. */
+	async function createSession(gated = false) {
 		vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network access is forbidden"));
 		const started = Promise.withResolvers<void>();
 		const gate = Promise.withResolvers<void>();
-		if (hook !== "gated") gate.resolve();
+		if (!gated) gate.resolve();
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+			started.resolve();
+			await gate.promise;
+			return compactionResult(preparation);
+		});
 		const sessionManager = SessionManager.inMemory(harness.cwd);
 		const usage = { ...assistantMessage().usage, input: 1_000, output: 100, totalTokens: 1_100 };
 		sessionManager.appendMessage(userMessage("first turn"));
 		sessionManager.appendMessage(assistantMessage("first answer", { usage }));
 		sessionManager.appendMessage(userMessage("second turn"));
-		const extensionRunner = await inlineExtensionRunner(harness, sessionManager, pi => {
-			pi.on("session_before_compact", async event => {
-				if (hook === "veto") return { cancel: true };
-				started.resolve();
-				await gate.promise;
-				return { compaction: compactionResult(event.preparation) };
-			});
-		});
 		const settings = {
 			"compaction.keepRecentTokens": 1,
 			"compaction.experimentalContextManagement": experimental,
@@ -71,18 +63,13 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 			settings,
 			tools,
 			agent: { convertToLlm },
-			config: { extensionRunner, builtInToolNames: tools.map(tool => tool.name) },
+			config: { builtInToolNames: tools.map(tool => tool.name) },
 		});
 		return { session, mock, started: started.promise, release: gate.resolve };
 	}
 
-	it("leaves extension vetoes unmarked as user interrupts", async () => {
-		const { session } = await createSession("veto");
-		expect((await cancellationFrom(session.compact())).cause).toBeUndefined();
-	});
-
 	it("waits for manual compaction cleanup before starting a replacement prompt", async () => {
-		const { session, started, release } = await createSession("gated");
+		const { session, started, release } = await createSession(true);
 		const cancellation = cancellationFrom(session.compact());
 		await started;
 		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
@@ -102,7 +89,7 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 	});
 
 	it("blocks an ordinary prompt until manual compaction cleanup resolves", async () => {
-		const { session, started, release } = await createSession("gated");
+		const { session, started, release } = await createSession(true);
 		// The turn dispatch seam: prompt() must not reach it while compaction holds the agent subscription.
 		const agentPrompt = vi.spyOn(session.agent, "prompt").mockImplementation(async () => {});
 		const compaction = session.compact();
@@ -122,7 +109,7 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 
 	if (!experimental) {
 		it("delivers an idle async result after manual compaction on the persisted compacted context", async () => {
-			const { session, mock, started, release } = await createSession("gated");
+			const { session, mock, started, release } = await createSession(true);
 			session.yieldQueue.register<AsyncResultEntry>("async-result-repro", { build: buildAsyncResultBatchMessage });
 			const originalWait = SessionMaintenance.prototype.waitForContextReplacement;
 			const flushStarted = Promise.withResolvers<void>();
@@ -191,9 +178,9 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 
 	if (experimental) {
 		it.each(["branch", "disable"] as const)(
-			"rejects a rollover when %s changes during an awaited hook",
+			"rejects a rollover when %s changes during an awaited compaction",
 			async mutation => {
-				const { session, started, release } = await createSession("gated");
+				const { session, started, release } = await createSession(true);
 				const cancellation = cancellationFrom(session.compact());
 				await started;
 				if (mutation === "branch") session.sessionManager.branch(session.sessionManager.getBranch()[0]!.id);

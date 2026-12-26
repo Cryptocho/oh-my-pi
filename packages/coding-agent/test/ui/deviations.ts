@@ -153,14 +153,6 @@ const TOOLS: Deviation[] = [
 		category: "old bug",
 		reason: TODO_COMPACT_GLYPH,
 	},
-	...["presenter-compact-bare", "presenter-compact-with-label-and-rows"].map((name): Deviation => ({
-		screen: "transcript/tool/todo",
-		case: name,
-		stages: ["result", "presenter again"],
-		kind: "rows",
-		category: "old bug",
-		reason: TODO_COMPACT_GLYPH,
-	})),
 	{
 		screen: "transcript/tool/github",
 		case: "success-lifecycle",
@@ -314,8 +306,6 @@ const STALE_KILL_NOTICE =
 	"the old hub re-described only on a repaint request, which `x` on a running agent does not make before its release settles: its native tree kept the cleared notice";
 const PENDING_SPEND =
 	"the old screen dropped the pending spend silently when an unknown account was selected (stage 3) and kept drawing the stale confirm strip, so its `cancel` closed the sheet; ours keeps the pending spend until `cancel` drops it";
-const NO_NATIVE_LINKS =
-	"the old browser had no native form (a Tern terminal clicks extension links in the transcript); the new one describes its link list";
 
 const PICKERS: Deviation[] = [
 	{
@@ -363,22 +353,6 @@ const PICKERS: Deviation[] = [
 		category: "old bug",
 		reason: STALE_KILL_NOTICE,
 	})),
-	...["transcript", "long-history", "empty"].map((name): Deviation => ({
-		screen: "overlays/link-browser",
-		case: name,
-		kind: "native",
-		category: "design change",
-		reason: NO_NATIVE_LINKS,
-	})),
-	{
-		screen: "overlays/link-browser",
-		case: "transcript",
-		stages: [1, 2, 3],
-		kind: "rows",
-		category: "capture artifact",
-		reason:
-			"the old browser clamped its scroll offset by the width it painted last (120 columns in the capture), so its 40-column rows after the first stage show the 120-column offset; the new browser opens at the bottom of whatever width the terminal has",
-	},
 ];
 
 // ── setup and forms ────────────────────────────────────────────────────────

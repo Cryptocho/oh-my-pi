@@ -46,17 +46,14 @@ describe("desktop command dispatch", () => {
 	});
 
 	it("keeps remote slash availability explicit and never merges local RPC commands", () => {
-		const remote = buildCommandCatalog(
-			[{ name: "mcp", source: "extension", description: "should not be shown remotely" }],
-			{
-				sessionKind: "remote",
-				connected: true,
-				readOnly: false,
-				modelsAvailable: true,
-				effortsAvailable: true,
-				running: true,
-			},
-		);
+		const remote = buildCommandCatalog([{ name: "mcp", source: "file", description: "本地命令不应显示在远程" }], {
+			sessionKind: "remote",
+			connected: true,
+			readOnly: false,
+			modelsAvailable: true,
+			effortsAvailable: true,
+			running: true,
+		});
 		const names = remote.map(command => command.name);
 
 		expect(names).toContain("globalfast");

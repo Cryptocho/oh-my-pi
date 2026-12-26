@@ -179,13 +179,12 @@ async function scopedSession(storage: SessionStorage) {
 			contextWindow: 4096,
 			maxTokens: 1024,
 		}),
-		disableExtensionDiscovery: true,
 		skills: [],
 		contextFiles: [],
 		promptTemplates: [],
 		slashCommands: [],
 		enableMCP: false,
-		enableLsp: false,
+
 		skipPythonPreflight: true,
 	});
 	addTurn(sessionManager);

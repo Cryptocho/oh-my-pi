@@ -8,7 +8,6 @@ import "./ask";
 import "./grep";
 import "./glob";
 import "./find";
-import "./lsp";
 import "./web-search";
 import "./mcp";
 import "./memory";

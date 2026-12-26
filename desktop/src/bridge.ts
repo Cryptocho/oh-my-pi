@@ -1,19 +1,10 @@
 import type {
-	RpcBtwDeltaFrame,
-	RpcBtwRecordFrame,
 	RpcCommand,
 	RpcControlOpenStateFrame,
 	RpcControlRequestsUpdateFrame,
 	RpcDictationFrame,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
-	RpcHostToolCallRequest,
-	RpcHostToolCancelRequest,
-	RpcHostToolResult,
-	RpcHostToolUpdate,
-	RpcHostUriCancelRequest,
-	RpcHostUriRequest,
-	RpcHostUriResult,
 	RpcLiveFrame,
 	RpcPromptResultFrame,
 	RpcProjectedSessionEventFrame,
@@ -90,28 +81,16 @@ export type ImportedDesktopFile =
 			sizeBytes: number;
 	  };
 
-export type RpcHostFrame =
-	| RpcHostToolResult
-	| RpcHostToolUpdate
-	| RpcHostUriResult
-	| RpcExtensionUIResponse;
-
 export type RpcDesktopFrame =
 	| RpcReadyFrame
 	| RpcResponse
 	| RpcProjectedSessionEventFrame
 	| RpcSubagentFrame
 	| RpcExtensionUIRequest
-	| RpcHostToolCallRequest
-	| RpcHostToolCancelRequest
-	| RpcHostUriRequest
-	| RpcHostUriCancelRequest
 	| RpcPromptResultFrame
 	| RpcSessionSettledFrame
 	| RpcLiveFrame
 	| RpcDictationFrame
-	| RpcBtwDeltaFrame
-	| RpcBtwRecordFrame
 	| RpcControlOpenStateFrame
 	| RpcControlRequestsUpdateFrame
 	| RpcAvailableCommandsUpdateFrame
@@ -128,7 +107,7 @@ export interface LocalSessionOptions {
 
 export interface LocalBridge {
 	start(options: LocalSessionOptions): Promise<{ connectionId: string }>;
-	send(connectionId: string, frame: RpcCommand | RpcHostFrame): Promise<void>;
+	send(connectionId: string, frame: RpcCommand | RpcExtensionUIResponse): Promise<void>;
 	onFrame(connectionId: string, handler: (frame: RpcDesktopFrame) => void): () => void;
 	stop(connectionId: string): Promise<void>;
 }

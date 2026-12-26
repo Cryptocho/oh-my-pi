@@ -4,13 +4,9 @@ import { resolveModelRoleValue, resolveRoleChain } from "@oh-my-pi/pi-coding-age
 import { roleCandidatePool } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { getSearchProvider } from "@oh-my-pi/pi-coding-agent/web/search/provider";
+import { getSearchProvider, isRegisteredSearchEngine } from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
-const savedEnv = {
-	PERPLEXITY_API_KEY: process.env.PERPLEXITY_API_KEY,
-	PERPLEXITY_COOKIES: process.env.PERPLEXITY_COOKIES,
-};
 const storages = new Set<AuthStorage>();
 
 /** A web role candidate pool over isolated settings; `keys` are stored runtime credentials. */
@@ -20,36 +16,82 @@ function createRuntime(overrides: Parameters<typeof Settings.isolated>[0] = {}, 
 	for (const provider in keys) authStorage.keys.setRuntime(provider, keys[provider]!);
 	const settings = Settings.isolated(overrides);
 	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
-	return { authStorage, settings, pool: roleCandidatePool("web", settings, modelRegistry) };
+	return { authStorage, settings, modelRegistry, pool: roleCandidatePool("web", settings, modelRegistry) };
 }
 
 afterEach(() => {
 	for (const authStorage of storages) authStorage.close();
 	storages.clear();
-	for (const key in savedEnv) {
-		const value = savedEnv[key as keyof typeof savedEnv];
-		if (value === undefined) delete process.env[key];
-		else process.env[key] = value;
-	}
 });
 
 describe("web model role resolution", () => {
 	it.each<{ selector: string; keys: Record<string, string>; model: object }>([
 		{ selector: "web/duckduckgo", keys: {}, model: { provider: "web", id: "duckduckgo", kind: "search" } },
 		{
-			selector: "openrouter/google/gemini-3.5-flash",
-			keys: { openrouter: "test-openrouter-key" },
-			model: { provider: "openrouter", id: "google/gemini-3.5-flash", webSearch: "openrouter" },
+			selector: "google/gemini-2.5-flash",
+			keys: { google: "test-google-key" },
+			model: { provider: "google", id: "gemini-2.5-flash", webSearch: "gemini" },
 		},
 	])("resolves $selector from the catalog pool", ({ selector, keys, model }) => {
 		const { pool, settings } = createRuntime({}, keys);
 		expect(resolveModelRoleValue(selector, pool, { settings }).model).toMatchObject(model);
 	});
 
-	it("admits supported direct OpenAI web models but excludes realtime from candidates", () => {
-		const openAi = createRuntime({}, { openai: "test-openai-key" }).pool.filter(model => model.provider === "openai");
-		expect(openAi.some(model => model.id === "gpt-6-luna")).toBe(true);
-		expect(openAi.some(model => model.id === "gpt-realtime-2.1")).toBe(false);
+	it("keeps paid LLMs available to chat but out of the web-search role", () => {
+		const { modelRegistry, pool } = createRuntime(
+			{},
+			{
+				openai: "test-openai-key",
+				"openai-codex": "test-codex-key",
+				anthropic: "test-anthropic-key",
+				xai: "test-xai-key",
+				openrouter: "test-openrouter-key",
+			},
+		);
+		expect(modelRegistry.find("openai", "gpt-6-luna")).toBeDefined();
+		expect(
+			pool.some(model => ["openai", "openai-codex", "anthropic", "xai", "openrouter"].includes(model.provider)),
+		).toBe(false);
+	});
+
+	it("registers DeepSeek and free backends, not paid-only search adapters", () => {
+		for (const provider of [
+			"deepseek",
+			"duckduckgo",
+			"ecosia",
+			"exa",
+			"firecrawl",
+			"brave",
+			"tavily",
+			"tinyfish",
+			"ollama",
+			"parallel",
+			"searxng",
+			"jina",
+			"keenable",
+			"perplexity",
+			"google",
+			"startpage",
+			"mojeek",
+			"public",
+			"hackernews",
+		]) {
+			expect(isRegisteredSearchEngine(provider), provider).toBe(true);
+		}
+		for (const provider of [
+			"kagi",
+			"kimi",
+			"sofya",
+			"synthetic",
+			"zai",
+			"anthropic",
+			"codex",
+			"openai",
+			"xai",
+			"openrouter",
+		]) {
+			expect(isRegisteredSearchEngine(provider), provider).toBe(false);
+		}
 	});
 
 	it("marks configured primaries and configured fallbacks explicit", () => {
@@ -68,8 +110,6 @@ describe("web model role resolution", () => {
 
 describe("web model candidate availability", () => {
 	it("skips anonymous explicit-only engines in the default chain but admits a configured one explicitly", async () => {
-		delete process.env.PERPLEXITY_API_KEY;
-		delete process.env.PERPLEXITY_COOKIES;
 		const { authStorage, pool } = createRuntime();
 		const model = pool.find(candidate => candidate.provider === "web" && candidate.id === "perplexity")!;
 		const provider = await getSearchProvider(model.id);

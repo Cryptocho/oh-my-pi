@@ -351,28 +351,6 @@
 				"clientOmit": []
 			},
 			{
-				"name": "set_host_tools",
-				"doc": "Replace the host-owned tools the server may call back into.",
-				"params": "SetHostToolsParams",
-				"result": "SetHostToolsResult",
-				"nullable": false,
-				"unwrap": "toolNames",
-				"timeoutMs": null,
-				"completion": null,
-				"clientOmit": []
-			},
-			{
-				"name": "set_host_uri_schemes",
-				"doc": "Replace the host-owned URI schemes.",
-				"params": "SetHostUriSchemesParams",
-				"result": "SetHostUriSchemesResult",
-				"nullable": false,
-				"unwrap": "schemes",
-				"timeoutMs": null,
-				"completion": null,
-				"clientOmit": []
-			},
-			{
 				"name": "set_subagent_subscription",
 				"doc": "Select which subagent frames are forwarded.",
 				"params": "SetSubagentSubscriptionParams",
@@ -920,39 +898,6 @@
 				"result": null,
 				"nullable": false,
 				"unwrap": null,
-				"timeoutMs": null,
-				"completion": null,
-				"clientOmit": []
-			},
-			{
-				"name": "btw",
-				"doc": "Ask a side question, or a follow-up in topic `recordId`; returns the record once it is running.",
-				"params": "BtwParams",
-				"result": "BtwResult",
-				"nullable": false,
-				"unwrap": "record",
-				"timeoutMs": null,
-				"completion": null,
-				"clientOmit": []
-			},
-			{
-				"name": "btw_cancel",
-				"doc": "Cancel the running side question (only topic `recordId` when given); false when none matches.",
-				"params": "BtwCancelParams",
-				"result": "BtwCancelResult",
-				"nullable": false,
-				"unwrap": "cancelled",
-				"timeoutMs": null,
-				"completion": null,
-				"clientOmit": []
-			},
-			{
-				"name": "get_btw_history",
-				"doc": "List the session's side-question records, newest first.",
-				"params": null,
-				"result": "GetBtwHistoryResult",
-				"nullable": false,
-				"unwrap": "records",
 				"timeoutMs": null,
 				"completion": null,
 				"clientOmit": []
@@ -2689,7 +2634,6 @@
 			"enum": [
 				"builtin",
 				"skill",
-				"extension",
 				"custom",
 				"mcp_prompt",
 				"file"
@@ -4158,114 +4102,6 @@
 			],
 			"description": "Incremental subagent transcript read."
 		},
-		"BtwStatus": {
-			"enum": [
-				"running",
-				"complete",
-				"cancelled",
-				"error",
-				"interrupted"
-			],
-			"type": "string",
-			"description": "Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran."
-		},
-		"BtwHistoryTurn": {
-			"type": "object",
-			"properties": {
-				"question": {
-					"type": "string"
-				},
-				"answer": {
-					"type": "string"
-				},
-				"status": {
-					"$ref": "#/$defs/BtwStatus"
-				},
-				"createdAt": {
-					"type": "integer"
-				},
-				"updatedAt": {
-					"type": "integer"
-				},
-				"images": {
-					"type": "array",
-					"items": {
-						"$ref": "#/$defs/ImageContent"
-					},
-					"description": "Images attached to the question."
-				},
-				"error": {
-					"type": "string"
-				}
-			},
-			"required": [
-				"question",
-				"answer",
-				"status",
-				"createdAt",
-				"updatedAt"
-			],
-			"description": "One question and its answer within a side-question topic."
-		},
-		"BtwHistoryRecord": {
-			"type": "object",
-			"properties": {
-				"question": {
-					"type": "string"
-				},
-				"answer": {
-					"type": "string"
-				},
-				"status": {
-					"$ref": "#/$defs/BtwStatus"
-				},
-				"createdAt": {
-					"type": "integer"
-				},
-				"updatedAt": {
-					"type": "integer"
-				},
-				"id": {
-					"type": "string"
-				},
-				"leafId": {
-					"anyOf": [
-						{
-							"type": "string"
-						},
-						{
-							"type": "null"
-						}
-					]
-				},
-				"images": {
-					"type": "array",
-					"items": {
-						"$ref": "#/$defs/ImageContent"
-					},
-					"description": "Images attached to the question."
-				},
-				"error": {
-					"type": "string"
-				},
-				"followUps": {
-					"type": "array",
-					"items": {
-						"$ref": "#/$defs/BtwHistoryTurn"
-					}
-				}
-			},
-			"required": [
-				"question",
-				"answer",
-				"status",
-				"createdAt",
-				"updatedAt",
-				"id",
-				"leafId"
-			],
-			"description": "A side-question topic: its first turn's fields plus follow-ups; the latest turn is the last follow-up, else the record."
-		},
 		"LoginProvider": {
 			"type": "object",
 			"properties": {
@@ -5515,29 +5351,6 @@
 			],
 			"description": "Authoritative snapshot of pending manual control requests for the current local session."
 		},
-		"ExtensionError": {
-			"type": "object",
-			"properties": {
-				"type": {
-					"const": "extension_error"
-				},
-				"extensionPath": {
-					"type": "string"
-				},
-				"event": {
-					"type": "string"
-				},
-				"error": {
-					"type": "string"
-				}
-			},
-			"required": [
-				"type",
-				"extensionPath",
-				"event",
-				"error"
-			]
-		},
 		"AvailableCommandsUpdateEvent": {
 			"type": "object",
 			"properties": {
@@ -5876,46 +5689,6 @@
 			],
 			"description": "Exactly one terminal frame per capture; text is the accumulated result."
 		},
-		"BtwDeltaEvent": {
-			"type": "object",
-			"properties": {
-				"type": {
-					"const": "btw_delta"
-				},
-				"recordId": {
-					"type": "string"
-				},
-				"delta": {
-					"type": "string"
-				}
-			},
-			"required": [
-				"type",
-				"recordId",
-				"delta"
-			],
-			"description": "Text appended to the running side question's latest answer."
-		},
-		"BtwRecordEvent": {
-			"type": "object",
-			"properties": {
-				"type": {
-					"const": "btw_record"
-				},
-				"record": {
-					"$ref": "#/$defs/BtwHistoryRecord"
-				},
-				"inject": {
-					"type": "string",
-					"description": "Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it."
-				}
-			},
-			"required": [
-				"type",
-				"record"
-			],
-			"description": "Full side-question record on every lifecycle change (started, complete, cancelled, error); the last one per id wins."
-		},
 		"CommandOutputEvent": {
 			"type": "object",
 			"properties": {
@@ -6253,7 +6026,7 @@
 				"method",
 				"questions"
 			],
-			"description": "Every question of one extension `ui.askDialog` call; sent only after `set_ask_dialog` enables it."
+			"description": "Every question of one Ask dialog; sent only after `set_ask_dialog` enables it."
 		},
 		"FormUiRequest": {
 			"type": "object",
@@ -6280,7 +6053,7 @@
 				"method",
 				"html"
 			],
-			"description": "The HTML `<form>` of one `ui.formDialog` call (the `ask` tool or an extension); no opt-in is required."
+			"description": "The HTML `<form>` of one native form dialog; no opt-in is required."
 		},
 		"CancelUiRequest": {
 			"type": "object",
@@ -6390,29 +6163,6 @@
 				"widgetKey"
 			]
 		},
-		"SetTitleUiRequest": {
-			"type": "object",
-			"properties": {
-				"type": {
-					"const": "extension_ui_request"
-				},
-				"id": {
-					"type": "string"
-				},
-				"method": {
-					"const": "setTitle"
-				},
-				"title": {
-					"type": "string"
-				}
-			},
-			"required": [
-				"type",
-				"id",
-				"method",
-				"title"
-			]
-		},
 		"SetEditorTextUiRequest": {
 			"type": "object",
 			"properties": {
@@ -6499,16 +6249,13 @@
 					"$ref": "#/$defs/SetWidgetUiRequest"
 				},
 				{
-					"$ref": "#/$defs/SetTitleUiRequest"
-				},
-				{
 					"$ref": "#/$defs/SetEditorTextUiRequest"
 				},
 				{
 					"$ref": "#/$defs/OpenUrlUiRequest"
 				}
 			],
-			"description": "Extension UI request, discriminated by `method`."
+			"description": "Native UI request, discriminated by `method`."
 		},
 		"AskAnswer": {
 			"type": "object",
@@ -6530,7 +6277,7 @@
 				"id",
 				"selectedOptions"
 			],
-			"description": "Answer to one `ui.askDialog` question: exact option labels, plus optional free text."
+			"description": "Answer to one Ask question: exact option labels, plus optional free text."
 		},
 		"ValueUiResponse": {
 			"type": "object",
@@ -6659,258 +6406,11 @@
 					"$ref": "#/$defs/DataUiResponse"
 				}
 			],
-			"description": "Host reply to an extension UI request; variants share `type` and differ by their payload key."
-		},
-		"HostToolCallRequest": {
-			"type": "object",
-			"properties": {
-				"type": {
-					"const": "host_tool_call"
-				},
-				"id": {
-					"type": "string"
-				},
-				"toolCallId": {
-					"type": "string"
-				},
-				"toolName": {
-					"type": "string"
-				},
-				"arguments": {
-					"type": "object",
-					"properties": {},
-					"additionalProperties": {}
-				}
-			},
-			"required": [
-				"type",
-				"id",
-				"toolCallId",
-				"toolName",
-				"arguments"
-			]
-		},
-		"HostToolCancelRequest": {
-			"type": "object",
-			"properties": {
-				"type": {
-					"const": "host_tool_cancel"
-				},
-				"id": {
-					"type": "string"
-				},
-				"targetId": {
-					"type": "string"
-				}
-			},
-			"required": [
-				"type",
-				"id",
-				"targetId"
-			]
-		},
-		"HostToolResultPayload": {
-			"type": "object",
-			"properties": {
-				"content": {
-					"type": "array",
-					"items": {
-						"$ref": "#/$defs/UserContent"
-					}
-				},
-				"details": {},
-				"isError": {
-					"type": "boolean"
-				},
-				"useless": {
-					"type": "boolean"
-				},
-				"noop": {
-					"type": "boolean"
-				},
-				"providerMetadata": {
-					"type": "object",
-					"properties": {},
-					"additionalProperties": {}
-				}
-			},
-			"required": [
-				"content"
-			],
-			"description": "Tool output: content blocks plus optional details."
-		},
-		"HostToolUpdate": {
-			"type": "object",
-			"properties": {
-				"type": {
-					"const": "host_tool_update"
-				},
-				"id": {
-					"type": "string"
-				},
-				"partialResult": {
-					"$ref": "#/$defs/HostToolResultPayload"
-				}
-			},
-			"required": [
-				"type",
-				"id",
-				"partialResult"
-			],
-			"description": "Streams partial output of a pending host tool call."
-		},
-		"HostToolResult": {
-			"type": "object",
-			"properties": {
-				"type": {
-					"const": "host_tool_result"
-				},
-				"id": {
-					"type": "string"
-				},
-				"result": {
-					"$ref": "#/$defs/HostToolResultPayload"
-				},
-				"isError": {
-					"type": "boolean"
-				}
-			},
-			"required": [
-				"type",
-				"id",
-				"result"
-			],
-			"description": "Completes a pending host tool call; `isError` surfaces the content as a tool error."
-		},
-		"HostUriOperation": {
-			"enum": [
-				"read",
-				"write"
-			],
-			"type": "string"
-		},
-		"HostUriRequest": {
-			"type": "object",
-			"properties": {
-				"type": {
-					"const": "host_uri_request"
-				},
-				"id": {
-					"type": "string"
-				},
-				"operation": {
-					"$ref": "#/$defs/HostUriOperation"
-				},
-				"url": {
-					"type": "string"
-				},
-				"content": {
-					"type": "string",
-					"description": "Present for write operations."
-				}
-			},
-			"required": [
-				"type",
-				"id",
-				"operation",
-				"url"
-			]
-		},
-		"HostUriCancelRequest": {
-			"type": "object",
-			"properties": {
-				"type": {
-					"const": "host_uri_cancel"
-				},
-				"id": {
-					"type": "string"
-				},
-				"targetId": {
-					"type": "string"
-				}
-			},
-			"required": [
-				"type",
-				"id",
-				"targetId"
-			]
-		},
-		"HostUriResult": {
-			"type": "object",
-			"properties": {
-				"type": {
-					"const": "host_uri_result"
-				},
-				"id": {
-					"type": "string"
-				},
-				"content": {
-					"type": "string",
-					"description": "Required for a successful read."
-				},
-				"contentType": {
-					"enum": [
-						"text/markdown",
-						"application/json",
-						"text/plain"
-					],
-					"type": "string"
-				},
-				"notes": {
-					"type": "array",
-					"items": {
-						"type": "string"
-					}
-				},
-				"immutable": {
-					"type": "boolean"
-				},
-				"isError": {
-					"type": "boolean"
-				},
-				"error": {
-					"type": "string"
-				}
-			},
-			"required": [
-				"type",
-				"id"
-			],
-			"description": "Completes a pending host URI request."
-		},
-		"RpcHostRequest": {
-			"anyOf": [
-				{
-					"$ref": "#/$defs/HostToolCallRequest"
-				},
-				{
-					"$ref": "#/$defs/HostToolCancelRequest"
-				},
-				{
-					"$ref": "#/$defs/HostUriRequest"
-				},
-				{
-					"$ref": "#/$defs/HostUriCancelRequest"
-				}
-			],
-			"description": "Server request for host-owned tools and URI schemes, discriminated by `type`."
+			"description": "Host reply to an active UI request; variants share `type` and differ by their payload key."
 		},
 		"RpcInbound": {
-			"anyOf": [
-				{
-					"$ref": "#/$defs/ExtensionUiResponse"
-				},
-				{
-					"$ref": "#/$defs/HostToolUpdate"
-				},
-				{
-					"$ref": "#/$defs/HostToolResult"
-				},
-				{
-					"$ref": "#/$defs/HostUriResult"
-				}
-			],
-			"description": "Non-command frame the host sends, discriminated by `type`."
+			"$ref": "#/$defs/ExtensionUiResponse",
+			"description": "Non-command frame the host sends to answer a pending built-in UI request."
 		},
 		"RpcResponse": {
 			"type": "object",
@@ -6947,66 +6447,6 @@
 			],
 			"description": "Response to a command, correlated by `id`."
 		},
-		"ToolLoadMode": {
-			"enum": [
-				"essential",
-				"discoverable"
-			],
-			"type": "string"
-		},
-		"HostToolDefinition": {
-			"type": "object",
-			"properties": {
-				"name": {
-					"type": "string"
-				},
-				"description": {
-					"type": "string"
-				},
-				"parameters": {
-					"type": "object",
-					"properties": {},
-					"additionalProperties": {}
-				},
-				"label": {
-					"type": "string"
-				},
-				"hidden": {
-					"type": "boolean"
-				},
-				"loadMode": {
-					"$ref": "#/$defs/ToolLoadMode"
-				},
-				"readsSkillUris": {
-					"type": "boolean"
-				}
-			},
-			"required": [
-				"name",
-				"description",
-				"parameters"
-			]
-		},
-		"HostUriSchemeDefinition": {
-			"type": "object",
-			"properties": {
-				"scheme": {
-					"type": "string"
-				},
-				"description": {
-					"type": "string"
-				},
-				"writable": {
-					"type": "boolean"
-				},
-				"immutable": {
-					"type": "boolean"
-				}
-			},
-			"required": [
-				"scheme"
-			]
-		},
 		"RpcNotification": {
 			"anyOf": [
 				{
@@ -7023,9 +6463,6 @@
 				},
 				{
 					"$ref": "#/$defs/ControlRequestsUpdateEvent"
-				},
-				{
-					"$ref": "#/$defs/ExtensionError"
 				},
 				{
 					"$ref": "#/$defs/ExtensionUiRequest"
@@ -7064,12 +6501,6 @@
 					"$ref": "#/$defs/DictationEndEvent"
 				},
 				{
-					"$ref": "#/$defs/BtwDeltaEvent"
-				},
-				{
-					"$ref": "#/$defs/BtwRecordEvent"
-				},
-				{
 					"$ref": "#/$defs/CommandOutputEvent"
 				},
 				{
@@ -7085,15 +6516,12 @@
 					"$ref": "#/$defs/RpcAgentEvent"
 				}
 			],
-			"description": "Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`."
+			"description": "Unsolicited outbound frame, discriminated by `type`."
 		},
 		"RpcServerFrame": {
 			"anyOf": [
 				{
 					"$ref": "#/$defs/RpcResponse"
-				},
-				{
-					"$ref": "#/$defs/RpcHostRequest"
 				},
 				{
 					"$ref": "#/$defs/RpcNotification"
@@ -7458,62 +6886,6 @@
 			},
 			"required": [
 				"todoPhases"
-			]
-		},
-		"SetHostToolsParams": {
-			"type": "object",
-			"properties": {
-				"tools": {
-					"type": "array",
-					"items": {
-						"$ref": "#/$defs/HostToolDefinition"
-					}
-				}
-			},
-			"required": [
-				"tools"
-			]
-		},
-		"SetHostToolsResult": {
-			"type": "object",
-			"properties": {
-				"toolNames": {
-					"type": "array",
-					"items": {
-						"type": "string"
-					}
-				}
-			},
-			"required": [
-				"toolNames"
-			]
-		},
-		"SetHostUriSchemesParams": {
-			"type": "object",
-			"properties": {
-				"schemes": {
-					"type": "array",
-					"items": {
-						"$ref": "#/$defs/HostUriSchemeDefinition"
-					}
-				}
-			},
-			"required": [
-				"schemes"
-			]
-		},
-		"SetHostUriSchemesResult": {
-			"type": "object",
-			"properties": {
-				"schemes": {
-					"type": "array",
-					"items": {
-						"type": "string"
-					}
-				}
-			},
-			"required": [
-				"schemes"
 			]
 		},
 		"SetSubagentSubscriptionParams": {
@@ -8260,68 +7632,6 @@
 				"cursor",
 				"suggestion",
 				"accepted"
-			]
-		},
-		"BtwParams": {
-			"type": "object",
-			"properties": {
-				"question": {
-					"type": "string"
-				},
-				"recordId": {
-					"type": "string"
-				},
-				"inject": {
-					"type": "boolean",
-					"description": "Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting."
-				}
-			},
-			"required": [
-				"question"
-			]
-		},
-		"BtwResult": {
-			"type": "object",
-			"properties": {
-				"record": {
-					"$ref": "#/$defs/BtwHistoryRecord"
-				}
-			},
-			"required": [
-				"record"
-			]
-		},
-		"BtwCancelParams": {
-			"type": "object",
-			"properties": {
-				"recordId": {
-					"type": "string"
-				}
-			}
-		},
-		"BtwCancelResult": {
-			"type": "object",
-			"properties": {
-				"cancelled": {
-					"type": "boolean"
-				}
-			},
-			"required": [
-				"cancelled"
-			]
-		},
-		"GetBtwHistoryResult": {
-			"type": "object",
-			"properties": {
-				"records": {
-					"type": "array",
-					"items": {
-						"$ref": "#/$defs/BtwHistoryRecord"
-					}
-				}
-			},
-			"required": [
-				"records"
 			]
 		}
 	}

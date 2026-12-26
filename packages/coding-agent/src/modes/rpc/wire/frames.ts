@@ -1,6 +1,6 @@
 /**
- * Wire definitions for non-command frames: unsolicited server notifications,
- * the extension UI sub-protocol, and the host tool/URI sub-protocols.
+ * Wire definitions for non-command frames: unsolicited server notifications and
+ * the native UI request/response bridge.
  */
 import { absentAs, doc, type WireDefs } from "./dsl";
 
@@ -63,7 +63,6 @@ export const frameDefs = {
 		{ type: "'control_requests_update'", sessionId: "string", requests: "ControlRequest[]" },
 		"Authoritative snapshot of pending manual control requests for the current local session.",
 	),
-	ExtensionError: { type: "'extension_error'", extensionPath: "string", event: "string", error: "string" },
 	AvailableCommandsUpdateEvent: doc(
 		{ type: "'available_commands_update'", commands: "AvailableSlashCommand[]" },
 		"Slash-command catalog, pushed at startup and whenever command metadata changes.",
@@ -130,21 +129,6 @@ export const frameDefs = {
 	DictationEndEvent: doc(
 		{ type: "'dictation_end'", captureId: "string", text: "string", "error?": "string" },
 		"Exactly one terminal frame per capture; text is the accumulated result.",
-	),
-	BtwDeltaEvent: doc(
-		{ type: "'btw_delta'", recordId: "string", delta: "string" },
-		"Text appended to the running side question's latest answer.",
-	),
-	BtwRecordEvent: doc(
-		{
-			type: "'btw_record'",
-			record: "BtwHistoryRecord",
-			"inject?": doc(
-				"string",
-				"Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it.",
-			),
-		},
-		"Full side-question record on every lifecycle change (started, complete, cancelled, error); the last one per id wins.",
 	),
 	CommandOutputEvent: doc({ type: "'command_output'", text: "string" }, "Output of a builtin slash command."),
 	SessionInfoUpdateEvent: doc(
@@ -233,11 +217,11 @@ export const frameDefs = {
 	},
 	AskUiRequest: doc(
 		{ type: UI, id: "string", method: "'ask'", questions: "AskQuestion[]", "timeout?": "number.integer" },
-		"Every question of one extension `ui.askDialog` call; sent only after `set_ask_dialog` enables it.",
+		"Every question of one Ask dialog; sent only after `set_ask_dialog` enables it.",
 	),
 	FormUiRequest: doc(
 		{ type: UI, id: "string", method: "'form'", html: "string", "timeout?": "number.integer" },
-		"The HTML `<form>` of one `ui.formDialog` call (the `ask` tool or an extension); no opt-in is required.",
+		"The HTML `<form>` of one native form dialog; no opt-in is required.",
 	),
 	CancelUiRequest: doc(
 		{ type: UI, id: "string", method: "'cancel'", targetId: "string" },
@@ -265,7 +249,6 @@ export const frameDefs = {
 		"widgetLines?": "string[]",
 		"widgetPlacement?": "WidgetPlacement",
 	},
-	SetTitleUiRequest: { type: UI, id: "string", method: "'setTitle'", title: "string" },
 	SetEditorTextUiRequest: { type: UI, id: "string", method: "'set_editor_text'", text: "string" },
 	OpenUrlUiRequest: {
 		type: UI,
@@ -276,12 +259,12 @@ export const frameDefs = {
 		"instructions?": "string",
 	},
 	ExtensionUiRequest: doc(
-		"SelectUiRequest | ConfirmUiRequest | InputUiRequest | EditorUiRequest | AskUiRequest | FormUiRequest | CancelUiRequest | NotifyUiRequest | SetStatusUiRequest | SetWidgetUiRequest | SetTitleUiRequest | SetEditorTextUiRequest | OpenUrlUiRequest",
-		"Extension UI request, discriminated by `method`.",
+		"SelectUiRequest | ConfirmUiRequest | InputUiRequest | EditorUiRequest | AskUiRequest | FormUiRequest | CancelUiRequest | NotifyUiRequest | SetStatusUiRequest | SetWidgetUiRequest | SetEditorTextUiRequest | OpenUrlUiRequest",
+		"Native UI request, discriminated by `method`.",
 	),
 	AskAnswer: doc(
 		{ id: "string", selectedOptions: "string[]", "customInput?": "string" },
-		"Answer to one `ui.askDialog` question: exact option labels, plus optional free text.",
+		"Answer to one Ask question: exact option labels, plus optional free text.",
 	),
 	ValueUiResponse: doc(
 		{ type: "'extension_ui_response'", id: "string", value: "string" },
@@ -312,66 +295,10 @@ export const frameDefs = {
 	),
 	ExtensionUiResponse: doc(
 		"ValueUiResponse | ConfirmUiResponse | CancelUiResponse | AnswersUiResponse | DataUiResponse",
-		"Host reply to an extension UI request; variants share `type` and differ by their payload key.",
+		"Host reply to an active UI request; variants share `type` and differ by their payload key.",
 	),
 
-	HostToolCallRequest: {
-		type: "'host_tool_call'",
-		id: "string",
-		toolCallId: "string",
-		toolName: "string",
-		arguments: JSON_OBJECT,
-	},
-	HostToolCancelRequest: { type: "'host_tool_cancel'", id: "string", targetId: "string" },
-	HostToolResultPayload: doc(
-		{
-			content: "UserContent[]",
-			"details?": "unknown",
-			"isError?": "boolean",
-			"useless?": "boolean",
-			"noop?": "boolean",
-			"providerMetadata?": JSON_OBJECT,
-		},
-		"Tool output: content blocks plus optional details.",
-	),
-	HostToolUpdate: doc(
-		{ type: "'host_tool_update'", id: "string", partialResult: "HostToolResultPayload" },
-		"Streams partial output of a pending host tool call.",
-	),
-	HostToolResult: doc(
-		{ type: "'host_tool_result'", id: "string", result: "HostToolResultPayload", "isError?": "boolean" },
-		"Completes a pending host tool call; `isError` surfaces the content as a tool error.",
-	),
-	HostUriOperation: "'read' | 'write'",
-	HostUriRequest: {
-		type: "'host_uri_request'",
-		id: "string",
-		operation: "HostUriOperation",
-		url: "string",
-		"content?": doc("string", "Present for write operations."),
-	},
-	HostUriCancelRequest: { type: "'host_uri_cancel'", id: "string", targetId: "string" },
-	HostUriResult: doc(
-		{
-			type: "'host_uri_result'",
-			id: "string",
-			"content?": doc("string", "Required for a successful read."),
-			"contentType?": "'text/markdown' | 'application/json' | 'text/plain'",
-			"notes?": "string[]",
-			"immutable?": "boolean",
-			"isError?": "boolean",
-			"error?": "string",
-		},
-		"Completes a pending host URI request.",
-	),
-	RpcHostRequest: doc(
-		"HostToolCallRequest | HostToolCancelRequest | HostUriRequest | HostUriCancelRequest",
-		"Server request for host-owned tools and URI schemes, discriminated by `type`.",
-	),
-	RpcInbound: doc(
-		"ExtensionUiResponse | HostToolUpdate | HostToolResult | HostUriResult",
-		"Non-command frame the host sends, discriminated by `type`.",
-	),
+	RpcInbound: doc("ExtensionUiResponse", "Non-command frame the host sends to answer a pending built-in UI request."),
 	RpcResponse: doc(
 		{
 			type: "'response'",
@@ -384,20 +311,4 @@ export const frameDefs = {
 		},
 		"Response to a command, correlated by `id`.",
 	),
-	ToolLoadMode: "'essential' | 'discoverable'",
-	HostToolDefinition: {
-		name: "string",
-		"label?": "string",
-		description: "string",
-		parameters: JSON_OBJECT,
-		"hidden?": "boolean",
-		"loadMode?": "ToolLoadMode",
-		"readsSkillUris?": "boolean",
-	},
-	HostUriSchemeDefinition: {
-		scheme: "string",
-		"description?": "string",
-		"writable?": "boolean",
-		"immutable?": "boolean",
-	},
 } satisfies WireDefs;

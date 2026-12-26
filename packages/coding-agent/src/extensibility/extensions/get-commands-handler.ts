@@ -4,34 +4,34 @@
  * Centralizes the union over the three slash-command sources the runtime
  * exposes so the five wiring sites (interactive UI, ACP, RPC, print, child
  * task executor) cannot drift:
- *   - extension-registered hook commands (`source: "extension"`)
- *   - prompt commands loaded as `LoadedCustomCommand` — user/project/bundled
- *     custom commands and MCP prompts (`source: "prompt"`)
+ *   - built-in extension commands (`source: "extension"`)
+ *   - bundled command implementations and MCP prompts (`source: "prompt"`)
  *   - skill commands derived from `session.skills`, gated on
  *     `skillsSettings.enableSkillCommands` (`source: "skill"`)
  *
  * Built-in slash commands are intentionally excluded; `getCommands()` is the
- * surface extensions use to discover dynamic commands they did not register
+ * surface builtins use to discover dynamic commands they did not register
  * themselves. Each frontend (interactive-mode, ACP) prepends its own builtins.
  */
 import type { SkillsSettings } from "../settings";
 import type * as BuiltinRegistry from "../../slash-commands/builtin-registry";
-import type { CustomCommandSource, LoadedCustomCommand } from "../custom-commands";
+import type { LoadedCustomCommand } from "../custom-commands";
 import { getSkillSlashCommandName, type Skill } from "../skills";
-import type { SlashCommandInfo, SlashCommandLocation } from "../slash-commands";
+import type { SlashCommandInfo } from "../slash-commands";
 import type { ExtensionRunner } from "./runner";
 
 interface CommandsCapableSession {
-	readonly extensionRunner?: ExtensionRunner;
 	readonly customCommands: ReadonlyArray<LoadedCustomCommand>;
 	readonly skills: ReadonlyArray<Skill>;
 	readonly skillsSettings?: SkillsSettings;
 }
 
-export function getSessionSlashCommands(session: CommandsCapableSession): SlashCommandInfo[] {
+export function getSessionSlashCommands(
+	session: CommandsCapableSession,
+	runner: ExtensionRunner | undefined,
+): SlashCommandInfo[] {
 	const out: SlashCommandInfo[] = [];
 
-	const runner = session.extensionRunner;
 	if (runner) {
 		// Wiring this callback does not need command implementations; listing commands does.
 		const {
@@ -51,7 +51,6 @@ export function getSessionSlashCommands(session: CommandsCapableSession): SlashC
 			name: cmd.command.name,
 			description: cmd.command.description,
 			source: "prompt",
-			location: customCommandLocation(cmd.source),
 			path: cmd.resolvedPath,
 		});
 	}
@@ -68,15 +67,4 @@ export function getSessionSlashCommands(session: CommandsCapableSession): SlashC
 	}
 
 	return out;
-}
-
-function customCommandLocation(source: CustomCommandSource): SlashCommandLocation | undefined {
-	switch (source) {
-		case "user":
-			return "user";
-		case "project":
-			return "project";
-		case "bundled":
-			return undefined;
-	}
 }

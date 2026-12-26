@@ -33,8 +33,6 @@ export const SKILL_PROMPT_MESSAGE_TYPE = "skill-prompt";
  */
 export const BTW_INJECT_MESSAGE_TYPE = "btw-inject";
 
-export const LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE = "lsp-late-diagnostic";
-
 export const BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE = "background-tan-dispatch";
 
 /** `customType` of both rows a finished `/tan` leaves in its owner's session; see {@link TanResultDetails}. */
@@ -48,7 +46,7 @@ export const TAN_RESULT_MESSAGE_TYPE = "tan-result";
  */
 export const PLAN_MODE_CONTEXT_MESSAGE_TYPE = "plan-mode-context";
 
-/** Fallback type for extension-injected messages that omit a custom type. */
+/** Fallback type for custom messages that omit a custom type. */
 export const DEFAULT_CUSTOM_MESSAGE_TYPE = "custom-message";
 
 /** Custom message carrying a coding request delegated by the live voice model. */
@@ -101,10 +99,10 @@ export const LIVE_CALL_ENTRY_TYPE = "live-call";
  */
 export const LIVE_ENDED_MESSAGE_TYPE = "live-ended";
 
-/** Content shape accepted for extension-injected messages. */
+/** Content shape accepted for custom messages. */
 export type CustomMessageContent = string | (TextContent | ImageContent)[];
 
-/** Custom-message fields an extension may set; `role` and `timestamp` are the session's. */
+/** Custom-message fields a caller may set; `role` and `timestamp` are the session's. */
 type CustomMessagePayloadField =
 	| "customType"
 	| "content"
@@ -250,7 +248,7 @@ export function resolveAbortLabel(
 	return "Operation aborted";
 }
 
-/** True when a persisted or extension-supplied value can be sent as custom-message content. */
+/** True when a persisted or caller-supplied value can be sent as custom-message content. */
 export function isCustomMessageContent(content: unknown): content is CustomMessageContent {
 	return typeof content === "string" || Array.isArray(content);
 }
@@ -273,7 +271,7 @@ function isCustomMessagePayloadObject<T>(
 	return payload !== null && typeof payload === "object" && !Array.isArray(payload);
 }
 
-/** Normalizes extension-provided custom message input before it reaches session state or disk. */
+/** Normalizes custom message input before it reaches session state or disk. */
 export function normalizeCustomMessagePayload<T = unknown>(
 	payload: CustomMessagePayload<T> | unknown,
 ): NormalizedCustomMessagePayload<T> {
@@ -340,7 +338,7 @@ export interface PythonExecutionMessage {
 }
 
 /**
- * Message type for extension-injected messages via sendMessage().
+ * Message type for caller-supplied messages via sendMessage().
  */
 export interface CustomMessage<T = unknown> {
 	role: "custom";

@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import type { Model, ModelSpec } from "@oh-my-pi/pi-ai";
 import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -92,6 +92,20 @@ const ENV = {
 	PI_ANTHROPIC_MESSAGE_THREADS: "0",
 };
 
+/** Test-only Messages API protocol model; the fork intentionally has no bundled Anthropic models. */
+const model = buildModel({
+	id: "claude-opus-5-5",
+	name: "Test Messages Model",
+	provider: "anthropic",
+	baseUrl: "https://api.anthropic.com",
+	api: "anthropic-messages",
+	reasoning: true,
+	input: ["text", "image"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 200_000,
+	maxTokens: 32_000,
+} as ModelSpec<"anthropic-messages">) as Model;
+
 interface Ctx {
 	session: AgentSession;
 	tempDir: TempDir;
@@ -120,11 +134,8 @@ describe("AgentSession Anthropic native compaction", () => {
 	async function record(
 		respond: (request: number, ctx: Ctx) => Response,
 		drive: (ctx: Ctx) => Promise<void>,
-		options: { extensions?: ExtensionFactory[] } = {},
 	): Promise<MessagesRequest[]> {
 		using tempDir = TempDir.createSync("pi-anthropic-native-compaction-");
-		const model = getBundledModel("anthropic", "claude-opus-5-5");
-		if (!model) throw new Error("Expected bundled claude-opus-5-5");
 		const requests: MessagesRequest[] = [];
 		const ctx = { tempDir } as Ctx;
 		vi.spyOn(globalThis, "fetch").mockImplementation(
@@ -152,14 +163,12 @@ describe("AgentSession Anthropic native compaction", () => {
 				"tools.intentTracing": true,
 			}),
 			model,
-			disableExtensionDiscovery: true,
-			extensions: options.extensions,
 			skills: [],
 			contextFiles: [],
 			promptTemplates: [],
 			slashCommands: [],
 			enableMCP: false,
-			enableLsp: false,
+
 			skipPythonPreflight: true,
 		});
 		ctx.session = session;
@@ -276,52 +285,5 @@ describe("AgentSession Anthropic native compaction", () => {
 		expect(JSON.stringify(live.messages)).not.toContain(kimiPlan);
 		expectPrefix(compaction, live);
 		expect(JSON.stringify(compaction.messages)).not.toContain(kimiPlan);
-	});
-
-	it("summarizes no kept tool calls when a context hook appends a message to every request", async () => {
-		const reminder: ExtensionFactory = pi => {
-			pi.on("context", event => ({
-				messages: [
-					...event.messages,
-					{
-						role: "custom",
-						customType: "reminder",
-						content: "check the plan",
-						display: false,
-						timestamp: Date.now(),
-					},
-				],
-			}));
-		};
-		const [, compaction] = await record(
-			request => (request === 1 ? answer(request) : captured()),
-			async ({ session }) => {
-				await session.prompt("question 1");
-				// The kept tail opens on a parallel tool batch, as when compaction lands mid tool loop.
-				const ids = ["toolu_batch_1", "toolu_batch_2"];
-				const batch = assistantMessage(
-					ids.map(id => ({ type: "toolCall" as const, id, name: "read", arguments: { path: "notes.txt" } })),
-					{ stopReason: "toolUse" },
-				);
-				const results = ids.map(id => ({
-					role: "toolResult" as const,
-					toolCallId: id,
-					toolName: "read",
-					content: [{ type: "text" as const, text: "notes" }],
-					isError: false,
-					timestamp: Date.now(),
-				}));
-				for (const message of [userMessage("question 2"), batch, ...results]) {
-					session.sessionManager.appendMessage(message);
-					session.agent.appendMessage(message);
-				}
-				await expect(session.compact()).rejects.toThrow("captured");
-			},
-			{ extensions: [reminder] },
-		);
-		const summarized = JSON.stringify(compaction.messages);
-		expect(summarized).toContain("question 2");
-		expect(summarized).not.toContain("toolu_batch");
-		expect(summarized).not.toContain("No result provided");
 	});
 });

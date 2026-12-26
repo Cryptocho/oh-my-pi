@@ -44,7 +44,6 @@ test("two terminal restarts reopen the journal without retaining either previous
 		path.join(import.meta.dir, "../src/cli.ts"),
 		"--offline",
 		"--no-tools",
-		"--no-extensions",
 		"--no-context-files",
 		"--prepaint=off",
 		`--resume=${file}`,

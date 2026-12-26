@@ -5,7 +5,7 @@
 mod common;
 
 use common::{DiskWriter, Workspace};
-use omp_edit::{ApplyRequest, EditError, EditMode, FileOp, UrlAnswer, session::PreviewBatch};
+use omp_edit::{EditError, EditMode, FileOp, UrlAnswer, session::PreviewBatch};
 
 const SOURCE: &str = "fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n";
 
@@ -46,10 +46,7 @@ async fn streamed_sloppy_previews_grow_and_match_apply() {
 	assert!(!session.preview_pending());
 
 	let writer = DiskWriter::default();
-	let outcome = session
-		.apply(ApplyRequest::default(), &writer)
-		.await
-		.expect("apply");
+	let outcome = session.apply(&writer).await.expect("apply");
 	assert_eq!(outcome.files.len(), 1);
 	assert_eq!(outcome.files[0].diff, final_diff);
 	assert_eq!(ws.read("a.rs").unwrap(), SOURCE.replace("let x = 1;", "let x = 2;"));
@@ -131,10 +128,7 @@ async fn apply_rereads_files_changed_after_preview() {
 	ws.write("a.txt", "zero\nalpha\nbeta\ngamma\n");
 	session.finish();
 	let writer = DiskWriter::default();
-	let outcome = session
-		.apply(ApplyRequest::default(), &writer)
-		.await
-		.expect("apply");
+	let outcome = session.apply(&writer).await.expect("apply");
 	assert!(outcome.files[0].diff.contains("+3|BETA"), "{}", outcome.files[0].diff);
 	assert_eq!(ws.read("a.txt").unwrap(), "zero\nalpha\nBETA\ngamma\n");
 }
@@ -212,7 +206,7 @@ async fn patch_create_overwrite_preserves_generated_file_guard() {
 		session.finish();
 		let preview = session.preview();
 		let writer = DiskWriter::default();
-		let result = session.apply(ApplyRequest::default(), &writer).await;
+		let result = session.apply(&writer).await;
 		assert_eq!(std::fs::read(&path).unwrap(), original, "{name}");
 		let err = result.expect_err("create-overwrite must respect generated-file protection");
 		assert!(err.to_string().contains("auto-generated"), "{name}: {err}");
@@ -374,10 +368,7 @@ async fn hashline_streaming_rem_previews_invalid_utf8_deletion_before_later_sect
 	assert!(deletion.error.is_none(), "{final_preview:?}");
 	assert_eq!(deletion.op, Some(FileOp::Delete));
 	let writer = DiskWriter::default();
-	session
-		.apply(ApplyRequest::default(), &writer)
-		.await
-		.expect("apply deletions");
+	session.apply(&writer).await.expect("apply deletions");
 	assert!(!path.exists());
 	assert!(!ws.cwd().join("next.txt").exists());
 	assert_eq!(writer.requests.lock().len(), 2);
@@ -416,7 +407,7 @@ async fn hashline_streaming_utf8_bypass_requires_an_allowed_tagged_rem() {
 		session.finish();
 		let writer = DiskWriter::default();
 		session
-			.apply(ApplyRequest::default(), &writer)
+			.apply(&writer)
 			.await
 			.expect_err("invalid deletion must not apply");
 		assert_eq!(std::fs::read(&path).unwrap(), original);
@@ -567,10 +558,7 @@ async fn internal_url_targets_wait_for_host_answers() {
 	let mut unprovided = ws.session();
 	unprovided.set_args_json(args);
 	unprovided.finish();
-	let err = unprovided
-		.apply(ApplyRequest::default(), &writer)
-		.await
-		.expect_err("unprovided URL");
+	let err = unprovided.apply(&writer).await.expect_err("unprovided URL");
 	assert!(matches!(&err, EditError::UnresolvedUrl(url) if url == "local://plan.md"), "{err}");
 	assert_eq!(writer.requests.lock().len(), 0, "no write before the URL resolves");
 	assert_eq!(unprovided.take_unresolved(), ["local://plan.md"]);
@@ -615,7 +603,7 @@ async fn internal_url_targets_wait_for_host_answers() {
 		plan_writable: true,
 	});
 	session
-		.apply(ApplyRequest::default(), &writer)
+		.apply(&writer)
 		.await
 		.expect("plan-writable URL applies in plan mode");
 	assert_eq!(writer.requests.lock()[0].absolute, backing);
@@ -647,14 +635,14 @@ async fn apply_never_reuses_url_answers_given_to_previews() {
 	assert!(session.preview().files[0].diff.is_some(), "the preview uses its answer");
 
 	let err = session
-		.apply(ApplyRequest::default(), &writer)
+		.apply(&writer)
 		.await
 		.expect_err("the preview answer is not reused");
 	assert!(matches!(&err, EditError::UnresolvedUrl(url) if url == "local://plan.md"), "{err}");
 	assert_eq!(session.take_unresolved(), ["local://plan.md"]);
 	session.provide("local://plan.md".into(), answer(&fresh));
 	session
-		.apply(ApplyRequest::default(), &writer)
+		.apply(&writer)
 		.await
 		.expect("apply uses its own answer");
 	assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "two\n");
@@ -726,7 +714,7 @@ async fn begin_apply_url_targets_cover_every_url_before_the_first_stage() {
 		}
 		let writer = DiskWriter::default();
 		session
-			.apply(ApplyRequest::default(), &writer)
+			.apply(&writer)
 			.await
 			.unwrap_or_else(|err| panic!("{mode:?}: every URL answered up front, yet {err}"));
 		assert!(sandbox.path().join("c.md").exists(), "{mode:?}");

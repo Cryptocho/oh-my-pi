@@ -473,7 +473,7 @@ export type GoalOp = "get" | "create" | "resume" | "pause" | "drop";
 
 export type GoalStatus = "active" | "paused" | "budget-limited" | "complete" | "dropped";
 
-export type SlashCommandSource = "builtin" | "skill" | "extension" | "custom" | "mcp_prompt" | "file";
+export type SlashCommandSource = "builtin" | "skill" | "custom" | "mcp_prompt" | "file";
 
 /** Forwarded subagent frames: none, lifecycle and progress, or also raw session events. */
 export type SubagentSubscriptionLevel = "off" | "progress" | "events";
@@ -944,36 +944,6 @@ export interface SubagentMessages {
 	messages: AgentMessage[];
 }
 
-/** Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran. */
-export type BtwStatus = "running" | "complete" | "cancelled" | "error" | "interrupted";
-
-/** One question and its answer within a side-question topic. */
-export interface BtwHistoryTurn {
-	question: string;
-	answer: string;
-	status: BtwStatus;
-	createdAt: number;
-	updatedAt: number;
-	/** Images attached to the question. */
-	images?: ImageContent[];
-	error?: string;
-}
-
-/** A side-question topic: its first turn's fields plus follow-ups; the latest turn is the last follow-up, else the record. */
-export interface BtwHistoryRecord {
-	question: string;
-	answer: string;
-	status: BtwStatus;
-	createdAt: number;
-	updatedAt: number;
-	id: string;
-	leafId: string | null;
-	/** Images attached to the question. */
-	images?: ImageContent[];
-	error?: string;
-	followUps?: BtwHistoryTurn[];
-}
-
 export interface LoginProvider {
 	id: string;
 	name: string;
@@ -1358,13 +1328,6 @@ export interface ControlRequestsUpdateEvent {
 	requests: ControlRequest[];
 }
 
-export interface ExtensionError {
-	type: "extension_error";
-	extensionPath: string;
-	event: string;
-	error: string;
-}
-
 /** Slash-command catalog, pushed at startup and whenever command metadata changes. */
 export interface AvailableCommandsUpdateEvent {
 	type: "available_commands_update";
@@ -1475,21 +1438,6 @@ export interface DictationEndEvent {
 	error?: string;
 }
 
-/** Text appended to the running side question's latest answer. */
-export interface BtwDeltaEvent {
-	type: "btw_delta";
-	recordId: string;
-	delta: string;
-}
-
-/** Full side-question record on every lifecycle change (started, complete, cancelled, error); the last one per id wins. */
-export interface BtwRecordEvent {
-	type: "btw_record";
-	record: BtwHistoryRecord;
-	/** Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it. */
-	inject?: string;
-}
-
 /** Output of a builtin slash command. */
 export interface CommandOutputEvent {
 	type: "command_output";
@@ -1595,7 +1543,7 @@ export interface EditorUiRequest {
 	promptStyle?: boolean;
 }
 
-/** Every question of one extension `ui.askDialog` call; sent only after `set_ask_dialog` enables it. */
+/** Every question of one Ask dialog; sent only after `set_ask_dialog` enables it. */
 export interface AskUiRequest {
 	type: "extension_ui_request";
 	id: string;
@@ -1604,7 +1552,7 @@ export interface AskUiRequest {
 	timeout?: number;
 }
 
-/** The HTML `<form>` of one `ui.formDialog` call (the `ask` tool or an extension); no opt-in is required. */
+/** The HTML `<form>` of one native form dialog; no opt-in is required. */
 export interface FormUiRequest {
 	type: "extension_ui_request";
 	id: string;
@@ -1646,13 +1594,6 @@ export interface SetWidgetUiRequest {
 	widgetPlacement?: WidgetPlacement;
 }
 
-export interface SetTitleUiRequest {
-	type: "extension_ui_request";
-	id: string;
-	method: "setTitle";
-	title: string;
-}
-
 export interface SetEditorTextUiRequest {
 	type: "extension_ui_request";
 	id: string;
@@ -1670,10 +1611,10 @@ export interface OpenUrlUiRequest {
 	instructions?: string;
 }
 
-/** Extension UI request, discriminated by `method`. */
-export type ExtensionUiRequest = SelectUiRequest | ConfirmUiRequest | InputUiRequest | EditorUiRequest | AskUiRequest | FormUiRequest | CancelUiRequest | NotifyUiRequest | SetStatusUiRequest | SetWidgetUiRequest | SetTitleUiRequest | SetEditorTextUiRequest | OpenUrlUiRequest;
+/** Native UI request, discriminated by `method`. */
+export type ExtensionUiRequest = SelectUiRequest | ConfirmUiRequest | InputUiRequest | EditorUiRequest | AskUiRequest | FormUiRequest | CancelUiRequest | NotifyUiRequest | SetStatusUiRequest | SetWidgetUiRequest | SetEditorTextUiRequest | OpenUrlUiRequest;
 
-/** Answer to one `ui.askDialog` question: exact option labels, plus optional free text. */
+/** Answer to one Ask question: exact option labels, plus optional free text. */
 export interface AskAnswer {
 	id: string;
 	selectedOptions: string[];
@@ -1717,83 +1658,11 @@ export interface DataUiResponse {
 	data: Record<string, unknown>;
 }
 
-/** Host reply to an extension UI request; variants share `type` and differ by their payload key. */
+/** Host reply to an active UI request; variants share `type` and differ by their payload key. */
 export type ExtensionUiResponse = ValueUiResponse | ConfirmUiResponse | CancelUiResponse | AnswersUiResponse | DataUiResponse;
 
-export interface HostToolCallRequest {
-	type: "host_tool_call";
-	id: string;
-	toolCallId: string;
-	toolName: string;
-	arguments: Record<string, unknown>;
-}
-
-export interface HostToolCancelRequest {
-	type: "host_tool_cancel";
-	id: string;
-	targetId: string;
-}
-
-/** Tool output: content blocks plus optional details. */
-export interface HostToolResultPayload {
-	content: UserContent[];
-	details?: unknown;
-	isError?: boolean;
-	useless?: boolean;
-	noop?: boolean;
-	providerMetadata?: Record<string, unknown>;
-}
-
-/** Streams partial output of a pending host tool call. */
-export interface HostToolUpdate {
-	type: "host_tool_update";
-	id: string;
-	partialResult: HostToolResultPayload;
-}
-
-/** Completes a pending host tool call; `isError` surfaces the content as a tool error. */
-export interface HostToolResult {
-	type: "host_tool_result";
-	id: string;
-	result: HostToolResultPayload;
-	isError?: boolean;
-}
-
-export type HostUriOperation = "read" | "write";
-
-export interface HostUriRequest {
-	type: "host_uri_request";
-	id: string;
-	operation: HostUriOperation;
-	url: string;
-	/** Present for write operations. */
-	content?: string;
-}
-
-export interface HostUriCancelRequest {
-	type: "host_uri_cancel";
-	id: string;
-	targetId: string;
-}
-
-/** Completes a pending host URI request. */
-export interface HostUriResult {
-	type: "host_uri_result";
-	id: string;
-	/** Required for a successful read. */
-	content?: string;
-	contentType?: "text/markdown" | "application/json" | "text/plain";
-	notes?: string[];
-	immutable?: boolean;
-	isError?: boolean;
-	error?: string;
-}
-
-/** Server request for host-owned tools and URI schemes, discriminated by `type`. */
-export type RpcHostRequest = HostToolCallRequest | HostToolCancelRequest | HostUriRequest | HostUriCancelRequest;
-
-/** Non-command frame the host sends, discriminated by `type`. */
-export type RpcInbound = ExtensionUiResponse | HostToolUpdate | HostToolResult | HostUriResult;
+/** Non-command frame the host sends to answer a pending built-in UI request. */
+export type RpcInbound = ExtensionUiResponse;
 
 /** Response to a command, correlated by `id`. */
 export interface RpcResponse {
@@ -1810,30 +1679,11 @@ export interface RpcResponse {
 	code?: string;
 }
 
-export type ToolLoadMode = "essential" | "discoverable";
-
-export interface HostToolDefinition {
-	name: string;
-	description: string;
-	parameters: Record<string, unknown>;
-	label?: string;
-	hidden?: boolean;
-	loadMode?: ToolLoadMode;
-	readsSkillUris?: boolean;
-}
-
-export interface HostUriSchemeDefinition {
-	scheme: string;
-	description?: string;
-	writable?: boolean;
-	immutable?: boolean;
-}
-
-/** Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`. */
-export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ControlOpenStateEvent | ControlRequestsUpdateEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent;
+/** Unsolicited outbound frame, discriminated by `type`. */
+export type RpcNotification = ReadyEvent | PromptResultEvent | SessionSettledEvent | ControlOpenStateEvent | ControlRequestsUpdateEvent | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent;
 
 /** Any frame the server writes to stdout (after reassembling `rpc_chunk` sequences), discriminated by `type`. */
-export type RpcServerFrame = RpcResponse | RpcHostRequest | RpcNotification;
+export type RpcServerFrame = RpcResponse | RpcNotification;
 
 export interface NegotiateProtocolParams {
 	protocolVersion: number;
@@ -1960,22 +1810,6 @@ export interface SetTodosParams {
 
 export interface SetTodosResult {
 	todoPhases: TodoPhase[];
-}
-
-export interface SetHostToolsParams {
-	tools: HostToolDefinition[];
-}
-
-export interface SetHostToolsResult {
-	toolNames: string[];
-}
-
-export interface SetHostUriSchemesParams {
-	schemes: HostUriSchemeDefinition[];
-}
-
-export interface SetHostUriSchemesResult {
-	schemes: string[];
 }
 
 export interface SetSubagentSubscriptionParams {
@@ -2238,29 +2072,6 @@ export interface PredictWordFeedbackParams {
 	accepted: boolean;
 }
 
-export interface BtwParams {
-	question: string;
-	recordId?: string;
-	/** Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting. */
-	inject?: boolean;
-}
-
-export interface BtwResult {
-	record: BtwHistoryRecord;
-}
-
-export interface BtwCancelParams {
-	recordId?: string;
-}
-
-export interface BtwCancelResult {
-	cancelled: boolean;
-}
-
-export interface GetBtwHistoryResult {
-	records: BtwHistoryRecord[];
-}
-
 /** Every RPC command's parameters and successful response `data`. */
 export interface RpcWireCommands {
 	negotiate_protocol: { params: NegotiateProtocolParams; result: NegotiateProtocolResult };
@@ -2294,8 +2105,6 @@ export interface RpcWireCommands {
 	get_entries: { params: GetEntriesParams; result: SessionEntries };
 	get_tree: { params: undefined; result: SessionTree };
 	set_todos: { params: SetTodosParams; result: SetTodosResult };
-	set_host_tools: { params: SetHostToolsParams; result: SetHostToolsResult };
-	set_host_uri_schemes: { params: SetHostUriSchemesParams; result: SetHostUriSchemesResult };
 	set_subagent_subscription: { params: SetSubagentSubscriptionParams; result: SetSubagentSubscriptionResult };
 	set_event_filter: { params: SetEventFilterParams; result: SetEventFilterResult };
 	get_subagents: { params: undefined; result: GetSubagentsResult };
@@ -2346,7 +2155,4 @@ export interface RpcWireCommands {
 	logout: { params: LogoutParams; result: LogoutResult };
 	predict_word: { params: PredictWordParams; result: PredictWordResult };
 	predict_word_feedback: { params: PredictWordFeedbackParams; result: undefined };
-	btw: { params: BtwParams; result: BtwResult };
-	btw_cancel: { params: BtwCancelParams; result: BtwCancelResult };
-	get_btw_history: { params: undefined; result: GetBtwHistoryResult };
 }

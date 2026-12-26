@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { resolveUsedFraction, type UsageReport } from "@oh-my-pi/pi-ai";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
-import { codexWeeklyChatWindow, soonestAvailableCodexCredit } from "./codex-auto-reset";
+import { codexWeeklyChatWindow, resetAccountLockKey, soonestAvailableCodexCredit } from "./codex-auto-reset";
+import { usageReportIdentity } from "../slash-commands/helpers/active-oauth-account";
 import { writeFileAtomically } from "../utils/atomic-file";
 
 const STATE_FILE = "global-fast.json";
@@ -12,7 +14,7 @@ const MAX_USAGE_AGE_MS = 6 * 60_000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const USAGE_THRESHOLD_EPSILON = 1e-9;
 
-export type GlobalFastSource = "manual" | "automatic";
+export type GlobalFastSource = "manual" | "automatic" | "reset";
 
 export interface GlobalFastModeState {
 	enabled: boolean;
@@ -24,6 +26,23 @@ interface PersistedGlobalFastState extends GlobalFastModeState {
 	autoEnabled: boolean | null;
 	usageFetchedAt: number | null;
 	updatedAt: number;
+	weeklySnapshot: CodexWeeklySnapshot | null;
+	pendingWeeklyReset: CodexWeeklyResetMarker | null;
+	lastWeeklyReset: CodexWeeklyResetMarker | null;
+	lastCodexResetMarker: CodexWeeklyResetMarker | null;
+}
+
+interface CodexWeeklySnapshot {
+	accountKey: string;
+	fetchedAt: number;
+	resetsAt: number | null;
+	usedFraction: number | null;
+}
+
+interface CodexWeeklyResetMarker {
+	accountKey: string;
+	atMs: number;
+	previousUsedFraction: number | null;
 }
 
 const EMPTY_STATE: PersistedGlobalFastState = {
@@ -33,23 +52,77 @@ const EMPTY_STATE: PersistedGlobalFastState = {
 	autoEnabled: null,
 	usageFetchedAt: null,
 	updatedAt: 0,
+	weeklySnapshot: null,
+	pendingWeeklyReset: null,
+	lastWeeklyReset: null,
+	lastCodexResetMarker: null,
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function parseWeeklySnapshot(value: unknown): CodexWeeklySnapshot | null | undefined {
+	if (value === null || value === undefined) return null;
+	if (
+		!isRecord(value) ||
+		typeof value.accountKey !== "string" ||
+		!value.accountKey ||
+		typeof value.fetchedAt !== "number" ||
+		!Number.isFinite(value.fetchedAt) ||
+		(value.resetsAt !== null && (typeof value.resetsAt !== "number" || !Number.isFinite(value.resetsAt))) ||
+		(value.usedFraction !== null && (typeof value.usedFraction !== "number" || !Number.isFinite(value.usedFraction)))
+	) {
+		return undefined;
+	}
+	return {
+		accountKey: value.accountKey,
+		fetchedAt: value.fetchedAt,
+		resetsAt: value.resetsAt,
+		usedFraction: value.usedFraction,
+	};
+}
+
+function parseWeeklyResetMarker(value: unknown): CodexWeeklyResetMarker | null | undefined {
+	if (value === null || value === undefined) return null;
+	if (
+		!isRecord(value) ||
+		typeof value.accountKey !== "string" ||
+		!value.accountKey ||
+		typeof value.atMs !== "number" ||
+		!Number.isFinite(value.atMs) ||
+		(value.previousUsedFraction !== undefined &&
+			value.previousUsedFraction !== null &&
+			(typeof value.previousUsedFraction !== "number" || !Number.isFinite(value.previousUsedFraction)))
+	) {
+		return undefined;
+	}
+	return {
+		accountKey: value.accountKey,
+		atMs: value.atMs,
+		previousUsedFraction: typeof value.previousUsedFraction === "number" ? value.previousUsedFraction : null,
+	};
+}
+
 function parseState(value: unknown): PersistedGlobalFastState | undefined {
+	const weeklySnapshot = isRecord(value) ? parseWeeklySnapshot(value.weeklySnapshot) : undefined;
+	const pendingWeeklyReset = isRecord(value) ? parseWeeklyResetMarker(value.pendingWeeklyReset) : undefined;
+	const lastWeeklyReset = isRecord(value) ? parseWeeklyResetMarker(value.lastWeeklyReset) : undefined;
+	const lastCodexResetMarker = isRecord(value) ? parseWeeklyResetMarker(value.lastCodexResetMarker) : undefined;
 	if (
 		!isRecord(value) ||
 		typeof value.enabled !== "boolean" ||
 		typeof value.revision !== "number" ||
 		!Number.isSafeInteger(value.revision) ||
 		value.revision < 0 ||
-		(value.source !== "manual" && value.source !== "automatic") ||
+		(value.source !== "manual" && value.source !== "automatic" && value.source !== "reset") ||
 		(value.autoEnabled !== null && typeof value.autoEnabled !== "boolean") ||
 		(value.usageFetchedAt !== null &&
 			(typeof value.usageFetchedAt !== "number" || !Number.isFinite(value.usageFetchedAt))) ||
+		weeklySnapshot === undefined ||
+		pendingWeeklyReset === undefined ||
+		lastWeeklyReset === undefined ||
+		lastCodexResetMarker === undefined ||
 		typeof value.updatedAt !== "number" ||
 		!Number.isFinite(value.updatedAt)
 	) {
@@ -62,7 +135,53 @@ function parseState(value: unknown): PersistedGlobalFastState | undefined {
 		autoEnabled: value.autoEnabled,
 		usageFetchedAt: value.usageFetchedAt,
 		updatedAt: value.updatedAt,
+		weeklySnapshot,
+		pendingWeeklyReset,
+		lastWeeklyReset,
+		lastCodexResetMarker,
 	};
+}
+
+function latestCodexWeeklyReport(reports: readonly UsageReport[] | null | undefined): UsageReport | undefined {
+	return reports
+		?.filter(
+			report =>
+				report.provider === "openai-codex" &&
+				Number.isFinite(report.fetchedAt) &&
+				codexWeeklyChatWindow(report) !== undefined,
+		)
+		.sort((left, right) => right.fetchedAt - left.fetchedAt)[0];
+}
+
+function privateAccountKey(accountKey: string): string {
+	return createHash("sha256").update(accountKey).digest("hex");
+}
+
+function weeklySnapshotFromReport(report: UsageReport): CodexWeeklySnapshot | undefined {
+	const weekly = codexWeeklyChatWindow(report);
+	if (!weekly) return undefined;
+	const accountKey =
+		resetAccountLockKey({ provider: report.provider, ...usageReportIdentity(report) }) ?? "openai-codex|unknown";
+	const usedFraction = resolveUsedFraction(weekly.limit);
+	const resetsAt = weekly.resetsAt;
+	return {
+		accountKey: privateAccountKey(accountKey),
+		fetchedAt: report.fetchedAt,
+		resetsAt: resetsAt !== undefined && Number.isFinite(resetsAt) ? resetsAt : null,
+		usedFraction: usedFraction !== undefined && Number.isFinite(usedFraction) ? usedFraction : null,
+	};
+}
+
+function weeklyQuotaResetDetected(previous: CodexWeeklySnapshot | null, current: CodexWeeklySnapshot): boolean {
+	if (!previous || previous.accountKey !== current.accountKey || current.fetchedAt <= previous.fetchedAt) return false;
+	const resetBoundaryAdvanced =
+		previous.resetsAt !== null && current.resetsAt !== null && current.resetsAt - previous.resetsAt > 60_000;
+	const usageReset =
+		previous.usedFraction !== null &&
+		current.usedFraction !== null &&
+		previous.usedFraction >= 0.2 &&
+		current.usedFraction <= 0.05;
+	return resetBoundaryAdvanced || usageReset;
 }
 
 /**
@@ -75,14 +194,7 @@ export function evaluateCodexFastPolicy(
 	reports: readonly UsageReport[] | null,
 	nowMs = Date.now(),
 ): boolean | undefined {
-	const latest = reports
-		?.filter(
-			report =>
-				report.provider === "openai-codex" &&
-				Number.isFinite(report.fetchedAt) &&
-				codexWeeklyChatWindow(report) !== undefined,
-		)
-		.sort((left, right) => right.fetchedAt - left.fetchedAt)[0];
+	const latest = latestCodexWeeklyReport(reports);
 	if (!latest) return undefined;
 	if (!Number.isFinite(latest.fetchedAt) || latest.fetchedAt > nowMs + 60_000) return undefined;
 	if (nowMs - latest.fetchedAt > MAX_USAGE_AGE_MS) return false;
@@ -195,6 +307,41 @@ export class GlobalFastCoordinator {
 		return this.snapshot;
 	}
 
+	/** Record a successful Codex reset until a fresh weekly report confirms its effect. */
+	async noteCodexResetMarker(
+		accountKey: string,
+		markerAtMs: number,
+		previousUsedFraction?: number,
+	): Promise<GlobalFastModeState> {
+		if (!accountKey || !Number.isFinite(markerAtMs)) return this.snapshot;
+		await this.initialize();
+		const privateKey = privateAccountKey(accountKey);
+		const state = await this.#writeLocked(current => {
+			const marker: CodexWeeklyResetMarker = {
+				accountKey: privateKey,
+				atMs: markerAtMs,
+				previousUsedFraction:
+					previousUsedFraction !== undefined && Number.isFinite(previousUsedFraction)
+						? previousUsedFraction
+						: current.weeklySnapshot?.accountKey === privateKey
+							? current.weeklySnapshot.usedFraction
+							: null,
+			};
+			const lastMarker = current.lastCodexResetMarker;
+			if (lastMarker?.accountKey === marker.accountKey && marker.atMs <= lastMarker.atMs) return current;
+			const alreadyObserved =
+				current.lastWeeklyReset?.accountKey === marker.accountKey && current.lastWeeklyReset.atMs >= marker.atMs;
+			return {
+				...current,
+				lastCodexResetMarker: marker,
+				pendingWeeklyReset: alreadyObserved ? null : marker,
+				updatedAt: Date.now(),
+			};
+		});
+		this.#accept(state);
+		return this.snapshot;
+	}
+
 	observeUsageReports(reports: UsageReport[] | null, nowMs = Date.now()): Promise<void> {
 		this.#lastReports = reports;
 		return this.#evaluate(reports, nowMs).catch(error => {
@@ -253,15 +400,9 @@ export class GlobalFastCoordinator {
 	async #evaluate(reports: readonly UsageReport[] | null | undefined, nowMs: number): Promise<void> {
 		let enabled = reports === undefined ? undefined : evaluateCodexFastPolicy(reports, nowMs);
 		let fetchedAt: number | undefined;
+		const latest = reports === undefined ? undefined : latestCodexWeeklyReport(reports);
 		if (enabled !== undefined) {
-			fetchedAt = reports
-				?.filter(
-					report =>
-						report.provider === "openai-codex" &&
-						Number.isFinite(report.fetchedAt) &&
-						codexWeeklyChatWindow(report) !== undefined,
-				)
-				.reduce((latest, report) => Math.max(latest, report.fetchedAt), 0);
+			fetchedAt = latest?.fetchedAt;
 		} else if (
 			this.#state.autoEnabled === true &&
 			this.#state.usageFetchedAt !== null &&
@@ -273,25 +414,73 @@ export class GlobalFastCoordinator {
 		if (enabled === undefined || fetchedAt === undefined) return;
 		const decision = enabled;
 		const reportFetchedAt = fetchedAt;
+		const observedWeekly = latest ? weeklySnapshotFromReport(latest) : undefined;
+		const freshWeekly =
+			observedWeekly &&
+			observedWeekly.fetchedAt <= nowMs + 60_000 &&
+			nowMs - observedWeekly.fetchedAt <= MAX_USAGE_AGE_MS
+				? observedWeekly
+				: undefined;
 
 		const state = await this.#writeLocked(current => {
 			if (current.usageFetchedAt !== null && reportFetchedAt < current.usageFetchedAt) return current;
-			const changed = current.autoEnabled !== decision;
+			const snapshotIsNew =
+				freshWeekly !== undefined &&
+				(current.weeklySnapshot === null ||
+					freshWeekly.accountKey !== current.weeklySnapshot.accountKey ||
+					freshWeekly.fetchedAt > current.weeklySnapshot.fetchedAt);
+			const observedReset =
+				freshWeekly !== undefined && snapshotIsNew && weeklyQuotaResetDetected(current.weeklySnapshot, freshWeekly);
+			const pendingReport =
+				freshWeekly !== undefined &&
+				current.pendingWeeklyReset?.accountKey === freshWeekly.accountKey &&
+				freshWeekly.fetchedAt > current.pendingWeeklyReset.atMs;
+			const markerUsedFraction = current.pendingWeeklyReset?.previousUsedFraction;
+			const markerShowsReset =
+				pendingReport &&
+				markerUsedFraction !== null &&
+				markerUsedFraction !== undefined &&
+				freshWeekly !== undefined &&
+				freshWeekly.usedFraction !== null &&
+				freshWeekly.usedFraction < markerUsedFraction;
+			const resetDetected = observedReset || markerShowsReset;
+			const pendingOlderReport =
+				freshWeekly !== undefined &&
+				current.pendingWeeklyReset?.accountKey === freshWeekly.accountKey &&
+				freshWeekly.fetchedAt <= current.pendingWeeklyReset.atMs;
+			const suppressGlobalDecision = resetDetected || pendingOlderReport;
+			const nextAutoDecision = pendingOlderReport ? (current.autoEnabled ?? decision) : decision;
+			const changed = current.autoEnabled !== nextAutoDecision;
+			const applyAutoDecision = changed && !suppressGlobalDecision;
 			const refreshed = reportFetchedAt > (current.usageFetchedAt ?? Number.NEGATIVE_INFINITY);
-			if (!changed && !refreshed) return current;
+			if (!changed && !refreshed && !snapshotIsNew && !pendingReport && !resetDetected) {
+				return current;
+			}
+			const forceResetOff = resetDetected;
 			return {
 				...current,
-				...(changed
+				...(applyAutoDecision || forceResetOff
 					? {
-							enabled: decision,
+							enabled: forceResetOff ? false : nextAutoDecision,
 							revision: current.revision + 1,
-							source: "automatic" as const,
+							source: forceResetOff ? ("reset" as const) : ("automatic" as const),
 							updatedAt: nowMs,
 						}
 					: {}),
-				autoEnabled: decision,
+				autoEnabled: nextAutoDecision,
 				usageFetchedAt: reportFetchedAt,
-				...(!changed ? { updatedAt: nowMs } : {}),
+				...(snapshotIsNew ? { weeklySnapshot: freshWeekly } : {}),
+				...(pendingReport ? { pendingWeeklyReset: null } : {}),
+				...(resetDetected
+					? {
+							lastWeeklyReset: {
+								accountKey: freshWeekly!.accountKey,
+								atMs: reportFetchedAt,
+								previousUsedFraction: current.weeklySnapshot?.usedFraction ?? null,
+							},
+						}
+					: {}),
+				...(!applyAutoDecision && !forceResetOff ? { updatedAt: nowMs } : {}),
 			};
 		});
 		this.#accept(state);

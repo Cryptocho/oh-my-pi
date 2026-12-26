@@ -137,16 +137,16 @@ export interface SessionSpend {
  * What created a session from its {@link SessionHeader.parentSession}.
  *
  * Automatic, made by going back in a conversation:
- * - `rewind`: Esc Esc, `/branch`, the rewind selector, or the `branch` API (extensions, RPC, ACP)
+ * - `rewind`: Esc Esc, `/branch`, the rewind selector, or the `branch` API (RPC, ACP)
  * - `edit`, `retry`: a turn's Edit or Retry action
  *
  * Deliberate:
  * - `fork`: `/fork`, a turn's Fork, `--fork` (also Tern's fork pane), or the `fork` API (RPC, ACP)
- * - `btw`: a `/btw` answer taken into the conversation
+ * - `btw` (legacy): a `/btw` answer recorded by older sessions
  * - `tan`: a `/tan` background agent's copy of the conversation
  * - `transfer`: an arriving session transfer that diverged from the local copy
  * - `task`: a Task subagent's session
- * - `linked`: a fresh session naming a parent without copying it (an extension, RPC, or ACP `newSession`)
+ * - `linked`: a fresh session naming a parent without copying it (RPC or ACP `newSession`)
  */
 export type SessionForkTrigger = (typeof SESSION_FORK_TRIGGERS)[number];
 
@@ -378,11 +378,8 @@ export interface ResetBoundaryEntry extends SessionEntryBase {
 }
 
 /**
- * Custom entry for extensions to store extension-specific data in the session.
- * Use customType to identify your extension's entries.
- *
- * Purpose: Persist extension state across session reloads. On reload, extensions can
- * scan entries for their customType and reconstruct internal state.
+ * Custom entry for persisting application-specific data in the session.
+ * Use customType to identify the entry.
  *
  * Does NOT participate in LLM context (ignored by buildSessionContext).
  * For injecting content into context, see CustomMessageEntry.
@@ -546,12 +543,12 @@ export interface ModeChangeEntry extends SessionEntryBase {
 }
 
 /**
- * Custom message entry for extensions to inject messages into LLM context.
- * Use customType to identify your extension's entries.
+ * Custom message entry that can participate in LLM context.
+ * Use customType to identify the message.
  *
  * Unlike CustomEntry, this DOES participate in LLM context unless `excludeFromContext` is set.
  * The content participates in LLM context through convertToLlm().
- * Use details for extension-specific metadata (not sent to LLM).
+ * Use details for metadata (not sent to LLM).
  *
  * display controls TUI rendering:
  * - false: hidden entirely

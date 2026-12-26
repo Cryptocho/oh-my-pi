@@ -3716,7 +3716,7 @@ export class SessionManager {
 	/**
 	 * Delete the session file on `close()` when it still holds only startup
 	 * metadata. The close-time check re-reads the file under its lock, so a
-	 * session that gained conversation or extension state stays.
+	 * session that gained conversation or legacy extension state stays.
 	 */
 	dropOnCloseIfEmpty(): void {
 		if (this.#persist && this.#sessionFile) this.#draftOnlySessionCleanupArmed = true;
@@ -3923,7 +3923,7 @@ export class SessionManager {
 
 	/**
 	 * Drop only session files that this manager saw materialized for a draft and
-	 * that still contain no durable conversation or extension state, or that
+	 * that still contain no durable conversation or legacy extension state, or that
 	 * dropOnCloseIfEmpty() marked (ACP session/close). Other explicit
 	 * ensureOnDisk() records (an ACP session/new until its session/close,
 	 * handoff) stay resumable.
@@ -4958,11 +4958,11 @@ export class SessionManager {
 	}
 
 	/**
-	 * Append a custom message entry (for extensions) that participates in LLM context unless `excludeFromContext`.
-	 * @param customType Hook identifier for filtering on reload
+	 * Append a custom message entry that participates in LLM context unless `excludeFromContext`.
+	 * @param customType Identifier for filtering on reload
 	 * @param content Message content (string or TextContent/ImageContent array)
 	 * @param display Whether to show in TUI (true = styled display, false = hidden)
-	 * @param details Optional extension-specific metadata (not sent to LLM)
+	 * @param details Optional metadata (not sent to LLM)
 	 * @param attribution Who initiated this message for billing/attribution semantics
 	 * @param timestamp The message's own timestamp; defaults to now
 	 * @param excludeFromContext Render and save the message but never send it to the model

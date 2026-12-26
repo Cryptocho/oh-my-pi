@@ -18,9 +18,9 @@ import { diffLineRuns, diffLineRunsWithin, editDiffString, parseCodeStatus } fro
 import { isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { resolveRoleSelection } from "../config/model-resolver";
-import type { WritethroughCallback } from "../lsp";
 import { journalCompletion } from "../session/model-usage-journal";
 import type { ToolSession } from "../tools";
+import { writeFileWithFallback } from "../tools/file-write-fallback";
 import repairPromptSource from "./auto-repair.md" with { type: "text" };
 import type { AppliedEditSnapshot } from "./blackbox";
 
@@ -347,8 +347,7 @@ export type EditAutoRepairOutcome =
 	  };
 
 /**
- * Attempt to auto-repair a committed edit that introduced a parse failure,
- * writing the repaired content through the edit tool's LSP writethrough.
+ * Attempt to auto-repair a committed edit that introduced a parse failure.
  * Gated on `edit.autoRepair.enabled` and the `smol` role resolving to an
  * authenticated model. Returns `{ status: "skipped", reason }` when the file
  * changed or became unreadable on disk while the repair model ran, and
@@ -358,10 +357,9 @@ export type EditAutoRepairOutcome =
 export async function attemptEditAutoRepair(options: {
 	session: ToolSession;
 	snapshot: AppliedEditSnapshot;
-	writethrough: WritethroughCallback;
 	signal?: AbortSignal;
 }): Promise<EditAutoRepairOutcome | undefined> {
-	const { session, snapshot, writethrough } = options;
+	const { session, snapshot } = options;
 	if (!cfgEditAutoRepairEnabled.get(session.settings)) return undefined;
 	const registry = session.modelRegistry;
 	if (!registry) return undefined;
@@ -462,8 +460,9 @@ export async function attemptEditAutoRepair(options: {
 	}
 	if (!repair) return undefined;
 
-	const written = await writethrough(snapshot.path, repair.content, options.signal, file);
-	session.recordFileChange?.({ path: snapshot.path, tool: "edit", before: current, after: written.finalContent });
+	options.signal?.throwIfAborted();
+	await writeFileWithFallback(snapshot.path, repair.content, file);
+	session.recordFileChange?.({ path: snapshot.path, tool: "edit", before: current, after: repair.content });
 	logger.debug("Edit auto-repair applied", {
 		path: snapshot.path,
 		attempts: repair.attempts,

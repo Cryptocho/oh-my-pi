@@ -17,14 +17,14 @@ import {
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { bindBuiltinExtension, ExtensionRuntime } from "../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import { USER_INTERRUPT_LABEL, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { EventBus } from "../src/utils/event-bus";
 import {
 	account,
 	applied,
@@ -1037,7 +1037,7 @@ describe("AgentSession retry fallback", () => {
 		const sessionManager = SessionManager.inMemory();
 		const runtime = new ExtensionRuntime();
 		const seen: object[] = [];
-		const extension = await loadExtensionFromFactory(
+		const extension = await bindBuiltinExtension(
 			pi => {
 				pi.on("retry_fallback_applied", ({ type, from, to, role }) => {
 					seen.push({ type, from, to, role });
@@ -1055,7 +1055,7 @@ describe("AgentSession retry fallback", () => {
 		const { session, events } = h.fallback({
 			chains: [MINI],
 			respond: { [SONNET]: [{ throw: OVERLOADED_503 }] },
-			session: { sessionManager, extensionRunner },
+			session: { sessionManager, builtinRunner: extensionRunner },
 		});
 
 		await turn(session, "Recover onto the fallback model");
@@ -1435,7 +1435,7 @@ describe("AgentSession retry fallback", () => {
 				return undefined;
 			}),
 		} as unknown as ExtensionRunner;
-		const { session, requested } = h.fallback({ settings: FAIL_CLOSED, session: { extensionRunner } });
+		const { session, requested } = h.fallback({ settings: FAIL_CLOSED, session: { builtinRunner: extensionRunner } });
 		created.resolve(session);
 
 		await session.prompt("Change models during setup");
@@ -2694,20 +2694,9 @@ describe("AgentSession retry fallback", () => {
 
 	it("prunes a classifier refusal from later prompts while reporting it as the settled outcome until the next run", async () => {
 		const declined = "Classifier declined this turn.";
-		const stops: Array<{ requests: number; last?: AssistantMessage }> = [];
-		const extensionRunner = {
-			emit: vi.fn().mockResolvedValue(undefined),
-			emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
-			hasHandlers: vi.fn((eventType: string) => eventType === "session_stop"),
-			emitSessionStop: vi.fn((event: { last_assistant_message?: AssistantMessage }) => {
-				stops.push({ requests: run.requested.length, last: event.last_assistant_message });
-				return Promise.resolve(undefined);
-			}),
-		} as unknown as ExtensionRunner;
 		const run: FallbackRun = h.fallback({
 			settings: { "retry.maxRetries": 1, "retry.modelFallback": false },
 			respond: { [SONNET]: [cyberRefusal(declined, { content: [declined] })] },
-			session: { extensionRunner },
 		});
 		const refusalDetails = { type: "refusal", category: "cyber", explanation: declined };
 
@@ -2730,12 +2719,6 @@ describe("AgentSession retry fallback", () => {
 			stopReason: "stop",
 			content: [{ type: "text", text: `ok:${SONNET}` }],
 		});
-		// session_stop fires after each settled turn, including the refusal turn (regression: before
-		// PR #3594's review fix the refusal branch short-circuited before `#emitSessionStopEvent`).
-		expect(stops).toMatchObject([
-			{ requests: 1, last: { stopReason: "error", stopDetails: refusalDetails } },
-			{ requests: 2 },
-		]);
 	});
 
 	it("keeps walking the chain on a refusal after the retry budget is spent, each model once", async () => {

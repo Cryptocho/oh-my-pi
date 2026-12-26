@@ -12,10 +12,9 @@
  * previews it on hover from its row (one file: its head), as the read gallery
  * does, so it still previews when the gallery folded away with the work.
  *
- * Extension presenters may draw a read as a compact row of its own or hide
- * it, and `display.toolActivity: concise` draws each read as its concise
- * activity row; a read the user opened draws in full whatever they say. The
- * full reads draw as one group at the first full read's place.
+ * `display.toolActivity: concise` draws each read as its concise activity
+ * row; a read the user opened draws in full. Full reads draw as one group at
+ * the first full read's place.
  *
  * Terminal look: `read-group` (`src/ui/styles/transcript/read-group.ts`), fed by {@link ReadGroupTerm}.
  */
@@ -32,11 +31,10 @@ import type { ReadToolDetails } from "../../tools/details/read";
 import { shortenPath } from "../../utils/render-utils";
 import { fileHref, fileNames } from "../tools/file-common";
 import { ContentCode, firstSelectorLine, readLinkPath, splitTarget } from "../tools/read";
-import { presenterRows } from "./figures/presented-block";
 import { readPeek } from "./messages/read-gallery";
 import { providerDisplayData } from "./provider-text";
 import type { HubRecentLine } from "../styles/pickers/agent-hub";
-import { type CompactRow, conciseActivityLine, sameToolResult, type ToolPresentation } from "./tool-block";
+import { conciseActivityLine, sameToolResult } from "./tool-block";
 
 /** A read's state in the group. */
 export type ReadStatus = "pending" | "success" | "warning" | "error";
@@ -72,17 +70,6 @@ export interface ReadEntry {
 	/** Wall-clock ms the model made the call (its concise row's clock). */
 	readonly timestamp: number;
 }
-
-/** How extension presenters draw a read (`undefined`: in full). */
-export type ReadPresenter = (block: {
-	readonly type: "toolCall";
-	readonly id: string;
-	readonly toolName: "read";
-	readonly args: unknown;
-	readonly result: ReadEntry["result"];
-	readonly isError: boolean;
-	readonly isPartial: boolean;
-}) => ToolPresentation | undefined;
 
 /** A read result as the group receives it. */
 export interface ReadResult {
@@ -350,6 +337,8 @@ function usageByRow(rows: readonly SummaryRow[], usage: readonly ReadUsageRow[])
 export interface ReadGroupOptions {
 	/** Show each read's content under the group. */
 	readonly showContentPreview?: boolean;
+	/** Draw unopened reads as concise activity rows. */
+	readonly concise?: Accessor<boolean>;
 	readonly obfuscator?: () => SecretObfuscator | undefined;
 }
 
@@ -386,9 +375,10 @@ function sameOrderedRows<T>(a: ReadonlyMap<string, T> | undefined, b: ReadonlyMa
 	return true;
 }
 
-/** A read run's state: its reads, their usage, expansion, visibility and presenters. */
+/** A read run's state: its reads, their usage, expansion and visibility. */
 export class ReadGroup {
 	readonly showContentPreview: boolean;
+	readonly #concise: Accessor<boolean>;
 	readonly #obfuscator: ReadGroupOptions["obfuscator"];
 	readonly #entries: Signal<readonly GroupEntry[]> = signal<readonly GroupEntry[]>([]);
 	#repair?: GroupRepair;
@@ -402,12 +392,9 @@ export class ReadGroup {
 	readonly #expanded = signal(false);
 	readonly #activityVisible = signal(true);
 	readonly #sealed = signal(false);
-	readonly #presenter: Signal<ReadPresenter | undefined> = signal<ReadPresenter | undefined>(undefined);
-	/** Bumped to ask presenters again. */
-	readonly #presentationEpoch = signal(0);
-
 	constructor(options: ReadGroupOptions = {}) {
 		this.showContentPreview = options.showContentPreview ?? false;
+		this.#concise = options.concise ?? (() => false);
 		this.#obfuscator = options.obfuscator;
 	}
 
@@ -419,12 +406,11 @@ export class ReadGroup {
 		this.#batch();
 		this.#activityVisible();
 		if (entries.some(read => read.status === "pending")) this.#sealed();
-		this.#presenter();
-		this.#presentationEpoch();
+		this.#concise();
 	};
 	readonly activityVisible: Accessor<boolean> = () => this.#activityVisible();
 	readonly sealed: Accessor<boolean> = () => this.#sealed();
-	/** Every read draws compact or hidden: the group's block packs against compact neighbours. */
+	/** Every read draws concise: the group's block packs against concise neighbours. */
 	readonly compact: Accessor<boolean> = computed(() => {
 		const entries = this.#entries();
 		return entries.length > 0 && entries.every(entry => this.presentation(entry) !== "full");
@@ -688,19 +674,9 @@ export class ReadGroup {
 		});
 	}
 
-	/** The extension presenters (undefined: every read in full). */
-	setPresenter(presenter: ReadPresenter | undefined): void {
-		this.#presenter.set(presenter);
-	}
-
-	/** Ask the presenters again. */
-	refreshPresentation(): void {
-		this.#presentationEpoch.set(this.#presentationEpoch() + 1);
-	}
-
 	/**
 	 * A native toggle: the root (`""`) is Ctrl+O; `full` opens or folds the
-	 * full reads; `c<id>` opens a compact read; `p<id>`/`m<id>` a preview.
+	 * full reads; `c<id>` opens a concise read; `p<id>`/`m<id>` a preview.
 	 */
 	toggle(key: string, collapsed: boolean): void {
 		if (key === "") {
@@ -726,22 +702,9 @@ export class ReadGroup {
 		if (key.startsWith("p") || key.startsWith("m")) this.#update(id, entry => ({ ...entry, expanded: !collapsed }));
 	}
 
-	/** How a read draws: in full when the user opened it, else as presenters say. */
-	presentation(entry: ReadEntry): ToolPresentation {
-		this.#presentationEpoch();
-		if (entry.expanded) return "full";
-		const presenter = this.#presenter();
-		return (
-			presenter?.({
-				type: "toolCall",
-				id: entry.id,
-				toolName: "read",
-				args: entry.args,
-				result: entry.result,
-				isError: entry.status === "error",
-				isPartial: entry.status === "pending",
-			}) ?? "full"
-		);
+	/** How a read draws: full when opened or detailed; otherwise concise. */
+	presentation(entry: ReadEntry): ReadPresentation {
+		return entry.expanded || !this.#concise() ? "full" : "concise";
 	}
 
 	/** Summary rows of `entries` (merged per file and request). */
@@ -809,17 +772,8 @@ export interface ReadTermPreview {
 /** Terminal-only facts of a read group (`term`). */
 export type ReadGroupTerm = {
 	readonly look: "read-group";
-	/** A presenter's compact row of one read. */
-	readonly presented?: {
-		readonly status: ReadStatus;
-		/** The read's concise row (`display.toolActivity: concise`). */
-		readonly activityLine?: HubRecentLine;
-		/** The presenter's label, else the read's path after `Read`. */
-		readonly label?: TspText;
-		readonly path: string;
-		/** The presenter's rows as `presenterRows` spans. */
-		readonly rows: readonly TspSpan[];
-	};
+	/** The single read's concise activity row. */
+	readonly activityLine?: HubRecentLine;
 	/** Every displayed row (rows 0: ` • Read`; one: `Read <path>`; several: `Read (N)` and a tree). */
 	readonly count?: number;
 	/** The single row's head, when there is one row and it is not previewed. */
@@ -828,6 +782,8 @@ export type ReadGroupTerm = {
 	readonly tree?: readonly ReadTermRow[];
 	readonly previews?: readonly ReadTermPreview[];
 };
+
+type ReadPresentation = "full" | "concise";
 
 /** A path's display parts: `?q=…` queries read like selectors, after the path. */
 function pathParts(row: SummaryRow): {
@@ -972,8 +928,6 @@ interface GroupNodeProps {
 	readonly entries: Accessor<readonly ReadEntry[]>;
 	readonly nodeKey?: string;
 	readonly hidden?: Accessor<boolean | undefined>;
-	/** A presenter's compact presentation of the (single) read; given for a compact read only. */
-	readonly compact?: Accessor<CompactRow | undefined>;
 	/** The (single) read's concise row. */
 	readonly activityLine?: Accessor<HubRecentLine | undefined>;
 	readonly onToggle: (collapsed: boolean) => void;
@@ -1007,7 +961,7 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 	const { group } = props;
 	const view = computed(() => {
 		group.track();
-		return groupView(group, props.entries(), props.compact?.(), props.activityLine?.(), props.hidden?.());
+		return groupView(group, props.entries(), props.activityLine?.(), props.hidden?.());
 	});
 	const prop =
 		<K extends keyof GroupToolProps>(name: K): Accessor<GroupToolProps[K]> =>
@@ -1045,7 +999,6 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 function groupView(
 	group: ReadGroup,
 	entries: readonly ReadEntry[],
-	compact: CompactRow | undefined,
 	activityLine: HubRecentLine | undefined,
 	hidden: boolean | undefined,
 ): { props: GroupToolProps; body: JSXNode } {
@@ -1134,7 +1087,7 @@ function groupView(
 			if (own) body.push(<UsageText usage={own} nodeKey={`u${entry.id}`} />);
 		}
 	}
-	const term = groupTerm(group, entries, compact, activityLine);
+	const term = groupTerm(group, entries, activityLine);
 	const shared = {
 		status,
 		at: entries[0]?.timestamp,
@@ -1144,23 +1097,6 @@ function groupView(
 		hidden,
 		term,
 	};
-	if (compact) {
-		const compactRows = compact.rows ?? [];
-		const labelled = compact.label !== undefined;
-		return {
-			props: {
-				...shared,
-				collapsible: true,
-				collapsed: true,
-				preview: compactRows.length > 0 ? { lines: compactRows.length } : "none",
-				target: compact.label ?? head.target,
-				targetKind: labelled ? "text" : head.targetKind,
-				href: labelled ? undefined : head.href,
-				hovercard: labelled ? undefined : head.peek,
-			},
-			body: compactRows.length > 0 ? <text spans={presenterRows(compactRows)} wrap="none" /> : body,
-		};
-	}
 	return {
 		props: {
 			...shared,
@@ -1180,22 +1116,9 @@ function groupView(
 function groupTerm(
 	group: ReadGroup,
 	entries: readonly ReadEntry[],
-	compact: CompactRow | undefined,
 	activityLine: HubRecentLine | undefined,
 ): ReadGroupTerm {
-	if (compact) {
-		const entry = entries[0]!;
-		return {
-			look: "read-group",
-			presented: {
-				status: entry.status,
-				...(activityLine ? { activityLine } : {}),
-				...(compact.label !== undefined ? { label: compact.label } : {}),
-				path: shortenPath(entry.path),
-				rows: presenterRows(compact.rows ?? []),
-			},
-		};
-	}
+	const activity = activityLine ? { activityLine } : {};
 	const rows = group.rows(entries);
 	const previewed = entries.filter(entry => group.previews(entry));
 	const previews: ReadTermPreview[] = previewed.map(entry => {
@@ -1236,6 +1159,7 @@ function groupTerm(
 		const single = rowPreviews.length > 0 ? undefined : termRow(row, group.usageFor(rows).get(0) ?? []);
 		return {
 			look: "read-group",
+			...activity,
 			count: 1,
 			...(single ? { single } : {}),
 			previews: rowPreviews,
@@ -1245,6 +1169,7 @@ function groupTerm(
 	const usage = group.usageFor(listed);
 	return {
 		look: "read-group",
+		...activity,
 		count: rows.length,
 		tree: listed.map((row, index) => termRow(row, usage.get(index) ?? [])),
 		previews,
@@ -1263,26 +1188,17 @@ function readActivityLine(group: ReadGroup, entry: ReadEntry): HubRecentLine {
 	});
 }
 
-/**
- * The shape of a group's block: which nodes it draws. `group`: one node for
- * every read (all full, or all hidden); `column`: a node per compact read and
- * one for the full reads, at the first full read. Which reads a full node
- * holds is not shape: a read joining it redraws the node in place.
- */
-type ReadLayout =
-	| { readonly kind: "group"; readonly hidden: boolean }
-	| { readonly kind: "column"; readonly slots: readonly ReadSlot[] };
-type ReadSlot = { readonly kind: "full" } | { readonly kind: "compact"; readonly id: string };
+/** The shape of a group's block: one group of full reads, or concise rows plus one group of full reads. */
+type ReadLayout = { readonly kind: "group" } | { readonly kind: "column"; readonly slots: readonly ReadSlot[] };
+type ReadSlot = { readonly kind: "full" } | { readonly kind: "concise"; readonly id: string };
 
-function readLayout(entries: readonly ReadEntry[], shown: readonly ToolPresentation[]): ReadLayout {
-	if (shown.every(presentation => presentation === "full")) return { kind: "group", hidden: false };
-	if (shown.every(presentation => presentation === "hidden")) return { kind: "group", hidden: true };
+function readLayout(entries: readonly ReadEntry[], shown: readonly ReadPresentation[]): ReadLayout {
+	if (shown.every(presentation => presentation === "full")) return { kind: "group" };
 	const slots: ReadSlot[] = [];
 	let fullDrawn = false;
 	entries.forEach((entry, i) => {
 		const presentation = shown[i]!;
-		if (presentation === "hidden") return;
-		if (presentation !== "full") slots.push({ kind: "compact", id: entry.id });
+		if (presentation === "concise") slots.push({ kind: "concise", id: entry.id });
 		else if (!fullDrawn) {
 			fullDrawn = true;
 			slots.push({ kind: "full" });
@@ -1292,8 +1208,8 @@ function readLayout(entries: readonly ReadEntry[], shown: readonly ToolPresentat
 }
 
 /**
- * The group's block: one `tool` when every read draws in full, else a column of compact reads and the full group.
- * Its nodes are rebuilt only when that shape changes; a read's args, result or presenter row streaming in redraws
+ * The group's block: one `tool` when every read draws in full, else a column of concise reads and the full group.
+ * Its nodes are rebuilt only when that shape changes; a read's args or result streaming in redraws
  * its node in place.
  */
 export function ReadGroupBlock(props: { readonly group: ReadGroup }): Accessor<JSXNode> {
@@ -1306,19 +1222,12 @@ export function ReadGroupBlock(props: { readonly group: ReadGroup }): Accessor<J
 	return structural(() => {
 		const plan = layout();
 		if (plan.kind === "group")
-			return (
-				<GroupNode
-					group={group}
-					entries={group.entries}
-					hidden={plan.hidden ? () => true : hidden}
-					onToggle={toggle("")}
-				/>
-			);
+			return <GroupNode group={group} entries={group.entries} hidden={hidden} onToggle={toggle("")} />;
 		const children = plan.slots.map(slot => {
 			if (slot.kind === "full")
 				return <GroupNode group={group} entries={full} nodeKey="full" onToggle={toggle("full")} />;
 			// Undefined once the read left the group: the next layout drops this node.
-			const presentation = (): ToolPresentation | undefined =>
+			const presentation = (): ReadPresentation | undefined =>
 				shown()[group.entries().findIndex(entry => entry.id === slot.id)];
 			const entries = computed(() => group.entries().filter(entry => entry.id === slot.id));
 			return (
@@ -1326,11 +1235,6 @@ export function ReadGroupBlock(props: { readonly group: ReadGroup }): Accessor<J
 					group={group}
 					entries={entries}
 					nodeKey={`c${slot.id}`}
-					compact={() => {
-						const current = presentation();
-						if (current === undefined) return undefined;
-						return typeof current === "object" ? current.compact : {};
-					}}
 					activityLine={() => {
 						const entry = entries()[0];
 						return entry && presentation() === "concise" ? readActivityLine(group, entry) : undefined;

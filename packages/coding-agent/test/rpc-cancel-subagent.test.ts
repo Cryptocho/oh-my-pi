@@ -2,14 +2,13 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { handleRpcCancelSubagent } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { RpcSubagentRegistry } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import type { RpcSubagentFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
-import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
+import * as sdkModule from "../src/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import {
@@ -170,6 +169,8 @@ describe("handleRpcCancelSubagent", () => {
 		const id = "Worker.Child";
 		const artifactsDir = sessionDir;
 		const promptEntered = Promise.withResolvers<void>();
+		const promptAborted = Promise.withResolvers<void>();
+		let lastAssistantMessage: ReturnType<AgentSession["getLastAssistantMessage"]>;
 		const listeners: Array<(event: AgentSessionEvent) => void> = [];
 		// Minimal session whose turn never finishes on its own: only a cancel can end the run.
 		const session = {
@@ -177,23 +178,29 @@ describe("handleRpcCancelSubagent", () => {
 			state: { messages: [] },
 			agent: { state: { systemPrompt: ["test"] } },
 			model: undefined,
-			extensionRunner: undefined,
 			sessionManager: { appendSessionInit: () => {} },
 			getActiveToolNames: () => ["read", "yield"],
 			getEnabledToolNames: () => ["read", "yield"],
 			setWorkPoolYieldItems: () => {},
+			getLastAssistantMessage: () => lastAssistantMessage,
 			subscribe: (listener: (event: AgentSessionEvent) => void) => {
 				listeners.push(listener);
 				return () => listeners.splice(listeners.indexOf(listener), 1);
 			},
 			prompt: async () => {
 				promptEntered.resolve();
-				await Promise.withResolvers<never>().promise;
+				await promptAborted.promise;
+			},
+			abort: async () => {
+				lastAssistantMessage = { stopReason: "aborted" } as NonNullable<
+					ReturnType<AgentSession["getLastAssistantMessage"]>
+				>;
+				promptAborted.resolve();
 			},
 			getAsyncJobSnapshot: () => ({ running: [], recent: [] }),
 			trackIrcReply: () => {},
 		} as unknown as AgentSession;
-		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
+		vi.spyOn(sdkModule, "createAgentSessionForTask").mockImplementation(async () => {
 			// Session creation registers the spawned agent.
 			AgentRegistry.global().register({
 				id,
@@ -205,7 +212,6 @@ describe("handleRpcCancelSubagent", () => {
 			});
 			return {
 				session,
-				extensionsResult: {} as unknown as LoadExtensionsResult,
 				setToolUIContext: () => {},
 				eventBus: new EventBus(),
 			} as CreateAgentSessionResult;

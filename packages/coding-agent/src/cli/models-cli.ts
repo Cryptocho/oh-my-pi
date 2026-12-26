@@ -16,11 +16,7 @@ import { ModelRegistry } from "../config/model-registry";
 import { SKIPPED_MODELS_CONFIG_ENTRIES_STAGE } from "../config/models-config";
 import { setCommandConfigValuesEnabled } from "../config/resolve-config-value";
 import { Settings } from "../config/settings";
-import { discoverAndLoadExtensions, ExtensionRunner, emitSessionShutdownEvent } from "../extensibility/extensions";
-import { cfgDisabledExtensions, cfgExtensions } from "../extensibility/settings";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../session/auth-broker-config";
-import { SessionManager } from "../session/session-manager";
-import { EventBus } from "../utils/event-bus";
 
 export type ModelsAction = "ls" | "find" | "refresh";
 
@@ -32,10 +28,6 @@ export interface ModelsCommandArgs {
 		json?: boolean;
 		/** Catalog kind to list; defaults to chat models. */
 		kind?: ModelKind | "all";
-		/** CLI `-e <path>` extension paths to load before listing (issue #905). */
-		extensions?: string[];
-		/** Skip extension discovery; only load explicit `extensions`. */
-		noExtensions?: boolean;
 		/** Extra `config.yml` overlays to apply for this invocation. */
 		config?: string[];
 	};
@@ -214,76 +206,29 @@ export function renderProviderModels(
 	}
 }
 
-/**
- * Options for {@link runModelsListing}: render the catalog from a caller-supplied registry after loading
- * extensions (CLI `-e` paths and `settings.extensions`) and discovering their providers (issue #905).
- * The caller is responsible for refreshing built-in providers.
- */
+/** Options for {@link runModelsListing}: render the catalog from a caller-supplied, already refreshed registry. */
 export interface RunModelsListingOptions {
 	modelRegistry: ModelRegistry;
-	cwd: string;
 	action?: ModelsAction;
 	pattern?: string;
 	json?: boolean;
 	/** Catalog kind to list; defaults to chat models. */
 	kind?: ModelKind | "all";
-	/** CLI-supplied extension paths (e.g. from `-e <path>`). */
-	additionalExtensionPaths?: string[];
-	/** Extension paths configured under `extensions:` in user settings. */
-	settingsExtensions?: string[];
-	/** Disabled extension ids from settings (`disabledExtensions`). */
-	disabledExtensionIds?: string[];
-	/** When true, exclude ambient factories and resolve only `additionalExtensionPaths`. */
-	disableExtensionDiscovery?: boolean;
 }
 
 export async function runModelsListing(options: RunModelsListingOptions): Promise<void> {
-	const { modelRegistry, cwd, action = "ls", additionalExtensionPaths = [] } = options;
-	const discover = !options.disableExtensionDiscovery;
-	const extensionsResult = await discoverAndLoadExtensions(
-		discover ? [...additionalExtensionPaths, ...(options.settingsExtensions ?? [])] : additionalExtensionPaths,
-		cwd,
-		new EventBus(),
-		discover ? (options.disabledExtensionIds ?? []) : undefined,
-		{ ambient: discover, includeAmbientHooks: false },
-	);
-	const { extensions, runtime, errors } = extensionsResult;
-	const extensionRunner =
-		extensions.length > 0
-			? new ExtensionRunner(extensions, runtime, cwd, SessionManager.inMemory(cwd), modelRegistry)
-			: undefined;
-
-	try {
-		for (const { path: extPath, error } of errors) {
-			process.stderr.write(`Failed to load extension: ${extPath}: ${error}\n`);
-		}
-		// Mirror sdk.ts: drain pending provider registrations into the registry.
-		const activeSources = extensions.map(extension => extension.path);
-		modelRegistry.syncExtensionSources(activeSources);
-		modelRegistry.clearSourceRegistrations(new Set(activeSources));
-		for (const { name, config, sourceId } of runtime.pendingProviderRegistrations) {
-			modelRegistry.registerProvider(name, config, sourceId);
-		}
-		runtime.pendingProviderRegistrations = [];
-		// Discover runtime (extension) provider catalogs now that they are registered.
-		await modelRegistry.refreshRuntimeProviders(action === "refresh" ? "online" : "online-if-uncached");
-
-		for (const warning of modelRegistry.drainConfigWarnings()) {
-			process.stderr.write(`${chalk.yellow(`Warning: ${warning}`)}\n`);
-		}
-		// A failed fetch otherwise looks identical to a provider with no models.
-		for (const { provider, status, error } of modelRegistry.getDiscoveryFailures({
-			runtimeOnly: action !== "refresh",
-		})) {
-			const detail = error?.replace(/\s+/g, " ").trim();
-			process.stderr.write(
-				`${chalk.yellow(`Warning: ${provider} model discovery failed (${status}): ${detail}`)}\n`,
-			);
-		}
-		renderProviderModels(modelRegistry, action, options.pattern, options.json ?? false, options.kind ?? "chat");
-	} finally {
-		await emitSessionShutdownEvent(extensionRunner);
+	const { modelRegistry, action = "ls" } = options;
+	for (const warning of modelRegistry.drainConfigWarnings()) {
+		process.stderr.write(`${chalk.yellow(`Warning: ${warning}`)}\n`);
 	}
+	// A failed fetch otherwise looks identical to a provider with no models.
+	for (const { provider, status, error } of modelRegistry.getDiscoveryFailures({
+		runtimeOnly: action !== "refresh",
+	})) {
+		const detail = error?.replace(/\s+/g, " ").trim();
+		process.stderr.write(`${chalk.yellow(`Warning: ${provider} model discovery failed (${status}): ${detail}`)}\n`);
+	}
+	renderProviderModels(modelRegistry, action, options.pattern, options.json ?? false, options.kind ?? "chat");
 }
 
 /**
@@ -305,7 +250,7 @@ export async function runModelsCommand({ action, pattern, flags }: ModelsCommand
 	// explicit `refresh` may mint command-backed credentials for live discovery.
 	if (!refresh) setCommandConfigValuesEnabled(false);
 	try {
-		const modelRegistry = new ModelRegistry(authStorage);
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
 		if (refresh && !flags.json && process.stderr.isTTY) {
 			process.stderr.write("Refreshing models from all providers…\n");
 		}
@@ -315,15 +260,10 @@ export async function runModelsCommand({ action, pattern, flags }: ModelsCommand
 		);
 		await runModelsListing({
 			modelRegistry,
-			cwd,
 			action,
 			pattern,
 			json: flags.json ?? false,
 			kind: flags.kind ?? "chat",
-			additionalExtensionPaths: flags.extensions ?? [],
-			settingsExtensions: cfgExtensions.get(settings),
-			disabledExtensionIds: cfgDisabledExtensions.get(settings),
-			disableExtensionDiscovery: Boolean(flags.noExtensions),
 		});
 	} finally {
 		setCommandConfigValuesEnabled(true);

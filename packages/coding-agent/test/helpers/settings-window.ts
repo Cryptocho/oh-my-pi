@@ -6,7 +6,6 @@ import { afterEach, beforeEach } from "bun:test";
 import type { TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { resetSettingsForTest, Settings } from "../../src/config/settings";
 import { createSettingsHost } from "../../src/config/settings-ui";
-import { createPluginSettingsHost } from "../../src/extensibility/plugins/settings-host";
 import { type SettingsCallbacks, type SettingsContext, SettingsWindow } from "../../src/ui/overlays/settings/settings";
 import { mountOverlay } from "./overlay-terminal";
 
@@ -22,7 +21,6 @@ function mountSettingsWindow(
 					availableThemes: ["dark", "light"],
 					providers: [],
 					settings: createSettingsHost(),
-					plugins: createPluginSettingsHost(process.cwd()),
 					...options.context,
 				},
 				callbacks: { onChange: () => {}, onCancel: () => {}, ...options.callbacks },

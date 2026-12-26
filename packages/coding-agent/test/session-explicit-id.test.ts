@@ -26,7 +26,6 @@ const OTHER_ID = "019ea530-5e55-7000-8000-00000000a002";
 const args = (overrides: Partial<Args>): Args => ({
 	messages: [],
 	fileArgs: [],
-	unknownFlags: new Map(),
 	unrecognizedFlags: [],
 	invalidFlagValues: [],
 	...overrides,

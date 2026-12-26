@@ -109,13 +109,7 @@ export const imagesHelp = {
 	description: "Inspect, diagnose, probe, and purge image publication backends",
 } satisfies CommandMetadata;
 
-export const installHelp = {
-	description: "Install or link an extension package (alias of `plugin install`/`plugin link`)",
-} satisfies CommandMetadata;
-
 export const modelsHelp = { description: "List, search, and refresh available models" } satisfies CommandMetadata;
-
-export const pluginHelp = { description: "Manage plugins (install, uninstall, list, etc.)" } satisfies CommandMetadata;
 
 /** Help shared by the command registry and `omp mv --help`. */
 export const mvHelp = {
@@ -143,7 +137,7 @@ export const renderHelp = {
 
 export const renderSystemHelp = {
 	description:
-		"Print the system prompt a fresh session in the current directory sends: settings, skills, rules, context files, extensions and MCP tools included",
+		"Print the system prompt a fresh session in the current directory sends: settings, skills, rules, context files and MCP tools included",
 } satisfies CommandMetadata;
 
 export const sayHelp = {

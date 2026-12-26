@@ -18,7 +18,7 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { RetryFallbackRole } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
-import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { type ExecutorOptions, runSubprocess } from "../../src/task/executor";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -496,7 +496,6 @@ describe("subagent runtime fallback on a real provider error", () => {
 					modelRoles: { default: PRIMARY, "pinned-worker": PRIMARY },
 					"retry.fallbackChains": { default: [FALLBACK], ...(roleChain ? { "pinned-worker": roleChain } : {}) },
 				}),
-				enableLsp: false,
 				enableMCP: false,
 				enableIrc: false,
 			});

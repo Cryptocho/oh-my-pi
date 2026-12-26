@@ -30,6 +30,6 @@ export default class Acp extends Command {
 		if (!terminalAuth) {
 			parsed.mode = "acp";
 		}
-		await runRootCommand(parsed, args);
+		await runRootCommand(parsed);
 	}
 }

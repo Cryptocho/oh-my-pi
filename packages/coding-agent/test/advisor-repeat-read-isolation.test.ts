@@ -33,16 +33,14 @@ test("each advisor's repeat-read warning counts only its own reads", async () =>
 			modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml")),
 			settings: Settings.isolated(),
 			sessionManager: SessionManager.inMemory(),
-			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
 			promptTemplates: [],
 			slashCommands: [],
 			enableMCP: false,
-			enableLsp: false,
+
 			skipPythonPreflight: true,
 			rules: [],
-			preloadedCustomToolPaths: [],
 			toolNames: ["read"],
 		}));
 	} catch (error) {

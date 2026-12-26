@@ -7,8 +7,6 @@ import { clearCache as clearFsCache } from "@oh-my-pi/pi-coding-agent/capability
 import type { LoadContext } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initializeWithSettings } from "@oh-my-pi/pi-coding-agent/discovery";
-import { clearClaudePluginRootsCache } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
-import { __closeExtensionParseCacheForTests } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { __resetDirsFromEnvForTests, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "./settings-test-state";
 
@@ -45,7 +43,6 @@ export function useDiscoveryDirs(prefix: string, { isolateHome = true, settings 
 	beforeEach(async () => {
 		saved = ENV_KEYS.map(key => process.env[key]);
 		resetSettingsForTest();
-		clearClaudePluginRootsCache();
 		dirs.root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 		dirs.home = path.join(dirs.root, "home");
 		dirs.project = path.join(dirs.root, "project");
@@ -65,13 +62,10 @@ export function useDiscoveryDirs(prefix: string, { isolateHome = true, settings 
 		releaseSettings?.();
 		releaseSettings = undefined;
 		resetSettingsForTest();
-		clearClaudePluginRootsCache();
 		clearFsCache();
 		vi.restoreAllMocks();
 		ENV_KEYS.forEach((key, i) => restoreEnvValue(key, saved[i]));
 		__resetDirsFromEnvForTests();
-		// Loaded tool fixtures open the legacy extension parse cache under the temp HOME; Windows can't remove it while open.
-		__closeExtensionParseCacheForTests();
 		removeSyncWithRetries(dirs.root);
 	});
 	return dirs;

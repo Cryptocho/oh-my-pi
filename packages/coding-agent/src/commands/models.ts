@@ -30,14 +30,6 @@ export default class Models extends Command {
 			options: MODEL_KIND_OPTIONS,
 			default: "chat",
 		}),
-		extension: Flags.string({
-			char: "e",
-			description: "Load an extension file before listing (repeatable)",
-			multiple: true,
-		}),
-		"no-extensions": Flags.boolean({
-			description: "Disable extension discovery (explicit -e paths still work)",
-		}),
 		config: Flags.string({
 			description: "Load an extra config.yml-style overlay for this run (repeatable)",
 			multiple: true,
@@ -63,8 +55,6 @@ export default class Models extends Command {
 			flags: {
 				json: flags.json,
 				kind,
-				extensions: flags.extension,
-				noExtensions: flags["no-extensions"],
 				config: flags.config,
 			},
 		});

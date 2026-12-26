@@ -6,7 +6,7 @@ import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import typesDescriptionPrompt from "../../commit/prompts/types-description.md" with { type: "text" };
 import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
-import { createAgentSession } from "../../sdk";
+import { createAgentSessionWithBuiltinTools } from "../../sdk";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import type { AuthStorage } from "../../session/auth-storage";
 import { SessionManager } from "../../session/session-manager";
@@ -48,30 +48,29 @@ export async function runCommitAgentSession(input: CommitAgentInput): Promise<Co
 		enableAnalyzeFiles: true,
 	});
 
-	const { session } = await createAgentSession({
-		cwd: input.cwd,
-		sessionManager: input.sessionManager ?? SessionManager.inMemory(input.cwd),
-		authStorage: input.authStorage,
-		modelRegistry: input.modelRegistry,
-		cacheWarming: "off",
-		settings: input.settings,
-		model: input.model,
-		thinkingLevel: input.thinkingLevel,
-		systemPrompt: [systemPrompt],
-		customTools: tools,
-		enableLsp: false,
-		enableMCP: false,
-		hasUI: false,
-		spawns,
-		toolNames: tools.map(tool => tool.name),
-		restrictToolNames: true,
-		allowRestrictedCustomTools: true,
-		contextFiles: input.contextFiles,
-		disableExtensionDiscovery: true,
-		skills: [],
-		promptTemplates: [],
-		slashCommands: [],
-	});
+	const { session } = await createAgentSessionWithBuiltinTools(
+		{
+			cwd: input.cwd,
+			sessionManager: input.sessionManager ?? SessionManager.inMemory(input.cwd),
+			authStorage: input.authStorage,
+			modelRegistry: input.modelRegistry,
+			cacheWarming: "off",
+			settings: input.settings,
+			model: input.model,
+			thinkingLevel: input.thinkingLevel,
+			systemPrompt: [systemPrompt],
+			enableMCP: false,
+			hasUI: false,
+			spawns,
+			toolNames: tools.map(tool => tool.name),
+			restrictToolNames: true,
+			contextFiles: input.contextFiles,
+			skills: [],
+			promptTemplates: [],
+			slashCommands: [],
+		},
+		tools,
+	);
 	let toolCalls = 0;
 	let messageCount = 0;
 	let isThinking = false;

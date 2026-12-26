@@ -1,24 +1,20 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * Transcript faces of the session's non-assistant messages: prompts, summaries,
- * file mentions, and the custom messages extensions and omp itself persist
+ * file mentions, and custom messages OMP persists
  * (background job events, IRC traffic, advisor notes, skill prompts, handoffs).
- * Assistant replies and `!`/`$` runs have their own
- * presenters.
+ * Assistant replies and `!`/`$` runs have their own components.
  */
 import type { GlowingKeyword } from "../../ui/composer/magic-keywords";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type Accessor, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-tui";
-import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { AdvisorMessageDetails } from "../../advisor";
 import { legacyTextToRichText, richTextToPlainCopy } from "../../atoms";
 import { sanitizeDisplayLine } from "../../extensibility/inventory/display-text";
-import type { MessageRenderer } from "../../extensibility/extensions/render-types";
 import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "../../session/launch-completion";
 import {
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
-	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	BTW_INJECT_MESSAGE_TYPE,
 	type SkillPromptDetails,
@@ -26,15 +22,13 @@ import {
 	type TanResultDetails,
 } from "../../session/messages";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "../../session/compaction/labels";
-import type { LateDiagnosticsFile } from "../../session/transcript/late-diagnostics-message";
 import {
 	ASYNC_NOTIFY_MESSAGE_TYPE,
 	type AsyncNotifyDetails,
 	type CustomMessage,
 } from "../../session/transcript/messages";
 import { imageContent, textContent } from "../../session/transcript/transcript-entry";
-import { extensionTheme, isCompactOutput, renderExtension } from "../../ui/extensions/render-output";
-import { BtwToMain, shownInAsideCard } from "../../ui/transcript/btw-aside";
+import { BtwToMain } from "../../ui/transcript/btw-aside";
 import { AdvisorMessage } from "../../ui/transcript/messages/advisor-message";
 import {
 	AsyncNotify,
@@ -44,12 +38,11 @@ import {
 	LaunchCompletion,
 	type LaunchCompletionDetails,
 	ParentIrcMessage,
+	type AsyncResultDetails,
 } from "../../ui/transcript/messages/async-cards";
 import { FileMentions } from "../../ui/transcript/messages/file-mention";
-import { CustomMessageBlock, type FrameRenderer, HookMessageBlock } from "../../ui/transcript/messages/frame";
-import { LateDiagnostics } from "../../ui/transcript/messages/late-diagnostics";
+import { CustomMessageBlock } from "../../ui/transcript/messages/frame";
 import { IdleCompactionMarker } from "../../ui/transcript/messages/markers";
-import { ToolActivity } from "../../ui/transcript/messages/panel";
 import { TangentDispatch, TangentResult } from "../../ui/transcript/messages/notices";
 import { SkillMessage } from "../../ui/transcript/messages/skill-message";
 import {
@@ -68,7 +61,7 @@ import {
 	type FleetView,
 } from "../../ui/fleet/types";
 
-export type CustomOrHookMessage = Extract<AgentMessage, { role: "custom" | "hookMessage" }>;
+export type CustomMessageEntry = Extract<AgentMessage, { role: "custom" | "hookMessage" }>;
 
 /** What the faces read from the transcript and the session. */
 export interface MessageFaceEnv {
@@ -78,10 +71,6 @@ export interface MessageFaceEnv {
 	readonly activityVisible: Accessor<boolean>;
 	/** Most note rows a collapsed advisor card shows (`display.advisorCollapsedLines`; 0: no cap). */
 	readonly advisorCollapsedLines: Accessor<number>;
-	/** The extension renderer of a custom message type. */
-	renderer(customType: string): MessageRenderer | undefined;
-	/** An extension renderer threw. */
-	onRenderError(customType: string, error: unknown): void;
 	/** Files of a prompt's attached images (chips and thumbnails open them). */
 	imageLinks(message: AgentMessage, images: readonly ImageContent[]): (string | undefined)[] | undefined;
 	/** File of a prompt's attached recording, from its stored source (the session's `local://` copy). */
@@ -110,9 +99,9 @@ export interface MessageFaceEnv {
 export interface MessageFace {
 	/** Presented cards share their fold with the compact row that opens the card. */
 	readonly face: (fold?: { expanded: Accessor<boolean>; onToggle: (expanded: boolean) => void }) => JSXNode;
-	/** The message the extension transcript presenters see: the face is drawn as they ask (in full, a compact row, or hidden). */
-	readonly presented?: CustomOrHookMessage;
-	/** Packs against compact neighbours (an extension renderer's one-row output). */
+	/** Give the card its own fold state, separate from transcript-wide expansion. */
+	readonly foldable?: boolean;
+	/** Packs against compact neighbours. */
 	readonly compact?: Accessor<boolean>;
 	/** Verify the mount-time inputs not carried by the message itself. */
 	readonly matches?: (options?: MessageFaceOptions) => boolean;
@@ -155,56 +144,31 @@ export function messageFace(
 }
 
 function customFace(
-	message: CustomOrHookMessage,
+	message: CustomMessageEntry,
 	env: MessageFaceEnv,
 	options: MessageFaceOptions | undefined,
 ): MessageFace | undefined {
 	const customType = message.customType;
 	if (customType === "remote:sender") return undefined;
 	if (customType === "async-result") {
-		const renderer = env.renderer(customType);
-		const output = signal<unknown>(undefined);
-		const frameRenderer = renderer ? extensionFace(message, renderer, env, output) : undefined;
+		const details = message.details as AsyncResultDetails | undefined;
 		return {
-			face: fold => (
-				<AsyncResult
-					message={message}
-					{...(fold ?? { expanded: env.expanded })}
-					visible={env.activityVisible}
-					{...(frameRenderer ? { renderer: frameRenderer } : {})}
-				/>
-			),
-			matches: () => env.renderer(customType) === renderer,
-			presented: message,
-			...(renderer ? { compact: () => isCompactOutput(output()) } : {}),
-		};
-	}
-	if (customType === LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE) {
-		const files = (message as CustomMessage<{ files?: LateDiagnosticsFile[] }>).details?.files ?? [];
-		if (files.length === 0) return undefined;
-		return {
-			face: fold => (
-				<ToolActivity visible={env.activityVisible} chatPart="note">
-					<LateDiagnostics files={files} {...(fold ?? { expanded: env.expanded })} />
-				</ToolActivity>
-			),
-			presented: message,
+			face: () => <AsyncResult details={details} visible={env.activityVisible} />,
+			foldable: true,
 		};
 	}
 	if (customType === LAUNCH_COMPLETION_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<LaunchCompletionDetails>).details;
 		return {
 			face: () => <LaunchCompletion details={details} content={message.content} visible={env.activityVisible} />,
-			presented: message,
+			foldable: true,
 		};
 	}
 	if (customType === ASYNC_NOTIFY_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<AsyncNotifyDetails>).details;
-		return { face: () => <AsyncNotify details={details} visible={env.activityVisible} />, presented: message };
+		return { face: () => <AsyncNotify details={details} visible={env.activityVisible} />, foldable: true };
 	}
 	if (customType === BTW_INJECT_MESSAGE_TYPE) {
-		// Its aside card already shows it while on screen; once a rebuild dropped the card, it draws here.
-		if (shownInAsideCard(message)) return undefined;
 		const content = message.content;
 		return { face: () => <BtwToMain content={content} /> };
 	}
@@ -223,7 +187,7 @@ function customFace(
 				/>
 			),
 			matches: next => Bun.deepEquals(imageLinks, next?.imageLinks ?? env.imageLinks(skill, images)),
-			presented: message,
+			foldable: true,
 		};
 	}
 	if (isIrcMessageType(customType)) {
@@ -241,7 +205,7 @@ function customFace(
 					collapsedLines={env.advisorCollapsedLines}
 				/>
 			),
-			presented: message,
+			foldable: true,
 		};
 	}
 	if (customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE) {
@@ -267,52 +231,10 @@ function customFace(
 		const details = (message as CustomMessage<FleetSentDetails>).details;
 		return details ? { face: () => <FleetSent details={details} />, compact: () => true } : undefined;
 	}
-	const renderer = env.renderer(customType);
-	const output = signal<unknown>(undefined);
-	const frameRenderer = renderer ? extensionFace(message, renderer, env, output) : undefined;
-	const compact = () => isCompactOutput(output());
-	if (message.role === "hookMessage") {
-		return {
-			face: () => (
-				<HookMessageBlock
-					message={message}
-					expanded={env.expanded}
-					{...(frameRenderer ? { renderer: frameRenderer } : {})}
-				/>
-			),
-			compact,
-			matches: () => env.renderer(customType) === renderer,
-		};
-	}
 	return {
-		face: () => (
-			<CustomMessageBlock
-				message={message}
-				expanded={env.expanded}
-				{...(frameRenderer ? { renderer: frameRenderer } : {})}
-			/>
-		),
-		compact,
-		matches: () => env.renderer(customType) === renderer,
+		face: () => <CustomMessageBlock message={message} expanded={env.expanded} />,
+		foldable: true,
 	};
-}
-
-/** An extension's message renderer as a frame renderer; `output` keeps its last raw output (compactness). */
-function extensionFace(
-	message: CustomOrHookMessage,
-	renderer: MessageRenderer,
-	env: MessageFaceEnv,
-	output: Signal<unknown>,
-): FrameRenderer {
-	return expanded =>
-		renderExtension(
-			() => {
-				const raw = renderer(message as CustomMessage<unknown>, { expanded }, extensionTheme(currentTheme()));
-				output.set(raw);
-				return raw;
-			},
-			{ onError: error => env.onRenderError(message.customType, error) },
-		);
 }
 
 function promptFace(

@@ -14,7 +14,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { cfgContextPromotionEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { runSubprocess } from "../../src/task/executor";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { COLLECT_DEADLINE_MS, collected } from "../helpers/gc";
 import { localSession } from "../helpers/local-session";
@@ -76,7 +76,6 @@ async function runKeptAliveSubagent(opts: { offline?: boolean } = {}): Promise<{
 				modelRoles: { default: "mock/mock-model" },
 				...(opts.offline ? { "models.offline": true } : {}),
 			}),
-			enableLsp: false,
 			enableMCP: false,
 			enableIrc: false,
 			...(opts.offline ? { parentActiveProvider: "mock" } : {}),

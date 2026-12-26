@@ -53,17 +53,14 @@ describe("fallback-only thinking entries", () => {
 			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml")),
 			sessionManager,
 			settings,
-			disableExtensionDiscovery: true,
-			extensions: [],
 			skills: [],
 			contextFiles: [],
 			promptTemplates: [],
 			slashCommands: [],
 			enableMCP: false,
-			enableLsp: false,
+
 			skipPythonPreflight: true,
 			rules: [],
-			preloadedCustomToolPaths: [],
 			toolNames: ["read"],
 		};
 	}

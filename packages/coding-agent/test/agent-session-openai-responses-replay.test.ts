@@ -220,13 +220,12 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 			model,
 			// The Codex websocket prewarm would replace seeded `{ close }` stubs; these tests exercise reload, not transport.
 			settings: Settings.isolated({ "providers.openaiWebsockets": "off" }),
-			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
 			promptTemplates: [],
 			slashCommands: [],
 			enableMCP: false,
-			enableLsp: false,
+
 			rules: [],
 			workspaceTree: { rootPath: dir, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 			toolNames: ["read"],

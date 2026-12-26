@@ -27,27 +27,41 @@ export type * from "./config/prompt-templates";
 export * from "./config/prompt-templates";
 export type { RetrySettings } from "./session/settings";
 export { Settings, settings } from "./config/settings";
-// Custom commands
-export type * from "./extensibility/custom-commands/types";
-// Custom tools
-export * from "./extensibility/custom-tools";
-export type * from "./extensibility/extensions";
-// Extension types and utilities
-export * from "./extensibility/extensions";
-// Hook system types (legacy re-export)
-// Skills
-export * from "./extensibility/skills";
+// Skills remain built-in session resources; expose their value type, not loaders.
+export type { Skill } from "./extensibility/skills";
 // Slash commands
 export { type FileSlashCommand, loadSlashCommands as discoverSlashCommands } from "./extensibility/slash-commands";
-export type * from "./lsp";
 // Main entry point
 export * from "./main";
 // Run modes for programmatic SDK usage
 export * from "./modes";
-// Theme utilities for extensions (renderers receive the theme itself)
+// Theme utilities
 export * from "./ui/theme/service";
-// SDK for programmatic usage
-export * from "./sdk";
+// SDK for programmatic usage. Internal task/Warp builtin registrations are not part of this barrel.
+export {
+	type BuildSystemPromptOptions,
+	type CreateAgentSessionOptions,
+	type CreateAgentSessionResult,
+	type DialectFormat,
+	type AgentRef,
+	AgentRegistry,
+	MAIN_AGENT_ID,
+	buildSystemPrompt,
+	buildDirectoryTree,
+	buildWorkspaceTree,
+	createAgentSession,
+	discoverAuthStorage,
+	discoverContextFiles,
+	discoverMCPServers,
+	discoverPromptTemplates,
+	discoverSkills,
+	resolveDialect,
+	SessionModelRestoreError,
+	type DirectoryTree,
+	type WorkspaceTree,
+} from "./sdk";
+export type { MCPManager, MCPServerConfig, MCPServerConnection, MCPToolsLoadResult } from "./mcp";
+export type { ExtensionUIContext } from "./extensibility/extensions/types";
 export * from "./session/agent-session";
 // Auth and model registry
 export * from "./session/auth-storage";
@@ -63,7 +77,6 @@ export * from "./session/session-manager";
 export * from "./session/session-migrations";
 export * from "./session/session-storage";
 export * from "./session/sql-session-storage";
-export * from "./task/executor";
 export type * from "./task/types";
 export type {
 	AgentSource,
@@ -81,10 +94,20 @@ export type {
 	SingleResult,
 	TaskToolDetails,
 } from "./task/task-details";
-// Tools (detail types and utilities)
-export * from "./tools";
+// Supported builtin tool classes and value type. Keep registry/session injection internals private.
+export {
+	BashTool,
+	EditTool,
+	EvalTool,
+	GlobTool,
+	GrepTool,
+	ReadTool,
+	WebSearchTool,
+	WriteTool,
+	type Tool,
+} from "./tools";
 export * from "./tools/hashline-header-path";
 export * from "./utils/github";
-// Helpers and setting handles for extensions, so they need not import internal paths
+// Public UI helpers and skill settings.
 export { ansiSpans } from "./ui/transcript/messages/spans";
-export { cfgExtensionTranscriptPresenters, type SkillsSettings } from "./extensibility/settings";
+export type { SkillsSettings } from "./extensibility/settings";

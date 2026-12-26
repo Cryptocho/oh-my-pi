@@ -1,5 +1,5 @@
 /**
- * Pieces the write and edit looks share: the LSP diagnostics tree, the
+ * Pieces the write and edit looks share: the diagnostics tree, the
  * numbered code preview (gutter rows wrap under their code), file paths and
  * the OSC 8 links every tool look draws on them, and which result images a
  * card draws as pictures.

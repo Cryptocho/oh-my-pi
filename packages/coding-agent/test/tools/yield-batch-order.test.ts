@@ -33,7 +33,7 @@ describe("yield in a tool batch", () => {
 			hasUI: false,
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
-			settings: Settings.isolated({ "lsp.enabled": false, "edit.mode": "replace", "edit.enforceSeenLines": false }),
+			settings: Settings.isolated({ "edit.mode": "replace", "edit.enforceSeenLines": false }),
 		};
 	}
 

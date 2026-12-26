@@ -1,16 +1,12 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg } from "./utilities";
 
@@ -41,26 +37,17 @@ function gate(): Gate {
 	return created;
 }
 
-/** Session on a fresh on-disk session dir, optionally with one extension registered via `on`. */
-async function createHarness(
-	on?: (pi: ExtensionAPI) => void,
-): Promise<{ agent: Agent; session: AgentSession; sessionManager: SessionManager }> {
+/** Session on a fresh on-disk session dir. */
+async function createHarness(): Promise<{ agent: Agent; session: AgentSession; sessionManager: SessionManager }> {
 	const tempDir = TempDir.createSync("pi-new-session-boundary-");
 	const cwd = tempDir.path();
 	const sessionManager = SessionManager.create(cwd, path.join(cwd, "sessions"));
 	const agent = new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } });
-	let extensionRunner: ExtensionRunner | undefined;
-	if (on) {
-		const runtime = new ExtensionRuntime();
-		const extension = await loadExtensionFromFactory(on, cwd, new EventBus(), runtime, "test-extension");
-		extensionRunner = new ExtensionRunner([extension], runtime, cwd, sessionManager, modelRegistry);
-	}
 	const session = new AgentSession({
 		agent,
 		sessionManager,
 		settings: Settings.isolated(),
 		modelRegistry,
-		extensionRunner,
 	});
 	cleanup.push(async () => {
 		await session.dispose();
@@ -93,17 +80,6 @@ async function expectHeldUntilOpened<T>(
 	await waiting;
 	expect(session.isSessionTransitioning).toBe(false);
 	return result;
-}
-
-function texts(messages: readonly AgentMessage[]): Array<string | undefined> {
-	return messages.map(message => {
-		const content = "content" in message ? message.content : undefined;
-		if (typeof content === "string") return content;
-		return content
-			?.filter(part => part.type === "text")
-			.map(part => part.text)
-			.join("");
-	});
 }
 
 describe("AgentSession.newSession boundary", () => {
@@ -151,67 +127,6 @@ describe("AgentSession.newSession boundary", () => {
 		expect(fs.existsSync(successorSessionFile!)).toBe(false);
 	});
 
-	it("keeps old-session messages out of the new session when notifications finish late", async () => {
-		const persisting = gate();
-		const { agent, session, sessionManager } = await createHarness(pi => pi.on("message_end", persisting.pass));
-
-		agent.emitExternalEvent({ type: "message_end", message: assistantMsg("previous conversation answer") });
-		await persisting.reached;
-		expect(await session.newSession()).toBe(true);
-		const newSessionFile = sessionManager.getSessionFile();
-		if (!newSessionFile) throw new Error("Expected persisted new session file");
-		persisting.open();
-		await session.settleInFlightMessagePersistence();
-		await sessionManager.flush();
-
-		expect(JSON.stringify(sessionManager.getEntries())).not.toContain("previous conversation answer");
-		const reopened = await SessionManager.open(newSessionFile);
-		try {
-			expect(JSON.stringify(reopened.getEntries())).not.toContain("previous conversation answer");
-		} finally {
-			await reopened.close();
-		}
-	});
-
-	it.each([
-		{ transition: "new", expected: [] },
-		{ transition: "fork", expected: ["ancestor", "branch point"] },
-		{ transition: "branch", expected: ["ancestor"] },
-		{ transition: "btw", expected: ["ancestor", "branch point", "side question", "side answer"] },
-	] as const)(
-		"keeps $transition unavailable through before/after hooks and exposes only the final context",
-		async ({ transition, expected }) => {
-			const before = gate();
-			const after = gate();
-			const { session, sessionManager, agent } = await createHarness(pi => {
-				pi.on("session_before_switch", before.pass);
-				pi.on("session_before_branch", before.pass);
-				pi.on("session_switch", after.pass);
-				pi.on("session_branch", after.pass);
-			});
-			sessionManager.appendMessage({ role: "user", content: "ancestor", timestamp: 1 });
-			const entryId = sessionManager.appendMessage({ role: "user", content: "branch point", timestamp: 2 });
-			agent.replaceMessages(sessionManager.buildSessionContext().messages);
-			await sessionManager.flush();
-			const previousId = sessionManager.getSessionId();
-			const operations = {
-				new: () => session.newSession(),
-				fork: () => session.fork(),
-				branch: () => session.branch(entryId),
-				btw: () => session.branchFromBtw("side question", assistantMsg("side answer"), entryId, previousId),
-			};
-			const operation: Promise<unknown> = operations[transition]();
-
-			await before.reached;
-			expect(session.isSessionTransitioning).toBe(true);
-			before.open();
-			await expectHeldUntilOpened(session, after, operation, () => {
-				expect(sessionManager.getSessionId()).not.toBe(previousId);
-			});
-			expect(texts(session.messages)).toEqual([...expected]);
-		},
-	);
-
 	it("waits through full switch rollback before exposing the restored session", async () => {
 		const { session, sessionManager, agent } = await createHarness();
 		const target = await createHarness();
@@ -255,12 +170,11 @@ describe("AgentSession.newSession boundary", () => {
 
 	it("keeps the outer transition pending after an awaited reset finishes inside its hook", async () => {
 		const hook = gate();
-		const { session } = await createHarness(pi =>
-			pi.on("session_switch", async () => {
-				await session.resetSessionContext();
-				await hook.pass();
-			}),
-		);
+		const { session } = await createHarness();
+		session.setSessionSwitchReconciler(async () => {
+			await session.resetSessionContext();
+			await hook.pass();
+		});
 		await expectHeldUntilOpened(session, hook, session.newSession());
 	});
 
@@ -275,96 +189,6 @@ describe("AgentSession.newSession boundary", () => {
 		expect(await expectHeldUntilOpened(session, refresh, session.resetSessionContext())).toEqual({ droppedCount: 1 });
 		expect(sessionManager.getSessionId()).toBe(originalId);
 		expect(session.messages).toEqual([]);
-	});
-
-	it("invalidates extension instruction caches only after an in-place clear succeeds", async () => {
-		const loadedInstructions = new Set(["project-rule"]);
-		const observations: Array<{ messageCount: number; sessionId: string }> = [];
-		let switches = 0;
-		const { session, sessionManager, agent } = await createHarness(pi => {
-			pi.on("session_clear", (_event, ctx) => {
-				observations.push({ messageCount: session.messages.length, sessionId: ctx.sessionManager.getSessionId() });
-				loadedInstructions.clear();
-			});
-			pi.on("session_switch", () => {
-				switches++;
-			});
-		});
-		const entryId = sessionManager.appendMessage({ role: "user", content: "project-rule", timestamp: 1 });
-		agent.replaceMessages(sessionManager.buildSessionContext().messages);
-		const originalId = sessionManager.getSessionId();
-		const originalFile = sessionManager.getSessionFile();
-
-		expect(await session.resetSessionContext()).toEqual({ droppedCount: 1 });
-		expect(loadedInstructions.has("project-rule")).toBe(false);
-		expect(sessionManager.getSessionFile()).toBe(originalFile);
-		expect(sessionManager.getEntries().find(entry => entry.id === entryId)?.type).toBe("message");
-		expect(sessionManager.buildSessionContext().messages).toEqual([]);
-
-		// An empty successful clear is still a context boundary, not a session switch.
-		loadedInstructions.add("project-rule");
-		expect(await session.resetSessionContext()).toEqual({ droppedCount: 0 });
-		expect(loadedInstructions.has("project-rule")).toBe(false);
-		const observed = { messageCount: 0, sessionId: originalId };
-		expect(observations).toEqual([observed, observed]);
-		expect(switches).toBe(0);
-	});
-
-	it("keeps extension instruction caches intact when a busy clear is refused", async () => {
-		let instructionsLoaded = true;
-		const { session, agent } = await createHarness(pi =>
-			pi.on("session_clear", () => {
-				instructionsLoaded = false;
-			}),
-		);
-		agent.state.isStreaming = true;
-		try {
-			expect(await session.resetSessionContext()).toBeUndefined();
-			expect(instructionsLoaded).toBe(true);
-		} finally {
-			agent.state.isStreaming = false;
-		}
-	});
-
-	it("waits for clear handlers before releasing the context boundary", async () => {
-		const clear = gate();
-		const { session } = await createHarness(pi => pi.on("session_clear", clear.pass));
-		expect(await expectHeldUntilOpened(session, clear, session.resetSessionContext())).toEqual({ droppedCount: 0 });
-	});
-
-	it("releases readiness after a tree hook cancels without moving the leaf", async () => {
-		const tree = gate();
-		const { session, sessionManager } = await createHarness(pi =>
-			pi.on("session_before_tree", async () => {
-				await tree.pass();
-				return { cancel: true };
-			}),
-		);
-		const root = sessionManager.appendMessage({ role: "user", content: "ancestor", timestamp: 1 });
-		const leaf = sessionManager.appendMessage({ role: "user", content: "leaf", timestamp: 2 });
-
-		expect(await expectHeldUntilOpened(session, tree, session.navigateTree(root))).toMatchObject({ cancelled: true });
-		expect(sessionManager.getLeafId()).toBe(leaf);
-	});
-
-	it("reports the replacement identity to session_switch extensions before /new returns", async () => {
-		let reported: { reason: string; sessionId: string; sessionFile: string | undefined } | undefined;
-		const { session, sessionManager } = await createHarness(pi =>
-			pi.on("session_switch", (event, ctx) => {
-				reported = {
-					reason: event.reason,
-					sessionId: ctx.sessionManager.getSessionId(),
-					sessionFile: ctx.sessionManager.getSessionFile(),
-				};
-			}),
-		);
-		const previousSessionId = sessionManager.getSessionId();
-
-		expect(await session.newSession()).toBe(true);
-
-		expect(reported).toMatchObject({ reason: "new", sessionId: sessionManager.getSessionId() });
-		expect(reported?.sessionId).not.toBe(previousSessionId);
-		expect(await Bun.file(reported!.sessionFile!).exists()).toBe(true);
 	});
 
 	/** Event types the session forwards for one agent message, i.e. whether it still listens to its agent. */
@@ -413,14 +237,13 @@ describe("AgentSession.newSession boundary", () => {
 		const childDisconnected = gate();
 		const target: { file?: string } = {};
 		let childSwitch: Promise<boolean> | undefined;
-		const { agent, session, sessionManager } = await createHarness(pi =>
-			pi.on("session_switch", async () => {
-				if (childSwitch || !target.file) return;
-				// An unawaited nested transition can reach #disconnectFromAgent() while the outer hook unwinds.
-				childSwitch = session.switchSession(target.file);
-				await childDisconnected.reached;
-			}),
-		);
+		const { agent, session, sessionManager } = await createHarness();
+		session.setSessionSwitchReconciler(async () => {
+			if (childSwitch || !target.file) return;
+			// An unawaited nested transition can reach #disconnectFromAgent() while the outer hook unwinds.
+			childSwitch = session.switchSession(target.file);
+			await childDisconnected.reached;
+		});
 		const cwd = sessionManager.getCwd();
 		const targetManager = SessionManager.create(cwd, path.join(cwd, "sessions"));
 		await targetManager.ensureOnDisk();

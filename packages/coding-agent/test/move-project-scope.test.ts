@@ -5,7 +5,6 @@ import * as path from "node:path";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { closeExtensionParseCacheForTests } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -27,25 +26,10 @@ const mcpFixture = path.join(import.meta.dir, "fixtures", "readiness-mcp.ts");
 
 async function writeProject(root: string, label: string): Promise<void> {
 	const omp = path.join(root, ".omp");
-	const result = (value: string) => `({ content: [{ type: "text", text: ${value} }] })`;
 	await Promise.all([
 		Bun.write(
 			path.join(omp, "agents", `${label}.md`),
 			`---\nname: ${label}-agent\ndescription: ${label} project agent\n---\nHandle the assigned task.\n`,
-		),
-		Bun.write(
-			path.join(omp, "extensions", `${label}.ts`),
-			`export default pi => pi.registerTool({
-			name: "${label}_ext_tool", label: "Extension", description: "Project extension",
-			parameters: pi.typebox.Type.Object({}), execute: async () => ${result('"ok"')},
-		});`,
-		),
-		Bun.write(
-			path.join(omp, "tools", `${label}.ts`),
-			`export default api => ({
-			name: "${label}_custom_tool", description: "Project custom tool bound to " + api.cwd,
-			parameters: api.typebox.Type.Object({}), execute: async () => ${result("api.cwd")},
-		});`,
 		),
 		Bun.write(
 			getMCPConfigPath("project", root),
@@ -74,19 +58,17 @@ describe("/move re-scopes project-discovered capabilities", () => {
 			setProjectDir(originalProjectDir);
 			setAgentDir(originalAgentDir);
 			AgentStorage.close();
-			// Extensions loaded under the test home opened its parse cache there.
-			closeExtensionParseCacheForTests();
 			for (const tempDir of tempDirs.splice(0)) removeSyncWithRetries(tempDir);
 		}
 	}, 15_000);
 
-	it("swaps agents, extensions, custom tools, and MCP servers to the destination and back", async () => {
+	it("swaps project agents and MCP servers to the destination and back", async () => {
 		const tempDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-move-project-scope-")));
 		tempDirs.push(tempDir);
 		const cwdA = path.join(tempDir, "alpha");
 		const cwdB = path.join(tempDir, "beta");
-		// MCP discovery also reads the machine's own config under the home directory (the plugins
-		// installed in ~/.omp/plugins, among others): a test-local home keeps their servers out.
+		// MCP discovery also reads the machine's own config under the home directory, so a test-local
+		// home keeps unrelated servers out.
 		// Set it before setAgentDir, which reads the home for omp's other paths (its caches, among others).
 		const home = path.join(tempDir, "home");
 		fs.mkdirSync(home);
@@ -118,14 +100,13 @@ describe("/move re-scopes project-discovered capabilities", () => {
 				contextFiles: [],
 				promptTemplates: [],
 				slashCommands: [],
-				enableLsp: false,
+
 				skipPythonPreflight: true,
 				rules: [],
 			}));
 			const live = session;
 			const manager = mcpManager!;
-			const tools = () => live.getAllToolNames();
-			const hasMcpProbe = (label: string) => tools().some(name => name.endsWith(`${label}_marker`));
+			const hasMcpProbe = (label: string) => live.getAllToolNames().some(name => name.endsWith(`${label}_marker`));
 			const taskDescription = () => live.getToolByName("task")?.description ?? "";
 			// MCP servers connect in the background, after the startup window and after `/move`'s reload,
 			// so the test waits for those connects themselves, with no deadline of its own: its verdict is
@@ -145,7 +126,7 @@ describe("/move re-scopes project-discovered capabilities", () => {
 						output.push(text);
 					},
 					refreshCommands: () => {},
-					reloadPlugins: async () => {},
+					reloadBuiltins: async () => {},
 				});
 				// The MCP reload this move started. A reload that threw fails the test with its own error.
 				const reload = reloads.mock.results[before];
@@ -158,14 +139,9 @@ describe("/move re-scopes project-discovered capabilities", () => {
 			};
 
 			function expectProject(label: string, previous?: string) {
-				const names = [`${label}_ext_tool`, `${label}_custom_tool`];
-				expect(tools()).toEqual(expect.arrayContaining(names));
 				expect(taskDescription()).toContain(`${label}-agent`);
 				if (previous) {
-					for (const name of [`${previous}_ext_tool`, `${previous}_custom_tool`])
-						expect(tools()).not.toContain(name);
 					expect(taskDescription()).not.toContain(`${previous}-agent`);
-					expect(live.getEnabledToolNames()).toEqual(expect.arrayContaining(names));
 				}
 			}
 
@@ -179,8 +155,6 @@ describe("/move re-scopes project-discovered capabilities", () => {
 				const { mcpSettled } = await move(target, from);
 				expect(sessionManager.getCwd()).toBe(target);
 				expectProject(label, previous);
-				const result = await live.getToolByName(`${label}_custom_tool`)!.execute("move-probe", {});
-				expect(result.content).toEqual([{ type: "text", text: target }]);
 				expect((await mcpSettled).failed).toEqual([]);
 				expect(hasMcpProbe(label)).toBe(true);
 				expect(hasMcpProbe(previous)).toBe(false);

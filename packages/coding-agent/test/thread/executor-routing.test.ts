@@ -299,7 +299,7 @@ function runOptions(id: string, task: string, extra: Partial<ExecutorOptions> = 
 		asyncJobManager: jobs,
 		eventBus,
 		artifactsDir: path.join(root, "artifacts"),
-		enableLsp: false,
+
 		enableMCP: false,
 		taskDepth: 0,
 		...extra,
@@ -509,7 +509,7 @@ describe("subagent runs routed into pooled workers", () => {
 				authStorage,
 				modelRegistry,
 				settings,
-				enableLsp: false,
+
 				eventBus,
 			}),
 			() => 0,

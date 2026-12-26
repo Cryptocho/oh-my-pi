@@ -71,7 +71,7 @@ export interface OutputMeta {
 	source?: SourceMeta;
 	/** The output is a bounded page its `source` re-reads with line selectors; spill-to-artifact skips it. */
 	pagedSource?: true;
-	/** LSP diagnostic info (for edit/write tools). */
+	/** Legacy edit/write diagnostics retained for historical transcript metadata. */
 	diagnostics?: { summary: string; messages: string[] };
 	limits?: LimitsMeta;
 	minimized?: MinimizedMeta;

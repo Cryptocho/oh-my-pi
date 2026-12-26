@@ -3,8 +3,6 @@ import { Agent, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import type { CustomTool, CustomToolContext } from "../../src/extensibility/custom-tools/types";
-import { bindPreparedExtensions } from "../../src/extensibility/extensions/loader";
-import type { PreparedExtension } from "../../src/extensibility/extensions/types";
 import { type LocalProtocolOptions, resolveLocalRoot } from "../../src/internal-urls/local-protocol";
 import { MCPManager } from "../../src/mcp/manager";
 import { AgentSession } from "../../src/session/agent-session";
@@ -62,14 +60,11 @@ export interface IntegrationsProbe {
 	): Promise<ToolCallOutcome & { abortsSeen: number }>;
 	/** Read bridged executor options synchronously, as the child does. */
 	readOptions(options: ExecutorOptions): Promise<{
-		roots: unknown;
 		localRoot: string;
 		approvalTargets: readonly string[] | undefined;
 	}>;
 	/** Read local-protocol getters synchronously, twice with an awaited gap the test fills. */
 	localRoot(options: LocalProtocolOptions): Promise<string>;
-	/** Bind prepared extensions in this thread and list the commands they registered. */
-	bindExtensions(prepared: PreparedExtension[], cwd: string): Promise<{ commands: string[]; errors: string[] }>;
 }
 
 function isTestGlobals(value: unknown): value is { ready(probe: IntegrationsProbe): void } {
@@ -231,18 +226,10 @@ function buildProbe(): IntegrationsProbe {
 			return { ...outcome, abortsSeen };
 		},
 		readOptions: async options => ({
-			roots: options.extensionRoots?.(),
 			localRoot: options.localProtocolOptions ? resolveLocalRoot(options.localProtocolOptions) : "",
 			approvalTargets: options.customTools?.[0]?.approvalCacheTargets?.({ path: "a.txt" }),
 		}),
 		localRoot: async options => resolveLocalRoot(options),
-		bindExtensions: async (prepared, cwd) => {
-			const result = await bindPreparedExtensions(prepared, cwd);
-			return {
-				commands: result.extensions.flatMap(extension => [...extension.commands.keys()]),
-				errors: result.errors.map(entry => entry.error),
-			};
-		},
 	};
 }
 

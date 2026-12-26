@@ -160,7 +160,6 @@ describe("local:// write and read agree for sessions without artifact wiring", (
 				getSessionFile: () => null,
 				getSessionSpawns: () => null,
 				settings: Settings.isolated(),
-				enableLsp: false,
 			};
 
 			await new WriteTool(session).execute("write-notes", { path: "local://notes.md", content: "shared notes\n" });

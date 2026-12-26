@@ -7,9 +7,9 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { bindBuiltinExtension, ExtensionRuntime } from "../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../src/extensibility/extensions/runner";
+import type { ExtensionFactory } from "../src/extensibility/extensions/types";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
@@ -22,6 +22,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { parseQueueShorthand } from "@oh-my-pi/pi-coding-agent/modes/view-model/prompt/queue-input";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { withBuiltinRunner } from "../src/session/agent-session-internal";
 import { Composer } from "../src/ui/composer/composer";
 
 const FOLLOW_UPS = ["ITEM TWO", "ITEM THREE"];
@@ -53,7 +54,7 @@ describe("queue shorthand on an idle session with a transcript (#10802)", () => 
 		vi.restoreAllMocks();
 	});
 
-	async function setup(skillCommands = new Map<string, Skill>(), extensionFactory?: ExtensionFactory) {
+	async function setup(skillCommands = new Map<string, Skill>(), builtinFactory?: ExtensionFactory) {
 		const mock = createMockModel({ handler: { content: ["ok"] } });
 		const model = { ...mock, input: ["text", "image"] as ("text" | "image")[] };
 		const agent = new Agent({
@@ -67,25 +68,29 @@ describe("queue shorthand on an idle session with a transcript (#10802)", () => 
 		let apiKey = async (): Promise<string | undefined> => "test-key";
 		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(() => apiKey());
 		const sessionManager = SessionManager.inMemory();
-		let extensionRunner: ExtensionRunner | undefined;
-		if (extensionFactory) {
+		let runner: ExtensionRunner | undefined;
+		if (builtinFactory) {
 			const runtime = new ExtensionRuntime();
-			const extension = await loadExtensionFromFactory(
-				extensionFactory,
+			const builtin = await bindBuiltinExtension(
+				builtinFactory,
 				process.cwd(),
 				new EventBus(),
 				runtime,
 				"queue-test",
 			);
-			extensionRunner = new ExtensionRunner([extension], runtime, process.cwd(), sessionManager, modelRegistry);
+			runner = new ExtensionRunner([builtin], runtime, process.cwd(), sessionManager, modelRegistry);
 		}
-		const live = new AgentSession({
-			agent,
-			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
-			modelRegistry,
-			extensionRunner,
-		});
+		const live = new AgentSession(
+			withBuiltinRunner(
+				{
+					agent,
+					sessionManager,
+					settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
+					modelRegistry,
+				},
+				runner,
+			),
+		);
 		session = live;
 		live.setFollowUpMode("one-at-a-time", false);
 		// The transcript must end in an assistant turn: that is the tail the idle drain resumes from.
@@ -241,26 +246,23 @@ describe("queue shorthand on an idle session with a transcript (#10802)", () => 
 		expect(requestedPrompts(mock)).toEqual(["AUTONOMOUS", "ITEM ONE", "ITEM TWO", "ITEM THREE"]);
 	});
 
-	it.each([false, true])(
-		"dispatches follow-ups only after the extension command succeeds (throws=%s)",
-		async throws => {
-			let queuedDuringCommand: readonly string[] | undefined;
-			const { mock, dropped, submitList } = await setup(undefined, pi => {
-				pi.registerCommand("note", {
-					handler: async () => {
-						queuedDuringCommand = session?.getQueuedMessages().followUp;
-						if (throws) throw new Error("note failed");
-					},
-				});
+	it.each([false, true])("dispatches follow-ups only after the builtin command succeeds (throws=%s)", async throws => {
+		let queuedDuringCommand: readonly string[] | undefined;
+		const { mock, dropped, submitList } = await setup(undefined, pi => {
+			pi.registerCommand("note", {
+				handler: async () => {
+					queuedDuringCommand = session?.getQueuedMessages().followUp;
+					if (throws) throw new Error("note failed");
+				},
 			});
-			await submitList(list("/note hi"));
-			expect(queuedDuringCommand).toEqual([]);
-			expect(requestedPrompts(mock)).toEqual(throws ? [] : FOLLOW_UPS);
-			expect(dropped).toEqual(throws ? [{ text: "/note hi", followUps: FOLLOW_UPS }] : []);
-		},
-	);
+		});
+		await submitList(list("/note hi"));
+		expect(queuedDuringCommand).toEqual([]);
+		expect(requestedPrompts(mock)).toEqual(throws ? [] : FOLLOW_UPS);
+		expect(dropped).toEqual(throws ? [{ text: "/note hi", followUps: FOLLOW_UPS }] : []);
+	});
 
-	it("refuses a list with a later extension command before sending any of it", async () => {
+	it("refuses a list with a later builtin command before sending any of it", async () => {
 		const { mock, dropped, showError, submitList } = await setup(undefined, pi => {
 			pi.registerCommand("note", { handler: async () => {} });
 		});

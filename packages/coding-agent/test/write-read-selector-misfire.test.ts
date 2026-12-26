@@ -17,7 +17,7 @@ function session(cwd: string): ToolSession {
 	return {
 		cwd,
 		hasUI: false,
-		enableLsp: false,
+
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated({}),

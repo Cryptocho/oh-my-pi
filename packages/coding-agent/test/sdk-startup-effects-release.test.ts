@@ -5,14 +5,12 @@ import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-set
 import { effectsSettings } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initializeWithSettings } from "@oh-my-pi/pi-coding-agent/discovery";
-import { isSharedLspEnabled } from "@oh-my-pi/pi-coding-agent/lsp/client";
-import { cfgLspShared } from "@oh-my-pi/pi-coding-agent/lsp/settings";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 // A top-level SDK session holds process-wide state on its settings until disposed: setting effects (theme, credential
-// redaction fallback, request limits), the discovery provider toggles and the shared-LSP flag. Holds stack across
+// redaction fallback, request limits), and discovery provider toggles. Holds stack across
 // concurrent sessions; none may outlive its session, a startup failure must not leave them bound to a discarded
 // Settings instance, and subagent overlays and helper sessions must not take them over.
 describe("createAgentSession process-state holds", () => {
@@ -92,32 +90,5 @@ describe("createAgentSession process-state holds", () => {
 		cfgDisabledProviders.set(host, ["cursor"]);
 		expect(isProviderEnabled("claude")).toBe(true);
 		expect(isProviderEnabled("cursor")).toBe(false);
-	});
-
-	it("a subagent or helper session does not turn shared LSP off for its parent", async () => {
-		const parent = topLevel({ "lsp.shared": true });
-		await kit.start({ settings: parent, enableLsp: true });
-		expect(isSharedLspEnabled()).toBe(true);
-		await startSubagent(parent);
-		expect(isSharedLspEnabled()).toBe(true);
-		await startHelper(parent);
-		expect(isSharedLspEnabled()).toBe(true);
-
-		// `Settings.isolated` values sit in the override layer, so flip that one.
-		cfgLspShared.override(parent, false);
-		// `listen` coalesces changes per microtask; let the queued one run.
-		await Promise.resolve();
-		expect(isSharedLspEnabled()).toBe(false);
-	});
-
-	it("a disposed top-level session hands shared LSP back to the previous holder", async () => {
-		await kit.start({ settings: topLevel({ "lsp.shared": true }), enableLsp: true });
-		const newer = await kit.start({ settings: topLevel({ "lsp.shared": false }), enableLsp: true });
-		expect(isSharedLspEnabled()).toBe(false);
-		await newer.dispose();
-		expect(isSharedLspEnabled()).toBe(true);
-		await kit.disposeSessions();
-		// No holder left: later cold starts in this process spawn private servers.
-		expect(isSharedLspEnabled()).toBe(false);
 	});
 });

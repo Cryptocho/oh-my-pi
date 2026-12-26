@@ -188,10 +188,7 @@ export class RemoteDataAdapter {
 	}
 
 	async getSettings(): Promise<RemoteSettingsSnapshot> {
-		const [viewer, host] = await Promise.all([
-			this.#request("settings"),
-			this.#request("hostSettings"),
-		]);
+		const [viewer, host] = await Promise.all([this.#request("settings"), this.#request("hostSettings")]);
 		this.#viewer = viewerSettings(viewer);
 		this.#host = hostSettings(host);
 		this.#expirePairings();
@@ -208,7 +205,10 @@ export class RemoteDataAdapter {
 			this.#request("refreshInstances"),
 			this.#request("refreshDevices"),
 		]);
-		this.#replaceDiscovery(arrayValue(instances).map(remoteInstance).filter(isDefined), arrayValue(devices).filter(isRemoteDevice));
+		this.#replaceDiscovery(
+			arrayValue(instances).map(remoteInstance).filter(isDefined),
+			arrayValue(devices).filter(isRemoteDevice),
+		);
 		return this.#discoverySnapshot();
 	}
 
@@ -223,14 +223,15 @@ export class RemoteDataAdapter {
 			}));
 	}
 
-	async getReport(
-		sourceId: string,
-		options: RemoteReportOptions,
-	): Promise<RemoteUsageReport | RemoteDashboardReport> {
+	async getReport(sourceId: string, options: RemoteReportOptions): Promise<RemoteUsageReport | RemoteDashboardReport> {
 		const source = this.#instances.find(
 			instance => reportSourceId(instance.computerId, instance.instanceId) === sourceId && instance.online,
 		);
-		if (!source) throw new RemoteAdapterError("The selected Remote report source is offline or no longer available.", "remote_source_unavailable");
+		if (!source)
+			throw new RemoteAdapterError(
+				"The selected Remote report source is offline or no longer available.",
+				"remote_source_unavailable",
+			);
 		const params: JsonObject = {
 			computerId: source.computerId,
 			instanceId: source.instanceId,
@@ -336,7 +337,10 @@ export class RemoteDataAdapter {
 		const existing = this.#connections.get(key);
 		if (existing && !existing.closed) {
 			if (existing.transcript !== transcript) {
-				throw new RemoteAdapterError("This remote session is already bound to another renderer transcript store.", "transcript_store_mismatch");
+				throw new RemoteAdapterError(
+					"This remote session is already bound to another renderer transcript store.",
+					"transcript_store_mismatch",
+				);
 			}
 			return existing.connection;
 		}
@@ -360,7 +364,11 @@ export class RemoteDataAdapter {
 		this.#listeners.clear();
 	}
 
-	#createConnectionRecord(tuple: RemoteTuple, instance: RemoteInstanceInfo, transcript: TranscriptStore): RemoteConnectionRecord {
+	#createConnectionRecord(
+		tuple: RemoteTuple,
+		instance: RemoteInstanceInfo,
+		transcript: TranscriptStore,
+	): RemoteConnectionRecord {
 		const key = tupleKey(tuple);
 		const descriptor: SessionDescriptor = {
 			id: sessionDescriptorId(tuple),
@@ -436,7 +444,9 @@ export class RemoteDataAdapter {
 					imageRefs.length && (action.kind === "send" || action.kind === "steer" || action.kind === "queue")
 						? { ...action, images: imageRefs }
 						: action;
-				const response = objectValue(await this.#callForSession(record, "send", { action: wireAction }, generation));
+				const response = objectValue(
+					await this.#callForSession(record, "send", { action: wireAction }, generation),
+				);
 				return typeof response.id === "string" ? response.id : "";
 			} catch (error) {
 				for (const transferId of transfers) {
@@ -475,18 +485,28 @@ export class RemoteDataAdapter {
 				await send({ kind: "model", model: `${provider}/${modelId}` });
 			},
 			setThinkingLevel: async level => {
-				if (level === "inherit") throw new RemoteAdapterError("Remote sessions do not support inherited thinking levels.", "unsupported_action");
+				if (level === "inherit")
+					throw new RemoteAdapterError(
+						"Remote sessions do not support inherited thinking levels.",
+						"unsupported_action",
+					);
 				await send({ kind: "effort", effort: String(level) });
 			},
 			answerAsk: async (askId, answers) => {
 				await send({ kind: "ask", askId, answers });
 			},
 			respondUI: async () => {
-				throw new RemoteAdapterError("Remote sessions expose Ask forms, not local extension UI responses.", "unsupported_action");
+				throw new RemoteAdapterError(
+					"Remote sessions expose Ask forms, not local extension UI responses.",
+					"unsupported_action",
+				);
 			},
 			runCommand: async (name, args) => {
 				if (name.toLowerCase() === "globalfast") {
 					this.#assertCanControl(record, record.generation);
+					if (record.snapshot?.rights.mode !== "owner") {
+						throw new RemoteAdapterError("只有远程会话所有者可以更改全局快速模式。", "owner_only");
+					}
 					const enabled = parseGlobalFastArgument(args);
 					await send(enabled === undefined ? { kind: "global_fast" } : { kind: "global_fast", enabled });
 					return "全局快速模式变更请求已提交，状态将由远端更新。";
@@ -511,7 +531,9 @@ export class RemoteDataAdapter {
 			previous.loadingOlder = undefined;
 			this.#invalidateRemoteAccess(previous);
 		}
-		this.#rejectPendingSnapshot(new RemoteAdapterError("The remote selection changed before subscription completed.", "stale_selection"));
+		this.#rejectPendingSnapshot(
+			new RemoteAdapterError("The remote selection changed before subscription completed.", "stale_selection"),
+		);
 		const operation = this.#activationQueue.then(async () => {
 			if (generation !== this.#selectionGeneration || record.closed) throw staleSelection();
 			if (this.#helperSelected && !sameTuple(this.#helperSelected, record.tuple)) {
@@ -544,7 +566,8 @@ export class RemoteDataAdapter {
 		const payload = await snapshotPromise;
 		if (!this.#isActive(record, generation)) throw staleSelection();
 		if (!record.snapshot) this.#applySnapshot(record, payload);
-		if (!record.snapshot) throw new RemoteAdapterError("Remote returned an invalid session snapshot.", "invalid_snapshot");
+		if (!record.snapshot)
+			throw new RemoteAdapterError("Remote returned an invalid session snapshot.", "invalid_snapshot");
 		return record.snapshot;
 	}
 
@@ -584,17 +607,15 @@ export class RemoteDataAdapter {
 		};
 		const branchRevision = typeof payload.branchRevision === "number" ? payload.branchRevision : undefined;
 		const previousBlocks = record.blocks;
-		const canPreservePrevious = record.snapshot !== null && branchRevision !== undefined && record.branchRevision === branchRevision;
+		const canPreservePrevious =
+			record.snapshot !== null && branchRevision !== undefined && record.branchRevision === branchRevision;
 		const allBlocks = canPreservePrevious ? mergeBlocks(previousBlocks, blocks) : blocks;
 		record.snapshot = snapshot;
 		record.blocks = allBlocks;
 		record.projectionBlocks = blocks;
 		record.branchRevision = branchRevision;
 		record.before = typeof payload.before === "string" ? payload.before : undefined;
-		record.transcript.setLoadOlder(
-			record.descriptor.id,
-			record.before ? () => this.#loadOlder(record) : undefined,
-		);
+		record.transcript.setLoadOlder(record.descriptor.id, record.before ? () => this.#loadOlder(record) : undefined);
 		this.#updateDescriptor(record, status);
 		const entries = allBlocks.map(transcriptEntry);
 		record.transcript.replace(record.descriptor.id, entries, Boolean(record.before));
@@ -647,7 +668,7 @@ export class RemoteDataAdapter {
 				next = { ...next, globalFastModeEnabled: payload.globalFastModeEnabled };
 				changed = true;
 			}
-			const removed = stringArray(payload.remove) ? payload.remove as string[] : [];
+			const removed = stringArray(payload.remove) ? (payload.remove as string[]) : [];
 			const updatedBlocks = arrayValue(payload.blocks).map(remoteBlock).filter(isDefined);
 			if (removed.length > 0 || updatedBlocks.length > 0) {
 				const removeSet = new Set(removed);
@@ -658,7 +679,10 @@ export class RemoteDataAdapter {
 				record.projectionBlocks = [...projected.values()];
 				const blocks = rollingEviction
 					? mergeBlocks(record.blocks, updatedBlocks)
-					: mergeBlocks(record.blocks.filter(block => !removeSet.has(block.blockId)), updatedBlocks);
+					: mergeBlocks(
+							record.blocks.filter(block => !removeSet.has(block.blockId)),
+							updatedBlocks,
+						);
 				record.blocks = blocks;
 				const entries = updatedBlocks.map(transcriptEntry);
 				if (removed.length > 0 && !rollingEviction) {
@@ -724,7 +748,11 @@ export class RemoteDataAdapter {
 			this.#emitSession(record, { type: "snapshot", snapshot: record.snapshot });
 			return;
 		}
-		if (payload.type === "control_decision" && typeof payload.requestId === "string" && isControlDecision(payload.decision)) {
+		if (
+			payload.type === "control_decision" &&
+			typeof payload.requestId === "string" &&
+			isControlDecision(payload.decision)
+		) {
 			const requests = current.controlRequests.filter(request => request.requestId !== payload.requestId);
 			record.snapshot = { ...current, controlRequests: requests };
 			this.#emitSession(record, {
@@ -743,9 +771,12 @@ export class RemoteDataAdapter {
 		this.#assertActive(record, generation);
 		const before = record.before;
 		const loading = (async () => {
-			const response = objectValue(await this.#callForSession(record, "history", { before, limit: HISTORY_PAGE_SIZE }, generation));
+			const response = objectValue(
+				await this.#callForSession(record, "history", { before, limit: HISTORY_PAGE_SIZE }, generation),
+			);
 			this.#assertActive(record, generation);
-			if (!Array.isArray(response.blocks)) throw new RemoteAdapterError("Remote returned invalid history.", "invalid_history");
+			if (!Array.isArray(response.blocks))
+				throw new RemoteAdapterError("Remote returned invalid history.", "invalid_history");
 			const older = response.blocks.map(remoteBlock).filter(isDefined);
 			const known = new Set(record.blocks.map(block => block.blockId));
 			const page = older.filter(block => !known.has(block.blockId));
@@ -788,9 +819,7 @@ export class RemoteDataAdapter {
 			for (let offset = 0; offset < bytes.byteLength; offset += REMOTE_IMAGE_CHUNK_BYTES) {
 				this.#assertCanControl(record, generation);
 				const chunk = bytes.subarray(offset, Math.min(bytes.byteLength, offset + REMOTE_IMAGE_CHUNK_BYTES));
-				const imageData = draftImagesToContent([
-					{ id: transferId, name: "", mimeType, bytes: chunk },
-				])[0]?.data;
+				const imageData = draftImagesToContent([{ id: transferId, name: "", mimeType, bytes: chunk }])[0]?.data;
 				if (!imageData) throw new RemoteAdapterError("无法编码远程图片数据。", "invalid_image");
 				const response = objectValue(
 					await this.#callForSession(
@@ -816,11 +845,7 @@ export class RemoteDataAdapter {
 		return transferId;
 	}
 
-	async #getAttachment(
-		record: RemoteConnectionRecord,
-		attachmentId: string,
-		signal?: AbortSignal,
-	): Promise<Blob> {
+	async #getAttachment(record: RemoteConnectionRecord, attachmentId: string, signal?: AbortSignal): Promise<Blob> {
 		if (!isNonEmptyString(attachmentId)) {
 			throw new RemoteAdapterError("Remote attachment ID is invalid.", "invalid_request");
 		}
@@ -843,9 +868,7 @@ export class RemoteDataAdapter {
 			const responseMime = response.mime;
 			const responseOffset = response.offset;
 			const data =
-				typeof response.data === "string"
-					? decodeImageData(response.data, REMOTE_IMAGE_CHUNK_BYTES)
-					: undefined;
+				typeof response.data === "string" ? decodeImageData(response.data, REMOTE_IMAGE_CHUNK_BYTES) : undefined;
 			if (
 				response.attachmentId !== attachmentId ||
 				typeof responseSize !== "number" ||
@@ -901,7 +924,12 @@ export class RemoteDataAdapter {
 			});
 	}
 
-	async #callForSession(record: RemoteConnectionRecord, method: string, fields: JsonObject = {}, generation = record.generation): Promise<unknown> {
+	async #callForSession(
+		record: RemoteConnectionRecord,
+		method: string,
+		fields: JsonObject = {},
+		generation = record.generation,
+	): Promise<unknown> {
 		this.#assertActive(record, generation);
 		try {
 			return await this.#request(method, { ...record.tuple, ...fields });
@@ -925,7 +953,12 @@ export class RemoteDataAdapter {
 
 	#assertActive(record: RemoteConnectionRecord, generation: number | undefined): void {
 		this.#assertOpen(record);
-		if (generation === undefined || this.#active !== record || generation !== this.#selectionGeneration || record.generation !== generation) {
+		if (
+			generation === undefined ||
+			this.#active !== record ||
+			generation !== this.#selectionGeneration ||
+			record.generation !== generation
+		) {
 			throw staleSelection();
 		}
 		if (!record.descriptor.connected) {
@@ -939,7 +972,12 @@ export class RemoteDataAdapter {
 	}
 
 	#isActive(record: RemoteConnectionRecord, generation: number): boolean {
-		return !record.closed && this.#active === record && this.#selectionGeneration === generation && record.generation === generation;
+		return (
+			!record.closed &&
+			this.#active === record &&
+			this.#selectionGeneration === generation &&
+			record.generation === generation
+		);
 	}
 
 	async #close(record: RemoteConnectionRecord): Promise<void> {
@@ -1036,7 +1074,8 @@ export class RemoteDataAdapter {
 		if (event === "session") {
 			const tuple = tupleFromEvent(data);
 			const record = this.#active;
-			if (!tuple || !record || !sameTuple(tuple, record.tuple) || record.generation !== this.#selectionGeneration) return;
+			if (!tuple || !record || !sameTuple(tuple, record.tuple) || record.generation !== this.#selectionGeneration)
+				return;
 			if (isObject(data.payload)) this.#applyPayload(record, data.payload);
 			return;
 		}
@@ -1076,12 +1115,18 @@ export class RemoteDataAdapter {
 		this.#devices = devices;
 		this.#computers = computeComputers(instances);
 		for (const record of this.#connections.values()) {
-			const instance = instances.find(item => item.computerId === record.tuple.computerId && item.instanceId === record.tuple.instanceId);
+			const instance = instances.find(
+				item => item.computerId === record.tuple.computerId && item.instanceId === record.tuple.instanceId,
+			);
 			if (!instance?.online || instance.sessionId !== record.tuple.sessionId) {
 				record.descriptor = { ...record.descriptor, connected: false };
 				if (this.#active === record) {
 					this.#invalidateRemoteAccess(record);
-					this.#emitSession(record, { type: "connection", connected: false, error: "Remote session is no longer available." });
+					this.#emitSession(record, {
+						type: "connection",
+						connected: false,
+						error: "Remote session is no longer available.",
+					});
 				}
 			} else {
 				this.#updateDescriptor(record, instance.status);
@@ -1109,7 +1154,10 @@ export class RemoteDataAdapter {
 		return {
 			computers: this.#computers.map(computer => ({ ...computer })),
 			instances: this.#instances.map(instance => ({ ...instance, status: { ...instance.status } })),
-			devices: this.#devices.map(device => ({ ...device, ...(device.computer ? { computer: { ...device.computer } } : {}) })),
+			devices: this.#devices.map(device => ({
+				...device,
+				...(device.computer ? { computer: { ...device.computer } } : {}),
+			})),
 		};
 	}
 
@@ -1162,14 +1210,24 @@ export class RemoteDataAdapter {
 	}
 
 	#assertTuple(tuple: RemoteTuple): void {
-		if (!isNonEmptyString(tuple.computerId) || !isNonEmptyString(tuple.instanceId) || !isNonEmptyString(tuple.sessionId)) {
-			throw new RemoteAdapterError("Remote operations require computerId, instanceId and sessionId.", "invalid_target");
+		if (
+			!isNonEmptyString(tuple.computerId) ||
+			!isNonEmptyString(tuple.instanceId) ||
+			!isNonEmptyString(tuple.sessionId)
+		) {
+			throw new RemoteAdapterError(
+				"Remote operations require computerId, instanceId and sessionId.",
+				"invalid_target",
+			);
 		}
 	}
 }
 
 class RemoteAdapterError extends Error {
-	constructor(message: string, readonly code: string) {
+	constructor(
+		message: string,
+		readonly code: string,
+	) {
 		super(message);
 		this.name = "RemoteAdapterError";
 	}
@@ -1198,7 +1256,9 @@ function viewerSettings(value: unknown): RemoteViewerSettings {
 		...(optionalString(object.deviceId) ? { deviceId: object.deviceId as string } : {}),
 		...(optionalString(object.identityName) ? { identityName: object.identityName as string } : {}),
 		...(optionalString(object.label) ? { label: object.label as string } : {}),
-		...(object.credentialStorage === "platform" || object.credentialStorage === "file" ? { credentialStorage: object.credentialStorage } : {}),
+		...(object.credentialStorage === "platform" || object.credentialStorage === "file"
+			? { credentialStorage: object.credentialStorage }
+			: {}),
 		enabled: object.enabled === true,
 		...(isRemoteComputer(object.computer) ? { computer: object.computer } : {}),
 	};
@@ -1215,7 +1275,9 @@ function hostSettings(value: unknown): RemoteHostSettings {
 		...(optionalString(object.deviceId) ? { deviceId: object.deviceId as string } : {}),
 		...(optionalString(object.identityName) ? { identityName: object.identityName as string } : {}),
 		...(optionalString(object.label) ? { label: object.label as string } : {}),
-		...(object.credentialStorage === "platform" || object.credentialStorage === "file" ? { credentialStorage: object.credentialStorage } : {}),
+		...(object.credentialStorage === "platform" || object.credentialStorage === "file"
+			? { credentialStorage: object.credentialStorage }
+			: {}),
 		...(isRemoteComputer(object.computer) ? { computer: object.computer } : {}),
 	};
 }
@@ -1231,7 +1293,8 @@ function remoteInstance(value: unknown): RemoteInstanceInfo | undefined {
 		!isNonEmptyString(object.ownerId) ||
 		!isNonEmptyString(object.ownerName) ||
 		typeof object.online !== "boolean"
-	) return undefined;
+	)
+		return undefined;
 	return {
 		instanceId: object.instanceId,
 		computerId: object.computerId,
@@ -1254,7 +1317,8 @@ function remoteComputerInfo(value: unknown): RemoteComputerInfo | undefined {
 		!isNonEmptyString(object.ownerId) ||
 		!isNonEmptyString(object.ownerName) ||
 		typeof object.online !== "boolean"
-	) return undefined;
+	)
+		return undefined;
 	return {
 		computerId: object.computerId,
 		label: object.label,
@@ -1290,7 +1354,8 @@ function isRollingProjectionEviction(
 	removed: readonly string[],
 	updates: readonly RemoteBlock[],
 ): boolean {
-	if (projected.length !== REMOTE_PROJECTION_WINDOW || removed.length === 0 || removed.length >= projected.length) return false;
+	if (projected.length !== REMOTE_PROJECTION_WINDOW || removed.length === 0 || removed.length >= projected.length)
+		return false;
 	const removedIds = new Set(removed);
 	if (removedIds.size !== removed.length) return false;
 	let prefixLength = 0;
@@ -1307,7 +1372,8 @@ function remoteStatus(value: unknown): RemoteInstanceStatus | undefined {
 		typeof object.project !== "string" ||
 		typeof object.title !== "string" ||
 		(object.state !== "working" && object.state !== "waiting" && object.state !== "idle")
-	) return undefined;
+	)
+		return undefined;
 	return object as unknown as RemoteInstanceStatus;
 }
 
@@ -1325,7 +1391,8 @@ function remoteRights(value: unknown): RemoteRights | undefined {
 
 function remoteGrant(value: unknown): RemoteGrant | undefined {
 	const object = objectValue(value);
-	if (!isNonEmptyString(object.grantId) || !isNonEmptyString(object.deviceId) || typeof object.name !== "string") return undefined;
+	if (!isNonEmptyString(object.grantId) || !isNonEmptyString(object.deviceId) || typeof object.name !== "string")
+		return undefined;
 	return {
 		grantId: object.grantId,
 		deviceId: object.deviceId,
@@ -1339,9 +1406,14 @@ function remoteBlock(value: unknown): RemoteBlock | undefined {
 	const object = objectValue(value);
 	if (
 		!isNonEmptyString(object.blockId) ||
-		(object.kind !== "user" && object.kind !== "assistant" && object.kind !== "tool" && object.kind !== "diff" && object.kind !== "system") ||
+		(object.kind !== "user" &&
+			object.kind !== "assistant" &&
+			object.kind !== "tool" &&
+			object.kind !== "diff" &&
+			object.kind !== "system") ||
 		typeof object.text !== "string"
-	) return undefined;
+	)
+		return undefined;
 	return object as unknown as RemoteBlock;
 }
 
@@ -1352,27 +1424,48 @@ function isRemoteAsk(value: unknown): value is RemoteAsk {
 
 function isRemoteAgent(value: unknown): value is RemoteAgent {
 	const object = objectValue(value);
-	return isNonEmptyString(object.id) && typeof object.title === "string" && ["running", "idle", "parked", "aborted"].includes(String(object.status));
+	return (
+		isNonEmptyString(object.id) &&
+		typeof object.title === "string" &&
+		["running", "idle", "parked", "aborted"].includes(String(object.status))
+	);
 }
 
 function isRemoteTodo(value: unknown): value is RemoteTodo {
 	const object = objectValue(value);
-	return isNonEmptyString(object.id) && typeof object.text === "string" && ["pending", "in_progress", "completed", "abandoned"].includes(String(object.status));
+	return (
+		isNonEmptyString(object.id) &&
+		typeof object.text === "string" &&
+		["pending", "in_progress", "completed", "abandoned"].includes(String(object.status))
+	);
 }
 
 function isRemoteControlRequest(value: unknown): value is RemoteControlRequest {
 	const object = objectValue(value);
-	return isNonEmptyString(object.requestId) && isNonEmptyString(object.deviceId) && typeof object.name === "string" && typeof object.action === "string" && typeof object.expiresAt === "number";
+	return (
+		isNonEmptyString(object.requestId) &&
+		isNonEmptyString(object.deviceId) &&
+		typeof object.name === "string" &&
+		typeof object.action === "string" &&
+		typeof object.expiresAt === "number"
+	);
 }
 
 function isRemoteComputer(value: unknown): value is RemoteComputer {
 	const object = objectValue(value);
-	return isNonEmptyString(object.computerId) && typeof object.label === "string" && typeof object.enabled === "boolean";
+	return (
+		isNonEmptyString(object.computerId) && typeof object.label === "string" && typeof object.enabled === "boolean"
+	);
 }
 
 function isRemoteDevice(value: unknown): value is RemoteDevice {
 	const object = objectValue(value);
-	return isNonEmptyString(object.deviceId) && (object.kind === "phone" || object.kind === "desktop") && typeof object.label === "string" && typeof object.createdAt === "number";
+	return (
+		isNonEmptyString(object.deviceId) &&
+		(object.kind === "phone" || object.kind === "desktop") &&
+		typeof object.label === "string" &&
+		typeof object.createdAt === "number"
+	);
 }
 
 function transcriptEntry(block: RemoteBlock): TranscriptMessage {
@@ -1387,7 +1480,12 @@ function transcriptEntry(block: RemoteBlock): TranscriptMessage {
 
 function tupleFromEvent(value: unknown): RemoteTuple | undefined {
 	const object = objectValue(value);
-	if (!isNonEmptyString(object.computerId) || !isNonEmptyString(object.instanceId) || !isNonEmptyString(object.sessionId)) return undefined;
+	if (
+		!isNonEmptyString(object.computerId) ||
+		!isNonEmptyString(object.instanceId) ||
+		!isNonEmptyString(object.sessionId)
+	)
+		return undefined;
 	return { computerId: object.computerId, instanceId: object.instanceId, sessionId: object.sessionId };
 }
 
@@ -1431,7 +1529,9 @@ function modelFamily(selector: string | undefined): string | undefined {
 }
 
 function sameTuple(left: RemoteTuple, right: RemoteTuple): boolean {
-	return left.computerId === right.computerId && left.instanceId === right.instanceId && left.sessionId === right.sessionId;
+	return (
+		left.computerId === right.computerId && left.instanceId === right.instanceId && left.sessionId === right.sessionId
+	);
 }
 
 function pairingState(value: JsonObject): RemotePairingState {
@@ -1442,7 +1542,8 @@ function pairingState(value: JsonObject): RemotePairingState {
 }
 
 function pairingStateOrNull(value: JsonObject): RemotePairingState | null {
-	if (!isNonEmptyString(value.code) || typeof value.expiresAt !== "number" || value.expiresAt <= Date.now()) return null;
+	if (!isNonEmptyString(value.code) || typeof value.expiresAt !== "number" || value.expiresAt <= Date.now())
+		return null;
 	return { code: value.code, expiresAt: value.expiresAt };
 }
 

@@ -1,6 +1,6 @@
 # TTSR Injection Lifecycle
 
-This document covers the current Time Traveling Stream Rules (TTSR) runtime path from rule discovery to stream interruption, retry injection, extension notifications, and session-state handling.
+This document covers the current Time Traveling Stream Rules (TTSR) runtime path from rule discovery to stream interruption, retry injection, session events, and state handling.
 
 ## Implementation files
 
@@ -16,9 +16,6 @@ This document covers the current Time Traveling Stream Rules (TTSR) runtime path
 - [`packages/coding-agent/src/prompts/system/ttsr-warning.md`](../packages/coding-agent/src/prompts/system/ttsr-warning.md)
 - [`packages/coding-agent/src/prompts/system/ttsr-tool-reminder.md`](../packages/coding-agent/src/prompts/system/ttsr-tool-reminder.md)
 - [`packages/coding-agent/src/capability/index.ts`](../packages/coding-agent/src/capability/index.ts)
-- [`packages/coding-agent/src/extensibility/extensions/types.ts`](../packages/coding-agent/src/extensibility/extensions/types.ts)
-- [`packages/coding-agent/src/extensibility/hooks/types.ts`](../packages/coding-agent/src/extensibility/hooks/types.ts)
-- [`packages/coding-agent/src/extensibility/custom-tools/types.ts`](../packages/coding-agent/src/extensibility/custom-tools/types.ts)
 - [`packages/coding-agent/src/modes/controllers/event-controller.ts`](../packages/coding-agent/src/modes/controllers/event-controller.ts)
 
 ## 1. Discovery feed and rule registration
@@ -135,7 +132,7 @@ When one or more rules match and at least one matched rule allows interruption:
 4. `ttsr_triggered` is emitted asynchronously (fire-and-forget).
 5. Retry work is scheduled through the post-prompt task scheduler with a 50ms delay, tagged with the current prompt generation and a retry token.
 
-Abort is not blocked on extension callbacks.
+Abort does not wait for asynchronous session-event delivery.
 
 ## 4. Retry scheduling, context mode, and reminder injection
 
@@ -179,7 +176,7 @@ Non-interrupting matches split by `matchContext.source`:
 
    The opening line depends on where the rule comes from: a bundled `builtin-defaults` rule says a built-in style rule matched and asks the model to check what it wrote against the rule, exceptions included, and fix only a real violation; every other rule says a user-defined rule matched and must be complied with.
 
-- **Bridged AgentTool calls (Cursor exec handlers, eval).** These dispatches bypass the agent loop, so `afterToolCall` never runs for them. Finalized inner calls are checked at the `ExtensionToolWrapper` boundary, which passes the call's tool context to `TtsrCoordinator.afterBridgedToolCall`. When that context carries an `addAdditionalContext` sink, the reminder is delivered through it as passive context (the Cursor exec bridge installs a sink whenever the session supplies a tool context, and delivers after its buffered results on the next provider request) and the bridged result stays untouched. A bridged call with no sink has no trusted channel, so the reminder is prepended to its result as a leading text block instead; eval-bridged calls take this fallback today. Prelude host calls (`browser.*`, `computer.*`, `tab.run`) are not AgentTool dispatches and stay outside this path.
+- **Bridged AgentTool calls (Cursor exec handlers, eval).** These dispatches bypass the agent loop, so `afterToolCall` never runs for them. Finalized inner calls are checked at the tool-wrapper boundary, which passes the call's tool context to `TtsrCoordinator.afterBridgedToolCall`. When that context carries an `addAdditionalContext` sink, the reminder is delivered through it as passive context (the Cursor exec bridge installs a sink whenever the session supplies a tool context, and delivers after its buffered results on the next provider request) and the bridged result stays untouched. A bridged call with no sink has no trusted channel, so the reminder is prepended to its result as a leading text block instead; eval-bridged calls take this fallback today. Prelude host calls (`browser.*`, `computer.*`, `tab.run`) are not AgentTool dispatches and stay outside this path.
 
 - **`source === "text"` / `"thinking"` (prose-source match).** The rule is queued in the pending injections. After a successful non-error, non-aborted assistant message, `TtsrCoordinator` queues the hidden `ttsr-injection` custom message with `agent.followUp()` and schedules continuation after 1ms. These deferred non-interrupting prose matches do not emit `ttsr_triggered`; that event is emitted for actual interrupt paths and for non-interrupting per-tool reminders. The deferred message is rendered with `ttsr-prose-notice.md`: the rule matched output it did not interrupt, so the notice states that the output was not interrupted by the rule. It deliberately claims nothing else about the output — a `length` stop truncates it and a `toolUse` stop continues into tool calls.
 
@@ -227,7 +224,7 @@ A rule's own `repeatMode` frontmatter key (`once`, `after-gap`, or `always`) ove
 
 A turn spawned by a reminder therefore cannot re-fire the same rule: each firing starts at most one extra turn, and a model that repeats the match while answering the reminder is not interrupted or prompted again.
 
-## 6. Event emission and extension/hook surfaces
+## 6. Event emission and UI surfaces
 
 ### Session event
 
@@ -236,19 +233,6 @@ A turn spawned by a reminder therefore cannot re-fire the same rule: each firing
 ```ts
 { type: "ttsr_triggered"; rules: Rule[] }
 ```
-
-### Extension runner
-
-`#emitSessionEvent()` routes the event to:
-
-- extension listeners (`ExtensionRunner.emit({ type: "ttsr_triggered", rules })`)
-- local session subscribers
-
-### Hook and custom-tool typing
-
-- extension API exposes `on("ttsr_triggered", ...)`
-- hook API exposes `on("ttsr_triggered", ...)`
-- custom tools receive `onSession({ reason: "ttsr_triggered", rules })`
 
 ### Interactive-mode rendering difference
 
@@ -280,7 +264,7 @@ Injected-rule suppression is therefore restored from the current branch path. Pe
 
 - abort is synchronous from TTSR handler perspective (`agent.abort()` called immediately)
 - retry is deferred by timer (`50ms`)
-- extension notification is asynchronous and intentionally not awaited before abort/retry scheduling
+- session-event delivery is asynchronous and intentionally not awaited before abort/retry scheduling
 
 ### Multiple matches in same stream window
 

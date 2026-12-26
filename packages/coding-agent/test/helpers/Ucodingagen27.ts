@@ -3,9 +3,7 @@ import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
-import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import {
-	cfgMarketplaceAutoUpdate,
 	cfgStartupCheckUpdate,
 	cfgStartupSetupWizard,
 	cfgStartupShowSplash,
@@ -21,7 +19,7 @@ export function toolSession(cwd: string, overrides: Partial<ToolSession> = {}): 
 	return {
 		cwd,
 		hasUI: false,
-		enableLsp: false,
+
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => null,
@@ -115,13 +113,13 @@ export async function writeSessionFile(temp: TempDir, id: string): Promise<strin
 export async function resumeThroughCli(
 	temp: TempDir,
 	target?: string,
-	selectSession?: NonNullable<Parameters<typeof runRootCommand>[2]>["selectSession"],
+	selectSession?: NonNullable<Parameters<typeof runRootCommand>[1]>["selectSession"],
 	options: {
 		/** Replaces the leading `--resume [target]`. */
 		leading?: string[];
 		/** Appended after `--print`. */
 		extraArgs?: string[];
-		createForeignSessionStore?: NonNullable<Parameters<typeof runRootCommand>[2]>["createForeignSessionStore"];
+		createForeignSessionStore?: NonNullable<Parameters<typeof runRootCommand>[1]>["createForeignSessionStore"];
 	} = {},
 ) {
 	// --print does not leave terminal appearance listeners installed in the test runner.
@@ -130,7 +128,7 @@ export async function resumeThroughCli(
 		"--print",
 		...(options.extraArgs ?? []),
 	];
-	const parsed = parseArgs([...raw, "--no-extensions", "--no-skills", "--no-rules", "--no-tools", "--no-lsp"]);
+	const parsed = parseArgs([...raw, "--no-skills", "--no-rules", "--no-tools"]);
 	parsed.sessionDir = temp.path();
 	const auth = await AuthStorage.create(temp.join("auth.db"));
 	const exitCodes: number[] = [];
@@ -151,9 +149,9 @@ export async function resumeThroughCli(
 	});
 	let thrown: unknown;
 	try {
-		await runRootCommand(parsed, raw, {
+		await runRootCommand(parsed, {
 			discoverAuthStorage: async () => auth,
-			settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
+			settings: Settings.isolated(),
 			selectSession,
 			createForeignSessionStore: options.createForeignSessionStore,
 		});
@@ -163,7 +161,6 @@ export async function resumeThroughCli(
 		exit.mockRestore();
 		errors.mockRestore();
 		output.mockRestore();
-		clearOmpExtensionCliRoots();
 		auth.close();
 	}
 	if (thrown === undefined && exitCodes.length === 0) throw new Error("launch neither exited nor threw");
@@ -194,5 +191,4 @@ export function disableStartupChrome(settings: Settings): void {
 	cfgStartupCheckUpdate.override(settings, false);
 	cfgStartupSetupWizard.override(settings, false);
 	cfgStartupShowSplash.override(settings, false);
-	cfgMarketplaceAutoUpdate.override(settings, "off");
 }

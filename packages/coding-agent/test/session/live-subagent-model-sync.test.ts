@@ -4,7 +4,6 @@ import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { Effort, type Api, type Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import type { ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -188,31 +187,35 @@ describe("live subagent model controls", () => {
 	});
 
 	it("keeps live role resolution within an offline child's allowed provider", async () => {
-		const offlineRegistry = new ModelRegistry(auth, path.join(dir.path(), "offline-models.yml"));
-		offlineRegistry.registerProvider(
-			"anthropic",
-			{
-				api: "anthropic-messages",
-				apiKey: "test-api-key",
-				baseUrl: "https://example.invalid/v1",
-				models: [
-					{
-						id: "offline-only",
-						name: "offline-only",
-						reasoning: true,
-						thinking: {
-							mode: "anthropic-adaptive",
-							efforts: [Effort.Low, Effort.Medium, Effort.High],
-						},
-						input: ["text"],
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-						contextWindow: 32_768,
-						maxTokens: 1024,
-					} satisfies NonNullable<ProviderConfigInput["models"]>[number],
-				],
-			},
-			"test://offline-model",
+		const offlineModelsPath = path.join(dir.path(), "offline-models.yml");
+		await Bun.write(
+			offlineModelsPath,
+			JSON.stringify({
+				providers: {
+					"offline-custom": {
+						api: "openai-completions",
+						auth: "none",
+						baseUrl: "https://example.invalid/v1",
+						models: [
+							{
+								id: "offline-only",
+								name: "offline-only",
+								reasoning: true,
+								thinking: {
+									mode: "effort",
+									efforts: [Effort.Low, Effort.Medium, Effort.High],
+								},
+								input: ["text"],
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+								contextWindow: 32_768,
+								maxTokens: 1024,
+							},
+						],
+					},
+				},
+			}),
 		);
+		const offlineRegistry = new ModelRegistry(auth, offlineModelsPath);
 		const otherProviderModel = offlineRegistry.getAvailable().find(model => model.id === "offline-only");
 		if (!otherProviderModel) throw new Error("Expected offline-only model in the temporary registry");
 		const settings = Settings.isolated({
