@@ -82,6 +82,7 @@ void main() {
                       'label': 'Alice desktop',
                       'ownerId': 'identity-a',
                       'ownerName': 'Alice',
+                      'directoryMode': 'owner',
                       'projects': [
                         {
                           'projectId': 'opaque-project',
@@ -94,6 +95,51 @@ void main() {
                       ],
                     },
                   ],
+                }),
+              );
+            case 'launch_directory_request':
+              final action = frame['action'] as String;
+              final path = frame['path'] as String?;
+              final offset = frame['offset'] as int? ?? 0;
+              final directoryPath = path ?? '/home/Alice';
+              socket.add(
+                jsonEncode({
+                  'v': 1,
+                  'type': 'launch_directory_result',
+                  'requestId': frame['id'],
+                  'computerId': frame['computerId'],
+                  'action': action,
+                  'state': 'ok',
+                  if (action == 'list') ...{
+                    'path': directoryPath,
+                    'offset': offset,
+                    'hasMore': offset == 0,
+                    'entries': offset == 0
+                        ? List.generate(
+                            100,
+                            (index) => {
+                              'name': '目录 ${index + 1}',
+                              'path': '$directoryPath/目录 ${index + 1}',
+                              'isDirectory': true,
+                            },
+                          )
+                        : [
+                            {
+                              'name': '目录 101',
+                              'path': '$directoryPath/目录 101',
+                              'isDirectory': true,
+                            },
+                          ],
+                  },
+                  if (action == 'mkdir') 'path': '$path/${frame['name']}',
+                  if (action == 'select') ...{
+                    'path': path,
+                    'directoryId': 'opaque-directory-token',
+                    'models': ['openai-codex/gpt-6-luna'],
+                    'effortsByModel': {
+                      'openai-codex/gpt-6-luna': ['medium'],
+                    },
+                  },
                 }),
               );
             case 'send':
@@ -284,6 +330,10 @@ void main() {
         asJsonMap((launchers['launchers'] as List).first)['computerId'],
         'computer-a',
       );
+      expect(
+        asJsonMap((launchers['launchers'] as List).first)['directoryMode'],
+        'owner',
+      );
 
       final launchRequestFrame = incoming.stream.firstWhere(
         (frame) => frame['type'] == 'launch_request',
@@ -301,6 +351,85 @@ void main() {
       expect(launchRequest['model'], 'openai-codex/gpt-6-luna');
       expect(launchRequest['effort'], 'medium');
       expect(launchRequest.containsKey('path'), isFalse);
+
+      final initialDirectoryFrame = incoming.stream.firstWhere(
+        (frame) => frame['type'] == 'launch_directory_request',
+      );
+      final initialDirectoryResult = client.requestLaunchDirectory(
+        computerId: 'computer-a',
+        action: 'list',
+      );
+      final initialDirectoryRequest = await initialDirectoryFrame;
+      expect(initialDirectoryRequest['action'], 'list');
+      expect(initialDirectoryRequest.containsKey('path'), isFalse);
+      final initialDirectory = await initialDirectoryResult;
+      expect(initialDirectory.path, '/home/Alice');
+      expect(initialDirectory.offset, 0);
+      expect(initialDirectory.hasMore, isTrue);
+      expect(initialDirectory.entries, hasLength(100));
+
+      final absoluteListFrame = incoming.stream.firstWhere(
+        (frame) => frame['type'] == 'launch_directory_request',
+      );
+      final absoluteListResult = client.requestLaunchDirectory(
+        computerId: 'computer-a',
+        action: 'list',
+        path: '/home/Alice/项目 中文',
+        offset: 100,
+      );
+      final absoluteListRequest = await absoluteListFrame;
+      expect(absoluteListRequest['path'], '/home/Alice/项目 中文');
+      expect(absoluteListRequest['offset'], 100);
+      final absoluteList = await absoluteListResult;
+      expect(absoluteList.path, '/home/Alice/项目 中文');
+      expect(absoluteList.entries.single.name, '目录 101');
+      expect(absoluteList.hasMore, isFalse);
+
+      final mkdirFrame = incoming.stream.firstWhere(
+        (frame) => frame['type'] == 'launch_directory_request',
+      );
+      final mkdirResult = client.requestLaunchDirectory(
+        computerId: 'computer-a',
+        action: 'mkdir',
+        path: '/home/Alice',
+        name: '新文件夹',
+      );
+      final mkdirRequest = await mkdirFrame;
+      expect(mkdirRequest['path'], '/home/Alice');
+      expect(mkdirRequest['name'], '新文件夹');
+      expect((await mkdirResult).path, '/home/Alice/新文件夹');
+
+      final selectFrame = incoming.stream.firstWhere(
+        (frame) => frame['type'] == 'launch_directory_request',
+      );
+      final selectResult = client.requestLaunchDirectory(
+        computerId: 'computer-a',
+        action: 'select',
+        path: '/home/Alice/项目 中文',
+      );
+      final selectRequest = await selectFrame;
+      expect(selectRequest['path'], '/home/Alice/项目 中文');
+      final selectedDirectory = await selectResult;
+      expect(selectedDirectory.directoryId, 'opaque-directory-token');
+      expect(selectedDirectory.models, ['openai-codex/gpt-6-luna']);
+      expect(selectedDirectory.effortsByModel['openai-codex/gpt-6-luna'], [
+        'medium',
+      ]);
+
+      final directoryLaunchFrame = incoming.stream.firstWhere(
+        (frame) => frame['type'] == 'launch_request',
+      );
+      final directoryLaunchId = client.requestLaunch(
+        computerId: 'computer-a',
+        directoryId: selectedDirectory.directoryId,
+        model: 'openai-codex/gpt-6-luna',
+        effort: 'medium',
+      );
+      final directoryLaunch = await directoryLaunchFrame;
+      expect(directoryLaunch['id'], directoryLaunchId);
+      expect(directoryLaunch['directoryId'], 'opaque-directory-token');
+      expect(directoryLaunch.containsKey('projectId'), isFalse);
+      expect(directoryLaunch.containsKey('path'), isFalse);
 
       final launchCheckFrame = incoming.stream.firstWhere(
         (frame) => frame['type'] == 'launch_check',

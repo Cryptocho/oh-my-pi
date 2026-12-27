@@ -111,6 +111,20 @@ class PairedComputer {
   }
 }
 
+class _SelectedLaunchDirectory {
+  const _SelectedLaunchDirectory({
+    required this.computerId,
+    required this.path,
+    required this.models,
+    required this.effortsByModel,
+  });
+
+  final String computerId;
+  final String path;
+  final List<String> models;
+  final Map<String, List<String>> effortsByModel;
+}
+
 class RemoteAppState extends ChangeNotifier {
   RemoteAppState() : this._(null, startResidentService: true);
 
@@ -189,7 +203,9 @@ class RemoteAppState extends ChangeNotifier {
   Future<void> _displayNameWrite = Future<void>.value();
   final Map<String, RemoteInstance> _instances = {};
   final Map<String, LauncherPresence> _launchers = {};
+  final Map<String, int> _launcherRevisions = {};
   final Map<String, RemoteLaunchRequest> _launchRequests = {};
+  final Map<String, _SelectedLaunchDirectory> _selectedLaunchDirectories = {};
   final Map<String, Future<List<String>>> _instanceOrderReads = {};
   final Map<String, Future<void>> _instanceOrderWrites = {};
   final Map<String, String> _pendingLaunchChecks = {};
@@ -222,6 +238,8 @@ class RemoteAppState extends ChangeNotifier {
   List<LauncherPresence> get launchers => List.unmodifiable(
     _launchers.values.toList()..sort((a, b) => a.label.compareTo(b.label)),
   );
+  int launcherRevisionFor(String computerId) =>
+      _launcherRevisions[computerId] ?? 0;
   List<RemoteLaunchRequest> get launchRequests => List.unmodifiable(
     _launchRequests.values.toList().map((request) {
       final launcher = _launchers[request.computerId];
@@ -577,6 +595,108 @@ class RemoteAppState extends ChangeNotifier {
     return requestId;
   }
 
+  Future<LaunchDirectoryResult> requestLaunchDirectory({
+    required String computerId,
+    required String action,
+    String? path,
+    String? name,
+    int? offset,
+  }) async {
+    final current = _requireClient();
+    final launcher = _launchers[computerId];
+    if (launcher == null ||
+        launcher.ownerId != identityId ||
+        launcher.directoryMode != 'owner') {
+      throw StateError('只有这台电脑的所有者可以浏览目录。');
+    }
+    final launcherRevision = launcherRevisionFor(computerId);
+    final result = await current.requestLaunchDirectory(
+      computerId: computerId,
+      action: action,
+      path: path,
+      name: name,
+      offset: offset,
+    );
+    if (!identical(current, _client) ||
+        launcherRevision != launcherRevisionFor(computerId)) {
+      throw StateError('电脑连接或新建入口已变化，目录结果已失效；请重新浏览。');
+    }
+    if (action == 'select' && result.state == 'ok') {
+      final directoryId = result.directoryId;
+      final selectedPath = result.path;
+      if (directoryId == null ||
+          directoryId.isEmpty ||
+          selectedPath == null ||
+          !selectedPath.startsWith('/')) {
+        throw const FormatException('电脑返回的目录授权无效。');
+      }
+      _selectedLaunchDirectories.removeWhere(
+        (_, selection) => selection.computerId == computerId,
+      );
+      _selectedLaunchDirectories[directoryId] = _SelectedLaunchDirectory(
+        computerId: computerId,
+        path: selectedPath,
+        models: result.models,
+        effortsByModel: result.effortsByModel,
+      );
+    }
+    return result;
+  }
+
+  String requestDirectoryLaunch({
+    required String computerId,
+    required String directoryId,
+    required String path,
+    String? model,
+    String? effort,
+  }) {
+    final current = _requireClient();
+    final launcher = _launchers[computerId];
+    final selected = _selectedLaunchDirectories[directoryId];
+    if (launcher == null ||
+        launcher.ownerId != identityId ||
+        launcher.directoryMode != 'owner' ||
+        selected == null ||
+        selected.computerId != computerId ||
+        selected.path != path) {
+      throw StateError('所选目录授权已失效，请重新选择。');
+    }
+    if (model != null && !selected.models.contains(model)) {
+      throw StateError('所选模型已不可用，请重新选择。');
+    }
+    if (effort != null &&
+        (model == null ||
+            !(selected.effortsByModel[model] ?? const <String>[]).contains(
+              effort,
+            ))) {
+      throw StateError('所选推理强度已不可用，请重新选择。');
+    }
+
+    final requestId = current.requestLaunch(
+      computerId: computerId,
+      directoryId: directoryId,
+      model: model,
+      effort: effort,
+    );
+    _launchRequests[requestId] = RemoteLaunchRequest(
+      requestId: requestId,
+      computerId: computerId,
+      projectId: '',
+      directoryId: directoryId,
+      ownerId: launcher.ownerId,
+      computerLabel: launcher.label,
+      projectLabel: selected.path,
+      model: model,
+      effort: effort,
+      state: 'sending',
+      requesterIdentityId: identityId,
+      requesterDeviceId: deviceId,
+      requesterName: displayName,
+    );
+    notifyListeners();
+    return requestId;
+  }
+
   Future<RemoteLaunchRequest?> checkLaunchRequest(
     RemoteNotification event,
   ) async {
@@ -677,6 +797,7 @@ class RemoteAppState extends ChangeNotifier {
     _frameSubscription = null;
     _instances.clear();
     _launchers.clear();
+    _selectedLaunchDirectories.clear();
     _failLaunchChecks();
     _cancelLocalLaunchRequests();
     _ownershipFilter.clear();
@@ -1086,9 +1207,11 @@ class RemoteAppState extends ChangeNotifier {
           );
           if (launcher.computerId.isNotEmpty) {
             _launchers[launcher.computerId] = launcher;
+            _markLauncherChanged(launcher.computerId);
           }
         } else if (computerId is String) {
           _launchers.remove(computerId);
+          _markLauncherChanged(computerId);
         }
         _notifyPendingLaunchApprovals();
       case 'launch_pending':
@@ -1181,20 +1304,35 @@ class RemoteAppState extends ChangeNotifier {
   }
 
   void _replaceLaunchers(Object? value) {
+    final changedComputers = _launchers.keys.toSet();
     _launchers.clear();
     if (value is List) {
       for (final item in value.whereType<Map>()) {
         final launcher = LauncherPresence.fromJson(asJsonMap(item));
         if (launcher.computerId.isNotEmpty) {
           _launchers[launcher.computerId] = launcher;
+          changedComputers.add(launcher.computerId);
         }
       }
     }
+    _selectedLaunchDirectories.clear();
+    for (final computerId in changedComputers) {
+      _markLauncherChanged(computerId);
+    }
+  }
+
+  void _markLauncherChanged(String computerId) {
+    if (computerId.isEmpty) return;
+    _launcherRevisions[computerId] = launcherRevisionFor(computerId) + 1;
+    _selectedLaunchDirectories.removeWhere(
+      (_, selection) => selection.computerId == computerId,
+    );
   }
 
   void _notifyPendingLaunchApprovals({String? requestId}) {
     for (final request in launchRequests) {
       if (requestId != null && request.requestId != requestId) continue;
+      if (request.directoryId != null) continue;
       if (!request.canDecide(identityId) ||
           !_notifiedLaunchRequests.add(request.requestId)) {
         continue;
@@ -1226,10 +1364,13 @@ class RemoteAppState extends ChangeNotifier {
     final requestId = frame['requestId'];
     final computerId = frame['computerId'];
     final projectId = frame['projectId'];
+    final directoryId = frame['directoryId'];
+    final hasProjectId = projectId is String && projectId.isNotEmpty;
+    final hasDirectoryId = directoryId is String && directoryId.isNotEmpty;
     if (requestId is! String ||
         requestId.isEmpty ||
         computerId is! String ||
-        projectId is! String) {
+        hasProjectId == hasDirectoryId) {
       return;
     }
     final requester = asJsonMap(frame['requester']);
@@ -1237,16 +1378,19 @@ class RemoteAppState extends ChangeNotifier {
     final previous = _launchRequests[requestId];
     final isCheckResponse = _pendingLaunchChecks.values.contains(requestId);
     LauncherProject? project;
-    for (final candidate in launcher?.projects ?? const <LauncherProject>[]) {
-      if (candidate.projectId == projectId) {
-        project = candidate;
-        break;
+    if (hasProjectId) {
+      for (final candidate in launcher?.projects ?? const <LauncherProject>[]) {
+        if (candidate.projectId == projectId) {
+          project = candidate;
+          break;
+        }
       }
     }
     final request = RemoteLaunchRequest(
       requestId: requestId,
       computerId: computerId,
-      projectId: projectId,
+      projectId: hasProjectId ? projectId : '',
+      directoryId: hasDirectoryId ? directoryId : null,
       ownerId:
           launcher?.ownerId ??
           (isCheckResponse ? identityId : previous?.ownerId ?? ''),
@@ -1296,6 +1440,10 @@ class RemoteAppState extends ChangeNotifier {
     if (requestId is! String || state is! String) return;
     final previous = _launchRequests[requestId];
     if (previous != null) {
+      if (previous.directoryId != null &&
+          frame['directoryId'] != previous.directoryId) {
+        return;
+      }
       final instanceId = frame['instanceId'] as String?;
       final sessionId = frame['sessionId'] as String?;
       final registered = instanceId == null ? null : _instances[instanceId];
@@ -1446,6 +1594,7 @@ class RemoteAppState extends ChangeNotifier {
     await _storage.delete(key: _deviceLabelKey);
     await _storage.delete(key: _nameKey);
     _pendingControlRequests.clear();
+    _selectedLaunchDirectories.clear();
     notifyListeners();
   }
 

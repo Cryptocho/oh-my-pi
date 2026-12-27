@@ -583,6 +583,657 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
   String? _effort;
   String? _error;
   bool _submitting = false;
+  final TextEditingController _directoryPathController =
+      TextEditingController();
+  final TextEditingController _folderNameController = TextEditingController();
+  Object? _observedClient;
+  String? _observedDirectoryComputerId;
+  int _observedLauncherRevision = 0;
+  String? _initialBrowseComputerId;
+  String? _directoryPath;
+  String? _directoryId;
+  String? _directoryError;
+  String? _directoryListedPath;
+  int? _directoryNextOffset;
+  int? _lastDirectoryOffset;
+  String? _lastDirectoryAction;
+  String? _lastDirectoryPath;
+  String? _lastDirectoryName;
+  List<LaunchDirectoryEntry> _directoryEntries = const [];
+  List<String> _directoryModels = const [];
+  Map<String, List<String>> _directoryEfforts = const {};
+  bool _directoryLoading = false;
+  bool _directoryHasMore = false;
+  bool _showNewFolder = false;
+  int _directoryRequestRevision = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _observedClient = widget.app.client;
+    _observedDirectoryComputerId = _activeComputer?.computerId;
+    _observedLauncherRevision = widget.app.launcherRevisionFor(
+      _observedDirectoryComputerId ?? '',
+    );
+    widget.app.addListener(_onAppChanged);
+    _maybeStartInitialBrowse();
+  }
+
+  @override
+  void didUpdateWidget(covariant _CreateSessionSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.app == widget.app) return;
+    oldWidget.app.removeListener(_onAppChanged);
+    widget.app.addListener(_onAppChanged);
+    _observedClient = widget.app.client;
+    _observedDirectoryComputerId = _activeComputer?.computerId;
+    _observedLauncherRevision = widget.app.launcherRevisionFor(
+      _observedDirectoryComputerId ?? '',
+    );
+    _resetDirectoryState();
+    _initialBrowseComputerId = null;
+    _maybeStartInitialBrowse();
+  }
+
+  @override
+  void dispose() {
+    widget.app.removeListener(_onAppChanged);
+    _directoryPathController.dispose();
+    _folderNameController.dispose();
+    super.dispose();
+  }
+
+  void _onAppChanged() {
+    final client = widget.app.client;
+    final computerId = _activeComputer?.computerId;
+    final revision = widget.app.launcherRevisionFor(computerId ?? '');
+    if (!identical(client, _observedClient)) {
+      _observedClient = client;
+      _resetDirectoryState();
+      _initialBrowseComputerId = null;
+      _observedDirectoryComputerId = computerId;
+      _observedLauncherRevision = revision;
+    } else if (computerId != _observedDirectoryComputerId ||
+        revision != _observedLauncherRevision) {
+      _resetDirectoryState();
+      _initialBrowseComputerId = null;
+      _observedDirectoryComputerId = computerId;
+      _observedLauncherRevision = revision;
+    }
+    _maybeStartInitialBrowse();
+  }
+
+  void _resetDirectoryState() {
+    _directoryRequestRevision++;
+    _directoryPath = null;
+    _directoryId = null;
+    _directoryError = null;
+    _directoryListedPath = null;
+    _directoryNextOffset = null;
+    _lastDirectoryOffset = null;
+    _lastDirectoryAction = null;
+    _lastDirectoryPath = null;
+    _lastDirectoryName = null;
+    _directoryEntries = const [];
+    _directoryModels = const [];
+    _directoryEfforts = const {};
+    _directoryLoading = false;
+    _directoryHasMore = false;
+    _showNewFolder = false;
+    _directoryPathController.clear();
+    _folderNameController.clear();
+    _model = null;
+    _effort = null;
+    if (mounted) setState(() {});
+  }
+
+  LauncherPresence? get _activeComputer {
+    final computers = widget.app.launchers;
+    return computers
+            .where((item) => item.computerId == _computerId)
+            .firstOrNull ??
+        computers.firstOrNull;
+  }
+
+  bool get _canBrowseActiveDirectory {
+    final computer = _activeComputer;
+    return computer != null &&
+        computer.ownerId == widget.app.identityId &&
+        computer.directoryMode == 'owner';
+  }
+
+  void _maybeStartInitialBrowse() {
+    final computer = _activeComputer;
+    if (computer == null ||
+        !_canBrowseActiveDirectory ||
+        widget.app.client?.isOpen != true ||
+        _initialBrowseComputerId == computer.computerId) {
+      return;
+    }
+    _initialBrowseComputerId = computer.computerId;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted &&
+          _activeComputer?.computerId == computer.computerId &&
+          _canBrowseActiveDirectory) {
+        _sendDirectoryAction(computerId: computer.computerId, action: 'list');
+      }
+    });
+  }
+
+  bool _isCurrentDirectoryRequest(int revision, String computerId) =>
+      mounted &&
+      revision == _directoryRequestRevision &&
+      _activeComputer?.computerId == computerId &&
+      _canBrowseActiveDirectory;
+
+  void _setDirectoryPath(String path) {
+    _directoryPath = path;
+    _directoryPathController.value = TextEditingValue(
+      text: path,
+      selection: TextSelection.collapsed(offset: path.length),
+    );
+  }
+
+  Future<LaunchDirectoryResult?> _sendDirectoryAction({
+    required String computerId,
+    required String action,
+    String? path,
+    String? name,
+    int? offset,
+  }) async {
+    final revision = ++_directoryRequestRevision;
+    final appendPage =
+        action == 'list' &&
+        offset != null &&
+        offset > 0 &&
+        path == _directoryListedPath;
+    final preserveListedDirectory =
+        action == 'select' && path == _directoryListedPath;
+    _lastDirectoryAction = action;
+    _lastDirectoryPath = path;
+    _lastDirectoryName = name;
+    _lastDirectoryOffset = offset;
+    setState(() {
+      _directoryLoading = true;
+      _directoryError = null;
+      if (!appendPage) {
+        _directoryId = null;
+        _directoryModels = const [];
+        _directoryEfforts = const {};
+        _model = null;
+        _effort = null;
+        if (action != 'mkdir' && !preserveListedDirectory) {
+          _directoryListedPath = null;
+          _directoryEntries = const [];
+          _directoryNextOffset = null;
+          _directoryHasMore = false;
+        }
+      }
+      if (action == 'list' && path != null) _setDirectoryPath(path);
+      if (action == 'mkdir' && path != null) _setDirectoryPath(path);
+    });
+    try {
+      final result = await widget.app.requestLaunchDirectory(
+        computerId: computerId,
+        action: action,
+        path: path,
+        name: name,
+        offset: offset,
+      );
+      if (!_isCurrentDirectoryRequest(revision, computerId)) {
+        if (mounted && revision == _directoryRequestRevision) {
+          setState(() => _directoryLoading = false);
+        }
+        return null;
+      }
+      if (result.state != 'ok') {
+        setState(() {
+          _directoryLoading = false;
+          _directoryError = result.message ?? '目录操作失败，请重试。';
+        });
+        return result;
+      }
+      setState(() {
+        _directoryLoading = false;
+        _directoryError = null;
+        if (result.path != null) _setDirectoryPath(result.path!);
+        switch (action) {
+          case 'list':
+            _directoryListedPath = result.path;
+            final pageEntries = result.entries
+                .where(
+                  (entry) =>
+                      entry.isDirectory &&
+                      entry.name.isNotEmpty &&
+                      entry.path.startsWith('/'),
+                )
+                .toList(growable: false);
+            if (appendPage) {
+              final knownPaths = _directoryEntries
+                  .map((entry) => entry.path)
+                  .toSet();
+              _directoryEntries = [
+                ..._directoryEntries,
+                ...pageEntries.where((entry) => knownPaths.add(entry.path)),
+              ];
+            } else {
+              _directoryEntries = pageEntries;
+            }
+            _directoryNextOffset = result.offset == null
+                ? null
+                : result.offset! + result.entries.length;
+            _directoryHasMore = result.hasMore == true;
+          case 'select':
+            _directoryId = result.directoryId;
+            if (preserveListedDirectory) _directoryListedPath = result.path;
+            _directoryModels = result.models;
+            _directoryEfforts = result.effortsByModel;
+          case 'mkdir':
+            _directoryEntries = const [];
+        }
+      });
+      return result;
+    } catch (error) {
+      if (_isCurrentDirectoryRequest(revision, computerId)) {
+        setState(() {
+          _directoryLoading = false;
+          _directoryError = '$error';
+        });
+      }
+      return null;
+    }
+  }
+
+  void _openTypedDirectory(String computerId) {
+    final path = _directoryPathController.text.trim();
+    if (!path.startsWith('/')) {
+      setState(() {
+        _directoryError = '请输入以 / 开头的绝对路径。';
+      });
+      return;
+    }
+    _sendDirectoryAction(computerId: computerId, action: 'list', path: path);
+  }
+
+  void _onDirectoryPathChanged(String value) {
+    if (value == _directoryPath) return;
+    setState(() {
+      _directoryPath = value;
+      _directoryId = null;
+      _directoryListedPath = null;
+      _directoryEntries = const [];
+      _directoryModels = const [];
+      _directoryEfforts = const {};
+      _directoryNextOffset = null;
+      _directoryHasMore = false;
+      _directoryLoading = false;
+      _directoryError = null;
+      _model = null;
+      _effort = null;
+      _directoryRequestRevision++;
+    });
+  }
+
+  String? _parentPath(String path) {
+    if (path.isEmpty || path == '/') return null;
+    final trimmed = path.endsWith('/')
+        ? path.substring(0, path.length - 1)
+        : path;
+    final separator = trimmed.lastIndexOf('/');
+    return separator <= 0 ? '/' : trimmed.substring(0, separator);
+  }
+
+  Future<void> _createDirectory(String computerId) async {
+    final path = _directoryPath;
+    final name = _folderNameController.text.trim();
+    if (path == null || !path.startsWith('/') || name.isEmpty) {
+      setState(() {
+        _directoryError = '请输入有效的绝对路径和文件夹名称。';
+      });
+      return;
+    }
+    final created = await _sendDirectoryAction(
+      computerId: computerId,
+      action: 'mkdir',
+      path: path,
+      name: name,
+    );
+    if (created?.state != 'ok' || created?.path == null || !mounted) return;
+    _folderNameController.clear();
+    setState(() => _showNewFolder = false);
+    await _sendDirectoryAction(
+      computerId: computerId,
+      action: 'list',
+      path: created!.path,
+    );
+  }
+
+  void _changeComputer(String? computerId) {
+    if (computerId == null || computerId == _computerId) return;
+    setState(() {
+      _computerId = computerId;
+      _projectId = null;
+      _model = null;
+      _effort = null;
+      _error = null;
+      _directoryRequestRevision++;
+      _directoryPath = null;
+      _directoryId = null;
+      _directoryError = null;
+      _directoryListedPath = null;
+      _directoryEntries = const [];
+      _directoryModels = const [];
+      _directoryEfforts = const {};
+      _directoryNextOffset = null;
+      _directoryHasMore = false;
+      _directoryPathController.clear();
+      _folderNameController.clear();
+      _showNewFolder = false;
+      _initialBrowseComputerId = null;
+    });
+    _observedDirectoryComputerId = computerId;
+    _observedLauncherRevision = widget.app.launcherRevisionFor(computerId);
+    _maybeStartInitialBrowse();
+  }
+
+  void _retryDirectoryAction(String computerId) {
+    final action = _lastDirectoryAction;
+    if (action == null) return;
+    if (action == 'mkdir') {
+      _createDirectory(computerId);
+      return;
+    }
+    _sendDirectoryAction(
+      computerId: computerId,
+      action: action,
+      path: _lastDirectoryPath,
+      name: _lastDirectoryName,
+      offset: _lastDirectoryOffset,
+    );
+  }
+
+  Widget _buildSelectedDirectory(String computerId) => Container(
+    width: double.infinity,
+    padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+    decoration: BoxDecoration(
+      color: Mocha.green.withValues(alpha: .1),
+      borderRadius: BorderRadius.circular(13),
+      border: Border.all(color: Mocha.green.withValues(alpha: .35)),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Row(
+          children: [
+            Icon(Icons.check_circle_rounded, color: Mocha.green, size: 18),
+            SizedBox(width: 7),
+            Text('已选择目录', style: TextStyle(color: Mocha.green)),
+          ],
+        ),
+        const SizedBox(height: 5),
+        SelectableText(
+          _directoryPath!,
+          style: const TextStyle(fontSize: 13, height: 1.35),
+        ),
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton.icon(
+            onPressed: _submitting
+                ? null
+                : () => _sendDirectoryAction(
+                    computerId: computerId,
+                    action: 'list',
+                    path: _directoryPath,
+                  ),
+            icon: const Icon(Icons.edit_location_alt_outlined),
+            label: const Text('更改'),
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _buildOwnerDirectoryControls(String computerId) {
+    final listed =
+        _directoryListedPath != null && _directoryListedPath == _directoryPath;
+    final hasAbsolutePath = _directoryPath?.startsWith('/') == true;
+    final parent = _directoryPath == null ? null : _parentPath(_directoryPath!);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        TextField(
+          key: const ValueKey('launch-directory-path'),
+          controller: _directoryPathController,
+          enabled:
+              !_submitting &&
+              (!_directoryLoading || _lastDirectoryAction == 'list'),
+          keyboardType: TextInputType.url,
+          textInputAction: TextInputAction.go,
+          decoration: const InputDecoration(
+            labelText: '目录绝对路径',
+            hintText: '/home/用户名/项目',
+            prefixIcon: Icon(Icons.folder_open_rounded),
+          ),
+          onChanged: _onDirectoryPathChanged,
+          onSubmitted: (_) => _openTypedDirectory(computerId),
+        ),
+        if (_directoryPath != null) ...[
+          const SizedBox(height: 7),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            decoration: BoxDecoration(
+              color: Mocha.surface,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '完整路径',
+                  style: TextStyle(color: Mocha.muted, fontSize: 11),
+                ),
+                const SizedBox(height: 2),
+                SelectableText(
+                  _directoryPath!,
+                  style: const TextStyle(fontSize: 13, height: 1.35),
+                ),
+              ],
+            ),
+          ),
+        ],
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            FilledButton.tonalIcon(
+              onPressed: _directoryLoading || _submitting
+                  ? null
+                  : () => _openTypedDirectory(computerId),
+              icon: const Icon(Icons.search_rounded),
+              label: const Text('打开路径'),
+            ),
+            OutlinedButton.icon(
+              onPressed: parent == null || _directoryLoading || _submitting
+                  ? null
+                  : () => _sendDirectoryAction(
+                      computerId: computerId,
+                      action: 'list',
+                      path: parent,
+                    ),
+              icon: const Icon(Icons.arrow_upward_rounded),
+              label: const Text('上级目录'),
+            ),
+            OutlinedButton.icon(
+              onPressed: !hasAbsolutePath || _directoryLoading || _submitting
+                  ? null
+                  : () => _sendDirectoryAction(
+                      computerId: computerId,
+                      action: 'select',
+                      path: _directoryPath,
+                    ),
+              icon: const Icon(Icons.check_rounded),
+              label: const Text('选择此目录'),
+            ),
+          ],
+        ),
+        if (_directoryLoading) ...[
+          const SizedBox(height: 9),
+          const LinearProgressIndicator(minHeight: 3),
+          const SizedBox(height: 4),
+          Text(
+            _lastDirectoryAction == 'select' ? '正在确认此目录…' : '正在读取目录…',
+            style: const TextStyle(color: Mocha.muted, fontSize: 12),
+          ),
+        ],
+        if (_directoryError != null) ...[
+          const SizedBox(height: 8),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Text(
+                  _directoryError!,
+                  style: const TextStyle(color: Mocha.red, height: 1.35),
+                ),
+              ),
+              TextButton(
+                onPressed: _directoryLoading || _submitting
+                    ? null
+                    : () => _retryDirectoryAction(computerId),
+                child: const Text('重试'),
+              ),
+            ],
+          ),
+        ],
+        if (hasAbsolutePath) ...[
+          const SizedBox(height: 7),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: _directoryLoading || _submitting
+                  ? null
+                  : () => setState(() {
+                      _showNewFolder = !_showNewFolder;
+                      _directoryError = null;
+                    }),
+              icon: const Icon(Icons.create_new_folder_outlined),
+              label: const Text('新建文件夹'),
+            ),
+          ),
+          if (_showNewFolder) ...[
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    key: const ValueKey('launch-folder-name'),
+                    controller: _folderNameController,
+                    enabled: !_directoryLoading && !_submitting,
+                    textInputAction: TextInputAction.done,
+                    decoration: const InputDecoration(
+                      labelText: '文件夹名称',
+                      prefixIcon: Icon(Icons.folder_outlined),
+                    ),
+                    onSubmitted: (_) => _createDirectory(computerId),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton.filledTonal(
+                  tooltip: '创建并打开文件夹',
+                  onPressed: _directoryLoading || _submitting
+                      ? null
+                      : () => _createDirectory(computerId),
+                  icon: const Icon(Icons.arrow_forward_rounded),
+                ),
+              ],
+            ),
+          ],
+          if (listed) ...[
+            const SizedBox(height: 4),
+            Text(
+              '已显示 ${_directoryEntries.length} 个子目录',
+              style: const TextStyle(color: Mocha.muted, fontSize: 12),
+            ),
+            if (_directoryEntries.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 8),
+                child: Text(
+                  '此目录下没有可浏览的子目录。',
+                  style: TextStyle(color: Mocha.muted, fontSize: 12),
+                ),
+              )
+            else
+              SizedBox(
+                height: 164,
+                child: ListView.separated(
+                  itemCount: _directoryEntries.length,
+                  separatorBuilder: (_, _) => const Divider(height: 1),
+                  itemBuilder: (context, index) {
+                    final entry = _directoryEntries[index];
+                    return ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(
+                        Icons.folder_rounded,
+                        color: Mocha.blue,
+                      ),
+                      title: Text(
+                        entry.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      subtitle: Text(
+                        entry.path,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: _directoryLoading || _submitting
+                          ? null
+                          : () => _sendDirectoryAction(
+                              computerId: computerId,
+                              action: 'list',
+                              path: entry.path,
+                            ),
+                    );
+                  },
+                ),
+              ),
+            if (listed && _directoryHasMore)
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: _directoryLoading || _submitting
+                      ? null
+                      : () => _sendDirectoryAction(
+                          computerId: computerId,
+                          action: 'list',
+                          path: _directoryListedPath,
+                          offset: _directoryNextOffset,
+                        ),
+                  icon: const Icon(Icons.expand_more_rounded),
+                  label: Text(
+                    _directoryLoading &&
+                            _lastDirectoryAction == 'list' &&
+                            _lastDirectoryOffset != null
+                        ? '正在加载更多目录…'
+                        : '加载更多目录',
+                  ),
+                ),
+              ),
+          ],
+        ] else if (_directoryPath == null && !_directoryLoading) ...[
+          const SizedBox(height: 7),
+          const Text(
+            '启动目录尚未读取；也可以输入绝对路径后打开。',
+            style: TextStyle(color: Mocha.muted, fontSize: 12),
+          ),
+        ],
+      ],
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -605,13 +1256,23 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
         final selectedProject = activeProjects
             .where((project) => project.projectId == selectedProjectId)
             .firstOrNull;
-        final activeModels = selectedProject?.models ?? const <String>[];
+        final ownerDirectoryMode =
+            activeComputer?.ownerId == app.identityId &&
+            activeComputer?.directoryMode == 'owner';
+        final activeModels = ownerDirectoryMode
+            ? _directoryModels
+            : selectedProject?.models ?? const <String>[];
         final selectedModel = activeModels.contains(_model) ? _model : null;
         final activeEfforts = selectedModel == null
             ? const <String>[]
+            : ownerDirectoryMode
+            ? _directoryEfforts[selectedModel] ?? const <String>[]
             : selectedProject?.effortsByModel[selectedModel] ??
                   const <String>[];
         final selectedEffort = activeEfforts.contains(_effort) ? _effort : null;
+        final locationReady = ownerDirectoryMode
+            ? _directoryId != null
+            : selectedProjectId != null;
         return Padding(
           padding: EdgeInsets.only(bottom: bottomInset),
           child: SafeArea(
@@ -661,18 +1322,16 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
                             ),
                           )
                           .toList(),
-                      onChanged: _submitting
-                          ? null
-                          : (value) => setState(() {
-                              _computerId = value;
-                              _projectId = null;
-                              _model = null;
-                              _effort = null;
-                              _error = null;
-                            }),
+                      onChanged: _submitting ? null : _changeComputer,
                     ),
                     const SizedBox(height: 13),
-                    if (activeProjects.isEmpty)
+                    if (ownerDirectoryMode)
+                      _directoryId != null && _directoryPath != null
+                          ? _buildSelectedDirectory(activeComputer!.computerId)
+                          : _buildOwnerDirectoryControls(
+                              activeComputer!.computerId,
+                            )
+                    else if (activeProjects.isEmpty)
                       const _LauncherUnavailable(
                         loading: false,
                         connected: true,
@@ -711,6 +1370,9 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
                       ),
                     const SizedBox(height: 13),
                     DropdownButtonFormField<String>(
+                      key: ValueKey(
+                        'models-${activeComputer?.computerId}-${ownerDirectoryMode ? _directoryId : selectedProjectId}',
+                      ),
                       isExpanded: true,
                       initialValue: selectedModel ?? '',
                       decoration: const InputDecoration(
@@ -729,7 +1391,7 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
                           ),
                         ),
                       ],
-                      onChanged: _submitting
+                      onChanged: _submitting || !locationReady
                           ? null
                           : (value) => setState(() {
                               _model = value == null || value.isEmpty
@@ -741,6 +1403,9 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
                     ),
                     const SizedBox(height: 13),
                     DropdownButtonFormField<String>(
+                      key: ValueKey(
+                        'efforts-${activeComputer?.computerId}-${ownerDirectoryMode ? _directoryId : selectedProjectId}-$selectedModel',
+                      ),
                       isExpanded: true,
                       initialValue: selectedEffort ?? '',
                       decoration: const InputDecoration(
@@ -759,7 +1424,8 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
                           ),
                         ),
                       ],
-                      onChanged: _submitting || selectedModel == null
+                      onChanged:
+                          _submitting || !locationReady || selectedModel == null
                           ? null
                           : (value) => setState(() {
                               _effort = value == null || value.isEmpty
@@ -768,7 +1434,13 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
                               _error = null;
                             }),
                     ),
-                    if (_model == null) ...[
+                    if (ownerDirectoryMode && !locationReady) ...[
+                      const SizedBox(height: 5),
+                      const Text(
+                        '先浏览并选择目录，再选该目录可用的模型。',
+                        style: TextStyle(color: Mocha.muted, fontSize: 12),
+                      ),
+                    ] else if (_model == null) ...[
                       const SizedBox(height: 5),
                       const Text(
                         '先选模型，再选推理强度。',
@@ -786,15 +1458,27 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
                         onPressed:
                             _submitting ||
                                 activeComputer == null ||
-                                activeProjects.isEmpty ||
+                                !locationReady ||
                                 app.client?.isOpen != true
                             ? null
-                            : () => _submit(
-                                activeComputer,
-                                selectedProjectId!,
-                                model: selectedModel,
-                                effort: selectedEffort,
-                              ),
+                            : () {
+                                if (ownerDirectoryMode) {
+                                  _submitDirectory(
+                                    activeComputer,
+                                    _directoryId!,
+                                    _directoryPath!,
+                                    model: selectedModel,
+                                    effort: selectedEffort,
+                                  );
+                                } else {
+                                  _submit(
+                                    activeComputer,
+                                    selectedProjectId!,
+                                    model: selectedModel,
+                                    effort: selectedEffort,
+                                  );
+                                }
+                              },
                         icon: const Icon(Icons.rocket_launch_rounded),
                         label: Text(
                           activeComputer?.ownerId == app.identityId
@@ -834,6 +1518,34 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
         owner: computer.ownerId == widget.app.identityId,
         computer: computer.label,
       ));
+    } catch (error) {
+      setState(() {
+        _submitting = false;
+        _error = '$error';
+      });
+    }
+  }
+
+  void _submitDirectory(
+    LauncherPresence computer,
+    String directoryId,
+    String path, {
+    required String? model,
+    required String? effort,
+  }) {
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    try {
+      widget.app.requestDirectoryLaunch(
+        computerId: computer.computerId,
+        directoryId: directoryId,
+        path: path,
+        model: model,
+        effort: effort,
+      );
+      Navigator.of(context).pop((owner: true, computer: computer.label));
     } catch (error) {
       setState(() {
         _submitting = false;

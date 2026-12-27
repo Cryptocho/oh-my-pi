@@ -55,6 +55,7 @@ class RemoteClient {
   );
   final Map<String, Completer<JsonMap>> _pending = {};
   final Map<String, Completer<JsonMap>> _pendingRoutes = {};
+  final Map<String, Completer<JsonMap>> _pendingLaunchDirectories = {};
   late final StreamSubscription<Object?> _socketSubscription;
   bool _closed = false;
 
@@ -157,22 +158,140 @@ class RemoteClient {
 
   String requestLaunch({
     required String computerId,
-    required String projectId,
+    String? projectId,
+    String? directoryId,
     String? model,
     String? effort,
   }) {
     _ensureOpen();
+    if (computerId.isEmpty ||
+        ((projectId == null) == (directoryId == null)) ||
+        (projectId?.isEmpty ?? false) ||
+        (directoryId?.isEmpty ?? false)) {
+      throw const FormatException('新建实例必须指定且只指定一个项目或目录。');
+    }
     final id = _uuid.v4();
     _write({
       'v': 1,
       'type': 'launch_request',
       'id': id,
       'computerId': computerId,
-      'projectId': projectId,
+      'projectId': ?projectId,
+      'directoryId': ?directoryId,
       'model': ?model,
       'effort': ?effort,
     });
     return id;
+  }
+
+  Future<LaunchDirectoryResult> requestLaunchDirectory({
+    required String computerId,
+    required String action,
+    String? path,
+    String? name,
+    int? offset,
+  }) async {
+    _ensureOpen();
+    if (computerId.isEmpty ||
+        !const {'list', 'mkdir', 'select'}.contains(action)) {
+      throw const FormatException('目录操作无效。');
+    }
+    if (action == 'list' && path == null) {
+      if (name != null) throw const FormatException('目录列表请求不接受文件夹名。');
+    } else {
+      if (path == null || !path.startsWith('/')) {
+        throw const FormatException('目录路径必须是绝对路径。');
+      }
+      if (action == 'mkdir') {
+        if (name == null ||
+            name.isEmpty ||
+            name == '.' ||
+            name == '..' ||
+            name.contains('/')) {
+          throw const FormatException('新文件夹名称无效。');
+        }
+      } else if (name != null) {
+        throw const FormatException('此目录操作不接受文件夹名。');
+      }
+    }
+    if (offset != null &&
+        (action != 'list' || offset < 0 || offset > 9007199254740991)) {
+      throw const FormatException('目录分页位置无效。');
+    }
+
+    final id = _uuid.v4();
+    final completer = Completer<JsonMap>();
+    _pendingLaunchDirectories[id] = completer;
+    try {
+      _write({
+        'v': 1,
+        'type': 'launch_directory_request',
+        'id': id,
+        'computerId': computerId,
+        'action': action,
+        'path': ?path,
+        'name': ?name,
+        'offset': ?offset,
+      });
+      final response = await completer.future.timeout(
+        _requestTimeout,
+        onTimeout: () =>
+            throw TimeoutException('电脑未响应目录 $action；可重试此操作。', _requestTimeout),
+      );
+      if (response['type'] == 'error') {
+        throw RemoteProtocolException(
+          '${response['code'] ?? 'unknown'}',
+          '${response['message'] ?? '目录请求失败'}',
+        );
+      }
+      if (response['type'] != 'launch_directory_result' ||
+          response['requestId'] != id ||
+          response['computerId'] != computerId ||
+          response['action'] != action ||
+          !const {'ok', 'rejected', 'expired'}.contains(response['state'])) {
+        throw const RemoteProtocolException(
+          'invalid_launch_directory_result',
+          '电脑返回的目录结果与请求不匹配。',
+        );
+      }
+
+      final result = LaunchDirectoryResult.fromJson(response);
+      if (result.state == 'ok') {
+        if (action == 'list' || action == 'mkdir' || action == 'select') {
+          if (result.path == null || !result.path!.startsWith('/')) {
+            throw const RemoteProtocolException(
+              'invalid_launch_directory_path',
+              '电脑返回的目录路径无效。',
+            );
+          }
+        }
+        if (action == 'select' &&
+            (result.directoryId == null || result.directoryId!.isEmpty)) {
+          throw const RemoteProtocolException(
+            'invalid_launch_directory_id',
+            '电脑没有返回有效的目录授权。',
+          );
+        }
+        final rawOffset = response['offset'];
+        if (action == 'list' &&
+            (rawOffset is! num ||
+                !rawOffset.isFinite ||
+                rawOffset != rawOffset.toInt() ||
+                result.offset == null ||
+                result.offset! < 0 ||
+                result.offset! > 9007199254740991 ||
+                rawOffset.toInt() != (offset ?? 0) ||
+                result.hasMore == null)) {
+          throw const RemoteProtocolException(
+            'invalid_launch_directory_page',
+            '电脑返回的目录分页信息无效。',
+          );
+        }
+      }
+      return result;
+    } finally {
+      _pendingLaunchDirectories.remove(id);
+    }
   }
 
   String checkLaunchRequest(String requestId) {
@@ -548,6 +667,19 @@ class RemoteClient {
       if (routePending != null && !routePending.isCompleted) {
         routePending.complete(frame);
       }
+      if (frame['type'] == 'error') {
+        final directoryPending = _pendingLaunchDirectories[id];
+        if (directoryPending != null && !directoryPending.isCompleted) {
+          directoryPending.complete(frame);
+        }
+      }
+    }
+    if (frame['type'] == 'launch_directory_result') {
+      final requestId = frame['requestId'];
+      if (requestId is String) {
+        final pending = _pendingLaunchDirectories[requestId];
+        if (pending != null && !pending.isCompleted) pending.complete(frame);
+      }
     }
     if (frame['type'] == 'delivery') {
       final routeId = asJsonMap(frame['payload'])['id'];
@@ -574,6 +706,9 @@ class RemoteClient {
     }
     _pending.clear();
     _failPendingRoutes();
+    _failPendingLaunchDirectories(
+      const RemoteProtocolException('disconnected', '连接已断开。'),
+    );
     if (!_frames.isClosed) unawaited(_frames.close());
   }
 
@@ -585,6 +720,7 @@ class RemoteClient {
     }
     _pending.clear();
     _failPendingRoutes();
+    _failPendingLaunchDirectories(error);
     unawaited(_socket.close(WebSocketStatus.protocolError));
     if (!_frames.isClosed) unawaited(_frames.close());
   }
@@ -605,6 +741,9 @@ class RemoteClient {
     }
     _pending.clear();
     _failPendingRoutes();
+    _failPendingLaunchDirectories(
+      const RemoteProtocolException('disconnected', '连接已关闭。'),
+    );
     await _socketSubscription.cancel();
     await _socket.close(WebSocketStatus.normalClosure);
     await _frames.close();
@@ -619,5 +758,12 @@ class RemoteClient {
       }
     }
     _pendingRoutes.clear();
+  }
+
+  void _failPendingLaunchDirectories(Object error) {
+    for (final pending in _pendingLaunchDirectories.values) {
+      if (!pending.isCompleted) pending.completeError(error);
+    }
+    _pendingLaunchDirectories.clear();
   }
 }

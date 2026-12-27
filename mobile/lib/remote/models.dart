@@ -231,6 +231,7 @@ class LauncherPresence {
     required this.ownerId,
     required this.ownerName,
     required this.projects,
+    this.directoryMode = 'restricted',
   });
 
   final String computerId;
@@ -238,6 +239,7 @@ class LauncherPresence {
   final String ownerId;
   final String ownerName;
   final List<LauncherProject> projects;
+  final String directoryMode;
 
   factory LauncherPresence.fromJson(JsonMap json) {
     return LauncherPresence(
@@ -245,10 +247,85 @@ class LauncherPresence {
       label: _string(json, 'label', 'OMP 电脑'),
       ownerId: _string(json, 'ownerId'),
       ownerName: _string(json, 'ownerName'),
+      directoryMode: json['directoryMode'] == 'owner' ? 'owner' : 'restricted',
       projects: _maps(json['projects'])
           .map(LauncherProject.fromJson)
           .where((project) => project.projectId.isNotEmpty)
           .toList(growable: false),
+    );
+  }
+}
+
+class LaunchDirectoryEntry {
+  const LaunchDirectoryEntry({
+    required this.name,
+    required this.path,
+    required this.isDirectory,
+  });
+
+  final String name;
+  final String path;
+  final bool isDirectory;
+
+  factory LaunchDirectoryEntry.fromJson(JsonMap json) => LaunchDirectoryEntry(
+    name: _string(json, 'name'),
+    path: _string(json, 'path'),
+    isDirectory: _bool(json, 'isDirectory'),
+  );
+}
+
+class LaunchDirectoryResult {
+  const LaunchDirectoryResult({
+    required this.requestId,
+    required this.computerId,
+    required this.action,
+    required this.state,
+    this.path,
+    this.entries = const [],
+    this.directoryId,
+    this.offset,
+    this.hasMore,
+    this.models = const [],
+    this.effortsByModel = const {},
+    this.message,
+  });
+
+  final String requestId;
+  final String computerId;
+  final String action;
+  final String state;
+  final String? path;
+  final List<LaunchDirectoryEntry> entries;
+  final String? directoryId;
+  final int? offset;
+  final bool? hasMore;
+  final List<String> models;
+  final Map<String, List<String>> effortsByModel;
+  final String? message;
+
+  factory LaunchDirectoryResult.fromJson(JsonMap json) {
+    final efforts = asJsonMap(json['effortsByModel']);
+    return LaunchDirectoryResult(
+      requestId: _string(json, 'requestId'),
+      computerId: _string(json, 'computerId'),
+      action: _string(json, 'action'),
+      state: _string(json, 'state'),
+      path: json['path'] as String?,
+      entries: _maps(json['entries'])
+          .map(LaunchDirectoryEntry.fromJson)
+          .toList(growable: false),
+      directoryId: json['directoryId'] as String?,
+      offset: json['offset'] is num ? (json['offset']! as num).toInt() : null,
+      hasMore: json['hasMore'] as bool?,
+      models: (json['models'] as List? ?? const []).whereType<String>().toList(
+        growable: false,
+      ),
+      effortsByModel: {
+        for (final entry in efforts.entries)
+          if (entry.value is List)
+            entry.key: (entry.value! as List).whereType<String>().toList(),
+      },
+      message: json['message'] as String?,
     );
   }
 }
@@ -261,6 +338,7 @@ class RemoteLaunchRequest {
     required this.ownerId,
     required this.state,
     this.projectLabel,
+    this.directoryId,
     this.computerLabel,
     this.model,
     this.effort,
@@ -280,6 +358,7 @@ class RemoteLaunchRequest {
   final String ownerId;
   final String state;
   final String? projectLabel;
+  final String? directoryId;
   final String? computerLabel;
   final String? model;
   final String? effort;
@@ -315,6 +394,7 @@ class RemoteLaunchRequest {
     String? computerLabel,
     String? state,
     String? projectLabel,
+    String? directoryId,
     String? sessionId,
     String? instanceId,
     String? message,
@@ -328,6 +408,7 @@ class RemoteLaunchRequest {
     state: state ?? this.state,
     computerLabel: computerLabel ?? this.computerLabel,
     projectLabel: projectLabel ?? this.projectLabel,
+    directoryId: directoryId ?? this.directoryId,
     model: model,
     effort: effort,
     expiresAt: expiresAt,

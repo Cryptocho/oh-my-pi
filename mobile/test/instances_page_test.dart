@@ -27,6 +27,15 @@ const _launcher = LauncherPresence(
   ],
 );
 
+const _ownerDirectoryLauncher = LauncherPresence(
+  computerId: 'computer-1',
+  label: 'Gentoo 工作站',
+  ownerId: 'owner-1',
+  ownerName: '小林',
+  directoryMode: 'owner',
+  projects: [],
+);
+
 class _OpenClient extends Fake implements RemoteClient {
   final StreamController<JsonMap> _frames = StreamController.broadcast();
 
@@ -69,8 +78,13 @@ class _InstancesApp extends RemoteAppState {
   final Map<String, List<String>> storedOrders;
   final _OpenClient openClient = _OpenClient();
   Map<String, Object?>? submitted;
+  final List<({String action, String? path, String? name, int? offset})>
+  directoryCalls = [];
   (String, bool)? decision;
   Completer<List<String>>? pendingOrderRead;
+  Completer<LaunchDirectoryResult>? pendingInitialDirectory;
+  bool failNextDirectoryList = false;
+  int testLauncherRevision = 0;
 
   @override
   RemoteClient? get client => openClient;
@@ -86,6 +100,9 @@ class _InstancesApp extends RemoteAppState {
 
   @override
   List<LauncherPresence> get launchers => testLaunchers;
+
+  @override
+  int launcherRevisionFor(String computerId) => testLauncherRevision;
 
   @override
   List<RemoteLaunchRequest> get launchRequests => testRequests;
@@ -122,6 +139,110 @@ class _InstancesApp extends RemoteAppState {
       'effort': ?effort,
     };
     return 'request-1';
+  }
+
+  @override
+  Future<LaunchDirectoryResult> requestLaunchDirectory({
+    required String computerId,
+    required String action,
+    String? path,
+    String? name,
+    int? offset,
+  }) async {
+    directoryCalls.add((
+      action: action,
+      path: path,
+      name: name,
+      offset: offset,
+    ));
+    if (action == 'list' && path == null && pendingInitialDirectory != null) {
+      return pendingInitialDirectory!.future;
+    }
+    if (action == 'list' && failNextDirectoryList) {
+      failNextDirectoryList = false;
+      return LaunchDirectoryResult(
+        requestId: 'directory-request',
+        computerId: computerId,
+        action: action,
+        state: 'rejected',
+        message: '没有权限读取此目录。',
+      );
+    }
+    final currentPath = path ?? '/home/小林/工作区';
+    if (action == 'mkdir') {
+      return LaunchDirectoryResult(
+        requestId: 'directory-request',
+        computerId: computerId,
+        action: action,
+        state: 'ok',
+        path: '$currentPath/$name',
+      );
+    }
+    if (action == 'select') {
+      final secondProject = currentPath.contains('项目 二');
+      final models = [secondProject ? 'provider/model-b' : 'provider/model-a'];
+      return LaunchDirectoryResult(
+        requestId: 'directory-request',
+        computerId: computerId,
+        action: action,
+        state: 'ok',
+        path: currentPath,
+        directoryId: 'directory-$currentPath',
+        models: models,
+        effortsByModel: {
+          models.single: [secondProject ? 'high' : 'medium'],
+        },
+      );
+    }
+    final pageOffset = offset ?? 0;
+    final entries = currentPath == '/home/小林/工作区'
+        ? pageOffset == 0
+              ? List.generate(
+                  100,
+                  (index) => LaunchDirectoryEntry(
+                    name: '项目 ${index.toString().padLeft(3, '0')}',
+                    path: '/home/小林/工作区/项目 ${index.toString().padLeft(3, '0')}',
+                    isDirectory: true,
+                  ),
+                )
+              : pageOffset == 100
+              ? const [
+                  LaunchDirectoryEntry(
+                    name: '项目 100',
+                    path: '/home/小林/工作区/项目 100',
+                    isDirectory: true,
+                  ),
+                ]
+              : const <LaunchDirectoryEntry>[]
+        : const <LaunchDirectoryEntry>[];
+    return LaunchDirectoryResult(
+      requestId: 'directory-request',
+      computerId: computerId,
+      action: action,
+      state: 'ok',
+      path: currentPath,
+      entries: entries,
+      offset: pageOffset,
+      hasMore: currentPath == '/home/小林/工作区' && pageOffset == 0,
+    );
+  }
+
+  @override
+  String requestDirectoryLaunch({
+    required String computerId,
+    required String directoryId,
+    required String path,
+    String? model,
+    String? effort,
+  }) {
+    submitted = {
+      'computerId': computerId,
+      'directoryId': directoryId,
+      'path': path,
+      'model': ?model,
+      'effort': ?effort,
+    };
+    return 'directory-request-1';
   }
 
   @override
@@ -254,6 +375,264 @@ void main() {
       'model': 'openai-codex/gpt-6-luna',
       'effort': 'medium',
     });
+  });
+
+  testWidgets(
+    'owner browses Chinese paths, retries, creates a folder, and launches with location models',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1;
+      tester.view.viewInsets = const FakeViewPadding(bottom: 248);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetViewInsets);
+      final app = _InstancesApp(testLaunchers: const [_ownerDirectoryLauncher])
+        ..identityId = 'owner-1';
+      app.failNextDirectoryList = true;
+      addTearDown(app.dispose);
+      await _pumpPage(tester, app);
+      await tester.tap(find.byTooltip('新建实例'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('没有权限读取此目录。'), findsOneWidget);
+      await tester.ensureVisible(find.text('重试'));
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+      expect(find.text('/home/小林/工作区'), findsWidgets);
+      expect(find.text('已显示 100 个子目录'), findsOneWidget);
+      await tester.ensureVisible(find.text('加载更多目录'));
+      await tester.tap(find.text('加载更多目录'));
+      await tester.pumpAndSettle();
+      expect(find.text('已显示 101 个子目录'), findsOneWidget);
+      final directoryList = tester.widget<ListView>(find.byType(ListView));
+      expect(
+        (directoryList.childrenDelegate as SliverChildBuilderDelegate)
+            .estimatedChildCount,
+        201,
+      );
+
+      final pathField = find.byKey(const ValueKey('launch-directory-path'));
+      await tester.ensureVisible(pathField);
+      await tester.enterText(pathField, '/home/小林/工作区/项目 二');
+      await tester.pump();
+      await tester.ensureVisible(find.text('打开路径'));
+      await tester.tap(find.text('打开路径'));
+      await tester.pumpAndSettle();
+      expect(find.text('/home/小林/工作区/项目 二'), findsWidgets);
+
+      await tester.ensureVisible(find.text('新建文件夹'));
+      await tester.tap(find.text('新建文件夹'));
+      await tester.pumpAndSettle();
+      final folderField = find.byKey(const ValueKey('launch-folder-name'));
+      await tester.ensureVisible(folderField);
+      await tester.enterText(folderField, '新建的工作区');
+      await tester.tap(find.byTooltip('创建并打开文件夹'));
+      await tester.pumpAndSettle();
+      expect(find.text('/home/小林/工作区/项目 二/新建的工作区'), findsWidgets);
+
+      await tester.ensureVisible(find.text('选择此目录'));
+      await tester.tap(find.text('选择此目录'));
+      await tester.pumpAndSettle();
+      final modelDropdown = find.byType(DropdownButtonFormField<String>).at(1);
+      await tester.ensureVisible(modelDropdown);
+      await tester.tap(modelDropdown);
+      await tester.pumpAndSettle();
+      expect(find.text('provider/model-b'), findsWidgets);
+      await tester.tap(find.text('provider/model-b').last);
+      await tester.pumpAndSettle();
+      final effortDropdown = find.byType(DropdownButtonFormField<String>).at(2);
+      await tester.ensureVisible(effortDropdown);
+      await tester.tap(effortDropdown);
+      await tester.pumpAndSettle();
+      expect(find.text('high'), findsWidgets);
+      expect(find.text('medium'), findsNothing);
+      await tester.tap(find.text('high').last);
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('创建实例'));
+      await tester.tap(find.text('创建实例'));
+      await tester.pumpAndSettle();
+
+      expect(app.submitted, {
+        'computerId': 'computer-1',
+        'directoryId': 'directory-/home/小林/工作区/项目 二/新建的工作区',
+        'path': '/home/小林/工作区/项目 二/新建的工作区',
+        'model': 'provider/model-b',
+        'effort': 'high',
+      });
+      expect(app.directoryCalls.first, (
+        action: 'list',
+        path: null,
+        name: null,
+        offset: null,
+      ));
+      expect(
+        app.directoryCalls,
+        contains((
+          action: 'mkdir',
+          path: '/home/小林/工作区/项目 二',
+          name: '新建的工作区',
+          offset: null,
+        )),
+      );
+      expect(
+        app.directoryCalls,
+        contains((
+          action: 'list',
+          path: '/home/小林/工作区',
+          name: null,
+          offset: 100,
+        )),
+      );
+    },
+  );
+
+  testWidgets(
+    'late owner directory response cannot replace a newer typed path',
+    (tester) async {
+      final app = _InstancesApp(testLaunchers: const [_ownerDirectoryLauncher])
+        ..identityId = 'owner-1';
+      app.pendingInitialDirectory = Completer<LaunchDirectoryResult>();
+      addTearDown(app.dispose);
+      await _pumpPage(tester, app, screenSize: const Size(360, 780));
+      await tester.tap(find.byTooltip('新建实例'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      final pathField = find.byKey(const ValueKey('launch-directory-path'));
+      await tester.ensureVisible(pathField);
+      await tester.enterText(pathField, '/srv/最新目录');
+      await tester.pump();
+      await tester.ensureVisible(find.text('打开路径'));
+      await tester.tap(find.text('打开路径'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(tester.widget<TextField>(pathField).controller?.text, '/srv/最新目录');
+
+      app.pendingInitialDirectory!.complete(
+        const LaunchDirectoryResult(
+          requestId: 'late-directory-request',
+          computerId: 'computer-1',
+          action: 'list',
+          state: 'ok',
+          path: '/home/迟到的目录',
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(tester.widget<TextField>(pathField).controller?.text, '/srv/最新目录');
+    },
+  );
+
+  testWidgets(
+    'typed path can be selected and used as mkdir parent without listing',
+    (tester) async {
+      final app = _InstancesApp(testLaunchers: const [_ownerDirectoryLauncher])
+        ..identityId = 'owner-1'
+        ..failNextDirectoryList = true;
+      addTearDown(app.dispose);
+      await _pumpPage(tester, app, screenSize: const Size(360, 780));
+      await tester.tap(find.byTooltip('新建实例'));
+      await tester.pumpAndSettle();
+      expect(find.text('没有权限读取此目录。'), findsOneWidget);
+
+      final pathField = find.byKey(const ValueKey('launch-directory-path'));
+      await tester.ensureVisible(pathField);
+      await tester.enterText(pathField, '/mnt/不可枚举的工作区');
+      await tester.pump();
+      expect(
+        tester.widget<TextField>(pathField).controller?.text,
+        '/mnt/不可枚举的工作区',
+      );
+      await tester.ensureVisible(find.text('选择此目录'));
+      expect(
+        tester
+            .widget<OutlinedButton>(
+              find.widgetWithText(OutlinedButton, '选择此目录'),
+            )
+            .onPressed,
+        isNotNull,
+      );
+      await tester.tap(find.text('选择此目录'));
+      await tester.pumpAndSettle();
+      expect(
+        app.directoryCalls,
+        contains((
+          action: 'select',
+          path: '/mnt/不可枚举的工作区',
+          name: null,
+          offset: null,
+        )),
+      );
+      expect(find.text('已选择目录'), findsOneWidget);
+      expect(find.byKey(const ValueKey('launch-directory-path')), findsNothing);
+      expect(
+        app.directoryCalls.indexWhere((call) => call.action == 'select'),
+        1,
+      );
+
+      await tester.tap(find.text('更改'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(pathField);
+      await tester.enterText(pathField, '/mnt/新建父目录');
+      await tester.pump();
+      await tester.ensureVisible(find.text('新建文件夹'));
+      await tester.tap(find.text('新建文件夹'));
+      await tester.pumpAndSettle();
+      final folderField = find.byKey(const ValueKey('launch-folder-name'));
+      await tester.ensureVisible(folderField);
+      await tester.enterText(folderField, '子目录');
+      await tester.tap(find.byTooltip('创建并打开文件夹'));
+      await tester.pumpAndSettle();
+      expect(
+        app.directoryCalls,
+        contains((
+          action: 'mkdir',
+          path: '/mnt/新建父目录',
+          name: '子目录',
+          offset: null,
+        )),
+      );
+      expect(
+        app.directoryCalls.where(
+          (call) => call.action == 'list' && call.path == '/mnt/新建父目录',
+        ),
+        isEmpty,
+      );
+    },
+  );
+
+  testWidgets('launcher restart invalidates selected directory before launch', (
+    tester,
+  ) async {
+    final app = _InstancesApp(testLaunchers: const [_ownerDirectoryLauncher])
+      ..identityId = 'owner-1';
+    addTearDown(app.dispose);
+    await _pumpPage(tester, app, screenSize: const Size(360, 780));
+    await tester.tap(find.byTooltip('新建实例'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('选择此目录'));
+    await tester.tap(find.text('选择此目录'));
+    await tester.pumpAndSettle();
+
+    final createButton = find.widgetWithText(FilledButton, '创建实例');
+    expect(tester.widget<FilledButton>(createButton).onPressed, isNotNull);
+    app.testLauncherRevision++;
+    app.notifyListeners();
+    await tester.pumpAndSettle();
+    expect(tester.widget<FilledButton>(createButton).onPressed, isNull);
+  });
+
+  testWidgets('non-owner cannot browse a free-path launcher', (tester) async {
+    final app = _InstancesApp(testLaunchers: const [_ownerDirectoryLauncher])
+      ..identityId = 'guest-2';
+    addTearDown(app.dispose);
+    await _pumpPage(tester, app);
+    await tester.tap(find.byTooltip('新建实例'));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('launch-directory-path')), findsNothing);
+    expect(find.text('这台电脑当前没有可选项目。'), findsOneWidget);
+    expect(app.directoryCalls, isEmpty);
   });
 
   testWidgets('owner sees one-shot approval and no control grant language', (
