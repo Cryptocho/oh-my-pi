@@ -15,10 +15,7 @@ function isObject(value: unknown): value is Frame {
 
 class RelayFixture {
 	readonly frames: Frame[] = [];
-	readonly attachmentBytes = Uint8Array.from(
-		{ length: 128 * 1024 + 3 },
-		(_, index) => index % 251,
-	);
+	readonly attachmentBytes = Uint8Array.from({ length: 128 * 1024 + 3 }, (_, index) => index % 251);
 	#sockets = new Set<FixtureSocket>();
 	#open = false;
 	#paired = false;
@@ -572,6 +569,28 @@ describe("desktop Remote backend", () => {
 		await expect(
 			backend.handle("sendAction", {
 				...target,
+				action: { kind: "set_imagine", enabled: true },
+			}),
+		).resolves.toMatchObject({ accepted: true });
+		const routedImagine = relay.frames.findLast(
+			frame =>
+				frame.type === "send" &&
+				(frame.payload as Frame)?.type === "action" &&
+				((frame.payload as Frame)?.action as Frame)?.kind === "set_imagine",
+		);
+		expect(routedImagine).toMatchObject({
+			instanceId: "instance-1",
+			payload: { sessionId: "session-1", action: { kind: "set_imagine", enabled: true } },
+		});
+		await expect(
+			backend.handle("sendAction", {
+				...target,
+				action: { kind: "set_imagine", enabled: null },
+			}),
+		).rejects.toMatchObject({ code: "invalid_action" });
+		await expect(
+			backend.handle("sendAction", {
+				...target,
 				action: { kind: "global_fast" },
 			}),
 		).resolves.toMatchObject({ accepted: true });
@@ -1112,5 +1131,4 @@ describe("desktop Remote backend", () => {
 			backend.dispose();
 		}
 	});
-
 });

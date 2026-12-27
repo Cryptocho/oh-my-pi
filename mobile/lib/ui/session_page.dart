@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
@@ -22,6 +23,7 @@ import '../save_image.dart';
 import 'ask_card.dart';
 import 'remote_status.dart';
 import 'session_subagents.dart';
+import 'session_tools.dart';
 import 'session_todos.dart';
 import 'session_transients.dart';
 import 'theme.dart';
@@ -43,19 +45,10 @@ class SessionPage extends StatefulWidget {
   State<SessionPage> createState() => _SessionPageState();
 }
 
-enum _SessionMenuAction {
-  model,
-  effort,
-  promptPreset,
-  compact,
-  rewindTree,
-  newSession,
-}
-
 class _SessionPageState extends State<SessionPage> {
   static const int _maxImages = 32;
   static const int _maxTotalImageBytes = 64 * 1024 * 1024;
-  static final Expando<Map<(String, String, String), TextEditingValue>>
+  static final Expando<Map<(String, String, String), _ComposerDraft>>
   _composerDrafts = Expando('session composer drafts');
 
   late final SessionController _session;
@@ -63,6 +56,7 @@ class _SessionPageState extends State<SessionPage> {
   final ScrollController _scroll = ScrollController(keepScrollOffset: false);
   final ImagePicker _picker = ImagePicker();
   final List<_ImageAttachment> _images = [];
+  final List<String> _projectFiles = [];
   final LinkedHashMap<String, ImageDownload> _attachmentCache =
       LinkedHashMap<String, ImageDownload>();
   final Map<String, Future<ImageDownload>> _attachmentLoads = {};
@@ -74,6 +68,9 @@ class _SessionPageState extends State<SessionPage> {
   bool _subagentsExpanded = false;
   bool _keyboardOpen = false;
   bool _rewinding = false;
+  bool _imaginePending = false;
+  bool? _imaginePendingFrom;
+  Timer? _imaginePendingTimer;
   late String _sessionId;
   String? _firstBlock;
   final _openRuns = <String>{};
@@ -84,8 +81,10 @@ class _SessionPageState extends State<SessionPage> {
   void initState() {
     super.initState();
     _sessionId = widget.initialSessionId;
-    _composer.value =
-        _draftsForApp()[_composerDraftKey] ?? TextEditingValue.empty;
+    final draft = _draftsForApp()[_composerDraftKey];
+    _composer.value = draft?.text ?? TextEditingValue.empty;
+    _images.addAll(draft?.images ?? const []);
+    _projectFiles.addAll(draft?.projectFiles ?? const []);
     _composer.addListener(_saveComposerDraft);
     _session = SessionController(
       app: widget.app,
@@ -96,7 +95,7 @@ class _SessionPageState extends State<SessionPage> {
     unawaited(_session.start());
   }
 
-  Map<(String, String, String), TextEditingValue> _draftsForApp() =>
+  Map<(String, String, String), _ComposerDraft> _draftsForApp() =>
       _composerDrafts[widget.app] ??= {};
 
   (String, String, String) get _composerDraftKey =>
@@ -106,12 +105,13 @@ class _SessionPageState extends State<SessionPage> {
     final value = _composer.value;
     final drafts = _draftsForApp();
     final key = _composerDraftKey;
-    if (value.text.isEmpty) {
+    if (value.text.isEmpty && _images.isEmpty && _projectFiles.isEmpty) {
       drafts.remove(key);
     } else {
-      drafts[key] = TextEditingValue(
-        text: value.text,
-        selection: value.selection,
+      drafts[key] = _ComposerDraft(
+        text: TextEditingValue(text: value.text, selection: value.selection),
+        images: List.unmodifiable(_images),
+        projectFiles: List.unmodifiable(_projectFiles),
       );
     }
   }
@@ -175,7 +175,15 @@ class _SessionPageState extends State<SessionPage> {
 
   void _onSessionChanged() {
     if (!mounted) return;
+    if (_imaginePending &&
+        (_session.stale ||
+            !_session.loaded ||
+            !_session.canControl ||
+            _session.imagineModeEnabled != _imaginePendingFrom)) {
+      _clearImaginePending(rebuild: false);
+    }
     if (_sessionId != _session.sessionId) {
+      _clearImaginePending(rebuild: false);
       _sessionId = _session.sessionId;
       _todosExpanded = false;
       _subagentsExpanded = false;
@@ -185,9 +193,14 @@ class _SessionPageState extends State<SessionPage> {
       _attachmentCache.clear();
       _attachmentLoads.clear();
       _cachedAttachmentBytes = 0;
-      _composer.value =
-          _draftsForApp()[_composerDraftKey] ?? TextEditingValue.empty;
-      _images.clear();
+      final draft = _draftsForApp()[_composerDraftKey];
+      _images
+        ..clear()
+        ..addAll(draft?.images ?? const []);
+      _projectFiles
+        ..clear()
+        ..addAll(draft?.projectFiles ?? const []);
+      _composer.value = draft?.text ?? TextEditingValue.empty;
       _operationStates.clear();
     }
     if (_session.activeAgents.isEmpty) _subagentsExpanded = false;
@@ -207,6 +220,7 @@ class _SessionPageState extends State<SessionPage> {
 
   @override
   void dispose() {
+    _imaginePendingTimer?.cancel();
     _session
       ..removeListener(_onSessionChanged)
       ..dispose();
@@ -215,6 +229,14 @@ class _SessionPageState extends State<SessionPage> {
       ..removeListener(_onScroll)
       ..dispose();
     super.dispose();
+  }
+
+  void _clearImaginePending({bool rebuild = true}) {
+    _imaginePendingTimer?.cancel();
+    _imaginePendingTimer = null;
+    _imaginePending = false;
+    _imaginePendingFrom = null;
+    if (rebuild && mounted) setState(() {});
   }
 
   Future<void> _selectImage() async {
@@ -296,7 +318,10 @@ class _SessionPageState extends State<SessionPage> {
 
       if (!mounted || target != _sessionId || _sending) return;
       if (additions.isNotEmpty) {
-        setState(() => _images.addAll(additions));
+        setState(() {
+          _images.addAll(additions);
+          _saveComposerDraft();
+        });
       }
       final feedback = <String>[
         if (images.length > remaining) '最多还能添加 $remaining 张图片，超出部分已忽略',
@@ -313,11 +338,31 @@ class _SessionPageState extends State<SessionPage> {
     }
   }
 
+  Future<void> _selectProjectFiles() async {
+    if (!_session.loaded || _session.stale || !_session.canControl) {
+      _message('会话同步完成且拥有控制权后才能选择项目文件。');
+      return;
+    }
+    final target = _sessionId;
+    final selected = await showSessionProjectFiles(
+      context: context,
+      session: _session,
+      selectedPaths: List.unmodifiable(_projectFiles),
+    );
+    if (!mounted || selected == null || target != _sessionId) return;
+    setState(() {
+      _projectFiles
+        ..clear()
+        ..addAll(selected);
+      _saveComposerDraft();
+    });
+  }
+
   Future<void> _send(String kind) async {
     if (_sending) return;
     final submittedValue = _composer.value;
     final text = submittedValue.text.trim();
-    if (text.isEmpty && _images.isEmpty) return;
+    if (text.isEmpty && _images.isEmpty && _projectFiles.isEmpty) return;
     String? globalFastCommand;
     try {
       globalFastCommand = _globalFastCommand(text);
@@ -326,8 +371,8 @@ class _SessionPageState extends State<SessionPage> {
       return;
     }
     if (globalFastCommand != null) {
-      if (_images.isNotEmpty) {
-        _message('/globalfast 不接受图片附件');
+      if (_images.isNotEmpty || _projectFiles.isNotEmpty) {
+        _message('/globalfast 不接受附件');
         return;
       }
       if (!_session.isOwner) {
@@ -362,6 +407,11 @@ class _SessionPageState extends State<SessionPage> {
       return;
     }
     final images = List<_ImageAttachment>.of(_images);
+    final projectFiles = List<String>.of(_projectFiles);
+    final messageText = [
+      if (text.isNotEmpty) text,
+      ...projectFiles.map(_projectFileReference),
+    ].join(' ');
     final client = widget.app.client;
     if (client == null || !client.isOpen) {
       _message('连接已断开，消息没有发送');
@@ -384,19 +434,26 @@ class _SessionPageState extends State<SessionPage> {
         throw StateError('会话已切换，消息没有发送');
       }
       if (_transferProgress != null) setState(() => _transferProgress = null);
-      await _session.sendAction({
-        'kind': kind,
-        'text': text,
-        if (transferIds.isNotEmpty)
-          'images': transferIds
-              .map((transferId) => {'transferId': transferId})
-              .toList(),
-      }, imageTransferIds: transferIds);
+      await _session.sendAction(
+        {
+          'kind': kind,
+          'text': messageText,
+          if (transferIds.isNotEmpty)
+            'images': transferIds
+                .map((transferId) => {'transferId': transferId})
+                .toList(),
+        },
+        imageTransferIds: transferIds,
+        awaitAck: true,
+        acknowledgementLabel: '消息发送',
+      );
       if (!mounted || _sessionId != targetSession) return;
       _clearComposerAfterSend(submittedValue);
       setState(() {
         _images.clear();
+        _projectFiles.clear();
         _transferProgress = null;
+        _saveComposerDraft();
       });
       _scrollToLatest();
     } catch (error) {
@@ -588,42 +645,168 @@ class _SessionPageState extends State<SessionPage> {
     return false;
   }
 
-  PopupMenuItem<_SessionMenuAction> _sessionMenuItem(
-    _SessionMenuAction action,
-    String label,
-    IconData icon,
-    bool canAct, {
-    String? actionDisabledReason,
-  }) {
-    final disabledReason = !_session.loaded
+  List<SessionCommandItem> _commandItems() {
+    final available = _session.commandsKnown
+        ? _session.commands
+        : const [
+            RemoteCommand(name: '/model', action: 'model'),
+            RemoteCommand(name: '/effort', action: 'effort'),
+            RemoteCommand(name: '/promptpreset', action: 'prompt_preset'),
+            RemoteCommand(name: '/compact', action: 'compact'),
+            RemoteCommand(name: '/tree', action: 'rewind'),
+            RemoteCommand(name: '/new', action: 'new_session'),
+          ];
+    final byAction = <String, RemoteCommand>{};
+    for (final command in available) {
+      byAction.putIfAbsent(command.action, () => command);
+    }
+    final canAct = _session.loaded && !_session.stale && _session.canControl;
+    final unavailable = !_session.loaded
         ? '等待同步'
         : _session.stale
         ? '正在同步'
-        : actionDisabledReason ?? (_session.canControl ? null : '旁观模式');
-    return PopupMenuItem(
-      value: action,
-      enabled: canAct,
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 18),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
-          ),
-          if (disabledReason != null) ...[
-            const SizedBox(width: 8),
-            Text(
-              disabledReason,
-              style: const TextStyle(fontSize: 10, color: Mocha.muted),
-            ),
-          ],
-        ],
-      ),
+        : _session.canControl
+        ? null
+        : '旁观模式';
+    final result = <SessionCommandItem>[];
+    void add(
+      String action,
+      String title,
+      IconData icon, {
+      String? subtitle,
+      List<String> searchTerms = const [],
+      String? disabledReason,
+    }) {
+      final command = byAction[action];
+      if (command == null) return;
+      result.add(
+        SessionCommandItem(
+          action: action,
+          title: title,
+          icon: icon,
+          subtitle: [
+            if (command.name.isNotEmpty) command.name,
+            if (command.description?.isNotEmpty == true) ?command.description,
+            ?subtitle,
+          ].join(' · '),
+          searchTerms: searchTerms,
+          enabled: canAct && disabledReason == null,
+          disabledReason: disabledReason ?? unavailable,
+          imagineModeEnabled: action == 'set_imagine'
+              ? _session.imagineModeEnabled
+              : null,
+        ),
+      );
+    }
+
+    if (_session.isOwner && _session.imagineModeEnabled != null) {
+      add(
+        'set_imagine',
+        '想象模式 · ${_session.imagineModeEnabled! ? '开启' : '关闭'}',
+        Icons.auto_awesome_rounded,
+        searchTerms: const ['想象'],
+        disabledReason: _imaginePending ? '正在等待电脑确认' : null,
+      );
+    }
+    add(
+      'model',
+      '临时换模型',
+      RemoteGlyphs.controls,
+      subtitle: _session.status?.model == null
+          ? null
+          : '当前 · ${_session.status!.model}',
+      searchTerms: const ['模型', '/model'],
     );
+    add(
+      'effort',
+      '调整工作量',
+      Icons.tune_rounded,
+      subtitle: _session.status?.effort == null
+          ? null
+          : '当前 · ${_session.status!.effort}',
+      searchTerms: const ['effort', '/effort'],
+    );
+    add(
+      'global_fast',
+      'Global Fast · ${_session.globalFastModeEnabled ? '开启' : '关闭'}',
+      Icons.bolt_rounded,
+      searchTerms: const ['快速模式', '/globalfast'],
+      disabledReason: _session.isOwner ? null : '仅所有者可更改',
+    );
+    add(
+      'prompt_preset',
+      '提示词预设 · ${_session.promptPreset}',
+      Icons.text_snippet_outlined,
+      searchTerms: const ['预设', 'promptpreset', '/promptpreset'],
+    );
+    add(
+      'compact',
+      '压缩上下文',
+      Icons.compress_rounded,
+      searchTerms: const ['compact', '/compact'],
+    );
+    add(
+      'rewind',
+      '回退到会话树节点',
+      Icons.history_rounded,
+      searchTerms: const ['tree', '/tree', '回退'],
+    );
+    add(
+      'interrupt',
+      '中断当前任务',
+      Icons.stop_circle_outlined,
+      searchTerms: const ['停止', 'stop'],
+    );
+    add(
+      'new_session',
+      '在当前项目新建会话',
+      Icons.add_comment_outlined,
+      searchTerms: const ['新会话', '/new'],
+      disabledReason: _session.rights?.grant?.source == 'open'
+          ? '开放模式仅限当前会话'
+          : null,
+    );
+    return result;
   }
 
-  Future<void> _handleSessionMenuAction(_SessionMenuAction action) async {
+  Future<void> _openCommandSheet() async {
+    final targetSession = _session.sessionId;
+    var closeForSessionChangeScheduled = false;
+    final selection = await showModalBottomSheet<SessionCommandItem>(
+      context: context,
+      useRootNavigator: true,
+      isScrollControlled: true,
+      backgroundColor: Mocha.base,
+      builder: (sheetContext) => ListenableBuilder(
+        listenable: _session,
+        builder: (context, _) {
+          if (_session.sessionId != targetSession) {
+            if (!closeForSessionChangeScheduled) {
+              closeForSessionChangeScheduled = true;
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (sheetContext.mounted &&
+                    ModalRoute.of(sheetContext)?.isCurrent == true) {
+                  Navigator.of(sheetContext).pop();
+                }
+              });
+            }
+            return const SizedBox.shrink();
+          }
+          return SessionCommandSheet(items: _commandItems());
+        },
+      ),
+    );
+    if (!mounted ||
+        selection == null ||
+        _session.sessionId != targetSession ||
+        _sessionId != targetSession) {
+      return;
+    }
+    await _handleCommandAction(selection);
+  }
+
+  Future<void> _handleCommandAction(SessionCommandItem selection) async {
+    final action = selection.action;
     if (!_session.canControl || _session.stale || !_session.loaded) {
       _message(
         !_session.loaded
@@ -635,17 +818,58 @@ class _SessionPageState extends State<SessionPage> {
       return;
     }
     switch (action) {
-      case _SessionMenuAction.model:
+      case 'set_imagine':
+        final shownState = selection.imagineModeEnabled;
+        if (shownState == null || _imaginePending) return;
+        if (shownState != _session.imagineModeEnabled) {
+          _message('Imagine 状态已变化，请重新打开命令表后再切换。');
+          return;
+        }
+        final targetState = !shownState;
+        setState(() {
+          _imaginePending = true;
+          _imaginePendingFrom = shownState;
+        });
+        try {
+          await _session.setImagineMode(targetState);
+          if (!mounted || !_imaginePending) return;
+          if (_session.imagineModeEnabled == targetState) {
+            _clearImaginePending();
+          } else {
+            _imaginePendingTimer?.cancel();
+            _imaginePendingTimer = Timer(
+              const Duration(seconds: 5),
+              () => _clearImaginePending(),
+            );
+          }
+        } catch (error) {
+          _clearImaginePending();
+          _message('$error');
+        }
+      case 'model':
         await _selectModelOrEffort(showModels: true);
-      case _SessionMenuAction.effort:
+      case 'effort':
         await _selectModelOrEffort(showEfforts: true);
-      case _SessionMenuAction.promptPreset:
+      case 'prompt_preset':
         await _selectPromptPreset();
-      case _SessionMenuAction.compact:
+      case 'compact':
         await _openCompact();
-      case _SessionMenuAction.rewindTree:
+      case 'rewind':
         await _openRewindTree();
-      case _SessionMenuAction.newSession:
+      case 'interrupt':
+        await _interrupt();
+      case 'global_fast':
+        if (!_session.isOwner) {
+          _message('只有电脑所有者可以更改 Global Fast。');
+          return;
+        }
+        try {
+          await _session.toggleGlobalFastMode();
+          _message('Global Fast 切换已提交。');
+        } catch (error) {
+          _message('$error');
+        }
+      case 'new_session':
         try {
           await _session.sendAction({'kind': 'new_session'});
           _message('已请求在当前项目新建会话');
@@ -1030,12 +1254,21 @@ class _SessionPageState extends State<SessionPage> {
     );
   }
 
-  bool _sameComposerDraft(String text, List<_ImageAttachment> images) =>
+  bool _sameComposerDraft(
+    String text,
+    List<_ImageAttachment> images,
+    List<String> projectFiles,
+  ) =>
       _composer.text == text &&
       _images.length == images.length &&
+      _projectFiles.length == projectFiles.length &&
       List.generate(
         _images.length,
         (index) => identical(_images[index], images[index]),
+      ).every((same) => same) &&
+      List.generate(
+        _projectFiles.length,
+        (index) => _projectFiles[index] == projectFiles[index],
       ).every((same) => same);
 
   Future<void> _performRewind(
@@ -1049,6 +1282,7 @@ class _SessionPageState extends State<SessionPage> {
     final targetSession = _sessionId;
     final draftText = _composer.text;
     final draftImages = List<_ImageAttachment>.of(_images);
+    final draftProjectFiles = List<String>.of(_projectFiles);
     setState(() => _rewinding = true);
     try {
       _RestoredComposerDraft? restored;
@@ -1078,14 +1312,14 @@ class _SessionPageState extends State<SessionPage> {
         }
       }
       if (!mounted || targetSession != _sessionId) return;
-      if (!_sameComposerDraft(draftText, draftImages)) {
+      if (!_sameComposerDraft(draftText, draftImages, draftProjectFiles)) {
         throw StateError('手机草稿已变化；回退未执行，请重新确认。');
       }
       await rewind();
       if (!mounted || targetSession != _sessionId) return;
       if (restored != null) {
         final restoredDraft = restored;
-        if (_sameComposerDraft(draftText, draftImages)) {
+        if (_sameComposerDraft(draftText, draftImages, draftProjectFiles)) {
           _composer.value = TextEditingValue(
             text: restoredDraft.text,
             selection: TextSelection.collapsed(
@@ -1096,6 +1330,7 @@ class _SessionPageState extends State<SessionPage> {
             _images
               ..clear()
               ..addAll(restoredDraft.images);
+            _saveComposerDraft();
           });
         }
       }
@@ -1275,52 +1510,10 @@ class _SessionPageState extends State<SessionPage> {
             onPressed: _openAgentHub,
             icon: const Icon(RemoteGlyphs.hub, size: 21),
           ),
-          PopupMenuButton<_SessionMenuAction>(
+          IconButton(
             tooltip: '更多会话操作',
+            onPressed: _openCommandSheet,
             icon: const Icon(RemoteGlyphs.more, size: 21),
-            itemBuilder: (context) => [
-              _sessionMenuItem(
-                _SessionMenuAction.model,
-                '临时换模型',
-                RemoteGlyphs.controls,
-                canAct,
-              ),
-              _sessionMenuItem(
-                _SessionMenuAction.effort,
-                '调整工作量',
-                Icons.tune_rounded,
-                canAct,
-              ),
-              _sessionMenuItem(
-                _SessionMenuAction.promptPreset,
-                '提示词预设 · ${_session.promptPreset}',
-                Icons.text_snippet_outlined,
-                canAct,
-              ),
-              _sessionMenuItem(
-                _SessionMenuAction.compact,
-                '压缩上下文',
-                Icons.compress_rounded,
-                canAct,
-              ),
-              _sessionMenuItem(
-                _SessionMenuAction.rewindTree,
-                '回退到会话树节点',
-                Icons.history_rounded,
-                canAct,
-              ),
-              const PopupMenuDivider(),
-              _sessionMenuItem(
-                _SessionMenuAction.newSession,
-                '在当前项目新建会话',
-                Icons.add_comment_outlined,
-                canAct && _session.rights?.grant?.source != 'open',
-                actionDisabledReason: _session.rights?.grant?.source == 'open'
-                    ? '开放模式仅限当前会话'
-                    : null,
-              ),
-            ],
-            onSelected: (action) => unawaited(_handleSessionMenuAction(action)),
           ),
         ],
       ),
@@ -1400,10 +1593,20 @@ class _SessionPageState extends State<SessionPage> {
                 fastModeActive: _session.fastModeActive,
                 keyboardOpen: _keyboardOpen,
                 images: _images,
+                projectFiles: _projectFiles,
+                imagineModeEnabled: _session.imagineModeEnabled == true,
                 busy: _sending || _rewinding,
+                inputReadOnly: _rewinding,
                 onAddImage: _selectImage,
-                onRemoveImage: (index) =>
-                    setState(() => _images.removeAt(index)),
+                onAddProjectFile: _selectProjectFiles,
+                onRemoveImage: (index) => setState(() {
+                  _images.removeAt(index);
+                  _saveComposerDraft();
+                }),
+                onRemoveProjectFile: (path) => setState(() {
+                  _projectFiles.remove(path);
+                  _saveComposerDraft();
+                }),
                 onSend: () => _send(isWorking ? 'steer' : 'send'),
                 key: ValueKey(_sessionId),
               ),
@@ -3838,9 +4041,14 @@ class _Composer extends StatelessWidget {
     required this.fastModeActive,
     required this.keyboardOpen,
     required this.images,
+    required this.projectFiles,
+    required this.imagineModeEnabled,
     required this.busy,
+    required this.inputReadOnly,
     required this.onAddImage,
+    required this.onAddProjectFile,
     required this.onRemoveImage,
+    required this.onRemoveProjectFile,
     required this.onSend,
     super.key,
   });
@@ -3849,9 +4057,14 @@ class _Composer extends StatelessWidget {
   final ValueListenable<bool> fastModeActive;
   final bool keyboardOpen;
   final List<_ImageAttachment> images;
+  final List<String> projectFiles;
+  final bool imagineModeEnabled;
   final bool busy;
+  final bool inputReadOnly;
   final VoidCallback onAddImage;
+  final VoidCallback onAddProjectFile;
   final ValueChanged<int> onRemoveImage;
+  final ValueChanged<String> onRemoveProjectFile;
   final VoidCallback onSend;
 
   @override
@@ -3860,8 +4073,10 @@ class _Composer extends StatelessWidget {
     color: Mocha.base,
     child: ValueListenableBuilder<bool>(
       valueListenable: fastModeActive,
-      builder: (context, active, child) =>
-          _FastComposerEdge(active: active, child: child!),
+      builder: (context, active, child) => _ImagineComposerEdge(
+        active: imagineModeEnabled,
+        child: _FastComposerEdge(active: active, child: child!),
+      ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -3915,11 +4130,50 @@ class _Composer extends StatelessWidget {
                 ),
               ),
             ),
+          if (projectFiles.isNotEmpty)
+            SizedBox(
+              height: 46,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                itemCount: projectFiles.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 6),
+                itemBuilder: (context, index) {
+                  final path = projectFiles[index];
+                  return InputChip(
+                    key: ValueKey('composer-project-file-$path'),
+                    avatar: const Icon(
+                      Icons.insert_drive_file_outlined,
+                      size: 17,
+                      color: Mocha.blue,
+                    ),
+                    label: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 190),
+                      child: Text(
+                        path,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    onDeleted: busy ? null : () => onRemoveProjectFile(path),
+                    deleteButtonTooltipMessage: '移除 $path',
+                    backgroundColor: Mocha.surface,
+                    side: const BorderSide(color: Mocha.overlay),
+                    labelStyle: const TextStyle(
+                      color: Mocha.text,
+                      fontSize: 12,
+                    ),
+                  );
+                },
+              ),
+            ),
           ValueListenableBuilder<TextEditingValue>(
             valueListenable: controller,
             builder: (context, value, child) {
               final ready =
-                  !busy && (value.text.trim().isNotEmpty || images.isNotEmpty);
+                  !busy &&
+                  (value.text.trim().isNotEmpty ||
+                      images.isNotEmpty ||
+                      projectFiles.isNotEmpty);
               return Row(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
@@ -3938,11 +4192,20 @@ class _Composer extends StatelessWidget {
                               color: Mocha.muted,
                             ),
                           ),
+                          IconButton(
+                            tooltip: '添加项目文件',
+                            onPressed: busy ? null : onAddProjectFile,
+                            icon: const Icon(
+                              Icons.folder_open_rounded,
+                              color: Mocha.muted,
+                              size: 21,
+                            ),
+                          ),
                           Expanded(
                             child: TextField(
                               key: const ValueKey('session-composer'),
                               controller: controller,
-                              readOnly: busy,
+                              readOnly: inputReadOnly,
                               minLines: 1,
                               maxLines: keyboardOpen ? 3 : 5,
                               keyboardType: TextInputType.multiline,
@@ -3975,7 +4238,7 @@ class _Composer extends StatelessWidget {
                   ),
                   const SizedBox(width: 8),
                   Tooltip(
-                    message: '发送',
+                    message: imagineModeEnabled ? '发送 · Imagine' : '发送',
                     child: FilledButton(
                       onPressed: ready ? onSend : null,
                       style: FilledButton.styleFrom(
@@ -3989,6 +4252,8 @@ class _Composer extends StatelessWidget {
                               dimension: 20,
                               child: CircularProgressIndicator(strokeWidth: 2),
                             )
+                          : imagineModeEnabled
+                          ? const _ImagineSendGlyph()
                           : const Icon(Icons.send_rounded, size: 22),
                     ),
                   ),
@@ -3999,6 +4264,196 @@ class _Composer extends StatelessWidget {
         ],
       ),
     ),
+  );
+}
+
+class _ImagineComposerEdge extends StatefulWidget {
+  const _ImagineComposerEdge({required this.active, required this.child});
+
+  final bool active;
+  final Widget child;
+
+  @override
+  State<_ImagineComposerEdge> createState() => _ImagineComposerEdgeState();
+}
+
+class _ImagineComposerEdgeState extends State<_ImagineComposerEdge>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _sweep = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1150),
+  );
+  bool _reduceMotion = false;
+  bool _sweeping = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.active) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _startSweep());
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    if (_reduceMotion) {
+      _sweep.stop();
+      _sweeping = false;
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _ImagineComposerEdge oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active && !oldWidget.active) {
+      _startSweep(rebuild: false);
+    } else if (!widget.active && oldWidget.active) {
+      _sweep.stop();
+      _sweeping = false;
+    }
+  }
+
+  void _startSweep({bool rebuild = true}) {
+    if (!mounted || !widget.active || _reduceMotion) return;
+    if (rebuild) {
+      setState(() => _sweeping = true);
+    } else {
+      _sweeping = true;
+    }
+    _sweep.forward(from: 0).whenComplete(() {
+      if (mounted) setState(() => _sweeping = false);
+    });
+  }
+
+  @override
+  void dispose() {
+    _sweep.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: _sweep,
+    child: widget.child,
+    builder: (context, child) => CustomPaint(
+      key: const ValueKey('imagine-composer-edge'),
+      foregroundPainter: _sweeping && !_reduceMotion
+          ? _ImagineSweepPainter(_sweep.value)
+          : null,
+      child: child,
+    ),
+  );
+}
+
+class _ImagineSweepPainter extends CustomPainter {
+  const _ImagineSweepPainter(this.progress);
+
+  final double progress;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final rect = Offset.zero & size;
+    final radius = Radius.circular(
+      (size.height * .48).clamp(16.0, 28.0).toDouble(),
+    );
+    final shader = SweepGradient(
+      startAngle: -math.pi + progress * math.pi * 2,
+      endAngle: math.pi + progress * math.pi * 2,
+      colors: [
+        Colors.transparent,
+        Colors.transparent,
+        const Color(0xffff7b8b),
+        const Color(0xffffbf69),
+        const Color(0xfff9f871),
+        const Color(0xff71e7b7),
+        const Color(0xff70c8ff),
+        const Color(0xffc49bff),
+        Colors.transparent,
+        Colors.transparent,
+      ],
+      stops: const [0, .08, .24, .33, .42, .51, .60, .69, .82, 1],
+    ).createShader(rect);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(rect.deflate(1), radius),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2
+        ..shader = shader,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _ImagineSweepPainter oldDelegate) =>
+      progress != oldDelegate.progress;
+}
+
+class _ImagineSendGlyph extends StatefulWidget {
+  const _ImagineSendGlyph();
+
+  @override
+  State<_ImagineSendGlyph> createState() => _ImagineSendGlyphState();
+}
+
+class _ImagineSendGlyphState extends State<_ImagineSendGlyph>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _flow = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 3200),
+  );
+  bool _reduceMotion = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final reduceMotion =
+        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    if (reduceMotion == _reduceMotion) return;
+    _reduceMotion = reduceMotion;
+    if (_reduceMotion) {
+      _flow
+        ..stop()
+        ..value = .35;
+    } else {
+      _flow.repeat();
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+      if (!_reduceMotion) _flow.repeat();
+    });
+  }
+
+  @override
+  void dispose() {
+    _flow.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: _flow,
+    child: const Icon(Icons.send_rounded, size: 22, color: Colors.white),
+    builder: (context, child) {
+      final offset = _reduceMotion ? .35 : _flow.value;
+      return ShaderMask(
+        blendMode: BlendMode.srcIn,
+        shaderCallback: (rect) => LinearGradient(
+          begin: Alignment(-1 + offset * 1.6, -1),
+          end: Alignment(offset * 1.6, 1),
+          colors: const [Mocha.mauve, Mocha.blue, Mocha.teal, Mocha.mauve],
+          stops: const [0, .36, .72, 1],
+        ).createShader(rect),
+        child: child,
+      );
+    },
   );
 }
 
@@ -4134,6 +4589,24 @@ class _RestoredComposerDraft {
 
   final String text;
   final List<_ImageAttachment> images;
+}
+
+class _ComposerDraft {
+  const _ComposerDraft({
+    required this.text,
+    required this.images,
+    required this.projectFiles,
+  });
+
+  final TextEditingValue text;
+  final List<_ImageAttachment> images;
+  final List<String> projectFiles;
+}
+
+String _projectFileReference(String path) {
+  final literalPath = './$path';
+  if (literalPath.contains('"')) return "@'$literalPath'";
+  return '@"$literalPath"';
 }
 
 String? _imageMime(XFile image) {

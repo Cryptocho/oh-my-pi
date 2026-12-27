@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import { getMemoriesDir } from "@oh-my-pi/pi-utils";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import type { ResetCreditTarget } from "../session/auth-storage";
 import { toResetUsageAccounts, oneLine } from "../slash-commands/helpers/reset-usage";
@@ -29,6 +31,8 @@ import type {
 	RemoteSessionAction,
 	RemoteTransientEvent,
 	RemoteTodo,
+	RemoteProjectFilesResult,
+	RemoteCommand,
 } from "./protocol";
 import { projectRemoteMessages } from "./session-projection";
 
@@ -85,6 +89,129 @@ const IRC_TRANSIENT_TTL_MS = 10_000;
 const MAX_IRC_TRANSIENTS = 4;
 const RESET_SELECTION_TTL_MS = 5 * 60_000;
 const MAX_RESET_SELECTIONS = 128;
+const PROJECT_FILE_PAGE_SIZE = 100;
+const MAX_PROJECT_FILE_PATH_BYTES = 4 * 1024;
+
+function isWithinDirectory(root: string, candidate: string): boolean {
+	const relative = path.relative(root, candidate);
+	return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+async function listProjectFiles(
+	session: AgentSession,
+	requestedPath: string,
+	cursor: string | undefined,
+	authorization: RemoteActionAuthorization,
+): Promise<RemoteProjectFilesResult | undefined> {
+	if (
+		!authorization.isAuthorized() ||
+		Buffer.byteLength(requestedPath, "utf8") > MAX_PROJECT_FILE_PATH_BYTES ||
+		requestedPath.includes("\0") ||
+		path.isAbsolute(requestedPath) ||
+		path.win32.isAbsolute(requestedPath) ||
+		path.win32.parse(requestedPath).root !== ""
+	) {
+		return undefined;
+	}
+	const segments = requestedPath.split(/[\\/]+/).filter(segment => segment !== "" && segment !== ".");
+	if (segments.some(segment => segment === "..") || (authorization.isOwner !== true && segments.includes(".omp"))) {
+		return undefined;
+	}
+	let offset = 0;
+	if (cursor !== undefined) {
+		if (typeof cursor !== "string" || cursor.length > 256 || !/^(0|[1-9]\d*)$/.test(cursor)) return undefined;
+		offset = Number(cursor);
+		if (!Number.isSafeInteger(offset)) return undefined;
+	}
+
+	const cwd = session.sessionManager.getCwd();
+	let root: string;
+	let directory: string;
+	try {
+		root = await fs.realpath(cwd);
+		directory = await fs.realpath(path.resolve(root, requestedPath || "."));
+	} catch {
+		return undefined;
+	}
+	if (!isWithinDirectory(root, directory)) return undefined;
+	let privateMemoryRoot: string | undefined;
+	if (authorization.isOwner !== true) {
+		const agentDir = session.settings?.getAgentDir();
+		if (agentDir) {
+			privateMemoryRoot = path.resolve(getMemoriesDir(agentDir));
+			try {
+				privateMemoryRoot = await fs.realpath(privateMemoryRoot);
+			} catch {
+				// A missing memory directory still has no contents to reveal.
+			}
+			if (isWithinDirectory(privateMemoryRoot, root)) return undefined;
+		}
+	}
+	if (authorization.isOwner !== true && privateMemoryRoot && isWithinDirectory(privateMemoryRoot, directory)) {
+		return undefined;
+	}
+	try {
+		if (!(await fs.stat(directory)).isDirectory()) return undefined;
+		const entries = await fs.readdir(directory, { withFileTypes: true });
+		if (
+			!authorization.isAuthorized() ||
+			session.sessionManager.getCwd() !== cwd ||
+			(await fs.realpath(path.resolve(root, requestedPath || "."))) !== directory
+		) {
+			return undefined;
+		}
+		const names = entries
+			.filter(entry => {
+				if (!entry.isFile() && !entry.isDirectory()) return false;
+				if (
+					entry.name.includes("\\") ||
+					/[\u0000-\u001f\u007f-\u009f]/.test(entry.name) ||
+					entry.name === "." ||
+					entry.name === ".."
+				) {
+					return false;
+				}
+				if (authorization.isOwner === true) return true;
+				const entryPath = path.resolve(directory, entry.name);
+				if (
+					privateMemoryRoot &&
+					(isWithinDirectory(privateMemoryRoot, entryPath) || isWithinDirectory(entryPath, privateMemoryRoot))
+				) {
+					return false;
+				}
+				return entry.name !== ".omp";
+			})
+			.map(entry => ({ name: entry.name, directory: entry.isDirectory() }))
+			.sort(
+				(left, right) =>
+					Number(right.directory) - Number(left.directory) ||
+					(left.name < right.name ? -1 : left.name > right.name ? 1 : 0),
+			);
+		const page = names.slice(offset, offset + PROJECT_FILE_PAGE_SIZE);
+		const end = offset + page.length;
+		return {
+			path: requestedPath,
+			entries: page,
+			...(end < names.length ? { nextCursor: String(end) } : {}),
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+function remoteCommands(session: AgentSession): RemoteCommand[] {
+	return [
+		...(session.agentKind !== "sub" ? [{ name: "/imagine", action: "set_imagine" }] : []),
+		{ name: "/new", action: "new_session" },
+		{ name: "stop", action: "interrupt" },
+		{ name: "/model", action: "model" },
+		{ name: "/effort", action: "effort" },
+		{ name: "/promptpreset", action: "prompt_preset" },
+		{ name: "/globalfast", action: "global_fast" },
+		{ name: "/compact", action: "compact" },
+		{ name: "/tree", action: "rewind" },
+	];
+}
 
 function customMessageFromEntry(entry: CustomMessageEntry): AgentMessage {
 	const timestamp = Date.parse(entry.timestamp);
@@ -891,6 +1018,8 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 					followUp: queued?.followUp.map(redact) ?? [],
 					liveSteered: queued?.liveSteered ?? 0,
 				},
+				imagineModeEnabled: session.imagineModeEnabled,
+				commands: remoteCommands(session),
 				promptPreset: session.promptPreset ?? DEFAULT_PROMPT_PRESET,
 				promptPresets,
 				rewindPoints: projection.rewindPoints.map(point => ({
@@ -980,6 +1109,8 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			if (bytes.byteLength !== byteLength) return undefined;
 			return { mime: image.mime, size, bytes: Uint8Array.from(bytes) };
 		},
+		getProjectFiles: (requestedPath, cursor, authorization) =>
+			listProjectFiles(session, requestedPath, cursor, authorization),
 		subscribe: listener => {
 			listeners.add(listener);
 			const unSession = session.subscribe(event => {
@@ -1103,6 +1234,21 @@ async function applyRemoteAction(
 		}
 		if (typeof action.enabled !== "boolean") throw new Error("Global Fast needs an on/off value.");
 		await session.setGlobalFastMode(action.enabled);
+		return;
+	}
+	if (action.kind === "set_imagine") {
+		// Imagine enables cross-project memory access, so remote session control alone is not enough.
+		if (authorization?.isOwner !== true) {
+			throw new Error("Only the computer owner can change Imagine mode.");
+		}
+		if (typeof action.enabled !== "boolean") throw new Error("Imagine mode needs an on/off value.");
+		if (authorization && !authorization.isAuthorized()) {
+			throw new Error("Remote control was revoked before Imagine mode changed.");
+		}
+		await session.setImagineMode(action.enabled);
+		if (authorization && !authorization.isAuthorized()) {
+			throw new Error("Remote control was revoked before Imagine mode changed.");
+		}
 		return;
 	}
 	if (action.kind === "ask") {

@@ -4791,6 +4791,21 @@
 				"type"
 			]
 		},
+		"ImagineModeChangedEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "imagine_mode_changed"
+				},
+				"enabled": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"type",
+				"enabled"
+			]
+		},
 		"FastModeChangedEvent": {
 			"type": "object",
 			"properties": {
@@ -5147,6 +5162,9 @@
 				},
 				{
 					"$ref": "#/$defs/ModelChangedEvent"
+				},
+				{
+					"$ref": "#/$defs/ImagineModeChangedEvent"
 				},
 				{
 					"$ref": "#/$defs/FastModeChangedEvent"

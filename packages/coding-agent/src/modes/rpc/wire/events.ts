@@ -157,6 +157,7 @@ export const eventDefs = {
 	},
 	RetryFallbackSucceededEvent: { type: "'retry_fallback_succeeded'", model: "string", role: "string" },
 	ModelChangedEvent: { type: "'model_changed'" },
+	ImagineModeChangedEvent: { type: "'imagine_mode_changed'", enabled: "boolean" },
 	FastModeChangedEvent: doc(
 		{
 			type: "'fast_mode_changed'",
@@ -251,6 +252,7 @@ export const eventDefs = {
 			"RetryFallbackAppliedEvent",
 			"RetryFallbackSucceededEvent",
 			"ModelChangedEvent",
+			"ImagineModeChangedEvent",
 			"FastModeChangedEvent",
 			"ConfigWarningsChangedEvent",
 			"AdvisorCostChangedEvent",

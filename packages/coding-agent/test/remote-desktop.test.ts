@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { getMemoriesDir } from "@oh-my-pi/pi-utils";
 import { SecretObfuscator } from "../src/secrets/obfuscator";
 import { RemoteDesktopActionLedger, RemoteDesktopController } from "../src/remote/desktop-controller";
 import { createRemoteDesktopHost } from "../src/remote/session-host";
@@ -20,6 +21,7 @@ import type { RemoteReportReply } from "../src/remote/report-provider";
 import type { ResetCreditAccountStatus } from "../src/session/auth-storage";
 import type { AgentSession, AgentSessionEvent } from "../src/session/agent-session";
 import { projectRemoteMessages, projectRemoteTodos } from "../src/remote/session-projection";
+import { extractFileMentions } from "../src/utils/file-mentions";
 
 const owner: RemoteActor = {
 	connectionId: "owner-phone-connection",
@@ -198,13 +200,90 @@ describe("remote desktop controller", () => {
 		controller.dispose();
 	});
 
-	test("publishes queue and CLI prompt preset changes while the model is silent", async () => {
+	test("projects live Imagine changes and filters owner-only command capabilities", async () => {
+		const frames: RemoteDesktopFrame[] = [];
+		const listeners = new Set<() => void>();
+		let imagineModeEnabled = false;
+		const commands = [
+			{ name: "/imagine", action: "set_imagine" },
+			{ name: "/new", action: "new_session" },
+			{ name: "/globalfast", action: "global_fast" },
+		];
+		const host: RemoteDesktopHost = {
+			getSessionId: () => "session-imagine",
+			getStatus: () => status("session-imagine"),
+			getSnapshot: () => ({
+				blocks: [],
+				agents: [],
+				todos: [],
+				imagineModeEnabled,
+				commands,
+			}),
+			subscribe: listener => {
+				listeners.add(listener);
+				return () => listeners.delete(listener);
+			},
+			applyAction: async action => {
+				if (action.kind === "set_imagine") {
+					imagineModeEnabled = action.enabled;
+					for (const listener of listeners) listener();
+				}
+			},
+			createSession: async () => undefined,
+		};
+		const controller = new RemoteDesktopController({
+			host,
+			identityId: owner.identityId,
+			deviceId: "owner-desktop",
+			instanceId: "instance-imagine",
+			send: frame => frames.push(frame),
+		});
+		controller.start();
+		acknowledgeRegistration(controller, frames);
+		request(controller, owner, { type: "subscribe", id: "imagine-owner-sub", sessionId: "session-imagine" });
+		request(controller, guest, { type: "subscribe", id: "imagine-guest-sub", sessionId: "session-imagine" });
+		const ownerSnapshot = response(frames, owner.connectionId, "snapshot");
+		const guestSnapshot = response(frames, guest.connectionId, "snapshot");
+		expect(ownerSnapshot?.type === "snapshot" ? ownerSnapshot.imagineModeEnabled : undefined).toBe(false);
+		expect(guestSnapshot?.type === "snapshot" ? guestSnapshot.imagineModeEnabled : undefined).toBe(false);
+		expect(ownerSnapshot?.type === "snapshot" ? ownerSnapshot.commands?.map(command => command.action) : []).toEqual([
+			"set_imagine",
+			"new_session",
+			"global_fast",
+		]);
+		expect(guestSnapshot?.type === "snapshot" ? guestSnapshot.commands?.map(command => command.action) : []).toEqual([
+			"new_session",
+		]);
+
+		request(controller, owner, {
+			type: "action",
+			id: "imagine-enable",
+			sessionId: "session-imagine",
+			action: { kind: "set_imagine", enabled: true },
+		});
+		await flush();
+		expect(response(frames, owner.connectionId, "ack")).toMatchObject({ id: "imagine-enable", accepted: true });
+		await new Promise(resolve => setTimeout(resolve, 60));
+		expect(response(frames, owner.connectionId, "delta")).toMatchObject({ imagineModeEnabled: true });
+
+		// Local `/imagine off` and imagine://build both use the session setter; the
+		// session event must update a subscribed phone without a remote action.
+		imagineModeEnabled = false;
+		for (const listener of listeners) listener();
+		await new Promise(resolve => setTimeout(resolve, 60));
+		expect(response(frames, owner.connectionId, "delta")).toMatchObject({ imagineModeEnabled: false });
+		controller.dispose();
+	});
+
+	test("publishes queue, CLI preset, and Imagine changes while the model is silent", async () => {
 		const sessionEvents = new Set<(event: AgentSessionEvent) => void>();
 		const emittedTypes: string[] = [];
 		const frames: RemoteDesktopFrame[] = [];
 		let queuedMessages = { steering: [] as string[], followUp: [] as string[], liveSteered: 0 };
 		let activePreset = "default";
+		let imagineModeEnabled = false;
 		const session = {
+			agentKind: "main",
 			sessionManager: {
 				getSessionId: () => "session-queue-silent",
 				getCwd: () => "/tmp/project",
@@ -227,6 +306,9 @@ describe("remote desktop controller", () => {
 			configuredThinkingLevel: () => undefined,
 			getAvailableModels: () => [],
 			getAvailableEffortSelectors: () => [],
+			get imagineModeEnabled() {
+				return imagineModeEnabled;
+			},
 			getQueuedMessages: () => queuedMessages,
 			getGoalModeState: () => undefined,
 			get promptPreset() {
@@ -296,8 +378,44 @@ describe("remote desktop controller", () => {
 		expect(response(frames, owner.connectionId, "delta")).toMatchObject({
 			promptPreset: "creative",
 		});
-		expect(emittedTypes).toEqual(["queue_update", "queue_update", "prompt_preset_changed"]);
-		expect(response(frames, owner.connectionId, "snapshot")?.type).toBe("snapshot");
+		imagineModeEnabled = true;
+		const imagineOnEvent: AgentSessionEvent = { type: "imagine_mode_changed", enabled: true };
+		emittedTypes.push(imagineOnEvent.type);
+		for (const listener of sessionEvents) listener(imagineOnEvent);
+		await new Promise(resolve => setTimeout(resolve, 60));
+		expect(response(frames, owner.connectionId, "delta")).toMatchObject({ imagineModeEnabled: true });
+		imagineModeEnabled = false;
+		const buildExitEvent: AgentSessionEvent = { type: "imagine_mode_changed", enabled: false };
+		emittedTypes.push(buildExitEvent.type);
+		for (const listener of sessionEvents) listener(buildExitEvent);
+		await new Promise(resolve => setTimeout(resolve, 60));
+		expect(response(frames, owner.connectionId, "delta")).toMatchObject({ imagineModeEnabled: false });
+		expect(emittedTypes).toEqual([
+			"queue_update",
+			"queue_update",
+			"prompt_preset_changed",
+			"imagine_mode_changed",
+			"imagine_mode_changed",
+		]);
+		const snapshot = response(frames, owner.connectionId, "snapshot");
+		expect(snapshot?.type).toBe("snapshot");
+		expect(snapshot?.type === "snapshot" ? snapshot.imagineModeEnabled : undefined).toBe(false);
+		expect(snapshot?.type === "snapshot" ? snapshot.commands?.map(command => command.action) : []).toEqual([
+			"set_imagine",
+			"new_session",
+			"interrupt",
+			"model",
+			"effort",
+			"prompt_preset",
+			"global_fast",
+			"compact",
+			"rewind",
+		]);
+		expect(
+			snapshot?.type === "snapshot"
+				? snapshot.commands?.find(command => command.action === "rewind")?.name
+				: undefined,
+		).toBe("/tree");
 		controller.dispose();
 	});
 
@@ -1931,6 +2049,173 @@ describe("remote desktop controller", () => {
 	});
 });
 
+describe("remote project file browsing", () => {
+	test("accepts the phone's quoted @path references for spaces", () => {
+		expect(extractFileMentions("@\"src/name with spaces.ts\" @'src/other file.ts'")).toEqual([
+			"src/name with spaces.ts",
+			"src/other file.ts",
+		]);
+	});
+
+	test("requires an authorized subscription and drops stale responses", async () => {
+		const fixture = controllerFixture();
+		const listed: Array<{ path: string; cursor: string | undefined; authorized: boolean }> = [];
+		fixture.host.getProjectFiles = async (requestedPath, cursor, authorization) => {
+			listed.push({ path: requestedPath, cursor, authorized: authorization.isAuthorized() });
+			return { path: requestedPath, entries: [{ name: "src", directory: true }], nextCursor: "100" };
+		};
+		request(fixture.controller, owner, { type: "subscribe", id: "files-owner-sub", sessionId: "session-1" });
+		request(fixture.controller, guest, { type: "subscribe", id: "files-guest-sub", sessionId: "session-1" });
+		request(fixture.controller, guest, {
+			type: "project_files",
+			id: "files-read-denied",
+			sessionId: "session-1",
+			path: "",
+		});
+		await flush();
+		expect(response(fixture.frames, guest.connectionId, "error")).toMatchObject({
+			id: "files-read-denied",
+			code: "read_only",
+		});
+		expect(listed).toHaveLength(0);
+
+		request(fixture.controller, guest, {
+			type: "control_request",
+			id: "files-control",
+			sessionId: "session-1",
+			action: "project_files",
+		});
+		await flush();
+		request(fixture.controller, owner, {
+			type: "control_decide",
+			id: "files-control-allow",
+			sessionId: "session-1",
+			requestId: "files-control",
+			decision: "allow_session",
+		});
+		await flush();
+		request(fixture.controller, guest, {
+			type: "project_files",
+			id: "files-guest-result",
+			sessionId: "session-1",
+			path: "",
+			cursor: "100",
+		});
+		await flush();
+		expect(response(fixture.frames, guest.connectionId, "project_files_result")).toMatchObject({
+			id: "files-guest-result",
+			sessionId: "session-1",
+			path: "",
+			entries: [{ name: "src", directory: true }],
+			nextCursor: "100",
+		});
+		expect(response(fixture.frames, owner.connectionId, "project_files_result")).toBeUndefined();
+		expect(listed).toEqual([{ path: "", cursor: "100", authorized: true }]);
+
+		let finishListing!: (page: { path: string; entries: { name: string; directory: boolean }[] }) => void;
+		fixture.host.getProjectFiles = () =>
+			new Promise(resolve => {
+				finishListing = resolve;
+			});
+		request(fixture.controller, owner, {
+			type: "project_files",
+			id: "files-stale-result",
+			sessionId: "session-1",
+			path: "src",
+		});
+		await flush();
+		fixture.setSessionId("session-2");
+		fixture.emit();
+		finishListing({ path: "src", entries: [] });
+		await flush();
+		expect(response(fixture.frames, owner.connectionId, "error")).toMatchObject({
+			id: "files-stale-result",
+			code: "session_changed",
+		});
+		fixture.controller.dispose();
+	});
+
+	test("confines real directory listing to the active cwd and hides project memory from collaborators", async () => {
+		const project = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-files-"));
+		const outside = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-files-outside-"));
+		const agentDir = path.join(project, "private-agent");
+		const memoryRoot = getMemoriesDir(agentDir);
+		try {
+			await fs.mkdir(path.join(project, ".omp", "agent", "memory"), { recursive: true });
+			await fs.writeFile(path.join(project, ".omp", "agent", "memory", "private.md"), "synthetic private memory");
+			await fs.mkdir(memoryRoot, { recursive: true });
+			await fs.writeFile(path.join(memoryRoot, "stored.md"), "synthetic stored project memory");
+			await fs.mkdir(path.join(project, "src"));
+			await fs.writeFile(path.join(project, "src", "name with spaces.ts"), "synthetic source");
+			await fs.writeFile(path.join(project, "bad\u0001name.ts"), "");
+			await fs.writeFile(path.join(outside, "secret.txt"), "synthetic outside secret");
+			await fs.symlink(outside, path.join(project, "escape"));
+			for (let index = 0; index < 101; index += 1) {
+				await fs.writeFile(path.join(project, `item-${String(index).padStart(3, "0")}.txt`), "");
+			}
+
+			const session = {
+				sessionManager: { getSessionId: () => "session-files", getCwd: () => project },
+				settings: { getAgentDir: () => agentDir },
+			} as unknown as AgentSession;
+			const host = createRemoteDesktopHost(session, {
+				getAsk: () => undefined,
+				answerAsk: () => false,
+				getAgents: () => [],
+				getTodos: () => [],
+			});
+			const ownerAuthorization: RemoteActionAuthorization = {
+				isOwner: true,
+				isAuthorized: () => true,
+				onRevoke: () => () => {},
+			};
+			const guestAuthorization: RemoteActionAuthorization = {
+				isOwner: false,
+				isAuthorized: () => true,
+				onRevoke: () => () => {},
+			};
+			const deniedAuthorization: RemoteActionAuthorization = {
+				isOwner: false,
+				isAuthorized: () => false,
+				onRevoke: () => () => {},
+			};
+			const ownerPage = await host.getProjectFiles?.("", undefined, ownerAuthorization);
+			expect(ownerPage?.entries.some(entry => entry.name === ".omp")).toBe(true);
+			expect(ownerPage?.entries.some(entry => entry.name === "private-agent")).toBe(true);
+			expect(ownerPage?.entries.some(entry => entry.name === "escape")).toBe(false);
+
+			const guestFirst = await host.getProjectFiles?.("", undefined, guestAuthorization);
+			expect(guestFirst?.entries).toHaveLength(100);
+			expect(guestFirst?.nextCursor).toBe("100");
+			expect(guestFirst?.entries[0]).toEqual({ name: "src", directory: true });
+			expect(
+				guestFirst?.entries.some(
+					entry =>
+						entry.name === ".omp" ||
+						entry.name === "private-agent" ||
+						entry.name === "escape" ||
+						/[\u0000-\u001f\u007f-\u009f]/.test(entry.name),
+				),
+			).toBe(false);
+			const guestSecond = await host.getProjectFiles?.("", guestFirst?.nextCursor, guestAuthorization);
+			expect(guestSecond?.entries.length).toBeGreaterThan(0);
+			expect(guestSecond?.nextCursor).toBeUndefined();
+			expect(
+				await host.getProjectFiles?.("../omp-remote-files-outside", undefined, ownerAuthorization),
+			).toBeUndefined();
+			expect(await host.getProjectFiles?.("escape", undefined, ownerAuthorization)).toBeUndefined();
+			expect(await host.getProjectFiles?.(".omp", undefined, guestAuthorization)).toBeUndefined();
+			expect(
+				await host.getProjectFiles?.(path.relative(project, memoryRoot), undefined, guestAuthorization),
+			).toBeUndefined();
+			expect(await host.getProjectFiles?.("", undefined, deniedAuthorization)).toBeUndefined();
+		} finally {
+			await fs.rm(project, { recursive: true, force: true });
+			await fs.rm(outside, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("remote session action adapter", () => {
 	test("reports pending asks as waiting and active runs as working between streams", () => {
 		let isStreaming = false;
@@ -2250,8 +2535,17 @@ describe("remote session action adapter", () => {
 		const calls: Array<{ kind: string; value?: unknown }> = [];
 		const model = { provider: "openai", id: "gpt-test" };
 		let sessionId = "session-1";
+		let imagineModeEnabled = false;
 		const session = {
+			agentKind: "main",
 			sessionManager: { getSessionId: () => sessionId },
+			get imagineModeEnabled() {
+				return imagineModeEnabled;
+			},
+			setImagineMode: async (enabled: boolean) => {
+				imagineModeEnabled = enabled;
+				calls.push({ kind: "imagine", value: enabled });
+			},
 			sendUserMessage: async (content: unknown, options: unknown) => {
 				calls.push({ kind: "send", value: { content, options } });
 			},
@@ -2307,6 +2601,14 @@ describe("remote session action adapter", () => {
 		await host.applyAction({ kind: "ask", askId: "ask-1", answers: { choice: "yes" } }, guest);
 		await host.applyAction({ kind: "model", model: "openai/gpt-test" }, guest);
 		await host.applyAction({ kind: "effort", effort: "high" }, guest);
+		await expect(host.applyAction({ kind: "set_imagine", enabled: true }, guest)).rejects.toThrow(
+			"Only the computer owner can change Imagine mode.",
+		);
+		await host.applyAction({ kind: "set_imagine", enabled: true }, owner, {
+			isOwner: true,
+			isAuthorized: () => true,
+			onRevoke: () => () => {},
+		});
 		expect(await host.createSession(guest)).toBe("session-2");
 
 		expect(calls.filter(call => call.kind === "send")).toHaveLength(1);
@@ -2342,6 +2644,8 @@ describe("remote session action adapter", () => {
 		expect(calls.some(call => call.kind === "ask")).toBe(true);
 		expect(calls.some(call => call.kind === "model")).toBe(true);
 		expect(calls.find(call => call.kind === "effort")?.value).toBe("high");
+		expect(imagineModeEnabled).toBe(true);
+		expect(calls.find(call => call.kind === "imagine")?.value).toBe(true);
 		expect(calls.some(call => call.kind === "new_session")).toBe(true);
 
 		const rejected = {

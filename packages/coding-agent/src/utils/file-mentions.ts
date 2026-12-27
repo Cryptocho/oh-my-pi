@@ -49,6 +49,17 @@ async function resolveMentionPath(
 	filePath: string,
 	cwd: string,
 ): Promise<{ resolvedPath: string; absolutePath: string } | null> {
+	if (filePath.startsWith("./") || filePath.startsWith(".\\")) {
+		try {
+			const root = await fs.realpath(cwd);
+			const absolutePath = await fs.realpath(path.resolve(root, filePath));
+			const relative = path.relative(root, absolutePath);
+			if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
+			return { resolvedPath: filePath, absolutePath };
+		} catch {
+			return null;
+		}
+	}
 	// Exact resolution only. The TUI @-selector inserts the real, complete path, so a
 	// mention that does not resolve to an existing file or directory is prose, not a file
 	// reference. Fuzzy/prefix guessing here previously dragged in unrelated same-named

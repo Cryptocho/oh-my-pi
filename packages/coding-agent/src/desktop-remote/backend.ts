@@ -1113,7 +1113,11 @@ export class DesktopRemoteBackend {
 				throw new DesktopRemoteError("Remote setup changed while beginning the image upload.", "stale_selection");
 			}
 			const transferId = requiredString(response.transferId, "transferId");
-			if (!Number.isSafeInteger(response.nextOffset) || response.nextOffset !== 0 || this.#imageUploads.has(transferId)) {
+			if (
+				!Number.isSafeInteger(response.nextOffset) ||
+				response.nextOffset !== 0 ||
+				this.#imageUploads.has(transferId)
+			) {
 				throw new DesktopRemoteError("Remote returned an invalid image transfer.", "invalid_response");
 			}
 			this.#imageUploads.set(transferId, { target: selected, size, nextOffset: 0, lastActivityAt: Date.now() });
@@ -1172,7 +1176,10 @@ export class DesktopRemoteBackend {
 		const transferId = requiredString(params.transferId, "transferId");
 		const upload = this.#imageUploads.get(transferId);
 		if (upload && !sameRemoteTarget(upload.target, selected)) {
-			throw new DesktopRemoteError("The image transfer belongs to a different remote session.", "transfer_not_found");
+			throw new DesktopRemoteError(
+				"The image transfer belongs to a different remote session.",
+				"transfer_not_found",
+			);
 		}
 		const response = await this.#route(
 			selected.instanceId,
@@ -1238,7 +1245,13 @@ export class DesktopRemoteBackend {
 		}
 		let response: JsonObject;
 		try {
-			response = await this.#route(selected.instanceId, "action", { sessionId: selected.sessionId, action }, "ack", selected);
+			response = await this.#route(
+				selected.instanceId,
+				"action",
+				{ sessionId: selected.sessionId, action },
+				"ack",
+				selected,
+			);
 		} catch (error) {
 			if (error instanceof DesktopRemoteError && ["read_only", "transfer_not_found"].includes(error.code)) {
 				for (const transferId of imageTransferIds) this.#removeImageUpload(transferId);
@@ -1265,7 +1278,10 @@ export class DesktopRemoteBackend {
 		const seen = new Set<string>();
 		for (const transferId of transferIds) {
 			if (seen.has(transferId)) {
-				throw new DesktopRemoteError("A remote image transfer was referenced more than once.", "duplicate_transfer");
+				throw new DesktopRemoteError(
+					"A remote image transfer was referenced more than once.",
+					"duplicate_transfer",
+				);
 			}
 			seen.add(transferId);
 			const upload = this.#findImageUpload(target, transferId);
@@ -1941,7 +1957,10 @@ function toRemoteInstance(value: unknown): RemoteInstance | undefined {
 function remoteActionImageTransfers(action: RemoteAction): string[] {
 	if (!("images" in action) || action.images === undefined) return [];
 	if (!Array.isArray(action.images) || action.images.length > REMOTE_IMAGE_MAX_UPLOADS) {
-		throw new DesktopRemoteError("Remote image attachments are invalid or exceed the per-action limit.", "upload_budget_exceeded");
+		throw new DesktopRemoteError(
+			"Remote image attachments are invalid or exceed the per-action limit.",
+			"upload_budget_exceeded",
+		);
 	}
 	return action.images.map(image => {
 		const transferId = isObject(image) ? optionalString(image.transferId) : undefined;
@@ -1976,9 +1995,7 @@ function sameRemoteTarget(
 	right: { computerId: string; instanceId: string; sessionId: string },
 ): boolean {
 	return (
-		left.computerId === right.computerId &&
-		left.instanceId === right.instanceId &&
-		left.sessionId === right.sessionId
+		left.computerId === right.computerId && left.instanceId === right.instanceId && left.sessionId === right.sessionId
 	);
 }
 
@@ -2002,6 +2019,11 @@ function parseRemoteAction(value: unknown): RemoteAction {
 			throw new DesktopRemoteError("Global Fast needs an on/off value.", "invalid_action");
 		return { kind: "global_fast", enabled: value.enabled };
 	}
+	if (value.kind === "set_imagine") {
+		if (typeof value.enabled !== "boolean")
+			throw new DesktopRemoteError("Imagine mode needs an on/off value.", "invalid_action");
+		return { kind: "set_imagine", enabled: value.enabled };
+	}
 	if (["interrupt", "new_session", "ask", "model", "effort", "compact", "rewind"].includes(value.kind)) {
 		return value as unknown as RemoteAction;
 	}
@@ -2019,7 +2041,9 @@ function parseControlRequestAction(value: unknown): string {
 		"ask",
 		"model",
 		"effort",
+		"set_imagine",
 		"prompt_preset",
+		"project_files",
 		"compact",
 		"rewind",
 	]);

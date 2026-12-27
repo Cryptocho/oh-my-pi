@@ -1115,6 +1115,50 @@ class RemoteQueuedMessages {
   }
 }
 
+class RemoteCommand {
+  const RemoteCommand({
+    required this.name,
+    required this.action,
+    this.description,
+  });
+
+  final String name;
+  final String action;
+  final String? description;
+
+  factory RemoteCommand.fromJson(JsonMap json) => RemoteCommand(
+    name: _string(json, 'name'),
+    action: _string(json, 'action'),
+    description: json['description'] is String
+        ? json['description']! as String
+        : null,
+  );
+}
+
+class RemoteProjectFile {
+  const RemoteProjectFile({required this.name, required this.directory});
+
+  final String name;
+  final bool directory;
+
+  factory RemoteProjectFile.fromJson(JsonMap json) => RemoteProjectFile(
+    name: _string(json, 'name'),
+    directory: _bool(json, 'directory'),
+  );
+}
+
+class RemoteProjectFilesPage {
+  const RemoteProjectFilesPage({
+    required this.path,
+    required this.entries,
+    this.nextCursor,
+  });
+
+  final String path;
+  final List<RemoteProjectFile> entries;
+  final String? nextCursor;
+}
+
 class RemoteSnapshot {
   const RemoteSnapshot({
     required this.sessionId,
@@ -1142,6 +1186,9 @@ class RemoteSnapshot {
     this.promptPresets = const ['default'],
     this.fastModeActive = false,
     this.globalFastModeEnabled = false,
+    this.imagineModeEnabled,
+    this.commands = const [],
+    this.commandsKnown = false,
   });
 
   final String sessionId;
@@ -1169,6 +1216,9 @@ class RemoteSnapshot {
   final List<String> promptPresets;
   final bool fastModeActive;
   final bool globalFastModeEnabled;
+  final bool? imagineModeEnabled;
+  final List<RemoteCommand> commands;
+  final bool commandsKnown;
 
   factory RemoteSnapshot.fromJson(JsonMap json) => RemoteSnapshot(
     sessionId: _string(json, 'sessionId'),
@@ -1220,6 +1270,16 @@ class RemoteSnapshot {
         .toList(growable: false),
     fastModeActive: _bool(json, 'fastModeActive'),
     globalFastModeEnabled: _bool(json, 'globalFastModeEnabled'),
+    imagineModeEnabled: json['imagineModeEnabled'] is bool
+        ? json['imagineModeEnabled']! as bool
+        : null,
+    commands: _maps(json['commands'])
+        .map(RemoteCommand.fromJson)
+        .where(
+          (command) => command.name.isNotEmpty && command.action.isNotEmpty,
+        )
+        .toList(growable: false),
+    commandsKnown: json.containsKey('commands'),
   );
 }
 

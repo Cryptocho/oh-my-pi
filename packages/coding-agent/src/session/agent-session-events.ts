@@ -94,6 +94,7 @@ export type AgentSessionEvent =
 	| { type: "retry_fallback_applied"; from: string; to: string; role: string; reason?: string }
 	| { type: "retry_fallback_succeeded"; model: string; role: string }
 	| { type: "model_changed" }
+	| { type: "imagine_mode_changed"; enabled: boolean }
 	| {
 			type: "fast_mode_changed";
 			active: boolean;

@@ -144,6 +144,7 @@ const sessionEventTypes: Record<WireSessionEvent["type"], true> = {
 	retry_fallback_applied: true,
 	retry_fallback_succeeded: true,
 	model_changed: true,
+	imagine_mode_changed: true,
 	fast_mode_changed: true,
 	prompt_preset_changed: true,
 	config_warnings_changed: true,

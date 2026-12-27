@@ -228,6 +228,8 @@ export interface RemoteSessionProjection {
 	before?: string;
 	branchRevision?: number;
 	queuedMessages?: RemoteQueuedMessages;
+	imagineModeEnabled?: boolean;
+	commands?: RemoteCommand[];
 	promptPreset?: string;
 	promptPresets?: string[];
 	ask?: RemoteAsk;
@@ -245,6 +247,24 @@ export interface RemoteSessionProjection {
 	globalFastModeEnabled?: boolean;
 }
 
+/** A host-supported command backed by a structured remote action. */
+export interface RemoteCommand {
+	name: string;
+	action: string;
+	description?: string;
+}
+
+export interface RemoteProjectFileEntry {
+	name: string;
+	directory: boolean;
+}
+
+export interface RemoteProjectFilesResult {
+	path: string;
+	entries: RemoteProjectFileEntry[];
+	nextCursor?: string;
+}
+
 /** Displayable user messages that have not yet appeared in the transcript. */
 export interface RemoteQueuedMessages {
 	steering: string[];
@@ -260,6 +280,7 @@ export type RemoteAction =
 	| { kind: "ask"; askId: string; answers: Record<string, string | string[]> }
 	| { kind: "model"; model: string }
 	| { kind: "effort"; effort: string }
+	| { kind: "set_imagine"; enabled: boolean }
 	| { kind: "global_fast"; enabled?: boolean }
 	| { kind: "compact"; operationId: string; mode?: string; focus?: string }
 	| {
@@ -291,6 +312,7 @@ export type RemoteSessionAction =
 	| { kind: "ask"; askId: string; answers: Record<string, string | string[]> }
 	| { kind: "model"; model: string }
 	| { kind: "effort"; effort: string }
+	| { kind: "set_imagine"; enabled: boolean }
 	| { kind: "global_fast"; enabled?: boolean }
 	| { kind: "compact"; operationId: string; mode?: string; focus?: string }
 	| { kind: "rewind"; operation: "tree"; operationId: string; before?: string }
@@ -321,6 +343,7 @@ export type RemoteRequest =
 			branchRevision?: number;
 	  }
 	| { type: "attachment"; id: string; sessionId: string; attachmentId: string; offset: number }
+	| { type: "project_files"; id: string; sessionId: string; path: string; cursor?: string }
 	| { type: "image_begin"; id: string; sessionId: string; mime: string; size: number; name?: string }
 	| { type: "image_chunk"; id: string; sessionId: string; transferId: string; offset: number; data: string }
 	| { type: "image_cancel"; id: string; sessionId: string; transferId: string }
@@ -349,6 +372,8 @@ export type RemoteSessionResponse =
 			before?: string;
 			branchRevision?: number;
 			queuedMessages?: RemoteQueuedMessages;
+			imagineModeEnabled?: boolean;
+			commands?: RemoteCommand[];
 			promptPreset?: string;
 			promptPresets?: string[];
 			rights: RemoteRights;
@@ -406,6 +431,7 @@ export type RemoteSessionResponse =
 			offset: number;
 			data: string;
 	  }
+	| ({ type: "project_files_result"; id: string; sessionId: string } & RemoteProjectFilesResult)
 	| { type: "image_upload"; id: string; sessionId: string; transferId: string; nextOffset: number }
 	| {
 			type: "delta";
@@ -425,6 +451,8 @@ export type RemoteSessionResponse =
 			compactModes?: string[];
 			branchSummaryEnabled?: boolean;
 			queuedMessages?: RemoteQueuedMessages;
+			imagineModeEnabled?: boolean;
+			commands?: RemoteCommand[];
 			promptPreset?: string;
 			promptPresets?: string[];
 			fastModeActive?: boolean;
@@ -485,6 +513,11 @@ export interface RemoteDesktopHost {
 		offset: number,
 		length: number,
 	): Promise<{ mime: string; size: number; bytes: Uint8Array } | undefined>;
+	getProjectFiles?(
+		path: string,
+		cursor: string | undefined,
+		authorization: RemoteActionAuthorization,
+	): Promise<RemoteProjectFilesResult | undefined>;
 	subscribe(listener: () => void): () => void;
 	applyAction(
 		action: RemoteSessionAction,

@@ -38,6 +38,11 @@ const MAX_IMAGE_CHUNK_BYTES: usize = 128 * 1024;
 const MAX_IMAGE_CHUNK_BASE64_BYTES: usize = MAX_IMAGE_CHUNK_BYTES.div_ceil(3) * 4;
 const MAX_BLOCK_TEXT_CHUNK_BYTES: u64 = 64 * 1024;
 const MAX_REPORT_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_PROJECT_FILES_PAGE: usize = 100;
+const MAX_PROJECT_FILE_PATH_BYTES: usize = 4096;
+const MAX_PROJECT_FILE_CURSOR_CHARS: usize = 256;
+const MAX_PROJECT_FILE_NAME_BYTES: usize = 255;
+const MAX_STATUS_COMMANDS: usize = 128;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_CONNECTIONS: usize = 64;
 const MAX_INSTANCES: usize = 256;
@@ -92,6 +97,7 @@ enum RouteKind {
 	Report,
 	QuotaReset,
 	BlockText,
+	ProjectFiles,
 }
 
 #[derive(Clone)]
@@ -1933,6 +1939,7 @@ impl Relay {
 					"report" => RouteKind::Report,
 					"quota_reset" => RouteKind::QuotaReset,
 					"block_text" => RouteKind::BlockText,
+					"project_files" => RouteKind::ProjectFiles,
 					_ => RouteKind::Session,
 				},
 				operation:             if payload_type == "report" {
@@ -1940,6 +1947,11 @@ impl Relay {
 				} else if payload_type == "quota_reset" {
 					payload
 						.get("action")
+						.and_then(Value::as_str)
+						.map(str::to_owned)
+				} else if payload_type == "project_files" {
+					payload
+						.get("path")
 						.and_then(Value::as_str)
 						.map(str::to_owned)
 				} else {
@@ -2049,7 +2061,9 @@ impl Relay {
 				|| pending.desktop_connection_id != connection_id
 				|| matches!(pending.kind, RouteKind::Report | RouteKind::QuotaReset)
 				|| (pending.kind == RouteKind::BlockText
-					&& !matches!(payload_type, "block_text" | "error")))
+					&& !matches!(payload_type, "block_text" | "error"))
+				|| (pending.kind == RouteKind::ProjectFiles
+					&& !matches!(payload_type, "project_files_result" | "error")))
 		{
 			return Err("request_not_found");
 		}
@@ -2057,6 +2071,13 @@ impl Relay {
 			&& pending
 				.as_ref()
 				.is_none_or(|pending| pending.kind != RouteKind::BlockText)
+		{
+			return Err("request_not_found");
+		}
+		if payload_type == "project_files_result"
+			&& pending
+				.as_ref()
+				.is_none_or(|pending| pending.kind != RouteKind::ProjectFiles)
 		{
 			return Err("request_not_found");
 		}
@@ -2077,6 +2098,23 @@ impl Relay {
 				!= payload.get("sessionId").and_then(Value::as_str)
 		{
 			return Err("stale_session");
+		}
+		if payload_type == "project_files_result" {
+			if recipient
+				.subscription
+				.as_ref()
+				.map(|subscription| subscription.session_id.as_str())
+				!= payload.get("sessionId").and_then(Value::as_str)
+			{
+				return Err("stale_session");
+			}
+			if pending
+				.as_ref()
+				.and_then(|pending| pending.operation.as_deref())
+				!= payload.get("path").and_then(Value::as_str)
+			{
+				return Err("invalid_payload");
+			}
 		}
 		if payload_type == "delta"
 			&& recipient
@@ -3540,7 +3578,44 @@ fn validate_status(status: &Value) -> Result<(), ()> {
 			return Err(());
 		}
 	}
+	if !validate_session_capability_fields(object) {
+		return Err(());
+	}
 	Ok(())
+}
+
+fn validate_session_capability_fields(object: &serde_json::Map<String, Value>) -> bool {
+	if object
+		.get("imagineModeEnabled")
+		.is_some_and(|value| !value.is_boolean())
+	{
+		return false;
+	}
+	object.get("commands").is_none_or(|value| {
+		let Some(commands) = value.as_array() else {
+			return false;
+		};
+		commands.len() <= MAX_STATUS_COMMANDS
+			&& commands.iter().all(|command| {
+				let Some(command) = command.as_object() else {
+					return false;
+				};
+				has_only_fields(command, &["name", "action", "description"])
+					&& command
+						.get("name")
+						.and_then(Value::as_str)
+						.is_some_and(|name| !name.is_empty() && valid_text(name, 128))
+					&& command
+						.get("action")
+						.and_then(Value::as_str)
+						.is_some_and(valid_identifier)
+					&& command.get("description").is_none_or(|description| {
+						description
+							.as_str()
+							.is_some_and(|description| valid_text(description, 1024))
+					})
+			})
+	})
 }
 
 fn parse_launch_registration(frame: &Value) -> Option<(String, Vec<LaunchProject>)> {
@@ -4093,6 +4168,10 @@ fn validate_action_payload(payload: &Value) -> bool {
 			.get("effort")
 			.and_then(Value::as_str)
 			.is_some_and(|effort| effort.len() <= 128),
+		Some("set_imagine") => {
+			has_only_fields(action, &["kind", "enabled"])
+				&& action.get("enabled").is_some_and(Value::is_boolean)
+		},
 		Some("global_fast") => action.get("enabled").is_none_or(Value::is_boolean),
 		Some("prompt_preset") => action
 			.get("preset")
@@ -4269,9 +4348,84 @@ fn validate_routed_request(payload: &Value) -> bool {
 				&& payload.get("open").is_some_and(Value::is_boolean)
 		},
 		Some("report") => validate_report_request(payload),
+		Some("project_files") => validate_project_files_request(payload),
 		Some("quota_reset") => validate_quota_reset_request(payload),
 		_ => true,
 	}
+}
+
+fn valid_project_file_path(path: &str) -> bool {
+	path.len() <= MAX_PROJECT_FILE_PATH_BYTES
+		&& !path.starts_with('/')
+		&& !path.contains('\\')
+		&& !path.chars().any(char::is_control)
+		&& (path.is_empty()
+			|| path
+				.split('/')
+				.all(|segment| !segment.is_empty() && !matches!(segment, "." | "..")))
+}
+
+fn valid_project_file_cursor(cursor: &str) -> bool {
+	!cursor.is_empty()
+		&& cursor.chars().count() <= MAX_PROJECT_FILE_CURSOR_CHARS
+		&& !cursor.chars().any(char::is_control)
+}
+
+fn valid_project_file_name(name: &str) -> bool {
+	!name.is_empty()
+		&& name.len() <= MAX_PROJECT_FILE_NAME_BYTES
+		&& !name.chars().any(char::is_control)
+		&& !name.contains(['/', '\\'])
+		&& !matches!(name, "." | "..")
+}
+
+fn validate_project_files_request(payload: &Value) -> bool {
+	let Some(object) = payload.as_object() else {
+		return false;
+	};
+	payload.get("type").and_then(Value::as_str) == Some("project_files")
+		&& has_only_fields(object, &["type", "id", "sessionId", "path", "cursor"])
+		&& payload
+			.get("path")
+			.and_then(Value::as_str)
+			.is_some_and(valid_project_file_path)
+		&& payload
+			.get("cursor")
+			.is_none_or(|cursor| cursor.as_str().is_some_and(valid_project_file_cursor))
+}
+
+fn validate_project_files_result(payload: &Value) -> bool {
+	let Some(object) = payload.as_object() else {
+		return false;
+	};
+	let Some(entries) = payload.get("entries").and_then(Value::as_array) else {
+		return false;
+	};
+	payload.get("type").and_then(Value::as_str) == Some("project_files_result")
+		&& has_only_fields(object, &["type", "id", "sessionId", "path", "entries", "nextCursor"])
+		&& payload
+			.get("sessionId")
+			.and_then(Value::as_str)
+			.is_some_and(|session_id| !session_id.is_empty() && valid_text(session_id, 256))
+		&& payload
+			.get("path")
+			.and_then(Value::as_str)
+			.is_some_and(valid_project_file_path)
+		&& entries.len() <= MAX_PROJECT_FILES_PAGE
+		&& entries.iter().all(|entry| {
+			let Some(entry) = entry.as_object() else {
+				return false;
+			};
+			has_only_fields(entry, &["name", "directory"])
+				&& entry
+					.get("name")
+					.and_then(Value::as_str)
+					.is_some_and(valid_project_file_name)
+				&& entry.get("directory").is_some_and(Value::is_boolean)
+		})
+		&& payload
+			.get("nextCursor")
+			.is_none_or(|cursor| cursor.as_str().is_some_and(valid_project_file_cursor))
 }
 
 fn validate_quota_reset_request(payload: &Value) -> bool {
@@ -4400,6 +4554,10 @@ fn validate_response_payload(payload: &Value) -> bool {
 				&& payload.get("data").is_some_and(Value::is_object)
 				&& payload.get("sessionId").is_none()
 		},
+		Some("project_files_result") => validate_project_files_result(payload),
+		Some("snapshot" | "delta") => payload
+			.as_object()
+			.is_some_and(validate_session_capability_fields),
 		_ => true,
 	}
 }
@@ -4521,6 +4679,7 @@ fn is_request_type(kind: &str) -> bool {
 			| "control_decide"
 			| "control_revoke"
 			| "action"
+			| "project_files"
 	)
 }
 
@@ -4892,6 +5051,318 @@ mod tests {
 		})
 		.await
 		.expect("instance event timed out");
+	}
+
+	#[tokio::test]
+	async fn imagine_and_project_files_route_over_local_websocket_with_actor_targeting() {
+		let root = tempfile::tempdir().expect("temporary store");
+		let store = Arc::new(Store::open(&root.path().join("remote.sqlite3")).expect("open store"));
+		let (code, _) = store
+			.issue_activation_code(1, 60_000)
+			.expect("issue identity code");
+		let (desktop_credential, desktop) = store
+			.activate(&code, "Alice", DeviceKind::Desktop, "Computer")
+			.expect("activate computer");
+		let (phone_credential, phone) = store
+			.activate(&code, "Alice", DeviceKind::Phone, "Phone")
+			.expect("activate phone");
+		let (collaborator_code, _) = store
+			.issue_activation_code(2, 60_000)
+			.expect("issue collaborator identity code");
+		let (collaborator_credential, collaborator) = store
+			.activate(&collaborator_code, "Bob", DeviceKind::Phone, "Collaborator phone")
+			.expect("activate collaborator phone");
+		let (pairing_code, ..) = store
+			.begin_pairing(&desktop, "Computer")
+			.expect("begin pairing");
+		store
+			.confirm_pairing(&phone, &pairing_code)
+			.expect("pair phone");
+
+		let relay = Relay::new(store, None).expect("create relay");
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+			.await
+			.expect("bind local relay");
+		let address = listener.local_addr().expect("local relay address");
+		let app = Router::new()
+			.route("/v1", get(websocket))
+			.with_state(WsState {
+				relay,
+				heartbeat_interval: Duration::from_secs(60),
+				heartbeat_timeout: Duration::from_secs(120),
+			});
+		let server = tokio::spawn(async move {
+			axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+				.await
+				.expect("serve local relay");
+		});
+		let url = format!("ws://{address}/v1");
+		let mut desktop_socket = test_connect(&url, &desktop_credential).await;
+		let mut phone_socket = test_connect(&url, &phone_credential).await;
+		let mut collaborator_socket = test_connect(&url, &collaborator_credential).await;
+		test_register_instance(&mut desktop_socket, "instance", "session").await;
+
+		for (socket, id) in [
+			(&mut phone_socket, "owner-subscribe"),
+			(&mut collaborator_socket, "collaborator-subscribe"),
+		] {
+			socket
+				.send(ClientMessage::Text(
+					json!({
+						"v":1,
+						"type":"send",
+						"instanceId":"instance",
+						"payload":{"type":"subscribe","id":id,"sessionId":"session"}
+					})
+					.to_string()
+					.into(),
+				))
+				.await
+				.expect("send subscribe");
+		}
+		let owner_subscription = test_receive_json(&mut desktop_socket).await;
+		let collaborator_subscription = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(owner_subscription["from"]["identityId"], phone.identity_id);
+		assert_eq!(collaborator_subscription["from"]["identityId"], collaborator.identity_id);
+		let owner_connection_id = owner_subscription["from"]["connectionId"]
+			.as_str()
+			.expect("owner connection ID");
+		let collaborator_connection_id = collaborator_subscription["from"]["connectionId"]
+			.as_str()
+			.expect("collaborator connection ID");
+
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"project_files",
+						"id":"files-invalid",
+						"sessionId":"session",
+						"path":"../outside"
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send invalid project path");
+		let invalid_path = test_receive_json(&mut phone_socket).await;
+		assert_eq!(invalid_path["type"], "error");
+		assert_eq!(invalid_path["code"], "invalid_payload");
+
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"project_files",
+						"id":"files-request",
+						"sessionId":"session",
+						"path":"src"
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send project files request");
+		let request = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(request["type"], "request");
+		assert_eq!(request["payload"]["type"], "project_files");
+		assert_eq!(request["payload"]["path"], "src");
+		assert_eq!(request["from"]["identityId"], phone.identity_id);
+
+		let result = json!({
+			"type":"project_files_result",
+			"id":"files-request",
+			"sessionId":"session",
+			"path":"src",
+			"entries":[{"name":"main.ts","directory":false}]
+		});
+		desktop_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"deliver",
+					"id":"wrong-file-target",
+					"to":collaborator_connection_id,
+					"payload":result
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("attempt wrong actor delivery");
+		assert_eq!(test_receive_json(&mut desktop_socket).await["code"], "request_not_found");
+
+		let mut wrong_path = result.clone();
+		wrong_path["path"] = json!("src/elsewhere");
+		desktop_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"deliver",
+					"id":"wrong-file-path",
+					"to":owner_connection_id,
+					"payload":wrong_path
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("attempt mismatched path delivery");
+		assert_eq!(test_receive_json(&mut desktop_socket).await["code"], "invalid_payload");
+
+		let mut wrong_session = result.clone();
+		wrong_session["sessionId"] = json!("stale-session");
+		desktop_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"deliver",
+					"id":"wrong-file-session",
+					"to":owner_connection_id,
+					"payload":wrong_session
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("attempt stale session delivery");
+		assert_eq!(test_receive_json(&mut desktop_socket).await["code"], "stale_session");
+
+		desktop_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"deliver",
+					"id":"file-delivery",
+					"to":owner_connection_id,
+					"payload":result
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("deliver project file list");
+		let delivered = test_receive_json(&mut phone_socket).await;
+		assert_eq!(delivered["payload"]["type"], "project_files_result");
+		assert_eq!(delivered["payload"]["entries"][0]["name"], "main.ts");
+		assert_eq!(test_receive_json(&mut desktop_socket).await["type"], "ok");
+
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"action",
+						"id":"imagine-owner",
+						"sessionId":"session",
+						"action":{"kind":"set_imagine","enabled":true}
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send Imagine toggle");
+		let imagine_request = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(imagine_request["payload"]["action"]["kind"], "set_imagine");
+		assert_eq!(imagine_request["payload"]["action"]["enabled"], true);
+		assert_eq!(imagine_request["from"]["identityId"], phone.identity_id);
+		desktop_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"deliver",
+					"id":"imagine-ack-delivery",
+					"to":owner_connection_id,
+					"payload":{
+						"type":"ack",
+						"id":"imagine-owner",
+						"accepted":true
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("deliver Imagine acknowledgement");
+		let imagine_ack = test_receive_json(&mut phone_socket).await;
+		assert_eq!(imagine_ack["payload"]["type"], "ack");
+		assert_eq!(imagine_ack["payload"]["accepted"], true);
+		assert_eq!(test_receive_json(&mut desktop_socket).await["type"], "ok");
+
+		for (kind, accepted) in [("send", true), ("steer", false)] {
+			let id = format!("{kind}-ack");
+			phone_socket
+				.send(ClientMessage::Text(
+					json!({
+						"v":1,
+						"type":"send",
+						"instanceId":"instance",
+						"payload":{
+							"type":"action",
+							"id":id,
+							"sessionId":"session",
+							"action":{"kind":kind,"text":"local acknowledgement test"}
+						}
+					})
+					.to_string()
+					.into(),
+				))
+				.await
+				.expect("send text action");
+			let request = test_receive_json(&mut desktop_socket).await;
+			assert_eq!(request["payload"]["action"]["kind"], kind);
+			assert_eq!(request["from"]["identityId"], phone.identity_id);
+			test_host_deliver(
+				&mut desktop_socket,
+				owner_connection_id,
+				&format!("{kind}-ack-delivery"),
+				json!({
+					"type":"ack",
+					"id":id,
+					"accepted":accepted,
+					"message":if accepted { "已接受" } else { "控制权已撤销" }
+				}),
+			)
+			.await;
+			let delivered_ack = test_receive_json(&mut phone_socket).await;
+			assert_eq!(delivered_ack["payload"]["type"], "ack");
+			assert_eq!(delivered_ack["payload"]["accepted"], accepted);
+		}
+
+		collaborator_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"action",
+						"id":"imagine-collaborator",
+						"sessionId":"session",
+						"action":{"kind":"set_imagine","enabled":false}
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send collaborative Imagine request");
+		let collaborative_request = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(collaborative_request["from"]["identityId"], collaborator.identity_id);
+		assert_eq!(collaborative_request["payload"]["action"]["kind"], "set_imagine");
+
+		server.abort();
 	}
 
 	#[tokio::test]
@@ -7350,6 +7821,109 @@ setTimeout(() => fail(6), 5000);
 	}
 
 	#[test]
+	fn set_imagine_action_uses_a_strict_typed_envelope() {
+		for enabled in [true, false] {
+			assert!(validate_routed_request(&json!({
+				"type":"action",
+				"id":"imagine",
+				"sessionId":"session",
+				"action":{"kind":"set_imagine","enabled":enabled}
+			})));
+		}
+		for action in [
+			json!({"kind":"set_imagine"}),
+			json!({"kind":"set_imagine","enabled":"true"}),
+			json!({"kind":"set_imagine","enabled":true,"command":"anything"}),
+		] {
+			assert!(!validate_routed_request(&json!({
+				"type":"action",
+				"id":"imagine",
+				"sessionId":"session",
+				"action":action
+			})));
+		}
+	}
+
+	#[test]
+	fn project_files_routes_validate_relative_paths_and_bounded_pages() {
+		let request = json!({
+			"type":"project_files",
+			"id":"files-1",
+			"sessionId":"session",
+			"path":"src/中文 project",
+			"cursor":"opaque-page-2"
+		});
+		assert!(validate_routed_request(&request));
+		assert!(validate_routed_request(&json!({
+			"type":"project_files",
+			"id":"files-root",
+			"sessionId":"session",
+			"path":""
+		})));
+		for path in ["/etc", "../outside", "src/../outside", "src//file", r"src\file"] {
+			assert!(!validate_routed_request(&json!({
+				"type":"project_files",
+				"id":"files-invalid",
+				"sessionId":"session",
+				"path":path
+			})));
+		}
+		assert!(!validate_routed_request(&json!({
+			"type":"project_files",
+			"id":"files-invalid",
+			"sessionId":"session",
+			"path":"src",
+			"cursor":null
+		})));
+		assert!(!validate_routed_request(&json!({
+			"type":"project_files",
+			"id":"files-invalid",
+			"sessionId":"session",
+			"path":"src",
+			"extra":true
+		})));
+
+		let result = json!({
+			"type":"project_files_result",
+			"id":"files-1",
+			"sessionId":"session",
+			"path":"src/中文 project",
+			"entries":[
+				{"name":"nested dir","directory":true},
+				{"name":"file.ts","directory":false}
+			],
+			"nextCursor":"opaque-page-3"
+		});
+		assert!(validate_response_payload(&result));
+		for invalid in [
+			json!({
+				"type":"project_files_result",
+				"id":"files-1",
+				"sessionId":"session",
+				"path":"src",
+				"entries":[{"name":"..","directory":true}]
+			}),
+			json!({
+				"type":"project_files_result",
+				"id":"files-1",
+				"sessionId":"session",
+				"path":"src",
+				"entries":[{"name":"file.ts","directory":"false"}]
+			}),
+			json!({
+				"type":"project_files_result",
+				"id":"files-1",
+				"sessionId":"session",
+				"path":"src",
+				"entries":[],
+				"nextCursor":null
+			}),
+		] {
+			assert!(!validate_response_payload(&invalid), "invalid result accepted: {invalid}");
+		}
+	}
+
+	#[test]
 	fn remote_session_actions_validate_the_v1_wire_fields() {
 		for action in [
 			json!({"kind":"compact","operationId":"op-4"}),
@@ -7404,6 +7978,48 @@ setTimeout(() => fail(6), 5000);
 				!validate_routed_request(&payload),
 				"action payload should be rejected: {payload}"
 			);
+		}
+	}
+
+	#[test]
+	fn instance_status_accepts_valid_imagine_state_and_command_catalog() {
+		let mut status = json!({
+			"sessionId":"session",
+			"project":"/project",
+			"title":"Live session",
+			"state":"idle"
+		});
+		assert!(validate_status(&status).is_ok());
+		status["imagineModeEnabled"] = json!(true);
+		status["commands"] = json!([
+			{"name":"/imagine","action":"set_imagine","description":"Toggle Imagine mode"},
+			{"name":"files","action":"project_files"}
+		]);
+		assert!(validate_status(&status).is_ok());
+		assert!(validate_response_payload(&json!({
+			"type":"snapshot",
+			"imagineModeEnabled":true,
+			"commands":[{"name":"/imagine","action":"set_imagine"}]
+		})));
+		assert!(!validate_response_payload(&json!({
+			"type":"delta",
+			"commands":{"name":"/imagine","action":"set_imagine"}
+		})));
+
+		for (field, value) in [
+			("imagineModeEnabled", json!("true")),
+			("commands", json!([{"name":"/imagine","action":""}])),
+			("commands", json!([{"name":"/imagine","action":"set_imagine","description":false}])),
+			("commands", json!([{"name":"/imagine","action":"set_imagine","extra":true}])),
+		] {
+			let mut invalid = json!({
+				"sessionId":"session",
+				"project":"/project",
+				"title":"Live session",
+				"state":"idle"
+			});
+			invalid[field] = value;
+			assert!(validate_status(&invalid).is_err(), "invalid status accepted: {invalid}");
 		}
 	}
 

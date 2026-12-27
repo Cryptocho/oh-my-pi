@@ -109,6 +109,22 @@ describe("generateFileMentionMessages path resolution", () => {
 		expect(files[0]?.path).toBe("My Folder/my file.png");
 	});
 
+	test("treats @./ references literally and confines resolved symlinks to the project root", async () => {
+		const cwd = await createTempDir();
+		const outside = await createTempDir();
+		await Bun.write(path.join(cwd, "~notes.md"), "literal project file");
+		await Bun.write(path.join(outside, "secret.md"), "outside secret");
+		await fs.symlink(outside, path.join(cwd, "escape"));
+
+		expect(extractFileMentions('Read @"./~notes.md"')).toEqual(["./~notes.md"]);
+		const files = await mentionedFiles(["./~notes.md"], cwd);
+		expect(files[0]?.content).toContain("literal project file");
+		expect(files[0]?.content).not.toContain("outside secret");
+
+		expect(await generateFileMentionMessages(["./../outside/secret.md"], cwd)).toEqual([]);
+		expect(await generateFileMentionMessages(["./escape/secret.md"], cwd)).toEqual([]);
+	});
+
 	test("skips auto-reading a binary file instead of injecting raw bytes", async () => {
 		const cwd = await createTempDir();
 		// TTF header begins with a NUL run; auto-reading it as text would leak

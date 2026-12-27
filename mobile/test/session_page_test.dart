@@ -58,6 +58,9 @@ class ChatClient extends Fake implements RemoteClient {
   final actions = <JsonMap>[];
   final requests = <String, String>{};
   final routeRequests = <JsonMap>[];
+  final projectFileRequests = <JsonMap>[];
+  final projectFileEntries = <String, List<JsonMap>>{};
+  final projectFileCursors = <String, String>{};
   final attachmentRequests = <String>[];
   final imageBegins = <JsonMap>[];
   final blockTextResponses = <String, String>{};
@@ -68,6 +71,7 @@ class ChatClient extends Fake implements RemoteClient {
   bool rejectRewindAction = false;
   bool failRewindOperation = false;
   bool rejectControlOpen = false;
+  bool rejectNextMessage = false;
   final Set<String> failingAttachments = {};
   final Set<String> invalidAttachments = {};
   int branchRevision = 1;
@@ -75,9 +79,10 @@ class ChatClient extends Fake implements RemoteClient {
   String? actionId;
   Completer<void>? sending;
   Completer<void>? imageUploading;
+  bool online = true;
 
   @override
-  bool get isOpen => true;
+  bool get isOpen => online;
   @override
   Stream<JsonMap> get frames => _frames.stream;
   @override
@@ -182,6 +187,19 @@ class ChatClient extends Fake implements RemoteClient {
     if (action['kind'] == 'global_fast') {
       deliver({'type': 'ack', 'id': id, 'accepted': true, 'message': '已接受'});
     }
+    if (action['kind'] == 'set_imagine') {
+      deliver({'type': 'ack', 'id': id, 'accepted': true, 'message': '已接受'});
+    }
+    if (action['kind'] == 'send' || action['kind'] == 'steer') {
+      final rejected = rejectNextMessage;
+      rejectNextMessage = false;
+      deliver({
+        'type': 'ack',
+        'id': id,
+        'accepted': !rejected,
+        if (rejected) 'message': '桌面拒绝了此消息',
+      });
+    }
     return id!;
   }
 
@@ -215,6 +233,16 @@ class ChatClient extends Fake implements RemoteClient {
           };
         }
         return {'type': 'ack', 'accepted': true};
+      case 'project_files':
+        projectFileRequests.add(fields);
+        final path = fields['path']! as String;
+        return {
+          'type': 'project_files_result',
+          'sessionId': sessionId,
+          'path': path,
+          'entries': projectFileEntries[path] ?? const [],
+          'nextCursor': ?projectFileCursors[path],
+        };
       case 'block_text':
         final blockId = fields['blockId']! as String;
         final field = fields['field']! as String;
@@ -392,6 +420,455 @@ void main() {
       ..addFont(rootBundle.load('assets/fonts/OmpTitle.ttf'));
     await fontLoader.load();
   });
+
+  testWidgets('command sheet searches Imagine and waits for real host state', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [],
+      snapshot: {
+        'imagineModeEnabled': false,
+        'commands': [
+          {'name': '/imagine', 'action': 'set_imagine'},
+          {'name': '/model', 'action': 'model'},
+        ],
+      },
+    );
+
+    final composer = find.byKey(const ValueKey('session-composer'));
+    await tester.enterText(composer, '保留中的手机草稿');
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    final search = find.byKey(const ValueKey('session-command-search'));
+    expect(tester.widget<TextField>(search).autofocus, isFalse);
+    await tester.enterText(search, 'ima');
+    expect(find.text('想象模式 · 关闭'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('session-command-set_imagine')));
+    await tester.pumpAndSettle();
+
+    expect(client.actions.last, {'kind': 'set_imagine', 'enabled': true});
+    expect(client.actions.where((action) => action['kind'] == 'send'), isEmpty);
+    expect(tester.widget<TextField>(composer).controller!.text, '保留中的手机草稿');
+    expect(find.byTooltip('发送'), findsOneWidget);
+    expect(find.byTooltip('发送 · Imagine'), findsNothing);
+
+    await tester.tap(composer);
+    await tester.pump();
+    final editable = find.descendant(
+      of: composer,
+      matching: find.byType(EditableText),
+    );
+    final editableState = tester.state<EditableTextState>(editable);
+    final focusNode = tester.widget<EditableText>(editable).focusNode;
+    expect(focusNode.hasFocus, isTrue);
+
+    client.deliver({'type': 'delta', 'seq': 2, 'imagineModeEnabled': true});
+    await tester.pump();
+    expect(find.byTooltip('发送 · Imagine'), findsOneWidget);
+    expect(tester.state<EditableTextState>(editable), same(editableState));
+    expect(focusNode.hasFocus, isTrue);
+    expect(
+      tester
+          .widget<CustomPaint>(
+            find.byKey(const ValueKey('imagine-composer-edge')),
+          )
+          .foregroundPainter,
+      isNotNull,
+    );
+    await tester.pump(const Duration(milliseconds: 1300));
+    await tester.pump();
+    expect(
+      tester
+          .widget<CustomPaint>(
+            find.byKey(const ValueKey('imagine-composer-edge')),
+          )
+          .foregroundPainter,
+      isNull,
+    );
+
+    client.deliver({
+      'type': 'snapshot',
+      'seq': 1,
+      'blocks': const [],
+      'rights': {'mode': 'owner'},
+      'status': instance.status.toJson(),
+      'imagineModeEnabled': true,
+      'commands': [
+        {'name': '/imagine', 'action': 'set_imagine'},
+      ],
+    });
+    await tester.pump();
+    expect(
+      tester
+          .widget<CustomPaint>(
+            find.byKey(const ValueKey('imagine-composer-edge')),
+          )
+          .foregroundPainter,
+      isNull,
+    );
+    expect(tester.state<EditableTextState>(editable), same(editableState));
+    expect(focusNode.hasFocus, isTrue);
+
+    client.deliver({'type': 'delta', 'seq': 2, 'imagineModeEnabled': false});
+    await tester.pump();
+    expect(find.byTooltip('发送'), findsOneWidget);
+    expect(find.byTooltip('发送 · Imagine'), findsNothing);
+  });
+
+  testWidgets('older hosts retain existing actions without Imagine support', (
+    tester,
+  ) async {
+    await openChat(tester, []);
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('临时换模型'), findsOneWidget);
+    expect(find.text('提示词预设 · default'), findsOneWidget);
+    expect(find.text('想象模式'), findsNothing);
+    await tester.enterText(
+      find.byKey(const ValueKey('session-command-search')),
+      '/tree',
+    );
+    expect(find.text('回退到会话树节点'), findsOneWidget);
+  });
+
+  testWidgets('open command sheet updates Imagine state from desktop deltas', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [],
+      snapshot: {
+        'imagineModeEnabled': false,
+        'commands': [
+          {'name': '/imagine', 'action': 'set_imagine'},
+        ],
+      },
+    );
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    expect(find.text('想象模式 · 关闭'), findsOneWidget);
+
+    client.deliver({'type': 'delta', 'seq': 2, 'imagineModeEnabled': true});
+    await tester.pump();
+    expect(find.text('想象模式 · 开启'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('session-command-set_imagine')));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump();
+    expect(client.actions.last, {'kind': 'set_imagine', 'enabled': false});
+  });
+
+  testWidgets(
+    'command sheet closes instead of retargeting a switched session',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [],
+        snapshot: {
+          'commands': [
+            {'name': '/model', 'action': 'model'},
+          ],
+        },
+      );
+      await tester.tap(find.byTooltip('更多会话操作'));
+      await tester.pumpAndSettle();
+      expect(find.text('临时换模型'), findsOneWidget);
+
+      client.deliver({
+        'type': 'snapshot',
+        'sessionId': 'session-b',
+        'seq': 1,
+        'blocks': const [],
+        'rights': {'mode': 'owner'},
+        'status': {...instance.status.toJson(), 'sessionId': 'session-b'},
+        'commands': [
+          {'name': '/model', 'action': 'model'},
+        ],
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('临时换模型'), findsNothing);
+      expect(client.actions, isEmpty);
+    },
+  );
+
+  testWidgets('collaborators never get the owner-only Imagine command', (
+    tester,
+  ) async {
+    await openChat(
+      tester,
+      [],
+      identityId: 'collaborator',
+      snapshot: {
+        'rights': {'mode': 'control'},
+        'imagineModeEnabled': true,
+        'commands': [
+          {'name': '/imagine', 'action': 'set_imagine'},
+        ],
+      },
+      disableAnimations: true,
+    );
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('想象模式'), findsNothing);
+    expect(find.text('当前没有可用命令'), findsOneWidget);
+  });
+
+  testWidgets(
+    'project picker multi-selects across folders and sends quoted references only',
+    (tester) async {
+      final client = await openChat(tester, [], disableAnimations: true);
+      client.projectFileEntries.addAll({
+        '': [
+          {'name': 'README.md', 'directory': false},
+          {'name': 'src', 'directory': true},
+          {'name': 'notes "draft".md', 'directory': false},
+          {'name': "both ' and \" quotes.md", 'directory': false},
+          {'name': '../escape', 'directory': false},
+          {'name': 'nested/not-a-single-entry', 'directory': false},
+        ],
+        'src': [
+          {'name': 'main.dart', 'directory': false},
+          {'name': 'nested', 'directory': true},
+        ],
+        'src/nested': [
+          {'name': 'widget test.dart', 'directory': false},
+        ],
+      });
+
+      await tester.tap(find.byTooltip('添加项目文件'));
+      await tester.pumpAndSettle();
+      expect(client.projectFileRequests.first['path'], '');
+      expect(
+        find.byKey(const ValueKey('project-file-../escape')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('project-file-nested/not-a-single-entry')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey("project-file-both ' and \" quotes.md")),
+        findsNothing,
+      );
+
+      await tester.tap(find.byKey(const ValueKey('project-file-README.md')));
+      await tester.pump();
+      await tester.tap(
+        find.byKey(const ValueKey('project-file-notes "draft".md')),
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('project-file-src')));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('project-file-src/main.dart')),
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('project-file-src/nested')));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('project-file-src/nested/widget test.dart')),
+      );
+      await tester.pump();
+      await tester.tap(find.textContaining('完成'));
+      await tester.pumpAndSettle();
+
+      expect(find.byTooltip('发送'), findsOneWidget);
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+
+      expect(client.actions.last, {
+        'kind': 'send',
+        'text':
+            '@"./README.md" @\'./notes "draft".md\' @"./src/main.dart" '
+            '@"./src/nested/widget test.dart"',
+      });
+      expect(client.imageBegins, isEmpty);
+      expect(
+        client.projectFileRequests.map((request) => request['path']).toList(),
+        ['', 'src', 'src/nested'],
+      );
+
+      client.deliver({
+        'type': 'delta',
+        'seq': 2,
+        'status': {...instance.status.toJson(), 'state': 'working'},
+      });
+      await tester.pump();
+      await tester.tap(find.byTooltip('添加项目文件'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('project-file-README.md')));
+      await tester.pump();
+      await tester.tap(find.text('完成 · 1'));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('移除 README.md'), findsOneWidget);
+      await tester.tap(find.byTooltip('移除 README.md'));
+      await tester.pump();
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.descendant(
+                of: find.byTooltip('发送'),
+                matching: find.byType(FilledButton),
+              ),
+            )
+            .onPressed,
+        isNull,
+      );
+
+      await tester.tap(find.byTooltip('添加项目文件'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('project-file-README.md')));
+      await tester.pump();
+      await tester.tap(find.text('完成 · 1'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+      expect(client.actions.last, {'kind': 'steer', 'text': '@"./README.md"'});
+    },
+  );
+
+  testWidgets(
+    'project picker keeps its selection on offline and permission changes',
+    (tester) async {
+      final client = await openChat(tester, [], disableAnimations: true);
+      client.projectFileEntries[''] = [
+        {'name': 'README.md', 'directory': false},
+      ];
+      client.online = false;
+      await tester.tap(find.byTooltip('添加项目文件'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('连接已断开'), findsOneWidget);
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
+      expect(find.text('添加项目文件'), findsNothing);
+
+      client.online = true;
+      await tester.tap(find.byTooltip('添加项目文件'));
+      await tester.pumpAndSettle();
+      client.deliver({
+        'type': 'rights',
+        'rights': {'mode': 'read'},
+      });
+      await tester.pumpAndSettle();
+      final fileItem = tester.widget<ListTile>(
+        find.byKey(const ValueKey('project-file-README.md')),
+      );
+      expect(fileItem.enabled, isFalse);
+      expect(find.text('会话权限或同步状态已变化；当前只保留已选项目文件。'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'project picker closes without carrying a path into a new session',
+    (tester) async {
+      final client = await openChat(tester, [], disableAnimations: true);
+      client.projectFileEntries[''] = [
+        {'name': 'README.md', 'directory': false},
+      ];
+      await tester.tap(find.byTooltip('添加项目文件'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('project-file-README.md')));
+      await tester.pump();
+      expect(find.text('完成 · 1'), findsOneWidget);
+
+      client.deliver({
+        'type': 'snapshot',
+        'sessionId': 'session-b',
+        'seq': 1,
+        'blocks': const [],
+        'rights': {'mode': 'owner'},
+        'status': {...instance.status.toJson(), 'sessionId': 'session-b'},
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('选择项目文件'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('composer-project-file-README.md')),
+        findsNothing,
+      );
+      expect(client.actions, isEmpty);
+    },
+  );
+
+  testWidgets('project picker stays within the keyboard-safe viewport', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [],
+      size: const Size(390, 640),
+      viewInsets: const FakeViewPadding(bottom: 300),
+      disableAnimations: true,
+    );
+    client.projectFileEntries[''] = [
+      {'name': 'README.md', 'directory': false},
+    ];
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    expect(find.text('会话命令'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('添加项目文件'));
+    await tester.pumpAndSettle();
+    expect(find.text('选择项目文件'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'send rejection preserves selected files while text stays editable and sends once',
+    (tester) async {
+      final client = await openChat(tester, [], disableAnimations: true);
+      client.projectFileEntries[''] = [
+        {'name': 'README.md', 'directory': false},
+      ];
+      await tester.tap(find.byTooltip('添加项目文件'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('project-file-README.md')));
+      await tester.pump();
+      await tester.tap(find.text('完成 · 1'));
+      await tester.pumpAndSettle();
+
+      final composer = find.byKey(const ValueKey('session-composer'));
+      await tester.enterText(composer, '发送中的草稿');
+      client.sending = Completer<void>();
+      client.rejectNextMessage = true;
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pump();
+      expect(tester.widget<TextField>(composer).readOnly, isFalse);
+      await tester.enterText(composer, '等待期间编辑的新草稿');
+      await tester.pump();
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.descendant(
+                of: find.byTooltip('发送'),
+                matching: find.byType(FilledButton),
+              ),
+            )
+            .onPressed,
+        isNull,
+      );
+      expect(
+        client.actions.where((action) => action['kind'] == 'send'),
+        hasLength(1),
+      );
+
+      client.sending!.complete();
+      client.sending = null;
+      await tester.pumpAndSettle();
+      expect(
+        client.actions.where((action) => action['kind'] == 'send'),
+        hasLength(1),
+      );
+      expect(tester.widget<TextField>(composer).controller!.text, '等待期间编辑的新草稿');
+      expect(
+        find.byKey(const ValueKey('composer-project-file-README.md')),
+        findsOneWidget,
+      );
+    },
+  );
 
   testWidgets(
     'effective Fast snapshot and idle deltas animate the composer; /globalfast toggles the global setting',
@@ -2451,26 +2928,20 @@ const answer = 42;
         closeTo(tester.getBottomLeft(find.byType(CustomScrollView)).dy, 12),
       );
       client.sending = Completer<void>();
+      client.rejectNextMessage = true;
       await tester.tap(find.byTooltip('发送'));
       await tester.pump();
       expect(client.actions.single, {'kind': 'steer', 'text': '先看看\n这一行'});
       expect(find.byType(CircularProgressIndicator), findsOneWidget);
       client.sending!.complete();
       await tester.pumpAndSettle();
-      client.deliver({
-        'type': 'ack',
-        'id': client.actionId,
-        'accepted': false,
-        'message': '桌面已切换会话',
-      });
-      await tester.pump();
-      expect(find.text('桌面已切换会话'), findsOneWidget);
+      expect(find.text('桌面拒绝了此消息'), findsOneWidget);
       expect(
         tester
             .widget<TextField>(find.byKey(const ValueKey('session-composer')))
             .controller!
             .text,
-        '',
+        '先看看\n这一行',
       );
       await tester.tap(find.text('停止'));
       await tester.pump();
@@ -2661,10 +3132,10 @@ const answer = 42;
       await tester.pumpAndSettle();
       final newSessionItem = find.ancestor(
         of: find.text('在当前项目新建会话'),
-        matching: find.byWidgetPredicate((widget) => widget is PopupMenuItem),
+        matching: find.byType(ListTile),
       );
       expect(newSessionItem, findsOneWidget);
-      expect((tester.widget(newSessionItem) as PopupMenuItem).enabled, isFalse);
+      expect((tester.widget(newSessionItem) as ListTile).enabled, isFalse);
       expect(find.text('开放模式仅限当前会话'), findsOneWidget);
 
       client.deliver({

@@ -9876,6 +9876,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.sessionManager.appendCustomEntry(IMAGINE_MODE_ENTRY_TYPE, { enabled });
 		this.#syncImaginePromptToBranch();
 		await this.sessionManager.ensureOnDisk();
+		this.#emit({ type: "imagine_mode_changed", enabled });
 	}
 
 	getGoalModeState(): GoalModeState | undefined {
@@ -11326,6 +11327,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		throw new AgentStartPolicyChangedError();
 	}
 
+	async #prepareFileMentionMessages(
+		fileMentions: string[],
+		signal?: AbortSignal,
+		cwd = this.sessionManager.getCwd(),
+	): Promise<AgentMessage[]> {
+		if (fileMentions.length === 0) return [];
+		const autoResizeImages = !cfgImagesNoAutoResize.get(this.settings);
+		const fileMentionMessages = await generateFileMentionMessages(fileMentions, cwd, {
+			autoResizeImages,
+			useHashLines: resolveFileDisplayMode(this).hashLines,
+			// Mentions display tagged rows like `read`: record them where edit
+			// checks provenance, the tool session's store.
+			snapshotStore: this.#evalToolSession
+				? getEditStore(this.#evalToolSession)
+				: (this.editStore ??= new EditStore()),
+			keepMediaFile: (absolutePath, kind) => persistSessionMediaFile(absolutePath, kind, this.sessionManager),
+			signal,
+		});
+		const normalized: AgentMessage[] = [];
+		for (const fileMentionMessage of fileMentionMessages) {
+			normalized.push(await this.#normalizeAgentMessageImages(fileMentionMessage, autoResizeImages));
+		}
+		return normalized;
+	}
+
 	async #promptWithMessage(
 		message: AgentMessage,
 		expandedText: string,
@@ -11445,24 +11471,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			// Auto-read @filepath mentions
 			const fileMentions = extractFileMentions(expandedText);
-			if (fileMentions.length > 0) {
-				const autoResizeImages = !cfgImagesNoAutoResize.get(this.settings);
-				const fileMentionMessages = await generateFileMentionMessages(fileMentions, this.sessionManager.getCwd(), {
-					autoResizeImages,
-					useHashLines: resolveFileDisplayMode(this).hashLines,
-					// Mentions display tagged rows like `read`: record them where edit
-					// checks provenance, the tool session's store.
-					snapshotStore: this.#evalToolSession
-						? getEditStore(this.#evalToolSession)
-						: (this.editStore ??= new EditStore()),
-					keepMediaFile: (absolutePath, kind) => persistSessionMediaFile(absolutePath, kind, this.sessionManager),
-					signal: setupAbort.signal,
-				});
-				// Attached-file images follow images.noAutoResize for the WebP pass too; other payloads keep the cap.
-				for (const fileMentionMessage of fileMentionMessages) {
-					messages.push(await this.#normalizeAgentMessageImages(fileMentionMessage, autoResizeImages));
-				}
-			}
+			messages.push(...(await this.#prepareFileMentionMessages(fileMentions, setupAbort.signal)));
 
 			const preparation = await logger.time("prompt:prepareAgentStart", () =>
 				this.#prepareAgentStart(message, expandedText, options?.images, generation, setupAbort.signal, "direct"),
@@ -12079,7 +12088,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			remoteSender?: string;
 			remoteSenderIdentityId?: string;
 			remoteSenderIsOwner?: boolean;
-			prependMessages?: readonly CustomMessage[];
+			prependMessages?: readonly AgentMessage[];
 			/** Text the caller originally submitted, before slash/custom-command
 			 *  rewriting, prompt-template expansion, or `^model` mention substitution.
 			 *  Recorded via `#queuedMessageRawText` so `removeQueuedMessage` can match
@@ -12133,6 +12142,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const raw = options?.rawText ?? text;
 		const rawText = this.#providerBoundary.obfuscateText(raw) ?? raw;
 		const preprocessed = options?.preprocessed;
+		const cwd = this.sessionManager.getCwd();
 		// Captured before any await below so the aside branch can detect a
 		// newSession()/switchSession() that completed while image normalization
 		// was in flight and drop a record that would otherwise land in a
@@ -12144,12 +12154,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				images,
 				audios: options?.audios,
 			}));
+		const projectFileMentions =
+			attribution === "user"
+				? extractFileMentions(input.model).filter(
+						filePath => filePath.startsWith("./") || filePath.startsWith(".\\"),
+					)
+				: [];
+		const projectFileMentionMessages = await this.#prepareFileMentionMessages(projectFileMentions, undefined, cwd);
 		const richText = input.richText;
 		const notice =
 			!options?.preparedInput && attribution === "user"
 				? this.#takeQueuedSessionAgentNotice(input.model, mode)
 				: undefined;
-		const prependMessages = options?.prependMessages ?? (notice ? [notice] : []);
+		const existingPrependMessages = options?.prependMessages ?? (notice ? [notice] : []);
+		const prependMessages = projectFileMentionMessages.length
+			? [...existingPrependMessages, ...projectFileMentionMessages]
+			: existingPrependMessages;
 		// A queued user message (RPC/SDK steer or follow-up, or a typed message
 		// while streaming) is a deliberate resume; re-enable advisor auto-resume that
 		// a user interrupt suppressed. An aside is non-interrupting by design — it must

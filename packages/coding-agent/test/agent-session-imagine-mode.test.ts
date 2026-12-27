@@ -35,6 +35,27 @@ describe("AgentSession Imagine mode", () => {
 		expect(JSON.stringify(mock.calls[1]?.context.systemPrompt)).not.toContain("# Imagine mode");
 	});
 
+	it("loads project-relative file references from a busy-session steer", async () => {
+		harness.authStorage.keys.setRuntime("openai", "test-key");
+		const { session, mock } = harness.create({
+			model: MODEL,
+			agent: { convertToLlm },
+			mock: { responses: [{ content: ["First"] }, { content: ["Second"] }] },
+		});
+		await Bun.write(path.join(session.sessionManager.getCwd(), "~notes.md"), "literal project file contents");
+		session.agent.setOnBeforeYield(async () => {
+			await session.steer('@"./~notes.md"');
+		});
+
+		await session.prompt("Start a turn.");
+		await session.waitForIdle();
+
+		expect(
+			mock.calls.some(call => JSON.stringify(call.context.messages).includes("literal project file contents")),
+		).toBe(true);
+		expect(session.agent.hasQueuedMessages()).toBe(false);
+	});
+
 	it("uses the SDK's production read/write tools for live memory gating and same-turn build exit", async () => {
 		const kit = new LeanSessionKit("pi-sdk-imagine-", { keys: ["openai"] });
 		const originalAgentDir = getAgentDir();
@@ -87,6 +108,10 @@ describe("AgentSession Imagine mode", () => {
 			expect(toolsBefore).toContain("task");
 			expect(session.getToolByName("read")).toBeDefined();
 			expect(session.getToolByName("write")).toBeDefined();
+			const imagineModeChanges: boolean[] = [];
+			const unsubscribeImagine = session.subscribe(event => {
+				if (event.type === "imagine_mode_changed") imagineModeChanges.push(event.enabled);
+			});
 
 			await session.prompt("Answer this ordinary question.");
 			expect(JSON.stringify(mock.calls[0]?.context.systemPrompt)).not.toContain("# Imagine mode");
@@ -111,6 +136,8 @@ describe("AgentSession Imagine mode", () => {
 
 			await session.prompt("I explicitly authorize implementing the agreed design.");
 			expect(session.imagineModeEnabled).toBe(false);
+			expect(imagineModeChanges).toEqual([true, false]);
+			unsubscribeImagine();
 			expect(JSON.stringify(session.messages)).toContain("Imagine mode ended.");
 
 			await session.prompt("Read the stored project memories once more.");

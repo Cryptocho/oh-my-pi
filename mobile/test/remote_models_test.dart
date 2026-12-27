@@ -4,6 +4,40 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:omp_remote/remote/models.dart';
 
 void main() {
+  test('snapshot parses optional Imagine state and command capabilities', () {
+    final snapshot = RemoteSnapshot.fromJson({
+      'sessionId': 'session-1',
+      'seq': 4,
+      'blocks': const [],
+      'rights': {'mode': 'control'},
+      'status': {'sessionId': 'session-1'},
+      'commands': [
+        {'name': '/imagine', 'action': 'set_imagine'},
+        {'name': '/model', 'action': 'model', 'description': '选择当前会话模型'},
+      ],
+      'imagineModeEnabled': true,
+    });
+
+    expect(snapshot.imagineModeEnabled, isTrue);
+    expect(snapshot.commandsKnown, isTrue);
+    expect(snapshot.commands.map((command) => command.action), [
+      'set_imagine',
+      'model',
+    ]);
+    expect(snapshot.commands.last.description, '选择当前会话模型');
+
+    final oldHost = RemoteSnapshot.fromJson({
+      'sessionId': 'session-1',
+      'seq': 4,
+      'blocks': const [],
+      'rights': {'mode': 'control'},
+      'status': {'sessionId': 'session-1'},
+    });
+    expect(oldHost.imagineModeEnabled, isNull);
+    expect(oldHost.commandsKnown, isFalse);
+    expect(oldHost.commands, isEmpty);
+  });
+
   test(
     'parses user rewind source identity, exact text, and bounded images',
     () {

@@ -24,6 +24,9 @@ class SessionController extends ChangeNotifier {
   RemoteSnapshot? snapshot;
   final ValueNotifier<bool> fastModeActive = ValueNotifier(false);
   bool globalFastModeEnabled = false;
+  bool? imagineModeEnabled;
+  List<RemoteCommand> commands = const [];
+  bool commandsKnown = false;
   RemoteQueuedMessages queuedMessages = const RemoteQueuedMessages();
   String promptPreset = 'default';
   List<String> promptPresets = const ['default'];
@@ -159,6 +162,9 @@ class SessionController extends ChangeNotifier {
     snapshot = null;
     fastModeActive.value = false;
     globalFastModeEnabled = false;
+    imagineModeEnabled = null;
+    commands = const [];
+    commandsKnown = false;
     rights = null;
     status = nextStatus;
     ask = null;
@@ -482,6 +488,9 @@ class SessionController extends ChangeNotifier {
     snapshot = null;
     fastModeActive.value = false;
     globalFastModeEnabled = false;
+    imagineModeEnabled = null;
+    commands = const [];
+    commandsKnown = false;
     rights = null;
     status = null;
     ask = null;
@@ -610,6 +619,9 @@ class SessionController extends ChangeNotifier {
     status = next.status;
     fastModeActive.value = next.fastModeActive;
     globalFastModeEnabled = next.globalFastModeEnabled;
+    imagineModeEnabled = next.imagineModeEnabled;
+    commands = next.commands;
+    commandsKnown = next.commandsKnown;
     rights = next.rights;
     controlOpen = next.controlOpen;
     controlOpenKnown = true;
@@ -678,6 +690,13 @@ class SessionController extends ChangeNotifier {
     }
     if (payload['globalFastModeEnabled'] is bool) {
       globalFastModeEnabled = payload['globalFastModeEnabled']! as bool;
+    }
+    if (payload['imagineModeEnabled'] is bool) {
+      imagineModeEnabled = payload['imagineModeEnabled']! as bool;
+    }
+    if (payload['commands'] is List) {
+      commands = _remoteCommands(payload['commands']);
+      commandsKnown = true;
     }
     final remove = payload['remove'];
     if (remove is List) {
@@ -828,6 +847,12 @@ class SessionController extends ChangeNotifier {
     }
     stale = false;
   }
+
+  List<RemoteCommand> _remoteCommands(Object? value) => (value as List)
+      .whereType<Map>()
+      .map((item) => RemoteCommand.fromJson(asJsonMap(item)))
+      .where((command) => command.name.isNotEmpty && command.action.isNotEmpty)
+      .toList(growable: false);
 
   RemoteBlock _mergeIncomingBlockText(
     RemoteBlock previous,
@@ -1582,6 +1607,120 @@ class SessionController extends ChangeNotifier {
       }
     }
   }
+
+  Future<void> setImagineMode(bool enabled) async {
+    if (!isOwner) {
+      throw StateError('只有电脑所有者可以切换 Imagine。');
+    }
+    if (stale || !loaded || !canControl) {
+      throw StateError('会话当前不可操作，请同步或申请控制权后再试。');
+    }
+    if (imagineModeEnabled == null ||
+        !commands.any((command) => command.action == 'set_imagine')) {
+      throw StateError('当前桌面版本未提供想象模式操作。');
+    }
+    if (imagineModeEnabled == enabled) return;
+    await sendAction(
+      {'kind': 'set_imagine', 'enabled': enabled},
+      awaitAck: true,
+      acknowledgementLabel: '想象模式',
+    );
+  }
+
+  Future<RemoteProjectFilesPage> listProjectFiles(
+    String path, {
+    String? cursor,
+  }) async {
+    if (stale || !loaded || !canControl) {
+      throw StateError('会话当前不可浏览项目文件，请同步或申请控制权后再试。');
+    }
+    if (!_isSafeProjectPath(path)) {
+      throw const FormatException('项目文件路径无效。');
+    }
+    if (cursor != null && (cursor.isEmpty || cursor.length > 256)) {
+      throw const FormatException('项目文件分页游标无效。');
+    }
+    final client = app.client;
+    if (client == null || !client.isOpen) {
+      throw StateError('连接已断开，项目文件暂不可用。');
+    }
+    final targetSession = sessionId;
+    final response = await client.requestRoute(
+      instance.instanceId,
+      'project_files',
+      targetSession,
+      fields: {'path': path, 'cursor': ?cursor},
+    );
+    if (_disposed || sessionId != targetSession) {
+      throw StateError('会话已切换，项目文件列表已丢弃。');
+    }
+    if (response['type'] == 'error') {
+      throw RemoteProtocolException(
+        '${response['code'] ?? 'project_files_failed'}',
+        '${response['message'] ?? '无法读取项目文件列表。'}',
+      );
+    }
+    if (response['type'] != 'project_files_result' ||
+        response['sessionId'] != targetSession ||
+        response['path'] != path ||
+        response['entries'] is! List) {
+      throw const RemoteProtocolException(
+        'invalid_project_files_response',
+        '电脑返回的项目文件列表无效。',
+      );
+    }
+    if (stale || !canControl) {
+      throw StateError('会话权限已变化，项目文件列表已丢弃。');
+    }
+    final entries = <RemoteProjectFile>[];
+    for (final item in response['entries']! as List) {
+      if (item is! Map) {
+        throw const RemoteProtocolException(
+          'invalid_project_files_response',
+          '电脑返回的项目文件列表无效。',
+        );
+      }
+      final entry = RemoteProjectFile.fromJson(asJsonMap(item));
+      final entryPath = path.isEmpty ? entry.name : '$path/${entry.name}';
+      if (!_isSafeProjectSegment(entry.name) ||
+          !_isSafeProjectPath(entryPath)) {
+        continue;
+      }
+      entries.add(entry);
+    }
+    final rawCursor = response['nextCursor'];
+    if (rawCursor != null &&
+        (rawCursor is! String || rawCursor.isEmpty || rawCursor.length > 256)) {
+      throw const RemoteProtocolException(
+        'invalid_project_files_response',
+        '电脑返回的项目文件分页游标无效。',
+      );
+    }
+    return RemoteProjectFilesPage(
+      path: path,
+      entries: entries,
+      nextCursor: rawCursor as String?,
+    );
+  }
+
+  bool _isSafeProjectPath(String path) {
+    if (path.isEmpty) return true;
+    if (path.length > 4096 ||
+        path.startsWith('/') ||
+        path.contains('\u0000') ||
+        (path.contains('"') && path.contains("'"))) {
+      return false;
+    }
+    return path.split('/').every(_isSafeProjectSegment);
+  }
+
+  bool _isSafeProjectSegment(String name) =>
+      name.isNotEmpty &&
+      name != '.' &&
+      name != '..' &&
+      !name.contains('/') &&
+      !(name.contains('"') && name.contains("'")) &&
+      !name.contains('\u0000');
 
   Future<void> refreshOptions() async {
     if (optionsRefreshing || _disposed) return;

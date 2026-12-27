@@ -697,6 +697,7 @@ export class EventController {
 			fast_mode_changed: async () => {
 				this.ctx.statusLine.refresh();
 			},
+			imagine_mode_changed: async () => {},
 			goal_updated: async () => {},
 			// The pending-messages bar mirrors the queue snapshot this event carries.
 			// Refreshing only at the TUI's own call sites left pills of messages the

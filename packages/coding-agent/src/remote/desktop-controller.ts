@@ -13,6 +13,7 @@ import type {
 	RemoteSessionResponse,
 	RemoteRequest,
 	RemoteSessionAction,
+	RemoteProjectFilesResult,
 } from "./protocol";
 import type { DashboardReportRange, RemoteReportHandler } from "./report-provider";
 
@@ -84,6 +85,8 @@ const IMAGE_UPLOAD_IDLE_MS = 5 * 60_000;
 const REMOTE_ASK_INPUT_TYPES = new Set(["text", "search", "tel", "email", "url", "number", "range"]);
 const REMOTE_BLOCK_TEXT_PREFIX_BYTES = 8 * 1024;
 const REMOTE_BLOCK_TEXT_CHUNK_BYTES = 64 * 1024;
+const MAX_PROJECT_FILE_PATH_BYTES = 4 * 1024;
+const MAX_PROJECT_FILE_CURSOR_CHARS = 256;
 
 /** Process-lifetime idempotency state, preserved if the relay is disabled then re-enabled. */
 export class RemoteDesktopActionLedger {
@@ -191,6 +194,8 @@ function parseAction(value: unknown): RemoteAction | undefined {
 			return nonEmptyString(value.model, 256) ? { kind: "model", model: value.model } : undefined;
 		case "effort":
 			return nonEmptyString(value.effort, 128) ? { kind: "effort", effort: value.effort } : undefined;
+		case "set_imagine":
+			return typeof value.enabled === "boolean" ? { kind: "set_imagine", enabled: value.enabled } : undefined;
 		case "global_fast":
 			if (!Object.hasOwn(value, "enabled")) return { kind: "global_fast" };
 			return typeof value.enabled === "boolean" ? { kind: "global_fast", enabled: value.enabled } : undefined;
@@ -364,6 +369,19 @@ function parseRequest(value: unknown): RemoteRequest | undefined {
 						sessionId: value.sessionId,
 						attachmentId: value.attachmentId,
 						offset: value.offset as number,
+					}
+				: undefined;
+		case "project_files":
+			return nonEmptyString(value.sessionId) &&
+				typeof value.path === "string" &&
+				Buffer.byteLength(value.path, "utf8") <= MAX_PROJECT_FILE_PATH_BYTES &&
+				(value.cursor === undefined || nonEmptyString(value.cursor, MAX_PROJECT_FILE_CURSOR_CHARS))
+				? {
+						type: "project_files",
+						id: value.id,
+						sessionId: value.sessionId,
+						path: value.path,
+						...(typeof value.cursor === "string" ? { cursor: value.cursor } : {}),
 					}
 				: undefined;
 		case "image_begin":
@@ -562,6 +580,11 @@ function boundedProjection(projection: RemoteSessionProjection): RemoteSessionPr
 			: undefined,
 		promptPreset: projection.promptPreset?.slice(0, 256),
 		promptPresets: projection.promptPresets?.slice(0, 100).map(name => truncateUtf8(name, 128)),
+		commands: projection.commands?.slice(0, 64).map(command => ({
+			name: truncateUtf8(command.name, 128),
+			action: command.action.slice(0, 128),
+			description: command.description ? truncateUtf8(command.description, 256) : undefined,
+		})),
 		agents: projection.agents.slice(0, 100).map(agent => ({
 			...agent,
 			title: agent.title.slice(0, 512),
@@ -1009,10 +1032,7 @@ export class RemoteDesktopController {
 			if (currentSessionId !== this.#sessionId) this.#onHostChanged();
 			currentSessionId = this.#host.getSessionId();
 			if (!currentSessionId) return;
-			const projection = {
-				...boundedProjection(this.#host.getSnapshot()),
-				...boundedPrivateProjection(this.#host.getPrivateSnapshot?.(actor)),
-			};
+			const projection = this.#projectionFor(actor);
 			const status = this.#host.getStatus();
 			const subscription: Subscription = { actor, sessionId: currentSessionId, projection, status, seq: 0 };
 			this.#subscriptions.set(actor.connectionId, subscription);
@@ -1153,6 +1173,83 @@ export class RemoteDesktopController {
 				offset,
 				totalBytes,
 				text,
+			});
+			return;
+		}
+
+		if (request.type === "project_files") {
+			if (!this.#isCurrentSession(request.sessionId)) {
+				this.#respondError(actor, request.id, "session_changed", "The session is no longer active.");
+				return;
+			}
+			const grant = this.#authorizeControl(actor, request.sessionId);
+			if (!grant) {
+				this.#respondError(actor, request.id, "read_only", "Project files require approved session control.");
+				return;
+			}
+			if (!this.#host.getProjectFiles) {
+				this.#respondError(actor, request.id, "project_files_unavailable", "Project files are unavailable.");
+				return;
+			}
+			const authorization = this.#actionAuthorization(actor, request.sessionId, grant);
+			let page: RemoteProjectFilesResult | undefined;
+			try {
+				page = await this.#host.getProjectFiles(request.path, request.cursor, authorization);
+			} catch {
+				page = undefined;
+			}
+			if (!this.#isCurrentSession(request.sessionId)) {
+				this.#respondError(
+					actor,
+					request.id,
+					"session_changed",
+					"The session changed while loading project files.",
+				);
+				return;
+			}
+			if (!this.#hasSubscription(actor, request.sessionId)) {
+				this.#respondError(
+					actor,
+					request.id,
+					"not_subscribed",
+					"Subscribe to this session before requesting files.",
+				);
+				return;
+			}
+			if (!authorization.isAuthorized()) {
+				this.#respondError(actor, request.id, "read_only", "Project file access is no longer authorized.");
+				return;
+			}
+			if (
+				!page ||
+				page.path !== request.path ||
+				!Array.isArray(page.entries) ||
+				page.entries.length > 100 ||
+				page.entries.some(
+					entry =>
+						typeof entry.name !== "string" ||
+						!entry.name ||
+						Buffer.byteLength(entry.name, "utf8") > 255 ||
+						/[\u0000-\u001f\u007f-\u009f]/.test(entry.name) ||
+						entry.name === "." ||
+						entry.name === ".." ||
+						entry.name.includes("/") ||
+						entry.name.includes("\\") ||
+						typeof entry.directory !== "boolean",
+				) ||
+				(page.nextCursor !== undefined &&
+					(!nonEmptyString(page.nextCursor, MAX_PROJECT_FILE_CURSOR_CHARS) || !/^\d+$/.test(page.nextCursor)))
+			) {
+				this.#respondError(actor, request.id, "project_files_unavailable", "Project files are unavailable.");
+				return;
+			}
+			this.#deliver(actor.connectionId, {
+				type: "project_files_result",
+				id: request.id,
+				sessionId: request.sessionId,
+				path: page.path,
+				entries: page.entries,
+				...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
 			});
 			return;
 		}
@@ -1617,6 +1714,7 @@ export class RemoteDesktopController {
 			action.kind === "ask" ||
 			action.kind === "model" ||
 			action.kind === "effort" ||
+			action.kind === "set_imagine" ||
 			action.kind === "global_fast" ||
 			action.kind === "prompt_preset" ||
 			action.kind === "compact" ||
@@ -1850,15 +1948,11 @@ export class RemoteDesktopController {
 			this.#requests.clear();
 			if (preserveForRemoteNew && nextSessionId) {
 				const status = this.#host.getStatus();
-				const sharedProjection = boundedProjection(this.#host.getSnapshot());
 				for (const [connectionId, subscription] of this.#subscriptions) {
 					if (subscription.sessionId !== previousSessionId) continue;
 					subscription.sessionId = nextSessionId;
 					subscription.seq = 0;
-					const projection = {
-						...sharedProjection,
-						...boundedPrivateProjection(this.#host.getPrivateSnapshot?.(subscription.actor)),
-					};
+					const projection = this.#projectionFor(subscription.actor);
 					subscription.projection = projection;
 					subscription.status = status;
 					this.#deliver(connectionId, {
@@ -1872,14 +1966,9 @@ export class RemoteDesktopController {
 					});
 				}
 			} else {
-				let sharedProjection: RemoteSessionProjection | undefined;
 				for (const [connectionId, subscription] of this.#subscriptions) {
 					if (nextSessionId && subscription.sessionId === nextSessionId) {
-						sharedProjection ??= boundedProjection(this.#host.getSnapshot());
-						const projection = {
-							...sharedProjection,
-							...boundedPrivateProjection(this.#host.getPrivateSnapshot?.(subscription.actor)),
-						};
+						const projection = this.#projectionFor(subscription.actor);
 						const status = this.#host.getStatus();
 						subscription.seq++;
 						subscription.projection = projection;
@@ -1954,10 +2043,7 @@ export class RemoteDesktopController {
 		this.#lastAskId = sharedProjection.ask?.askId;
 		for (const [connectionId, subscription] of this.#subscriptions) {
 			if (subscription.sessionId !== currentSessionId) continue;
-			const nextProjection = {
-				...sharedProjection,
-				...boundedPrivateProjection(this.#host.getPrivateSnapshot?.(subscription.actor)),
-			};
+			const nextProjection = this.#projectionFor(subscription.actor);
 			if (subscription.projection.branchRevision !== nextProjection.branchRevision) {
 				subscription.seq++;
 				subscription.projection = nextProjection;
@@ -1991,7 +2077,6 @@ export class RemoteDesktopController {
 		this.#cancelGrantActions(grant);
 		grant.sessionId = sessionId;
 		if (actor) grant.actor = actor;
-		const sharedProjection = boundedProjection(this.#host.getSnapshot());
 		for (const [connectionId, subscription] of this.#subscriptions) {
 			if (
 				subscription.actor.deviceId !== grant.actor.deviceId ||
@@ -2001,10 +2086,7 @@ export class RemoteDesktopController {
 			}
 			subscription.sessionId = sessionId;
 			subscription.seq = 0;
-			subscription.projection = {
-				...sharedProjection,
-				...boundedPrivateProjection(this.#host.getPrivateSnapshot?.(subscription.actor)),
-			};
+			subscription.projection = this.#projectionFor(subscription.actor);
 			subscription.status = this.#host.getStatus();
 			this.#deliver(connectionId, {
 				type: "snapshot",
@@ -2065,6 +2147,9 @@ export class RemoteDesktopController {
 			delta.promptPreset = projection.promptPreset ?? "default";
 		if (!sameJson(subscription.projection.promptPresets, projection.promptPresets))
 			delta.promptPresets = projection.promptPresets ?? ["default"];
+		if (!sameJson(subscription.projection.imagineModeEnabled, projection.imagineModeEnabled))
+			delta.imagineModeEnabled = projection.imagineModeEnabled ?? false;
+		if (!sameJson(subscription.projection.commands, projection.commands)) delta.commands = projection.commands ?? [];
 		const oldTransients = new Map((subscription.projection.transients ?? []).map(event => [event.id, event]));
 		const nextTransients = new Map((projection.transients ?? []).map(event => [event.id, event]));
 		const changedTransients = [...nextTransients.values()].filter(
@@ -2099,6 +2184,19 @@ export class RemoteDesktopController {
 
 	#isOwner(actor: RemoteActor): boolean {
 		return actor.identityId === this.#identityId;
+	}
+
+	#projectionFor(actor: RemoteActor): RemoteSessionProjection {
+		const projection = {
+			...boundedProjection(this.#host.getSnapshot()),
+			...boundedPrivateProjection(this.#host.getPrivateSnapshot?.(actor)),
+		};
+		if (!this.#isOwner(actor) && projection.commands) {
+			projection.commands = projection.commands.filter(
+				command => command.action !== "global_fast" && command.action !== "set_imagine",
+			);
+		}
+		return projection;
 	}
 
 	#isCurrentSession(sessionId: string): boolean {
