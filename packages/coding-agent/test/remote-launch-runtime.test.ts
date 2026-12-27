@@ -18,6 +18,7 @@ class FakeRelay {
 	readonly registrations: RelayFrame[] = [];
 	readonly notifications: RelayFrame[] = [];
 	readonly results: RelayFrame[] = [];
+	readonly directoryResults: RelayFrame[] = [];
 	#connectionId = 0;
 
 	add(socket: FakeWebSocket): void {
@@ -54,6 +55,9 @@ class FakeRelay {
 				break;
 			case "launch_result":
 				this.results.push(frame);
+				break;
+			case "launch_directory_result":
+				this.directoryResults.push(frame);
 				break;
 			default:
 				throw new Error(`Unexpected fake relay frame: ${frame.type}`);
@@ -127,7 +131,7 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 	}
 }
 
-async function startFixture() {
+async function startFixture(directoryMode: "owner" | "restricted" = "restricted") {
 	root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-launch-runtime-"));
 	const projectDir = path.join(root, "trusted");
 	await fs.mkdir(projectDir);
@@ -163,6 +167,12 @@ async function startFixture() {
 	runtime = new RemoteLaunchRuntime({
 		agentDir: root,
 		projects,
+		directoryMode,
+		initialDirectory: root,
+		resolveDirectoryOptions: async () => ({
+			models: ["provider/model-a"],
+			effortsByModel: { "provider/model-a": ["off", "auto", "low"] },
+		}),
 		authorization: {
 			isActive: () => true,
 		},
@@ -235,8 +245,187 @@ describe("Remote sessionless launcher", () => {
 		await runPromise;
 	});
 
-	test("non-owner needs one owner decision; request and decision replays never create twice", async () => {
+	test("owner launcher browses, creates, selects and starts a directory by opaque ID", async () => {
+		const { relay, starts } = await startFixture("owner");
+		expect(relay.registrations[0]?.directoryMode).toBe("owner");
+		for (let index = 0; index < 101; index++) {
+			await fs.mkdir(path.join(root!, `page-${index.toString().padStart(3, "0")}`));
+		}
+		await fs.mkdir(path.join(root!, "a\\b"));
+		await fs.mkdir(path.join(root!, "hidden\nname"));
+		const listRequest = {
+			type: "launch_directory_request",
+			id: "directory-list-1",
+			computerId: "computer-1",
+			action: "list",
+			expiresAt: Date.now() + 10_000,
+		};
+		relay.route("launch_directory_request", owner, listRequest);
+		await waitFor(() => relay.directoryResults.length === 1);
+		expect(relay.directoryResults[0]).toMatchObject({
+			state: "ok",
+			action: "list",
+			path: root,
+			offset: 0,
+			hasMore: true,
+		});
+		const firstPageEntries = relay.directoryResults[0]?.entries as Array<{ name: string }> | undefined;
+		expect(firstPageEntries).toHaveLength(100);
+		expect(firstPageEntries?.some(entry => entry.name === "a\\b")).toBe(true);
+		expect(firstPageEntries?.some(entry => entry.name.includes("\n"))).toBe(false);
+		const nextOffset = 100;
+		relay.route("launch_directory_request", owner, {
+			type: "launch_directory_request",
+			id: "directory-list-2",
+			computerId: "computer-1",
+			action: "list",
+			path: root,
+			offset: nextOffset,
+			expiresAt: Date.now() + 10_000,
+		});
+		await waitFor(() => relay.directoryResults.length === 2);
+		expect(relay.directoryResults[1]).toMatchObject({
+			state: "ok",
+			action: "list",
+			offset: nextOffset,
+			hasMore: false,
+		});
+		expect(relay.directoryResults[1]?.entries).toHaveLength(4);
+
+		const mkdirRequest = {
+			type: "launch_directory_request",
+			id: "directory-mkdir-1",
+			computerId: "computer-1",
+			action: "mkdir",
+			path: root,
+			name: "new-project",
+			expiresAt: Date.now() + 10_000,
+		};
+		relay.route("launch_directory_request", owner, mkdirRequest);
+		await waitFor(() => relay.directoryResults.length === 3);
+		const createdPath = path.join(root!, "new-project");
+		expect(relay.directoryResults[2]).toMatchObject({ state: "ok", action: "mkdir", path: createdPath });
+
+		relay.route("launch_directory_request", owner, {
+			type: "launch_directory_request",
+			id: "directory-select-1",
+			computerId: "computer-1",
+			action: "select",
+			path: createdPath,
+			expiresAt: Date.now() + 10_000,
+		});
+		await waitFor(() => relay.directoryResults.length === 4);
+		const selection = relay.directoryResults[3]!;
+		expect(selection).toMatchObject({
+			state: "ok",
+			action: "select",
+			path: createdPath,
+			models: ["provider/model-a"],
+		});
+		expect(selection.directoryId).toEqual(expect.any(String));
+		expect(JSON.stringify(relay.registrations[0])).not.toContain(createdPath);
+
+		const request = {
+			type: "launch_request",
+			id: "directory-launch-1",
+			computerId: "computer-1",
+			directoryId: selection.directoryId,
+			model: "provider/model-a",
+			effort: "low",
+			expiresAt: Date.now() + 10_000,
+		};
+		relay.route("launch_request", owner, request);
+		await waitFor(() => relay.results.length === 1);
+		expect(relay.results[0]).toMatchObject({
+			state: "started",
+			directoryId: selection.directoryId,
+			sessionId: "session-1",
+		});
+		expect(starts).toHaveLength(1);
+		expect(starts[0]).toMatchObject({
+			projectDir: createdPath,
+			projectIdentity: { dev: expect.any(Number), ino: expect.any(Number) },
+		});
+		await runtime!.stop();
+		await runPromise;
+	});
+
+	test("restricted launcher rejects directory requests and dynamic launches cannot use stale or invalid options", async () => {
 		const { relay, starts, project } = await startFixture();
+		relay.route("launch_directory_request", owner, {
+			type: "launch_directory_request",
+			id: "restricted-directory-list",
+			computerId: "computer-1",
+			action: "list",
+			expiresAt: Date.now() + 10_000,
+		});
+		await waitFor(() => relay.directoryResults.length === 1);
+		expect(relay.directoryResults[0]).toMatchObject({ state: "rejected" });
+
+		relay.route("launch_request", owner, {
+			type: "launch_request",
+			id: "restricted-directory-launch",
+			computerId: "computer-1",
+			directoryId: "unknown-directory-id",
+			expiresAt: Date.now() + 10_000,
+		});
+		await waitFor(() => relay.results.length === 1);
+		expect(relay.results[0]).toMatchObject({ state: "rejected", directoryId: "unknown-directory-id" });
+		expect(starts).toHaveLength(0);
+		expect(project).toBeDefined();
+		await runtime!.stop();
+		await runPromise;
+	});
+
+	test("dynamic launch selections reject invalid options and inode replacement", async () => {
+		const { relay, starts } = await startFixture("owner");
+		const directory = path.join(root!, "selected");
+		await fs.mkdir(directory);
+		await fs.chmod(directory, 0o300);
+		relay.route("launch_directory_request", owner, {
+			type: "launch_directory_request",
+			id: "directory-select-stale",
+			computerId: "computer-1",
+			action: "select",
+			path: directory,
+			expiresAt: Date.now() + 10_000,
+		});
+		await waitFor(() => relay.directoryResults.length === 1);
+		const directoryId = relay.directoryResults[0]?.directoryId;
+		expect(directoryId).toEqual(expect.any(String));
+
+		relay.route("launch_request", owner, {
+			type: "launch_request",
+			id: "directory-invalid-options",
+			computerId: "computer-1",
+			directoryId,
+			model: "provider/not-listed",
+			expiresAt: Date.now() + 10_000,
+		});
+		await waitFor(() => relay.results.length === 1);
+		expect(relay.results[0]).toMatchObject({ state: "rejected" });
+		expect(starts).toHaveLength(0);
+
+		const replacedDirectory = `${directory}.old`;
+		await fs.rename(directory, replacedDirectory);
+		await fs.chmod(replacedDirectory, 0o700);
+		await fs.mkdir(directory);
+		relay.route("launch_request", owner, {
+			type: "launch_request",
+			id: "directory-replaced",
+			computerId: "computer-1",
+			directoryId,
+			expiresAt: Date.now() + 10_000,
+		});
+		await waitFor(() => relay.results.length === 2);
+		expect(relay.results[1]).toMatchObject({ state: "rejected" });
+		expect(starts).toHaveLength(0);
+		await runtime!.stop();
+		await runPromise;
+	});
+
+	test("non-owner needs one owner decision; request and decision replays never create twice", async () => {
+		const { relay, starts, project } = await startFixture("owner");
 		const request = {
 			type: "launch_request",
 			id: "request-guest-1",

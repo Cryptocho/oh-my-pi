@@ -198,6 +198,7 @@ export class RemoteConnection {
 			"launch_register",
 			{
 				id: randomUUID(),
+				directoryMode: registration.directoryMode,
 				projects: registration.projects.map(project => ({
 					projectId: project.projectId,
 					label: project.label,

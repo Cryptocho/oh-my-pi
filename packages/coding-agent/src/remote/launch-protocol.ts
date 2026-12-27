@@ -22,10 +22,28 @@ export interface RemoteLaunchTrustedProject extends RemoteLaunchProjectOptions {
 }
 
 export interface RemoteLaunchRegistration {
+	directoryMode: "owner" | "restricted";
 	projects: RemoteLaunchProjectOptions[];
 }
 
 export type RemoteLaunchResultState = "started" | "denied" | "expired" | "cancelled" | "rejected";
+
+export interface RemoteLaunchDirectoryRequestPayload {
+	type: "launch_directory_request";
+	id: string;
+	computerId: string;
+	action: "list" | "mkdir" | "select";
+	path?: string;
+	name?: string;
+	offset?: number;
+	expiresAt: number;
+}
+
+export interface RemoteLaunchDirectoryEntry {
+	name: string;
+	path: string;
+	isDirectory: true;
+}
 
 export interface RemoteLaunchCheckRequest {
 	type: "launch_check";
@@ -37,7 +55,8 @@ export interface RemoteLaunchRequestPayload {
 	type: "launch_request";
 	id: string;
 	computerId: string;
-	projectId: string;
+	projectId?: string;
+	directoryId?: string;
 	expiresAt: number;
 	model?: string;
 	effort?: string;
@@ -54,6 +73,22 @@ export type RemoteLaunchDesktopFrame =
 	| ({ v: 1; type: "launch_register"; id: string } & RemoteLaunchRegistration)
 	| {
 			v: 1;
+			type: "launch_directory_result";
+			requestId: string;
+			computerId: string;
+			action: RemoteLaunchDirectoryRequestPayload["action"];
+			state: "ok" | "rejected" | "expired";
+			path?: string;
+			entries?: RemoteLaunchDirectoryEntry[];
+			offset?: number;
+			hasMore?: boolean;
+			directoryId?: string;
+			models?: string[];
+			effortsByModel?: Record<string, string[]>;
+			message?: string;
+	  }
+	| {
+			v: 1;
 			type: "launch_notify";
 			requestId: string;
 			recipient: "owner";
@@ -67,7 +102,8 @@ export type RemoteLaunchDesktopFrame =
 			type: "launch_result";
 			requestId: string;
 			state: "started";
-			projectId: string;
+			projectId?: string;
+			directoryId?: string;
 			sessionId: string;
 			instanceId: string;
 			model?: string;
@@ -79,7 +115,8 @@ export type RemoteLaunchDesktopFrame =
 			type: "launch_result";
 			requestId: string;
 			state: Exclude<RemoteLaunchResultState, "started">;
-			projectId: string;
+			projectId?: string;
+			directoryId?: string;
 			model?: string;
 			effort?: string;
 			message?: string;
@@ -87,6 +124,12 @@ export type RemoteLaunchDesktopFrame =
 
 export type RemoteLaunchRelayFrame =
 	| { v: 1; type: "launch_request"; from: RemoteLaunchActor; payload: RemoteLaunchRequestPayload }
+	| {
+			v: 1;
+			type: "launch_directory_request";
+			from: RemoteLaunchActor;
+			payload: RemoteLaunchDirectoryRequestPayload;
+	  }
 	| { v: 1; type: "launch_decide"; from: RemoteLaunchActor; payload: RemoteLaunchDecisionPayload };
 
 export interface RemoteLaunchManagedInstance {
@@ -118,6 +161,11 @@ export interface RemoteLaunchAuthorization {
 export interface RemoteLaunchRuntimeOptions {
 	agentDir: string;
 	projects: RemoteLaunchTrustedProject[];
+	directoryMode: "owner" | "restricted";
+	initialDirectory: string;
+	resolveDirectoryOptions: (
+		project: RemoteLaunchTrustedProject,
+	) => Promise<Pick<RemoteLaunchTrustedProject, "models" | "effortsByModel">>;
 	authorization: RemoteLaunchAuthorization;
 	createManagedInstance: RemoteLaunchCreateManagedInstance;
 	onStatus?: (message: string) => void;

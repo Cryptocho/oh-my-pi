@@ -185,7 +185,10 @@ export const commands: CommandEntry[] = [
 	{
 		name: "privilege",
 		load: () => import("./commands/privilege").then(m => m.default),
-		help: { description: "Authorize a local OMP Remote launcher for explicitly trusted project directories" },
+		help: {
+			description:
+				"Owner can pick any directory by default; explicit dirs restrict launches to fixed projects (guests need approval)",
+		},
 	},
 	{
 		name: "predict",

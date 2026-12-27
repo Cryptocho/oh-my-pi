@@ -48,6 +48,7 @@ const MAX_LAUNCH_HISTORY: usize = 2048;
 const MAX_LAUNCH_PROJECTS: usize = 64;
 const MAX_LAUNCH_MODELS: usize = 1024;
 const MAX_LAUNCH_EFFORTS: usize = 128;
+const MAX_LAUNCH_DIRECTORY_PAGE: usize = 100;
 // 64 catalogs at this cap leave 256 KiB for launcher metadata in a 4 MiB list
 // frame.
 const MAX_LAUNCH_REGISTRATION_BYTES: usize = 60 * 1024;
@@ -55,6 +56,8 @@ const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(45);
 const LAUNCH_REQUEST_TTL_MS: i64 = 30 * 1_000;
+const LAUNCH_DIRECTORY_REQUEST_TTL_MS: i64 = 30 * 1_000;
+const LAUNCH_DIRECTORY_SELECTION_TTL_MS: i64 = 10 * 60 * 1_000;
 const LAUNCH_RESULT_TTL_MS: i64 = 10 * 60 * 1_000;
 const MAX_ACTIVATION_ATTEMPTS: u32 = 12;
 const MAX_FAILED_AUTH: u32 = 12;
@@ -73,12 +76,14 @@ pub struct Relay {
 
 #[derive(Default)]
 struct State {
-	connections:      HashMap<String, Client>,
-	instances:        HashMap<String, InstanceRecord>,
-	launchers:        HashMap<String, LauncherRecord>,
-	pending_routes:   HashMap<(String, String), PendingRoute>,
-	pending_launches: HashMap<String, PendingLaunch>,
-	launch_history:   HashMap<String, LaunchTerminal>,
+	connections:          HashMap<String, Client>,
+	instances:            HashMap<String, InstanceRecord>,
+	launchers:            HashMap<String, LauncherRecord>,
+	pending_directories:  HashMap<String, PendingDirectoryRequest>,
+	directory_selections: HashMap<String, DirectorySelection>,
+	pending_routes:       HashMap<(String, String), PendingRoute>,
+	pending_launches:     HashMap<String, PendingLaunch>,
+	launch_history:       HashMap<String, LaunchTerminal>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,11 +142,34 @@ struct LaunchProject {
 
 #[derive(Clone)]
 struct LauncherRecord {
-	connection_id: String,
-	computer:      Computer,
-	owner_id:      String,
-	owner_name:    String,
-	projects:      Vec<LaunchProject>,
+	connection_id:  String,
+	computer:       Computer,
+	owner_id:       String,
+	owner_name:     String,
+	directory_mode: String,
+	projects:       Vec<LaunchProject>,
+}
+
+#[derive(Clone)]
+struct PendingDirectoryRequest {
+	request_id:              String,
+	computer_id:             String,
+	launcher_connection_id:  String,
+	requester_connection_id: String,
+	requester_device_id:     String,
+	requester_identity_id:   String,
+	action:                  String,
+	expires_at:              i64,
+}
+
+#[derive(Clone)]
+struct DirectorySelection {
+	computer_id:            String,
+	launcher_connection_id: String,
+	owner_id:               String,
+	models:                 Vec<String>,
+	efforts_by_model:       HashMap<String, Vec<String>>,
+	expires_at:             i64,
 }
 
 #[derive(Clone)]
@@ -156,7 +184,8 @@ struct PendingLaunch {
 	requester_device_id:     String,
 	requester_name:          String,
 	owner_id:                String,
-	project_id:              String,
+	project_id:              Option<String>,
+	directory_id:            Option<String>,
 	model:                   Option<String>,
 	effort:                  Option<String>,
 	expires_at:              i64,
@@ -730,6 +759,7 @@ impl Relay {
 	fn register_launcher(
 		&self,
 		connection_id: &str,
+		directory_mode: String,
 		projects: Vec<LaunchProject>,
 	) -> Result<(), &'static str> {
 		let mut state = self.state.lock().map_err(|_| "unavailable")?;
@@ -769,8 +799,15 @@ impl Relay {
 			computer,
 			owner_id: client.device.identity_id,
 			owner_name: client.device.name,
+			directory_mode,
 			projects,
 		});
+		state
+			.pending_directories
+			.retain(|_, pending| pending.launcher_connection_id != connection_id);
+		state
+			.directory_selections
+			.retain(|_, selection| selection.launcher_connection_id != connection_id);
 		if let Some(client) = state.connections.get_mut(connection_id) {
 			client.registered_launcher = true;
 		}
@@ -837,19 +874,45 @@ impl Relay {
 	}
 
 	fn remove_launcher(&self, computer_id: &str, result_message: &str) {
-		let connection_id = {
+		let (connection_id, directory_requests) = {
 			let Ok(mut state) = self.state.lock() else {
 				return;
 			};
 			let Some(launcher) = state.launchers.remove(computer_id) else {
 				return;
 			};
+			let directory_requests = state
+				.pending_directories
+				.iter()
+				.filter(|(_, pending)| pending.launcher_connection_id == launcher.connection_id)
+				.map(|(_, pending)| pending.clone())
+				.collect::<Vec<_>>();
+			state
+				.pending_directories
+				.retain(|_, pending| pending.launcher_connection_id != launcher.connection_id);
+			state
+				.directory_selections
+				.retain(|_, selection| selection.launcher_connection_id != launcher.connection_id);
 			if let Some(client) = state.connections.get_mut(&launcher.connection_id) {
 				client.registered_launcher = false;
 			}
-			Some(launcher.connection_id)
+			(Some(launcher.connection_id), directory_requests)
 		};
 		self.broadcast_launcher_presence(computer_id, "offline");
+		for pending in directory_requests {
+			self.enqueue(
+				&pending.requester_connection_id,
+				json!({
+					"v":1,
+					"type":"launch_directory_result",
+					"requestId":pending.request_id,
+					"computerId":pending.computer_id,
+					"action":pending.action,
+					"state":"rejected",
+					"message":result_message
+				}),
+			);
+		}
 		if let Some(connection_id) = connection_id {
 			let request_ids = self.state.lock().map_or_else(
 				|_| Vec::new(),
@@ -869,20 +932,47 @@ impl Relay {
 	}
 
 	fn expire_launch_requests(&self, now: i64) {
-		let expired = self.state.lock().map_or_else(
-			|_| Vec::new(),
+		let (expired, expired_directories) = self.state.lock().map_or_else(
+			|_| (Vec::new(), Vec::new()),
 			|mut state| {
 				state
 					.launch_history
 					.retain(|_, terminal| terminal.expires_at > now);
+				let expired_directories = state
+					.pending_directories
+					.iter()
+					.filter(|(_, pending)| pending.expires_at <= now)
+					.map(|(request_id, pending)| (request_id.clone(), pending.clone()))
+					.collect::<Vec<_>>();
+				for (request_id, _) in &expired_directories {
+					state.pending_directories.remove(request_id);
+				}
 				state
+					.directory_selections
+					.retain(|_, selection| selection.expires_at > now);
+				let expired = state
 					.pending_launches
 					.iter()
 					.filter(|(_, pending)| pending.expires_at <= now)
 					.map(|(request_id, _)| request_id.clone())
-					.collect::<Vec<_>>()
+					.collect::<Vec<_>>();
+				(expired, expired_directories)
 			},
 		);
+		for (request_id, pending) in expired_directories {
+			self.enqueue(
+				&pending.requester_connection_id,
+				json!({
+					"v":1,
+					"type":"launch_directory_result",
+					"requestId":request_id,
+					"computerId":pending.computer_id,
+					"action":pending.action,
+					"state":"expired",
+					"message":"The directory request expired"
+				}),
+			);
+		}
 		for request_id in expired {
 			self.finish_launch_request(
 				&request_id,
@@ -913,9 +1003,14 @@ impl Relay {
 				"v":1,
 				"type":"launch_result",
 				"requestId":request_id,
-				"state":result_state,
-				"projectId":pending.project_id
+				"state":result_state
 			});
+			if let Some(project_id) = &pending.project_id {
+				result["projectId"] = Value::String(project_id.clone());
+			}
+			if let Some(directory_id) = &pending.directory_id {
+				result["directoryId"] = Value::String(directory_id.clone());
+			}
 			if let Some(model) = &pending.model {
 				result["model"] = Value::String(model.clone());
 			}
@@ -979,10 +1074,11 @@ impl Relay {
 			.get("computerId")
 			.and_then(Value::as_str)
 			.ok_or("invalid_payload")?;
-		let project_id = frame
-			.get("projectId")
-			.and_then(Value::as_str)
-			.ok_or("invalid_payload")?;
+		let project_id = frame.get("projectId").and_then(Value::as_str);
+		let directory_id = frame.get("directoryId").and_then(Value::as_str);
+		if project_id.is_some() == directory_id.is_some() {
+			return Err("invalid_payload");
+		}
 		let model = frame.get("model").and_then(Value::as_str);
 		let effort = frame.get("effort").and_then(Value::as_str);
 		let (launcher, client, pending, duplicate_terminal) = {
@@ -1019,23 +1115,56 @@ impl Relay {
 				if !launcher.computer.enabled {
 					return Err("computer_not_enabled");
 				}
-				let project = launcher
-					.projects
-					.iter()
-					.find(|project| project.project_id == project_id);
-				if project.is_none_or(|project| {
-					model.is_some_and(|model| !project.models.iter().any(|option| option == model))
+				let consumes_directory_selection = if let Some(project_id) = project_id {
+					let project = launcher
+						.projects
+						.iter()
+						.find(|project| project.project_id == project_id);
+					if project.is_none_or(|project| {
+						model.is_some_and(|model| !project.models.iter().any(|option| option == model))
+							|| effort.is_some_and(|effort| {
+								model.is_none_or(|model| {
+									!project
+										.efforts_by_model
+										.get(model)
+										.is_some_and(|options| options.iter().any(|option| option == effort))
+								})
+							})
+					}) {
+						return Err("stale_options");
+					}
+					false
+				} else {
+					if client.device.identity_id != launcher.owner_id
+						|| launcher.directory_mode != "owner"
+					{
+						return Err("not_owner");
+					}
+					state
+						.directory_selections
+						.retain(|_, selection| selection.expires_at > now_ms());
+					let selection = directory_id
+						.and_then(|directory_id| state.directory_selections.get(directory_id))
+						.filter(|selection| {
+							selection.computer_id == computer_id
+								&& selection.launcher_connection_id == launcher.connection_id
+								&& selection.owner_id == launcher.owner_id
+								&& selection.expires_at > now_ms()
+						})
+						.ok_or("stale_options")?;
+					if model.is_some_and(|model| !selection.models.iter().any(|option| option == model))
 						|| effort.is_some_and(|effort| {
 							model.is_none_or(|model| {
-								!project
+								!selection
 									.efforts_by_model
 									.get(model)
 									.is_some_and(|options| options.iter().any(|option| option == effort))
 							})
-						})
-				}) {
-					return Err("stale_options");
-				}
+						}) {
+						return Err("stale_options");
+					}
+					true
+				};
 				if state.pending_launches.len() >= MAX_PENDING_LAUNCHES {
 					return Err("server_busy");
 				}
@@ -1069,7 +1198,8 @@ impl Relay {
 					requester_device_id:     client.device.device_id.clone(),
 					requester_name:          client.device.name.clone(),
 					owner_id:                launcher.owner_id.clone(),
-					project_id:              project_id.to_owned(),
+					project_id:              project_id.map(ToOwned::to_owned),
+					directory_id:            directory_id.map(ToOwned::to_owned),
 					model:                   model.map(ToOwned::to_owned),
 					effort:                  effort.map(ToOwned::to_owned),
 					expires_at:              now_ms() + LAUNCH_REQUEST_TTL_MS,
@@ -1080,6 +1210,11 @@ impl Relay {
 				state
 					.pending_launches
 					.insert(request_id.to_owned(), pending.clone());
+				if consumes_directory_selection {
+					if let Some(directory_id) = directory_id {
+						state.directory_selections.remove(directory_id);
+					}
+				}
 				(Some(launcher), client, Some(pending), None)
 			}
 		};
@@ -1119,6 +1254,191 @@ impl Relay {
 				None,
 			);
 		}
+		Ok(())
+	}
+
+	fn route_launch_directory_request(
+		&self,
+		connection_id: &str,
+		frame: &Value,
+	) -> Result<(), &'static str> {
+		self.expire_launch_requests(now_ms());
+		let request_id = frame
+			.get("id")
+			.and_then(Value::as_str)
+			.filter(|id| valid_identifier(id))
+			.ok_or("invalid_payload")?;
+		let computer_id = frame
+			.get("computerId")
+			.and_then(Value::as_str)
+			.filter(|id| valid_identifier(id))
+			.ok_or("invalid_payload")?;
+		let action = frame
+			.get("action")
+			.and_then(Value::as_str)
+			.ok_or("invalid_payload")?;
+		let (launcher_connection_id, client, expires_at, mut payload) = {
+			let mut state = self.state.lock().map_err(|_| "unavailable")?;
+			let client = state
+				.connections
+				.get(connection_id)
+				.cloned()
+				.ok_or("not_authenticated")?;
+			if client.device.kind != DeviceKind::Phone {
+				return Err("phone_required");
+			}
+			let launcher = state
+				.launchers
+				.get(computer_id)
+				.cloned()
+				.ok_or("launcher_offline")?;
+			if !launcher.computer.enabled {
+				return Err("computer_not_enabled");
+			}
+			if launcher.directory_mode != "owner" || launcher.owner_id != client.device.identity_id {
+				return Err("not_owner");
+			}
+			state
+				.pending_directories
+				.retain(|_, pending| pending.expires_at > now_ms());
+			state
+				.directory_selections
+				.retain(|_, selection| selection.expires_at > now_ms());
+			if state.pending_directories.contains_key(request_id) {
+				return Err("duplicate_request");
+			}
+			if state.pending_directories.len() >= MAX_PENDING_LAUNCHES {
+				return Err("server_busy");
+			}
+			let expires_at = now_ms() + LAUNCH_DIRECTORY_REQUEST_TTL_MS;
+			let pending = PendingDirectoryRequest {
+				request_id: request_id.to_owned(),
+				computer_id: computer_id.to_owned(),
+				launcher_connection_id: launcher.connection_id.clone(),
+				requester_connection_id: connection_id.to_owned(),
+				requester_device_id: client.device.device_id.clone(),
+				requester_identity_id: client.device.identity_id.clone(),
+				action: action.to_owned(),
+				expires_at,
+			};
+			state
+				.pending_directories
+				.insert(request_id.to_owned(), pending);
+			(launcher.connection_id, client, expires_at, frame.clone())
+		};
+		payload["expiresAt"] = Value::from(expires_at);
+		if !self.enqueue(
+			&launcher_connection_id,
+			json!({
+				"v":1,
+				"type":"launch_directory_request",
+				"from":actor_value(&client, connection_id),
+				"payload":payload
+			}),
+		) {
+			if let Ok(mut state) = self.state.lock() {
+				state.pending_directories.remove(request_id);
+			}
+			return Err("launcher_offline");
+		}
+		Ok(())
+	}
+
+	fn accept_launch_directory_result(
+		&self,
+		connection_id: &str,
+		frame: &Value,
+	) -> Result<(), &'static str> {
+		self.expire_launch_requests(now_ms());
+		let request_id = frame
+			.get("requestId")
+			.and_then(Value::as_str)
+			.filter(|id| valid_identifier(id))
+			.ok_or("invalid_payload")?;
+		let result = {
+			let mut state = self.state.lock().map_err(|_| "unavailable")?;
+			let client = state
+				.connections
+				.get(connection_id)
+				.filter(|client| client.registered_launcher)
+				.cloned()
+				.ok_or("launcher_required")?;
+			let pending = state
+				.pending_directories
+				.get(request_id)
+				.cloned()
+				.ok_or("request_not_found")?;
+			if pending.expires_at <= now_ms() {
+				state.pending_directories.remove(request_id);
+				return Err("request_expired");
+			}
+			if pending.launcher_connection_id != connection_id
+				|| client
+					.device
+					.computer
+					.as_ref()
+					.map(|computer| &computer.computer_id)
+					!= Some(&pending.computer_id)
+				|| client.device.identity_id != pending.requester_identity_id
+				|| frame.get("computerId").and_then(Value::as_str) != Some(&pending.computer_id)
+				|| frame.get("action").and_then(Value::as_str) != Some(&pending.action)
+			{
+				return Err("request_not_found");
+			}
+			let requester = state
+				.connections
+				.get(&pending.requester_connection_id)
+				.filter(|requester| {
+					requester.device.kind == DeviceKind::Phone
+						&& requester.device.device_id == pending.requester_device_id
+						&& requester.device.identity_id == pending.requester_identity_id
+				})
+				.map(|_| pending.requester_connection_id.clone());
+			let Some(requester_connection_id) = requester else {
+				state.pending_directories.remove(request_id);
+				return Err("request_not_found");
+			};
+			if frame.get("state").and_then(Value::as_str) == Some("ok") && pending.action == "select" {
+				let directory_id = frame
+					.get("directoryId")
+					.and_then(Value::as_str)
+					.filter(|id| valid_identifier(id))
+					.ok_or("invalid_payload")?;
+				let models =
+					launch_option_list(frame.get("models").ok_or("invalid_payload")?, MAX_LAUNCH_MODELS)
+						.ok_or("invalid_payload")?;
+				let efforts_object = frame
+					.get("effortsByModel")
+					.and_then(Value::as_object)
+					.ok_or("invalid_payload")?;
+				if efforts_object.len() > models.len() {
+					return Err("invalid_payload");
+				}
+				let mut efforts_by_model = HashMap::new();
+				for (model, efforts) in efforts_object {
+					if !models.iter().any(|known| known == model) {
+						return Err("invalid_payload");
+					}
+					efforts_by_model.insert(
+						model.clone(),
+						launch_option_list(efforts, MAX_LAUNCH_EFFORTS).ok_or("invalid_payload")?,
+					);
+				}
+				state
+					.directory_selections
+					.insert(directory_id.to_owned(), DirectorySelection {
+						computer_id: pending.computer_id.clone(),
+						launcher_connection_id: connection_id.to_owned(),
+						owner_id: pending.requester_identity_id.clone(),
+						models,
+						efforts_by_model,
+						expires_at: now_ms() + LAUNCH_DIRECTORY_SELECTION_TTL_MS,
+					});
+			}
+			state.pending_directories.remove(request_id);
+			(requester_connection_id, frame.clone())
+		};
+		self.enqueue(&result.0, result.1);
 		Ok(())
 	}
 
@@ -1270,7 +1590,7 @@ impl Relay {
 			if pending.computer_id != computer_id
 				|| pending.launcher_connection_id != connection_id
 				|| pending.requester_identity_id == pending.owner_id
-				|| pending.project_id != project_id
+				|| pending.project_id.as_deref() != Some(project_id)
 				|| pending.model.as_deref() != model
 				|| pending.effort.as_deref() != effort
 				|| pending.expires_at != expires_at
@@ -1323,10 +1643,11 @@ impl Relay {
 				matches!(*state, "started" | "denied" | "expired" | "cancelled" | "rejected")
 			})
 			.ok_or("invalid_payload")?;
-		let project_id = frame
-			.get("projectId")
-			.and_then(Value::as_str)
-			.ok_or("invalid_payload")?;
+		let project_id = frame.get("projectId").and_then(Value::as_str);
+		let directory_id = frame.get("directoryId").and_then(Value::as_str);
+		if project_id.is_some() == directory_id.is_some() {
+			return Err("invalid_payload");
+		}
 		let model = frame.get("model").and_then(Value::as_str);
 		let effort = frame.get("effort").and_then(Value::as_str);
 		let session_id = frame.get("sessionId").and_then(Value::as_str);
@@ -1354,7 +1675,8 @@ impl Relay {
 					.as_ref()
 					.map(|computer| &computer.computer_id)
 					!= Some(&pending.computer_id)
-				|| pending.project_id != project_id
+				|| pending.project_id.as_deref() != project_id
+				|| pending.directory_id.as_deref() != directory_id
 				|| pending.model.as_deref() != model
 				|| pending.effort.as_deref() != effort
 			{
@@ -2436,6 +2758,8 @@ fn handle_authenticated(
 		"register" => handle_register(relay, connection_id, frame, id.as_ref()),
 		"launch_register" => handle_launch_register(relay, connection_id, frame, id.as_ref()),
 		"launch_result" => handle_launch_result(relay, connection_id, frame),
+		"launch_directory_request" => handle_launch_directory_request(relay, connection_id, frame),
+		"launch_directory_result" => handle_launch_directory_result(relay, connection_id, frame),
 		"launch_notify" => handle_launch_notify(relay, connection_id, frame, id.as_ref()),
 		"launchers_get" => handle_launchers_get(relay, connection_id, id.as_ref()),
 		"launch_request" => handle_launch_request(relay, connection_id, frame),
@@ -2717,14 +3041,14 @@ fn handle_launch_register(
 	if serde_json::to_vec(frame).is_ok_and(|bytes| bytes.len() > MAX_LAUNCH_REGISTRATION_BYTES) {
 		return Err(("payload_too_large", "Launcher registration exceeds the supported size limit"));
 	}
-	let projects = parse_launch_registration(frame)
+	let (directory_mode, projects) = parse_launch_registration(frame)
 		.ok_or(("invalid_payload", "Launcher options are invalid"))?;
 	let computer_id = relay
 		.get_client(connection_id)
 		.and_then(|client| client.device.computer.map(|computer| computer.computer_id))
 		.ok_or(("computer_not_enabled", "Paired computer is unavailable"))?;
 	relay
-		.register_launcher(connection_id, projects)
+		.register_launcher(connection_id, directory_mode, projects)
 		.map_err(|code| (code, "Launcher cannot register"))?;
 	relay.enqueue(connection_id, ok_message(id));
 	relay.broadcast_launcher_presence(&computer_id, "online");
@@ -2742,6 +3066,33 @@ fn handle_launch_result(
 	relay
 		.accept_launch_result(connection_id, frame)
 		.map_err(|code| (code, "Launcher result is outside an active request"))
+}
+
+fn handle_launch_directory_request(
+	relay: &Relay,
+	connection_id: &str,
+	frame: &Value,
+) -> Result<(), (&'static str, &'static str)> {
+	if !validate_launch_directory_request_frame(frame) {
+		return Err(("invalid_payload", "Directory request is invalid"));
+	}
+	relay
+		.route_launch_directory_request(connection_id, frame)
+		.map_err(|code| (code, "Directory request is outside an owner launcher"))?;
+	Ok(())
+}
+
+fn handle_launch_directory_result(
+	relay: &Relay,
+	connection_id: &str,
+	frame: &Value,
+) -> Result<(), (&'static str, &'static str)> {
+	if !validate_launch_directory_result_frame(frame) {
+		return Err(("invalid_payload", "Directory result is invalid"));
+	}
+	relay
+		.accept_launch_directory_result(connection_id, frame)
+		.map_err(|code| (code, "Directory result is outside an active owner request"))
 }
 
 fn handle_launch_notify(
@@ -3139,7 +3490,16 @@ fn handle_notify(
 }
 
 fn requires_message_id(kind: &str) -> bool {
-	!matches!(kind, "status" | "send" | "deliver" | "notify" | "launch_result" | "launch_notify")
+	!matches!(
+		kind,
+		"status"
+			| "send"
+			| "deliver"
+			| "notify"
+			| "launch_result"
+			| "launch_directory_result"
+			| "launch_notify"
+	)
 }
 
 fn validate_status(status: &Value) -> Result<(), ()> {
@@ -3183,14 +3543,21 @@ fn validate_status(status: &Value) -> Result<(), ()> {
 	Ok(())
 }
 
-fn parse_launch_registration(frame: &Value) -> Option<Vec<LaunchProject>> {
+fn parse_launch_registration(frame: &Value) -> Option<(String, Vec<LaunchProject>)> {
 	let object = frame.as_object()?;
 	if serde_json::to_vec(frame).map_or(true, |frame| frame.len() > MAX_LAUNCH_REGISTRATION_BYTES)
-		|| !has_only_fields(object, &["v", "type", "id", "projects"])
+		|| !has_only_fields(object, &["v", "type", "id", "directoryMode", "projects"])
 		|| frame.get("v").and_then(Value::as_u64) != Some(1)
 		|| frame.get("type").and_then(Value::as_str) != Some("launch_register")
 		|| message_id(frame).is_none()
 	{
+		return None;
+	}
+	let directory_mode = frame
+		.get("directoryMode")
+		.and_then(Value::as_str)
+		.unwrap_or("restricted");
+	if !matches!(directory_mode, "owner" | "restricted") {
 		return None;
 	}
 	let projects = frame.get("projects")?.as_array()?;
@@ -3234,7 +3601,7 @@ fn parse_launch_registration(frame: &Value) -> Option<Vec<LaunchProject>> {
 			})
 		})
 		.collect::<Option<Vec<_>>>()?;
-	Some(projects)
+	Some((directory_mode.to_owned(), projects))
 }
 
 fn launch_option_list(value: &Value, max_options: usize) -> Option<Vec<String>> {
@@ -3263,8 +3630,18 @@ fn validate_launch_request_frame(frame: &Value) -> bool {
 	let Some(object) = frame.as_object() else {
 		return false;
 	};
-	has_only_fields(object, &["v", "type", "id", "computerId", "projectId", "model", "effort"])
-		&& frame.get("v").and_then(Value::as_u64) == Some(1)
+	let project_id = frame.get("projectId").and_then(Value::as_str);
+	let directory_id = frame.get("directoryId").and_then(Value::as_str);
+	has_only_fields(object, &[
+		"v",
+		"type",
+		"id",
+		"computerId",
+		"projectId",
+		"directoryId",
+		"model",
+		"effort",
+	]) && frame.get("v").and_then(Value::as_u64) == Some(1)
 		&& frame.get("type").and_then(Value::as_str) == Some("launch_request")
 		&& frame
 			.get("id")
@@ -3274,10 +3651,9 @@ fn validate_launch_request_frame(frame: &Value) -> bool {
 			.get("computerId")
 			.and_then(Value::as_str)
 			.is_some_and(valid_identifier)
-		&& frame
-			.get("projectId")
-			.and_then(Value::as_str)
-			.is_some_and(valid_project_id)
+		&& project_id.is_some() != directory_id.is_some()
+		&& project_id.is_none_or(valid_project_id)
+		&& directory_id.is_none_or(valid_project_id)
 		&& frame.get("model").is_none_or(|model| {
 			model
 				.as_str()
@@ -3288,6 +3664,197 @@ fn validate_launch_request_frame(frame: &Value) -> bool {
 				.as_str()
 				.is_some_and(|effort| !effort.is_empty() && valid_text(effort, 512))
 		})
+}
+
+fn validate_launch_directory_request_frame(frame: &Value) -> bool {
+	let Some(object) = frame.as_object() else {
+		return false;
+	};
+	let action = frame.get("action").and_then(Value::as_str);
+	let path = frame.get("path").and_then(Value::as_str);
+	let name = frame.get("name").and_then(Value::as_str);
+	has_only_fields(object, &["v", "type", "id", "computerId", "action", "path", "name", "offset"])
+		&& frame.get("v").and_then(Value::as_u64) == Some(1)
+		&& frame.get("type").and_then(Value::as_str) == Some("launch_directory_request")
+		&& frame
+			.get("id")
+			.and_then(Value::as_str)
+			.is_some_and(valid_identifier)
+		&& frame
+			.get("computerId")
+			.and_then(Value::as_str)
+			.is_some_and(valid_identifier)
+		&& matches!(action, Some("list" | "mkdir" | "select"))
+		&& frame
+			.get("path")
+			.is_none_or(|value| value.as_str().is_some_and(valid_absolute_directory_path))
+		&& frame
+			.get("name")
+			.is_none_or(|value| value.as_str().is_some_and(valid_directory_name))
+		&& frame.get("offset").is_none_or(|value| {
+			value
+				.as_u64()
+				.is_some_and(|offset| offset <= MAX_SAFE_INTEGER)
+				&& action == Some("list")
+		})
+		&& path.is_none_or(valid_absolute_directory_path)
+		&& match action {
+			Some("list") => name.is_none(),
+			Some("mkdir") => {
+				path.is_some_and(valid_absolute_directory_path)
+					&& name.is_some_and(valid_directory_name)
+			},
+			Some("select") => path.is_some_and(valid_absolute_directory_path) && name.is_none(),
+			_ => false,
+		}
+}
+
+fn validate_launch_directory_result_frame(frame: &Value) -> bool {
+	let Some(object) = frame.as_object() else {
+		return false;
+	};
+	if serde_json::to_vec(frame).map_or(true, |bytes| bytes.len() > 512 * 1024)
+		|| !has_only_fields(object, &[
+			"v",
+			"type",
+			"requestId",
+			"computerId",
+			"action",
+			"state",
+			"path",
+			"entries",
+			"offset",
+			"hasMore",
+			"directoryId",
+			"models",
+			"effortsByModel",
+			"message",
+		])
+		|| frame.get("v").and_then(Value::as_u64) != Some(1)
+		|| frame.get("type").and_then(Value::as_str) != Some("launch_directory_result")
+		|| !frame
+			.get("requestId")
+			.and_then(Value::as_str)
+			.is_some_and(valid_identifier)
+		|| !frame
+			.get("computerId")
+			.and_then(Value::as_str)
+			.is_some_and(valid_identifier)
+	{
+		return false;
+	}
+	let Some(action) = frame.get("action").and_then(Value::as_str) else {
+		return false;
+	};
+	let Some(state) = frame.get("state").and_then(Value::as_str) else {
+		return false;
+	};
+	if !matches!(action, "list" | "mkdir" | "select") {
+		return false;
+	}
+	if state != "ok" {
+		return matches!(state, "rejected" | "expired")
+			&& frame
+				.get("message")
+				.and_then(Value::as_str)
+				.is_some_and(|message| valid_text(message, 1024))
+			&& frame.get("path").is_none()
+			&& frame.get("entries").is_none()
+			&& frame.get("offset").is_none()
+			&& frame.get("hasMore").is_none()
+			&& frame.get("directoryId").is_none()
+			&& frame.get("models").is_none()
+			&& frame.get("effortsByModel").is_none();
+	}
+	if !frame
+		.get("path")
+		.and_then(Value::as_str)
+		.is_some_and(valid_absolute_directory_path)
+		|| frame.get("message").is_some()
+	{
+		return false;
+	}
+	match action {
+		"list" => {
+			frame
+				.get("entries")
+				.and_then(Value::as_array)
+				.is_some_and(|entries| {
+					entries.len() <= MAX_LAUNCH_DIRECTORY_PAGE
+						&& entries.iter().all(|entry| {
+							let Some(entry) = entry.as_object() else {
+								return false;
+							};
+							has_only_fields(entry, &["name", "path", "isDirectory"])
+								&& entry
+									.get("name")
+									.and_then(Value::as_str)
+									.is_some_and(valid_directory_name)
+								&& entry
+									.get("path")
+									.and_then(Value::as_str)
+									.is_some_and(valid_absolute_directory_path)
+								&& entry.get("isDirectory").and_then(Value::as_bool) == Some(true)
+						})
+				})
+				&& frame
+					.get("offset")
+					.and_then(Value::as_u64)
+					.is_some_and(|offset| offset <= MAX_SAFE_INTEGER)
+				&& frame.get("hasMore").and_then(Value::as_bool).is_some()
+				&& frame.get("directoryId").is_none()
+				&& frame.get("models").is_none()
+				&& frame.get("effortsByModel").is_none()
+		},
+		"mkdir" => {
+			frame.get("entries").is_none()
+				&& frame.get("offset").is_none()
+				&& frame.get("hasMore").is_none()
+				&& frame.get("directoryId").is_none()
+				&& frame.get("models").is_none()
+				&& frame.get("effortsByModel").is_none()
+		},
+		"select" => {
+			let Some(directory_id) = frame.get("directoryId").and_then(Value::as_str) else {
+				return false;
+			};
+			let Some(models) = frame
+				.get("models")
+				.and_then(|value| launch_option_list(value, MAX_LAUNCH_MODELS))
+			else {
+				return false;
+			};
+			let Some(efforts) = frame.get("effortsByModel").and_then(Value::as_object) else {
+				return false;
+			};
+			valid_project_id(directory_id)
+				&& efforts.len() <= models.len()
+				&& efforts.iter().all(|(model, values)| {
+					models.iter().any(|known| known == model)
+						&& launch_option_list(values, MAX_LAUNCH_EFFORTS).is_some()
+				})
+				&& frame.get("entries").is_none()
+				&& frame.get("offset").is_none()
+				&& frame.get("hasMore").is_none()
+		},
+		_ => false,
+	}
+}
+
+fn valid_absolute_directory_path(value: &str) -> bool {
+	!value.is_empty()
+		&& value.len() <= 4096
+		&& valid_text(value, 4096)
+		&& Path::new(value).is_absolute()
+}
+
+fn valid_directory_name(value: &str) -> bool {
+	!value.is_empty()
+		&& value.len() <= 255
+		&& value != "."
+		&& value != ".."
+		&& !value.contains('/')
+		&& valid_text(value, 255)
 }
 
 fn validate_launch_decision_frame(frame: &Value) -> bool {
@@ -3376,6 +3943,8 @@ fn validate_launch_result_frame(frame: &Value) -> bool {
 	let session_id = frame.get("sessionId");
 	let instance_id = frame.get("instanceId");
 	let message = frame.get("message");
+	let project_id = frame.get("projectId").and_then(Value::as_str);
+	let directory_id = frame.get("directoryId").and_then(Value::as_str);
 	has_only_fields(object, &[
 		"v",
 		"type",
@@ -3385,6 +3954,7 @@ fn validate_launch_result_frame(frame: &Value) -> bool {
 		"instanceId",
 		"message",
 		"projectId",
+		"directoryId",
 		"model",
 		"effort",
 	]) && frame.get("v").and_then(Value::as_u64) == Some(1)
@@ -3394,10 +3964,9 @@ fn validate_launch_result_frame(frame: &Value) -> bool {
 			.and_then(Value::as_str)
 			.is_some_and(valid_identifier)
 		&& matches!(state, "started" | "denied" | "expired" | "cancelled" | "rejected")
-		&& frame
-			.get("projectId")
-			.and_then(Value::as_str)
-			.is_some_and(valid_project_id)
+		&& project_id.is_some() != directory_id.is_some()
+		&& project_id.is_none_or(valid_project_id)
+		&& directory_id.is_none_or(valid_project_id)
 		&& frame.get("model").is_none_or(|model| {
 			model
 				.as_str()
@@ -3975,6 +4544,7 @@ fn launcher_value(launcher: &LauncherRecord) -> Value {
 		"label":launcher.computer.label,
 		"ownerId":launcher.owner_id,
 		"ownerName":launcher.owner_name,
+		"directoryMode":launcher.directory_mode,
 		"projects":launcher.projects.iter().map(|project| json!({
 			"projectId":project.project_id,
 			"label":project.label,
@@ -3990,9 +4560,14 @@ fn launch_pending_value(pending: &PendingLaunch, include_requester: bool) -> Val
 		"type":"launch_pending",
 		"requestId":pending.request_id,
 		"computerId":pending.computer_id,
-		"projectId":pending.project_id,
 		"expiresAt":pending.expires_at
 	});
+	if let Some(project_id) = &pending.project_id {
+		value["projectId"] = Value::String(project_id.clone());
+	}
+	if let Some(directory_id) = &pending.directory_id {
+		value["directoryId"] = Value::String(directory_id.clone());
+	}
 	if let Some(model) = &pending.model {
 		value["model"] = Value::String(model.clone());
 	}
@@ -5353,6 +5928,387 @@ setTimeout(() => fail(6), 5000);
 				.expect_err("offline instance rejects detail route"),
 			"instance_offline"
 		);
+	}
+
+	#[tokio::test]
+	async fn owner_directory_protocol_is_private_and_routes_dynamic_launches_over_websocket() {
+		let root = tempfile::tempdir().expect("temporary store");
+		let store = Arc::new(Store::open(&root.path().join("remote.sqlite3")).expect("open store"));
+		let (owner_code, _) = store
+			.issue_activation_code(1, 60_000)
+			.expect("issue owner activation");
+		let (desktop_credential, desktop) = store
+			.activate(&owner_code, "Owner", DeviceKind::Desktop, "Workstation")
+			.expect("activate desktop");
+		let (owner_phone_credential, owner_phone) = store
+			.activate(&owner_code, "Owner", DeviceKind::Phone, "Owner phone")
+			.expect("activate owner phone");
+		let (pairing_code, ..) = store
+			.begin_pairing(&desktop, "Workstation")
+			.expect("begin pairing");
+		store
+			.confirm_pairing(&owner_phone, &pairing_code)
+			.expect("pair owner phone");
+		let (guest_code, _) = store
+			.issue_activation_code(2, 60_000)
+			.expect("issue guest activation");
+		let (guest_credential, _) = store
+			.activate(&guest_code, "Guest", DeviceKind::Phone, "Guest phone")
+			.expect("activate guest phone");
+		let computer_id = store
+			.authenticate(&desktop_credential)
+			.expect("authenticate desktop")
+			.computer
+			.expect("paired computer")
+			.computer_id;
+
+		let relay = Relay::new(store, None).expect("create relay");
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+			.await
+			.expect("bind local relay");
+		let address = listener.local_addr().expect("local relay address");
+		let app = Router::new()
+			.route("/v1", get(websocket))
+			.with_state(WsState {
+				relay,
+				heartbeat_interval: Duration::from_secs(60),
+				heartbeat_timeout: Duration::from_secs(120),
+			});
+		let server = tokio::spawn(async move {
+			axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+				.await
+				.expect("serve local relay");
+		});
+		let url = format!("ws://{address}/v1");
+		let mut desktop_socket = test_connect(&url, &desktop_credential).await;
+		let mut owner_socket = test_connect(&url, &owner_phone_credential).await;
+		let mut guest_socket = test_connect(&url, &guest_credential).await;
+		for socket in [&mut owner_socket, &mut guest_socket] {
+			socket
+				.send(ClientMessage::Text(
+					json!({"v":1,"type":"launchers_get","id":"watch-launchers"})
+						.to_string()
+						.into(),
+				))
+				.await
+				.expect("watch launcher list");
+			assert_eq!(test_receive_json(socket).await["type"], "launchers");
+		}
+		desktop_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"launch_register",
+					"id":"owner-directory-register",
+					"directoryMode":"owner",
+					"projects":[{
+						"projectId":"initial-project",
+						"label":"Initial",
+						"models":["provider/model"],
+						"effortsByModel":{"provider/model":["low"]}
+					}]
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("register owner directory launcher");
+		assert_eq!(test_receive_json(&mut desktop_socket).await["type"], "ok");
+		let owner_presence = test_receive_json(&mut owner_socket).await;
+		let guest_presence = test_receive_json(&mut guest_socket).await;
+		assert_eq!(owner_presence["launcher"]["directoryMode"], "owner");
+		assert_eq!(guest_presence["launcher"]["directoryMode"], "owner");
+		assert!(!owner_presence.to_string().contains("/private/dynamic"));
+		assert!(!guest_presence.to_string().contains("/private/dynamic"));
+
+		owner_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"launch_directory_request",
+					"id":"owner-directory-list",
+					"computerId":computer_id,
+					"action":"list"
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send owner directory request");
+		let directory_request = tokio::select! {
+			frame = test_receive_json(&mut desktop_socket) => frame,
+			frame = test_receive_json(&mut owner_socket) => panic!("owner request failed: {frame}"),
+		};
+		assert_eq!(directory_request["type"], "launch_directory_request");
+		assert_eq!(directory_request["from"]["identityId"], owner_presence["launcher"]["ownerId"]);
+		assert_eq!(directory_request["payload"]["action"], "list");
+		assert!(directory_request["payload"].get("path").is_none());
+		desktop_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"launch_directory_result",
+					"requestId":"owner-directory-list",
+					"computerId":computer_id,
+					"action":"list",
+					"state":"ok",
+					"path":"/private/dynamic",
+					"offset":0,
+					"hasMore":true,
+					"entries":[
+						{"name":"child","path":"/private/dynamic/child","isDirectory":true},
+						{"name":"a\\b","path":"/private/dynamic/a\\b","isDirectory":true}
+					]
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("return directory listing");
+		let listing = test_receive_json(&mut owner_socket).await;
+		assert_eq!(listing["type"], "launch_directory_result");
+		assert_eq!(listing["path"], "/private/dynamic");
+		assert_eq!(listing["offset"], 0);
+		assert_eq!(listing["hasMore"], true);
+		assert_eq!(listing["entries"][0]["path"], "/private/dynamic/child");
+		assert_eq!(listing["entries"][1]["name"], "a\\b");
+		assert!(
+			tokio::time::timeout(Duration::from_millis(30), guest_socket.next())
+				.await
+				.is_err(),
+			"directory paths must only reach the owner requester"
+		);
+
+		owner_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"launch_directory_request",
+					"id":"owner-directory-list-next",
+					"computerId":computer_id,
+					"action":"list",
+					"path":"/private/dynamic",
+					"offset":1
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("request next directory page");
+		assert_eq!(test_receive_json(&mut desktop_socket).await["payload"]["offset"], 1);
+		desktop_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"launch_directory_result",
+					"requestId":"owner-directory-list-next",
+					"computerId":computer_id,
+					"action":"list",
+					"state":"ok",
+					"path":"/private/dynamic",
+					"offset":1,
+					"hasMore":false,
+					"entries":[{"name":"last","path":"/private/dynamic/last","isDirectory":true}]
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("return next directory page");
+		let next_listing = test_receive_json(&mut owner_socket).await;
+		assert_eq!(next_listing["offset"], 1);
+		assert_eq!(next_listing["hasMore"], false);
+		assert_eq!(next_listing["entries"][0]["name"], "last");
+
+		owner_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"launch_directory_request",
+					"id":"owner-directory-select",
+					"computerId":computer_id,
+					"action":"select",
+					"path":"/private/dynamic"
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("select dynamic project");
+		assert_eq!(test_receive_json(&mut desktop_socket).await["payload"]["action"], "select");
+		let dynamic_models = std::iter::once("provider/model".to_owned())
+			.chain((0..516).map(|index| format!("provider/dynamic-{index:03}")))
+			.collect::<Vec<_>>();
+		let final_model = "provider/dynamic-515";
+		desktop_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"launch_directory_result",
+					"requestId":"owner-directory-select",
+					"computerId":computer_id,
+					"action":"select",
+					"state":"ok",
+					"path":"/private/dynamic",
+					"directoryId":"directory-opaque",
+					"models":dynamic_models,
+					"effortsByModel":{
+						"provider/model":["low"],
+						"provider/dynamic-515":["high"]
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("return selected directory");
+		let selected = test_receive_json(&mut owner_socket).await;
+		assert_eq!(selected["directoryId"], "directory-opaque");
+		assert_eq!(selected["models"].as_array().map(Vec::len), Some(517));
+
+		owner_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"launch_request",
+					"id":"owner-dynamic-invalid-model",
+					"computerId":computer_id,
+					"directoryId":"directory-opaque",
+					"model":"provider/not-allowed"
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("try invalid dynamic model");
+		let invalid_model = test_receive_json(&mut owner_socket).await;
+		assert_eq!(invalid_model["type"], "error");
+		assert_eq!(invalid_model["code"], "stale_options");
+
+		for (socket, request_id) in [
+			(&mut owner_socket, "owner-instances-before-dynamic"),
+			(&mut guest_socket, "guest-instances-before-dynamic"),
+		] {
+			socket
+				.send(ClientMessage::Text(
+					json!({"v":1,"type":"instances_get","id":request_id})
+						.to_string()
+						.into(),
+				))
+				.await
+				.expect("watch instances before dynamic launch");
+			assert_eq!(test_receive_json(socket).await["instances"], json!([]));
+		}
+		owner_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"launch_request",
+					"id":"owner-dynamic-launch",
+					"computerId":computer_id,
+					"directoryId":"directory-opaque",
+					"model":final_model,
+					"effort":"high"
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("request dynamic launch");
+		let launch = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(launch["type"], "launch_request");
+		assert_eq!(launch["payload"]["directoryId"], "directory-opaque");
+		assert!(launch["payload"].get("projectId").is_none());
+		assert_eq!(launch["payload"]["model"], final_model);
+		assert_eq!(launch["payload"]["effort"], "high");
+		assert_eq!(test_receive_json(&mut owner_socket).await["type"], "launch_pending");
+		let mut session_socket = test_connect(&url, &desktop_credential).await;
+		session_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"register",
+					"id":"register-dynamic-session",
+					"instanceId":"dynamic-instance",
+					"status":{
+						"sessionId":"dynamic-session",
+						"project":"dynamic",
+						"title":"Dynamic session",
+						"state":"idle"
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("register dynamically launched session");
+		assert_eq!(test_receive_json(&mut session_socket).await["type"], "ok");
+		let owner_instance = test_receive_json(&mut owner_socket).await;
+		let guest_instance = test_receive_json(&mut guest_socket).await;
+		assert_eq!(owner_instance["instance"]["status"]["project"], "dynamic");
+		assert_eq!(guest_instance["instance"]["status"]["project"], "dynamic");
+		assert!(!guest_instance.to_string().contains("/private/dynamic"));
+		desktop_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"launch_result",
+					"requestId":"owner-dynamic-launch",
+					"state":"started",
+					"directoryId":"directory-opaque",
+					"sessionId":"dynamic-session",
+					"instanceId":"dynamic-instance",
+					"model":final_model,
+					"effort":"high"
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("return dynamic launch result");
+		let result = test_receive_json(&mut owner_socket).await;
+		assert_eq!(result["type"], "launch_result");
+		assert_eq!(result["state"], "started");
+		assert_eq!(result["directoryId"], "directory-opaque");
+		assert!(result.get("projectId").is_none());
+		assert!(!result.to_string().contains("/private/dynamic"));
+
+		guest_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"launch_directory_request",
+					"id":"guest-directory-list",
+					"computerId":computer_id,
+					"action":"list"
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send guest directory request");
+		let denied = test_receive_json(&mut guest_socket).await;
+		assert_eq!(denied["type"], "error");
+		assert_eq!(denied["code"], "not_owner");
+		guest_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"launch_request",
+					"id":"guest-dynamic-launch",
+					"computerId":computer_id,
+					"directoryId":"directory-opaque"
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("try to use an owner directory token");
+		let guest_launch = test_receive_json(&mut guest_socket).await;
+		assert_eq!(guest_launch["type"], "error");
+		assert_eq!(guest_launch["code"], "not_owner");
+
+		server.abort();
 	}
 
 	#[tokio::test]

@@ -14,10 +14,11 @@ import { authorizeLocalPrivilege, privilegePreconditionError } from "../remote/p
 import { readRemoteConfig } from "../remote/store";
 
 export default class Privilege extends Command {
-	static description = "Authorize a local OMP Remote launcher for explicitly trusted project directories";
+	static description = "Authorize an owner-phone OMP Remote launcher; explicit directories restrict session creation";
 	static args = {
 		directories: Args.string({
-			description: "Project directories to trust for mobile-created sessions (default: current directory)",
+			description:
+				"Restrict mobile-created sessions to these project directories (default: owner can choose any directory)",
 			multiple: true,
 		}),
 	};
@@ -37,6 +38,7 @@ export default class Privilege extends Command {
 		if (precondition) throw new Error(precondition);
 
 		const trusted = await trustLaunchProjects(args.directories ?? []);
+		const directoryMode = (args.directories?.length ?? 0) === 0 ? "owner" : "restricted";
 		assertManagedAttachAvailable();
 		const config = await readRemoteConfig(getAgentDir());
 		if (!config?.enabled || !config.computer?.computerId || !config.computer.enabled) {
@@ -47,11 +49,23 @@ export default class Privilege extends Command {
 		for (const project of trusted) {
 			projects.push({ ...project, ...(await resolveLaunchOptions(project)) });
 		}
-		if (!(await confirmLocalScope(projects, config.computer.label))) return;
+		if (!(await confirmLocalScope(projects, config.computer.label, directoryMode))) return;
 		const authorization = authorizeLocalPrivilege();
+		let optionsQueue = Promise.resolve();
+		const resolveDirectoryOptions = (project: TrustedLaunchProject) => {
+			const result = optionsQueue.then(() => resolveLaunchOptions(project));
+			optionsQueue = result.then(
+				() => {},
+				() => {},
+			);
+			return result;
+		};
 		const runtime = new RemoteLaunchRuntime({
 			agentDir: getAgentDir(),
 			projects,
+			directoryMode,
+			initialDirectory: process.cwd(),
+			resolveDirectoryOptions,
 			authorization,
 			createManagedInstance,
 			onStatus: message => process.stderr.write(`${message}\n`),
@@ -75,14 +89,22 @@ export default class Privilege extends Command {
 async function confirmLocalScope(
 	projects: readonly RemoteLaunchTrustedProject[],
 	computerLabel: string,
+	directoryMode: "owner" | "restricted",
 ): Promise<boolean> {
 	process.stdout.write(
 		`OMP Remote launcher for ${computerLabel}\n` +
-			`The paired mobile device can create new, empty OMP sessions in these trusted directories:\n` +
-			projects.map(project => `  • ${project.directory} (${project.models.length} model selectors)\n`).join("") +
+			(directoryMode === "owner"
+				? `The paired owner phone can browse, create folders and start new, empty OMP sessions in any directory accessible to this normal user (starting at ${projects[0]?.directory}).\n` +
+					`Other identities may request one-time owner approval only for this launcher's original current-directory project.\n`
+				: `The paired mobile device can create new, empty OMP sessions in these trusted directories:\n` +
+					projects
+						.map(project => `  • ${project.directory} (${project.models.length} model selectors)\n`)
+						.join("")) +
 			`Model choices are the models currently available in each project's OMP config; effort choices are model-specific. ` +
 			`The launcher does not accept arbitrary selectors, shell commands or argv.\n` +
-			`Created OMP runs as your normal user, never as root. Other identities require one-time approval on the owner's phone.\n` +
+			(directoryMode === "restricted"
+				? `Created OMP runs as your normal user, never as root. Other identities require one-time approval on the owner's phone.\n`
+				: `Directory browsing and arbitrary path selection are owner-phone only; the fixed current-directory project remains available for one-time owner approval. OMP runs as your normal user, never as root.\n`) +
 			`Ctrl+C stops the launcher; sessions that already started remain running. It stays available until stopped, disabled/revoked or this process exits.\n`,
 	);
 	const prompt = readline.createInterface({ input: process.stdin, output: process.stdout });

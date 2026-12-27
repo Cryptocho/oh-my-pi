@@ -1,3 +1,6 @@
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { randomUUID } from "node:crypto";
 import { RemoteConnection, RemoteConnectionError } from "./connection";
 import { loadRemoteCredential, readRemoteConfig, type RemoteDesktopConfig } from "./store";
 import type {
@@ -5,6 +8,8 @@ import type {
 	RemoteLaunchAuthorization,
 	RemoteLaunchCreateManagedInstance,
 	RemoteLaunchDecisionPayload,
+	RemoteLaunchDirectoryEntry,
+	RemoteLaunchDirectoryRequestPayload,
 	RemoteLaunchRequestPayload,
 	RemoteLaunchResultState,
 	RemoteLaunchRuntimeOptions,
@@ -13,6 +18,10 @@ import type {
 import { isTrustedLaunchProjectCurrent } from "./launch-projects";
 
 const MAX_PENDING_LAUNCHES = 32;
+const MAX_DIRECTORY_ENTRIES = 100;
+const MAX_DIRECTORY_REQUESTS = 32;
+const DIRECTORY_SELECTION_TTL_MS = 10 * 60_000;
+const DIRECTORY_RESULT_TTL_MS = 10 * 60_000;
 
 interface PendingLaunch {
 	requestId: string;
@@ -30,11 +39,41 @@ interface CachedLaunchResult {
 	actor: Pick<RemoteLaunchActor, "identityId" | "deviceId">;
 	request: RemoteLaunchRequestPayload;
 	state: RemoteLaunchResultState;
-	projectId: string;
+	projectId?: string;
+	directoryId?: string;
 	model?: string;
 	effort?: string;
 	sessionId?: string;
 	instanceId?: string;
+	message?: string;
+}
+
+interface DirectorySelection {
+	project: RemoteLaunchTrustedProject;
+	expiresAt: number;
+}
+
+interface CachedDirectoryResult {
+	actor: Pick<RemoteLaunchActor, "identityId" | "deviceId">;
+	request: RemoteLaunchDirectoryRequestPayload;
+	result: RemoteLaunchDirectoryResult;
+	expiresAt: number;
+}
+
+interface RemoteLaunchDirectoryResult {
+	v: 1;
+	type: "launch_directory_result";
+	requestId: string;
+	computerId: string;
+	action: RemoteLaunchDirectoryRequestPayload["action"];
+	state: "ok" | "rejected" | "expired";
+	path?: string;
+	entries?: RemoteLaunchDirectoryEntry[];
+	offset?: number;
+	hasMore?: boolean;
+	directoryId?: string;
+	models?: string[];
+	effortsByModel?: Record<string, string[]>;
 	message?: string;
 }
 
@@ -45,11 +84,17 @@ interface CachedLaunchResult {
 export class RemoteLaunchRuntime {
 	readonly #agentDir: string;
 	readonly #projects: Map<string, RemoteLaunchTrustedProject>;
+	readonly #directoryMode: "owner" | "restricted";
+	readonly #initialDirectory: string;
+	readonly #resolveDirectoryOptions: RemoteLaunchRuntimeOptions["resolveDirectoryOptions"];
 	readonly #authorization: RemoteLaunchAuthorization;
 	readonly #createManagedInstance: RemoteLaunchCreateManagedInstance;
 	readonly #onStatus: (message: string) => void;
 	readonly #pending = new Map<string, PendingLaunch>();
 	readonly #results = new Map<string, CachedLaunchResult>();
+	readonly #directorySelections = new Map<string, DirectorySelection>();
+	readonly #directoryResults = new Map<string, CachedDirectoryResult>();
+	readonly #directoryRequests = new Set<string>();
 	readonly #done: Promise<void>;
 	#resolveDone: (() => void) | undefined;
 	#config: RemoteDesktopConfig | undefined;
@@ -57,6 +102,7 @@ export class RemoteLaunchRuntime {
 	#unsubscribeFrames: (() => void) | undefined;
 	#reconnectTimer: NodeJS.Timeout | undefined;
 	#reconnectDelayMs = 1_000;
+	#directoryEpoch = 0;
 	#connecting = false;
 	#registered = false;
 	#started = false;
@@ -65,6 +111,9 @@ export class RemoteLaunchRuntime {
 	constructor(options: RemoteLaunchRuntimeOptions) {
 		this.#agentDir = options.agentDir;
 		this.#projects = new Map(options.projects.map(project => [project.projectId, project]));
+		this.#directoryMode = options.directoryMode;
+		this.#initialDirectory = options.initialDirectory;
+		this.#resolveDirectoryOptions = options.resolveDirectoryOptions;
 		this.#authorization = options.authorization;
 		this.#createManagedInstance = options.createManagedInstance;
 		this.#onStatus = options.onStatus ?? (() => {});
@@ -128,6 +177,13 @@ export class RemoteLaunchRuntime {
 			void this.#acceptRequest(actor, request);
 			return;
 		}
+		if (frame.type === "launch_directory_request") {
+			const actor = parseActor(frame.from);
+			const request = parseLaunchDirectoryRequest(frame.payload);
+			if (!actor || !request) return;
+			void this.#acceptDirectoryRequest(actor, request);
+			return;
+		}
 		if (frame.type === "launch_decide") {
 			const actor = parseActor(frame.from);
 			const decision = parseLaunchDecision(frame.payload);
@@ -180,6 +236,7 @@ export class RemoteLaunchRuntime {
 			}
 
 			await connection.registerLauncher({
+				directoryMode: this.#directoryMode,
 				projects: [...this.#projects.values()].map(({ projectId, label, models, effortsByModel }) => ({
 					projectId,
 					label,
@@ -234,11 +291,170 @@ export class RemoteLaunchRuntime {
 	}
 
 	#dropConnection(): void {
+		this.#directoryEpoch++;
+		this.#directoryRequests.clear();
+		this.#directoryResults.clear();
+		this.#directorySelections.clear();
 		this.#registered = false;
 		this.#unsubscribeFrames?.();
 		this.#unsubscribeFrames = undefined;
 		this.#connection?.close();
 		this.#connection = undefined;
+	}
+
+	async #acceptDirectoryRequest(
+		actor: RemoteLaunchActor,
+		request: RemoteLaunchDirectoryRequestPayload,
+	): Promise<void> {
+		if (!this.#isAvailable()) return;
+		if (
+			this.#directoryMode !== "owner" ||
+			actor.identityId !== this.#config?.identityId ||
+			request.computerId !== this.#config?.computer?.computerId
+		) {
+			this.#sendDirectoryResult(actor, request, "rejected", { message: "Directory access is not available." });
+			return;
+		}
+		const cached = this.#directoryResults.get(request.id);
+		if (cached) {
+			if (
+				cached.expiresAt > Date.now() &&
+				sameActor(cached.actor, actor) &&
+				sameDirectoryRequest(cached.request, request)
+			) {
+				this.#connection?.sendLaunchFrame(cached.result);
+			}
+			return;
+		}
+		if (this.#directoryRequests.has(request.id)) return;
+		if (request.expiresAt <= Date.now()) {
+			this.#sendDirectoryResult(actor, request, "expired", { message: "The directory request expired." });
+			return;
+		}
+		if (this.#directoryRequests.size >= MAX_DIRECTORY_REQUESTS) {
+			this.#sendDirectoryResult(actor, request, "rejected", { message: "Too many directory requests are pending." });
+			return;
+		}
+		this.#directoryRequests.add(request.id);
+		const epoch = this.#directoryEpoch;
+		try {
+			const result = await this.#runDirectoryRequest(request);
+			if (epoch === this.#directoryEpoch && this.#isAvailable()) {
+				this.#sendDirectoryResult(actor, request, "ok", result);
+			}
+		} catch (error) {
+			if (epoch === this.#directoryEpoch && this.#isAvailable()) {
+				this.#sendDirectoryResult(actor, request, "rejected", { message: safeDirectoryError(error) });
+			}
+		} finally {
+			this.#directoryRequests.delete(request.id);
+		}
+	}
+
+	async #runDirectoryRequest(
+		request: RemoteLaunchDirectoryRequestPayload,
+	): Promise<Omit<RemoteLaunchDirectoryResult, "v" | "type" | "requestId" | "computerId" | "action" | "state">> {
+		const directory = await this.#resolveDirectory(request.path);
+		if (request.action === "list") {
+			const offset = request.offset ?? 0;
+			const { entries, hasMore } = await listDirectories(directory, offset);
+			return { path: directory, entries, offset, hasMore };
+		}
+		if (request.action === "mkdir") {
+			const name = request.name;
+			if (!name || name === "." || name === ".." || /[/\0]/.test(name)) {
+				throw new Error("Folder name must be a single directory name.");
+			}
+			const created = path.join(directory, name);
+			await fs.mkdir(created);
+			const canonical = await this.#resolveDirectory(created);
+			return { path: canonical };
+		}
+
+		const metadata = await fs.stat(directory);
+		if (!metadata.isDirectory()) throw new Error("Selected path is not a directory.");
+		const provisional: RemoteLaunchTrustedProject = {
+			projectId: randomUUID(),
+			label: path.basename(directory) || path.parse(directory).root,
+			directory,
+			identity: { dev: metadata.dev, ino: metadata.ino },
+			models: [],
+			effortsByModel: {},
+		};
+		const options = await this.#resolveDirectoryOptions(provisional);
+		const project: RemoteLaunchTrustedProject = {
+			...provisional,
+			models: [...options.models],
+			effortsByModel: Object.fromEntries(
+				Object.entries(options.effortsByModel).map(([model, efforts]) => [model, [...efforts]]),
+			),
+		};
+		const directoryId = randomUUID();
+		this.#directorySelections.set(directoryId, {
+			project,
+			expiresAt: Date.now() + DIRECTORY_SELECTION_TTL_MS,
+		});
+		this.#pruneDirectorySelections();
+		return {
+			path: directory,
+			directoryId,
+			models: [...project.models],
+			effortsByModel: Object.fromEntries(
+				Object.entries(project.effortsByModel).map(([model, efforts]) => [model, [...efforts]]),
+			),
+		};
+	}
+
+	async #resolveDirectory(candidate: string | undefined): Promise<string> {
+		const requested = candidate ?? this.#initialDirectory;
+		if (!path.isAbsolute(requested) || requested.length > 4096) {
+			throw new Error("Directory path must be an absolute path no longer than 4096 characters.");
+		}
+		const directory = await fs.realpath(requested);
+		const metadata = await fs.stat(directory);
+		if (!metadata.isDirectory()) throw new Error("Path is not a directory.");
+		return directory;
+	}
+
+	#sendDirectoryResult(
+		actor: RemoteLaunchActor,
+		request: RemoteLaunchDirectoryRequestPayload,
+		state: RemoteLaunchDirectoryResult["state"],
+		fields: Omit<RemoteLaunchDirectoryResult, "v" | "type" | "requestId" | "computerId" | "action" | "state">,
+	): void {
+		const result: RemoteLaunchDirectoryResult = {
+			v: 1,
+			type: "launch_directory_result",
+			requestId: request.id,
+			computerId: request.computerId,
+			action: request.action,
+			state,
+			...fields,
+		};
+		this.#directoryResults.set(request.id, {
+			actor: { identityId: actor.identityId, deviceId: actor.deviceId },
+			request,
+			result,
+			expiresAt: Date.now() + DIRECTORY_RESULT_TTL_MS,
+		});
+		while (this.#directoryResults.size > 128) {
+			this.#directoryResults.delete(this.#directoryResults.keys().next().value!);
+		}
+		try {
+			this.#connection?.sendLaunchFrame(result);
+		} catch {
+			// The relay is already offline; the request must be repeated after reconnect.
+		}
+	}
+
+	#pruneDirectorySelections(): void {
+		const now = Date.now();
+		for (const [id, selection] of this.#directorySelections) {
+			if (selection.expiresAt <= now) this.#directorySelections.delete(id);
+		}
+		while (this.#directorySelections.size > 128) {
+			this.#directorySelections.delete(this.#directorySelections.keys().next().value!);
+		}
 	}
 
 	async #acceptRequest(actor: RemoteLaunchActor, request: RemoteLaunchRequestPayload): Promise<void> {
@@ -270,13 +486,15 @@ export class RemoteLaunchRuntime {
 			return;
 		}
 
-		const project = this.#projects.get(request.projectId);
+		const project = this.#projectForRequest(request, actor);
 		if (!project) {
 			this.#sendUntrackedResult(
 				actor,
 				request,
 				"rejected",
-				"That project is no longer trusted by the local operator.",
+				request.directoryId
+					? "The selected directory is no longer available; select it again."
+					: "That project is no longer trusted by the local operator.",
 			);
 			return;
 		}
@@ -320,6 +538,10 @@ export class RemoteLaunchRuntime {
 
 		if (actor.identityId === this.#config?.identityId) {
 			void this.#startPending(pending);
+			return;
+		}
+		if (!request.projectId) {
+			this.#finish(pending, "rejected", undefined, "Dynamic directory launches are owner-only.");
 			return;
 		}
 
@@ -369,19 +591,22 @@ export class RemoteLaunchRuntime {
 		}
 		pending.starting = true;
 		try {
-			const project = this.#projects.get(pending.request.projectId);
+			const project =
+				pending.request.projectId === undefined ? undefined : this.#projects.get(pending.request.projectId);
+			const selectedProject = this.#projectForRequest(pending.request, pending.actor);
 			if (
-				!project ||
-				!(await isTrustedLaunchProjectCurrent(project)) ||
+				(!project && !selectedProject) ||
+				!(await isTrustedLaunchProjectCurrent(project ?? selectedProject!)) ||
 				!this.#isAvailable() ||
 				!this.#hasCurrentOptions(pending.request)
 			) {
 				this.#finish(pending, "rejected", undefined, "Launch options changed before the session started.");
 				return;
 			}
+			const launchProject = project ?? selectedProject!;
 			const handle = await this.#createManagedInstance({
-				projectDir: project.directory,
-				projectIdentity: project.identity,
+				projectDir: launchProject.directory,
+				projectIdentity: launchProject.identity,
 				model: pending.request.model,
 				effort: pending.request.effort,
 				ownerRequestId: pending.requestId,
@@ -405,13 +630,31 @@ export class RemoteLaunchRuntime {
 	}
 
 	#hasCurrentOptions(request: RemoteLaunchRequestPayload): boolean {
-		const project = this.#projects.get(request.projectId);
+		const project = this.#projectForRequest(request);
 		return (
 			project !== undefined &&
 			(request.model === undefined || project.models.includes(request.model)) &&
 			(request.effort === undefined ||
 				(request.model !== undefined && project.effortsByModel[request.model]?.includes(request.effort) === true))
 		);
+	}
+
+	#projectForRequest(
+		request: RemoteLaunchRequestPayload,
+		actor?: RemoteLaunchActor,
+	): RemoteLaunchTrustedProject | undefined {
+		if (request.projectId) return this.#projects.get(request.projectId);
+		if (
+			this.#directoryMode !== "owner" ||
+			(actor && actor.identityId !== this.#config?.identityId) ||
+			!request.directoryId
+		) {
+			return undefined;
+		}
+		this.#pruneDirectorySelections();
+		const selection = this.#directorySelections.get(request.directoryId);
+		if (!selection || selection.expiresAt <= Date.now()) return undefined;
+		return selection.project;
 	}
 
 	#finish(
@@ -430,7 +673,8 @@ export class RemoteLaunchRuntime {
 			actor: { identityId: pending.actor.identityId, deviceId: pending.actor.deviceId },
 			request: pending.request,
 			state,
-			projectId: pending.request.projectId,
+			...(pending.request.projectId === undefined ? {} : { projectId: pending.request.projectId }),
+			...(pending.request.directoryId === undefined ? {} : { directoryId: pending.request.directoryId }),
 			...(pending.request.model === undefined ? {} : { model: pending.request.model }),
 			...(pending.request.effort === undefined ? {} : { effort: pending.request.effort }),
 			...(sessionId === undefined ? {} : { sessionId }),
@@ -456,7 +700,8 @@ export class RemoteLaunchRuntime {
 			actor: { identityId: actor.identityId, deviceId: actor.deviceId },
 			request,
 			state,
-			projectId: request.projectId,
+			...(request.projectId === undefined ? {} : { projectId: request.projectId }),
+			...(request.directoryId === undefined ? {} : { directoryId: request.directoryId }),
 			...(request.model === undefined ? {} : { model: request.model }),
 			...(request.effort === undefined ? {} : { effort: request.effort }),
 			message,
@@ -471,7 +716,8 @@ export class RemoteLaunchRuntime {
 				v: 1 as const,
 				type: "launch_result" as const,
 				requestId,
-				projectId: result.projectId,
+				...(result.projectId === undefined ? {} : { projectId: result.projectId }),
+				...(result.directoryId === undefined ? {} : { directoryId: result.directoryId }),
 				...(result.model === undefined ? {} : { model: result.model }),
 				...(result.effort === undefined ? {} : { effort: result.effort }),
 				...(result.message === undefined ? {} : { message: result.message }),
@@ -544,9 +790,24 @@ function sameLaunchRequest(left: RemoteLaunchRequestPayload, right: RemoteLaunch
 	return (
 		left.computerId === right.computerId &&
 		left.projectId === right.projectId &&
+		left.directoryId === right.directoryId &&
 		left.expiresAt === right.expiresAt &&
 		left.model === right.model &&
 		left.effort === right.effort
+	);
+}
+
+function sameDirectoryRequest(
+	left: RemoteLaunchDirectoryRequestPayload,
+	right: RemoteLaunchDirectoryRequestPayload,
+): boolean {
+	return (
+		left.computerId === right.computerId &&
+		left.action === right.action &&
+		left.path === right.path &&
+		left.name === right.name &&
+		left.offset === right.offset &&
+		left.expiresAt === right.expiresAt
 	);
 }
 
@@ -574,7 +835,9 @@ function parseLaunchRequest(value: unknown): RemoteLaunchRequestPayload | undefi
 		value.type !== "launch_request" ||
 		!validId(value.id) ||
 		!nonEmptyString(value.computerId) ||
-		!nonEmptyString(value.projectId) ||
+		(value.projectId !== undefined && !nonEmptyString(value.projectId)) ||
+		(value.directoryId !== undefined && !validId(value.directoryId)) ||
+		Boolean(value.projectId) === Boolean(value.directoryId) ||
 		typeof value.expiresAt !== "number" ||
 		!Number.isSafeInteger(value.expiresAt) ||
 		(value.model !== undefined && !nonEmptyString(value.model)) ||
@@ -586,10 +849,43 @@ function parseLaunchRequest(value: unknown): RemoteLaunchRequestPayload | undefi
 		type: "launch_request",
 		id: value.id,
 		computerId: value.computerId,
-		projectId: value.projectId,
+		...(value.projectId === undefined ? {} : { projectId: value.projectId }),
+		...(value.directoryId === undefined ? {} : { directoryId: value.directoryId }),
 		expiresAt: value.expiresAt,
 		...(value.model === undefined ? {} : { model: value.model }),
 		...(value.effort === undefined ? {} : { effort: value.effort }),
+	};
+}
+
+function parseLaunchDirectoryRequest(value: unknown): RemoteLaunchDirectoryRequestPayload | undefined {
+	if (
+		!isRecord(value) ||
+		value.type !== "launch_directory_request" ||
+		!validId(value.id) ||
+		!nonEmptyString(value.computerId) ||
+		(value.action !== "list" && value.action !== "mkdir" && value.action !== "select") ||
+		(value.path !== undefined && (typeof value.path !== "string" || value.path.length > 4096)) ||
+		(value.name !== undefined && (typeof value.name !== "string" || value.name.length > 255)) ||
+		(value.offset !== undefined &&
+			(typeof value.offset !== "number" || !Number.isSafeInteger(value.offset) || value.offset < 0)) ||
+		typeof value.expiresAt !== "number" ||
+		!Number.isSafeInteger(value.expiresAt)
+	) {
+		return undefined;
+	}
+	if (value.action === "list" && value.name !== undefined) return undefined;
+	if (value.action !== "list" && value.offset !== undefined) return undefined;
+	if (value.action === "mkdir" && (value.path === undefined || value.name === undefined)) return undefined;
+	if (value.action === "select" && (value.path === undefined || value.name !== undefined)) return undefined;
+	return {
+		type: "launch_directory_request",
+		id: value.id,
+		computerId: value.computerId,
+		action: value.action,
+		...(value.path === undefined ? {} : { path: value.path }),
+		...(value.name === undefined ? {} : { name: value.name }),
+		...(value.offset === undefined ? {} : { offset: value.offset }),
+		expiresAt: value.expiresAt,
 	};
 }
 
@@ -625,4 +921,40 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : "The OMP session could not be started.";
+}
+
+async function listDirectories(
+	directory: string,
+	offset: number,
+): Promise<{ entries: RemoteLaunchDirectoryEntry[]; hasMore: boolean }> {
+	const entries: RemoteLaunchDirectoryEntry[] = [];
+	let directoryIndex = 0;
+	for await (const entry of await fs.opendir(directory)) {
+		const name = entry.name;
+		if (!isWireDirectoryName(name)) continue;
+		try {
+			const entryPath = path.join(directory, name);
+			const isDirectory =
+				entry.isDirectory() || (entry.isSymbolicLink() && (await fs.stat(entryPath)).isDirectory());
+			if (isDirectory) {
+				if (directoryIndex >= offset) {
+					if (entries.length >= MAX_DIRECTORY_ENTRIES) return { entries, hasMore: true };
+					entries.push({ name, path: entryPath, isDirectory: true });
+				}
+				directoryIndex++;
+			}
+		} catch {
+			// Entries that disappear or cannot be inspected are omitted.
+		}
+	}
+	return { entries, hasMore: false };
+}
+
+function isWireDirectoryName(name: string): boolean {
+	return name.length > 0 && Buffer.byteLength(name, "utf8") <= 255 && !/\p{Cc}/u.test(name);
+}
+
+function safeDirectoryError(error: unknown): string {
+	if (error instanceof Error && error.message) return error.message.slice(0, 1024);
+	return "Directory operation failed.";
 }
