@@ -129,16 +129,16 @@ describe("InputController escape behavior", () => {
 
 	it("routes Esc from a main wait to wait-stop and then the rewind picker", () => {
 		const t = setup({ ctx: { working: "turn" } });
-		t.ctx.eventController.isAwaitingAsyncWork.mockReturnValue(true);
+		t.fn.eventController.isAwaitingAsyncWork.mockReturnValue(true);
 
 		t.esc();
-		expect(t.ctx.eventController.stopAwaitingAsyncWork).not.toHaveBeenCalled();
+		expect(t.fn.eventController.stopAwaitingAsyncWork).not.toHaveBeenCalled();
 		t.esc();
-		expect(t.ctx.eventController.stopAwaitingAsyncWork).toHaveBeenCalledTimes(1);
+		expect(t.fn.eventController.stopAwaitingAsyncWork).toHaveBeenCalledTimes(1);
 
 		// Once the main wait settles, another double-Esc opens the picker, not a job-stop path.
-		t.ctx.eventController.isAwaitingAsyncWork.mockReturnValue(false);
-		t.ctx.working = undefined;
+		t.fn.eventController.isAwaitingAsyncWork.mockReturnValue(false);
+		t.fn.working = undefined;
 		t.esc();
 		t.esc();
 		expect(t.fn.showUserMessageSelector).toHaveBeenCalledTimes(1);

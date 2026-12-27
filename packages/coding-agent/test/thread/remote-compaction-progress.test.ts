@@ -66,13 +66,15 @@ describe("remote server compaction progress", () => {
 		const main = new RpcLink<typeof mainApi, SessionHostProtocol>(endpoint(channel.port1), { name: "main" });
 		const worker = new RpcLink<SessionHostProtocol, typeof mainApi>(endpoint(channel.port2), { name: "worker" });
 		const abortServerCompaction = vi.fn();
+		const abortCalled = Promise.withResolvers<void>();
+		abortServerCompaction.mockImplementation(() => abortCalled.resolve());
 		const publisher = {
 			session: { abortServerCompaction },
 		} as unknown as SessionPublisher;
 		main.importClass("agent-session-host", remote => new SessionHostClient(remote));
 		worker.exportClass<SessionPublisher, SessionHostProtocol>(
 			"agent-session-host",
-			value => value === publisher,
+			(value): value is SessionPublisher => value === publisher,
 			SESSION_HOST_SERVE,
 		);
 		const opened = Promise.withResolvers<SessionHostClient>();
@@ -104,7 +106,8 @@ describe("remote server compaction progress", () => {
 
 		try {
 			expect(session.abortServerCompaction()).toBe(true);
-			await vi.waitFor(() => expect(abortServerCompaction).toHaveBeenCalledTimes(1));
+			await abortCalled.promise;
+			expect(abortServerCompaction).toHaveBeenCalledTimes(1);
 		} finally {
 			main.close();
 			worker.close();
