@@ -28,22 +28,6 @@ Upstream `can1357/oh-my-pi` was last reviewed through `056783de1d6e8d8017e5546f3
 
 **Catalog import convention**: code in this repo imports catalog _values_ (bundled models, model-thinking helpers, identity, descriptors, model manager/cache) from `@oh-my-pi/pi-catalog/<module>` — never via `@oh-my-pi/pi-ai`. The pi-ai barrel re-exports only the model/effort _types_ its own signatures use (`Model`, `Api`, `ThinkingConfig`, `Effort`, …); type-only imports of those from `@oh-my-pi/pi-ai` are fine.
 
-## GitHub
-
-- Before posting a GitHub comment or creating an issue, MUST show the target and proposed text and obtain user confirmation. An explicit instruction to post supplied text to a specified target already counts as confirmation.
-- A request to address or fix PR feedback permits drafting replies, not posting them without confirmation. A request only to get or check comments is read-only.
-- When authorized to resolve review feedback, MUST verify the fix, obtain approval for a factual reply citing the change and verification, and post it in the existing thread before resolving. NEVER resolve if the reply is unapproved or posting fails.
-- Permission to work on a PR does not authorize unrelated comments or issue creation.
-
-### Pull requests
-
-When authorized to create or edit a contributor-submitted PR, follow the checklist below. RoboOMP-managed PRs follow their dedicated workflow and enforced body format in `python/robomp/src/prompts/system_append.md` instead.
-
-- MUST read `CONTRIBUTING.md` and `.github/PULL_REQUEST_TEMPLATE.md` first. Preserve the template sections and checklist, including when shortening an existing description.
-- MUST obtain at least one sentence written by the contributor in their own words explaining what changed and why, as required by `CONTRIBUTING.md`. If it is missing, ask the contributor; NEVER generate a substitute. Preserve that sentence during edits.
-- For user-facing changes, MUST follow the [Changelog](#changelog) attribution rules. Internal issue fixes keep their issue links. For external contributions, add the PR link and contributor credit after GitHub assigns the number, then push the entry before marking the changelog checklist item complete.
-- MUST read back the published PR description after creating or editing it. Check only verified checklist items; explain skipped or inapplicable checks in `Testing`.
-
 ## Code Quality
 
 - No `any` unless absolutely necessary.
@@ -276,7 +260,7 @@ For the bash tool specifically:
   - NEVER symlink another checkout's `node_modules` into a worktree: with Bun's hoisted linker, `node_modules/@oh-my-pi/*` (`../../packages/*`) resolves inside the linked checkout instead of the worktree, inherits stale dependencies, and skips `prepare`.
 - Never run `cargo test` directly for Rust tests — use `bun run test:rs`. It runs `cargo nextest run` (config: `.config/nextest.toml`) followed by a `cargo test --doc` pass, because nextest does not execute doctests. The doctest pass runs every runnable doctest in the workspace's lib crates; today that is tree-sitter-go's one example (omp-natives is a `cdylib`, which rustdoc skips; omp-builtins' examples are `ignore`d vendored uutils docs).
 - `bun check`'s Rust half runs only when the branch changed a Rust-affecting file (`*.rs`, `crates/`, Cargo/toolchain files) since its merge base with `upstream/main` or `origin/main`, committed or not; it always runs in GitHub Actions, when that cannot be determined (e.g. shallow clone), or with `OMP_FORCE_RUST_TASKS=1`.
-- Merge commits (maintainer merges of PRs) follow: `Merge PR #<number>: <conventional PR subject> (@<author>)` — e.g. `Merge PR #6386: feat(catalog): add native Meta Model API provider (@eggpeat)`.
+
 ## Rust Build Profiles
 
 Profiles live in the root `Cargo.toml`; `.cargo/config.toml` carries the settings Cargo.toml cannot express. Both are committed, so no local `~/.cargo/config.toml` is required.
@@ -329,33 +313,58 @@ Test the contract the system exposes — not the easiest internal detail to asse
 - Don't add tests for tiny low-risk changes unless they protect a real contract or fix a regression-prone edge case.
 - Prefer focused package-local verification for the changed area.
 
-## Changelog
+## Fork maintenance
 
-Location: `packages/*/CHANGELOG.md` (per package).
+Local fork of upstream `oh-my-pi`, based on `v19.8.4` (branch `main`, starting
+commit `8894f6f8e1`). Do not merge upstream `main`; backport reviewed fixes with
+their tests.
 
-**Format** — sections under `## [Unreleased]`:
+### Environment
 
-- `### Breaking Changes` (first if present)
-- `### Added`
-- `### Changed`
-- `### Fixed`
-- `### Removed`
+- Gentoo Linux x86_64, Wayland; Bun `1.5.0` (`9749a871a`).
+- `omp` runs this checkout's TypeScript sources via
+  `packages/coding-agent/scripts/omp`; restart `omp` after TS edits.
+- State lives in `~/.omp`; do not replace it with a global package install.
 
-**Rules:**
+### Behavior and setup
 
-- New entries always go under `## [Unreleased]`.
-- Entries are one line, brief, and user-facing: lead with what the user will see or can now do. Root-cause narration and implementation detail belong in the commit/PR, not the changelog.
-- Never modify already-released sections (e.g., `## [0.12.2]`) — they are immutable.
-- Don't flag changelog section order or formatting in reviews or PRs — `bun run release` runs `fix-changelogs` which normalizes everything automatically.
+- Keep `v19.8.4` independent subagent effort. Do not merge upstream
+  `parentEffortCeiling` (`2a37f428c5`, `3c235b7c4d`) without reworking it.
+- Bun 1.5 legacy Pi resolution is scoped to extension graphs by backport
+  `3205060a3f3d2e6073acc20fd2e074853817100e`.
+- `bun setup` installs dependencies, builds the native addon, and runs
+  `scripts/link-omp.sh`. Do not run `bun --cwd=packages/coding-agent link`.
+- `omp update` refuses to overwrite a source checkout; update via git then
+  `bun setup`. `omp update --plugins` still works.
 
-**Attribution:**
+### Backports from v19.8.5/v19.8.6
 
-- Internal (from issues): `Fixed foo bar ([#123](https://github.com/can1357/oh-my-pi/issues/123))`.
-- External contributions: `Added feature X ([#456](https://github.com/can1357/oh-my-pi/pull/456) by [@username](https://github.com/username))`.
+- Retry/stream: `7f5e4b9229`, `df3128f087`, `21e3e5a033`.
+- Restore/wait/goals: `be816475a0`, `d440074365`.
+- Bun/type: `7ab44ae5d2`, `413c7acb95`.
+- Context/browser/LSP/streaming/SQLite: `e9cc83b83b`, `398bb1ad9a`,
+  `fb570961ff`, `63506a4795`, `7739966d35`, `a0268dd592`.
+- Images/cache: `9b0636757f`, `ffcfb95ef4`, `fa42b655ce`.
 
-## Releasing
+### Verification
 
-1. Ensure all changes since last release are in each affected package's `[Unreleased]` section.
-2. Run `bun run release`.
+```sh
+bun setup
+omp --version
+omp render-system
+omp update --check
+bun test packages/coding-agent/test/extensibility/legacy-pi-canonical-require.test.ts \
+  packages/coding-agent/test/extensibility/legacy-pi-inplace-load.test.ts \
+  packages/coding-agent/test/task/executor-pass-through.test.ts \
+  packages/coding-agent/test/task/structured-subagent.test.ts \
+  packages/coding-agent/test/update-cli.test.ts
+bun run check:tools
+```
 
-The script handles version bump, CHANGELOG finalization, commit, tag, publish, and adding new `[Unreleased]` sections.
+### Known limitations
+
+- Official OMP self-updates are unavailable for a source checkout.
+- Upstream parent-effort cap is not backported.
+- `bun check` still reports pre-existing unused `@ts-expect-error` directives in
+  untouched files (`eval/touch-hook/stage.ts`, `archive/prelude-definition.ts`,
+  `mcp/eval-namespaces.ts`). `bun run check:tools` and affected tests pass.

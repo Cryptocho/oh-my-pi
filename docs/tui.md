@@ -1,7 +1,6 @@
-# TUI library and debug tool
+# TUI library
 
-This document covers the `packages/tui` (`@oh-my-pi/pi-tui`) component model
-and the repository's TUI debug tool.
+This document covers the `packages/tui` (`@oh-my-pi/pi-tui`) component model.
 
 ## What this subsystem is
 
@@ -9,56 +8,6 @@ The runtime has two layers:
 
 - **UI library (`packages/tui`)**: reactive runtime and JSX, the retained node tree, a native backend (Tern Surface Protocol) and a terminal backend (layout, per-kind painters, focus/input widgets, frame writer), the terminal driver (I/O), text and theme.
 - **Integration layer (`packages/coding-agent/src/ui/**`, `src/modes/**`)**: the interactive shell, screens, tool presenters, and controllers for built-in UI.
-
-## Project-local TUI debug tool
-
-`.omp/tools/tui.ts` provides the repository's `tui` debug tool. `start` accepts
-either a TypeScript/JavaScript `file` (run with Bun; under the compiled `omp`
-binary, the `bun` on `PATH`) or an executable `bin` with separate `args`.
-Windows uses native ConPTY without requiring a POSIX shell; macOS/Linux use
-Bun's PTY.
-The debug connection uses a Windows named pipe or a POSIX Unix socket.
-On Windows, `start` and `resize` use the native `normalizePtyDimensions(cols, rows)`
-helper, which returns integer dimensions clamped to 20–400 columns and 5–200 rows.
-The PTY, emulated screen, and reported size use the same effective dimensions.
-
-`screen`, `send`, `resize`, and `stop` also work for programs without an
-`OMP_TUI_DEBUG` server. Renderer queries (`info`, `tree`, `values`, and `frame`)
-require an omp/pi-ui host: `startHost` (`packages/tui/src/host.ts`) lazily loads
-the server in `packages/tui/src/debug/server.ts` when `OMP_TUI_DEBUG` is set.
-`packages/tui/examples/debug-demo.tsx` is a minimal host to try them on.
-
-The server answers one JSON object per line:
-
-| Op | Answer |
-| --- | --- |
-| `text` | `lines` on screen in the last presented frame (the fullscreen layer's rows on the alternate screen), `window_top` (history rows above the viewport), `alt_screen`, `cursor` (`{x, y, visible}`, absent when hidden). `no frame painted yet` before the first frame. |
-| `frame` | `lines`: every history row the terminal acknowledged writing, then the screen rows. |
-| `tree` | `root`: a `surface` node holding `main` and `dock` region nodes; `overlays`: one entry per `layer` node with `band` (its `anchor`/`size`) and `hidden`. Nodes carry `kind`, `id` (the node key), `hidden`, `focused`, and `focusable` (the terminal renderer routes keys to the kind's widget). |
-| `values` | For each node with a terminal widget, and the focused node: its wire props (without `term` and function props) and widget state, keyed `kind#key` or `kind[region:index.index…]`. |
-| `info` | `columns`, `rows`, `pid`, `native`, `overlays` (layer nodes), `focused` (kind), `focus` (`region:keypath`), `alt_screen`, `cursor`. |
-| `doc` | `doc`: each region described as its native (TSP) tree (`describeTree`), plus the focus keypath. Served in both renderers. |
-| `tsp` | `native`, and `frames`: the last TSP frames a native surface sent (64 kept; `n` limits). |
-| `keys`, `bytes`, `paste`, `mouse` | Inject input: chords and literals are encoded as terminal bytes, decoded by the driver's input decoder, and delivered to the driver's input listeners, so interceptors, focus routing, and `onKey` see them as real input. `paste` delivers one paste event. |
-| `quit` | Answers, stops the host, exits 0. |
-
-There are no component rects: overlay `band`s are the layer node's
-`anchor`/`size` props, `values` reports props and widget state, and `doc`
-describes the live surface. A native (Tern) surface has no
-terminal frames: `text` and `frame` answer `native surface: the terminal
-renders it`; use `doc`, `tsp`, `tree`, and `values` there.
-
-`send` accepts literal text and `\e`, `\r`, `\n`, `\t`, and `\xNN` escapes.
-On Windows, each payload must contain complete, valid UTF-8; invalid or truncated
-sequences are rejected before any input is written. Arbitrary non-UTF-8 bytes
-(such as `\x9b` 8-bit CSI) are not supported by the Windows PTY string API.
-Use the UTF-8-compatible `\e[` CSI sequence instead. macOS/Linux preserve raw bytes.
-
-Install the tool's dependencies with `bun install --cwd .omp/tools`.
-Native PTY API changes require rebuilding the addon with
-`bun --cwd=packages/natives run build` before running the tool.
-Run its real-PTY regressions with `bun test ./.omp/tests/tui.test.ts`. CI runs
-them on Linux only; the Windows-specific cases run only on a local Windows host.
 
 ## Component model (`@oh-my-pi/pi-tui`)
 
