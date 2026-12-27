@@ -96,7 +96,7 @@ describe("slash command catalog", () => {
 				rpcCommand({ name: "commit" }),
 				rpcCommand({ name: "ratchet" }),
 				rpcCommand({ name: "skill", source: "skill" }),
-				rpcCommand({ name: "plan" }),
+				rpcCommand({ name: "imagine" }),
 				rpcCommand({ name: "security" }),
 			],
 			{
@@ -107,14 +107,14 @@ describe("slash command catalog", () => {
 				slowModeSupported: true,
 			},
 		);
-		const plan = findCommand(commands, "plan")!;
+		const imagine = findCommand(commands, "imagine")!;
 		const security = findCommand(commands, "security")!;
 		expect(findCommand(commands, "session")?.disabled).toBeUndefined();
 		expect(findCommand(commands, "commit")?.disabled).toContain("模型回合");
 		expect(findCommand(commands, "ratchet")?.disabled).toContain("模型回合");
 		expect(findCommand(commands, "skill")?.disabled).toContain("模型回合");
-		expect(commandBlockReason(plan, "on", true)).toBeUndefined();
-		expect(commandBlockReason(plan, "修复依赖", true)).toContain("模型回合");
+		expect(commandBlockReason(imagine, "on", true)).toBeUndefined();
+		expect(commandBlockReason(imagine, "修复依赖", true)).toContain("模型回合");
 		expect(commandBlockReason(security, "validate scan-1 finding-1", true)).toContain("模型回合");
 		expect(findCommand(commands, "stop")?.disabled).toBeUndefined();
 		expect(findCommand(commands, "fast")?.disabled).toBeUndefined();
@@ -215,7 +215,7 @@ describe("slash command catalog", () => {
 				rpcCommand({ name: "commit" }),
 				rpcCommand({ name: "ratchet" }),
 				rpcCommand({ name: "skill", source: "skill" }),
-				rpcCommand({ name: "plan" }),
+				rpcCommand({ name: "imagine" }),
 				rpcCommand({ name: "security" }),
 			],
 			{
@@ -226,14 +226,14 @@ describe("slash command catalog", () => {
 				slowModeSupported: true,
 			},
 		);
-		const plan = findCommand(commands, "plan")!;
+		const imagine = findCommand(commands, "imagine")!;
 		const security = findCommand(commands, "security")!;
 		expect(findCommand(commands, "session")?.disabled).toBeUndefined();
 		expect(findCommand(commands, "commit")?.disabled).toContain("模型回合");
 		expect(findCommand(commands, "ratchet")?.disabled).toContain("模型回合");
 		expect(findCommand(commands, "skill")?.disabled).toContain("模型回合");
-		expect(commandBlockReason(plan, "on", true)).toBeUndefined();
-		expect(commandBlockReason(plan, "修复依赖", true)).toContain("模型回合");
+		expect(commandBlockReason(imagine, "on", true)).toBeUndefined();
+		expect(commandBlockReason(imagine, "修复依赖", true)).toContain("模型回合");
 		expect(commandBlockReason(security, "validate scan-1 finding-1", true)).toContain("模型回合");
 		expect(findCommand(commands, "stop")?.disabled).toBeUndefined();
 		expect(findCommand(commands, "fast")?.disabled).toBeUndefined();

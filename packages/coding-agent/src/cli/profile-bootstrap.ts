@@ -9,8 +9,7 @@
  *
  * Because of that, this preparser must respect the same value-consumption
  * contract as `args.ts`: known string-valued flags usually consume the next
- * token even when it starts with `-`, except `--plan`, which only accepts a
- * value-like token. Optional-value flags (`--resume`, `--session`, `-r`)
+ * token even when it starts with `-`. Optional-value flags (`--resume`, `--session`, `-r`)
  * consume the next token only when it doesn't look like another flag. Without
  * this, `omp --system-prompt --profile foo` would activate profile `foo`
  * instead of passing the literal `--profile` to the system prompt.
@@ -29,12 +28,11 @@ import {
 	OPTIONAL_VALUE_FLAGS,
 	PROFILE_BOOTSTRAP_BOUNDARY_ARG,
 	STRING_VALUE_FLAGS,
-	VALUE_LIKE_STRING_FLAGS,
 } from "./flag-tables";
 
 function needsBoundaryAfterGlobalStrip(stripped: readonly string[]): boolean {
 	const previous = stripped[stripped.length - 1];
-	return previous !== undefined && (OPTIONAL_VALUE_FLAGS.has(previous) || VALUE_LIKE_STRING_FLAGS.has(previous));
+	return previous !== undefined && OPTIONAL_VALUE_FLAGS.has(previous);
 }
 
 export interface ProfileBootstrapResult {
@@ -129,19 +127,6 @@ export function extractProfileFlags(argv: readonly string[]): ProfileBootstrapRe
 			}
 			aliasName = value;
 			insertBoundaryBeforeNextValue = needsBoundaryAfterGlobalStrip(stripped);
-			continue;
-		}
-
-		// `--plan` accepts only a value-like successor, so let a following
-		// `--profile` be extracted rather than consumed as its value.
-		if (VALUE_LIKE_STRING_FLAGS.has(arg)) {
-			canDispatchSubcommand = false;
-			stripped.push(arg);
-			const next = argv[index + 1];
-			if (next !== undefined && !next.startsWith("-")) {
-				stripped.push(next);
-				index += 1;
-			}
 			continue;
 		}
 

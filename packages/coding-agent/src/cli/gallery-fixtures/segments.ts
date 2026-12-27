@@ -103,13 +103,12 @@ function variantsFor(id: StatusLineSegmentId): readonly SegmentVariantSpec[] {
 			];
 		case "mode": {
 			const goal = (status: NonNullable<StatusFacts["goal"]>["status"], paused = false): Partial<StatusFacts> => ({
-				plan: undefined,
 				goal: { enabled: true, paused, status, tokensUsed: 12_400, tokenBudget: 50_000, showBudget: true },
 			});
 			return [
-				{ label: "active", facts: { plan: true } },
-				{ label: "loop active", facts: { plan: undefined, loop: { state: "running", limit: LOOP_LIMIT } } },
-				{ label: "loop paused", facts: { plan: undefined, loop: { state: "paused", limit: LOOP_LIMIT } } },
+				{ label: "idle" },
+				{ label: "loop active", facts: { loop: { state: "running", limit: LOOP_LIMIT } } },
+				{ label: "loop paused", facts: { loop: { state: "paused", limit: LOOP_LIMIT } } },
 				{ label: "goal active", facts: goal("active") },
 				{ label: "goal paused", facts: goal("paused", true) },
 				{ label: "goal complete", facts: goal("complete") },

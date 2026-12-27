@@ -19,7 +19,6 @@ import { ExtensionRuntime } from "../src/extensibility/extensions/loader";
 import { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import { builtinRunnerFor, rememberBuiltinRunner } from "../src/session/agent-session-internal";
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
-import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import * as oauthFlowModule from "@oh-my-pi/pi-coding-agent/mcp/oauth-flow";
 import * as statsDashboard from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/stats-dashboard";
@@ -29,7 +28,6 @@ import {
 	createAcpExtensionUiContext,
 } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
-import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import type { AgentTreeSpend } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-hub-projection";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -76,7 +74,6 @@ import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp"
 import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
 
 import { cfgMcpAcpServers, cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
-import { cfgPlanAutosave, cfgPlanAutosaveDir, cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 
 /** Validates an ACP wire payload against the in-house protocol schemas. */
 function expectAcpStructure(schema: Validator<unknown>, value: unknown): void {
@@ -107,7 +104,6 @@ const TEST_MODELS: Model[] = [
 	testModel("claude-sonnet-4-20250514", "Claude Sonnet", "anthropic-messages", "anthropic"),
 	testModel("gpt-5.4", "GPT-5.4", "openai-responses", "openai"),
 ];
-const MODEL_A = `${TEST_MODELS[0]!.provider}/${TEST_MODELS[0]!.id}`;
 const MODEL_B = `${TEST_MODELS[1]!.provider}/${TEST_MODELS[1]!.id}`;
 
 function makeAssistantMessage(text: string, thinking?: string) {
@@ -158,7 +154,6 @@ const messageUpdate = (message: object, assistantMessageEvent: object) => ({
 const textDelta = (message: object, delta: string) => messageUpdate(message, { type: "text_delta", delta });
 
 type QueuedText = { text: string; images: unknown[] };
-type PlanProposalHandler = (title: string) => Promise<unknown> | unknown;
 type StoredMessage = Message | CustomMessage | HookMessage;
 type ElicitationReply =
 	| CreateElicitationResponse
@@ -187,9 +182,7 @@ class FakeAgentSession {
 	skillsSettings = { enableSkillCommands: true };
 	skills: Array<{ name: string; description: string; filePath: string; baseDir: string; source: string }> = [];
 	buildUserSkillPrompt = buildSkillPromptMessage;
-	planModeState: PlanModeState | undefined;
-	planProposalHandler: PlanProposalHandler | undefined;
-	planReferencePath: string | undefined;
+	imagineModeEnabled = false;
 	waitForIdleCalls = 0;
 	waitForIdleBlocker: (() => Promise<void>) | undefined;
 	asyncJobDrain: (() => Promise<boolean>) | undefined;
@@ -401,19 +394,12 @@ class FakeAgentSession {
 	isFastModeEnabled = (): boolean => this.fastMode;
 	isUltrafastModeEnabled = (): boolean => false;
 	isSlowModeEnabled = (): boolean => false;
-	getPlanModeState = (): PlanModeState | undefined => this.planModeState;
 	getGoalModeState = (): undefined => undefined;
 	branch = async (_entryId: string) => ({ cancelled: false });
 	navigateTree = async (_targetId: string) => ({ cancelled: false });
 	subscribeCommandMetadataChanged = (_listener: () => void) => () => {};
-	setPlanModeState(state: PlanModeState | undefined): void {
-		this.planModeState = state;
-	}
-	setPlanProposalHandler(handler: PlanProposalHandler | null): void {
-		this.planProposalHandler = handler ?? undefined;
-	}
-	setPlanReferencePath(planPath: string): void {
-		this.planReferencePath = planPath;
+	async setImagineMode(enabled: boolean): Promise<void> {
+		this.imagineModeEnabled = enabled;
 	}
 	setClientBridge(bridge: ClientBridge): void {
 		this.clientBridge = bridge;
@@ -721,36 +707,6 @@ async function addSkill(harness: AgentHarness, session: FakeAgentSession, name: 
 	return baseDir;
 }
 
-type PlanResult = {
-	content: Array<{ type: string; text: string }>;
-	details: { planFilePath: string; title: string; planExists: boolean };
-};
-const PLAN_TEXT = "# Words Counter\n\nFile contents.";
-
-/** A plan-mode session; `writePlan` writes through the same local:// resolver the handler reads. */
-async function openPlanSession(options: HarnessOptions = {}, configure?: (harness: AgentHarness) => unknown) {
-	const opened = await openSession(options, async harness => {
-		cfgPlanEnabled.set(Settings.instance, true);
-		await configure?.(harness);
-	});
-	await opened.harness.agent.setSessionMode({ sessionId: opened.sessionId, modeId: "plan" });
-	const localOptions = {
-		getArtifactsDir: () => opened.session.sessionManager.getArtifactsDir(),
-		getSessionId: () => opened.session.sessionManager.getSessionId(),
-	};
-	cleanupRoots.push(resolveLocalUrlToPath("local://", localOptions));
-	const resolveLocal = (name: string) => resolveLocalUrlToPath(`local://${name}`, localOptions);
-	const writePlan = async (name: string) => {
-		const planPath = resolveLocal(name);
-		await Bun.write(planPath, PLAN_TEXT);
-		return planPath;
-	};
-	return { ...opened, writePlan, resolveLocal };
-}
-
-const modeIds = (harness: AgentHarness, from = 0) =>
-	updatesOf(harness, "current_mode_update", undefined, from).map(update => update.currentModeId);
-
 describe("ACP agent", () => {
 	it("reports only delivered tool starts during their owning turn", async () => {
 		const release = Promise.withResolvers<void>();
@@ -960,121 +916,21 @@ describe("ACP agent", () => {
 		).rejects.toMatchObject({ code: -32002 });
 	});
 
-	it("switches plan mode through /plan like the mode selector", async () => {
-		const { harness, sessionId, session } = await openSession({}, () => cfgPlanEnabled.set(Settings.instance, true));
-		await promptText(harness, sessionId, "/plan on");
-		expect(session.planModeState?.enabled).toBe(true);
-		expect(modeIds(harness).at(-1)).toBe("plan");
-		await promptText(harness, sessionId, "/plan off");
-		expect(session.planModeState).toBeUndefined();
-		expect(modeIds(harness).at(-1)).toBe("default");
+	it("toggles Imagine through the normal slash path without adding an ACP mode", async () => {
+		const { harness, created, sessionId, session } = await openSession();
+		expect(created.modes?.availableModes.map(mode => mode.id)).toEqual(["default"]);
+
+		await promptText(harness, sessionId, "/imagine");
+		expect(session.imagineModeEnabled).toBe(true);
+		await promptText(harness, sessionId, "/imagine off");
+		expect(session.imagineModeEnabled).toBe(false);
+		expect(session.promptCalls).toEqual([]);
 	});
 
-	it("advertises plan mode and emits schema-valid mode updates", async () => {
-		const { harness, created, sessionId, session } = await openSession({}, () =>
-			cfgPlanEnabled.set(Settings.instance, true),
-		);
-		expectAcpStructure(zNewSessionResponse, created);
-		expect(created.modes?.availableModes.map(mode => mode.id)).toEqual(["default", "plan"]);
-		const modeConfig = created.configOptions?.find(option => option.id === "mode") as {
-			currentValue?: unknown;
-			options?: Array<{ value: string }>;
-		};
-		expect(modeConfig.currentValue).toBe("default");
-		expect(modeConfig.options?.map(option => option.value)).toEqual(["default", "plan"]);
-
-		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
-		expect(session.planModeState).toMatchObject({
-			enabled: true,
-			planFilePath: "local://PLAN.md",
-			workflow: "parallel",
-		});
-		expectAcpNotifications(harness.updates);
-		expect(modeIds(harness)).toContain("plan");
-		expect(configValue(updatesOf(harness, "config_option_update", sessionId).at(-1)!, "mode")).toBe("plan");
-		// #1869: plan mode wires a proposal handler so `propose` has an approval path; a missing plan file
-		// errors without leaving plan mode.
-		await expect(session.planProposalHandler!("demo")).rejects.toThrow(/Plan file not found/);
-		expect(session.planModeState?.enabled).toBe(true);
-
-		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
-		expect(session.planModeState).toBeUndefined();
-		expect(session.planProposalHandler).toBeUndefined();
-	});
-
-	it("reports the configured plan model and restores the active model and effort on Default", async () => {
-		const { harness, sessionId } = await openSession({}, () => {
-			cfgPlanEnabled.set(Settings.instance, true);
-			Settings.instance.setModelRole("plan", `${MODEL_B}:high`);
-		});
-		await harness.agent.setSessionConfigOption({ sessionId, configId: "thinking", value: "auto" });
-		const entered = await harness.agent.setSessionConfigOption({ sessionId, configId: "mode", value: "plan" });
-		expect([configValue(entered, "mode"), configValue(entered, "model"), configValue(entered, "thinking")]).toEqual([
-			"plan",
-			MODEL_B,
-			"high",
-		]);
-		const planUpdate = updatesOf(harness, "config_option_update", sessionId).at(-1)!;
-		expect([configValue(planUpdate, "model"), configValue(planUpdate, "thinking")]).toEqual([MODEL_B, "high"]);
-
-		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
-		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
-		const restored = updatesOf(harness, "config_option_update", sessionId).at(-1)!;
-		expect([
-			configValue(restored, "mode"),
-			configValue(restored, "model"),
-			configValue(restored, "thinking"),
-		]).toEqual(["default", MODEL_A, "auto"]);
-	});
-
-	it("defers the plan model switch until the current ACP turn ends", async () => {
-		const { harness, sessionId, session } = await openSession({}, () => {
-			cfgPlanEnabled.set(Settings.instance, true);
-			Settings.instance.setModelRole("plan", `${MODEL_B}:high`);
-		});
-		const idle = Promise.withResolvers<void>();
-		session.waitForIdleBlocker = () => idle.promise;
-		session.isStreaming = true;
-		try {
-			const entered = await harness.agent.setSessionConfigOption({ sessionId, configId: "mode", value: "plan" });
-			expect([configValue(entered, "mode"), configValue(entered, "model")]).toEqual(["plan", MODEL_A]);
-			session.isStreaming = false;
-			const nextTurn = promptText(harness, sessionId, "Draft a plan");
-			expect(await settlesThisTick(nextTurn)).toBe(false);
-			idle.resolve();
-			expect((await nextTurn).stopReason).toBe("end_turn");
-		} finally {
-			session.isStreaming = false;
-			idle.resolve();
-		}
-
-		const applied = updatesOf(harness, "config_option_update", sessionId).at(-1)!;
-		expect([configValue(applied, "model"), configValue(applied, "thinking")]).toEqual([MODEL_B, "high"]);
-	});
-
-	it("journals plan mode with the pre-plan selection and journals its exit", async () => {
-		const { harness, sessionId, session } = await openSession({}, () => {
-			cfgPlanEnabled.set(Settings.instance, true);
-			Settings.instance.setModelRole("plan", `${MODEL_B}:high`);
-		});
-		session.thinkingLevel = ThinkingLevel.Low;
-		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
-		const entered = session.sessionManager.buildSessionContext();
-		expect([entered.mode, entered.modeData]).toEqual([
-			"plan",
-			{ planFilePath: "local://PLAN.md", prePlanModelIdentity: MODEL_A, prePlanThinkingLevel: "low" },
-		]);
-
-		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
-		expect(session.sessionManager.buildSessionContext().mode).toBe("none");
-	});
-
-	it("reopens a session closed in plan mode on its pre-plan model and effort", async () => {
+	it.each(["plan", "none"] as const)("restores a legacy ACP selection on reopen from a %s mode marker", async mode => {
 		const harness = await createHarness();
-		const stored = await storeSession(harness, [userMessage("plan this")]);
-		// The fake reopens on TEST_MODELS[0]; the journal says the session was on MODEL_B before planning.
-		stored.sessionManager.appendModeChange("plan", {
-			planFilePath: "local://PLAN.md",
+		const stored = await storeSession(harness, [userMessage("before the upgrade")]);
+		stored.sessionManager.appendModeChange(mode, {
 			prePlanModelIdentity: MODEL_B,
 			prePlanThinkingLevel: "low",
 		});
@@ -1082,230 +938,8 @@ describe("ACP agent", () => {
 
 		const loaded = await loadSession(harness, stored.sessionId);
 		const reopened = harness.sessions.at(-1)!;
-		expect(configValue(loaded, "mode")).toBe("default");
 		expect([configValue(loaded, "model"), configValue(loaded, "thinking")]).toEqual([MODEL_B, "low"]);
 		expect(reopened.sessionManager.buildSessionContext().mode).toBe("none");
-	});
-
-	it("waits for model discovery before restoring the pre-plan model of a reopened session", async () => {
-		const late = testModel("claude-late", "Claude Late", "anthropic-messages", "anthropic");
-		const harness = await createHarness({ undiscoveredModels: [late] });
-		const stored = await storeSession(harness, [userMessage("plan this")]);
-		stored.sessionManager.appendModeChange("plan", {
-			planFilePath: "local://PLAN.md",
-			prePlanModelIdentity: `${late.provider}/${late.id}`,
-		});
-		await stored.sessionManager.flush();
-
-		const loaded = await loadSession(harness, stored.sessionId);
-		expect(configValue(loaded, "model")).toBe(`${late.provider}/${late.id}`);
-	});
-
-	it("restores the pre-plan model on reload when the session closed before a deferred exit landed", async () => {
-		const { harness, sessionId, session } = await openSession({}, () => {
-			cfgPlanEnabled.set(Settings.instance, true);
-			Settings.instance.setModelRole("plan", `${MODEL_A}:high`);
-		});
-		await harness.agent.setSessionConfigOption({ sessionId, configId: "model", value: MODEL_B });
-		session.thinkingLevel = ThinkingLevel.Low;
-		await promptText(harness, sessionId, "plan this");
-		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
-		expect([session.model?.id, session.thinkingLevel]).toEqual([TEST_MODELS[0]!.id, "high"]);
-
-		// Default mid-turn defers the restore; closing first drops it.
-		const idle = Promise.withResolvers<void>();
-		session.waitForIdleBlocker = () => idle.promise;
-		session.isStreaming = true;
-		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
-		await harness.agent.closeSession({ sessionId });
-		session.isStreaming = false;
-		idle.resolve();
-
-		// The fake reopens on TEST_MODELS[0], the plan model the closed session was left on.
-		const loaded = await loadSession(harness, sessionId);
-		expect([configValue(loaded, "mode"), configValue(loaded, "model"), configValue(loaded, "thinking")]).toEqual([
-			"default",
-			MODEL_B,
-			"low",
-		]);
-	});
-
-	it("journals the pre-plan selection a deferred plan switch captures", async () => {
-		const { harness, sessionId, session } = await openSession({}, () => {
-			cfgPlanEnabled.set(Settings.instance, true);
-			Settings.instance.setModelRole("plan", `${MODEL_B}:high`);
-		});
-		session.thinkingLevel = ThinkingLevel.Low;
-		await promptText(harness, sessionId, "start");
-
-		// Plan mid-turn defers the switch; the effort changes before it lands.
-		const idle = Promise.withResolvers<void>();
-		session.waitForIdleBlocker = () => idle.promise;
-		session.isStreaming = true;
-		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
-		await harness.agent.setSessionConfigOption({ sessionId, configId: "thinking", value: "medium" });
-		session.isStreaming = false;
-		idle.resolve();
-		await promptText(harness, sessionId, "plan this");
-		expect(session.model?.id).toBe(TEST_MODELS[1]!.id);
-		await harness.agent.closeSession({ sessionId });
-
-		const loaded = await loadSession(harness, sessionId);
-		expect([configValue(loaded, "model"), configValue(loaded, "thinking")]).toEqual([MODEL_A, "medium"]);
-	});
-
-	it("does not journal a pre-plan selection for a plan switch that never ran", async () => {
-		const { harness, sessionId, session } = await openSession({}, () => {
-			cfgPlanEnabled.set(Settings.instance, true);
-			Settings.instance.setModelRole("plan", `${MODEL_B}:high`);
-		});
-		session.thinkingLevel = ThinkingLevel.Low;
-		await promptText(harness, sessionId, "start");
-
-		// Plan mid-turn defers the switch; the effort changes and the session closes before it lands.
-		const idle = Promise.withResolvers<void>();
-		session.waitForIdleBlocker = () => idle.promise;
-		session.isStreaming = true;
-		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
-		await harness.agent.setSessionConfigOption({ sessionId, configId: "thinking", value: "medium" });
-		await harness.agent.closeSession({ sessionId });
-		session.isStreaming = false;
-		idle.resolve();
-
-		// The fake reopens with no effort of its own; a stale snapshot would put back `low`.
-		const loaded = await loadSession(harness, sessionId);
-		expect([configValue(loaded, "mode"), configValue(loaded, "thinking")]).toEqual(["default", "off"]);
-	});
-
-	it("plan-proposal handler approves the agent-named plan and exits plan mode on submit", async () => {
-		const { harness, session, writePlan } = await openPlanSession(
-			{ elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }) },
-			() => Settings.instance.setModelRole("plan", `${MODEL_A}:high`),
-		);
-		const planPath = await writePlan("words-counter-plan.md");
-		const entered = updatesOf(harness, "config_option_update").at(-1)!;
-		expect(configValue(entered, "thinking")).toBe("high");
-		const before = harness.updates.length;
-		const result = (await session.planProposalHandler!("words-counter")) as PlanResult;
-
-		expect(result.details).toMatchObject({
-			title: "words-counter",
-			planFilePath: "local://words-counter-plan.md",
-			planExists: true,
-		});
-		expect(result.content[0]?.text).toMatch(/Plan approved/);
-		expect(await Bun.file(planPath).exists()).toBe(true);
-		expect(session.planModeState).toBeUndefined();
-		expect(session.planProposalHandler).toBeUndefined();
-		expect(session.planReferencePath).toBe("local://words-counter-plan.md");
-		const exits = session.sessionManager
-			.getBranch()
-			.flatMap(entry => (entry.type === "mode_change" && entry.mode === "none" ? [entry.data] : []));
-		expect(exits[0]).toMatchObject({ approvedPlanFilePath: "local://words-counter-plan.md" });
-		expect(modeIds(harness, before)).toContain("default");
-		const restored = updatesOf(harness, "config_option_update", undefined, before).at(-1)!;
-		expect([configValue(restored, "mode"), configValue(restored, "thinking")]).toEqual(["default", "off"]);
-	});
-
-	it("plan-proposal without elicitation form does not exit plan mode", async () => {
-		const elicitations: CreateElicitationRequest[] = [];
-		// Explicit empty capabilities: the client advertises no elicitation.form, but the
-		// handler records any elicitation/create request the agent makes anyway.
-		const { session, writePlan } = await openPlanSession({
-			clientCapabilities: {},
-			elicitationHandler: async request => {
-				elicitations.push(request);
-				return { action: "cancel" };
-			},
-		});
-		await writePlan("words-counter-plan.md");
-		const text = ((await session.planProposalHandler!("words-counter")) as PlanResult).content[0]?.text ?? "";
-		// A resumed session plans against the reviewed path, not the entry-time one.
-		expect(session.sessionManager.buildSessionContext().modeData?.planFilePath).toBe("local://words-counter-plan.md");
-
-		expect(session.planModeState?.enabled).toBe(true);
-		expect(elicitations).toHaveLength(0);
-		// The refusal reaches the agent only as this tool result: it must stop the agent from
-		// calling `propose` again on this client, and must not send it back into a refinement loop.
-		expect(text).toMatch(/Do not call propose again/);
-		expect(text).not.toMatch(/Plan refinement requested/);
-	});
-
-	it("plan-proposal refusal on a client without form gives a way forward through the Default mode switch", async () => {
-		const { session, writePlan } = await openPlanSession({ clientCapabilities: {} });
-		await writePlan("words-counter-plan.md");
-		const text = ((await session.planProposalHandler!("words-counter")) as PlanResult).content[0]?.text ?? "";
-
-		// The refusal is the agent's only instruction on this client. The client can still present
-		// its mode selector (session/set_mode), so the refusal names that path instead of a retry.
-		expect(text).toMatch(/switch the session to Default mode/);
-	});
-
-	it("plan-proposal refusal keeps plan mode off after a Default switch during the plan read", async () => {
-		const { harness, sessionId, session, writePlan } = await openPlanSession({ clientCapabilities: {} });
-		await writePlan("words-counter-plan.md");
-		const pending = session.planProposalHandler!("words-counter");
-		// The handler awaits the plan read before it refuses; the switch lands in that window.
-		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
-		const text = ((await pending) as PlanResult).content[0]?.text ?? "";
-
-		expect(session.planModeState?.enabled).toBeFalsy();
-		expect(text).not.toMatch(/Plan mode stays on/);
-	});
-
-	it("plan-proposal handler autosaves the approved plan without leaking the path", async () => {
-		const { harness, session, writePlan } = await openPlanSession(
-			{ elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }) },
-			() => cfgPlanAutosave.set(Settings.instance, true),
-		);
-		await writePlan("words-counter-plan.md");
-		const text = ((await session.planProposalHandler!("words-counter")) as PlanResult).content[0]?.text ?? "";
-
-		expect(text).toMatch(/Plan approved/);
-		expect(text).not.toContain(harness.cwdA);
-		expect(text).not.toContain("autosaved to");
-		expect(await Bun.file(path.join(harness.cwdA, ".omp", "plans", "WORDS_COUNTER_PLAN.md")).text()).toBe(PLAN_TEXT);
-		expect(session.planModeState).toBeUndefined();
-	});
-
-	it("plan-proposal handler approves and notes autosave failure without the path", async () => {
-		const { harness, session, writePlan } = await openPlanSession(
-			{
-				elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }),
-			},
-			async harness => {
-				const blocker = path.join(harness.cwdA, "blocker");
-				await Bun.write(blocker, "x");
-				cfgPlanAutosave.set(Settings.instance, true);
-				cfgPlanAutosaveDir.set(Settings.instance, path.join(blocker, "sub"));
-			},
-		);
-		await writePlan("words-counter-plan.md");
-		const text = ((await session.planProposalHandler!("words-counter")) as PlanResult).content[0]?.text ?? "";
-
-		expect(text).toMatch(/Plan approved/);
-		expect(text).toMatch(/autosave failed/);
-		expect(text).not.toContain(harness.cwdA);
-		expect(session.planModeState).toBeUndefined();
-		expect(session.planReferencePath).toBe("local://words-counter-plan.md");
-	});
-
-	it("plan-proposal handler treats dismissed elicitation as refine, never approves (#1870)", async () => {
-		const { harness, session, writePlan, resolveLocal } = await openPlanSession({
-			elicitationHandler: async () => ({ action: "cancel" }),
-		});
-		const planPath = await writePlan("PLAN.md");
-		const before = harness.updates.length;
-
-		expect(await session.planProposalHandler!("words-counter")).toMatchObject({
-			details: { planFilePath: "local://PLAN.md", title: "words-counter", planExists: true },
-		});
-		expect(await Bun.file(planPath).exists()).toBe(true);
-		expect(await Bun.file(resolveLocal("words-counter.md")).exists()).toBe(false);
-		expect(session.planModeState?.enabled).toBe(true);
-		expect(session.planProposalHandler).toBeInstanceOf(Function);
-		expect(session.planReferencePath).toBeUndefined();
-		expect(modeIds(harness, before)).not.toContain("default");
 	});
 
 	it("keeps running when the client is gone before the bootstrap updates go out", async () => {
@@ -1523,12 +1157,12 @@ describe("ACP agent", () => {
 			prompt: [
 				{ type: "text", text: "use the existing parser" },
 				image,
-				{ type: "resource_link", uri: "file:///plan.md", name: "plan" },
+				{ type: "resource_link", uri: "file:///reference.md", name: "reference" },
 			],
 		});
 
 		expect(result).toEqual({ outcome: "injected", queue: "steering" });
-		const queued = { text: "use the existing parser\n\nplan", images: [image] };
+		const queued = { text: "use the existing parser\n\nreference", images: [image] };
 		expect(session.joinActiveTurnCalls).toEqual([{ ...queued, queue: "steering" }]);
 		expect(session.steerCalls).toEqual([queued]);
 		expect(session.followUpCalls).toEqual([]);

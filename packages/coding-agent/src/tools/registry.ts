@@ -19,7 +19,6 @@ import type { LocalProtocolOptions } from "../internal-urls";
 import type { DaemonCompletionEvent } from "../daemon/protocol";
 import type { MCPManagerApi, MCPToolScope } from "../mcp";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
-import type { PlanModeState } from "../plan-mode/state";
 import type { CallContext, SpotlightSession } from "../spotlight/types";
 import type { AgentLifecycleApi } from "../registry/agent-lifecycle";
 import type { AgentRegistryApi } from "../registry/agent-registry";
@@ -61,7 +60,7 @@ import { LearnTool } from "./learn";
 import { ManageSkillTool } from "./manage-skill";
 import { wrapToolWithMetaNotice } from "./output-meta";
 import { ReadTool } from "./read";
-import { type PlanProposalHandler, specialToolCommands } from "./resolve";
+import { specialToolCommands } from "./resolve";
 import { SecurityScanTool } from "./security-scan";
 import { supportsExternalThinking, ThinkTool } from "./think";
 import { TodoTool } from "./todo";
@@ -401,10 +400,6 @@ export interface ToolSession {
 	localProtocolOptions?: LocalProtocolOptions;
 	/** Settings instance for passing to subagents */
 	settings: Settings;
-	/** Plan mode state (if active) */
-	getPlanModeState?: () => PlanModeState | undefined;
-	/** Path of the session's active plan reference (e.g. `local://<title>.md`); defaults to `local://PLAN.md`. */
-	getPlanReferencePath?: () => string;
 	/** Goal mode state (if active or paused) */
 	getGoalModeState?: () => GoalModeState | undefined;
 	/** Goal runtime for the active agent session. */
@@ -473,11 +468,6 @@ export interface ToolSession {
 	peekPendingInvoker?(): ((input: unknown) => Promise<unknown> | unknown) | undefined;
 	/** Clear stale pending preview markers when a resolution dispatch cannot run them. */
 	clearPendingInvokers?(): void;
-	/** Peek the plan-proposal handler installed by plan mode. `propose` dispatches the
-	 *  written plan title to it. */
-	peekPlanProposalHandler?(): PlanProposalHandler | undefined;
-	/** Register or clear the plan-proposal handler. Passing `null` clears it. */
-	setPlanProposalHandler?(handler: PlanProposalHandler | null): void;
 	/** Get active checkpoint state if any. */
 	getCheckpointState?: () => CheckpointState | undefined;
 	/** Set or clear active checkpoint state. */
@@ -887,12 +877,11 @@ export async function createTools(
 		// Special tools stay registered so the session can present them top-level
 		// whenever `bash` is off; while it is on they run as commands. They are
 		// host-native, so they share the built-in provenance of the factory tools.
-		const planModeEnabled = session.getPlanModeState?.()?.enabled === true;
 		for (const special of specialToolCommands(session)) {
 			const wrapped = wrapToolWithMetaNotice(special);
 			toolRegistry.set(wrapped.name, wrapped);
 			builtInNames.add(wrapped.name);
-			if (toolCommandsEnabled || !specialToolApplies(wrapped.name, { tools, planModeEnabled })) continue;
+			if (toolCommandsEnabled || !specialToolApplies(wrapped.name, { tools })) continue;
 			tools.push(wrapped);
 			presentedSpecialTool = true;
 		}

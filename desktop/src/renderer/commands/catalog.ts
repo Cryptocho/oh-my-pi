@@ -310,8 +310,8 @@ export function commandBlockReason(command: DesktopCommand, args: string, runnin
 	if (name === "commit" || name === "ratchet" || name === "retry")
 		return "该命令会发起新的模型回合，请等待当前生成结束。";
 	if (name === "compact") return "请等待当前生成结束后再压缩上下文。";
-	if (name === "plan" && args.trim() && subcommand !== "on" && subcommand !== "off")
-		return "计划任务会发起新的模型回合，请等待当前生成结束。";
+	if (name === "imagine" && args.trim() && subcommand !== "on" && subcommand !== "off")
+		return "构思主题会发起新的模型回合，请等待当前生成结束。";
 	if (name === "security" && subcommand === "validate") return "安全验证会发起新的模型回合，请等待当前生成结束。";
 	if (name === "goal" && (subcommand === "create" || subcommand === "resume"))
 		return "Goal 会向当前会话发送引导，请等待当前生成结束。";

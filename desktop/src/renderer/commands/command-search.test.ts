@@ -108,11 +108,11 @@ test("a forbidden session action is never suggested, submitted as text or hidden
 
 test("a running turn blocks model prompts without blocking session inspection or changing the draft into steering", () => {
 	const catalog: DesktopCommand[] = [
-		{ name: "plan", source: "builtin" },
+		{ name: "imagine", source: "builtin" },
 		{ name: "session", source: "builtin" },
 		{ name: "skill:review", source: "skill", aliases: ["rv"] },
 	];
-	for (const draft of ["/plan 整理任务", "/rv:src/目录"]) {
+	for (const draft of ["/imagine 整理任务", "/rv:src/目录"]) {
 		const running = slashInput(catalog, draft, true);
 		expect(running?.blocked).toBeTruthy();
 		expect(inlineSuggestions(catalog, draft, running)).toBeUndefined();
@@ -122,5 +122,5 @@ test("a running turn blocks model prompts without blocking session inspection or
 		expect(idle?.blocked).toBeUndefined();
 	}
 	expect(slashInput(catalog, "/session info", true)).toMatchObject({ args: "info", blocked: undefined });
-	expect(slashInput(catalog, "/plan:on", true)).toMatchObject({ args: "on", blocked: undefined });
+	expect(slashInput(catalog, "/imagine:on", true)).toMatchObject({ args: "on", blocked: undefined });
 });

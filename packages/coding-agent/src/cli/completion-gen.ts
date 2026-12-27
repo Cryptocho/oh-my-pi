@@ -60,7 +60,6 @@ const NAMED_SOURCES: Record<string, ValueSource> = {
 	model: SINGLE_MODEL,
 	smol: SINGLE_MODEL,
 	slow: SINGLE_MODEL,
-	plan: SINGLE_MODEL,
 	models: { kind: "models", multiple: true },
 	resume: SESSIONS,
 	restore: SESSIONS,

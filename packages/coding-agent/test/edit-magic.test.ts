@@ -55,7 +55,6 @@ function makeSession(cwd: string, settings: Settings, extra: Partial<ToolSession
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => null,
 		getSessionId: () => null,
-		getPlanModeState: () => undefined,
 		settings,
 		...extra,
 	} as unknown as ToolSession;

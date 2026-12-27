@@ -100,7 +100,6 @@ export interface TodoTrackerHost {
 	getActiveToolNames(): string[];
 	getEnabledToolNames(): string[];
 	toolRegistry(): Map<string, AgentTool>;
-	planModeEnabled(): boolean;
 	/** Whether the active goal's token budget is spent; the runtime has told the model to stop new work. */
 	goalBudgetLimited(): boolean;
 	consumeLastServedToolChoiceLabel(): string | undefined;
@@ -197,7 +196,7 @@ export class TodoTracker {
 	): { message: AgentMessage; toolChoice?: ToolChoice } | undefined {
 		const mode = cfgTodoEager.get(this.#host.settings);
 		if (mode === "default" || !cfgTodoEnabled.get(this.#host.settings)) return undefined;
-		if (this.#host.planModeEnabled() || this.#phases.length > 0) return undefined;
+		if (this.#phases.length > 0) return undefined;
 		if (promptText !== undefined) {
 			if (this.#host.agent.state.messages.some(message => message.role === "user")) return undefined;
 			const trimmedPromptText = promptText.trimEnd();
@@ -233,7 +232,7 @@ export class TodoTracker {
 	/** Builds the first-turn eager task-delegation prelude. */
 	createEagerTaskPrelude(promptText: string | undefined): AgentMessage | undefined {
 		if (cfgTaskEager.get(this.#host.settings) !== "always") return undefined;
-		if (this.#host.agentKind() === "sub" || this.#host.planModeEnabled()) return undefined;
+		if (this.#host.agentKind() === "sub") return undefined;
 		if (promptText !== undefined) {
 			if (this.#host.agent.state.messages.some(message => message.role === "user")) return undefined;
 			const trimmed = promptText.trimEnd();
@@ -263,7 +262,7 @@ export class TodoTracker {
 	/** Checks a terminal assistant turn and schedules continuation for incomplete todos. */
 	async checkCompletion(message: AssistantMessage): Promise<boolean> {
 		if (this.#host.consumeLastServedToolChoiceLabel() === "user-force") return false;
-		if (this.#host.planModeEnabled() || this.#host.goalBudgetLimited() || this.#goalPaused) return false;
+		if (this.#host.goalBudgetLimited() || this.#goalPaused) return false;
 		if (this.#reminderAwaitingProgress) {
 			logger.debug("Todo completion: prior reminder still awaiting agent action; staying silent", {
 				attempt: this.#reminderCount,
@@ -369,7 +368,7 @@ export class TodoTracker {
 				: MID_RUN_NUDGE_MUTATION_THRESHOLD;
 		if (this.#mutationsSinceLastTouch < threshold) return null;
 		if (!cfgTodoEnabled.get(this.#host.settings) || !cfgTodoReminders.get(this.#host.settings)) return null;
-		if (this.#host.planModeEnabled() || !this.#host.getActiveToolNames().includes("todo")) return null;
+		if (!this.#host.getActiveToolNames().includes("todo")) return null;
 		const incomplete = this.#phases
 			.flatMap(phase => phase.tasks)
 			.filter(task => task.status === "pending" || task.status === "in_progress");

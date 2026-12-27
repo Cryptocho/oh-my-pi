@@ -1,69 +1,55 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
 	PRINT_MODE_ADVISOR_DRAIN_TIMEOUT_MS,
 	PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS,
 	type PrintModeOptions,
 	runPrintMode,
 } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
-import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { TextOutputSink } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/credential-disabled-notice";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { PlanProposalHandler } from "@oh-my-pi/pi-coding-agent/tools/resolve";
 import { assistantText, type CapturedStdio, captureStdio, fakePrintSession } from "./helpers/ucodingagen17";
 
 /** A session whose prompt blocks until `resolvePrompt`, then replies with `finalText`. */
-function createDelayedSession(finalText: string, { defaultPlanMode = false } = {}) {
+function createDelayedSession(finalText: string) {
 	const promptStarted = Promise.withResolvers<void>();
 	const promptReleased = Promise.withResolvers<void>();
 	let advisorDrainPrepared = false;
-	let planModeState: PlanModeState | undefined;
-	let planModeAtPrompt: PlanModeState | undefined;
 	let enabledToolNames = ["read"];
-	const modeChanges: Array<{ mode: string; data?: Record<string, unknown> }> = [];
-	let planProposalHandler: PlanProposalHandler | undefined;
+	let imagineModeEnabled = false;
+	const promptCalls: Array<{ text: string; options: unknown }> = [];
 	let subscriber: ((event: AgentSessionEvent) => void) | undefined;
 	let textOutput: TextOutputSink = "committed";
 	const session = fakePrintSession({
 		sessionManager: {
+			getCwd: () => "/tmp/project",
 			getHeader: () => undefined,
 			buildSessionContext: () => ({ messages: [] }),
 			getEntries: () => [],
 			onPersistenceError: () => () => {},
 			onPersistenceNotice: () => () => {},
-			appendModeChange: (mode: string, data?: Record<string, unknown>) => {
-				modeChanges.push({ mode, data });
-				return "mode-change";
-			},
 		},
-		settings: Settings.isolated({ "plan.enabled": true, "plan.defaultOnStartup": defaultPlanMode }),
+		settings: Settings.isolated(),
 		model: undefined,
-		getPlanReferencePath: () => "",
+		get imagineModeEnabled() {
+			return imagineModeEnabled;
+		},
+		setImagineMode: async (enabled: boolean) => {
+			imagineModeEnabled = enabled;
+		},
 		getEnabledToolNames: () => enabledToolNames,
 		hasBuiltInTool: (name: string) => name === "write",
 		setActiveToolsByName: async (names: string[]) => {
 			enabledToolNames = names;
-		},
-		getPlanModeState: () => planModeState,
-		setPlanModeState: (state: PlanModeState | undefined) => {
-			planModeState = state;
-		},
-		preparePlanForReview: async (title: string) => ({
-			content: [{ type: "text" as const, text: "Plan ready for review." }],
-			details: { planFilePath: `local://${title}-plan.md`, title, planExists: true },
-		}),
-		setPlanProposalHandler: (handler: PlanProposalHandler | null) => {
-			planProposalHandler = handler ?? undefined;
 		},
 		resolveRoleModelWithThinking: () => ({
 			model: undefined,
 			thinkingLevel: undefined,
 			explicitThinkingLevel: false,
 		}),
-		markPlanInternalAbortPending: () => {},
-		clearPlanInternalAbortPending: () => {},
 		abort: async () => {},
 		setTextOutput: (sink: TextOutputSink) => {
 			textOutput = sink;
@@ -72,8 +58,8 @@ function createDelayedSession(finalText: string, { defaultPlanMode = false } = {
 			subscriber = listener;
 			return () => {};
 		},
-		prompt: async () => {
-			planModeAtPrompt = planModeState;
+		prompt: async (text: string, options: unknown) => {
+			promptCalls.push({ text, options });
 			if (advisorDrainPrepared) throw new Error("headless advisor delivery armed before prompt completion");
 			promptStarted.resolve();
 			await promptReleased.promise;
@@ -89,11 +75,10 @@ function createDelayedSession(finalText: string, { defaultPlanMode = false } = {
 	});
 	return {
 		session,
+		imagineModeEnabled: () => imagineModeEnabled,
+		promptCalls: () => promptCalls,
 		promptStarted: promptStarted.promise,
 		resolvePrompt: () => promptReleased.resolve(),
-		planModeAtPrompt: () => planModeAtPrompt,
-		modeChanges,
-		planProposalHandler: () => planProposalHandler,
 		textOutput: () => textOutput,
 		emit: (event: AgentSessionEvent) => subscriber?.(event),
 	};
@@ -148,22 +133,58 @@ describe("print mode working indicator", () => {
 		}
 	}
 
-	it("does not enter startup plan mode in headless print mode and warns instead (#8272)", async () => {
-		const delayed = createDelayedSession("final answer", { defaultPlanMode: true });
-		await runDelayed(delayed, { mode: "text" }, () => {
-			expect(delayed.planModeAtPrompt()).toBeUndefined();
-			expect(delayed.modeChanges).toEqual([]);
-			expect(delayed.planProposalHandler()).toBeUndefined();
-			expect(stdio.err()).toContain("plan.defaultOnStartup is ignored in print mode");
-		});
-		expect(stdio.out()).toBe("final answer\n");
+	it("dispatches a positional -p Imagine command as a mode switch plus one idea prompt", async () => {
+		const delayed = createDelayedSession("final answer");
+		const idea = "让这个工作流更有惊喜";
+		const run = runPrintMode(delayed.session, { mode: "text", messages: [`/imagine ${idea}`] });
+		await delayed.promptStarted;
+		try {
+			expect(delayed.imagineModeEnabled()).toBe(true);
+			expect(delayed.promptCalls().map(call => call.text)).toEqual([idea]);
+		} finally {
+			delayed.resolvePrompt();
+			await run;
+		}
 	});
 
-	it("suppresses the startup-default note when the headless plan flow is already active", async () => {
-		const delayed = createDelayedSession("final answer", { defaultPlanMode: true });
-		await runDelayed(delayed, { mode: "text", planYolo: true }, () => {
-			expect(stdio.err()).not.toContain("plan.defaultOnStartup");
+	it("dispatches a standalone positional Imagine command and forwards its idea with attachments", async () => {
+		const delayed = createDelayedSession("final answer");
+		const idea = "设计一个能离线运行的温暖记账体验";
+		const image: ImageContent = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
+		const run = runPrintMode(delayed.session, {
+			mode: "text",
+			initialMessage: `/imagine ${idea}`,
+			initialCommandStart: 0,
+			initialImages: [image],
 		});
+		await delayed.promptStarted;
+		try {
+			expect(delayed.imagineModeEnabled()).toBe(true);
+			expect(delayed.promptCalls()).toHaveLength(1);
+			expect(delayed.promptCalls()[0]?.text).toBe(idea);
+			expect(delayed.promptCalls()[0]?.options).toMatchObject({ images: [image] });
+		} finally {
+			delayed.resolvePrompt();
+			await run;
+		}
+	});
+
+	it("keeps a piped slash payload as ordinary prompt text", async () => {
+		const delayed = createDelayedSession("final answer");
+		const piped = "/imagine off";
+		const run = runPrintMode(delayed.session, {
+			mode: "text",
+			initialMessage: piped,
+			initialCommandStart: piped.length,
+		});
+		await delayed.promptStarted;
+		try {
+			expect(delayed.imagineModeEnabled()).toBe(false);
+			expect(delayed.promptCalls()[0]?.text).toBe(piped);
+		} finally {
+			delayed.resolvePrompt();
+			await run;
+		}
 	});
 
 	it("writes the text-mode working indicator once, before the prompt resolves, then prints the final answer", async () => {

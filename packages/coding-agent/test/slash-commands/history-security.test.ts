@@ -21,7 +21,7 @@ describe("shouldSkipHistory — security filter for slash command history", () =
 		"/join",
 		"/mcp add myserver --url http://x",
 		"/mcp list",
-		"/plan do something",
+		"/imagine do something",
 		"just a prompt",
 		"",
 	])("keeps %j", input => {

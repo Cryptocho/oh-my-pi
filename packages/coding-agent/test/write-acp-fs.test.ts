@@ -6,7 +6,6 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { hashlineFileHash } from "@oh-my-pi/pi-natives";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
-import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
@@ -17,7 +16,6 @@ const FILE_CONTENT = "bridge write content\n";
 
 interface SessionOptions {
 	bridge?: ClientBridge;
-	planMode?: PlanModeState;
 }
 
 function createSession(cwd: string, options: SessionOptions = {}): ToolSession {
@@ -30,7 +28,6 @@ function createSession(cwd: string, options: SessionOptions = {}): ToolSession {
 		localProtocolOptions: { getArtifactsDir, getSessionId },
 		allocateOutputArtifact: async () => ({ id: "artifact-1", path: path.join(cwd, "artifact-1.log") }),
 		getClientBridge: options.bridge ? () => options.bridge : undefined,
-		getPlanModeState: options.planMode ? () => options.planMode : undefined,
 		settings: Settings.isolated({ "edit.mode": "hashline" }),
 	});
 }
@@ -127,10 +124,7 @@ describe("write tool ACP fs routing", () => {
 			},
 		};
 		const write = spyOn(bridge, "writeTextFile");
-		const session = createSession(tmpDir, {
-			bridge,
-			planMode: { enabled: true, planFilePath: "local://PLAN.md", workflow: "parallel", reentry: false },
-		});
+		const session = createSession(tmpDir, { bridge });
 		await new WriteTool(session).execute("write", { path: target, content: FILE_CONTENT });
 		expect(write).not.toHaveBeenCalled();
 		expect(await Bun.file(resolveLocalUrlToPath(localUrl, session.localProtocolOptions!)).text()).toBe(FILE_CONTENT);

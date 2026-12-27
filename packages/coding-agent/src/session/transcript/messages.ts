@@ -38,13 +38,8 @@ export const BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE = "background-tan-dispatch";
 /** `customType` of both rows a finished `/tan` leaves in its owner's session; see {@link TanResultDetails}. */
 export const TAN_RESULT_MESSAGE_TYPE = "tan-result";
 
-/**
- * Custom message type for the transient plan mode rules (read-only working
- * tree). Injected per turn only while plan mode is on; never persisted, and
- * dropped from live history when plan mode ends so later turns do not obey a
- * lifted restriction (#20375).
- */
-export const PLAN_MODE_CONTEXT_MESSAGE_TYPE = "plan-mode-context";
+/** Legacy plan-mode context retained only so saved history is displayed but never replayed. */
+export const LEGACY_PLAN_MODE_CONTEXT_MESSAGE_TYPE = "plan-mode-context";
 
 /** Fallback type for custom messages that omit a custom type. */
 export const DEFAULT_CUSTOM_MESSAGE_TYPE = "custom-message";

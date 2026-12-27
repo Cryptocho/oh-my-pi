@@ -421,7 +421,6 @@ export interface TurnRecoveryHost {
 	shakeForRequestBodyReadTimeout(generation: number): Promise<boolean>;
 	/** Run a persisted leaf move, carrying the bash state and the live model preset to where the branch continues. */
 	withBranchTransition<T>(operation: () => T): T;
-	isPlanDecisionPending?(): boolean;
 	getGoalModeState?(): GoalModeState | undefined;
 	agentKind?(): "main" | "sub";
 	hasQueuedMessages?(): boolean;
@@ -1603,7 +1602,7 @@ export class TurnRecovery {
 
 	#isPreciseCompletionEligible(): boolean {
 		if (!cfgFeaturesPrecise.get(this.#host.settings)) return false;
-		if (this.#host.agentKind?.() === "sub" || this.#host.isPlanDecisionPending?.()) return false;
+		if (this.#host.agentKind?.() === "sub") return false;
 		const goal = this.#host.getGoalModeState?.()?.goal;
 		if (!goal) return true;
 		return (

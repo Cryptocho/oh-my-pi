@@ -62,7 +62,7 @@ describe("extractProfileFlags", () => {
 		}
 	});
 
-	it.each(["resume", "plan", "some-future-flag"])("preserves the prompt boundary after --%s", name => {
+	it.each(["resume", "session", "some-future-flag"])("preserves the prompt boundary after --%s", name => {
 		const flag = `--${name}`;
 		const extracted = extractProfileFlags([flag, ...profile, "follow up"]);
 		const expectedArgv =
@@ -75,7 +75,6 @@ describe("extractProfileFlags", () => {
 		const parsed = parseArgs(extracted.argv);
 		expect(parsed.messages).toEqual(["follow up"]);
 		expect(parsed.unrecognizedFlags).toEqual(name === "some-future-flag" ? [flag] : []);
-		if (name === "resume") expect(parsed.resume).toBe(true);
-		if (name === "plan") expect(parsed.plan).toBeUndefined();
+		if (name === "resume" || name === "session") expect(parsed.resume).toBe(true);
 	});
 });

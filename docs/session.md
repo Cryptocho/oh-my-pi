@@ -554,6 +554,9 @@ as a single block.
 
 ### `mode_change`
 
+Older sessions may contain `mode: "plan"` and a `planFilePath` in this entry.
+They remain historical transcript data and do not activate Plan behavior.
+
 ```json
 {
 	"type": "mode_change",

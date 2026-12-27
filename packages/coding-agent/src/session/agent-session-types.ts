@@ -153,15 +153,6 @@ export interface AsyncJobTree {
 
 export type { ShakeMode, ShakeResult } from "./compaction";
 
-/**
- * PlanYolo starts in read-only plan mode, auto-approves the proposal, then
- * switches to a target model for implementation.
- */
-export interface PlanYolo {
-	target: Model;
-	thinkingLevel?: ConfiguredThinkingLevel;
-}
-
 /** Details shown when confirming a usage-reserve-triggered model fallback. */
 export interface UsageFallbackConfirmation {
 	from: string;
@@ -234,8 +225,6 @@ export interface AgentSessionConfig {
 	initialRetryFallback?: InitialRetryFallbackState;
 	/** Skip retry.fallbackChains validation at construction; the host calls `validateRetryFallbackChains()` later. */
 	deferRetryFallbackValidation?: boolean;
-	/** Force read-only plan mode at start, auto-approve, then switch to the target. */
-	planYolo?: PlanYolo;
 	/**
 	 * Override for the unexpected-stop judge verdict budget. Test seam so the
 	 * slow-verdict boundary runs in milliseconds; production never sets it.

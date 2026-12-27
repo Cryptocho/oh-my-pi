@@ -173,7 +173,6 @@ export interface StatusFacts {
 	readonly hostname?: string;
 	/** Wall clock (ms since epoch) for the `time` segment. */
 	readonly now: number;
-	readonly plan?: boolean;
 	readonly goal?: {
 		readonly enabled: boolean;
 		readonly paused: boolean;

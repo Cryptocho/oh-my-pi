@@ -863,9 +863,8 @@ fn format_block_resolution(resolution: &BlockResolution) -> String {
 	format!("{op} → resolved {span} ({lines} line{}){suffix}", if lines == 1 { "" } else { "s" })
 }
 
-/// Rebind a missing disk path to the unique local snapshot with its tag and
-/// name when the replacement is inside the session's sandbox. Otherwise,
-/// report the other path without rebinding.
+/// Rebind a missing filesystem path to the unique local snapshot with its tag
+/// and name. Internal URL targets retain their own resolution boundary.
 pub(crate) fn recover_target(
 	section: &PatchSection,
 	initial: &Resolved,
@@ -1239,8 +1238,7 @@ mod lifecycle {
 				home_dir:             dir.path().to_owned(),
 				url_schemes:          Vec::new(),
 				url_alias_schemes:    Vec::new(),
-				plan_writable_roots:  Vec::new(),
-				plan_active:          false,
+				recovery_roots:       Vec::new(),
 				block_auto_generated: false,
 			};
 			Self { dir, policy, store: EditStore::new() }

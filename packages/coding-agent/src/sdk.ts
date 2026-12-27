@@ -202,12 +202,7 @@ import {
 	type SecretObfuscator,
 	type ToolDetailsRedaction,
 } from "./secrets";
-import {
-	AgentSession,
-	type InitialRetryFallbackState,
-	MCP_DISCOVERY_TURN_WAIT_MS,
-	type PlanYolo,
-} from "./session/agent-session";
+import { AgentSession, type InitialRetryFallbackState, MCP_DISCOVERY_TURN_WAIT_MS } from "./session/agent-session";
 import type { AgentSessionDisposeOptions } from "./session/agent-session-types";
 import { isLegacyImageDescription } from "./session/queued-messages";
 import type { AdvisorToolFactory } from "./session/session-advisors";
@@ -773,9 +768,6 @@ export interface CreateAgentSessionOptions {
 	 * batch. Defaults to what the transcript's `session_init` records (a revived worker).
 	 */
 	workPoolWorker?: boolean;
-	/** Force read-only plan mode at start, auto-approve on the model's first resolve call, then switch to execute. */
-	planYolo?: PlanYolo;
-
 	/** Provider-facing system prompt override. Replaces the fully rendered default blocks. */
 	systemPrompt?: string | string[] | ((defaultPrompt: string[]) => string | string[]);
 	/** Raw template replacing the bundled default system prompt rendering. */
@@ -2827,8 +2819,6 @@ async function createAgentSessionScoped(
 			resolveVideoAttachment: videoId => session?.resolveVideoAttachment(videoId),
 			getVideoInlineMediaBytes: () => session?.getVideoInlineMediaBytes() ?? 0,
 			keepMediaFile: (absolutePath, kind) => persistSessionMediaFile(absolutePath, kind, sessionManager),
-			getPlanModeState: () => session?.getPlanModeState(),
-			getPlanReferencePath: () => session?.getPlanReferencePath() ?? "local://PLAN.md",
 			getGoalModeState: () => session?.getGoalModeState(),
 			getGoalRuntime: () => session?.goalRuntime,
 			getUsageStatistics: () => sessionManager.getUsageStatistics(),
@@ -2847,7 +2837,7 @@ async function createAgentSessionScoped(
 			registerSessionChangeCallback: callback => session?.registerSessionChangeCallback(callback),
 			recordFileChange: change => {
 				const journal = changeJournal();
-				// Session artifacts (local:// plans, outputs) are never commit material.
+				// Session artifacts (local:// outputs) are never commit material.
 				if (!journal || change.path.startsWith(`${journal.dir}${path.sep}`)) return;
 				const owner = change.agent ?? journalAgent;
 				journal.recordChange({
@@ -2895,8 +2885,6 @@ async function createAgentSessionScoped(
 			peekQueueInvoker: () => session.peekQueueInvoker(),
 			peekPendingInvoker: () => session.peekPendingInvoker(),
 			clearPendingInvokers: () => session.clearPendingInvokers(),
-			peekPlanProposalHandler: () => session.peekPlanProposalHandler(),
-			setPlanProposalHandler: handler => session.setPlanProposalHandler(handler),
 			allocateOutputArtifact: async () => {
 				try {
 					return await sessionManager.allocateArtifactPath();
@@ -4835,9 +4823,8 @@ async function createAgentSessionScoped(
 				const tool = toolRegistry.get(name);
 				return tool ? [tool] : [];
 			});
-			const planModeEnabled = toolSession.getPlanModeState?.()?.enabled === true;
 			for (const name of SPECIAL_TOOL_NAMES) {
-				if (toolRegistry.has(name) && specialToolApplies(name, { tools: topLevelTools, planModeEnabled })) {
+				if (toolRegistry.has(name) && specialToolApplies(name, { tools: topLevelTools })) {
 					initialToolNames.push(name);
 				}
 			}
@@ -5689,7 +5676,6 @@ async function createAgentSessionScoped(
 					initialRetryFallback,
 					deferRetryFallbackValidation: options.deferRetryFallbackValidation,
 					awaitingAssignment: options.awaitingAssignment,
-					planYolo: options.planYolo,
 					serviceTierByFamily: initialServiceTierByFamily,
 					sessionManager,
 					settings,

@@ -58,7 +58,6 @@ async function deliveredText(streaming: boolean, delivery: Omit<IrcMessage, "id"
 		agent: { steer: (message: AgentMessage) => received.push(message) } as unknown as Agent,
 		isDisposed: () => false,
 		isStreaming: () => streaming,
-		planModeEnabled: () => false,
 		emitSessionEvent: async () => {},
 		wakeForIrc: (records: AgentMessage[]) => received.push(...records),
 	} as unknown as IrcBridgeHost;

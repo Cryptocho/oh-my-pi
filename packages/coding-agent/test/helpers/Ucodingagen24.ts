@@ -13,7 +13,6 @@ export function fileToolSession(cwd: string, settings: Settings): ToolSession {
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => null,
 		getSessionId: () => null,
-		getPlanModeState: () => undefined,
 		settings,
 	} as unknown as ToolSession;
 }

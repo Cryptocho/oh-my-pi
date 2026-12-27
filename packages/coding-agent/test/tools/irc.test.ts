@@ -434,7 +434,6 @@ describe("IRC", () => {
 			const bridge = new IrcBridge({
 				isDisposed: () => false,
 				isStreaming: () => false,
-				planModeEnabled: () => false,
 				emitSessionEvent: async () => {},
 				wakeForIrc: wake,
 			} as unknown as IrcBridgeHost);

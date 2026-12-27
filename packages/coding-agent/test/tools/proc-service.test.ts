@@ -294,26 +294,16 @@ describe("proc:// background jobs", () => {
 		}
 	});
 
-	it.each([false, true])("kills only via /kill, even in plan mode (enabled: %s; #13803)", async planMode => {
+	it("kills in-process jobs only via /kill", async () => {
 		const manager = new AsyncJobManager({});
-		const id = runningJob(manager, planMode ? "task" : "bash", "running command", { ownerId: "Main" });
+		const id = runningJob(manager, "bash", "running command", { ownerId: "Main" });
 		const session = toolSession(undefined, manager, { launch: false });
-		if (planMode)
-			session.getPlanModeState = () => ({
-				enabled: true,
-				planFilePath: "local://PLAN.md",
-				workflow: "parallel",
-				reentry: false,
-			});
 		const write = new WriteTool(session);
 		try {
 			await expect(write.execute("bare", { path: `proc://${id}`, content: "cancel this job" })).rejects.toThrow(
-				planMode ? "Plan mode" : "in-process job",
+				"in-process job",
 			);
-			if (!planMode)
-				await expect(write.execute("empty", { path: `proc://${id}`, content: "" })).rejects.toThrow(
-					"in-process job",
-				);
+			await expect(write.execute("empty", { path: `proc://${id}`, content: "" })).rejects.toThrow("in-process job");
 			expect(manager.getJob(id)?.status).toBe("running");
 			const result = await write.execute("kill", { path: `proc://${id}/kill`, content: "" });
 			await manager.getJob(id)?.promise;

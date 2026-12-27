@@ -15,7 +15,6 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { JsStatusEvent } from "@oh-my-pi/pi-coding-agent/eval/js/shared/types";
 import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -87,19 +86,6 @@ function agentContext(): AgentToolContext {
 		hasQueuedMessages: () => false,
 		abort: () => {},
 	};
-}
-
-/** Auto-background threshold of the verdict-hold tests: long enough for the shell to reach `propose`. */
-const HOLD_THRESHOLD_MS = 500;
-
-/**
- * Resolve `verdict` once the proposal was asked and the auto-background threshold has passed. Real time:
- * the native shell runs the line on the platform clock, which fake timers do not drive.
- */
-async function answerPastThreshold(asked: Promise<void>, verdict: PromiseWithResolvers<void>): Promise<void> {
-	await asked;
-	await Bun.sleep(HOLD_THRESHOLD_MS + 300);
-	verdict.resolve();
 }
 
 async function run(tool: BashTool, command: string, context?: AgentToolContext, timeout?: number) {
@@ -400,105 +386,6 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		const { text } = await run(tool, "fake --flag v");
 		expect(text).toContain("fake:v");
 		expect(createTerminal).toHaveBeenCalledTimes(1);
-	});
-
-	it("waits on a plan proposal's verdict in the foreground past the auto-background threshold (#21296)", async () => {
-		const manager = new AsyncJobManager({});
-		const verdict = Promise.withResolvers<void>();
-		const asked = Promise.withResolvers<void>();
-		let proposals = 0;
-		const tool = new BashTool(
-			bashSession([], {
-				settings: Settings.isolated(),
-				asyncJobManager: manager,
-				peekPlanProposalHandler: () => async title => {
-					proposals++;
-					asked.resolve();
-					await verdict.promise;
-					return { content: [{ type: "text", text: `approved ${title}` }] };
-				},
-			}),
-		);
-		try {
-			const pending = run(tool, "propose my-plan", agentContext(), 1 + HOLD_THRESHOLD_MS / 1000);
-			// The user answers well after the threshold; real time, since the native shell runs the line.
-			await answerPastThreshold(asked.promise, verdict);
-			const { result, text } = await pending;
-			expect(result.details?.async).toBeUndefined();
-			expect(text).toContain("approved my-plan");
-			expect(proposals).toBe(1);
-		} finally {
-			await manager.dispose();
-		}
-	});
-
-	it("holds a line that runs a program beside the proposal in the foreground while the user decides", async () => {
-		const manager = new AsyncJobManager({});
-		const verdict = Promise.withResolvers<void>();
-		const asked = Promise.withResolvers<void>();
-		const tool = new BashTool(
-			bashSession([], {
-				settings: Settings.isolated(),
-				asyncJobManager: manager,
-				peekPlanProposalHandler: () => async title => {
-					asked.resolve();
-					await verdict.promise;
-					return { content: [{ type: "text", text: `approved ${title}` }] };
-				},
-			}),
-		);
-		try {
-			const pending = run(tool, "propose my-plan && echo decided", agentContext(), 1 + HOLD_THRESHOLD_MS / 1000);
-			await answerPastThreshold(asked.promise, verdict);
-			const { result, text } = await pending;
-			expect(result.details?.async).toBeUndefined();
-			expect(text).toContain("decided");
-		} finally {
-			await manager.dispose();
-		}
-	});
-
-	it("does not count the time the user takes on a proposal against the call's deadline", async () => {
-		const verdict = Promise.withResolvers<void>();
-		const tool = new BashTool(
-			bashSession([], {
-				peekPlanProposalHandler: () => async title => {
-					await verdict.promise;
-					return { content: [{ type: "text", text: `approved ${title}` }] };
-				},
-			}),
-		);
-		// A 1 s deadline; the user answers after 2 s, then the line goes on.
-		const pending = tool.execute(
-			"bash-tool-commands",
-			{ command: "propose my-plan && echo decided", timeout: 1 },
-			undefined,
-			undefined,
-			agentContext(),
-		);
-		setTimeout(() => verdict.resolve(), 2_000);
-		const result = await pending;
-		const text = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
-		expect(text).toContain("approved my-plan");
-		expect(text).toContain("decided");
-	});
-
-	it("still auto-backgrounds a line that runs a program beside the proposal", async () => {
-		const manager = new AsyncJobManager({});
-		const tool = new BashTool(
-			bashSession([], {
-				settings: Settings.isolated(),
-				asyncJobManager: manager,
-				peekPlanProposalHandler: () => async title => ({ content: [{ type: "text", text: `approved ${title}` }] }),
-			}),
-		);
-		try {
-			const { result } = await run(tool, "propose my-plan && sleep 0.5", agentContext(), 1.2);
-			expect(result.details?.async?.state).toBe("running");
-			await manager.waitForAll();
-		} finally {
-			await manager.dispose();
-		}
 	});
 });
 

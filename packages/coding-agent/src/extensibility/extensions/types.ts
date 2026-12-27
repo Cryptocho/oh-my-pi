@@ -39,7 +39,6 @@ import type {
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ContextUsage } from "../../modes/view-model/status-line/types";
 import type { LivePhase } from "../../modes/view-model/apps/live-visualizer";
-import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { ContextBreakdown } from "../../session/context-usage";
 import type {
 	AssistantMessage,
@@ -508,9 +507,8 @@ export interface CompactOptions {
 	/**
 	 * Internal summarizer guidance — piped only to native summarization, never
 	 * exposed as `customInstructions` on the `session_before_compact` extension
-	 * hook. Used by plan-mode "Approve and compact context" so extensions that
-	 * treat `customInstructions` as user focus don't mistake plan-mode
-	 * boilerplate for the operator's intent (issue #4359).
+	 * hook. Extensions that treat `customInstructions` as user focus therefore
+	 * do not mistake internal boilerplate for the operator's intent.
 	 *
 	 * When both `customInstructions` and `internalGuidance` are set, the
 	 * summarizer uses `internalGuidance`; the hook still sees only the public
@@ -521,11 +519,10 @@ export interface CompactOptions {
 	 * A foreground compaction aborts any turn in flight and, once the summary is
 	 * committed (or at once when there was nothing to compact), resumes it with
 	 * the auto-continue nudge. Set this when the caller dispatches its own
-	 * follow-up turn after compaction — plan-mode "Approve and compact context" —
-	 * so the two don't double-prompt. Compactions that interrupt nothing never
-	 * continue. Steer/follow-up messages queued during the compaction are
-	 * unaffected: they always drain once compaction ends (issue #5800), before
-	 * and independent of this option.
+	 * follow-up turn after compaction so the two don't double-prompt.
+	 * Compactions that interrupt nothing never continue. Steer/follow-up messages
+	 * queued during compaction are unaffected: they drain once compaction ends
+	 * (issue #5800), before and independent of this option.
 	 */
 	suppressContinuation?: boolean;
 	/**
@@ -925,27 +922,6 @@ export interface ExtensionContext {
 	/** Gracefully shutdown and exit. */
 	shutdown(): void;
 	/**
-	 * Answer the open interactive plan review as if the operator picked `choice` in it.
-	 * `refine` needs non-empty `input.feedback`, which is sent as the next planning prompt.
-	 * `save` writes the plan under its default file name without the path prompt; the review
-	 * stays open and still takes an answer (no `plan_review_resolved`).
-	 * Approvals execute the plan as it is when picked (in-overlay edits, else the plan
-	 * file), which may differ from the `planContent` that `plan_review_requested` reported.
-	 * `input.role` selects an approval's execution tier, matched against `plan_review_requested`'s
-	 * `tiers` by role name; without it the approval runs on the tier selected in the
-	 * overlay's model slider. `role` applies only to approvals (`execute`, `compact`, `keep`).
-	 * False when that review is not open, the choice is disabled (with `input.role`, on that tier) or
-	 * missing its feedback, `input.role` names no selectable tier or accompanies a non-approval choice,
-	 * or the mode has no plan review.
-	 */
-	resolvePlanReview(reviewId: string, choice: PlanReviewChoice, input?: { feedback?: string; role?: string }): boolean;
-	/**
-	 * The open interactive plan review still awaiting an answer, as `plan_review_requested` reported it
-	 * with `options` re-measured for the currently selected tier, or `undefined`. Lets an extension that
-	 * loaded or reconnected after the event answer the review.
-	 */
-	getPendingPlanReview(): PlanReviewRequestedEvent | undefined;
-	/**
 	 * Answer a pending tool approval (see `tool_approval_requested`) as if the user picked `answer` in
 	 * its dialog; the host's dialog closes and the user is told an extension answered. `session` and
 	 * grant answers apply exactly as from the dialog (session approval, `always-ask-cached` grants).
@@ -961,14 +937,6 @@ export interface ExtensionContext {
 	 * including the live `signal`: an extension that connects mid-prompt can still cancel its remote work.
 	 */
 	getPendingToolApprovals(): ToolApprovalRequestedEvent[];
-	/**
-	 * Open the interactive plan review on the newest plan file, like `/plan-review`, while the
-	 * session is idle. True once a review is awaiting an answer (an already-open review is kept,
-	 * not replaced), without waiting for a choice. False, without aborting anything or showing
-	 * warnings, when plan mode is inactive, the agent is streaming or compacting, or no non-empty
-	 * plan file exists.
-	 */
-	openPlanReview(): Promise<boolean>;
 	/**
 	 * Identity of the agent this session runs: the top-level session or a subagent. Always
 	 * populated on every context (`tool_call`/`tool_result` and other handlers, commands, tool
@@ -1538,55 +1506,6 @@ export interface ToolApprovalResolvedEvent {
 	by: "local" | "extension";
 }
 
-/** Stable ids for the interactive plan review's choices; labels may change (keep's label carries a token count). */
-export type PlanReviewChoice = "execute" | "compact" | "keep" | "refine" | "save";
-/**
- * A choice of the interactive plan review, delivered in order by `plan_review_requested`. The overlay
- * shows `refine` only while the plan has comments; it is always answerable with feedback.
- */
-export interface PlanReviewOption {
-	id: PlanReviewChoice;
-	label: string;
-	disabled: boolean;
-}
-/** An execution tier selectable in the plan review's model slider; pass `role` back as `input.role` to `ctx.resolvePlanReview`. */
-export interface PlanReviewTier {
-	role: string;
-	provider: string;
-	model: string;
-	/** Thinking level the role's configured model pins (a `provider/model:high` suffix); absent when it inherits. */
-	thinkingLevel?: ConfiguredThinkingLevel;
-}
-
-/**
- * The interactive plan review opened (interactive mode only). Resolve it with `ctx.resolvePlanReview`.
- * `plan_review_resolved` waits until every handler of this event returns, so handlers should hand
- * long work (a remote round-trip, a dialog) off rather than await it.
- */
-export interface PlanReviewRequestedEvent {
-	type: "plan_review_requested";
-	reviewId: string;
-	sessionId: string;
-	title: string;
-	planFilePath: string;
-	planContent: string;
-	/** Availability for the tier selected when the review opened: `keep` is measured against that tier's context window. */
-	options: PlanReviewOption[];
-	/** Execution tiers in slider order (not selection order); omitted when fewer than two resolve. */
-	tiers?: PlanReviewTier[];
-}
-/**
- * The plan review closed: a choice, or `undefined` when it was dismissed or cancelled (session switch,
- * replacement review, shutdown). `by` is `"extension"` only for a choice made via `ctx.resolvePlanReview`.
- */
-export interface PlanReviewResolvedEvent {
-	type: "plan_review_resolved";
-	reviewId: string;
-	sessionId: string;
-	choice: PlanReviewChoice | undefined;
-	by: "local" | "extension";
-}
-
 /**
  * The interactive TUI switched the session it shows: focused a subagent, hopped to another one,
  * or returned to the main session. Fires on the main session once the new view is attached.
@@ -1731,8 +1650,6 @@ export type ExtensionEvent =
 	| ToolResultEvent
 	| ToolApprovalRequestedEvent
 	| ToolApprovalResolvedEvent
-	| PlanReviewRequestedEvent
-	| PlanReviewResolvedEvent
 	| AgentViewChangedEvent;
 
 // ============================================================================
@@ -1974,8 +1891,6 @@ export interface ExtensionAPI {
 	on(event: "input", handler: ExtensionHandler<InputEvent, InputEventResult>): void;
 	on(event: "tool_approval_requested", handler: ExtensionHandler<ToolApprovalRequestedEvent>): void;
 	on(event: "tool_approval_resolved", handler: ExtensionHandler<ToolApprovalResolvedEvent>): void;
-	on(event: "plan_review_requested", handler: ExtensionHandler<PlanReviewRequestedEvent>): void;
-	on(event: "plan_review_resolved", handler: ExtensionHandler<PlanReviewResolvedEvent>): void;
 	on(event: "agent_view_changed", handler: ExtensionHandler<AgentViewChangedEvent>): void;
 	on(event: "tool_call", handler: ExtensionHandler<ToolCallEvent, ToolCallEventResult>): void;
 	on(event: "tool_result", handler: ExtensionHandler<ToolResultEvent, ToolResultEventResult>): void;
@@ -2131,8 +2046,7 @@ export interface ExtensionAPI {
 	 * an internal continuation that consumes the message on the next turn.
 	 *
 	 * `deliverAs: "aside"` injects the message at the next agent step boundary without interrupting
-	 * the in-flight tool batch; when the session is idle it starts a turn regardless of `triggerTurn`
-	 * (plan mode folds it into context instead).
+	 * the in-flight tool batch; when idle it starts a turn regardless of `triggerTurn`.
 	 */
 	sendMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
@@ -2248,7 +2162,7 @@ export type SendMessageHandler = <T = unknown>(
 	 * When paired with `triggerTurn: true` during prompt teardown, the session schedules
 	 * an internal continuation without surfacing the message in the editable pending queue.
 	 * `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight
-	 * tool batch, except that it ends a running interruptible `wait`; idle starts a turn regardless of `triggerTurn` (plan mode folds into context).
+	 * tool batch, except that it ends a running interruptible `wait`; idle starts a turn regardless of `triggerTurn`.
 	 */
 	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
 ) => void;
@@ -2313,13 +2227,6 @@ export interface ExtensionContextActions {
 	abort: () => void;
 	hasPendingMessages: () => boolean;
 	shutdown: () => void;
-	resolvePlanReview?: (
-		reviewId: string,
-		choice: PlanReviewChoice,
-		input?: { feedback?: string; role?: string },
-	) => boolean;
-	getPendingPlanReview?: () => PlanReviewRequestedEvent | undefined;
-	openPlanReview?: () => Promise<boolean>;
 	/** The host's effective keymap, user remaps included; omitted outside the TUI, where omp's default keymap applies. */
 	keybindings?: KeybindingsManager;
 	getContextUsage: () => ContextUsage | undefined;

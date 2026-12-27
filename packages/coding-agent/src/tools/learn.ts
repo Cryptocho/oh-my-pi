@@ -11,8 +11,12 @@ import learnDescription from "../prompts/tools/learn.md" with { type: "text" };
 import type { ToolSession } from ".";
 
 const lessonFields = {
-	memory: type("string").describe("the durable, self-contained lesson to remember (what, when, why)"),
-	"context?": type("string").describe("optional source context for the lesson"),
+	memory: type("string").describe(
+		"self-contained durable lesson: reusable project fact, workflow or fix, or user preference supported by explicit feedback or repeated behavior",
+	),
+	"context?": type("string").describe(
+		"brief supporting context, reason, or observations needed to interpret the lesson",
+	),
 };
 
 const skillField = {

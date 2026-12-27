@@ -729,7 +729,6 @@ describe("runSubprocess result acceptance", () => {
 		const bridge = new IrcBridge({
 			isDisposed: () => false,
 			isStreaming: () => false,
-			planModeEnabled: () => false,
 			emitSessionEvent: async () => {},
 			wakeForIrc: (records: AgentMessage[]) => {
 				finish = observer(records);

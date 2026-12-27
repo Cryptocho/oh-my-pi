@@ -34,7 +34,6 @@ function createAskTool(): AskTool {
 			"ask.notify": "off",
 			"speech.enabled": false,
 		}),
-		getPlanModeState: () => ({ enabled: false }),
 	} as unknown as ToolSession);
 }
 

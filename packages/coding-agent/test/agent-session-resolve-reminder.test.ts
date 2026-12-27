@@ -47,7 +47,6 @@ describe("AgentSession resolve reminder", () => {
 			peekQueueInvoker: () => session.peekQueueInvoker(),
 			peekPendingInvoker: () => session.peekPendingInvoker(),
 			clearPendingInvokers: () => session.clearPendingInvokers(),
-			peekPlanProposalHandler: () => session.peekPlanProposalHandler(),
 		} as unknown as ToolSession;
 		let applyRuns = 0;
 		queueResolveHandler(toolSession, {
@@ -143,7 +142,6 @@ describe("AgentSession resolve reminder", () => {
 			...toolSession,
 			peekQueueInvoker: () => undefined,
 			peekPendingInvoker: () => undefined,
-			peekPlanProposalHandler: () => undefined,
 		} as ToolSession;
 
 		const result = await command(facade, REJECT_COMMAND_NAME).execute("reject-call", { reason: "drain stale gate" });

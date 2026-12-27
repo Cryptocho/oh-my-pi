@@ -145,14 +145,6 @@ describe("AgentSession eager prelude re-injection after compaction", () => {
 		["task.eager is default", () => createHarness({ "task.eager": "default" })],
 		["task.eager is preferred", () => createHarness({ "task.eager": "preferred" })],
 		["subagent sessions", () => createHarness({}, { sub: true })],
-		[
-			"plan mode",
-			() => {
-				const harness = createHarness();
-				harness.session.setPlanModeState({ enabled: true, planFilePath: harnessDir().join("plan.md") });
-				return harness;
-			},
-		],
 	])("does not re-inject the eager task reminder for %s", async (_, build) => {
 		const continuation = await runToContinuation(build());
 

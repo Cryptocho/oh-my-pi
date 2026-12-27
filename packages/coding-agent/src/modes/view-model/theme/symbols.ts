@@ -57,7 +57,6 @@ export type SlashCommandIconName =
 	| "cart"
 	// Shared icon.* symbols
 	| "model"
-	| "plan"
 	| "goal"
 	| "pause"
 	| "loop"

@@ -45,10 +45,8 @@ const STRING_FIELDS = {
 	"--model": "model",
 	"--smol": "smol",
 	"--slow": "slow",
-	"--plan": "plan",
 	/** Start on a saved model preset's roles and default thinking level (ephemeral). */
 	"--preset": "preset",
-	"--plan-yolo-into": "planYoloInto",
 	"--api-key": "apiKey",
 	"--system-prompt": "systemPrompt",
 	"--system-prompt-template": "systemPromptTemplate",
@@ -96,7 +94,6 @@ const BOOLEAN_FIELDS = {
 	/** Print mode: wake the session with background-job results before exiting, even when `async.printWake` is off. */
 	"--wait-async": "waitAsync",
 	"--external-thinking": "externalThinking",
-	"--plan-yolo": "planYolo",
 	"--print": "print",
 	"-p": "print",
 	"--print-thoughts": "printThoughts",
@@ -278,17 +275,12 @@ export const VALUELESS_FLAGS: ReadonlySet<string> = new Set(
 	Object.keys(BOOLEAN_FLAGS).filter(flag => flag.startsWith("--")),
 );
 
-/** String flags whose value must not look like another flag (`--plan opus`). */
-export const VALUE_LIKE_STRING_FLAGS: ReadonlySet<string> = new Set(["--plan"]);
-
 /** Marker the profile bootstrap leaves where stripping `--profile`/`--alias` would join argv tokens. */
 export const PROFILE_BOOTSTRAP_BOUNDARY_ARG = "--omp-profile-boundary";
 
 /** Whether option `flag` consumes the next argv token as `parseArgs` does (`omp --model acp`). */
 export function flagConsumesValue(flag: string, next: string | undefined): boolean {
 	if (next === undefined || (flag.startsWith("--") && flag.includes("="))) return false;
-	const valueLike = !next.startsWith("-");
-	if (VALUE_LIKE_STRING_FLAGS.has(flag)) return valueLike;
 	// Known string flags consume any successor (`--system-prompt --foo` ⇒ the prompt is `--foo`).
 	if (STRING_VALUE_FLAGS.has(flag)) return true;
 	if (OPTIONAL_VALUE_FLAGS.has(flag)) return optionalFlagTakes(OPTIONAL_FLAGS[flag], next);

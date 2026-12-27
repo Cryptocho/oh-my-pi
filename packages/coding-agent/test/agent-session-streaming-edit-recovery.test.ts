@@ -50,7 +50,6 @@ describe("AgentSession streaming edit preview recovery", () => {
 				getSessionFile: () => null,
 				getArtifactsDir: () => null,
 				getSessionId: () => null,
-				getPlanModeState: () => undefined,
 			} as unknown as ToolSession,
 			"patch",
 		) as AgentTool;

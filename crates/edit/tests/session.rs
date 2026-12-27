@@ -447,8 +447,7 @@ async fn hashline_rem_streaming_preview_does_not_error_on_invalid_utf8() {
 			home_dir:             cwd,
 			url_schemes:          Vec::new(),
 			url_alias_schemes:    Vec::new(),
-			plan_writable_roots:  Vec::new(),
-			plan_active:          false,
+			recovery_roots:       Vec::new(),
 			block_auto_generated: true,
 		},
 		allow_fuzzy:        true,
@@ -524,31 +523,24 @@ async fn writer_failure_is_surfaced_verbatim() {
 }
 
 #[tokio::test]
-async fn plan_mode_rejects_working_tree_writes_before_writing() {
-	let mut ws = Workspace::new(EditMode::Replace);
-	ws.config.policy.plan_active = true;
+async fn ordinary_working_tree_writes_apply() {
+	let ws = Workspace::new(EditMode::Replace);
 	ws.write("a.txt", "one\n");
 	let writer = DiskWriter::default();
-	let err = ws
-		.apply_json(
-			&serde_json::json!({ "path": "a.txt", "old_string": "one", "new_string": "two" }),
-			&writer,
-		)
-		.await
-		.expect_err("plan mode");
-	assert_eq!(
-		err.to_string(),
-		"Plan mode: the working tree is read-only. Write your plan to a local://<slug>-plan.md file \
-		 instead."
-	);
-	assert_eq!(writer.requests.lock().len(), 0);
+	ws.apply_json(
+		&serde_json::json!({ "path": "a.txt", "old_string": "one", "new_string": "two" }),
+		&writer,
+	)
+	.await
+	.expect("apply a normal working-tree update");
+	assert_eq!(writer.requests.lock().len(), 1);
+	assert_eq!(ws.read("a.txt").as_deref(), Some("two\n"));
 }
 
 #[tokio::test]
 async fn internal_url_targets_wait_for_host_answers() {
 	let mut ws = Workspace::new(EditMode::Replace);
 	ws.config.policy.url_schemes = vec!["local".into()];
-	ws.config.policy.plan_active = true;
 	let sandbox = tempfile::tempdir().expect("sandbox");
 	let backing = sandbox.path().join("plan.md");
 	std::fs::write(&backing, "one\n").unwrap();
@@ -581,10 +573,7 @@ async fn internal_url_targets_wait_for_host_answers() {
 	assert_eq!(session.take_unresolved(), ["local://plan.md"]);
 	assert!(!session.preview_pending());
 
-	session.provide("local://plan.md".into(), UrlAnswer::Backed {
-		path:          backing.clone(),
-		plan_writable: true,
-	});
+	session.provide("local://plan.md".into(), UrlAnswer::Backed { path: backing.clone() });
 	assert!(session.preview_pending());
 	let batch = session.preview();
 	assert_eq!(batch.files[0].display, "local://plan.md");
@@ -598,14 +587,11 @@ async fn internal_url_targets_wait_for_host_answers() {
 
 	session.finish();
 	assert_eq!(session.begin_apply_url_targets(), ["local://plan.md"]);
-	session.provide("local://plan.md".into(), UrlAnswer::Backed {
-		path:          backing.clone(),
-		plan_writable: true,
-	});
+	session.provide("local://plan.md".into(), UrlAnswer::Backed { path: backing.clone() });
 	session
 		.apply(&writer)
 		.await
-		.expect("plan-writable URL applies in plan mode");
+		.expect("the host-provided URL backing applies normally");
 	assert_eq!(writer.requests.lock()[0].absolute, backing);
 	assert_eq!(std::fs::read_to_string(&backing).unwrap(), "two\n");
 }
@@ -620,10 +606,7 @@ async fn apply_never_reuses_url_answers_given_to_previews() {
 	let fresh = sandbox.path().join("fresh.md");
 	std::fs::write(&stale, "one\n").unwrap();
 	std::fs::write(&fresh, "one\n").unwrap();
-	let answer = |absolute: &std::path::Path| UrlAnswer::Backed {
-		path:          absolute.to_owned(),
-		plan_writable: false,
-	};
+	let answer = |absolute: &std::path::Path| UrlAnswer::Backed { path: absolute.to_owned() };
 	let writer = DiskWriter::default();
 
 	let mut session = ws.session();
@@ -707,10 +690,7 @@ async fn begin_apply_url_targets_cover_every_url_before_the_first_stage() {
 		assert_eq!(targets, expected, "{mode:?}");
 		for url in targets {
 			let name = url.trim_start_matches("local://");
-			session.provide(url.clone(), UrlAnswer::Backed {
-				path:          sandbox.path().join(name),
-				plan_writable: false,
-			});
+			session.provide(url.clone(), UrlAnswer::Backed { path: sandbox.path().join(name) });
 		}
 		let writer = DiskWriter::default();
 		session

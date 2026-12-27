@@ -293,7 +293,6 @@ describe("per-call model advertisement", () => {
 			steeringArrivalSignal: () => new AbortController().signal,
 			steeringArrivalPromote: () => false,
 			queuedMessageCount: () => 0,
-			planModeEnabled: () => false,
 			model: () => undefined,
 			forcedSeq: () => 0,
 			headFoldAllowed: () => true,

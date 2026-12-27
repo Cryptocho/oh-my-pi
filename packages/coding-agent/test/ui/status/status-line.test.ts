@@ -263,7 +263,6 @@ stagedSuite("composer/status-line", corpusCase => {
 		"hook a": () => update({ hooks: [HOOK_A] }),
 		"hook b": () => update({ hooks: [HOOK_A, HOOK_B] }),
 		"top-rule chip, left bar, gap": () => place({ bar: "left", gap: true }),
-		"plan mode": () => update({ plan: true }),
 		"autocomplete active": () => place({ autocomplete: true }),
 		"autocomplete inactive": () => place({ autocomplete: false }),
 		"subagents running": () => update({ subagents: 2 }),

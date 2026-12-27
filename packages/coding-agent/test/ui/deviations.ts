@@ -231,20 +231,6 @@ const PANELS: Deviation[] = [
 		reason:
 			"the full-content view scrolls on ↓/PgDn; the old screen recorded these keys while its native face was active, so its rows never moved",
 	},
-	...(
-		[
-			["native-bar-keys", [2, 3]],
-			["native-dock-keys", [3]],
-		] as const
-	).map(([name, stages]): Deviation => ({
-		screen: "overlays/plan-review",
-		case: name,
-		stages,
-		kind: "rows",
-		category: "capture artifact",
-		reason:
-			"the old capture carried the body's scroll through each recorded width in turn (rounding at each); the new keeps one scroll share, so this width lands one row apart",
-	})),
 	{
 		screen: "overlays/snapcompact-shape-preview",
 		case: "*",

@@ -4,7 +4,6 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Ellipsis } from "@oh-my-pi/pi-natives";
 import { expandWindowsLongPath, getWindowsShortPath } from "@oh-my-pi/pi-natives/path";
 import { flattenLine, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
-import { stripInlineMarkdown } from "../plan-mode/plan-toc";
 import { replaceTabs, truncateToWidth } from "./text-width";
 
 /** A thinking selector configured as a concrete level or automatic selection. */
@@ -558,6 +557,34 @@ const FENCE_LINE = /^\s{0,3}(`{3,}|~{3,})/;
 const RULE_LINE = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
 /** A markdown heading (`## Files changed`): a section's name, not what was done. */
 const HEADING_LINE = /^\s{0,3}#{1,6}\s/;
+
+/**
+ * Collapse lightweight inline Markdown syntax to readable display text, not a
+ * full render. With `keepIntrawordUnderscores`, emphasis markers are stripped
+ * only at word edges so identifiers such as `snake_case_name` survive.
+ */
+export function stripInlineMarkdown(text: string, options: { keepIntrawordUnderscores?: boolean } = {}): string {
+	let out = text;
+	// Images first (so the link pass below does not eat the `(url)`), then links.
+	out = out.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
+	out = out.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1");
+	out = out.replace(/\[([^\]]*)\]\[[^\]]*\]/g, "$1");
+	// Autolinks `<https://…>` keep their URL as the readable text.
+	out = out.replace(/<([^>\s]+)>/g, "$1");
+	// Inline code, then bold/italic/strikethrough emphasis runs.
+	out = out.replace(/`([^`]+)`/g, "$1");
+	if (options.keepIntrawordUnderscores) {
+		out = out.replace(/\*\*(.+?)\*\*/g, "$1");
+		out = out.replace(/(?<![\p{L}\p{N}_])__(.+?)__(?![\p{L}\p{N}_])/gu, "$1");
+		out = out.replace(/\*(.+?)\*/g, "$1");
+		out = out.replace(/(?<![\p{L}\p{N}_])_(.+?)_(?![\p{L}\p{N}_])/gu, "$1");
+	} else {
+		out = out.replace(/(\*\*|__)(.+?)\1/g, "$2");
+		out = out.replace(/(\*|_)(.+?)\1/g, "$2");
+	}
+	out = out.replace(/~~(.+?)~~/g, "$1");
+	return out.replace(/\s+/g, " ").trim();
+}
 
 /**
  * The first line of model-written markdown that says something, as plain

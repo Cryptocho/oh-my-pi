@@ -90,10 +90,8 @@ function ircMessage(id: string, from: string, to: string, body: string): IrcMess
 function bridgeHost(overrides: Partial<IrcBridgeHost> = {}): IrcBridgeHost {
 	return {
 		agent: {} as Agent,
-		sessionManager: {} as SessionManager,
 		isDisposed: () => false,
 		isStreaming: () => false,
-		planModeEnabled: () => false,
 		emitSessionEvent: async () => {},
 		wakeForIrc: () => {},
 		...overrides,
@@ -477,16 +475,10 @@ describe("AgentSession aside delivery", () => {
 		expect(mock.calls).toHaveLength(0);
 	});
 
-	it("marks parent IRC but not peer IRC across idle wake and plan-mode persistence", async () => {
-		const manager = SessionManager.inMemory();
+	it("marks parent IRC but not peer IRC across idle wakes", async () => {
 		const wakeRecords: AgentMessage[] = [];
-		const appended: AgentMessage[] = [];
-		let planMode = false;
 		const irc = new IrcBridge(
 			bridgeHost({
-				agent: { appendMessage: (message: AgentMessage) => appended.push(message) } as unknown as Agent,
-				sessionManager: manager,
-				planModeEnabled: () => planMode,
 				wakeForIrc: records => wakeRecords.push(...records),
 			}),
 		);
@@ -510,14 +502,6 @@ describe("AgentSession aside delivery", () => {
 			if (peer?.role !== "custom") throw new Error("Expected peer IRC wake record");
 			expect(peer).toMatchObject({ customType: "irc:incoming", details: { from: "PeerMarkerSender" } });
 			expect(peer.details).not.toHaveProperty("fromParent");
-
-			planMode = true;
-			await irc.deliver(ircMessage("parent-plan", "ParentMarkerSender", recipient, "plan-mode parent assignment"));
-			expect(appended).toHaveLength(1);
-			expect(manager.getBranch().find(entry => entry.type === "custom_message")).toMatchObject({
-				customType: "irc:incoming",
-				details: { from: "ParentMarkerSender", fromParent: true },
-			});
 		} finally {
 			registry.unregister(recipient);
 		}
@@ -568,30 +552,6 @@ describe("AgentSession aside delivery", () => {
 		expect(irc.drainPending()).toEqual([]);
 		expect(irc.drainDeferredWakes()).toEqual([peerWake]);
 		expect(irc.hasPending()).toBe(false);
-	});
-
-	it("routes a custom aside folded in plan mode through the event-emitting path so message_end fires", async () => {
-		// The interactive transcript relies on message_end to rebuild its view; plan mode
-		// reaches the fold branch deterministically.
-		const { session } = createSession();
-		session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
-		const messageEndTypes: string[] = [];
-		const messageEndSeen = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "message_end" && event.message.role === "custom") {
-				messageEndTypes.push(event.message.customType);
-				messageEndSeen.resolve();
-			}
-		});
-
-		const dispatched = await session.sendCustomMessage(extAside("PLAN_MODE_FOLD_ASIDE", true), {
-			deliverAs: "aside",
-		});
-		await messageEndSeen.promise;
-
-		expect(dispatched).toBe(false);
-		expect(messageEndTypes).toContain("ext-aside");
-		expect(transcriptCount(session, "PLAN_MODE_FOLD_ASIDE")).toBe(1);
 	});
 
 	it("validates the session generation before an idle sendCustomMessage aside dispatch", async () => {

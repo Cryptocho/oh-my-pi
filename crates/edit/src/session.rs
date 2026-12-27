@@ -317,16 +317,15 @@ impl Session {
 	/// Stage and apply the finished arguments through `writer`.
 	///
 	/// Order: reread every target fresh, stage all files in memory (any
-	/// failure aborts before the first write), enforce the plan-mode guard
-	/// for every file, then write in payload order. A writer failure aborts
-	/// the loop; files already written stay written and the error is
-	/// returned verbatim. URL targets never reuse preview-time answers (see
-	/// [`Self::begin_apply_url_targets`]).
+	/// failure aborts before the first write), then write in payload order.
+	/// A writer failure aborts the loop; files already written stay written
+	/// and the error is returned verbatim. URL targets never reuse
+	/// preview-time answers (see [`Self::begin_apply_url_targets`]).
 	///
 	/// # Errors
-	/// Staging and plan-mode failures, all raised before the first write —
-	/// including [`EditError::UnresolvedUrl`], after which the host may
-	/// [`Self::provide`] the URL and retry — or the writer's error.
+	/// Staging failures raised before the first write — including
+	/// [`EditError::UnresolvedUrl`], after which the host may [`Self::provide`]
+	/// the URL and retry — or the writer's error.
 	pub async fn apply(&mut self, writer: &dyn EditWriter) -> EditResult<ApplyOutcome> {
 		self.begin_apply();
 		self.files.clear();
@@ -335,13 +334,6 @@ impl Session {
 			return Err(EditError::parse("Edit arguments were incomplete"));
 		}
 		let staged = self.engine.stage(&snapshot, &mut self.files, &self.store)?;
-		for file in &staged {
-			self.files.enforce_write(
-				&file.display,
-				file.op,
-				file.move_to.as_ref().map(|m| m.display.as_str()),
-			)?;
-		}
 
 		let mut files = Vec::with_capacity(staged.len());
 		for mut file in staged {
@@ -450,7 +442,7 @@ impl Session {
 			let new_text = match file.op {
 				FileOp::Delete => None,
 				FileOp::Noop => file.before_raw.clone(),
-				_ => Some(response.written.clone()),
+				_ => Some(response.written),
 			};
 			let (old_text, new_text, snapshots_pruned) = prune_snapshots(old_text, new_text);
 
@@ -625,8 +617,7 @@ mod tests {
 				home_dir:             root.to_owned(),
 				url_schemes:          Vec::new(),
 				url_alias_schemes:    Vec::new(),
-				plan_writable_roots:  Vec::new(),
-				plan_active:          false,
+				recovery_roots:       Vec::new(),
 				block_auto_generated: false,
 			},
 			allow_fuzzy:        true,

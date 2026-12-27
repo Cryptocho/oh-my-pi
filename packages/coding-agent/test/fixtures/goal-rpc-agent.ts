@@ -21,7 +21,6 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 // GOAL_RPC_SCRIPT="slow-idle": as "slow", but the released call replies with text only (no progress).
 // The stall holds the first model call of the process, whichever turn makes it; /goaltest-await-stall answers once
 // that call is stalled.
-// GOAL_RPC_PLAN="1": the session starts in plan mode.
 // GOAL_RPC_RESTRICT="1": a `--no-tools --tools read` session (restricted to `read`).
 // /goaltest-hold-job: a background job of the session runs until /goaltest-release-job, so a run whose model loop ends
 // meanwhile stays open, paused on that job, without streaming.
@@ -203,8 +202,4 @@ const mock = createMockModel({
 	},
 });
 session.agent.streamFn = mock.stream;
-if (Bun.env.GOAL_RPC_PLAN === "1") {
-	session.setPlanModeState({ enabled: true, planFilePath: path.join(cwd, "plan.md") });
-}
-// GOAL_RPC_HEADLESS="1": the host runs with `--no-ui`.
-await runRpcMode(session, { headless: Bun.env.GOAL_RPC_HEADLESS === "1" });
+await runRpcMode(session);

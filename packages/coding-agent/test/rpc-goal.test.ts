@@ -58,10 +58,8 @@ describe("RPC goal command", () => {
 	async function start(options: {
 		continuation: boolean;
 		script?: "complete" | "idle" | "slow" | "slow-idle";
-		plan?: boolean;
 		persist?: boolean;
 		restrict?: boolean;
-		headless?: boolean;
 	}): Promise<RpcClient> {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-goal-"));
 		const flag = (on?: boolean) => (on ? "1" : "0");
@@ -73,10 +71,8 @@ describe("RPC goal command", () => {
 				PI_NO_TITLE: "1",
 				GOAL_RPC_CONTINUATION: flag(options.continuation),
 				GOAL_RPC_SCRIPT: options.script ?? "complete",
-				GOAL_RPC_PLAN: flag(options.plan),
 				GOAL_RPC_PERSIST: flag(options.persist),
 				GOAL_RPC_RESTRICT: flag(options.restrict),
-				GOAL_RPC_HEADLESS: flag(options.headless),
 			},
 		});
 		await client.start();
@@ -156,7 +152,6 @@ describe("RPC goal command", () => {
 	}, 30_000);
 
 	test.each([
-		["plan mode", { plan: true }, "Exit plan mode before starting a goal.", undefined],
 		["a --no-tools session", { restrict: true }, "Goal mode is unavailable in a --no-tools session.", ["read"]],
 	])(
 		"%s refuses create and keeps its tools",
@@ -459,45 +454,30 @@ describe("RPC goal command", () => {
 		expect(results).toEqual([false]);
 	}, 30_000);
 
-	test("/plan switches plan mode over RPC and refuses while a goal is set", async () => {
+	test("/imagine switches the conversation mode over RPC and resets for a new session", async () => {
 		const rpc = await start({ continuation: false });
-		expect((await rpc.getAvailableCommands()).map(command => command.name)).toContain("plan");
+		expect((await rpc.getAvailableCommands()).map(command => command.name)).toContain("imagine");
 
-		// A local command answers its prompt once it ran; `on` and `off` set the mode and the state reports it.
-		for (const [command, planning] of [
-			["/plan on", true],
-			["/plan on", true],
-			["/plan off", false],
+		for (const [command, imagine] of [
+			["/imagine on", true],
+			["/imagine on", true],
+			["/imagine off", false],
 		] as const) {
 			await rpc.prompt(command);
-			expect((await rpc.getState()).planModeEnabled).toBe(planning);
+			expect((await rpc.getState()).imagineModeEnabled).toBe(imagine);
 		}
 
-		// A goal blocks entering plan mode, as plan mode blocks a goal.
 		await rpc.goal("create", { objective: "ship it" });
-		await rpc.prompt("/plan on");
-		expect((await rpc.getState()).planModeEnabled).toBe(false);
-
-		// Plan mode stays with its session: a new session starts outside it.
-		await rpc.goal("drop");
-		await rpc.prompt("/plan on");
-		expect((await rpc.getState()).planModeEnabled).toBe(true);
+		const idea = "设计一个能离线运行的暖心记账体验";
+		await rpc.promptAndWait(`/imagine ${idea}`);
+		expect((await rpc.getState()).imagineModeEnabled).toBe(true);
+		expect(
+			(await rpc.getMessages()).some(
+				message => message.role === "user" && JSON.stringify(message.content).includes(idea),
+			),
+		).toBe(true);
 		await rpc.newSession();
-		expect((await rpc.getState()).planModeEnabled).toBe(false);
-	}, 30_000);
-
-	test("forking the whole session starts the fork outside plan mode", async () => {
-		const rpc = await start({ continuation: false, persist: true });
-		await rpc.prompt("/plan on");
-		expect((await rpc.getState()).planModeEnabled).toBe(true);
-		expect((await rpc.fork()).cancelled).toBe(false);
-		expect((await rpc.getState()).planModeEnabled).toBe(false);
-	}, 30_000);
-
-	test("/plan is refused for a --no-ui host, which cannot show a plan approval", async () => {
-		const rpc = await start({ continuation: false, headless: true });
-		await rpc.prompt("/plan on");
-		expect((await rpc.getState()).planModeEnabled).toBe(false);
+		expect((await rpc.getState()).imagineModeEnabled).toBe(false);
 	}, 30_000);
 });
 
@@ -571,7 +551,6 @@ describe("RpcGoalController continuation gate", () => {
 			set isRunActive(value: boolean) {
 				settle.set("isRunActive", value);
 			},
-			getPlanModeState: () => undefined,
 			getGoalModeState: () => state,
 			setGoalModeState: (next: GoalModeState | undefined) => {
 				state = next;

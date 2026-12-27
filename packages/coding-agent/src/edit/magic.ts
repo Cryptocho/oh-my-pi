@@ -30,7 +30,7 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import { getModelMatchPreferences, resolveModelRoleValue, resolveRoleSelection } from "../config/model-resolver";
 import { journalCompletion } from "../session/model-usage-journal";
 import type { ToolSession } from "../tools";
-import { resolvePlanPath } from "../tools/plan-mode-guard";
+import { resolveWritePath } from "../tools/write-path";
 import applyFeedbackPrompt from "./magic-apply-feedback.md" with { type: "text" };
 import applyRequestPrompt from "./magic-apply.md" with { type: "text" };
 import applySystemPromptSource from "./magic-apply-system.md" with { type: "text" };
@@ -428,7 +428,7 @@ async function applySection(options: {
 }): Promise<AgentToolResult<EditToolDetails>> {
 	const { session, applier, signal } = options;
 	const { path: target, change } = options.section;
-	const absolute = await resolvePlanPath(session, target, signal);
+	const absolute = await resolveWritePath(session, target, signal);
 	let raw: string;
 	try {
 		raw = await Bun.file(absolute).text();

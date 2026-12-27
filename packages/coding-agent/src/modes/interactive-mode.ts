@@ -4,10 +4,9 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { type Agent, AgentBusyError, type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { type Agent, type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
-import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { execReplace } from "@oh-my-pi/pi-natives";
 import type { AutocompleteProvider, SlashCommand } from "../autocomplete/autocomplete";
 import type { KeyId } from "../config/keybindings/key-id";
@@ -32,27 +31,19 @@ import {
 	$env,
 	errorMessage,
 	formatDuration,
-	formatNumber,
 	getActiveProfile,
 	getProjectDir,
 	isEnoent,
 	logger,
 	postmortem,
-	prompt,
 	sanitizeText,
 	setProjectDir,
 } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 
 import { requestSupervisedRestart } from "../cli/restart-supervisor";
-import {
-	formatModelStringWithRouting,
-	type ResolvedModelRoleValue,
-	resolveExactModelIdentity,
-	resolveModelRoleValue,
-} from "../config/model-resolver";
+import { resolveModelRoleValue } from "../config/model-resolver";
 import { layoutCell } from "@oh-my-pi/pi-tui/driver/images/fit";
-import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import { isSettingsInitialized, Settings, settings } from "../config/settings";
 import type {
 	AutocompleteProviderFactory,
@@ -69,15 +60,11 @@ import type {
 	CompactOptions,
 	ExtensionLiveSession,
 	ExtensionLiveStartOptions,
-	PlanReviewChoice,
-	PlanReviewOption,
-	PlanReviewRequestedEvent,
 	ExtensionCustomFactory,
 } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
 import { rescopeSessionToCwd } from "../session/cwd-rescope";
-import { copyLocalArtifacts, type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls";
 
 import type { MCPManager } from "../mcp";
 import {
@@ -88,19 +75,12 @@ import {
 	type McpConnectionFailure,
 	type McpConnectionStatusEvent,
 } from "../mcp/startup-events";
-import { humanizePlanTitle, type PlanApprovalDetails, resolvePlanTitle } from "../plan-mode/approved-plan";
 import {
 	isJudgmentBatchProgress,
 	JUDGMENT_BATCH_PROGRESS_EVENT_CHANNEL,
 	type JudgmentBatchProgress,
 } from "../eval/judgment-batch-events";
 import { onDownloadActivity } from "../downloads/activity";
-import { autosaveApprovedPlan, planSaveFileName } from "../plan-mode/plan-autosave";
-import { prePlanJournalData, readPrePlanJournalData } from "../plan-mode/journal";
-import { resolvePlanModelTransition } from "../plan-mode/model-transition";
-import planFilenamePrompt from "../prompts/system/plan-filename.md" with { type: "text" };
-import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
-import planModeCompactInstructionsPrompt from "../prompts/system/plan-mode-compact-instructions.md" with { type: "text" };
 import type { AgentHubRegistry } from "../registry/agent-hub-types";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { isSessionTreeRef } from "../registry/persisted-agents";
@@ -126,7 +106,6 @@ import {
 	type AgentSessionEvent,
 	type DroppedPrompt,
 	type PromptFollowUp,
-	type ResolvedRoleModel,
 } from "../session/agent-session";
 import {
 	type AgentSessionHandle,
@@ -173,19 +152,11 @@ import {
 	resolveConfiguredThinkingLevel,
 } from "../thinking/levels";
 
-import { enterPlanTools, leavePlanTools, type PlanToolSnapshot, snapshotPlanTools } from "../plan-mode/plan-tools";
-import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../plan-mode/plan-files";
-import { resolveToCwd } from "../tools/path-utils";
 import type { StreamFrameSource } from "../stream/paint-encoder";
 import { StreamPublisher } from "../stream/publisher";
 import { newRecordingPath, SessionRecorder } from "../stream/recording";
 import { StreamRedactor } from "../stream/redactor";
-import {
-	type ConfiguredThinkingLevel,
-	shortenEmbeddedPaths,
-	shortenPath,
-	TRUNCATE_LENGTHS,
-} from "../utils/render-utils";
+import { type ConfiguredThinkingLevel, shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { type AutoQaGrievance, setAutoQaConsentHandler } from "../tools/report-tool-issue";
 import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../internal-urls/cfg-protocol";
@@ -199,7 +170,6 @@ import { vocalizer } from "../tts/vocalizer";
 import { copyToClipboard, readTextFromClipboard } from "../utils/clipboard";
 import { resolveSessionMediaPath } from "../utils/media-file";
 import type { EventBus } from "../utils/event-bus";
-import { getEditorCommand, openInEditor } from "../utils/external-editor";
 
 import { resumeCommand } from "../utils/resume-command";
 import { messageHasDisplayableThinking } from "../session/transcript/thinking-display";
@@ -208,7 +178,6 @@ import {
 	type DialogKind,
 	disposeProgramStatus,
 	holdAcceptedRun,
-	holdBlockedStatus,
 	initProgramStatus,
 	promptZonesEnabled,
 	setProgramStatusEnabled,
@@ -241,11 +210,6 @@ import {
 import type { VersionUpdate } from "./view-model/prompt/welcome";
 import type { HookSelectorSlider } from "./view-model/overlays/hook-selector";
 import type { RewindOpen } from "./view-model/overlays/rewind-selector";
-import {
-	type PlanReviewAnnotationState,
-	type PlanReviewOverlayChoice,
-} from "./view-model/overlays/plan-review-overlay";
-import { type PlanSaveOverlayResult } from "./view-model/overlays/plan-save-overlay";
 import { ServedModelTracker } from "../session/transcript/served-model-marker";
 
 import { CleanseCommandController } from "./controllers/cleanse-command-controller";
@@ -281,7 +245,7 @@ import {
 import { SessionObserverRegistry } from "../task/session-observer-registry";
 import { createSessionTeardown, type SessionTeardown } from "./session-teardown";
 import { sanitizeStatusText } from "./view-model/chrome/shared";
-import { invokeSkillCommandFromText, isKnownSkillCommand } from "./skill-command";
+import { isKnownSkillCommand } from "./skill-command";
 import type {
 	AgentHubOpenOptions,
 	AssistantView,
@@ -386,7 +350,6 @@ import {
 	cfgTuiVimShowCommand,
 	cfgTuiVimStartMode,
 	cfgTuiVimYankToClipboard,
-	cfgCompletionNotify,
 	type ToolActivityMode,
 	usageItems,
 } from "./settings";
@@ -411,11 +374,9 @@ import {
 	cfgProseOnlyThinking,
 	cfgTierAdvisor,
 } from "../session/settings";
-import { cfgCycleOrder, cfgModelRoles } from "../config/model-settings";
 import { showProviderIconsFrom } from "../config/provider-icons";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../goals/settings";
 import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../goals/state";
-import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
 import { cfgStreamRedactPatterns } from "../stream/settings";
 import { cfgSttEnabled } from "../stt/settings";
 import { meterValue, voiceEnergy } from "../ui/apps/live-visualizer";
@@ -458,7 +419,6 @@ import { setMarkdownLook } from "@oh-my-pi/pi-tui/text/markdown/look";
 import { KeybindingsManager } from "../config/keybindings/keybindings";
 import { appInterruptKeys } from "../config/keybindings/matchers";
 import { getAssistantMessageLinkTargets } from "../session/transcript/link-targets";
-import { builtinRunnerFor } from "../session/agent-session-internal";
 import { followsViewportOnly } from "../session/transcript/tool-execution";
 import type { TurnAct } from "../session/transcript/transcript-actions";
 import type { Composer } from "../ui/composer";
@@ -476,12 +436,9 @@ import {
 import { markdownFenceFor } from "@oh-my-pi/pi-utils/template";
 import { CodexResetFireworks, FIREWORKS_SHEET } from "../ui/overlays/panels/codex-reset-fireworks";
 import { ErrorBanner, type ErrorBannerAction } from "../ui/overlays/panels/error-banner";
-import { PlanReview, planReviewSheet } from "../ui/overlays/panels/plan-review";
 import type { SecretPasteAnswer, SecretPasteQuestion } from "../ui/overlays/panels/secret-paste-prompt";
 import { SpotlightSheet, spotlightOverlay } from "../ui/overlays/panels/spotlight-sheet";
 import { setActiveTodoDescriptions } from "../ui/tools/todo";
-import { PlanReviewModel } from "../ui/overlays/panels/plan-review-model";
-import { PLAN_SAVE_SHEET, PlanSave } from "../ui/overlays/panels/plan-save";
 import { SESSION_INFO_SHEET, SessionInfo } from "../ui/overlays/panels/session-info";
 import { JOBS_SHEET, JobsPanel } from "../ui/overlays/pickers/jobs-panel";
 import { showSheet } from "../ui/overlays/sheet";
@@ -653,8 +610,6 @@ type GoalSubcommand = "set" | "show" | "pause" | "resume" | "drop" | "budget";
 const GOAL_SUBCOMMANDS = new Set<GoalSubcommand>(["set", "show", "pause", "resume", "drop", "budget"]);
 const GOAL_ALREADY_ACTIVE = "Goal mode is already active. Use /goal to manage it, or /goal drop to start over.";
 const GOAL_RESUME_FIRST = "Resume the current goal first, or drop it before setting a new objective.";
-const PLAN_KEEP_CONTEXT_DISABLE_THRESHOLD_PERCENT = 95;
-const PLAN_SAVE_TITLE_LINE_LIMIT = 6;
 
 const CFG_APPROVE_SESSION = "Always for this session";
 const CFG_APPROVE_ONCE = "Allow once";
@@ -672,17 +627,6 @@ function autoQaReportPreview(report: string): string | undefined {
 	return preview.length < report.length ? `${preview.trimEnd()}…` : undefined;
 }
 
-const PLAN_FILENAME_SYSTEM_PROMPT = prompt.render(planFilenamePrompt);
-
-function planSaveTitleExcerpt(planContent: string): string {
-	return planContent
-		.split(/\r?\n/)
-		.map(line => line.trim())
-		.filter(Boolean)
-		.slice(0, PLAN_SAVE_TITLE_LINE_LIMIT)
-		.join("\n");
-}
-
 function parseGoalSubcommand(args: string): {
 	sub: GoalSubcommand | undefined;
 	rest: string;
@@ -696,24 +640,6 @@ function parseGoalSubcommand(args: string): {
 		return { sub: first as GoalSubcommand, rest: match[2]?.trim() ?? "" };
 	}
 	return { sub: undefined, rest: trimmed };
-}
-
-function formatContextTokenCount(value: number): string {
-	return formatNumber(Math.max(0, Math.round(value))).toLowerCase();
-}
-
-export function shouldEnterPlanModeOnStartup(
-	sessionManager: Pick<SessionManager, "buildSessionContext" | "getEntries">,
-	sessionSettings: Settings,
-): boolean {
-	const hasConversationContext = sessionManager.buildSessionContext().messages.length > 0;
-	const hasExplicitMode = sessionManager.getEntries().some(entry => entry.type === "mode_change");
-	return (
-		!hasConversationContext &&
-		!hasExplicitMode &&
-		cfgPlanDefaultOnStartup.get(sessionSettings) &&
-		cfgPlanEnabled.get(sessionSettings)
-	);
 }
 
 /** Options for creating an InteractiveMode instance */
@@ -735,8 +661,6 @@ interface IdleMaintenanceActivity {
 	target: AgentViewSession | undefined;
 	ready: boolean;
 	isComposing: boolean;
-	/** A submitted plan awaits the user's answer: idle work must not summarize its exploration away. */
-	isReviewingPlan: boolean;
 	scheduledTurn: ((target: AgentViewSession) => boolean) | undefined;
 	presentRecap: ((recap: string) => void) | undefined;
 }
@@ -744,7 +668,6 @@ const IDLE_ACTIVITY_INACTIVE: Readonly<IdleMaintenanceActivity> = {
 	target: undefined,
 	ready: false,
 	isComposing: false,
-	isReviewingPlan: false,
 	scheduledTurn: undefined,
 	presentRecap: undefined,
 };
@@ -771,12 +694,6 @@ function recoveredPrompt(
 	}
 	return { richText: formatQueuedRichText(messages), images, links };
 }
-type PlanPreModelState = {
-	model?: Model;
-	identity?: string;
-	thinkingLevel?: ConfiguredThinkingLevel;
-};
-
 export class InteractiveMode implements InteractiveModeContext {
 	#ownsStartedUi: boolean;
 	#ownsTerminalChrome = false;
@@ -829,6 +746,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	isInitialized = false;
 	initialChatRendered = false;
 	isBashMode = false;
+	get imagineModeEnabled(): boolean {
+		return this.session.imagineModeEnabled;
+	}
 	get toolOutputExpanded(): boolean {
 		return this.#display.toolOutputExpanded();
 	}
@@ -842,10 +762,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#display.toolActivity.set(mode);
 	}
 	todoExpanded = false;
-	planModeEnabled = false;
 	goalModeEnabled = false;
 	goalModePaused = false;
-	planModePlanFilePath: string | undefined = undefined;
 	loopModeEnabled = false;
 	loopModePaused = false;
 	loopPrompt: string | undefined = undefined;
@@ -1376,7 +1294,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	#headerBlocks: TranscriptBlock[] = [];
 	/** The theme load failure last warned about, so a repeated fallback does not warn again. */
 	#warnedThemeLoadError: string | undefined;
-	#planModePreviousToolPresentation: PlanToolSnapshot | undefined;
 	/** Goal mode owns the `goal` tool in the live roster; exit strips only that tool. */
 	#goalToolAddedByMode = false;
 	#goalContinuationTimer: NodeJS.Timeout | undefined;
@@ -1384,12 +1301,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#pendingGoalContinuationTurns = 0;
 	#previousGoalContinuationActivity: string | undefined;
 	#goalSuppressNextContinuation = false;
-	#planModePreviousModelState: PlanPreModelState | undefined;
 	#pendingModelSwitch: { model: Model; thinkingLevel?: ConfiguredThinkingLevel } | undefined;
-	#pendingPlanModelSwitch = false;
-	#planModeHasEntered = false;
-	#planReview: PlanReviewModel | undefined;
-	#planReviewOverlayHandle: OverlayHandle | undefined;
 	#sessionInfoOverlayHandle: OverlayHandle | undefined;
 	#spotlightSheetHandle: OverlayHandle | undefined;
 	#jobsSheetHandle: OverlayHandle | undefined;
@@ -1399,25 +1311,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	#editorAreaDialog: OverlayHandle | undefined;
 	/** Until when a theme change replays history again (Ctrl+L's appearance query); 0 when none waits. */
 	#appearanceRefreshDeadline = 0;
-	#planReviewOwner: object | undefined;
-	#planReviewCancel: (() => void) | undefined;
-	#planReviewPick: ((choice: string) => boolean) | undefined;
-	#planReviewOnHide: (() => void) | undefined;
-	/** The open review awaiting an answer; cleared as soon as a local or remote pick settles it. */
-	#pendingPlanReview:
-		| {
-				request: PlanReviewRequestedEvent;
-				remote?: { choice: PlanReviewChoice; feedback?: string };
-				/** Applies a remote tier pick; false for an unknown/disabled tier. Undefined when the slider is hidden. */
-				selectTier?: (role: string, choice: PlanReviewChoice) => boolean;
-				/** A remote Save: writes the plan to its default file name; the review stays open. */
-				save: () => void;
-		  }
-		| undefined;
-	/** Review annotations keyed by the resolved plan file path. */
-	#planReviewAnnotationState = new Map<string, PlanReviewAnnotationState>();
-	/** Annotation state held until the associated queued refinement actually starts. */
-	#planReviewAnnotationStateBySubmission = new WeakMap<SubmittedUserInput, string>();
 	mcpManager?: MCPManager;
 	readonly #toolUiContextSetter: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
 	#fireworks: OverlayHandle | undefined;
@@ -1455,10 +1348,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!activity.scheduledTurn) return;
 		activity.target = target;
 		activity.isComposing = untrack(this.composer.text).trim() !== "";
-		activity.isReviewingPlan = this.#planReviewPick !== undefined;
 		target.enableIdleMaintenance({
-			isBlocked: () =>
-				!activity.ready || activity.target !== target || activity.isComposing || activity.isReviewingPlan,
+			isBlocked: () => !activity.ready || activity.target !== target || activity.isComposing,
 			scheduledTurn: () => activity.scheduledTurn?.(target) === true,
 			// Delivered only while unblocked, so `target` is the session on screen.
 			onRecap: recap => activity.presentRecap?.(recap),
@@ -2565,10 +2456,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.session.setSessionSwitchReconciler?.(() => this.#reconcileModeFromSession({ preserveActiveGoal: true }));
 		await logger.time("InteractiveMode.init:reconcileMode", () => this.#reconcileModeFromSession());
 
-		// Brand-new sessions (no context, no explicit mode) may start in plan mode. Not part of the switch
-		// reconciler: plan-approval handoffs and loop resets must never be dragged back into plan mode.
-		await this.#applyPlanModeDefault();
-
 		// One-shot restore of the unsent draft; text typed during startup stays after it.
 		try {
 			const draft = await logger.time("InteractiveMode.init:draft", () => this.sessionManager.consumeDraft());
@@ -2620,7 +2507,6 @@ export class InteractiveMode implements InteractiveModeContext {
 				void this.#handleGoalSessionEvent(event);
 			}),
 			cfgLiveUiSettings.listen(this.settings, (next, previous) => this.#applyUiSettingChanges(next, previous)),
-			cfgModelRoles.listen(this.settings, () => this.#reapplyPlanModeModelOnRoleChange()),
 			this.session.subscribeCommandMetadataChanged(() => {
 				this.#pendingSlashCommands = this.#buildPendingSlashCommands();
 				this.#rebuildSlashCommandAutocomplete(this.sessionManager.getCwd());
@@ -2915,7 +2801,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.cancelGoalContinuation();
 		if (this.loopModeEnabled || this.#isShuttingDown) return;
 		if (!cfgGoalContinuationModes.get(this.session.settings).includes("interactive")) return;
-		if (this.planModeEnabled || this.#goalSuppressNextContinuation) return;
+		if (this.#goalSuppressNextContinuation) return;
 		if (!this.#goalContinuationReady()) return;
 		const prompt = this.session.goalRuntime.buildContinuationPrompt();
 		if (!prompt) return;
@@ -3386,11 +3272,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#pendingSubmittedInput !== input || input.cancelled) return false;
 		input.started = true;
 		this.#pendingSubmissionPreservesDraft = false;
-		const annotationStateKey = this.#planReviewAnnotationStateBySubmission.get(input);
-		if (annotationStateKey) {
-			this.#planReviewAnnotationStateBySubmission.delete(input);
-			this.#planReviewAnnotationState.delete(annotationStateKey);
-		}
 		return true;
 	}
 
@@ -3947,33 +3828,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (source === this.session) this.#notifyRemoteTodoListeners();
 	}
 
-	async #getPlanFilePath(): Promise<string> {
-		return this.session.getPlanReferencePath() || "local://PLAN.md";
-	}
-
-	/** Plan-file resolution options for the current session (local:// root and cwd). */
-	#planFileOptions(): { localProtocolOptions: LocalProtocolOptions; cwd: string } {
-		return {
-			localProtocolOptions: {
-				getArtifactsDir: () => this.sessionManager.getArtifactsDir(),
-				getSessionId: () => this.sessionManager.getSessionId(),
-			},
-			cwd: this.sessionManager.getCwd(),
-		};
-	}
-
-	#resolvePlanFilePath(planFilePath: string): string {
-		return resolvePlanFilePath(planFilePath, this.#planFileOptions());
-	}
-
-	#readPlanFile(planFilePath: string): Promise<string | null> {
-		return readPlanFile(planFilePath, this.#planFileOptions());
-	}
-
-	#updatePlanModeStatus(): void {
-		this.statusLine.setModes({ plan: this.planModeEnabled });
-	}
-
 	/** Anchored HUD of in-flight subagents, driven by observer-registry change events. */
 	#renderSubagentList(): void {
 		const hud = this.hud.subagents;
@@ -4045,60 +3899,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.syncIdleMaintenanceView();
 	}
 
-	async #applyPlanModeModel(): Promise<void> {
-		const currentModel = this.session.model;
-		const resolved = this.session.resolveRoleModelWithThinking("plan");
-		if (!resolved.model) return;
-		// Only an entry captures this; role changes while planning must not overwrite it.
-		this.#planModePreviousModelState = {
-			...(currentModel ? { model: currentModel, identity: formatModelStringWithRouting(currentModel) } : {}),
-			thinkingLevel: this.session.configuredThinkingLevel(),
-		};
-
-		await this.#applyPlanModelTransition(currentModel, resolved);
-	}
-
-	/** A plan-role reassignment during plan mode moves the active model onto it (#5657). */
-	async #reapplyPlanModeModelOnRoleChange(): Promise<void> {
-		if (!this.planModeEnabled) return;
-		const resolved = this.session.resolveRoleModelWithThinking("plan");
-		if (!resolved.model) {
-			this.#clearPendingPlanModelSwitch();
-			return;
-		}
-		await this.#applyPlanModelTransition(this.session.model, resolved);
-	}
-
-	/** Drop a stale deferred switch queued for a previous plan-role assignment (others stay). */
-	#clearPendingPlanModelSwitch(): void {
-		if (!this.#pendingPlanModelSwitch) return;
-		this.#pendingModelSwitch = undefined;
-		this.#pendingPlanModelSwitch = false;
-	}
-
-	/** Apply (or defer) the model/thinking change implied by the resolved plan role. */
-	async #applyPlanModelTransition(currentModel: Model | undefined, resolved: ResolvedModelRoleValue): Promise<void> {
-		const transition = resolvePlanModelTransition(currentModel, resolved, this.session.isStreaming);
-		if (transition.kind !== "apply" || !transition.deferred) this.#clearPendingPlanModelSwitch();
-		if (transition.kind === "thinking") {
-			this.session.setThinkingLevel(transition.thinkingLevel);
-		} else if (transition.kind === "apply" && transition.deferred) {
-			this.#pendingModelSwitch = { model: transition.model, thinkingLevel: transition.thinkingLevel };
-			this.#pendingPlanModelSwitch = true;
-		} else if (transition.kind === "apply") {
-			try {
-				await this.session.setModelTemporary(transition.model, transition.thinkingLevel);
-			} catch (error) {
-				this.showWarning(`Failed to switch to plan model for plan mode: ${errorMessage(error)}`);
-			}
-		}
-	}
-
 	/** Apply any deferred model switch after the current stream ends. */
 	async flushPendingModelSwitch(): Promise<void> {
 		const pending = this.#pendingModelSwitch;
 		this.#pendingModelSwitch = undefined;
-		this.#pendingPlanModelSwitch = false;
 		if (!pending) return;
 		try {
 			await this.session.setModelTemporary(pending.model, pending.thinkingLevel);
@@ -4107,26 +3911,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	async #clearTransientModeState(options?: { restorePlanModel?: boolean }): Promise<void> {
-		if (this.planModeEnabled) {
-			const previousModel = this.#planModePreviousModelState;
-			try {
-				await this.#restorePrePlanToolPresentation();
-			} finally {
-				this.session.setPlanModeState(undefined);
-				this.session.setPlanProposalHandler?.(null);
-				this.planModeEnabled = false;
-				this.planModePlanFilePath = undefined;
-				this.#planModePreviousToolPresentation = undefined;
-				this.#planModePreviousModelState = undefined;
-				this.#pendingModelSwitch = undefined;
-				this.#pendingPlanModelSwitch = false;
-				this.#planModeHasEntered = false;
-				this.#updatePlanModeStatus();
-			}
-			if (options?.restorePlanModel) await this.#restorePlanPreviousModel(previousModel ?? {});
-		}
-
+	async #clearTransientModeState(): Promise<void> {
 		if (this.goalModeEnabled || this.goalModePaused) {
 			await this.#removeGoalToolPreservingRoster();
 			this.session.setGoalModeState(undefined);
@@ -4137,8 +3922,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Reconcile mode state from session entries on resume/switch. */
 	async #reconcileModeFromSession(options?: { preserveActiveGoal?: boolean }): Promise<void> {
 		const sessionContext = this.sessionManager.buildSessionContext();
-		// A session recording no model keeps the live (transient plan-role) model: restore the pre-plan one.
-		await this.#clearTransientModeState({ restorePlanModel: Object.keys(sessionContext.models).length === 0 });
+		await this.#clearTransientModeState();
 		if (sessionContext.mode === "goal" || sessionContext.mode === "goal_paused") {
 			if (!cfgGoalEnabled.get(this.session.settings)) {
 				this.session.goalRuntime.clearAccounting();
@@ -4177,193 +3961,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.sessionManager.appendModeChange("none");
 			return;
 		}
-		if (!cfgPlanEnabled.get(this.session.settings)) {
-			// Clear stale plan mode so re-enabling the setting later does not restore an old plan session.
-			if (sessionContext.mode === "plan") {
-				this.sessionManager.appendModeChange("none");
-			}
-			return;
-		}
-		if (sessionContext.mode === "plan") {
-			const planFilePath = sessionContext.modeData?.planFilePath as string | undefined;
-			const prePlan = readPrePlanJournalData(sessionContext.modeData);
-			const previousModel = prePlan
-				? resolveExactModelIdentity(prePlan.identity, this.session.modelRegistry)
-				: undefined;
-			await this.#enterPlanMode({
-				planFilePath,
-				preserveRestoredModel: true,
-				previousModelState: prePlan
-					? {
-							...(previousModel ? { model: previousModel } : {}),
-							identity: prePlan.identity,
-							thinkingLevel: prePlan.thinkingLevel,
-						}
-					: undefined,
-			});
-		}
-	}
-
-	/** Enter plan mode when `plan.defaultOnStartup` applies (launch and `/new`). */
-	async #applyPlanModeDefault(): Promise<void> {
-		if (shouldEnterPlanModeOnStartup(this.sessionManager, this.session.settings)) {
-			await this.#enterPlanMode();
-		}
-	}
-
-	async #enterPlanMode(options?: {
-		planFilePath?: string;
-		workflow?: "parallel" | "iterative";
-		preserveRestoredModel?: boolean;
-		previousModelState?: PlanPreModelState;
-	}): Promise<void> {
-		if (this.planModeEnabled) return;
-		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
-		// Plan mode ends by `propose`, which a --no-tools session does not register.
-		if (this.session.restrictToolNames) {
-			return this.showWarning("Plan mode is unavailable in a --no-tools session.");
-		}
-
-		const planFilePath = options?.planFilePath ?? (await this.#getPlanFilePath());
-		// The plan is drafted with the built-in `write` (#3165); an extension `write` would break plan mode's
-		// read-only guard, so it is dropped (#14030).
-		if (!this.session.hasBuiltInTool("write") && this.session.getEnabledToolNames().includes("write")) {
-			this.showWarning("Plan mode: the `write` tool is provided by an extension and stays disabled while planning.");
-		}
-
-		this.planModePlanFilePath = planFilePath;
-		this.planModeEnabled = true;
-		// The system prompt changes: suppress the predictable cache-miss marker on the next turn.
-		this.lastAssistantUsage = undefined;
-		// Recorded before the switch, so a teardown racing it still has the selection to restore.
-		const snapshot = snapshotPlanTools(this.session);
-		this.#planModePreviousToolPresentation = snapshot;
-		try {
-			await enterPlanTools(
-				this.session,
-				{
-					enabled: true,
-					planFilePath,
-					workflow: options?.workflow ?? "parallel",
-					reentry: this.#planModeHasEntered,
-				},
-				snapshot,
-			);
-		} catch (error) {
-			this.#planModePreviousToolPresentation = undefined;
-			this.planModeEnabled = false;
-			throw error;
-		}
-		this.session.setPlanProposalHandler?.(title => this.session.preparePlanForReview(title));
-		if (this.session.isStreaming) await this.session.sendPlanModeContext({ deliverAs: "steer" });
-		this.#planModeHasEntered = true;
-		if (options?.previousModelState) this.#planModePreviousModelState = options.previousModelState;
-		// Resume already restored the active plan model.
-		if (!options?.preserveRestoredModel) await this.#applyPlanModeModel();
-		this.#updatePlanModeStatus();
-		this.sessionManager.appendModeChange("plan", this.#planModeJournalData(planFilePath));
-		this.showStatus(`Plan mode enabled. Plan file: ${planFilePath}`, feedback.state);
-	}
-
-	#planModeJournalData(planFilePath: string): Record<string, unknown> {
-		const previous = this.#planModePreviousModelState;
-		const identity =
-			previous?.identity ?? (previous?.model ? formatModelStringWithRouting(previous.model) : undefined);
-		return {
-			planFilePath,
-			...prePlanJournalData(identity ? { identity, thinkingLevel: previous?.thinkingLevel } : undefined),
-		};
-	}
-
-	async #restorePlanPreviousModel(prev: PlanPreModelState): Promise<void> {
-		if (!prev.model) return;
-		if (
-			this.session.model &&
-			formatModelStringWithRouting(this.session.model) === formatModelStringWithRouting(prev.model)
-		) {
-			// Same model: setModelTemporary() would reset provider-side sessions.
-			this.session.setThinkingLevel(prev.thinkingLevel);
-		} else if (this.session.isStreaming) {
-			this.#pendingModelSwitch = { model: prev.model, thinkingLevel: prev.thinkingLevel };
-			this.#pendingPlanModelSwitch = false;
-		} else {
-			await this.session.setModelTemporary(prev.model, prev.thinkingLevel);
-		}
-	}
-
-	/** Restores the tools plan mode replaced and clears plan state; a failed restore keeps both. */
-	async #restorePrePlanToolPresentation(): Promise<void> {
-		const previous = this.#planModePreviousToolPresentation;
-		if (previous) await leavePlanTools(this.session, previous);
-		else this.session.setPlanModeState(undefined);
-	}
-
-	async #exitPlanMode(): Promise<void> {
-		this.#hidePlanReview();
-		// Abort while the queue drain is paused so a queued turn starts with the normal tools.
-		if (this.session.isStreaming) {
-			await this.session.withQueueDrainPaused(async () => {
-				await this.session.abort({ reason: USER_INTERRUPT_LABEL });
-				await this.#tearDownPlanMode();
-			});
-		} else {
-			await this.#tearDownPlanMode();
-		}
-		this.showStatus("Plan mode disabled.", feedback.state);
-	}
-
-	async #tearDownPlanMode(approval?: { deferModelRestore: boolean }): Promise<void> {
-		if (!this.planModeEnabled) return;
-		const planModeState = this.session.getPlanModeState();
-		const planModeTools = this.session.getEnabledToolNames();
-		const planModeMountedTools = this.session.getMountedToolCommandNames();
-		const planModeModelState = this.session.model
-			? { model: this.session.model, thinkingLevel: this.session.configuredThinkingLevel() }
-			: undefined;
-		try {
-			await this.#restorePrePlanToolPresentation();
-			if (this.#planModePreviousModelState && !approval?.deferModelRestore) {
-				await this.#restorePlanPreviousModel(this.#planModePreviousModelState);
-			}
-			// A queued plan-role switch must not land after leaving plan mode, deferred restore or not (#816).
-			if (this.#planModePreviousModelState) this.#clearPendingPlanModelSwitch();
-		} catch (error) {
-			this.session.setPlanModeState(planModeState);
-			if (
-				planModeModelState &&
-				(!routedModelsAreEqual(this.session.model, planModeModelState.model) ||
-					this.session.configuredThinkingLevel() !== planModeModelState.thinkingLevel)
-			) {
-				try {
-					await this.#restorePlanPreviousModel(planModeModelState);
-				} catch (rollbackError) {
-					logger.warn("Failed to restore plan model after plan exit failure", { error: String(rollbackError) });
-				}
-			}
-			if (
-				!Bun.deepEquals(this.session.getEnabledToolNames(), planModeTools) ||
-				!Bun.deepEquals(this.session.getMountedToolCommandNames(), planModeMountedTools)
-			) {
-				try {
-					await this.session.setActiveToolPresentation(planModeTools, planModeMountedTools);
-				} catch (rollbackError) {
-					logger.warn("Failed to restore plan tools after plan exit failure", { error: String(rollbackError) });
-				}
-			}
-			throw error;
-		}
-		this.session.setPlanProposalHandler?.(null);
-		this.planModeEnabled = false;
-		// The system prompt changes: suppress the predictable cache-miss marker on the next turn.
-		this.lastAssistantUsage = undefined;
-		this.planModePlanFilePath = undefined;
-		this.#planModePreviousToolPresentation = undefined;
-		if (!approval) this.#planModeHasEntered = false;
-		if (!approval?.deferModelRestore || !this.#planModePreviousModelState?.model) {
-			this.#planModePreviousModelState = undefined;
-		}
-		this.sessionManager.appendModeChange("none");
-		this.#updatePlanModeStatus();
 	}
 
 	async #enterGoalMode(options: {
@@ -4373,7 +3970,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		silent?: boolean;
 	}): Promise<void> {
 		if (this.goalModeEnabled) return;
-		if (this.planModeEnabled) return this.showWarning("Exit plan mode first.");
 		// Goal mode runs through the `goal` tool, which a --no-tools session does not register.
 		if (this.session.restrictToolNames) {
 			return this.showWarning("Goal mode is unavailable in a --no-tools session.");
@@ -4456,188 +4052,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.cancelGoalContinuation();
 		this.syncIdleMaintenanceView();
 		this.#updateGoalModeStatus();
-	}
-
-	async #hasPlanModeDraftContent(planFilePath: string): Promise<boolean> {
-		const candidates = new Set<string>([planFilePath, ...(await listPlanFiles(this.#planFileOptions()))]);
-		for (const candidate of candidates) {
-			const content = await this.#readPlanFile(candidate);
-			if (content !== null && content.trim().length > 0) return true;
-		}
-		return false;
-	}
-
-	/** Show the plan review; resolves with the picked choice id, or undefined when cancelled. */
-	showPlanReview(
-		planContent: string,
-		title: string,
-		options: readonly PlanReviewOverlayChoice[],
-		dialogOptions?: {
-			helpText?: string;
-			/** Refine, offered while the plan has feedback. */
-			refine?: { id: string; label: string };
-			/** Save with the overlay's current plan text; the review stays open. */
-			onSave?: (content: string) => void;
-			onExternalEditor?: () => void;
-			onPlanEdited?: (content: string) => void;
-			onFeedbackChange?: (feedback: string) => void;
-			annotationState?: PlanReviewAnnotationState;
-			onAnnotationStateChange?: (state: PlanReviewAnnotationState) => void;
-			initialIndex?: number;
-			/** Called once, with the settled choice, when the review overlay is hidden. */
-			onClose?: (choice: string | undefined) => void;
-		},
-		extra?: { slider?: HookSelectorSlider },
-	): Promise<string | undefined> {
-		this.#hidePlanReview();
-		const pending = this.#pendingPlanReview;
-		const owner = pending ?? {};
-		const { promise, resolve } = Promise.withResolvers<string | undefined>();
-		let settled = false;
-		let picked: string | undefined;
-		const finish = (choice: string | undefined): void => {
-			if (settled) return;
-			settled = true;
-			picked = choice;
-			if (this.#planReviewOwner === owner) {
-				this.#planReviewCancel = undefined;
-				this.#planReviewPick = undefined;
-			}
-			if (pending && this.#pendingPlanReview === pending) this.#pendingPlanReview = undefined;
-			this.syncIdleMaintenanceView();
-			resolve(choice);
-		};
-		this.#planReviewOwner = owner;
-		this.#planReviewCancel = () => finish(undefined);
-		this.#planReviewPick = choice => model.selectOption(choice);
-		const onClose = dialogOptions?.onClose;
-		this.#planReviewOnHide = onClose ? () => onClose(picked) : undefined;
-		const externalEditorKey = this.keybindings.keysFor("app.editor.external")[0];
-		const model = new PlanReviewModel(
-			planContent,
-			{
-				promptTitle: title,
-				options,
-				...(dialogOptions?.refine ? { refine: dialogOptions.refine } : {}),
-				...(dialogOptions?.helpText ? { helpText: dialogOptions.helpText } : {}),
-				...(dialogOptions?.initialIndex !== undefined ? { initialIndex: dialogOptions.initialIndex } : {}),
-				...(extra?.slider ? { slider: extra.slider } : {}),
-				...(externalEditorKey
-					? { externalEditorLabel: actionKey("app.editor.external", this.keybindings), externalEditorKey }
-					: {}),
-				...(dialogOptions?.annotationState ? { annotationState: dialogOptions.annotationState } : {}),
-				cancelKey: appInterruptKeys(this.keybindings)[0] ?? "escape",
-			},
-			{
-				onPick: choice => finish(choice),
-				onCancel: () => finish(undefined),
-				onSave: dialogOptions?.onSave,
-				onCopyPlan: content => void this.#copyPlanToClipboard(content),
-				onExternalEditor: dialogOptions?.onExternalEditor,
-				onAnnotationExternalEditor: (draft, commit) => void this.#openPlanAnnotationInExternalEditor(draft, commit),
-				onPlanEdited: dialogOptions?.onPlanEdited,
-				onFeedbackChange: dialogOptions?.onFeedbackChange,
-				onAnnotationStateChange: dialogOptions?.onAnnotationStateChange,
-			},
-			{ theme: currentTheme, size: () => this.shell.size() },
-		);
-		this.#planReview = model;
-		this.#planReviewOverlayHandle = showSheet(this.shell, planReviewSheet(model), () => jsx(PlanReview, { model }), {
-			mouse: "any",
-		});
-		this.syncIdleMaintenanceView();
-		if (cfgCompletionNotify.get(settings) !== "off") {
-			notifyTerminal({
-				title: this.sessionManager.getSessionName() || "omp",
-				body: "Plan ready for approval",
-				type: "completion",
-				actions: "focus",
-			});
-		}
-		return promise;
-	}
-
-	#hidePlanReview(owner?: object): void {
-		if (owner !== undefined && this.#planReviewOwner !== owner) return;
-		this.#planReviewCancel?.();
-		const onHide = this.#planReviewOnHide;
-		this.#planReviewCancel = undefined;
-		this.#planReviewPick = undefined;
-		this.#planReviewOnHide = undefined;
-		this.#planReviewOverlayHandle?.close();
-		this.#planReviewOverlayHandle = undefined;
-		this.#planReview = undefined;
-		this.#planReviewOwner = undefined;
-		onHide?.();
-	}
-
-	/** The open plan review awaiting an answer, as `plan_review_requested` reported it: backs `ctx.getPendingPlanReview`. */
-	getPendingPlanReview(): PlanReviewRequestedEvent | undefined {
-		const request = this.#pendingPlanReview?.request;
-		return request ? structuredClone(request) : undefined;
-	}
-
-	/**
-	 * Answer the open plan review as if the operator picked `choice` (backs `ctx.resolvePlanReview`). `input.role`
-	 * moves an approval's execution tier first; `save` writes the plan and leaves the review open.
-	 */
-	resolvePlanReview(
-		reviewId: string,
-		choice: PlanReviewChoice,
-		input?: { feedback?: string; role?: string },
-	): boolean {
-		const pending = this.#pendingPlanReview;
-		const pick = this.#planReviewPick;
-		if (!pending || pending.request.reviewId !== reviewId || !pick) return false;
-		const option = pending.request.options.find(item => item.id === choice);
-		if (!option) return false;
-		const feedback = input?.feedback;
-		if (choice === "refine" && !feedback?.trim()) return false;
-		if (input?.role !== undefined) {
-			// The tier decides availability (keep-context is measured against its window).
-			const approves = choice === "execute" || choice === "compact" || choice === "keep";
-			if (!approves || !pending.selectTier?.(input.role, choice)) return false;
-		} else if (option.disabled) {
-			return false;
-		}
-		if (choice === "save") {
-			pending.save();
-			return true;
-		}
-		pending.remote = { choice, feedback };
-		if (pick(choice)) return true;
-		pending.remote = undefined;
-		return false;
-	}
-
-	/** The keep-context approval, measured against `executionModel`'s window; disabled past the threshold. */
-	#planKeepContextChoice(executionModel: Model | undefined): {
-		option: PlanReviewOption;
-		choice: PlanReviewOverlayChoice;
-	} {
-		const contextWindow = executionModel?.contextWindow;
-		const usage =
-			typeof contextWindow === "number"
-				? this.session.getContextUsage({ contextWindow })
-				: this.session.getContextUsage();
-		// The context carried over (`~378k / 1m`), when known.
-		const meta = usage
-			? `~${formatContextTokenCount(usage.tokens)} / ${formatContextTokenCount(usage.contextWindow)}`
-			: undefined;
-		const disabled = usage !== undefined && usage.percent > PLAN_KEEP_CONTEXT_DISABLE_THRESHOLD_PERCENT;
-		return {
-			option: {
-				id: "keep",
-				label: meta ? `Approve and keep context (${meta})` : "Approve and keep context",
-				disabled,
-			},
-			choice: {
-				id: "keep",
-				label: "Approve and keep context",
-				meta,
-				disabled: disabled ? `Context is over ${PLAN_KEEP_CONTEXT_DISABLE_THRESHOLD_PERCENT}% full` : undefined,
-			},
-		};
 	}
 
 	/** Apply the `tui.vimMode` settings to the composer and route its clipboard registers and history search. */
@@ -4740,321 +4154,19 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	async #copyPlanToClipboard(content: string): Promise<void> {
-		try {
-			await copyToClipboard(content);
-			this.showStatus("Copied plan to clipboard", feedback.receipt);
-		} catch (error) {
-			this.showWarning(`Failed to copy plan to clipboard: ${errorMessage(error)}`);
-		}
-	}
-
-	async #promptPlanSavePath(planContent: string, title: string): Promise<string | undefined> {
-		let suggestedPath = planSaveFileName(title);
-		const suggested = signal(suggestedPath);
-		const excerpt = planSaveTitleExcerpt(planContent);
-		if (excerpt) {
-			void this.session
-				.generateTitle(excerpt, PLAN_FILENAME_SYSTEM_PROMPT)
-				.then(generatedTitle => {
-					if (!generatedTitle) return;
-					suggestedPath = planSaveFileName(generatedTitle);
-					suggested.set(suggestedPath);
-				})
-				.catch(error => logger.debug("plan-save: filename generation failed", { error: errorMessage(error) }));
-		}
-		const { promise, resolve } = Promise.withResolvers<PlanSaveOverlayResult | undefined>();
-		let result: PlanSaveOverlayResult | undefined;
-		const handle = showSheet(
-			this.shell,
-			PLAN_SAVE_SHEET,
-			() =>
-				jsx(PlanSave, {
-					suggestedPath: suggested,
-					onDone: (value: PlanSaveOverlayResult | undefined) => {
-						result = value;
-						handle.close();
-					},
-				}),
-			{
-				focus: root => root.children().find(node => node.kind === "input") ?? root,
-				onClose: () => resolve(result),
-			},
-		);
-		return (await promise)?.path;
-	}
-
-	/** Export the plan to a chosen or preset path without resolving the review. */
-	async #savePlan(planContent: string, title: string, presetPath?: string): Promise<void> {
-		const review = presetPath === undefined ? this.#planReview : undefined;
-		const selectedPath = presetPath ?? (await this.#promptPlanSavePath(planContent, title));
-		if (!selectedPath) return;
-
-		let destination: string;
-		try {
-			destination = resolveToCwd(selectedPath, this.sessionManager.getCwd());
-		} catch (error) {
-			this.showError(`Invalid plan save path: ${errorMessage(error)}`);
-			return;
-		}
-		try {
-			await Bun.write(destination, planContent);
-		} catch (error) {
-			this.showError(`Failed to save plan to ${shortenPath(destination)}: ${errorMessage(error)}`);
-			return;
-		}
-		const message = `Saved plan to ${shortenPath(destination)}`;
-		if (review && this.#planReview === review && !this.shell.native()) review.setSaveNotice(message);
-		this.showStatus(message, feedback.receipt);
-	}
-
-	async #openPlanInExternalEditor(planFilePath: string): Promise<void> {
-		const editorCmd = getEditorCommand();
-		if (!editorCmd) {
-			this.showWarning("No editor configured. Set $VISUAL or $EDITOR environment variable.");
-			return;
-		}
-
-		const resolvedPath = this.#resolvePlanFilePath(planFilePath);
-		let currentText: string;
-		try {
-			currentText = await Bun.file(resolvedPath).text();
-		} catch (error) {
-			if (isEnoent(error)) {
-				this.showError(`Plan file not found at ${planFilePath}`);
-				return;
-			}
-			this.showWarning(`Failed to open external editor: ${errorMessage(error)}`);
-			return;
-		}
-
-		try {
-			const result = await this.suspend(() =>
-				openInEditor(editorCmd, currentText, {
-					extension: path.extname(resolvedPath) || ".md",
-					trimTrailingNewline: false,
-				}),
-			);
-			if (result !== null) {
-				await Bun.write(resolvedPath, result);
-				this.#planReview?.setPlanContent(result);
-			}
-		} catch (error) {
-			this.showWarning(`Failed to open external editor: ${errorMessage(error)}`);
-		}
-	}
-
-	async #openPlanAnnotationInExternalEditor(draft: string, commit: (text: string | null) => void): Promise<void> {
-		const editorCmd = getEditorCommand();
-		if (!editorCmd) {
-			this.showWarning("No editor configured. Set $VISUAL or $EDITOR environment variable.");
-			return;
-		}
-
-		try {
-			const result = await this.suspend(() => openInEditor(editorCmd, draft, { extension: ".md" }));
-			if (result !== null) commit(result);
-		} catch (error) {
-			this.showWarning(`Failed to open external editor: ${errorMessage(error)}`);
-		}
-	}
-
-	async #applyPlanExecutionModel(entry: ResolvedRoleModel | undefined): Promise<void> {
-		if (!entry) return;
-		try {
-			await this.session.applyRoleModel(entry);
-			this.statusLine.refresh();
-			this.updateEditorBorderColor();
-		} catch (error) {
-			this.showWarning(`Could not switch to the ${entry.role} model: ${errorMessage(error)}`);
-		}
-	}
-
-	#resolveLocalRoot(): string {
-		return path.resolve(resolveLocalRoot(this.#planFileOptions().localProtocolOptions));
-	}
-
-	async #approvePlan(
-		planContent: string,
-		options: {
-			planFilePath: string;
-			title: string;
-			preserveContext?: boolean;
-			compactBeforeExecute?: boolean;
-			executionModel?: ResolvedRoleModel;
-			reviewOwner: object;
-		},
-	): Promise<boolean> {
-		const previousPresentation = this.#planModePreviousToolPresentation ?? snapshotPlanTools(this.session);
-
-		// Silence the abort the compaction transition raises; the `finally` clears the flag on every outcome.
-		if (options.compactBeforeExecute) this.session.markPlanInternalAbortPending();
-		let compactOutcome: CompactionOutcome | undefined;
-		// One-shot post-compaction model transition: the picked tier, else the deferred pre-plan restore. A failed
-		// compaction stays on the plan model (the context is intact). The tier applies even when plan mode
-		// recorded no pre-plan model, e.g. without a plan role (#22392).
-		let modelTransitioned = false;
-		const transitionModel = async (outcome: CompactionOutcome | undefined): Promise<void> => {
-			if (modelTransitioned || outcome === "failed") return;
-			modelTransitioned = true;
-			const deferredPrev = this.#planModePreviousModelState;
-			this.#planModePreviousModelState = undefined;
-			if (options.executionModel) await this.#applyPlanExecutionModel(options.executionModel);
-			else if (deferredPrev) await this.#restorePlanPreviousModel(deferredPrev);
-		};
-		try {
-			await this.#tearDownPlanMode({ deferModelRestore: options.compactBeforeExecute === true });
-
-			if (!options.preserveContext) {
-				const oldLocalRoot = this.#resolveLocalRoot();
-				await this.handleClearCommand();
-				const newLocalRoot = this.#resolveLocalRoot();
-				await copyLocalArtifacts(oldLocalRoot, newLocalRoot);
-				const newLocalPath = this.#resolvePlanFilePath(options.planFilePath);
-				await fs.mkdir(path.dirname(newLocalPath), { recursive: true });
-				await fs.writeFile(newLocalPath, planContent);
-			} else if (options.compactBeforeExecute) {
-				// Distill the plan-mode transcript so the plan-approved prompt lands as a fresh cache anchor.
-				const compactionPrompt = prompt.render(planModeCompactInstructionsPrompt, {
-					planFilePath: options.planFilePath,
-				});
-				// Pinned before compaction so messages queued during it see the approved plan.
-				this.session.setPlanReferencePath(options.planFilePath);
-				// `internalGuidance`, not `customInstructions`, which extensions read as user focus (#4359).
-				const readerModel =
-					options.executionModel?.model ?? this.#planModePreviousModelState?.model ?? this.session.model;
-				compactOutcome = await this.handleCompactCommand(undefined, undefined, transitionModel, {
-					internalGuidance: compactionPrompt,
-					readerModel,
-				});
-			}
-		} finally {
-			this.session.clearPlanInternalAbortPending();
-		}
-
-		// Force-enable `read` so the durable local:// plan stays reachable.
-		const executionTools = previousPresentation.enabled.includes("read")
-			? previousPresentation.enabled
-			: [...previousPresentation.enabled, "read"];
-		await this.session.restoreNonMCPToolPresentation(
-			executionTools,
-			previousPresentation.mounted,
-			previousPresentation.registered,
-		);
-		this.session.setPlanReferencePath(options.planFilePath);
-		this.sessionManager.appendModeChange("none", { approvedPlanFilePath: options.planFilePath });
-		try {
-			const autosaved = await autosaveApprovedPlan({
-				settings: this.session.settings,
-				cwd: this.sessionManager.getCwd(),
-				title: options.title,
-				planContent,
-			});
-			if (autosaved) {
-				const displayPath = truncateToWidth(replaceTabs(shortenPath(autosaved)), TRUNCATE_LENGTHS.CONTENT);
-				this.showStatus(`Saved plan to ${displayPath}.`, feedback.receipt);
-			}
-		} catch (error) {
-			const detail = truncateToWidth(
-				shortenEmbeddedPaths(
-					replaceTabs(errorMessage(error))
-						.replace(/[\r\n]+/g, " ")
-						.trim(),
-				),
-				TRUNCATE_LENGTHS.CONTENT,
-			);
-			this.showWarning(`Failed to autosave plan: ${detail}`);
-		}
-
-		// Idempotent re-run of the compact path's before-flush transition (covers compaction never running); a
-		// cancelled compaction still leaves the plan model, only the approval stands.
-		if (options.compactBeforeExecute) {
-			await transitionModel(compactOutcome);
-		} else {
-			await this.#applyPlanExecutionModel(options.executionModel);
-		}
-
-		if (compactOutcome === "cancelled") {
-			// Honor the abort; the plan reference stays unsent so the next prompt injects it.
-			this.showWarning(
-				"Plan approved, but compaction was cancelled — execution not dispatched. Submit a turn to continue.",
-			);
+	async handleImagineModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
+		const idea = initialPrompt ?? "";
+		const command = idea.trim().toLowerCase();
+		const hasInput = idea.length > 0 || Boolean(input?.richText?.length || input?.images?.length);
+		if (command === "on" || command === "off" || !hasInput) {
+			const enabled = command === "on" || (command !== "off" && !this.session.imagineModeEnabled);
+			await this.session.setImagineMode(enabled);
+			this.showStatus(enabled ? "Imagine mode on." : "Imagine mode off.", feedback.state);
 			return false;
 		}
-
-		// The synthetic prompt bypasses title generation: seed an auto-name from the plan title.
-		const seededName = humanizePlanTitle(options.title);
-		if (!$env.PI_NO_TITLE && seededName && !this.sessionManager.getSessionName()) {
-			await this.sessionManager.setSessionName(seededName, "auto");
-		}
-
-		this.session.markPlanReferenceSent();
-		const planModePrompt = prompt.render(planModeApprovedPrompt, {
-			planFilePath: options.planFilePath,
-			planContent,
-			contextPreserved: options.preserveContext === true,
-			tools: this.session.getEnabledToolNames(),
-		});
-		// Hide right before the execution turn queues (#5688): the prompt blocks for the whole run, and earlier
-		// restored focus could let keystrokes submit ahead of it. The owner-bound hide is idempotent.
-		this.#hidePlanReview(options.reviewOwner);
-		// A turn queued during compaction may already run: queue the directive behind it as a follow-up.
-		if (this.session.isStreaming) {
-			await this.session.followUp(planModePrompt, undefined, { synthetic: true });
-		} else {
-			try {
-				await this.session.prompt(planModePrompt, { synthetic: true });
-			} catch (error) {
-				if (!(error instanceof AgentBusyError)) throw error;
-				await this.session.followUp(planModePrompt, undefined, { synthetic: true });
-			}
-		}
-		return true;
-	}
-	async #abortPlanApprovalTurnSilently(): Promise<void> {
-		this.session.markPlanInternalAbortPending();
-		try {
-			await this.session.abort();
-		} finally {
-			this.session.clearPlanInternalAbortPending();
-		}
-	}
-
-	async handlePlanModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
-		if (this.goalModeEnabled || this.goalModePaused) {
-			this.showWarning("Exit goal mode first.");
-			return false;
-		}
-		if (this.planModeEnabled) {
-			const planFilePath = this.planModePlanFilePath ?? (await this.#getPlanFilePath());
-			if (await this.#hasPlanModeDraftContent(planFilePath)) {
-				const confirmed = await this.showHookConfirm(
-					"Exit plan mode?",
-					"This exits plan mode without approving a plan.",
-					undefined,
-					{ kind: "user" },
-				);
-				if (!confirmed) return false;
-			}
-			await this.#exitPlanMode();
-			return false;
-		}
-		if (!cfgPlanEnabled.get(this.session.settings)) {
-			this.showWarning("Plan mode is disabled. Enable it in settings (plan.enabled).");
-			return false;
-		}
-		await this.#enterPlanMode();
-		if (!initialPrompt && !input?.richText?.length) return false;
-		const text = initialPrompt ?? "";
-		if (isKnownSkillCommand(this, text)) {
-			await invokeSkillCommandFromText(this, text, "steer", {
-				images: input?.images,
-				richText: input?.richText,
-				propagateErrors: true,
-			});
-			return true;
-		}
-		return this.#dispatchModePrompt(text, input);
+		await this.session.setImagineMode(true);
+		this.showStatus("Imagine mode on.", feedback.state);
+		return this.#dispatchModePrompt(idea, input);
 	}
 
 	/** Submit a mode command's prompt: steered into a streaming turn, else through the input waiter. */
@@ -5110,10 +4222,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.showStatus(nextBudget === undefined ? "Goal budget cleared." : `Goal budget set to ${nextBudget}.`);
 	}
 
-	/** Plan mode or the setting refuses `/goal` commands (warned). */
+	/** The setting refuses `/goal` commands (warned). */
 	#goalCommandBlocked(): boolean {
-		if (this.planModeEnabled) this.showWarning("Exit plan mode first.");
-		else if (!cfgGoalEnabled.get(this.session.settings)) {
+		if (!cfgGoalEnabled.get(this.session.settings)) {
 			this.showWarning("Goal mode is disabled. Enable it in settings (goal.enabled).");
 		} else return false;
 		return true;
@@ -5306,322 +4417,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		return await this.#startGoalFromObjective(objective, draft);
 	}
 
-	/**
-	 * (Re-)open the plan review on the newest `local://<slug>-plan.md` (`/plan-review`). `fromExtension` backs
-	 * `ctx.openPlanReview`: a busy session refuses instead of aborting, an open review is kept, refusals are
-	 * silent. Resolves once a review awaits an answer.
-	 */
-	async openPlanReview(options?: { fromExtension?: boolean }): Promise<boolean> {
-		const fromExtension = options?.fromExtension === true;
-		const warn = (message: string): void => {
-			if (!fromExtension) this.showWarning(message);
-		};
-		if (!this.planModeEnabled) {
-			warn("Plan mode is not active.");
-			return false;
-		}
-		if (fromExtension) {
-			if (this.#hasAnswerablePlanReview()) return true;
-			if (this.session.isStreaming || this.session.isCompacting) return false;
-		}
-		const noPlan = "No plan to review yet — write one to a local://<slug>-plan.md file first.";
-		const [planFilePath] = await listPlanFiles(this.#planFileOptions());
-		if (!planFilePath) {
-			warn(noPlan);
-			return false;
-		}
-		const planContent = await this.#readPlanFile(planFilePath);
-		if (!planContent?.trim()) {
-			warn(noPlan);
-			return false;
-		}
-		const { title } = resolvePlanTitle({ planContent, planFilePath });
-		const opened = Promise.withResolvers<boolean>();
-		let isOpen = false;
-		void this.handlePlanApproval(
-			{ planFilePath, title, planExists: true },
-			{
-				abortTurn: !fromExtension,
-				onOpened: () => {
-					isOpen = true;
-					opened.resolve(true);
-				},
-			},
-		).then(
-			// Returned without opening: still true when a concurrent open won the race.
-			() => opened.resolve(fromExtension && this.#hasAnswerablePlanReview()),
-			error => {
-				opened.resolve(false);
-				const message = errorMessage(error);
-				this.showError(isOpen ? `Plan review failed: ${message}` : `Failed to open plan review: ${message}`);
-			},
-		);
-		return opened.promise;
-	}
-
-	/** A plan review is open and can still take a remote answer. */
-	#hasAnswerablePlanReview(): boolean {
-		return this.#pendingPlanReview !== undefined && this.#planReviewPick !== undefined;
-	}
-
-	/** `abortTurn: false` skips the turn abort (the review is refused if a turn started); `onOpened` runs once open. */
-	async handlePlanApproval(
-		details: PlanApprovalDetails,
-		options?: { abortTurn?: boolean; onOpened?: () => void },
-	): Promise<void> {
-		if (!this.planModeEnabled) {
-			this.showWarning("Plan mode is not active.");
-			return;
-		}
-		const abortTurn = options?.abortTurn !== false;
-		const originSessionId = this.sessionManager.getSessionId();
-
-		// An internal abort so the model does not keep re-submitting the plan while the review shows.
-		if (abortTurn) await this.#abortPlanApprovalTurnSilently();
-
-		const planFilePath = details.planFilePath || this.planModePlanFilePath || (await this.#getPlanFilePath());
-		this.planModePlanFilePath = planFilePath;
-		const planContent = await this.#readPlanFile(planFilePath);
-		if (!planContent) {
-			this.showError(`Plan file not found at ${planFilePath}`);
-			return;
-		}
-		// A stale review must not mount after leaving plan mode or switching sessions meanwhile.
-		if (!this.planModeEnabled || this.sessionManager.getSessionId() !== originSessionId) return;
-		// Without the abort barrier, a turn or review may have started; from here to the overlay is synchronous.
-		if (!abortTurn && (this.session.isStreaming || this.session.isCompacting || this.#hasAnswerablePlanReview())) {
-			return;
-		}
-
-		// The next planning turn must target the plan just reviewed: promote its path into plan-mode state.
-		const planState = this.session.getPlanModeState();
-		if (planState?.enabled && planState.planFilePath !== planFilePath) {
-			this.session.setPlanModeState({ ...planState, planFilePath });
-			this.sessionManager.appendModeChange("plan", this.#planModeJournalData(planFilePath));
-		}
-
-		// Model-tier slider picking the role model that executes the plan: starts on `default`, hidden for one tier.
-		const cycle = this.session.getRoleModelCycle(cfgCycleOrder.get(this.session.settings));
-		const defaultTierIndex = cycle ? cycle.models.findIndex(entry => entry.role === "default") : -1;
-		const startTierIndex = defaultTierIndex >= 0 ? defaultTierIndex : (cycle?.currentIndex ?? 0);
-		let selectedTierIndex = startTierIndex;
-		const slider: HookSelectorSlider | undefined =
-			cycle && cycle.models.length > 1
-				? {
-						caption: "continue with",
-						index: startTierIndex,
-						segments: cycle.models.map(entry => ({
-							label: entry.role,
-							detail: entry.model.name || entry.model.id,
-						})),
-						onChange: index => {
-							selectedTierIndex = index;
-							const next = choicesAt(index);
-							request.options = next.options;
-							this.#planReview?.setChoices(next.choices);
-						},
-					}
-				: undefined;
-		// Keep-context follows the executing model: the selected tier, else the pre-plan model. Reported options
-		// keep Refine (an extension brings its own feedback).
-		const restoredModel = this.#planModePreviousModelState?.model ?? this.session.model;
-		const choicesAt = (tierIndex: number): { options: PlanReviewOption[]; choices: PlanReviewOverlayChoice[] } => {
-			const keep = this.#planKeepContextChoice(slider ? cycle!.models[tierIndex]?.model : restoredModel);
-			return {
-				options: [
-					{ id: "execute", label: "Approve and execute", disabled: false },
-					{ id: "compact", label: "Approve and compact context", disabled: false },
-					keep.option,
-					{ id: "refine", label: "Refine plan", disabled: false },
-					{ id: "save", label: "Save", disabled: false },
-				],
-				choices: [
-					{ id: "execute", label: "Approve and execute", detail: "Start fresh with just the plan" },
-					{
-						id: "compact",
-						label: "Approve and compact context",
-						detail: "Summarize this conversation, then execute",
-					},
-					keep.choice,
-				],
-			};
-		};
-		const initialChoices = choicesAt(startTierIndex);
-		const helpText = `${actionKey("tui.select.cancel", this.keybindings)} cancel`;
-		// In-overlay edits (mirrored to disk) and the annotation feedback Refine re-prompts with.
-		let editedContent: string | undefined;
-		let editWrite: Promise<void> = Promise.resolve();
-		let feedback = "";
-		const annotationStateKey = this.#resolvePlanFilePath(planFilePath);
-
-		const reviewSessionId = this.sessionManager.getSessionId();
-		const request: PlanReviewRequestedEvent = {
-			type: "plan_review_requested",
-			reviewId: crypto.randomUUID(),
-			sessionId: reviewSessionId,
-			title: details.title,
-			planFilePath,
-			planContent,
-			options: initialChoices.options,
-			tiers: slider
-				? cycle!.models.map(entry => ({
-						role: entry.role,
-						provider: entry.model.provider,
-						model: entry.model.id,
-						...(entry.explicitThinkingLevel && entry.thinkingLevel ? { thinkingLevel: entry.thinkingLevel } : {}),
-					}))
-				: undefined,
-		};
-		const reviewId = request.reviewId;
-		// Save writes the plan as it stands (in-overlay edits, else the file) and leaves the review open.
-		const savePlan = async (content: string | undefined, presetPath?: string): Promise<void> => {
-			try {
-				const latestPlanContent = content ?? editedContent ?? (await this.#readPlanFile(planFilePath));
-				if (latestPlanContent === null) {
-					this.showError(`Plan file not found at ${planFilePath}`);
-					return;
-				}
-				await this.#savePlan(latestPlanContent, details.title, presetPath);
-			} catch (error) {
-				this.showError(`Failed to save plan: ${errorMessage(error)}`);
-			}
-		};
-		this.#pendingPlanReview = {
-			request,
-			save: () => void savePlan(undefined, planSaveFileName(details.title)),
-			// The slider's onChange for remote answers; undefined when hidden (a lone tier is no selection).
-			selectTier: slider
-				? (role, choice) => {
-						const index = cycle!.models.findIndex(entry => entry.role === role);
-						if (index < 0 || choicesAt(index).options.find(option => option.id === choice)?.disabled)
-							return false;
-						this.#planReview?.setSliderIndex(index);
-						return true;
-					}
-				: undefined,
-		};
-		const pending = this.#pendingPlanReview;
-		const extensionRunner = builtinRunnerFor(this.session);
-		// `plan_review_resolved` reports the overlay closing (not the pick), after `plan_review_requested` was delivered.
-		const requestDelivered = Promise.withResolvers<void>();
-		const choicePromise = this.showPlanReview(
-			planContent,
-			"Plan mode - next step",
-			initialChoices.choices,
-			{
-				helpText,
-				refine: { id: "refine", label: "Refine plan" },
-				onSave: content => void savePlan(content),
-				onExternalEditor: () => void this.#openPlanInExternalEditor(planFilePath),
-				onPlanEdited: content => {
-					editedContent = content;
-					const planPath = this.#resolvePlanFilePath(planFilePath);
-					editWrite = editWrite
-						.then(async () => {
-							await Bun.write(planPath, content);
-						})
-						.catch(error => {
-							this.showError(`Failed to save plan edits: ${errorMessage(error)}`);
-						});
-				},
-				onFeedbackChange: value => {
-					feedback = value;
-				},
-				annotationState: this.#planReviewAnnotationState.get(annotationStateKey),
-				onAnnotationStateChange: state => {
-					if (state.annotations.length > 0) this.#planReviewAnnotationState.set(annotationStateKey, state);
-					else this.#planReviewAnnotationState.delete(annotationStateKey);
-				},
-				onClose: closedWith => {
-					if (!extensionRunner) return;
-					const resolved = {
-						type: "plan_review_resolved",
-						reviewId,
-						sessionId: reviewSessionId,
-						choice: request.options.find(option => option.id === closedWith)?.id,
-						by: pending.remote ? "extension" : "local",
-					} as const;
-					void requestDelivered.promise.then(() => extensionRunner.emit(resolved));
-				},
-			},
-			{ slider },
-		);
-		options?.onOpened?.();
-		// Handlers get their own copy so mutating the event cannot re-enable a refused choice.
-		const requestedDelivery = extensionRunner?.emit(structuredClone(request));
-		void requestedDelivery?.then(
-			() => requestDelivered.resolve(),
-			() => requestDelivered.resolve(),
-		);
-		const release = holdBlockedStatus({ state: "blocked", kind: "permission", msg: `Review plan: ${details.title}` });
-		const choice = await choicePromise.finally(() => {
-			release();
-		});
-		await editWrite;
-		if (this.#pendingPlanReview === pending) this.#pendingPlanReview = undefined;
-		const remote = pending.remote;
-		const closePlanReview = (): void => this.#hidePlanReview(pending);
-
-		if (choice === "execute" || choice === "compact" || choice === "keep") {
-			try {
-				// In-overlay edits win; one final write makes the plan file and the prompt carry the same text.
-				const latestPlanContent = editedContent ?? (await this.#readPlanFile(planFilePath));
-				if (editedContent !== undefined) {
-					await Bun.write(this.#resolvePlanFilePath(planFilePath), editedContent);
-				}
-				if (!latestPlanContent) {
-					this.showError(`Plan file not found at ${planFilePath}`);
-					closePlanReview();
-					return;
-				}
-				// Approval applies the tier after restoring the pre-plan model; only a shown slider
-				// counts, and a tier matching the restore (model and effective thinking level) is implicit.
-				const restoredState = this.#planModePreviousModelState;
-				const restoredIndex =
-					cycle && restoredState?.model
-						? cycle.models.findIndex(entry => {
-								if (!routedModelsAreEqual(entry.model, restoredState.model)) return false;
-								if (!entry.explicitThinkingLevel) return true;
-								return entry.thinkingLevel === restoredState.thinkingLevel;
-							})
-						: -1;
-				const executionModel =
-					slider && cycle && selectedTierIndex !== restoredIndex ? cycle.models[selectedTierIndex] : undefined;
-				const executionDispatched = await this.#approvePlan(latestPlanContent, {
-					planFilePath,
-					title: details.title,
-					preserveContext: choice !== "execute",
-					compactBeforeExecute: choice === "compact",
-					executionModel,
-					reviewOwner: pending,
-				});
-				if (executionDispatched) this.#planReviewAnnotationState.delete(annotationStateKey);
-			} catch (error) {
-				this.showError(`Failed to finalize approved plan: ${errorMessage(error)}`);
-			}
-			closePlanReview();
-			return;
-		}
-
-		if (choice === "refine") {
-			// Offered locally only with feedback; a remote refine brings its own (non-blank).
-			const refinement = remote?.choice === "refine" ? (remote.feedback ?? "") : feedback;
-			try {
-				if (this.onInputCallback) {
-					const input = this.startPendingSubmission({ text: refinement });
-					this.#planReviewAnnotationStateBySubmission.set(input, annotationStateKey);
-					this.onInputCallback(input);
-				} else {
-					await this.session.prompt(refinement);
-					this.#planReviewAnnotationState.delete(annotationStateKey);
-				}
-			} catch (error) {
-				this.showError(`Failed to refine plan: ${errorMessage(error)}`);
-			}
-		}
-		closePlanReview();
-	}
-
 	/** Consent-prompt variants `[headline, reassurance]`; the second line always states the same scope. */
 	static #AUTOQA_CONSENT_PROMPTS: ReadonlyArray<readonly [string, string]> = [
 		[
@@ -5743,7 +4538,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		this.#closeAttempt?.abort();
 		this.syncIdleMaintenanceView(null);
-		this.#hidePlanReview();
 		// Pending approvals deny; it stays aborted so queued ones deny on arrival.
 		this.#dialogLifetime.abort();
 		this.#streamPublisher?.dispose();
@@ -6462,7 +5256,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showPinnedError(message: string, actions?: readonly ErrorBannerAction[]): void {
-		this.#hidePlanReview();
 		this.shell.dock
 			.slot("errorBanner")
 			.set(() => jsx(ErrorBanner, { message, actions, onDismiss: () => this.clearPinnedError() }));
@@ -7064,7 +5857,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#clearJudgmentBatchProgress();
 		await this.#disposeSideRequests();
 		this.clearPinnedError();
-		this.#hidePlanReview();
 	}
 
 	async handleClearCommand(
@@ -7076,7 +5868,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.#commandController.handleClearCommand(onSessionCreated, beforeSessionCreated);
 	}
 
-	/** User-initiated `/new`: {@link handleClearCommand}, then `plan.defaultOnStartup` as at launch. */
+	/** User-initiated `/new`: clear this conversation and start a fresh one. */
 	async handleNewCommand(
 		onSessionCreated?: (sessionId: string) => void,
 		beforeSessionCreated?: () => boolean,
@@ -7084,7 +5876,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		const previousSessionId = this.sessionManager.getSessionId();
 		await this.handleClearCommand(onSessionCreated, beforeSessionCreated);
 		if (this.sessionManager.getSessionId() === previousSessionId) return;
-		await this.#applyPlanModeDefault();
 	}
 
 	handleFreshCommand(): Promise<void> {

@@ -64,7 +64,7 @@ const HOST_CHIPS: Partial<Record<ComposerBarItem, TspHostChip>> = {
 
 /**
  * Status-bar segments that outlast every other as the native status bar narrows: among them the
- * mode the session runs in (plan, a goal and its budget, a loop and its limit), which the user set
+ * mode the session runs in (a goal and its budget, a loop and its limit), which the user set
  * and must see.
  */
 const PINNED: Partial<Record<StatusLineSegmentId, true>> = {

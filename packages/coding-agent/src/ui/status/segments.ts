@@ -323,17 +323,6 @@ function loopCondition(condition: NonNullable<NonNullable<StatusFacts["loop"]>["
 function modeSeg(input: SegInput): SegView | null {
 	const { facts } = input;
 	const accent = lookAccent(input, "accent");
-	if (facts.plan) {
-		return view(
-			input,
-			[span("Plan", nativeAccent(input, "accent"))],
-			[
-				{ icon: "plan", s: accent },
-				{ t: "Plan", s: accent },
-			],
-			"plan",
-		);
-	}
 	const goal = facts.goal;
 	if (goal && (goal.enabled || goal.paused)) {
 		const status = goal.status ?? (goal.paused ? "paused" : "active");

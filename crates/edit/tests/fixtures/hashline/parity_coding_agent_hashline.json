@@ -42,12 +42,6 @@
 		},
 		{
 			"name": "refuses redirects that escalate privilege or leave the working tree"
-		},
-		{
-			"name": "recovers a bare plan-file name onto the local:// sandbox in plan mode"
-		},
-		{
-			"name": "still rejects an existing working-tree edit in plan mode after the recovery reorder"
 		}
 	],
 	"skipped": [

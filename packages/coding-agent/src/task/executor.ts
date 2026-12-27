@@ -500,12 +500,6 @@ export interface ExecutorOptions {
 	assignment?: string;
 	/** Shared background from the task call (`task.batch`), rendered into the subagent's system prompt. */
 	context?: string;
-	/**
-	 * The session's active overall plan, handed off so subagents spawned during
-	 * plan execution share the same plan context as the main agent. Omitted when
-	 * the session did not start with a plan (or while plan mode is still active).
-	 */
-	planReference?: { path: string; content: string };
 	/** Pre-set UI label (e.g. eval bridge label). When absent, a tiny-model label is generated from the assignment. */
 	description?: string;
 	index: number;
@@ -4865,8 +4859,6 @@ interface SubagentPromptInputs {
 	model?: string;
 	agentSystemPrompt: string;
 	context: string;
-	planReference: string;
-	planReferencePath: string;
 	worktree: string;
 	/** Session cwd file tools resolve relative paths against; rendered for non-isolated runs. */
 	cwd: string;
@@ -4954,8 +4946,6 @@ function buildSubagentSessionOptions(
 			const subagentPrompt = prompt.render(subagentSystemPromptTemplate, {
 				agent: inputs.agentSystemPrompt,
 				context: inputs.context,
-				planReference: inputs.planReference,
-				planReferencePath: inputs.planReferencePath,
 				worktree: inputs.worktree,
 				cwd: inputs.cwd,
 				structured: inputs.structured,
@@ -5110,7 +5100,6 @@ function trackSubagentSettings(session: AgentSession, capture: WarmReviveCapture
 			const { prompt: promptInputs, options } = capture.spec;
 			capture.sessionFile = map(capture.sessionFile);
 			promptInputs.cwd = map(promptInputs.cwd);
-			promptInputs.planReferencePath = map(promptInputs.planReferencePath);
 			if (promptInputs.ircRoot.sessionFile) promptInputs.ircRoot.sessionFile = map(promptInputs.ircRoot.sessionFile);
 			if (options.cwd) options.cwd = map(options.cwd);
 			if (options.contextFiles) options.contextFiles = options.contextFiles.map(f => ({ ...f, path: map(f.path) }));
@@ -6042,8 +6031,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					model: progress.resolvedModel,
 					agentSystemPrompt: agent.systemPrompt,
 					context: options.context?.trim() ?? "",
-					planReference: options.planReference?.content ?? "",
-					planReferencePath: options.planReference?.path ?? "",
 					worktree: worktree ?? "",
 					cwd: effectiveCwd,
 					structured,

@@ -24,7 +24,7 @@ const titles: Record<string, [string, IconName]> = {
 	globalfast: ["切换此电脑所有会话的快速模式", "fast"],
 	ultrafast: ["切换极速模式", "speed"],
 	slow: ["切换低优先级模式", "clock"],
-	plan: ["计划模式", "todo"],
+	imagine: ["构思模式", "lightbulb"],
 	goal: ["管理会话目标", "todo"],
 	stop: ["停止当前任务", "stop"],
 	copy: ["复制最近一条助手回复", "copy"],

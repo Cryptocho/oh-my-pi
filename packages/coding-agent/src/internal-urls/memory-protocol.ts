@@ -1,7 +1,12 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getAgentDir, getMemoriesDir, isEnoent } from "@oh-my-pi/pi-utils";
-import { getMemoryRoot, memoryDocumentPath } from "../memories/documents";
+import {
+	getMemoryRoot,
+	listStoredProjectMemories,
+	memoryDocumentPath,
+	readStoredProjectMemory,
+} from "../memories/documents";
 import memoryDoc from "../prompts/internal-urls/memory.md" with { type: "text" };
 import { AgentRegistry } from "../registry/agent-registry";
 import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
@@ -26,6 +31,7 @@ import type {
 
 const PROJECT_NAMESPACE = "root";
 const GLOBAL_NAMESPACE = "global";
+const PROJECTS_NAMESPACE = "projects";
 const GLOBAL_DOCUMENT = "global.md";
 
 interface ProjectMemoryRoot {
@@ -33,8 +39,7 @@ interface ProjectMemoryRoot {
 	root: string;
 }
 
-function projectMemoryRootsFromRegistry(): ProjectMemoryRoot[] {
-	const agentDir = getAgentDir();
+function projectMemoryRootsFromRegistry(agentDir = getAgentDir()): ProjectMemoryRoot[] {
 	const roots = new Map<string, ProjectMemoryRoot>();
 	for (const ref of AgentRegistry.global().list()) {
 		const cwd = ref.session?.sessionManager.getCwd();
@@ -48,9 +53,10 @@ function projectMemoryRootsFromRegistry(): ProjectMemoryRoot[] {
 function projectMemoryRootsForContext(
 	context: ResolveContext | undefined,
 	caller: AgentSessionHandle | undefined,
+	agentDir: string,
 ): ProjectMemoryRoot[] {
 	const cwd = context?.cwd ?? caller?.sessionManager.getCwd();
-	return cwd ? [{ cwd, root: getMemoryRoot(getAgentDir(), cwd) }] : projectMemoryRootsFromRegistry();
+	return cwd ? [{ cwd, root: getMemoryRoot(agentDir, cwd) }] : projectMemoryRootsFromRegistry(agentDir);
 }
 
 function findCallerSession(context: ResolveContext): AgentSessionHandle | undefined {
@@ -162,6 +168,22 @@ function unavailableProjectError(): Error {
 	return new Error("Project memory is not available. Start a session with memory.backend=local first.");
 }
 
+function projectMemoryIndexId(url: InternalUrl): string | undefined {
+	if (url.search || url.hash) throw new Error(`Invalid project memory URL: ${url.href}`);
+	const rawPathname = url.rawPathname ?? url.pathname;
+	if (!rawPathname || rawPathname === "/") return undefined;
+	const rawId = rawPathname.slice(1);
+	if (rawId.includes("/")) throw new Error(`Invalid project memory id: ${url.href}`);
+	let id: string;
+	try {
+		id = decodeURIComponent(rawId);
+	} catch {
+		throw new Error(`Invalid URL encoding in project memory URL: ${url.href}`);
+	}
+	if (id.split("/").length !== 2) throw new Error(`Invalid project memory id: ${url.href}`);
+	return id;
+}
+
 export class MemoryProtocolHandler implements ProtocolHandler {
 	readonly scheme = "memory";
 	readonly spec: SchemeSpec = {
@@ -178,14 +200,15 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 	async locate(url: InternalUrl, context?: ResolveContext, options?: LocateOptions): Promise<string | null> {
 		const namespace = url.rawHost || url.hostname;
 		if (!namespace) throw new Error("Memory URL requires a namespace: memory://root or memory://global");
+		if (namespace === PROJECTS_NAMESPACE) return null;
 		if (namespace !== PROJECT_NAMESPACE && namespace !== GLOBAL_NAMESPACE) return null;
 		const caller = resolveMemoryCaller(context);
 		if (caller.backend === "off") return null;
 		const global = namespace === GLOBAL_NAMESPACE;
-		const agentDir = getAgentDir();
+		const agentDir = context?.memoryAgentDir ?? getAgentDir();
 		const roots = global
 			? [{ root: getMemoriesDir(agentDir), defaultFile: GLOBAL_DOCUMENT }]
-			: projectMemoryRootsForContext(context, caller.session).map(project => ({
+			: projectMemoryRootsForContext(context, caller.session, agentDir).map(project => ({
 					root: project.root,
 					defaultFile: path.basename(memoryDocumentPath(agentDir, project.cwd, "project")),
 				}));
@@ -209,6 +232,7 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 			if (namespace === GLOBAL_NAMESPACE) {
 				return resolveMemoryUrlToPath(url, getMemoriesDir(getAgentDir()), GLOBAL_DOCUMENT, true);
 			}
+			if (namespace === PROJECTS_NAMESPACE) return undefined;
 			if (namespace !== PROJECT_NAMESPACE) return undefined;
 			const agentDir = getAgentDir();
 			for (const project of projectMemoryRootsFromRegistry()) {
@@ -227,12 +251,50 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 		if (caller.backend === "off") throw new Error("Unknown protocol: memory://");
 		const namespace = url.rawHost || url.hostname;
 		if (!namespace) throw new Error("Memory URL requires a namespace: memory://root or memory://global");
+		if (namespace === PROJECTS_NAMESPACE) {
+			if (!context?.isImagineMode?.()) {
+				throw new Error("Cross-project memory is only available in Imagine mode.");
+			}
+			if (caller.backend !== "local") {
+				throw new Error("Cross-project memory requires memory.backend=local.");
+			}
+			const memoryAgentDir = context?.memoryAgentDir ?? (context?.session ? undefined : getAgentDir());
+			if (!memoryAgentDir) throw new Error("Project memory storage is not available for this session.");
+			const id = projectMemoryIndexId(url);
+			if (!id) {
+				const memories = await listStoredProjectMemories(memoryAgentDir);
+				const content = memories.length
+					? memories
+							.map(
+								memory =>
+									`- ${memory.context} — ${memory.preview} — memory://projects/${encodeURIComponent(memory.id)}`,
+							)
+							.join("\n")
+					: "No stored local project memories.";
+				return {
+					url: url.href,
+					content,
+					contentType: "text/markdown",
+					size: Buffer.byteLength(content, "utf-8"),
+					notes: [],
+				};
+			}
+			const content = await readStoredProjectMemory(memoryAgentDir, id);
+			if (content === undefined) throw new Error(`Project memory not found: ${url.href}`);
+			return {
+				url: url.href,
+				content,
+				contentType: "text/markdown",
+				size: Buffer.byteLength(content, "utf-8"),
+				notes: [],
+			};
+		}
 		if (namespace !== PROJECT_NAMESPACE && namespace !== GLOBAL_NAMESPACE) throw unknownNamespaceError(namespace);
 		const global = namespace === GLOBAL_NAMESPACE;
-		const agentDir = getAgentDir();
+		const agentDir = context?.memoryAgentDir ?? getAgentDir();
 		const roots = global
 			? [{ root: getMemoriesDir(agentDir), defaultFile: GLOBAL_DOCUMENT }]
-			: projectMemoryRootsForContext(context, caller.session).map(project => ({
+			: projectMemoryRootsForContext(context, caller.session, agentDir).map(project => ({
 					root: project.root,
 					defaultFile: path.basename(memoryDocumentPath(agentDir, project.cwd, "project")),
 				}));
@@ -254,10 +316,15 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 	}
 
 	async complete(_query?: string, context?: ResolveContext): Promise<UrlCompletion[]> {
-		if (resolveMemoryCaller(context).backend === "off") return [];
-		return [
+		const backend = resolveMemoryCaller(context).backend;
+		if (backend === "off") return [];
+		const suggestions: UrlCompletion[] = [
 			{ value: PROJECT_NAMESPACE, description: "Project memory document" },
 			{ value: GLOBAL_NAMESPACE, description: "Global memory document" },
 		];
+		if (context?.isImagineMode?.() && backend === "local") {
+			suggestions.push({ value: PROJECTS_NAMESPACE, description: "Stored project memories" });
+		}
+		return suggestions;
 	}
 }

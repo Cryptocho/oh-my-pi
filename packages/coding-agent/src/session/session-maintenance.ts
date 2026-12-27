@@ -56,7 +56,6 @@ import {
 	planSupersededToolResults,
 	readToolSupersedeKey,
 } from "@oh-my-pi/pi-agent-core/compaction/pruning";
-import type { ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
 import {
 	resolveCacheAffinitySessionId,
 	type AssistantMessage,
@@ -93,7 +92,6 @@ import type { CompactOptions, ContextUsage } from "../extensibility/extensions/t
 import type { GoalModeState } from "../goals/state";
 import { customMessageEntryMessage } from "./transcript/transcript-entry";
 import { computeNonMessageTokens, type NonMessageTokenSource } from "./context-usage";
-import { createPlanReadMatcher } from "../plan-mode/plan-protection";
 import { isCompleteReadResult } from "../tools/read-supersede";
 import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -550,7 +548,6 @@ export interface SessionMaintenanceHost {
 	messages(): AgentMessage[];
 	baseSystemPrompt(): string[];
 	goalModeState(): GoalModeState | undefined;
-	planReferencePath(): string;
 	nonMessageTokenSource(): NonMessageTokenSource;
 	hasExperimentalContextRolloverTools(): boolean;
 	takeExperimentalContextRolloverRequest(context: AgentTurnEndContext | undefined): boolean;
@@ -615,7 +612,6 @@ export interface SessionMaintenanceHost {
 	conversationReasoningPolicy(model: Model): { forceReasoningOff: boolean; omitDemotedReasoning: boolean };
 	closeCodexProviderSessionsForHistoryRewrite(): void;
 	resetCodexProviderAfterCompaction(compaction: CodexCompactionContext): void;
-	resetPlanReference(): void;
 	syncTodoPhasesFromBranch(): void;
 	/** `compacted` marks a rewrite that replaced history with a summary. */
 	resetAdvisorRuntimes(reason?: string, options?: { compacted?: boolean }): void;
@@ -1018,17 +1014,6 @@ export class SessionMaintenance {
 		};
 	}
 	/**
-	 * Append plan-read protection to a prune/shake config so the active plan
-	 * file survives compaction alongside skill reads (the config defaults
-	 * already carry skill protection). The matcher reads the current plan
-	 * reference path at match time, so retitled plans are covered.
-	 */
-	#withPlanProtection<T extends { protectedTools: ProtectedToolMatcher[] }>(config: T): T {
-		const planMatcher = createPlanReadMatcher(() => this.#host.planReferencePath());
-		return { ...config, protectedTools: [...config.protectedTools, planMatcher] };
-	}
-
-	/**
 	 * Per-turn stale-result pass: prune older `read` results that a newer read
 	 * of the same file has made stale, plus results their tool flagged
 	 * contextually useless. Cache-aware (only fires when the suffix after a
@@ -1047,24 +1032,20 @@ export class SessionMaintenance {
 		const branchEntries = this.#host.sessionManager.getModelBranchView();
 		const keepBoundaryId = this.#readBoundaryId(branchEntries);
 		const model = this.#host.model();
-		const plan = planSupersededToolResults(
-			branchEntries,
-			this.#tokenizer,
-			this.#withPlanProtection({
-				supersedeKey: supersedeReads ? readToolSupersedeKey : undefined,
-				supersedeComplete: isCompleteReadResult,
-				pruneUseless: dropUseless,
-				protectedTools: [...DEFAULT_PRUNE_CONFIG.protectedTools],
-				// Never re-write summarized-away entries; only flush the whole sent
-				// region once the cache is genuinely cold (idle exceeds the 1h TTL).
-				keepBoundaryId,
-				idleFlushMs: PRUNE_IDLE_FLUSH_MS,
-				// Prefix-bound thinking cannot survive rewrites inside a warm provider prefix.
-				suffixTokenLimit: model?.thinking?.prefixBinding === true ? 0 : undefined,
-				cacheLookbackPositions: model ? resolvePromptCacheLookback(model) : undefined,
-				convertToLlm: messages => convertToLlm(messages, model),
-			}),
-		);
+		const plan = planSupersededToolResults(branchEntries, this.#tokenizer, {
+			supersedeKey: supersedeReads ? readToolSupersedeKey : undefined,
+			supersedeComplete: isCompleteReadResult,
+			pruneUseless: dropUseless,
+			protectedTools: [...DEFAULT_PRUNE_CONFIG.protectedTools],
+			// Never re-write summarized-away entries; only flush the whole sent
+			// region once the cache is genuinely cold (idle exceeds the 1h TTL).
+			keepBoundaryId,
+			idleFlushMs: PRUNE_IDLE_FLUSH_MS,
+			// Prefix-bound thinking cannot survive rewrites inside a warm provider prefix.
+			suffixTokenLimit: model?.thinking?.prefixBinding === true ? 0 : undefined,
+			cacheLookbackPositions: model ? resolvePromptCacheLookback(model) : undefined,
+			convertToLlm: messages => convertToLlm(messages, model),
+		});
 		if (plan.items.length === 0) {
 			return undefined;
 		}
@@ -1279,12 +1260,12 @@ export class SessionMaintenance {
 		}
 
 		const wire = this.#thinkingWire();
-		const config = this.#withPlanProtection<ShakeConfig>({
+		const config: ShakeConfig = {
 			...(opts.config ?? AGGRESSIVE_SHAKE_CONFIG),
 			keepBoundaryId: this.#readBoundaryId(branchEntries),
 			// A natively replayed turn measures 0 and keeps its thinking, as `/shake thinking` keeps it.
 			thinkingSavings: message => this.#thinkingSavings(message, wire) ?? 0,
-		});
+		};
 
 		// Pre-check candidate eligibility before paying for Spotlight ranking or artifact allocation.
 		const probePlan = planProgressiveShake(branchEntries, this.#tokenizer, config, {
@@ -1594,10 +1575,9 @@ export class SessionMaintenance {
 		// Reject focus text loudly so programmatic callers don't silently lose
 
 		// instructions (the slash path pre-validates via parseCompactArgs).
-		// `internalGuidance` counts the same way — plan-mode approval never
-		// combines with a rejects-focus mode, but reject early if a caller ever
-		// wires it up so we don't silently drop the directive on the snapcompact
-		// fallback (issue #4359).
+		// `internalGuidance` counts the same way, so reject early if a caller ever
+		// wires it up with a rejects-focus mode instead of silently dropping the
+		// directive on the snapcompact fallback (issue #4359).
 		if (compactMode?.rejectsFocus && (customInstructions || options?.internalGuidance)) {
 			throw new Error(`/compact ${compactMode.name} does not take focus instructions.`);
 		}
@@ -1630,8 +1610,8 @@ export class SessionMaintenance {
 		// lands (see the `finally`). Generation is captured after the abort bump so
 		// a reset/new-session in between skips the resume as stale. This pass's
 		// options gate both (a `suppressContinuation` caller owns whatever turn
-		// follows, e.g. plan-mode approve-and-compact); its outcome gates only the
-		// turn it interrupted itself — see the `finally`.
+		// follows); its outcome gates only the turn it interrupted itself — see
+		// the `finally`.
 		let resumeInterruptedTurn = false;
 		let interruptedTurnGeneration = 0;
 		let inheritedResume = false;
@@ -3194,10 +3174,6 @@ export class SessionMaintenance {
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.rebaseAfterCompaction();
-		// Compaction discarded the conversation history that carried the approved
-		// plan reference. Clear the sent-flag so #buildPlanReferenceMessage re-reads
-		// the plan from disk and re-injects it on the next turn (issue #1246).
-		this.#host.resetPlanReference();
 		this.#host.resetAdvisorRuntimes(args.advisorResetReason, { compacted: true });
 		this.#host.syncTodoPhasesFromBranch();
 		if (args.codexCompaction) {
@@ -5866,11 +5842,7 @@ export class SessionMaintenance {
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.rebaseAfterCompaction();
-		// Same post-rewrite bookkeeping as the regular compaction append: the
-		// rebuilt context no longer carries the transient plan reference (#1246),
-		// and advisor cursors / todo phases were derived from the replaced
-		// history.
-		this.#host.resetPlanReference();
+		// Advisor cursors / todo phases were derived from the replaced history.
 		this.#host.resetAdvisorRuntimes("compaction-rescue", { compacted: true });
 		this.#host.syncTodoPhasesFromBranch();
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();

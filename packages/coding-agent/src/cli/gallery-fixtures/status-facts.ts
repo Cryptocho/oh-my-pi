@@ -1,6 +1,6 @@
 /**
  * The deterministic session the status line and composer previews show: one
- * {@link StatusFacts} snapshot (model, usage, context, git, plan mode, quota,
+ * {@link StatusFacts} snapshot (model, usage, context, git, quota,
  * a fixed clock) that variants override field by field.
  */
 import type { PromptCacheStatus } from "../../modes/view-model/status-line/host";
@@ -95,7 +95,6 @@ export function galleryStatusFacts(overrides: Partial<StatusFacts> = {}): Status
 		},
 		hostname: "gallery-host",
 		now: GALLERY_NOW,
-		plan: true,
 		subagents: 0,
 		jobs: 0,
 		activeMs: 372_000,

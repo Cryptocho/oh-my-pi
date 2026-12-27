@@ -22,7 +22,6 @@ const NOTICE_PREVIEW_WIDTH = 40;
 /** Capabilities the coordinator borrows from its owning session. */
 export interface AutoParallelHost {
 	settings: Settings;
-	planModeEnabled(): boolean;
 	getEnabledToolNames(): string[];
 	toolRegistry(): Map<string, AgentTool>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
@@ -48,9 +47,9 @@ export class AutoParallelCoordinator {
 		this.#host = host;
 	}
 
-	/** Effective mode: plan mode, or no task tool to delegate with, turns it off. */
+	/** Effective mode: without a task tool to delegate with, auto-parallel is off. */
 	#mode(): "off" | "suggest" | "on" {
-		if (this.#host.planModeEnabled() || !this.#host.getEnabledToolNames().includes("task")) return "off";
+		if (!this.#host.getEnabledToolNames().includes("task")) return "off";
 		return cfgTaskAutoParallel.get(this.#host.settings);
 	}
 

@@ -450,7 +450,7 @@ Take queued user input back and abort, atomically — the RPC equivalent of pres
 {"id":"req_4","type":"response","command":"abort_and_restore_queue","success":true,"data":{"steering":[{"text":"Use the existing parser"}],"followUp":[{"text":"Then run the tests","images":[{"type":"image","mimeType":"image/png","data":"..."}]}]}}
 ```
 
-Before aborting, the server withdraws every user-authored steering and follow-up message, including input the run already took from the queue but never recorded in the transcript: steering the aborted response claimed live, and steering or follow-ups dequeued for its next model call. Visible queued messages sent by the agent (parent-agent steers, agent-attributed prompts with their hidden companions, advisor cards) are not returned and not lost: once the run stops, the abort records them in the transcript without starting a turn, so the model sees them with the next prompt. Other hidden queued context is dropped: `display: false` custom messages (goal/plan/budget notices) and synthetic developer directives. The abort starts no turn from the old queue; if another source started a turn while it was finishing, the visible messages join that turn as follow-ups. A plain `abort` instead requeues stranded steers and drains them into a fresh turn; withdrawing them first with `remove_queued_message` races the agent loop.
+Before aborting, the server withdraws every user-authored steering and follow-up message, including input the run already took from the queue but never recorded in the transcript: steering the aborted response claimed live, and steering or follow-ups dequeued for its next model call. Visible queued messages sent by the agent (parent-agent steers, agent-attributed prompts with their hidden companions, advisor cards) are not returned and not lost: once the run stops, the abort records them in the transcript without starting a turn, so the model sees them with the next prompt. Other hidden queued context is dropped: `display: false` custom messages (goal/budget notices) and synthetic developer directives. The abort starts no turn from the old queue; if another source started a turn while it was finishing, the visible messages join that turn as follow-ups. A plain `abort` instead requeues stranded steers and drains them into a fresh turn; withdrawing them first with `remove_queued_message` races the agent loop.
 
 `data.steering` and `data.followUp` list the withdrawn messages oldest first, as `{ text, images? }` with `text` being the queue-chip text, so a client can put them back in its editor. The command otherwise behaves like `abort`: it stops goal continuation, cancels input received before it that is not yet admitted (that input is dropped, not returned), and responds after the abort completes. Older runtimes reject this command. The TypeScript client exposes `abortAndRestoreQueue(): Promise<{ steering, followUp }>`.
 
@@ -489,14 +489,6 @@ fallback scoped by the resolved endpoint and exact model: `fastModeEnabled` may
 remain `true` while `fastModeActive` is `false`. An explicit `set_fast_mode`
 enable expresses retry intent and clears that fallback so the provider attempt
 is re-armed.
-
-`planModeEnabled` reports whether plan mode is on. Prompting `/plan on` or
-`/plan off` sets it and does nothing when it already has that value; a bare
-`/plan` toggles it, and `/plan <task>` turns it on and prompts the task.
-Entering is refused while `plan.enabled` is off, in a `--no-tools` or
-`--plan-yolo` session, for a `--no-ui` host (which cannot show the plan
-approval), or while a goal is set. Plan mode belongs to one transcript: a new,
-switched, forked or reopened session starts outside it.
 
 `fastModeSupported` reports whether turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support while `fastModeActive` stays `true` until the endpoint rejects Fast. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Hosts that predate the field omit it, and support is then unknown.
 
@@ -541,7 +533,7 @@ field is absent outside both stages. No event carries it, so re-read
 	"fastModeEnabled": false,
 	"tokensPerSecond": null,
 	"fastModeActive": false,
-	"planModeEnabled": false,
+	"imagineModeEnabled": false,
 	"fastModeSupported": true,
 	"extendedContextEnabled": false,
 	"computerActive": false,
@@ -590,6 +582,12 @@ field is absent outside both stages. No event carries it, so re-read
 }
 ```
 
+`imagineModeEnabled` reports whether Imagine mode is on for this conversation.
+`/imagine` toggles it; `/imagine on` and `/imagine off` set it explicitly.
+`/imagine <idea>` enables Imagine and submits that idea through the existing
+prompt path. An explicit Build authorization returns to ordinary development;
+`/imagine off` only exits the mode and does not authorize implementation.
+
 Fields whose values are `undefined` are omitted from JSON, including an unset
 model/thinking level, session name/file, or unavailable `contextUsage`.
 `dumpTools` may also include each tool's `examples` alongside its schema.
@@ -636,9 +634,9 @@ including those made by the agent's `goal` tool.
 
 - `get` only reads. It never starts a turn.
 - `create` needs `goal.enabled`, a non-empty `objective`, and no active or paused
-  goal. It is refused in plan mode, and `token_budget` must be a positive integer.
+  goal. `token_budget` must be a positive integer.
   It adds the `goal` tool to the active tools.
-- `resume` resumes a paused goal (refused in plan mode). `pause` and `drop` restore
+- `resume` resumes a paused goal. `pause` and `drop` restore
   the active tools from before the goal started.
 - Failures are ordinary `success: false` responses.
 
@@ -648,8 +646,8 @@ contains `"rpc"`; this covers both `--mode rpc` and `--mode rpc-ui`. When enable
 turn, sent as a hidden `goal-continuation` message.
 
 - The turn starts once the yielding run has fully unwound. At that moment the goal
-  must still be active, the session idle with nothing queued, plan mode off, and
-  the session not being disposed.
+  must still be active, the session must be idle with nothing queued, and the
+  session must not be disposed.
 - While the turn is decided but not yet started, `get_state.isSettled`,
   `prompt_result.sessionSettled` and `session_settled` treat the session as busy.
   `session_settled` follows if the continuation is abandoned.
@@ -1214,16 +1212,6 @@ dialogs headless. Plain `--mode rpc-ui` enables both session and tool UI.
      `toolCallId` is the inner call's id, which has no `tool_execution_start`
      of its own, so hosts show the prompt on the `parentToolCallId` call. A
      direct call's `toolCallId` is the one on its `tool_execution_start`.
-     A plan approval (sent when the agent calls `propose` in plan mode) is an
-     approval select whose title previews the plan's first lines and whose
-     options are `Approve and execute` and `Refine plan`. It also carries
-     `planFilePath`, the plan file's absolute path, so hosts can open the
-     whole plan. Only the approve option approves; the agent then receives
-     the plan file as it is at that moment, including edits the host made
-     while the approval was open. Any other
-     answer, a dismissal, or a cancellation keeps plan mode on, and the agent
-     ends its turn and waits for the user's next message before revising the
-     plan.
    - `input` carries `title: string` and optional `placeholder?: string`,
      `timeout?: number`, and `secret?: boolean`. `secret` is an unnegotiated
      host hint from the dialog options; hosts that support
@@ -1239,8 +1227,8 @@ dialogs headless. Plain `--mode rpc-ui` enables both session and tool UI.
      "Other" answer, unless the group already has an option labelled `Other`.
      Hosts must answer every `form` request with submitted `data` or
      `{ cancelled: true }`; a host without a form renderer must cancel. An
-     unanswered `form` can block the `ask` call indefinitely, because plan
-     mode disables the ask timeout.
+     unanswered `form` can block the `ask` call indefinitely when no ask timeout
+     is configured.
 - `notify`, `setStatus`, `setWidget`, `set_editor_text`
 - `open_url` (emitted by RPC login flows): includes `url`, optional `launchUrl`, and optional `instructions`. When present, `launchUrl` is a short loopback redirect and is the recommended copy target so terminal truncation cannot corrupt OAuth query parameters.
 

@@ -25,9 +25,6 @@ pub enum EditError {
 	/// A search anchor could not be located in the target text.
 	#[error("{0}")]
 	Match(String),
-	/// Plan mode rejected a working-tree write.
-	#[error("{0}")]
-	Plan(String),
 	/// An internal URL target has no host answer yet. Raised before any
 	/// write, so the host can resolve the URL, `provide` it, and retry.
 	#[error("Internal URL not resolved yet: {0}")]
@@ -100,7 +97,6 @@ impl EditError {
 		"apply",
 		"invalid_utf8",
 		"no_match",
-		"plan_mode",
 		"unresolved_url",
 		"io",
 		"write_failed",
@@ -158,7 +154,6 @@ impl EditError {
 			Self::Apply(_) => "apply",
 			Self::InvalidUtf8 { .. } => "invalid_utf8",
 			Self::Match(_) => "no_match",
-			Self::Plan(_) => "plan_mode",
 			Self::UnresolvedUrl(_) => "unresolved_url",
 			Self::Io { .. } if self.is_not_found() => "file_not_found",
 			Self::Io { .. } => "io",
@@ -213,7 +208,6 @@ mod tests {
 			EditError::apply("x"),
 			EditError::InvalidUtf8 { display: "a".into(), valid_up_to: 0 },
 			EditError::matched("x"),
-			EditError::Plan("x".into()),
 			EditError::UnresolvedUrl("x".into()),
 			io(std::io::ErrorKind::NotFound),
 			io(std::io::ErrorKind::PermissionDenied),

@@ -16,7 +16,6 @@ import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import type { PauseWorkStatus } from "../../../../src/modes/view-model/overlays/pause-screen";
 import { isSettled, PauseScreen } from "../../../../src/ui/overlays/panels/pause-screen";
 import { MoveOverlay } from "../../../../src/ui/overlays/panels/move-overlay";
-import { PlanSave } from "../../../../src/ui/overlays/panels/plan-save";
 import { ReportPanel } from "../../../../src/ui/overlays/panels/report-panel";
 import {
 	SnapcompactSamples,
@@ -130,37 +129,12 @@ panelSuite({
 	},
 });
 
-/** The plan-save and move captures ran with `tui.select.cancel` bound to Ctrl+G, which their Cancel buttons name. */
+/** The move captures run with `tui.select.cancel` bound to Ctrl+G, which its Cancel button names. */
 function bindCaptureCancel(): void {
 	setKeybindings(KeybindingsManager.inMemory({ "tui.select.cancel": "ctrl+g" }));
 }
 
 afterEach(() => setKeybindings(KeybindingsManager.inMemory()));
-
-panelSuite({
-	dir: "overlays/plan-save",
-	mount(caseName) {
-		bindCaptureCancel();
-		const suggested = signal(caseName === "typing" ? "/home/me/plans/2026-11-23-refactor-the-thing.md" : "");
-		return {
-			view: () => <PlanSave suggestedPath={suggested} onDone={noop} />,
-			focus: d => d.find("input"),
-			steps: {
-				suggest: () => suggested.set("/tmp/other-路径.md"),
-				paste: d => d.paste("notes/plan.md"),
-				unfocus: noop,
-				refocus: noop,
-				clear: d => {
-					for (let i = 0; i < 20; i++) d.press("\x7f");
-				},
-				"suggest long": () => suggested.set(`/very/${"deep/".repeat(30)}plan.md`),
-				save: action("save"),
-				cancel: action("cancel"),
-				other: d => void d.emit({ type: "select", key: "", item: "x" }),
-			},
-		};
-	},
-});
 
 const SNAP_MODEL = { provider: "cursor", api: "cursor-agent", id: "claude-opus-5-high" } as never;
 

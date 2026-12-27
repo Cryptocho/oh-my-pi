@@ -17,12 +17,14 @@ import { settle } from "./harness";
 
 useTruecolorTheme();
 
-const inputRow = (term: TestTerminal) => term.rows().find(line => line.includes("now")) ?? "";
+const inputRow = (term: TestTerminal, needle = "now") =>
+	term.rows().find(line => Bun.stripANSI(line).includes(needle)) ?? "";
 /** Truecolor foregrounds painted on the composer's input row. */
-const foregrounds = (term: TestTerminal) => [...inputRow(term).matchAll(/\x1b\[38;2;(\d+;\d+;\d+)m/g)].map(m => m[1]!);
+const foregrounds = (term: TestTerminal, needle = "now") =>
+	[...inputRow(term, needle).matchAll(/\x1b\[38;2;(\d+;\d+;\d+)m/g)].map(m => m[1]!);
 
-function glowing(settings: Settings, animate?: () => boolean): Composer {
-	const composer = new Composer({ text: "please ultrathink now" });
+function glowing(settings: Settings, animate?: () => boolean, text = "please ultrathink now"): Composer {
+	const composer = new Composer({ text });
 	composer.addDecorator(magicKeywordDecorator(() => enabledMagicKeywords(settings), animate));
 	return composer;
 }
@@ -46,6 +48,42 @@ describe("magic keyword glow", () => {
 			const before = foregrounds(still);
 			still.tick(450);
 			expect(foregrounds(still)).toEqual(before);
+		}));
+
+	test("glows only the leading /imagine command and leaves the draft editable", () =>
+		inTerminal(mount => {
+			const bare = mount(glowing(Settings.isolated({}), undefined, "/imagine"));
+			const bareBefore = foregrounds(bare, "/imagine");
+			expect(new Set(bareBefore).size).toBeGreaterThan(5);
+			bare.tick(450);
+			expect(foregrounds(bare, "/imagine")).not.toEqual(bareBefore);
+
+			const text = "  /imagine 写一个中文故事 now";
+			const composer = glowing(Settings.isolated({}), undefined, text);
+			const term = mount(composer);
+			const before = foregrounds(term);
+			expect(new Set(before).size).toBeGreaterThan(5);
+			expect(composer.text()).toBe(text);
+			term.tick(450);
+			expect(foregrounds(term)).not.toEqual(before);
+			composer.setText("/imagine/file now");
+			term.render();
+			expect(composer.text()).toBe("/imagine/file now");
+			expect(new Set(foregrounds(term)).size).toBeLessThanOrEqual(2);
+
+			for (const draft of ["imagine this now", "`/imagine` now", "/imagines now", "idea /imagine now"]) {
+				const plain = mount(glowing(Settings.isolated({}), undefined, draft));
+				expect(new Set(foregrounds(plain)).size).toBeLessThanOrEqual(2);
+			}
+		}));
+
+	test("keeps the /imagine gradient still when animation is disabled", () =>
+		inTerminal(mount => {
+			const term = mount(glowing(Settings.isolated({}), () => false, "/imagine 做一个中文计划 now"));
+			const before = foregrounds(term);
+			expect(new Set(before).size).toBeGreaterThan(5);
+			term.tick(450);
+			expect(foregrounds(term)).toEqual(before);
 		}));
 });
 

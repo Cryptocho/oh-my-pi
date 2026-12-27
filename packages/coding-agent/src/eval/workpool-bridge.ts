@@ -90,9 +90,6 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 		if (modelProblem) throw new ToolError(modelProblem);
 		// `record.model` is untyped here; only a string survives the selector check above.
 		const perCallModel = typeof model === "string" ? model : undefined;
-		if (tools?.length && options.session.getPlanModeState?.()?.enabled === true) {
-			throw new ToolError("Eval-defined tools are unavailable in plan mode.");
-		}
 		const policy = await resolveEffectiveSubagentPolicy({
 			session: options.session,
 			invocationKind: "eval",

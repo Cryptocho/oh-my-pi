@@ -2,13 +2,26 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { imageAttachmentSource, tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
-import { assistantMessage, stubTool, useSessionHarness, userMessage, writeLocalUrl } from "./helpers/agent-session-8";
+import {
+	assistantMessage,
+	stubTool,
+	type TestSessionOptions,
+	useSessionHarness,
+	userMessage,
+} from "./helpers/agent-session-8";
 import { createPrefixBindingModel } from "./helpers/Ucodingagen19";
 
 const harness = useSessionHarness();
+const model = getBundledModel("openai", "gpt-4o-mini");
+if (!model) throw new Error("Expected bundled openai/gpt-4o-mini");
+const createSession = (options: TestSessionOptions = {}) => {
+	harness.authStorage.keys.setRuntime("openai", "test-key");
+	return harness.create({ ...options, model: options.model ?? model });
+};
 
 const IMAGE: ImageContent = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
 
@@ -20,7 +33,7 @@ describe("AgentSession branching", () => {
 		const sessionManager = inMemory
 			? undefined
 			: SessionManager.create(harness.cwd, path.join(harness.cwd, "sessions"));
-		const { session } = harness.create({ mock: { handler: { content: ["ok"] } }, sessionManager });
+		const { session } = createSession({ mock: { handler: { content: ["ok"] } }, sessionManager });
 		await session.prompt("Say one", { images: [IMAGE] });
 		for (const text of ["Say two", "Say three"]) await session.prompt(text);
 		const userMessages = session.getUserMessagesForBranching();
@@ -43,14 +56,14 @@ describe("AgentSession branching", () => {
 		"sends only the replacement screenshot after reopening and rewinding via %s",
 		async mode => {
 			const manager = SessionManager.create(harness.cwd, path.join(harness.cwd, `screenshots-${mode}`));
-			const original = harness.create({ sessionManager: manager, mock: { handler: { content: ["ok"] } } });
+			const original = createSession({ sessionManager: manager, mock: { handler: { content: ["ok"] } } });
 			const attach = (name: string) => tagImageAttachmentSource(IMAGE, path.join(harness.cwd, name), "image");
 			await original.session.prompt("keep", { images: [attach("first.png")] });
 			await original.session.prompt("replace", { images: [attach("wrong.png")] });
 			await manager.close();
 
 			const resumed = await SessionManager.open(original.session.sessionFile!);
-			const { session, mock } = harness.create({
+			const { session, mock } = createSession({
 				sessionManager: resumed,
 				agent: { convertToLlm },
 				mock: { handler: { content: ["ok"] } },
@@ -77,7 +90,7 @@ describe("AgentSession branching", () => {
 	);
 
 	it("restores video attachment metadata (kind, keptPath, videoId) when rewinding a prompt", async () => {
-		const { session, sessionManager } = harness.create();
+		const { session, sessionManager } = createSession();
 		const kept = sessionManager.appendMessage(userMessage("earlier"));
 		sessionManager.appendCustomMessageEntry(
 			"video-attachment",
@@ -100,7 +113,7 @@ describe("AgentSession branching", () => {
 	});
 
 	it("takes older companions back across a catalog update, without adopting a previously orphaned source", async () => {
-		const { session, sessionManager } = harness.create();
+		const { session, sessionManager } = createSession();
 		const kept = sessionManager.appendCustomMessageEntry("extension", "keep this context", false);
 		sessionManager.appendCustomMessageEntry(
 			"image-attachment",
@@ -121,10 +134,10 @@ describe("AgentSession branching", () => {
 		expect(imageAttachmentSource(editorImages![0]!)).toBeUndefined();
 	});
 
-	it("keeps the approved-plan reference and the live tool roster on the branch when rewinding a prompt with preludes", async () => {
+	it("keeps the live tool roster on the branch when rewinding a prompt with preludes", async () => {
 		const readTool = stubTool("read");
 		const bashTool = stubTool("bash");
-		const { session, sessionManager, mock } = harness.create({
+		const { session, sessionManager, mock } = createSession({
 			model: { ...createPrefixBindingModel(), input: ["text", "image"] },
 			tools: [readTool],
 			agent: { convertToLlm },
@@ -140,24 +153,14 @@ describe("AgentSession branching", () => {
 		});
 		const attach = (name: string) => tagImageAttachmentSource(IMAGE, path.join(harness.cwd, name), "image");
 
-		// 1. Approved plan reference precedes the first execution prompt's own attachment notice.
-		const planUrl = "local://PLAN.md";
-		const planBody = "Step 1: preserve plan-mode-reference across rewind";
-		writeLocalUrl(sessionManager, planUrl, planBody);
-		session.setPlanReferencePath(planUrl);
+		// A live tool-roster notice precedes the prompt's own attachment notice and survives rewind.
 		await session.setActiveToolPresentation(["read"], []);
 
-		await session.prompt("execute plan", { images: [attach("wrong-plan.png")] });
+		await session.prompt("start with the read tool", { images: [attach("wrong-roster.png")] });
 		const firstPromptId = session.getUserMessagesForBranching().at(-1)!.entryId;
 		await session.navigateTree(firstPromptId);
-		await session.prompt("execute plan", { images: [attach("right-plan.png")] });
+		await session.prompt("start with the read tool", { images: [attach("right-roster.png")] });
 
-		const afterPlanRewind = JSON.stringify(mock.calls.at(-1)!.context.messages);
-		expect(afterPlanRewind).toContain(planBody);
-		expect(afterPlanRewind).toContain("right-plan.png");
-		expect(afterPlanRewind).not.toContain("wrong-plan.png");
-
-		// 2. A live mid-session tool-roster notice precedes the prompt's own attachment notice and survives rewind.
 		await session.setActiveToolPresentation(["read", "bash"], []);
 		await session.prompt("use bash", { images: [attach("wrong-roster.png")] });
 		const secondPromptId = session.getUserMessagesForBranching().at(-1)!.entryId;
@@ -182,7 +185,7 @@ describe("AgentSession branching", () => {
 		["a mid-conversation prompt", 1],
 		["the first prompt", 0],
 	])("branching before %s keeps the source session's prompt-cache affinity", async (_case, index) => {
-		const { session, sessionManager } = harness.create();
+		const { session, sessionManager } = createSession();
 		const first = sessionManager.appendMessage(userMessage("one"));
 		sessionManager.appendMessage(assistantMessage("ok"));
 		const second = sessionManager.appendMessage(userMessage("two"));
@@ -198,7 +201,7 @@ describe("AgentSession branching", () => {
 	});
 
 	it("preserves an explicit title when branching before the first prompt", async () => {
-		const { session, sessionManager } = harness.create();
+		const { session, sessionManager } = createSession();
 		const entryId = sessionManager.appendMessage(userMessage("hello"));
 		await sessionManager.setSessionName("new-ds", "user");
 
@@ -220,7 +223,7 @@ describe("AgentSession branching", () => {
 		],
 		["leaves editorImages unset for a prompt without images", "plain text turn", "plain text turn", undefined],
 	])("navigating the tree to a user prompt %s", async (_case, content, editorText, editorImages) => {
-		const { session, sessionManager } = harness.create();
+		const { session, sessionManager } = createSession();
 		const entryId = sessionManager.appendMessage(userMessage(content));
 		sessionManager.appendMessage(assistantMessage("ok"));
 
@@ -234,7 +237,7 @@ describe("AgentSession branching", () => {
 		// A turn aborted before any assistant reply leaves the user prompt as
 		// the leaf; rewinding to it must still move the leaf to its parent and
 		// hand the prompt back, not report a no-op.
-		const { session, sessionManager } = harness.create();
+		const { session, sessionManager } = createSession();
 		sessionManager.appendMessage(userMessage("first"));
 		const parentId = sessionManager.appendMessage(assistantMessage("reply"));
 		const leafId = sessionManager.appendMessage(userMessage("aborted prompt"));

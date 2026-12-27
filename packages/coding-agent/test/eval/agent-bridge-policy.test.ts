@@ -26,7 +26,6 @@ import { executeJs } from "../../src/eval/js/executor";
 import { disposeAllKernelSessions, executePython } from "../../src/eval/py/executor";
 import { AgentProtocolHandler } from "../../src/internal-urls/agent-protocol";
 import { resetRegisteredArtifactDirsForTests } from "../../src/internal-urls/registry-helpers";
-import type { PlanModeState } from "../../src/plan-mode/state";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
 import { AuthStorage } from "../../src/session/auth-storage";
@@ -102,7 +101,6 @@ interface SessionOptions {
 	activeModel?: string;
 	settings?: Settings;
 	outputManager?: AgentOutputManager;
-	planMode?: boolean;
 	outputSchema?: unknown;
 }
 
@@ -126,9 +124,6 @@ function makeSession(options: SessionOptions = {}): ToolSession {
 		getSessionId: () => "test-session",
 		getEvalSessionId: () => "test-eval-session",
 		outputSchema: options.outputSchema,
-		getPlanModeState: options.planMode
-			? () => ({ enabled: true, planFilePath: path.join(cwd, "plan.md") }) satisfies PlanModeState
-			: undefined,
 	};
 }
 
@@ -266,18 +261,15 @@ describe("runEvalAgent", () => {
 		expect(runSpy).toHaveBeenCalledTimes(1);
 	});
 
-	it("runs plan-mode eval agents with an attenuated policy", async () => {
+	it("keeps the agent's configured tools and spawn policy in eval runs", async () => {
 		mockAgents([{ ...taskAgent, tools: ["ast_grep", "write"] }]);
 		const runSpy = spyRun();
 
-		await expect(
-			runEvalAgentAndWait({ prompt: "hello" }, { session: makeSession({ planMode: true }) }),
-		).resolves.toMatchObject({ text: "ok" });
-		expect(runSpy.mock.calls[0]?.[0].agent.tools).toEqual(["read", "grep", "glob", "web_search", "ast_grep"]);
-		expect(runSpy.mock.calls[0]?.[0].agent.spawns).toBeUndefined();
-		await expect(
-			runEvalAgentAndWait({ prompt: "unsafe", isolated: true }, { session: makeSession({ planMode: true }) }),
-		).rejects.toThrow("isolation, apply, and merge controls are unavailable in plan mode");
+		await expect(runEvalAgentAndWait({ prompt: "hello" }, { session: makeSession() })).resolves.toMatchObject({
+			text: "ok",
+		});
+		expect(runSpy.mock.calls[0]?.[0].agent.tools).toEqual(["ast_grep", "write"]);
+		expect(runSpy.mock.calls[0]?.[0].agent.spawns).toBe("*");
 		expect(runSpy).toHaveBeenCalledTimes(1);
 	});
 

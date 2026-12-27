@@ -32,7 +32,7 @@ import {
 	isEmptyErrorTurn,
 	isUserWrittenPrompt,
 	liveVoiceScopeChange,
-	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+	LEGACY_PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	REWIND_REPORT_MESSAGE_TYPE,
 } from "./messages";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
@@ -192,12 +192,12 @@ export interface SessionContext {
 	/**
 	 * Array parallel to messages, indicating which assistant turns should
 	 * have their prompt-cache misses suppressed/explained (because a model,
-	 * compaction, or plan-mode transition directly preceded them).
+	 * compaction, or mode transition directly preceded them).
 	 * Only populated in transcript mode.
 	 */
 	cacheMissExplainedAt?: boolean[];
 	/**
-	 * A model/compaction/plan-mode reset follows the last assistant turn, so the
+	 * A model/compaction/mode reset follows the last assistant turn, so the
 	 * next live turn's prompt-cache miss is explained. Only set in transcript mode.
 	 */
 	nextCacheMissExplained?: boolean;
@@ -673,7 +673,10 @@ export function buildBranchContext(
 			}
 			pushMessage(entry.message);
 		} else if (entry.type === "custom_message") {
-			if (!options?.transcript && entry.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE) {
+			if (
+				!options?.transcript &&
+				(entry.customType === LEGACY_PLAN_MODE_CONTEXT_MESSAGE_TYPE || entry.customType === "plan-mode-reference")
+			) {
 				return;
 			}
 			if (entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE && isIdleCompactionMarkerInfo(entry.details)) {

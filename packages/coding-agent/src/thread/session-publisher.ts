@@ -102,6 +102,7 @@ export function captureSessionState(session: AgentSession): PublishedSessionStat
 		isStreaming: read.isStreaming(session),
 		runStartedAt: read.runStartedAt(session),
 		ircWakesPending: read.ircWakesPending(session),
+		imagineModeEnabled: read.imagineModeEnabled(session),
 		pendingWake: session.pendingWake,
 		ircQueuedFrom: session.queuedIrcSenders(),
 		isPaused: read.isPaused(session),

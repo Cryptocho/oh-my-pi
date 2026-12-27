@@ -28,8 +28,6 @@ import type { CustomTool } from "../extensibility/custom-tools/types";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
-import { loadOverallPlanReference } from "../plan-mode/plan-handoff";
-import planModeSubagentPrompt from "../prompts/system/plan-mode-subagent.md" with { type: "text" };
 import subagentUserPromptTemplate from "../prompts/system/subagent-user-prompt.md" with { type: "text" };
 import isolationRecoveryHintTemplate from "../prompts/tools/isolation-recovery-hint.md" with { type: "text" };
 import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" with { type: "text" };
@@ -181,7 +179,7 @@ export interface StructuredSubagentRequest {
 	onArtifactsRetained?: (cleanup: () => Promise<void>) => void;
 	/** Task UI agents keep live registry references; eval one-shots normally do not. */
 	keepAlive?: boolean;
-	/** Explicitly pass false for plan mode or invocation kinds that must not use IRC. */
+	/** Explicitly disable IRC for invocation kinds that must not use it. */
 	enableIrc?: boolean;
 	/** `0` disables executor wall-clock timeout. Undefined inherits settings. */
 	maxRuntimeMs?: number;
@@ -229,7 +227,6 @@ export interface EffectiveSubagentPolicy {
 	/** The selector the user tagged this `m<N>` agent with; absent for every other agent. */
 	taggedModel?: string;
 	schema: StructuredSubagentSchemaResolution;
-	planMode: boolean;
 	isIsolated: boolean;
 	mergeMode: "patch" | "branch";
 	applyChanges: boolean;
@@ -265,8 +262,6 @@ export class StructuredSubagentError extends Error {
 		this.result = options?.result;
 	}
 }
-
-const PLAN_MODE_TOOLS = ["read", "grep", "glob", "web_search"] as const;
 
 /** Stands in for the assignment while the template is formatted; `format()` leaves it untouched. */
 const ASSIGNMENT_SLOT = "\u0000assignment\u0000";
@@ -322,33 +317,6 @@ function resolveSchema(
 		return { schema: request.session.outputSchema, source: "session", mode, outputSchemaOverridesAgent: false };
 	}
 	return { schema: undefined, source: "none", mode, outputSchemaOverridesAgent: false };
-}
-
-function createPlanModeAgent(agent: AgentDefinition): AgentDefinition {
-	const tools = [...PLAN_MODE_TOOLS, ...(agent.tools ?? []).filter(tool => tool === "ast_grep")];
-	return {
-		...agent,
-		systemPrompt: `${planModeSubagentPrompt}\n\n${agent.systemPrompt}`,
-		tools,
-		spawns: undefined,
-	};
-}
-
-function assertPlanControlsAllowed(request: StructuredSubagentRequest, planMode: boolean): void {
-	if (!planMode) return;
-	if (request.customTools?.length) {
-		throw new StructuredSubagentError("preflight", "Eval-defined tools are unavailable in plan mode.");
-	}
-	const isolation = request.isolation;
-	if (
-		isolation &&
-		(Object.hasOwn(isolation, "requested") || Object.hasOwn(isolation, "apply") || Object.hasOwn(isolation, "merge"))
-	) {
-		throw new StructuredSubagentError(
-			"preflight",
-			"Subagent isolation, apply, and merge controls are unavailable in plan mode.",
-		);
-	}
 }
 
 /** The per-call gate's refusal for `invocationKind` calls, or `undefined` when `task.perCallModel` allows them. */
@@ -491,8 +459,6 @@ export async function resolveEffectiveSubagentPolicy(
 	});
 	const spawnPolicy = resolveSpawnPolicy(request.session.getSessionSpawns());
 	const agentName = request.agent?.trim() || spawnPolicy.defaultAgent;
-	const planMode = request.session.getPlanModeState?.()?.enabled === true;
-	assertPlanControlsAllowed(request, planMode);
 	const denial = spawnDenial(request.session, agentName, request.blockedAgent);
 	if (denial) throw new StructuredSubagentError("preflight", denial);
 
@@ -518,7 +484,7 @@ export async function resolveEffectiveSubagentPolicy(
 			`Agent "${agentName}" is disabled in settings. Enable it via /agents, or use a different agent type.${enabled.length > 0 ? ` Available: ${enabled.join(", ")}` : ""}`,
 		);
 	}
-	const effectiveAgent = planMode ? createPlanModeAgent(agent) : agent;
+	const effectiveAgent = agent;
 	// An agent declaring `structured: true` keeps its result contract when the caller opts out (`task.structured` off).
 	const schema = resolveSchema(
 		request,
@@ -632,15 +598,12 @@ export async function resolveEffectiveSubagentPolicy(
 		taggedModel: userTagged ? agent.model?.[0] : undefined,
 		structured,
 		schema,
-		planMode,
 		isIsolated,
 		mergeMode: request.isolation?.merge ?? cfgTaskIsolationMerge.get(request.session.settings),
 		applyChanges:
 			request.isolation?.apply ??
 			(request.invocationKind === "task" ? cfgTaskIsolationApply.get(request.session.settings) : true),
-		enableIrc:
-			!planMode &&
-			(request.enableIrc ?? (request.session.enableIrc !== false && isSessionIrcEnabled(request.session))),
+		enableIrc: request.enableIrc ?? (request.session.enableIrc !== false && isSessionIrcEnabled(request.session)),
 		effort: userTaggedEffort ? undefined : request.effort,
 	};
 }
@@ -755,7 +718,7 @@ function buildExecutorOptions(
 	const { session } = request;
 	const { skills, autoloadSkills } = resolveAutoloadSkills(session, policy.agent);
 	const localProtocolOptions = sessionLocalProtocolOptions(session);
-	const restrictToolNames = policy.planMode || session.restrictToolNames === true;
+	const restrictToolNames = session.restrictToolNames === true;
 	const enableMCP = !restrictToolNames && (session.enableMCP ?? true);
 	return {
 		cwd: session.cwd,
@@ -767,7 +730,6 @@ function buildExecutorOptions(
 		...spawnPrompts(request, policy.structured),
 		assignment: request.assignment.trim(),
 		context: request.context?.trim() || undefined,
-		planReference: undefined,
 		// Task `name` is the spawn handle (id allocation). Eval `label` is a
 		// real UI description. Copy it only for eval so generateTaskLabel can run.
 		description: request.invocationKind === "eval" ? trimToUndefined(request.identity?.label) : undefined,
@@ -857,17 +819,6 @@ function buildExecutorOptions(
 		parentPromptCacheKey: session.getPromptCacheKey?.(),
 		parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,
 	};
-}
-
-async function loadPlanReference(
-	request: StructuredSubagentRequest,
-	policy: EffectiveSubagentPolicy,
-): Promise<{ path: string; content: string } | undefined> {
-	if (policy.planMode) return undefined;
-	return loadOverallPlanReference(
-		request.session.getPlanReferencePath?.() ?? "local://PLAN.md",
-		sessionLocalProtocolOptions(request.session),
-	);
 }
 
 /**
@@ -1042,7 +993,6 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		// A kept-alive agent's lifecycle calls this when it finally releases the agent (or at once when it
 		// does not keep it), so its transcript outlives the delivered result for as long as it can be revived.
 		if (temporaryHolds) baseOptions.onRelease = temporaryHolds.releaseAgent;
-		baseOptions.planReference = await loadPlanReference(request, policy);
 		let isolationContext: IsolationContext | null = null;
 		if (policy.isIsolated) {
 			try {

@@ -447,11 +447,11 @@ function versionNumber(id: string): number {
 }
 
 /**
- * Roles whose model the session itself runs (startup, ctrl+p cycling, plan mode).
+ * Roles whose model the session itself runs (startup and ctrl+p cycling).
  * Only these pin a row above recent use; background roles (tiny, memory, commit,
  * vision, …) sort by recency like any other model.
  */
-const SESSION_ROLE_IDS: readonly ModelRole[] = ["default", "smol", "slow", "plan"];
+const SESSION_ROLE_IDS: readonly ModelRole[] = ["default", "smol", "slow"];
 
 /** The first session role each assigned model holds (lower = earlier), keyed by {@link modelIdentityKey}. */
 function roleRanks(roles: RoleAssignments): Map<string, number> {

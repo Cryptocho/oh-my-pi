@@ -2,10 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "bun:test";
 import type { ReviewDiffFile } from "../../src/extensibility/custom-commands/bundled/annotate/annotation-types";
 import type { ExtensionRows } from "../../src/extensibility/extensions/render-types";
 import type { ExtensionCustomFactory } from "../../src/extensibility/extensions/types";
-import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { SpotlightDetails, SpotlightOriginal } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
-import { createRoot, effect, type JSXNode, nativeRendering, signal } from "@oh-my-pi/pi-tui";
+import { createRoot, effect, type JSXNode, nativeRendering } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { createDashboardController } from "../../src/autoresearch/dashboard";
@@ -17,7 +16,6 @@ import { AnnotationReview, annotationReviewSheet } from "../../src/ui/overlays/p
 import { AnnotationReviewModel } from "../../src/ui/overlays/panels/annotation-review-model";
 import { CodexResetFireworks, FIREWORKS_SHEET } from "../../src/ui/overlays/panels/codex-reset-fireworks";
 import { PAUSE_SHEET, PauseScreen } from "../../src/ui/overlays/panels/pause-screen";
-import { PLAN_SAVE_SHEET, PlanSave } from "../../src/ui/overlays/panels/plan-save";
 import { CONSOLE_SHEET, PtyConsole, PtyConsoleModel } from "../../src/ui/overlays/panels/pty-console";
 import { SpotlightSheet, spotlightOverlay } from "../../src/ui/overlays/panels/spotlight-sheet";
 import { type SheetAttributes, sheetView, showSheet } from "../../src/ui/overlays/sheet";
@@ -207,63 +205,6 @@ describe("sheets Tern draws", () => {
 			abort.abort();
 			await form;
 		}
-	});
-
-	it("titles the plan review sheet by the plan's heading and cancels it on Escape", async () => {
-		const { session } = harness;
-		await using ui = await nativeShell(mode.shell);
-		const planPath = resolveLocalUrlToPath("local://ship-plan.md", {
-			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
-			getSessionId: () => session.sessionManager.getSessionId(),
-		});
-		await Bun.write(planPath, "# Ship the sheets\n\n## Steps\n\nWrap them.\n");
-		mode.planModeEnabled = true;
-		const closed = await overDraft(ui, async () => {
-			expect(await mode.openPlanReview()).toBe(true);
-		});
-
-		expectLayout(ui, "planReview", "lg", "center", "Ship the sheets");
-		expect(ui.node("doc").p.text).toContain("## Steps");
-
-		ui.type(ESCAPE);
-		for (let turn = 0; turn < 50 && mode.shell.overlays.open(); turn++) await Bun.sleep(1);
-		closed();
-	});
-
-	it("falls back to the default title for a plan without a title heading and picks with Enter", async () => {
-		await using ui = await nativeShell(mode.shell);
-		const choice = mode.showPlanReview("## One\n\nA.\n\n## Two\n\nB.\n", "Plan review", [
-			{ id: "apply", label: "Approve" },
-		]);
-		expect(sheetOf(ui).props.head).toBe("Plan review");
-		ui.type(ENTER);
-		expect(await choice).toBe("apply");
-	});
-
-	it("asks for the plan path in a small bottom sheet whose field takes the keys", async () => {
-		await using ui = await nativeShell(mode.shell);
-		const results: ({ path: string } | undefined)[] = [];
-		const closed = await overDraft(ui, () =>
-			showClosable(PLAN_SAVE_SHEET, close =>
-				PlanSave({
-					suggestedPath: signal("plans/suggested.md"),
-					onDone: result => {
-						results.push(result);
-						close();
-					},
-				}),
-			),
-		);
-
-		expectLayout(ui, "planSave", "sm", "bottom", "Save plan");
-		expect(ui.node("button", "cancel").p.title).toBe("Cancel  esc");
-
-		const field = ui.node("input");
-		ui.send({ ev: "edit", sf: ui.sf, id: field.id, from: 0, to: 0, len: 0, text: "notes/plan.md", cursor: 13 });
-		expect(ui.node("input").p.text).toBe("notes/plan.md");
-		ui.type(ENTER);
-		expect(results).toEqual([{ path: "notes/plan.md" }]);
-		closed();
 	});
 
 	it("mounts the spotlight sheet under its head line", async () => {

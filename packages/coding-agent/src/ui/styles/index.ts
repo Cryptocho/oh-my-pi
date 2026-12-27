@@ -38,8 +38,6 @@ import "./panels/login-dialog";
 import "./panels/mcp-add-wizard";
 import "./panels/move-overlay";
 import "./panels/pause-screen";
-import "./panels/plan-review";
-import "./panels/plan-save";
 import "./panels/pty-console";
 import "./panels/report-panel";
 import "./panels/session-info";

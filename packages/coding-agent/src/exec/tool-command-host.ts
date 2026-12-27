@@ -187,7 +187,6 @@ export function backgroundJobToolContext(
 			parentToolCallId,
 			approvalUnavailable: JOB_APPROVAL_UNAVAILABLE,
 			awaitingApproval: undefined,
-			awaitingVerdict: undefined,
 		}
 	);
 }

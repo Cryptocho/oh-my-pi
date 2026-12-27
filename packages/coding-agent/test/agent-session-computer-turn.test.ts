@@ -140,13 +140,12 @@ describe("AgentSession computer display hold per turn", () => {
 		let running = session.prompt("go").catch(() => undefined);
 		await fixture.streaming.promise;
 		expect(held()).toBe(1);
-		// A plan proposal handler runs as a wait for the user.
+		// A tool that waits for the user pauses computer activity until the dialog closes.
 		let during: number | undefined = -1;
-		session.setPlanProposalHandler(async () => {
+		await session.waitForUser(async () => {
 			during = held();
-			return { content: [{ type: "text", text: "approved" }] };
+			return { content: [{ type: "text", text: "done" }] };
 		});
-		await session.peekPlanProposalHandler()!("plan");
 		expect(during).toBeUndefined();
 		expect(held()).toBe(2);
 

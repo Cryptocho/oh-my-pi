@@ -264,9 +264,6 @@ async function buildEvalAgentResult(execution: StructuredSubagentResult): Promis
 export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOptions): Promise<EvalAgentHandleResult> {
 	const parsed = parseAgentArgs(args, options.session.settings);
 	assertEvalSpawnBudget(options.session);
-	if (parsed.tools?.length && options.session.getPlanModeState?.()?.enabled === true) {
-		throw new ToolError("Eval-defined tools are unavailable in plan mode.");
-	}
 
 	const isolation: StructuredSubagentIsolationControls | undefined =
 		Object.hasOwn(parsed, "isolated") || Object.hasOwn(parsed, "apply") || Object.hasOwn(parsed, "merge")

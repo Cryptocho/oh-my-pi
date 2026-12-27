@@ -167,7 +167,7 @@ describe("AskTool form dialog", () => {
 		});
 	});
 
-	it("passes the configured timeout, except in plan mode", async () => {
+	it("passes the configured timeout in every conversation mode", async () => {
 		const timeouts: (number | undefined)[] = [];
 		const formDialog: FormDialog = async (_html, options) => {
 			timeouts.push(options?.timeout);
@@ -176,12 +176,8 @@ describe("AskTool form dialog", () => {
 		const settings = Settings.isolated({ "ask.timeout": 30, "ask.notify": "off" });
 		await ask({ formDialog });
 		await ask({ formDialog }, DB_FORM, { settings });
-		await ask({ formDialog }, DB_FORM, {
-			settings,
-			getPlanModeState: () => ({ enabled: true, planFilePath: "/tmp/plan.md" }),
-		});
 
-		expect(timeouts).toEqual([undefined, 30_000, undefined]);
+		expect(timeouts).toEqual([undefined, 30_000]);
 	});
 
 	it("reports a timed-out submission as the form's current values", async () => {

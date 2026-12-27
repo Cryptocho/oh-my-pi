@@ -11,7 +11,6 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { getTestModel } from "./helpers/model-fixtures";
@@ -294,40 +293,6 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 			expect(dispatches[1]?.state).toBe(opened);
 			expect(retired).toHaveBeenCalledTimes(1);
 			expect(opened.close).not.toHaveBeenCalled();
-		});
-
-		it("keeps a switch's retired sessions open when plan-mode exit closes provider sessions mid-run", async () => {
-			const session = await start(tmp(), SessionManager.inMemory());
-			const retired = seedState(session, OPENAI_KEY);
-			session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
-			session.agent.replaceMessages([
-				{
-					role: "custom",
-					customType: PLAN_MODE_CONTEXT_MESSAGE_TYPE,
-					content: "Plan mode active.",
-					display: false,
-					attribution: "agent",
-					timestamp: Date.now(),
-				},
-			]);
-			const gate = gateFirstStream(session);
-
-			const run = session.agent.prompt("First request");
-			try {
-				await gate.started;
-				await session.setModel(codexModel);
-				const codexClose = seedState(session, CODEX_KEY);
-				session.setPlanModeState(undefined);
-				expect(codexClose).toHaveBeenCalledTimes(1);
-				// The first response still streams over the session the switch retired.
-				expect(retired).not.toHaveBeenCalled();
-			} finally {
-				gate.finish();
-				await run;
-			}
-
-			// The rewrite commits the switch: the session served the old history and closes with the run.
-			expect(retired).toHaveBeenCalledTimes(1);
 		});
 
 		it("puts a switch's sessions back when the model is switched back before the next model call", async () => {

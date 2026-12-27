@@ -284,13 +284,24 @@ Without an interactive UI, `code-review` delegates to `/review` instead of openi
 
 **Overlay keys.** `a` adds a line note, `A` a whole-file/whole-text note, `e` edits the note(s) at the cursor (with a chooser when several apply), `u` undoes the last add/edit/delete. The external-editor key (`app.editor.external`, Ctrl+G by default) opens `$VISUAL` or `$EDITOR`. While writing a note, it replaces the draft without saving it. Otherwise, for a file source it edits the file in place and re-reads it; for a typed prompt it replaces the text the paste uses; for a local diff review (not a PR) it opens the current file from the repository root, and the review still uses the frozen snapshot. Session messages are not editable, since the paste omits or summarizes them and notes on edited text would quote lines the model never sees. After a source edit, a line note whose quote still matches its row is kept; a quote that moved to exactly one row is retargeted; any other line note is dropped and undo history is cleared. A non-zero editor exit warns but still uses what the editor saved. In the note editor, Enter saves, Shift+Enter inserts a newline, Escape discards the draft. Notes are trimmed on save; saving an empty edit deletes the note, and an empty new note is ignored. Line anchors (quoted source line, diff hunk header and raw row) are kept exactly.
 
-## 13) Built-in command note: `/plan-review`
+## 13) Built-in command note: `/imagine`
 
-`/plan-review` reopens the Plan Review overlay for the latest plan (plan mode only). In the Contents sidebar `a` annotates the selected section; in the plan body `a` annotates the top visible line. `e` edits the annotation(s) at that section or line (with a chooser when several apply) and `u` undoes the latest section deletion or annotation change. The note editor behaves like `/annotate`'s: Enter saves, Shift+Enter inserts a newline, Escape discards the draft, the external-editor key replaces the draft without saving, and saving an empty edit deletes the annotation.
+Bare `/imagine` toggles Imagine mode; `/imagine on` and `/imagine off` set it
+explicitly, and `/imagine <idea>` enables the mode and submits that idea as the
+conversation's prompt. The command gets the CLI's animated rainbow treatment;
+ordinary mentions of its name do not enter Imagine mode.
 
-The decision options are the approval choices and **Save**, which writes the plan to a chosen path, reports the destination, and leaves the review open (plan mode and the session stay as they are). **Refine plan** appears only while the plan has feedback (annotations or deleted sections); it is then the first, preselected option and re-prompts the model with that feedback.
+Imagine starts with a few numbered, falsifiable guesses about the user's
+motives. The user may answer with numbers or prose; once the motive is clear,
+the assistant develops an opinionated product concept. The user may freely
+revise, remove, restore, or deepen numbered ideas. With local memory enabled,
+relevant stored project memories can be found through `memory://projects` and
+selectively read from `memory://projects/<id>`; this does not access project
+directories or files.
 
-Under Tern the plan is one editable document: double-click edits it in place (edits are mirrored to the plan file and annotations follow their text), and selecting text offers a Comment bubble whose comments become Refine feedback (`> "quote"` then the note, under the section heading). Below it a dock holds the Approve split button (Refine while the plan has comments; its menu lists every approval choice), the execution model chip, Save and Cancel; Enter runs the main button, ←/→ change the model, ↑/↓ walk the Contents (hidden while the plan has comments). Older Tern builds keep one Markdown block per section and the option bar.
+Only explicit authorization to **Build** hands off to ordinary development in
+the same conversation. `/imagine off` exits Imagine without authorizing
+implementation.
 
 ## 14) Built-in command note: `/context`
 

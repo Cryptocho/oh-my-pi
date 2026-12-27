@@ -12,9 +12,8 @@ import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mod
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { normalizeCustomMessagePayload, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { normalizeCustomMessagePayload } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { BUILTIN_MODE_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-modes";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { cfgWorktreeOnExit } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { createTools, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -51,7 +50,7 @@ describe("InteractiveMode goal mode integration", () => {
 		initTheme();
 		authStorage = createInMemoryAuthStorage();
 		// The real prompt path gates on a resolvable key; never rely on ambient env.
-		authStorage.keys.setRuntime("anthropic", "test-key");
+		authStorage.keys.setRuntime("openai", "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
 	});
 
@@ -64,7 +63,7 @@ describe("InteractiveMode goal mode integration", () => {
 		tempDir = TempDir.createSync("pi-goal-mode-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		// Keep goal.enabled at its default for each isolated session.
-		const settings = Settings.isolated({ "compaction.enabled": false, "plan.enabled": true });
+		const settings = Settings.isolated({ "compaction.enabled": false });
 		const cwd = tempDir.path();
 		const baseToolSession: ToolSession = {
 			cwd,
@@ -75,7 +74,7 @@ describe("InteractiveMode goal mode integration", () => {
 		};
 		const tools = await createTools(baseToolSession, ["read"]);
 		const toolRegistry = new Map<string, Tool>(tools.map(tool => [tool.name, tool] as const));
-		const model = getTestModel("anthropic", candidate => candidate.id === "claude-sonnet-4-5");
+		const model = getTestModel("openai", candidate => candidate.id === "gpt-5.5");
 		session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools, messages: [] } }),
 			sessionManager: SessionManager.create(cwd, cwd),
@@ -222,7 +221,7 @@ describe("InteractiveMode goal mode integration", () => {
 	});
 
 	type DraftInput = Pick<SubmittedUserInput, "images" | "imageLinks">;
-	type ModeContext = "sendGoalModeContext" | "sendPlanModeContext";
+	type ModeContext = "sendGoalModeContext";
 	type Submit = (text: string, input: DraftInput) => Promise<unknown>;
 	const modeCommands: Array<[string, ModeContext, Submit, prepare?: () => Promise<unknown>]> = [
 		["/goal", "sendGoalModeContext", (text, input) => mode.handleGoalModeCommand(text, input)],
@@ -232,7 +231,6 @@ describe("InteractiveMode goal mode integration", () => {
 			(text, input) => mode.handleGoalModeCommand(`set ${text}`, input),
 			startGoal,
 		],
-		["/plan", "sendPlanModeContext", (text, input) => mode.handlePlanModeCommand(text, input)],
 	];
 	const attachedText = "[Image #1, 10x10] fix this";
 
@@ -282,35 +280,6 @@ describe("InteractiveMode goal mode integration", () => {
 		expect(showError).toHaveBeenCalledWith("goal setup failed");
 		expect(mode.composer.text()).toBe(commandText);
 		expectDraftAttachments(images, imageLinks);
-	});
-
-	it("keeps images pasted while delayed plan setup completes in the later draft", async () => {
-		const images = [image("b2xk")];
-		const imageLinks = ["file:///submitted.png"];
-		setDraftAttachments(images, imageLinks);
-		const waiter = await armInputWaiter();
-		const setupStarted = Promise.withResolvers<void>();
-		const continueSetup = Promise.withResolvers<void>();
-		const setActiveTools = session.setActiveToolsByName.bind(session);
-		vi.spyOn(session, "setActiveToolsByName").mockImplementationOnce(async names => {
-			setupStarted.resolve();
-			await continueSetup.promise;
-			await setActiveTools(names);
-		});
-
-		const command = executeBuiltinSlashCommand("/plan [Image #1, 10x10] plan this", {
-			ctx: mode,
-			input: { images, imageLinks },
-		});
-		await setupStarted.promise;
-		const laterImage = image("bmV3");
-		setDraftAttachments([laterImage], ["file:///later.png"]);
-		continueSetup.resolve();
-		await command;
-		await waiter.done;
-
-		expect(waiter.input()?.images).toBe(images);
-		expectDraftAttachments([laterImage], ["file:///later.png"]);
 	});
 
 	it("keeps a later draft when a preserve-draft submission is cancelled", () => {
@@ -603,24 +572,6 @@ describe("InteractiveMode goal mode integration", () => {
 		await fourth.done;
 	});
 
-	it("keeps goal and plan modes mutually exclusive, never submitting a blocked startup objective", async () => {
-		const showWarning = vi.spyOn(mode, "showWarning");
-		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
-		mode.planModeEnabled = true;
-		await mode.startGoalAtStartup("Inspect the importer");
-		await startGoal();
-		expect(showWarning).toHaveBeenCalledWith("Exit plan mode first.");
-		expect(mode.goalModeEnabled).toBe(false);
-		expect(session.getGoalModeState()).toBeUndefined();
-		expect(prompt).not.toHaveBeenCalled();
-
-		mode.planModeEnabled = false;
-		await startGoal();
-		await mode.handlePlanModeCommand();
-		expect(showWarning).toHaveBeenCalledWith("Exit goal mode first.");
-		expect(mode.planModeEnabled).toBe(false);
-	});
-
 	/** A deferred extension registers and enables `todo` after goal entry; goal exits must keep it. */
 	async function enableLateTool(): Promise<void> {
 		expect(await toolNames()).not.toContain("todo");
@@ -724,80 +675,5 @@ describe("InteractiveMode goal mode integration", () => {
 		);
 		submitInput("next turn");
 		await nextTurn;
-	});
-
-	/**
-	 * An inline plan prompt that invokes a registered skill dispatches it as a user-attributed
-	 * SKILL_PROMPT_MESSAGE (surrounding prose collapsed into the skill args), not as raw prompt text.
-	 */
-	describe("inline /skill in mode-command prompts", () => {
-		beforeEach(async () => {
-			const skillPath = path.join(tempDir.path(), "grilling.md");
-			await Bun.write(skillPath, "---\nname: grilling\n---\nGrill the steak thoroughly.\n");
-			const skill = { name: "grilling", description: "Grilling skill", filePath: skillPath, source: "test" };
-			mode.skillCommands.set("skill:grilling", { ...skill, baseDir: tempDir.path() });
-		});
-
-		function captureSubmissions(): string[] {
-			const submitted: string[] = [];
-			mode.onInputCallback = input => {
-				submitted.push(input.text);
-			};
-			return submitted;
-		}
-
-		it("dispatches an inline /skill with draft images from /plan", async () => {
-			const promptCustomMessage = vi.spyOn(session, "promptCustomMessage").mockResolvedValue(true);
-			const submitted = captureSubmissions();
-
-			await mode.handlePlanModeCommand("do X /skill:grilling", { images: [image("aGk=")] });
-
-			expect(mode.planModeEnabled).toBe(true);
-			expect(submitted).toEqual([]);
-			expect(promptCustomMessage).toHaveBeenCalledTimes(1);
-			const [message] = promptCustomMessage.mock.calls[0] ?? [];
-			expect(message?.customType).toBe(SKILL_PROMPT_MESSAGE_TYPE);
-			expect(message?.details).toMatchObject({ name: "grilling", args: "do X" });
-			expect(message?.content).toContainEqual(image("aGk="));
-		});
-
-		it("clears the /plan draft before awaiting the skill turn", async () => {
-			const turn = Promise.withResolvers<void>();
-			const handleModeCommand = vi.fn((_prompt?: string) => turn.promise);
-			const composer = { clearDraft: vi.fn(), setText: vi.fn() };
-			const command = BUILTIN_MODE_SLASH_COMMANDS.find(candidate => candidate.name === "plan");
-			if (!command?.handleTui) throw new Error("Expected /plan TUI handler");
-
-			const inFlight = command.handleTui(
-				{ name: "plan", args: "do X /skill:grilling", text: "/plan do X /skill:grilling" },
-				{ ctx: { handlePlanModeCommand: handleModeCommand, composer } } as never,
-			);
-			await Promise.resolve();
-			const clearedBeforeTurnFinished = composer.clearDraft.mock.calls.length + composer.setText.mock.calls.length;
-			turn.resolve();
-			await inFlight;
-
-			expect(handleModeCommand.mock.calls[0]?.[0]).toBe("do X /skill:grilling");
-			expect(clearedBeforeTurnFinished).toBe(1);
-		});
-
-		it("propagates a failed skill dispatch so the detached draft can be restored", async () => {
-			const skill = mode.skillCommands.get("skill:grilling");
-			if (!skill) throw new Error("Expected grilling skill");
-			skill.filePath = path.join(tempDir.path(), "missing-skill.md");
-
-			await expect(mode.handlePlanModeCommand("do X /skill:grilling")).rejects.toThrow();
-		});
-
-		it("still submits a non-skill /plan prompt as a normal prompt", async () => {
-			const promptCustomMessage = vi.spyOn(session, "promptCustomMessage").mockResolvedValue(true);
-			const submitted = captureSubmissions();
-
-			await mode.handlePlanModeCommand("just plan the migration");
-
-			expect(mode.planModeEnabled).toBe(true);
-			expect(promptCustomMessage).not.toHaveBeenCalled();
-			expect(submitted).toEqual(["just plan the migration"]);
-		});
 	});
 });

@@ -234,7 +234,6 @@ describe("edit auto-repair", () => {
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
 			getArtifactsDir: () => null,
-			getPlanModeState: () => undefined,
 		});
 		const tool = new EditTool(session, "replace");
 		const result = await tool.execute("call", {

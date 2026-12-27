@@ -25,14 +25,11 @@ import type {
 	CompactOptions,
 	ExtensionLiveSession,
 	ExtensionLiveStartOptions,
-	PlanReviewChoice,
-	PlanReviewRequestedEvent,
 } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { DialogVim } from "../ui/composer/vim-editor";
 import type { SecretPasteAnswer, SecretPasteQuestion } from "../ui/overlays/panels/secret-paste-prompt";
 import type { MCPManager } from "../mcp";
-import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
 import type { RequestTrace } from "../session/request-trace";
 import type { AgentViewSession } from "../session/agent-session-handle";
@@ -602,7 +599,7 @@ export interface InteractiveModeContext {
 	/** How tool activity shows: `display.toolActivity` (reactive, see {@link toolOutputExpanded}). */
 	toolActivity: ToolActivityMode;
 	todoExpanded: boolean;
-	planModeEnabled: boolean;
+	readonly imagineModeEnabled: boolean;
 	goalModeEnabled: boolean;
 	goalModePaused: boolean;
 	loopModeEnabled: boolean;
@@ -610,7 +607,6 @@ export interface InteractiveModeContext {
 	loopPrompt?: string;
 	loopLimit?: LoopLimitRuntime;
 	loopCondition?: LoopConditionConfig;
-	planModePlanFilePath?: string;
 	/** Ctrl+T: thinking hidden (reactive, see {@link toolOutputExpanded}). */
 	hideThinkingBlock: boolean;
 	/**
@@ -983,7 +979,7 @@ export interface InteractiveModeContext {
 	handleAdvisorDumpCommand(isRaw?: boolean): Promise<void>;
 	handleDebugTranscriptCommand(): Promise<void>;
 	handleClearCommand(): Promise<void>;
-	/** User-initiated `/new`: {@link handleClearCommand} plus the `plan.defaultOnStartup` default. */
+	/** User-initiated `/new`: {@link handleClearCommand} plus fresh-session initialization. */
 	handleNewCommand(): Promise<void>;
 	handleFreshCommand(): Promise<void>;
 	handleResetContextCommand(): Promise<void>;
@@ -1128,7 +1124,7 @@ export interface InteractiveModeContext {
 	toggleToolOutputExpansion(): void;
 	setToolsExpanded(expanded: boolean): void;
 	toggleThinkingBlockVisibility(): void;
-	handlePlanModeCommand(
+	handleImagineModeCommand(
 		initialPrompt?: string,
 		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
 	): Promise<boolean>;
@@ -1143,10 +1139,6 @@ export interface InteractiveModeContext {
 	cancelGoalContinuation(): void;
 	disableGoalMode(message?: string): void;
 	pauseLoop(): void;
-	handlePlanApproval(details: PlanApprovalDetails): Promise<void>;
-	resolvePlanReview(reviewId: string, choice: PlanReviewChoice, input?: { feedback?: string; role?: string }): boolean;
-	getPendingPlanReview(): PlanReviewRequestedEvent | undefined;
-	openPlanReview(options?: { fromExtension?: boolean }): Promise<boolean>;
 
 	// Hook UI methods
 	initHooksAndCustomTools(): Promise<void>;

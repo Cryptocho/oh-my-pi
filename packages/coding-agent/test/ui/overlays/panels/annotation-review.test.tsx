@@ -239,7 +239,7 @@ it("requires a second Enter press, not a key release, to discard notes", () => {
 });
 
 panelSuite({
-	dir: "overlays/plan-annotation",
+	dir: "overlays/annotation-review",
 	mount(caseName, corpusCase) {
 		const setup = SETUPS[caseName] ?? { rows: 40 };
 		const env = corpusEnvironment(corpusCase.theme);

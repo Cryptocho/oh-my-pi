@@ -12,7 +12,6 @@
    - `packages/coding-agent/src/tools/conflict-detect.ts` / `conflict-uri.ts` — register/validate conflict regions, expand side tokens, and resolve writes through the internal URL handler.
    - `packages/coding-agent/src/internal-urls/router.ts` — built-in internal resources and their write semantics.
    - `packages/coding-agent/src/tools/auto-generated-guard.ts` — block overwriting generated files.
-   - `packages/coding-agent/src/tools/plan-mode-guard.ts` — resolve paths and enforce plan-mode write policy.
 
 ## Inputs
 
@@ -57,7 +56,7 @@ Single-shot result.
 ## Flow
 
 1. `WriteTool.execute()` unwraps a copied `[path#TAG]` argument and peels a valid read selector from internal URLs so write and read address the same resource. Malformed/range selectors on writable URLs are rejected.
-2. The schema requires `content` for every target, including `proc://<id>/kill`, which ignores it: strict-mode providers would otherwise advertise an optional `content` as nullable and models send `null`. Plan mode allows coordination writes, replies, and `local://` sandbox drafts; other targets are refused before mutation. Hashline display prefixes are stripped from text payloads, but messages, process input, settings, and conflict directives reach their handlers verbatim.
+2. The schema requires `content` for every target, including `proc://<id>/kill`, which ignores it: strict-mode providers would otherwise advertise an optional `content` as nullable and models send `null`. Hashline display prefixes are stripped from text payloads, but messages, process input, settings, and conflict directives reach their handlers verbatim.
 3. It validates URI-like targets. Unknown schemes fail instead of becoming local filenames; prefix with `./` to deliberately create a URI-looking POSIX filename.
 4. If `path` is an internal URL whose handler exposes `write`, the tool delegates to it. `local://` falls through to the session-local filesystem path.
 5. `conflict://...` is one of those handler-owned writes, implemented by `ConflictProtocolHandler` and `tools/conflict-uri.ts`. Scope reads such as `conflict://<id>/ours` are read-only; writable conflict URIs omit the scope. Registered markers are revalidated before replacement.
@@ -78,7 +77,7 @@ Single-shot result.
 10.   Otherwise it treats `path` as a plain filesystem file.
 
 - It rejects high-confidence mis-dispatched read targets: a missing selector-shaped filename with empty content, or a missing semicolon-joined list of selector paths. Existing literal paths win; non-empty content is the escape hatch for a single deliberate selector-shaped filename.
-- Plan-mode policy and path resolution run before mutation. An existing target that is neither a regular file nor a directory (including through a symlink) is refused; existing regular files then pass the generated-file guard, which opens and reads the file head on the main thread and could block forever on such a target.
+- Path resolution runs before mutation. An existing target that is neither a regular file nor a directory (including through a symlink) is refused; existing regular files then pass the generated-file guard, which opens and reads the file head on the main thread and could block forever on such a target.
 - If submitted content ends in an OMP read-truncation notice and covers less than the current source, the overwrite is refused; a missing target is refused too, since the new file would be an incomplete copy. This also applies to text handler-owned resources.
 - ACP bridge `writeTextFile` is tried first when available; otherwise the session writes the content.
 - When the written content starts with `#!` and not `#![`, adds execute bits (`mode | 0o111`, `chmod a+x`) once those bytes are on disk.
@@ -152,9 +151,9 @@ content: ""
 
 ### Writable internal resources
 
-- `agent://<id>` with non-empty `content` sends a message to that peer (delivery receipt text); `agent://all` broadcasts to visible live peers; only the main agent may broadcast, and a subagent's `agent://all` write fails with an error naming direct messages instead. This write is read-approved and allowed in plan mode when messaging is available. `agent://` reads remain output artifacts.
+- `agent://<id>` with non-empty `content` sends a message to that peer (delivery receipt text); `agent://all` broadcasts to visible live peers; only the main agent may broadcast, and a subagent's `agent://all` write fails with an error naming direct messages instead. `agent://` reads remain output artifacts.
 - `agent://<id>?progress` marks the message as an acknowledgement or progress note on something that peer asked: it answers nothing and asks nothing, so the peer's `wait` keeps blocking for the real reply, which is any later plain message. It wakes no relay turn. `agent://all?progress` is rejected.
-- `proc://<id>` sends `content` to service stdin (Enter appended unless already newline-terminated); empty content sends Enter, never cancels. `write({ path: "proc://<id>/kill", content: "" })` cancels a job or owned subagent, or stops a service; `content` is ignored. `proc://<id>/mode` requires `content` of `persist` or `session` to toggle persistence, or `detached` to restart without a PTY and persist beyond the broker. Proc writes require exec approval. Stdin and `/mode` writes are blocked in plan mode; `/kill` is allowed there. Proc reads do not consume job delivery. `/kill` and `/mode` are write-only.
+- `proc://<id>` sends `content` to service stdin (Enter appended unless already newline-terminated); empty content sends Enter, never cancels. `write({ path: "proc://<id>/kill", content: "" })` cancels a job or owned subagent, or stops a service; `content` is ignored. `proc://<id>/mode` requires `content` of `persist` or `session` to toggle persistence, or `detached` to restart without a PTY and persist beyond the broker. Proc writes require exec approval. Proc reads do not consume job delivery. `/kill` and `/mode` are write-only.
 - A registered internal handler with a `write` hook owns its resource semantics (for example, `cfg://`, `agent://`, `proc://`). File-backed schemes (`local://`, `vault://`) have no hook: the router locates the target file (`local://` in the session-local artifact sandbox, `vault://` under the vault root) and the write follows the plain-file path.
 - Unknown URI-like schemes are refused to prevent silent local-file creation. Use `./scheme://...` only when that filename is intentional.
 - Registered read-only schemes (no write policy: `skill://`, `history://`, …) are denied at the approval gate (`<scheme>:// URLs are read-only`) without prompting; `edit` and `ast_edit` targets are denied the same way. A trailing line selector on a write, edit, or bash URL target (`local://notes.md:5`) is refused rather than dropped; only `:raw`/`:conflicts` are peeled.
@@ -182,7 +181,6 @@ content: ""
    - Uses Bun SQLite bindings via `bun:sqlite`.
    - Uses the unified archive utilities in `packages/utils/src/ar`: tar serialization plus gzip/zstd framing for compressed tars, `node:zlib`-backed DEFLATE framing for ZIP, and an ASAR encoder.
 - Session state
-   - Enforces plan-mode write restrictions before mutating the target.
    - Updates file mutation/snapshot state for plain files and conflict resolutions; resolved conflict ids are invalidated.
 - Background work / cancellation
    - Before writing, waits (`ctx.toolCall.earlierSettled`) for the batch's earlier commands and its earlier calls on the same file or on files they cannot name; writes to different files run in parallel, and the batch's last edit or write waits for all the others to settle.

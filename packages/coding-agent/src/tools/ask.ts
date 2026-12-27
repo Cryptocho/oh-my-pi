@@ -5,8 +5,8 @@
  * render the form whole; every other host walks its named fields one prompt
  * at a time through `select`/`input`/`editor`, each prompt
  * titled with the form text around its field and then its question. The model
- * receives the submitted form data as JSON. Outside plan mode a configurable
- * timeout submits the form's preselected values.
+ * receives the submitted form data as JSON. A configurable timeout submits the
+ * form's preselected values.
  */
 
 import { type as arkType } from "@oh-my-pi/omptype";
@@ -619,9 +619,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 
 		const extensionUi = context.ui;
 
-		// Determine timeout based on settings and plan mode
-		const planModeEnabled = this.session.getPlanModeState?.()?.enabled ?? false;
-		const timeout = planModeEnabled ? undefined : askTimeoutMs(this.session.settings);
+		const timeout = askTimeoutMs(this.session.settings);
 		// A message the user queues closes the dialog without cancelling the turn: they moved on, and the
 		// message reaches the agent at the batch boundary. Peer IRC, asides and finished background jobs are
 		// not the user's answer, so the dialog stays open for it.

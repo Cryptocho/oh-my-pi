@@ -24,7 +24,7 @@ use std::{
 };
 
 use crate::{
-	engine::{FileOp, Location, Resolved},
+	engine::{Location, Resolved},
 	error::{EditError, EditResult, Rejection},
 	notebook,
 	path_policy::{PathPolicy, RecoveryGlob, UrlAnswer},
@@ -221,14 +221,6 @@ impl FileCache {
 		self.recovery_misses.clear();
 	}
 
-	/// Enforce plan-mode write restrictions using the host's URL answers.
-	///
-	/// # Errors
-	/// [`EditError::Plan`] when plan mode refuses the write.
-	pub fn enforce_write(&self, display: &str, op: FileOp, move_to: Option<&str>) -> EditResult<()> {
-		self.policy.enforce_write(display, op, move_to, &self.urls)
-	}
-
 	fn read_resolved(&mut self, resolved: &Resolved) -> EditResult<Option<Arc<FileRead>>> {
 		let Location::Disk(path) = &resolved.location;
 		let Some(current) = stamp(path) else {
@@ -367,8 +359,7 @@ mod tests {
 			home_dir:             root.join("home"),
 			url_schemes:          Vec::new(),
 			url_alias_schemes:    Vec::new(),
-			plan_writable_roots:  Vec::new(),
-			plan_active:          false,
+			recovery_roots:       Vec::new(),
 			block_auto_generated: false,
 		})
 	}

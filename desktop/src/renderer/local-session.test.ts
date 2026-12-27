@@ -28,7 +28,7 @@ function state(sessionId: string): RpcSessionState {
 		fastModeEnabled: false,
 		fastModeActive: false,
 		globalFastModeEnabled: false,
-		planModeEnabled: false,
+		imagineModeEnabled: false,
 		extendedContextEnabled: false,
 		computerActive: false,
 		dictationAvailable: false,

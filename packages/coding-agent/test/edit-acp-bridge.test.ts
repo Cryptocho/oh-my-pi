@@ -5,14 +5,12 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import { type EditMode, EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { type EditToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/edit";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
-import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 interface SessionOptions {
 	bridge?: ClientBridge;
-	planMode?: PlanModeState;
 }
 
 function createSession(cwd: string, options: SessionOptions = {}): ToolSession {
@@ -30,7 +28,6 @@ function createSession(cwd: string, options: SessionOptions = {}): ToolSession {
 		allocateOutputArtifact: async () => ({ id: "artifact-1", path: path.join(cwd, "artifact-1.log") }),
 		settings: Settings.isolated({ "edit.enforceSeenLines": false }),
 		getClientBridge: options.bridge ? () => options.bridge : undefined,
-		getPlanModeState: options.planMode ? () => options.planMode : undefined,
 	} as ToolSession;
 }
 
@@ -95,23 +92,20 @@ describe("EditTool ACP write routing", () => {
 		expect(await Bun.file(target).text()).toBe("old\n");
 	});
 
-	it("keeps local plan writes off the ACP bridge", async () => {
-		const planUrl = "local://PLAN.md";
+	it("keeps internal URL writes off the ACP bridge", async () => {
+		const localUrl = "local://notes.md";
 		const { bridge, spy } = makeBridge();
-		const session = createSession(tmp.path(), {
-			bridge,
-			planMode: { enabled: true, planFilePath: planUrl, workflow: "parallel", reentry: false },
-		});
-		const target = resolveLocalUrlToPath(planUrl, session.localProtocolOptions!);
-		await Bun.write(target, "old plan\n");
-		const result = await new EditTool(session, "replace").execute("plan", {
-			path: planUrl,
-			old_string: "old plan",
-			new_string: "new plan",
+		const session = createSession(tmp.path(), { bridge });
+		const target = resolveLocalUrlToPath(localUrl, session.localProtocolOptions!);
+		await Bun.write(target, "old note\n");
+		const result = await new EditTool(session, "replace").execute("local", {
+			path: localUrl,
+			old_string: "old note",
+			new_string: "new note",
 		});
 		expect(result.isError).not.toBe(true);
 		expect(spy).not.toHaveBeenCalled();
-		expect(await Bun.file(target).text()).toBe("new plan\n");
+		expect(await Bun.file(target).text()).toBe("new note\n");
 	});
 
 	it("reports ACP formatting drift and returns the persisted bytes and tag", async () => {

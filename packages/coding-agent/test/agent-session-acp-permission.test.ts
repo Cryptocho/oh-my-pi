@@ -95,7 +95,6 @@ function makeToolSession(bridge: ClientBridge): ToolSession {
 		settings: Settings.isolated({ "edit.mode": "apply_patch" }),
 		getArtifactsDir: () => null,
 		getSessionId: () => null,
-		getPlanModeState: () => undefined,
 		getClientBridge: () => bridge,
 	} as unknown as ToolSession;
 }
@@ -275,8 +274,8 @@ interface SessionOptions {
 
 async function createSession(tools: AgentTool[], options: SessionOptions = {}): Promise<AgentSession> {
 	const mock = options.responses && createMockModel({ responses: options.responses });
-	const model = mock?.model ?? getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+	const model = mock?.model ?? getBundledModel("openai", "gpt-5.5");
+	if (!model) throw new Error("Expected gpt-5.5 model to exist");
 	const getApiKey = options.getApiKey ?? (() => "test-key");
 	const steeringSignal = options.loopSteeringSignal;
 	const agent = new Agent({
@@ -338,7 +337,7 @@ async function makeRunner(config: Record<string, unknown>) {
 	const manager = SessionManager.inMemory(tempDir.path());
 	const auth = await AuthStorage.create(":memory:");
 	authStorages.push(auth);
-	auth.keys.setRuntime("anthropic", "test-key");
+	auth.keys.setRuntime("openai", "test-key");
 	const settings = Settings.isolated({ "compaction.enabled": false, ...config });
 	const registry = new ModelRegistry(auth, tempDir.join("models.yml"));
 	const runner = new ExtensionRunner(
@@ -392,7 +391,7 @@ async function advisorSession(
 ) {
 	const env = await makeRunner(options.config ?? PROMPT_READ);
 	const wrapped = new ExtensionToolWrapper(tool, env.runner) as AgentTool;
-	const primary = createMockModel({ provider: "anthropic", responses: options.primary ?? [] });
+	const primary = createMockModel({ provider: "openai", responses: options.primary ?? [] });
 	session = new AgentSession(
 		withBuiltinRunner(
 			{
@@ -405,14 +404,14 @@ async function advisorSession(
 				settings: env.settings,
 				modelRegistry: env.registry,
 				advisorTools: fixedAdvisorTools(wrapped),
-				advisorStreamFn: createMockModel({ provider: "anthropic", responses: options.advisor }).stream,
+				advisorStreamFn: createMockModel({ provider: "openai", responses: options.advisor }).stream,
 				advisorGetToolContext: toolCall => testToolContext(env.settings, { toolCall }),
 			},
 			env.runner,
 		),
 	);
 	session.setClientBridge(bridge);
-	env.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+	env.settings.setModelRole("advisor", "openai/gpt-5.5");
 	expect(session.setAdvisorEnabled(true)).toBe(true);
 	const advisor = session.getAdvisorAgent();
 	if (!advisor) throw new Error("Missing advisor");

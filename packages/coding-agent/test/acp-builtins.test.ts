@@ -6,7 +6,6 @@ import type { ResetCreditTarget, UsageReport } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as mcpConfigWriter from "@oh-my-pi/pi-coding-agent/mcp/config-writer";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
-import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 import type { AgentSession, AsyncJobSnapshotItem, SessionStats } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -1161,78 +1160,62 @@ describe("settings, MCP, SSH, and context commands", () => {
 	});
 });
 
-describe("/plan in text-mode hosts", () => {
-	/** A host runtime whose plan mode records every switch the command asks for. */
-	function planRuntime(
-		options: {
-			goal?: boolean;
-			restrict?: boolean;
-			planYolo?: boolean;
-			disabled?: boolean;
-			noPlanMode?: boolean;
-			planning?: boolean;
-		} = {},
+describe("/imagine in ACP hosts", () => {
+	function imagineRuntime(
+		options: { enabled?: boolean; unavailable?: boolean; restricted?: boolean; goal?: boolean } = {},
 	) {
 		const { runtime: base, session, output } = createRuntime();
-		if (options.disabled) cfgPlanEnabled.set(base.settings, false);
 		const switches: boolean[] = [];
-		let planning = options.planning === true;
+		let imagining = options.enabled === true;
 		Object.assign(session, {
-			restrictToolNames: options.restrict === true,
-			planYoloConfigured: options.planYolo === true,
+			restrictToolNames: options.restricted === true,
 			getGoalModeState: () => (options.goal ? { enabled: true } : undefined),
-			getPlanModeState: () => (planning ? { enabled: true, planFilePath: "local://PLAN.md" } : undefined),
+		});
+		Object.defineProperty(session, "imagineModeEnabled", {
+			get: () => imagining,
+			set: (enabled: boolean) => {
+				imagining = enabled;
+			},
 		});
 		const runtime: SlashCommandRuntime = {
 			...base,
-			setPlanMode: options.noPlanMode
+			setImagineMode: options.unavailable
 				? undefined
 				: async enabled => {
 						switches.push(enabled);
-						planning = enabled;
+						imagining = enabled;
 					},
 		};
 		return { runtime, output, switches };
 	}
 
-	it("switches once for repeated on and off requests", async () => {
-		const { runtime, switches } = planRuntime();
-		for (const command of ["/plan on", "/plan on", "/plan off", "/plan off"]) {
+	it("applies repeated explicit on and off requests without reversing direction", async () => {
+		const { runtime, switches } = imagineRuntime();
+		for (const command of ["/imagine on", "/imagine on", "/imagine off", "/imagine off"]) {
 			expect(await run(command, runtime)).toEqual(CONSUMED);
 		}
-		expect(switches).toEqual([true, false]);
+		expect(switches).toEqual([true, true, false, false]);
 	});
 
-	it("toggles on a bare /plan and plans a task given as arguments", async () => {
-		const { runtime, switches } = planRuntime();
-		expect(await run("/plan", runtime)).toEqual(CONSUMED);
-		expect(await run("/plan", runtime)).toEqual(CONSUMED);
-		expect(await run("/plan add login", runtime)).toEqual({ prompt: "add login" });
+	it("toggles a bare command and submits an idea once, including Chinese text", async () => {
+		const { runtime, switches } = imagineRuntime();
+		expect(await run("/imagine", runtime)).toEqual(CONSUMED);
+		expect(await run("/imagine", runtime)).toEqual(CONSUMED);
+		expect(await run("/imagine 帮我设计一个有惊喜的离线记账体验", runtime)).toEqual({
+			prompt: "帮我设计一个有惊喜的离线记账体验",
+		});
 		expect(switches).toEqual([true, false, true]);
 	});
 
-	it.each([
-		["plan.enabled is off", { disabled: true }, "plan.enabled"],
-		["a goal is active", { goal: true }, "goal"],
-		["tools are restricted", { restrict: true }, "--no-tools"],
-		["the session runs --plan-yolo", { planYolo: true }, "--plan-yolo"],
-	])("refuses to enter when %s", async (_case, options, reason) => {
-		const { runtime, output, switches } = planRuntime(options);
-		expect(await run("/plan on", runtime)).toEqual(FAILED);
-		expect(output[0]).toContain(reason);
-		expect(switches).toEqual([]);
+	it("is unrestricted by active goals or the host tool roster", async () => {
+		const { runtime, switches } = imagineRuntime({ restricted: true, goal: true });
+		expect(await run("/imagine on", runtime)).toEqual(CONSUMED);
+		expect(switches).toEqual([true]);
 	});
 
-	it("leaves --plan-yolo's plan mode to its own approval", async () => {
-		const { runtime, output, switches } = planRuntime({ planYolo: true, planning: true });
-		expect(await run("/plan off", runtime)).toEqual(FAILED);
-		expect(output[0]).toContain("--plan-yolo");
-		expect(switches).toEqual([]);
-	});
-
-	it("reports plan mode as unavailable where the host has none", async () => {
-		const { runtime, output } = planRuntime({ noPlanMode: true });
-		expect(await run("/plan on", runtime)).toEqual(FAILED);
+	it("reports Imagine unavailable where the host has no toggle callback", async () => {
+		const { runtime, output } = imagineRuntime({ unavailable: true });
+		expect(await run("/imagine on", runtime)).toEqual(FAILED);
 		expect(output[0]).toContain("not available");
 	});
 });

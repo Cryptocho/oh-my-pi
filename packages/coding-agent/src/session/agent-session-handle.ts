@@ -142,6 +142,12 @@ export interface AgentSessionHandle {
 	 * job, live service or running subagent of its own that is not waiting on it).
 	 */
 	readonly hasPendingWake: boolean;
+	/** Whether this conversation's durable Imagine-mode marker is active on its current branch. */
+	readonly imagineModeEnabled: boolean;
+	/** Agent directory backing this session's local memory, when configured. */
+	readonly memoryAgentDir?: string;
+	/** Set the durable, conversation-local Imagine mode on the current branch. */
+	setImagineMode(enabled: boolean): Promise<void>;
 	/** Full message list, including custom message types. */
 	readonly messages: AgentMessage[];
 	/** Current transcript path, or undefined when sessions are disabled. */

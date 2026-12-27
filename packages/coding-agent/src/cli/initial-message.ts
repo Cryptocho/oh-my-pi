@@ -1,5 +1,6 @@
 import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import type { Args } from "./args";
+import { parseSlashCommand } from "../slash-commands/helpers/parse";
 
 export interface InitialMessageInput {
 	parsed: Args;
@@ -61,4 +62,15 @@ export function buildInitialMessage({
 		initialImages: fileImages && fileImages.length > 0 ? fileImages : undefined,
 		initialAudios: fileAudios && fileAudios.length > 0 ? fileAudios : undefined,
 	};
+}
+
+/** Extract a sole explicit positional `/imagine` command, never a prefixed stdin or file payload. */
+export function explicitImagineArgs(
+	text: string,
+	commandStart: number | undefined,
+	otherMessages = 0,
+): string | undefined {
+	if (commandStart !== 0 || otherMessages > 0) return undefined;
+	const command = parseSlashCommand(text);
+	return command?.name === "imagine" ? command.args : undefined;
 }

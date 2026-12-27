@@ -1,9 +1,9 @@
 /**
  * The magic-keyword glow: each enabled keyword standing as prose in the draft
- * (`ultrathink`, `chillax`, …; never inside code or markup) shows its own
- * HSL gradient. The terminal sweeps the gradient across the word on its
- * animation clock (still under reduced motion); a Tern terminal draws the
- * word in the accent with its shimmer effect.
+ * (`ultrathink`, `chillax`, …; never inside code or markup) and a leading
+ * `/imagine` command show an HSL gradient. The terminal sweeps the gradient
+ * across the text on its animation clock (still under reduced motion); a Tern
+ * terminal draws it in the accent with its shimmer effect.
  */
 import type { Settings } from "../../config/settings";
 import { MAGIC_KEYWORDS } from "../../modes/magic-keywords";
@@ -25,6 +25,7 @@ const STOPS = 14;
 /** One sweep of the gradient across a word. */
 export const MAGIC_KEYWORD_PERIOD_MS = 1800;
 const SATURATION = 90;
+const IMAGINE_COMMAND = { word: "/imagine", hue: [0, 330] } as const satisfies GlowingKeyword;
 
 const kPalette = Symbol("magic-keyword.palette");
 
@@ -49,9 +50,18 @@ function palette(keyword: GlowingKeyword): readonly string[] {
 	return stops;
 }
 
+/** The leading `/imagine` command range. */
+function imagineCommandRange(text: string): { readonly from: number; readonly to: number } | undefined {
+	const match = /^(\s*)\/imagine(?=$|\s)/u.exec(text);
+	if (!match) return undefined;
+	const from = match[1]!.length;
+	return { from, to: from + IMAGINE_COMMAND.word.length };
+}
+
 /**
  * A composer decorator glowing the keywords `keywords()` returns (read on every draft change,
- * so settings toggles apply at the next edit); `animate()` false keeps the gradient still.
+ * so settings toggles apply at the next edit) and a leading `/imagine` command; `animate()` false
+ * keeps the gradients still.
  */
 export function magicKeywordDecorator(
 	keywords: () => readonly GlowingKeyword[],
@@ -59,16 +69,23 @@ export function magicKeywordDecorator(
 ): ComposerDecorator {
 	return text => {
 		const active = keywords();
-		if (active.length === 0) return [];
 		const byWord = new Map(active.map(keyword => [keyword.word, keyword]));
+		const imagine = imagineCommandRange(text);
+		if (active.length === 0 && !imagine) return [];
 		const periodMs = animate() ? MAGIC_KEYWORD_PERIOD_MS : undefined;
-		return magicKeywordRanges(text, [...byWord.keys()]).map(({ from, to, word }): ComposerDecoration => ({
+		const decorate = (from: number, to: number, keyword: GlowingKeyword): ComposerDecoration => ({
 			from,
 			to,
 			s: "accent",
 			fx: periodMs ? "shimmer" : undefined,
-			gradient: { stops: palette(byWord.get(word)!), periodMs },
-		}));
+			gradient: { stops: palette(keyword), periodMs },
+		});
+		const keywordDecorations = magicKeywordRanges(text, [...byWord.keys()]).map(({ from, to, word }) =>
+			decorate(from, to, byWord.get(word)!),
+		);
+		return imagine
+			? [decorate(imagine.from, imagine.to, IMAGINE_COMMAND), ...keywordDecorations]
+			: keywordDecorations;
 	};
 }
 

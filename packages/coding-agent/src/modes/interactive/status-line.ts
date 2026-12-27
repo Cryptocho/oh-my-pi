@@ -113,7 +113,6 @@ interface ActiveMeter {
 
 /** Modes and badges the interactive mode pushes. */
 export interface StatusModes {
-	plan?: boolean;
 	goal?: { enabled: boolean; paused: boolean };
 	loop?: { state: "waiting" | "running" | "paused"; limit?: LoopLimitRuntime; condition?: LoopConditionConfig };
 	vim?: StatusFacts["vim"];
@@ -875,7 +874,6 @@ export class SessionStatusLine implements StatusLineModel {
 			...vcsFacts,
 			...(segments.includes("hostname") ? { hostname: (shortHostname ??= os.hostname().split(".")[0]) } : {}),
 			now,
-			...(modes.plan ? { plan: true } : {}),
 			...(modes.goal
 				? {
 						goal: {

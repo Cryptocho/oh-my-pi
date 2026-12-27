@@ -135,7 +135,7 @@ test("the composer bar shows what composer.bar lists, in its order, and leaves o
 			const facts = signal<StatusFacts>({
 				...corpusStatusFacts(),
 				git: { branch: "main", status: { staged: 1, unstaged: 2, untracked: 0 }, pr: null },
-				plan: true,
+				goal: { enabled: true, paused: false },
 			});
 			const items = signal<readonly ComposerBarItem[]>(["git", "mode"]);
 			const { extras, usage, hostChips } = composerFacts({

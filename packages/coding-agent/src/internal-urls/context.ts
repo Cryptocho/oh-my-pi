@@ -58,6 +58,11 @@ export function sessionResolveContext(
 		sessionFile: session.getSessionFile() ?? undefined,
 		sessionStorage: session.sessionManager?.getStorage?.(),
 		experimentalContextManagement: cfgCompactionExperimentalContextManagement.get(session.settings) === true,
+		isImagineMode:
+			!session.isSubagentSession && !session.advisor
+				? () => session.getAgentSession?.()?.imagineModeEnabled === true
+				: undefined,
+		memoryAgentDir: session.getAgentSession?.()?.memoryAgentDir,
 		getSessionBranch: () => getExperimentalContextSession(session).getBranch(),
 		sessionId: owningSessionId(session),
 		agentRegistry: session.agentRegistry,

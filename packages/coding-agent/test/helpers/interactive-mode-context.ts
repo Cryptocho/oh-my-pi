@@ -462,7 +462,6 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		requestShutdown: vi.fn(),
 		restoreCompactionQueueToEditor: vi.fn(),
 		runYieldCompaction: vi.fn(),
-		handlePlanApproval: vi.fn(async () => {}),
 		yieldCompaction: undefined,
 		compactionQueuedMessages: [],
 		shutdownRequested: false,

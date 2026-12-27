@@ -8,12 +8,11 @@ import {
 	validateRestorePrompt,
 	validateToolNames,
 } from "../src/cli/args";
-import { OPTIONAL_VALUE_FLAGS, restartArgv, STRING_VALUE_FLAGS, VALUE_LIKE_STRING_FLAGS } from "../src/cli/flag-tables";
+import { OPTIONAL_VALUE_FLAGS, restartArgv, STRING_VALUE_FLAGS } from "../src/cli/flag-tables";
 import { CliUsageError } from "../src/cli/usage-error";
 
 describe("flag consumption agrees with the restart tables", () => {
 	for (const flag of STRING_VALUE_FLAGS) {
-		if (VALUE_LIKE_STRING_FLAGS.has(flag)) continue;
 		it(`${flag} consumes the next token unconditionally`, () => {
 			let parsed: Args;
 			try {
@@ -30,14 +29,9 @@ describe("flag consumption agrees with the restart tables", () => {
 		});
 	}
 
-	for (const flag of new Set([...VALUE_LIKE_STRING_FLAGS, ...OPTIONAL_VALUE_FLAGS])) {
+	for (const flag of OPTIONAL_VALUE_FLAGS) {
 		it(`${flag} releases a following flag`, () => {
 			expect(parseArgs([flag, "--profile", "work"]).profile).toBe("work");
-			if (!VALUE_LIKE_STRING_FLAGS.has(flag)) return;
-			expect(parseArgs([flag, "work"]).messages).toEqual([]);
-			const inline = parseArgs([`${flag}=--profile`, "work"]);
-			expect(inline.profile).toBeUndefined();
-			expect(inline.messages).toEqual(["work"]);
 		});
 	}
 });
@@ -145,16 +139,6 @@ describe("restartArgv", () => {
 		expect(restartArgv(["--model=a/b", "--thinking", "low", "--no-tools", "--cwd", "/old"], overrides)).toEqual([
 			"--no-tools",
 		]);
-	});
-
-	it("keeps bare --plan as a boolean and preserves a value-like --plan model", () => {
-		const booleanPlan = restartArgv(["--plan", "--continue", "fix the bug"]);
-		expect(booleanPlan).toEqual(["--plan"]);
-		const args = parseArgs([...restored, ...booleanPlan]);
-		expect(args).toMatchObject({ restore: true, resume: "sid", messages: [] });
-		expect(args.plan).toBeUndefined();
-		validateRestoreLaunch(args, true);
-		expect(restartArgv(["--plan", "opus", "--continue", "fix the bug"])).toEqual(["--plan", "opus"]);
 	});
 
 	it("records values for caller-dropped flags without matching consumed or post-separator tokens", () => {

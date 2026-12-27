@@ -7,8 +7,8 @@ const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
 
 it("renders developer messages with their content, not just [developer]", () => {
-	const root = messageNode("user", "/plan");
-	const text = "## Plan\n\n1. Fix the tree selector\n2. Update the HTML export";
+	const root = messageNode("user", "/imagine");
+	const text = "## Design\n\n1. Fix the tree selector\n2. Update the HTML export";
 	treeNode({ type: "message", message: { role: "developer", content: [{ type: "text", text }], timestamp: 2 } }, root);
 	const rendered = renderTreeSelector({ roots: [root], currentLeafId: root.entry.id }, { columns: 120, rows: 60 });
 	expect(rendered).toContain("developer:");

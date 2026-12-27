@@ -84,14 +84,13 @@ pub struct EditPolicy {
 	/// longer lines are rejected.
 	pub max_columns:          u32,
 	pub block_auto_generated: bool,
-	pub plan_active:          bool,
+	/// Local artifact roots where hashline path recovery may rebind safely.
+	pub recovery_roots:       Vec<String>,
 	/// Registered internal URL schemes (router spec keys).
 	pub url_schemes:          Vec<String>,
 	/// The `urlSchemes` whose single-slash `scheme:/x` spelling aliases
 	/// `scheme://x` (spec `singleSlashAlias`).
 	pub url_alias_schemes:    Vec<String>,
-	/// Plain-path roots writable in plan mode.
-	pub plan_writable_roots:  Vec<String>,
 	pub home_dir:             String,
 	/// The payload is a verbatim custom-format string, not JSON.
 	pub raw_input:            bool,
@@ -106,12 +105,7 @@ impl EditPolicy {
 				home_dir:             PathBuf::from(self.home_dir),
 				url_schemes:          self.url_schemes,
 				url_alias_schemes:    self.url_alias_schemes,
-				plan_writable_roots:  self
-					.plan_writable_roots
-					.into_iter()
-					.map(PathBuf::from)
-					.collect(),
-				plan_active:          self.plan_active,
+				recovery_roots:       self.recovery_roots.into_iter().map(PathBuf::from).collect(),
 				block_auto_generated: self.block_auto_generated,
 			},
 			allow_fuzzy:        self.allow_fuzzy,
@@ -127,11 +121,9 @@ impl EditPolicy {
 #[napi(object)]
 pub struct EditUrlResolution {
 	/// Absolute backing file; null when no local file backs the URL.
-	pub path:          Option<String>,
+	pub path:  Option<String>,
 	/// Model-facing refusal (read-only, disabled…); wins over `path`.
-	pub error:         Option<String>,
-	/// Writable while plan mode is active (sandbox-scoped scheme).
-	pub plan_writable: bool,
+	pub error: Option<String>,
 }
 
 /// One file's streamed diff preview.
@@ -530,12 +522,7 @@ async fn resolve_one(resolver: &ResolverCallback, url: &str) -> UrlAnswer {
 		Err(err) => Err(err),
 	};
 	match answer {
-		Ok(answer) => UrlAnswer::from_host(
-			url,
-			answer.path.map(PathBuf::from),
-			answer.error,
-			answer.plan_writable,
-		),
+		Ok(answer) => UrlAnswer::from_host(url, answer.path.map(PathBuf::from), answer.error),
 		Err(err) => UrlAnswer::Refused(err.reason),
 	}
 }
@@ -1020,8 +1007,7 @@ pub fn edit_auto_generated_message(absolute_path: String, display_path: String) 
 		home_dir:             PathBuf::new(),
 		url_schemes:          Vec::new(),
 		url_alias_schemes:    Vec::new(),
-		plan_writable_roots:  Vec::new(),
-		plan_active:          false,
+		recovery_roots:       Vec::new(),
 		block_auto_generated: true,
 	};
 	let mut head = [0u8; 1024];
@@ -1281,8 +1267,7 @@ mod tests {
 				home_dir:             cwd.to_path_buf(),
 				url_schemes:          Vec::new(),
 				url_alias_schemes:    Vec::new(),
-				plan_writable_roots:  Vec::new(),
-				plan_active:          false,
+				recovery_roots:       Vec::new(),
 				block_auto_generated: true,
 			},
 			allow_fuzzy:        true,

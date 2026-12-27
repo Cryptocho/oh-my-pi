@@ -128,6 +128,14 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return this.#field("hasPendingWake");
 	}
 
+	get imagineModeEnabled(): boolean {
+		return this.#field("imagineModeEnabled");
+	}
+
+	setImagineMode(_enabled: boolean): Promise<void> {
+		return Promise.reject(new Error("Imagine mode can only be changed on its owning main session."));
+	}
+
 	get messages(): AgentMessage[] {
 		return mainBridge().remote.callSync("readMessages", this);
 	}

@@ -62,7 +62,6 @@ export interface DebugHost {
 	/** The session the transcript shows (a focused subagent, else the main session); every session-scoped tool reads it. */
 	readonly viewSession: AgentViewSession;
 	readonly settings: Settings;
-	readonly planModeEnabled: boolean;
 	readonly toolOutputExpanded: boolean;
 	readonly hideThinkingBlock: boolean;
 	/** Append a block to the transcript. */
@@ -530,7 +529,6 @@ export class DebugTools {
 		return {
 			model: this.#host.viewSession.model?.id,
 			thinkingLevel: this.#host.viewSession.thinkingLevel,
-			planModeEnabled: this.#host.planModeEnabled,
 			toolOutputExpanded: this.#host.toolOutputExpanded,
 			hideThinkingBlock: this.#host.hideThinkingBlock,
 		};

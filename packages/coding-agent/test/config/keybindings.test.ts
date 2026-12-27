@@ -78,9 +78,9 @@ describe("KeybindingsManager", () => {
 	});
 
 	it("reads chords case-insensitively and in any modifier order, listing them lowercased and deduplicated", () => {
-		const keybindings = inMemory({ "app.plan.toggle": ["Alt+Shift+P" as KeyId, "alt+shift+p"] });
-		expectKeys(keybindings, { "app.plan.toggle": ["alt+shift+p"], "app.model.cycleBackward": ["shift+ctrl+p"] });
-		expect(keybindings.matches(key("\x1b[112;4u", true), "app.plan.toggle")).toBe(true);
+		const keybindings = inMemory({ "app.imagine.toggle": ["Alt+Shift+P" as KeyId, "alt+shift+p"] });
+		expectKeys(keybindings, { "app.imagine.toggle": ["alt+shift+p"], "app.model.cycleBackward": ["shift+ctrl+p"] });
+		expect(keybindings.matches(key("\x1b[112;4u", true), "app.imagine.toggle")).toBe(true);
 		const cycle = matchesEach(keybindings, "app.model.cycleBackward", key("\x1b[112;6u", true), ctrl("p"));
 		expect(cycle).toEqual([true, false]);
 	});
@@ -125,7 +125,7 @@ describe("default keymap", () => {
 	});
 
 	it("removes the Ctrl+Q follow-up default when a user remap already claims it (#1903)", () => {
-		const manager = inMemory({ "app.plan.toggle": "ctrl+q" });
+		const manager = inMemory({ "app.imagine.toggle": "ctrl+q" });
 		setKeybindings(manager);
 		expectKeys(manager, { "app.message.followUp": ["ctrl+enter"] });
 		expect(manager.resolvedBindings()["app.message.followUp"]).toBe("ctrl+enter");
@@ -206,8 +206,8 @@ describe("KeybindingsManager.create", () => {
 	});
 
 	it("accepts keybindings.yaml without writing keybindings.yml", async () => {
-		await Bun.write(path.join(tempDir, "keybindings.yaml"), YAML.stringify({ "app.plan.toggle": "alt+shift+p" }));
-		expectKeys(KeybindingsManager.create(tempDir), { "app.plan.toggle": ["alt+shift+p"] });
+		await Bun.write(path.join(tempDir, "keybindings.yaml"), YAML.stringify({ "app.imagine.toggle": "alt+shift+p" }));
+		expectKeys(KeybindingsManager.create(tempDir), { "app.imagine.toggle": ["alt+shift+p"] });
 		expect(await ymlExists(tempDir)).toBe(false);
 	});
 

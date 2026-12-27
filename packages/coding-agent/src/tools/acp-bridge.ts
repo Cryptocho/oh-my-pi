@@ -1,10 +1,32 @@
 /** Routes file writes through an ACP client's `fs.writeTextFile` so open editor buffers update; OMP artifacts stay on disk. */
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { InternalUrlRouter } from "../internal-urls";
+import { sessionResolveContext } from "../internal-urls/context";
 import type { ToolSession } from ".";
-import { resolvePlanPath, targetsLocalSandbox } from "./plan-mode-guard";
 import { ToolError } from "./tool-errors";
 
-/** Whether a bridge write fits this path: not an internal URL, sandbox artifact, or the active plan file. */
+/** Canonicalize an existing path or a missing tail under its deepest existing ancestor. */
+async function canonicalWritePath(absolutePath: string): Promise<string | undefined> {
+	const tail: string[] = [];
+	for (let current = absolutePath; ; current = path.dirname(current)) {
+		try {
+			return path.join(await fs.realpath(current), ...tail);
+		} catch (error) {
+			if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") return undefined;
+		}
+		try {
+			await fs.lstat(current);
+			return undefined;
+		} catch (error) {
+			if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") return undefined;
+		}
+		if (path.dirname(current) === current) return undefined;
+		tail.unshift(path.basename(current));
+	}
+}
+
+/** Keep session-local artifact paths on disk; route ordinary editor files through the ACP bridge. */
 export async function shouldRouteWriteThroughBridge(
 	session: ToolSession,
 	requestedPath: string,
@@ -12,11 +34,18 @@ export async function shouldRouteWriteThroughBridge(
 ): Promise<boolean> {
 	const router = InternalUrlRouter.instance();
 	if (router.canHandle(requestedPath)) return false;
-	// Tag-based path recovery can rebind `plan.md#tag` onto the sandbox, leaving only the absolute path.
-	if (await targetsLocalSandbox(session, absolutePath)) return false;
-	const state = session.getPlanModeState?.();
-	if (!state?.enabled || !router.canHandle(state.planFilePath)) return true;
-	return absolutePath !== (await resolvePlanPath(session, state.planFilePath));
+	const target = await canonicalWritePath(path.resolve(absolutePath));
+	if (target === undefined) return true;
+	for (const root of router.recoveryRoots(sessionResolveContext(session))) {
+		const canonicalRoot = await canonicalWritePath(path.resolve(root));
+		if (
+			canonicalRoot !== undefined &&
+			(target === canonicalRoot || target.startsWith(`${canonicalRoot}${path.sep}`))
+		) {
+			return false;
+		}
+	}
+	return true;
 }
 
 /** A bridge write's content read back from disk: clients may reformat it, so derive tags from `text`. */

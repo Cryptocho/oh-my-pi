@@ -153,6 +153,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		runStartedAt: undefined,
 		ircWakesPending: false,
 		hasPendingWake: false,
+		imagineModeEnabled: false,
 		ircQueuedFrom: [],
 		isPaused: false,
 		streamMessage: null,
@@ -464,6 +465,14 @@ export class RemoteAgentSession implements AgentViewSession {
 		return typeof pending === "boolean"
 			? pending
 			: hasOwnerWake(computeOwnerWake(this.#asyncJobs, this.#agentRegistry, this.agentId), pending);
+	}
+
+	get imagineModeEnabled(): boolean {
+		return this.#state.imagineModeEnabled;
+	}
+
+	setImagineMode(_enabled: boolean): Promise<void> {
+		return Promise.reject(new Error("Imagine mode can only be changed on its owning main session."));
 	}
 
 	get messages(): AgentMessage[] {

@@ -13,7 +13,6 @@ import {
 	artifactsDirsFromRegistry,
 	resetRegisteredArtifactDirsForTests,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
-import * as planHandoff from "@oh-my-pi/pi-coding-agent/plan-mode/plan-handoff";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
@@ -58,7 +57,6 @@ interface SessionOptions {
 	/** Loaded settings; otherwise isolated settings built from `config`. */
 	settings?: Settings;
 	config?: Config;
-	planMode?: boolean;
 	outputSchema?: unknown;
 	outputSchemaMode?: "strict";
 	sessionAgents?: readonly AgentDefinition[];
@@ -81,7 +79,6 @@ function session(options: SessionOptions = {}): ToolSession {
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getSessionAgents: () => options.sessionAgents ?? [],
-		getPlanModeState: () => (options.planMode ? { enabled: true } : undefined),
 	} as unknown as ToolSession;
 }
 
@@ -246,12 +243,12 @@ describe("structured subagent policy", () => {
 		["no effort hint for a level-tagged agent", effort("m1"), { effort: undefined }],
 		["the effort hint for others", effort("m2"), { effort: "hi" }],
 		[
-			"read-only tools without IRC in plan mode",
-			{ session: { planMode: true }, call: { enableIrc: true } },
+			"enabled isolation and explicit IRC settings",
 			{
-				effectiveAgent: { tools: ["read", "grep", "glob", "web_search", "ast_grep"], spawns: undefined },
-				enableIrc: false,
+				session: { config: { "task.isolation.enabled": true } },
+				call: { isolation: { requested: true }, enableIrc: true },
 			},
+			{ isIsolated: true, enableIrc: true },
 		],
 		[
 			"the caller schema first",
@@ -290,8 +287,7 @@ describe("structured subagent policy", () => {
 		await expect(resolvePolicy(policyCase)).rejects.toThrow(message);
 	});
 
-	it("rejects recursion, plan-mode isolation controls, and plan-mode eval tools before discovery", async () => {
-		const discover = vi.spyOn(discoveryModule, "discoverAgents");
+	it("rejects recursion before discovery while allowing isolation and eval tools", async () => {
 		const previous = Bun.env.PI_BLOCKED_AGENT;
 		Bun.env.PI_BLOCKED_AGENT = "worker";
 		try {
@@ -307,18 +303,19 @@ describe("structured subagent policy", () => {
 			else Bun.env.PI_BLOCKED_AGENT = previous;
 		}
 
-		const planSession = session({ planMode: true });
+		const flexibleSession = session({ config: { "task.isolation.enabled": true } });
 		await expect(
-			resolveEffectiveSubagentPolicy(request({ session: planSession, isolation: { requested: false } })),
-		).rejects.toThrow("isolation, apply, and merge controls are unavailable in plan mode");
-		cfgEvalToolsEnabled.set(planSession.settings, true);
+			resolveEffectiveSubagentPolicy(request({ session: flexibleSession, isolation: { requested: true } })),
+		).resolves.toMatchObject({ isIsolated: true });
+		cfgEvalToolsEnabled.set(flexibleSession.settings, true);
 		const parameters = { type: "object", properties: {} };
 		const descriptor = { name: "word_count", description: "Count words", parameters, language: "python" as const };
-		const customTools = createEvalCustomTools(planSession, [descriptor]);
-		await expect(resolveEffectiveSubagentPolicy(request({ session: planSession, customTools }))).rejects.toThrow(
-			"Eval-defined tools are unavailable in plan mode.",
-		);
-		expect(discover).not.toHaveBeenCalled();
+		const customTools = createEvalCustomTools(flexibleSession, [descriptor]);
+		await expect(
+			resolveEffectiveSubagentPolicy(request({ session: flexibleSession, customTools })),
+		).resolves.toMatchObject({
+			agentName: "worker",
+		});
 	});
 
 	it("reloads project task, retry, and service-tier policy before each launch", async () => {
@@ -466,13 +463,12 @@ describe("structured subagent dispatch", () => {
 		expect(trailingExplicit.modelRolePatternEndIndex).toBe(1);
 	});
 
-	it("suppresses MCP in plan and restricted children while preserving non-plan propagation", async () => {
+	it("suppresses MCP only in restricted children", async () => {
 		mockDiscovery();
 		const mcpManager = {};
 		const getApiKey = async () => "exact-account-key";
 		const options = captureDispatch();
 		for (const runSession of [
-			Object.assign(session({ planMode: true }), { mcpManager }),
 			Object.assign(session(), { mcpManager }),
 			Object.assign(session(), { enableMCP: false }),
 			Object.assign(session(), { mcpManager, restrictToolNames: true, getApiKey }),
@@ -484,11 +480,11 @@ describe("structured subagent dispatch", () => {
 			enableMCP: false,
 			restrictToolNames: true,
 		};
-		expect(options[0]).toMatchObject(suppressed);
-		expect(options[1]).toMatchObject({ enableMCP: true, restrictToolNames: false, mcpManager });
-		expect(options[2]).toMatchObject({ enableMCP: false });
-		expect(options[3]).toMatchObject({ ...suppressed, getApiKey });
-		for (const index of [0, 2, 3]) expect(options[index]?.mcpManager).toBeUndefined();
+		expect(options[0]).toMatchObject({ enableMCP: true, restrictToolNames: false, mcpManager });
+		expect(options[1]).toMatchObject({ enableMCP: false });
+		expect(options[2]).toMatchObject({ ...suppressed, getApiKey });
+		expect(options[1]?.mcpManager).toBeUndefined();
+		expect(options[2]?.mcpManager).toBeUndefined();
 	});
 
 	it("keeps nothing of the spawning session alive in what a parked child retains", async () => {
@@ -647,7 +643,7 @@ describe("structured subagent artifacts and results", () => {
 		expect((await settle()).result).not.toHaveProperty("structuredOutput");
 	});
 
-	it("unregisters and removes a temporary lease when output ID allocation or plan loading fails", async () => {
+	it("unregisters and removes a temporary lease when output ID allocation fails", async () => {
 		mockDiscovery();
 		const remove = vi.spyOn(fs, "rm");
 		const expectLeaseRemoved = async (run: Promise<unknown>, message: string) => {
@@ -666,9 +662,6 @@ describe("structured subagent artifacts and results", () => {
 			},
 		} as unknown as ToolSession["agentOutputManager"];
 		await expectLeaseRemoved(runStructuredSubagent(request({ session: failingSession })), "allocate failed");
-
-		vi.spyOn(planHandoff, "loadOverallPlanReference").mockRejectedValue(new Error("plan unavailable"));
-		await expectLeaseRemoved(runStructuredSubagent(request()), "plan unavailable");
 	});
 
 	it("persists nested patch text in the recovery hint, or names why it could not", async () => {

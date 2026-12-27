@@ -68,7 +68,7 @@ interface AppKeybindings {
 	"app.tree.previousBranch": true;
 	"app.tree.nextBranch": true;
 	"app.tree.graph": true;
-	"app.plan.toggle": true;
+	"app.imagine.toggle": true;
 	"app.history.search": true;
 	"app.stt.pushToTalk": true;
 	"app.stt.toggle": true;
@@ -353,9 +353,9 @@ export const KEYBINDINGS = {
 		defaultKeys: "alt+b",
 		description: "Swap /tree between its branch graph and its entry list",
 	},
-	"app.plan.toggle": {
+	"app.imagine.toggle": {
 		defaultKeys: "alt+shift+p",
-		description: "Toggle plan mode",
+		description: "Toggle Imagine mode",
 	},
 	"app.history.search": {
 		defaultKeys: "ctrl+r",

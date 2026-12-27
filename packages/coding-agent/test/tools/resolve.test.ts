@@ -3,15 +3,11 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import {
 	isPreviewResolutionToolCall,
-	isProposeToolCall,
-	type PlanProposalHandler,
-	proposeDispatchDetails,
 	resolveDispatchDetails,
 	specialToolCommands,
 } from "@oh-my-pi/pi-coding-agent/tools/resolve";
 import type { ToolCommandDispatch } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import {
-	PROPOSE_COMMAND_NAME,
 	REJECT_COMMAND_NAME,
 	RESOLVE_COMMAND_NAME,
 	type ResolveDetails,
@@ -24,7 +20,6 @@ afterAll(() => setCurrentTheme(restoreTheme));
 function createSession(
 	options: {
 		handler?: (input: unknown) => Promise<unknown>;
-		proposalHandler?: PlanProposalHandler;
 		clearPendingInvokers?: () => void;
 	} = {},
 ): ToolSession {
@@ -35,7 +30,6 @@ function createSession(
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated(),
 		peekQueueInvoker: options.handler ? () => options.handler : () => undefined,
-		peekPlanProposalHandler: options.proposalHandler ? () => options.proposalHandler : () => undefined,
 		clearPendingInvokers: options.clearPendingInvokers,
 	};
 }
@@ -92,48 +86,23 @@ describe("special tool commands", () => {
 		expect(result.details).toMatchObject({ action: "discard", reason: "Abandoning the staged edit." });
 		expect(clearRuns).toBe(2);
 	});
-
-	it("routes propose to the plan proposal handler, and fails it when no plan is awaiting approval", async () => {
-		let proposedTitle = "";
-		const proposalHandler: PlanProposalHandler = async (title: string) => {
-			proposedTitle = title;
-			return {
-				content: [{ type: "text", text: "Plan ready for approval." }],
-				details: { planFilePath: "local://demo-plan.md", title, planExists: true },
-			};
-		};
-		const result = await command(createSession({ proposalHandler }), PROPOSE_COMMAND_NAME).execute("call", {
-			title: "demo",
-		});
-		expect(proposedTitle).toBe("demo");
-		expect(getText(result)).toContain("Plan ready for approval.");
-		expect(result.details).toMatchObject({ title: "demo", planFilePath: "local://demo-plan.md" });
-
-		await expect(command(createSession(), PROPOSE_COMMAND_NAME).execute("call", { title: "demo" })).rejects.toThrow(
-			"No plan is awaiting approval",
-		);
-	});
 });
 
 describe("special command tool-call predicates", () => {
 	const bash = (command: string) => ({ name: "bash", arguments: { command } });
 	it.each([
 		// A direct call, or a bash line starting with the command word.
-		[{ name: "resolve" }, true, false],
-		[{ name: "reject" }, true, false],
-		[bash("resolve looks right"), true, false],
-		[bash("reject wrong"), true, false],
-		[{ name: "propose" }, false, true],
-		[bash("propose demo"), false, true],
-		[{ name: "write", arguments: { path: "/tmp/notes.md" } }, false, false],
-		[bash("echo resolve"), false, false],
-		[bash("grep -r resolve src"), false, false],
-		[bash("echo propose demo"), false, false],
-		[{ name: "bash" }, false, false],
-		[{ name: "ask", arguments: {} }, false, false],
-	])("classifies %p (resolution %p, propose %p)", (call, resolution, propose) => {
+		[{ name: "resolve" }, true],
+		[{ name: "reject" }, true],
+		[bash("resolve looks right"), true],
+		[bash("reject wrong"), true],
+		[{ name: "write", arguments: { path: "/tmp/notes.md" } }, false],
+		[bash("echo resolve"), false],
+		[bash("grep -r resolve src"), false],
+		[{ name: "bash" }, false],
+		[{ name: "ask", arguments: {} }, false],
+	])("classifies %p (resolution %p)", (call, resolution) => {
 		expect(isPreviewResolutionToolCall(call)).toBe(resolution);
-		expect(isProposeToolCall(call)).toBe(propose);
 	});
 });
 
@@ -164,20 +133,5 @@ describe("resolution dispatch details", () => {
 		]);
 		expect(resolveDispatchDetails("bash", result)).toBeUndefined();
 		expect(resolveDispatchDetails("resolve", result)).toBeUndefined();
-	});
-
-	it("reads a direct propose result but not a failed one", () => {
-		const details = { planFilePath: "local://demo-plan.md", title: "demo", planExists: true };
-		expect(proposeDispatchDetails(PROPOSE_COMMAND_NAME, { details })).toEqual(details);
-		expect(proposeDispatchDetails(PROPOSE_COMMAND_NAME, { details, isError: true })).toBeUndefined();
-	});
-
-	it("reads the last successful propose dispatch from a bash result", () => {
-		const result = bashResult([
-			{ tool: "propose", mode: "execute", exitCode: 0, inner: { title: "first" } },
-			{ tool: "propose", mode: "execute", exitCode: 1, inner: { title: "failed" } },
-			{ tool: "propose", mode: "execute", exitCode: 0, inner: { title: "second" } },
-		]);
-		expect(proposeDispatchDetails("bash", result)).toEqual({ title: "second" });
 	});
 });

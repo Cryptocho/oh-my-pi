@@ -692,7 +692,7 @@ async fn noop_loop_guard_matches_all_session_cases() {
 #[tokio::test]
 async fn coding_agent_hashline_executor_cases_run_through_session() {
 	let root = fixture("parity_coding_agent_hashline.json");
-	assert_eq!(root["cases"].as_array().expect("executor cases").len(), 16);
+	assert_eq!(root["cases"].as_array().expect("executor cases").len(), 14);
 	assert_eq!(root["skipped"].as_array().expect("TS-only skips").len(), 4);
 
 	let create = Workspace::new(EditMode::Hashline);
@@ -804,43 +804,54 @@ async fn coding_agent_hashline_executor_cases_run_through_session() {
 		))
 	);
 
-	// The session sandbox is a plan-writable root outside the working tree.
+	// A missing authored path may recover to a unique matching session snapshot
+	// under the local artifact root, without relaxing another checkout's
+	// boundary.
 	let sandbox = tempfile::tempdir().expect("sandbox");
 	let sandbox_root = sandbox.path().canonicalize().expect("canonical sandbox");
-	let mut plan = Workspace::new(EditMode::Hashline);
-	plan.config.policy.plan_active = true;
-	plan.config.policy.plan_writable_roots = vec![sandbox_root.clone()];
-	let artifact = sandbox_root.join("cfg-module-hygiene-plan.md");
-	let source = "# Plan\n\n## Context\n- old\n";
+	let mut recovery = Workspace::new(EditMode::Hashline);
+	recovery.config.policy.recovery_roots = vec![sandbox_root.clone()];
+	let artifact = sandbox_root.join("summary.md");
+	let source = "# Summary\n\n## Context\n- old\n";
 	std::fs::write(&artifact, source).expect("write sandbox artifact");
-	let tag = plan
+	let tag = recovery
 		.store
 		.record(&canonical_key(&artifact).into(), source, None);
-	let args =
-		json!({ "input": format!("[cfg-module-hygiene-plan.md#{tag}]\nPUT 4.=4:\n+- new\n") });
-	let outcome = plan
+	let args = json!({ "input": format!("[summary.md#{tag}]\nPUT 4.=4:\n+- new\n") });
+	let outcome = recovery
 		.apply_json(&args, &common::DiskWriter::default())
 		.await
-		.expect("recovers a bare plan-file name onto the plan-writable sandbox in plan mode");
+		.expect("recovers a bare name onto the unique matching session snapshot");
 	assert_eq!(
 		std::fs::read_to_string(&artifact).expect("artifact"),
-		"# Plan\n\n## Context\n- new\n"
+		"# Summary\n\n## Context\n- new\n"
 	);
-	assert!(plan.read("cfg-module-hygiene-plan.md").is_none());
+	assert!(recovery.read("summary.md").is_none());
 	assert!(outcome.text.contains("does not exist"), "{}", outcome.text);
 
-	let mut working_tree = Workspace::new(EditMode::Hashline);
-	working_tree.config.policy.plan_active = true;
-	working_tree.config.policy.plan_writable_roots = vec![sandbox_root];
+	let another_checkout = Workspace::new(EditMode::Hashline);
+	let foreign = sandbox_root.join("foreign.md");
+	std::fs::write(&foreign, source).expect("write another checkout artifact");
+	let tag = another_checkout
+		.store
+		.record(&canonical_key(&foreign).into(), source, None);
+	let args = json!({ "input": format!("[foreign.md#{tag}]\nPUT 4.=4:\n+- should not write\n") });
+	let error = another_checkout
+		.apply_json(&args, &common::DiskWriter::default())
+		.await
+		.expect_err("a matching snapshot in another checkout is not a recovery target");
+	assert!(error.to_string().contains("File not found: foreign.md"), "{error}");
+	assert_eq!(std::fs::read_to_string(&foreign).expect("foreign file"), source);
+
+	let working_tree = Workspace::new(EditMode::Hashline);
 	working_tree.write("real.ts", "a\nb\nc\n");
 	let tag = working_tree.snapshot("real.ts", "a\nb\nc\n", None);
 	let args = json!({ "input": format!("[real.ts#{tag}]\nPUT 2.=2:\n+B\n") });
-	let error = working_tree
+	working_tree
 		.apply_json(&args, &common::DiskWriter::default())
 		.await
-		.expect_err("plan mode still rejects an existing working-tree edit");
-	assert!(error.to_string().contains("working tree is read-only"), "{error}");
-	assert_eq!(working_tree.read("real.ts").as_deref(), Some("a\nb\nc\n"));
+		.expect("ordinary working-tree edits are not mode-gated");
+	assert_eq!(working_tree.read("real.ts").as_deref(), Some("a\nB\nc\n"));
 }
 
 #[tokio::test]

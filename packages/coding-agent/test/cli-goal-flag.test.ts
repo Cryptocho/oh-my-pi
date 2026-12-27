@@ -119,19 +119,16 @@ describe("--goal launch option", () => {
 		}
 	}, 30_000);
 
-	it("rejects positional input, plan startup, resumed sessions, and disabled goal mode", () => {
+	it("rejects positional input, resumed sessions, and disabled goal mode", () => {
 		expect(() => validateGoalStartup(parseArgs(["--goal", "x", "hello"]), true)).toThrow(
 			"--goal cannot be combined with a positional message",
 		);
-		expect(() => validateGoalStartup(parseArgs(["--goal", "x", "--plan-yolo"]), true)).toThrow("--plan-yolo");
+		expect(() => validateGoalStartup(parseArgs(["--goal", "x", "--no-tools"]), true)).toThrow("--no-tools");
 		expect(() => validateGoalLaunch(parseArgs(["--goal", "x", "--continue"]), true)).toThrow(
 			"requires a fresh session",
 		);
 		expect(() => validateGoalLaunch(parseArgs(["--goal", "x"]), false)).toThrow("requires an interactive terminal");
 		expect(() => validateGoalStartup(parseArgs(["--goal", "x"]), false)).toThrow("goal.enabled");
-		expect(() => validateGoalStartup(parseArgs(["--goal", "x"]), true, undefined, true)).toThrow(
-			"plan.defaultOnStartup",
-		);
 	});
 
 	it("starts a fresh goal instead of implicitly resuming a previous transcript", async () => {

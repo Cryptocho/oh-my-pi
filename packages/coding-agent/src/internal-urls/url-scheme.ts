@@ -4,10 +4,10 @@
  */
 
 /**
- * Mutation class of a writable scheme; drives the plan-mode `write` gate.
- * - `workspace`: mutates user/external state; blocked in plan mode.
- * - `sandbox`: session scratch space (local://); allowed in plan mode.
- * - `coordination`: peer messaging (agent://); always allowed. `SchemeWritePolicy.cancels` grants the same per URL.
+ * Kind of mutation a writable scheme performs.
+ * - `workspace`: mutates user/external state.
+ * - `sandbox`: mutates session-local scratch space (local://).
+ * - `coordination`: sends a message or changes session coordination state.
  */
 export type SchemeWriteScope = "workspace" | "sandbox" | "coordination";
 

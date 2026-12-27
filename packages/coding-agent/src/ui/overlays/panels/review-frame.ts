@@ -1,5 +1,5 @@
 /**
- * Chrome shared by the code/annotation and plan reviews' terminal faces: the
+ * Chrome shared by code and annotation review terminal faces: the
  * rounded box (optionally split by a sidebar), the scrolled body with its
  * scrollbar, note callouts, the note editor and key hints.
  */

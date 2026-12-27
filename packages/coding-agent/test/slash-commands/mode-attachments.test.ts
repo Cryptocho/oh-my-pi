@@ -8,14 +8,12 @@ import { draftComposer } from "../helpers/input-harness";
 import { draftParts, submitDraft } from "../helpers/tcodingagen16";
 
 type Attachments = Pick<SubmittedUserInput, "images" | "imageLinks">;
-type InputResult = { images?: ImageContent[]; text?: string };
-
 const laterImage: ImageContent = { type: "image", data: "bmV3", mimeType: "image/png" };
 
-function createHarness(inputResult: InputResult | Promise<InputResult>) {
+function createHarness() {
 	const handler = () => vi.fn(async (_prompt?: string, _input?: Attachments) => true);
 	const handlers = {
-		handlePlanModeCommand: handler(),
+		handleImagineModeCommand: handler(),
 		handleGoalModeCommand: handler(),
 	};
 	const editor = draftComposer([{ type: "image", data: "b2xk", mimeType: "image/png" }], ["file:///old.png"]);
@@ -24,7 +22,7 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 	const ctx = {
 		composer: editor,
 		settings: Settings.isolated(),
-		planModeEnabled: false,
+		imagineModeEnabled: false,
 		goalModeEnabled: false,
 		goalModePaused: false,
 		skillCommands: new Map(),
@@ -35,11 +33,6 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 			queuedMessageCount: 0,
 			customCommands: [],
 			promptTemplates: [],
-			extensionRunner: {
-				hasHandlers: (event: string) => event === "input",
-				emitInput: vi.fn(async () => inputResult),
-				getCommand: () => undefined,
-			},
 		},
 		sessionManager: { putBlob: vi.fn(async () => ({ displayPath: "file:///replacement.png" })) },
 		focusedAgentId: undefined,
@@ -67,69 +60,55 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 }
 
 describe("mode command attachments", () => {
-	it("uses extension-replaced images and regenerated links", async () => {
-		const replacements: ImageContent[] = [{ type: "image", data: "bmV3", mimeType: "image/jpeg" }];
-		const h = createHarness({ images: replacements });
-		await h.submit("/plan inspect this");
-		const input = h.handlePlanModeCommand.mock.calls[0]?.[1];
-		expect(input?.images).toBe(replacements);
-		expect(input?.imageLinks).toEqual(["file:///replacement.png"]);
-		expect(h.attachments()).toEqual([[], []]);
-	});
-
-	it("does not submit images removed by an extension", async () => {
-		const h = createHarness({ text: "/goal keep this private", images: [] });
-		await h.submit("/goal keep this private [Image #1]");
-		expect(h.handleGoalModeCommand).toHaveBeenCalledWith(
-			"keep this private",
-			expect.objectContaining({ images: [] }),
-		);
+	it("passes submitted images and their links to Imagine", async () => {
+		const h = createHarness();
+		await h.submit("/imagine inspect this [Image #1]");
+		const input = h.handleImagineModeCommand.mock.calls[0]?.[1];
+		expect(input?.images).toHaveLength(1);
+		expect(input?.imageLinks).toEqual(["file:///old.png"]);
 		expect(h.attachments()).toEqual([[], []]);
 	});
 
 	it("restores attachments when a mode command does not submit", async () => {
-		const h = createHarness({});
+		const h = createHarness();
 		h.handleGoalModeCommand.mockResolvedValueOnce(false);
 		await h.submit("/goal show [Image #1]");
 		expect(h.editor.pendingImages).toHaveLength(1);
 		expect(h.editor.pendingImageLinks).toEqual(["file:///old.png"]);
 	});
 
-	it.each([
-		["detaches a mode command's images before awaiting input extensions", "/plan inspect this [Image #1]", {}],
-		[
-			"keeps later images when an extension rewrites input into a mode command",
-			"inspect this",
-			{ text: "/plan inspect this" },
-		],
-	])("%s", async (_case, submitted, rewrite: InputResult) => {
-		const inputResult = Promise.withResolvers<InputResult>();
-		const h = createHarness(inputResult.promise);
-		const submission = h.submit(submitted);
+	it("keeps later draft attachments while an Imagine command is settling", async () => {
+		const h = createHarness();
+		const settling = Promise.withResolvers<void>();
+		h.handleImagineModeCommand.mockImplementationOnce(async () => {
+			await settling.promise;
+			return true;
+		});
+		const submission = h.submit("/imagine inspect this [Image #1]");
 		h.typeLaterDraft("later draft");
-		inputResult.resolve(rewrite);
+		settling.resolve();
 		await submission;
-		expect(h.handlePlanModeCommand).toHaveBeenCalled();
-		if (!rewrite.text) expect(h.handlePlanModeCommand.mock.calls[0]?.[1]?.images).toHaveLength(1);
+		expect(h.handleImagineModeCommand).toHaveBeenCalled();
+		expect(h.handleImagineModeCommand.mock.calls[0]?.[1]?.images).toHaveLength(1);
 		expect(h.editor.expandedText()).toBe("later draft");
 		expect(h.attachments()).toEqual([[laterImage], ["file:///later.png"]]);
 	});
 
 	it("restores a failed mode command into an empty editor", async () => {
-		const h = createHarness({});
-		h.handlePlanModeCommand.mockRejectedValueOnce(new Error("plan setup failed"));
-		await h.submit("/plan inspect this [Image #1]");
-		expect(h.editor.expandedText()).toBe(`/plan inspect this <IMG id="1" path="file:///old.png"/>`);
+		const h = createHarness();
+		h.handleImagineModeCommand.mockRejectedValueOnce(new Error("imagine setup failed"));
+		await h.submit("/imagine inspect this [Image #1]");
+		expect(h.editor.expandedText()).toBe(`/imagine inspect this <IMG id="1" path="file:///old.png"/>`);
 		expect(h.editor.pendingImages).toHaveLength(1);
 		expect(h.editor.pendingImageLinks).toEqual(["file:///old.png"]);
-		expect(h.showError).toHaveBeenCalledWith("plan setup failed");
+		expect(h.showError).toHaveBeenCalledWith("imagine setup failed");
 	});
 
 	it.each([
-		["/plan", "handlePlanModeCommand"],
+		["/imagine", "handleImagineModeCommand"],
 		["/goal", "handleGoalModeCommand"],
 	] as const)("restores a failed %s beside a later draft, remapping its image markers", async (command, handler) => {
-		const h = createHarness({});
+		const h = createHarness();
 		h[handler].mockImplementationOnce(async () => {
 			h.typeLaterDraft("later [Image #1]");
 			throw new Error("setup failed");

@@ -22,6 +22,7 @@ import { ConflictProtocolHandler } from "./conflict-protocol";
 import { GitProtocolHandler } from "./git-protocol";
 import { HelpProtocolHandler } from "./help-protocol";
 import { HistoryProtocolHandler } from "./history-protocol";
+import { ImagineProtocolHandler } from "./imagine-protocol";
 import { IssueProtocolHandler, PrProtocolHandler } from "./issue-pr-protocol";
 import { LocalProtocolHandler } from "./local-protocol";
 import { McpProtocolHandler } from "./mcp-protocol";
@@ -108,6 +109,7 @@ export class InternalUrlRouter {
 		this.register(new SkillProtocolHandler());
 		this.register(new RuleProtocolHandler());
 		this.register(new MemoryProtocolHandler());
+		this.register(new ImagineProtocolHandler());
 		this.register(new AgentProtocolHandler());
 		this.register(new HistoryProtocolHandler());
 		this.register(new SessionProtocolHandler());
@@ -145,7 +147,7 @@ export class InternalUrlRouter {
 	 * Install (or replace) the handler for `handler.scheme`. Throws when the spec's write
 	 * policy disagrees with the handler: `write()` exists exactly for `write.via: "handler"`;
 	 * `write.via: "file"` needs a mutable file-backed spec with `locate()`; a `sandbox` scope
-	 * needs a linkable `locateSync()` so {@link sandboxRoots} can locate its root.
+	 * needs a linkable `locateSync()` so the URL filesystem can expose its local root.
 	 */
 	register(handler: ProtocolHandler): void {
 		const { scheme, spec } = handler;
@@ -380,11 +382,8 @@ export class InternalUrlRouter {
 		return registered.handler.locateSync(parsed, context);
 	}
 
-	/**
-	 * Absolute roots of every `sandbox`-scope writable scheme (plan mode keeps them writable), located
-	 * for `context` through {@link locateSync}; {@link register} requires such schemes to be linkable.
-	 */
-	sandboxRoots(context?: ResolveContext): string[] {
+	/** Absolute local artifact roots where hashline tags may safely recover an omitted path. */
+	recoveryRoots(context?: ResolveContext): string[] {
 		const roots: string[] = [];
 		for (const [scheme, handler] of this.#handlers) {
 			if (handler.spec.write?.scope !== "sandbox") continue;

@@ -40,7 +40,6 @@ const taskAgent: AgentDefinition = {
 interface SessionOptions {
 	manager?: AsyncJobManager;
 	agentId?: string;
-	planMode?: boolean;
 }
 
 function createSession(settings: Record<string, unknown> = {}, options: SessionOptions = {}): ToolSession {
@@ -51,7 +50,6 @@ function createSession(settings: Record<string, unknown> = {}, options: SessionO
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getAgentId: () => options.agentId ?? null,
-		getPlanModeState: options.planMode ? () => ({ enabled: true }) : undefined,
 		asyncJobManager: options.manager,
 	} as unknown as ToolSession;
 }
@@ -169,16 +167,13 @@ describe("task.batch schema gating", () => {
 		expect(tool.description).toContain("`effort`");
 	});
 
-	it("keeps isolation boolean-only in the batch item schema, and hides it in plan mode", async () => {
+	it("keeps isolation boolean-only in the batch item schema when enabled", async () => {
 		const settings = { "task.batch": true, "task.isolation.enabled": true };
 		const tool = await taskTool(settings);
 		expect(wireProperties(tool).isolated).toBeUndefined();
 		expect(itemProperties(tool).isolated).toMatchObject({ type: "boolean" });
 		expect(itemProperties(tool).apply).toBeUndefined();
-
-		const planned = await taskTool(settings, { planMode: true });
-		expect(itemProperties(planned).isolated).toBeUndefined();
-		expect(planned.description).not.toContain("`isolated`");
+		expect(tool.description).toContain("`isolated`");
 	});
 
 	it("hides outputSchema and schemaMode from the wire shape and description unless task.structured is on", async () => {

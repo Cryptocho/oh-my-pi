@@ -1,8 +1,5 @@
-Capture reusable lessons in long-term memory; optionally mint/enhance a managed skill in the same call.
+Queue one self-contained lesson to local long-term memory. Include the supporting context or uncertainty needed to interpret it; omit unrelated details.
 
-Use after solving insight likely to pay off again: a non-obvious fix, discovered project convention, or workflow that worked.
+`scope` is required: use `project` for project-specific knowledge and `global` only when clearly meant to apply across projects. Optional `skill` is only for a repeatable procedure worth codifying as `SKILL.md`, not for facts or preferences. Managed skills: isolated `~/.omp/agent/managed-skills`; surfaced as normal skills next session; NEVER touch user-authored skills. Frontmatter: generated from `name` and `description`.
 
-`scope` is required. Choose `project` for knowledge specific to this project; choose `global` only for knowledge that applies across projects.
-`skill` optional; provide only for a repeatable procedure worth codifying as `SKILL.md`, not a fact. Managed skills: isolated `~/.omp/agent/managed-skills`; surfaced as normal skills next session; NEVER touch user-authored skills. Frontmatter: generated from `name` and `description`.
-
-The lesson is queued for local memory, not synchronously saved. Capture sparingly, specifically: one strong reusable lesson > several vague ones.
+The lesson is queued, not synchronously saved.

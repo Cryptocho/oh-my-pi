@@ -19,7 +19,6 @@ import {
 	PROFILE_BOOTSTRAP_BOUNDARY_ARG,
 	STRING_SETTERS,
 	type TableFlagFields,
-	VALUE_LIKE_STRING_FLAGS,
 } from "./flag-tables";
 import { CliUsageError } from "./usage-error";
 
@@ -110,21 +109,13 @@ export function validateRestorePrompt(args: Args): void {
 }
 
 /** Reject startup inputs conflicting with an interactive goal session. */
-export function validateGoalStartup(
-	args: Args,
-	goalEnabled: boolean,
-	pipedInput?: string,
-	planStartsOnStartup = false,
-): void {
+export function validateGoalStartup(args: Args, goalEnabled: boolean, pipedInput?: string): void {
 	if (args.goal === undefined) return;
 	if (args.messages.length > 0 || args.fileArgs.length > 0 || pipedInput !== undefined) {
 		throw new CliUsageError("--goal cannot be combined with a positional message, @file, or stdin prompt.");
 	}
-	if (args.planYolo || args.noTools) {
-		throw new CliUsageError("--goal cannot be combined with --plan-yolo or --no-tools.");
-	}
-	if (planStartsOnStartup) {
-		throw new CliUsageError("--goal cannot be combined with plan.defaultOnStartup; disable startup plan mode first.");
+	if (args.noTools) {
+		throw new CliUsageError("--goal cannot be combined with --no-tools.");
 	}
 	if (!goalEnabled) {
 		throw new CliUsageError("--goal requires goal.enabled to be enabled.");
@@ -182,8 +173,8 @@ export function parseArgs(inputArgs: string[]): Args {
 
 		if (Object.hasOwn(STRING_SETTERS, arg)) {
 			const required = Object.hasOwn(REQUIRED_VALUE_ERRORS, arg);
-			// Built-ins normally consume even a flag-looking value; `--plan` only takes a value-like successor.
-			if (required || VALUE_LIKE_STRING_FLAGS.has(arg) ? valueLike : hasValue) {
+			// Built-ins normally consume even a flag-looking value; required-value flags reject one.
+			if (required ? valueLike : hasValue) {
 				STRING_SETTERS[arg](result, args[++i], arg, PARSE_DEPS);
 			} else if (required) {
 				result.invalidFlagValues.push(REQUIRED_VALUE_ERRORS[arg]);

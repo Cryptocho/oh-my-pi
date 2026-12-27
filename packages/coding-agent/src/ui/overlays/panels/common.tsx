@@ -226,17 +226,17 @@ export function applyEdit(line: LineValue, edit: TextEdit): LineValue | undefine
 	return { text: `${line.text.slice(0, edit.from)}${edit.text}${line.text.slice(edit.to)}`, cursor: edit.cursor };
 }
 
-/** Whether a key moves a review list up: ↑ or vim `k`; shared by the annotation and plan reviews. */
+/** Whether a key moves a review list up: ↑ or vim `k`; shared by review panels. */
 export function isUpKey(id: string, text: string | undefined): boolean {
 	return id === "up" || text === "k";
 }
 
-/** Whether a key moves a review list down: ↓ or vim `j`; shared by the annotation and plan reviews. */
+/** Whether a key moves a review list down: ↓ or vim `j`; shared by review panels. */
 export function isDownKey(id: string, text: string | undefined): boolean {
 	return id === "down" || text === "j";
 }
 
-/** Moves a note chooser's selection on ↑/k or ↓/j, wrapping around; shared by the annotation and plan reviews. */
+/** Moves a note chooser's selection on ↑/k or ↓/j, wrapping around; shared by review panels. */
 export function stepChooser(
 	chooser: { selected: number; readonly entries: readonly unknown[] },
 	id: string,
@@ -318,7 +318,7 @@ export function feedField(
 /**
  * Hand a key or paste to the note `editor` under `root` while `host` is
  * annotating (no editor is drawn otherwise), applying its edits to the draft;
- * shared by the annotation and plan reviews.
+ * shared by review panels.
  */
 export function feedNoteEditor(
 	host: { readonly annotating: boolean; editDraft(edit: TextEdit): void },

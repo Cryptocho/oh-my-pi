@@ -26,12 +26,18 @@ it("get_state reports modes that settings turn on by default, and follows the sl
 			extendedContextEnabled: true,
 			computerActive: true,
 			dictationAvailable: true,
+			imagineModeEnabled: false,
 		});
 
 		for (const command of ["/extended-context off", "/computer off"]) {
 			await client.promptAndWait(command);
 		}
 		expect(await client.getState()).toMatchObject({ extendedContextEnabled: false, computerActive: false });
+
+		await client.promptAndWait("/imagine on");
+		expect(await client.getState()).toMatchObject({ imagineModeEnabled: true });
+		await client.promptAndWait("/imagine off");
+		expect(await client.getState()).toMatchObject({ imagineModeEnabled: false });
 	} finally {
 		await client.stop();
 	}

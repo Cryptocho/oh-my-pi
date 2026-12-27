@@ -161,7 +161,6 @@ export interface SessionToolsHost {
 	/** Promotes every still-queued user steer in admission order; false when none is queued. */
 	steeringArrivalPromote(): boolean;
 	queuedMessageCount(): number;
-	planModeEnabled(): boolean;
 	model(): Model | undefined;
 	/** Monotonic count of forced events (security, explicit rebuilds, mode changes, compaction); see {@link CommittedHead.foldedAtSeq}. */
 	forcedSeq(): number;
@@ -702,6 +701,9 @@ export class SessionTools {
 	#runtimeSelectedToolNames: ReadonlySet<string> | undefined;
 	#baseSystemPrompt: string[];
 	#systemPromptSources: SystemPromptSources | undefined;
+	#modePrompt: string | undefined;
+	#modeAppliedSystemPrompt: string[] | undefined;
+	#modeAppliedBaseSystemPrompt: string[] | undefined;
 	/**
 	 * Per-turn system prompt returned by the builtin `before_agent_start` transform
 	 * ("replace the system prompt for this turn"). While set, base-prompt
@@ -923,7 +925,22 @@ export class SessionTools {
 	 * override.
 	 */
 	#applyAgentSystemPrompt(base: string[]): void {
-		this.#host.agent.setSystemPrompt(this.#turnSystemPromptOverride ?? base);
+		const effectiveBase = this.#turnSystemPromptOverride ?? base;
+		const systemPrompt = this.#modePrompt ? [...effectiveBase, this.#modePrompt] : effectiveBase;
+		this.#modeAppliedSystemPrompt = systemPrompt;
+		this.#modeAppliedBaseSystemPrompt = this.#turnSystemPromptOverride
+			? (this.#lastTurnSystemPromptOverride?.base ?? base)
+			: base;
+		this.#host.agent.setSystemPrompt(systemPrompt);
+	}
+
+	/** Adds or removes the current session's live conversational mode guidance. */
+	setModePrompt(prompt: string | undefined): boolean {
+		const next = prompt?.trim() || undefined;
+		if (next === this.#modePrompt) return false;
+		this.#modePrompt = next;
+		this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
+		return true;
 	}
 
 	/**
@@ -942,12 +959,14 @@ export class SessionTools {
 	 * per-turn override, else the prompt itself, since every other prompt applied to the agent is a base.
 	 */
 	baseOfSystemPrompt(prompt: string[]): string[] {
+		if (prompt === this.#modeAppliedSystemPrompt) return this.#modeAppliedBaseSystemPrompt ?? prompt;
 		return prompt === this.#lastTurnSystemPromptOverride?.prompt ? this.#lastTurnSystemPromptOverride.base : prompt;
 	}
 
 	/** Drops the active per-turn override; later rebuilds fall back to the base prompt. */
 	clearTurnSystemPromptOverride(): void {
 		this.#turnSystemPromptOverride = undefined;
+		this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 	}
 
 	/** The live skill registry: what `skill://` and `/skill:` resolve. */
@@ -1685,12 +1704,7 @@ export class SessionTools {
 	 * Applies an enabled tool set: executable tools follow at once; the head folds only when
 	 * `foldCause` is given or a fold is allowed (see {@link #headFoldAllowed}), else the change is held.
 	 */
-	async #applyActiveToolsByName(
-		toolNames: string[],
-		foldCause?: string,
-		signal?: AbortSignal,
-		leavingPlanMode = false,
-	): Promise<void> {
+	async #applyActiveToolsByName(toolNames: string[], foldCause?: string, signal?: AbortSignal): Promise<void> {
 		const force = foldCause !== undefined;
 		signal?.throwIfAborted();
 		// Special tools are never selected: their presentation follows the command
@@ -1753,11 +1767,9 @@ export class SessionTools {
 			validToolNames.push(name);
 		}
 		if (!commandTransportActive) {
-			// A restore that leaves plan mode builds the roster plan mode is leaving for, while plan state still guards `write`.
-			const planModeEnabled = !leavingPlanMode && this.#host.planModeEnabled();
 			for (const name of SPECIAL_TOOL_NAMES) {
 				const special = this.#toolRegistry.get(name);
-				if (!special || !specialToolApplies(name, { tools, planModeEnabled })) continue;
+				if (!special || !specialToolApplies(name, { tools })) continue;
 				tools.push(this.#wrapToolForAcpPermission(special));
 				validToolNames.push(name);
 			}
@@ -2913,15 +2925,11 @@ export class SessionTools {
 		}, signal);
 	}
 
-	/**
-	 * Restores a non-MCP presentation snapshot plus the MCP selection and non-built-in tools registered after it.
-	 * `leavingPlanMode` presents the roster without plan-mode special tools while the caller keeps plan state until the restore commits.
-	 */
+	/** Restores a non-MCP presentation snapshot plus the MCP selection and non-built-in tools registered after it. */
 	restoreNonMCPToolPresentation(
 		nonMCPToolNames: string[],
 		nonMCPMountedToolNames: string[],
 		registeredToolNames: readonly string[],
-		options?: { leavingPlanMode?: boolean },
 	): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
 			const registered = new Set(registeredToolNames);
@@ -2943,7 +2951,6 @@ export class SessionTools {
 					]),
 				),
 				undefined,
-				options?.leavingPlanMode,
 			);
 		});
 	}
@@ -2958,14 +2965,13 @@ export class SessionTools {
 		normalized: string[],
 		mounted: ReadonlySet<string>,
 		signal?: AbortSignal,
-		leavingPlanMode?: boolean,
 	): Promise<void> {
 		const previousRuntimeSelectedToolNames = this.#runtimeSelectedToolNames;
 		this.#runtimeSelectedToolNames = new Set(
 			normalized.filter(name => !mounted.has(name) && !this.#transportDemotedNames.has(name)),
 		);
 		try {
-			await this.#applyActiveToolsByName(normalized, undefined, signal, leavingPlanMode);
+			await this.#applyActiveToolsByName(normalized, undefined, signal);
 		} catch (error) {
 			this.#runtimeSelectedToolNames = previousRuntimeSelectedToolNames;
 			throw error;

@@ -221,7 +221,7 @@ const SHELL_PROMPT_OPERATOR_RE = /(?:^|\s)(?:&&|\|\||\||2>&1|[<>]{1,2})(?:\s|$)/
 const OMP_STATUS_LINE_RE = /^\s*in:\s+\d+\s+out:\s+\d+(?:\s+cache\s+\S+)?\s+t:\s+\S+\s+tok\/s:\s+\S+/m;
 
 /** Commands whose handler owns the submitted draft, images included: Enter takes it out of the editor first. */
-const DETACHED_DRAFT_COMMANDS = new Set(["plan", "goal", "tan", "omfg", "handoff", "cleanse"]);
+const DETACHED_DRAFT_COMMANDS = new Set(["imagine", "goal", "tan", "omfg", "handoff", "cleanse"]);
 
 function looksLikePastedShellPrompt(code: string): boolean {
 	const firstLine = code.split("\n", 1)[0]?.trimStart() ?? "";
@@ -880,7 +880,7 @@ export class InputController {
 	#customKeyHandler(key: KeyEvent): (() => void) | undefined {
 		const km = this.ctx.keybindings;
 		const actions: [Keybinding, () => void][] = [
-			["app.plan.toggle", () => void this.ctx.handlePlanModeCommand()],
+			["app.imagine.toggle", () => void this.ctx.handleImagineModeCommand()],
 			["app.session.new", () => void this.ctx.handleNewCommand()],
 			["app.session.tree", () => void this.ctx.showTreeSelector()],
 			["app.session.fork", () => void this.ctx.showUserMessageSelector()],
@@ -1704,7 +1704,7 @@ export class InputController {
 				try {
 					slashResult = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached });
 				} catch (error) {
-					// Detached mode commands (plan/goal) rethrow so
+					// Detached mode commands (Imagine/goal) rethrow so
 					// this caller — the one that took the draft's images out of the
 					// editor before dispatch — restores the submission and reports
 					// the error, mirroring `handleFollowUp`'s Ctrl+Enter path.

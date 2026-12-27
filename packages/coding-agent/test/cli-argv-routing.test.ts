@@ -42,13 +42,13 @@ describe("resolveCliArgv", () => {
 		expect(resolveCliArgv([...input])).toEqual({ argv: [...argv] });
 	});
 
-	test("native `--plan` before another flag does not hide a trailing subcommand", () => {
-		expect(resolveCliArgv(["--plan", "--cwd", "/tmp", "update"])).toEqual({ argv: ["update"] });
-		const acpResolved = resolveCliArgv(["--plan", "--model", "opus", "acp"]);
-		expect(acpResolved).toEqual({ argv: ["acp", "--plan", "--model", "opus"] });
+	test("optional `--resume` before another flag does not hide a trailing subcommand", () => {
+		expect(resolveCliArgv(["--resume", "--cwd", "/tmp", "update"])).toEqual({ argv: ["update"] });
+		const acpResolved = resolveCliArgv(["--resume", "--model", "opus", "acp"]);
+		expect(acpResolved).toEqual({ argv: ["acp", "--resume", "--model", "opus"] });
 		if ("argv" in acpResolved) {
 			expect(parseArgs(acpResolved.argv.slice(1)).model).toBe("opus");
 		}
-		expect(resolveCliArgv(["--plan", "acp"])).toEqual({ argv: ["launch", "--plan", "acp"] });
+		expect(resolveCliArgv(["--resume", "acp"])).toEqual({ argv: ["launch", "--resume", "acp"] });
 	});
 });

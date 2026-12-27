@@ -164,7 +164,6 @@ export function Questions({ ask, commands, readOnly }: QuestionsProps) {
 				allowSubmit = false;
 				content = (
 					<>
-						{ask.planFilePath && <pre>{ask.planFilePath}</pre>}
 						{ask.options.map((option, i) => (
 							<button
 								type="button"

@@ -49,7 +49,7 @@ import { isReadTruncationNotice } from "./hashline-format";
 import { unwrapHashlineHeaderPath } from "./hashline-header-path";
 import { hasColumnTruncationClause, isColumnTruncationNotice } from "./output-meta-format";
 import { formatPathRelativeToCwd, probeLiteralPathExists, resolveToCwd, specialFileKind } from "./path-utils";
-import { enforcePlanModeWrite, resolvePlanPath } from "./plan-mode-guard";
+import { resolveWritePath } from "./write-path";
 import { writeFileWithFallback } from "./file-write-fallback";
 import { decodeUtf8Text } from "./read-format";
 import { routeReadThroughBridge } from "./read-summary";
@@ -440,13 +440,13 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const last = candidates.at(-1);
 		if (!last) return null;
 		const fallback: ResolvedArchiveWritePath = {
-			absolutePath: await resolvePlanPath(this.session, last.archivePath, signal),
+			absolutePath: await resolveWritePath(this.session, last.archivePath, signal),
 			archivePath: last.archivePath,
 			archiveSubPath: normalizeArchiveWriteSubPath(last.subPath),
 			exists: false,
 		};
 		for (const { archivePath, subPath } of candidates) {
-			const absolutePath = await resolvePlanPath(this.session, archivePath, signal);
+			const absolutePath = await resolveWritePath(this.session, archivePath, signal);
 			const stat = await statIfExists(absolutePath);
 			if (stat && !stat.isDirectory()) {
 				return { absolutePath, archivePath, archiveSubPath: normalizeArchiveWriteSubPath(subPath), exists: true };
@@ -527,7 +527,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const last = candidates.at(-1);
 		if (!last) return null;
 		const fallback: ResolvedSqliteWritePath = {
-			absolutePath: await resolvePlanPath(this.session, last.sqlitePath, signal),
+			absolutePath: await resolveWritePath(this.session, last.sqlitePath, signal),
 			sqlitePath: last.sqlitePath,
 			...parseSqliteWriteTarget(last.subPath, last.queryString),
 			exists: false,
@@ -535,7 +535,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		let sawExistingNonSqlite = false;
 		for (const { sqlitePath, subPath, queryString } of candidates) {
 			const target = parseSqliteWriteTarget(subPath, queryString);
-			const absolutePath = await resolvePlanPath(this.session, sqlitePath, signal);
+			const absolutePath = await resolveWritePath(this.session, sqlitePath, signal);
 			const stat = await statIfExists(absolutePath);
 			if (!stat || stat.isDirectory()) continue;
 			const kind = specialFileKind(stat);
@@ -587,9 +587,6 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const path = recovered.path;
 		const target = router.writeTarget(path);
 		const policy = target?.spec.write;
-		// Coordination writes touch no files, so neither file gate applies to them.
-		const touchesNoFiles =
-			policy?.scope === "coordination" || (target !== undefined && policy?.cancels?.(target.url) === true);
 		const emitWriteProgress = (byteLength: number, displayPath: string, resolvedPath?: string) =>
 			onUpdate?.({
 				content: [{ type: "text", text: `Writing ${byteLength} bytes to ${shortenPath(displayPath)}...` }],
@@ -621,9 +618,6 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 							),
 						);
 					}
-					if (!touchesNoFiles) {
-						await enforcePlanModeWrite(this.session, path, { op: "update", signal });
-					}
 					emitWriteProgress(cleanBytes, path);
 					const handlerResult = await router.write(
 						path,
@@ -647,14 +641,12 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 					};
 				}
 				// Read-only scheme: the router rejects the write with its uniform error. `via: "file"`
-				// falls through so the pipeline below writes the located target (resolvePlanPath).
+				// falls through so the pipeline below writes the located target (resolveWritePath).
 				if (!policy) await router.write(path, cleanContent);
 			}
 
 			const archive = await this.#resolveArchiveWritePath(path, signal);
 			if (archive) {
-				const op = archive.exists ? "update" : "create";
-				await enforcePlanModeWrite(this.session, archive.archivePath, { op, signal });
 				const displayPath = `${formatPathRelativeToCwd(archive.absolutePath, this.session.cwd)}:${archive.archiveSubPath}`;
 				emitWriteProgress(cleanBytes, displayPath, archive.absolutePath);
 				const result = await this.#writeArchiveEntry(
@@ -671,7 +663,6 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 
 			const sqlite = await this.#resolveSqliteWritePath(path, signal);
 			if (sqlite) {
-				await enforcePlanModeWrite(this.session, sqlite.sqlitePath, { op: "update", signal });
 				emitWriteProgress(cleanBytes, path, sqlite.absolutePath);
 				const result = await this.#writeSqliteRow(path, cleanContent, sqlite);
 				if (stripped) appendNoteToResult(result, STRIPPED_NOTE);
@@ -679,8 +670,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			}
 
 			await assertNotReadSelectorMisfire(path, cleanContent, this.session.cwd);
-			await enforcePlanModeWrite(this.session, path, { op: "create", signal });
-			const absolutePath = await resolvePlanPath(this.session, path, signal);
+			const absolutePath = await resolveWritePath(this.session, path, signal);
 			// A located URL write keeps its URL identity in progress, results, and the hashline header.
 			const displayPath = target ? path : formatPathRelativeToCwd(absolutePath, this.session.cwd);
 			const existing = await fs.stat(absolutePath).catch(() => undefined);

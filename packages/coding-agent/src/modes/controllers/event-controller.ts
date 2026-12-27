@@ -11,7 +11,6 @@ import { formatDuration, isRecord, logger, sanitizeText } from "@oh-my-pi/pi-uti
 import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import { extractTextContent } from "../../commit/utils";
 import { settings } from "../../config/settings";
-import type { PlanApprovalDetails } from "../../plan-mode/approved-plan";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { builtinRunnerFor } from "../../session/agent-session-internal";
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
@@ -73,9 +72,7 @@ import {
 	requestStepSummary,
 	STEP_SUMMARY_PURPOSE,
 } from "../../step-summary/step-summarizer";
-import { PROPOSE_COMMAND_NAME } from "../../tools/details/resolve";
 import type { TodoPhase } from "../../tools/details/todo";
-import { proposeDispatchDetails } from "../../tools/resolve";
 import { cfgSpeechEnabled, cfgSpeechMode } from "../../tts/settings";
 import { SpeechEnhancer } from "../../tts/speech-enhancer";
 import { vocalizer } from "../../tts/vocalizer";
@@ -251,27 +248,6 @@ interface ApprovalPreviewGate {
 	resolve(): void;
 	reject(reason?: unknown): void;
 	started: boolean;
-}
-
-/** `value` as plan approval details, when it has their shape. */
-function planApprovalDetails(value: unknown): PlanApprovalDetails | undefined {
-	if (
-		value &&
-		typeof value === "object" &&
-		"planFilePath" in value &&
-		"title" in value &&
-		"planExists" in value &&
-		typeof value.planFilePath === "string" &&
-		typeof value.title === "string" &&
-		typeof value.planExists === "boolean"
-	) {
-		return {
-			planFilePath: value.planFilePath,
-			title: value.title,
-			planExists: value.planExists,
-		};
-	}
-	return undefined;
 }
 
 /**
@@ -1834,7 +1810,6 @@ export class EventController {
 		// postdates the last completed run.
 		this.#turnUsage.dropStaleStart(this.#lastAgentEndAt);
 		this.#clearApprovalPreviewGates();
-		// A session that started on a plan model has had no switch to announce it.
 		this.ctx.showActiveModelNotice();
 		// A new turn cannot inherit a foreground tool card that never started
 		// executing. A dropped agent_end (for example after a renderer exception)
@@ -3312,33 +3287,6 @@ export class EventController {
 				`Todo update failed${detail ? `: ${detail}` : ". Progress may be stale until todo succeeds."}`,
 				{ hideWithToolActivity: true },
 			);
-		}
-		// A submitted plan carries the approval payload as the `propose` details:
-		// on a direct `propose` result, or on its execute record in a `bash` run.
-		// A failed direct `propose` submitted nothing; a `bash` run is judged by
-		// each record's own exit status, not the outer shell status.
-		const details =
-			event.isError && event.toolName === PROPOSE_COMMAND_NAME
-				? undefined
-				: planApprovalDetails(proposeDispatchDetails(event.toolName, event.result));
-		if (details) {
-			// Dispatch the approval WITHOUT blocking the serialized event
-			// dispatch chain. `handlePlanApproval` -> `#approvePlan` awaits
-			// `session.prompt` for the ENTIRE approved-execution turn; awaiting
-			// it here (this handler runs inside `#runSerialized`) would hold the
-			// single dispatch link for the whole run, so the run's own
-			// agent_start / message_start / tool / coalesced message_update
-			// events queue behind it on `#dispatchTail` and the chat stays blank
-			// until execution finishes (issue #7684, follow-up to #5688 which
-			// only closed the overlay). Detaching frees the link the moment this
-			// handler returns; the approval overlay and the turn's live events
-			// then render. The approval flow surfaces its own failures via
-			// `showError`, so only an unexpected rejection is logged here.
-			void this.ctx.handlePlanApproval(details).catch(err => {
-				logger.warn("Plan approval dispatch failed", {
-					error: err instanceof Error ? err.message : String(err),
-				});
-			});
 		}
 	}
 	/**

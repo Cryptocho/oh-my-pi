@@ -106,19 +106,18 @@ describe("GoalTool", () => {
 		expect(h.runtime.buildContinuationPrompt()).toBeUndefined();
 	});
 
-	it("refuses to create a goal while plan mode is active", async () => {
+	it("allows goal changes while Imagine mode is active", async () => {
 		const h = createToolHarness();
 		const tool = new GoalTool({
 			settings: Settings.isolated(),
 			getGoalRuntime: () => h.runtime,
 			getGoalModeState: h.getState,
-			getPlanModeState: () => ({ enabled: true, planFilePath: "PLAN.md" }),
+			getAgentSession: () => ({ imagineModeEnabled: true }),
 		} as ToolSession);
 
-		await expect(tool.execute("call", { op: "create", objective: "Conflicting goal" })).rejects.toThrow(
-			"Exit plan mode before changing a goal.",
-		);
-		expect(h.getState()).toBeUndefined();
+		const created = await tool.execute("call", { op: "create", objective: "Conflicting goal" });
+		expect(created.details).toMatchObject({ op: "create", goal: { objective: "Conflicting goal" } });
+		expect(h.getState()).toMatchObject({ enabled: true, goal: { objective: "Conflicting goal" } });
 	});
 
 	it("completes with the budget report and flips state to exiting with enabled cleared (fix #1)", async () => {

@@ -93,12 +93,6 @@ export class GoalTool implements AgentTool<typeof goalSchema, GoalToolDetails> {
 		if (!cfgGoalEnabled.get(this.#session.settings)) {
 			throw new ToolError("Goal mode is disabled (goal.enabled).");
 		}
-		if (params.op !== "get") {
-			if (this.#session.getPlanModeState?.()?.enabled) {
-				throw new ToolError("Exit plan mode before changing a goal.");
-			}
-		}
-
 		let response: GoalToolResponse;
 		if (params.op === "create") {
 			const created = await runtime.createGoal(validateObjectiveParams(params, "create"));

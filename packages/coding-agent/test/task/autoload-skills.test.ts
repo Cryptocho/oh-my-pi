@@ -111,7 +111,6 @@ it("delivers a skill added after the parent session's skill list was loaded", as
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
 			getSessionAgents: () => [],
-			getPlanModeState: () => undefined,
 			get skills() {
 				return parentSkills;
 			},

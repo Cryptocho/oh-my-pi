@@ -328,7 +328,7 @@ export class ModelsMentionSource implements MentionSource {
 			}
 		}
 
-		// Check direct role alias matches (`@slow`, `@smol`, `@plan`, `@task`, …).
+		// Check direct role alias matches for configured model roles.
 		const lowerQuery = trimmed.toLowerCase();
 		const roleMatchedSelectors = new Set<string>();
 		const roleItems: MentionItem[] = [];

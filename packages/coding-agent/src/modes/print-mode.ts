@@ -17,6 +17,7 @@ import { toWireEvent } from "../session/loop-end-wire";
 import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
 import { OUTPUT_SCHEMA_NO_RESULT_EXIT_CODE } from "../cli/output-schema";
+import { explicitImagineArgs } from "../cli/initial-message";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../session/messages";
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
@@ -43,7 +44,6 @@ import {
 import { initializeExtensions } from "./runtime-init";
 import { submitCliPrompt } from "./skill-command";
 
-import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
 import { cfgAsyncPrintWake } from "../tools/settings";
 
 /**
@@ -64,8 +64,6 @@ export interface PrintModeOptions {
 	initialCommandStart?: number;
 	/** If true, include thinking blocks in text output */
 	printThoughts?: boolean;
-	/** Whether the caller explicitly started the headless plan flow. */
-	planYolo?: boolean;
 	/** Manager returned by session creation; only print mode waits for its servers. */
 	mcpManager?: MCPManager;
 	/** `--max-time` deadline (epoch ms). It aborts running turns; the background-job wait enforces it itself. */
@@ -236,7 +234,6 @@ async function runPrintModeCore(
 		initialAudios,
 		initialCommandStart,
 		printThoughts,
-		planYolo = false,
 	} = options;
 	session.disableStopTimeTodoReminders();
 
@@ -259,25 +256,6 @@ async function runPrintModeCore(
 			process.stderr.write(`Extension error (${err.extensionPath}): ${err.error}\n`);
 		},
 	});
-
-	// `plan.defaultOnStartup` opens fresh *interactive* sessions in plan mode so a
-	// human can review the plan before it executes. Headless print mode has no
-	// surface to review, approve, or exit a plan from, and the turn carries no
-	// deterministic way out of plan mode — the model must voluntarily submit a
-	// valid plan with `propose`, and when it does not the run strands until
-	// the deadline (issue #8272). So do not honor the startup default here; the
-	// supported headless plan flow is `--plan-yolo` (auto-approve → implement).
-	const planStartupIgnored =
-		cfgPlanDefaultOnStartup.get(session.settings) &&
-		cfgPlanEnabled.get(session.settings) &&
-		session.sessionManager.buildSessionContext().messages.length === 0 &&
-		!session.sessionManager.getEntries().some(entry => entry.type === "mode_change") &&
-		!planYolo;
-	if (planStartupIgnored) {
-		process.stderr.write(
-			"Note: plan.defaultOnStartup is ignored in print mode (no interactive surface to review the plan). Use --plan-yolo for a headless plan flow.\n",
-		);
-	}
 
 	// process.stderr.write is fire-and-forget as well: a diagnostic buffered
 	// behind a backpressured pipe would still be undelivered when runPrintMode
@@ -309,6 +287,7 @@ async function runPrintModeCore(
 		refreshCommands: () => {},
 		reloadBuiltins: () => session.refreshSkillsAndCommands(),
 		mcpManager,
+		setImagineMode: enabled => session.setImagineMode(enabled),
 		reconnectMcpServer: mcpManager
 			? async (name, selected) => {
 					const state = await reconnectMcpManagerServer(mcpManager, name, selected);
@@ -342,9 +321,9 @@ async function runPrintModeCore(
 	// The session's cost-cap refusal when the last admitted turn started; a newer one stopped that turn.
 	let costCapRefusalBeforeTurn = session.costCapRefusal;
 	// The print-mode-dispatched commands. Only commands whose runtime hooks
-	// are real in the headless runtime belong here: each runs a session API
-	// (`/mcp reauth` engine, `session.compact`,
-	// `session.retry`). Commands whose hooks would be stubs
+	// are real in the headless runtime belong here: `/imagine` can toggle the
+	// session mode or return an idea prompt, alongside `/mcp reauth`,
+	// `session.compact`, and `session.retry`. Commands whose hooks would be stubs
 	// (`/reload keep` and friends) stay undispatched, and so does
 	// `/stats`: its dashboard server is in-process (`Bun.serve` inside this
 	// one-shot run), so launching it would open a browser tab that dies with
@@ -354,18 +333,22 @@ async function runPrintModeCore(
 	// behavior of every undispatched command.
 	// Matched with the dispatcher's own parser, so `/compact:focus` and
 	// `/compact focus` are treated alike; `/mcp` dispatches only `reauth`.
-	const PRINT_DISPATCHED_COMMANDS: Record<string, true> = { compact: true, handoff: true, retry: true };
+	const PRINT_DISPATCHED_COMMANDS: Record<string, true> = {
+		compact: true,
+		handoff: true,
+		imagine: true,
+		retry: true,
+	};
 	/**
 	 * Dispatch a CLI-authored message as a local command, if it is one.
 	 * Only CLI-authored input (`messages`, the positional/-p args) is ever
-	 * dispatched. The merged stdin/@file `initialMessage` is attacker-shaped
-	 * end to end — `curl … | omp "summarize"` must never run a slash payload
-	 * from the pipe as a command — so it always prompts the model as text.
+	 * dispatched. Text from stdin or `@file` must never select a local command;
+	 * only a positional command at offset zero (no merged context) dispatches.
 	 * Commands outside the dispatched list keep the historic behavior of
-	 * prompting the model with the literal text. Returns whether the message
-	 * was consumed locally.
+	 * prompting the model with the literal text. Returns `false` for that path,
+	 * `true` for a consumed command, or a prompt to submit once.
 	 */
-	const dispatchCliMessage = async (message: string): Promise<boolean> => {
+	const dispatchCliMessage = async (message: string): Promise<false | true | { prompt: string }> => {
 		const parsed = parseSlashCommand(message);
 		const dispatched =
 			parsed !== null &&
@@ -390,9 +373,8 @@ async function runPrintModeCore(
 		const { executeAcpBuiltinSlashCommand } = await import("../slash-commands/acp-builtins");
 		const refusalBeforeCommand = session.costCapRefusal;
 		const result = await executeAcpBuiltinSlashCommand(message, builtinRuntimeFor());
-		// The allow-list only matches registered commands, so `false` (not a
-		// command) and a `{ prompt }` residual cannot occur; stay defensive.
-		if (result === false || "prompt" in result) return false;
+		if (result === false) return false;
+		if ("prompt" in result) return { prompt: result.prompt };
 		if (result.failed) builtinFailed = true;
 		// A builtin that scheduled a real agent turn (`/retry`) admitted that
 		// turn: its answer (and stop reason) belong to this run.
@@ -616,16 +598,31 @@ async function runPrintModeCore(
 		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, audios, commandStart }));
 	};
 
-	// Inputs run in order. The merged stdin/@file message is never dispatched
-	// (see dispatchCliMessage): it always prompts the model with its text.
+	// Inputs run in order. Merged stdin/@file text stays ordinary prompt text;
+	// only a positional command with no preceding context is dispatched.
 	if (initialMessage !== undefined) {
-		await promptTurn(initialMessage, initialImages, initialCommandStart, initialAudios);
+		const idea = explicitImagineArgs(initialMessage, initialCommandStart, messages.length);
+		const dispatched = idea !== undefined ? await dispatchCliMessage(`/imagine ${idea}`) : false;
+		if (dispatched === true) {
+			readinessDirty = true;
+		} else if (dispatched !== false) {
+			await promptTurn(dispatched.prompt, initialImages, undefined, initialAudios);
+			readinessDirty = true;
+		} else {
+			await promptTurn(initialMessage, initialImages, initialCommandStart, initialAudios);
+		}
 	}
 	// Remaining messages are CLI-authored: dispatch the recovery command as
 	// reached, prompt everything else.
 	for (const message of messages) {
 		if (strictMCPFailure || invalidYieldLoop !== undefined) break;
-		if (await dispatchCliMessage(message)) {
+		const dispatched = await dispatchCliMessage(message);
+		if (dispatched === true) {
+			readinessDirty = true;
+			continue;
+		}
+		if (dispatched !== false) {
+			await promptTurn(dispatched.prompt);
 			readinessDirty = true;
 			continue;
 		}
@@ -730,8 +727,7 @@ async function runPrintModeCore(
 	const costCapped = admittedAgentTurn && !strictMCPFailure && session.costCapRefusal !== costCapRefusalBeforeTurn;
 	// The terminal stop reason decides the process exit code in every output
 	// mode: `--mode json` used to report success for the same turn-fatal error
-	// text mode exits 1 on (issue #11498). Silent aborts (plan-mode compaction
-	// transitions) and aborts initiated by signal teardown stay non-fatal here;
+	// text mode exits 1 on (issue #11498). Silent aborts and signal teardown stay non-fatal here;
 	// postmortem owns the signal-specific exit code (130/143/129).
 	const terminalFailure =
 		invalidYieldLoop === undefined &&

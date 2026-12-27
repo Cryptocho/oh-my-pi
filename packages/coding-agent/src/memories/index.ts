@@ -9,7 +9,14 @@ import type { MemoryScope } from "./queue";
 import readPathTemplate from "../prompts/memories/read-path.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 
-export { getMemoryRoot, memoryDocumentPath, readMemoryDocument } from "./documents";
+export {
+	getMemoryRoot,
+	listStoredProjectMemories,
+	memoryDocumentPath,
+	readMemoryDocument,
+	readStoredProjectMemory,
+} from "./documents";
+export type { StoredProjectMemory } from "./documents";
 export { sanitizeMemoryChange } from "./documents";
 export { enqueueMemoryChange, clearMemoryQueue, startMemoryQueue } from "./queue";
 export type { MemoryChange, MemoryScope } from "./queue";

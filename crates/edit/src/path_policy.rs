@@ -22,7 +22,7 @@ use xutf::{
 };
 
 use crate::{
-	engine::{FileOp, Location, Resolved},
+	engine::{Location, Resolved},
 	error::{EditError, EditResult},
 	scan::{ends_word, is_word, keyword, starts_word},
 };
@@ -32,7 +32,7 @@ use crate::{
 pub enum UrlAnswer {
 	/// A local backing file; normal filesystem canonicalization and stamps
 	/// apply.
-	Backed { path: PathBuf, plan_writable: bool },
+	Backed { path: PathBuf },
 	/// A model-facing host refusal, propagated verbatim.
 	Refused(String),
 }
@@ -40,21 +40,12 @@ pub enum UrlAnswer {
 impl UrlAnswer {
 	/// Map a raw host reply for `url`. A refusal wins over a backing path; a
 	/// reply with neither refuses with `No local file backs <url>`.
-	pub fn from_host(
-		url: &str,
-		path: Option<PathBuf>,
-		error: Option<String>,
-		plan_writable: bool,
-	) -> Self {
+	pub fn from_host(url: &str, path: Option<PathBuf>, error: Option<String>) -> Self {
 		match (path, error) {
 			(_, Some(error)) => Self::Refused(error),
-			(Some(path), None) => Self::Backed { path, plan_writable },
+			(Some(path), None) => Self::Backed { path },
 			(None, None) => Self::Refused(format!("No local file backs {url}")),
 		}
-	}
-
-	const fn plan_writable(&self) -> bool {
-		matches!(self, Self::Backed { plan_writable: true, .. })
 	}
 }
 
@@ -69,9 +60,9 @@ pub struct PathPolicy {
 	/// The [`Self::url_schemes`] whose single-slash `scheme:/x` spelling
 	/// aliases `scheme://x` (host spec `singleSlashAlias`).
 	pub url_alias_schemes:    Vec<String>,
-	/// Plain-path roots that stay writable in plan mode (sandbox directories).
-	pub plan_writable_roots:  Vec<PathBuf>,
-	pub plan_active:          bool,
+	/// Local artifact roots where hashline path recovery may rebind to a
+	/// snapshot from this session, never to another checkout's working tree.
+	pub recovery_roots:       Vec<PathBuf>,
 	pub block_auto_generated: bool,
 }
 
@@ -173,7 +164,7 @@ impl PathPolicy {
 	}
 
 	/// Resolve a filesystem path (never a URL) against `cwd` and `home_dir`,
-	/// lexically normalized so the path written is the path plan mode judged.
+	/// lexically normalized before it is written.
 	fn resolve_path(&self, display: &str) -> PathBuf {
 		let expanded = expand_path(display, &self.home_dir);
 		if expanded.chars().all(|c| c == '/') {
@@ -182,66 +173,24 @@ impl PathPolicy {
 		lexical_absolute(Path::new(&expanded), &self.cwd)
 	}
 
-	/// Enforce plan-mode write restrictions: renames and deletes are refused;
-	/// other writes are allowed only for URL targets whose host answer in
-	/// `urls` is plan-writable and for plain paths under
-	/// [`Self::plan_writable_roots`].
-	///
-	/// # Errors
-	/// [`EditError::Plan`] carrying the model-facing refusal.
-	pub fn enforce_write(
-		&self,
-		display: &str,
-		op: FileOp,
-		move_to: Option<&str>,
-		urls: &HashMap<String, UrlAnswer>,
-	) -> EditResult<()> {
-		if !self.plan_active {
-			return Ok(());
-		}
-		if move_to.is_some() {
-			return Err(EditError::Plan("Plan mode: renaming files is not allowed.".into()));
-		}
-		if op == FileOp::Delete {
-			return Err(EditError::Plan("Plan mode: deleting files is not allowed.".into()));
-		}
-		let display = unwrap_hashline_header_path(display);
-		let writable = match self.address(display) {
-			Address::Url(url) => urls.get(url.as_ref()).is_some_and(UrlAnswer::plan_writable),
-			Address::Path => self.in_plan_writable_root(&self.resolve_path(display)),
-			Address::Refused(_) => false,
-		};
-		if writable {
-			return Ok(());
-		}
-		Err(EditError::Plan(
-			"Plan mode: the working tree is read-only. Write your plan to a local://<slug>-plan.md \
-			 file instead."
-				.into(),
-		))
+	/// Whether hashline tag recovery may rebind a missing filesystem path onto
+	/// a unique snapshot under a session-local artifact root. Internal URLs
+	/// keep their own resolution boundary.
+	pub fn allow_tag_path_recovery(&self, authored: &str, recovered: &Path) -> bool {
+		matches!(self.address(unwrap_hashline_header_path(authored)), Address::Path)
+			&& self.in_recovery_root(recovered)
 	}
 
-	/// True when `absolute` physically lies inside one of
-	/// [`Self::plan_writable_roots`]: both sides are compared by
-	/// [`physical_path`], so a symlink under a root cannot lead outside it.
-	fn in_plan_writable_root(&self, absolute: &Path) -> bool {
+	/// Check roots by physical path so a symlink under an artifact root cannot
+	/// redirect tag recovery into another checkout.
+	fn in_recovery_root(&self, absolute: &Path) -> bool {
 		let Some(target) = physical_path(&lexical_absolute(absolute, &self.cwd)) else {
 			return false;
 		};
-		self.plan_writable_roots.iter().any(|root| {
+		self.recovery_roots.iter().any(|root| {
 			physical_path(&lexical_absolute(root, &self.cwd))
 				.is_some_and(|root| is_within(&target, &root))
 		})
-	}
-
-	/// Whether hashline tag recovery may rebind a missing `authored` path onto
-	/// `recovered`, the one file this session read under the same name and
-	/// tag. Only filesystem paths rebind, and only into a plan-writable root
-	/// (the session's own sandbox): a working-tree file of that name may be
-	/// another checkout's copy, so that case is rejected instead.
-	pub fn allow_tag_path_recovery(&self, authored: &str, recovered: &Path) -> bool {
-		matches!(self.address(unwrap_hashline_header_path(authored)), Address::Path)
-			&& self.in_plan_writable_root(recovered)
 	}
 
 	/// Return the model-facing generated-file rejection, when applicable.
@@ -349,6 +298,10 @@ fn physical_path(path: &Path) -> Option<PathBuf> {
 		tail.push(existing.file_name()?);
 		existing = existing.parent()?;
 	}
+}
+
+fn is_within(path: &Path, root: &Path) -> bool {
+	path == root || path.starts_with(root)
 }
 
 fn expand_path(value: &str, home: &Path) -> String {
@@ -516,10 +469,6 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 		}
 	}
 	out
-}
-
-fn is_within(path: &Path, root: &Path) -> bool {
-	path == root || path.starts_with(root)
 }
 
 /// Trailing-suffix matcher for a missing authored path: the host walks
@@ -819,8 +768,7 @@ mod tests {
 			home_dir:             root.join("home"),
 			url_schemes:          vec!["sbx".into(), "ro".into()],
 			url_alias_schemes:    vec!["sbx".into()],
-			plan_writable_roots:  vec![root.join("sandbox")],
-			plan_active:          false,
+			recovery_roots:       Vec::new(),
 			block_auto_generated: true,
 		}
 	}
@@ -920,35 +868,30 @@ mod tests {
 		}
 	}
 
-	#[cfg(unix)]
 	#[test]
-	fn plan_mode_judges_where_the_write_physically_lands() {
+	fn hashline_recovery_stays_in_local_artifact_roots() {
 		let tmp = tempfile::tempdir().unwrap();
-		let sandbox = tmp.path().join("sandbox");
-		let outside = tmp.path().join("outside");
+		let cwd = tmp.path().join("main");
+		let sandbox = cwd.join("artifacts/local");
+		let other_checkout = tmp.path().join("other-checkout");
 		std::fs::create_dir_all(&sandbox).unwrap();
-		std::fs::create_dir_all(&outside).unwrap();
-		std::os::unix::fs::symlink(&outside, sandbox.join("link")).unwrap();
-		std::os::unix::fs::symlink(outside.join("victim.txt"), sandbox.join("dangling")).unwrap();
-		let mut p = policy(tmp.path());
-		p.plan_active = true;
-		let urls = HashMap::new();
-		let refused = |target: PathBuf| {
-			p.enforce_write(target.to_str().unwrap(), FileOp::Create, None, &urls)
-				.is_err()
-		};
-		assert!(refused(sandbox.join("link/escape.txt")));
-		assert!(refused(sandbox.join("link/new-dir/escape.txt")));
-		assert!(refused(sandbox.join("dangling")));
-		assert!(!refused(sandbox.join("nested/new/plan.md")));
-		// `link/..` is lexical: it names `sandbox/plan.md`, and that is the
-		// path the writer receives.
-		let dotted = sandbox.join("link/../plan.md");
-		assert!(!refused(dotted.clone()));
-		assert_eq!(
-			p.resolve(dotted.to_str().unwrap(), &urls).unwrap().location,
-			Location::Disk(sandbox.join("plan.md"))
-		);
+		std::fs::create_dir_all(&other_checkout).unwrap();
+		let sandbox_file = sandbox.join("note.md");
+		let other_file = other_checkout.join("note.md");
+		std::fs::write(&sandbox_file, "sandbox").unwrap();
+		std::fs::write(&other_file, "other checkout").unwrap();
+		let mut p = policy(&cwd);
+		p.recovery_roots = vec![sandbox.clone()];
+
+		assert!(p.allow_tag_path_recovery("note.md", &sandbox_file));
+		assert!(!p.allow_tag_path_recovery("note.md", &other_file));
+		assert!(!p.allow_tag_path_recovery("local://note.md", &sandbox_file));
+
+		#[cfg(unix)]
+		{
+			std::os::unix::fs::symlink(&other_file, sandbox.join("escape.md")).unwrap();
+			assert!(!p.allow_tag_path_recovery("escape.md", &sandbox.join("escape.md")));
+		}
 	}
 
 	#[test]
@@ -963,10 +906,7 @@ mod tests {
 		assert!(files.take_unresolved().is_empty());
 
 		let backing = tmp.path().join("elsewhere/plan.md");
-		files.provide("sbx://plan.md".into(), UrlAnswer::Backed {
-			path:          backing.clone(),
-			plan_writable: true,
-		});
+		files.provide("sbx://plan.md".into(), UrlAnswer::Backed { path: backing.clone() });
 		let resolved = files.resolve("[sbx://plan.md#AB12]", true).unwrap();
 		assert_eq!(resolved.location, Location::Disk(backing));
 		assert_eq!(resolved.display, "sbx://plan.md");
@@ -977,14 +917,13 @@ mod tests {
 				"ro://a.md",
 				Some(tmp.path().join("a.md")),
 				Some("ro://a.md is read-only".into()),
-				false,
 			),
 		);
 		assert_eq!(
 			files.resolve("ro://a.md", false).unwrap_err().to_string(),
 			"ro://a.md is read-only"
 		);
-		files.provide("ro://gone.md".into(), UrlAnswer::from_host("ro://gone.md", None, None, false));
+		files.provide("ro://gone.md".into(), UrlAnswer::from_host("ro://gone.md", None, None));
 		assert_eq!(
 			files
 				.resolve("ro://gone.md", false)
@@ -993,53 +932,6 @@ mod tests {
 			"No local file backs ro://gone.md"
 		);
 		assert!(files.take_unresolved().is_empty());
-	}
-
-	#[test]
-	fn plan_mode_allows_only_plan_writable_targets() {
-		let tmp = tempfile::tempdir().unwrap();
-		let mut p = policy(tmp.path());
-		p.plan_active = true;
-		let urls = HashMap::from([
-			("sbx://plan.md".to_owned(), UrlAnswer::Backed {
-				path:          tmp.path().join("x/plan.md"),
-				plan_writable: true,
-			}),
-			("ro://a.md".to_owned(), UrlAnswer::Backed {
-				path:          tmp.path().join("sandbox/a.md"),
-				plan_writable: false,
-			}),
-		]);
-		let sandboxed = tmp.path().join("sandbox/plan.md");
-		assert!(
-			p.enforce_write("sbx://plan.md", FileOp::Update, None, &urls)
-				.is_ok()
-		);
-		assert!(
-			p.enforce_write(sandboxed.to_str().unwrap(), FileOp::Create, None, &urls)
-				.is_ok()
-		);
-		for refused in ["ro://a.md", "sbx://other.md", "a"] {
-			assert!(
-				p.enforce_write(refused, FileOp::Update, None, &urls)
-					.unwrap_err()
-					.to_string()
-					.contains("working tree is read-only"),
-				"{refused}"
-			);
-		}
-		assert_eq!(
-			p.enforce_write("sbx://plan.md", FileOp::Delete, None, &urls)
-				.unwrap_err()
-				.to_string(),
-			"Plan mode: deleting files is not allowed."
-		);
-		assert_eq!(
-			p.enforce_write(sandboxed.to_str().unwrap(), FileOp::Update, Some("b"), &urls)
-				.unwrap_err()
-				.to_string(),
-			"Plan mode: renaming files is not allowed."
-		);
 	}
 
 	fn recovery_matches(authored: &str, path: &str, file_type: FileType) -> bool {

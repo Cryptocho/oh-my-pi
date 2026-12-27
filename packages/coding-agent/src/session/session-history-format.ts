@@ -21,7 +21,7 @@ import type {
 	HookMessage,
 	PythonExecutionMessage,
 } from "./messages";
-import { PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "./messages";
+import { LEGACY_PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "./messages";
 import { compactionLabel, compactionSummaryLabel, IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "./compaction/labels";
 import { compactionMarkerLabel } from "./compaction/transcript-label";
 import { portableCompactionSymbols } from "./compaction/portable-symbols";
@@ -40,8 +40,8 @@ export interface HistoryFormatOptions {
 	watchedRoles?: boolean;
 	/**
 	 * Expand the primary agent's injected constraint context — plan mode's rules
-	 * (`plan-mode-context`) and the approved plan it implements
-	 * (`plan-mode-reference`) — verbatim instead of as a truncated one-liner,
+	 * (`plan-mode-context`) and its approved plan (`plan-mode-reference`) —
+	 * verbatim instead of as a truncated one-liner,
 	 * wrapped in a `<primary-context>` tag so a reviewer reads it as the primary's
 	 * instructions, not its own. The advisor sets this: a truncated rule (plan
 	 * mode's "NEVER create files … except the plan file") makes it raise false
@@ -493,7 +493,7 @@ function executionLine(
  * targets.
  */
 export const PRIMARY_CONTEXT_CUSTOM_TYPES: ReadonlySet<string> = new Set([
-	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+	LEGACY_PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	"plan-mode-reference",
 ]);
 

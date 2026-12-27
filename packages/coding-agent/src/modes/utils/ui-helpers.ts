@@ -1075,7 +1075,7 @@ export class UiHelpers {
 				if (text) presentKeyedRow(ctx, `recap:${text}`, () => recapBlock(text));
 			}
 		}
-		// A compaction (or model/plan-mode switch) after the last assistant turn
+		// A compaction (or model switch) after the last assistant turn
 		// rewrote the prompt prefix: the next live turn's miss is expected.
 		if (sessionContext.nextCacheMissExplained) ctx.lastAssistantUsage = undefined;
 

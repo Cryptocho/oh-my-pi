@@ -389,11 +389,11 @@ describe("/fork terminal placement", () => {
 		expect(flagValue(app, "--thinking")).toBe("auto");
 	});
 
-	it("refuses to expose a startup API key, even after a boolean --plan, which a fork otherwise preserves", async () => {
+	it("refuses to expose a startup API key after a boolean flag that a fork preserves", async () => {
 		const secret = "do-not-include-this-key";
 		for (const argv of [
 			["--model", "provider/model", "--api-key", secret, "prompt"],
-			["--plan", "--api-key", secret, "prompt"],
+			["--no-tools", "--api-key", secret, "prompt"],
 		]) {
 			const blocked = createContext({ argv });
 			await blocked.controller.handleForkCommand("pane");
@@ -403,14 +403,14 @@ describe("/fork terminal placement", () => {
 			blocked.expectNothingLaunched();
 		}
 
-		const forked = createContext({ argv: ["--plan", "--model", "old-provider/model-a", "prompt"] });
+		const forked = createContext({ argv: ["--no-tools", "--model", "old-provider/model-a", "prompt"] });
 		await forked.controller.handleForkCommand("pane");
 		const extracted = extractProfileFlags(forked.launched().app);
 		expect(extracted.profile).toBe("active-profile");
 		const startupChild = parseArgs(extracted.argv);
 		expect(startupChild.model).toBe("provider/model");
 		expect(startupChild.messages).toEqual([]);
-		expect(startupChild.plan).toBeUndefined();
+		expect(startupChild.noTools).toBe(true);
 	});
 
 	it("rejects placement forks without a persisted transcript", async () => {

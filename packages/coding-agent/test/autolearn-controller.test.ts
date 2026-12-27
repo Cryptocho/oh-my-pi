@@ -32,7 +32,6 @@ import { cfgAutolearnEnabled } from "@oh-my-pi/pi-coding-agent/autolearn/setting
 class FakeSession {
 	readonly listeners: Array<(event: AgentSessionEvent) => void> = [];
 	readonly captures: string[] = [];
-	planEnabled = false;
 	goalEnabled = false;
 	captureGate: Promise<void> | undefined;
 	captureError: Error | undefined;
@@ -48,10 +47,6 @@ class FakeSession {
 		const error = this.captureError;
 		if (gate) await gate;
 		if (error) throw error;
-	}
-
-	getPlanModeState(): { enabled: boolean } | undefined {
-		return this.planEnabled ? { enabled: true } : undefined;
 	}
 
 	getGoalModeState(): { enabled: boolean } | undefined {
@@ -168,15 +163,6 @@ describe("AutoLearnController", () => {
 		expect(active.captures).toHaveLength(0);
 		active.turn(5);
 		expect(active.captures).toHaveLength(1);
-	});
-
-	it("discards plan-mode tool calls rather than leaking them into the next turn", () => {
-		const session = makeSession();
-		session.planEnabled = true;
-		session.turn(5);
-		session.planEnabled = false;
-		session.turn(1);
-		expect(session.captures).toHaveLength(0);
 	});
 
 	it("stops auto-continuing when disabled mid-session and discards skipped calls", () => {
@@ -767,13 +753,19 @@ describe("buildAutoLearnInstructions", () => {
 		expect(buildAutoLearnInstructions({ manageSkill: false, learn: false })).toBeNull();
 	});
 
-	it("adds explicit local-memory scope guidance whenever learn is available", () => {
-		const withLearn = buildAutoLearnInstructions({ manageSkill: true, learn: true }) ?? "";
-		expect(withLearn).toContain('scope: "project"');
-		expect(withLearn).toContain('"global"');
-		const withoutLearn = buildAutoLearnInstructions({ manageSkill: true, learn: false }) ?? "";
-		expect(withoutLearn).not.toContain('scope: "project"');
+	it("keeps learn guidance and scope instructions exclusive to the learn tool", () => {
+		const manageSkillOnly = buildAutoLearnInstructions({ manageSkill: true, learn: false }) ?? "";
 		const learnOnly = buildAutoLearnInstructions({ manageSkill: false, learn: true }) ?? "";
-		expect(learnOnly).toContain('scope: "project"');
+		const both = buildAutoLearnInstructions({ manageSkill: true, learn: true }) ?? "";
+
+		expect(manageSkillOnly).toContain("`manage_skill`");
+		expect(manageSkillOnly).not.toContain("`scope`");
+		expect(learnOnly).toContain("`learn`");
+		expect(learnOnly).not.toContain("`manage_skill`");
+		expect(learnOnly).toContain("explicit `scope`");
+		expect(learnOnly).toContain("`project`");
+		expect(learnOnly).toContain("`global`");
+		expect(both).toContain(manageSkillOnly);
+		expect(both).toContain(learnOnly);
 	});
 });

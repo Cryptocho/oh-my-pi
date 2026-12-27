@@ -35,7 +35,7 @@ import {
 } from "./cli/args";
 import { isSessionPathArg } from "./cli/flag-tables";
 import type * as FileProcessor from "./cli/file-processor";
-import { buildInitialMessage } from "./cli/initial-message";
+import { buildInitialMessage, explicitImagineArgs } from "./cli/initial-message";
 import { KeybindingsManager } from "./config/keybindings/keybindings";
 import { formatKeyHint } from "./ui/keys/hints";
 import type { SessionPickerOptions } from "./modes/view-model/apps/session-picker";
@@ -57,7 +57,6 @@ import { registerDebugSignal } from "./debug/debug-request";
 import { sanitizeDisplayWarnings } from "./utils/render-utils";
 import {
 	disabledProviderIds,
-	expandRoleAlias,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	modelSelectorProviderHint,
@@ -138,7 +137,6 @@ import { CliUsageError } from "./cli/usage-error";
 import type * as GcAutoCompress from "./cli/gc-auto-compress";
 import { cfgGcAutoCompress } from "./cli/gc-settings";
 import { cfgGoalEnabled } from "./goals/settings";
-import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "./plan-mode/settings";
 
 import { cfgAdvisorEnabled } from "./advisor/settings";
 import { syncRelayInstallsOnStartup } from "./tools/browser/relay/installs";
@@ -874,11 +872,12 @@ async function runInteractiveMode(
 		throw error;
 	}
 
-	const reportErrors = async (run: () => Promise<unknown>): Promise<void> => {
+	const reportErrors = async <T>(run: () => Promise<T>): Promise<T | undefined> => {
 		try {
-			await run();
+			return await run();
 		} catch (error: unknown) {
 			mode.showError(unknownErrorMessage(error));
+			return undefined;
 		}
 	};
 	if (startupGoal !== undefined) await reportErrors(() => mode.startGoalAtStartup(startupGoal));
@@ -896,18 +895,31 @@ async function runInteractiveMode(
 	}
 	// `steer` queues a CLI message into a turn the user may have already started instead of AgentBusyError.
 	const cliPromptHost = { skillCommands: mode.skillCommands, session };
+	const dispatchInitialImagine = async (args: string, images?: ImageContent[]): Promise<void> => {
+		await mode.handleImagineModeCommand(args, images?.length ? { images } : undefined);
+	};
 	if (initialMessage !== undefined) {
-		await reportErrors(() =>
-			submitCliPrompt(cliPromptHost, initialMessage, {
-				images: initialImages,
-				audios: initialAudios,
-				streamingBehavior: "steer",
-				commandStart: initialCommandStart,
-			}),
-		);
+		const idea = explicitImagineArgs(initialMessage, initialCommandStart, initialMessages.length);
+		const dispatched = idea !== undefined && !initialAudios?.length;
+		if (dispatched) await reportErrors(() => dispatchInitialImagine(idea, initialImages));
+		if (!dispatched) {
+			await reportErrors(() =>
+				submitCliPrompt(cliPromptHost, initialMessage, {
+					images: initialImages,
+					audios: initialAudios,
+					streamingBehavior: "steer",
+					commandStart: initialCommandStart,
+				}),
+			);
+		}
 	}
 	for (const message of initialMessages) {
-		await reportErrors(() => submitCliPrompt(cliPromptHost, message, { streamingBehavior: "steer" }));
+		const idea = explicitImagineArgs(message, 0, initialMessages.length - 1);
+		const dispatched = idea !== undefined;
+		if (dispatched) await reportErrors(() => dispatchInitialImagine(idea));
+		if (!dispatched) {
+			await reportErrors(() => submitCliPrompt(cliPromptHost, message, { streamingBehavior: "steer" }));
+		}
 	}
 	mode.settleStartupRun();
 
@@ -1638,31 +1650,9 @@ export async function buildSessionOptions(
 		}
 	}
 
-	if (parsed.planYoloInto !== undefined && !parsed.planYolo) {
-		throw new Error("--plan-yolo-into requires --plan-yolo");
-	}
-	if (parsed.planYolo) {
-		await hydrateModelCaches();
-		const rolePattern = expandRoleAlias(parsed.planYoloInto ?? "@smol", activeSettings);
-		const resolved = resolveCliModel({ cliModel: rolePattern, modelRegistry, preferences: modelMatchPreferences });
-		if (resolved.warning) warn(resolved.warning);
-		if (resolved.error || !resolved.model) {
-			throw new Error(resolved.error ?? `Model "${parsed.planYoloInto ?? "@smol"}" not found`);
-		}
-		if (disabledProviders.has(resolved.model.provider)) {
-			throw new Error(
-				`Provider "${resolved.model.provider}" is disabled. Remove it from disabledProviders to hand off to "${rolePattern}".`,
-			);
-		}
-		if (!modelRegistry.hasConfiguredAuth(resolved.model)) {
-			throw new Error(`No API key for ${resolved.model.provider}/${resolved.model.id}`);
-		}
-		options.planYolo = { target: resolved.model, thinkingLevel: resolved.thinkingLevel };
-	}
-
 	applyStartupScopedModels(options, parsed, scopedModels, activeSettings, restoringSession);
 
-	// First-input titling and replan-driven title refresh both read this one field.
+	// First-input titling and title refresh both read this one field.
 	if (titleSystemPrompt) options.titleSystemPrompt = titleSystemPrompt;
 
 	if (parsed.noTools) {
@@ -1853,9 +1843,8 @@ export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDepen
 
 		const smolModel = parsedArgs.smol ?? $env.PI_SMOL_MODEL;
 		const slowModel = parsedArgs.slow ?? $env.PI_SLOW_MODEL;
-		const planModel = parsedArgs.plan ?? $env.PI_PLAN_MODEL;
-		if (smolModel || slowModel || planModel) {
-			settingsInstance.overrideModelRoles({ smol: smolModel, slow: slowModel, plan: planModel });
+		if (smolModel || slowModel) {
+			settingsInstance.overrideModelRoles({ smol: smolModel, slow: slowModel });
 		}
 
 		// --print-thoughts must surface reasoning, so a passive omitThinking cannot suppress the summaries.
@@ -2211,12 +2200,7 @@ export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDepen
 		normalizeContinueSessionArgs(parsedArgs);
 		validateRestorePrompt(parsedArgs);
 		if (parsedArgs.goal !== undefined) {
-			validateGoalStartup(
-				parsedArgs,
-				cfgGoalEnabled.get(settingsInstance),
-				pipedInput,
-				cfgPlanDefaultOnStartup.get(settingsInstance) && cfgPlanEnabled.get(settingsInstance),
-			);
+			validateGoalStartup(parsedArgs, cfgGoalEnabled.get(settingsInstance), pipedInput);
 		}
 		if (autoPrintNeedsArgPrompt && parsedArgs.messages.length === 0 && parsedArgs.fileArgs.length === 0) {
 			exitWithoutTerminal();
@@ -2259,10 +2243,7 @@ export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDepen
 			subagentEventBus,
 			deferRetryFallbackValidation: true,
 			deferInteractiveStartupWork: isInteractive,
-			deferStartupModelCacheHydration:
-				isInteractive &&
-				deps.createAgentSession === undefined &&
-				!(cfgPlanEnabled.get(settingsInstance) && cfgPlanDefaultOnStartup.get(settingsInstance)),
+			deferStartupModelCacheHydration: isInteractive && deps.createAgentSession === undefined,
 		};
 		const createStartupSession = () =>
 			createSession(
@@ -2684,7 +2665,6 @@ export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDepen
 				initialAudios,
 				initialCommandStart,
 				printThoughts: parsedArgs.printThoughts,
-				planYolo: parsedArgs.planYolo,
 				mcpManager,
 				deadline: sessionOptions.deadline,
 				outputSchema: sessionOptions.outputSchema,

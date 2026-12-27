@@ -376,28 +376,6 @@ describe("AgentSession precise completion stop handling", () => {
 		expect(predSpy).not.toHaveBeenCalled();
 	});
 
-	it("skips while Plan approval is awaiting the operator", async () => {
-		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
-		const { session, mock } = createHarness([]);
-		const started = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		mock.fallback = async () => {
-			started.resolve();
-			await release.promise;
-			return { content: ["Plan is ready."], stopReason: "stop" };
-		};
-		const predSpy = mockEphemeralPrediction(session, ["approve the plan"]);
-
-		const turn = session.prompt("Plan a migration.");
-		await started.promise;
-		session.awaitUserBeforePlanDecision();
-		release.resolve();
-		await turn;
-		await session.waitForIdle();
-
-		expect(predSpy).not.toHaveBeenCalled();
-	});
-
 	it("does not continue after the operator interrupts the turn", async () => {
 		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
 		const { session, mock } = createHarness([]);

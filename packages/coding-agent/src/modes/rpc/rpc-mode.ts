@@ -101,7 +101,6 @@ import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from 
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
 import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
 import { RpcGoalController } from "./rpc-goal";
-import { RpcPlanController } from "./rpc-plan";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
 import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
@@ -1831,17 +1830,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const sessionEvents = new RpcSessionEventForwarder(output);
 
 	const pendingExtensionRequests = new RpcPendingExtensionRequests();
-	// Plan approvals are approval-flagged selects that name the plan file, so the host can open it.
-	const planController = new RpcPlanController(session, (request, signal) =>
-		requestRpcDialog(
-			pendingExtensionRequests,
-			output,
-			{ signal },
-			undefined,
-			{ method: "select", approval: true, ...request },
-			response => parseValueDialogResponse(response, undefined),
-		),
-	);
 	// Live frames go straight to `output`, so `set_event_filter` (session events only) never drops them.
 	const liveBridge = new RpcLiveBridge(session, output, createLiveSession);
 	let lastDictationError: { message: string } | undefined;
@@ -2452,8 +2440,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								}
 							: undefined,
 						signal: builtinAbort.signal,
-						// `--no-ui` hosts show no dialogs, so they cannot approve a plan.
-						setPlanMode: options.headless ? undefined : enabled => planController.setEnabled(enabled),
+						setImagineMode: enabled => session.setImagineMode(enabled),
 						runCommandInBackground: task => {
 							backgroundedBuiltin = true;
 							shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
@@ -2859,7 +2846,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					},
 					todoPhases: session.getTodoPhases(),
 					fastModeEnabled: session.isFastModeEnabled(),
-					planModeEnabled: session.getPlanModeState()?.enabled === true,
+					imagineModeEnabled: session.imagineModeEnabled,
 					globalFastModeEnabled: session.isGlobalFastModeEnabled(),
 					tokensPerSecond: calculateTokensPerSecond(session.messages, session.isStreaming),
 					fastModeActive: session.isFastModeActive(),
@@ -2918,7 +2905,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const goal = session.getGoalModeState()?.goal;
 					desktopStatusLine.reloadSettings();
 					desktopStatusLine.setModes({
-						plan: session.getPlanModeState()?.enabled === true,
 						goal: goal ? { enabled: true, paused: goal.status === "paused" } : undefined,
 					});
 					desktopStatusLine.setRunningSubagents(

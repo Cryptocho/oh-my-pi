@@ -30,8 +30,6 @@ export function noticeFeedback(source: string | undefined): ShowStatusOptions | 
 		case "toolCommands":
 		case "task":
 			return { key: source };
-		case "plan-yolo":
-			return feedback.receipt;
 	}
 }
 

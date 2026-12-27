@@ -111,7 +111,6 @@ class LazyFakeSession {
 	subscribe = () => () => {};
 	registerSessionChangeCallback = () => () => {};
 	getContextUsage = () => undefined;
-	getPlanModeState = () => undefined;
 	getActiveToolNames = (): string[] => [];
 	getAllToolNames = (): string[] => [];
 	switchSession = async () => false;
@@ -131,7 +130,6 @@ class LazyFakeSession {
 	setActiveToolsByName = noop;
 	setClientBridge = noop;
 	setMcpServerInstructionsSource = noop;
-	setPlanModeState = noop;
 	sendCustomMessage = noop;
 	sendUserMessage = noop;
 	compact = noop;

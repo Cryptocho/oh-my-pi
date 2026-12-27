@@ -1075,7 +1075,6 @@ describe("wait", () => {
 				agent: { steer: () => {} } as unknown as Agent,
 				isDisposed: () => false,
 				isStreaming: () => true,
-				planModeEnabled: () => false,
 				emitSessionEvent: async () => {},
 				wakeForIrc: () => {},
 			} as unknown as IrcBridgeHost);

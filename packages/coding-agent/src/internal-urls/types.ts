@@ -96,11 +96,7 @@ export interface SchemeWritePolicy {
 	 * "remote"`, and the handler's {@link ProtocolHandler.edit} hooks.
 	 */
 	edits?: "update";
-	/**
-	 * True when this URL's write only cancels background work (`proc://<id>/kill`), so it
-	 * passes the plan-mode gate like a `coordination`-scoped write. Approval
-	 * still follows {@link SchemeWritePolicy.tier}.
-	 */
+	/** True when this URL's write only cancels background work (`proc://<id>/kill`). */
 	cancels?(url: InternalUrl): boolean;
 	/**
 	 * The local file a handler write of this URL rewrites (`conflict://3` splices the file block 3 lives in), so
@@ -150,7 +146,7 @@ export interface LocateOptions {
 	directory?: boolean;
 	/** Return the path even when the entry does not exist yet (write/bash targets). Never creates anything. */
 	create?: boolean;
-	/** The caller needs a local file (`%load`, plan-mode write checks): report a miss now instead of deferring it to a remote resolve. */
+	/** The caller needs a local file (`%load`): report a miss now instead of deferring it to a remote resolve. */
 	localOnly?: boolean;
 }
 
@@ -334,6 +330,10 @@ export interface ResolveContext {
 	 * feature gate from process-global settings.
 	 */
 	experimentalContextManagement?: boolean;
+	/** Live top-level Imagine mode, exposed only to memory:// project-memory reads. */
+	isImagineMode?: () => boolean;
+	/** Agent directory configured for the calling session's local memory. */
+	memoryAgentDir?: string;
 	/**
 	 * Current live branch owned by the caller's session. `history://current/full`
 	 * uses only this callback; it never falls back to a registry entry, session

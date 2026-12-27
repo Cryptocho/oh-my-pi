@@ -612,7 +612,7 @@ describe("skill:// falls back to an MCP resource with the same URI", () => {
 		);
 		const router = InternalUrlRouter.instance();
 
-		// `%load` and plan-mode writes need a local file; an advertised resource cannot back them.
+		// `%load` and file-backed writes need a local file; an advertised resource cannot back them.
 		await expect(router.requireLocal(skillUri, "load", { skills: [] })).rejects.toThrow("Unknown skill: figma");
 		await expect(router.requireLocal("skill://nope", "load", { skills: [] })).rejects.toThrow("Unknown skill: nope");
 		expect(contacted).toBe(false);

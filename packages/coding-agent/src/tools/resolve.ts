@@ -1,5 +1,5 @@
 /** Staged-action commands, as bash commands (`resolve "<reason>"`) or tools: `resolve`/`reject` apply/discard the pending
- *  preview, `propose` submits the plan; the preview reminder and plan-mode prompt teach the call shape, not the system prompt. */
+ *  preview; the preview reminder teaches the call shape, not the system prompt. */
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult, CustomMessage } from "@oh-my-pi/pi-agent-core";
 import { errorMessage, isRecord, prompt } from "@oh-my-pi/pi-utils";
@@ -7,14 +7,12 @@ import resolveReminderPrompt from "../prompts/system/resolve-reminder.md" with {
 import resolveUnsatisfiedPrompt from "../prompts/system/resolve-unsatisfied.md" with { type: "text" };
 import type { Tool, ToolSession } from ".";
 import {
-	PROPOSE_COMMAND_NAME,
 	REJECT_COMMAND_NAME,
 	RESOLVE_COMMAND_NAME,
 	type ResolveAction,
 	type ResolveDetails,
 	type ResolveInvocation,
 } from "./details/resolve";
-import { earlierCalls, everyCall } from "./earlier-calls";
 import { createReportIssueTool, isAutoQaEnabled } from "./report-tool-issue";
 import { toolCommandCallName, toolCommandDispatches } from "./tool-commands";
 import { ToolError } from "./tool-errors";
@@ -22,9 +20,6 @@ import { ToolError } from "./tool-errors";
 /** Model-visible banner on a staged preview: its diff matches applied-edit output, so without it the model reads the change as applied. */
 export const PREVIEW_PENDING_NOTICE =
 	"Staged as a proposal — files NOT modified yet. To apply: `resolve <one-sentence reason>`. To discard: `reject <one-sentence reason>`.";
-
-/** Handler installed by plan mode; `propose` hands it the plan title and its call's abort signal, which closes a pending review. */
-export type PlanProposalHandler = (title: string, signal?: AbortSignal) => Promise<AgentToolResult<unknown>>;
 
 type ToolCallLike = { name: string; arguments?: Record<string, unknown> };
 
@@ -42,11 +37,6 @@ function isResolutionCommand(name: string | undefined): boolean {
 /** Whether a tool call runs `resolve` or `reject`, directly or via `bash` (SoftToolRequirement compliance check). */
 export function isPreviewResolutionToolCall(toolCall: ToolCallLike): boolean {
 	return isResolutionCommand(toolCommandCallName(toolCall) ?? toolCall.name);
-}
-
-/** Whether an assistant tool call runs `propose`, directly or as a `bash` command (plan-mode decision detection). */
-export function isProposeToolCall(toolCall: ToolCallLike): boolean {
-	return (toolCommandCallName(toolCall) ?? toolCall.name) === PROPOSE_COMMAND_NAME;
 }
 
 function parseResolveInvocation(value: Record<string, unknown>): ResolveInvocation | undefined {
@@ -76,16 +66,6 @@ export function resolveDispatchDetails(toolName: string, result: unknown): Resol
 		if (details) return details;
 	}
 	return undefined;
-}
-
-/** Details of a successful `propose`, direct or the last one dispatched by `bash`; `undefined` when no plan was submitted. */
-export function proposeDispatchDetails(toolName: string, result: unknown): unknown {
-	if (toolName === PROPOSE_COMMAND_NAME) {
-		return isRecord(result) && result.isError !== true ? result.details : undefined;
-	}
-	return toolCommandDispatches(toolName, result).findLast(
-		dispatch => dispatch.tool === PROPOSE_COMMAND_NAME && dispatch.mode === "execute" && dispatch.exitCode === 0,
-	)?.inner;
 }
 
 /** Monotonic suffix making each staged preview's pending-invoker id unique, so stacked previews never clobber one another. */
@@ -176,15 +156,12 @@ async function resolvePendingAction(
 		return result;
 	}
 	session.clearPendingInvokers?.();
-	const proposeHint = session.peekPlanProposalHandler?.()
-		? ` To submit the plan for approval, use \`${PROPOSE_COMMAND_NAME}\` with its title instead.`
-		: "";
 	if (action === "apply") {
 		throw new ToolError(
-			`No pending action to apply — \`${RESOLVE_COMMAND_NAME}\` is only valid while a staged preview is pending.${proposeHint}`,
+			`No pending action to apply — \`${RESOLVE_COMMAND_NAME}\` is only valid while a staged preview is pending.`,
 		);
 	}
-	const text = `Nothing to reject; no pending action remains.${proposeHint}`;
+	const text = "Nothing to reject; no pending action remains.";
 	return { content: [{ type: "text", text }], details: { action, reason } satisfies ResolveDetails };
 }
 
@@ -196,18 +173,13 @@ const reasonSchema = (gerund: string) =>
 const resolveSchema = reasonSchema("applying");
 const rejectSchema = reasonSchema("discarding");
 
-const proposeSchema = type({
-	title: type("string").describe("Plan slug matching local://<slug>-plan.md."),
-	"+": "reject",
-});
-
 const COMMAND_TOOL_FLAGS = { strict: true, intent: "omit", approval: "read" } as const;
 const STAGED_ACTION_TOOLS = [
 	{ action: "apply", name: RESOLVE_COMMAND_NAME, label: "Resolve", verb: "Apply", parameters: resolveSchema },
 	{ action: "discard", name: REJECT_COMMAND_NAME, label: "Reject", verb: "Discard", parameters: rejectSchema },
 ] as const;
 
-/** Tools behind the session's single-string special commands: `resolve`, `reject`, `propose`, and `report_issue` under Auto-QA. */
+/** Tools behind the session's single-string special commands: `resolve`, `reject`, and `report_issue` under Auto-QA. */
 export function specialToolCommands(session: ToolSession): Tool[] {
 	const tools: Tool[] = STAGED_ACTION_TOOLS.map(
 		({ action, name, label, verb, parameters }): AgentTool<typeof resolveSchema> => ({
@@ -220,36 +192,6 @@ export function specialToolCommands(session: ToolSession): Tool[] {
 			execute: async (_toolCallId, params) => resolvePendingAction(session, action, params.reason),
 		}),
 	);
-	const propose: AgentTool<typeof proposeSchema> = {
-		...COMMAND_TOOL_FLAGS,
-		name: PROPOSE_COMMAND_NAME,
-		label: "Propose",
-		summary: "Submit the plan for approval",
-		description:
-			"Submit the plan for approval by its <slug> (matching local://<slug>-plan.md). Valid only while plan mode is active.",
-		parameters: proposeSchema,
-		async execute(_toolCallId, params, signal, _onUpdate, context) {
-			// The plan is what this turn produced: everything the model sent before it, its plan write included,
-			// lands first (#22180).
-			const earlier = earlierCalls(context, signal, everyCall);
-			if (earlier) await earlier;
-			const handler = session.peekPlanProposalHandler?.();
-			if (!handler) {
-				throw new ToolError(
-					`No plan is awaiting approval — \`${PROPOSE_COMMAND_NAME}\` only accepts a plan title while plan mode is active.`,
-				);
-			}
-			// Plan mode needs the verdict as the calling run's own result: a run backgrounded while the user
-			// decides ends the turn undecided, and the agent proposes again (#21296).
-			const release = context?.awaitingVerdict?.();
-			try {
-				return await handler(params.title.trim(), signal);
-			} finally {
-				release?.();
-			}
-		},
-	};
-	tools.push(propose);
 	if (isAutoQaEnabled(session.settings)) tools.push(createReportIssueTool(session));
 	return tools;
 }

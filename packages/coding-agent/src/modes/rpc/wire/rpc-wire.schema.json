@@ -3051,9 +3051,9 @@
 					"type": "boolean",
 					"default": false
 				},
-				"planModeEnabled": {
+				"imagineModeEnabled": {
 					"type": "boolean",
-					"description": "Plan mode is on; `/plan on` and `/plan off` switch it.",
+					"description": "Imagine mode is on for this conversation.",
 					"default": false
 				},
 				"fastModeSupported": {
@@ -5890,10 +5890,6 @@
 				"parentToolCallId": {
 					"type": "string",
 					"description": "On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call."
-				},
-				"planFilePath": {
-					"type": "string",
-					"description": "Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise."
 				},
 				"timeout": {
 					"type": "integer"
