@@ -594,6 +594,8 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
   String? _directoryId;
   String? _directoryError;
   String? _directoryListedPath;
+  List<String>? _startingDirectories;
+  String? _selectedShortcut;
   int? _directoryNextOffset;
   int? _lastDirectoryOffset;
   String? _lastDirectoryAction;
@@ -669,6 +671,8 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
     _directoryId = null;
     _directoryError = null;
     _directoryListedPath = null;
+    _startingDirectories = null;
+    _selectedShortcut = null;
     _directoryNextOffset = null;
     _lastDirectoryOffset = null;
     _lastDirectoryAction = null;
@@ -734,6 +738,33 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
     );
   }
 
+  bool _isAbsoluteDirectoryPath(String? path) => path?.startsWith('/') == true;
+
+  void _chooseShortcut(String computerId, String? path) {
+    if (path == null) return;
+    if (path == _directoryPath) {
+      if (_selectedShortcut != path) {
+        setState(() => _selectedShortcut = path);
+      }
+      return;
+    }
+    setState(() {
+      _selectedShortcut = path;
+      _directoryId = null;
+      _directoryModels = const [];
+      _directoryEfforts = const {};
+      _directoryEntries = const [];
+      _directoryListedPath = null;
+      _directoryNextOffset = null;
+      _directoryHasMore = false;
+      _model = null;
+      _effort = null;
+      _directoryError = null;
+      _setDirectoryPath(path);
+    });
+    _sendDirectoryAction(computerId: computerId, action: 'list', path: path);
+  }
+
   Future<LaunchDirectoryResult?> _sendDirectoryAction({
     required String computerId,
     required String action,
@@ -741,6 +772,10 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
     String? name,
     int? offset,
   }) async {
+    if (path != null && !path.startsWith('/')) {
+      setState(() => _directoryError = '目录路径必须是绝对路径。');
+      return null;
+    }
     final revision = ++_directoryRequestRevision;
     final appendPage =
         action == 'list' &&
@@ -785,6 +820,21 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
           setState(() => _directoryLoading = false);
         }
         return null;
+      }
+      if (action == 'list' && path == null) {
+        final shortcuts = result.startingDirectories
+            ?.where((directory) => directory.startsWith('/'))
+            .toList(growable: false);
+        setState(() {
+          _startingDirectories = shortcuts;
+          _selectedShortcut =
+              result.path != null && shortcuts?.contains(result.path) == true
+              ? result.path
+              : shortcuts?.firstOrNull;
+          if (result.path == null && _selectedShortcut != null) {
+            _setDirectoryPath(_selectedShortcut!);
+          }
+        });
       }
       if (result.state != 'ok') {
         setState(() {
@@ -921,6 +971,8 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
       _directoryId = null;
       _directoryError = null;
       _directoryListedPath = null;
+      _startingDirectories = null;
+      _selectedShortcut = null;
       _directoryEntries = const [];
       _directoryModels = const [];
       _directoryEfforts = const {};
@@ -996,11 +1048,40 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
   Widget _buildOwnerDirectoryControls(String computerId) {
     final listed =
         _directoryListedPath != null && _directoryListedPath == _directoryPath;
-    final hasAbsolutePath = _directoryPath?.startsWith('/') == true;
+    final shortcuts = _startingDirectories;
+    final hasShortcuts = shortcuts?.isNotEmpty == true;
+    final hasAbsolutePath = _isAbsoluteDirectoryPath(_directoryPath);
     final parent = _directoryPath == null ? null : _parentPath(_directoryPath!);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        if (hasShortcuts) ...[
+          DropdownButtonFormField<String>(
+            key: ValueKey(
+              'directory-shortcuts-$computerId-${shortcuts!.join('|')}-$_selectedShortcut',
+            ),
+            isExpanded: true,
+            initialValue: shortcuts.contains(_selectedShortcut)
+                ? _selectedShortcut
+                : shortcuts.firstOrNull,
+            decoration: const InputDecoration(
+              labelText: '启动快捷目录',
+              prefixIcon: Icon(Icons.folder_special_outlined),
+            ),
+            items: shortcuts
+                .map(
+                  (shortcut) => DropdownMenuItem(
+                    value: shortcut,
+                    child: Text(shortcut, overflow: TextOverflow.ellipsis),
+                  ),
+                )
+                .toList(),
+            onChanged: _submitting
+                ? null
+                : (shortcut) => _chooseShortcut(computerId, shortcut),
+          ),
+          const SizedBox(height: 10),
+        ],
         TextField(
           key: const ValueKey('launch-directory-path'),
           controller: _directoryPathController,
@@ -1048,23 +1129,27 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
           runSpacing: 6,
           children: [
             FilledButton.tonalIcon(
-              onPressed: _directoryLoading || _submitting
+              onPressed:
+                  !_directoryPathController.text.trim().startsWith('/') ||
+                      _directoryLoading ||
+                      _submitting
                   ? null
                   : () => _openTypedDirectory(computerId),
               icon: const Icon(Icons.search_rounded),
               label: const Text('打开路径'),
             ),
-            OutlinedButton.icon(
-              onPressed: parent == null || _directoryLoading || _submitting
-                  ? null
-                  : () => _sendDirectoryAction(
-                      computerId: computerId,
-                      action: 'list',
-                      path: parent,
-                    ),
-              icon: const Icon(Icons.arrow_upward_rounded),
-              label: const Text('上级目录'),
-            ),
+            if (parent != null)
+              OutlinedButton.icon(
+                onPressed: _directoryLoading || _submitting
+                    ? null
+                    : () => _sendDirectoryAction(
+                        computerId: computerId,
+                        action: 'list',
+                        path: parent,
+                      ),
+                icon: const Icon(Icons.arrow_upward_rounded),
+                label: const Text('上级目录'),
+              ),
             OutlinedButton.icon(
               onPressed: !hasAbsolutePath || _directoryLoading || _submitting
                   ? null
@@ -1227,7 +1312,7 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
         ] else if (_directoryPath == null && !_directoryLoading) ...[
           const SizedBox(height: 7),
           const Text(
-            '启动目录尚未读取；也可以输入绝对路径后打开。',
+            '启动目录尚未读取；可选择根目录，或输入绝对路径后打开。',
             style: TextStyle(color: Mocha.muted, fontSize: 12),
           ),
         ],
@@ -1438,6 +1523,12 @@ class _CreateSessionSheetState extends State<_CreateSessionSheet> {
                       const SizedBox(height: 5),
                       const Text(
                         '先浏览并选择目录，再选该目录可用的模型。',
+                        style: TextStyle(color: Mocha.muted, fontSize: 12),
+                      ),
+                    ] else if (activeModels.isEmpty) ...[
+                      const SizedBox(height: 5),
+                      const Text(
+                        '当前项目或目录使用电脑配置的默认模型和推理强度。',
                         style: TextStyle(color: Mocha.muted, fontSize: 12),
                       ),
                     ] else if (_model == null) ...[

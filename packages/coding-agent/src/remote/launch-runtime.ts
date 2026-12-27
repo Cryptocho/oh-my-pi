@@ -71,6 +71,7 @@ interface RemoteLaunchDirectoryResult {
 	entries?: RemoteLaunchDirectoryEntry[];
 	offset?: number;
 	hasMore?: boolean;
+	startingDirectories?: string[];
 	directoryId?: string;
 	models?: string[];
 	effortsByModel?: Record<string, string[]>;
@@ -79,11 +80,12 @@ interface RemoteLaunchDirectoryResult {
 
 /**
  * A manually authorized, sessionless Remote launcher. It never exposes paths
- * to the relay and never creates a Remote control grant.
+ * through launcher registration or presence and never creates a Remote control grant.
  */
 export class RemoteLaunchRuntime {
 	readonly #agentDir: string;
 	readonly #projects: Map<string, RemoteLaunchTrustedProject>;
+	readonly #startingDirectories: RemoteLaunchTrustedProject[];
 	readonly #directoryMode: "owner" | "restricted";
 	readonly #initialDirectory: string;
 	readonly #resolveDirectoryOptions: RemoteLaunchRuntimeOptions["resolveDirectoryOptions"];
@@ -111,6 +113,7 @@ export class RemoteLaunchRuntime {
 	constructor(options: RemoteLaunchRuntimeOptions) {
 		this.#agentDir = options.agentDir;
 		this.#projects = new Map(options.projects.map(project => [project.projectId, project]));
+		this.#startingDirectories = options.startingDirectories ?? [];
 		this.#directoryMode = options.directoryMode;
 		this.#initialDirectory = options.initialDirectory;
 		this.#resolveDirectoryOptions = options.resolveDirectoryOptions;
@@ -328,11 +331,17 @@ export class RemoteLaunchRuntime {
 		}
 		if (this.#directoryRequests.has(request.id)) return;
 		if (request.expiresAt <= Date.now()) {
-			this.#sendDirectoryResult(actor, request, "expired", { message: "The directory request expired." });
+			this.#sendDirectoryResult(actor, request, "expired", {
+				message: "The directory request expired.",
+				...this.#startingDirectoriesForRequest(request),
+			});
 			return;
 		}
 		if (this.#directoryRequests.size >= MAX_DIRECTORY_REQUESTS) {
-			this.#sendDirectoryResult(actor, request, "rejected", { message: "Too many directory requests are pending." });
+			this.#sendDirectoryResult(actor, request, "rejected", {
+				message: "Too many directory requests are pending.",
+				...this.#startingDirectoriesForRequest(request),
+			});
 			return;
 		}
 		this.#directoryRequests.add(request.id);
@@ -344,7 +353,10 @@ export class RemoteLaunchRuntime {
 			}
 		} catch (error) {
 			if (epoch === this.#directoryEpoch && this.#isAvailable()) {
-				this.#sendDirectoryResult(actor, request, "rejected", { message: safeDirectoryError(error) });
+				this.#sendDirectoryResult(actor, request, "rejected", {
+					message: safeDirectoryError(error),
+					...this.#startingDirectoriesForRequest(request),
+				});
 			}
 		} finally {
 			this.#directoryRequests.delete(request.id);
@@ -358,7 +370,13 @@ export class RemoteLaunchRuntime {
 		if (request.action === "list") {
 			const offset = request.offset ?? 0;
 			const { entries, hasMore } = await listDirectories(directory, offset);
-			return { path: directory, entries, offset, hasMore };
+			return {
+				path: directory,
+				entries,
+				offset,
+				hasMore,
+				...this.#startingDirectoriesForRequest(request),
+			};
 		}
 		if (request.action === "mkdir") {
 			const name = request.name;
@@ -414,6 +432,13 @@ export class RemoteLaunchRuntime {
 		const metadata = await fs.stat(directory);
 		if (!metadata.isDirectory()) throw new Error("Path is not a directory.");
 		return directory;
+	}
+
+	#startingDirectoriesForRequest(
+		request: RemoteLaunchDirectoryRequestPayload,
+	): { startingDirectories: string[] } | {} {
+		if (request.action !== "list" || request.path !== undefined || this.#startingDirectories.length === 0) return {};
+		return { startingDirectories: this.#startingDirectories.map(project => project.directory) };
 	}
 
 	#sendDirectoryResult(

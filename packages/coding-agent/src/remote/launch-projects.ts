@@ -1,7 +1,12 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import type { RemoteLaunchProject } from "./launch-protocol";
+import type { RemoteLaunchProject, RemoteLaunchProjectOptions, RemoteLaunchTrustedProject } from "./launch-protocol";
+
+const MAX_LAUNCH_REGISTRATION_BYTES = 60 * 1024;
+const MAX_LAUNCH_MODELS = 1024;
+const MAX_LAUNCH_EFFORTS = 128;
+const MAX_LAUNCH_OPTION_BYTES = 512;
 
 export interface TrustedLaunchProject extends RemoteLaunchProject {
 	directory: string;
@@ -55,6 +60,92 @@ export async function isTrustedLaunchProjectCurrent(project: TrustedLaunchProjec
 	} catch {
 		return false;
 	}
+}
+
+/**
+ * Keep complete fixed-project catalogs when they fit the relay frame. When
+ * they do not, the project falls back to the computer's default model and
+ * effort. Earlier project catalogs have priority; owner-selected directories
+ * still resolve their full catalog.
+ */
+export function fitLaunchProjectCatalogs(projects: readonly RemoteLaunchTrustedProject[]): {
+	projects: RemoteLaunchTrustedProject[];
+	defaultOnlyProjectIds: string[];
+	registrationBytes: number;
+} {
+	const fitted = projects.map(project => ({
+		...project,
+		models: [] as string[],
+		effortsByModel: {} as Record<string, readonly string[]>,
+	}));
+	const registrationBytes = (): number =>
+		Buffer.byteLength(
+			JSON.stringify({
+				v: 1,
+				type: "launch_register",
+				id: "00000000-0000-4000-8000-000000000000",
+				directoryMode: "owner",
+				projects: fitted.map(project => ({
+					projectId: project.projectId,
+					label: project.label,
+					models: [...project.models],
+					effortsByModel: Object.fromEntries(
+						Object.entries(project.effortsByModel).map(([model, efforts]) => [model, [...efforts]]),
+					),
+				})),
+			}),
+			"utf8",
+		);
+	let size = registrationBytes();
+	if (size > MAX_LAUNCH_REGISTRATION_BYTES) {
+		throw new Error("The fixed project list is too large for the OMP Remote launcher.");
+	}
+
+	const defaultOnlyProjectIds: string[] = [];
+	for (let index = 0; index < projects.length; index++) {
+		const project = projects[index]!;
+		if (!isCatalogValid(project)) {
+			if (project.models.length > 0) defaultOnlyProjectIds.push(project.projectId);
+			continue;
+		}
+		fitted[index] = {
+			...project,
+			models: [...project.models],
+			effortsByModel: Object.fromEntries(
+				Object.entries(project.effortsByModel).map(([model, efforts]) => [model, [...efforts]]),
+			),
+		};
+		const candidateSize = registrationBytes();
+		if (candidateSize <= MAX_LAUNCH_REGISTRATION_BYTES) {
+			size = candidateSize;
+		} else {
+			fitted[index] = {
+				...project,
+				models: [],
+				effortsByModel: {},
+			};
+			if (project.models.length > 0) defaultOnlyProjectIds.push(project.projectId);
+		}
+	}
+	return { projects: fitted, defaultOnlyProjectIds, registrationBytes: size };
+}
+
+function isCatalogValid(project: RemoteLaunchProjectOptions): boolean {
+	const models = new Set(project.models);
+	return (
+		project.models.length <= MAX_LAUNCH_MODELS &&
+		project.models.every(isLaunchOption) &&
+		models.size === project.models.length &&
+		Object.keys(project.effortsByModel).length <= project.models.length &&
+		Object.entries(project.effortsByModel).every(
+			([model, efforts]) =>
+				models.has(model) && efforts.length <= MAX_LAUNCH_EFFORTS && efforts.every(isLaunchOption),
+		)
+	);
+}
+
+function isLaunchOption(value: string): boolean {
+	return value.length > 0 && Buffer.byteLength(value, "utf8") <= MAX_LAUNCH_OPTION_BYTES && !/\p{Cc}/u.test(value);
 }
 
 function disambiguateProjectLabels(projects: TrustedLaunchProject[]): TrustedLaunchProject[] {

@@ -3725,6 +3725,7 @@ fn validate_launch_directory_result_frame(frame: &Value) -> bool {
 			"entries",
 			"offset",
 			"hasMore",
+			"startingDirectories",
 			"directoryId",
 			"models",
 			"effortsByModel",
@@ -3752,6 +3753,17 @@ fn validate_launch_directory_result_frame(frame: &Value) -> bool {
 	if !matches!(action, "list" | "mkdir" | "select") {
 		return false;
 	}
+	let valid_starting_directories = frame.get("startingDirectories").is_none_or(|value| {
+		value.as_array().is_some_and(|directories| {
+			!directories.is_empty()
+				&& directories.len() <= MAX_LAUNCH_PROJECTS
+				&& directories.iter().all(|directory| {
+					directory
+						.as_str()
+						.is_some_and(valid_absolute_directory_path)
+				})
+		})
+	});
 	if state != "ok" {
 		return matches!(state, "rejected" | "expired")
 			&& frame
@@ -3764,7 +3776,9 @@ fn validate_launch_directory_result_frame(frame: &Value) -> bool {
 			&& frame.get("hasMore").is_none()
 			&& frame.get("directoryId").is_none()
 			&& frame.get("models").is_none()
-			&& frame.get("effortsByModel").is_none();
+			&& frame.get("effortsByModel").is_none()
+			&& (frame.get("startingDirectories").is_none() || action == "list")
+			&& valid_starting_directories;
 	}
 	if !frame
 		.get("path")
@@ -3805,11 +3819,13 @@ fn validate_launch_directory_result_frame(frame: &Value) -> bool {
 				&& frame.get("directoryId").is_none()
 				&& frame.get("models").is_none()
 				&& frame.get("effortsByModel").is_none()
+				&& valid_starting_directories
 		},
 		"mkdir" => {
 			frame.get("entries").is_none()
 				&& frame.get("offset").is_none()
 				&& frame.get("hasMore").is_none()
+				&& frame.get("startingDirectories").is_none()
 				&& frame.get("directoryId").is_none()
 				&& frame.get("models").is_none()
 				&& frame.get("effortsByModel").is_none()
@@ -3836,6 +3852,7 @@ fn validate_launch_directory_result_frame(frame: &Value) -> bool {
 				&& frame.get("entries").is_none()
 				&& frame.get("offset").is_none()
 				&& frame.get("hasMore").is_none()
+				&& frame.get("startingDirectories").is_none()
 		},
 		_ => false,
 	}
@@ -6053,6 +6070,7 @@ setTimeout(() => fail(6), 5000);
 					"action":"list",
 					"state":"ok",
 					"path":"/private/dynamic",
+					"startingDirectories":["/private/dynamic","/private/another-root"],
 					"offset":0,
 					"hasMore":true,
 					"entries":[
@@ -6068,6 +6086,10 @@ setTimeout(() => fail(6), 5000);
 		let listing = test_receive_json(&mut owner_socket).await;
 		assert_eq!(listing["type"], "launch_directory_result");
 		assert_eq!(listing["path"], "/private/dynamic");
+		assert_eq!(
+			listing["startingDirectories"],
+			json!(["/private/dynamic", "/private/another-root"])
+		);
 		assert_eq!(listing["offset"], 0);
 		assert_eq!(listing["hasMore"], true);
 		assert_eq!(listing["entries"][0]["path"], "/private/dynamic/child");
@@ -8083,6 +8105,10 @@ setTimeout(() => fail(6), 5000);
 			}]
 		});
 		assert!(parse_launch_registration(&valid).is_some());
+		let mut default_only = valid.clone();
+		default_only["projects"][0]["models"] = json!([]);
+		default_only["projects"][0]["effortsByModel"] = json!({});
+		assert!(parse_launch_registration(&default_only).is_some());
 		let mut path = valid.clone();
 		path["projects"][0]["projectId"] = Value::String("/home/user/project".to_owned());
 		assert!(parse_launch_registration(&path).is_none());

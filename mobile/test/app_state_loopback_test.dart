@@ -77,6 +77,201 @@ void main() {
     }
   });
 
+  test('owner starting directories are shortcuts while guests keep project approvals', () async {
+    final originalStorage = FlutterSecureStoragePlatform.instance;
+    FlutterSecureStoragePlatform.instance = TestFlutterSecureStoragePlatform(
+      {},
+    );
+    final certificate = File('test/fixtures/loopback.crt.pem')
+        .readAsStringSync();
+    final key = File('test/fixtures/loopback.key.pem').readAsStringSync();
+    final serverContext = SecurityContext()
+      ..useCertificateChainBytes(utf8.encode(certificate))
+      ..usePrivateKeyBytes(utf8.encode(key));
+    final clientContext = SecurityContext()
+      ..setTrustedCertificatesBytes(utf8.encode(certificate));
+    final server = await HttpServer.bindSecure(
+      InternetAddress.loopbackIPv4,
+      0,
+      serverContext,
+    );
+    final requests = <Map<String, Object?>>[];
+    final sockets = <WebSocket>[];
+    final launchFrames = StreamController<Map<String, Object?>>.broadcast(
+      sync: true,
+    );
+    final subscription = server.listen((request) async {
+      final socket = await WebSocketTransformer.upgrade(request);
+      sockets.add(socket);
+      socket.listen((raw) {
+        final frame = Map<String, Object?>.from(jsonDecode(raw) as Map);
+        requests.add(frame);
+        final id = frame['id'];
+        switch (frame['type']) {
+          case 'auth':
+            socket.add(
+              jsonEncode({
+                'v': 1,
+                'type': 'authenticated',
+                'id': id,
+                'connectionId': 'connection-a',
+                'identityId': frame['credential'] == 'guest-credential'
+                    ? 'guest-2'
+                    : 'owner-1',
+                'name': '测试用户',
+                'deviceId': frame['credential'] == 'guest-credential'
+                    ? 'guest-phone'
+                    : 'owner-phone',
+                'kind': 'phone',
+                'label': 'loopback phone',
+              }),
+            );
+          case 'instances_get':
+            socket.add(
+              jsonEncode({
+                'v': 1,
+                'type': 'instances',
+                'id': id,
+                'instances': [],
+              }),
+            );
+          case 'launchers_get':
+            socket.add(
+              jsonEncode({
+                'v': 1,
+                'type': 'launchers',
+                'id': id,
+                'launchers': [
+                  {
+                    'computerId': 'computer-a',
+                    'label': '工作站',
+                    'ownerId': 'owner-1',
+                    'ownerName': '所有者',
+                    'directoryMode': 'owner',
+                    'projects': [
+                      {'projectId': 'fixed-one', 'label': '/allowed/one'},
+                      {'projectId': 'fixed-two', 'label': '/safe/two'},
+                    ],
+                  },
+                ],
+              }),
+            );
+          case 'launch_directory_request':
+            final action = frame['action'] as String;
+            final path = frame['path'] as String?;
+            socket.add(
+              jsonEncode({
+                'v': 1,
+                'type': 'launch_directory_result',
+                'requestId': id,
+                'computerId': frame['computerId'],
+                'action': action,
+                'state': 'ok',
+                if (action == 'list') ...{
+                  'path': path ?? '/allowed/one',
+                  'entries': [],
+                  'offset': frame['offset'] ?? 0,
+                  'hasMore': false,
+                  if (path == null)
+                    'startingDirectories': ['/allowed/one', '/safe/two'],
+                },
+                if (action == 'mkdir') 'path': '$path/${frame['name']}',
+                if (action == 'select') ...{
+                  'path': path,
+                  'directoryId': 'selected-$path',
+                  'models': ['provider/model'],
+                  'effortsByModel': {
+                    'provider/model': ['high'],
+                  },
+                },
+              }),
+            );
+          case 'launch_request':
+            launchFrames.add(frame);
+        }
+      });
+    });
+    final httpClient = HttpClient(context: clientContext);
+    final owner = RemoteAppState.testing(httpClient: httpClient);
+    final guest = RemoteAppState.testing(httpClient: httpClient);
+    try {
+      final address = 'wss://127.0.0.1:${server.port}/v1';
+      await owner.connect(address, 'owner-credential');
+      await owner.refreshLaunchers();
+      final shortcuts = await owner.requestLaunchDirectory(
+        computerId: 'computer-a',
+        action: 'list',
+      );
+      expect(shortcuts.startingDirectories, ['/allowed/one', '/safe/two']);
+      final reopenedShortcuts = await owner.requestLaunchDirectory(
+        computerId: 'computer-a',
+        action: 'list',
+      );
+      expect(reopenedShortcuts.startingDirectories, [
+        '/allowed/one',
+        '/safe/two',
+      ]);
+      final outsideList = await owner.requestLaunchDirectory(
+        computerId: 'computer-a',
+        action: 'list',
+        path: '/allowed/one/../../outside',
+      );
+      expect(outsideList.path, '/allowed/one/../../outside');
+      final created = await owner.requestLaunchDirectory(
+        computerId: 'computer-a',
+        action: 'mkdir',
+        path: '/outside',
+        name: 'new-folder',
+      );
+      expect(created.path, '/outside/new-folder');
+      final selected = await owner.requestLaunchDirectory(
+        computerId: 'computer-a',
+        action: 'select',
+        path: '/outside/project',
+      );
+      expect(selected.directoryId, 'selected-/outside/project');
+      final dynamicLaunchFrame = launchFrames.stream.first;
+      final dynamicRequestId = owner.requestDirectoryLaunch(
+        computerId: 'computer-a',
+        directoryId: selected.directoryId!,
+        path: '/outside/project',
+        model: 'provider/model',
+        effort: 'high',
+      );
+      final dynamicRequest = await dynamicLaunchFrame;
+      expect(dynamicRequest['id'], dynamicRequestId);
+      expect(dynamicRequest['directoryId'], selected.directoryId);
+      expect(dynamicRequest.containsKey('projectId'), isFalse);
+
+      await guest.connect(address, 'guest-credential');
+      await guest.refreshLaunchers();
+      await expectLater(
+        guest.requestLaunchDirectory(computerId: 'computer-a', action: 'list'),
+        throwsA(isA<StateError>()),
+      );
+      final guestLaunchFrame = launchFrames.stream.first;
+      final guestRequestId = guest.requestLaunch(
+        computerId: 'computer-a',
+        projectId: 'fixed-one',
+      );
+      final guestRequest = await guestLaunchFrame;
+      expect(guestRequest['id'], guestRequestId);
+      expect(guestRequest['projectId'], 'fixed-one');
+      expect(guestRequest.containsKey('directoryId'), isFalse);
+    } finally {
+      owner.dispose();
+      guest.dispose();
+      httpClient.close(force: true);
+      for (final socket in sockets) {
+        await socket.close();
+      }
+      await subscription.cancel();
+      await launchFrames.close();
+      await server.close(force: true);
+      FlutterSecureStoragePlatform.instance = originalStorage;
+    }
+  });
+
   test('AppState closes a timed-out socket before user retry', () async {
     final originalStorage = FlutterSecureStoragePlatform.instance;
     FlutterSecureStoragePlatform.instance = TestFlutterSecureStoragePlatform(

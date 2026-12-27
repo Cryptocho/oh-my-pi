@@ -2,7 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { RemoteLaunchActor, RemoteLaunchCreateOptions } from "../src/remote/launch-protocol";
+import type {
+	RemoteLaunchActor,
+	RemoteLaunchCreateOptions,
+	RemoteLaunchTrustedProject,
+} from "../src/remote/launch-protocol";
 import { RemoteLaunchRuntime } from "../src/remote/launch-runtime";
 import { writeRemoteConfig } from "../src/remote/store";
 import { trustLaunchProjects } from "../src/remote/launch-projects";
@@ -131,16 +135,23 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 	}
 }
 
-async function startFixture(directoryMode: "owner" | "restricted" = "restricted") {
+async function startFixture(directoryMode: "owner" | "restricted" = "restricted", directoryRootCount = 0) {
 	root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-launch-runtime-"));
 	const projectDir = path.join(root, "trusted");
 	await fs.mkdir(projectDir);
-	const trusted = await trustLaunchProjects([projectDir], root);
-	const projects = trusted.map(project => ({
+	const rootPaths = [projectDir];
+	for (let index = 1; index < directoryRootCount; index++) {
+		const extraRoot = path.join(root, `trusted-${index}`);
+		await fs.mkdir(extraRoot);
+		rootPaths.push(extraRoot);
+	}
+	const trusted = await trustLaunchProjects(directoryRootCount > 0 ? rootPaths : [projectDir], root);
+	const projects: RemoteLaunchTrustedProject[] = trusted.map(project => ({
 		...project,
 		models: ["provider/model-a"],
 		effortsByModel: { "provider/model-a": ["off", "auto", "low"] },
 	}));
+	const startingDirectories: RemoteLaunchTrustedProject[] = directoryRootCount > 0 ? projects : [];
 	await writeRemoteConfig(root, {
 		address: "wss://127.0.0.1",
 		identityId: "owner",
@@ -168,7 +179,8 @@ async function startFixture(directoryMode: "owner" | "restricted" = "restricted"
 		agentDir: root,
 		projects,
 		directoryMode,
-		initialDirectory: root,
+		startingDirectories,
+		initialDirectory: startingDirectories[0]?.directory ?? root,
 		resolveDirectoryOptions: async () => ({
 			models: ["provider/model-a"],
 			effortsByModel: { "provider/model-a": ["off", "auto", "low"] },
@@ -188,7 +200,7 @@ async function startFixture(directoryMode: "owner" | "restricted" = "restricted"
 	});
 	runPromise = runtime.start();
 	await waitFor(() => relay.registrations.length === 1);
-	return { relay, starts, project: projects[0]! };
+	return { relay, starts, project: projects[0]!, projects };
 }
 
 const owner: RemoteLaunchActor = {
@@ -269,6 +281,7 @@ describe("Remote sessionless launcher", () => {
 			offset: 0,
 			hasMore: true,
 		});
+		expect(relay.directoryResults[0]).not.toHaveProperty("startingDirectories");
 		const firstPageEntries = relay.directoryResults[0]?.entries as Array<{ name: string }> | undefined;
 		expect(firstPageEntries).toHaveLength(100);
 		expect(firstPageEntries?.some(entry => entry.name === "a\\b")).toBe(true);
@@ -348,6 +361,123 @@ describe("Remote sessionless launcher", () => {
 		});
 		await runtime!.stop();
 		await runPromise;
+	});
+
+	test("explicit directories are starting shortcuts; owner can browse upward and launch a sibling", async () => {
+		const { relay, starts, project, projects } = await startFixture("owner", 2);
+		const secondShortcut = projects[1];
+		if (!secondShortcut) throw new Error("Expected two starting shortcuts.");
+		const sibling = path.join(root!, "sibling");
+		await fs.mkdir(sibling);
+		const symlink = path.join(project.directory, "sibling-link");
+		await fs.symlink(sibling, symlink);
+
+		relay.route("launch_directory_request", owner, {
+			type: "launch_directory_request",
+			id: "shortcut-list-initial",
+			computerId: "computer-1",
+			action: "list",
+			expiresAt: Date.now() + 10_000,
+		});
+		await waitFor(() => relay.directoryResults.length === 1);
+		expect(relay.directoryResults[0]).toMatchObject({
+			state: "ok",
+			path: project.directory,
+			startingDirectories: [project.directory, secondShortcut.directory],
+		});
+		expect(relay.directoryResults[0]?.entries).toContainEqual(
+			expect.objectContaining({ name: "sibling-link", path: symlink }),
+		);
+		expect(JSON.stringify(relay.registrations[0])).not.toContain(project.directory);
+
+		relay.route("launch_directory_request", owner, {
+			type: "launch_directory_request",
+			id: "shortcut-list-parent",
+			computerId: "computer-1",
+			action: "list",
+			path: root,
+			expiresAt: Date.now() + 10_000,
+		});
+		await waitFor(() => relay.directoryResults.length === 2);
+		expect(relay.directoryResults[1]).toMatchObject({ state: "ok", path: root });
+		expect(relay.directoryResults[1]?.entries).toContainEqual(
+			expect.objectContaining({ name: "sibling", path: sibling }),
+		);
+		expect(relay.directoryResults[1]).not.toHaveProperty("startingDirectories");
+
+		const createdPath = path.join(sibling, "项目-雪龙");
+		relay.route("launch_directory_request", owner, {
+			type: "launch_directory_request",
+			id: "shortcut-mkdir-sibling",
+			computerId: "computer-1",
+			action: "mkdir",
+			path: sibling,
+			name: "项目-雪龙",
+			expiresAt: Date.now() + 10_000,
+		});
+		await waitFor(() => relay.directoryResults.length === 3);
+		expect(relay.directoryResults[2]).toMatchObject({ state: "ok", path: createdPath });
+
+		relay.route("launch_directory_request", owner, {
+			type: "launch_directory_request",
+			id: "shortcut-select-sibling",
+			computerId: "computer-1",
+			action: "select",
+			path: createdPath,
+			expiresAt: Date.now() + 10_000,
+		});
+		await waitFor(() => relay.directoryResults.length === 4);
+		const selection = relay.directoryResults[3]!;
+		expect(selection).toMatchObject({
+			state: "ok",
+			path: createdPath,
+			models: ["provider/model-a"],
+		});
+		const request = {
+			type: "launch_request",
+			id: "shortcut-launch-sibling",
+			computerId: "computer-1",
+			directoryId: selection.directoryId,
+			model: "provider/model-a",
+			effort: "low",
+			expiresAt: Date.now() + 10_000,
+		};
+		relay.route("launch_request", owner, request);
+		await waitFor(() => relay.results.length === 1);
+		expect(relay.results[0]).toMatchObject({ state: "started", directoryId: selection.directoryId });
+		expect(starts[0]).toMatchObject({ projectDir: createdPath, model: "provider/model-a", effort: "low" });
+		await runtime!.stop();
+		await runPromise;
+	});
+
+	test("initial list errors still return the explicit starting shortcuts", async () => {
+		const { relay, project, projects } = await startFixture("owner", 2);
+		const secondShortcut = projects[1];
+		if (!secondShortcut) throw new Error("Expected a second starting shortcut.");
+		await fs.rename(project.directory, `${project.directory}.moved`);
+		relay.route("launch_directory_request", owner, {
+			type: "launch_directory_request",
+			id: "shortcut-list-initial-error",
+			computerId: "computer-1",
+			action: "list",
+			expiresAt: Date.now() + 10_000,
+		});
+		await waitFor(() => relay.directoryResults.length === 1);
+		expect(relay.directoryResults[0]).toMatchObject({
+			state: "rejected",
+			startingDirectories: [project.directory, secondShortcut.directory],
+		});
+
+		relay.route("launch_directory_request", owner, {
+			type: "launch_directory_request",
+			id: "shortcut-list-second",
+			computerId: "computer-1",
+			action: "list",
+			path: secondShortcut.directory,
+			expiresAt: Date.now() + 10_000,
+		});
+		await waitFor(() => relay.directoryResults.length === 2);
+		expect(relay.directoryResults[1]).toMatchObject({ state: "ok", path: secondShortcut.directory });
 	});
 
 	test("restricted launcher rejects directory requests and dynamic launches cannot use stale or invalid options", async () => {
@@ -466,6 +596,34 @@ describe("Remote sessionless launcher", () => {
 		relay.route("launch_request", guest, request);
 		await new Promise(resolve => setTimeout(resolve, 5));
 		expect(starts).toHaveLength(1);
+		await runtime!.stop();
+		await runPromise;
+	});
+
+	test("default-only fixed projects keep guest approval and start with computer defaults", async () => {
+		const { relay, starts, project } = await startFixture("owner");
+		project.models = [];
+		project.effortsByModel = {};
+		relay.route("launch_request", guest, {
+			type: "launch_request",
+			id: "request-default-only",
+			computerId: "computer-1",
+			projectId: project.projectId,
+			expiresAt: Date.now() + 10_000,
+		});
+		await waitFor(() => relay.notifications.length === 1);
+		expect(starts).toHaveLength(0);
+		relay.route("launch_decide", owner, {
+			type: "launch_decide",
+			id: "decision-default-only",
+			requestId: "request-default-only",
+			decision: "allow",
+		});
+		await waitFor(() => relay.results.length === 1);
+		expect(relay.results[0]).toMatchObject({ state: "started", requestId: "request-default-only" });
+		expect(starts[0]).toMatchObject({ projectDir: project.directory });
+		expect(starts[0]?.model).toBeUndefined();
+		expect(starts[0]?.effort).toBeUndefined();
 		await runtime!.stop();
 		await runPromise;
 	});

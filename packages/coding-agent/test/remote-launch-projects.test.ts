@@ -2,7 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { isTrustedLaunchProjectCurrent, trustLaunchProjects } from "../src/remote/launch-projects";
+import {
+	fitLaunchProjectCatalogs,
+	isTrustedLaunchProjectCurrent,
+	trustLaunchProjects,
+} from "../src/remote/launch-projects";
 
 const roots: string[] = [];
 
@@ -47,5 +51,50 @@ describe("trusted launch projects", () => {
 		await fs.writeFile(file, "fixture");
 
 		await expect(trustLaunchProjects([file], root)).rejects.toThrow("not a directory");
+	});
+
+	test("keeps complete large catalogs within the relay budget, defaulting later projects atomically", async () => {
+		const root = await makeRoot();
+		const firstDirectory = path.join(root, "first");
+		const secondDirectory = path.join(root, "second");
+		await fs.mkdir(firstDirectory);
+		await fs.mkdir(secondDirectory);
+		const [first, second] = await trustLaunchProjects([firstDirectory, secondDirectory], root);
+		const efforts = ["off", "auto", "low", "medium", "high", "xhigh"];
+		const catalogs = [first!, second!].map((project, index) => {
+			const prefix = index === 0 ? "openai/gpt-5-codex-variant-" : "anthropic/claude-sonnet-4-variant-";
+			const models = Array.from(
+				{ length: 517 },
+				(_, modelIndex) => `${prefix}${modelIndex.toString().padStart(3, "0")}`,
+			);
+			return {
+				...project,
+				models,
+				effortsByModel: Object.fromEntries(models.map(model => [model, efforts])),
+			};
+		});
+		const fullFrameBytes = Buffer.byteLength(
+			JSON.stringify({
+				v: 1,
+				type: "launch_register",
+				id: "00000000-0000-4000-8000-000000000000",
+				directoryMode: "owner",
+				projects: catalogs.map(({ projectId, label, models, effortsByModel }) => ({
+					projectId,
+					label,
+					models,
+					effortsByModel,
+				})),
+			}),
+			"utf8",
+		);
+		expect(fullFrameBytes).toBeGreaterThan(60 * 1024);
+
+		const fitted = fitLaunchProjectCatalogs(catalogs);
+		expect(fitted.projects[0]?.models).toHaveLength(517);
+		expect(fitted.projects[1]?.models).toEqual([]);
+		expect(fitted.projects[1]?.effortsByModel).toEqual({});
+		expect(fitted.defaultOnlyProjectIds).toEqual([second!.projectId]);
+		expect(fitted.registrationBytes).toBeLessThanOrEqual(60 * 1024);
 	});
 });

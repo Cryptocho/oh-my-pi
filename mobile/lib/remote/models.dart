@@ -283,6 +283,7 @@ class LaunchDirectoryResult {
     this.path,
     this.entries = const [],
     this.directoryId,
+    this.startingDirectories,
     this.offset,
     this.hasMore,
     this.models = const [],
@@ -297,6 +298,7 @@ class LaunchDirectoryResult {
   final String? path;
   final List<LaunchDirectoryEntry> entries;
   final String? directoryId;
+  final List<String>? startingDirectories;
   final int? offset;
   final bool? hasMore;
   final List<String> models;
@@ -315,6 +317,11 @@ class LaunchDirectoryResult {
           .map(LaunchDirectoryEntry.fromJson)
           .toList(growable: false),
       directoryId: json['directoryId'] as String?,
+      startingDirectories: json.containsKey('startingDirectories')
+          ? (json['startingDirectories'] as List? ?? const [])
+                .whereType<String>()
+                .toList(growable: false)
+          : null,
       offset: json['offset'] is num ? (json['offset']! as num).toInt() : null,
       hasMore: json['hasMore'] as bool?,
       models: (json['models'] as List? ?? const []).whereType<String>().toList(

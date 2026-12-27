@@ -82,6 +82,7 @@ export type RemoteLaunchDesktopFrame =
 			entries?: RemoteLaunchDirectoryEntry[];
 			offset?: number;
 			hasMore?: boolean;
+			startingDirectories?: string[];
 			directoryId?: string;
 			models?: string[];
 			effortsByModel?: Record<string, string[]>;
@@ -162,6 +163,7 @@ export interface RemoteLaunchRuntimeOptions {
 	agentDir: string;
 	projects: RemoteLaunchTrustedProject[];
 	directoryMode: "owner" | "restricted";
+	startingDirectories?: RemoteLaunchTrustedProject[];
 	initialDirectory: string;
 	resolveDirectoryOptions: (
 		project: RemoteLaunchTrustedProject,

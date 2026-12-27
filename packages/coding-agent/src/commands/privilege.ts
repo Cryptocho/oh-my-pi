@@ -8,17 +8,16 @@ import { setCommandConfigValuesEnabled } from "../config/resolve-config-value";
 import { discoverSessionAuthStorage } from "../session/auth-broker-config";
 import { assertManagedAttachAvailable, createManagedInstance, getManagedLaunchOptions } from "../remote/attach-manager";
 import { RemoteLaunchRuntime } from "../remote/launch-runtime";
-import { trustLaunchProjects, type TrustedLaunchProject } from "../remote/launch-projects";
+import { fitLaunchProjectCatalogs, trustLaunchProjects, type TrustedLaunchProject } from "../remote/launch-projects";
 import type { RemoteLaunchTrustedProject } from "../remote/launch-protocol";
 import { authorizeLocalPrivilege, privilegePreconditionError } from "../remote/privilege-authorization";
 import { readRemoteConfig } from "../remote/store";
 
 export default class Privilege extends Command {
-	static description = "Authorize an owner-phone OMP Remote launcher; explicit directories restrict session creation";
+	static description = "Authorize an owner-phone OMP Remote launcher; explicit directories add starting shortcuts";
 	static args = {
 		directories: Args.string({
-			description:
-				"Restrict mobile-created sessions to these project directories (default: owner can choose any directory)",
+			description: "Add owner-phone starting shortcuts (default: current directory)",
 			multiple: true,
 		}),
 	};
@@ -38,18 +37,29 @@ export default class Privilege extends Command {
 		if (precondition) throw new Error(precondition);
 
 		const trusted = await trustLaunchProjects(args.directories ?? []);
-		const directoryMode = (args.directories?.length ?? 0) === 0 ? "owner" : "restricted";
+		const hasStartingDirectories = (args.directories?.length ?? 0) > 0;
+		const directoryMode = "owner";
 		assertManagedAttachAvailable();
 		const config = await readRemoteConfig(getAgentDir());
 		if (!config?.enabled || !config.computer?.computerId || !config.computer.enabled) {
 			throw new Error("Pair this computer and enable OMP Remote before running `omp privilege`.");
 		}
 
-		const projects: RemoteLaunchTrustedProject[] = [];
+		const allProjects: RemoteLaunchTrustedProject[] = [];
 		for (const project of trusted) {
-			projects.push({ ...project, ...(await resolveLaunchOptions(project)) });
+			allProjects.push({ ...project, ...(await resolveLaunchOptions(project)) });
 		}
-		if (!(await confirmLocalScope(projects, config.computer.label, directoryMode))) return;
+		const catalogFit = fitLaunchProjectCatalogs(allProjects);
+		const projects = catalogFit.projects;
+		if (
+			!(await confirmLocalScope(
+				projects,
+				config.computer.label,
+				hasStartingDirectories ? "shortcuts" : "current",
+				catalogFit.defaultOnlyProjectIds,
+			))
+		)
+			return;
 		const authorization = authorizeLocalPrivilege();
 		let optionsQueue = Promise.resolve();
 		const resolveDirectoryOptions = (project: TrustedLaunchProject) => {
@@ -64,7 +74,8 @@ export default class Privilege extends Command {
 			agentDir: getAgentDir(),
 			projects,
 			directoryMode,
-			initialDirectory: process.cwd(),
+			startingDirectories: hasStartingDirectories ? allProjects : [],
+			initialDirectory: hasStartingDirectories ? projects[0]!.directory : process.cwd(),
 			resolveDirectoryOptions,
 			authorization,
 			createManagedInstance,
@@ -89,21 +100,29 @@ export default class Privilege extends Command {
 async function confirmLocalScope(
 	projects: readonly RemoteLaunchTrustedProject[],
 	computerLabel: string,
-	directoryMode: "owner" | "restricted",
+	startDirectoryScope: "current" | "shortcuts",
+	defaultOnlyProjectIds: readonly string[],
 ): Promise<boolean> {
+	const defaultOnly = new Set(defaultOnlyProjectIds);
 	process.stdout.write(
 		`OMP Remote launcher for ${computerLabel}\n` +
-			(directoryMode === "owner"
+			(startDirectoryScope === "current"
 				? `The paired owner phone can browse, create folders and start new, empty OMP sessions in any directory accessible to this normal user (starting at ${projects[0]?.directory}).\n` +
 					`Other identities may request one-time owner approval only for this launcher's original current-directory project.\n`
-				: `The paired mobile device can create new, empty OMP sessions in these trusted directories:\n` +
+				: `The paired owner phone can browse, create folders and start new, empty OMP sessions in any directory accessible to this normal user. These explicit paths are starting shortcuts:\n` +
 					projects
-						.map(project => `  • ${project.directory} (${project.models.length} model selectors)\n`)
+						.map(
+							project =>
+								`  • ${project.directory} (${project.models.length > 0 && !defaultOnly.has(project.projectId) ? `${project.models.length} model selectors` : "computer default model and effort"})\n`,
+						)
 						.join("")) +
-			`Model choices are the models currently available in each project's OMP config; effort choices are model-specific. ` +
-			`The launcher does not accept arbitrary selectors, shell commands or argv.\n` +
-			(directoryMode === "restricted"
-				? `Created OMP runs as your normal user, never as root. Other identities require one-time approval on the owner's phone.\n`
+			`Owner-selected directories load their current project-specific model and effort options. ` +
+			`Fixed guest projects use the shown choices; the launcher never accepts arbitrary selectors, shell commands or argv.\n` +
+			(defaultOnlyProjectIds.length > 0
+				? `Some fixed guest projects use the computer default model and effort to fit the relay registration limits; owner-selected directories still load the full project options.\n`
+				: "") +
+			(startDirectoryScope === "shortcuts"
+				? `Other identities can request one-time owner approval only for the listed fixed projects. OMP runs as your normal user, never as root.\n`
 				: `Directory browsing and arbitrary path selection are owner-phone only; the fixed current-directory project remains available for one-time owner approval. OMP runs as your normal user, never as root.\n`) +
 			`Ctrl+C stops the launcher; sessions that already started remain running. It stays available until stopped, disabled/revoked or this process exits.\n`,
 	);

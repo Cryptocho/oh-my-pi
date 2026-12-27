@@ -114,6 +114,11 @@ void main() {
                     'path': directoryPath,
                     'offset': offset,
                     'hasMore': offset == 0,
+                    if (path == null)
+                      'startingDirectories': [
+                        '/home/Alice',
+                        '/home/Alice/other',
+                      ],
                     'entries': offset == 0
                         ? List.generate(
                             100,
@@ -334,6 +339,11 @@ void main() {
         asJsonMap((launchers['launchers'] as List).first)['directoryMode'],
         'owner',
       );
+      expect(
+        asJsonMap((launchers['launchers'] as List).first)
+            .containsKey('startingDirectories'),
+        isFalse,
+      );
 
       final launchRequestFrame = incoming.stream.firstWhere(
         (frame) => frame['type'] == 'launch_request',
@@ -367,6 +377,10 @@ void main() {
       expect(initialDirectory.offset, 0);
       expect(initialDirectory.hasMore, isTrue);
       expect(initialDirectory.entries, hasLength(100));
+      expect(initialDirectory.startingDirectories, [
+        '/home/Alice',
+        '/home/Alice/other',
+      ]);
 
       final absoluteListFrame = incoming.stream.firstWhere(
         (frame) => frame['type'] == 'launch_directory_request',
@@ -384,6 +398,7 @@ void main() {
       expect(absoluteList.path, '/home/Alice/项目 中文');
       expect(absoluteList.entries.single.name, '目录 101');
       expect(absoluteList.hasMore, isFalse);
+      expect(absoluteList.startingDirectories, isNull);
 
       final mkdirFrame = incoming.stream.firstWhere(
         (frame) => frame['type'] == 'launch_directory_request',

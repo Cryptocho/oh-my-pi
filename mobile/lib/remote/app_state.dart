@@ -609,6 +609,11 @@ class RemoteAppState extends ChangeNotifier {
         launcher.directoryMode != 'owner') {
       throw StateError('只有这台电脑的所有者可以浏览目录。');
     }
+    if (action == 'list' || action == 'mkdir') {
+      _selectedLaunchDirectories.removeWhere(
+        (_, selection) => selection.computerId == computerId,
+      );
+    }
     final launcherRevision = launcherRevisionFor(computerId);
     final result = await current.requestLaunchDirectory(
       computerId: computerId,
@@ -905,6 +910,7 @@ class RemoteAppState extends ChangeNotifier {
     _instancesLoaded = false;
     launchersLoaded = false;
     _launchers.clear();
+    _selectedLaunchDirectories.clear();
     _failLaunchChecks();
     _cancelLocalLaunchRequests();
     _ownershipFilter.clear();
@@ -1606,6 +1612,7 @@ class RemoteAppState extends ChangeNotifier {
     _frameSubscription = null;
     final oldClient = _client;
     _client = null;
+    _selectedLaunchDirectories.clear();
     if (oldClient != null && !_connectionEvents.isClosed) {
       _connectionEvents.add(null);
     }

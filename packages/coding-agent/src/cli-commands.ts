@@ -187,7 +187,7 @@ export const commands: CommandEntry[] = [
 		load: () => import("./commands/privilege").then(m => m.default),
 		help: {
 			description:
-				"Owner can pick any directory by default; explicit dirs restrict launches to fixed projects (guests need approval)",
+				"Owner can pick any directory by default; explicit dirs add starting shortcuts (guests need approval for those fixed projects)",
 		},
 	},
 	{
