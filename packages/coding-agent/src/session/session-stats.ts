@@ -20,7 +20,6 @@ import {
 	type NonMessageTokenSource,
 } from "./context-usage";
 import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types";
-import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
 /** Non-message accounting recorded with a provider prompt. */
