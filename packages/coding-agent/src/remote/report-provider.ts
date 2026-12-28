@@ -18,6 +18,7 @@ import {
 	getProviderDashboardStats,
 	getTimeRangeConfig,
 } from "@oh-my-pi/omp-stats/aggregator";
+import { getSpotlightDashboardStats } from "@oh-my-pi/omp-stats/spotlight-aggregator";
 import { currentDb, getDailyActivity, initDb, unpricedRequestSql } from "@oh-my-pi/omp-stats/db";
 import type {
 	AggregatedStats,
@@ -25,6 +26,8 @@ import type {
 	DailyActivityPoint,
 	ModelStats,
 	ProviderAggregate,
+	SpotlightAgentScope,
+	SpotlightDashboardStats,
 	SideChannelStats,
 	TimeSeriesPoint,
 } from "@oh-my-pi/omp-stats/shared-types";
@@ -169,7 +172,43 @@ export interface RemoteDashboardReport {
 		unpricedRequests: number;
 		costAvailable: boolean;
 	}>;
+	/** Missing when the peer predates Spotlight reporting or its stats source is unavailable. */
+	spotlight?: RemoteDashboardSpotlightReport[];
 	truncated: boolean;
+}
+
+export interface RemoteDashboardSpotlightReport {
+	agent: SpotlightAgentScope;
+	sessions: number;
+	holdouts: number;
+	scoreFree: number;
+	results: number;
+	shaped: number;
+	savedTokens: number;
+	recoveredTokens: number;
+	netTokens: RemoteSpotlightEstimate;
+	netUsd: RemoteSpotlightEstimate;
+	spotlightUsd: number;
+	scoringQueries: number;
+	scoringPromptTokens: number | null;
+	shapeMs: number;
+	overhead: {
+		shapeMsP50: number | null;
+		shapeMsP90: number | null;
+		spotlightMsP50: number | null;
+		spotlightMsP90: number | null;
+		failureRate: number | null;
+	};
+	activity: Array<{
+		timestamp: number;
+		results: number;
+	}>;
+}
+
+export interface RemoteSpotlightEstimate {
+	value: number | null;
+	lo: number | null;
+	hi: number | null;
 }
 
 export type RemoteReportReply =
@@ -249,6 +288,7 @@ export interface RemoteDashboardSource {
 
 export interface RemoteReportStatsSource {
 	loadDashboard(range: DashboardReportRange): Promise<RemoteDashboardSource>;
+	loadSpotlight?(range: DashboardReportRange, agent: SpotlightAgentScope): Promise<SpotlightDashboardStats>;
 	loadActivity(days: number): Promise<DailyActivityPoint[]>;
 	/** Refreshes Stats through the same incremental worker used by `/usage`. */
 	refresh?(): Promise<void>;
@@ -273,6 +313,7 @@ const MAX_SERIES = 366;
 const MAX_MODELS = 100;
 const MAX_ATTRIBUTION = 32;
 const ALLOWED_RANGES = new Set<DashboardReportRange>(["1h", "24h", "2d", "3d", "7d", "30d", "90d", "all"]);
+const SPOTLIGHT_SCOPES: readonly SpotlightAgentScope[] = ["all", "main", "subagent"];
 
 /**
  * On-demand, local-only reporting over aggregate Stats data and persisted usage
@@ -441,7 +482,24 @@ export class RemoteReportProvider implements RemoteReportHandler {
 
 	async #dashboardReport(range: DashboardReportRange): Promise<RemoteDashboardReport> {
 		await this.#refreshStats();
-		const source = await this.#stats.loadDashboard(range);
+		const [source, spotlightResults] = await Promise.all([
+			this.#stats.loadDashboard(range),
+			Promise.all(
+				SPOTLIGHT_SCOPES.map(async agent => {
+					try {
+						const stats = await this.#stats.loadSpotlight?.(range, agent);
+						return stats
+							? { report: mapSpotlightReport(stats, agent), truncated: stats.series.length > MAX_SERIES }
+							: undefined;
+					} catch {
+						return undefined;
+					}
+				}),
+			),
+		]);
+		const spotlight = spotlightResults.filter(
+			(item): item is { report: RemoteDashboardSpotlightReport; truncated: boolean } => item !== undefined,
+		);
 		const period = getTimeRangeConfig(range);
 		const currentDay = await this.#stats.currentDay?.().catch(() => undefined);
 		const overall = source.overview.overall;
@@ -500,7 +558,8 @@ export class RemoteReportProvider implements RemoteReportHandler {
 			source.overview.timeSeries.length > MAX_SERIES ||
 			source.models.length > MAX_MODELS ||
 			source.providers.length > MAX_PROVIDERS ||
-			source.overview.byAgentType.length + source.overview.bySideChannel.length > MAX_ATTRIBUTION;
+			source.overview.byAgentType.length + source.overview.bySideChannel.length > MAX_ATTRIBUTION ||
+			spotlight.some(item => item.truncated);
 		return {
 			range,
 			period: { from: period.cutoff, through: Date.now(), currentDay: currentDay ?? localDate(Date.now()) },
@@ -525,6 +584,7 @@ export class RemoteReportProvider implements RemoteReportHandler {
 			providers,
 			attribution,
 			costSeries,
+			...(spotlight.length > 0 ? { spotlight: spotlight.map(item => item.report) } : {}),
 			truncated: source.truncated || allLengths,
 		};
 	}
@@ -572,6 +632,9 @@ const localStatsSource: RemoteReportStatsSource = {
 			costBuckets: details.buckets,
 			truncated: details.truncated,
 		};
+	},
+	async loadSpotlight(range, agent) {
+		return await getSpotlightDashboardStats(range, agent);
 	},
 	async loadActivity(days) {
 		return await getDailyActivity(Math.min(MAX_DAILY_ACTIVITY, Math.max(1, Math.floor(days))));
@@ -981,6 +1044,48 @@ function normalizeQuotaStatus(status: string | null, fraction: number | null): R
 	if (status === "warning") return "warning";
 	if (status === "ok") return "ok";
 	return "unknown";
+}
+
+function mapSpotlightReport(
+	stats: SpotlightDashboardStats,
+	agent: SpotlightAgentScope,
+): RemoteDashboardSpotlightReport {
+	return {
+		agent,
+		sessions: safeCount(stats.sessions),
+		holdouts: safeCount(stats.holdouts),
+		scoreFree: safeCount(stats.scoreFree),
+		results: safeCount(stats.gross.results),
+		shaped: safeCount(stats.gross.shaped),
+		savedTokens: safeNumber(stats.gross.savedTokens),
+		recoveredTokens: safeCount(stats.clawback.tokens),
+		netTokens:
+			stats.holdouts > 0 ? mapSpotlightEstimate(stats.adjusted.netTokens) : { value: null, lo: null, hi: null },
+		netUsd: stats.holdouts > 0 ? mapSpotlightEstimate(stats.adjusted.netUsd) : { value: null, lo: null, hi: null },
+		spotlightUsd: safeNumber(stats.overhead.spotlightUsd),
+		scoringQueries: safeCount(stats.overhead.scoringQueries),
+		scoringPromptTokens: safeNullable(stats.overhead.scoringPromptTokens),
+		shapeMs: safeCount(stats.compounding.shapeMs),
+		overhead: {
+			shapeMsP50: safeNullable(stats.overhead.shapeMsP50),
+			shapeMsP90: safeNullable(stats.overhead.shapeMsP90),
+			spotlightMsP50: safeNullable(stats.overhead.spotlightMsP50),
+			spotlightMsP90: safeNullable(stats.overhead.spotlightMsP90),
+			failureRate: safeNullable(stats.overhead.failureRate),
+		},
+		activity: stats.series.slice(-MAX_SERIES).map(point => ({
+			timestamp: safeCount(point.timestamp),
+			results: safeCount(point.results),
+		})),
+	};
+}
+
+function mapSpotlightEstimate(estimate: SpotlightDashboardStats["adjusted"]["netTokens"]): RemoteSpotlightEstimate {
+	return {
+		value: safeNullable(estimate.value),
+		lo: safeNullable(estimate.lo),
+		hi: safeNullable(estimate.hi),
+	};
 }
 
 function aggregateQuotaStatus(statuses: readonly RemoteQuotaStatus[]): RemoteQuotaStatus {

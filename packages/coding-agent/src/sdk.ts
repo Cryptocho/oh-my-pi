@@ -255,14 +255,8 @@ import { createWarpEventBridgeExtension } from "./modes/warp-events";
 import { SHAPE_RULE } from "./spotlight/shape";
 import { buildCallContext } from "./spotlight/context";
 import { type CalledToolShaper, shapeCalledTool } from "./spotlight";
-import {
-	accessDeniedNotice,
-	NO_CREDENTIAL_NOTICE,
-	SPOTLIGHT_INTENT_DESCRIPTION,
-	SPOTLIGHT_INTENT_GUIDANCE,
-	SPOTLIGHT_NOTICE_SOURCE,
-	startSpotlightExperiment,
-} from "./spotlight/session";
+import { cfgSpotlightExperimentEnabled } from "./spotlight/settings";
+import { SPOTLIGHT_INTENT_DESCRIPTION, SPOTLIGHT_INTENT_GUIDANCE, startSpotlightExperiment } from "./spotlight/session";
 import {
 	collectMountedMCPToolRoutes,
 	projectMountedMCPToolCommandGuidance,
@@ -516,12 +510,16 @@ const cfgToolCallSwitches = combine({
 
 /**
  * Whether tool calls carry {@link INTENT_FIELD}: an explicit `tools.intentTracing` (any settings layer
- * or `PI_INTENT_TRACING`) wins; unset, it follows {@link isInteractiveHost} — on in the interactive TUI
- * and its subagents, whose transcript and task progress show intents, off in print, RPC, ACP, and SDK
- * processes, where the field only costs tokens.
+ * or `PI_INTENT_TRACING`) wins; unset, it is on in the interactive TUI or whenever Spotlight is enabled,
+ * so the judge can rank shaped output against the call's intent in every host.
  */
-function intentTracingActive(settings: Settings): boolean {
-	return cfgToolsIntentTracing.isConfigured(settings) ? cfgToolsIntentTracing.get(settings) : isInteractiveHost();
+function intentTracingActive(
+	settings: Settings,
+	spotlightEnabled = cfgSpotlightExperimentEnabled.get(settings),
+): boolean {
+	return cfgToolsIntentTracing.isConfigured(settings)
+		? cfgToolsIntentTracing.get(settings)
+		: isInteractiveHost() || spotlightEnabled;
 }
 
 /** Settings skill and file slash-command discovery reads (provider sources gated by `disabledProviders`). */
@@ -2911,7 +2909,12 @@ async function createAgentSessionScoped(
 		const spotlightExperiment =
 			options.bindProcessState === false
 				? undefined
-				: startSpotlightExperiment(settings, sessionManager, () => toolSession.getActiveModel?.()?.provider);
+				: startSpotlightExperiment(settings, sessionManager, {
+						registry: modelRegistry,
+						getSessionModel: () => toolSession.getActiveModel?.(),
+						getTelemetry: () => toolSession.getTelemetry?.(),
+						getCostGate: () => toolSession.costGate,
+					});
 		if (spotlightExperiment) toolSession.spotlight = spotlightExperiment;
 		let browserPrelude: EvalPreludeDefinition | undefined;
 		let computerPrelude: EvalPreludeDefinition | undefined;
@@ -4603,7 +4606,7 @@ async function createAgentSessionScoped(
 				skillsSettings: cfgSkills.get(settings),
 				inlineToolDescriptors,
 				nativeTools,
-				intentField: intentTracingActive(settings) ? INTENT_FIELD : undefined,
+				intentField: intentTracingActive(settings, spotlightExperiment !== undefined) ? INTENT_FIELD : undefined,
 				// Spotlight ranks output against the call's intent: experiment sessions ask what each call's output is for.
 				intentGuidance: spotlightExperiment ? SPOTLIGHT_INTENT_GUIDANCE : undefined,
 				// task.eager steers the top-level agent only; subagents keep the model's own delegation policy.
@@ -5354,7 +5357,7 @@ async function createAgentSessionScoped(
 			transformAssistantMessagePreservesToolCalls: true,
 			resolveFallbackTool: resolveToolCommandTool,
 			suggestFallbackToolNames: suggestToolCommandNames,
-			intentTracing: intentTracingActive(settings),
+			intentTracing: intentTracingActive(settings, spotlightExperiment !== undefined),
 			intentDescription: spotlightExperiment ? SPOTLIGHT_INTENT_DESCRIPTION : undefined,
 			pruneToolDescriptions,
 			// Per request against the model actually requested, so `tools.format`
@@ -5841,7 +5844,7 @@ async function createAgentSessionScoped(
 			agent.textToolCalls = enabled;
 		});
 		cfgToolCallSwitches.listen(session, ({ abortOnFabricatedResult }) => {
-			agent.intentTracing = intentTracingActive(settings);
+			agent.intentTracing = intentTracingActive(settings, spotlightExperiment !== undefined);
 			agent.abortOnFabricatedToolResult = abortOnFabricatedResult;
 		});
 		// Tool-gating settings add or remove the tools they gate and refresh the
@@ -5914,10 +5917,6 @@ async function createAgentSessionScoped(
 		// Lines already seen follow the live context on their own (`getContextMessages`); a new session file starts over.
 		if (spotlightExperiment) {
 			session.registerSessionChangeCallback(() => spotlightExperiment.onSessionChange());
-			spotlightExperiment.client.onCredentialMissing = () =>
-				session.emitNotice("warning", NO_CREDENTIAL_NOTICE, SPOTLIGHT_NOTICE_SOURCE);
-			spotlightExperiment.client.onAccessDenied = reason =>
-				session.emitNotice("warning", accessDeniedNotice(reason), SPOTLIGHT_NOTICE_SOURCE);
 		}
 		if (agentKind === "main") {
 			// Built-in skills and Markdown commands follow live project settings.

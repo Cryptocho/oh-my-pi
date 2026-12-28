@@ -5,7 +5,7 @@
  * A session is an experiment session from its first Spotlight marker on (see {@link experimentMarker}); from then the
  * parser records every evaluated result, every tool call (target, order, result size, the artifacts its result names)
  * and every main-loop request, so recoveries of hidden output can be detected later. Evaluated results come from two
- * entries that may land in different tail parses: the `spotlight:shape` journal entry (Spotlight's bill, timing) and
+ * entries that may land in different tail parses: the `spotlight:shape` journal entry (scoring usage and timing) and
  * the result message's `details.spotlight` (what the model saw, the hidden lines). Both upsert the same row.
  *
  * Each shaped read (applied, held out or score-free) also collects the original lines the agent needed later (see
@@ -128,7 +128,7 @@ export interface SpotlightShapeRow {
 	 */
 	artifacts: number[] | null;
 	/**
-	 * Spotlight's own usage, from the shape entry; null before it lands. `failureCauses` counts failed calls by cause
+	 * Scoring usage, from the shape entry; null before it lands. `failureCauses` counts failed calls by cause
 	 * (`no_credential`, `timeout`, …); null when none failed or the entry predates it.
 	 */
 	spotlight: {
@@ -136,6 +136,8 @@ export interface SpotlightShapeRow {
 		failures: number;
 		failureCauses: Record<string, number> | null;
 		ms: number;
+		/** Prompt tokens billed to successful scoring requests; null in older journals. */
+		tokens: number | null;
 		costUsd: number;
 	} | null;
 	/** Wall time shaping took, from the shape entry. */
@@ -714,6 +716,7 @@ export function shapeFromEntry(
 			failures: finite(usage.failures),
 			failureCauses: parseFailureCauses(usage.failureCauses),
 			ms: finite(usage.ms),
+			tokens: optionalCount(usage.tokens),
 			costUsd: finite(usage.costUsd),
 		},
 		shapeMs: finite(data.ms),

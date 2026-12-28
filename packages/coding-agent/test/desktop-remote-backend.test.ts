@@ -934,6 +934,11 @@ describe("desktop Remote backend", () => {
 				range: "7d",
 			}),
 		).resolves.toMatchObject({ range: "7d", summary: { requests: 4 } });
+		const reportRequest = relay.frames.findLast(
+			frame => frame.type === "send" && (frame.payload as Frame)?.type === "report",
+		)?.payload;
+		expect(reportRequest).toMatchObject({ report: "dashboard", range: "7d" });
+		expect(reportRequest).not.toHaveProperty("agent");
 		await expect(backend.handle("setSessionOpen", { ...target, open: "true" })).rejects.toMatchObject({
 			code: "invalid_request",
 		});

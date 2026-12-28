@@ -9,11 +9,11 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
-import {
-	type SpotlightClient,
-	SpotlightError,
-	type SpotlightRequest,
-} from "@oh-my-pi/pi-coding-agent/spotlight/client";
+import type {
+	SpotlightJudgeRanker,
+	SpotlightJudgeUsage,
+	SpotlightRankRequest,
+} from "@oh-my-pi/pi-coding-agent/spotlight/judge";
 import { FindTool } from "@oh-my-pi/pi-coding-agent/tools/jfind";
 import { type CascadeOptions, type CascadeSpotlight, runCascade } from "@oh-my-pi/pi-coding-agent/tools/jfind/cascade";
 import { keywordsFromQuery } from "@oh-my-pi/pi-coding-agent/tools/jfind/keywords";
@@ -828,18 +828,46 @@ describe("jfind cascade", () => {
 		return tree(files);
 	}
 
-	/** Spotlight stand-in answering from `answer`, recording its requests. */
-	function fakeSpotlight(answer: (request: SpotlightRequest) => number[] | Error) {
-		const requests: SpotlightRequest[] = [];
-		const client: Pick<SpotlightClient, "rank"> = {
+	/** Judge-backed Spotlight stand-in answering from `answer`, recording its batch. */
+	function fakeSpotlight(answer: (request: SpotlightRankRequest) => number[] | Error) {
+		const requests: SpotlightRankRequest[] = [];
+		const usage: SpotlightJudgeUsage = {
+			calls: 0,
+			failures: 0,
+			attempts: 0,
+			failedAttempts: 0,
+			ms: 0,
+			tokens: 0,
+			outputTokens: 0,
+			costUsd: 0,
+		};
+		const client: Pick<SpotlightJudgeRanker, "rank"> & { usage: SpotlightJudgeUsage } = {
+			usage,
 			async rank(request) {
 				requests.push(request);
+				usage.calls++;
+				usage.attempts++;
+				usage.ms += 300;
 				const scores = answer(request);
-				if (scores instanceof Error) throw scores;
-				return { scores: { files: scores }, inputTokens: 900, costUsd: 0.000027, ms: 300, requestId: null };
+				if (scores instanceof Error) {
+					usage.failures++;
+					usage.failedAttempts++;
+					throw scores;
+				}
+				usage.tokens += 900;
+				usage.costUsd += 0.000027;
+				return {
+					scores: { files: scores },
+					ms: 300,
+					requests: 1,
+					failedRequests: 0,
+					inputTokens: 900,
+					outputTokens: 0,
+					costUsd: 0.000027,
+				};
 			},
 		};
-		const spotlight: CascadeSpotlight = { client, thinking: "low" };
+		const spotlight: CascadeSpotlight = { client };
 		return { spotlight, requests };
 	}
 
@@ -858,28 +886,28 @@ describe("jfind cascade", () => {
 		const dir = await fillerTree(180);
 		const { spotlight, requests } = fakeSpotlight(request => request.items.map(rel => fillerNumber(rel) / 180));
 		const judge = new FakeJudge(request =>
-			waveOf(request) === "file" && stateOf(request).file !== fillerName(179) ? 0.1 : 0.9,
+			waveOf(request) === "file" && stateOf(request).file !== fillerName(127) ? 0.1 : 0.9,
 		);
 		const result = await cascade(dir, { judge, spotlight });
 
 		expect(requests).toHaveLength(1);
 		expect(countWave(judge, "tree")).toBe(0);
 		const expected = [fillerName(0), fillerName(1)];
-		for (let i = 179; expected.length < 20; i--) expected.push(fillerName(i));
-		expect(result.hits.map(hit => hit.rel)).toEqual([fillerName(179)]);
+		for (let i = 127; expected.length < 20; i--) expected.push(fillerName(i));
+		expect(result.hits.map(hit => hit.rel)).toEqual([fillerName(127)]);
 		expect(result.ranking.read).toEqual(expected);
 		expect(result.ranking).toMatchObject({
 			ranker: "spotlight",
-			candidates: 180,
-			judgeRequestsSaved: 2,
+			candidates: 128,
+			judgeRequestsSaved: 1,
 			spotlight: { ms: 300, inputTokens: 900, costUsd: 0.000027 },
 		});
 		expect(result.ranking.spotlight?.error).toBeUndefined();
-		expect(result.stats.judged).toBe(180);
+		expect(result.stats.judged).toBe(128);
 		expect(result.stats.failures).toEqual([]);
 	});
 
-	it("fits an oversized listing in one path-ordered request, keeping the strongest lexical names", async () => {
+	it("ranks only find's lexical shortlist in one path-ordered judge request", async () => {
 		const dir = await tree({ "sample.ts": "irrelevant source\n" });
 		const file = path.join(dir, "sample.ts");
 		const prefix = `${"界".repeat(75)}/`.repeat(3);
@@ -891,29 +919,23 @@ describe("jfind cascade", () => {
 
 		expect(requests).toHaveLength(1);
 		const items = requests[0]!.items;
-		// UTF-8 bytes aren't tokens: this listing still fits far more than a megabyte of multibyte names.
-		expect(Buffer.byteLength(items.join("\n"))).toBeGreaterThan(1_048_576);
-		expect(items.length).toBeLessThan(names.length);
-		expect(items).toEqual([...names.slice(0, items.length - 1), names.at(-1)!]);
+		expect(items).toHaveLength(128);
+		expect(items).toContain(names.at(-1)!);
 		expect(result.ranking.read[0]).toBe(names.at(-1)!);
 		expect(result.stats).toMatchObject({ listed: names.length, judged: items.length });
-		expect(result.ranking).toMatchObject({ candidates: items.length, judgeRequestsSaved: 2 });
+		expect(result.ranking).toMatchObject({ candidates: items.length, judgeRequestsSaved: 1 });
 	});
 
-	it("times out Spotlight before the find deadline so the judge can still return hits", async () => {
+	it("falls back to judge filename ranking when the Spotlight judge request fails", async () => {
 		const dir = await tree({ "match.ts": "export const match = 1;\n" });
-		const expire = stubPhaseTimeout();
 		const { spotlight } = fakeSpotlight(() => {
-			expire();
-			return new Error("ranking cancelled");
+			return new Error("ranker unavailable");
 		});
 		const result = await cascade(dir, {
 			judge: new FakeJudge(() => 0.9),
 			spotlight,
-			deadline: new AbortController().signal,
-			deadlineAt: performance.now() + 20_000,
 		});
-		expect(result.ranking.spotlight?.error).toContain("no answer within");
+		expect(result.ranking.spotlight?.error).toBe("ranker unavailable");
 		expect(result.ranking.ranker).toBe("judge");
 		expect(result.coverage).toBe("complete");
 		expect(result.hits.map(hit => hit.rel)).toEqual(["match.ts"]);
@@ -921,10 +943,8 @@ describe("jfind cascade", () => {
 
 	it("falls back to the judge's filename ranking when Spotlight fails, and reports the failure", async () => {
 		const dir = await fillerTree(180);
-		const { spotlight } = fakeSpotlight(
-			() => new SpotlightError("spotlight HTTP 503: unavailable", 503, "unavailable"),
-		);
-		// The judge should find 127, not 179: only its top 128 lexical candidates are sent.
+		const { spotlight } = fakeSpotlight(() => new Error("judge endpoint unavailable"));
+		// The fallback judge sees its existing lexical shortlist when the batched Spotlight rank fails.
 		const judge = new FakeJudge((request, key) => {
 			if (waveOf(request) !== "tree") return 0.1;
 			const name = new RegExp(`${key} (filler\\d+\\.ts)`).exec(String(stateOf(request).tree))![1]!;
@@ -941,9 +961,25 @@ describe("jfind cascade", () => {
 		]);
 		expect(result.ranking).toMatchObject({ ranker: "judge", candidates: 128, judgeRequestsSaved: 0 });
 		expect(result.stats.judged).toBe(128);
-		expect(result.ranking.spotlight?.error).toBe("spotlight HTTP 503: unavailable");
-		expect(result.stats.failures).toEqual(["filenames: spotlight HTTP 503: unavailable"]);
+		expect(result.ranking.spotlight?.error).toBe("judge endpoint unavailable");
+		expect(result.stats.failures).toEqual(["filenames: judge endpoint unavailable"]);
 		// The judge took over, so the search itself is complete.
 		expect(result.coverage).toBe("complete");
+	});
+
+	it("does not let a successful Spotlight filename batch mask unavailable passage judgments", async () => {
+		const dir = await tree({
+			"auth.ts": "export const tokenParsing = 1;\n",
+		});
+		const { spotlight } = fakeSpotlight(request => request.items.map(() => 0.9));
+		const result = await cascade(dir, {
+			judge: new FakeJudge(() => new Error("402 billing account rejected")),
+			spotlight,
+		});
+
+		expect(result.ranking.spotlight).toMatchObject({ requests: 1, failedRequests: 0 });
+		expect(result.stats.requests).toBeGreaterThan(1);
+		expect(result.stats.failed).toBe(result.stats.requests - 1);
+		expect(result.coverage).toBe("unavailable");
 	});
 });

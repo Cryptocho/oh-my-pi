@@ -442,6 +442,80 @@ final _dashboardReport = RemoteDashboardReport(
   ],
 );
 
+RemoteDashboardSpotlight _spotlightScope(
+  RemoteSpotlightAgentScope agent, {
+  bool empty = false,
+}) {
+  final (
+    sessions,
+    results,
+    shaped,
+    savedTokens,
+    recoveredTokens,
+    cost,
+    queries,
+    promptTokens,
+  ) = switch (agent) {
+    RemoteSpotlightAgentScope.all => (2, 10, 7, 5000, 600, .05, 30, 4200),
+    RemoteSpotlightAgentScope.main => (1, 6, 4, 3000, 400, .03, 18, 2500),
+    RemoteSpotlightAgentScope.subagent => (1, 4, 3, 2000, 200, .02, 12, 1700),
+  };
+  return RemoteDashboardSpotlight(
+    agent: agent,
+    sessions: empty ? 0 : sessions,
+    holdouts: 0,
+    scoreFree: 0,
+    results: empty ? 0 : results,
+    shaped: empty ? 0 : shaped,
+    savedTokens: empty ? 0 : savedTokens.toDouble(),
+    recoveredTokens: empty ? 0 : recoveredTokens,
+    netTokens: empty
+        ? const RemoteSpotlightEstimate()
+        : const RemoteSpotlightEstimate(value: 3400, lo: 2000, hi: 4200),
+    netUsd: empty
+        ? const RemoteSpotlightEstimate()
+        : const RemoteSpotlightEstimate(value: .14, lo: .08, hi: .18),
+    spotlightUsd: empty ? 0 : cost,
+    scoringQueries: empty ? 0 : queries,
+    scoringPromptTokens: empty ? null : promptTokens,
+    shapeMs: empty ? 0 : 480,
+    overhead: empty
+        ? const RemoteSpotlightOverhead()
+        : const RemoteSpotlightOverhead(
+            shapeMsP50: 42,
+            shapeMsP90: 90,
+            spotlightMsP50: 510,
+            spotlightMsP90: 900,
+            failureRate: .1,
+          ),
+    activity: empty
+        ? const []
+        : [
+            RemoteSpotlightActivity(
+              timestamp: DateTime.utc(2026, 12, 24, 9).millisecondsSinceEpoch,
+              results: results,
+            ),
+          ],
+  );
+}
+
+RemoteDashboardReport _spotlightDashboardReport({bool empty = false}) =>
+    RemoteDashboardReport(
+      range: _dashboardReport.range,
+      period: _dashboardReport.period,
+      summary: _dashboardReport.summary,
+      series: _dashboardReport.series,
+      models: _dashboardReport.models,
+      providers: _dashboardReport.providers,
+      attribution: _dashboardReport.attribution,
+      costSeries: _dashboardReport.costSeries,
+      truncated: _dashboardReport.truncated,
+      spotlight: [
+        for (final agent in RemoteSpotlightAgentScope.values)
+          _spotlightScope(agent, empty: empty),
+      ],
+    );
+
 RemoteUsageProvider _providerOption(String provider, String name) =>
     RemoteUsageProvider(
       provider: provider,
@@ -575,6 +649,7 @@ class _ReportClient extends Fake implements RemoteClient {
       attribution: dashboard.attribution,
       costSeries: dashboard.costSeries,
       truncated: dashboard.truncated,
+      spotlight: dashboard.spotlight,
     );
   }
 
@@ -1843,6 +1918,7 @@ void main() {
       expect(find.textContaining('成本约节省 32%'), findsOneWidget);
       expect(reportCacheSavings(-.42), '成本约增加 42%');
       expect(find.byType(ReportTrendChart), findsNWidgets(3));
+      expect(find.text('当前电脑未返回 Spotlight 统计，可能是旧版或数据暂不可用。'), findsOneWidget);
       expect(find.text('gpt-6-luna'), findsOneWidget);
       expect(find.textContaining('未定价'), findsWidgets);
       expect(client.dashboardRequests.single.$3, RemoteDashboardRange.day);
@@ -1873,6 +1949,79 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    'Spotlight shows observed savings, scoring cost, latency and local filters',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final client = _ReportClient(dashboard: _spotlightDashboardReport());
+      final app = _ReportApp(client, [_firstComputer]);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: Scaffold(body: StatisticsPage(app: app, active: true)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('节省的 Token'), findsOneWidget);
+      expect(find.text('+5K'), findsOneWidget);
+      expect(find.text('未扣除后续回读'), findsOneWidget);
+      expect(find.text('未设对照组，只展示实际裁剪量和回读量。'), findsOneWidget);
+      expect(find.text('评分成本'), findsOneWidget);
+      expect(find.text('\$0.05'), findsOneWidget);
+      expect(find.text('评分调用 P50'), findsOneWidget);
+      expect(find.text('510 ms'), findsOneWidget);
+      expect(find.text('评估结果活动'), findsOneWidget);
+      expect(find.text('评估结果 10'), findsOneWidget);
+      expect(find.textContaining('30 次评分查询'), findsOneWidget);
+      expect(find.text('净节省 tokens'), findsNothing);
+      expect(find.text('样本不足'), findsNothing);
+
+      final subagent = find.widgetWithText(ChoiceChip, '子 Agent');
+      for (var attempt = 0; attempt < 8; attempt++) {
+        final rect = tester.getRect(subagent);
+        if (rect.top >= 0 && rect.bottom <= tester.view.physicalSize.height) {
+          break;
+        }
+        await tester.drag(find.byType(CustomScrollView), const Offset(0, -500));
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(subagent);
+      await tester.pumpAndSettle();
+      expect(client.dashboardRequests, hasLength(1));
+      expect(find.text('+2K'), findsOneWidget);
+      expect(find.textContaining('12 次评分查询'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('Spotlight preserves the empty activity state', (tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final app = _ReportApp(
+      _ReportClient(dashboard: _spotlightDashboardReport(empty: true)),
+      [_firstComputer],
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(body: StatisticsPage(app: app, active: true)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('此时间范围暂无 Spotlight 活动。'), findsOneWidget);
+    expect(find.text('节省的 Token'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
     'statistics keeps a computer selected when its live instance is replaced',

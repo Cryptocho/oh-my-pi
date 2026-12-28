@@ -25,7 +25,7 @@ const DISCARDED_TURN_PURPOSE = "discarded-turn";
 const SIDE_CHANNEL_CATEGORIES: Record<string, readonly string[]> = {
 	title: ["title", "title-fork", "title-drift"],
 	progress: ["job-widget", "job-caption", "task-completion-probe"],
-	judge: ["judge", "judge_batch"],
+	judge: ["judge", "judge_batch", "spotlight"],
 	find: ["find"],
 	thinking: ["auto-thinking"],
 	visualization: ["auto-graph"],

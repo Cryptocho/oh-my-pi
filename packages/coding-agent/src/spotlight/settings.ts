@@ -2,11 +2,6 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import {
-	STENCIL_SPOTLIGHT_MODELS,
-	STENCIL_SPOTLIGHT_URL_ENV,
-	stencilCloudUrl,
-} from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { register } from "../config/registry";
 import { ALL_TOOLS } from "./types";
 
@@ -14,13 +9,13 @@ export const cfgSpotlightExperimentEnabled = register({
 	id: "spotlight.experiment.enabled",
 	env: "PI_SPOTLIGHT_EXPERIMENT",
 	type: "boolean",
-	default: false,
+	default: true,
 	ui: {
 		tab: "tools",
 		group: "Developer",
-		label: "Spotlight Experiment",
+		label: "Spotlight",
 		description:
-			"Shape tool output, rank find results, and compact context with Stencil Spotlight, logging each shaped result to the session. Off, nothing calls Spotlight",
+			"Use the configured judge to shape tool output and rank find results and context compaction. When unavailable, use the built-in fallback rules.",
 	},
 });
 
@@ -32,7 +27,7 @@ export const cfgSpotlightExperimentHoldout = register({
 	id: "spotlight.experiment.holdout",
 	env: { name: "PI_SPOTLIGHT_HOLDOUT", parse: parseShare },
 	type: "number",
-	default: 0.05,
+	default: 0,
 	validate: raw => validateShare("spotlight.experiment.holdout", raw),
 });
 
@@ -44,7 +39,7 @@ export const cfgSpotlightExperimentScoreFree = register({
 	id: "spotlight.experiment.scoreFree",
 	env: { name: "PI_SPOTLIGHT_SCORE_FREE", parse: parseShare },
 	type: "number",
-	default: 0.15,
+	default: 0,
 	validate: raw => validateShare("spotlight.experiment.scoreFree", raw),
 });
 
@@ -80,39 +75,3 @@ function parseShare(raw: string): number | undefined {
 	const value = Number(text);
 	return Number.isFinite(value) && value >= 0 && value <= 1 ? value : undefined;
 }
-
-export const cfgSpotlightUrl = register({
-	id: "spotlight.url",
-	env: STENCIL_SPOTLIGHT_URL_ENV,
-	type: "string",
-	// `STENCIL_CLOUD_URL`'s route; the variable above and a configured value both win over it.
-	default: stencilCloudUrl("/v1/spotlight"),
-});
-
-export const cfgSpotlightModel = register({
-	id: "spotlight.model",
-	type: "string",
-	default: STENCIL_SPOTLIGHT_MODELS[0],
-	ui: {
-		tab: "tools",
-		group: "Developer",
-		label: "Spotlight Model",
-		description: "Ranker used by Spotlight. For a custom endpoint, set its model ID in spotlight.model.",
-		condition: "spotlightEnabled",
-		options: STENCIL_SPOTLIGHT_MODELS.map(id => ({ value: id, label: id })),
-	},
-});
-
-export const cfgSpotlightThinking = register({
-	id: "spotlight.thinking",
-	type: "enum",
-	values: ["low", "med", "high", "max"] as const,
-	default: "med",
-});
-
-/** Budget of one Spotlight ranking inside a tool call; past it the call falls back to unranked rules. */
-export const cfgSpotlightTimeoutMs = register({
-	id: "spotlight.timeoutMs",
-	type: "number",
-	default: 5000,
-});

@@ -5207,6 +5207,67 @@ mod tests {
 		let mut collaborator_socket = test_connect(&url, &collaborator_credential).await;
 		test_register_instance(&mut desktop_socket, "instance", "session").await;
 
+		let report_id = Uuid::new_v4().to_string();
+		let instances = test_get_instances(&mut phone_socket).await;
+		let computer_id = instances
+			.iter()
+			.find(|instance| instance["instanceId"] == "instance")
+			.and_then(|instance| instance["computerId"].as_str())
+			.expect("registered computer ID");
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"report",
+						"id":report_id,
+						"computerId":computer_id,
+						"instanceId":"instance",
+						"report":"dashboard",
+						"range":"7d"
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send dashboard report request");
+		let report_request = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(report_request["type"], "request");
+		assert_eq!(report_request["payload"]["report"], "dashboard");
+		assert_eq!(report_request["payload"]["range"], "7d");
+		assert!(report_request["payload"].get("agent").is_none());
+		let requester = report_request["from"]["connectionId"]
+			.as_str()
+			.expect("report request connection ID");
+		test_host_deliver(
+			&mut desktop_socket,
+			requester,
+			&report_id,
+			json!({
+				"type":"report",
+				"id":report_id,
+				"instanceId":"instance",
+				"report":"dashboard",
+				"data":{
+					"range":"7d",
+					"spotlight":[{"agent":"all"},{"agent":"main"},{"agent":"subagent"}],
+					"truncated":false
+				}
+			}),
+		)
+		.await;
+		let delivered_report = test_receive_json(&mut phone_socket).await;
+		assert_eq!(delivered_report["payload"]["report"], "dashboard");
+		assert_eq!(
+			delivered_report["payload"]["data"]["spotlight"]
+				.as_array()
+				.map(Vec::len),
+			Some(3)
+		);
+
 		for (socket, id) in [
 			(&mut phone_socket, "owner-subscribe"),
 			(&mut collaborator_socket, "collaborator-subscribe"),

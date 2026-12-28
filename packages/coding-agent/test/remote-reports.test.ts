@@ -514,6 +514,29 @@ describe("RemoteReportProvider", () => {
 		expect(usage.data.activity.totalCost).toBe(0);
 	});
 
+	test("returns canonical Spotlight scopes without folding its bill into request totals", async () => {
+		const reports = provider();
+		const reply = await reports.handle(request({ range: "7d" }), actor);
+		expect(reply.type).toBe("report");
+		if (reply.type !== "report" || reply.report !== "dashboard") throw new Error("Expected dashboard report");
+		expect(reply.data.range).toBe("7d");
+		expect(reply.data.spotlight?.map(scope => scope.agent)).toEqual(["all", "main", "subagent"]);
+		expect(reply.data.spotlight?.[0]).toMatchObject({
+			agent: "all",
+			sessions: 0,
+			holdouts: 0,
+			scoreFree: 0,
+			results: 0,
+			shaped: 0,
+			netTokens: { value: null },
+			netUsd: { value: null },
+			spotlightUsd: 0,
+			scoringQueries: 0,
+			scoringPromptTokens: null,
+		});
+		expect(reply.data.summary.apiEquivalentCost).toBe(0);
+	});
+
 	test("lets an authenticated non-owner read an online computer report without exposing actor identifiers", async () => {
 		let dataReads = 0;
 		const source: RemoteReportStatsSource = {

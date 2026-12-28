@@ -269,7 +269,7 @@ function RecoveryDrawer({ row, onClose }: { row: SpotlightResultRow | null; onCl
 						value: formatInteger(row.hiddenLines),
 					},
 					{ key: "steps", label: "Steps", value: row.steps.length > 0 ? row.steps.join(" → ") : "–" },
-					{ key: "cost", label: "Spotlight cost", value: formatCost(row.spotlightUsd) },
+					{ key: "cost", label: "Scoring cost", value: formatCost(row.spotlightUsd) },
 					{ key: "ms", label: "Shaping time", value: formatDurationMs(row.shapeMs) },
 				]}
 			/>

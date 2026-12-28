@@ -73,8 +73,8 @@ import {
 export const SHAPE_PROBE: string = shapeProbe.trimEnd();
 
 /**
- * The intent-grounded probe sent when the call carries a non-empty intent: places `{intent}` inside the measured
- * tail so shallow attention heads attend directly from the call's goal onto matching output lines.
+ * The intent-grounded probe sent when the call carries a non-empty intent; the shared judge state carries the
+ * concrete intent text.
  */
 export const SHAPE_INTENT_PROBE: string = shapeIntentProbe.trimEnd();
 

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { AGGRESSIVE_SHAKE_CONFIG, type SessionEntry, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, Usage, UserMessage } from "@oh-my-pi/pi-ai";
-import { SpotlightError, type SpotlightRequest } from "@oh-my-pi/pi-coding-agent/spotlight/client";
+import type { SpotlightRankRequest } from "@oh-my-pi/pi-coding-agent/spotlight/judge";
 import {
 	buildRegionBrief,
 	planSpotlightCompaction,
@@ -100,7 +100,7 @@ describe("planSpotlightCompaction", () => {
 			assistantReply("Checked theme palette. Ready for next step."),
 		];
 
-		const seenRequests: SpotlightRequest[] = [];
+		const seenRequests: SpotlightRankRequest[] = [];
 		const ranker: SpotlightRanker = {
 			rank: async req => {
 				seenRequests.push(req);
@@ -109,10 +109,12 @@ describe("planSpotlightCompaction", () => {
 						followup: req.items.map(item => (item.includes("dpop.ts") ? 0.99 : 0.05)),
 						state: req.items.map(() => 0.1),
 					},
+					requests: 1,
+					failedRequests: 0,
 					inputTokens: 420,
+					outputTokens: 0,
 					costUsd: 0.0001,
 					ms: 120,
-					requestId: "req-1",
 				};
 			},
 		};
@@ -128,7 +130,7 @@ describe("planSpotlightCompaction", () => {
 		expect(ranking.calls).toBe(1);
 		expect(seenRequests[0].state.intent).toBe("does DPoP replay check validate jti?");
 		expect(seenRequests[0].state.said).toContain("Checked theme palette");
-		expect(seenRequests[0].questions.followup).toContain("{intent}");
+		expect(seenRequests[0].questions.followup).toContain("recorded in the shared state");
 		expect(seenRequests[0].questions.state).toBeTruthy();
 
 		// The oldest turn (dpop.ts) matched the followup query and MUST stay untouched,
@@ -139,7 +141,7 @@ describe("planSpotlightCompaction", () => {
 		expect(plan.items.some(item => item.region.entry === entries[10])).toBe(true);
 	});
 
-	it("sends large single-turn audits in one unsplit long-context Spotlight request under the proxy byte cap", async () => {
+	it("sends large single-turn audits in one batched judge request", async () => {
 		const entries: SessionEntry[] = [userMsg("Large multi-file audit")];
 		for (let i = 0; i < 600; i++) {
 			const id = `c-${i}`;
@@ -149,7 +151,7 @@ describe("planSpotlightCompaction", () => {
 		}
 		entries.push(assistantReply("Finished scanning 600 files."));
 
-		const seenRequests: SpotlightRequest[] = [];
+		const seenRequests: SpotlightRankRequest[] = [];
 		const ranker: SpotlightRanker = {
 			rank: async req => {
 				seenRequests.push(req);
@@ -158,10 +160,12 @@ describe("planSpotlightCompaction", () => {
 						followup: req.items.map(item => (item.includes("target-cache-bug.ts") ? 0.99 : 0.05)),
 						state: req.items.map(() => 0.05),
 					},
+					requests: 1,
+					failedRequests: 0,
 					inputTokens: 120_000,
+					outputTokens: 0,
 					costUsd: 0.004,
 					ms: 900,
-					requestId: "req-unsplit",
 				};
 			},
 		};
@@ -176,7 +180,6 @@ describe("planSpotlightCompaction", () => {
 		expect(ranking.usedSpotlight).toBe(true);
 		expect(ranking.calls).toBe(1);
 		expect(seenRequests[0].items).toHaveLength(600);
-		expect(JSON.stringify(seenRequests[0]).length).toBeLessThan(1_048_576);
 		expect(plan.tokensAfter).toBeLessThanOrEqual(20_000);
 		// Target region (index 1 + 540*2 + 1 = 1082) stays preserved verbatim while noise is dropped.
 		const targetEntry = entries[1 + 540 * 2 + 1];
@@ -184,7 +187,7 @@ describe("planSpotlightCompaction", () => {
 		expect(plan.items.some(item => item.region.entry === entries[4])).toBe(true);
 	});
 
-	it("falls back to algorithmic ranking on SpotlightError and still trims to targetTokens", async () => {
+	it("falls back to algorithmic ranking when the judge fails and still trims to targetTokens", async () => {
 		const entries: SessionEntry[] = [
 			userMsg("Profile parser"),
 			assistantCall("c-1", "bash", { command: "bench-1" }),
@@ -196,7 +199,7 @@ describe("planSpotlightCompaction", () => {
 
 		const failingRanker: SpotlightRanker = {
 			rank: async () => {
-				throw new SpotlightError("no stencil credential", 0, "no_credential");
+				throw new Error("judge unavailable");
 			},
 		};
 
@@ -208,7 +211,7 @@ describe("planSpotlightCompaction", () => {
 		);
 
 		expect(ranking.usedSpotlight).toBe(false);
-		expect(ranking.fallbackCause).toBe("no_credential");
+		expect(ranking.fallbackCause).toBe("Error");
 		expect(plan.tokensAfter).toBeLessThanOrEqual(1_500);
 		expect(plan.tokensFreed).toBeGreaterThan(0);
 	});
@@ -227,7 +230,7 @@ describe("planSpotlightCompaction", () => {
 			entries.push(assistantReply(`Finished checking ${topic}.`));
 		}
 
-		const seenRequests: SpotlightRequest[] = [];
+		const seenRequests: SpotlightRankRequest[] = [];
 		const ranker: SpotlightRanker = {
 			rank: async req => {
 				seenRequests.push(req);
@@ -236,10 +239,12 @@ describe("planSpotlightCompaction", () => {
 						followup: req.items.map(item => (item.includes("widget-bar-bottom-fade") ? 0.99 : 0.05)),
 						state: req.items.map(() => 0.05),
 					},
+					requests: 1,
+					failedRequests: 0,
 					inputTokens: 1_500,
+					outputTokens: 0,
 					costUsd: 0.0005,
 					ms: 400,
-					requestId: "req-turn",
 				};
 			},
 		};

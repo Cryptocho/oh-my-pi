@@ -5,7 +5,8 @@
 import { ToolError } from "../tools/tool-errors";
 import { formatBytes, formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
-import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
+import { cfgNoJudge, cfgOffline } from "../config/auxiliary-model-policy";
+import { cfgSpotlightExperimentEnabled } from "../spotlight/settings";
 import { InternalUrlFilesystem, isUrlPath } from "../internal-urls/url-filesystem";
 import { openStandaloneJudge } from "../judgment/standalone";
 import { standaloneFindSpotlight } from "../spotlight/session";
@@ -115,13 +116,13 @@ export async function runFindCommand(cmd: FindCommandArgs): Promise<void> {
 	// scope has none of its own, so it keeps the caller's.
 	const baseCwd = root.type === "directory" && !isUrlPath(root.path) ? root.path : cwd;
 	log("resolving judge");
-	const { judge, settings, leadJudge, close } = await openStandaloneJudge(baseCwd, "find");
+	const { judge, registry, settings, leadJudge, close } = await openStandaloneJudge(baseCwd, "find");
 	if (cmd.noJudge) cfgNoJudge.override(settings, true);
-	if (cmd.noSpotlight) cfgNoSpotlight.override(settings, true);
+	if (cmd.noSpotlight) cfgSpotlightExperimentEnabled.override(settings, false);
 	if (cmd.offline) cfgOffline.override(settings, true);
 	const verifyModel = cfgFindVerifyModel.get(settings)?.trim();
 	const verifyJudge = verifyModel ? leadJudge(verifyModel) : undefined;
-	const spotlight = standaloneFindSpotlight(settings);
+	const spotlight = standaloneFindSpotlight(settings, registry);
 	try {
 		const started = performance.now();
 		let raw: CascadeResult;
@@ -133,7 +134,7 @@ export async function runFindCommand(cmd: FindCommandArgs): Promise<void> {
 				extraKeywords: cmd.keywords,
 				judge,
 				verifyJudge,
-				spotlight,
+				spotlight: spotlight ? { client: spotlight.createRanker() } : undefined,
 				includeHidden: cmd.hidden,
 				threshold: cfgFindHitThreshold.get(settings),
 				onProgress: log,
@@ -166,7 +167,6 @@ export async function runFindCommand(cmd: FindCommandArgs): Promise<void> {
 		// `exitCode`, not `exit`: process.exit skips the finally below, and with it close().
 		if (result.coverage === "unavailable") process.exitCode = 1;
 	} finally {
-		spotlight?.client.close();
 		close();
 	}
 }

@@ -189,7 +189,7 @@ export const skillHelp = {
 } satisfies CommandMetadata;
 export const spotHelp = {
 	description:
-		"Print the first 1 MiB of a file (or stdin) heat-tinted, ranking its nonblank lines together with Stencil Spotlight",
+		"Print the first 1 MiB of a file (or stdin) heat-tinted, ranking its nonblank lines with the configured judge",
 } satisfies CommandMetadata;
 
 export const sshHelp = { description: "Manage SSH host configurations" } satisfies CommandMetadata;

@@ -1,28 +1,26 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
+import type { AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
+import type { Model } from "@oh-my-pi/pi-ai";
+import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
+import type { CostGateApi } from "../session/cost-gate";
 import type { CustomEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import intentField from "../prompts/spotlight/intent-field.md" with { type: "text" };
 import intentGuidance from "../prompts/spotlight/intent-guidance.md" with { type: "text" };
-import { createSpotlightClient, spotlightAllowed } from "./access";
-import type { SpotlightClient } from "./client";
+import { journalJudgmentUsage } from "../judgment";
+import { spotlightAllowed } from "./access";
+import { SpotlightJudgeRanker, type SpotlightRankerHandle } from "./judge";
 import {
 	cfgSpotlightExperimentEnabled,
 	cfgSpotlightExperimentHoldout,
 	cfgSpotlightExperimentScoreFree,
 	cfgSpotlightExperimentTools,
-	cfgSpotlightThinking,
 } from "./settings";
 import { newShapeState, type ShapeState } from "./shape";
 import { ArtifactShapeSink, readArtifactText } from "./sink";
-import {
-	ALL_TOOLS,
-	SPOTLIGHT_ENTRY,
-	type SpotlightEntryType,
-	type SpotlightSession,
-	type SpotlightThinking,
-} from "./types";
+import { ALL_TOOLS, SPOTLIGHT_ENTRY, type SpotlightEntryType, type SpotlightSession } from "./types";
 
 /**
  * Schema description of the tool-call intent field `i` in experiment sessions. Spotlight ranks output against the
@@ -40,10 +38,7 @@ export const SPOTLIGHT_INTENT_GUIDANCE: string = intentGuidance.trim();
 export interface SpotlightSessionEntry extends SpotlightShares {
 	/** The tools whose results the session shapes and journals (`spotlight.experiment.tools`; `*`: every tool). */
 	tools: string[];
-	model: string;
-	thinking: SpotlightThinking;
-	/** Host of the Spotlight endpoint. */
-	urlHost: string;
+	ranker: "judge";
 	piVersion: string;
 }
 
@@ -67,25 +62,12 @@ export interface SpotlightExperimentOptions extends Partial<SpotlightShares> {
 	tools?: readonly string[];
 }
 
-/** The `source` of the experiment's session notices. */
-export const SPOTLIGHT_NOTICE_SOURCE = "spotlight";
-
-/** The warning a session shows when Spotlight finds no Stencil credential. */
-export const NO_CREDENTIAL_NOTICE =
-	"No Stencil credential: Spotlight ranking is off, and tool output is cut by the unranked fallback rules. To restore it, run /login and choose Stencil, sign in to Stencil in Tern, or set STENCIL_API_KEY.";
-
-/** The warning a session shows when Stencil Cloud refuses the account Spotlight (403 `waitlisted`/`forbidden`, or a 402). */
-export function accessDeniedNotice(reason: string): string {
-	return `Spotlight ranking is off: ${reason} Tool output is cut by the unranked fallback rules; omp asks again in a few hours, or as soon as you sign in to another Stencil account.`;
-}
-
 /**
- * The experiment's state for one session: the Spotlight client, the coin shares, and the per-session shaping state
+ * The experiment's state for one session: judge-ranker factory, coin shares, and per-session shaping state
  * (lines already shown, cuts made) shaping reads and updates.
  */
 export class SpotlightExperiment implements SpotlightSession {
-	readonly client: SpotlightClient;
-	readonly thinking: SpotlightThinking;
+	readonly #createRanker: () => SpotlightRankerHandle;
 	readonly sink: ArtifactShapeSink;
 	shapeState: ShapeState = newShapeState();
 	readonly shares: SpotlightShares;
@@ -99,14 +81,12 @@ export class SpotlightExperiment implements SpotlightSession {
 	readonly #random: () => number;
 
 	constructor(
-		client: SpotlightClient,
-		thinking: SpotlightThinking,
+		createRanker: () => SpotlightRankerHandle,
 		sessionManager: SessionManager,
 		options: SpotlightExperimentOptions = {},
 		random: () => number = Math.random,
 	) {
-		this.client = client;
-		this.thinking = thinking;
+		this.#createRanker = createRanker;
 		this.shares = {
 			holdout: Math.min(1, Math.max(0, options.holdout ?? 0)),
 			scoreFree: Math.min(1, Math.max(0, options.scoreFree ?? 0)),
@@ -118,6 +98,10 @@ export class SpotlightExperiment implements SpotlightSession {
 		this.#sessionManager = sessionManager;
 		this.#random = random;
 		this.sink = new ArtifactShapeSink(sessionManager);
+	}
+
+	createRanker(): SpotlightRankerHandle {
+		return this.#createRanker();
 	}
 
 	/** Whether the session shapes and journals the results of `tool` (`spotlight.experiment.tools`). */
@@ -156,18 +140,10 @@ export class SpotlightExperiment implements SpotlightSession {
 
 	/** The `spotlight:session` entry this session writes. */
 	sessionEntry(): SpotlightSessionEntry {
-		let urlHost = this.client.url;
-		try {
-			urlHost = new URL(this.client.url).host;
-		} catch {
-			// A malformed URL keeps its text; ranking reports the transport failure.
-		}
 		return {
 			...this.shares,
 			tools: [...this.tools],
-			model: this.client.model,
-			thinking: this.thinking,
-			urlHost,
+			ranker: "judge",
 			piVersion: VERSION,
 		};
 	}
@@ -202,29 +178,47 @@ export class SpotlightExperiment implements SpotlightSession {
 export function startSpotlightExperiment(
 	settings: Settings,
 	sessionManager: SessionManager,
-	getSessionProvider?: () => string | undefined,
+	options: {
+		registry: ModelRegistry;
+		getSessionModel?: () => Model | undefined;
+		getTelemetry?: () => AgentTelemetryConfig | undefined;
+		getCostGate?: () => CostGateApi | undefined;
+	},
 ): SpotlightExperiment | undefined {
 	if (!cfgSpotlightExperimentEnabled.get(settings)) return undefined;
-	const client = createSpotlightClient(settings, {
-		sessionProvider: getSessionProvider,
-		sessionId: () => sessionManager.getSessionId(),
-	});
-	const experiment = new SpotlightExperiment(client, cfgSpotlightThinking.get(settings), sessionManager, {
-		holdout: cfgSpotlightExperimentHoldout.get(settings),
-		scoreFree: cfgSpotlightExperimentScoreFree.get(settings),
-		tools: cfgSpotlightExperimentTools.get(settings),
-	});
+	const experiment = new SpotlightExperiment(
+		() =>
+			new SpotlightJudgeRanker({
+				settings,
+				registry: options.registry,
+				sessionModel: options.getSessionModel?.(),
+				sessionId: sessionManager.getSessionId(),
+				onUsage: journalJudgmentUsage(sessionManager),
+				telemetry: options.getTelemetry?.(),
+				costGate: options.getCostGate?.(),
+			}),
+		sessionManager,
+		{
+			holdout: cfgSpotlightExperimentHoldout.get(settings),
+			scoreFree: cfgSpotlightExperimentScoreFree.get(settings),
+			tools: cfgSpotlightExperimentTools.get(settings),
+		},
+	);
 	experiment.log(SPOTLIGHT_ENTRY.session, { ...experiment.sessionEntry() });
 	return experiment;
 }
 
 /**
- * How `omp find` ranks filenames outside a session: Spotlight's handle when {@link spotlightAllowed}, else undefined
- * (the judge ranks). Nothing is journaled, since no session exists.
+ * Judge-backed Spotlight ranker for `omp find` outside a session, when
+ * {@link spotlightAllowed}; otherwise `find` uses its ordinary judge path.
+ * Nothing is journaled, since no session exists.
  */
-export function standaloneFindSpotlight(settings: Settings): Pick<SpotlightSession, "client" | "thinking"> | undefined {
+export function standaloneFindSpotlight(
+	settings: Settings,
+	registry: ModelRegistry,
+): Pick<SpotlightSession, "createRanker"> | undefined {
 	if (!spotlightAllowed(settings)) return undefined;
-	return { client: createSpotlightClient(settings), thinking: cfgSpotlightThinking.get(settings) };
+	return { createRanker: () => new SpotlightJudgeRanker({ settings, registry }) };
 }
 
 /** The session's last journaled `spotlight:session` entry, as far as it is well-formed. */

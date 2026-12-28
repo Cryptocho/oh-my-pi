@@ -84,7 +84,7 @@ export function Compounding({ stats, active, stale }: CompoundingProps) {
 			<div className="spot-compounding">
 				<div className="spot-compounding-chart">
 					{file === undefined ? (
-						<EmptyState title="No experiment sessions in this range" />
+						<EmptyState title="No Spotlight sessions in this range" />
 					) : context.data === null ? (
 						context.error ? (
 							<ErrorState error={context.error} onRetry={context.refetch} />

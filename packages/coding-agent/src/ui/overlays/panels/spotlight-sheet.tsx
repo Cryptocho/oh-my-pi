@@ -143,7 +143,13 @@ function paramsOf(request: SpotlightRequestParams): Param[] {
 		{ name: "commands", values: request.commands, style: "mono" },
 		{ name: "source", values: [request.source], style: "mono" },
 		{ name: "probe", values: [request.probe], style: "mono" },
-		{ name: "model", values: [request.model, `${request.thinking} thinking`] },
+		{
+			name: "judge",
+			values: [
+				request.judge ?? request.model ?? "configured judge",
+				...(request.thinking ? [`${request.thinking} thinking`] : []),
+			],
+		},
 	];
 	return all.filter(param => param.values.some(value => sanitizeText(value).trim() !== ""));
 }

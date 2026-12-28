@@ -23,7 +23,7 @@ export default class Find extends Command {
 		json: Flags.boolean({ description: "Emit the full result as JSON" }),
 		quiet: Flags.boolean({ char: "q", description: "Suppress progress on stderr" }),
 		"no-judge": Flags.boolean({ description: "Disallow judge calls without an active session provider" }),
-		"no-spotlight": Flags.boolean({ description: "Disallow Spotlight calls without an active session provider" }),
+		"no-spotlight": Flags.boolean({ description: "Disable Spotlight ranking and use find's ordinary judge ranking" }),
 		offline: Flags.boolean({ description: "Apply both provider restrictions" }),
 	};
 

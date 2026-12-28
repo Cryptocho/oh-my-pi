@@ -14,6 +14,17 @@ enum RemoteDashboardRange {
   final String value;
 }
 
+enum RemoteSpotlightAgentScope {
+  all('all', '全部'),
+  main('main', 'Main'),
+  subagent('subagent', '子 Agent');
+
+  const RemoteSpotlightAgentScope(this.value, this.label);
+
+  final String value;
+  final String label;
+}
+
 enum RemoteResetUsageRange {
   week('7d', '7天'),
   month('30d', '1个月'),
@@ -705,6 +716,128 @@ class RemoteDashboardCostPoint {
       );
 }
 
+class RemoteSpotlightEstimate {
+  const RemoteSpotlightEstimate({this.value, this.lo, this.hi});
+
+  final double? value;
+  final double? lo;
+  final double? hi;
+
+  factory RemoteSpotlightEstimate.fromJson(JsonMap json) =>
+      RemoteSpotlightEstimate(
+        value: _optionalDouble(json, 'value'),
+        lo: _optionalDouble(json, 'lo'),
+        hi: _optionalDouble(json, 'hi'),
+      );
+}
+
+class RemoteSpotlightOverhead {
+  const RemoteSpotlightOverhead({
+    this.shapeMsP50,
+    this.shapeMsP90,
+    this.spotlightMsP50,
+    this.spotlightMsP90,
+    this.failureRate,
+  });
+
+  final double? shapeMsP50;
+  final double? shapeMsP90;
+  final double? spotlightMsP50;
+  final double? spotlightMsP90;
+  final double? failureRate;
+
+  factory RemoteSpotlightOverhead.fromJson(JsonMap json) =>
+      RemoteSpotlightOverhead(
+        shapeMsP50: _optionalDouble(json, 'shapeMsP50'),
+        shapeMsP90: _optionalDouble(json, 'shapeMsP90'),
+        spotlightMsP50: _optionalDouble(json, 'spotlightMsP50'),
+        spotlightMsP90: _optionalDouble(json, 'spotlightMsP90'),
+        failureRate: _optionalDouble(json, 'failureRate'),
+      );
+}
+
+class RemoteSpotlightActivity {
+  const RemoteSpotlightActivity({
+    required this.timestamp,
+    required this.results,
+  });
+
+  final int timestamp;
+  final int results;
+
+  factory RemoteSpotlightActivity.fromJson(JsonMap json) =>
+      RemoteSpotlightActivity(
+        timestamp: _int(json, 'timestamp'),
+        results: _int(json, 'results'),
+      );
+}
+
+class RemoteDashboardSpotlight {
+  const RemoteDashboardSpotlight({
+    required this.agent,
+    required this.sessions,
+    required this.holdouts,
+    required this.scoreFree,
+    required this.results,
+    required this.shaped,
+    required this.savedTokens,
+    required this.recoveredTokens,
+    required this.netTokens,
+    required this.netUsd,
+    required this.spotlightUsd,
+    required this.scoringQueries,
+    required this.scoringPromptTokens,
+    required this.shapeMs,
+    required this.overhead,
+    required this.activity,
+  });
+
+  final RemoteSpotlightAgentScope agent;
+  final int sessions;
+  final int holdouts;
+  final int scoreFree;
+  final int results;
+  final int shaped;
+  final double savedTokens;
+  final int recoveredTokens;
+  final RemoteSpotlightEstimate netTokens;
+  final RemoteSpotlightEstimate netUsd;
+  final double spotlightUsd;
+  final int scoringQueries;
+  final int? scoringPromptTokens;
+  final int shapeMs;
+  final RemoteSpotlightOverhead overhead;
+  final List<RemoteSpotlightActivity> activity;
+
+  factory RemoteDashboardSpotlight.fromJson(JsonMap json) =>
+      RemoteDashboardSpotlight(
+        agent:
+            RemoteSpotlightAgentScope.values
+                .where((scope) => scope.value == json['agent'])
+                .firstOrNull ??
+            RemoteSpotlightAgentScope.all,
+        sessions: _int(json, 'sessions'),
+        holdouts: _int(json, 'holdouts'),
+        scoreFree: _int(json, 'scoreFree'),
+        results: _int(json, 'results'),
+        shaped: _int(json, 'shaped'),
+        savedTokens: _double(json, 'savedTokens'),
+        recoveredTokens: _int(json, 'recoveredTokens'),
+        netTokens: RemoteSpotlightEstimate.fromJson(
+          asJsonMap(json['netTokens']),
+        ),
+        netUsd: RemoteSpotlightEstimate.fromJson(asJsonMap(json['netUsd'])),
+        spotlightUsd: _double(json, 'spotlightUsd'),
+        scoringQueries: _int(json, 'scoringQueries'),
+        scoringPromptTokens: _optionalInt(json, 'scoringPromptTokens'),
+        shapeMs: _int(json, 'shapeMs'),
+        overhead: RemoteSpotlightOverhead.fromJson(asJsonMap(json['overhead'])),
+        activity: _maps(json['activity'])
+            .map(RemoteSpotlightActivity.fromJson)
+            .toList(growable: false),
+      );
+}
+
 class RemoteDashboardReport {
   const RemoteDashboardReport({
     required this.range,
@@ -716,6 +849,7 @@ class RemoteDashboardReport {
     required this.attribution,
     required this.costSeries,
     required this.truncated,
+    this.spotlight,
   });
 
   final String range;
@@ -726,6 +860,7 @@ class RemoteDashboardReport {
   final List<RemoteDashboardProvider> providers;
   final List<RemoteDashboardAttribution> attribution;
   final List<RemoteDashboardCostPoint> costSeries;
+  final List<RemoteDashboardSpotlight>? spotlight;
   final bool truncated;
 
   factory RemoteDashboardReport.fromJson(JsonMap json) => RemoteDashboardReport(
@@ -745,6 +880,11 @@ class RemoteDashboardReport {
     costSeries: _maps(json['costSeries'])
         .map(RemoteDashboardCostPoint.fromJson)
         .toList(),
+    spotlight: json['spotlight'] is List
+        ? _maps(json['spotlight'])
+              .map(RemoteDashboardSpotlight.fromJson)
+              .toList(growable: false)
+        : null,
     truncated: _bool(json, 'truncated'),
   );
 }

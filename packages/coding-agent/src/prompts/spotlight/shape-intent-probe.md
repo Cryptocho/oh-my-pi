@@ -1,1 +1,1 @@
-To get {intent}, the key line is: `
+To fulfill the call's stated intent, the key line is:

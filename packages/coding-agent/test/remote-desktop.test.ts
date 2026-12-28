@@ -17,7 +17,7 @@ import type {
 	RemoteSessionProjection,
 	RemoteSessionResponse,
 } from "../src/remote/protocol";
-import type { RemoteReportReply } from "../src/remote/report-provider";
+import type { RemoteReportReply, RemoteReportRequest } from "../src/remote/report-provider";
 import type { ResetCreditAccountStatus } from "../src/session/auth-storage";
 import type { AgentSession, AgentSessionEvent } from "../src/session/agent-session";
 import { FileSessionStorage } from "../src/session/session-storage";
@@ -1141,7 +1141,13 @@ describe("remote desktop controller", () => {
 	test("routes owner and non-owner reports without granting session control", async () => {
 		const frames: RemoteDesktopFrame[] = [];
 		const listeners = new Set<() => void>();
-		const calls: Array<{ id: string; refresh?: boolean; actor: RemoteActor }> = [];
+		const calls: Array<{
+			id: string;
+			report: RemoteReportRequest["report"];
+			range?: RemoteReportRequest["range"];
+			refresh?: boolean;
+			actor: RemoteActor;
+		}> = [];
 		const host: RemoteDesktopHost = {
 			getSessionId: () => "session-1",
 			getStatus: () => status("session-1"),
@@ -1184,6 +1190,8 @@ describe("remote desktop controller", () => {
 				handle: async (payload, actor) => {
 					calls.push({
 						id: payload.id,
+						report: payload.report,
+						...(payload.range !== undefined ? { range: payload.range } : {}),
 						...(payload.refresh !== undefined ? { refresh: payload.refresh } : {}),
 						actor,
 					});
@@ -1194,6 +1202,14 @@ describe("remote desktop controller", () => {
 		});
 		controller.start();
 		acknowledgeRegistration(controller, frames);
+		request(controller, guest, {
+			type: "report",
+			id: "dashboard-1",
+			computerId: "computer-1",
+			instanceId: "instance-report",
+			report: "dashboard",
+			range: "7d",
+		});
 		request(controller, guest, {
 			type: "report",
 			id: "guest-usage-1",
@@ -1218,8 +1234,14 @@ describe("remote desktop controller", () => {
 		await flush();
 
 		expect(calls).toEqual([
-			{ id: "guest-usage-1", actor: guest },
-			{ id: "usage-1", refresh: true, actor: owner },
+			{
+				id: "dashboard-1",
+				report: "dashboard",
+				range: "7d",
+				actor: guest,
+			},
+			{ id: "guest-usage-1", report: "usage", actor: guest },
+			{ id: "usage-1", report: "usage", refresh: true, actor: owner },
 		]);
 		expect(response(frames, owner.connectionId, "report")).toEqual(report);
 		expect(response(frames, guest.connectionId, "report")).toEqual({ ...report, id: "guest-usage-1" });
@@ -1227,7 +1249,7 @@ describe("remote desktop controller", () => {
 			id: "guest-control-1",
 			code: "not_subscribed",
 		});
-		expect(frames.filter(frame => frame.type === "deliver" && frame.payload.type === "report")).toHaveLength(2);
+		expect(frames.filter(frame => frame.type === "deliver" && frame.payload.type === "report")).toHaveLength(3);
 		expect(
 			frames.some(
 				frame => frame.type === "deliver" && frame.to === guest.connectionId && frame.payload.type === "ack",

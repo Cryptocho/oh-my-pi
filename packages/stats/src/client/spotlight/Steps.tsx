@@ -86,6 +86,7 @@ function KeptCell({
 /** Tool × shaping steps × cut size: how much of each kind of cut's saving stays saved after fetch-backs. */
 export function Steps({ stats, stale }: { stats: SpotlightDashboardStats; stale: boolean }) {
 	const [expanded, setExpanded] = useState(false);
+	const hasHoldoutBaseline = stats.holdouts > 0;
 	const all = toolsBySaving(stats).flatMap(tool => {
 		const rows = stepRows(stats.steps, tool);
 		return rows.length === 0 ? [] : [{ tool, rows }];
@@ -97,7 +98,11 @@ export function Steps({ stats, stale }: { stats: SpotlightDashboardStats; stale:
 		<Card
 			index={5}
 			title="Which cuts pay"
-			description="Share of each kind of cut's saving that stays saved after fetch-backs beyond the holdout baseline, by size"
+			description={
+				hasHoldoutBaseline
+					? "Share of each kind of cut's saving that stays saved after fetch-backs beyond the holdout baseline, by size"
+					: "Measured share of each kind of cut's saving left after every observed fetch-back, by size"
+			}
 			actions={
 				<span className="spot-econ-scale" aria-hidden="true">
 					<span className="num">0%</span>
@@ -106,7 +111,11 @@ export function Steps({ stats, stale }: { stats: SpotlightDashboardStats; stale:
 				</span>
 			}
 			stale={stale}
-			footer={`Scored and score-free cuts. Kept = (saved − fetch-back beyond the tool's holdout baseline, apart for results plain capped and shown whole) ÷ saved; fetched back is the share of cuts the agent came back for within 12 calls. Sizes are the tokens a cut saved against plain; step combinations under 10 cuts fold into "other". Cells under ${THIN_CUTS} cuts are dimmed.`}
+			footer={
+				hasHoldoutBaseline
+					? `Scored and score-free cuts. Kept = (saved − fetch-back beyond the tool's holdout baseline, apart for results plain capped and shown whole) ÷ saved; fetched back is the share of cuts the agent came back for within 12 calls. Sizes are the tokens a cut saved against plain; step combinations under 10 cuts fold into "other". Cells under ${THIN_CUTS} cuts are dimmed.`
+					: `Measured directly: kept = (saved − every observed fetch-back) ÷ saved; fetched back is the share of cuts the agent came back for within 12 calls. No held-out control results are available. Sizes are the tokens a cut saved against plain; step combinations under 10 cuts fold into "other". Cells under ${THIN_CUTS} cuts are dimmed.`
+			}
 		>
 			{tools.length === 0 ? (
 				<div className="empty">No shortened results in this range.</div>
@@ -168,7 +177,9 @@ export function Steps({ stats, stale }: { stats: SpotlightDashboardStats; stale:
 																		cuts={cell.cuts}
 																		title={[
 																			`${tool} · ${row.steps} · ${size} saved: ${formatInteger(cell.cuts)} cuts`,
-																			`Saved ${formatCompact(cell.savedTokens)}, fetched back ${formatCompact(cell.recoveredTokens)}, ${formatCompact(cell.excessTokens)} beyond the baseline`,
+																			hasHoldoutBaseline
+																				? `Saved ${formatCompact(cell.savedTokens)}, fetched back ${formatCompact(cell.recoveredTokens)}, ${formatCompact(cell.excessTokens)} beyond the baseline`
+																				: `Measured: saved ${formatCompact(cell.savedTokens)} minus ${formatCompact(cell.recoveredTokens)} fetched back, all counted`,
 																			`Fetched back after ${formatShare(cell.fetchBackRate.value)} of cuts${interval === "" ? "" : ` (${interval})`}`,
 																		].join("\n")}
 																	>
@@ -190,7 +201,11 @@ export function Steps({ stats, stale }: { stats: SpotlightDashboardStats; stale:
 															<KeptCell
 																kept={totalKept}
 																cuts={total.cuts}
-																title={`${tool} · ${row.steps}: ${formatInteger(total.cuts)} cuts saved ${formatCompact(total.savedTokens)}, ${formatCompact(total.excessTokens)} fetched back beyond the baseline`}
+																title={
+																	hasHoldoutBaseline
+																		? `${tool} · ${row.steps}: ${formatInteger(total.cuts)} cuts saved ${formatCompact(total.savedTokens)}, ${formatCompact(total.excessTokens)} fetched back beyond the baseline`
+																		: `${tool} · ${row.steps}: measured net from ${formatInteger(total.cuts)} cuts is ${formatCompact(total.savedTokens)} saved minus ${formatCompact(total.excessTokens)} fetched back`
+																}
 															>
 																<div>
 																	<dt>cuts</dt>

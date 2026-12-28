@@ -1,17 +1,17 @@
 /**
- * `omp spot`: Stencil Spotlight's attention over the lines of one file (or of
+ * `omp spot`: the configured judge's attention over lines of one file (or of
  * text piped on stdin), printed with each line heat-tinted by its score.
  */
 import { formatBytes, formatDuration, formatNumber, mixHex } from "@oh-my-pi/pi-utils";
 import chalk, { type ChalkInstance } from "@oh-my-pi/pi-utils/chalk";
-import { Settings } from "../config/settings";
 import { closeDaemonClient } from "../daemon/client";
+import { cfgNoJudge, cfgOffline } from "../config/auxiliary-model-policy";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
-import { createSpotlightClient, spotlightAllowed } from "../spotlight/access";
-import { SpotlightError } from "../spotlight/client";
+import { openStandaloneJudge } from "../judgment/standalone";
+import { spotlightAllowed } from "../spotlight/access";
+import { SpotlightJudgeRanker } from "../spotlight/judge";
 import { shapeProbeFor } from "../spotlight/shape";
 import { scorableLines } from "../spotlight/shape/run";
-import { cfgSpotlightThinking } from "../spotlight/settings";
 import { encodeHeat, heatRanks } from "../tools/details/spotlight";
 import { decodeText, lines as splitLines, readText, ReadTextError, type ReadText } from "../tools/jfind/text";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
@@ -19,22 +19,19 @@ import { replaceTabs, truncateToWidth } from "../utils/text-width";
 export interface SpotCommandArgs {
 	/** File to score; unset or `-` reads stdin. */
 	path?: string;
-	/** Name Spotlight reads the text under (`read <name>`); defaults to the path, or `stdin`. */
+	/** Name supplied as judge context (`read <name>`); defaults to the path, or `stdin`. */
 	name?: string;
 	/** Goal the lines should matter for; unset spots overall importance. */
 	query?: string;
 	json?: boolean;
+	/** Restrict judge calls to the active session provider. */
+	noJudge?: boolean;
+	/** Apply both auxiliary-model provider restrictions. */
+	offline?: boolean;
 }
 
 /** Largest file or stdin read: past it the head is scored, and a note says so. */
 const FILE_BYTES = 1024 * 1024;
-
-/**
- * Budget of one ranking. A human is waiting and a failed spot costs a rerun,
- * so a cold service (the client's own 120 s warm-up budget) must fit; a tool
- * call's shaping budget does not apply outside a session.
- */
-const RANK_TIMEOUT_MS = 120_000;
 
 /** Cells of the heat bar beside each line's digit. */
 const BAR_CELLS = 3;
@@ -170,54 +167,54 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 	}
 	const label = cmd.name?.trim() || (path ?? "stdin");
 	const cwd = process.cwd();
-	const settings = await Settings.init({ cwd });
-	if (!spotlightAllowed(settings)) {
-		console.error(
-			chalk.red(
-				"Error: Spotlight calls are disabled by settings (spotlight.experiment.enabled / models.noSpotlight / models.offline)",
-			),
-		);
-		process.exit(1);
-	}
-	let read: ReadText;
+	const { settings, registry, close } = await openStandaloneJudge(cwd, "spotlight");
 	try {
-		read =
-			path === undefined
-				? decodeText(await Bun.stdin.bytes(), FILE_BYTES)
-				: await readText(new InternalUrlFilesystem({ context: { cwd }, tier: "read" }), path, FILE_BYTES);
-	} catch (error) {
-		if (!(error instanceof ReadTextError)) throw error;
-		console.error(chalk.red(`Error: ${readFailure(label, error)}`));
-		process.exit(1);
-	}
-	const source = splitLines(read.text);
-	const query = cmd.query?.trim() ?? "";
-	const thinking = cfgSpotlightThinking.get(settings);
-	const client = createSpotlightClient(settings, { timeoutMs: RANK_TIMEOUT_MS });
-	try {
+		if (cmd.noJudge) cfgNoJudge.override(settings, true);
+		if (cmd.offline) cfgOffline.override(settings, true);
+		if (!spotlightAllowed(settings)) {
+			console.error(chalk.red("Error: Spotlight is disabled by spotlight.experiment.enabled"));
+			process.exitCode = 1;
+			return;
+		}
+		let read: ReadText;
+		try {
+			read =
+				path === undefined
+					? decodeText(await Bun.stdin.bytes(), FILE_BYTES)
+					: await readText(new InternalUrlFilesystem({ context: { cwd }, tier: "read" }), path, FILE_BYTES);
+		} catch (error) {
+			if (!(error instanceof ReadTextError)) throw error;
+			console.error(chalk.red(`Error: ${readFailure(label, error)}`));
+			process.exitCode = 1;
+			return;
+		}
+		const source = splitLines(read.text);
+		const query = cmd.query?.trim() ?? "";
+		const ranker = new SpotlightJudgeRanker({ settings, registry });
 		const { items, align } = scorableLines(source);
-		const started = performance.now();
-		const reply = await client.rank({
+		const reply = await ranker.rank({
 			state: query ? { task: query, intent: query } : {},
 			source: `read ${label}`,
 			items,
 			questions: { line: shapeProbeFor(query) },
-			thinking,
 		});
-		const ms = Math.round(performance.now() - started);
 		const scores = align(reply.scores.line);
 		if (cmd.json) {
 			const payload = {
 				path: path ?? "-",
 				name: label,
-				model: client.model,
-				thinking,
+				ranker: "configured judge",
 				lines: source.length,
 				totalLines: source.length,
 				truncated: read.truncated,
 				scores,
 				heat: encodeHeat(scores),
-				usage: { calls: 1, ms, inputTokens: reply.inputTokens, costUsd: reply.costUsd },
+				usage: {
+					calls: ranker.usage.calls,
+					ms: ranker.usage.ms,
+					inputTokens: ranker.usage.tokens,
+					costUsd: Number(ranker.usage.costUsd.toFixed(8)),
+				},
 			};
 			process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
 			return;
@@ -227,7 +224,7 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 		}
 		process.stderr.write(
 			chalk.dim(
-				`spot ${label} · ${source.length} lines · ${client.model}/${thinking} · 1 request · ${formatDuration(ms)} · ${formatNumber(reply.inputTokens)} tokens · $${reply.costUsd.toFixed(4)}\n`,
+				`spot ${label} · ${source.length} lines · configured judge · ${ranker.usage.calls} request(s) · ${formatDuration(ranker.usage.ms)} · ${formatNumber(ranker.usage.tokens)} input tokens · $${ranker.usage.costUsd.toFixed(4)}\n`,
 			),
 		);
 		const ranks = heatRanks(scores);
@@ -235,11 +232,10 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 		if (process.stderr.isTTY) process.stderr.write(`${minimap(ranks, process.stderr.columns, paintOf)}\n`);
 		printHeat(source, ranks, paintOf);
 	} catch (error) {
-		if (!(error instanceof SpotlightError)) throw error;
-		console.error(chalk.red(`Error: ${error.message}`));
+		console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
 		process.exitCode = 1;
 	} finally {
-		client.close();
+		close();
 		await closeDaemonClient();
 	}
 }

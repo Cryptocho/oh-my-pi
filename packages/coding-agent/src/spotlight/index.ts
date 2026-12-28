@@ -25,6 +25,7 @@ import {
 import { formatOutputNotice, type OutputMeta } from "../tools/output-meta-format";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../tools";
+import { spotlightAllowed } from "./access";
 import { buildCallContext, callCommand, callSummary } from "./context";
 import { RecordingScorer, SCORE_FREE_SCORER } from "./scorer";
 import { SpotlightExperiment } from "./session";
@@ -52,7 +53,7 @@ export interface ShapeRequest extends Omit<ShapeInput, "cwd"> {
 }
 
 /** Whether the experiment replaces pi's own read summarizer and bash minimizer: whenever it shapes, for every tool. */
-export function nativeShapingOff(session: Pick<ToolSession, "spotlight" | "isToolActive">): boolean {
+export function nativeShapingOff(session: Pick<ToolSession, "spotlight" | "isToolActive" | "settings">): boolean {
 	return shapingExperiment(session) !== undefined;
 }
 
@@ -60,7 +61,10 @@ export function nativeShapingOff(session: Pick<ToolSession, "spotlight" | "isToo
  * Whether the experiment rewrites `tool`'s output (the tools `spotlight.experiment.tools` names): a `read` without a
  * selector then pages the whole file, as the summarizer it replaces would have seen it, and shaping cuts it down.
  */
-export function shapesOutput(session: Pick<ToolSession, "spotlight" | "isToolActive">, tool: ShapedTool): boolean {
+export function shapesOutput(
+	session: Pick<ToolSession, "spotlight" | "isToolActive" | "settings">,
+	tool: ShapedTool,
+): boolean {
 	return shapingExperiment(session)?.shapesTool(tool) === true;
 }
 
@@ -69,9 +73,9 @@ export function shapesOutput(session: Pick<ToolSession, "spotlight" | "isToolAct
  * since a cut names its hidden lines as `read local://…` ranges (an unmanaged session, without `isToolActive`, shapes).
  */
 export function shapingExperiment(
-	session: Pick<ToolSession, "spotlight" | "isToolActive">,
+	session: Pick<ToolSession, "spotlight" | "isToolActive" | "settings">,
 ): SpotlightExperiment | undefined {
-	if (!(session.spotlight instanceof SpotlightExperiment)) return undefined;
+	if (!spotlightAllowed(session.settings) || !(session.spotlight instanceof SpotlightExperiment)) return undefined;
 	return session.isToolActive?.("read") === false ? undefined : session.spotlight;
 }
 
@@ -156,7 +160,7 @@ export async function shapeToolBlocks(
 	experiment.claimCall(toolCallId);
 	// Drawn before shaping, so held-out and score-free results are random shares of the results shaping would cut.
 	const coins = experiment.drawCoins();
-	const scorer = new RecordingScorer(experiment.client, experiment.thinking);
+	const scorer = new RecordingScorer(experiment.createRanker());
 	const state = experiment.shapeState;
 	const started = performance.now();
 	const single = blocks.length === 1;

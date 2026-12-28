@@ -1,73 +1,77 @@
-import type { SpotlightRequestParams } from "../tools/details/spotlight";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { SpotlightClient } from "./client";
-import { SpotlightError } from "./client";
+import type { SpotlightRequestParams } from "../tools/details/spotlight";
 import { shapeProbeFor } from "./shape";
-import type { CallContext, Scorer, SpotlightThinking } from "./types";
+import type { CallContext, Scorer } from "./types";
+import type { SpotlightJudgeRanker } from "./judge";
 
-/** The score-free coin's scorer: answers null without asking Spotlight, so the no-score rules decide the cut. */
-export const SCORE_FREE_SCORER: Scorer = { scoreFree: true, score: async () => null };
-
-/** What a {@link RecordingScorer} spent, for the session journal. */
+/** Spotlight-scoped counters kept in the existing `spotlight:shape` journal schema. */
 export interface ScorerUsage {
-	/** Requests sent. */
 	calls: number;
-	/** Requests that failed (no credential, timeout, HTTP error); the caller fell back to unranked rules. */
 	failures: number;
-	/**
-	 * Failed requests by cause: the error code Spotlight or the client gave (`no_credential`, `timeout`, `transport`,
-	 * `bad_reply`, `rate_limited`, …), else `http_<status>`; absent while none failed.
-	 */
 	failureCauses?: Record<string, number>;
-	/** Wall time of the requests, summed. */
 	ms: number;
-	/** Prompt tokens Spotlight billed. */
+	/** Input tokens billed by the judge, matching the historical Spotlight journal meaning. */
 	tokens: number;
 	costUsd: number;
 }
 
-/** Ranks each set of items together so scores are comparable, and records usage for the tool result. */
+/** Explicit score-free opt-in: every step takes its no-score rule without a judge request. */
+export const SCORE_FREE_SCORER: Scorer = { scoreFree: true, score: async () => null };
+
+/** Ranks one set of items in a single judge request and records its per-result counters. */
 export class RecordingScorer implements Scorer {
 	readonly usage: ScorerUsage = { calls: 0, failures: 0, ms: 0, tokens: 0, costUsd: 0 };
-	/** What its requests sent besides the items (the same for every request of one result); unset until one is sent. */
 	params: SpotlightRequestParams | undefined;
-	readonly #client: SpotlightClient;
-	readonly #thinking: SpotlightThinking;
+	readonly #ranker: Pick<SpotlightJudgeRanker, "model" | "rank" | "usage">;
 
-	constructor(client: SpotlightClient, thinking: SpotlightThinking) {
-		this.#client = client;
-		this.#thinking = thinking;
+	constructor(ranker: Pick<SpotlightJudgeRanker, "model" | "rank" | "usage">) {
+		this.#ranker = ranker;
 	}
 
 	async score(items: readonly string[], ctx: CallContext, signal?: AbortSignal): Promise<number[] | null> {
 		if (items.length === 0) return [];
-		const state = { task: ctx.task, commands: ctx.commands, said: ctx.said, intent: ctx.intent };
 		const probe = shapeProbeFor(ctx.intent);
 		this.params ??= {
-			...state,
+			task: ctx.task,
+			commands: ctx.commands,
+			said: ctx.said,
+			intent: ctx.intent,
 			source: ctx.source,
 			probe,
-			model: this.#client.model,
-			thinking: this.#thinking,
+			judge: this.#ranker.model,
 		};
-		this.usage.calls++;
+		const before = { ...this.#ranker.usage };
 		try {
-			const reply = await this.#client.rank(
-				{ state, source: ctx.source, items, questions: { line: probe }, thinking: this.#thinking },
+			const reply = await this.#ranker.rank(
+				{
+					state: { task: ctx.task, commands: ctx.commands, said: ctx.said, intent: ctx.intent },
+					source: ctx.source,
+					items,
+					questions: { line: probe },
+				},
 				signal,
 			);
-			this.usage.ms += reply.ms;
-			this.usage.tokens += reply.inputTokens;
-			this.usage.costUsd += reply.costUsd;
-			return reply.scores.line!;
+			this.#recordDelta(before);
+			return reply.scores.line ?? null;
 		} catch (error) {
-			if (!(error instanceof SpotlightError)) throw error;
+			this.#recordDelta(before);
 			this.usage.failures++;
-			const cause = error.code ?? `http_${error.status}`;
+			const cause = error instanceof Error ? error.name : "error";
 			this.usage.failureCauses ??= {};
 			this.usage.failureCauses[cause] = (this.usage.failureCauses[cause] ?? 0) + 1;
-			logger.debug("spotlight ranking failed", { status: error.status, code: error.code, error: error.message });
+			if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : error;
+			logger.debug("spotlight judge failed; using unranked shaping rules", {
+				cause,
+				error: error instanceof Error ? error.message : String(error),
+			});
 			return null;
 		}
+	}
+
+	#recordDelta(before: SpotlightJudgeRanker["usage"]): void {
+		this.usage.calls += this.#ranker.usage.calls - before.calls;
+		this.usage.ms += this.#ranker.usage.ms - before.ms;
+		this.usage.tokens += this.#ranker.usage.tokens - before.tokens;
+		this.usage.costUsd += this.#ranker.usage.costUsd - before.costUsd;
 	}
 }

@@ -49,6 +49,8 @@ describe("usage attribution of side channels", () => {
 			// The same category on a native judgment api and on a language model.
 			call("judge-decision", "main", 7, "judge", true),
 			call("judge-model", "main", 3, "judge"),
+			// Spotlight's journaled Judge attempts are the same side channel, not conversation turns.
+			call("spotlight-judge", "main", 11, "spotlight"),
 			call("unlisted", "main", 2, "my-extension"),
 			call("suffixed", "main", 9, "cache-warm:extension-override"),
 		]);
@@ -57,7 +59,7 @@ describe("usage attribution of side channels", () => {
 			sideChannels: {
 				"title/model": [2, 15],
 				"judge/decision": [1, 7],
-				"judge/model": [1, 3],
+				"judge/model": [2, 14],
 				"my-extension/model": [1, 2],
 				"cache/model": [1, 9],
 			},

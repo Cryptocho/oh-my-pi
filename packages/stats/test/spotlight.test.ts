@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
@@ -12,6 +14,11 @@ import {
 } from "@oh-my-pi/omp-stats/spotlight-aggregator";
 import { argumentTokens } from "@oh-my-pi/omp-stats/spotlight-ingest";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
+import { SpotlightHero } from "../src/client/spotlight/Hero";
+import { Overhead } from "../src/client/spotlight/Overhead";
+import { WhereSavingsWent } from "../src/client/spotlight/Savings";
+import { formatInteger } from "../src/client/data/formatters";
+import { formatSignedCompact } from "../src/client/spotlight/meta";
 import { type ShapeSpec, SpotlightSessionBuilder } from "./helpers/spotlight-session";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
@@ -255,6 +262,85 @@ describe("Spotlight holdout", () => {
 });
 
 describe("Spotlight overhead", () => {
+	it("leads no-control periods with measured savings instead of the zero-baseline adjusted estimate", async () => {
+		const b = session();
+		shortenedRead(b);
+		call(b, "read", { path: "local://0.log:21-79" }, "x".repeat(200));
+		await write("no-control.jsonl", b);
+
+		const stats = await dashboard();
+		expect([stats.holdouts, stats.scoreFree]).toEqual([0, 0]);
+		expect(stats.adjusted.netTokens.value).not.toBeNull();
+		expect(stats.clawback.netTokens).toBeLessThan(stats.gross.savedTokens);
+
+		const hero = renderToStaticMarkup(
+			createElement(SpotlightHero, { stats, windowLabel: "the last 7 days", stale: false }),
+		);
+		const waterfall = renderToStaticMarkup(createElement(WhereSavingsWent, { stats, stale: false }));
+		expect(hero).toContain("Measured savings");
+		expect(hero).toContain(
+			`title="${formatInteger(stats.clawback.netTokens)} tokens">${formatSignedCompact(stats.clawback.netTokens)}</span>`,
+		);
+		expect(hero).toContain("Observed fetch-backs");
+		expect(hero).toContain("no holdout adjustment");
+		expect(waterfall).toContain("Measured net (all fetch-backs counted)");
+	});
+
+	it("aggregates scoring prompt tokens, queries and latency from the per-result journal mirror", async () => {
+		const b = session();
+		call(b, "read", { path: "src/a.ts" }, "shortened", {
+			inTokens: 1_000,
+			outTokens: 200,
+			judgeTokens: 120,
+			costUsd: 0.001,
+			ms: 100,
+		});
+		call(b, "grep", { pattern: "x", path: "src" }, "shortened", {
+			inTokens: 2_000,
+			outTokens: 300,
+			judgeTokens: 80,
+			costUsd: 0.002,
+			ms: 200,
+		});
+		await write("judge-usage.jsonl", b);
+
+		const stats = await dashboard();
+		const { overhead } = stats;
+		expect(overhead).toMatchObject({
+			results: 2,
+			scoringQueries: 2,
+			scoringPromptTokens: 200,
+			spotlightMsP50: 150,
+			spotlightMsP90: 190,
+			spotlightUsd: 0.003,
+		});
+
+		const markup = renderToStaticMarkup(createElement(Overhead, { stats, stale: false }));
+		expect(markup).toContain("Scoring latency p50 / p90");
+		expect(markup).toContain("Scoring prompt tokens");
+		expect(markup).toContain("Scoring cost");
+		expect(markup).toContain("200");
+	});
+
+	it("backfills scoring prompt tokens from existing Spotlight journals after a DB schema update", async () => {
+		const b = session();
+		call(b, "read", { path: "src/a.ts" }, "shortened", {
+			inTokens: 1_000,
+			outTokens: 200,
+			judgeTokens: 125,
+			costUsd: 0.001,
+		});
+		await write("judge-token-backfill.jsonl", b);
+		expect((await dashboard()).overhead.scoringPromptTokens).toBe(125);
+
+		const db = await initDb();
+		db.run("UPDATE spotlight_results SET sp_tokens = NULL");
+		db.run("DELETE FROM meta WHERE key = 'spotlight_v7_scoring_usage'");
+		closeDb();
+
+		expect((await dashboard()).overhead.scoringPromptTokens).toBe(125);
+	});
+
 	it("breaks failed results down by cause, as shares of the results that called Spotlight", async () => {
 		const b = session();
 		for (const failed of [

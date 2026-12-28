@@ -7,7 +7,7 @@ import { foldTools, formatShare } from "./meta";
 const SHAPED_COLOR = "var(--spot-applied)";
 const UNSHAPED_COLOR = "var(--spot-unshaped)";
 
-/** Which tools' output the models of experiment sessions saw, shaped and not: where shaping could reach next. */
+/** Which tools' output the models of Spotlight sessions saw, shaped and not: where shaping could reach next. */
 export function Coverage({ stats, stale }: { stats: SpotlightDashboardStats; stale: boolean }) {
 	const rows = [...stats.coverage].sort((a, b) => b.tokens - a.tokens);
 	const { listed, rest } = foldTools(rows);
@@ -59,7 +59,7 @@ export function Coverage({ stats, stale }: { stats: SpotlightDashboardStats; sta
 		<Card
 			index={5}
 			title="Not shaped yet"
-			description="Share of the tool output experiment sessions' models saw, by tool: the unshaped ones are where shaping could reach next"
+			description="Share of tool output Spotlight sessions' models saw, by tool: unshaped tools are where shaping could reach next"
 			actions={
 				<Legend
 					items={[
@@ -69,7 +69,7 @@ export function Coverage({ stats, stale }: { stats: SpotlightDashboardStats; sta
 				/>
 			}
 			stale={stale}
-			footer="Tokens are tool-result chars ÷ 4 over the experiment's sessions in the range; a tool counts as shaped when the experiment evaluated any of its results in the range."
+			footer="Tokens are tool-result chars ÷ 4 over Spotlight sessions in the range; a tool counts as shaped when Spotlight evaluated any of its results."
 		>
 			{rows.length === 0 ? (
 				<div className="empty">No tool output in this range.</div>
@@ -77,8 +77,8 @@ export function Coverage({ stats, stale }: { stats: SpotlightDashboardStats; sta
 				<div className="spot-coverage">
 					<div className="spot-coverage-summary">
 						<div className="spot-coverage-headline">
-							<span className="num">{formatShare(unshaped)}</span> of tool output comes from tools the experiment
-							did not shape in this range
+							<span className="num">{formatShare(unshaped)}</span> of tool output comes from tools Spotlight did
+							not shape in this range
 						</div>
 						<ShareBar
 							height={8}

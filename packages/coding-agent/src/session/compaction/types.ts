@@ -75,8 +75,7 @@ export interface ParsedCompactArgs {
 /** Runtime session facts that determine whether capability-gated methods (such as Spotlight) can run. */
 export interface CompactionAvailabilityContext {
 	/**
-	 * Whether Spotlight may serve the session: its access is not `unavailable`
-	 * ({@link spotlightSessionAccess}). Omitted defaults to `true` (pure static checks).
+	 * Whether Spotlight is enabled in this session. Omitted defaults to `true` (pure static checks).
 	 */
 	spotlightAvailable?: boolean;
 }
@@ -136,7 +135,7 @@ export interface ShakeResult {
 	spotlightMs?: number;
 	/** Spotlight ranking cost in USD, when used. */
 	spotlightCostUsd?: number;
-	/** Cause code when Spotlight was requested but could not rank (`no_credential`, `waitlisted`, `forbidden`, `policy`, …). */
+	/** Cause when Spotlight was requested but the configured judge could not rank, or Spotlight was disabled. */
 	spotlightFallbackCause?: string;
 }
 

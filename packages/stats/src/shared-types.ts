@@ -462,7 +462,7 @@ export interface SpotlightCompounding {
 	savedUsd: number;
 	/** recoveredCarriedTokens priced the same way, plus clawback.turnsUsd. */
 	recoveryUsd: number;
-	/** Spotlight's own bill (`spotlight:shape` costUsd). */
+	/** Judge scoring cost, mirrored from `spotlight:shape` costUsd. */
 	spotlightUsd: number;
 	/** savedUsd − recoveryUsd − spotlightUsd. */
 	netUsd: number;
@@ -548,7 +548,7 @@ export interface SpotlightResultRow {
  *   (`spotlight.experiment.scoreFree`), the model saw the cut: against `applied`, what Spotlight's scores add;
  * - `gated`: a read pi's former edit gate (removed) kept whole, the model saw plain's page; only in transcripts
  *   journaled while the gate ran.
- * `applied` holds only cuts Spotlight scored (score-free cuts and cuts whose Spotlight calls failed are not in it).
+ * `applied` holds only cuts Judge scored (score-free cuts and cuts whose Judge calls failed are not in it).
  */
 export type SpotlightCutGroup = "applied" | "holdout" | "reference" | "scoreFree" | "gated";
 
@@ -580,7 +580,7 @@ export interface SpotlightCutEconomics {
 	recoveryUsd: number;
 	/** Provider cost of the extra turns. */
 	turnUsd: number;
-	/** savedUsd − recoveryUsd − turnUsd − this cell's Spotlight bill. */
+	/** savedUsd − recoveryUsd − turnUsd − this cell's Judge bill. */
 	netUsd: number;
 	extraTurnsPer100Cuts: number;
 	netUsdPer100Cuts: number;
@@ -598,7 +598,7 @@ export interface SpotlightGapCount {
 }
 
 /**
- * Failed results by why their Spotlight calls failed: `no_credential` (no Stencil sign-in), `timeout`, `transport`,
+ * Failed results by why their Judge calls failed: `no_credential`, `timeout`, `transport`,
  * `rate_limited`, `bad_reply`, `http_<status>`, or `unrecorded` for results journaled before pi recorded causes.
  */
 export interface SpotlightFailureCause {
@@ -609,21 +609,26 @@ export interface SpotlightFailureCause {
 	share: number;
 }
 
-/** What shaping costs in time and reliability (all evaluated results, held-out ones included). */
+/** Spotlight scoring cost, latency and reliability for all evaluated results, held-out ones included. */
 export interface SpotlightOverhead {
 	results: number;
 	/** Wall time shaping added to a tool call. */
 	shapeMsP50: number | null;
 	shapeMsP90: number | null;
-	/** Spotlight's own request time, over results whose calls all answered. */
+	/** Scoring request time, over results whose calls all answered. */
 	spotlightMsP50: number | null;
 	spotlightMsP90: number | null;
-	/** Results whose Spotlight calls failed or timed out (shaped by the no-score fallback). */
+	/** Logical scoring queries made across evaluated results (provider attempts may be separately journaled). */
+	scoringQueries: number;
+	/** Scoring prompt tokens reported by successful queries; null when the journal has no token counts. */
+	scoringPromptTokens: number | null;
+	/** Results whose scoring calls failed or timed out (shaped by the no-score fallback). */
 	failureRate: number | null;
 	/** The failed results by cause, most first. */
 	failureCauses: SpotlightFailureCause[];
-	/** Wall time tool calls spent shaping results whose Spotlight calls failed (mostly the 5 s timeout per call). */
+	/** Wall time shaping took on results with a failed scoring query, including other work in those tool calls. */
 	failedWaitMs: number;
+	/** Spotlight scoring cost, mirrored from `spotlight:shape` costUsd. */
 	spotlightUsd: number;
 }
 

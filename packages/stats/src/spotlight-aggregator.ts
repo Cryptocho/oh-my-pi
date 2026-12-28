@@ -137,6 +137,7 @@ interface ResultRow {
 	sp_failures: number | null;
 	sp_failure_causes: string | null;
 	sp_ms: number | null;
+	sp_tokens: number | null;
 	sp_cost: number | null;
 	shape_ms: number | null;
 	plain_chars: number | null;
@@ -197,7 +198,7 @@ export interface Result {
 	 * shown.
 	 */
 	widerThanPlain: boolean;
-	/** Some Spotlight call failed: the no-score fallback rules shaped it. */
+	/** Some scoring call failed: the no-score fallback rules shaped it. */
 	failed: boolean;
 	/** Per-line heat (`0`–`9`, else unscored) and kept runs (1-based positions) of the original; see the trace. */
 	heat: string;
@@ -214,9 +215,10 @@ export interface Result {
 	hiddenLines: number;
 	spotlightCalls: number;
 	spotlightFailures: number;
-	/** Failed Spotlight calls by cause; null when none failed or the shape entry predates causes. */
+	/** Failed scoring calls by cause; null when none failed or the shape entry predates causes. */
 	spotlightFailureCauses: Record<string, number> | null;
 	spotlightMs: number;
+	spotlightTokens: number | null;
 	spotlightUsd: number;
 	/** Wall time shaping took; null before its shape entry landed. */
 	shapeMs: number | null;
@@ -437,6 +439,7 @@ function toResult(row: ResultRow): Result {
 		spotlightFailures: row.sp_failures ?? 0,
 		spotlightFailureCauses: failureCausesColumn(row.sp_failure_causes),
 		spotlightMs: row.sp_ms ?? 0,
+		spotlightTokens: row.sp_tokens,
 		spotlightUsd: row.sp_cost ?? 0,
 		shapeMs: row.shape_ms,
 	};
@@ -481,7 +484,7 @@ class SessionLoader {
 		this.#results = database.query<ResultRow, [string]>(
 			`SELECT r.tool_call_id, r.timestamp, r.tool, r.in_chars, r.out_chars, r.in_tokens, r.out_tokens,
 			 r.steps, r.holdout, r.path, r.start_line, r.lines, r.hidden, r.hidden_lines, r.artifacts, r.sp_calls,
-			 r.sp_failures, r.sp_failure_causes, r.sp_ms, r.sp_cost, r.shape_ms, r.plain_chars, r.plain_tokens, r.capped_tokens, r.score_free,
+			 r.sp_failures, r.sp_failure_causes, r.sp_ms, r.sp_tokens, r.sp_cost, r.shape_ms, r.plain_chars, r.plain_tokens, r.capped_tokens, r.score_free,
 			 r.gated, r.heat, r.kept, r.windows,
 			 n.reread AS need_reread, n.edit AS need_edit
 			 FROM spotlight_results r
@@ -1509,7 +1512,7 @@ function cutGroup(result: Result): SpotlightCutGroup | null {
  * unchanged results standardized to the applied cuts' original-size mix (bins without unchanged results drop from
  * both; with no applied cuts, the reference keeps its own mix), and reads pi's former edit gate kept whole (only
  * where there are any). Results without a recorded call (issued before the session's marker) and cuts whose
- * Spotlight calls failed are not measured.
+ * Judge calls failed are not measured.
  */
 function computeFetchBack(evaluated: readonly Evaluated[], tools: readonly SpotlightTool[]): SpotlightFetchBackCell[] {
 	const cells: SpotlightFetchBackCell[] = [];
@@ -1687,7 +1690,7 @@ function computeGaps(evaluated: readonly Evaluated[], tools: readonly SpotlightT
 /** The cause of failed results whose shape entry predates journaled causes. */
 const UNRECORDED_CAUSE = "unrecorded";
 
-/** Shaping time, Spotlight latency, failures and bill over every evaluated result. */
+/** Shaping time, scoring latency, failures, prompt tokens and bill over every evaluated result. */
 function computeOverhead(evaluated: readonly Evaluated[]): SpotlightOverhead {
 	const shapeMs: number[] = [];
 	const spotlightMs: number[] = [];
@@ -1695,14 +1698,22 @@ function computeOverhead(evaluated: readonly Evaluated[]): SpotlightOverhead {
 	let failedWaitMs = 0;
 	let called = 0;
 	let spotlightUsd = 0;
+	let scoringQueries = 0;
+	let scoringPromptTokens = 0;
+	let hasScoringPromptTokens = false;
 	const causes = new Map<string, number>();
 	for (const { result } of evaluated) {
 		spotlightUsd += result.spotlightUsd;
+		scoringQueries += result.spotlightCalls;
+		if (result.spotlightTokens !== null) {
+			scoringPromptTokens += result.spotlightTokens;
+			hasScoringPromptTokens = true;
+		}
 		if (result.shapeMs !== null) shapeMs.push(result.shapeMs);
 		if (result.spotlightCalls > 0) {
 			called++;
 			if (result.spotlightFailures > 0) {
-				// A failed call records no Spotlight time; its wait shows in the shaping time instead.
+				// Failed calls have no Judge reply time; their wait shows in shaping time instead.
 				failed++;
 				failedWaitMs += result.shapeMs ?? 0;
 				const named = Object.keys(result.spotlightFailureCauses ?? {});
@@ -1723,6 +1734,8 @@ function computeOverhead(evaluated: readonly Evaluated[]): SpotlightOverhead {
 		shapeMsP90: at(shapeMs, 0.9),
 		spotlightMsP50: at(spotlightMs, 0.5),
 		spotlightMsP90: at(spotlightMs, 0.9),
+		scoringQueries,
+		scoringPromptTokens: hasScoringPromptTokens ? scoringPromptTokens : null,
 		failureRate: called > 0 ? failed / called : null,
 		failureCauses: [...causes]
 			.map(([cause, results]) => ({ cause, results, share: results / called }))

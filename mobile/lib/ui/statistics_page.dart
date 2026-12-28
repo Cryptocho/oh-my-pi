@@ -25,6 +25,7 @@ class _StatisticsPageState extends State<StatisticsPage> {
   String? _sourceInstanceId;
   String? _reportSourceInstanceId;
   RemoteDashboardRange _range = RemoteDashboardRange.day;
+  RemoteSpotlightAgentScope _spotlightAgent = RemoteSpotlightAgentScope.all;
   RemoteDashboardReport? _report;
   String? _error;
   bool _loading = false;
@@ -106,6 +107,11 @@ class _StatisticsPageState extends State<StatisticsPage> {
     });
     final source = _selectedSource;
     if (widget.active && source?.online == true) unawaited(_load(source!));
+  }
+
+  void _selectSpotlightAgent(RemoteSpotlightAgentScope agent) {
+    if (_spotlightAgent == agent) return;
+    setState(() => _spotlightAgent = agent);
   }
 
   Future<void> _load(RemoteInstance source) async {
@@ -242,6 +248,12 @@ class _StatisticsPageState extends State<StatisticsPage> {
                       const SizedBox(height: 10),
                     ],
                     _DashboardOverview(report: report),
+                    const SizedBox(height: 12),
+                    _SpotlightSection(
+                      spotlight: report.spotlight,
+                      selectedAgent: _spotlightAgent,
+                      onAgentChanged: _selectSpotlightAgent,
+                    ),
                   ],
                 ],
               ),
@@ -251,6 +263,279 @@ class _StatisticsPageState extends State<StatisticsPage> {
       ),
     );
   }
+}
+
+class _SpotlightSection extends StatelessWidget {
+  const _SpotlightSection({
+    required this.spotlight,
+    required this.selectedAgent,
+    required this.onAgentChanged,
+  });
+
+  final List<RemoteDashboardSpotlight>? spotlight;
+  final RemoteSpotlightAgentScope selectedAgent;
+  final ValueChanged<RemoteSpotlightAgentScope> onAgentChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final scopes = spotlight;
+    if (scopes == null) {
+      return const ReportSection(
+        title: 'Spotlight',
+        child: Text(
+          '当前电脑未返回 Spotlight 统计，可能是旧版或数据暂不可用。',
+          style: TextStyle(color: Mocha.muted, height: 1.4),
+        ),
+      );
+    }
+    final stats = scopes
+        .where((item) => item.agent == selectedAgent)
+        .firstOrNull;
+    if (stats == null) {
+      return const ReportSection(
+        title: 'Spotlight',
+        child: Text(
+          '当前选择的会话范围统计暂不可用。',
+          style: TextStyle(color: Mocha.muted, height: 1.4),
+        ),
+      );
+    }
+    if (stats.sessions == 0) {
+      return ReportSection(
+        title: 'Spotlight',
+        subtitle: '按会话范围统计',
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _SpotlightAgentPicker(
+              value: selectedAgent,
+              onChanged: onAgentChanged,
+            ),
+            const SizedBox(height: 14),
+            const Text(
+              '此时间范围暂无 Spotlight 活动。',
+              style: TextStyle(color: Mocha.muted, height: 1.4),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final tokenEstimate = stats.netTokens;
+    final usdEstimate = stats.netUsd;
+    final hasHoldoutBaseline = stats.holdouts > 0;
+    final hasNetEstimate =
+        hasHoldoutBaseline &&
+        (tokenEstimate.value != null || usdEstimate.value != null);
+    final activityPoints = stats.activity
+        .map(
+          (point) => ReportTrendPoint(
+            at: DateTime.fromMillisecondsSinceEpoch(point.timestamp).toLocal(),
+            value: point.results.toDouble(),
+          ),
+        )
+        .toList();
+    return ReportSection(
+      title: 'Spotlight',
+      subtitle: stats.holdouts == 0 ? '未设对照组，只展示实际裁剪量和回读量。' : '对照样本充足时，另列对照估算。',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _SpotlightAgentPicker(
+            value: selectedAgent,
+            onChanged: onAgentChanged,
+          ),
+          const SizedBox(height: 14),
+          _ReportMetricGrid(
+            metrics: [
+              ReportMetricCard(
+                label: '节省的 Token',
+                value: _signedTokens(stats.savedTokens),
+                detail: '未扣除后续回读',
+                icon: Icons.token_outlined,
+                color: stats.savedTokens < 0 ? Mocha.red : Mocha.green,
+              ),
+              ReportMetricCard(
+                label: '评分成本',
+                value: reportCost(stats.spotlightUsd),
+                detail:
+                    '${reportCount(stats.scoringQueries)} 次评分查询'
+                    '${stats.scoringPromptTokens == null ? '' : ' · ${reportTokens(stats.scoringPromptTokens!)} prompt tokens'}',
+                icon: Icons.payments_outlined,
+                color: Mocha.peach,
+              ),
+              ReportMetricCard(
+                label: '评分调用 P50',
+                value: stats.overhead.spotlightMsP50 == null
+                    ? '暂无数据'
+                    : reportDuration(stats.overhead.spotlightMsP50!),
+                detail: stats.overhead.failureRate == null
+                    ? null
+                    : '失败率 ${reportPercent(stats.overhead.failureRate!)}',
+                icon: Icons.timer_outlined,
+                color: Mocha.yellow,
+              ),
+              ReportMetricCard(
+                label: '评分调用 P90',
+                value: stats.overhead.spotlightMsP90 == null
+                    ? '暂无数据'
+                    : reportDuration(stats.overhead.spotlightMsP90!),
+                detail: stats.overhead.shapeMsP50 == null
+                    ? null
+                    : '塑形 P50 ${reportDuration(stats.overhead.shapeMsP50!)}',
+                icon: Icons.speed_rounded,
+                color: Mocha.blue,
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              _SpotlightFact(
+                label: 'Spotlight 会话',
+                value: reportCount(stats.sessions),
+              ),
+              _SpotlightFact(label: '评估结果', value: reportCount(stats.results)),
+              _SpotlightFact(
+                label: '已缩短',
+                value:
+                    '${reportCount(stats.shaped)} / ${reportCount(stats.results)}',
+              ),
+              _SpotlightFact(
+                label: '回读 tokens',
+                value: reportTokens(stats.recoveredTokens),
+              ),
+              _SpotlightFact(label: '对照样本', value: reportCount(stats.holdouts)),
+              _SpotlightFact(
+                label: '塑形耗时',
+                value: reportDuration(stats.shapeMs),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (hasNetEstimate) ...[
+            Text(
+              '对照样本估算 · ${reportCount(stats.holdouts)} 个样本',
+              style: const TextStyle(
+                color: Mocha.text,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 5),
+            Text(
+              '${tokenEstimate.value == null ? 'tokens —' : '${_signedTokens(tokenEstimate.value!)} tokens'}'
+              ' · ${usdEstimate.value == null ? '成本 —' : _signedCost(usdEstimate.value!)}',
+              style: const TextStyle(color: Mocha.text, fontSize: 13),
+            ),
+            if (tokenEstimate.value != null &&
+                _estimateInterval(tokenEstimate, reportTokens) != null) ...[
+              const SizedBox(height: 3),
+              Text(
+                _estimateInterval(tokenEstimate, reportTokens)!,
+                style: const TextStyle(color: Mocha.muted, fontSize: 11),
+              ),
+            ],
+          ] else if (stats.holdouts > 0)
+            Text(
+              '对照样本不足，暂不估算净值。',
+              style: const TextStyle(color: Mocha.muted, fontSize: 12),
+            ),
+          const SizedBox(height: 14),
+          Text(
+            '评估结果活动',
+            style: TextStyle(
+              color: Mocha.text,
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 8),
+          if (activityPoints.isEmpty)
+            const Text(
+              '暂无可绘制的活动序列。',
+              style: TextStyle(color: Mocha.muted, fontSize: 12),
+            )
+          else
+            ReportTrendChart(
+              points: activityPoints,
+              color: Mocha.mauve,
+              formatValue: (value) => '${reportCount(value)} 个结果',
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SpotlightAgentPicker extends StatelessWidget {
+  const _SpotlightAgentPicker({required this.value, required this.onChanged});
+
+  final RemoteSpotlightAgentScope value;
+  final ValueChanged<RemoteSpotlightAgentScope> onChanged;
+
+  @override
+  Widget build(BuildContext context) => Wrap(
+    spacing: 7,
+    children: [
+      for (final agent in RemoteSpotlightAgentScope.values)
+        ChoiceChip(
+          label: Text(agent.label),
+          selected: value == agent,
+          onSelected: (_) => onChanged(agent),
+          visualDensity: VisualDensity.compact,
+          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
+    ],
+  );
+}
+
+class _SpotlightFact extends StatelessWidget {
+  const _SpotlightFact({required this.label, required this.value});
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+    decoration: BoxDecoration(
+      color: Mocha.surface.withValues(alpha: .7),
+      borderRadius: BorderRadius.circular(8),
+    ),
+    child: Text(
+      '$label $value',
+      style: const TextStyle(color: Mocha.text, fontSize: 12),
+    ),
+  );
+}
+
+String _signedTokens(double value) {
+  final sign = value > 0
+      ? '+'
+      : value < 0
+      ? '−'
+      : '';
+  return '$sign${reportTokens(value.abs())}';
+}
+
+String _signedCost(double value) {
+  final sign = value > 0
+      ? '+'
+      : value < 0
+      ? '−'
+      : '';
+  return '$sign${reportCost(value.abs())}';
+}
+
+String? _estimateInterval(
+  RemoteSpotlightEstimate estimate,
+  String Function(num value) format,
+) {
+  if (estimate.lo == null || estimate.hi == null) return null;
+  return '90% 区间 ${format(estimate.lo!)} ～ ${format(estimate.hi!)}';
 }
 
 class _RangePicker extends StatelessWidget {
@@ -474,29 +759,36 @@ class _SummaryGrid extends StatelessWidget {
         color: Mocha.blue,
       ),
     ];
-    return Column(
-      children: [
-        for (var index = 0; index < metrics.length; index += 2)
-          Padding(
-            padding: EdgeInsets.only(
-              bottom: index + 2 < metrics.length ? 10 : 0,
-            ),
-            child: IntrinsicHeight(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Expanded(child: metrics[index]),
-                  if (index + 1 < metrics.length) ...[
-                    const SizedBox(width: 10),
-                    Expanded(child: metrics[index + 1]),
-                  ],
+    return _ReportMetricGrid(metrics: metrics);
+  }
+}
+
+class _ReportMetricGrid extends StatelessWidget {
+  const _ReportMetricGrid({required this.metrics});
+
+  final List<ReportMetricCard> metrics;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    children: [
+      for (var index = 0; index < metrics.length; index += 2)
+        Padding(
+          padding: EdgeInsets.only(bottom: index + 2 < metrics.length ? 10 : 0),
+          child: IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(child: metrics[index]),
+                if (index + 1 < metrics.length) ...[
+                  const SizedBox(width: 10),
+                  Expanded(child: metrics[index + 1]),
                 ],
-              ),
+              ],
             ),
           ),
-      ],
-    );
-  }
+        ),
+    ],
+  );
 }
 
 class _TokenMixSection extends StatelessWidget {

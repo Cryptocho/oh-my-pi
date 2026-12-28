@@ -1,90 +1,83 @@
-import { expect, test } from "bun:test";
-import * as path from "node:path";
+import { afterEach, expect, test, vi } from "bun:test";
+import * as standalone from "@oh-my-pi/pi-coding-agent/judgment/standalone";
+import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { cfgNoJudge, cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { runSpotCommand } from "@oh-my-pi/pi-coding-agent/cli/spot-cli";
+import type { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
+import { SpotlightJudgeRanker } from "@oh-my-pi/pi-coding-agent/spotlight/judge";
+import { shapeProbeFor } from "@oh-my-pi/pi-coding-agent/spotlight/shape/shape";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-const cliEntry = path.resolve(import.meta.dir, "../../src/cli.ts");
+const output = (writes: readonly unknown[]): string => writes.map(chunk => String(chunk)).join("");
 
-async function spot(cwd: string, url: URL, stdin: string) {
-	const proc = Bun.spawn([process.execPath, cliEntry, "spot", "--json", "-"], {
-		cwd,
-		env: {
-			...process.env,
-			PI_CODING_AGENT_DIR: cwd,
-			PI_SPOTLIGHT_EXPERIMENT: "1",
-			STENCIL_SPOTLIGHT_URL: url.href,
-			STENCIL_API_KEY: "test-key",
-		},
-		stdin: new Blob([stdin]),
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	const [code, stdout, stderr] = await Promise.all([
-		proc.exited,
-		new Response(proc.stdout).text(),
-		new Response(proc.stderr).text(),
-	]);
-	return { code, stdout, stderr };
-}
-
-test("spot ranks all nonblank lines together and reports file-aligned heat and usage", async () => {
-	using dir = TempDir.createSync("omp-spot-");
-	const lines = Array.from({ length: 5_123 }, (_, i) => (i % 7 === 0 ? " \t" : `row ${i}`));
-	lines[1] = `${"a".repeat(4_500)} needle`;
-	const items = lines.filter(line => line.trim());
-	const requests: string[][] = [];
-	const server = Bun.serve({
-		hostname: "127.0.0.1",
-		port: 0,
-		async fetch(request) {
-			const bytes = await request.bytes();
-			const json = request.headers.get("content-encoding") === "zstd" ? await Bun.zstdDecompress(bytes) : bytes;
-			const body: { items: string[] } = JSON.parse(new TextDecoder().decode(json));
-			requests.push(body.items);
-			const scores = body.items.map(line => (line.endsWith("needle") ? 1 : Number(line.slice(4)) / lines.length));
-			return Response.json(
-				{ answers: { line: { scores } }, usage: { input_tokens: 17_111 } },
-				{ headers: { "stencil-cost-usd": "0.034" } },
-			);
-		},
-	});
-	try {
-		const { code, stdout, stderr } = await spot(dir.path(), server.url, lines.join("\n"));
-		expect(code, stderr).toBe(0);
-		expect(requests).toEqual([items]);
-		const result = JSON.parse(stdout);
-		expect(result).toMatchObject({
-			lines: lines.length,
-			totalLines: lines.length,
-			truncated: false,
-			usage: { calls: 1, inputTokens: 17_111, costUsd: 0.034 },
-		});
-		expect(result.scores).toEqual(lines.map((line, i) => (line.trim() ? (i === 1 ? 1 : i / lines.length) : null)));
-		expect(result.heat).toHaveLength(lines.length);
-		expect(result.heat.slice(0, 3)).toBe("-90");
-		expect(result.heat.at(-1)).toBe("9");
-	} finally {
-		server.stop(true);
-	}
+afterEach(() => {
+	vi.restoreAllMocks();
+	process.exitCode = undefined;
 });
 
-test.each(["", " \t\r\n\n"])("spot rejects empty or blank input %j without a ranking request", async stdin => {
-	using dir = TempDir.createSync("omp-spot-empty-");
-	let calls = 0;
-	const server = Bun.serve({
-		hostname: "127.0.0.1",
-		port: 0,
-		fetch() {
-			calls++;
-			return new Response(null, { status: 400 });
-		},
+test("omp spot uses the configured-judge ranker and reports aligned heat without network access", async () => {
+	using dir = TempDir.createSync("omp-spot-");
+	const lines = Array.from({ length: 250 }, (_, index) => (index % 7 === 0 ? " \t" : `row ${index}`));
+	lines[1] = `${"a".repeat(4_500)} needle`;
+	const file = dir.join("sample.txt");
+	await Bun.write(file, lines.join("\n"));
+	const settings = Settings.isolated({});
+	const rankRequests: Array<{ state: unknown; source: string; items: readonly string[]; questions: unknown }> = [];
+	vi.spyOn(standalone, "openStandaloneJudge").mockResolvedValue({
+		settings,
+		registry: {} as ModelRegistry,
+		judge: {} as ChainJudge,
+		leadJudge: () => ({}) as ChainJudge,
+		close() {},
 	});
-	try {
-		const { code, stdout, stderr } = await spot(dir.path(), server.url, stdin);
-		expect(code).toBe(1);
-		expect(stderr).toContain("stdin is empty");
-		expect(stdout).toBe("");
-		expect(calls).toBe(0);
-	} finally {
-		server.stop(true);
-	}
+	vi.spyOn(SpotlightJudgeRanker.prototype, "rank").mockImplementation(async function (
+		this: SpotlightJudgeRanker,
+		request,
+	) {
+		this.usage.calls++;
+		this.usage.attempts++;
+		this.usage.ms += 3;
+		this.usage.tokens += 17_111;
+		this.usage.costUsd += 0.000034;
+		rankRequests.push(request);
+		return {
+			scores: { line: request.items.map(item => (item.endsWith("needle") ? 1 : 0)) },
+			ms: 3,
+			requests: 1,
+			failedRequests: 0,
+			inputTokens: 17_111,
+			outputTokens: 64,
+			costUsd: 0.000034,
+		};
+	});
+	const writes: unknown[] = [];
+	vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => {
+		writes.push(chunk);
+		return true;
+	}) as typeof process.stdout.write);
+
+	await runSpotCommand({
+		path: file,
+		query: "Keep the needle line for this task",
+		json: true,
+		noJudge: true,
+		offline: true,
+	});
+
+	expect(cfgNoJudge.get(settings)).toBe(true);
+	expect(cfgOffline.get(settings)).toBe(true);
+	expect(rankRequests).toHaveLength(1);
+	expect(rankRequests[0]!.items).toEqual(lines.filter(line => line.trim()));
+	expect(rankRequests[0]!.questions).toEqual({ line: shapeProbeFor("Keep the needle line for this task") });
+	const result = JSON.parse(output(writes));
+	expect(result).toMatchObject({
+		ranker: "configured judge",
+		lines: lines.length,
+		totalLines: lines.length,
+		truncated: false,
+		usage: { calls: 1, inputTokens: 17_111, costUsd: 0.000034 },
+	});
+	expect(result.scores).toEqual(lines.map((line, index) => (line.trim() ? (index === 1 ? 1 : 0) : null)));
+	expect(result.heat).toHaveLength(lines.length);
 });

@@ -121,8 +121,8 @@ export function rankPartAt(encoded: string, i: number, max: number): number {
 }
 
 /**
- * What a result's Spotlight requests sent besides the output lines they ranked (`POST /v1/spotlight`): the agent's
- * state at the call, the command that produced the output, the question its lines were ranked under, and the model.
+ * Context recorded with the result's batched judge-ranking request: the agent's state at the call, the command that
+ * produced the output, the question its lines were ranked under, and the configured judge.
  */
 export interface SpotlightRequestParams {
 	/** The user's first message of the session. */
@@ -135,10 +135,12 @@ export interface SpotlightRequestParams {
 	intent: string;
 	/** The command, code or `read <path>` that produced the output. */
 	source: string;
-	/** The probe the lines were ranked under: Spotlight scores each line's relevance to the agent's current call. */
+	/** The probe the lines were ranked under: each line's relevance to the agent's current call. */
 	probe: string;
-	model: string;
-	thinking: string;
+	/** Current judge route. The optional legacy fields support older Spotlight journal entries. */
+	judge?: string;
+	model?: string;
+	thinking?: string;
 }
 
 /** `details.spotlight`: one tool result as shaping left it. */

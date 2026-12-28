@@ -8,6 +8,7 @@ import {
 	LayoutGrid,
 	type LucideIcon,
 	PlugZap,
+	ScanSearch,
 	SquareChartGantt,
 	Wrench,
 } from "lucide-react";
@@ -22,7 +23,8 @@ export type DashboardSection =
 	| "traces"
 	| "tools"
 	| "frustration"
-	| "projects";
+	| "projects"
+	| "spotlight";
 
 export interface NavItem {
 	id: DashboardSection;
@@ -62,6 +64,7 @@ export const NAV: readonly NavGroup[] = [
 			{ id: "tools", label: "Tools", icon: Wrench, hotkey: "l" },
 			{ id: "frustration", label: "Frustration", icon: Frown, hotkey: "f" },
 			{ id: "projects", label: "Projects", icon: FolderGit2, hotkey: "j" },
+			{ id: "spotlight", label: "Spotlight", icon: ScanSearch, hotkey: "s" },
 		],
 	},
 ];

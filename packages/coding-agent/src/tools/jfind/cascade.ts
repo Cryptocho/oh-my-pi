@@ -23,8 +23,7 @@ import type { FindCoverage, FindHit, FindLexicalMatch, FindStats, FindTimeout } 
 import { formatBytes, ptree, untilAborted } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tool-errors";
 import type { InternalUrlFilesystem } from "../../internal-urls/url-filesystem";
-import { type SpotlightClient, SpotlightError } from "../../spotlight/client";
-import type { SpotlightThinking } from "../../spotlight/types";
+import type { SpotlightJudgeRanker } from "../../spotlight/judge";
 import type { Semaphore } from "../../task/parallel";
 import { throwIfAborted } from "../tool-errors";
 import { fileScore, grepIndex, idf } from "./lexical";
@@ -39,7 +38,6 @@ import {
 	SPOTLIGHT_FILES,
 	type SketchCard,
 	sketchBatch,
-	spotlightNameCount,
 	spotlightNames,
 } from "./questions";
 import { lines, readText, ReadTextError, takeChars } from "./text";
@@ -89,8 +87,7 @@ const FAILURES_KEPT = 5;
 
 /** Ranks eligible filenames in one Spotlight request instead of the judge's name batches. */
 export interface CascadeSpotlight {
-	client: Pick<SpotlightClient, "rank">;
-	thinking: SpotlightThinking;
+	client: Pick<SpotlightJudgeRanker, "rank" | "usage">;
 }
 
 /** How the filename shortlist was ranked, for the experiment journal. */
@@ -102,7 +99,14 @@ export interface CascadeRanking {
 	/** Root-relative paths whose content was read, in selection order. */
 	read: string[];
 	/** The Spotlight request, when one was sent. */
-	spotlight?: { ms: number; inputTokens: number; costUsd: number; error?: string };
+	spotlight?: {
+		ms: number;
+		requests: number;
+		failedRequests: number;
+		inputTokens: number;
+		costUsd: number;
+		error?: string;
+	};
 	/** Filename batches the judge did not have to answer. */
 	judgeRequestsSaved: number;
 }
@@ -374,8 +378,8 @@ class Cascade {
 			read: [],
 			judgeRequestsSaved: 0,
 		};
-		// Wave 1: Spotlight considers the whole listing when it fits. The judge
-		// only ever ranks its lexical shortlist, including on Spotlight failure.
+		// Wave 1: Spotlight ranks the lexical shortlist in one batched judge
+		// request; the ordinary judge batches remain the fallback.
 		let deadlineHit = false;
 		if (!singleFile && this.#options.spotlight && ranked.length > 0) {
 			deadlineHit = await this.#untilDeadline(
@@ -594,9 +598,17 @@ class Cascade {
 		this.stats.fileBytes += sketchSentBytes;
 		hits.sort((a, b) => b.contentScore - a.contentScore);
 		const { requests, failed, expired } = this.stats;
-		const partial = failed > 0 || expired > 0 || timeout || index?.partial;
+		const spotlightRequests = ranking.spotlight?.requests ?? 0;
+		const spotlightFailures = ranking.spotlight?.failedRequests ?? 0;
+		const coverageRequests = requests - spotlightRequests;
+		const coverageFailed = Math.max(0, failed - spotlightFailures);
+		const partial = coverageFailed > 0 || expired > 0 || timeout || index?.partial;
 		const coverage: FindCoverage =
-			failed > 0 && failed + expired === requests ? "unavailable" : partial ? "partial" : "complete";
+			coverageFailed > 0 && coverageFailed + expired === coverageRequests
+				? "unavailable"
+				: partial
+					? "partial"
+					: "complete";
 		// Every judge request failed, or the deadline fired before any hit was
 		// verified, but the lexical pass already read the strongest files and
 		// cut keyword windows: surface those literal matches so the caller need
@@ -620,7 +632,7 @@ class Cascade {
 	}
 
 	/**
-	 * Fit one listing in lexical-priority order, but send it in path order.
+	 * Rank the lexical shortlist in path order, with one question per path.
 	 */
 	async #spotlightNames(
 		spotlight: CascadeSpotlight,
@@ -629,51 +641,54 @@ class Cascade {
 		nameScore: (number | undefined)[],
 		ranking: CascadeRanking,
 	): Promise<void> {
-		const { query, onProgress, deadlineAt } = this.#options;
-		const items: string[] = [];
-		const request = spotlightNames(query, items, spotlight.thinking);
-		const count = spotlightNameCount(request, ranked, entries);
-		if (!count) return;
+		const { query, onProgress } = this.#options;
+		const count = Math.min(ranked.length, JUDGE_CANDIDATES);
+		const subset = ranked.slice(0, count).sort((a, b) => a.node - b.node);
+		const items = subset.map(({ node }) => entries[node]!.rel);
+		const request = spotlightNames(query, items);
 		// listFiles already returns path order; only a bounded subset needs reordering.
-		const subset = count < entries.length ? ranked.slice(0, count).sort((a, b) => a.node - b.node) : undefined;
-		for (let i = 0; i < count; i++) items.push(entries[subset?.[i]?.node ?? i]!.rel);
-
-		// In addition to the client's configured timeout, leave at least half the
-		// remaining find budget for the fallback judge, sketches, and verification.
-		const ms = deadlineAt === undefined ? undefined : Math.floor((deadlineAt - performance.now()) / 2);
-		if (ms !== undefined && ms <= 0) return;
-		const timeout = ms === undefined ? undefined : AbortSignal.timeout(ms);
-		const signal = timeout && this.#signal ? AbortSignal.any([timeout, this.#signal]) : (timeout ?? this.#signal);
 		onProgress?.(`spotlight ranking ${count} files`);
-		const started = performance.now();
 		try {
-			const reply = await untilAborted(signal, () => spotlight.client.rank(request, signal));
+			const reply = await untilAborted(this.#signal, () => spotlight.client.rank(request, this.#signal));
 			const scores = reply.scores[SPOTLIGHT_FILES]!;
-			for (let i = 0; i < count; i++) nameScore[subset?.[i]?.node ?? i] = scores[i];
+			for (let i = 0; i < count; i++) nameScore[subset[i]!.node] = scores[i];
 			this.stats.judged += count;
-			// Spend shows in the report's totals; `requests` stays the judge's, since it decides coverage.
+			this.stats.requests += reply.requests;
+			this.stats.failed += reply.failedRequests;
 			this.stats.inputTokens += reply.inputTokens;
+			this.stats.outputTokens += reply.outputTokens;
 			this.stats.cost += reply.costUsd;
 			this.stats.apiMs += reply.ms;
 			ranking.ranker = "spotlight";
-			ranking.judgeRequestsSaved = Math.ceil(Math.min(entries.length, JUDGE_CANDIDATES) / NAME_BATCH);
+			ranking.judgeRequestsSaved = Math.max(0, Math.ceil(count / NAME_BATCH) - reply.requests);
 			ranking.candidates = count;
-			ranking.spotlight = { ms: reply.ms, inputTokens: reply.inputTokens, costUsd: reply.costUsd };
+			ranking.spotlight = {
+				ms: reply.ms,
+				requests: reply.requests,
+				failedRequests: reply.failedRequests,
+				inputTokens: reply.inputTokens,
+				costUsd: reply.costUsd,
+			};
 		} catch (error) {
 			throwIfAborted(this.#options.signal);
 			const message = this.#options.deadline?.aborted
 				? "find deadline reached during Spotlight ranking"
-				: timeout?.aborted
-					? `spotlight: no answer within ${ms} ms`
-					: error instanceof SpotlightError
-						? error.message
-						: undefined;
-			if (message === undefined) throw error;
+				: error instanceof Error
+					? error.message
+					: String(error);
+			this.stats.requests += spotlight.client.usage.attempts;
+			this.stats.failed += spotlight.client.usage.failedAttempts;
+			this.stats.inputTokens += spotlight.client.usage.tokens;
+			this.stats.outputTokens += spotlight.client.usage.outputTokens;
+			this.stats.cost += spotlight.client.usage.costUsd;
+			this.stats.apiMs += spotlight.client.usage.ms;
 			this.#fail("filenames", message);
 			ranking.spotlight = {
-				ms: Math.round(performance.now() - started),
-				inputTokens: 0,
-				costUsd: 0,
+				ms: spotlight.client.usage.ms,
+				requests: spotlight.client.usage.attempts,
+				failedRequests: spotlight.client.usage.failedAttempts,
+				inputTokens: spotlight.client.usage.tokens,
+				costUsd: spotlight.client.usage.costUsd,
 				error: message,
 			};
 			throwIfAborted(this.#signal);

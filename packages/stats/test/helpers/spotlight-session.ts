@@ -52,6 +52,8 @@ export interface ShapeSpec {
 	steps?: string[];
 	original?: OriginalSpec;
 	costUsd?: number;
+	/** Judge prompt tokens reported by the scoring request (distinct from the shaped tool result's tokens). */
+	judgeTokens?: number;
 	ms?: number;
 	/** Spotlight calls that failed (the no-score fallback shaped the result). */
 	failures?: number;
@@ -309,7 +311,7 @@ export class SpotlightSessionBuilder {
 					failures: spec.failures ?? 0,
 					...(spec.failureCauses ? { failureCauses: spec.failureCauses } : {}),
 					ms: spec.ms ?? 120,
-					tokens: spec.inTokens,
+					tokens: spec.judgeTokens ?? spec.inTokens,
 					costUsd: spec.costUsd ?? 0,
 				},
 				stats: {},

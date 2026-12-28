@@ -154,6 +154,8 @@ const SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY = "spotlight_v5_arg_tokens";
 // count only with the arm that shipped. Every transcript that can hold
 // Spotlight entries is re-parsed once by the new rules.
 const SPOTLIGHT_TOGGLE_BACKFILL_KEY = "spotlight_v6_toggle";
+// Scoring prompt tokens are mirrored in `spotlight:shape`; re-parse sessions so existing rows get them.
+const SPOTLIGHT_SCORING_USAGE_BACKFILL_KEY = "spotlight_v7_scoring_usage";
 // Snapcompact compactions are filled by the parser; transcripts ingested before
 // the table existed are re-parsed once. Compaction entries carry `method` and
 // `tokensAfter` only since this date, so older cursors stay put.
@@ -392,6 +394,7 @@ function initializeStatsDatabase(database: Database): void {
 			sp_failures INTEGER,
 			sp_failure_causes TEXT,
 			sp_ms REAL,
+			sp_tokens INTEGER,
 			sp_cost REAL,
 			shape_ms REAL,
 			plain_chars INTEGER,
@@ -498,6 +501,8 @@ function initializeStatsDatabase(database: Database): void {
 		["gated", "INTEGER NOT NULL DEFAULT 0"],
 		// Failed calls by cause (JSON); shape entries before pi journaled it leave it NULL.
 		["sp_failure_causes", "TEXT"],
+		// Judge prompt tokens; NULL when the journal predates token accounting.
+		["sp_tokens", "INTEGER"],
 		// A `;`/`,` list read's windows (JSON); NULL for a single-window original, which the columns above describe.
 		["windows", "TEXT"],
 	] as const) {
@@ -644,6 +649,7 @@ function initializeStatsDatabase(database: Database): void {
 	reparseSpotlightSessions(database, SPOTLIGHT_NEEDS_BACKFILL_KEY);
 	reparseSpotlightSessions(database, SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY);
 	reparseModifiedSince(database, SPOTLIGHT_TOGGLE_BACKFILL_KEY, SPOTLIGHT_SINCE_MS);
+	reparseSpotlightSessions(database, SPOTLIGHT_SCORING_USAGE_BACKFILL_KEY);
 	reparseModifiedSince(database, SNAPCOMPACT_COMPACTIONS_BACKFILL_KEY, SNAPCOMPACT_COMPACTIONS_SINCE_MS);
 	reparseModifiedSince(database, MODEL_USAGE_PURPOSE_BACKFILL_KEY, MODEL_USAGE_SINCE_MS);
 	reparseModifiedSince(database, TOOL_APPROVALS_BACKFILL_KEY, TOOL_APPROVALS_SINCE_MS);
@@ -977,7 +983,8 @@ function dropSpotlightArms(database: Database): void {
  * Spotlight rows. Keys: {@link SPOTLIGHT_EDITS_BACKFILL_KEY} (calls get
  * `edits`), {@link SPOTLIGHT_NEEDS_BACKFILL_KEY} (results get heat, kept runs,
  * plain sizes and the score-free flag, shaped reads needed lines),
- * {@link SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY} (calls get argument tokens).
+ * {@link SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY} (calls get argument tokens),
+ * and {@link SPOTLIGHT_SCORING_USAGE_BACKFILL_KEY} (results get scoring prompt-token usage).
  */
 function reparseSpotlightSessions(database: Database, key: string): void {
 	const row = database.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?").get(key);
@@ -2308,7 +2315,7 @@ export function updateSpotlightTitles(rows: Iterable<{ sessionFile: string; titl
 
 /**
  * Upsert evaluated results. The shape entry and the result message can land in
- * different tail parses: the shape entry brings Spotlight's usage and timing,
+ * different tail parses: the shape entry brings Judge usage and timing,
  * the result's details the hidden lines and named artifacts, and either may
  * come first. Fork copies of a call (same tool call id under another
  * transcript) are skipped, first writer wins.
@@ -2344,6 +2351,7 @@ export function upsertSpotlightShapes(rows: Iterable<SpotlightShapeRow>): number
 			"sp_failures",
 			"sp_failure_causes",
 			"sp_ms",
+			"sp_tokens",
 			"sp_cost",
 			"shape_ms",
 			"plain_chars",
@@ -2358,7 +2366,7 @@ export function upsertSpotlightShapes(rows: Iterable<SpotlightShapeRow>): number
 		identity: ["tool_call_id"],
 		upsert: `ON CONFLICT(session_file, tool_call_id) DO UPDATE SET
 			${["tool", "in_chars", "out_chars", "in_tokens", "out_tokens", "steps", "hidden_lines"].map(fromDetails).join(",\n")},
-			${["original_url", "path", "start_line", "lines", "hidden", "artifacts", "sp_calls", "sp_failures", "sp_failure_causes", "sp_ms", "sp_cost", "shape_ms", "plain_chars", "plain_tokens", "capped_tokens", "heat", "kept", "windows"].map(coalesce).join(",\n")},
+			${["original_url", "path", "start_line", "lines", "hidden", "artifacts", "sp_calls", "sp_failures", "sp_failure_causes", "sp_ms", "sp_tokens", "sp_cost", "shape_ms", "plain_chars", "plain_tokens", "capped_tokens", "heat", "kept", "windows"].map(coalesce).join(",\n")},
 			has_details = MAX(spotlight_results.has_details, excluded.has_details),
 			holdout = MAX(spotlight_results.holdout, excluded.holdout),
 			score_free = MAX(spotlight_results.score_free, excluded.score_free),
@@ -2393,6 +2401,7 @@ export function upsertSpotlightShapes(rows: Iterable<SpotlightShapeRow>): number
 					r.spotlight?.failures ?? null,
 					r.spotlight?.failureCauses ? JSON.stringify(r.spotlight.failureCauses) : null,
 					r.spotlight?.ms ?? null,
+					r.spotlight?.tokens ?? null,
 					r.spotlight?.costUsd ?? null,
 					r.shapeMs,
 					r.plainChars,

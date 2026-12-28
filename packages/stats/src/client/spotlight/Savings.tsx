@@ -61,7 +61,7 @@ export function SavingsOverTime({ stats, range, stale }: SavingsProps) {
 			},
 			{
 				key: "clawback",
-				label: usd ? "Recoveries + Spotlight cost" : "Fetched back",
+				label: usd ? "Recoveries + scoring cost" : "Fetched back",
 				color: "var(--spot-clawback)",
 				kind: "bars",
 				values: saved.map((v, i) => net[i] - v),
@@ -82,13 +82,13 @@ export function SavingsOverTime({ stats, range, stale }: SavingsProps) {
 		<Card
 			index={1}
 			title="Savings over time"
-			description={`Running gross and net per ${bucketNoun(meta.bucketMs)}; what recoveries took back hangs below zero`}
+			description={`Measured gross and net per ${bucketNoun(meta.bucketMs)}; every observed fetch-back counts against savings`}
 			actions={<UnitToggle value={unit} onChange={setUnit} />}
 			stale={stale}
 			footer={
 				unit === "usd"
-					? "Dollars price each saved token at the cache-read rate of every later request that would have carried it (plus one cache write); recoveries are priced the same way."
-					: "Gross is what the cuts removed against what plain would have shown; this net subtracts every later call that fetched hidden output back, including the share held-out results show comes back anyway (the headline adds that back). Each lands in the bucket of its own timestamp."
+					? "Dollars price saved and fetched-back tokens at later requests' cache rates (plus one cache write); Spotlight scoring cost is included."
+					: "Gross is what cuts removed against what plain would have shown; measured net subtracts every observed fetch-back. Each lands in the bucket of its own timestamp."
 			}
 		>
 			<div className="spot-chart-legend">
@@ -112,7 +112,7 @@ export function SavingsOverTime({ stats, range, stale }: SavingsProps) {
 	);
 }
 
-/** Bridge from gross to the holdout-adjusted net: every way the saving was undone, and what would have come back anyway. */
+/** Bridge from gross to measured net, with a holdout adjustment when its control sample exists. */
 export function WhereSavingsWent({ stats, stale }: Omit<SavingsProps, "range">) {
 	const [unit, setUnit] = useState<Unit>("tokens");
 	const { gross, clawback, compounding, adjusted } = stats;
@@ -175,14 +175,14 @@ export function WhereSavingsWent({ stats, stale }: Omit<SavingsProps, "range">) 
 					label: (
 						<>
 							<span className="spot-step-swatch" style={{ background: "var(--spot-cost)" }} />
-							Spotlight cost
+							Scoring cost
 						</>
 					),
 					kind: "delta",
 					value: -compounding.spotlightUsd,
 					color: "var(--spot-cost)",
 					note: share(compounding.spotlightUsd),
-					title: "Spotlight's own scoring bill",
+					title: "Spotlight's own scoring cost",
 				},
 			);
 		}
@@ -190,7 +190,8 @@ export function WhereSavingsWent({ stats, stale }: Omit<SavingsProps, "range">) 
 		// results shaping left whole (all of it without holdouts).
 		const unadjusted = usd ? compounding.netUsd : clawback.netTokens;
 		const adjustedNet = usd ? adjusted.netUsd.value : adjusted.netTokens.value;
-		if (adjustedNet !== null) {
+		const hasHoldoutAdjustedNet = stats.holdouts > 0 && adjustedNet !== null;
+		if (hasHoldoutAdjustedNet) {
 			const anyway = adjustedNet - unadjusted;
 			steps.push({
 				key: "anyway",
@@ -207,17 +208,18 @@ export function WhereSavingsWent({ stats, stale }: Omit<SavingsProps, "range">) 
 				title: "Fetch-backs that are not the cuts' cost: what held-out results (shown whole) show the agent makes regardless, per tool and whether plain capped the result, plus fetch-backs of results shaping left whole",
 			});
 		}
-		const net = adjustedNet ?? unadjusted;
+		const net = hasHoldoutAdjustedNet ? adjustedNet : unadjusted;
 		steps.push({
 			key: "net",
-			label: adjustedNet === null ? "Net (no holdout baseline yet)" : "Net",
+			label: hasHoldoutAdjustedNet ? "Holdout-adjusted net" : "Measured net (all fetch-backs counted)",
 			kind: "total",
 			value: net,
 			color: "var(--spot-net-fill)",
 			note: share(net),
 		});
 		return steps;
-	}, [unit, gross, clawback, compounding, adjusted]);
+	}, [unit, gross, clawback, compounding, adjusted, stats.holdouts]);
+	const hasHoldoutBaseline = stats.holdouts > 0;
 
 	return (
 		<Card
@@ -228,13 +230,19 @@ export function WhereSavingsWent({ stats, stale }: Omit<SavingsProps, "range">) 
 			stale={stale}
 			footer={
 				unit === "usd"
-					? "Recoveries are priced as carried context; extra turns are requests that only recovered; Spotlight cost is its own scoring bill. What comes back anyway is the cuts' recovery $ in proportion to the tokens held-out results fetch regardless, plus the recovery $ of results shaping left whole."
-					: `Recovered tokens are the full results of the recovery calls (estimated as chars ÷ 4 where no exact count exists). What comes back anyway is, per tool, the tokens a held-out result gets fetched back times the cuts, apart for results plain capped and shown whole, plus the recovered tokens of results shaping left whole; while a side with cuts has under ${formatInteger(adjusted.minHoldouts)} held-out results, all the tool's cuts take its pooled rate.`
+					? hasHoldoutBaseline
+						? "Recoveries are priced as carried context; extra turns are requests that only recovered; Spotlight scoring cost is its own bill. The holdout baseline removes only fetch-backs expected anyway."
+						: "Recoveries are priced as carried context; extra turns are requests that only recovered; Spotlight scoring cost is its own bill. With no held-out control results, every observed fetch-back is counted."
+					: hasHoldoutBaseline
+						? `Recovered tokens are the full results of recovery calls (estimated as chars ÷ 4 where no exact count exists). The holdout baseline removes only fetch-backs expected anyway; while a side with cuts has under ${formatInteger(adjusted.minHoldouts)} held-out results, all its cuts take the pooled rate.`
+						: "Recovered tokens are the full results of recovery calls (estimated as chars ÷ 4 where no exact count exists). With no held-out control results, every observed fetch-back is counted against savings."
 			}
 		>
 			<Waterfall steps={steps} format={unit === "usd" ? formatCost : formatCompact} />
 			<div className="spot-by-tool">
-				<div className="section-label">Net by tool, tokens</div>
+				<div className="section-label">
+					{hasHoldoutBaseline ? "Net by tool, tokens" : "Measured net by tool, tokens (all fetch-backs counted)"}
+				</div>
 				<ToolNetList byTool={gross.byTool} adjusted={adjusted.byTool} />
 			</div>
 		</Card>
@@ -248,13 +256,15 @@ const NET_LIST_TOOLS = 3;
 interface ToolNetRow {
 	tool: string;
 	totals: SpotlightToolRow;
+	recovered: number;
+	measuredNet: number;
 	excess: number | null;
 	title: string | undefined;
 }
 
 /**
- * Each tool's gross as a bar, its fetch-back beyond the holdout baseline hatched off the end: what is left solid is the
- * tool's net. The top tools by saving are listed; the rest fold into one `other` row.
+ * Each tool's gross as a bar, its fetch-back beyond the holdout baseline hatched off the end when available. Without a
+ * baseline, the measured net counts every fetch-back. The top tools by saving are listed; the rest fold into `other`.
  */
 function ToolNetList({
 	byTool,
@@ -268,19 +278,24 @@ function ToolNetList({
 	const { listed, rest } = foldTools(byTool, NET_LIST_TOOLS);
 	const rows: ToolNetRow[] = listed.map(totals => {
 		const row = adjustedByTool.get(totals.tool);
-		const excessInterval = row === undefined ? "" : formatInterval(row.excessTokens, formatCompact);
+		const excess = row !== undefined && row.holdouts > 0 ? row.excessTokens.value : null;
+		const hasBaseline = excess !== null;
+		const excessInterval = hasBaseline && row !== undefined ? formatInterval(row.excessTokens, formatCompact) : "";
 		const baseline = row?.baselinePerCut.value ?? null;
+		const recovered = row?.recoveredTokens ?? 0;
 		return {
 			tool: totals.tool,
 			totals,
-			excess: row?.excessTokens.value ?? null,
+			recovered,
+			measuredNet: totals.savedTokens - recovered,
+			excess,
 			title:
 				row === undefined
 					? undefined
 					: [
-							`${formatInteger(row.cuts)} cuts fetched back ${formatCompact(row.recoveredTokens)} tokens`,
-							baseline === null
-								? "No held-out baseline yet"
+							`${formatInteger(row.cuts)} cuts fetched back ${formatCompact(recovered)} tokens`,
+							!hasBaseline || baseline === null
+								? `Measured net: ${formatSignedCompact(totals.savedTokens - recovered)}; every fetch-back counted`
 								: `${formatInteger(row.holdouts)} held-out results get ${formatCompact(baseline)} each fetched back anyway, pooled (cuts are priced apart by whether plain capped them once each side with cuts has enough held out)`,
 							excessInterval === "" ? "" : `Beyond the baseline: ${excessInterval} (90%)`,
 						]
@@ -300,25 +315,32 @@ function ToolNetList({
 			fullSavedTokens: 0,
 		};
 		let excess: number | null = null;
+		let recovered = 0;
+		let completeBaseline = true;
 		for (const row of rest) {
 			totals.results += row.results;
 			totals.shaped += row.shaped;
 			totals.savedTokens += row.savedTokens;
-			const own = adjustedByTool.get(row.tool)?.excessTokens.value ?? null;
-			if (own !== null) excess = (excess ?? 0) + own;
+			const adjustedRow = adjustedByTool.get(row.tool);
+			recovered += adjustedRow?.recoveredTokens ?? 0;
+			const own = adjustedRow !== undefined && adjustedRow.holdouts > 0 ? adjustedRow.excessTokens.value : null;
+			if (own === null) completeBaseline = false;
+			else excess = (excess ?? 0) + own;
 		}
 		rows.push({
 			tool: OTHER_TOOLS,
 			totals,
-			excess,
+			recovered,
+			measuredNet: totals.savedTokens - recovered,
+			excess: completeBaseline ? excess : null,
 			title: `${formatInteger(rest.length)} more tools: ${rest.map(row => row.tool).join(", ")}`,
 		});
 	}
 	const top = Math.max(0, ...rows.map(row => row.totals.savedTokens));
 	return (
 		<ul className="spot-tool-net">
-			{rows.map(({ tool, totals, excess, title }) => {
-				const net = excess === null ? null : totals.savedTokens - excess;
+			{rows.map(({ tool, totals, recovered, measuredNet, excess, title }) => {
+				const net = excess === null ? measuredNet : totals.savedTokens - excess;
 				const Icon = toolIcon(tool);
 				// A tool whose cuts showed more than plain nets below zero: no bar.
 				const width = top > 0 ? (Math.max(0, totals.savedTokens) / top) * 100 : 0;
@@ -334,9 +356,9 @@ function ToolNetList({
 							</span>
 							<span
 								className="spot-tool-net-value num"
-								title={net === null ? "No holdout baseline yet" : undefined}
+								title={excess === null ? "Measured net; all observed fetch-backs counted" : undefined}
 							>
-								{formatSignedCompact(net ?? totals.savedTokens)}
+								{formatSignedCompact(net)}
 							</span>
 						</div>
 						<div className="spot-tool-net-track" aria-hidden="true">
@@ -346,7 +368,11 @@ function ToolNetList({
 						</div>
 						<div className="micro spot-tool-net-detail">
 							{formatSignedCompact(totals.savedTokens)} gross
-							{excess !== null && <> − {formatCompact(excess)} beyond baseline</>}
+							{excess !== null ? (
+								<> − {formatCompact(excess)} beyond baseline</>
+							) : (
+								<> − {formatCompact(recovered)} fetched back, all counted</>
+							)}
 						</div>
 					</li>
 				);

@@ -377,6 +377,34 @@ void main() {
             'costAvailable': true,
           },
         ],
+        'spotlight': [
+          {
+            'agent': 'subagent',
+            'sessions': 3,
+            'holdouts': 0,
+            'scoreFree': 0,
+            'results': 18,
+            'shaped': 12,
+            'savedTokens': 7200,
+            'recoveredTokens': 900,
+            'netTokens': {'value': 5400, 'lo': 3800, 'hi': 6800},
+            'netUsd': {'value': 0.19, 'lo': 0.11, 'hi': 0.27},
+            'spotlightUsd': 0.04,
+            'scoringQueries': 12,
+            'scoringPromptTokens': 2400,
+            'shapeMs': 430,
+            'overhead': {
+              'shapeMsP50': 38,
+              'shapeMsP90': 82,
+              'spotlightMsP50': 510,
+              'spotlightMsP90': 900,
+              'failureRate': 0.03,
+            },
+            'activity': [
+              {'timestamp': 1234, 'results': 18},
+            ],
+          },
+        ],
         'truncated': true,
       });
 
@@ -394,6 +422,18 @@ void main() {
       expect(report.models.single.totals.avgTokensPerSecond, 10);
       expect(report.attribution.single.decision, isTrue);
       expect(report.costSeries.single.costAvailable, isTrue);
+      expect(
+        report.spotlight?.single.agent,
+        RemoteSpotlightAgentScope.subagent,
+      );
+      expect(report.spotlight?.single.holdouts, 0);
+      expect(report.spotlight?.single.scoreFree, 0);
+      expect(report.spotlight?.single.netTokens.value, 5400);
+      expect(report.spotlight?.single.netUsd.lo, 0.11);
+      expect(report.spotlight?.single.scoringQueries, 12);
+      expect(report.spotlight?.single.scoringPromptTokens, 2400);
+      expect(report.spotlight?.single.overhead.spotlightMsP90, 900);
+      expect(report.spotlight?.single.activity.single.results, 18);
       expect(report.truncated, isTrue);
     },
   );
@@ -407,10 +447,15 @@ void main() {
         'activity': {},
       });
       final period = RemoteDashboardPeriod.fromJson({'through': 42});
+      final dashboard = RemoteDashboardReport.fromJson({
+        'period': {'through': 42},
+        'summary': {},
+      });
 
       expect(usage.snapshotAt, 42);
       expect(usage.checkedAt, isNull);
       expect(period.currentDay, isNull);
+      expect(dashboard.spotlight, isNull);
     },
   );
 }

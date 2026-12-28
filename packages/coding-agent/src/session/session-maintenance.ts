@@ -44,6 +44,7 @@ import {
 	remotePreserveReusable,
 	resolveBudgetReserveTokens,
 	resolveThresholdTokens,
+	scoreShakeRegionsAlgorithmically,
 	type ShakeConfig,
 	type ShakeRegion,
 	type SummaryOptions,
@@ -76,10 +77,9 @@ import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-c
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
-import { createSpotlightClient } from "../spotlight/access";
-import type { SpotlightClient } from "../spotlight/client";
-import { cfgSpotlightThinking } from "../spotlight/settings";
-import { StencilCredential } from "../stencil/credential";
+import { SpotlightJudgeRanker } from "../spotlight/judge";
+import { spotlightAllowed } from "../spotlight/access";
+import { journalJudgmentUsage } from "../judgment";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import * as fs from "node:fs/promises";
 import { writeArtifact } from "./artifacts";
@@ -88,6 +88,7 @@ import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
 import type { ModelRegistry } from "../config/model-registry";
 import { CHAT_MODEL_ROLE_IDS } from "../config/model-roles";
 import type { Settings } from "../config/settings";
+import type { CostGateApi } from "./cost-gate";
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
 import type { GoalModeState } from "../goals/state";
 import { customMessageEntryMessage } from "./transcript/transcript-entry";
@@ -389,12 +390,6 @@ export function createCodexCompactionContext(options: {
  */
 const PRUNE_IDLE_FLUSH_MS = 90 * 60_000;
 
-/** How long a cold-resume submission waits for an in-flight Spotlight access probe before deciding without it. */
-const SPOTLIGHT_PROBE_WAIT_MS = 2_000;
-
-/** How long after a Spotlight access probe the next may be sent; a settled verdict needs none. */
-const SPOTLIGHT_PROBE_RETRY_MS = 60_000;
-
 /** Share of the room under the compaction trigger a snapcompact archive may fill; the rest is left for new turns. */
 const SNAPCOMPACT_ARCHIVE_SHARE = 0.5;
 
@@ -529,6 +524,7 @@ export interface SessionMaintenanceHost {
 	sessionManager: SessionManager;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
+	costGate?: CostGateApi;
 	sideStreamFn: StreamFn;
 	providerSessionState: Map<string, ProviderSessionState>;
 	/** Codex-only request preference from the live session setting. */
@@ -629,9 +625,9 @@ export interface SessionMaintenanceHost {
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined;
 	/** Prompt-cache status for the active model (used by the shared cold-resumption idle gate). */
 	getPromptCacheStatus(nowMs?: number): PromptCacheStatus | undefined;
-	/** Whether Spotlight compaction has policy permission, Stencil auth, and no active denial. */
+	/** Whether Spotlight compaction is enabled for this session. */
 	isSpotlightCompactionAvailable(): boolean;
-	/** Whether Spotlight is known to serve the session's Stencil account; probes it in the background while unknown. */
+	/** Whether `/compact` offers its Spotlight method. */
 	offersSpotlightCompaction(): boolean;
 	shake(mode: ShakeMode, options?: SessionShakeOptions): Promise<ShakeResult>;
 	dropImages(): Promise<{ removed: number; tokensFreed: number }>;
@@ -679,12 +675,12 @@ export interface SessionShakeOptions {
 	useSpotlight?: boolean;
 	/**
 	 * When true alongside `useSpotlight`, abort without mutating history if
-	 * Spotlight cannot rank (missing Stencil auth, 403 waitlisted/forbidden,
-	 * policy block, or error) so callers can skip to the next compaction method.
+	 * the configured judge cannot rank, so callers can skip to the next
+	 * compaction method.
 	 */
 	requireSpotlight?: boolean;
-	/** Optional Spotlight ranker override (used by tests and callers reusing an existing client). */
-	spotlightClient?: SpotlightRanker;
+	/** Optional Spotlight ranker override. */
+	spotlightRanker?: SpotlightRanker;
 }
 
 /** How a model reads a snapcompact archive: whether it may read reasoning and whether it takes images. */
@@ -817,10 +813,6 @@ export class SessionMaintenance {
 	#incompleteRecoveryAttempts = 0;
 	/** Latest rollover boundary that already received its pre-threshold notebook reminder. */
 	#experimentalNotesReminderBoundaryId: string | undefined;
-	/** The {@link probeSpotlightAccess} request in flight. */
-	#spotlightProbe: Promise<void> | undefined;
-	/** When {@link probeSpotlightAccess} may ask again after a probe that left the account's access unknown. */
-	#spotlightProbeRetryAt = 0;
 	/** Each archive's no-reasoning view, rendered (or failed closed) once per compaction entry. */
 	readonly #withoutThinkingViews = new WeakMap<CompactionEntry, Promise<snapcompact.ArchiveView>>();
 	/** Each archive's text view for readers of text in place of frames, keyed by reader, model and text budget
@@ -1276,7 +1268,7 @@ export class SessionMaintenance {
 		}
 
 		let ranking: SpotlightCompactionRankResult | undefined;
-		if (opts.useSpotlight) {
+		if (opts.useSpotlight && spotlightAllowed(this.#host.settings)) {
 			const boundaryIndex =
 				config.keepBoundaryId === undefined
 					? 0
@@ -1286,21 +1278,46 @@ export class SessionMaintenance {
 						);
 			let candidates = collectAllShakeRegions(branchEntries, this.#tokenizer, config);
 			if (opts.toolResultsOnly) candidates = candidates.filter(region => region.kind === "toolResult");
-			let ownedClient: SpotlightClient | undefined;
-			const client = opts.spotlightClient ?? (ownedClient = this.#spotlightClient());
-			try {
-				ranking = await rankShakeRegionsWithSpotlight(branchEntries, candidates, {
-					client,
-					query: opts.query,
-					boundaryIndex,
-					thinking: cfgSpotlightThinking.get(this.#host.settings),
-					signal: opts.signal,
+			const ranker =
+				opts.spotlightRanker ??
+				new SpotlightJudgeRanker({
+					settings: this.#host.settings,
+					registry: this.#host.modelRegistry,
+					sessionModel: this.#host.model(),
+					sessionId: this.#host.sessionId(),
+					onUsage: journalJudgmentUsage(this.#host.sessionManager),
+					costGate: this.#host.costGate,
 				});
-			} finally {
-				await ownedClient?.close();
-			}
+			ranking = await rankShakeRegionsWithSpotlight(branchEntries, candidates, {
+				client: ranker,
+				query: opts.query,
+				boundaryIndex,
+				signal: opts.signal,
+			});
 			assertCurrent();
 			if (opts.requireSpotlight && !ranking.usedSpotlight) {
+				return {
+					mode,
+					toolResultsDropped: 0,
+					blocksDropped: 0,
+					tokensFreed: 0,
+					usedSpotlight: false,
+					spotlightFallbackCause: ranking.fallbackCause,
+				};
+			}
+		} else if (opts.useSpotlight) {
+			let fallbackRegions = collectAllShakeRegions(branchEntries, this.#tokenizer, config);
+			if (opts.toolResultsOnly) fallbackRegions = fallbackRegions.filter(region => region.kind === "toolResult");
+			ranking = {
+				scores: scoreShakeRegionsAlgorithmically(fallbackRegions, branchEntries.length),
+				usedSpotlight: false,
+				calls: 0,
+				ms: 0,
+				inputTokens: 0,
+				costUsd: 0,
+				fallbackCause: "disabled",
+			};
+			if (opts.requireSpotlight) {
 				return {
 					mode,
 					toolResultsDropped: 0,
@@ -1394,40 +1411,6 @@ export class SessionMaintenance {
 		return this.#commitShake(shakePlanDelta(plan.items), savings, result, opts, assertCurrent);
 	}
 
-	/**
-	 * A Spotlight client on the session's Stencil credential and model provider; the caller closes it. Ranks contextual
-	 * compaction and backs {@link probeSpotlightAccess}.
-	 */
-	#spotlightClient(): SpotlightClient {
-		return createSpotlightClient(this.#host.settings, {
-			sessionProvider: () => this.#model?.provider,
-			sessionId: () => this.#host.sessionManager.getSessionId(),
-			credential: new StencilCredential(this.#host.modelRegistry.authStorage),
-			timeoutMs: 30_000,
-		});
-	}
-
-	/**
-	 * Settles, in the background and at most once at a time, whether Spotlight serves the session's Stencil account
-	 * ({@link SpotlightClient.probeAccess}). Called by `/compact` completion and the cold-resume preview while that is
-	 * unknown; a probe that could not settle it (unreachable endpoint) is not repeated for
-	 * {@link SPOTLIGHT_PROBE_RETRY_MS}.
-	 */
-	probeSpotlightAccess(): void {
-		if (this.#spotlightProbe || Date.now() < this.#spotlightProbeRetryAt) return;
-		const client = this.#spotlightClient();
-		this.#spotlightProbe = client.probeAccess().finally(() => {
-			client.close();
-			this.#spotlightProbe = undefined;
-			this.#spotlightProbeRetryAt = Date.now() + SPOTLIGHT_PROBE_RETRY_MS;
-		});
-	}
-
-	/** The {@link probeSpotlightAccess} request in flight, if any; settles once the account's access is known. */
-	get spotlightAccessProbe(): Promise<void> | undefined {
-		return this.#spotlightProbe;
-	}
-
 	/** Provider replay state for {@link #thinkingSavings}, read once per shake pass. */
 	#thinkingWire(): ThinkingWire {
 		const model = this.#host.model();
@@ -1464,7 +1447,7 @@ export class SessionMaintenance {
 		return Math.max(0, before - after);
 	}
 
-	/** Whether Spotlight compaction has policy permission, Stencil auth, and no active denial. */
+	/** Whether Spotlight compaction is enabled for this session. */
 	#isSpotlightAvailable(): boolean {
 		return this.#host.isSpotlightCompactionAvailable();
 	}
@@ -1483,7 +1466,7 @@ export class SessionMaintenance {
 		opts: {
 			targetTokens?: number;
 			signal?: AbortSignal;
-			spotlightClient?: SpotlightRanker;
+			spotlightRanker?: SpotlightRanker;
 			requireSpotlight?: boolean;
 		} = {},
 	): Promise<ShakeResult> {
@@ -1495,7 +1478,7 @@ export class SessionMaintenance {
 			useSpotlight: true,
 			requireSpotlight: opts.requireSpotlight,
 			signal: opts.signal,
-			spotlightClient: opts.spotlightClient,
+			spotlightRanker: opts.spotlightRanker,
 		});
 	}
 
@@ -1783,7 +1766,7 @@ export class SessionMaintenance {
 					}
 					const cause = result.spotlightFallbackCause ?? "unavailable";
 					throw new Error(
-						`spotlight compaction requires spotlight.experiment.enabled, Stencil auth, and Spotlight access (${cause}). Run /compact shake instead.`,
+						`spotlight compaction requires spotlight.experiment.enabled and an available judge (${cause}). Run /compact shake instead.`,
 					);
 				}
 				if (countShakenItems(result) === 0 || result.tokensFreed === 0) {
@@ -3399,8 +3382,8 @@ export class SessionMaintenance {
 			model,
 			settings,
 			contextTokens,
-			// Only an account Spotlight is known to serve: a login alone would show (and start) an Auto-spotlight
-			// that a refused account then abandons for the next method. No probe when the order has no Spotlight.
+			// Offer the judge-backed method only when Spotlight is enabled. No judge request or probe is made during
+			// this preview; actual judge failures fall back when compaction runs.
 			spotlightAvailable:
 				resolveCompactionMethodOrder(settings.idleMethodOrder).includes("spotlight") &&
 				this.#host.offersSpotlightCompaction(),
@@ -3560,14 +3543,7 @@ export class SessionMaintenance {
 	): Promise<boolean> {
 		const settings = this.#compactionSettings;
 		if (!settings.idleEnabled) return false;
-		let decision = this.#evaluateColdResume(model, contextWindow, settings, modelSwitched);
-		// Access still unknown: the evaluation (or the preview) started a probe; a short wait lets the run use its
-		// verdict.
-		const probe = this.#spotlightProbe;
-		if (probe) {
-			await Promise.race([probe, Bun.sleep(SPOTLIGHT_PROBE_WAIT_MS)]);
-			decision = this.#evaluateColdResume(model, contextWindow, settings, modelSwitched);
-		}
+		const decision = this.#evaluateColdResume(model, contextWindow, settings, modelSwitched);
 		if (!decision.shouldRun || decision.mode !== "cold-resume") return false;
 		if (midRun) {
 			if (!(await this.#host.persistTurnMessagesForMidRunCompaction(midRun.context))) return false;
@@ -7970,8 +7946,7 @@ export class SessionMaintenance {
 				(reason !== "idle" && ((reason === "overflow" && !reclaimed) || stillOverThreshold));
 			if (shouldFallBack) {
 				const label = action === "spotlight" ? "Auto-spotlight" : "Auto-shake";
-				// Auth/privilege skips (missing Stencil login, 403 waitlisted/forbidden, offline policy)
-				// advance quietly to the next method without warning spam, matching how `find` skips Spotlight.
+				// An explicitly disabled Spotlight setting advances quietly to the next method.
 				const errorMessage = spotlightUnavailable
 					? undefined
 					: spotlightFailed

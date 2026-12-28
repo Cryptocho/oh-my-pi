@@ -25,13 +25,17 @@ export interface SpotlightRouteProps {
 }
 
 const AGENT_OPTIONS = [
-	{ value: "all", label: "All", title: "Every experiment session, subagents and advisors included" },
-	{ value: "main", label: "Main", title: "Sessions you drove: the main agent only" },
-	{ value: "subagent", label: "Subagents", title: "Sessions the task tool spawned" },
+	{ value: "all", label: "All", title: "Every Spotlight session, including subagents and advisors" },
+	{ value: "main", label: "Main", title: "Spotlight sessions driven by the main agent" },
+	{ value: "subagent", label: "Subagents", title: "Spotlight sessions spawned by task tools" },
 ] as const;
 
-/** Prose for the scope in empty states ("main-agent "). */
-const AGENT_SCOPE_PROSE: Record<SpotlightAgentScope, string> = { all: "", main: "main-agent ", subagent: "subagent " };
+/** Scope name for empty states. */
+const AGENT_SCOPE_LABEL: Record<SpotlightAgentScope, string> = {
+	all: "Spotlight",
+	main: "Main-agent Spotlight",
+	subagent: "Subagent Spotlight",
+};
 
 /** The page reads as four questions, in order; each heading opens the cards that answer one. */
 function SectionHeading({ id, title, children }: { id: string; title: string; children: string }) {
@@ -44,7 +48,7 @@ function SectionHeading({ id, title, children }: { id: string; title: string; ch
 }
 
 export function SpotlightRoute({ active, range }: SpotlightRouteProps) {
-	// Every experiment session shapes, subagents included; scoping keeps their very different workloads apart.
+	// Every Spotlight session shapes, subagents included; scoping keeps their very different workloads apart.
 	const [agent, setAgent] = useState<SpotlightAgentScope>("all");
 	const stats = useQuery(
 		["spotlight", range, agent],
@@ -52,7 +56,6 @@ export function SpotlightRoute({ active, range }: SpotlightRouteProps) {
 		{ enabled: active },
 	);
 	const meta = rangeMeta(range);
-	const experimentStart = stats.data?.experimentStart ?? null;
 
 	return (
 		<div className="page spot-page">
@@ -73,23 +76,12 @@ export function SpotlightRoute({ active, range }: SpotlightRouteProps) {
 								<ScanSearch size={20} />
 							</span>
 							<h2 className="spot-empty-title">
-								{experimentStart === null
-									? "The Spotlight experiment hasn't run yet"
-									: `No ${AGENT_SCOPE_PROSE[agent]}experiment sessions in ${meta.windowLabel}`}
+								No {AGENT_SCOPE_LABEL[agent]} results in {meta.windowLabel}
 							</h2>
 							<p className="spot-empty-hint">
-								{experimentStart === null ? (
-									<>
-										Turn it on with <code>spotlight.experiment.enabled</code> in your settings or{" "}
-										<code>PI_SPOTLIGHT_EXPERIMENT=1</code>. Every session then shapes tool output, a random
-										share of results is held out unshaped as the counterfactual, and this page tracks what the
-										cuts save as you work.
-									</>
-								) : agent === "all" ? (
-									"Try a longer range, or start a session with the experiment enabled."
-								) : (
-									"Try a longer range, or switch to All sessions."
-								)}
+								{agent === "all"
+									? "Try a longer range or switch to another session scope."
+									: "Try a longer range, or switch to All sessions."}
 							</p>
 						</div>
 					</Card>
@@ -110,7 +102,7 @@ export function SpotlightRoute({ active, range }: SpotlightRouteProps) {
 						<ShareTrend stats={data} range={range} stale={stats.stale} />
 
 						<SectionHeading id="spot-cost" title="What it cost">
-							Agent time, Spotlight's latency and failures, and whether shaped sessions got worse.
+							Agent time, Spotlight scoring latency and failures, and whether shaped sessions got worse.
 						</SectionHeading>
 						<TimeCost stats={data} stale={stats.stale} />
 						<Overhead stats={data} stale={stats.stale} />

@@ -9,7 +9,7 @@ const LEGEND = [
 	{ key: "shape", label: "Shaping", color: "var(--spot-cost)" },
 ];
 
-/** Share of the experiment's agent time spent on requests that only fetched cut output back, and on shaping. */
+/** Share of Spotlight sessions' agent time spent on requests that only fetched cut output back, and on shaping. */
 export function TimeCost({ stats, stale }: { stats: SpotlightDashboardStats; stale: boolean }) {
 	const row = stats.timeCost;
 	const fetchShare = row.agentMs > 0 ? row.fetchBackMs / row.agentMs : 0;
@@ -24,13 +24,13 @@ export function TimeCost({ stats, stale }: { stats: SpotlightDashboardStats; sta
 		<Card
 			index={3}
 			title="Time cost"
-			description="Share of the experiment sessions' model time spent on requests that only fetched cut output back, plus the time tool calls spent shaping"
+			description="Share of Spotlight sessions' model time spent on requests that only fetched cut output back, plus the time tool calls spent shaping"
 			actions={<Legend items={LEGEND} />}
 			stale={stale}
-			footer={`Model time is the summed duration of the experiment sessions' requests. A fetch-back turn is a request whose every tool call fetched back output a cut hid; shaping is the wall time tool calls spent shaping (Spotlight's requests included, held-out results too). Bars run to ${formatShare(scale)} of model time.`}
+			footer={`Model time is the summed duration of Spotlight sessions' requests. A fetch-back turn is a request whose every tool call fetched back output a cut hid; shaping is the wall time tool calls spent shaping (scoring requests included, held-out results too). Bars run to ${formatShare(scale)} of model time.`}
 		>
 			{row.agentMs === 0 ? (
-				<div className="empty">No experiment requests in this range.</div>
+				<div className="empty">No Spotlight requests in this range.</div>
 			) : (
 				<ul className="spot-time">
 					<li className="spot-time-row">

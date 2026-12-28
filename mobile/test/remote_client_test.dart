@@ -584,6 +584,7 @@ void main() {
       expect(dashboard.summary.unpricedRequests, 1);
       expect(dashboard.summary.apiEquivalentCost, 0.03);
       expect(dashboard.period.currentDay, '2026-12-24');
+      expect(dashboardRequest.containsKey('agent'), isFalse);
       await expectLater(
         client.fetchDashboard(
           'computer-a',

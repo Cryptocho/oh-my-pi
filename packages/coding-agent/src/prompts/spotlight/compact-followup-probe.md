@@ -1,1 +1,1 @@
-To handle the user's followup ({intent}), the most needed earlier context is: `
+To handle the user's followup recorded in the shared state, the most needed earlier context is:

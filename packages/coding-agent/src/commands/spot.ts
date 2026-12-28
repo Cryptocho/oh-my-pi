@@ -1,5 +1,5 @@
 /**
- * Highlight where Stencil Spotlight's attention lands in a file or piped text.
+ * Highlight how the configured judge ranks lines in a file or piped text.
  */
 
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
@@ -19,15 +19,17 @@ export default class Spot extends Command {
 			description: "Rank lines by relevance to this goal instead of overall importance",
 		}),
 		json: Flags.boolean({ description: "Emit scores and usage as JSON" }),
+		"no-judge": Flags.boolean({ description: "Disallow judge calls without an active session provider" }),
+		offline: Flags.boolean({ description: "Apply both provider restrictions" }),
 		name: Flags.string({
 			description:
-				"Name Spotlight reads the text under (`read <name>`; default: the path, or `stdin`). Scores shift with it, so keep it fixed across runs you compare",
+				"Name used as context for the judge (`read <name>`; default: the path, or `stdin`). Scores shift with it, so keep it fixed across runs you compare",
 		}),
 	};
 
 	static examples = [
 		"omp spot src/cli/find-cli.ts",
-		`omp spot src/spotlight/client.ts --query "Checking pauses: how is a refused account reported?"`,
+		`omp spot src/spotlight/judge.ts --query "How does Spotlight use the configured judge?"`,
 		"omp render-system | omp spot",
 		`omp spot --name notes.md <<< "$(pbpaste)"`,
 	];
@@ -39,6 +41,8 @@ export default class Spot extends Command {
 			name: flags.name,
 			query: flags.query,
 			json: flags.json ?? false,
+			noJudge: flags["no-judge"] ?? false,
+			offline: flags.offline ?? false,
 		});
 	}
 }

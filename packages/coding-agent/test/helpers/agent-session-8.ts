@@ -161,6 +161,7 @@ export class SessionHarness {
 			"compaction.enabled": false,
 			"retry.enabled": false,
 			"features.precise": false,
+			"spotlight.experiment.enabled": false,
 			...options.settings,
 		});
 		const tools = options.tools ?? [];

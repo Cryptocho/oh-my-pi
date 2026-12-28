@@ -2,7 +2,7 @@
  * Spotlight-ranked contextual compaction driver (`spotlight`).
  *
  * Given a followup query (or the latest turn context when none is supplied),
- * scores candidate turns/regions via Stencil Spotlight under both a
+ * scores candidate turns/regions via the configured judge under both a
  * followup-relevance probe and an active-state continuity probe, then feeds the
  * ranked scores into the progressive trimmer (`planProgressiveShake`) until
  * context fits under the target token budget.
@@ -11,7 +11,7 @@
  * so idle compaction applies it on cold resumption using the user's real followup
  * query rather than firing speculatively on an idle timer.
  *
- * When Spotlight is unavailable (no credential, offline, timeout), degrades
+ * When the judge cannot answer (unavailable, offline, or failed), degrades
  * cleanly to deterministic algorithmic ranking so compaction still completes.
  */
 
@@ -29,17 +29,14 @@ import {
 import { logger } from "@oh-my-pi/pi-utils";
 import compactFollowupProbe from "../../prompts/spotlight/compact-followup-probe.md" with { type: "text" };
 import compactStateProbe from "../../prompts/spotlight/compact-state-probe.md" with { type: "text" };
-import { SpotlightError, type SpotlightReply, type SpotlightRequest } from "../../spotlight/client";
-import type { SpotlightThinking } from "../../spotlight/types";
+import type { SpotlightRankReply, SpotlightRankRequest } from "../../spotlight/judge";
 
 /** Default target token budget for Spotlight contextual compaction. */
 export const DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS = 64_000;
 
 /**
- * Character budget across all items in one unsplit Spotlight request.
- * The deployed Spotlight backend handles up to 1,048,576 tokens natively via
- * server-side windowing + Pass-2 global calibration; 680K chars keeps JSON
- * bodies safely under the `cloud.stencil.so` 1 MiB HTTP proxy limit.
+ * Character budget across all items in one judge request. It keeps the shared
+ * state and all per-item questions within a practical context size.
  */
 const SINGLE_REQUEST_ITEMS_CHAR_BUDGET = 680_000;
 const MIN_BRIEF_CHARS = 180;
@@ -64,9 +61,9 @@ const STATE_PROBE = compactStateProbe.trimEnd();
 const HIGH_SIGNAL_LINE =
 	/(?:^|\s)(?:error|fail(?:ed|ure)?|panic|exception|traceback|warn(?:ing)?)\b|^(?:@@\s|---\s|\+\+\+\s|#{1,3}\s|(?:export\s+)?(?:function|class|interface|type)\s|(?:pub\s+)?(?:fn|struct|impl|enum)\s|def\s)/i;
 
-/** Minimal Spotlight ranking interface (satisfied by {@link SpotlightClient} and test doubles). */
+/** Minimal Spotlight ranking interface (satisfied by the judge ranker and test doubles). */
 export interface SpotlightRanker {
-	rank(request: SpotlightRequest, signal?: AbortSignal): Promise<SpotlightReply>;
+	rank(request: SpotlightRankRequest, signal?: AbortSignal): Promise<SpotlightRankReply>;
 }
 
 /** Outcome of ranking candidate shake regions with Spotlight (or algorithmic fallback). */
@@ -87,7 +84,6 @@ export interface RankShakeRegionsOptions {
 	query?: string;
 	/** Entry index of the active compaction boundary (entries before it are excluded from state extraction). */
 	boundaryIndex?: number;
-	thinking?: SpotlightThinking;
 	signal?: AbortSignal;
 	/** Force `"turn"` or `"region"` granularity instead of the automatic heuristic. */
 	granularity?: "auto" | "turn" | "region";
@@ -301,7 +297,7 @@ export function buildTurnBrief(
 	return (full.length <= maxChars ? full : `${full.slice(0, maxChars - 1)}…`).toWellFormed();
 }
 
-function fuseQuestionScores(reply: SpotlightReply, count: number, hasFollowupProbe: boolean): number[] {
+function fuseQuestionScores(reply: SpotlightRankReply, count: number, hasFollowupProbe: boolean): number[] {
 	const followup = hasFollowupProbe ? reply.scores.followup : undefined;
 	const state = reply.scores.state;
 	const fused: number[] = [];
@@ -315,7 +311,7 @@ function fuseQuestionScores(reply: SpotlightReply, count: number, hasFollowupPro
 
 /**
  * Rank candidate transcript regions for contextual retention in one unsplit
- * Stencil Spotlight request (using rich turn-level briefs on multi-turn
+ * single batched judge request (using rich turn-level briefs on multi-turn
  * sessions and region-level briefs on small/single-turn sessions), with
  * turn-neighborhood coherence smoothing and algorithmic fallback on failure.
  */
@@ -405,7 +401,6 @@ export async function rankShakeRegionsWithSpotlight(
 					: "earlier turns and tool outputs of this coding agent session, oldest first",
 				items: briefs,
 				questions,
-				...(options.thinking ? { thinking: options.thinking } : {}),
 			},
 			options.signal,
 		);
@@ -414,12 +409,11 @@ export async function rankShakeRegionsWithSpotlight(
 		costUsd = reply.costUsd;
 		itemScores = fuseQuestionScores(reply, briefs.length, hasIntent);
 	} catch (error) {
-		if (!(error instanceof SpotlightError)) throw error;
-		const cause = error.code ?? `http_${error.status}`;
+		if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : error;
+		const cause = error instanceof Error ? error.name : "error";
 		logger.debug("spotlight compaction ranking failed; falling back to algorithmic rank", {
-			status: error.status,
-			code: error.code,
-			error: error.message,
+			cause,
+			error: error instanceof Error ? error.message : String(error),
 		});
 		return {
 			scores: fallback(),

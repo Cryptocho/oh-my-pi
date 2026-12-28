@@ -14,7 +14,7 @@ type ShareGroup = SpotlightSharePoint["group"];
 
 const GROUPS: readonly { group: ShareGroup; label: string; color: string }[] = [
 	{ group: "shaped", label: "Shaped sessions", color: "var(--spot-shaped)" },
-	{ group: "outside", label: "Outside the experiment", color: "var(--spot-outside)" },
+	{ group: "outside", label: "Unshaped activity", color: "var(--spot-outside)" },
 ];
 
 export interface ShareTrendProps {
@@ -68,7 +68,7 @@ export function ShareTrend({ stats, range, stale }: ShareTrendProps) {
 		if (stats.experimentStart !== null) {
 			const start = Math.floor(stats.experimentStart / meta.bucketMs) * meta.bucketMs;
 			const index = buckets.indexOf(start);
-			if (index >= 0) markers.push({ index, label: "experiment starts" });
+			if (index >= 0) markers.push({ index, label: "Spotlight starts" });
 		}
 		return { buckets, series, legend, markers };
 	}, [stats.share, stats.experimentStart, range, meta.bucketMs]);

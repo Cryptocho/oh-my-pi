@@ -22,6 +22,7 @@ import {
 	sharedJudgmentCache,
 } from "../../judgment";
 import findDescription from "../../prompts/tools/find.md" with { type: "text" };
+import { spotlightAllowed } from "../../spotlight/access";
 import { SPOTLIGHT_ENTRY } from "../../spotlight/types";
 import type { ToolSession } from "..";
 import { resolveToolTier } from "../approval";
@@ -148,7 +149,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		const judge = resolveJudge(judgeDeps);
 		const verifyModel = cfgFindVerifyModel.get(this.session.settings)?.trim();
 		const verifyJudge = verifyModel ? resolveJudge({ ...judgeDeps, leadModel: verifyModel }) : undefined;
-		const experiment = this.session.spotlight;
+		const experiment = spotlightAllowed(this.session.settings) ? this.session.spotlight : undefined;
 		const started = performance.now();
 		const timeoutMs = cfgFindTimeoutMs.get(this.session.settings);
 		const deadline = AbortSignal.timeout(timeoutMs);
@@ -163,7 +164,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				extraKeywords: params.grep_keywords,
 				judge,
 				verifyJudge,
-				spotlight: experiment ? { client: experiment.client, thinking: experiment.thinking } : undefined,
+				spotlight: experiment ? { client: experiment.createRanker() } : undefined,
 				slots: ((this.session as SessionWithJudgeSlots)[kJudgeSlots] ??= new Semaphore(PARALLEL)),
 				includeHidden: false,
 				signal,
@@ -234,10 +235,14 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				`find is disabled for this session: judge ${disabled}. Nothing was judged for "${query}"${where}; use grep.`,
 			);
 		} else if (coverage === "unavailable") {
+			const spotlightRequests = ranking.spotlight?.requests ?? 0;
+			const spotlightFailures = ranking.spotlight?.failedRequests ?? 0;
+			const judgeRequests = stats.requests - spotlightRequests;
+			const judgeFailures = Math.max(0, stats.failed - spotlightFailures);
 			const failed =
 				stats.expired > 0
-					? `${stats.failed} judge requests failed and ${stats.expired} ran out of time`
-					: `all ${stats.requests} judge requests failed`;
+					? `${judgeFailures} judge requests failed and ${stats.expired} ran out of time`
+					: `all ${judgeRequests} judge requests failed`;
 			out.push(
 				`find unavailable for "${query}"${where}: ${failed}, nothing was judged. This is not evidence of absence; use grep.`,
 			);

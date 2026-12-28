@@ -24,7 +24,7 @@ function cellTitle(cell: SpotlightCutEconomics): string {
 		`Saved ${formatCompact(cell.savedTokens)} tokens (${formatCost(cell.savedUsd)})`,
 		`Fetched back ${formatCompact(cell.recoveredTokens)} tokens (${formatCost(cell.recoveryUsd)})`,
 		`${formatInteger(cell.extraTurns)} extra turns (${formatCost(cell.turnUsd)})`,
-		`Net ${formatSignedCost(cell.netUsd)}`,
+		`Measured net ${formatSignedCost(cell.netUsd)}`,
 	].join("\n");
 }
 
@@ -62,10 +62,11 @@ function otherCell(cells: readonly SpotlightCutEconomics[]): SpotlightCutEconomi
 }
 
 /**
- * Per tool: what a hundred cuts earn after fetch-backs, extra turns and Spotlight's bill. Tools with cuts, the
+ * Per tool: what a hundred cuts earn after fetch-backs, extra turns and Spotlight scoring cost. Tools with cuts, the
  * largest saving first; past the top ones the rest sum into one `other` column.
  */
 export function Economics({ stats, stale }: EconomicsProps) {
+	const hasHoldoutBaseline = stats.holdouts > 0;
 	const cut = new Set(stats.economics.filter(cell => cell.cuts > 0).map(cell => cell.tool));
 	const { listed, rest } = foldTools(toolsBySaving(stats).filter(tool => cut.has(tool)));
 	const folded = new Set(rest);
@@ -80,7 +81,7 @@ export function Economics({ stats, stale }: EconomicsProps) {
 		<Card
 			index={3}
 			title="What cuts earn, by tool"
-			description="Net dollars per 100 cuts after fetch-backs, extra turns and Spotlight's own bill"
+			description="Measured net dollars per 100 cuts after every fetch-back, extra turn and Spotlight scoring cost"
 			actions={
 				maxAbs > 0 && (
 					<span className="spot-econ-scale" aria-hidden="true">
@@ -91,7 +92,11 @@ export function Economics({ stats, stale }: EconomicsProps) {
 				)
 			}
 			stale={stale}
-			footer="Shortened results only; held-out ones save nothing. Every fetch-back counts against the cut here, the share held-out results show comes back anyway included, so this is the cautious view. An extra turn is a request whose every tool call fetched back output these cuts hid. Dollars price saved and fetched-back tokens as carried context, like Compounding."
+			footer={
+				hasHoldoutBaseline
+					? "Shortened results only; held-out ones save nothing. This direct measured net charges every fetch-back, including the share held-out results show would happen anyway. An extra turn is a request whose every tool call fetched back output these cuts hid. Dollars price saved and fetched-back tokens as carried context, like Compounding."
+					: "Shortened results only. Without held-out control results to estimate fetch-backs that would happen anyway, this direct measured net charges every observed fetch-back. An extra turn is a request whose every tool call fetched back output these cuts hid. Dollars price saved and fetched-back tokens as carried context, like Compounding."
+			}
 		>
 			{tools.length === 0 ? (
 				<div className="empty">No shortened results in this range.</div>

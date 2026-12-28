@@ -595,7 +595,7 @@ import {
 	type ShakeResult,
 	type SpotlightRanker,
 } from "./compaction";
-import { spotlightSessionAccess } from "../spotlight/access";
+import { spotlightAllowed } from "../spotlight/access";
 import type { IdleCompactionTrigger } from "./compaction/labels";
 import {
 	COMPACTION_CHECK_NONE,
@@ -3470,6 +3470,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
+			costGate: this.#costGate,
 			sideStreamFn: this.#sideStreamFn,
 			providerSessionState: this.#providerSessionState,
 			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
@@ -9395,7 +9396,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Contextually compact the session against a followup query via Spotlight-ranked progressive trimming. */
 	compactSpotlight(
 		query?: string,
-		opts: { targetTokens?: number; signal?: AbortSignal; spotlightClient?: SpotlightRanker } = {},
+		opts: { targetTokens?: number; signal?: AbortSignal; spotlightRanker?: SpotlightRanker } = {},
 	): Promise<ShakeResult> {
 		return this.#inLogContext(() => this.#maintenance.compactSpotlight(query, opts));
 	}
@@ -9422,29 +9423,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#maintenance.cancelPendingColdCompaction();
 	}
 
-	/** The Spotlight access probe in flight, if any: its answer can change {@link getPendingColdCompaction}. */
-	spotlightAccessProbe(): Promise<void> | undefined {
-		return this.#maintenance.spotlightAccessProbe;
-	}
-
-	/**
-	 * Whether Spotlight compaction may run for this session (`spotlight.experiment.enabled`, policy allows
-	 * Spotlight, Stencil auth is configured, and the account is not denied).
-	 */
+	/** Whether Spotlight compaction is enabled for this session. */
 	isSpotlightCompactionAvailable(): boolean {
-		return (
-			spotlightSessionAccess(this.settings, this.#modelRegistry.authStorage, this.model?.provider) !== "unavailable"
-		);
+		return spotlightAllowed(this.settings);
 	}
 
-	/**
-	 * Whether `/compact` offers its `spotlight` mode: only once Spotlight is known to serve this session's Stencil
-	 * account. An account not known yet gets one background probe whose answer settles it for the next ask.
-	 */
+	/** Whether `/compact` offers its `spotlight` mode. */
 	offersSpotlightCompaction(): boolean {
-		const access = spotlightSessionAccess(this.settings, this.#modelRegistry.authStorage, this.model?.provider);
-		if (access === "unknown") this.#maintenance.probeSpotlightAccess();
-		return access === "granted";
+		return spotlightAllowed(this.settings);
 	}
 
 	/** Trigger idle compaction through the automatic maintenance flow. */

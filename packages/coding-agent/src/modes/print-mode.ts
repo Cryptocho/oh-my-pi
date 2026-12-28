@@ -22,7 +22,6 @@ import { isSilentAbort, USER_INTERRUPT_LABEL } from "../session/messages";
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { SlashCommandRuntime } from "../slash-commands/types";
-import { SPOTLIGHT_NOTICE_SOURCE } from "../spotlight/session";
 import { finalizeSubprocessOutput } from "../task/executor";
 import type { StructuredSubagentSchemaMode, YieldItem } from "../task/task-details";
 import {
@@ -474,14 +473,11 @@ async function runPrintModeCore(
 			stdout.writeLine(`${stringifyJsonLine(printableEvent(event))}\n`);
 		} else if (
 			event.type === "notice" &&
-			(event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE ||
-				event.source === COST_GATE_NOTICE_SOURCE ||
-				event.source === SPOTLIGHT_NOTICE_SOURCE)
+			(event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE || event.source === COST_GATE_NOTICE_SOURCE)
 		) {
 			// Text mode renders no session notices, but an automatic sign-out must not stay
-			// hidden behind a sibling account that quietly answers the prompt, a run must
-			// say when it crossed its cost thresholds, and Spotlight must say when it lost its
-			// credential or Cloud access and fell back to unranked cuts.
+			// hidden behind a sibling account that quietly answers the prompt, and a run must
+			// say when it crossed its cost thresholds.
 			writeStderrLine(event.source === COST_GATE_NOTICE_SOURCE ? event.message : `Warning: ${event.message}`);
 		} else if (event.type === "auto_retry_start") {
 			// Text mode shows only `Working...` while a turn runs; a turn stuck retrying

@@ -12,6 +12,7 @@ import {
 	ProjectsRoute,
 	ProvidersRoute,
 	RequestsRoute,
+	SpotlightRoute,
 	ToolsRoute,
 	TracesRoute,
 } from "./routes";
@@ -59,6 +60,8 @@ function Dashboard() {
 				return <FrustrationRoute active={active} range={range} />;
 			case "projects":
 				return <ProjectsRoute active={active} range={range} />;
+			case "spotlight":
+				return <SpotlightRoute active={active} range={range} />;
 		}
 	};
 
