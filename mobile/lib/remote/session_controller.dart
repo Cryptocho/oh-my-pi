@@ -25,8 +25,6 @@ class SessionController extends ChangeNotifier {
   final ValueNotifier<bool> fastModeActive = ValueNotifier(false);
   bool globalFastModeEnabled = false;
   bool? imagineModeEnabled;
-  List<RemoteCommand> commands = const [];
-  bool commandsKnown = false;
   RemoteQueuedMessages queuedMessages = const RemoteQueuedMessages();
   String promptPreset = 'default';
   List<String> promptPresets = const ['default'];
@@ -163,8 +161,6 @@ class SessionController extends ChangeNotifier {
     fastModeActive.value = false;
     globalFastModeEnabled = false;
     imagineModeEnabled = null;
-    commands = const [];
-    commandsKnown = false;
     rights = null;
     status = nextStatus;
     ask = null;
@@ -341,7 +337,11 @@ class SessionController extends ChangeNotifier {
     if (frame['type'] == 'error') {
       final id = frame['id'];
       if (id is String &&
-          _applyRequestError(id, '${frame['message'] ?? '请求失败'}')) {
+          _applyRequestError(
+            id,
+            '${frame['message'] ?? '请求失败'}',
+            code: frame['code'] is String ? frame['code']! as String : null,
+          )) {
         notifyListeners();
       }
       return;
@@ -471,7 +471,14 @@ class SessionController extends ChangeNotifier {
       case 'error':
         final message = '${payload['message'] ?? '会话请求失败'}';
         final id = payload['id'];
-        if (id is! String || !_applyRequestError(id, message)) {
+        if (id is! String ||
+            !_applyRequestError(
+              id,
+              message,
+              code: payload['code'] is String
+                  ? payload['code']! as String
+                  : null,
+            )) {
           return;
         }
         if (!loaded) error = message;
@@ -489,8 +496,6 @@ class SessionController extends ChangeNotifier {
     fastModeActive.value = false;
     globalFastModeEnabled = false;
     imagineModeEnabled = null;
-    commands = const [];
-    commandsKnown = false;
     rights = null;
     status = null;
     ask = null;
@@ -574,7 +579,7 @@ class SessionController extends ChangeNotifier {
     return true;
   }
 
-  bool _applyRequestError(String id, String message) {
+  bool _applyRequestError(String id, String message, {String? code}) {
     if (id == pendingControlRequestId) {
       pendingControlRequestId = null;
       app.setPendingControlRequest(instance.instanceId, sessionId, null);
@@ -600,7 +605,11 @@ class SessionController extends ChangeNotifier {
     actionStates[id] = message;
     final ack = _actionAcks.remove(id);
     if (ack != null && !ack.isCompleted) {
-      ack.complete({'accepted': false, 'message': message});
+      ack.complete({
+        'accepted': false,
+        'message': message,
+        if (code != null) 'code': code,
+      });
     }
     if (transfers != null) unawaited(_cancelTransfers(transfers));
     return true;
@@ -620,8 +629,6 @@ class SessionController extends ChangeNotifier {
     fastModeActive.value = next.fastModeActive;
     globalFastModeEnabled = next.globalFastModeEnabled;
     imagineModeEnabled = next.imagineModeEnabled;
-    commands = next.commands;
-    commandsKnown = next.commandsKnown;
     rights = next.rights;
     controlOpen = next.controlOpen;
     controlOpenKnown = true;
@@ -693,10 +700,6 @@ class SessionController extends ChangeNotifier {
     }
     if (payload['imagineModeEnabled'] is bool) {
       imagineModeEnabled = payload['imagineModeEnabled']! as bool;
-    }
-    if (payload['commands'] is List) {
-      commands = _remoteCommands(payload['commands']);
-      commandsKnown = true;
     }
     final remove = payload['remove'];
     if (remove is List) {
@@ -847,12 +850,6 @@ class SessionController extends ChangeNotifier {
     }
     stale = false;
   }
-
-  List<RemoteCommand> _remoteCommands(Object? value) => (value as List)
-      .whereType<Map>()
-      .map((item) => RemoteCommand.fromJson(asJsonMap(item)))
-      .where((command) => command.name.isNotEmpty && command.action.isNotEmpty)
-      .toList(growable: false);
 
   RemoteBlock _mergeIncomingBlockText(
     RemoteBlock previous,
@@ -1270,8 +1267,14 @@ class SessionController extends ChangeNotifier {
               throw StateError('电脑未确认此$acknowledgementLabel；草稿已保留，没有重试。'),
         );
         if (result['accepted'] != true) {
+          final unsupportedGoalAction =
+              action['kind'] == 'goal' &&
+              (result['code'] == 'invalid_request' ||
+                  result['code'] == 'invalid_payload');
           throw StateError(
-            '${result['message'] ?? '电脑未接受此$acknowledgementLabel；草稿已保留。'}',
+            unsupportedGoalAction
+                ? '电脑上的 OMP 版本不支持目标操作，请更新后重试。'
+                : '${result['message'] ?? '电脑未接受此$acknowledgementLabel；草稿已保留。'}',
           );
         }
       }
@@ -1615,8 +1618,7 @@ class SessionController extends ChangeNotifier {
     if (stale || !loaded || !canControl) {
       throw StateError('会话当前不可操作，请同步或申请控制权后再试。');
     }
-    if (imagineModeEnabled == null ||
-        !commands.any((command) => command.action == 'set_imagine')) {
+    if (imagineModeEnabled == null) {
       throw StateError('当前桌面版本未提供想象模式操作。');
     }
     if (imagineModeEnabled == enabled) return;

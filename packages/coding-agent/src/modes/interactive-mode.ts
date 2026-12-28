@@ -91,7 +91,7 @@ import {
 	selectReportableAccounts,
 } from "../slash-commands/helpers/usage-accounts";
 import { remoteConfigPath, remoteCredentialVaultAvailable } from "../remote/store";
-import { createRemoteDesktopHost, remoteAgentSummary } from "../remote/session-host";
+import { createRemoteDesktopHost, remoteAgentSummary, type RemoteGoalActionContext } from "../remote/session-host";
 import { projectRemoteMessages, projectRemoteTodos } from "../remote/session-projection";
 import type {
 	RemoteActionAuthorization,
@@ -99,6 +99,7 @@ import type {
 	RemoteControlRequest,
 	RemoteControlRequestNotice,
 	RemoteGrant,
+	RemoteGoalAction,
 } from "../remote/protocol";
 import { DEFAULT_USAGE_ITEMS, type UsageItem } from "./view-model/overlays/usage-row";
 import {
@@ -672,6 +673,10 @@ const IDLE_ACTIVITY_INACTIVE: Readonly<IdleMaintenanceActivity> = {
 	presentRecap: undefined,
 };
 type ModePromptInput = Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
+type RemoteGoalPromptOptions = Pick<
+	RemoteGoalActionContext,
+	"remoteSender" | "remoteSenderIdentityId" | "remoteSenderIsOwner" | "onPromptQueued"
+> & { runCommands: false; attribution: "user" };
 
 function recoveredPrompt(
 	input: Pick<SubmittedUserInput, "text" | "richText" | "followUps" | "images" | "imageLinks">,
@@ -4170,7 +4175,18 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/** Submit a mode command's prompt: steered into a streaming turn, else through the input waiter. */
-	async #dispatchModePrompt(text: string, input: ModePromptInput | undefined): Promise<boolean> {
+	async #dispatchModePrompt(
+		text: string,
+		input: ModePromptInput | undefined,
+		remoteOptions?: RemoteGoalPromptOptions,
+	): Promise<boolean> {
+		if (remoteOptions) {
+			await this.session.prompt(text, {
+				...remoteOptions,
+				...(this.session.isStreaming ? { streamingBehavior: "steer" as const } : {}),
+			});
+			return true;
+		}
 		if (!this.session.isStreaming) return this.#submitViaWaiter(text, input);
 		await this.#steerPrompt(text, input);
 		return true;
@@ -4262,6 +4278,59 @@ export class InteractiveMode implements InteractiveModeContext {
 			objective,
 			subRest || !input ? input : { ...input, richText: undefined },
 		);
+	}
+
+	async handleRemoteGoalAction(action: RemoteGoalAction, context: RemoteGoalActionContext): Promise<void> {
+		if (this.session.agentKind === "sub") throw new Error("子代理会话不支持 Goal 操作。");
+		if (!cfgGoalEnabled.get(this.session.settings)) {
+			throw new Error("Goal 模式已关闭；请先启用 goal.enabled。");
+		}
+		if (this.session.restrictToolNames) {
+			throw new Error("当前 --no-tools 会话无法使用 Goal 模式。");
+		}
+		if (!context.isAuthorized()) throw new Error("远程控制已失效，目标操作未执行。");
+
+		if (action.op === "set") {
+			const objective = action.objective.trim();
+			if (!objective) throw new Error("目标内容不能为空。");
+			if (this.#getPausedGoalState()) {
+				throw new Error("请先恢复或删除暂停的目标，再设置新目标。");
+			}
+			const promptOptions: RemoteGoalPromptOptions = {
+				runCommands: false,
+				attribution: "user",
+				...(context.remoteSender ? { remoteSender: context.remoteSender } : {}),
+				remoteSenderIdentityId: context.remoteSenderIdentityId,
+				...(context.remoteSenderIsOwner !== undefined ? { remoteSenderIsOwner: context.remoteSenderIsOwner } : {}),
+				onPromptQueued: context.onPromptQueued,
+			};
+			try {
+				if (this.goalModeEnabled) {
+					await this.#replaceGoalFromObjective(objective, undefined, promptOptions);
+				} else {
+					await this.#startGoalFromObjective(objective, undefined, promptOptions);
+				}
+			} catch {
+				throw new Error("目标设置失败或目标提示未能提交；请重新同步后重试。");
+			}
+			if (!context.isAuthorized()) throw new Error("远程控制已失效，目标提示未提交。");
+			return;
+		}
+
+		if (action.op === "pause") {
+			if (!this.goalModeEnabled) throw new Error("没有正在执行的目标可暂停。");
+			await this.#pauseGoalAction();
+			return;
+		}
+		if (action.op === "resume") {
+			if (!this.#getPausedGoalState()) throw new Error("没有暂停的目标可恢复。");
+			await this.#resumeGoalAction();
+			return;
+		}
+		if (!this.goalModeEnabled && !this.#getPausedGoalState()) {
+			throw new Error("没有可删除的目标。");
+		}
+		await this.#dropGoalAction();
 	}
 
 	async #dispatchGoalSubcommand(sub: GoalSubcommand, rest: string, input?: ModePromptInput): Promise<boolean> {
@@ -4368,6 +4437,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			{ kind: "user" },
 		);
 		if (!confirmed) return;
+		await this.#dropGoalAction();
+	}
+
+	async #dropGoalAction(): Promise<void> {
 		await this.session.goalRuntime.dropGoal();
 		await this.#exitGoalMode({ reason: "dropped" });
 	}
@@ -4385,21 +4458,34 @@ export class InteractiveMode implements InteractiveModeContext {
 		settleStartupRun();
 	}
 
-	async #startGoalFromObjective(objective: string, input?: ModePromptInput): Promise<boolean> {
+	async #startGoalFromObjective(
+		objective: string,
+		input?: ModePromptInput,
+		remoteOptions?: RemoteGoalPromptOptions,
+	): Promise<boolean> {
 		await this.#enterGoalMode({ objective, silent: true });
 		this.#resetGoalContinuationSuppression();
-		return this.#dispatchModePrompt(objective, input);
+		return this.#dispatchModePrompt(objective, input, remoteOptions);
 	}
 
-	async #replaceGoalFromObjective(objective: string, input?: ModePromptInput): Promise<boolean> {
+	async #replaceGoalFromObjective(
+		objective: string,
+		input?: ModePromptInput,
+		remoteOptions?: RemoteGoalPromptOptions,
+	): Promise<boolean> {
 		const state = await this.session.goalRuntime.replaceGoal({ objective });
 		this.session.setGoalModeState(state);
 		this.goalModeEnabled = true;
 		this.goalModePaused = false;
 		this.#resetGoalContinuationSuppression();
 		this.#updateGoalModeStatus();
-		if (!this.session.isStreaming) return this.#submitViaWaiter(objective, input);
+		if (!this.session.isStreaming) {
+			return remoteOptions
+				? this.#dispatchModePrompt(objective, input, remoteOptions)
+				: this.#submitViaWaiter(objective, input);
+		}
 		await this.session.sendGoalModeContext({ deliverAs: "steer" });
+		if (remoteOptions) return this.#dispatchModePrompt(objective, input, remoteOptions);
 		await this.#steerPrompt(objective, input);
 		return true;
 	}
@@ -5696,6 +5782,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				},
 				resumeSession: sessionPath =>
 					this.#selectorController.handleResumeSession(sessionPath, { followContinuation: true }),
+				handleGoalAction: (action, context) => this.handleRemoteGoalAction(action, context),
 				getTodos: () => projectRemoteTodos(this.session.getTodoPhases()),
 				onControlRequest: notice => this.#handleRemoteControlRequest(notice),
 				onControlStateChanged: (requests, grants) => {

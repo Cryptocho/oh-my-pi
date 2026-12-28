@@ -114,6 +114,9 @@ export interface RemoteTodo {
 export interface RemoteGoal {
 	text: string;
 	status: string;
+	tokensUsed?: number;
+	tokenBudget?: number;
+	timeUsedSeconds?: number;
 }
 
 export interface RemoteTransientEvent {
@@ -229,7 +232,6 @@ export interface RemoteSessionProjection {
 	branchRevision?: number;
 	queuedMessages?: RemoteQueuedMessages;
 	imagineModeEnabled?: boolean;
-	commands?: RemoteCommand[];
 	promptPreset?: string;
 	promptPresets?: string[];
 	ask?: RemoteAsk;
@@ -245,13 +247,6 @@ export interface RemoteSessionProjection {
 	transients?: RemoteTransientEvent[];
 	fastModeActive?: boolean;
 	globalFastModeEnabled?: boolean;
-}
-
-/** A host-supported command backed by a structured remote action. */
-export interface RemoteCommand {
-	name: string;
-	action: string;
-	description?: string;
 }
 
 /** Owner-only resume-picker metadata; deliberately contains no filesystem path. */
@@ -280,6 +275,11 @@ export interface RemoteQueuedMessages {
 	liveSteered: number;
 }
 
+export type RemoteGoalAction =
+	| { kind: "goal"; op: "set"; objective: string }
+	| { kind: "goal"; op: "pause" | "resume" }
+	| { kind: "goal"; op: "drop"; confirmed: true };
+
 export type RemoteAction =
 	| { kind: "send" | "steer" | "queue"; text: string; images?: { transferId: string }[] }
 	| { kind: "interrupt" }
@@ -288,6 +288,7 @@ export type RemoteAction =
 	| { kind: "ask"; askId: string; answers: Record<string, string | string[]> }
 	| { kind: "model"; model: string }
 	| { kind: "effort"; effort: string }
+	| RemoteGoalAction
 	| { kind: "set_imagine"; enabled: boolean }
 	| { kind: "global_fast"; enabled?: boolean }
 	| { kind: "compact"; operationId: string; mode?: string; focus?: string }
@@ -320,6 +321,7 @@ export type RemoteSessionAction =
 	| { kind: "ask"; askId: string; answers: Record<string, string | string[]> }
 	| { kind: "model"; model: string }
 	| { kind: "effort"; effort: string }
+	| RemoteGoalAction
 	| { kind: "set_imagine"; enabled: boolean }
 	| { kind: "global_fast"; enabled?: boolean }
 	| { kind: "compact"; operationId: string; mode?: string; focus?: string }
@@ -383,7 +385,6 @@ export type RemoteSessionResponse =
 			branchRevision?: number;
 			queuedMessages?: RemoteQueuedMessages;
 			imagineModeEnabled?: boolean;
-			commands?: RemoteCommand[];
 			promptPreset?: string;
 			promptPresets?: string[];
 			rights: RemoteRights;
@@ -469,7 +470,6 @@ export type RemoteSessionResponse =
 			branchSummaryEnabled?: boolean;
 			queuedMessages?: RemoteQueuedMessages;
 			imagineModeEnabled?: boolean;
-			commands?: RemoteCommand[];
 			promptPreset?: string;
 			promptPresets?: string[];
 			fastModeActive?: boolean;

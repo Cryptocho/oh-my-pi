@@ -646,20 +646,6 @@ class _SessionPageState extends State<SessionPage> {
   }
 
   List<SessionCommandItem> _commandItems() {
-    final available = _session.commandsKnown
-        ? _session.commands
-        : const [
-            RemoteCommand(name: '/model', action: 'model'),
-            RemoteCommand(name: '/effort', action: 'effort'),
-            RemoteCommand(name: '/promptpreset', action: 'prompt_preset'),
-            RemoteCommand(name: '/compact', action: 'compact'),
-            RemoteCommand(name: '/tree', action: 'rewind'),
-            RemoteCommand(name: '/new', action: 'new_session'),
-          ];
-    final byAction = <String, RemoteCommand>{};
-    for (final command in available) {
-      byAction.putIfAbsent(command.action, () => command);
-    }
     final canAct = _session.loaded && !_session.stale && _session.canControl;
     final unavailable = !_session.loaded
         ? '等待同步'
@@ -676,22 +662,19 @@ class _SessionPageState extends State<SessionPage> {
       String? subtitle,
       List<String> searchTerms = const [],
       String? disabledReason,
+      bool readOnly = false,
     }) {
-      final command = byAction[action];
-      if (command == null) return;
       result.add(
         SessionCommandItem(
           action: action,
           title: title,
           icon: icon,
-          subtitle: [
-            if (command.name.isNotEmpty) command.name,
-            if (command.description?.isNotEmpty == true) ?command.description,
-            ?subtitle,
-          ].join(' · '),
+          subtitle: subtitle,
           searchTerms: searchTerms,
-          enabled: canAct && disabledReason == null,
-          disabledReason: disabledReason ?? unavailable,
+          enabled:
+              (readOnly ? _session.loaded && !_session.stale : canAct) &&
+              disabledReason == null,
+          disabledReason: disabledReason ?? (readOnly ? null : unavailable),
           imagineModeEnabled: action == 'set_imagine'
               ? _session.imagineModeEnabled
               : null,
@@ -704,7 +687,8 @@ class _SessionPageState extends State<SessionPage> {
         'set_imagine',
         '想象模式 · ${_session.imagineModeEnabled! ? '开启' : '关闭'}',
         Icons.auto_awesome_rounded,
-        searchTerms: const ['想象'],
+        subtitle: '/imagine',
+        searchTerms: const ['想象', '/imagine'],
         disabledReason: _imaginePending ? '正在等待电脑确认' : null,
       );
     }
@@ -713,8 +697,8 @@ class _SessionPageState extends State<SessionPage> {
       '临时换模型',
       RemoteGlyphs.controls,
       subtitle: _session.status?.model == null
-          ? null
-          : '当前 · ${_session.status!.model}',
+          ? '/model'
+          : '当前 · ${_session.status!.model} · /model',
       searchTerms: const ['模型', '/model'],
     );
     add(
@@ -722,40 +706,99 @@ class _SessionPageState extends State<SessionPage> {
       '调整工作量',
       Icons.tune_rounded,
       subtitle: _session.status?.effort == null
-          ? null
-          : '当前 · ${_session.status!.effort}',
+          ? '/effort'
+          : '当前 · ${_session.status!.effort} · /effort',
       searchTerms: const ['effort', '/effort'],
     );
     add(
-      'global_fast',
-      'Global Fast · ${_session.globalFastModeEnabled ? '开启' : '关闭'}',
-      Icons.bolt_rounded,
-      searchTerms: const ['快速模式', '/globalfast'],
-      disabledReason: _session.isOwner ? null : '仅所有者可更改',
+      'new_session',
+      '在当前项目新建会话',
+      Icons.add_comment_outlined,
+      subtitle: '/new',
+      searchTerms: const ['新会话', '/new'],
+      disabledReason: _session.rights?.grant?.source == 'open'
+          ? '开放模式仅限当前会话'
+          : null,
     );
+    if (_session.isOwner) {
+      add(
+        'global_fast',
+        'Global Fast · ${_session.globalFastModeEnabled ? '开启' : '关闭'}',
+        Icons.bolt_rounded,
+        subtitle: '/globalfast',
+        searchTerms: const ['快速模式', '/globalfast'],
+      );
+    }
     add(
       'prompt_preset',
       '提示词预设 · ${_session.promptPreset}',
       Icons.text_snippet_outlined,
+      subtitle: '/promptpreset',
       searchTerms: const ['预设', 'promptpreset', '/promptpreset'],
     );
     add(
       'compact',
       '压缩上下文',
       Icons.compress_rounded,
+      subtitle: '/compact',
       searchTerms: const ['compact', '/compact'],
     );
     add(
       'rewind',
       '回退到会话树节点',
       Icons.history_rounded,
+      subtitle: '/tree',
       searchTerms: const ['tree', '/tree', '回退'],
     );
     add(
       'interrupt',
       '中断当前任务',
       Icons.stop_circle_outlined,
+      subtitle: 'stop',
       searchTerms: const ['停止', 'stop'],
+    );
+    final goalStatus = _session.goal?.status;
+    final activeGoal = goalStatus == 'active' || goalStatus == 'budget-limited';
+    final pausedGoal = goalStatus == 'paused';
+    add(
+      'goal_status',
+      '目标状态',
+      Icons.flag_outlined,
+      subtitle: '/goal show',
+      searchTerms: const ['查看目标', '目标状态', '/goal show'],
+      readOnly: true,
+    );
+    add(
+      'goal_set',
+      '设置新目标',
+      Icons.add_task_rounded,
+      subtitle: '/goal set',
+      searchTerms: const ['设置目标', '新目标', 'goal set', '/goal set'],
+      disabledReason: pausedGoal ? '请先恢复或删除暂停的目标' : null,
+    );
+    add(
+      'goal_pause',
+      '暂停目标',
+      Icons.pause_circle_outline_rounded,
+      subtitle: '/goal pause',
+      searchTerms: const ['goal pause', '/goal pause', '暂停目标'],
+      disabledReason: activeGoal ? null : '没有正在执行的目标',
+    );
+    add(
+      'goal_resume',
+      '恢复目标',
+      Icons.play_circle_outline_rounded,
+      subtitle: '/goal resume',
+      searchTerms: const ['goal resume', '/goal resume', '恢复目标'],
+      disabledReason: pausedGoal ? null : '没有暂停的目标',
+    );
+    add(
+      'goal_drop',
+      '删除目标',
+      Icons.delete_outline_rounded,
+      subtitle: '/goal drop',
+      searchTerms: const ['/goal drop', 'goal drop', '删除目标', 'drop'],
+      disabledReason: activeGoal || pausedGoal ? null : '没有可删除的目标',
     );
     if (_session.isOwner) {
       add(
@@ -763,23 +806,14 @@ class _SessionPageState extends State<SessionPage> {
         '恢复会话',
         Icons.history_rounded,
         subtitle: _session.status?.state == InstanceState.idle
-            ? null
-            : '电脑当前会话忙碌',
+            ? '/resume'
+            : '电脑当前会话忙碌 · /resume',
         searchTerms: const ['resume', '/resume', '历史会话', '恢复'],
         disabledReason: _session.status?.state == InstanceState.idle
             ? null
             : '电脑空闲后才能恢复',
       );
     }
-    add(
-      'new_session',
-      '在当前项目新建会话',
-      Icons.add_comment_outlined,
-      searchTerms: const ['新会话', '/new'],
-      disabledReason: _session.rights?.grant?.source == 'open'
-          ? '开放模式仅限当前会话'
-          : null,
-    );
     return result;
   }
 
@@ -821,6 +855,14 @@ class _SessionPageState extends State<SessionPage> {
 
   Future<void> _handleCommandAction(SessionCommandItem selection) async {
     final action = selection.action;
+    if (action == 'goal_status') {
+      if (!_session.loaded || _session.stale) {
+        _message(!_session.loaded ? '会话尚未同步完成。' : '会话正在同步，暂时不能查看目标状态。');
+        return;
+      }
+      await _showGoalStatus();
+      return;
+    }
     if (!_session.canControl || _session.stale || !_session.loaded) {
       _message(
         !_session.loaded
@@ -892,6 +934,148 @@ class _SessionPageState extends State<SessionPage> {
         }
       case 'resume':
         await _openResumeSessions();
+      case 'goal_set':
+        await _setGoalObjective();
+      case 'goal_pause':
+        await _sendGoalAction('pause');
+      case 'goal_resume':
+        await _sendGoalAction('resume');
+      case 'goal_drop':
+        await _confirmGoalDrop();
+    }
+  }
+
+  Future<void> _showGoalStatus() async {
+    final goal = _session.goal;
+    if (goal == null) {
+      _message('当前会话没有目标。');
+      return;
+    }
+    final budget = goal.tokenBudget == null
+        ? '${goal.tokensUsed} tokens（未设预算）'
+        : '${goal.tokensUsed} / ${goal.tokenBudget} tokens（剩余 ${math.max(0, goal.tokenBudget! - goal.tokensUsed)}）';
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('目标状态 · ${_goalStatusLabel(goal.status)}'),
+        content: SingleChildScrollView(
+          child: Text(
+            '目标：${goal.text}\n\n用量：$budget\n耗时：${_goalElapsed(goal.timeUsedSeconds)}',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _goalStatusLabel(String status) => switch (status) {
+    'active' => '进行中',
+    'budget-limited' => '预算已用尽',
+    'paused' => '已暂停',
+    'complete' => '已完成',
+    'dropped' => '已删除',
+    _ => status,
+  };
+
+  String _goalElapsed(int seconds) {
+    final duration = Duration(seconds: seconds);
+    final hours = duration.inHours;
+    final minutes = duration.inMinutes.remainder(60);
+    final remainder = duration.inSeconds.remainder(60);
+    if (hours > 0) return '${hours}小时${minutes}分';
+    if (minutes > 0) return '${minutes}分${remainder}秒';
+    return '${remainder}秒';
+  }
+
+  Future<void> _setGoalObjective() async {
+    final target = _sessionId;
+    var text = '';
+    final objective = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('设置目标'),
+          content: TextField(
+            key: const ValueKey('goal-objective-input'),
+            autofocus: true,
+            minLines: 2,
+            maxLines: 6,
+            textInputAction: TextInputAction.newline,
+            decoration: const InputDecoration(hintText: '描述你希望完成的目标'),
+            onChanged: (value) => setDialogState(() => text = value),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const ValueKey('goal-objective-submit'),
+              onPressed: text.trim().isEmpty
+                  ? null
+                  : () => Navigator.of(dialogContext).pop(text.trim()),
+              child: const Text('开始目标'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || objective == null || target != _sessionId) return;
+    await _sendGoalAction('set', objective: objective);
+  }
+
+  Future<void> _confirmGoalDrop() async {
+    final target = _sessionId;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('删除目标？'),
+        content: const Text('这会移除目标记录；已累计用量仍保留在会话日志中。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('goal-drop-confirm'),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('删除目标'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true || target != _sessionId) return;
+    await _sendGoalAction('drop');
+  }
+
+  Future<void> _sendGoalAction(String op, {String? objective}) async {
+    final target = _sessionId;
+    try {
+      await _session.sendAction(
+        {
+          'kind': 'goal',
+          'op': op,
+          if (objective != null) 'objective': objective,
+          if (op == 'drop') 'confirmed': true,
+        },
+        awaitAck: true,
+        acknowledgementLabel: '目标操作',
+      );
+      if (!mounted || target != _sessionId) return;
+      _message(switch (op) {
+        'set' => '目标已提交。',
+        'pause' => '已请求暂停目标。',
+        'resume' => '已请求恢复目标。',
+        'drop' => '已请求删除目标。',
+        _ => '目标操作已提交。',
+      });
+    } catch (error) {
+      if (mounted && target == _sessionId) _message('$error');
     }
   }
 

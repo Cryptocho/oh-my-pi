@@ -151,6 +151,77 @@ describe("RPC goal command", () => {
 		expect(state).toMatchObject({ messageCount: 0, isStreaming: false });
 	}, 30_000);
 
+	test("Remote Goal actions preserve lifecycle rules and submit objective text as a user prompt", async () => {
+		let state: GoalModeState | undefined;
+		let enabledTools = ["read"];
+		const prompts: Array<{ text: string; options: unknown }> = [];
+		const newState = (objective: string, status: "active" | "paused" = "active") => goalState(objective, status);
+		const session = {
+			settings: Settings.isolated({ "goal.continuationModes": [] }),
+			goalRuntime: {
+				createGoal: async ({ objective }: { objective: string }) => (state = newState(objective)),
+				replaceGoal: async ({ objective }: { objective: string }) => (state = newState(objective)),
+				resumeGoal: async () => (state = newState(state!.goal.objective)),
+				pauseGoal: async () => (state = newState(state!.goal.objective, "paused")),
+				dropGoal: async () => {
+					state = undefined;
+				},
+			},
+			getGoalModeState: () => state,
+			setGoalModeState: (next: GoalModeState | undefined) => {
+				state = next;
+			},
+			restrictToolNames: false,
+			getEnabledToolNames: () => enabledTools,
+			setActiveToolsByName: async (next: string[]) => {
+				enabledTools = next;
+			},
+			sendGoalModeContext: async () => {},
+			isStreaming: false,
+			prompt: async (text: string, options: unknown) => {
+				prompts.push({ text, options });
+				return true;
+			},
+		} as unknown as RpcGoalSession;
+		const controller = new RpcGoalController(session);
+		const context = {
+			isAuthorized: () => true,
+			remoteSender: "Phone user",
+			remoteSenderIdentityId: "phone-identity",
+			remoteSenderIsOwner: false,
+			onPromptQueued: () => {},
+		};
+
+		await controller.handleRemoteAction({ kind: "goal", op: "set", objective: "/goal drop" }, context);
+		expect(state).toMatchObject({ enabled: true, goal: { objective: "/goal drop", status: "active" } });
+		expect(enabledTools).toContain("goal");
+		expect(prompts).toHaveLength(1);
+		expect(prompts[0]).toMatchObject({
+			text: "/goal drop",
+			options: {
+				runCommands: false,
+				attribution: "user",
+				remoteSender: "Phone user",
+				remoteSenderIdentityId: "phone-identity",
+				remoteSenderIsOwner: false,
+			},
+		});
+
+		await controller.handleRemoteAction({ kind: "goal", op: "pause" }, context);
+		expect(state).toMatchObject({ enabled: false, goal: { status: "paused" } });
+		expect(enabledTools).not.toContain("goal");
+		await expect(
+			controller.handleRemoteAction({ kind: "goal", op: "set", objective: "replace while paused" }, context),
+		).rejects.toThrow("请先恢复或删除暂停的目标，再设置新目标。");
+
+		await controller.handleRemoteAction({ kind: "goal", op: "resume" }, context);
+		expect(state).toMatchObject({ enabled: true, goal: { status: "active" } });
+		expect(enabledTools).toContain("goal");
+		await controller.handleRemoteAction({ kind: "goal", op: "drop", confirmed: true }, context);
+		expect(state).toBeUndefined();
+		expect(enabledTools).not.toContain("goal");
+	});
+
 	test.each([
 		["a --no-tools session", { restrict: true }, "Goal mode is unavailable in a --no-tools session.", ["read"]],
 	])(

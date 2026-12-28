@@ -200,6 +200,16 @@ function parseAction(value: unknown): RemoteAction | undefined {
 			return nonEmptyString(value.model, 256) ? { kind: "model", model: value.model } : undefined;
 		case "effort":
 			return nonEmptyString(value.effort, 128) ? { kind: "effort", effort: value.effort } : undefined;
+		case "goal":
+			if (value.op === "set") {
+				return nonEmptyString(value.objective, 16 * 1024) && Buffer.byteLength(value.objective, "utf8") <= 16 * 1024
+					? { kind: "goal", op: "set", objective: value.objective.trim() }
+					: undefined;
+			}
+			if (value.op === "pause" || value.op === "resume") return { kind: "goal", op: value.op };
+			return value.op === "drop" && value.confirmed === true
+				? { kind: "goal", op: "drop", confirmed: true }
+				: undefined;
 		case "set_imagine":
 			return typeof value.enabled === "boolean" ? { kind: "set_imagine", enabled: value.enabled } : undefined;
 		case "global_fast":
@@ -612,11 +622,6 @@ function boundedProjection(projection: RemoteSessionProjection): RemoteSessionPr
 			: undefined,
 		promptPreset: projection.promptPreset?.slice(0, 256),
 		promptPresets: projection.promptPresets?.slice(0, 100).map(name => truncateUtf8(name, 128)),
-		commands: projection.commands?.slice(0, 64).map(command => ({
-			name: truncateUtf8(command.name, 128),
-			action: command.action.slice(0, 128),
-			description: command.description ? truncateUtf8(command.description, 256) : undefined,
-		})),
 		agents: projection.agents.slice(0, 100).map(agent => ({
 			...agent,
 			title: agent.title.slice(0, 512),
@@ -652,7 +657,16 @@ function boundedProjection(projection: RemoteSessionProjection): RemoteSessionPr
 				}
 			: undefined,
 		goal: projection.goal
-			? { text: truncateUtf8(projection.goal.text, 2 * 1024), status: projection.goal.status.slice(0, 128) }
+			? {
+					...projection.goal,
+					text: truncateUtf8(projection.goal.text, 2 * 1024),
+					status: projection.goal.status.slice(0, 128),
+					tokensUsed: Math.max(0, projection.goal.tokensUsed ?? 0),
+					...(projection.goal.tokenBudget !== undefined
+						? { tokenBudget: Math.max(0, projection.goal.tokenBudget) }
+						: {}),
+					timeUsedSeconds: Math.max(0, projection.goal.timeUsedSeconds ?? 0),
+				}
 			: undefined,
 		models: projection.models?.slice(0, 200).map(model => truncateUtf8(model, 256)),
 		efforts: projection.efforts?.slice(0, 100).map(effort => effort.slice(0, 128)),
@@ -1797,11 +1811,14 @@ export class RemoteDesktopController {
 		try {
 			await this.#host.applyAction(resolved.action, actor, this.#actionAuthorization(actor, targetSessionId, grant));
 			return { accepted: true };
-		} catch {
+		} catch (error) {
 			return {
 				accepted: false,
 				code: "action_rejected",
-				message: "The desktop could not apply this action.",
+				message:
+					action.kind === "goal" && error instanceof Error
+						? truncateUtf8(error.message, 512)
+						: "The desktop could not apply this action.",
 			};
 		}
 	}
@@ -1817,6 +1834,7 @@ export class RemoteDesktopController {
 			action.kind === "ask" ||
 			action.kind === "model" ||
 			action.kind === "effort" ||
+			action.kind === "goal" ||
 			action.kind === "set_imagine" ||
 			action.kind === "global_fast" ||
 			action.kind === "prompt_preset" ||
@@ -2252,7 +2270,6 @@ export class RemoteDesktopController {
 			delta.promptPresets = projection.promptPresets ?? ["default"];
 		if (!sameJson(subscription.projection.imagineModeEnabled, projection.imagineModeEnabled))
 			delta.imagineModeEnabled = projection.imagineModeEnabled ?? false;
-		if (!sameJson(subscription.projection.commands, projection.commands)) delta.commands = projection.commands ?? [];
 		const oldTransients = new Map((subscription.projection.transients ?? []).map(event => [event.id, event]));
 		const nextTransients = new Map((projection.transients ?? []).map(event => [event.id, event]));
 		const changedTransients = [...nextTransients.values()].filter(
@@ -2294,12 +2311,6 @@ export class RemoteDesktopController {
 			...boundedProjection(this.#host.getSnapshot()),
 			...boundedPrivateProjection(this.#host.getPrivateSnapshot?.(actor)),
 		};
-		if (!this.#isOwner(actor) && projection.commands) {
-			projection.commands = projection.commands.filter(
-				command =>
-					command.action !== "global_fast" && command.action !== "set_imagine" && command.action !== "resume",
-			);
-		}
 		return projection;
 	}
 

@@ -42,7 +42,6 @@ const MAX_PROJECT_FILES_PAGE: usize = 100;
 const MAX_PROJECT_FILE_PATH_BYTES: usize = 4096;
 const MAX_PROJECT_FILE_CURSOR_CHARS: usize = 256;
 const MAX_PROJECT_FILE_NAME_BYTES: usize = 255;
-const MAX_STATUS_COMMANDS: usize = 128;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_CONNECTIONS: usize = 64;
 const MAX_INSTANCES: usize = 256;
@@ -3598,44 +3597,16 @@ fn validate_status(status: &Value) -> Result<(), ()> {
 			return Err(());
 		}
 	}
-	if !validate_session_capability_fields(object) {
+	if !validate_session_status_fields(object) {
 		return Err(());
 	}
 	Ok(())
 }
 
-fn validate_session_capability_fields(object: &serde_json::Map<String, Value>) -> bool {
-	if object
+fn validate_session_status_fields(object: &serde_json::Map<String, Value>) -> bool {
+	object
 		.get("imagineModeEnabled")
-		.is_some_and(|value| !value.is_boolean())
-	{
-		return false;
-	}
-	object.get("commands").is_none_or(|value| {
-		let Some(commands) = value.as_array() else {
-			return false;
-		};
-		commands.len() <= MAX_STATUS_COMMANDS
-			&& commands.iter().all(|command| {
-				let Some(command) = command.as_object() else {
-					return false;
-				};
-				has_only_fields(command, &["name", "action", "description"])
-					&& command
-						.get("name")
-						.and_then(Value::as_str)
-						.is_some_and(|name| !name.is_empty() && valid_text(name, 128))
-					&& command
-						.get("action")
-						.and_then(Value::as_str)
-						.is_some_and(valid_identifier)
-					&& command.get("description").is_none_or(|description| {
-						description
-							.as_str()
-							.is_some_and(|description| valid_text(description, 1024))
-					})
-			})
-	})
+		.is_none_or(Value::is_boolean)
 }
 
 fn parse_launch_registration(frame: &Value) -> Option<(String, Vec<LaunchProject>)> {
@@ -4188,6 +4159,21 @@ fn validate_action_payload(payload: &Value) -> bool {
 			.get("effort")
 			.and_then(Value::as_str)
 			.is_some_and(|effort| effort.len() <= 128),
+		Some("goal") => match action.get("op").and_then(Value::as_str) {
+			Some("set") => {
+				has_only_fields(action, &["kind", "op", "objective"])
+					&& action
+						.get("objective")
+						.and_then(Value::as_str)
+						.is_some_and(valid_goal_objective)
+			},
+			Some("pause" | "resume") => has_only_fields(action, &["kind", "op"]),
+			Some("drop") => {
+				has_only_fields(action, &["kind", "op", "confirmed"])
+					&& action.get("confirmed") == Some(&Value::Bool(true))
+			},
+			_ => false,
+		},
 		Some("set_imagine") => {
 			has_only_fields(action, &["kind", "enabled"])
 				&& action.get("enabled").is_some_and(Value::is_boolean)
@@ -4666,7 +4652,7 @@ fn validate_response_payload(payload: &Value) -> bool {
 		Some("resume_sessions") => validate_resume_sessions_result(payload),
 		Some("snapshot" | "delta") => payload
 			.as_object()
-			.is_some_and(validate_session_capability_fields),
+			.is_some_and(validate_session_status_fields),
 		_ => true,
 	}
 }
@@ -4729,6 +4715,14 @@ fn can_view_instances(kind: DeviceKind) -> bool {
 
 fn valid_text(value: &str, max_bytes: usize) -> bool {
 	value.len() <= max_bytes && !value.chars().any(char::is_control)
+}
+
+fn valid_goal_objective(value: &str) -> bool {
+	!value.trim().is_empty()
+		&& value.len() <= 16 * 1024
+		&& !value.chars().any(|character| {
+			character == '\0' || (character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+		})
 }
 
 fn valid_mime(value: &str) -> bool {
@@ -5973,6 +5967,65 @@ mod tests {
 		)
 		.await;
 		assert_eq!(test_receive_json(&mut collaborator_socket).await["payload"]["accepted"], true);
+
+		collaborator_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"action",
+						"id":"collaborator-goal",
+						"sessionId":"session",
+						"action":{"kind":"goal","op":"set","objective":"Review this code\nand explain the risks."}
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send collaborator Goal action");
+		let goal_request = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(goal_request["type"], "request");
+		assert_eq!(goal_request["payload"]["action"]["kind"], "goal");
+		assert_eq!(goal_request["payload"]["action"]["op"], "set");
+		assert_eq!(
+			goal_request["payload"]["action"]["objective"],
+			"Review this code\nand explain the risks."
+		);
+		assert_eq!(goal_request["from"]["identityId"], collaborator.identity_id);
+		test_host_deliver(
+			&mut desktop_socket,
+			collaborator_connection_id,
+			"goal-ack",
+			json!({"type":"ack","id":"collaborator-goal","accepted":true}),
+		)
+		.await;
+		assert_eq!(test_receive_json(&mut collaborator_socket).await["payload"]["accepted"], true);
+
+		collaborator_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"action",
+						"id":"collaborator-goal-drop-unconfirmed",
+						"sessionId":"session",
+						"action":{"kind":"goal","op":"drop"}
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send unconfirmed Goal drop");
+		let unconfirmed_goal_drop = test_receive_json(&mut collaborator_socket).await;
+		assert_eq!(unconfirmed_goal_drop["type"], "error");
+		assert_eq!(unconfirmed_goal_drop["id"], "collaborator-goal-drop-unconfirmed");
+		assert_eq!(unconfirmed_goal_drop["code"], "invalid_payload");
 
 		phone_socket
 			.send(ClientMessage::Text(
@@ -8276,6 +8329,10 @@ setTimeout(() => fail(6), 5000);
 			json!({"kind":"global_fast","enabled":false}),
 			json!({"kind":"prompt_preset","preset":"default"}),
 			json!({"kind":"prompt_preset","preset":format!("p{}", "x".repeat(255))}),
+			json!({"kind":"goal","op":"set","objective":"Investigate the issue\nand propose a fix."}),
+			json!({"kind":"goal","op":"pause"}),
+			json!({"kind":"goal","op":"resume"}),
+			json!({"kind":"goal","op":"drop","confirmed":true}),
 		] {
 			let payload = json!({
 				"type":"action",
@@ -8305,6 +8362,13 @@ setTimeout(() => fail(6), 5000);
 			json!({"kind":"prompt_preset","preset":1}),
 			json!({"kind":"prompt_preset","preset":""}),
 			json!({"kind":"prompt_preset","preset":"x".repeat(257)}),
+			json!({"kind":"goal","op":"set","objective":"   "}),
+			json!({"kind":"goal","op":"set","objective":"x".repeat(16 * 1024 + 1)}),
+			json!({"kind":"goal","op":"pause","objective":"extra fields are rejected"}),
+			json!({"kind":"goal","op":"drop"}),
+			json!({"kind":"goal","op":"drop","confirmed":false}),
+			json!({"kind":"goal","op":"drop","confirmed":true,"extra":true}),
+			json!({"kind":"goal","op":"unknown"}),
 		] {
 			let payload = json!({
 				"type":"action",
@@ -8320,7 +8384,7 @@ setTimeout(() => fail(6), 5000);
 	}
 
 	#[test]
-	fn instance_status_accepts_valid_imagine_state_and_command_catalog() {
+	fn instance_status_accepts_valid_imagine_state() {
 		let mut status = json!({
 			"sessionId":"session",
 			"project":"/project",
@@ -8329,27 +8393,9 @@ setTimeout(() => fail(6), 5000);
 		});
 		assert!(validate_status(&status).is_ok());
 		status["imagineModeEnabled"] = json!(true);
-		status["commands"] = json!([
-			{"name":"/imagine","action":"set_imagine","description":"Toggle Imagine mode"},
-			{"name":"files","action":"project_files"}
-		]);
 		assert!(validate_status(&status).is_ok());
-		assert!(validate_response_payload(&json!({
-			"type":"snapshot",
-			"imagineModeEnabled":true,
-			"commands":[{"name":"/imagine","action":"set_imagine"}]
-		})));
-		assert!(!validate_response_payload(&json!({
-			"type":"delta",
-			"commands":{"name":"/imagine","action":"set_imagine"}
-		})));
 
-		for (field, value) in [
-			("imagineModeEnabled", json!("true")),
-			("commands", json!([{"name":"/imagine","action":""}])),
-			("commands", json!([{"name":"/imagine","action":"set_imagine","description":false}])),
-			("commands", json!([{"name":"/imagine","action":"set_imagine","extra":true}])),
-		] {
+		for (field, value) in [("imagineModeEnabled", json!("true"))] {
 			let mut invalid = json!({
 				"sessionId":"session",
 				"project":"/project",

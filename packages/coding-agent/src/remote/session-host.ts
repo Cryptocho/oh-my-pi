@@ -33,7 +33,7 @@ import type {
 	RemoteTransientEvent,
 	RemoteTodo,
 	RemoteProjectFilesResult,
-	RemoteCommand,
+	RemoteGoalAction,
 } from "./protocol";
 import { projectRemoteMessages } from "./session-projection";
 
@@ -64,6 +64,15 @@ export interface RemoteSessionUi {
 	subscribe?(listener: () => void): () => void;
 	createSession?(authorization?: RemoteActionAuthorization): Promise<string | undefined>;
 	resumeSession?(sessionPath: string): Promise<boolean>;
+	handleGoalAction?(action: RemoteGoalAction, context: RemoteGoalActionContext): Promise<void>;
+}
+
+export interface RemoteGoalActionContext {
+	isAuthorized: () => boolean;
+	remoteSender?: string;
+	remoteSenderIdentityId: string;
+	remoteSenderIsOwner?: boolean;
+	onPromptQueued: (messages: readonly AgentMessage[]) => void;
 }
 
 interface RemoteActorState {
@@ -199,21 +208,6 @@ async function listProjectFiles(
 	} catch {
 		return undefined;
 	}
-}
-
-function remoteCommands(session: AgentSession, canResume: boolean): RemoteCommand[] {
-	return [
-		...(session.agentKind !== "sub" ? [{ name: "/imagine", action: "set_imagine" }] : []),
-		{ name: "/new", action: "new_session" },
-		...(session.agentKind !== "sub" && canResume ? [{ name: "/resume", action: "resume" }] : []),
-		{ name: "stop", action: "interrupt" },
-		{ name: "/model", action: "model" },
-		{ name: "/effort", action: "effort" },
-		{ name: "/promptpreset", action: "prompt_preset" },
-		{ name: "/globalfast", action: "global_fast" },
-		{ name: "/compact", action: "compact" },
-		{ name: "/tree", action: "rewind" },
-	];
 }
 
 function customMessageFromEntry(entry: CustomMessageEntry): AgentMessage {
@@ -1044,7 +1038,6 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 					liveSteered: queued?.liveSteered ?? 0,
 				},
 				imagineModeEnabled: session.imagineModeEnabled,
-				commands: remoteCommands(session, ui.resumeSession !== undefined),
 				promptPreset: session.promptPreset ?? DEFAULT_PROMPT_PRESET,
 				promptPresets,
 				rewindPoints: projection.rewindPoints.map(point => ({
@@ -1266,6 +1259,22 @@ async function applyRemoteAction(
 	authorization?: RemoteActionAuthorization,
 ): Promise<void> {
 	if (authorization && !authorization.isAuthorized()) throw new Error("Remote control is no longer active.");
+	if (action.kind === "goal") {
+		if (!authorization || !ui.handleGoalAction) {
+			throw new Error("电脑上的 OMP 版本不支持目标操作，请更新后重试。");
+		}
+		const remoteSender = sanitizeDisplayLine(actor.name);
+		const context: RemoteGoalActionContext = {
+			isAuthorized: () => authorization.isAuthorized(),
+			...(remoteSender ? { remoteSender } : {}),
+			remoteSenderIdentityId: actor.identityId,
+			remoteSenderIsOwner: authorization.isOwner,
+			onPromptQueued: messages => trackRemoteInput(messages, authorization),
+		};
+		await ui.handleGoalAction(action, context);
+		if (!authorization.isAuthorized()) throw new Error("Remote control is no longer active.");
+		return;
+	}
 	if (action.kind === "global_fast") {
 		if (authorization?.isOwner !== true) {
 			throw new Error("Only the computer owner can change Global Fast.");
@@ -1391,9 +1400,19 @@ function parseGlobalFastCommand(text: string): "on" | "off" | "toggle" | undefin
 	throw new Error("Usage: /globalfast [on|off|toggle]");
 }
 
-function remoteGoal(session: AgentSession): { text: string; status: string } | undefined {
+function remoteGoal(
+	session: AgentSession,
+): { text: string; status: string; tokensUsed: number; tokenBudget?: number; timeUsedSeconds: number } | undefined {
 	const goal = session.getGoalModeState()?.goal;
-	return goal ? { text: goal.objective, status: goal.status } : undefined;
+	return goal
+		? {
+				text: goal.objective,
+				status: goal.status,
+				tokensUsed: goal.tokensUsed,
+				...(goal.tokenBudget !== undefined ? { tokenBudget: goal.tokenBudget } : {}),
+				timeUsedSeconds: goal.timeUsedSeconds,
+			}
+		: undefined;
 }
 
 function toImage(image: RemoteImage): ImageContent {

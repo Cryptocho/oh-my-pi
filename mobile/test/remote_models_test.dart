@@ -4,27 +4,28 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:omp_remote/remote/models.dart';
 
 void main() {
-  test('snapshot parses optional Imagine state and command capabilities', () {
+  test('snapshot parses optional Imagine state and goal usage', () {
     final snapshot = RemoteSnapshot.fromJson({
       'sessionId': 'session-1',
       'seq': 4,
       'blocks': const [],
       'rights': {'mode': 'control'},
       'status': {'sessionId': 'session-1'},
-      'commands': [
-        {'name': '/imagine', 'action': 'set_imagine'},
-        {'name': '/model', 'action': 'model', 'description': '选择当前会话模型'},
-      ],
       'imagineModeEnabled': true,
+      'goal': {
+        'text': '实现远程目标命令',
+        'status': 'active',
+        'tokensUsed': 1200,
+        'tokenBudget': 3000,
+        'timeUsedSeconds': 91,
+      },
     });
 
     expect(snapshot.imagineModeEnabled, isTrue);
-    expect(snapshot.commandsKnown, isTrue);
-    expect(snapshot.commands.map((command) => command.action), [
-      'set_imagine',
-      'model',
-    ]);
-    expect(snapshot.commands.last.description, '选择当前会话模型');
+    expect(snapshot.goal?.text, '实现远程目标命令');
+    expect(snapshot.goal?.tokensUsed, 1200);
+    expect(snapshot.goal?.tokenBudget, 3000);
+    expect(snapshot.goal?.timeUsedSeconds, 91);
 
     final oldHost = RemoteSnapshot.fromJson({
       'sessionId': 'session-1',
@@ -34,8 +35,7 @@ void main() {
       'status': {'sessionId': 'session-1'},
     });
     expect(oldHost.imagineModeEnabled, isNull);
-    expect(oldHost.commandsKnown, isFalse);
-    expect(oldHost.commands, isEmpty);
+    expect(oldHost.goal, isNull);
   });
 
   test(

@@ -641,6 +641,88 @@ void main() {
   );
 
   test(
+    'legacy relay or desktop rejection of a Goal action is localized',
+    () async {
+      final client = _FakeRemoteClient();
+      final app = _FakeRemoteAppState(client);
+      const instance = RemoteInstance(
+        instanceId: 'instance-a',
+        computerId: 'computer-a',
+        computerLabel: 'Loopback desktop',
+        ownerId: 'owner-a',
+        ownerName: 'Test owner',
+        online: true,
+        status: InstanceStatus(
+          sessionId: 'session-a',
+          project: '/project',
+          title: 'Loopback session',
+          state: InstanceState.idle,
+        ),
+      );
+      final controller = SessionController(
+        app: app,
+        instance: instance,
+        sessionId: 'session-a',
+      );
+      try {
+        await controller.start();
+        client.emit(_snapshot(instance.instanceId, 'session-a'));
+
+        final oldDesktop = controller.sendAction({
+          'kind': 'goal',
+          'op': 'pause',
+        }, awaitAck: true);
+        final desktopActionId = client.sentActions.last['id']! as String;
+        client.emit(
+          _delivery(instance.instanceId, {
+            'type': 'ack',
+            'id': desktopActionId,
+            'accepted': false,
+            'code': 'invalid_request',
+          }),
+        );
+        await expectLater(
+          oldDesktop,
+          throwsA(
+            isA<StateError>().having(
+              (error) => error.toString(),
+              'localized message',
+              contains('OMP 版本不支持目标操作'),
+            ),
+          ),
+        );
+
+        final oldRelay = controller.sendAction({
+          'kind': 'goal',
+          'op': 'resume',
+        }, awaitAck: true);
+        final relayActionId = client.sentActions.last['id']! as String;
+        client.emit({
+          'v': 1,
+          'type': 'error',
+          'id': relayActionId,
+          'code': 'invalid_payload',
+          'message': 'invalid payload',
+        });
+        await expectLater(
+          oldRelay,
+          throwsA(
+            isA<StateError>().having(
+              (error) => error.toString(),
+              'localized message',
+              contains('OMP 版本不支持目标操作'),
+            ),
+          ),
+        );
+      } finally {
+        controller.dispose();
+        await client.close();
+        app.dispose();
+      }
+    },
+  );
+
+  test(
     'reconnect queries receipts and applies the recovered action result',
     () async {
       final harness = _newRecoveryHarness();

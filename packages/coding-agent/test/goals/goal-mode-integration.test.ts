@@ -619,6 +619,55 @@ describe("InteractiveMode goal mode integration", () => {
 		expect(await toolNames()).toContain("goal");
 	});
 
+	it("applies authorized Remote Goal actions with a plain, attributed objective prompt", async () => {
+		await initMode();
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		const onPromptQueued = vi.fn();
+		const context = {
+			isAuthorized: () => true,
+			remoteSender: "Phone user",
+			remoteSenderIdentityId: "phone-identity",
+			remoteSenderIsOwner: false,
+			onPromptQueued,
+		};
+
+		await mode.handleRemoteGoalAction({ kind: "goal", op: "set", objective: "/goal drop" }, context);
+		expect(session.getGoalModeState()).toMatchObject({
+			enabled: true,
+			goal: { objective: "/goal drop", status: "active" },
+		});
+		expect(prompt).toHaveBeenCalledWith(
+			"/goal drop",
+			expect.objectContaining({
+				runCommands: false,
+				attribution: "user",
+				remoteSender: "Phone user",
+				remoteSenderIdentityId: "phone-identity",
+				remoteSenderIsOwner: false,
+				onPromptQueued,
+			}),
+		);
+
+		await mode.handleRemoteGoalAction({ kind: "goal", op: "pause" }, context);
+		expect(session.getGoalModeState()).toMatchObject({
+			enabled: false,
+			goal: { status: "paused" },
+		});
+		await expect(
+			mode.handleRemoteGoalAction({ kind: "goal", op: "set", objective: "replace while paused" }, context),
+		).rejects.toThrow("请先恢复或删除暂停的目标");
+
+		await mode.handleRemoteGoalAction({ kind: "goal", op: "resume" }, context);
+		mode.cancelGoalContinuation();
+		expect(session.getGoalModeState()).toMatchObject({
+			enabled: true,
+			goal: { status: "active" },
+		});
+
+		await mode.handleRemoteGoalAction({ kind: "goal", op: "drop", confirmed: true }, context);
+		expect(session.getGoalModeState()).toBeUndefined();
+	});
+
 	it("drops the goal via the bare /goal menu, keeping late-registered tools", async () => {
 		await startGoal();
 		await enableLateTool();

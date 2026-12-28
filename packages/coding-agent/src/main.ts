@@ -95,6 +95,8 @@ import {
 import type { SubmittedUserInput } from "./modes/types";
 import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "./registry/agent-lifecycle";
 import { projectRpcUiAgents, subscribeRpcUiAgentChanges } from "./remote/rpc-ui-projection";
+import type { RemoteGoalAction } from "./remote/protocol";
+import type { RemoteGoalActionContext } from "./remote/session-host";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, createAgentSession } from "./sdk";
 import type { AgentSession } from "./session/agent-session";
 import type { ManagedInstanceState } from "./remote/attach-manager";
@@ -2473,6 +2475,9 @@ export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDepen
 			};
 			let setRemoteAskBridge: ((bridge: RemoteAskBridge) => void) | undefined;
 			let notifyRemoteTodoChanged: (() => void) | undefined;
+			let handleRemoteGoalAction:
+				| ((action: RemoteGoalAction, context: RemoteGoalActionContext) => Promise<void>)
+				| undefined;
 			if (mode === "rpc-ui") {
 				const [{ RemoteDesktopRuntime }, { createRemoteDesktopHost }, { projectRemoteTodos }] = await Promise.all([
 					import("./remote/runtime"),
@@ -2494,6 +2499,10 @@ export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDepen
 					answerAsk: (askId, answers) => remoteAskBridge?.answerAsk(askId, answers) ?? false,
 					getAgents: () => projectRpcUiAgents(session),
 					getTodos: () => projectRemoteTodos(session.getTodoPhases()),
+					handleGoalAction: async (action, context) => {
+						if (!handleRemoteGoalAction) throw new Error("远程目标服务尚未就绪，请稍后重试。");
+						await handleRemoteGoalAction(action, context);
+					},
 					onControlStateChanged: requests => {
 						const sessionId = session.sessionManager.getSessionId();
 						if (sessionId) for (const listener of controlRequestListeners) listener(sessionId, requests);
@@ -2580,6 +2589,9 @@ export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDepen
 				controlOpen,
 				controlRequests,
 				setRemoteAskBridge,
+				setRemoteGoalAction: handler => {
+					handleRemoteGoalAction = handler;
+				},
 				onTodoChanged: notifyRemoteTodoChanged,
 				input: rpcInput,
 			});

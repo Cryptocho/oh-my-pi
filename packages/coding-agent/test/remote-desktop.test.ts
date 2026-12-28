@@ -6,7 +6,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { getMemoriesDir } from "@oh-my-pi/pi-utils";
 import { SecretObfuscator } from "../src/secrets/obfuscator";
 import { RemoteDesktopActionLedger, RemoteDesktopController } from "../src/remote/desktop-controller";
-import { createRemoteDesktopHost } from "../src/remote/session-host";
+import { createRemoteDesktopHost, type RemoteSessionUi } from "../src/remote/session-host";
 import type {
 	RemoteAsk,
 	RemoteActionAuthorization,
@@ -244,6 +244,70 @@ describe("remote desktop controller", () => {
 		staleFixture.controller.dispose();
 	});
 
+	test("routes only typed goal actions and rejects an unconfirmed drop", async () => {
+		const fixture = controllerFixture(undefined, "instance-goal");
+		request(fixture.controller, owner, { type: "subscribe", id: "goal-sub", sessionId: "session-1" });
+
+		request(fixture.controller, owner, {
+			type: "action",
+			id: "goal-set",
+			sessionId: "session-1",
+			action: { kind: "goal", op: "set", objective: "  Review the session host  " },
+		});
+		await flush();
+		expect(response(fixture.frames, owner.connectionId, "ack")).toMatchObject({
+			id: "goal-set",
+			accepted: true,
+		});
+		expect(fixture.actions.at(-1)?.action).toEqual({
+			kind: "goal",
+			op: "set",
+			objective: "Review the session host",
+		});
+
+		request(fixture.controller, owner, {
+			type: "action",
+			id: "goal-drop-unconfirmed",
+			sessionId: "session-1",
+			action: { kind: "goal", op: "drop" },
+		});
+		await flush();
+		expect(response(fixture.frames, owner.connectionId, "ack")).toMatchObject({
+			id: "goal-drop-unconfirmed",
+			accepted: false,
+			code: "invalid_request",
+		});
+		expect(fixture.actions).toHaveLength(1);
+
+		request(fixture.controller, owner, {
+			type: "action",
+			id: "goal-drop-confirmed",
+			sessionId: "session-1",
+			action: { kind: "goal", op: "drop", confirmed: true },
+		});
+		await flush();
+		expect(response(fixture.frames, owner.connectionId, "ack")).toMatchObject({
+			id: "goal-drop-confirmed",
+			accepted: true,
+		});
+		expect(fixture.actions.at(-1)?.action).toEqual({ kind: "goal", op: "drop", confirmed: true });
+
+		request(fixture.controller, owner, {
+			type: "action",
+			id: "goal-arbitrary",
+			sessionId: "session-1",
+			action: { kind: "goal", op: "delete-all" },
+		});
+		await flush();
+		expect(response(fixture.frames, owner.connectionId, "ack")).toMatchObject({
+			id: "goal-arbitrary",
+			accepted: false,
+			code: "invalid_request",
+		});
+		expect(fixture.actions).toHaveLength(2);
+		fixture.controller.dispose();
+	});
+
 	test("sends terminal tool and TODO states to a subscribed phone in deltas", async () => {
 		const longPhase = `Review ${"x".repeat(300)}`;
 		let projection: RemoteSessionProjection = {
@@ -322,16 +386,10 @@ describe("remote desktop controller", () => {
 		controller.dispose();
 	});
 
-	test("projects live Imagine changes and filters owner-only command capabilities", async () => {
+	test("projects live Imagine changes without advertising a command catalog", async () => {
 		const frames: RemoteDesktopFrame[] = [];
 		const listeners = new Set<() => void>();
 		let imagineModeEnabled = false;
-		const commands = [
-			{ name: "/imagine", action: "set_imagine" },
-			{ name: "/new", action: "new_session" },
-			{ name: "/resume", action: "resume" },
-			{ name: "/globalfast", action: "global_fast" },
-		];
 		const host: RemoteDesktopHost = {
 			getSessionId: () => "session-imagine",
 			getStatus: () => status("session-imagine"),
@@ -340,7 +398,6 @@ describe("remote desktop controller", () => {
 				agents: [],
 				todos: [],
 				imagineModeEnabled,
-				commands,
 			}),
 			subscribe: listener => {
 				listeners.add(listener);
@@ -369,15 +426,8 @@ describe("remote desktop controller", () => {
 		const guestSnapshot = response(frames, guest.connectionId, "snapshot");
 		expect(ownerSnapshot?.type === "snapshot" ? ownerSnapshot.imagineModeEnabled : undefined).toBe(false);
 		expect(guestSnapshot?.type === "snapshot" ? guestSnapshot.imagineModeEnabled : undefined).toBe(false);
-		expect(ownerSnapshot?.type === "snapshot" ? ownerSnapshot.commands?.map(command => command.action) : []).toEqual([
-			"set_imagine",
-			"new_session",
-			"resume",
-			"global_fast",
-		]);
-		expect(guestSnapshot?.type === "snapshot" ? guestSnapshot.commands?.map(command => command.action) : []).toEqual([
-			"new_session",
-		]);
+		expect(ownerSnapshot?.type === "snapshot" ? "commands" in ownerSnapshot : false).toBe(false);
+		expect(guestSnapshot?.type === "snapshot" ? "commands" in guestSnapshot : false).toBe(false);
 
 		request(controller, owner, {
 			type: "action",
@@ -524,22 +574,7 @@ describe("remote desktop controller", () => {
 		const snapshot = response(frames, owner.connectionId, "snapshot");
 		expect(snapshot?.type).toBe("snapshot");
 		expect(snapshot?.type === "snapshot" ? snapshot.imagineModeEnabled : undefined).toBe(false);
-		expect(snapshot?.type === "snapshot" ? snapshot.commands?.map(command => command.action) : []).toEqual([
-			"set_imagine",
-			"new_session",
-			"interrupt",
-			"model",
-			"effort",
-			"prompt_preset",
-			"global_fast",
-			"compact",
-			"rewind",
-		]);
-		expect(
-			snapshot?.type === "snapshot"
-				? snapshot.commands?.find(command => command.action === "rewind")?.name
-				: undefined,
-		).toBe("/tree");
+		expect(snapshot?.type === "snapshot" ? "commands" in snapshot : false).toBe(false);
 		controller.dispose();
 	});
 
@@ -2767,6 +2802,7 @@ describe("remote session action adapter", () => {
 
 	test("attaches the username to remote user inputs without creating custom sender rows", async () => {
 		const calls: Array<{ kind: string; value?: unknown }> = [];
+		const goalActions: Array<{ action: unknown; authorized: boolean; sender: string | undefined }> = [];
 		const model = { provider: "openai", id: "gpt-test" };
 		let sessionId = "session-1";
 		let imagineModeEnabled = false;
@@ -2807,7 +2843,7 @@ describe("remote session action adapter", () => {
 				calls.push({ kind: "effort", value: effort });
 			},
 		} as unknown as AgentSession;
-		const ui = {
+		const ui: RemoteSessionUi = {
 			getAsk: () => undefined,
 			answerAsk: (askId: string, answers: Record<string, string | string[]>) => {
 				calls.push({ kind: "ask", value: { askId, answers } });
@@ -2815,6 +2851,13 @@ describe("remote session action adapter", () => {
 			},
 			getAgents: () => [],
 			getTodos: () => [],
+			handleGoalAction: async (action, context) => {
+				goalActions.push({
+					action,
+					authorized: context.isAuthorized(),
+					sender: context.remoteSender,
+				});
+			},
 		};
 		const host = createRemoteDesktopHost(session, ui);
 
@@ -2840,6 +2883,11 @@ describe("remote session action adapter", () => {
 		);
 		await host.applyAction({ kind: "set_imagine", enabled: true }, owner, {
 			isOwner: true,
+			isAuthorized: () => true,
+			onRevoke: () => () => {},
+		});
+		await host.applyAction({ kind: "goal", op: "set", objective: "Remote objective" }, guest, {
+			isOwner: false,
 			isAuthorized: () => true,
 			onRevoke: () => () => {},
 		});
@@ -2881,6 +2929,13 @@ describe("remote session action adapter", () => {
 		expect(imagineModeEnabled).toBe(true);
 		expect(calls.find(call => call.kind === "imagine")?.value).toBe(true);
 		expect(calls.some(call => call.kind === "new_session")).toBe(true);
+		expect(goalActions).toEqual([
+			{
+				action: { kind: "goal", op: "set", objective: "Remote objective" },
+				authorized: true,
+				sender: guest.name,
+			},
+		]);
 
 		const rejected = {
 			isAuthorized: () => false,
@@ -2951,7 +3006,15 @@ describe("remote session action adapter", () => {
 			configuredThinkingLevel: () => undefined,
 			getAvailableModels: () => [],
 			getAvailableEffortSelectors: () => [],
-			getGoalModeState: () => ({ goal: { objective: `Goal ${secret}`, status: "active" } }),
+			getGoalModeState: () => ({
+				goal: {
+					objective: `Goal ${secret}`,
+					status: "active",
+					tokensUsed: 12,
+					tokenBudget: 99,
+					timeUsedSeconds: 30,
+				},
+			}),
 			sendCustomMessage: async () => false,
 		} as unknown as AgentSession;
 		const ui = {
@@ -2969,6 +3032,12 @@ describe("remote session action adapter", () => {
 		const serialized = JSON.stringify({ status: host.getStatus(), snapshot: host.getSnapshot() });
 		expect(serialized).not.toContain(secret);
 		expect(host.getSnapshot().todos).toMatchObject([{ status: "completed" }]);
+		expect(host.getSnapshot().goal).toMatchObject({
+			status: "active",
+			tokensUsed: 12,
+			tokenBudget: 99,
+			timeUsedSeconds: 30,
+		});
 		expect(host.getStatus().state).toBe("waiting");
 		expect(host.getSnapshot().ask?.unsupported).toBe(true);
 		await expect(

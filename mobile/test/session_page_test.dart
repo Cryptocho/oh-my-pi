@@ -109,6 +109,9 @@ class ChatClient extends Fake implements RemoteClient {
     actionSessions.add(sessionId);
     actionId = id;
     await sending?.future;
+    if (action['kind'] == 'goal') {
+      deliver({'type': 'ack', 'id': id, 'accepted': true, 'message': '已接受'});
+    }
     if (action['kind'] == 'rewind' &&
         action['operation'] == 'tree' &&
         autoLoadRewindTree) {
@@ -457,13 +460,7 @@ void main() {
     final client = await openChat(
       tester,
       [],
-      snapshot: {
-        'imagineModeEnabled': false,
-        'commands': [
-          {'name': '/imagine', 'action': 'set_imagine'},
-          {'name': '/model', 'action': 'model'},
-        ],
-      },
+      snapshot: {'imagineModeEnabled': false},
     );
 
     final composer = find.byKey(const ValueKey('session-composer'));
@@ -524,9 +521,6 @@ void main() {
       'rights': {'mode': 'owner'},
       'status': instance.status.toJson(),
       'imagineModeEnabled': true,
-      'commands': [
-        {'name': '/imagine', 'action': 'set_imagine'},
-      ],
     });
     await tester.pump();
     expect(
@@ -569,13 +563,7 @@ void main() {
     final client = await openChat(
       tester,
       [],
-      snapshot: {
-        'imagineModeEnabled': false,
-        'commands': [
-          {'name': '/imagine', 'action': 'set_imagine'},
-          {'name': '/resume', 'action': 'resume'},
-        ],
-      },
+      snapshot: {'imagineModeEnabled': false},
     );
     await tester.tap(find.byTooltip('更多会话操作'));
     await tester.pumpAndSettle();
@@ -590,18 +578,165 @@ void main() {
     expect(client.actions.last, {'kind': 'set_imagine', 'enabled': false});
   });
 
+  testWidgets('goal status shows desktop usage and budget details', (
+    tester,
+  ) async {
+    await openChat(
+      tester,
+      [],
+      snapshot: {
+        'goal': {
+          'text': '完成远程菜单',
+          'status': 'budget-limited',
+          'tokensUsed': 900,
+          'tokenBudget': 1000,
+          'timeUsedSeconds': 125,
+        },
+      },
+    );
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('session-command-search')),
+      '/goal show',
+    );
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('session-command-goal_status')),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const ValueKey('session-command-goal_status')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('目标状态 · 预算已用尽'), findsOneWidget);
+    expect(find.textContaining('900 / 1000 tokens'), findsOneWidget);
+    expect(find.textContaining('2分5秒'), findsOneWidget);
+  });
+
+  testWidgets('goal pause and resume follow the live status from the desktop', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [],
+      snapshot: {
+        'goal': {'text': '完成任务', 'status': 'active'},
+      },
+      disableAnimations: true,
+    );
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('session-command-search')),
+      '/goal pause',
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('session-command-goal_pause')));
+    await tester.pumpAndSettle();
+    expect(client.actions.single, {'kind': 'goal', 'op': 'pause'});
+
+    client.deliver({
+      'type': 'delta',
+      'seq': 2,
+      'goal': {'text': '完成任务', 'status': 'paused'},
+    });
+    await tester.pump();
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('session-command-search')),
+      '/goal resume',
+    );
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('session-command-goal_resume')),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const ValueKey('session-command-goal_resume')));
+    await tester.pumpAndSettle();
+    expect(client.actions.last, {'kind': 'goal', 'op': 'resume'});
+  });
+
+  testWidgets(
+    'setting a goal uses a typed action and keeps slash-leading objective text',
+    (tester) async {
+      final client = await openChat(tester, [], disableAnimations: true);
+      await tester.tap(find.byTooltip('更多会话操作'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('session-command-search')),
+        '/goal set',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('session-command-goal_set')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('goal-objective-input')),
+        '/goal drop',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('goal-objective-submit')));
+      await tester.pumpAndSettle();
+
+      expect(client.actions.last, {
+        'kind': 'goal',
+        'op': 'set',
+        'objective': '/goal drop',
+      });
+      expect(
+        client.actions.where((action) => action['kind'] == 'send'),
+        isEmpty,
+      );
+    },
+  );
+
+  testWidgets('searching /goal drop asks for confirmation before sending', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [],
+      snapshot: {
+        'goal': {'text': '完成任务', 'status': 'active'},
+      },
+      disableAnimations: true,
+    );
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('session-command-search')),
+      '/goal drop',
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('session-command-goal_drop')));
+    await tester.pumpAndSettle();
+    expect(find.text('删除目标？'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(client.actions, isEmpty);
+
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('session-command-search')),
+      '/goal drop',
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('session-command-goal_drop')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('goal-drop-confirm')));
+    await tester.pumpAndSettle();
+    expect(client.actions.single, {
+      'kind': 'goal',
+      'op': 'drop',
+      'confirmed': true,
+    });
+  });
+
   testWidgets(
     'command sheet closes instead of retargeting a switched session',
     (tester) async {
-      final client = await openChat(
-        tester,
-        [],
-        snapshot: {
-          'commands': [
-            {'name': '/model', 'action': 'model'},
-          ],
-        },
-      );
+      final client = await openChat(tester, []);
       await tester.tap(find.byTooltip('更多会话操作'));
       await tester.pumpAndSettle();
       expect(find.text('临时换模型'), findsOneWidget);
@@ -613,9 +748,6 @@ void main() {
         'blocks': const [],
         'rights': {'mode': 'owner'},
         'status': {...instance.status.toJson(), 'sessionId': 'session-b'},
-        'commands': [
-          {'name': '/model', 'action': 'model'},
-        ],
       });
       await tester.pumpAndSettle();
       expect(find.text('临时换模型'), findsNothing);
@@ -623,7 +755,7 @@ void main() {
     },
   );
 
-  testWidgets('collaborators never get the owner-only Imagine command', (
+  testWidgets('collaborators never get owner-only command items', (
     tester,
   ) async {
     await openChat(
@@ -633,16 +765,18 @@ void main() {
       snapshot: {
         'rights': {'mode': 'control'},
         'imagineModeEnabled': true,
-        'commands': [
-          {'name': '/imagine', 'action': 'set_imagine'},
-        ],
       },
       disableAnimations: true,
     );
     await tester.tap(find.byTooltip('更多会话操作'));
     await tester.pumpAndSettle();
     expect(find.textContaining('想象模式'), findsNothing);
-    expect(find.text('当前没有可用命令'), findsOneWidget);
+    expect(find.text('临时换模型'), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const ValueKey('session-command-search')),
+      '/resume',
+    );
+    expect(find.text('恢复会话'), findsNothing);
   });
 
   testWidgets(
@@ -762,22 +896,9 @@ void main() {
   testWidgets(
     'upper-right searchable /resume selects a saved session and clears the old transcript',
     (tester) async {
-      final client = await openChat(
-        tester,
-        [
-          {
-            'blockId': 'old-session-block',
-            'kind': 'assistant',
-            'text': '原会话消息',
-          },
-        ],
-        snapshot: {
-          'commands': [
-            {'name': '/resume', 'action': 'resume'},
-          ],
-        },
-        disableAnimations: true,
-      );
+      final client = await openChat(tester, [
+        {'blockId': 'old-session-block', 'kind': 'assistant', 'text': '原会话消息'},
+      ], disableAnimations: true);
       client.resumeSessionPages
         ..[''] = {
           'type': 'resume_sessions',

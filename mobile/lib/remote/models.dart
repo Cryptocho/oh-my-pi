@@ -903,12 +903,29 @@ class RemoteTodo {
 }
 
 class RemoteGoal {
-  const RemoteGoal({required this.text, required this.status});
+  const RemoteGoal({
+    required this.text,
+    required this.status,
+    this.tokensUsed = 0,
+    this.tokenBudget,
+    this.timeUsedSeconds = 0,
+  });
+
   final String text;
   final String status;
+  final int tokensUsed;
+  final int? tokenBudget;
+  final int timeUsedSeconds;
 
-  factory RemoteGoal.fromJson(JsonMap json) =>
-      RemoteGoal(text: _string(json, 'text'), status: _string(json, 'status'));
+  factory RemoteGoal.fromJson(JsonMap json) => RemoteGoal(
+    text: _string(json, 'text'),
+    status: _string(json, 'status'),
+    tokensUsed: _int(json, 'tokensUsed').clamp(0, 1 << 53).toInt(),
+    tokenBudget: json['tokenBudget'] is num
+        ? (json['tokenBudget']! as num).toInt().clamp(0, 1 << 53).toInt()
+        : null,
+    timeUsedSeconds: _int(json, 'timeUsedSeconds').clamp(0, 1 << 53).toInt(),
+  );
 }
 
 class RemoteRewindPoint {
@@ -1115,26 +1132,6 @@ class RemoteQueuedMessages {
   }
 }
 
-class RemoteCommand {
-  const RemoteCommand({
-    required this.name,
-    required this.action,
-    this.description,
-  });
-
-  final String name;
-  final String action;
-  final String? description;
-
-  factory RemoteCommand.fromJson(JsonMap json) => RemoteCommand(
-    name: _string(json, 'name'),
-    action: _string(json, 'action'),
-    description: json['description'] is String
-        ? json['description']! as String
-        : null,
-  );
-}
-
 class RemoteResumeSession {
   const RemoteResumeSession({
     required this.id,
@@ -1208,8 +1205,6 @@ class RemoteSnapshot {
     this.fastModeActive = false,
     this.globalFastModeEnabled = false,
     this.imagineModeEnabled,
-    this.commands = const [],
-    this.commandsKnown = false,
   });
 
   final String sessionId;
@@ -1238,8 +1233,6 @@ class RemoteSnapshot {
   final bool fastModeActive;
   final bool globalFastModeEnabled;
   final bool? imagineModeEnabled;
-  final List<RemoteCommand> commands;
-  final bool commandsKnown;
 
   factory RemoteSnapshot.fromJson(JsonMap json) => RemoteSnapshot(
     sessionId: _string(json, 'sessionId'),
@@ -1294,13 +1287,6 @@ class RemoteSnapshot {
     imagineModeEnabled: json['imagineModeEnabled'] is bool
         ? json['imagineModeEnabled']! as bool
         : null,
-    commands: _maps(json['commands'])
-        .map(RemoteCommand.fromJson)
-        .where(
-          (command) => command.name.isNotEmpty && command.action.isNotEmpty,
-        )
-        .toList(growable: false),
-    commandsKnown: json.containsKey('commands'),
   );
 }
 

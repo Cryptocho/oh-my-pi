@@ -80,6 +80,8 @@ import {
 } from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
+import type { RemoteGoalAction } from "../../remote/protocol";
+import type { RemoteGoalActionContext } from "../../remote/session-host";
 import { createSkillPromptMessage } from "../skill-command";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
@@ -1728,6 +1730,10 @@ export interface RpcModeOptions {
 	controlRequests?: RpcDesktopControlRequests;
 	/** Exposes the active RPC Ask/Form request to the co-resident RemoteSessionHost. */
 	setRemoteAskBridge?: (bridge: RpcRemoteAskBridge) => void;
+	/** Routes phone Goal actions through the same controller as RPC Goal operations. */
+	setRemoteGoalAction?: (
+		handler: (action: RemoteGoalAction, context: RemoteGoalActionContext) => Promise<void>,
+	) => void;
 	/** Notifies the co-resident RemoteSessionHost after a direct `set_todos` RPC command. */
 	onTodoChanged?: () => void;
 }
@@ -1748,6 +1754,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		controlOpen,
 		controlRequests,
 		setRemoteAskBridge,
+		setRemoteGoalAction,
 		onTodoChanged,
 	} = options;
 	// Signal to RPC clients that the server is ready to accept commands
@@ -1810,6 +1817,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const wordPredictor = new RpcWordPredictor();
 	// A continuation abandoned while waiting leaves nothing to end the activity stretch: re-check settlement.
 	const goalController = new RpcGoalController(session, () => void settleWatcher.check());
+	setRemoteGoalAction?.((action, context) => goalController.handleRemoteAction(action, context));
 	// A scheduled or held goal turn will start a turn: every settle report treats it as busy,
 	// and any report of "not settled" for that reason is later closed by `session_settled`.
 	const goalTurnScheduled = watchedScheduledTurnProbe(

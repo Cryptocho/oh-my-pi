@@ -13,6 +13,8 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../../goals/settings";
 import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../../goals/state";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
+import type { RemoteGoalAction } from "../../remote/protocol";
+import type { RemoteGoalActionContext } from "../../remote/session-host";
 
 /** `goal.continuationModes` value that enables automatic continuation for RPC hosts. */
 export const RPC_GOAL_CONTINUATION_MODE = "rpc";
@@ -42,6 +44,7 @@ export type RpcGoalSession = Pick<
 	| "setActiveToolsByName"
 	| "sendGoalModeContext"
 	| "getTodoPhases"
+	| "prompt"
 	| "promptCustomMessage"
 	| "waitForIdle"
 	| "isStreaming"
@@ -229,6 +232,77 @@ export class RpcGoalController {
 		}
 	}
 
+	async handleRemoteAction(action: RemoteGoalAction, context: RemoteGoalActionContext): Promise<void> {
+		await this.settled();
+		if (!cfgGoalEnabled.get(this.#session.settings)) {
+			throw new Error("Goal 模式已关闭；请启用 goal.enabled。");
+		}
+		if (this.#session.restrictToolNames) {
+			throw new Error("当前 --no-tools 会话无法使用 Goal 模式。");
+		}
+		if (!context.isAuthorized()) throw new Error("远程控制已失效，目标操作未执行。");
+
+		if (action.op === "set") {
+			const objective = action.objective.trim();
+			if (!objective) throw new Error("目标内容不能为空。");
+			const current = this.#session.getGoalModeState();
+			if (current?.goal.status === "paused") {
+				throw new Error("请先恢复或删除暂停的目标，再设置新目标。");
+			}
+			if (current?.enabled) {
+				const state = await this.#session.goalRuntime.replaceGoal({ objective });
+				this.#session.setGoalModeState(state);
+				this.#resetContinuation();
+				if (this.#session.isStreaming) {
+					await this.#session.sendGoalModeContext({ deliverAs: "steer" });
+				}
+			} else {
+				await this.#enter(() => this.#session.goalRuntime.createGoal({ objective }), {
+					scheduleContinuation: false,
+				});
+			}
+			if (!context.isAuthorized()) throw new Error("远程控制已失效，目标提示未提交。");
+			try {
+				await this.#session.prompt(objective, {
+					runCommands: false,
+					throwOnDrop: true,
+					attribution: "user",
+					...(context.remoteSender ? { remoteSender: context.remoteSender } : {}),
+					remoteSenderIdentityId: context.remoteSenderIdentityId,
+					...(context.remoteSenderIsOwner !== undefined
+						? { remoteSenderIsOwner: context.remoteSenderIsOwner }
+						: {}),
+					onPromptQueued: context.onPromptQueued,
+					...(this.#session.isStreaming ? { streamingBehavior: "steer" } : {}),
+				});
+			} catch {
+				throw new Error("目标已记录，但目标提示未能提交；请检查会话状态后重试。");
+			}
+			return;
+		}
+
+		const current = this.#session.getGoalModeState();
+		if (action.op === "pause") {
+			if (!current?.enabled || !["active", "budget-limited"].includes(current.goal.status)) {
+				throw new Error("没有正在执行的目标可暂停。");
+			}
+			await this.#session.goalRuntime.pauseGoal();
+			await this.#exit();
+			return;
+		}
+		if (action.op === "resume") {
+			if (current?.goal.status !== "paused") throw new Error("没有暂停的目标可恢复。");
+			await this.#enter(() => this.#session.goalRuntime.resumeGoal());
+			return;
+		}
+		if (!current?.enabled && current?.goal.status !== "paused") {
+			throw new Error("没有可删除的目标。");
+		}
+		await this.#session.goalRuntime.dropGoal();
+		await this.#exitTask;
+		await this.#exit();
+	}
+
 	#assertCanEnter(): void {
 		if (!cfgGoalEnabled.get(this.#session.settings)) {
 			throw new Error("Goal mode is disabled (goal.enabled).");
@@ -264,7 +338,7 @@ export class RpcGoalController {
 		return this.#state;
 	}
 
-	async #enter(start: () => Promise<GoalModeState>): Promise<void> {
+	async #enter(start: () => Promise<GoalModeState>, options?: { scheduleContinuation?: boolean }): Promise<void> {
 		// Only a `goal` the controller added belongs to goal mode. A `goal` the host
 		// enabled beforehand stays enabled when the goal ends.
 		const enabledTools = this.#session.getEnabledToolNames();
@@ -279,7 +353,7 @@ export class RpcGoalController {
 			await this.#session.sendGoalModeContext({ deliverAs: "steer" });
 			return;
 		}
-		this.#scheduleContinuation();
+		if (options?.scheduleContinuation !== false) this.#scheduleContinuation();
 	}
 
 	/** Undo only goal mode's own tool change, preserving the live roster. Idempotent. */
