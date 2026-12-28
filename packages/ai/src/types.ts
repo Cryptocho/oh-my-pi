@@ -1225,6 +1225,8 @@ export interface ThinkingContent {
 	 * replay; user-facing surfaces present it as answer text.
 	 */
 	narration?: boolean;
+	/** `true`: `thinking` holds concise status titles rather than reasoning prose. */
+	titles?: boolean;
 	/**
 	 * How long the model spent on this block (ms), from its `thinking_start` to its
 	 * `thinking_end` on the stream ({@link AssistantMessageEventStream} stamps it), so a

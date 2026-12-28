@@ -48,6 +48,7 @@ import type {
 	PromptOptions,
 	QueueSnapshot,
 	ResolvedRoleModel,
+	RestoredQueuedMessage,
 	RoleModelCycle,
 	RoleModelCycleResult,
 	SessionStats,
@@ -62,6 +63,13 @@ import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
 import type { TranscriptViewOptions } from "./transcript-view";
 import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
+
+/** What a session hands the subagents below it, as it stands when read. */
+export interface InheritedContext {
+	rules?: Rule[];
+	contextFiles?: Array<{ path: string; content: string }>;
+	skills?: Skill[];
+}
 
 /** Session-manager reads other agents' code performs on a session it does not own. */
 export interface AgentSessionManagerHandle {
@@ -210,6 +218,8 @@ export interface AgentSessionHandle {
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
 	/** `/reload` on this session: reload skills and commands, re-render and apply its head; true when it changed. */
 	reloadContext(keepCache?: boolean): Promise<boolean>;
+	/** What this session would hand a subagent it spawned now. */
+	inheritableContext(): Promise<InheritedContext>;
 	/**
 	 * Render this session's full branch transcript (compacted turns and
 	 * running tool calls included) on its home thread; null when the home is
@@ -448,6 +458,11 @@ export interface AgentViewSession extends AgentSessionHandle {
 	getQueuedMessages(): QueueSnapshot;
 	/** Remove and return the newest queued message with the queue it came from. */
 	popLastQueuedMessage(): DequeuedMessage | undefined;
+	/**
+	 * Take back every user message the run has not recorded, for the {@link abort} that follows: left
+	 * queued, one would start the next turn. Queued agent messages go to the transcript instead.
+	 */
+	withdrawQueuedInput(): Promise<RestoredQueuedMessage[]>;
 	/** Resume an interrupted turn. */
 	resume(): Promise<void>;
 	/** Retry the last failed turn. */

@@ -101,7 +101,6 @@ import type { TrackSegment } from "./view-model/chrome/segment-track";
 import type { TurnUsageSummary } from "./view-model/overlays/usage-row";
 import type { LoopConditionConfig, LoopLimitRuntime } from "./view-model/status-line/loop";
 import type { ContextUsage } from "./view-model/status-line/types";
-import type { OperatorFrustration } from "./interactive/operator-frustration";
 
 export type CompactionQueuedMessage = {
 	text: string;
@@ -205,10 +204,6 @@ export interface StatusLineView {
  * draw, recomputed from the viewed session, settings, git and quota reads.
  */
 export interface StatusLineModel extends StatusLineView {
-	/** Whether the active preset/custom layout includes the legacy `frustration` segment. */
-	isFrustrationEnabled(): boolean;
-	/** Set the latest operator-message emoji; the legacy frustration result shape is also accepted. */
-	setFrustrationStatus(value: OperatorFrustration): void;
 	/** Re-read session-derived facts now (usage, model, context, modes). Replaces `statusLine.invalidate()`. */
 	refresh(): void;
 	/** Re-read the git/jj facts too: a user `!`/`$` command may have moved HEAD or edited the tree. */
@@ -834,9 +829,11 @@ export interface InteractiveModeContext {
 	showWorking(kind: WorkingKind, spec: WorkingSpec): void;
 	/** Take the working row down; with `kind`, only when that kind holds it. Returns whether one was removed. */
 	clearWorking(kind?: WorkingKind): boolean;
-	/** Interrupt key id for a maintenance working row's stop control; undefined while Esc would not cancel it. */
-	maintenanceInterruptKey(): KeyId | undefined;
-	/** A click on a working row's stop control: the interrupt key's handler. */
+	/** Take down a viewed subagent's turn row when it is idle; an open run clears it on `agent_end`. */
+	clearIdleAgentRow(): void;
+	/** Interrupt key id a working row's Stop control names; undefined while Esc leaves a viewed subagent. */
+	viewInterruptKey(): KeyId | undefined;
+	/** A click on a working row's Stop control: stop the viewed session's run. */
 	interruptFromPointer(): void;
 	/** Reconcile the idle "F5 to Retry" status row with the transcript tail. */
 	syncRetryHintRow(): void;

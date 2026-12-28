@@ -36,7 +36,7 @@ mod zsh;
 
 use std::{
 	collections::{HashMap, HashSet, VecDeque},
-	sync::Arc,
+	sync::{Arc, OnceLock},
 	task::Waker,
 };
 
@@ -572,6 +572,27 @@ pub struct Kernel {
 	/// Job control of the interactive shell (process groups, the
 	/// terminal, stop events); not imaged.
 	pub jobctl:             jobctl::JobCtl,
+	/// Jobs forks may list ([`Shell::live_jobs`]); not imaged.
+	job_ends:               HashMap<Vpid, JobEnd>,
+}
+
+/// A job that runs in the shell a fork came from, for the fork to follow.
+#[derive(Clone)]
+pub(crate) struct LiveJob {
+	pub vpid: Vpid,
+	/// Its status, once it ended.
+	pub end:  Arc<OnceLock<i32>>,
+}
+
+/// The side of [`LiveJob::end`] held by the shell that runs the job. The job
+/// is lost (status 137) when that shell goes away.
+#[derive(Default)]
+struct JobEnd(Arc<OnceLock<i32>>);
+
+impl Drop for JobEnd {
+	fn drop(&mut self) {
+		self.0.get_or_init(|| 137);
+	}
 }
 
 struct BackgroundUnit {
@@ -711,6 +732,7 @@ impl Kernel {
 			math_opts: None,
 			deferrals: Vec::new(),
 			jobctl: jobctl::JobCtl::default(),
+			job_ends: HashMap::new(),
 		}
 	}
 
@@ -873,6 +895,9 @@ impl Kernel {
 		status: i32,
 	) {
 		self.pid_owners.retain(|&(.., job)| job != vpid);
+		if let Some(end) = self.job_ends.remove(&vpid) {
+			end.0.get_or_init(|| status);
+		}
 		let rec = Record::Proc { parent, status: Some(status) };
 		self.root.write(store, Change::Put(Key::Proc(vpid), rec));
 	}
@@ -2246,7 +2271,7 @@ impl Shell {
 	fn job_changed(&mut self, cx: &mut Cx<'_>, vpid: Vpid, stop: Option<Signal>) {
 		for p in &mut self.procs {
 			// The owner's entry, not a subshell's copy of it.
-			if p.jobs.by_vpid(vpid).is_none_or(|j| j.inherited) {
+			if p.jobs.by_vpid(vpid).is_none_or(|j| !j.own()) {
 				continue;
 			}
 			if p.jobs.subshell
@@ -2915,6 +2940,31 @@ impl Shell {
 			.reported_usage
 			.filter(|(id, _)| *id == run)
 			.map(|(_, usage)| usage)
+	}
+
+	/// The root's own jobs that have not ended.
+	pub(crate) fn live_jobs(&mut self) -> impl Iterator<Item = LiveJob> {
+		let ends = &mut self.k.job_ends;
+		self.procs[0]
+			.jobs
+			.iter()
+			.filter(|job| job.own() && !matches!(job.state, proc::JobState::Done(_)))
+			.map(|job| LiveJob { vpid: job.vpid, end: ends.entry(job.vpid).or_default().0.clone() })
+	}
+
+	/// The job `vpid` ended with `status` in the sibling shell that ran it:
+	/// here it is now a finished job to report and collect.
+	pub(crate) fn source_job_ended(&mut self, store: &mut dyn StateStore, vpid: Vpid, status: i32) {
+		let parent = self.procs[0].vpid;
+		let Some(job) = self.procs[0].jobs.by_vpid_mut(vpid) else {
+			return;
+		};
+		if !job.in_sibling() {
+			return;
+		}
+		job.state = proc::JobState::Done(status);
+		job.notified = false;
+		self.k.proc_exited(store, vpid, Some(parent), status);
 	}
 
 	/// Number of the root's background jobs that still wait for a running

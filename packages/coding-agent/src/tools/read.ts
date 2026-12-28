@@ -27,6 +27,7 @@ import {
 	readImageMetadata,
 } from "@oh-my-pi/pi-utils";
 import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { cfgDisasmBackend, databaseOwner, isExecutableFile } from "../disasm";
 import { normalizeToLF } from "../edit/normalize";
 import { isRemoteTextWritable, writeRemoteMirror } from "../edit/remote-mirror";
@@ -163,10 +164,12 @@ import {
 	formatVideoDetails,
 	parseVideoSelector,
 	probeVideo,
+	sliceVideoToFile,
 	splitVideoReadTarget,
 	videoMimeForPath,
 	type VideoMetadata,
 	type VideoPng,
+	type VideoTimeRange,
 } from "../utils/video";
 import { AudioError, type AudioMetadata, formatAudioDetails, prepareAudioContent, probeAudio } from "../utils/audio";
 import { audioMimeForPath, isAudioPath } from "../utils/audio-preview";
@@ -213,6 +216,7 @@ import {
 import { isSqliteFile, parseSqlitePathCandidates } from "./sqlite-reader";
 import { formatBytes } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
+import { snapcompactRecoveryHint } from "../session/snapcompact-recovery";
 import { ToolAbortError, throwIfAborted } from "./tool-errors";
 import { getToolConversationState } from "./tool-state";
 import { ToolError } from "./tool-errors";
@@ -1741,10 +1745,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	}
 
 	/**
-	 * Reinterpret a read target pointing at a video file. Timestamp selectors
-	 * (`clip.mp4:1h5m42s`, `clip.mp4:0:05`) never survive line-selector parsing,
-	 * so peel one off the raw path whenever it parses as a video frame or
-	 * timestamp selector; a literal file named by the peeled path wins, and
+	 * Reinterpret a read target pointing at a video file. Timestamp/range selectors
+	 * (`clip.mp4:1h5m42s`, `clip.mp4:0:05`, `clip.mp4:1:30-1:35`) can be split by
+	 * line-selector parsing, so peel one off whenever it parses as a video selector;
+	 * a literal file named by the peeled path wins, and
 	 * `splitPathAndSelPreferringLiteral` already reports the full entry as the
 	 * peeled path whenever that entry exists. The base does not have to sit in
 	 * the session cwd: unique workspace suffixes still resolve it, and a genuinely
@@ -1834,7 +1838,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const selector = parseVideoSelector(sel);
 		if (selector === null && sel !== undefined) {
 			throw new ToolError(
-				`Invalid selector ':${sel}' on '${resolvedDisplayPath}'. Use :<frame> (e.g. :412) or :<timestamp> (e.g. :1h5m42s, :90s) to extract a frame, or read without a selector for a preview grid.`,
+				`Invalid selector ':${sel}' on '${resolvedDisplayPath}'. Use :<frame> (e.g. :412), :<timestamp> (e.g. :1h5m42s, :01:30), or :<start>-<end> (e.g. :90-95, :1:30-1:35), or read without a selector for a preview grid.`,
 			);
 		}
 		const applySuffix = (text: string): string =>
@@ -1846,6 +1850,23 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			if (error instanceof VideoError) throw new ToolError(error.message);
 			throw error;
 		}
+		const requestedRange = selector?.kind === "range" ? selector : undefined;
+		if (requestedRange && meta.durationSec !== undefined && requestedRange.startSec >= meta.durationSec) {
+			throw new ToolError(
+				`Video range ':${requestedRange.raw}' starts past the end of '${resolvedDisplayPath}' (${meta.durationSec.toFixed(1)}s).`,
+			);
+		}
+		const selectedRange: VideoTimeRange | undefined = requestedRange
+			? {
+					...requestedRange,
+					endSec: Math.min(requestedRange.endSec, meta.durationSec ?? requestedRange.endSec),
+				}
+			: undefined;
+		const selectedDuration = selectedRange ? selectedRange.endSec - selectedRange.startSec : undefined;
+		const selectedRangeNote =
+			selectedRange && selectedDuration !== undefined
+				? `\n- Selected range: ${selectedRange.raw} (${selectedDuration.toFixed(1)}s)`
+				: "";
 		// Audio-only WebM containers share the `.webm` extension with video.
 		if (!meta.videoCodec && meta.audioCodec && selector === null) {
 			return this.#readAudioFile(absolutePath, fileSize, suffixResolution, signal);
@@ -1855,47 +1876,77 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			activeModel?.compat !== undefined &&
 			"supportsVideoRead" in activeModel.compat &&
 			activeModel.compat.supportsVideoRead === true;
-		if (supportsVideoRead && selector === null) {
-			const kept = await this.session.keepMediaFile?.(absolutePath, "video");
-			const sourcePath = kept?.url ?? absolutePath;
-			// A kept copy is content-addressed; the live path is not, so key it on the file's revision.
-			const identity = kept ? sourcePath : `${sourcePath}\0${(await fs.stat(absolutePath)).mtimeMs}\0${fileSize}`;
-			const videoId = `vid_r_${Bun.hash(identity).toString(36).slice(0, 12)}`;
-			let preview: ImageContent | undefined;
-			try {
-				const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal);
-				preview = { type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType };
-			} catch {
-				// Contact sheet is only needed as a fallback when switching to a non-video_read model.
+		if (supportsVideoRead && (selector === null || selectedRange)) {
+			let sourcePath: string | undefined;
+			let referenceMimeType = mimeType ?? "video/mp4";
+			if (selectedRange) {
+				const tmp = await TempDir.create("omp-video-range-");
+				try {
+					const clipPath = tmp.join("clip.mp4");
+					await sliceVideoToFile(absolutePath, selectedRange, clipPath, signal);
+					const kept = await this.session.keepMediaFile?.(clipPath, "video");
+					if (kept && kept.filePath !== clipPath) {
+						sourcePath = kept.url;
+						referenceMimeType = "video/mp4";
+					}
+				} catch (error) {
+					if (error instanceof VideoError) throw new ToolError(error.message);
+					throw error;
+				} finally {
+					await tmp.remove().catch(() => {});
+				}
+			} else {
+				const kept = await this.session.keepMediaFile?.(absolutePath, "video");
+				sourcePath = kept?.url ?? absolutePath;
 			}
-			const text = applySuffix(
-				`Video: ${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}\nAttached for native video_read inspection (video_id: ${videoId}).`,
-			);
-			return toolResult<ReadToolDetails>({
-				resolvedPath: absolutePath,
-				contentType: mimeType,
-				fileSize,
-				suffixResolution,
-			})
-				.content([
-					{ type: "text", text },
-					{
-						type: "video",
-						videoId,
-						sourcePath,
-						mimeType: mimeType ?? "video/mp4",
-						...(preview ? { preview } : {}),
-						metadata: {
-							...(meta.durationSec !== undefined ? { durationSeconds: meta.durationSec } : {}),
-							...(meta.width !== undefined ? { width: meta.width } : {}),
-							...(meta.height !== undefined ? { height: meta.height } : {}),
-							...(meta.fps !== undefined ? { sourceFps: meta.fps } : {}),
-							hasAudio: meta.audioCodec !== undefined,
+			// A range reference must point at its durable clip, never the full source video.
+			if (sourcePath) {
+				const keptSource = selectedRange !== undefined || sourcePath !== absolutePath;
+				// A kept copy is content-addressed; the live path is not, so key it on the file's revision.
+				const identity = keptSource
+					? sourcePath
+					: `${sourcePath}\0${(await fs.stat(absolutePath)).mtimeMs}\0${fileSize}`;
+				const videoId = `vid_r_${Bun.hash(identity).toString(36).slice(0, 12)}`;
+				let preview: ImageContent | undefined;
+				try {
+					const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal, selectedRange);
+					preview = { type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType };
+				} catch {
+					// Contact sheet is only needed as a fallback when switching to a non-video_read model.
+				}
+				const text = applySuffix(
+					`${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}${selectedRangeNote}\nAttached for native video_read inspection (video_id: ${videoId}).`,
+				);
+				return toolResult<ReadToolDetails>({
+					resolvedPath: absolutePath,
+					contentType: selectedRange ? referenceMimeType : mimeType,
+					fileSize,
+					suffixResolution,
+				})
+					.content([
+						{ type: "text", text },
+						{
+							type: "video",
+							videoId,
+							sourcePath,
+							mimeType: referenceMimeType,
+							...(preview ? { preview } : {}),
+							metadata: {
+								...(selectedDuration !== undefined
+									? { durationSeconds: selectedDuration }
+									: meta.durationSec !== undefined
+										? { durationSeconds: meta.durationSec }
+										: {}),
+								...(meta.width !== undefined ? { width: meta.width } : {}),
+								...(meta.height !== undefined ? { height: meta.height } : {}),
+								...(meta.fps !== undefined ? { sourceFps: meta.fps } : {}),
+								hasAudio: meta.audioCodec !== undefined,
+							},
 						},
-					},
-				])
-				.sourcePath(absolutePath)
-				.done();
+					])
+					.sourcePath(absolutePath)
+					.done();
+			}
 		}
 		if (!(activeModel?.input.includes("image") ?? true)) {
 			const hint =
@@ -1909,7 +1960,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			})
 				.text(
 					applySuffix(
-						`${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}${selector ? "" : hint}`,
+						`${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}${selectedRangeNote}${selector ? "" : hint}`,
 					),
 				)
 				.sourcePath(absolutePath)
@@ -1918,7 +1969,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		let png: VideoPng;
 		let label: string;
 		try {
-			if (selector) {
+			if (selectedRange) {
+				const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal, selectedRange);
+				png = sheet.png;
+				label = `Video clip preview: ${resolvedDisplayPath} (${selectedRange.raw}, ${sheet.thumbs} ordered frames)`;
+			} else if (selector?.kind === "frame" || selector?.kind === "time") {
 				png = await extractVideoFramePng(absolutePath, selector, signal);
 				label =
 					selector.kind === "time"
@@ -1953,7 +2008,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			);
 		}
 		const text = applySuffix(
-			`${label}\n${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}${dimensionNote ? `\n${dimensionNote}` : ""}`,
+			`${label}\n${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}${selectedRangeNote}${dimensionNote ? `\n${dimensionNote}` : ""}`,
 		);
 		return toolResult<ReadToolDetails>({
 			resolvedPath: absolutePath,
@@ -2530,9 +2585,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		if (selectorFreeRaw) normalizedPath = normalizedPath.slice(0, -":raw".length);
 		if (internalRouter.canResolve(normalizedPath)) {
 			// Reject a malformed peeled selector before any handler resolves the URL.
-			const peeled = internalRouter.split(normalizedPath);
-			const parsed: ParsedSelector = selectorFreeRaw ? { kind: "raw" } : parseSel(peeled.sel);
-			if (peeled.sel !== undefined && parsed.kind === "none") {
+			const videoSplit = normalizedScheme === "local" ? splitVideoReadTarget(normalizedPath) : null;
+			const peeled = videoSplit ?? internalRouter.split(normalizedPath);
+			const parsed: ParsedSelector = selectorFreeRaw
+				? { kind: "raw" }
+				: videoSplit
+					? { kind: "none" }
+					: parseSel(peeled.sel);
+			if (!videoSplit && peeled.sel !== undefined && parsed.kind === "none") {
 				throw new ToolError(
 					`Invalid selector ':${peeled.sel}' on '${peeled.path}'. Use :N, :N-M, :N+K, :N- (open-ended), :-N (last N lines), a comma-separated list of ranges, :raw, :img for SVG rendering, or a range combined with raw (e.g. :raw:50-100).`,
 				);
@@ -2573,13 +2633,17 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					}
 				}
 			}
-			const target = await internalRouter.target(normalizedPath, sessionResolveContext(this.session, { signal }));
+			const target = await internalRouter.target(
+				videoSplit?.path ?? normalizedPath,
+				sessionResolveContext(this.session, { signal }),
+			);
 			if (target) {
+				const targetSel = videoSplit?.sel ?? target.sel;
 				const url = target.url.rawHref ?? target.url.href;
 				if (target.kind === "resource") {
 					try {
 						return await this.#handleInternalUrl(
-							{ url, spec: target.spec, sel: selectorFreeRaw ? "raw" : target.sel },
+							{ url, spec: target.spec, sel: selectorFreeRaw ? "raw" : targetSel },
 							parsed,
 							question,
 							signal,
@@ -2598,7 +2662,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					located = {
 						url,
 						path: target.path,
-						sel: target.sel,
+						sel: targetSel,
 						spec: target.spec,
 						jsonSelector: selector ?? undefined,
 					};
@@ -2749,9 +2813,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				}
 			}
 
+			// Resolve video selectors before binary views: `:0-30` starts at zero and
+			// `:1:30-1:35` ends with a clock component that resembles a line selector.
+			literalSplit = await this.#applyVideoSelectorFallback(literalSplit, readPath);
+
 			// `bin:main`, `bin:imports`, `bin:main:10-40`: an executable/IDB prefix
 			// routes to a disassembler view; `:raw` keeps the byte-verbatim escape hatch.
-			// Video frame selectors (`:0`) are no line selectors, and a video is no executable.
+			// A video is no executable.
 			if (question === undefined && !isVideoPath(literalSplit.path)) {
 				const binaryParsed = parseSel(literalSplit.sel);
 				if (!isRawSelector(binaryParsed)) {
@@ -2767,12 +2835,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					: null;
 		}
 
-		const localTarget = pdfImageRead
-			? { path: pdfImageRead.pdfPath, sel: undefined }
-			: await this.#applyVideoSelectorFallback(literalSplit, readPath);
+		const localTarget = pdfImageRead ? { path: pdfImageRead.pdfPath, sel: undefined } : literalSplit;
 		const localReadPath = localTarget.path;
-		// Video frame selectors (`:412`, `:1h5m42s`, `:0:05`) are not line selectors;
-		// keep them out of the line parser so they reach the video reader intact.
+		// Video frame/time/range selectors (`:412`, `:1h5m42s`, `:0:05`, `:0-30`)
+		// are not line selectors; keep them intact for the video reader.
 		const parsed =
 			isVideoPath(localTarget.path) &&
 			(localTarget.sel === undefined || parseVideoSelector(localTarget.sel) !== null)
@@ -2845,7 +2911,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 							);
 						}
 					}
-					throw new ToolError(`Path '${localReadPath}' not found`);
+					const hint = snapcompactRecoveryHint(this.session, [localReadPath]);
+					throw new ToolError(`Path '${localReadPath}' not found${hint}`);
 				}
 			} else {
 				throw error;
@@ -3046,7 +3113,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			try {
 				notebookJson = await Bun.file(absolutePath).text();
 			} catch (error) {
-				if (isEnoent(error)) throw new Error(`File not found: ${resolvedDisplayPath}`);
+				if (isEnoent(error)) {
+					const hint = snapcompactRecoveryHint(this.session, [localReadPath]);
+					throw new Error(`File not found: ${resolvedDisplayPath}${hint}`);
+				}
 				throw error;
 			}
 			const notebookText = notebookToEditableText(notebookJson, resolvedDisplayPath);

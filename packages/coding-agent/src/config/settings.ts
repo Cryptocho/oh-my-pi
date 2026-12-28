@@ -3687,13 +3687,15 @@ export class Settings {
 			raw["spelling.autocomplete"] = raw["spelling.autocomplete"] ? "auto" : "off";
 		}
 
-		// statusLine: rename "plan_mode" segment to "mode"
+		// statusLine: rename "plan_mode" segment and drop the retired user-reaction widget.
 		const statusLineObj = raw.statusLine as Record<string, unknown> | undefined;
 		if (statusLineObj) {
 			for (const key of ["leftSegments", "rightSegments"] as const) {
 				const segments = statusLineObj[key];
 				if (Array.isArray(segments)) {
-					statusLineObj[key] = segments.map(seg => (seg === "plan_mode" ? "mode" : seg));
+					statusLineObj[key] = segments
+						.filter(seg => seg !== "frustration")
+						.map(seg => (seg === "plan_mode" ? "mode" : seg));
 				}
 			}
 			const segmentOptions = statusLineObj.segmentOptions as Record<string, unknown> | undefined;

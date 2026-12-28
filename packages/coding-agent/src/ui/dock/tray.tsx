@@ -82,6 +82,8 @@ export interface TrayAgentItem extends TrayFace, TrayDoing {
 	/** Its run's length once settled. */
 	readonly duration: number | undefined;
 	readonly openable: boolean;
+	/** Runs outside this session, so it can be killed but its turn cannot be stopped. */
+	readonly runsElsewhere?: boolean;
 }
 
 /** One finished agent in the done card's closer look. */
@@ -213,7 +215,7 @@ export function cardActs(item: TrayItem): readonly TrayAct[] {
 	if (item.item === "done") return [];
 	const under: TrayAct[] = [
 		{ key: "steer", text: "Steer…", act: `agent.steer=${ref}`, menu: true },
-		{ key: "stop", text: "Stop turn", act: `tray.stop=${ref}`, menu: true },
+		...(item.runsElsewhere ? [] : [{ key: "stop", text: "Stop turn", act: `tray.stop=${ref}`, menu: true }]),
 		{ key: "kill", text: "Kill", act: `tray.kill=${ref}`, tone: "error", menu: true },
 	];
 	switch (item.status) {
@@ -435,7 +437,7 @@ function Button(props: {
 	);
 }
 
-/** The closer look's actions: Open, Stop turn while live or Dismiss once settled, then close. */
+/** The closer look's actions: Open, Stop turn while live (Kill for an agent elsewhere) or Dismiss, then close. */
 function peekButtons(item: TrayItem): JSXNode[] {
 	const close = <Button nodeKey="close" text="" act="tray.peek=" icon="x" label="Close" />;
 	if (item.item === "done") return [close];
@@ -443,7 +445,13 @@ function peekButtons(item: TrayItem): JSXNode[] {
 	if (item.openable)
 		buttons.push(<Button nodeKey="open" text="Open" act={`tray.open=${item.ref}`} keys={kbdKeys("enter")} />);
 	if (isActive(item.status)) {
-		buttons.push(<Button nodeKey="stop" text="Stop turn" act={`tray.stop=${item.ref}`} tone="error" />);
+		buttons.push(
+			item.runsElsewhere ? (
+				<Button nodeKey="kill" text="Kill" act={`tray.kill=${item.ref}`} tone="error" />
+			) : (
+				<Button nodeKey="stop" text="Stop turn" act={`tray.stop=${item.ref}`} tone="error" />
+			),
+		);
 	} else {
 		buttons.push(<Button nodeKey="dismiss" text="Dismiss" act={`tray.dismiss=${item.ref}`} />);
 	}

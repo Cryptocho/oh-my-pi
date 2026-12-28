@@ -788,6 +788,7 @@ function agentItem(
 		start: remembered.start,
 		duration: remembered.duration,
 		openable: ref !== undefined && input.canOpen(ref),
+		runsElsewhere: ref?.runsElsewhere === true,
 		look: agentHasLook(memory, id, session, doing.text),
 	};
 }

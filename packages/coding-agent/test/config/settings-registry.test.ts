@@ -13,7 +13,12 @@ import {
 	cfgBashPatterns,
 	DEFAULT_BASH_INTERCEPTOR_RULES,
 } from "@oh-my-pi/pi-coding-agent/exec/settings";
-import { cfgSteeringMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import {
+	cfgStatusLineLeftSegments,
+	cfgStatusLinePreset,
+	cfgStatusLineRightSegments,
+	cfgSteeringMode,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
 import {
 	cfgProvidersMaxInFlightRequests,
 	cfgTemperature,
@@ -238,6 +243,21 @@ describe("settings registry", () => {
 		cfgTemperature.clearOverride(settings);
 		cfgTemperature.get(settings);
 		expect(counts()).toEqual([2, 1]);
+	});
+
+	it("drops the retired user-reaction segment without replacing existing custom status-line layouts", async () => {
+		await writeYaml(box.configPath, {
+			statusLine: {
+				preset: "custom",
+				leftSegments: ["frustration", "model", "git"],
+				rightSegments: ["cost", "frustration"],
+			},
+		});
+		const settings = await Settings.loadReadOnly({ cwd: box.cwd, agentDir: box.agentDir });
+
+		expect(cfgStatusLinePreset.get(settings)).toBe("custom");
+		expect(cfgStatusLineLeftSegments.get(settings)).toEqual(["model", "git"]);
+		expect(cfgStatusLineRightSegments.get(settings)).toEqual(["cost"]);
 	});
 
 	it("drives effects synchronously from the newest outstanding hold only", () => {

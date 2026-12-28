@@ -98,6 +98,7 @@ import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown } from "./agent-session-types";
+import { ASYNC_RESULT_MESSAGE_TYPE } from "./async-job-delivery";
 import type { CacheBridgeEstimate, CacheBridgeOutcome } from "./cache-warmer";
 import {
 	canUseRemoteCompaction,
@@ -131,6 +132,7 @@ import {
 	convertToLlm,
 	invalidateConvertToLlmArrayCache,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	isCustomMessageContent,
 	isUserAuthoredMessage,
 	replaceLiveMessages,
 	type CustomMessage,
@@ -207,6 +209,24 @@ const FIXED_CONTEXT_DEAD_END_WARNING =
  * resets the counter, so legitimate multi-step recoveries are never cut short.
  */
 export const INCOMPLETE_RECOVERY_MAX_RETRIES = 3;
+
+/** A delivered job report is output, not an instruction; expose it only to SnapCompact serialization. */
+function convertForSnapcompact(messages: AgentMessage[]): Message[] {
+	for (let i = 0; i < messages.length; i++) {
+		const message = messages[i];
+		if (message.role !== "custom" || message.customType !== ASYNC_RESULT_MESSAGE_TYPE) continue;
+		if (message.excludeFromContext || !isCustomMessageContent(message.content)) continue;
+		messages[i] = {
+			role: "toolResult",
+			toolCallId: crypto.randomUUID(),
+			toolName: ASYNC_RESULT_MESSAGE_TYPE,
+			content: typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content,
+			isError: false,
+			timestamp: message.timestamp,
+		};
+	}
+	return convertToLlm(messages);
+}
 
 /** Whether a configured preference list contains at least one automatic method. */
 function hasConfiguredCompactionMethod(settings: CompactionSettings): boolean {
@@ -1939,7 +1959,7 @@ export class SessionMaintenance {
 					snapcompactResult = await this.#renderSnapcompactArchive(
 						preparation,
 						{
-							convertToLlm,
+							convertToLlm: convertForSnapcompact,
 							model: this.#model,
 							shape,
 							maxFrames,
@@ -4872,7 +4892,7 @@ export class SessionMaintenance {
 	): Promise<snapcompact.ShapeScan> {
 		const probeText = withLoopPhase("compaction.snapcompact", () => {
 			const text = snapcompact.serializeConversation(
-				convertToLlm(preparation.messagesToSummarize.concat(preparation.turnPrefixMessages)),
+				convertForSnapcompact(preparation.messagesToSummarize.concat(preparation.turnPrefixMessages)),
 				{ includeThinking },
 			);
 			return snapcompact.renderabilityProbeText(
@@ -6953,7 +6973,7 @@ export class SessionMaintenance {
 						snapcompactResult = await this.#renderSnapcompactArchive(
 							preparation,
 							{
-								convertToLlm,
+								convertToLlm: convertForSnapcompact,
 								model: this.#model,
 								shape,
 								maxFrames,

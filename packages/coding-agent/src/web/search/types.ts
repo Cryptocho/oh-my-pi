@@ -1,4 +1,5 @@
 import type { SearchProviderId, SearchResponse } from "./provider-types";
+import type { SpotlightDetails } from "../../tools/details/spotlight";
 
 export * from "./provider-types";
 
@@ -18,7 +19,12 @@ export interface SearchResultDetails {
 	error?: string;
 	/** Providers that failed, in chain order; absent when the first candidate answered. */
 	failures?: SearchFailureDetail[];
+	/** The Spotlight trace of a call whose source snippets Spotlight ranked. */
+	spotlight?: SpotlightDetails;
 }
+
+/** Longest source snippet the search result shows whole; longer ones are shortened or ranked as passages. */
+export const SNIPPET_CHARS = 240;
 
 /** Default hard timeout for each web-search provider transport. */
 export const DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS = 60;

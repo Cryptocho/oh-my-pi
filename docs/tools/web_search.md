@@ -72,6 +72,7 @@ The tool returns a single text content block plus structured `details`.
    - `response: SearchResponse`
    - `error?: string`
    - `failures?: SearchFailureDetail[]`: the candidates that failed, in chain order, on a fallback answer and on the all-failed result; absent when nothing failed. Each entry is `{ provider, label, reason, status? }`: `provider` is the search provider id (the catalog model id when the provider never loaded), `reason` the flattened, 240-character-capped text the fallback note quotes, and `status` the `SearchProviderError` status when it carries one (`204` marks an answer rejected for having no sources or renderable content)
+   - `spotlight?: SpotlightDetails`: the session experiment trace when the agent's own call ranked long source snippets.
 
 `text` is produced by `formatForLLM()` in `packages/coding-agent/src/web/search/index.ts`. Notes about relaxed query constraints are emitted first:
 
@@ -83,6 +84,7 @@ The tool returns a single text content block plus structured `details`.
 - If citations exist, a `## Citations` section follows with URL/title plus optional cited text truncated to 240 chars.
 - If related questions exist, a `## Related` bullet list follows.
 - If search queries exist, a `Search queries: <n>` section follows, capped to the first 3 queries and 120 chars each.
+- If a source snippet is longer than 240 chars and session artifacts are available, the full sanitized snippet is saved once per successful search with a raw `local://<id>.log:<from>-<to>:raw` pointer for that source. The pointer reopens the exact excerpt without fetching its page. If the search runs in a Spotlight experiment and the result fits the generic shaper's short-result budget, the snippet instead shows its two most relevant passages, ranked in one request through the configured Judge; the trace records its full original when the artifact can be saved, plus the request details. Redaction is applied before ranking and saving.
 
 Failure output is not thrown at the tool boundary when providers are unavailable or provider attempts fail. Instead the tool returns:
 
@@ -97,7 +99,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
 
 ## Flow
 
-1. `WebSearchTool.execute()` in `packages/coding-agent/src/web/search/index.ts` delegates directly to `executeSearch()`.
+1. `WebSearchTool.execute()` in `packages/coding-agent/src/web/search/index.ts` delegates to `executeSearch()`, then links shortened source snippets to full local excerpts.
 2. `executeSearch()` builds the candidate pool with `roleCandidatePool("web", …)`: available models the `web` role accepts, i.e. `web/*` search-engine catalog models (kind `search`) and chat models that declare a `webSearch` grounding. It then orders candidates:
    - if the CLI selector is set (`omp q --model <selector>`, passed to `executeSearch()` apart from the tool arguments), that selector resolves to at most one candidate, marked explicit;
    - otherwise `resolveRoleChain("web", …)` (`packages/coding-agent/src/config/model-resolver.ts`) yields the `web` role chain described under [Provider selection](#modes--variants). With `providers.webSearchProviderChoice` on, a `provider` other than `auto` keeps only that family's entries; a family absent from the chain is refused before any query.
@@ -113,7 +115,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
    - the parsed structured query, including recognized directives and date/domain/title/URL/filetype constraints,
    - the candidate's thinking level (a `:<level>` selector suffix such as `openai-codex/gpt-6-luna:xhigh`). Codex and OpenAI API send it as `reasoning.effort`, clamped to the model's supported levels as chat does, and omit the field when the level is unset, `auto`, or `off`. Gemini clamps it the same way to pick an effort-routed wire model id. xAI always sends effort `low`. Other adapters ignore it.
 6. After a provider responds, `applyQueryConstraints()` leniently post-filters its sources for constraints not guaranteed upstream. It applies each filterable dimension in turn; any dimension that would eliminate every remaining result is relaxed and a leading `Note: no results matched ...` is emitted. Answer/citation text is not rewritten.
-7. Grounded chat responses must contain sources or citations; answer-only completions are rejected with status `204`. Any response with no renderable content is also rejected. The first acceptable response is formatted into one text block.
+7. Grounded chat responses must contain sources or citations; answer-only completions are rejected with status `204`. Any response with no renderable content is also rejected. The first acceptable response is formatted into one text block. For an agent's own call, if the result fits the generic shaper's short-result budget, `rankSnippets()` in `packages/coding-agent/src/web/search/passages.ts` sends all long-snippet passages to the session's configured Judge once and puts the highest-scored passages back in source order. A held-out call shows the plain heads and traces the would-be passages; score-free or unscorable calls use query-term ranking. Oversized requests stay on the generic shaper path. Aborted ranking propagates cancellation rather than falling back.
 8. If a provider throws, `executeSearch()` records the error and tries the next provider. There is no provider-level parallel fan-out; fallback is sequential.
 9. After all candidates fail, `formatSearchProviderFailure()` normalizes each error:
    - Anthropic `404` becomes `Anthropic web search returned 404 (model or endpoint not found).`

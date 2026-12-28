@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use super::{
 	CallOutcome, Cx, Kernel, Shell, host_stdio,
 	proc::{
-		Atom, Awaited, ExecState, Frame, FrameKind, JobState, Live, LoopRec, PendingSub,
+		Atom, Awaited, ExecState, Frame, FrameKind, JobOrigin, JobState, Live, LoopRec, PendingSub,
 		PendingWrite, Probe, ProbeResult, RedirProgress, Run, Saved, Scratch, ScratchIo, ScratchZsh,
 		ScriptKind, Stage, Target, Vproc,
 	},
@@ -758,7 +758,7 @@ impl Shell {
 			cx.store.del_blob(BlobSlot::Frames)?;
 		}
 		if !restored {
-			shell.lose_running(cx, &mut report)?;
+			shell.lose_running(cx, &mut report, opts.fork)?;
 		}
 		shell.k.sync_root(cx.store, &shell.procs[0]);
 		if let Some(err) = shell.k.root.take_fault() {
@@ -1081,6 +1081,7 @@ impl Shell {
 		&mut self,
 		cx: &mut Cx<'_>,
 		report: &mut RestoreReport,
+		fork: bool,
 	) -> Result<(), StoreError> {
 		self.k.root.drop_scopes(cx.store);
 		let root = self.procs[0].vpid;
@@ -1095,6 +1096,11 @@ impl Shell {
 			if parent != Some(root) {
 				self.k.root.write(cx.store, Change::Del(Key::Proc(vpid)));
 			} else if status.is_none() {
+				if fork && let Some(job) = self.procs[0].jobs.by_vpid_mut(vpid) {
+					job.origin = JobOrigin::Sibling;
+					self.k.root.write(cx.store, Change::Del(Key::Proc(vpid)));
+					continue;
+				}
 				report.lost.push(Lost::Vproc { vpid });
 				self.k.proc_exited(cx.store, vpid, parent, 137);
 				if let Some(job) = self.procs[0].jobs.by_vpid_mut(vpid) {

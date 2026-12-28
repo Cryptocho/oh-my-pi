@@ -48,6 +48,24 @@ function spyOnStat(file: string, fault: { code?: string; gate?: Promise<void>; a
 	}) as typeof fs.promises.stat);
 }
 
+/** Bytes read from one transcript through the file handles used by bounded header reads. */
+function countReadBytes(file: string): () => number {
+	let bytes = 0;
+	const realOpen = fsp.open;
+	vi.spyOn(fs.promises, "open").mockImplementation((async (target: fs.PathLike, flags?: string) => {
+		const handle = await realOpen(target, flags);
+		if (target !== file) return handle;
+		const read = handle.read.bind(handle);
+		handle.read = (async (...args: Parameters<typeof read>) => {
+			const result = await read(...args);
+			bytes += result.bytesRead;
+			return result;
+		}) as typeof handle.read;
+		return handle;
+	}) as typeof fsp.open);
+	return () => bytes;
+}
+
 /** Collects unhandled rejections raised until the returned stop function runs. */
 function captureUnhandledRejections(): () => string[] {
 	const reports: unknown[] = [];
@@ -257,6 +275,32 @@ describe("persisted roster latch semantics", () => {
 		await r.ensure("main.jsonl");
 		expect(r.registry.get("Worker")).toMatchObject({ status: "aborted", sessionFile: r.at("main/Worker.jsonl") });
 		await r.ensure("main.jsonl");
+		expect(r.scans("main.jsonl")).toBe(1);
+	}, 10_000);
+
+	it("does not reread an appended root transcript on an ordinary roster refresh", async () => {
+		const largeRecord = JSON.stringify({
+			type: "message",
+			id: "large-root-record",
+			parentId: null,
+			timestamp: "2026-08-25T10:00:03.000Z",
+			message: { role: "user", content: [{ type: "text", text: "x".repeat(2 * 1024 * 1024) }] },
+		});
+		const r = await roster({
+			"main.jsonl": `${header("main")}\n${largeRecord}\n`,
+			"main/Worker.jsonl": transcript(),
+		});
+		const rootFile = r.at("main.jsonl");
+		const readBytes = countReadBytes(rootFile);
+		await r.ensure("main.jsonl");
+		const firstScanBytes = readBytes();
+		expect(firstScanBytes).toBeGreaterThan(0);
+		expect(firstScanBytes).toBeLessThan((await fsp.stat(rootFile)).size);
+
+		await fsp.appendFile(rootFile, `${largeRecord}\n`);
+		await r.ensure("main.jsonl");
+
+		expect(readBytes()).toBe(firstScanBytes);
 		expect(r.scans("main.jsonl")).toBe(1);
 	}, 10_000);
 

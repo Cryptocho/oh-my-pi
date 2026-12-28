@@ -12,6 +12,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { RestoredQueuedMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -20,7 +21,7 @@ import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 
 const ADVISOR_TYPE = "advisor";
 const BACKGROUND_TYPE = "test-background";
-const MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const MODEL = getBundledModel("openai", "gpt-4o-mini")!;
 const SILENT: MockResponse = { content: [], stopReason: "stop" };
 
 type Severity = "nit" | "concern" | "blocker";
@@ -120,10 +121,10 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		const mock = createMockModel(opts.mock);
 		const advisorMock = opts.advisor ? createMockModel(opts.advisor) : undefined;
 		const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, ...opts.settings });
-		if (advisorMock) settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		if (advisorMock) settings.setModelRole("advisor", "openai/gpt-4o-mini");
 		const authStorage = await AuthStorage.create(":memory:");
 		authStorages.push(authStorage);
-		authStorage.keys.setRuntime("anthropic", "test-key");
+		authStorage.keys.setRuntime("openai", "test-key");
 		const sessionManager = SessionManager.inMemory();
 		session = new AgentSession({
 			agent: new Agent({
@@ -575,6 +576,29 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(session.agent.peekFollowUpQueue()).not.toContain(followUp);
 		expect(userTexts(session.agent.state.messages)).not.toContain("then add the test");
 		expect(session.withdrawQueuedMessage(followUp)).toBe(false);
+	});
+
+	it("withdraws user follow-ups held behind an IRC wake when Stop drains queued input", async () => {
+		const parked = await startParked({ content: ["replying to peer"] });
+		const { session } = parked;
+		await session.prompt("first follow-up", { streamingBehavior: "followUp" });
+		await session.prompt("second follow-up", { streamingBehavior: "followUp" });
+		await ircPing(session, "m4");
+		let withdrawal: Promise<RestoredQueuedMessage[]> | undefined;
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "agent_start" && !withdrawal && session.agent.peekFollowUpQueue().length === 0) {
+				withdrawal = session.withdrawQueuedInput();
+			}
+		});
+		await userInterrupt(parked);
+		unsubscribe();
+
+		if (!withdrawal) throw new Error("IRC wake did not start with its follow-ups held aside");
+		expect((await withdrawal).map(message => message.text)).toEqual(["first follow-up", "second follow-up"]);
+		expect(userTexts(session.agent.peekFollowUpQueue())).not.toContain("first follow-up");
+		expect(userTexts(session.agent.peekFollowUpQueue())).not.toContain("second follow-up");
+		expect(userTexts(session.agent.state.messages)).not.toContain("first follow-up");
+		expect(userTexts(session.agent.state.messages)).not.toContain("second follow-up");
 	});
 
 	it("folds a background completion into context after a user interrupt instead of restarting the run", async () => {

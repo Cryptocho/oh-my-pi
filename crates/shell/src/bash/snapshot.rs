@@ -66,6 +66,9 @@ pub struct RestoreOpts {
 	/// sequence, as bash reseeds a forked subshell: shells restored from one
 	/// image next to each other would otherwise draw the same numbers.
 	pub reseed_random: bool,
+	/// The image's shell is still alive and runs its jobs: mark running jobs
+	/// as belonging to that sibling instead of ending them with status 137.
+	pub fork:          bool,
 }
 
 /// Result of [`Shell::externalize`](crate::bash::Shell::externalize).

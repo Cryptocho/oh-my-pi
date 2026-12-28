@@ -64,7 +64,7 @@ import {
 	assistantReplyReactionResult,
 	type AssistantReplyReaction,
 } from "../../session/transcript/assistant-reaction";
-import { sameMessageContent, sessionMessagePersistenceKey } from "../../session/turn-persistence";
+import { sameMessageContent } from "../../session/turn-persistence";
 import type { NotificationRule } from "../../session/transcript/ttsr-notification";
 import {
 	buildStepDigest,
@@ -79,7 +79,7 @@ import { vocalizer } from "../../tts/vocalizer";
 import type { TranscriptBlock } from "../../ui/shell";
 import { toolEditMode } from "../../ui/tools/edit";
 import { PREVIEW_LIMITS, previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
-import { type RunFlowStatus, setRunStatus } from "../../utils/run-status";
+import { type RunActivity, type RunFlowStatus, setRunActivity, setRunStatus } from "../../utils/run-status";
 import { reportProgramResume } from "../../utils/program-resume";
 import {
 	cfgCompletionNotify,
@@ -94,7 +94,6 @@ import {
 } from "../settings";
 import type { AssistantView, InteractiveModeContext, PendingTool } from "../types";
 import { judgeAssistantReplyReaction } from "../assistant-reaction";
-import { classifyOperatorMessage, type OperatorFrustration } from "../interactive/operator-frustration";
 import { feedback, noticeFeedback } from "../view-model/chrome/status-notice";
 import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "../utils/displaceable";
 import { requestUsage, TurnUsageTally } from "../view-model/overlays/usage-row";
@@ -267,6 +266,12 @@ function normalizeIntent(intent: unknown): string | undefined {
 
 function workingIntentLabel(intent: unknown): string | undefined {
 	return typeof intent === "string" ? normalizeIntent(toolIntentLabel(intent)) : undefined;
+}
+
+/** The newest of a titles block's lines, as working-line text. */
+function latestThinkingTitle(thinking: string): string | undefined {
+	const titles = thinking.trimEnd();
+	return normalizeIntent(titles.slice(titles.lastIndexOf("\n") + 1));
 }
 
 /** Ids per kind the awaiting working row lists before collapsing the rest to `+N`. */
@@ -530,6 +535,14 @@ export class EventController {
 	#mainRetryPending = false;
 	/** {@link #stoppedWaiting} for the main session's run status, consumed by its `agent_end`. */
 	#mainStoppedWaiting = false;
+	/** Intents of the main run's executing tool calls, by call id, the newest started last. */
+	readonly #mainToolIntents = new Map<string, string>();
+	/** What the main run is doing: its latest tool intent or thinking title. */
+	#mainIntent: string | undefined;
+	/** The call `#mainIntent` names, undefined for a thinking title. */
+	#mainIntentCallId: string | undefined;
+	/** What the paused main run waits on, which takes precedence over its intent. */
+	#mainWait: RunActivity | undefined;
 	// Coalescing window for `message_update` events at the subscription boundary.
 	// `message_update` carries the CUMULATIVE assistant message (every update
 	// re-lists all content blocks), so when a burst of deltas arrives faster than
@@ -571,10 +584,6 @@ export class EventController {
 		  }
 		| undefined;
 	readonly #pendingAssistantReactions = new WeakSet<object>();
-	/** Newer prompts and view changes invalidate slower status-line classifications. */
-	#operatorFrustrationGeneration = 0;
-	/** Live events can be delivered twice at a focus boundary; keep a bounded idempotency window. */
-	#operatorFrustrationKeys = new Set<string>();
 	static readonly #MESSAGE_UPDATE_COALESCE_MS = 33;
 
 	constructor(private ctx: InteractiveModeContext) {
@@ -1308,7 +1317,54 @@ export class EventController {
 				this.#mainRunning = true;
 				this.#mainRunGeneration++;
 				setRunStatus({ state: "working" });
+				this.#resetMainActivity();
 				this.#syncTerminalProgress();
+				return;
+			case "tool_execution_start": {
+				const intent = this.#mainToolIntent(event);
+				if (intent === undefined) return;
+				this.#mainToolIntents.delete(event.toolCallId);
+				this.#mainToolIntents.set(event.toolCallId, intent);
+				this.#setMainIntent(event.toolCallId, intent);
+				return;
+			}
+			case "tool_execution_end": {
+				if (!this.#mainToolIntents.delete(event.toolCallId) || this.#mainIntentCallId !== event.toolCallId) return;
+				let newest: [id: string, intent: string] | undefined;
+				for (const entry of this.#mainToolIntents) newest = entry;
+				if (newest !== undefined) this.#setMainIntent(...newest);
+				return;
+			}
+			case "message_update": {
+				if (event.message.role !== "assistant") return;
+				const block = event.message.content.at(-1);
+				if (block?.type !== "thinking" || !block.titles) return;
+				const title = latestThinkingTitle(block.thinking);
+				if (title !== undefined) this.#setMainIntent(undefined, title);
+				return;
+			}
+			case "message_end": {
+				const { message } = event;
+				if (message.role !== "assistant" || message.stopReason === "aborted" || message.stopReason === "error")
+					return;
+				if (this.#mainToolIntents.size > 0 || message.content.some(block => block.type === "toolCall")) return;
+				this.#setMainIntent(undefined, undefined);
+				return;
+			}
+			case "agent_pause": {
+				const session = this.ctx.session;
+				if (!event.yielded || session.wakeSources === undefined) return;
+				this.#mainWait = () => formatAsyncWaitLabel(session.wakeSources);
+				this.#publishMainActivity();
+				return;
+			}
+			case "advisor_catchup_start":
+				this.#mainWait = formatAdvisorWaitLabel(event.advisors);
+				this.#publishMainActivity();
+				return;
+			case "advisor_catchup_end":
+				this.#mainWait = undefined;
+				this.#publishMainActivity();
 				return;
 			case "auto_retry_start":
 				this.#mainRetryPending = true;
@@ -1335,6 +1391,7 @@ export class EventController {
 				return;
 			case "agent_end": {
 				this.#mainRunEnds++;
+				this.#resetMainActivity();
 				const stoppedWaiting = this.#mainStoppedWaiting;
 				this.#mainStoppedWaiting = false;
 				const status = stoppedWaiting
@@ -1345,6 +1402,38 @@ export class EventController {
 				return;
 			}
 		}
+	}
+
+	/** The intent a main-run tool call states, else the one its tool derives from its arguments. */
+	#mainToolIntent(event: Extract<AgentSessionEvent, { type: "tool_execution_start" }>): string | undefined {
+		const stated = workingIntentLabel(event.intent ?? (isRecord(event.args) ? event.args[INTENT_FIELD] : undefined));
+		if (stated !== undefined) return stated;
+		const tool = this.ctx.session.getToolByName(event.toolName);
+		if (typeof tool?.intent !== "function") return undefined;
+		try {
+			return normalizeIntent(tool.intent(event.args));
+		} catch {
+			return undefined;
+		}
+	}
+
+	#setMainIntent(toolCallId: string | undefined, intent: string | undefined): void {
+		this.#mainIntentCallId = toolCallId;
+		if (intent === this.#mainIntent) return;
+		this.#mainIntent = intent;
+		this.#publishMainActivity();
+	}
+
+	#publishMainActivity(): void {
+		setRunActivity(this.#mainWait ?? this.#mainIntent);
+	}
+
+	#resetMainActivity(): void {
+		this.#mainToolIntents.clear();
+		this.#mainIntentCallId = undefined;
+		this.#mainIntent = undefined;
+		this.#mainWait = undefined;
+		this.#publishMainActivity();
 	}
 
 	/**
@@ -1397,6 +1486,7 @@ export class EventController {
 		if (this.ctx.viewSession === this.ctx.session) this.#retryPending = false;
 		this.#mainStoppedWaiting = false;
 		this.#heldMainStatus = undefined;
+		this.#resetMainActivity();
 		if (!this.#viewRunning) {
 			setRunStatus({ state: "idle" });
 		}
@@ -1409,8 +1499,6 @@ export class EventController {
 	 * that is no longer shown stops counting: with main idle, the status goes idle.
 	 */
 	retargetView(target: AgentViewSession, running: boolean): void {
-		this.#operatorFrustrationGeneration++;
-		this.ctx.statusLine.setFrustrationStatus({ target: "unknown" });
 		const other = target !== this.ctx.session;
 		const viewRunning = other && running;
 		if (this.#viewRunning && !viewRunning && !this.#mainRunning) {
@@ -2415,59 +2503,7 @@ export class EventController {
 		const sessionId = manager.getSessionId();
 		const branchRevision = manager.branchNavigationRevision;
 		const text = textContent(message.content);
-
-		const messageKey = sessionMessagePersistenceKey(message);
-		const dedupeKey = `${sessionId}:${messageKey ?? message.timestamp}`;
-		if (this.#operatorFrustrationKeys.has(dedupeKey)) return;
 		this.#lastOperatorMessage = { session, sessionId, branchRevision, text };
-		this.#operatorFrustrationKeys.add(dedupeKey);
-		if (this.#operatorFrustrationKeys.size > 128) {
-			const oldest = this.#operatorFrustrationKeys.values().next().value;
-			if (oldest !== undefined) this.#operatorFrustrationKeys.delete(oldest);
-		}
-
-		const generation = ++this.#operatorFrustrationGeneration;
-		this.ctx.statusLine.setFrustrationStatus({ target: "unknown" });
-		if (this.ctx.statusLine.isFrustrationEnabled()) {
-			void this.#classifyOperatorMessage(session, sessionId, branchRevision, generation, text);
-		}
-	}
-
-	async #classifyOperatorMessage(
-		session: InteractiveModeContext["session"],
-		sessionId: string,
-		branchRevision: number,
-		generation: number,
-		text: string,
-	): Promise<void> {
-		let result: OperatorFrustration = { target: "unknown" };
-		try {
-			const judge = resolveJudge({
-				settings: session.settings,
-				registry: session.modelRegistry,
-				sessionModel: session.model,
-				sessionId,
-				metadataResolver: provider => session.agent.metadataForProvider(provider),
-				purpose: "assistant-reaction",
-				onUsage: journalJudgmentUsage(session.sessionManager),
-				telemetry: session.agent.telemetry,
-				cache: sharedJudgmentCache(),
-			});
-			result = await classifyOperatorMessage(text, judge);
-		} catch {
-			// The status line is a best-effort hint; no unavailable judge changes the turn.
-		}
-		if (
-			generation !== this.#operatorFrustrationGeneration ||
-			this.ctx.viewSession !== session ||
-			this.ctx.session !== session ||
-			session.sessionManager.getSessionId() !== sessionId ||
-			session.sessionManager.branchNavigationRevision !== branchRevision ||
-			!this.ctx.statusLine.isFrustrationEnabled()
-		) {
-			return;
-		}
-		this.ctx.statusLine.setFrustrationStatus(result);
 	}
 
 	#startAssistantReplyReaction(message: AssistantMessage, view: AssistantView): void {
@@ -2731,6 +2767,12 @@ export class EventController {
 			const blocks = this.ctx.streamingMessage.content;
 			for (let index = blocks.length - 1; index >= 0; index--) {
 				const block = blocks[index];
+				if (block?.type === "thinking" && block.titles) {
+					const title = latestThinkingTitle(block.thinking);
+					if (!title) continue;
+					this.#setWorkingToolIntent(undefined, title);
+					break;
+				}
 				if (block?.type !== "toolCall" || this.#hasToolCompletion(block.id)) continue;
 				const args = block.arguments;
 				if (!args || typeof args !== "object") continue;
@@ -3625,7 +3667,7 @@ export class EventController {
 			label: `${reasonText}${actionLabel}…`,
 			startedAt: Date.now(),
 			variant: { kind: "compaction" },
-			interruptKey: this.ctx.maintenanceInterruptKey(),
+			interruptKey: this.ctx.viewInterruptKey(),
 		};
 	}
 
@@ -3641,12 +3683,12 @@ export class EventController {
 
 	#showAutoCompactionRow(event: Extract<AgentSessionEvent, { type: "auto_compaction_start" }>): void {
 		// Replaces the turn's row; while a subagent is focused Esc returns to main
-		// instead of cancelling (#2819), so the row offers no cancel then.
+		// instead of cancelling (#2819), so the row names no cancel key then.
 		if (this.ctx.viewSession === this.ctx.session) {
 			const tracked = this.#compactionWorkingSpecs.get(this.ctx.session);
 			if (tracked?.kind === "maintenance") return;
 			if (tracked?.kind === "compaction") {
-				const spec = { ...tracked.spec, interruptKey: this.ctx.maintenanceInterruptKey() };
+				const spec = { ...tracked.spec, interruptKey: this.ctx.viewInterruptKey() };
 				this.ctx.showWorking("compaction", spec);
 				return;
 			}
@@ -3661,7 +3703,7 @@ export class EventController {
 		const view = this.ctx.viewSession;
 		const tracked = this.#compactionWorkingSpecs.get(view);
 		if (tracked?.kind === "compaction") {
-			this.ctx.showWorking("compaction", { ...tracked.spec, interruptKey: this.ctx.maintenanceInterruptKey() });
+			this.ctx.showWorking("compaction", { ...tracked.spec, interruptKey: this.ctx.viewInterruptKey() });
 			return;
 		}
 		const spec = this.#buildAutoCompactionSpec(event);
@@ -3792,7 +3834,7 @@ export class EventController {
 				reason: reason || undefined,
 				...(resetMs !== undefined && resetMs > 0 ? { resetAt: startedAt + resetMs } : {}),
 			},
-			interruptKey: this.ctx.maintenanceInterruptKey(),
+			interruptKey: this.ctx.viewInterruptKey(),
 		});
 	}
 

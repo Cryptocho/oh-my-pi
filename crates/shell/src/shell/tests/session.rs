@@ -1415,6 +1415,63 @@ async fn fork_starts_from_the_state_before_the_running_command() {
 	assert_eq!(run_ok(&shell, "printf %s \"$PI_FORK_VAR\"").await, "during");
 }
 
+/// A fork hides a live job owned by its source, but keeps following that job
+/// through another fork and can collect its status once the source ends it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_hides_live_source_jobs_until_they_finish() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().expect("source job directory");
+	let source = Shell::new(None);
+	let go = quote_arg(&dir.path().join("go").to_string_lossy());
+	run_ok(
+		&source,
+		&format!("serve() {{ while [ ! -e {go} ]; do sleep 0.01; done; return 3; }}; serve &"),
+	)
+	.await;
+
+	let fork = source.fork();
+	assert_eq!(run_ok(&fork, "jobs; jobs -l; jobs -p; jobs -r").await, "");
+	assert_eq!(
+		run_ok(&fork, "jobs %1 | grep -c 'Running .* &  (from another session)$'").await,
+		"1\n"
+	);
+	assert_eq!(run_ok(&fork, "wait %1 2>/dev/null; echo $?").await, "127\n");
+	assert_eq!(run_ok(&fork, "kill %1 2>/dev/null; echo $?").await, "1\n");
+	assert_eq!(run_ok(&fork, "(exit 3) & wait; echo $?").await, "0\n");
+
+	let nested = fork.fork();
+	let command = format!(
+		": > {go}; until jobs | grep -q 'Exit 3 .*  (from another session)$'; do sleep 0.01; done; \
+		 wait %1; echo $?"
+	);
+	let seen = time::timeout(Duration::from_secs(5), run_ok(&nested, &command))
+		.await
+		.expect("nested fork never observed the source job ending");
+	assert_eq!(seen, "3\n");
+	assert_eq!(run_ok(&source, "wait %1; echo $?").await, "3\n");
+}
+
+/// Once the shell that owns a running job goes away, every fork reports that
+/// job as lost instead of waiting forever.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_reports_source_job_lost_with_status_137() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().expect("source job directory");
+	let source = Shell::new(None);
+	let go = quote_arg(&dir.path().join("go").to_string_lossy());
+	run_ok(&source, &format!("serve() {{ while [ ! -e {go} ]; do sleep 0.01; done; }}; serve &"))
+		.await;
+	let fork = source.fork();
+	drop(source);
+
+	let seen = time::timeout(Duration::from_secs(5), run_ok(&fork, "wait %1; echo $?"))
+		.await
+		.expect("fork never observed its source session ending");
+	assert_eq!(seen, "137\n");
+}
+
 /// `adopt` carries what a fork of a busy shell set back into it: forks taken
 /// afterwards see it at once, the shell takes it when its command ends, a
 /// name both changed keeps the value of the command that ended last, and the

@@ -61,6 +61,8 @@ export class WorkingRows {
 		this.#host.status.row.set({
 			kind: "working",
 			spec: {
+				// A turn can stop by click when Escape leaves a viewed subagent; maintenance is main-owned.
+				stoppable: kind !== "maintenance",
 				...spec,
 				...(accent ? { accent } : {}),
 				...(shimmer ? { shimmer } : {}),

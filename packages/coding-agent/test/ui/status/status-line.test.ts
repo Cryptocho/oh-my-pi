@@ -65,6 +65,19 @@ describe("status segment gallery", () => {
 	});
 });
 
+test("custom layouts continue rendering their configured non-emotion segments", () => {
+	const settings: StatusLineSettings = {
+		preset: "custom",
+		leftSegments: ["model", "context_pct"],
+		rightSegments: ["cost"],
+	};
+	expect(statusSegs(settings, corpusStatusFacts()).map(segment => segment.key)).toEqual([
+		"model",
+		"context_pct",
+		"cost",
+	]);
+});
+
 test("compact automatic thinking distinguishes pending, low and high in the model prefix", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }));
 	const { symbols } = env.theme();

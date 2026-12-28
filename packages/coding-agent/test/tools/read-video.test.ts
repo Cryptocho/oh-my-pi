@@ -1,7 +1,7 @@
 /**
  * Video reads through system ffmpeg: a bare read returns a contact-sheet
- * preview grid plus a metadata text block, while `:frame` / `:timestamp`
- * selectors extract a single frame. Requires ffmpeg + ffprobe on PATH.
+ * preview grid plus metadata; `:frame` / `:timestamp` extract a frame and
+ * `:start-end` reads a selected clip. Requires ffmpeg + ffprobe on PATH.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -11,6 +11,8 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { VideoReadTool } from "@oh-my-pi/pi-coding-agent/tools/video-read";
+import { probeVideo } from "@oh-my-pi/pi-coding-agent/utils/video";
 import { $which, removeWithRetries } from "@oh-my-pi/pi-utils";
 
 const hasFfmpeg = Boolean($which("ffmpeg") && $which("ffprobe"));
@@ -47,6 +49,36 @@ async function ffmpeg(args: string): Promise<Buffer> {
 	const [stdout, exit] = await Promise.all([new Response(child.stdout).arrayBuffer(), child.exited]);
 	expect(exit).toBe(0);
 	return Buffer.from(stdout);
+}
+
+async function pixelAt(imagePath: string, x: number, y: number): Promise<[number, number, number]> {
+	const pixel = await ffmpeg(
+		`-i ${imagePath} -vf crop=1:1:${x}:${y},format=rgb24 -frames:v 1 -f rawvideo -pix_fmt rgb24 pipe:1`,
+	);
+	return [pixel[0]!, pixel[1]!, pixel[2]!];
+}
+
+async function videoPixelAt(videoPath: string, time: number): Promise<[number, number, number]> {
+	const pixel = await ffmpeg(
+		`-ss ${time} -i ${videoPath} -vf scale=1:1 -frames:v 1 -f rawvideo -pix_fmt rgb24 pipe:1`,
+	);
+	return [pixel[0]!, pixel[1]!, pixel[2]!];
+}
+
+async function createColorClip(filePath: string): Promise<void> {
+	await ffmpeg(
+		`-y -f lavfi -i color=c=red:s=64x64:r=2:d=2 -f lavfi -i color=c=blue:s=64x64:r=2:d=6 -f lavfi -i color=c=lime:s=64x64:r=2:d=4 -filter_complex [0:v][1:v][2:v]concat=n=3:v=1:a=0[outv] -map [outv] -c:v libx264 -pix_fmt yuv420p ${filePath}`,
+	);
+}
+
+function colorName([red, green, blue]: [number, number, number]): string {
+	return red > green * 1.5 && red > blue * 1.5
+		? "red"
+		: green > red * 1.5 && green > blue * 1.5
+			? "green"
+			: blue > red * 1.5 && blue > green * 1.5
+				? "blue"
+				: "other";
 }
 
 describe.skipIf(!hasFfmpeg)("read video", () => {
@@ -102,8 +134,9 @@ describe.skipIf(!hasFfmpeg)("read video", () => {
 		expect(hasImage(suffixed)).toBe(true);
 	});
 
-	it("rejects line ranges with a video-specific hint, and image questions", async () => {
-		expect(await errorOf(tool.execute("call", { path: `${clipPath}:50-200` }))).toContain(":<frame>");
+	it("routes numeric and clock range selectors to video and keeps image questions unsupported", async () => {
+		expect(await errorOf(tool.execute("call", { path: `${clipPath}:90-95` }))).toContain("starts past the end");
+		expect(await errorOf(tool.execute("call", { path: `${clipPath}:1:30-1:35` }))).toContain("starts past the end");
 		expect(await errorOf(tool.execute("call", { path: `${clipPath}?q=Describe this video` }))).toContain(
 			"The ?q= selector only supports images",
 		);
@@ -113,6 +146,98 @@ describe.skipIf(!hasFfmpeg)("read video", () => {
 		const result = await new ReadTool(makeSession(testDir, true)).execute("call", { path: clipPath });
 		expect(textOf(result)).toContain("320x240");
 		expect(hasImage(result)).toBe(false);
+	});
+
+	it("sends an image model an ordered contact sheet drawn only from the requested range", async () => {
+		const colorClip = path.join(testDir, "colors.mp4");
+		await createColorClip(colorClip);
+		const result = await tool.execute("call", { path: `${colorClip}:2-10` });
+		expect(textOf(result)).toContain("Video clip preview");
+		expect(textOf(result)).toContain("Selected range: 2-10 (8.0s)");
+		const image = result.content.find(block => block.type === "image");
+		if (image?.type !== "image") throw new Error("expected a range preview image");
+		const sheetPath = path.join(testDir, "range-sheet.png");
+		await Bun.write(sheetPath, Buffer.from(image.data, "base64"));
+
+		const colors = await Promise.all(
+			[
+				[160, 160],
+				[480, 160],
+				[800, 160],
+				[160, 480],
+				[480, 480],
+				[800, 480],
+			].map(([x, y]) => pixelAt(sheetPath, x!, y!)),
+		);
+		expect(colors.map(colorName)).toEqual(["blue", "blue", "blue", "blue", "blue", "green"]);
+	});
+
+	it("keeps native video_read references pointed at a durable clip bounded to the selection", async () => {
+		const colorClip = path.join(testDir, "native-colors.mp4");
+		await createColorClip(colorClip);
+		const nativeModel = {
+			id: "native-video-read",
+			input: ["text", "image"],
+			compat: { supportsVideoRead: true },
+		};
+		const session = {
+			...makeSession(testDir),
+			getActiveModel: () => nativeModel,
+			keepMediaFile: async (sourcePath: string) => {
+				const keptPath = path.join(testDir, "kept-range.mp4");
+				await fs.copyFile(sourcePath, keptPath);
+				return { url: keptPath, filePath: keptPath };
+			},
+		} as unknown as ToolSession;
+		const result = await new ReadTool(session).execute("call", { path: `${colorClip}:2-10` });
+		const reference = result.content.find(block => block.type === "video");
+		if (reference?.type !== "video") throw new Error("expected a native video reference");
+		expect(reference.sourcePath).not.toBe(colorClip);
+		const clipMeta = await probeVideo(reference.sourcePath);
+		expect(clipMeta.durationSec).toBeGreaterThanOrEqual(7.5);
+		expect(clipMeta.durationSec).toBeLessThanOrEqual(8.5);
+		expect(colorName(await videoPixelAt(reference.sourcePath, 0.5))).toBe("blue");
+		expect(colorName(await videoPixelAt(reference.sourcePath, 7.5))).toBe("green");
+
+		const videoRead = new VideoReadTool({
+			resolveVideoAttachment: (videoId: string) =>
+				videoId === reference.videoId ? reference.sourcePath : undefined,
+		} as unknown as ToolSession);
+		const inspected = await videoRead.execute("inspect", { action: "metadata", video_id: reference.videoId });
+		expect(textOf(inspected)).toContain("8s");
+	});
+
+	it("describes the selected interval for a text-only model", async () => {
+		const result = await new ReadTool(makeSession(testDir, true)).execute("call", { path: `${clipPath}:0-5` });
+		expect(textOf(result)).toContain("Selected range: 0-5 (5.0s)");
+		expect(hasImage(result)).toBe(false);
+	});
+
+	it("keeps the first low-fps frame and excludes the frame at the half-open range end", async () => {
+		const lowFpsPath = path.join(testDir, "low-fps.mp4");
+		await ffmpeg(
+			`-y -f lavfi -i color=c=red:s=64x64:r=1:d=1 -f lavfi -i color=c=lime:s=64x64:r=1:d=2 -filter_complex [0:v][1:v]concat=n=2:v=1:a=0[outv] -map [outv] -c:v libx264 -pix_fmt yuv420p ${lowFpsPath}`,
+		);
+		const result = await tool.execute("call", { path: `${lowFpsPath}:0-0.9` });
+		expect(textOf(result)).toContain("1 ordered frames");
+		const image = result.content.find(block => block.type === "image");
+		if (image?.type !== "image") throw new Error("expected the one in-range frame");
+		const sheetPath = path.join(testDir, "low-fps-range.png");
+		await Bun.write(sheetPath, Buffer.from(image.data, "base64"));
+		const colors = await Promise.all(
+			[
+				[160, 160],
+				[480, 160],
+				[800, 160],
+				[160, 480],
+				[480, 480],
+				[800, 480],
+			].map(([x, y]) => pixelAt(sheetPath, x!, y!)),
+		);
+		expect(colors.map(colorName)).toEqual(["red", "other", "other", "other", "other", "other"]);
+
+		const emptyError = await errorOf(tool.execute("call", { path: `${lowFpsPath}:0.1-0.9` }));
+		expect(emptyError).toContain("No frames fall within video range '0.1-0.9'");
 	});
 });
 

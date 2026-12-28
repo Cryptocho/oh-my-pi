@@ -1323,6 +1323,29 @@ describe("fleet", () => {
 		});
 	});
 
+	it("offers Kill, not Stop turn, for an agent running elsewhere", () => {
+		const f = fixture();
+		f.sessions.push(observed("Remote", "active", { recentTools: [{ tool: "read", args: "a.ts", endMs: 1_000 }] }));
+		f.refs.push({ ...ref("Remote", "running", 1), runsElsewhere: true });
+		const { tray } = fleetHost(f);
+		const item = build(f).items.find(row => row.ref === "Remote");
+		expect(item).toMatchObject({ runsElsewhere: true });
+		expect(card(tray.describe(), "Remote").p?.actions).toMatchObject({
+			menu: [
+				{ id: "agent.steer=Remote", label: "Steer…", danger: false },
+				{ id: "tray.kill=Remote", label: "Kill", danger: true },
+			],
+		});
+
+		tray.act("tray.peek", "Remote");
+		const look = children(tray.describe()).find(node => role(node) === "omp.tray.peek")!;
+		expect(
+			children(children(look)[0]!)
+				.filter(node => node.k === "button")
+				.map(node => (node.p?.actions as { click?: string } | undefined)?.click),
+		).toEqual(["tray.open=Remote", "tray.kill=Remote", "tray.peek="]);
+	});
+
 	it("routes retry, stop, kill and thread by item and state", () => {
 		const f = fixture();
 		f.sessions.push(observed("Live", "active"), observed("Broke", "failed"), observed("Fine", "completed"));

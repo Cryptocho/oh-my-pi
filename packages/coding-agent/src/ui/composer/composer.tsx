@@ -149,6 +149,9 @@ import { actionKbd, actionKey, formatTooltipKey } from "../keys/hints";
  */
 export const FOCUS_ACTION = "focus:";
 
+/** Return from a mode chip to chat without treating the click as Stop. */
+export const BACK_ACTION = "composer.back";
+
 /** Action that cancels the pending compaction: Backspace at offset 0, or a click on Tern's context-meter mark. */
 export const CANCEL_COMPACTION_ACTION = "compaction.cancel";
 
@@ -1825,21 +1828,37 @@ export class Composer {
 	 * Remember a prompt for Up/Down recall (and in the history store). The text of the last
 	 * submission the app received recalls as that draft, chips and attachments included.
 	 */
-	addToHistory(text: string, richText?: RichText): void {
+	addToHistory(
+		text: string,
+		richText?: RichText,
+		attachments?: { readonly images?: readonly DraftImage[]; readonly imageLinks?: readonly (string | undefined)[] },
+	): void {
 		const trimmed = text.trim();
+		const images = attachments?.images ?? [];
 		const submitted = this.#submitted;
-		if (submitted && submitted.sent.trim() === trimmed) {
+		if (submitted && submitted.sent.trim() === trimmed && images.length === 0) {
 			this.#submitted = undefined;
 			const safe = richTextToPlainCopy(submitted.entry.state!.document.toRichText()).trim();
 			if (safe) this.#persistHistory?.(safe);
 			this.#remember(submitted.entry);
 			return;
 		}
-		if (richText !== undefined) {
-			const safe = richTextToPlainCopy(richText).trim();
+		if (richText !== undefined || images.length > 0) {
+			const content =
+				richText ?? legacyTextToRichText(text, { imageCount: images.length, imageLinks: attachments?.imageLinks });
+			const safe = richTextToPlainCopy(content).trim();
 			if (safe) this.#persistHistory?.(safe);
-			const document = AtomDocument.fromRichText(richText, this.#symbols);
-			if (document.text.trim()) this.#remember({ text: document.text, state: { document, images: [], links: [] } });
+			const document = AtomDocument.fromRichText(content, this.#symbols, images);
+			if (document.text.trim() || images.length > 0) {
+				this.#remember({
+					text: document.text,
+					state: {
+						document,
+						images: [...images],
+						links: images.map((_, index) => attachments?.imageLinks?.[index]),
+					},
+				});
+			}
 			return;
 		}
 		if (!trimmed) return;
@@ -3172,7 +3191,7 @@ export class Composer {
 						align="center"
 						gap="xs"
 						title={`Messaging tangent ${tangent} · back to Main  ${key}`}
-						actions={{ click: "interrupt" }}
+						actions={{ click: BACK_ACTION }}
 					>
 						<icon key="icon" name="branch" />
 						<text key="label" spans={[{ s: "accent strong", t: tangent }]} wrap="none" />
@@ -3280,7 +3299,7 @@ export class Composer {
 					actions={{ click: "interrupt" }}
 					role="omp.composer.stop"
 					text="Stop"
-					title="Stop  esc"
+					title={this.#state().viewing ? `Stop ${this.#state().viewing?.at(-1)}` : "Stop  esc"}
 					tone="error"
 				/>
 			) : (

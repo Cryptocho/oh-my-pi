@@ -41,6 +41,7 @@ import type {
 	AgentModelSelectionState,
 	AgentSessionAdvisorOverview,
 	AgentSessionHandle,
+	InheritedContext,
 	AgentViewToolSchema,
 	ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
@@ -431,6 +432,7 @@ export type SessionHostProtocol = {
 	setGlobalFastMode: RpcMethod<[enabled: boolean], boolean>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
 	reloadContext: RpcMethod<[keepCache?: boolean], boolean>;
+	inheritableContext: RpcMethod<[], InheritedContext>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
 	/** Start (true) or stop (false) forwarding the full event stream and the view state. */
 	watch: RpcMethod<[on: boolean], void>;
@@ -442,6 +444,7 @@ export type SessionHostProtocol = {
 	 * never be delivered.
 	 */
 	popQueuedMessage: RpcMethod<[id: string], void>;
+	withdrawQueuedInput: RpcMethod<[], RestoredQueuedMessage[]>;
 	setTodoPhases: RpcMethod<[phases: TodoPhase[]], void>;
 	appendCustomEntry: RpcMethod<[customType: string, data: unknown], void>;
 	appendModelUsage: RpcMethod<[usage: ModelUsageRecord, owner: { sessionId: string; parentId: string | null }], void>;
@@ -537,6 +540,7 @@ export type SessionBridgeProtocol = {
 	setGlobalFastMode: RpcMethod<[session: AgentSessionHandle, enabled: boolean], boolean>;
 	setWorkPoolYieldItems: RpcMethod<[session: AgentSessionHandle, items: readonly WorkPoolYieldItem[]], void>;
 	reloadContext: RpcMethod<[session: AgentSessionHandle, keepCache?: boolean], boolean>;
+	inheritableContext: RpcMethod<[session: AgentSessionHandle], InheritedContext>;
 	emitIrcRelayObservation: RpcMethod<[session: AgentSessionHandle, record: CustomMessage], void>;
 };
 

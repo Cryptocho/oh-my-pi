@@ -282,8 +282,6 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 				context: { tokens: 0, window: 0, percent: null },
 			}) as unknown as StatusFacts,
 		settings: () => ({}) as StatusLineSettings,
-		isFrustrationEnabled: () => false,
-		setFrustrationStatus: vi.fn(),
 		refresh: vi.fn(),
 		refreshVcs: vi.fn(),
 		resetActiveTime: vi.fn(),
@@ -361,7 +359,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		ensureWorkingRow: vi.fn(() => {
 			working ??= "turn";
 		}),
-		maintenanceInterruptKey: () => "escape",
+		viewInterruptKey: () => "escape",
 		session,
 		get viewSession() {
 			return viewSession ?? this.session;

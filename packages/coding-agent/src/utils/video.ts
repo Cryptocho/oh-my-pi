@@ -29,22 +29,52 @@ export function videoMimeForPath(filePath: string): string | undefined {
 	return VIDEO_MIME_BY_EXT[path.extname(filePath).toLowerCase()];
 }
 
-/** Frame (`clip.mp4:412`) or timestamp (`clip.mp4:1h5m42s`) subread selector. */
-export type VideoSelector = { kind: "frame"; frame: number } | { kind: "time"; seconds: number; raw: string };
+/** Frame (`clip.mp4:412`), timestamp (`clip.mp4:1h5m42s`), or time range (`clip.mp4:90-95`) subread selector. */
+export type VideoSelector =
+	| { kind: "frame"; frame: number }
+	| { kind: "time"; seconds: number; raw: string }
+	| { kind: "range"; startSec: number; endSec: number; raw: string };
+export type VideoTimeRange = Extract<VideoSelector, { kind: "range" }>;
 
 const FRAME_SELECTOR_RE = /^(?:f|frame)?(\d+)$/i;
 const COLON_TIMESTAMP_RE = /^(?:(\d+):)?([0-5]?\d):([0-5]?\d(?:\.\d+)?)$/;
 const UNIT_TIMESTAMP_RE = /^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?$/i;
 const BARE_SECONDS_RE = /^\d+\.\d+$/;
+const RANGE_SECONDS_RE = /^\d+(?:\.\d+)?$/;
+
+function parseVideoRangeEndpoint(value: string): number | null {
+	const trimmed = value.trim();
+	if (RANGE_SECONDS_RE.test(trimmed)) {
+		const seconds = Number.parseFloat(trimmed);
+		return Number.isFinite(seconds) ? seconds : null;
+	}
+	const seconds = parseVideoTimestamp(trimmed);
+	return seconds !== null && Number.isFinite(seconds) ? seconds : null;
+}
+
+/** Parse a `:start-end` range in seconds, `MM:SS`, `HH:MM:SS`, or unit durations. */
+export function parseVideoTimeRange(sel: string | undefined): VideoTimeRange | null {
+	if (!sel) return null;
+	const raw = sel.trim();
+	const dash = raw.indexOf("-");
+	if (dash <= 0 || dash !== raw.lastIndexOf("-")) return null;
+	const startSec = parseVideoRangeEndpoint(raw.slice(0, dash));
+	const endSec = parseVideoRangeEndpoint(raw.slice(dash + 1));
+	if (startSec === null || endSec === null || endSec <= startSec) return null;
+	return { kind: "range", startSec, endSec, raw };
+}
 
 /**
  * Parse a read-selector suffix for a video path. Bare integers are frame
- * indices; colon/unit timestamps and fractional seconds are seek positions.
+ * indices; colon/unit timestamps and fractional seconds are seek positions;
+ * `start-end` selects a time range.
  * Returns null when the suffix is not video-selector-shaped.
  */
 export function parseVideoSelector(sel: string | undefined): VideoSelector | null {
 	if (sel === undefined || sel.length === 0) return null;
 	const trimmed = sel.trim();
+	const range = parseVideoTimeRange(trimmed);
+	if (range) return range;
 	const frameMatch = FRAME_SELECTOR_RE.exec(trimmed);
 	// A bare integer is always a frame index — timestamps need a unit, a colon,
 	// or a fraction, so `:412` means frame 412 while `:42s` seeks to 42 seconds.
@@ -78,7 +108,7 @@ export function parseVideoTimestamp(value: string): number | null {
 }
 
 /**
- * Split a trailing video selector off a raw read path (`clip.mp4:1h5m42s`).
+ * Split a trailing video selector off a raw read path (`clip.mp4:1h5m42s` or `clip.mp4:1:30-1:35`).
  * Pure string split — the caller checks the base resolves to a video file so
  * real filenames containing colons keep precedence.
  */
@@ -383,7 +413,7 @@ async function tileThumbs(
  */
 export async function extractVideoFramePng(
 	absolutePath: string,
-	selector: VideoSelector,
+	selector: Extract<VideoSelector, { kind: "frame" | "time" }>,
 	signal?: AbortSignal,
 ): Promise<VideoPng> {
 	const tmp = await TempDir.create("omp-video-frame-");
@@ -417,6 +447,55 @@ export async function extractVideoFramePng(
 	} finally {
 		await tmp.remove().catch(() => {});
 	}
+}
+
+/**
+ * Re-encode one selected range to a self-contained MP4 so native video readers
+ * can inspect the clip without regaining access to frames outside the range.
+ */
+export async function sliceVideoToFile(
+	absolutePath: string,
+	range: VideoTimeRange,
+	outputPath: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	if (
+		!Number.isFinite(range.startSec) ||
+		!Number.isFinite(range.endSec) ||
+		range.startSec < 0 ||
+		range.endSec <= range.startSec
+	) {
+		throw new VideoError("Invalid video time range.");
+	}
+	await runFfmpeg(
+		[
+			"-ss",
+			String(range.startSec),
+			"-i",
+			absolutePath,
+			"-t",
+			String(range.endSec - range.startSec),
+			"-map",
+			"0:v:0",
+			"-map",
+			"0:a:0?",
+			"-c:v",
+			"libx264",
+			"-preset",
+			"veryfast",
+			"-crf",
+			"23",
+			"-c:a",
+			"aac",
+			"-b:a",
+			"128k",
+			"-movflags",
+			"+faststart",
+			outputPath,
+		],
+		signal,
+	);
+	if (Bun.file(outputPath).size === 0) throw new VideoError("Could not create the selected video clip.");
 }
 
 /** ffmpeg `-q:v` JPEG qualities for HEIF stills: near-lossless, then a pass under half that size. */
@@ -473,38 +552,55 @@ const CONTACT_SHEET_COLS = 3;
 const CONTACT_SHEET_THUMB_WIDTH = 320;
 
 /**
- * Build a contact-sheet preview: evenly spaced frames across the duration,
- * tiled into one PNG. Input seeks keep each extraction cheap even on long
- * files; the tile pass only ever sees thumbnail-sized inputs.
+ * Build a contact-sheet preview: evenly spaced frames across the duration or
+ * selected range, tiled into one PNG. Input seeks keep each extraction cheap
+ * even on long files; the tile pass only ever sees thumbnail-sized inputs.
  */
 export async function buildVideoContactSheetPng(
 	absolutePath: string,
 	meta: VideoMetadata,
 	signal?: AbortSignal,
+	range?: VideoTimeRange,
 ): Promise<ContactSheet> {
 	const thumbs = CONTACT_SHEET_THUMBS;
 	const cols = CONTACT_SHEET_COLS;
 	const rows = Math.ceil(thumbs / cols);
 	const tmp = await TempDir.create("omp-video-sheet-");
 	try {
-		const duration = meta.durationSec;
+		if (range && meta.durationSec !== undefined && range.startSec >= meta.durationSec) {
+			throw new VideoError(
+				`No frame at ${range.startSec}s — it may be past the end of the video (${meta.durationSec.toFixed(1)}s).`,
+			);
+		}
+		const start = range?.startSec ?? 0;
+		const end = range ? Math.min(range.endSec, meta.durationSec ?? range.endSec) : meta.durationSec;
+		const duration = end === undefined ? undefined : end - start;
 		const times: number[] =
 			duration !== undefined && duration > 0
-				? Array.from({ length: thumbs }, (_, i) => (duration * (i + 0.5)) / thumbs)
-				: Array.from({ length: thumbs }, (_, i) => i);
+				? range
+					? Array.from({ length: thumbs }, (_, i) => start + (duration * i) / thumbs)
+					: Array.from({ length: thumbs }, (_, i) => start + (duration * (i + 0.5)) / thumbs)
+				: Array.from({ length: thumbs }, (_, i) => start + i);
+		const emptyMessage = range
+			? `No frames fall within video range '${range.raw}'.`
+			: "Could not extract any preview frames from this video.";
 		const thumbPaths = times.map((_, i) => tmp.join(`thumb-${i}.png`));
 		await Promise.all(
 			times.map((time, i) =>
 				runFfmpeg(
 					[
+						...(range ? ["-copyts"] : []),
 						"-ss",
 						String(time),
+						...(end !== undefined && range ? ["-t", String(end - time)] : []),
 						"-i",
 						absolutePath,
 						"-frames:v",
 						"1",
 						"-vf",
-						`scale=${CONTACT_SHEET_THUMB_WIDTH}:-1`,
+						range && end !== undefined
+							? `select='gte(t\\,${time})*lt(t\\,${end})',scale=${CONTACT_SHEET_THUMB_WIDTH}:-1`
+							: `scale=${CONTACT_SHEET_THUMB_WIDTH}:-1`,
 						thumbPaths[i]!,
 					],
 					signal,
@@ -516,7 +612,7 @@ export async function buildVideoContactSheetPng(
 				}),
 			),
 		);
-		const available = materializedThumbs(thumbPaths, "Could not extract any preview frames from this video.");
+		const available = materializedThumbs(thumbPaths, emptyMessage);
 		const sheet = tmp.join("sheet.png");
 		await tileThumbs(available, `${cols}x${rows}`, sheet, signal);
 		const bytes = await Bun.file(sheet)

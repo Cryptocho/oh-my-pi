@@ -303,6 +303,7 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		setGlobalFastMode: (_bridge, session, enabled) => session.setGlobalFastMode(enabled),
 		setWorkPoolYieldItems: (_bridge, session, items) => session.setWorkPoolYieldItems(items),
 		reloadContext: (_bridge, session, keepCache) => session.reloadContext(keepCache),
+		inheritableContext: (_bridge, session) => session.inheritableContext(),
 		emitIrcRelayObservation: (_bridge, session, record) => session.emitIrcRelayObservation(record),
 	};
 }

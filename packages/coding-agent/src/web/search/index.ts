@@ -25,6 +25,8 @@ import { discoverSessionAuthStorage as discoverAuthStorage } from "../../session
 import type { ToolSession } from "../../tools";
 import { throwIfAborted } from "../../tools/tool-errors";
 import { truncateForPrompt } from "../../tools/approval";
+import { linkFullExcerpts, type SaveSpill } from "./excerpts";
+import { rankSnippets, type SnippetRankingCall } from "./passages";
 import {
 	formatSearchProviderFailure,
 	formatSearchProviderFailures,
@@ -43,6 +45,7 @@ import {
 	type SearchFailureDetail,
 	type SearchResponse,
 	type SearchResultDetails,
+	SNIPPET_CHARS,
 } from "./types";
 
 import {
@@ -114,8 +117,12 @@ function searchError(message: string): {
 	};
 }
 
-/** Format response for LLM consumption. `notes` lead the output (e.g. relaxed-constraint warnings). */
-function formatForLLM(response: SearchResponse, notes: readonly string[] = []): string {
+/** Format response for LLM consumption; optional `snippets` replace source snippets by index. */
+function formatForLLM(
+	response: SearchResponse,
+	notes: readonly string[] = [],
+	snippets?: readonly (string | undefined)[],
+): string {
 	const parts: string[] = [];
 	for (const note of notes) {
 		parts.push(`Note: ${note}`);
@@ -133,8 +140,9 @@ function formatForLLM(response: SearchResponse, notes: readonly string[] = []): 
 		const age = formatAge(src.ageSeconds) || src.publishedDate;
 		const agePart = age ? ` (${age})` : "";
 		parts.push(`[${i + 1}] ${src.title}${agePart}\n    ${src.url}`);
-		if (src.snippet) {
-			parts.push(`    ${truncate(src.snippet, 240)}`);
+		const snippet = snippets?.[i] ?? truncate(src.snippet ?? "", SNIPPET_CHARS);
+		if (snippet) {
+			parts.push(`    ${snippet}`);
 		}
 	}
 
@@ -145,7 +153,7 @@ function formatForLLM(response: SearchResponse, notes: readonly string[] = []): 
 			const title = citation.title || citation.url;
 			parts.push(`[${i + 1}] ${title}\n    ${citation.url}`);
 			if (citation.citedText) {
-				parts.push(`    ${truncate(citation.citedText, 240)}`);
+				parts.push(`    ${truncate(citation.citedText, SNIPPET_CHARS)}`);
 			}
 		}
 	}
@@ -227,6 +235,12 @@ interface ExecuteSearchOptions {
 	model?: string;
 	/** Session journal each provider response's usage is billed to; unjournaled when omitted. */
 	usageLedger?: Partial<ModelUsageLedger>;
+	/** The agent's tool call, when this result may use the session's Spotlight experiment. */
+	spotlight?: SnippetRankingCall;
+	/** Session spill hook for full source excerpts. */
+	saveExcerptSpill?: SaveSpill;
+	/** Redaction applied to saved excerpt titles, URLs, and snippets. */
+	sanitizeText?: (text: string) => string;
 }
 
 /**
@@ -305,7 +319,7 @@ function preferHackerNews(chain: RoleChainCandidate[], pool: Model<Api>[]): Role
 
 /** Execute web search */
 async function executeSearch(
-	_toolCallId: string,
+	toolCallId: string,
 	params: SearchToolParams,
 	options: ExecuteSearchOptions,
 ): Promise<{ content: Array<{ type: "text"; text: string }>; details: SearchResultDetails }> {
@@ -518,11 +532,41 @@ async function executeSearch(
 			}
 
 			const failed = failureDetails(failures);
-			const text = formatForLLM(finalResponse, [...fallbackNotes(failed, provider), ...constraintNotes]);
+			const notes = [...fallbackNotes(failed, provider), ...constraintNotes];
+			const baseText = formatForLLM(finalResponse, notes);
+			const details = {
+				response: finalResponse,
+				...(failed.length > 0 ? { failures: failed } : {}),
+			};
+			const linked = options.saveExcerptSpill
+				? await linkFullExcerpts(
+						{ content: [{ type: "text", text: baseText }], details },
+						options.saveExcerptSpill,
+						options.sanitizeText,
+						signal,
+					)
+				: undefined;
+			const footer = linked?.content[0]?.text.slice(baseText.length) ?? "";
+			const render = (snippets?: readonly (string | undefined)[]) =>
+				`${formatForLLM(finalResponse, notes, snippets)}${footer}`;
+			const ranked = await rankSnippets(
+				options.spotlight,
+				toolCallId,
+				params,
+				finalResponse.sources,
+				render,
+				signal,
+			);
+			const text = ranked?.text ?? render();
+			const resultDetails = {
+				...details,
+				...(ranked ? { spotlight: ranked.spotlight } : {}),
+			};
 
+			throwIfAborted(signal);
 			return {
 				content: [{ type: "text" as const, text }],
-				details: failed.length > 0 ? { response: finalResponse, failures: failed } : { response: finalResponse },
+				details: resultDetails,
 			};
 		} catch (error) {
 			// Surface user-initiated cancellation immediately so the session sees
@@ -693,21 +737,24 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 	}
 
 	async execute(
-		_toolCallId: string,
+		toolCallId: string,
 		params: SearchToolParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<SearchResultDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<SearchResultDetails>> {
 		const authStorage = this.#session.authStorage ?? (await discoverAuthStorage());
 		const sessionId = this.#session.getSessionId?.() ?? undefined;
-		return executeSearch(_toolCallId, params, {
+		return executeSearch(toolCallId, params, {
 			authStorage,
 			modelRegistry: this.#session.modelRegistry,
 			sessionId,
 			sessionModel: this.#session.getActiveModel?.(),
 			settings: this.#session.settings,
 			signal,
+			spotlight: { tool: this, session: this.#session, context },
+			saveExcerptSpill: async text => this.#session.sessionManager?.saveArtifact?.(text),
+			sanitizeText: context?.toolSecrets?.sanitizeText ?? this.#session.obfuscate,
 			usageLedger: this.#session.sessionManager,
 		});
 	}

@@ -1017,6 +1017,107 @@ describe("spotlight shaping", () => {
 		expect(out.text).toMatch(/^… \[\d+-\d+\] \(\d+ commits: \d\da{5}(?:, \d\da{5})*(?:, …)?\)$/m);
 	});
 
+	it("keeps shortened bash lines under the label printed above their section", async () => {
+		const lines = ["cache", "queue", "worker"].flatMap(name => [
+			`==> config/${name}.yaml <==`,
+			...Array.from({ length: 90 }, (_, i) => `${name}: ${"x".repeat(i + 1)}`),
+		]);
+		const hot = lines[140];
+		const out = await shape(bash("./print-config", lines.join("\n")), {
+			rank: item => (item === hot ? 1 : item.startsWith("==") ? 0 : 0.1),
+		});
+		expect(out.text.length).toBeLessThan(3_200);
+		expect(out.text).toContain(hot);
+		let section = "";
+		for (const line of out.text.split("\n")) {
+			if (line.startsWith("==> ")) section = line;
+			const row = /^(\w+): /.exec(line);
+			if (row) expect(section).toBe(`==> config/${row[1]}.yaml <==`);
+		}
+	});
+
+	it("leaves room for the line the call asks for when long section labels fill the window frame", async () => {
+		const wide = (name: string) => name.padEnd(399, "x");
+		const words = (name: string) => Array.from({ length: 40 }, (_, i) => `${name} ${"x".repeat(i + 60)}`);
+		const last = wide("done ");
+		const lines = [
+			...[1, 2, 3].map(i => wide(`start ${i} `)),
+			wide("== config "),
+			...words("config"),
+			"retryBackoff: 30",
+			...words("config"),
+			wide("== tests "),
+			...words("tests"),
+			...[1, 2, 3].map(i => wide(`test ${i} `)),
+			last,
+		];
+		const out = await shape(bash("./report", lines.join("\n")), {
+			ctx: context({ intent: "Find retryBackoff" }),
+			rank: 0.1,
+		});
+		expect(out.lines?.rank?.used).toBeLessThanOrEqual(out.lines?.rank?.budget ?? 0);
+		expect(out.text.split(wide("== config "))[1]).toContain("\nretryBackoff: 30\n");
+		expect(out.text.split(wide("== tests "))[1]).toContain(last);
+	});
+
+	it("does not show a git log's last commit under the label of the section before the log", async () => {
+		const words = (name: string) => Array.from({ length: 90 }, (_, i) => `${name} ${"x".repeat(i + 1)}`);
+		const commits = Array.from({ length: 8 }, (_, i) => [
+			`commit ${String(i).repeat(40)}`,
+			"Author: Ada <ada@example.com>",
+			"",
+			`    fix: change ${i}`,
+			"",
+		]).flat();
+		const lines = ["== status", ...words("status"), "== log", ...commits, "== tests", ...words("tests")];
+		const out = await shape(bash("./report", lines.join("\n")), {
+			rank: item => (/^(?:status|tests) x{40,60}$/.test(item) ? 1 : 0),
+		});
+		expect(out.text).toContain(`tests ${"x".repeat(50)}`);
+		const [status] = out.text.split(/^== (?:log|tests)$/m);
+		expect(status).toContain(`status ${"x".repeat(50)}`);
+		expect(status).not.toContain("commit ");
+	});
+
+	it("keeps labels above passages of several printed source files", async () => {
+		await using temp = await TempDir.create("spotlight-labels");
+		const names = ["cache", "queue", "worker"];
+		const parts: string[] = [];
+		for (const name of names) {
+			const steps = Array.from({ length: 60 }, (_, f) => {
+				const body = Array.from({ length: 12 }, (_, i) => `\tconst ${name}_${f}_${i} = input * ${i};`);
+				return [`export function ${name}_${f}(input: number): number {`, ...body, "\treturn input;", "}"].join(
+					"\n",
+				);
+			});
+			await Bun.write(temp.join(`${name}.ts`), steps.join("\n"));
+			parts.push(`== ${name}`, ...steps);
+		}
+		const command = names.map(name => `echo "== ${name}"; cat ${name}.ts`).join("; ");
+		const out = await shape(
+			{ ...bash(command, parts.join("\n")), cwd: temp.path() },
+			{ rank: item => (/_[159]_7 /.test(item) ? 1 : item.startsWith("==") ? 0 : 0.2) },
+		);
+		expect(out.steps).toEqual(["outline", "window"]);
+		let section = "";
+		for (const line of out.text.split("\n")) {
+			if (line.startsWith("== ")) section = line;
+			const row = /\b(cache|queue|worker)_\d/.exec(line);
+			if (row) expect(section).toBe(`== ${row[1]}`);
+		}
+		expect(out.text).toContain("queue_5_7");
+	});
+
+	it("shows a seen section label again above a new line in that section", async () => {
+		const state = newShapeState();
+		const print = (last: string) =>
+			["cache", "queue"].flatMap(name => [`== ${name}`, ...rows(12).map(row => `${name} ${row}`)]).join("\n") + last;
+		await shape(bash("./status", print("")), { state });
+		const out = await shape(bash("./status", print("\nqueue is now draining")), { state });
+		expect(out.text).toContain("↺");
+		expect(out.text.split("== queue\n")[1]).toContain("queue is now draining");
+	});
+
 	it("collapses seen lines even when the intent names them, pointing at the run's own artifact when it numbers the same lines", async () => {
 		// Seen lines the call's intent names are in the agent's context already.
 		const first = migrations(30);
@@ -1158,6 +1259,47 @@ describe("spotlight shaping", () => {
 		const hidden = (store.saved.get(url) ?? "").split("\n").slice(Number(a) - 1, Number(b));
 		expect(hidden).toHaveLength(Number(count));
 		expect(hidden.every(l => l.endsWith(" PASSED"))).toBe(true);
+	});
+
+	it("keeps tsc errors and Bun's counts when a compound run buries them in passing output", async () => {
+		const progress = Array.from({ length: 25 }, (_, i) => `(pass) checks package ${i}`);
+		const log = [
+			...progress,
+			"src/api.ts(4,3): error TS2304: Cannot find name 'fetchUser'.",
+			...progress,
+			" 47 pass",
+			" 1 skip",
+			" 2 fail",
+			"Ran 50 tests across 7 files.",
+			...progress,
+			"[exit code 0]",
+		].join("\n");
+		const { text } = await shape(bash("bunx tsc --noEmit; bun test; bun test packages/extra", log));
+		expect(text).toContain("src/api.ts(4,3): error TS2304");
+		expect(text).toContain(" 47 pass\n 1 skip\n 2 fail\nRan 50 tests");
+	});
+
+	it("keeps each test section label above the diagnostics and summary that follow it", async () => {
+		const unit = Array.from({ length: 25 }, (_, i) => `(pass) unit package ${i}`);
+		const integration = Array.from({ length: 25 }, (_, i) => `(pass) integration package ${i}`);
+		const log = [
+			"== unit",
+			...unit,
+			" 25 pass",
+			"== integration",
+			...integration,
+			" 1 fail",
+			"Ran 26 tests across 2 files.",
+			"[exit code 1]",
+		].join("\n");
+		const { text } = await shape(bash("bun test packages/unit; bun test packages/integration", log));
+		const unitSection = text.slice(text.indexOf("== unit"), text.indexOf("== integration"));
+		const integrationSection = text.slice(text.indexOf("== integration"));
+
+		expect(unitSection).toContain(" 25 pass");
+		expect(unitSection).not.toContain(" 1 fail");
+		expect(integrationSection).toContain(" 1 fail");
+		expect(integrationSection).toContain("Ran 26 tests across 2 files.");
 	});
 
 	it("compacts a JSON dump to a table and cuts it, hidden rows readable from the saved view", async () => {

@@ -203,6 +203,7 @@ import {
 	type ToolDetailsRedaction,
 } from "./secrets";
 import { AgentSession, type InitialRetryFallbackState, MCP_DISCOVERY_TURN_WAIT_MS } from "./session/agent-session";
+import type { InheritedContext } from "./session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "./session/agent-session-types";
 import { isLegacyImageDescription } from "./session/queued-messages";
 import type { AdvisorToolFactory } from "./session/session-advisors";
@@ -824,6 +825,11 @@ export interface CreateAgentSessionOptions {
 	initialSkillVisibility?: SkillVisibilitySnapshot;
 	/** Skill files or directories loaded in addition to `skills`/discovery, even when `skills` is `[]` (`--skill`). */
 	skillPaths?: string[];
+	/**
+	 * @internal Set for task subagents: picks what to take from their parent's current context on reload.
+	 * A returned field replaces the explicit `rules`, `contextFiles` or `skills` this session was created with.
+	 */
+	inheritContext?: (parent: InheritedContext) => InheritedContext;
 	/** Rules. Default: discovered from multiple locations */
 	rules?: Rule[];
 	/** Context files (AGENTS.md content). Default: discovered walking up from cwd */
@@ -2064,7 +2070,8 @@ async function createAgentSessionScoped(
 	const excludeAgentsMd = options.excludeAgentsMd === true;
 	const contextFileFilter = <T extends { path: string }>(files: T[]): T[] =>
 		excludeAgentsMd ? withoutAgentsMd(files) : files;
-	const pinnedContextFiles = options.contextFiles
+	let pinnedRules = options.rules;
+	let pinnedContextFiles = options.contextFiles
 		? contextFileFilter(options.contextFiles)
 		: options.noContextFiles
 			? []
@@ -4383,7 +4390,7 @@ async function createAgentSessionScoped(
 					pinnedContextFiles === undefined
 						? logger.time("discoverContextFiles", discoverContextFiles, promptCwd, agentDir, disabledExtensions)
 						: undefined,
-					options.rules ??
+					pinnedRules ??
 						logger
 							.time("rediscoverRules", () =>
 								// Rebuilds run outside creation and use the active project settings.
@@ -5696,6 +5703,20 @@ async function createAgentSessionScoped(
 					getEvalPreludes,
 					evalToolSession: toolSession,
 					skills,
+					inheritance: {
+						current: () => ({ rules: toolSession.rules, contextFiles: toolSession.contextFiles }),
+						adopt: parent => {
+							const taken = options.inheritContext?.(parent);
+							if (taken?.rules) pinnedRules = taken.rules;
+							if (taken?.contextFiles) {
+								pinnedContextFiles = contextFileFilter(taken.contextFiles);
+								contextFiles = pinnedContextFiles;
+								toolSession.contextFiles = contextFiles;
+								session.setAdvisorContextPrompt(formatAdvisorContextPrompt(contextFiles));
+							}
+							return taken?.skills;
+						},
+					},
 					initialSkillVisibility: options.initialSkillVisibility,
 					explicitSkills,
 					mcpNamespaces,

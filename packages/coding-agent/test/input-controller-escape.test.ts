@@ -4,9 +4,10 @@ import type { FileSlashCommand } from "@oh-my-pi/pi-coding-agent/extensibility/s
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { cfgDoubleEscapeAction } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { BACK_ACTION } from "../src/ui/composer/composer";
 import { vocalizer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 import * as logger from "@oh-my-pi/pi-utils/logger";
-import { createInputContext, type InputContextOptions, submitDraft } from "./helpers/tcodingagen16";
+import { createInputContext, pngImage, type InputContextOptions, submitDraft } from "./helpers/tcodingagen16";
 
 const INTERRUPT = { reason: USER_INTERRUPT_LABEL };
 
@@ -284,6 +285,84 @@ describe("InputController escape behavior", () => {
 		expect(t.ctx.unfocusSession).toHaveBeenCalledTimes(1);
 		for (const abort of ["abort", "abortCompaction", "abortRetry"] as const)
 			expect(t.session[abort]).not.toHaveBeenCalled();
+	});
+
+	it("stops only the viewed subagent and returns its queued prompt ahead of the draft", async () => {
+		const agent = {
+			abort: vi.fn(async () => {}),
+			withdrawQueuedInput: vi.fn(async () => [{ text: "queued follow-up" }]),
+		};
+		const t = setup({
+			ctx: { focusedAgentId: "Worker", viewSession: agent },
+			session: { isStreaming: true },
+		});
+		t.editor.setText("half a thought");
+		t.ctx.locallySubmittedUserSignatures.add("queued follow-up\u00000");
+
+		await t.controller.stopAgent("Worker", t.ctx.viewSession);
+
+		expect(agent.withdrawQueuedInput).toHaveBeenCalledTimes(1);
+		expect(agent.abort).toHaveBeenCalledWith(INTERRUPT);
+		expect(t.session.abort).not.toHaveBeenCalled();
+		expect(t.editor.expandedText()).toBe("queued follow-up\n\nhalf a thought");
+		expect(t.ctx.locallySubmittedUserSignatures.has("queued follow-up\u00000")).toBe(false);
+		expect(t.fn.clearIdleAgentRow).toHaveBeenCalledTimes(1);
+		expect(t.ctx.unfocusSession).not.toHaveBeenCalled();
+	});
+
+	it("keeps images and links in history when Stop returns a queued prompt from another view", async () => {
+		const image = pngImage("cXVldWVk");
+		const agent = {
+			abort: vi.fn(async () => {}),
+			withdrawQueuedInput: vi.fn(async () => [
+				{
+					text: "look at this [Image #1]",
+					richText: ["look at this ", { type: "image", n: 1, link: "local://queued.png" }],
+					images: [image],
+				},
+			]),
+		};
+		const t = setup();
+
+		await t.controller.stopAgent("Worker", agent as never);
+		t.press("up");
+
+		expect(t.editor.pendingImages).toEqual([image]);
+		expect(t.editor.pendingImageLinks).toEqual(["local://queued.png"]);
+	});
+
+	it("keeps a pure image queued prompt in history when Stop runs from another view", async () => {
+		const image = pngImage("cHVyZQ==");
+		const agent = {
+			abort: vi.fn(async () => {}),
+			withdrawQueuedInput: vi.fn(async () => [
+				{
+					text: "",
+					richText: [{ type: "image", n: 1, link: "local://only-image.png" }],
+					images: [image],
+				},
+			]),
+		};
+		const t = setup();
+
+		await t.controller.stopAgent("Worker", agent as never);
+		t.press("up");
+
+		expect(t.editor.pendingImages).toEqual([image]);
+		expect(t.editor.pendingImageLinks).toEqual(["local://only-image.png"]);
+	});
+
+	it("keeps the tangent chip's back action separate from Stop", () => {
+		const agent = { abort: vi.fn(async () => {}), withdrawQueuedInput: vi.fn(async () => []) };
+		const t = setup({ ctx: { focusedAgentId: "Worker", viewSession: agent }, session: { isStreaming: true } });
+		t.fn.handleTangentEscape.mockReturnValue(true);
+		t.editor.setText("half a thought");
+		t.editor.node.handlers.onAction?.(BACK_ACTION, { type: "action", key: "", act: BACK_ACTION, mods: [] });
+
+		expect(t.fn.handleTangentEscape).toHaveBeenCalledTimes(1);
+		expect(agent.abort).not.toHaveBeenCalled();
+		expect(t.session.abort).not.toHaveBeenCalled();
+		expect(t.editor.expandedText()).toBe("half a thought");
 	});
 
 	it("aborts main-view maintenance on Esc, logging abort failures while treating it as handled", () => {

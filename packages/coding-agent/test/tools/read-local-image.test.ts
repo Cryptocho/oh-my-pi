@@ -23,6 +23,7 @@ import { $which, parseImageMetadata, removeWithRetries } from "@oh-my-pi/pi-util
 import { resultText, toolSession } from "../helpers/Ucodingagen5";
 
 const hasFfprobe = Boolean($which("ffprobe"));
+const hasFfmpeg = Boolean($which("ffmpeg") && hasFfprobe);
 
 // The video reader owns every video path before the binary sniff: with
 // ffprobe it reports a probe failure naming the file, without it the install
@@ -313,6 +314,21 @@ describe("read local:// images", () => {
 
 		const error = await read("local://video.mp4").catch(e => e);
 		expectVideoProbeFailure(String(error?.message ?? error), "video.mp4");
+	});
+
+	it.skipIf(!hasFfmpeg)("reads local:// videos with zero-start and clock range selectors", async () => {
+		const videoPath = path.join(localRoot, "range.mp4");
+		const generated =
+			await Bun.$`ffmpeg -hide_banner -loglevel error -y -f lavfi -i color=c=red:s=64x64:r=1:d=100 -c:v libx264 -pix_fmt yuv420p ${videoPath}`
+				.quiet()
+				.nothrow();
+		expect(generated.exitCode).toBe(0);
+
+		for (const selector of ["0-5", "1:30-1:35"]) {
+			const result = await read(`local://range.mp4:${selector}`);
+			expect(resultText(result)).toContain(`Selected range: ${selector} (5.0s)`);
+			expect(result.content.some(block => block.type === "image")).toBe(true);
+		}
 	});
 
 	it("does not materialize local:// binary resources in the protocol handler", async () => {

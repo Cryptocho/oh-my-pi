@@ -154,21 +154,29 @@ pub(super) fn target(
 			Some(posix) => super::zsh_jobs::getjob(ctx, arg, posix).ok_or(TargetError::Reported)?,
 			None => super::jobs::spec(ctx, arg).map_err(|_| TargetError::NoSuchJob)?,
 		};
-		let job = ctx.vp.jobs.get_mut(number).ok_or(TargetError::NoSuchJob)?;
-		if matches!(job.state, JobState::Done(_))
-			|| matches!(
-				ctx.k.proc_state(ctx.cx.store, job.vpid),
-				Some(crate::bash::vm::ProcState::Exited(_))
-			) {
-			return Err(TargetError::NoSuchJob);
-		}
+		let (id, state) = {
+			let job = ctx.vp.jobs.get(number).ok_or(TargetError::NoSuchJob)?;
+			if job.in_sibling() {
+				let pid = job.pid().to_string();
+				return target(ctx, pid.as_bytes(), send, zsh);
+			}
+			if matches!(job.state, JobState::Done(_))
+				|| matches!(
+					ctx.k.proc_state(ctx.cx.store, job.vpid),
+					Some(crate::bash::vm::ProcState::Exited(_))
+				) {
+				return Err(TargetError::NoSuchJob);
+			}
+			(job.id, job.state)
+		};
 		// bash `kill_pid`: continuing a stopped job by `kill` acts like `bg`
 		// (the job runs, the current job stays).
-		if send == Send::Signal(Signal::Cont) && matches!(job.state, JobState::Stopped(_)) {
+		if send == Send::Signal(Signal::Cont) && matches!(state, JobState::Stopped(_)) {
+			let job = ctx.vp.jobs.get_mut(number).ok_or(TargetError::NoSuchJob)?;
 			job.state = JobState::Running;
 			job.notified = true;
 		}
-		return Ok(Some(SigTarget::Job(job.id)));
+		return Ok(Some(SigTarget::Job(id)));
 	}
 	let pid = std::str::from_utf8(arg)
 		.ok()
@@ -182,6 +190,7 @@ pub(super) fn target(
 		.ok()
 		.filter(|&p| p > 0)
 		.map(|p| ctx.k.pid_owner(p).unwrap_or_else(|| ctx.vp.vpid_of(p)));
+	let named = named.filter(|&v| ctx.vp.jobs.by_vpid(v).is_none_or(|j| !j.in_sibling()));
 	let live = named.filter(|&v| {
 		let st = ctx.k.proc_state(ctx.cx.store, v);
 		// `$!` of a job disowned before the scheduler adopted it is known

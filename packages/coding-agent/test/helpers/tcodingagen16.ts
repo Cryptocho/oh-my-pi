@@ -74,6 +74,7 @@ export interface PromptOptionsLike {
 	richText?: readonly RichTextPart[];
 	streamingBehavior?: "steer" | "followUp";
 	images?: ImageContent[];
+	throwOnDrop?: boolean;
 }
 
 type SubmissionInput = {
@@ -113,6 +114,7 @@ function stubSession() {
 		abortServerCompaction: vi.fn(() => false),
 		subscribeServerCompactionProgress: vi.fn(() => () => {}),
 		abortRetry: vi.fn(),
+		withdrawQueuedInput: vi.fn(async () => [] as { text: string }[]),
 		clearQueue: vi.fn((_options?: unknown) => ({
 			steering: [] as { text: string }[],
 			followUp: [] as { text: string }[],
@@ -201,6 +203,7 @@ export function createInputContext<C extends object = object, S extends object =
 		ensureWorkingRow: vi.fn(() => {
 			fn.working = "turn";
 		}),
+		clearIdleAgentRow: vi.fn(),
 		hasPendingSubmission: vi.fn(() => false),
 		cancelPendingSubmission: vi.fn(() => false),
 		restoreUnstartedTurn: vi.fn(() => false),

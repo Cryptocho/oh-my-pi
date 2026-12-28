@@ -5,7 +5,6 @@ import * as judgment from "@oh-my-pi/pi-coding-agent/judgment";
 import { cfgDisplayAssistantReactions } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
-import * as operatorFrustration from "@oh-my-pi/pi-coding-agent/modes/interactive/operator-frustration";
 import { judgeAssistantReplyReaction } from "@oh-my-pi/pi-coding-agent/modes/assistant-reaction";
 import {
 	ASSISTANT_REPLY_REACTION_ENTRY_TYPE,
@@ -37,92 +36,6 @@ function resolvedJudge(choice: string, requests: unknown[] = []): Judge {
 		}),
 	} as unknown as Judge;
 }
-
-describe("operator-message status reaction lifecycle", () => {
-	it("classifies each real Main operator message once and ignores a slower stale result", async () => {
-		const ctx = createInteractiveModeContext();
-		vi.spyOn(ctx.statusLine, "isFrustrationEnabled").mockReturnValue(true);
-		const setStatus = vi.spyOn(ctx.statusLine, "setFrustrationStatus");
-		const first = Promise.withResolvers<operatorFrustration.OperatorFrustration>();
-		const second = Promise.withResolvers<operatorFrustration.OperatorFrustration>();
-		const classify = vi
-			.spyOn(operatorFrustration, "classifyOperatorMessage")
-			.mockReturnValueOnce(first.promise)
-			.mockReturnValueOnce(second.promise);
-		vi.spyOn(judgment, "resolveJudge").mockReturnValue({} as never);
-		const controller = new EventController(ctx);
-		const firstMessage = operatorMessage("Please fix the test", 100);
-		const secondMessage = operatorMessage("The same bug still occurs", 200);
-
-		await controller.handleEvent({ type: "message_end", message: firstMessage });
-		await controller.handleEvent({ type: "message_end", message: firstMessage });
-		await controller.handleEvent({ type: "message_end", message: secondMessage });
-		expect(classify).toHaveBeenCalledTimes(2);
-		expect(classify).toHaveBeenNthCalledWith(1, "Please fix the test", expect.anything());
-		expect(classify).toHaveBeenNthCalledWith(2, "The same bug still occurs", expect.anything());
-
-		second.resolve({ target: "assistant", level: "neutral", emoji: "😊" });
-		await flushMicrotasks();
-		first.resolve({ target: "assistant", level: "neutral", emoji: "🤩" });
-		await flushMicrotasks();
-		expect(setStatus).toHaveBeenLastCalledWith({ target: "assistant", level: "neutral", emoji: "😊" });
-		expect(setStatus).not.toHaveBeenCalledWith({ target: "assistant", level: "neutral", emoji: "🤩" });
-	});
-
-	it("does not classify non-operator or focused child messages, nor replayed transcript history", async () => {
-		const manager = SessionManager.inMemory();
-		const mainMessage = operatorMessage("Main prompt", 100);
-		manager.appendMessage(mainMessage);
-		const assistant = assistantMessage([{ type: "text", text: "A neutral reply." }], { timestamp: 200 });
-		manager.appendMessage(assistant);
-		const ctx = createInteractiveModeContext({ sessionManager: manager, viewSession: { sessionId: "child" } });
-		vi.spyOn(ctx.statusLine, "isFrustrationEnabled").mockReturnValue(true);
-		const classify = vi.spyOn(operatorFrustration, "classifyOperatorMessage");
-		const controller = new EventController(ctx);
-
-		await controller.handleEvent({
-			type: "message_end",
-			message: { ...mainMessage, timestamp: 101, attribution: "agent" },
-		});
-		await controller.handleEvent({ type: "message_end", message: mainMessage });
-		new UiHelpers(ctx).renderSessionContext(manager.buildSessionContext({ transcript: true }));
-
-		expect(classify).not.toHaveBeenCalled();
-	});
-
-	it("skips the status reaction judge when the independent segment is off", async () => {
-		const ctx = createInteractiveModeContext();
-		const classify = vi.spyOn(operatorFrustration, "classifyOperatorMessage");
-		const setStatus = vi.spyOn(ctx.statusLine, "setFrustrationStatus");
-		const controller = new EventController(ctx);
-		await controller.handleEvent({
-			type: "message_end",
-			message: operatorMessage("Please fix this issue", 300),
-		});
-		expect(classify).not.toHaveBeenCalled();
-		expect(setStatus).toHaveBeenCalledWith({ target: "unknown" });
-	});
-
-	it("drops a pending frustration result after focus changes to another session", async () => {
-		const ctx = createInteractiveModeContext();
-		vi.spyOn(ctx.statusLine, "isFrustrationEnabled").mockReturnValue(true);
-		const setStatus = vi.spyOn(ctx.statusLine, "setFrustrationStatus");
-		const pending = Promise.withResolvers<operatorFrustration.OperatorFrustration>();
-		vi.spyOn(operatorFrustration, "classifyOperatorMessage").mockReturnValue(pending.promise);
-		vi.spyOn(judgment, "resolveJudge").mockReturnValue({} as never);
-		const controller = new EventController(ctx);
-		await controller.handleEvent({
-			type: "message_end",
-			message: operatorMessage("Main request", 400),
-		});
-		const child = createInteractiveModeContext({ viewSession: { sessionId: "focused-child" } }).viewSession;
-		Object.defineProperty(ctx, "viewSession", { configurable: true, value: child });
-		controller.retargetView(child, false);
-		pending.resolve({ target: "assistant", level: "angry" });
-		await flushMicrotasks();
-		expect(setStatus).not.toHaveBeenCalledWith({ target: "assistant", level: "angry" });
-	});
-});
 
 describe("assistant reply reactions", () => {
 	it("passes context and target prose and offers only expressive face choices", async () => {

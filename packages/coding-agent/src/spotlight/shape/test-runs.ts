@@ -17,10 +17,11 @@ const AFTER = 6;
 const TAIL = 8;
 
 const FAIL_LINE =
-	/\b(FAIL(?:ED|URE|S)?|ERRORS?|Error|Errno|Exception|Traceback|assert(?:ion)?|Expected|Received|expected|received|panicked|Timeout|timed out)\b|[×✗✕●]|^E\s|^>\s|^\s+at\s|\.(?:py|ts|tsx|js):\d+/;
+	/\b(FAIL(?:ED|URE|S)?|ERRORS?|Error|Errno|Exception|Traceback|assert(?:ion)?|Expected|Received|expected|received|panicked|Timeout|timed out)\b|[×✗✕●]|^E\s|^>\s|^\s+at\s|\.(?:py|ts|tsx|js):\d+|\berror TS\d+:/;
 const SUMMARY_LINE =
-	/\b\d+\s+(?:passed|failed|skipped|errors?|xfailed|warnings?|tests?)\b|Test Files|^\s*Tests\s+\d|Duration|^=+.*=+$|exit code/i;
+	/\b\d+\s+(?:passed|failed|skipped|errors?|xfailed|warnings?|tests?)\b|^\s*\d+ (?:pass|fail|skip|todo)$|Test Files|^\s*Tests\s+\d|Duration|^=+.*=+$|exit code/i;
 const KEEP_LINE = /^(?:diff --git|@@|\+\+\+|---)|:\d+:\d+:|^\[exit code/;
+const SECTION_LABEL = /^={2,}>? ?[^\s=>]/;
 
 /** Which lines of a test log stay; undefined when the log is too short or shaping would hide too little. */
 function keptLines(lines: readonly string[], peaks?: readonly SourcePeak[]): Uint8Array | undefined {
@@ -45,6 +46,11 @@ function keptLines(lines: readonly string[], peaks?: readonly SourcePeak[]): Uin
 	for (const p of peaks ?? []) {
 		keep.fill(1, p.head, p.headEnd + 1);
 		keep.fill(1, Math.max(0, p.line - 1), p.line + 2);
+	}
+	let label = -1;
+	for (let i = 0; i < lines.length; i++) {
+		if (SECTION_LABEL.test(lines[i])) label = i;
+		if (keep[i] && label >= 0) keep[label] = 1;
 	}
 	let hidden = 0;
 	for (let i = 0; i < lines.length;) {

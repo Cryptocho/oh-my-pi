@@ -72,6 +72,7 @@ import {
 	type AgentViewSession,
 	type AgentViewSessionManager,
 	type AgentViewState,
+	type InheritedContext,
 	isLocalAgentSession,
 	type ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
@@ -81,6 +82,7 @@ import type {
 	AsyncJobSnapshot,
 	AsyncJobTree,
 	DequeuedMessage,
+	RestoredQueuedMessage,
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
 	PromptOptions,
@@ -878,6 +880,13 @@ export class RemoteAgentSession implements AgentViewSession {
 		return restored;
 	}
 
+	withdrawQueuedInput(): Promise<RestoredQueuedMessage[]> {
+		if (this.#closed !== undefined) return Promise.resolve([]);
+		// The home hands them all back: popping one from the mirror meanwhile would restore it twice.
+		this.#view = { ...this.#view, restorableQueue: { steering: [], followUp: [] } };
+		return this.#command("withdrawQueuedInput");
+	}
+
 	resume(): Promise<void> {
 		return this.#command("resume");
 	}
@@ -1017,6 +1026,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	reloadContext(keepCache?: boolean): Promise<boolean> {
 		return this.#command("reloadContext", keepCache);
+	}
+
+	inheritableContext(): Promise<InheritedContext> {
+		return this.#command("inheritableContext");
 	}
 
 	/**

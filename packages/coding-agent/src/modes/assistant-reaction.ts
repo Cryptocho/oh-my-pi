@@ -14,15 +14,6 @@ export async function judgeAssistantReplyReaction(
 	return judgeReactionText(assistantReply, userMessage, judge, signal);
 }
 
-/** Choose an optional topical or emotional emoji for a status-line operator message. */
-export async function judgeOperatorMessageReaction(
-	operatorMessage: string,
-	judge: Judge,
-	signal?: AbortSignal,
-): Promise<AssistantReplyReaction | null> {
-	return judgeReactionText(operatorMessage, "", judge, signal);
-}
-
 async function judgeReactionText(
 	targetText: string,
 	context: string,

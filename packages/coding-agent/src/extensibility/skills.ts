@@ -72,6 +72,11 @@ export function filterSkillsByAllowlist<T extends readonly Skill[]>(
 	return skills.filter(skill => patterns.some(pattern => pattern.match(skill.name)));
 }
 
+/** `skills` as a session hands them to subagents: extension-hidden entries stay hidden, but remain loadable. */
+export function inheritableSkills(skills: readonly Skill[], hidden: ReadonlySet<string> | undefined): Skill[] {
+	return skills.map(skill => (hidden?.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill));
+}
+
 export interface SkillWarning {
 	skillPath: string;
 	message: string;

@@ -72,8 +72,10 @@ export interface WorkingSpec {
 	/** Epoch ms the work started: the elapsed origin and the retry countdown's start. */
 	readonly startedAt: number;
 	readonly variant?: WorkingVariant;
-	/** Key that interrupts (`escape`); undefined hides the stop control and the cancel hint. */
+	/** Key that interrupts (`escape`); undefined hides the key and cancel hint, and the stop control unless stoppable. */
 	readonly interruptKey?: string;
+	/** Offer the stop control to the pointer even with no interrupt key. */
+	readonly stoppable?: boolean;
 	/** The session accent; an accessor follows a rename or an accent toggle mid-run. */
 	readonly accent?: Reactive<WorkingAccent | undefined>;
 	/** Default `classic`. */
@@ -267,16 +269,16 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 			{(variant?.kind === "compaction" || variant?.kind === "serverCompaction") && (
 				<progress key="progress" value={null} />
 			)}
-			{spec.interruptKey !== undefined && (
+			{(spec.interruptKey !== undefined || spec.stoppable) && (
 				<row
 					key="stop"
 					role="omp.working.stop"
 					gap="xs"
 					align="center"
-					title={`${verb}  ${formatTooltipKey(spec.interruptKey)}`}
+					title={spec.interruptKey === undefined ? verb : `${verb}  ${formatTooltipKey(spec.interruptKey)}`}
 					actions={{ click: "interrupt" }}
 				>
-					<kbd keys={kbdKeys(spec.interruptKey)} />
+					{spec.interruptKey !== undefined && <kbd keys={kbdKeys(spec.interruptKey)} />}
 					<text text={verb} />
 				</row>
 			)}

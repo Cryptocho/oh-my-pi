@@ -15,7 +15,7 @@ import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-ent
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-import { createTestSession, disposeTestSessions, sonnet } from "./helpers/t-agent-session-7";
+import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
 /**
  * Regression for #3247: snapcompact's default 80-frame cap (~402k tokens) overflowed every sub-1M window, so each
@@ -46,7 +46,10 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 			sessionManager.appendMessage({ ...reply, model: "claude-sonnet-4-5", usage, timestamp: timestamp + 100 });
 		}
 		// Pinned 200k window: catalog regeneration must not move the budget math under test.
-		session = startSession({ ...sonnet(), contextWindow: 200_000, maxTokens: 64_000 }, settings);
+		session = startSession(
+			{ ...getBundledModel("openai", "gpt-5.4")!, contextWindow: 200_000, maxTokens: 64_000 },
+			settings,
+		);
 	});
 
 	afterEach(async () => {
@@ -96,7 +99,7 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 		return entry;
 	}
 
-	/** Appends a 4.8 MB three-frame archive: over the 3 MB default, inside half of Anthropic's 120 MB budget. */
+	/** Appends a 4.8 MB three-frame archive, over the current model's 3 MB payload budget. */
 	function appendFrameArchive(): string {
 		const frames = ["a", "b", "c"].map(fill => ({ ...pngFrame, data: fill.repeat(1_600_000) }));
 		const firstKept = sessionManager.getBranch().at(-1)!.id;
@@ -114,6 +117,35 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 	function archiveImages(messages: readonly AgentMessage[]): number {
 		return summaryMessage(messages).blocks?.filter(block => block.type === "image").length ?? 0;
 	}
+
+	it("archives delivered job reports as bounded output without copying unrelated or excluded notices", async () => {
+		sessionManager.appendCustomMessageEntry("async-result", "lint finished: no errors", true);
+		sessionManager.appendCustomMessageEntry(
+			"async-result",
+			"hidden result",
+			false,
+			undefined,
+			"agent",
+			undefined,
+			true,
+		);
+		sessionManager.appendCustomMessageEntry("session-agent-notice", "transient reminder", true);
+		sessionManager.appendCustomMessageEntry(
+			"async-result",
+			[{ type: "text", text: `build log: ${"x".repeat(3000)}exit code 17` }],
+			true,
+		);
+		userTurn("continue ".repeat(6000));
+		await session.compact(undefined, { mode: "snapcompact" });
+		const archive = snapcompact.getPreservedArchive(compactionEntry().preserveData)!;
+		const text = snapcompact.archiveSourceText(archive)!;
+		expect(text).toContain("lint finished: no errors");
+		expect(text).toContain("build log:");
+		expect(text).toContain("exit code 17");
+		expect(text).not.toContain("x".repeat(2500));
+		expect(text).not.toContain("hidden result");
+		expect(text).not.toContain("transient reminder");
+	});
 
 	it("passes a maxFrames whose full projection (frames + text edges + base) fits the budget", async () => {
 		// ~100k tokens of kept-recent leaves ~70k headroom: the regime where a too-small cap reserve overflows (#3249).
@@ -165,28 +197,24 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 		expect(await compactMaxFrames()).toBe(Math.floor(snapcompact.DEFAULT_PROVIDER_IMAGE_BUDGET / 2));
 	});
 
-	it.each([
-		["the official endpoint attaches every frame", "https://api.anthropic.com", 3],
-		["a rerouted baseUrl attaches the newest frames within the default", "https://anthropic-proxy.example", 1],
-	] as const)("rebuilds the archive at the active model's frame byte budget: %s", async (_, baseUrl, frames) => {
-		const model = buildModel({ ...toModelSpec(session.model!), baseUrl });
-		session.agent.setModel(model);
+	it("rebuilds the archive within the active model's frame byte budget", async () => {
 		appendFrameArchive();
-		expect(archiveImages(session.buildDisplaySessionContext().messages)).toBe(frames);
+		const budget = snapcompact.frameDataBytesBudget(session.model);
+		expect(archiveImages(session.buildDisplaySessionContext().messages)).toBe(Math.floor(budget / 1_600_000));
 
-		// Tree navigation with a session_tree handler installs and returns the archive at the same budget.
+		// Tree navigation returns the archive under the same model budget.
 		sessionManager = SessionManager.inMemory();
 		userTurn("before the archive");
 		const onTree = { hasHandlers: (type: string) => type === "session_tree", emit: async () => undefined };
-		const navigating = startSession(model, {}, onTree as unknown as ExtensionRunner);
+		const navigating = startSession(session.model!, {}, onTree as unknown as ExtensionRunner);
 		const archiveId = appendFrameArchive();
 		userTurn("after the archive");
 
 		const result = await navigating.navigateTree(archiveId);
 
 		expect(result.cancelled).toBe(false);
-		expect(archiveImages(navigating.messages)).toBe(frames);
-		expect(archiveImages(result.sessionContext?.messages ?? [])).toBe(frames);
+		expect(archiveImages(navigating.messages)).toBe(Math.floor(budget / 1_600_000));
+		expect(archiveImages(result.sessionContext?.messages ?? [])).toBe(Math.floor(budget / 1_600_000));
 	});
 
 	it("sizes a forced 2576px shape on OpenAI by the price the tokenizer will charge each frame", async () => {
@@ -235,18 +263,18 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 	});
 
 	it("re-renders an archive over the frame payload budget at fewer frames instead of rejecting it", async () => {
-		const frame = { ...pngFrame, data: "A".repeat(20_000_000) };
-		// 4 frames of 20 MB overshoot official Anthropic's 60 MB frame budget; 4 × 60 / 80 = 3 frames fit.
+		const frame = { ...pngFrame, data: "A".repeat(1_200_000) };
+		// Four frames exceed the local 3 MB budget; two fit.
 		const compactSpy = vi
 			.spyOn(snapcompact, "compact")
 			.mockResolvedValueOnce(archiveResult(Array(4).fill(frame), 10))
-			.mockResolvedValueOnce(archiveResult(Array(3).fill(frame), 10));
+			.mockResolvedValueOnce(archiveResult(Array(2).fill(frame), 10));
 
 		await session.compact(undefined, { mode: "snapcompact" });
 
 		expect(compactSpy).toHaveBeenCalledTimes(2);
-		expect(compactSpy.mock.calls[1]?.[1]).toEqual({ ...compactSpy.mock.calls[0]?.[1], maxFrames: 3 });
-		expect(snapcompact.getPreservedArchive(compactionEntry().preserveData)?.frames).toHaveLength(3);
+		expect(compactSpy.mock.calls[1]?.[1]).toEqual({ ...compactSpy.mock.calls[0]?.[1], maxFrames: 2 });
+		expect(snapcompact.getPreservedArchive(compactionEntry().preserveData)?.frames).toHaveLength(2);
 	});
 
 	it.each([

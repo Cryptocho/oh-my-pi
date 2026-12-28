@@ -10,10 +10,14 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import * as harness from "./helpers/t-agent-session-7";
+import { rejectionOf } from "./helpers/rejection";
+import { toolSession } from "./helpers/ucodingagen7";
 
 const REASONING = "PRIVATE-REASONING";
 const NO_REASONING = ["¶think:", REASONING];
@@ -186,6 +190,72 @@ describe("snapcompact archive read by another model", () => {
 		vi.restoreAllMocks();
 		await harness.disposeTestSessions();
 		setAgentDir(originalAgentDir);
+	});
+
+	/** An archive covering earlier `read` and `grep` calls with both recovery tools active. */
+	async function archivedCalls(settings?: Record<string, unknown>) {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage(
+			gptReply([
+				{ type: "toolCall", name: "read", id: "old", arguments: { path: "./lost.txt:40-80" } },
+				{ type: "toolCall", name: "grep", id: "list", arguments: { path: "one.txt;two.txt", pattern: "run" } },
+			]),
+		);
+		await seedArchive(manager);
+		const active = new Set(["grep", "read"]);
+		const tools = toolSession(harness.harnessDir().path(), {
+			sessionManager: manager,
+			getSessionId: () => manager.getSessionId(),
+			isToolActive: name => active.has(name),
+		});
+		const { session, mock } = harness.createTestSession({
+			model: gpt,
+			sessionManager: manager,
+			config: { evalToolSession: tools },
+			mock: { handler: { content: ["ok"] } },
+			settings,
+			agent: { convertToLlm },
+		});
+		return { manager, active, tools, session, mock };
+	}
+	const archiveUrl = "history://current/archive";
+
+	it("does not add the archive reminder by default", async () => {
+		const { session, mock } = await archivedCalls();
+		await session.prompt("Continue.");
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).not.toContain(archiveUrl);
+	});
+
+	it("adds the opt-in archive reminder once when both tools are active", async () => {
+		const { manager, active, session, mock } = await archivedCalls({ "compaction.snapcompactReminder": true });
+		active.delete("grep");
+		await session.prompt("What ran?");
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).not.toContain(archiveUrl);
+		active.add("grep");
+		await session.prompt("Recover the command.");
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages.at(-2))).toContain(archiveUrl);
+		await session.prompt("Continue.");
+		expect(
+			mock.calls.at(-1)!.context.messages.filter(message => JSON.stringify(message).includes(archiveUrl)),
+		).toHaveLength(1);
+		expect(JSON.stringify(manager.getBranch())).not.toContain(archiveUrl);
+	});
+
+	it("only points missing-path errors at matching calls in the archive", async () => {
+		const { active, tools } = await archivedCalls();
+		const read = new ReadTool(tools);
+		const grep = new GrepTool(tools);
+		active.delete("grep");
+		expect(String(await rejectionOf(read.execute("missing", { path: "lost.txt" })))).not.toContain(archiveUrl);
+		active.add("grep");
+		expect(String(await rejectionOf(read.execute("again", { path: "lost.txt" })))).toContain(archiveUrl);
+		expect(String(await rejectionOf(grep.execute("missing", { path: "two.txt", pattern: "run" })))).toContain(
+			archiveUrl,
+		);
+		expect(String(await rejectionOf(read.execute("typo", { path: "lost.tx" })))).not.toContain(archiveUrl);
+		expect(
+			String(await rejectionOf(grep.execute("unrelated", { path: "lost.tx;other.txt", pattern: "run" }))),
+		).not.toContain(archiveUrl);
 	});
 
 	it.each([

@@ -21,7 +21,7 @@ import { scopeMCPManager } from "../mcp/server-scope";
 import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
-import { loadSkills, type Skill } from "../extensibility/skills";
+import { inheritableSkills, loadSkills, type Skill } from "../extensibility/skills";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createAgentSessionForTask } from "../sdk";
@@ -249,16 +249,24 @@ async function narrowedSkills(
 	discovery: { cwd: string; settings: Settings },
 ): Promise<Skill[]> {
 	if (names.length === 0) return [];
-	const kept = new Set(names);
-	const unlisted = new Set(hidden);
 	const { skills } = await loadSkills({
 		...cfgSkills.get(discovery.settings),
 		cwd: discovery.cwd,
 		disabledExtensions: cfgDisabledExtensions.get(discovery.settings),
 	});
-	return skills
-		.filter(skill => kept.has(skill.name))
-		.map(skill => (unlisted.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill));
+	return selectNarrowedSkills(skills, names, hidden);
+}
+
+function selectNarrowedSkills(
+	skills: readonly Skill[],
+	names: readonly string[],
+	hidden: readonly string[] | undefined,
+): Skill[] {
+	const kept = new Set(names);
+	return inheritableSkills(
+		skills.filter(skill => kept.has(skill.name)),
+		new Set(hidden),
+	);
 }
 
 /**
@@ -519,6 +527,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				requireYieldTool: usesYield(init.outputSchema),
 				systemPrompt: () => [...init.systemPrompt],
 				skills,
+				// The narrowed skill list is fixed at spawn; a live parent can update its contents without widening it.
+				inheritContext: parent => ({
+					skills:
+						init.skills && parent.skills && selectNarrowedSkills(parent.skills, init.skills, init.hiddenSkills),
+				}),
 				// Old files predate persisted spawns: deny re-spawning rather than let
 				// createAgentSession default to wildcard ("*").
 				spawns: init.spawns ?? "",

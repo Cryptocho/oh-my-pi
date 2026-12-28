@@ -380,7 +380,7 @@ export class SessionFocusController {
 			if (tracked) {
 				this.ctx.showWorking(tracked.kind, {
 					...tracked.spec,
-					interruptKey: this.ctx.maintenanceInterruptKey(),
+					interruptKey: this.ctx.viewInterruptKey(),
 				});
 			}
 		}

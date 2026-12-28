@@ -223,6 +223,7 @@ import { configuredBuiltinRunner, rememberBuiltinRunner } from "./agent-session-
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import {
 	type BuiltSkillPromptMessage,
+	inheritableSkills,
 	isSkillListed,
 	loadSkillPrompt,
 	parseSkillInvocation,
@@ -349,6 +350,7 @@ import {
 	type AgentModelChange,
 	type AgentModelSelectionState,
 	type AgentViewSession,
+	type InheritedContext,
 	type ToolExecutionUpdateEvent,
 } from "./agent-session-handle";
 import {
@@ -512,6 +514,7 @@ import {
 	sanitizeAssistantForReparentedHistory,
 	USER_INTERRUPT_LABEL,
 } from "./messages";
+import { snapcompactRecoveryHint } from "./snapcompact-recovery";
 import { ModelControls, type ModelControlsHost } from "./model-controls";
 import {
 	formatRefusalReport,
@@ -679,6 +682,7 @@ export type { AdvisorStats, AdvisorStatusOverviewEntry, PerAdvisorStat } from ".
 
 /** Hidden notice carrying image descriptions that settled after their images were sent. */
 const IMAGE_DESCRIPTION_NOTICE_MESSAGE_TYPE = "image-description-notice";
+const SNAPCOMPACT_RECOVERY_NOTICE = "snapcompact-recovery";
 /** Assistant thinking+reply words a deferred auto-title waits for before retitling from context. */
 const DEFERRED_TITLE_MIN_WORDS = 40;
 /** Cap on the forked title request itself (measured p90 2.3s). */
@@ -751,6 +755,7 @@ import {
 	cfgBranchSummaryReserveTokens,
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
+	cfgCompactionSnapcompactReminder,
 	cfgCompactionV2RetainedMessageBudget,
 	cfgExtendedContext,
 	cfgWorkspaceAdditionalDirectories,
@@ -1652,6 +1657,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #persistentThinking?: PersistentThinking;
 	#sideStreamFn: StreamFn;
 	#disconnectOwnedMcpManager: (() => Promise<void>) | undefined;
+	#inheritance: AgentSessionConfig["inheritance"];
 	#reloadOwnedMcpServers: (() => Promise<MCPLoadResult | undefined>) | undefined;
 	#projectScopeRefresher: (() => Promise<void>) | undefined;
 	#projectScopeRefresh: Promise<void> = Promise.resolve();
@@ -3156,6 +3162,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		this.#sessionToolsHost = sessionToolsHost;
 		this.#disconnectOwnedMcpManager = config.disconnectOwnedMcpManager;
+		this.#inheritance = config.inheritance;
 		this.#reloadOwnedMcpServers = config.reloadOwnedMcpServers;
 		const ttsrHost: TtsrCoordinatorHost = {
 			agent: this.agent,
@@ -5617,19 +5624,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		if (message.role === "hookMessage" || message.role === "custom") {
-			this.sessionManager.appendCustomMessageEntry(
-				message.customType,
-				message.content,
-				message.display,
-				message.details,
-				message.attribution ?? "agent",
-				// Preserve the initiating message's own timestamp: the entry
-				// otherwise records emission time, which on rebuild excludes
-				// provider preparation / hook time from the prompt→yield anchor.
-				message.timestamp,
-				message.role === "custom" ? message.excludeFromContext : undefined,
-				this.#promptPreludes.get(message),
-			);
+			if (message.customType !== SNAPCOMPACT_RECOVERY_NOTICE) {
+				this.sessionManager.appendCustomMessageEntry(
+					message.customType,
+					message.content,
+					message.display,
+					message.details,
+					message.attribution ?? "agent",
+					// Preserve the initiating message's own timestamp: the entry
+					// otherwise records emission time, which on rebuild excludes
+					// provider preparation / hook time from the prompt→yield anchor.
+					message.timestamp,
+					message.role === "custom" ? message.excludeFromContext : undefined,
+					this.#promptPreludes.get(message),
+				);
+			}
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
 				this.#ttsr.markInjectedFromDetails(message.details);
 			}
@@ -7637,6 +7646,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!same) this.noteRequestPrefixRewrite("before_agent_start");
 	}
 
+	/** Add an opt-in reminder once per in-memory archive, alongside the next user request. */
+	#snapcompactRecoveryNotice(): CustomMessage | undefined {
+		if (!cfgCompactionSnapcompactReminder.get(this.settings)) return;
+		if (this.messages[0]?.role !== "compactionSummary" || !this.#evalToolSession) return;
+		if (this.messages.some(m => m.role === "custom" && m.customType === SNAPCOMPACT_RECOVERY_NOTICE)) return;
+		const content = snapcompactRecoveryHint(this.#evalToolSession).trimStart();
+		if (!content) return;
+		return {
+			role: "custom",
+			customType: SNAPCOMPACT_RECOVERY_NOTICE,
+			content,
+			display: false,
+			attribution: "agent",
+			timestamp: Date.now(),
+		};
+	}
+
 	/**
 	 * Image descriptions that settled after their images were sent in another form, appended as a
 	 * hidden notice: the messages the images rode keep their bytes (see `ImageDescriptions`).
@@ -7725,15 +7751,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `keepCache` the reload only proposes the new head (held while the cache is warm) and returns false.
 	 */
 	async reloadContext(keepCache = false): Promise<boolean> {
-		if (!keepCache) return await this.foldHead(() => this.refreshSkillsAndCommands());
-		await this.refreshSkillsAndCommands();
+		const reload = async () => {
+			const inherited = await this.#parentContext();
+			const skills = inherited && this.#inheritance?.adopt(inherited);
+			if (skills) this.#tools.adoptSkills(skills);
+			await this.refreshSkillsAndCommands();
+		};
+		if (!keepCache) return await this.foldHead(reload);
+		await reload();
 		return false;
+	}
+
+	/** What the live parent of this subagent would hand it now; undefined when there is none to ask. */
+	async #parentContext(): Promise<InheritedContext | undefined> {
+		const registry = this.#agentRegistry;
+		const parentId = this.#agentId && registry?.get(this.#agentId)?.parentId;
+		const parent = parentId ? registry?.get(parentId)?.session : undefined;
+		try {
+			return await parent?.inheritableContext();
+		} catch (error) {
+			logger.warn("Reload kept the inherited context: the parent session did not answer", {
+				id: this.#agentId,
+				error: String(error),
+			});
+			return undefined;
+		}
+	}
+
+	/** See {@link AgentSessionHandle.inheritableContext}. */
+	async inheritableContext(): Promise<InheritedContext> {
+		return { ...this.#inheritance?.current(), skills: inheritableSkills(this.skills, this.hiddenSkillNames) };
 	}
 
 	/**
 	 * `/reload tree`: {@link AgentSessionHandle.reloadContext} on every live descendant subagent,
 	 * worker-homed ones included, one at a time (each rediscovery drops the shared discovery cache).
-	 * Parked subagents are skipped; a revive builds its prompt from disk anyway.
+	 * Parents go first so every child takes the rules, skills and context files its parent has now. Parked
+	 * subagents are skipped; a revive restores the context it was handed last.
 	 */
 	async reloadSubagents(keepCache = false): Promise<{ reloaded: number; changed: number; failed: string[] }> {
 		const registry = this.#agentRegistry;
@@ -7742,17 +7796,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const refs = registry.list();
 		const byId = new Map(refs.map(ref => [ref.id, ref]));
 		// The registry does not enforce a tree (reclaimed ids, restored records), so stop on a repeated id.
-		const descends = (ref: AgentRef): boolean => {
+		const depthBelow = (ref: AgentRef): number => {
 			const seen = new Set<string>([ref.id]);
 			for (let parent = ref.parentId; parent && !seen.has(parent); parent = byId.get(parent)?.parentId) {
-				if (parent === this.#agentId) return true;
+				if (parent === this.#agentId) return seen.size;
 				seen.add(parent);
 			}
-			return false;
+			return 0;
 		};
-		for (const ref of refs) {
+		const descendants = refs
+			.map(ref => ({ ref, depth: depthBelow(ref) }))
+			.filter(({ depth }) => depth > 0)
+			.sort((a, b) => a.depth - b.depth);
+		for (const { ref } of descendants) {
 			const session = ref.session;
-			if (!session || ref.runsElsewhere || !descends(ref)) continue;
+			if (!session || ref.runsElsewhere) continue;
 			try {
 				if (await session.reloadContext(keepCache)) result.changed++;
 				result.reloaded++;
@@ -11545,6 +11603,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 			const sessionAgentNotice = isUserQueuedMessage(message) ? this.#tools.takeSessionAgentNotice() : undefined;
 			const skillNotice = isUserQueuedMessage(message) ? this.#tools.takeSkillNotice() : undefined;
+			const recoveryNotice = isUserAuthoredQueuedMessage(message) ? this.#snapcompactRecoveryNotice() : undefined;
 			const imageDescriptionNotice = this.#takeImageDescriptionNotice();
 			if (
 				toolCommandMountNotice ||
@@ -11553,6 +11612,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				mcpInstructionsNotice ||
 				sessionAgentNotice ||
 				skillNotice ||
+				recoveryNotice ||
 				imageDescriptionNotice
 			) {
 				messages.splice(
@@ -11564,6 +11624,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					...(mcpInstructionsNotice ? [mcpInstructionsNotice] : []),
 					...(skillNotice ? [skillNotice] : []),
 					...(imageDescriptionNotice ? [imageDescriptionNotice] : []),
+					...(recoveryNotice ? [recoveryNotice] : []),
 					// Last, adjacent to the prompt's preludes: a session-agent notice is a typed
 					// companion a rewind takes with the prompt, and the cut must not take the
 					// session notices above it along.
@@ -13223,6 +13284,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.replaceQueues(steeringAll.filter(keep), followUpAll.filter(keep));
 		this.#reconcileQueuedMessageDrain();
 		return { steering, followUp };
+	}
+
+	async withdrawQueuedInput(): Promise<RestoredQueuedMessage[]> {
+		const { steering, followUp } = this.clearQueue({ forInterrupt: true });
+		const heldFollowUps: RestoredQueuedMessage[] = [];
+		for (const message of this.#heldQueuedMessages) {
+			if (isUserAuthoredQueuedMessage(message) && this.withdrawQueuedMessage(message)) {
+				heldFollowUps.push(toRestoredQueuedMessage(message));
+			}
+		}
+		return [...steering, ...heldFollowUps, ...followUp];
 	}
 
 	/** Number of messages that can wake a session, plus advisor cards parked for abort replay.

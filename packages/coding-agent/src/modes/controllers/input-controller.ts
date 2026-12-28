@@ -38,6 +38,8 @@ import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
 import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
+import { PromptDroppedError } from "../../session/agent-session";
+import type { AgentViewSession } from "../../session/agent-session-handle";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
@@ -57,7 +59,7 @@ import { type AttachmentLoad, collapsesPaste } from "../../ui/composer/attachmen
 import { enabledMagicKeywords, magicKeywordDecorator } from "../../ui/composer/magic-keywords";
 import { attachQueueShorthand } from "../../ui/composer/queue-shorthand";
 import { draftAddress } from "../../ui/composer/address";
-import { CANCEL_COMPACTION_ACTION, FOCUS_ACTION } from "../../ui/composer/composer";
+import { BACK_ACTION, CANCEL_COMPACTION_ACTION, FOCUS_ACTION } from "../../ui/composer/composer";
 import { getSkillSlashCommandName } from "../../extensibility/skills";
 import { attachSpelling } from "../../ui/composer/spelling";
 import { feedback } from "../view-model/chrome/status-notice";
@@ -921,7 +923,10 @@ export class InputController {
 	/** Editor actions outside the status bar. */
 	#onComposerAction(act: string): boolean {
 		if (act === "interrupt") {
-			// The stop control is an explicit stop: it skips `input.confirmInterrupt`.
+			this.handleStop();
+			return true;
+		}
+		if (act === BACK_ACTION) {
 			this.handleInterrupt({ confirmed: true });
 			return true;
 		}
@@ -1179,6 +1184,46 @@ export class InputController {
 				}
 			} else this.ctx.shell.input(held, { after: this.#holdInput });
 		}
+	}
+
+	/** Stop the session shown in the editor, not Main behind a focused subagent. */
+	handleStop(): void {
+		const id = this.ctx.focusedAgentId;
+		if (id) void this.stopAgent(id, this.ctx.viewSession);
+		else this.handleInterrupt({ confirmed: true });
+	}
+
+	/** Stop subagent `id`'s turn and return queued user messages unsent. */
+	async stopAgent(id: string, session: AgentViewSession): Promise<void> {
+		try {
+			await Promise.all([
+				session.withdrawQueuedInput().then(unsent => this.#returnUnsent(id, session, unsent)),
+				session.abort({ reason: USER_INTERRUPT_LABEL }),
+			]);
+			if (this.ctx.viewSession === session) this.ctx.clearIdleAgentRow();
+		} catch (error) {
+			this.ctx.showError(error instanceof Error ? error.message : String(error));
+		}
+	}
+
+	#returnUnsent(id: string, session: AgentViewSession, unsent: RestoredQueuedMessage[]): void {
+		for (const { text, images } of unsent) {
+			this.ctx.locallySubmittedUserSignatures.delete(`${text}\u0000${images?.length ?? 0}`);
+		}
+		if (this.ctx.viewSession === session) {
+			this.#restoreEntriesToEditor(unsent);
+		} else if (unsent.length > 0) {
+			for (const { text, richText, images } of unsent) {
+				if (images?.length) this.ctx.composer.addToHistory(text, richText, { images });
+				else this.ctx.composer.addToHistory(text, richText);
+			}
+			this.#warnUnsent(id);
+		}
+	}
+
+	/** A returned message must not land in a different agent's editor. */
+	#warnUnsent(id: string): void {
+		this.ctx.showWarning(`A message to ${id} was not sent. Press Up in an empty editor to recall it.`);
 	}
 
 	/** Escape cancels one-shot owners immediately, but needs a double-press to stop an active turn; the working-row stop control stays explicit. */
@@ -1626,7 +1671,7 @@ export class InputController {
 			// compaction queueing) is main-session-only. A tool-approval dialog
 			// owning the composer is the main session's, so its draft steers main.
 			if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
-				await this.#submitToFocusedSession(text, "steer", richText, inputImages, inputImageLinks);
+				await this.#submitToAgent(this.ctx.focusedAgentId, text, "steer", richText, inputImages, inputImageLinks);
 				return;
 			}
 
@@ -1978,8 +2023,9 @@ export class InputController {
 		}
 	}
 
-	/** Submit editor text to the focused subagent session (chat and continue shortcuts only). */
-	async #submitToFocusedSession(
+	/** Submit editor text to focused subagent `id` (chat and continue shortcuts only). */
+	async #submitToAgent(
+		id: string,
 		text: string,
 		streamingBehavior: "steer" | "followUp",
 		richText?: readonly RichTextPart[],
@@ -2031,7 +2077,7 @@ export class InputController {
 			} else {
 				await this.ctx.withLocalSubmission(
 					text,
-					() => target.prompt(text, { streamingBehavior, images, richText }),
+					() => target.prompt(text, { streamingBehavior, images, richText, throwOnDrop: true }),
 					{
 						imageCount: images?.length ?? 0,
 						richText,
@@ -2039,7 +2085,14 @@ export class InputController {
 				);
 			}
 		} catch (error) {
-			this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
+			const inView = this.ctx.viewSession === target;
+			if (inView) restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+			else this.#warnUnsent(id);
+			if (!(error instanceof PromptDroppedError)) {
+				this.ctx.showError(error instanceof Error ? error.message : String(error));
+			} else if (inView) {
+				this.ctx.clearIdleAgentRow();
+			}
 		}
 		this.ctx.updatePendingMessagesDisplay();
 	}
@@ -2563,7 +2616,7 @@ export class InputController {
 
 		// Focused subagent session: follow-ups go to it; non-chat input is gated.
 		if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
-			await this.#submitToFocusedSession(text, "followUp", richText, images, imageLinks);
+			await this.#submitToAgent(this.ctx.focusedAgentId, text, "followUp", richText, images, imageLinks);
 			return;
 		}
 
