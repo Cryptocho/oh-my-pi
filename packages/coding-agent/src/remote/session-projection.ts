@@ -198,6 +198,7 @@ function messageImages(message: AgentMessage): Array<{ mimeType: string; data: s
 }
 
 const TOOL_SUMMARY_LIMIT = 112;
+const GOAL_SUMMARY_LIMIT = 48;
 
 function safeSummaryPath(args: Record<string, unknown>): string | undefined {
 	const value = typeof args.path === "string" && args.path.trim() ? args.path : args.file_path;
@@ -228,11 +229,11 @@ function readPathSummary(args: Record<string, unknown>): string | undefined {
 	return `${path}:${start}${end === undefined ? "" : `-${end}`}`;
 }
 
-function cleanToolSummary(value: string, obfuscator?: SecretObfuscator): string {
+function cleanToolSummary(value: string, obfuscator?: SecretObfuscator, limit = TOOL_SUMMARY_LIMIT): string {
 	let cleaned = sanitizeDisplaySingleLine(value).replace(/\s+/g, " ").trim();
 	if (obfuscator?.obfuscates()) cleaned = obfuscator.obfuscate(cleaned);
 	const chars = Array.from(cleaned);
-	return chars.length > TOOL_SUMMARY_LIMIT ? `${chars.slice(0, TOOL_SUMMARY_LIMIT - 1).join("")}…` : cleaned;
+	return chars.length > limit ? `${chars.slice(0, limit - 1).join("")}…` : cleaned;
 }
 
 function taskSummary(args: Record<string, unknown>): string | undefined {
@@ -273,6 +274,31 @@ function todoSummary(args: Record<string, unknown>): string | undefined {
 						: undefined;
 	const detail = count === undefined ? "" : `（${count} 项）`;
 	return `${operations[args.op]}${detail}`;
+}
+
+function goalSummary(
+	args: Record<string, unknown>,
+	result: Extract<AgentMessage, { role: "toolResult" }> | undefined,
+): string | undefined {
+	const operations: Record<string, string> = {
+		create: "启动目标",
+		update: "更新目标",
+		get: "查看目标",
+		pause: "暂停目标",
+		resume: "恢复目标",
+		complete: "完成目标",
+		drop: "放弃目标",
+	};
+	if (typeof args.op !== "string" || !Object.hasOwn(operations, args.op)) return undefined;
+
+	const resultGoal = isRecord(result?.details) && isRecord(result.details.goal) ? result.details.goal : undefined;
+	const objective =
+		(args.op === "create" || args.op === "update") && typeof args.objective === "string" && args.objective.trim()
+			? args.objective
+			: typeof resultGoal?.objective === "string"
+				? resultGoal.objective
+				: undefined;
+	return objective ? `${operations[args.op]}：${objective}` : operations[args.op];
 }
 
 function waitSummary(result: Extract<AgentMessage, { role: "toolResult" }> | undefined): string | undefined {
@@ -328,6 +354,9 @@ function toolBlockSummary(
 		case "todo":
 			summary = todoSummary(args);
 			break;
+		case "goal":
+			summary = goalSummary(args, result);
+			break;
 		case "wait":
 			summary = waitSummary(result);
 			break;
@@ -340,7 +369,10 @@ function toolBlockSummary(
 			summary = `${summary ? `${summary} · ` : ""}退出码 ${exitCode}`;
 		}
 	}
-	return summary ? cleanToolSummary(summary, obfuscator) || undefined : undefined;
+	return summary
+		? cleanToolSummary(summary, obfuscator, toolName === "goal" ? GOAL_SUMMARY_LIMIT : TOOL_SUMMARY_LIMIT) ||
+				undefined
+		: undefined;
 }
 
 function assistantToolResultIds(messages: readonly AgentMessage[]): Set<string> {

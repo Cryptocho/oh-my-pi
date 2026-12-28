@@ -96,6 +96,10 @@ describe("generateFileMentionMessages path resolution", () => {
 		expect(extractFileMentions("Read @./s:unknown as a path.")).toEqual(["./s:unknown"]);
 	});
 
+	test("does not parse an attachment filename display as a second file mention", () => {
+		expect(extractFileMentions("Attached file: \u2060@report.md")).toEqual([]);
+	});
+
 	test("resolves quoted paths containing spaces", async () => {
 		const cwd = await createTempDir();
 		await fs.mkdir(path.join(cwd, "My Folder"), { recursive: true });
@@ -123,6 +127,40 @@ describe("generateFileMentionMessages path resolution", () => {
 
 		expect(await generateFileMentionMessages(["./../outside/secret.md"], cwd)).toEqual([]);
 		expect(await generateFileMentionMessages(["./escape/secret.md"], cwd)).toEqual([]);
+	});
+
+	test("confines remote collaborator mentions to project-relative paths and realpaths", async () => {
+		const cwd = await createTempDir();
+		const outside = await createTempDir();
+		await Bun.write(path.join(cwd, "inside.txt"), "project text");
+		await Bun.write(path.join(outside, "secret.txt"), "outside secret");
+		await fs.symlink(outside, path.join(cwd, "escape"));
+		const browserReference = `.${path.sep}${path.relative(cwd, path.join(outside, "secret.txt"))}`;
+
+		const files = await mentionedFiles(
+			[
+				"./inside.txt",
+				"../outside/secret.txt",
+				browserReference,
+				path.join(outside, "secret.txt"),
+				"./escape/secret.txt",
+			],
+			cwd,
+			{ confineToCwd: true },
+		);
+		expect(files).toMatchObject([{ path: "./inside.txt", content: "project text" }]);
+	});
+
+	test("reads an explicit parent-relative file mention outside the project", async () => {
+		const cwd = await createTempDir();
+		const outside = await createTempDir();
+		await Bun.write(path.join(outside, "selected file.txt"), "selected outside contents");
+
+		const outsideFile = path.join(outside, "selected file.txt");
+		const relativeReference = path.relative(cwd, outsideFile);
+		const browserReference = `.${path.sep}${relativeReference}`;
+		const files = await mentionedFiles([relativeReference, browserReference], cwd, { allowOutsideCwd: true });
+		expect(files.map(file => file.content)).toEqual(["selected outside contents", "selected outside contents"]);
 	});
 
 	test("skips auto-reading a binary file instead of injecting raw bytes", async () => {

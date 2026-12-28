@@ -4,7 +4,8 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { getMemoriesDir } from "@oh-my-pi/pi-utils";
-import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
+import { PromptDroppedError, type AgentSession, type AgentSessionEvent } from "../session/agent-session";
+import { resolveLocalRoot } from "../internal-urls/local-root";
 import type { ResetCreditTarget } from "../session/auth-storage";
 import { toResetUsageAccounts, oneLine } from "../slash-commands/helpers/reset-usage";
 import { formatModelStringWithRouting } from "../config/model-resolver";
@@ -18,12 +19,14 @@ import { sessionSpend } from "../session/session-spend";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import { DEFAULT_PROMPT_PRESET, hasPromptPreset, isPromptPresetName, listPromptPresets } from "../prompt-presets";
 import { SessionManager } from "../session/session-manager";
+import { generateFileMentionMessages } from "../utils/file-mentions";
 import type {
 	RemoteActor,
 	RemoteAgent,
 	RemoteAsk,
 	RemoteActionAuthorization,
 	RemoteDesktopHost,
+	RemoteFile,
 	RemoteImage,
 	RemoteOperation,
 	RemoteBlock,
@@ -189,8 +192,9 @@ async function listProjectFiles(
 	) {
 		return undefined;
 	}
+	const isOwner = authorization.isOwner === true;
 	const segments = requestedPath.split(/[\\/]+/).filter(segment => segment !== "" && segment !== ".");
-	if (segments.some(segment => segment === "..") || (authorization.isOwner !== true && segments.includes(".omp"))) {
+	if ((!isOwner && segments.some(segment => segment === "..")) || (!isOwner && segments.includes(".omp"))) {
 		return undefined;
 	}
 	let offset = 0;
@@ -209,9 +213,9 @@ async function listProjectFiles(
 	} catch {
 		return undefined;
 	}
-	if (!isWithinDirectory(root, directory)) return undefined;
+	if (!isOwner && !isWithinDirectory(root, directory)) return undefined;
 	let privateMemoryRoot: string | undefined;
-	if (authorization.isOwner !== true) {
+	if (!isOwner) {
 		const agentDir = session.settings?.getAgentDir();
 		if (agentDir) {
 			privateMemoryRoot = path.resolve(getMemoriesDir(agentDir));
@@ -223,7 +227,7 @@ async function listProjectFiles(
 			if (isWithinDirectory(privateMemoryRoot, root)) return undefined;
 		}
 	}
-	if (authorization.isOwner !== true && privateMemoryRoot && isWithinDirectory(privateMemoryRoot, directory)) {
+	if (!isOwner && privateMemoryRoot && isWithinDirectory(privateMemoryRoot, directory)) {
 		return undefined;
 	}
 	try {
@@ -247,7 +251,7 @@ async function listProjectFiles(
 				) {
 					return false;
 				}
-				if (authorization.isOwner === true) return true;
+				if (isOwner) return true;
 				const entryPath = path.resolve(directory, entry.name);
 				if (
 					privateMemoryRoot &&
@@ -263,6 +267,9 @@ async function listProjectFiles(
 					Number(right.directory) - Number(left.directory) ||
 					(left.name < right.name ? -1 : left.name > right.name ? 1 : 0),
 			);
+		if (isOwner && path.dirname(directory) !== directory) {
+			names.unshift({ name: "..", directory: true });
+		}
 		const page = names.slice(offset, offset + PROJECT_FILE_PAGE_SIZE);
 		const end = offset + page.length;
 		return {
@@ -1786,6 +1793,122 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 	};
 }
 
+function safeRemoteFileName(name: string): string {
+	const basename = name.replace(/\\/g, "/").split("/").at(-1) ?? "";
+	const sanitized = basename.replace(/[<>:"|?*\u0000-\u001f\u007f-\u009f]/g, "_").replace(/[. ]+$/g, "");
+	if (!sanitized) return "attachment";
+	const maxBytes = 180;
+	const extension = path.extname(sanitized);
+	const extensionBytes = Buffer.byteLength(extension, "utf8");
+	if (!extension || extensionBytes >= maxBytes) return truncateUtf8(sanitized, maxBytes) || "attachment";
+	const stemBudget = maxBytes - extensionBytes;
+	const stem = truncateUtf8(sanitized.slice(0, -extension.length), stemBudget).replace(/[. ]+$/g, "");
+	return `${stem || truncateUtf8("attachment", stemBudget) || "a"}${extension}`;
+}
+
+function remoteFileDisplayText(text: string, files: readonly RemoteFile[]): string {
+	if (files.length === 0) return text;
+	// Keep a literal @ in a file name from becoming a second @file mention.
+	const displayName = (name: string): string => name.replaceAll("@", "\u2060@");
+	const label =
+		files.length === 1
+			? `附件：${displayName(files[0]!.name)}`
+			: `附件：\n${files.map(file => `- ${displayName(file.name)}`).join("\n")}`;
+	return text.length > 0 ? `${text}\n\n${label}` : label;
+}
+
+interface PreparedRemoteFiles {
+	messages: AgentMessage[];
+	paths: string[];
+}
+
+async function removeRemoteFiles(paths: readonly string[]): Promise<void> {
+	for (const filePath of paths) await fs.rm(filePath, { force: true }).catch(() => {});
+}
+
+async function prepareRemoteFileMentions(
+	session: AgentSession,
+	files: readonly RemoteFile[],
+): Promise<PreparedRemoteFiles> {
+	if (files.length === 0) return { messages: [], paths: [] };
+	const localRoot = path.resolve(
+		resolveLocalRoot({
+			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+			getSessionId: () => session.sessionManager.getSessionId(),
+		}),
+	);
+	await fs.mkdir(localRoot, { recursive: true, mode: 0o700 });
+	const realRoot = await fs.realpath(localRoot);
+	const uploadDirectory = path.join(realRoot, "remote-uploads");
+	await fs.mkdir(uploadDirectory, { recursive: true, mode: 0o700 });
+	const realUploadDirectory = await fs.realpath(uploadDirectory);
+	if (!isWithinDirectory(realRoot, realUploadDirectory)) {
+		throw new Error("Remote attachment storage must stay inside the session artifact directory.");
+	}
+
+	const messages: AgentMessage[] = [];
+	const paths: string[] = [];
+	try {
+		for (const file of files) {
+			const name = safeRemoteFileName(file.name);
+			const filePath = path.join(realUploadDirectory, `${randomUUID()}-${name}`);
+			try {
+				const handle = await fs.open(filePath, "wx", 0o600);
+				paths.push(filePath);
+				try {
+					await handle.writeFile(file.bytes);
+				} finally {
+					await handle.close();
+				}
+			} finally {
+				file.bytes.fill(0);
+			}
+			try {
+				const fileMentions = await generateFileMentionMessages([filePath], session.sessionManager.getCwd());
+				if (fileMentions.length === 0) {
+					messages.push({
+						role: "fileMention",
+						files: [
+							{
+								path: file.name,
+								content: `Original attachment is stored at ${filePath} and can be read in full.`,
+								byteSize: file.bytes.byteLength,
+								skippedReason: "binary",
+							},
+						],
+						timestamp: Date.now(),
+					});
+					continue;
+				}
+				for (const fileMention of fileMentions) {
+					for (const attachment of fileMention.files) {
+						attachment.path = file.name;
+						attachment.content += `\n\nOriginal attachment is stored at ${filePath} and can be read in full.`;
+					}
+					messages.push(fileMention);
+				}
+			} catch {
+				messages.push({
+					role: "fileMention",
+					files: [
+						{
+							path: file.name,
+							content: `Original attachment is stored at ${filePath} and can be read in full.`,
+							byteSize: file.bytes.byteLength,
+							skippedReason: "binary",
+						},
+					],
+					timestamp: Date.now(),
+				});
+			}
+		}
+		return { messages, paths };
+	} catch (error) {
+		await removeRemoteFiles(paths);
+		throw error;
+	}
+}
+
 async function applyRemoteAction(
 	session: AgentSession,
 	ui: RemoteSessionUi,
@@ -1893,7 +2016,7 @@ async function applyRemoteAction(
 	if (action.kind === "new_session") throw new Error("New session is handled by the remote controller.");
 	const globalFastCommand = parseGlobalFastCommand(action.text);
 	if (globalFastCommand !== undefined) {
-		if (action.images?.length) throw new Error("Global Fast does not accept images.");
+		if (action.images?.length || action.files?.length) throw new Error("Global Fast does not accept attachments.");
 		if (authorization?.isOwner !== true) {
 			throw new Error("Only the computer owner can change Global Fast.");
 		}
@@ -1906,23 +2029,39 @@ async function applyRemoteAction(
 		? (messages: readonly AgentMessage[]) => trackRemoteInput(messages, authorization)
 		: undefined;
 	const sender = sanitizeDisplayLine(actor.name);
+	const preparedFiles = action.files?.length
+		? await prepareRemoteFileMentions(session, action.files)
+		: { messages: [], paths: [] };
+	if (authorization && !authorization.isAuthorized()) {
+		await removeRemoteFiles(preparedFiles.paths);
+		throw new Error("Remote control is no longer active.");
+	}
+	const text = remoteFileDisplayText(action.text, action.files ?? []);
 	const queueOptions = {
 		attribution: "user" as const,
 		...(sender ? { remoteSender: sender } : {}),
 		remoteSenderIdentityId: actor.identityId,
 		...(authorization?.isOwner !== undefined ? { remoteSenderIsOwner: authorization.isOwner } : {}),
+		...(preparedFiles.messages.length > 0 ? { prependMessages: preparedFiles.messages } : {}),
 		...(onPromptQueued ? { onPromptQueued } : {}),
 	};
 	const images = action.images?.map(image => toImage(image));
-	if (action.kind === "steer") {
-		await session.steer(action.text, images, queueOptions);
-	} else if (action.kind === "queue") {
-		await session.followUp(action.text, images, queueOptions);
-	} else {
-		const content: string | (TextContent | ImageContent)[] = images?.length
-			? [{ type: "text", text: action.text }, ...images]
-			: action.text;
-		await session.sendUserMessage(content, queueOptions);
+	try {
+		if (action.kind === "steer") {
+			await session.steer(text, images, queueOptions);
+		} else if (action.kind === "queue") {
+			await session.followUp(text, images, queueOptions);
+		} else {
+			const content: string | (TextContent | ImageContent)[] = images?.length
+				? [{ type: "text", text }, ...images]
+				: text;
+			await session.sendUserMessage(content, queueOptions);
+		}
+	} catch (error) {
+		if (error instanceof PromptDroppedError || (authorization && !authorization.isAuthorized())) {
+			await removeRemoteFiles(preparedFiles.paths);
+		}
+		throw error;
 	}
 }
 

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -9,12 +10,15 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter_highlight/flutter_highlight.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:markdown/markdown.dart' as md;
+import 'package:mime/mime.dart';
 
 import '../remote/app_state.dart';
+import '../remote/file_transfers.dart';
 import '../remote/image_transfers.dart';
 import '../remote/models.dart';
 import '../remote/remote_client.dart';
@@ -53,9 +57,11 @@ class _SessionPageState extends State<SessionPage> {
 
   late final SessionController _session;
   final TextEditingController _composer = TextEditingController();
+  final FocusNode _composerFocus = FocusNode();
   final ScrollController _scroll = ScrollController(keepScrollOffset: false);
   final ImagePicker _picker = ImagePicker();
   final List<_ImageAttachment> _images = [];
+  final List<_PhoneAttachment> _phoneFiles = [];
   final List<String> _projectFiles = [];
   final LinkedHashMap<String, ImageDownload> _attachmentCache =
       LinkedHashMap<String, ImageDownload>();
@@ -89,6 +95,7 @@ class _SessionPageState extends State<SessionPage> {
     final draft = _draftsForApp()[_composerDraftKey];
     _composer.value = draft?.text ?? TextEditingValue.empty;
     _images.addAll(draft?.images ?? const []);
+    _phoneFiles.addAll(draft?.phoneFiles ?? const []);
     _projectFiles.addAll(draft?.projectFiles ?? const []);
     _composer.addListener(_saveComposerDraft);
     _session = SessionController(
@@ -110,12 +117,16 @@ class _SessionPageState extends State<SessionPage> {
     final value = _composer.value;
     final drafts = _draftsForApp();
     final key = _composerDraftKey;
-    if (value.text.isEmpty && _images.isEmpty && _projectFiles.isEmpty) {
+    if (value.text.isEmpty &&
+        _images.isEmpty &&
+        _phoneFiles.isEmpty &&
+        _projectFiles.isEmpty) {
       drafts.remove(key);
     } else {
       drafts[key] = _ComposerDraft(
         text: TextEditingValue(text: value.text, selection: value.selection),
         images: List.unmodifiable(_images),
+        phoneFiles: List.unmodifiable(_phoneFiles),
         projectFiles: List.unmodifiable(_projectFiles),
       );
     }
@@ -242,6 +253,9 @@ class _SessionPageState extends State<SessionPage> {
       _images
         ..clear()
         ..addAll(draft?.images ?? const []);
+      _phoneFiles
+        ..clear()
+        ..addAll(draft?.phoneFiles ?? const []);
       _projectFiles
         ..clear()
         ..addAll(draft?.projectFiles ?? const []);
@@ -289,6 +303,7 @@ class _SessionPageState extends State<SessionPage> {
       ..removeListener(_onSessionChanged)
       ..dispose();
     _composer.dispose();
+    _composerFocus.dispose();
     _scroll
       ..removeListener(_onScroll)
       ..dispose();
@@ -303,13 +318,13 @@ class _SessionPageState extends State<SessionPage> {
     if (rebuild && mounted) setState(() {});
   }
 
-  Future<void> _selectImage() async {
+  Future<void> _openAttachmentMenu() async {
     final target = _sessionId;
-    if (_images.length >= _maxImages) {
-      _message('单次操作最多添加 32 张图片');
+    if (!_session.loaded || _session.stale || !_session.canControl) {
+      _message('会话同步完成且拥有控制权后才能添加附件。');
       return;
     }
-    final options = await showModalBottomSheet<ImageSource>(
+    final choice = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: Mocha.surface,
       builder: (context) => SafeArea(
@@ -318,22 +333,58 @@ class _SessionPageState extends State<SessionPage> {
             ListTile(
               leading: const Icon(Icons.photo_library_outlined),
               title: const Text('从相册选择'),
-              onTap: () => Navigator.pop(context, ImageSource.gallery),
+              onTap: () => Navigator.pop(context, 'gallery'),
             ),
             ListTile(
               leading: const Icon(Icons.camera_alt_outlined),
               title: const Text('拍摄照片'),
-              onTap: () => Navigator.pop(context, ImageSource.camera),
+              onTap: () => Navigator.pop(context, 'camera'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.folder_open_rounded),
+              title: const Text('选择电脑文件'),
+              onTap: () => Navigator.pop(context, 'computer'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.phone_android_rounded),
+              title: const Text('选择手机文件'),
+              onTap: () => Navigator.pop(context, 'phone'),
             ),
           ],
         ),
       ),
     );
-    if (!mounted || options == null || target != _sessionId) return;
+    if (!mounted || target != _sessionId || choice == null) return;
+    switch (choice) {
+      case 'gallery':
+        await _selectImage(ImageSource.gallery);
+        return;
+      case 'camera':
+        await _selectImage(ImageSource.camera);
+        return;
+      case 'computer':
+        await _selectProjectFiles();
+        return;
+      case 'phone':
+        await _selectPhoneFiles();
+        return;
+    }
+  }
+
+  Future<void> _selectImage(ImageSource options) async {
+    final target = _sessionId;
+    if (_images.length >= _maxImages ||
+        _images.length + _phoneFiles.length >= FileTransferClient.maxFiles) {
+      _message('单次操作最多添加 32 个附件');
+      return;
+    }
     try {
-      final remaining = _maxImages - _images.length;
+      final remaining = math.min(
+        _maxImages - _images.length,
+        FileTransferClient.maxFiles - _images.length - _phoneFiles.length,
+      );
       if (remaining <= 0) {
-        _message('单次操作最多添加 32 张图片');
+        _message('单次操作最多添加 32 个附件');
         return;
       }
       final List<XFile> images;
@@ -349,6 +400,7 @@ class _SessionPageState extends State<SessionPage> {
 
       final selected = images.take(remaining);
       var totalSize = _images.fold<int>(0, (total, item) => total + item.size);
+      totalSize += _phoneFiles.fold<int>(0, (total, item) => total + item.size);
       var unreadable = 0;
       var invalidSize = 0;
       var invalidFormat = 0;
@@ -392,7 +444,7 @@ class _SessionPageState extends State<SessionPage> {
         if (unreadable > 0) '$unreadable 张图片无法读取',
         if (invalidSize > 0) '$invalidSize 张图片必须大于 0 且不超过 32 MiB',
         if (invalidFormat > 0) '$invalidFormat 张图片格式无法识别',
-        if (totalSizeExceeded > 0) '图片总量不能超过 64 MiB，$totalSizeExceeded 张图片未添加',
+        if (totalSizeExceeded > 0) '附件总量不能超过 64 MiB，$totalSizeExceeded 张图片未添加',
       ];
       if (feedback.isNotEmpty) {
         _message('${feedback.join('；')}；原图不会被压缩');
@@ -422,11 +474,138 @@ class _SessionPageState extends State<SessionPage> {
     });
   }
 
+  Future<void> _selectPhoneFiles() async {
+    if (!_session.loaded || _session.stale || !_session.canControl) {
+      _message('会话同步完成且拥有控制权后才能选择手机文件。');
+      return;
+    }
+    final target = _sessionId;
+    try {
+      final selected = await FilePicker.pickFiles(
+        type: FileType.any,
+        dialogTitle: '选择手机文件',
+      );
+      if (!mounted || target != _sessionId || _sending || selected.isEmpty) {
+        return;
+      }
+      final remaining =
+          FileTransferClient.maxFiles - _phoneFiles.length - _images.length;
+      if (remaining <= 0) {
+        _message('单次操作最多添加 32 个手机文件');
+        return;
+      }
+
+      var totalSize = _phoneFiles.fold<int>(
+        0,
+        (total, attachment) => total + attachment.size,
+      );
+      totalSize += _images.fold<int>(0, (total, image) => total + image.size);
+      var unreadable = 0;
+      var invalidSize = 0;
+      var totalSizeExceeded = 0;
+      var invalidName = 0;
+      final additions = <_PhoneAttachment>[];
+      for (final file in selected.take(remaining)) {
+        if (!mounted || target != _sessionId || _sending) return;
+        final knownSize = file.lengthSync();
+        if (knownSize != null &&
+            (knownSize < 0 || knownSize > FileTransferClient.maxFileBytes)) {
+          invalidSize++;
+          continue;
+        }
+        if (knownSize != null &&
+            totalSize + knownSize > FileTransferClient.maxStagedBytes) {
+          totalSizeExceeded++;
+          continue;
+        }
+        var name = file.name.replaceAll(r'\', '/').split('/').last;
+        if (name.isEmpty || name == '.' || name == '..') name = 'attachment';
+        if (utf8.encode(name).length > 512 ||
+            RegExp(r'[\x00-\x1F\x7F\u0080-\u009F]').hasMatch(name)) {
+          invalidName++;
+          continue;
+        }
+
+        final contents = BytesBuilder(copy: false);
+        var size = 0;
+        var tooLarge = false;
+        var totalExceeded = false;
+        try {
+          await for (final chunk in file.readAsByteStream()) {
+            size += chunk.length;
+            if (size > FileTransferClient.maxFileBytes) {
+              tooLarge = true;
+              break;
+            }
+            if (totalSize + size > FileTransferClient.maxStagedBytes) {
+              totalExceeded = true;
+              break;
+            }
+            contents.add(chunk);
+          }
+        } catch (_) {
+          unreadable++;
+          continue;
+        }
+        if (tooLarge) {
+          invalidSize++;
+          continue;
+        }
+        if (totalExceeded) {
+          totalSizeExceeded++;
+          continue;
+        }
+        if (knownSize != null && size != knownSize) {
+          unreadable++;
+          continue;
+        }
+
+        final bytes = contents.takeBytes();
+        final detectedMime =
+            lookupMimeType(name, headerBytes: bytes.take(512).toList()) ??
+            'application/octet-stream';
+        final mime =
+            RegExp(
+              r'^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$',
+              caseSensitive: false,
+            ).hasMatch(detectedMime)
+            ? detectedMime
+            : 'application/octet-stream';
+        additions.add(_PhoneAttachment(name, mime, bytes));
+        totalSize += size;
+      }
+
+      if (!mounted || target != _sessionId || _sending) return;
+      if (additions.isNotEmpty) {
+        setState(() {
+          _phoneFiles.addAll(additions);
+          _saveComposerDraft();
+        });
+      }
+      final feedback = <String>[
+        if (selected.length > remaining) '最多还能添加 $remaining 个手机文件，超出部分已忽略',
+        if (unreadable > 0) '$unreadable 个文件无法读取',
+        if (invalidSize > 0) '$invalidSize 个文件必须不超过 32 MiB',
+        if (totalSizeExceeded > 0)
+          '手机文件总量不能超过 64 MiB，$totalSizeExceeded 个文件未添加',
+        if (invalidName > 0) '$invalidName 个文件名过长，未添加',
+      ];
+      if (feedback.isNotEmpty) _message(feedback.join('；'));
+    } catch (_) {
+      if (mounted && target == _sessionId) _message('无法读取所选手机文件');
+    }
+  }
+
   Future<void> _send(String kind) async {
     if (_sending) return;
     final submittedValue = _composer.value;
     final text = submittedValue.text.trim();
-    if (text.isEmpty && _images.isEmpty && _projectFiles.isEmpty) return;
+    if (text.isEmpty &&
+        _images.isEmpty &&
+        _phoneFiles.isEmpty &&
+        _projectFiles.isEmpty) {
+      return;
+    }
     String? globalFastCommand;
     try {
       globalFastCommand = _globalFastCommand(text);
@@ -435,7 +614,9 @@ class _SessionPageState extends State<SessionPage> {
       return;
     }
     if (globalFastCommand != null) {
-      if (_images.isNotEmpty || _projectFiles.isNotEmpty) {
+      if (_images.isNotEmpty ||
+          _phoneFiles.isNotEmpty ||
+          _projectFiles.isNotEmpty) {
         _message('/globalfast 不接受附件');
         return;
       }
@@ -471,6 +652,7 @@ class _SessionPageState extends State<SessionPage> {
       return;
     }
     final images = List<_ImageAttachment>.of(_images);
+    final phoneFiles = List<_PhoneAttachment>.of(_phoneFiles);
     final projectFiles = List<String>.of(_projectFiles);
     final messageText = [
       if (text.isNotEmpty) text,
@@ -484,15 +666,22 @@ class _SessionPageState extends State<SessionPage> {
     final targetSession = _session.sessionId;
     final instanceId = widget.instance.instanceId;
     final transferClient = ImageTransferClient(client);
-    final transferIds = <String>[];
+    final fileTransferClient = FileTransferClient(client);
+    final imageTransferIds = <String>[];
+    final fileTransferIds = <String>[];
     setState(() => _sending = true);
     try {
-      transferIds.addAll(
-        await _uploadImages(
-          images: images,
-          client: client,
-          targetSession: targetSession,
-        ),
+      await _uploadImages(
+        images: images,
+        transferIds: imageTransferIds,
+        client: client,
+        targetSession: targetSession,
+      );
+      await _uploadPhoneFiles(
+        files: phoneFiles,
+        transferIds: fileTransferIds,
+        client: client,
+        targetSession: targetSession,
       );
       if (!mounted || _sessionId != targetSession) {
         throw StateError('会话已切换，消息没有发送');
@@ -502,27 +691,56 @@ class _SessionPageState extends State<SessionPage> {
         {
           'kind': kind,
           'text': messageText,
-          if (transferIds.isNotEmpty)
-            'images': transferIds
+          if (imageTransferIds.isNotEmpty)
+            'images': imageTransferIds
+                .map((transferId) => {'transferId': transferId})
+                .toList(),
+          if (fileTransferIds.isNotEmpty)
+            'files': fileTransferIds
                 .map((transferId) => {'transferId': transferId})
                 .toList(),
         },
-        imageTransferIds: transferIds,
+        imageTransferIds: imageTransferIds,
+        fileTransferIds: fileTransferIds,
         awaitAck: true,
         acknowledgementLabel: '消息发送',
       );
       if (!mounted || _sessionId != targetSession) return;
+      final clearSubmittedDraft = _composer.text == submittedValue.text;
+      final submittedAttachmentsStillCurrent =
+          listEquals(_images, images) &&
+          listEquals(_phoneFiles, phoneFiles) &&
+          listEquals(_projectFiles, projectFiles);
+      final dismissKeyboard =
+          clearSubmittedDraft &&
+          submittedAttachmentsStillCurrent &&
+          _composerFocus.hasFocus;
       _clearComposerAfterSend(submittedValue);
       setState(() {
-        _images.clear();
-        _projectFiles.clear();
+        _images.removeWhere(images.contains);
+        _phoneFiles.removeWhere(phoneFiles.contains);
+        _projectFiles.removeWhere(projectFiles.contains);
         _transferProgress = null;
         _saveComposerDraft();
       });
+      if (dismissKeyboard) {
+        _composerFocus.unfocus();
+        unawaited(
+          SystemChannels.textInput.invokeMethod<void>('TextInput.hide'),
+        );
+      }
       _scrollToLatest();
     } catch (error) {
-      for (final transferId in transferIds) {
+      for (final transferId in imageTransferIds) {
         await transferClient.cancel(
+          instanceId: instanceId,
+          sessionId: targetSession,
+          transferId: transferId,
+          quiet: true,
+        );
+      }
+      for (final transferId in fileTransferIds) {
+        await fileTransferClient.cancel(
           instanceId: instanceId,
           sessionId: targetSession,
           transferId: transferId,
@@ -549,14 +767,14 @@ class _SessionPageState extends State<SessionPage> {
     throw StateError('用法：/globalfast [on|off|toggle]');
   }
 
-  Future<List<String>> _uploadImages({
+  Future<void> _uploadImages({
     required List<_ImageAttachment> images,
+    required List<String> transferIds,
     required RemoteClient client,
     required String targetSession,
   }) async {
     final transferClient = ImageTransferClient(client);
     final instanceId = widget.instance.instanceId;
-    final transferIds = <String>[];
     for (var index = 0; index < images.length; index++) {
       final image = images[index];
       final uploaded = await transferClient.upload(
@@ -591,7 +809,42 @@ class _SessionPageState extends State<SessionPage> {
       );
       transferIds.add(uploaded.transferId);
     }
-    return transferIds;
+  }
+
+  Future<void> _uploadPhoneFiles({
+    required List<_PhoneAttachment> files,
+    required List<String> transferIds,
+    required RemoteClient client,
+    required String targetSession,
+  }) async {
+    final transferClient = FileTransferClient(client);
+    final instanceId = widget.instance.instanceId;
+    for (var index = 0; index < files.length; index++) {
+      final file = files[index];
+      final uploaded = await transferClient.upload(
+        instanceId: instanceId,
+        sessionId: targetSession,
+        mime: file.mime,
+        name: file.name,
+        size: file.size,
+        readChunk: (offset, length) =>
+            Future.value(file.bytes.sublist(offset, offset + length)),
+        isCurrent: () =>
+            mounted &&
+            identical(widget.app.client, client) &&
+            _session.sessionId == targetSession &&
+            !_session.stale &&
+            _session.canControl,
+        onProgress: (complete, total) {
+          if (!mounted) return;
+          setState(
+            () => _transferProgress =
+                '上传手机文件 ${index + 1}/${files.length} · ${_formatBytes(complete)} / ${_formatBytes(total)}',
+          );
+        },
+      );
+      transferIds.add(uploaded.transferId);
+    }
   }
 
   Future<void> _interrupt() async {
@@ -1525,7 +1778,8 @@ class _SessionPageState extends State<SessionPage> {
     );
   }
 
-  bool get _hasComposerDraft => _composer.text.isNotEmpty || _images.isNotEmpty;
+  bool get _hasComposerDraft =>
+      _composer.text.isNotEmpty || _images.isNotEmpty || _phoneFiles.isNotEmpty;
 
   _RewindComposerPlan _rewindPlanForTreeNode(RemoteRewindTreeNode node) {
     if (node.targetKind != 'user') return const _RewindComposerPlan.preserve();
@@ -1634,14 +1888,20 @@ class _SessionPageState extends State<SessionPage> {
   bool _sameComposerDraft(
     String text,
     List<_ImageAttachment> images,
+    List<_PhoneAttachment> phoneFiles,
     List<String> projectFiles,
   ) =>
       _composer.text == text &&
       _images.length == images.length &&
+      _phoneFiles.length == phoneFiles.length &&
       _projectFiles.length == projectFiles.length &&
       List.generate(
         _images.length,
         (index) => identical(_images[index], images[index]),
+      ).every((same) => same) &&
+      List.generate(
+        _phoneFiles.length,
+        (index) => identical(_phoneFiles[index], phoneFiles[index]),
       ).every((same) => same) &&
       List.generate(
         _projectFiles.length,
@@ -1659,6 +1919,7 @@ class _SessionPageState extends State<SessionPage> {
     final targetSession = _sessionId;
     final draftText = _composer.text;
     final draftImages = List<_ImageAttachment>.of(_images);
+    final draftPhoneFiles = List<_PhoneAttachment>.of(_phoneFiles);
     final draftProjectFiles = List<String>.of(_projectFiles);
     setState(() => _rewinding = true);
     try {
@@ -1689,14 +1950,24 @@ class _SessionPageState extends State<SessionPage> {
         }
       }
       if (!mounted || targetSession != _sessionId) return;
-      if (!_sameComposerDraft(draftText, draftImages, draftProjectFiles)) {
+      if (!_sameComposerDraft(
+        draftText,
+        draftImages,
+        draftPhoneFiles,
+        draftProjectFiles,
+      )) {
         throw StateError('手机草稿已变化；回退未执行，请重新确认。');
       }
       await rewind();
       if (!mounted || targetSession != _sessionId) return;
       if (restored != null) {
         final restoredDraft = restored;
-        if (_sameComposerDraft(draftText, draftImages, draftProjectFiles)) {
+        if (_sameComposerDraft(
+          draftText,
+          draftImages,
+          draftPhoneFiles,
+          draftProjectFiles,
+        )) {
           _composer.value = TextEditingValue(
             text: restoredDraft.text,
             selection: TextSelection.collapsed(
@@ -2029,17 +2300,22 @@ class _SessionPageState extends State<SessionPage> {
             else
               _Composer(
                 controller: _composer,
+                focusNode: _composerFocus,
                 fastModeActive: _session.fastModeActive,
                 keyboardOpen: _keyboardOpen,
                 images: _images,
+                phoneFiles: _phoneFiles,
                 projectFiles: _projectFiles,
                 imagineModeEnabled: _session.imagineModeEnabled == true,
                 busy: _sending || _rewinding,
                 inputReadOnly: _rewinding,
-                onAddImage: _selectImage,
-                onAddProjectFile: _selectProjectFiles,
+                onAddAttachment: _openAttachmentMenu,
                 onRemoveImage: (index) => setState(() {
                   _images.removeAt(index);
+                  _saveComposerDraft();
+                }),
+                onRemovePhoneFile: (index) => setState(() {
+                  _phoneFiles.removeAt(index);
                   _saveComposerDraft();
                 }),
                 onRemoveProjectFile: (path) => setState(() {
@@ -4442,32 +4718,36 @@ class _RewindTreeSheetState extends State<_RewindTreeSheet> {
 class _Composer extends StatelessWidget {
   const _Composer({
     required this.controller,
+    required this.focusNode,
     required this.fastModeActive,
     required this.keyboardOpen,
     required this.images,
+    required this.phoneFiles,
     required this.projectFiles,
     required this.imagineModeEnabled,
     required this.busy,
     required this.inputReadOnly,
-    required this.onAddImage,
-    required this.onAddProjectFile,
+    required this.onAddAttachment,
     required this.onRemoveImage,
+    required this.onRemovePhoneFile,
     required this.onRemoveProjectFile,
     required this.onSend,
     super.key,
   });
 
   final TextEditingController controller;
+  final FocusNode focusNode;
   final ValueListenable<bool> fastModeActive;
   final bool keyboardOpen;
   final List<_ImageAttachment> images;
+  final List<_PhoneAttachment> phoneFiles;
   final List<String> projectFiles;
   final bool imagineModeEnabled;
   final bool busy;
   final bool inputReadOnly;
-  final VoidCallback onAddImage;
-  final VoidCallback onAddProjectFile;
+  final VoidCallback onAddAttachment;
   final ValueChanged<int> onRemoveImage;
+  final ValueChanged<int> onRemovePhoneFile;
   final ValueChanged<String> onRemoveProjectFile;
   final VoidCallback onSend;
 
@@ -4534,6 +4814,43 @@ class _Composer extends StatelessWidget {
                 ),
               ),
             ),
+          if (phoneFiles.isNotEmpty)
+            SizedBox(
+              height: 46,
+              child: ListView.separated(
+                key: const ValueKey('composer-phone-files-list'),
+                scrollDirection: Axis.horizontal,
+                itemCount: phoneFiles.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 6),
+                itemBuilder: (context, index) {
+                  final file = phoneFiles[index];
+                  return InputChip(
+                    key: ValueKey('composer-phone-file-$index-${file.name}'),
+                    avatar: const Icon(
+                      Icons.insert_drive_file_outlined,
+                      size: 17,
+                      color: Mocha.blue,
+                    ),
+                    label: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 190),
+                      child: Text(
+                        file.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    onDeleted: busy ? null : () => onRemovePhoneFile(index),
+                    deleteButtonTooltipMessage: '移除 ${file.name}',
+                    backgroundColor: Mocha.surface,
+                    side: const BorderSide(color: Mocha.overlay),
+                    labelStyle: const TextStyle(
+                      color: Mocha.text,
+                      fontSize: 12,
+                    ),
+                  );
+                },
+              ),
+            ),
           if (projectFiles.isNotEmpty)
             SizedBox(
               height: 46,
@@ -4577,38 +4894,32 @@ class _Composer extends StatelessWidget {
                   !busy &&
                   (value.text.trim().isNotEmpty ||
                       images.isNotEmpty ||
+                      phoneFiles.isNotEmpty ||
                       projectFiles.isNotEmpty);
               return Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
+                crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
                   Expanded(
                     child: Material(
                       color: Mocha.surface,
                       borderRadius: BorderRadius.circular(24),
                       child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.end,
+                        crossAxisAlignment: CrossAxisAlignment.center,
                         children: [
                           IconButton(
-                            tooltip: '添加原图（最多 32 MiB/张，单次 64 MiB）',
-                            onPressed: busy ? null : onAddImage,
+                            key: const ValueKey('session-attachment-menu'),
+                            tooltip: '添加附件',
+                            onPressed: busy ? null : onAddAttachment,
                             icon: const Icon(
                               Icons.attach_file_rounded,
                               color: Mocha.muted,
-                            ),
-                          ),
-                          IconButton(
-                            tooltip: '添加项目文件',
-                            onPressed: busy ? null : onAddProjectFile,
-                            icon: const Icon(
-                              Icons.folder_open_rounded,
-                              color: Mocha.muted,
-                              size: 21,
                             ),
                           ),
                           Expanded(
                             child: TextField(
                               key: const ValueKey('session-composer'),
                               controller: controller,
+                              focusNode: focusNode,
                               readOnly: inputReadOnly,
                               minLines: 1,
                               maxLines: keyboardOpen ? 3 : 5,
@@ -4967,6 +5278,15 @@ class _ImageAttachment {
   final Uint8List? previewBytes;
 }
 
+class _PhoneAttachment {
+  const _PhoneAttachment(this.name, this.mime, this.bytes);
+
+  final String name;
+  final String mime;
+  final Uint8List bytes;
+  int get size => bytes.length;
+}
+
 class _BrokenImagePreview extends StatelessWidget {
   const _BrokenImagePreview();
 
@@ -4999,11 +5319,13 @@ class _ComposerDraft {
   const _ComposerDraft({
     required this.text,
     required this.images,
+    required this.phoneFiles,
     required this.projectFiles,
   });
 
   final TextEditingValue text;
   final List<_ImageAttachment> images;
+  final List<_PhoneAttachment> phoneFiles;
   final List<String> projectFiles;
 }
 

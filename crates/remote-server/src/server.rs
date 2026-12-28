@@ -34,6 +34,8 @@ use crate::{
 
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_FILE_BYTES: u64 = MAX_IMAGE_BYTES;
+const MAX_TRANSFER_REFERENCES: usize = 32;
 const MAX_IMAGE_CHUNK_BYTES: usize = 128 * 1024;
 const MAX_IMAGE_CHUNK_BASE64_BYTES: usize = MAX_IMAGE_CHUNK_BYTES.div_ceil(3) * 4;
 const MAX_BLOCK_TEXT_CHUNK_BYTES: u64 = 64 * 1024;
@@ -4090,22 +4092,13 @@ fn validate_action_payload(payload: &Value) -> bool {
 			{
 				return false;
 			}
-			let Some(images) = action.get("images") else {
-				return true;
-			};
-			let Some(images) = images.as_array() else {
+			let Some(images) = validate_transfer_references(action, "images") else {
 				return false;
 			};
-			images.iter().all(|image| {
-				let Some(image) = image.as_object() else {
-					return false;
-				};
-				image.len() == 1
-					&& image
-						.get("transferId")
-						.and_then(Value::as_str)
-						.is_some_and(valid_identifier)
-			})
+			let Some(files) = validate_transfer_references(action, "files") else {
+				return false;
+			};
+			images + files <= MAX_TRANSFER_REFERENCES
 		},
 		Some("interrupt" | "new_session") => true,
 		Some("ask") => {
@@ -4185,6 +4178,28 @@ fn validate_action_payload(payload: &Value) -> bool {
 			.is_some_and(|preset| !preset.is_empty() && preset.len() <= 256),
 		_ => false,
 	}
+}
+
+fn validate_transfer_references(
+	action: &serde_json::Map<String, Value>,
+	field: &str,
+) -> Option<usize> {
+	let Some(references) = action.get(field) else {
+		return Some(0);
+	};
+	let references = references.as_array()?;
+	references
+		.iter()
+		.all(|reference| {
+			reference.as_object().is_some_and(|reference| {
+				reference.len() == 1
+					&& reference
+						.get("transferId")
+						.and_then(Value::as_str)
+						.is_some_and(valid_identifier)
+			})
+		})
+		.then_some(references.len())
 }
 
 fn has_only_fields(object: &serde_json::Map<String, Value>, fields: &[&str]) -> bool {
@@ -4276,6 +4291,64 @@ fn validate_routed_request(payload: &Value) -> bool {
 					.get("offset")
 					.and_then(Value::as_u64)
 					.is_some_and(valid_chunk_offset)
+		},
+		Some("file_begin") => {
+			let Some(object) = payload.as_object() else {
+				return false;
+			};
+			has_only_fields(object, &["type", "id", "sessionId", "mime", "name", "size"])
+				&& payload
+					.get("sessionId")
+					.and_then(Value::as_str)
+					.is_some_and(|session_id| !session_id.is_empty() && valid_text(session_id, 256))
+				&& payload
+					.get("mime")
+					.and_then(Value::as_str)
+					.is_some_and(valid_file_mime)
+				&& payload
+					.get("name")
+					.and_then(Value::as_str)
+					.is_some_and(valid_file_name)
+				&& payload
+					.get("size")
+					.and_then(Value::as_u64)
+					.is_some_and(|size| (0..=MAX_FILE_BYTES).contains(&size) && size <= MAX_SAFE_INTEGER)
+		},
+		Some("file_chunk") => {
+			let Some(object) = payload.as_object() else {
+				return false;
+			};
+			has_only_fields(object, &["type", "id", "sessionId", "transferId", "offset", "data"])
+				&& payload
+					.get("sessionId")
+					.and_then(Value::as_str)
+					.is_some_and(|session_id| !session_id.is_empty() && valid_text(session_id, 256))
+				&& payload
+					.get("transferId")
+					.and_then(Value::as_str)
+					.is_some_and(valid_identifier)
+				&& payload
+					.get("offset")
+					.and_then(Value::as_u64)
+					.is_some_and(valid_chunk_offset)
+				&& payload
+					.get("data")
+					.and_then(Value::as_str)
+					.is_some_and(valid_chunk_data)
+		},
+		Some("file_cancel") => {
+			let Some(object) = payload.as_object() else {
+				return false;
+			};
+			has_only_fields(object, &["type", "id", "sessionId", "transferId"])
+				&& payload
+					.get("sessionId")
+					.and_then(Value::as_str)
+					.is_some_and(|session_id| !session_id.is_empty() && valid_text(session_id, 256))
+				&& payload
+					.get("transferId")
+					.and_then(Value::as_str)
+					.is_some_and(valid_identifier)
 		},
 		Some("image_begin") => {
 			payload
@@ -4370,7 +4443,7 @@ fn valid_project_file_path(path: &str) -> bool {
 		&& (path.is_empty()
 			|| path
 				.split('/')
-				.all(|segment| !segment.is_empty() && !matches!(segment, "." | "..")))
+				.all(|segment| !segment.is_empty() && segment != "."))
 }
 
 fn valid_project_file_cursor(cursor: &str) -> bool {
@@ -4420,16 +4493,27 @@ fn validate_project_files_result(payload: &Value) -> bool {
 			.and_then(Value::as_str)
 			.is_some_and(valid_project_file_path)
 		&& entries.len() <= MAX_PROJECT_FILES_PAGE
+		&& entries
+			.iter()
+			.filter(|entry| entry.get("name").and_then(Value::as_str) == Some(".."))
+			.count()
+			<= 1
 		&& entries.iter().all(|entry| {
 			let Some(entry) = entry.as_object() else {
 				return false;
 			};
+			let Some(name) = entry.get("name").and_then(Value::as_str) else {
+				return false;
+			};
+			let Some(directory) = entry.get("directory").and_then(Value::as_bool) else {
+				return false;
+			};
 			has_only_fields(entry, &["name", "directory"])
-				&& entry
-					.get("name")
-					.and_then(Value::as_str)
-					.is_some_and(valid_project_file_name)
-				&& entry.get("directory").is_some_and(Value::is_boolean)
+				&& (if name == ".." {
+					directory
+				} else {
+					valid_project_file_name(name)
+				})
 		})
 		&& payload
 			.get("nextCursor")
@@ -4566,7 +4650,7 @@ fn validate_response_payload(payload: &Value) -> bool {
 			let Some(offset) = payload.get("offset").and_then(Value::as_u64) else {
 				return false;
 			};
-			let Some(decoded_size) = decode_image_chunk(data).map(|bytes| bytes.len()) else {
+			let Some(decoded_size) = decode_chunk(data).map(|bytes| bytes.len()) else {
 				return false;
 			};
 			payload
@@ -4582,6 +4666,24 @@ fn validate_response_payload(payload: &Value) -> bool {
 				&& offset.is_multiple_of(MAX_IMAGE_CHUNK_BYTES as u64)
 				&& offset < size
 				&& decoded_size == MAX_IMAGE_CHUNK_BYTES.min((size - offset) as usize)
+		},
+		Some("file_upload") => {
+			let Some(object) = payload.as_object() else {
+				return false;
+			};
+			has_only_fields(object, &["type", "id", "sessionId", "transferId", "nextOffset"])
+				&& payload
+					.get("sessionId")
+					.and_then(Value::as_str)
+					.is_some_and(|session_id| !session_id.is_empty() && valid_text(session_id, 256))
+				&& payload
+					.get("transferId")
+					.and_then(Value::as_str)
+					.is_some_and(valid_identifier)
+				&& payload
+					.get("nextOffset")
+					.and_then(Value::as_u64)
+					.is_some_and(|offset| offset <= MAX_FILE_BYTES && offset <= MAX_SAFE_INTEGER)
 		},
 		Some("image_upload") => {
 			payload
@@ -4733,8 +4835,32 @@ fn valid_mime(value: &str) -> bool {
 			.any(|character| character.is_control() || character.is_whitespace())
 }
 
+fn valid_file_mime(value: &str) -> bool {
+	let Some((kind, subtype)) = value.split_once('/') else {
+		return false;
+	};
+	value.len() <= 128
+		&& !kind.is_empty()
+		&& !subtype.is_empty()
+		&& !subtype.contains('/')
+		&& kind.bytes().all(valid_mime_token_byte)
+		&& subtype.bytes().all(valid_mime_token_byte)
+}
+
+fn valid_mime_token_byte(byte: u8) -> bool {
+	byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
 fn valid_image_name(value: &str) -> bool {
 	!value.is_empty() && value.len() <= 255 && !value.chars().any(char::is_control)
+}
+
+fn valid_file_name(value: &str) -> bool {
+	!value.is_empty()
+		&& value.len() <= 512
+		&& !value.chars().any(char::is_control)
+		&& !value.contains(['/', '\\'])
+		&& !matches!(value, "." | "..")
 }
 
 const fn valid_chunk_offset(offset: u64) -> bool {
@@ -4744,10 +4870,14 @@ const fn valid_chunk_offset(offset: u64) -> bool {
 }
 
 fn valid_image_chunk(value: &str) -> bool {
-	decode_image_chunk(value).is_some_and(|decoded| !decoded.is_empty())
+	valid_chunk_data(value)
 }
 
-fn decode_image_chunk(value: &str) -> Option<Vec<u8>> {
+fn valid_chunk_data(value: &str) -> bool {
+	decode_chunk(value).is_some_and(|decoded| !decoded.is_empty())
+}
+
+fn decode_chunk(value: &str) -> Option<Vec<u8>> {
 	if value.len() > MAX_IMAGE_CHUNK_BASE64_BYTES {
 		return None;
 	}
@@ -4774,6 +4904,9 @@ fn is_request_type(kind: &str) -> bool {
 			| "history"
 			| "block_text"
 			| "attachment"
+			| "file_begin"
+			| "file_chunk"
+			| "file_cancel"
 			| "image_begin"
 			| "image_chunk"
 			| "image_cancel"
@@ -5307,7 +5440,7 @@ mod tests {
 						"type":"project_files",
 						"id":"files-invalid",
 						"sessionId":"session",
-						"path":"../outside"
+						"path":"/etc"
 					}
 				})
 				.to_string()
@@ -5329,7 +5462,7 @@ mod tests {
 						"type":"project_files",
 						"id":"files-request",
 						"sessionId":"session",
-						"path":"src"
+						"path":"sub/.."
 					}
 				})
 				.to_string()
@@ -5340,15 +5473,18 @@ mod tests {
 		let request = test_receive_json(&mut desktop_socket).await;
 		assert_eq!(request["type"], "request");
 		assert_eq!(request["payload"]["type"], "project_files");
-		assert_eq!(request["payload"]["path"], "src");
+		assert_eq!(request["payload"]["path"], "sub/..");
 		assert_eq!(request["from"]["identityId"], phone.identity_id);
 
 		let result = json!({
 			"type":"project_files_result",
 			"id":"files-request",
 			"sessionId":"session",
-			"path":"src",
-			"entries":[{"name":"main.ts","directory":false}]
+			"path":"sub/..",
+			"entries":[
+				{"name":"..","directory":true},
+				{"name":"main.ts","directory":false}
+			]
 		});
 		desktop_socket
 			.send(ClientMessage::Text(
@@ -5367,7 +5503,7 @@ mod tests {
 		assert_eq!(test_receive_json(&mut desktop_socket).await["code"], "request_not_found");
 
 		let mut wrong_path = result.clone();
-		wrong_path["path"] = json!("src/elsewhere");
+		wrong_path["path"] = json!("sub/../elsewhere");
 		desktop_socket
 			.send(ClientMessage::Text(
 				json!({
@@ -5418,8 +5554,48 @@ mod tests {
 			.expect("deliver project file list");
 		let delivered = test_receive_json(&mut phone_socket).await;
 		assert_eq!(delivered["payload"]["type"], "project_files_result");
-		assert_eq!(delivered["payload"]["entries"][0]["name"], "main.ts");
+		assert_eq!(delivered["payload"]["entries"][0]["name"], "..");
 		assert_eq!(test_receive_json(&mut desktop_socket).await["type"], "ok");
+
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"project_files",
+						"id":"files-parent-path",
+						"sessionId":"session",
+						"path":"../../.."
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send nested parent project files request");
+		let parent_request = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(parent_request["type"], "request");
+		assert_eq!(parent_request["payload"]["type"], "project_files");
+		assert_eq!(parent_request["payload"]["path"], "../../..");
+		let parent_result = json!({
+			"type":"project_files_result",
+			"id":"files-parent-path",
+			"sessionId":"session",
+			"path":"../../..",
+			"entries":[{"name":"..","directory":true}]
+		});
+		test_host_deliver(
+			&mut desktop_socket,
+			owner_connection_id,
+			"parent-file-delivery",
+			parent_result,
+		)
+		.await;
+		let parent_delivered = test_receive_json(&mut phone_socket).await;
+		assert_eq!(parent_delivered["payload"]["path"], "../../..");
+		assert_eq!(parent_delivered["payload"]["entries"][0]["name"], "..");
 
 		phone_socket
 			.send(ClientMessage::Text(
@@ -7415,6 +7591,180 @@ setTimeout(() => fail(6), 5000);
 	}
 
 	#[tokio::test]
+	async fn generic_file_upload_frames_route_over_an_isolated_local_websocket() {
+		let root = tempfile::tempdir().expect("temporary store");
+		let store = Arc::new(Store::open(&root.path().join("remote.sqlite3")).expect("open store"));
+		let (activation_code, _) = store
+			.issue_activation_code(1, 60_000)
+			.expect("issue local activation code");
+		let (host_credential, host_device) = store
+			.activate(&activation_code, "Alice", DeviceKind::Desktop, "Host computer")
+			.expect("activate host computer");
+		let (phone_credential, phone) = store
+			.activate(&activation_code, "Alice", DeviceKind::Phone, "Owner phone")
+			.expect("activate owner phone");
+		let (pairing_code, ..) = store
+			.begin_pairing(&host_device, "Host computer")
+			.expect("begin host pairing");
+		store
+			.confirm_pairing(&phone, &pairing_code)
+			.expect("authorize host computer");
+
+		let relay = Relay::new(store, None).expect("create local relay");
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+			.await
+			.expect("bind local relay");
+		let address = listener.local_addr().expect("local relay address");
+		let app = Router::new()
+			.route("/v1", get(websocket))
+			.with_state(WsState {
+				relay,
+				heartbeat_interval: Duration::from_secs(60),
+				heartbeat_timeout: Duration::from_secs(120),
+			});
+		let server = tokio::spawn(async move {
+			axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+				.await
+				.expect("serve local relay");
+		});
+		let url = format!("ws://{address}/v1");
+		let mut host_socket = test_connect(&url, &host_credential).await;
+		let mut phone_socket = test_connect(&url, &phone_credential).await;
+		test_register_instance(&mut host_socket, "file-instance", "file-session").await;
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"file-instance",
+					"payload":{
+						"type":"subscribe",
+						"id":"file-subscribe",
+						"sessionId":"file-session"
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("subscribe phone to local session");
+		let subscribe = test_receive_json(&mut host_socket).await;
+		assert_eq!(subscribe["payload"]["type"], "subscribe");
+		let phone_connection = subscribe["from"]["connectionId"]
+			.as_str()
+			.expect("phone connection ID");
+
+		let begin = json!({
+			"type":"file_begin",
+			"id":"file-begin",
+			"sessionId":"file-session",
+			"mime":"application/octet-stream",
+			"name":"report.bin",
+			"size":1
+		});
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"file-instance",
+					"payload":begin
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send generic file begin");
+		let forwarded = test_receive_json(&mut host_socket).await;
+		assert_eq!(forwarded["payload"], begin);
+		test_host_deliver(
+			&mut host_socket,
+			phone_connection,
+			"file-upload-response",
+			json!({
+				"type":"file_upload",
+				"id":"file-begin",
+				"sessionId":"file-session",
+				"transferId":"transfer-1",
+				"nextOffset":0
+			}),
+		)
+		.await;
+		let response = test_receive_json(&mut phone_socket).await;
+		assert_eq!(response["type"], "delivery");
+		assert_eq!(response["payload"]["type"], "file_upload");
+		assert_eq!(response["payload"]["nextOffset"], 0);
+
+		let chunk = json!({
+			"type":"file_chunk",
+			"id":"file-chunk",
+			"sessionId":"file-session",
+			"transferId":"transfer-1",
+			"offset":0,
+			"data":"YQ=="
+		});
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"file-instance",
+					"payload":chunk
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send generic file chunk");
+		let forwarded = test_receive_json(&mut host_socket).await;
+		assert_eq!(forwarded["payload"], chunk);
+		test_host_deliver(
+			&mut host_socket,
+			phone_connection,
+			"file-chunk-response",
+			json!({
+				"type":"file_upload",
+				"id":"file-chunk",
+				"sessionId":"file-session",
+				"transferId":"transfer-1",
+				"nextOffset":1
+			}),
+		)
+		.await;
+		let response = test_receive_json(&mut phone_socket).await;
+		assert_eq!(response["payload"]["type"], "file_upload");
+		assert_eq!(response["payload"]["nextOffset"], 1);
+
+		let action = json!({
+			"type":"action",
+			"id":"file-action",
+			"sessionId":"file-session",
+			"action":{
+				"kind":"send",
+				"text":"Please inspect this file.",
+				"files":[{"transferId":"transfer-1"}]
+			}
+		});
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"file-instance",
+					"payload":action
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send action with file reference");
+		let forwarded = test_receive_json(&mut host_socket).await;
+		assert_eq!(forwarded["payload"], action);
+
+		server.abort();
+	}
+
+	#[tokio::test]
 	async fn identity_rename_updates_live_devices_and_instance_snapshots_without_disconnect() {
 		let root = tempfile::tempdir().expect("temporary store");
 		let store = Arc::new(Store::open(&root.path().join("remote.sqlite3")).expect("open store"));
@@ -8232,7 +8582,18 @@ setTimeout(() => fail(6), 5000);
 			"sessionId":"session",
 			"path":""
 		})));
-		for path in ["/etc", "../outside", "src/../outside", "src//file", r"src\file"] {
+		for path in ["..", "../parent", "sub/..", "../../..", "src/../outside"] {
+			assert!(
+				validate_routed_request(&json!({
+					"type":"project_files",
+					"id":"files-parent",
+					"sessionId":"session",
+					"path":path
+				})),
+				"relative parent path should be accepted: {path}"
+			);
+		}
+		for path in ["/etc", "src//file", "src/./file", r"src\file", "src/\0file"] {
 			assert!(!validate_routed_request(&json!({
 				"type":"project_files",
 				"id":"files-invalid",
@@ -8240,6 +8601,13 @@ setTimeout(() => fail(6), 5000);
 				"path":path
 			})));
 		}
+		let long_path = "x".repeat(MAX_PROJECT_FILE_PATH_BYTES + 1);
+		assert!(!validate_routed_request(&json!({
+			"type":"project_files",
+			"id":"files-invalid",
+			"sessionId":"session",
+			"path":long_path
+		})));
 		assert!(!validate_routed_request(&json!({
 			"type":"project_files",
 			"id":"files-invalid",
@@ -8259,8 +8627,9 @@ setTimeout(() => fail(6), 5000);
 			"type":"project_files_result",
 			"id":"files-1",
 			"sessionId":"session",
-			"path":"src/中文 project",
+			"path":"src/../../..",
 			"entries":[
+				{"name":"..","directory":true},
 				{"name":"nested dir","directory":true},
 				{"name":"file.ts","directory":false}
 			],
@@ -8273,7 +8642,21 @@ setTimeout(() => fail(6), 5000);
 				"id":"files-1",
 				"sessionId":"session",
 				"path":"src",
-				"entries":[{"name":"..","directory":true}]
+				"entries":[{"name":"..","directory":false}]
+			}),
+			json!({
+				"type":"project_files_result",
+				"id":"files-1",
+				"sessionId":"session",
+				"path":"src",
+				"entries":[{"name":"..","directory":true},{"name":"..","directory":true}]
+			}),
+			json!({
+				"type":"project_files_result",
+				"id":"files-1",
+				"sessionId":"session",
+				"path":"src",
+				"entries":[{"name":"nested/file.ts","directory":true}]
 			}),
 			json!({
 				"type":"project_files_result",
@@ -8293,6 +8676,13 @@ setTimeout(() => fail(6), 5000);
 		] {
 			assert!(!validate_response_payload(&invalid), "invalid result accepted: {invalid}");
 		}
+		let mut invalid_path_result = result.clone();
+		invalid_path_result["path"] = json!("/etc");
+		assert!(!validate_response_payload(&invalid_path_result));
+		invalid_path_result["path"] = json!("src/\0file");
+		assert!(!validate_response_payload(&invalid_path_result));
+		invalid_path_result["path"] = json!(long_path);
+		assert!(!validate_response_payload(&invalid_path_result));
 	}
 
 	#[test]
@@ -8442,6 +8832,170 @@ setTimeout(() => fail(6), 5000);
 				"action payload should be rejected: {payload}"
 			);
 		}
+	}
+
+	#[test]
+	fn generic_file_upload_frames_and_references_are_bounded() {
+		use base64::Engine;
+
+		let begin = json!({
+			"type":"file_begin",
+			"id":"file-begin",
+			"sessionId":"session-1",
+			"mime":"application/octet-stream",
+			"name":"notes.txt",
+			"size":MAX_FILE_BYTES
+		});
+		assert!(is_request_type("file_begin"));
+		assert!(validate_routed_request(&begin));
+		let mut empty_file = begin.clone();
+		empty_file["size"] = Value::from(0);
+		assert!(validate_routed_request(&empty_file));
+		let mut long_name = begin.clone();
+		long_name["name"] = Value::String("中".repeat(170));
+		assert!(validate_routed_request(&long_name));
+		long_name["name"] = Value::String("中".repeat(171));
+		assert!(!validate_routed_request(&long_name));
+		for invalid in [
+			json!({
+				"type":"file_begin",
+				"id":"file-begin",
+				"sessionId":"session-1",
+				"mime":"",
+				"name":"notes.txt",
+				"size":1
+			}),
+			json!({
+				"type":"file_begin",
+				"id":"file-begin",
+				"sessionId":"session-1",
+				"mime":"text/plain; charset=utf-8",
+				"name":"notes.txt",
+				"size":1
+			}),
+			json!({
+				"type":"file_begin",
+				"id":"file-begin",
+				"sessionId":"session-1",
+				"mime":"application/octet-stream",
+				"name":"../notes.txt",
+				"size":1
+			}),
+			json!({
+				"type":"file_begin",
+				"id":"file-begin",
+				"sessionId":"session-1",
+				"mime":"application/octet-stream",
+				"name":"bad\\name.txt",
+				"size":1
+			}),
+			json!({
+				"type":"file_begin",
+				"id":"file-begin",
+				"sessionId":"session-1",
+				"mime":"application/octet-stream",
+				"name":"bad\0name.txt",
+				"size":1
+			}),
+			json!({
+				"type":"file_begin",
+				"id":"file-begin",
+				"sessionId":"session-1",
+				"mime":"application/octet-stream",
+				"name":"notes.txt",
+				"size":MAX_FILE_BYTES + 1
+			}),
+		] {
+			assert!(!validate_routed_request(&invalid), "invalid file begin accepted: {invalid}");
+		}
+
+		let chunk = json!({
+			"type":"file_chunk",
+			"id":"file-chunk",
+			"sessionId":"session-1",
+			"transferId":"transfer-1",
+			"offset":0,
+			"data":base64::engine::general_purpose::STANDARD.encode(b"file bytes")
+		});
+		assert!(is_request_type("file_chunk"));
+		assert!(validate_routed_request(&chunk));
+		let oversized_data =
+			base64::engine::general_purpose::STANDARD.encode(vec![0; MAX_IMAGE_CHUNK_BYTES + 1]);
+		let mut invalid_chunk = chunk.clone();
+		invalid_chunk["data"] = Value::String(oversized_data);
+		assert!(!validate_routed_request(&invalid_chunk));
+		invalid_chunk = chunk.clone();
+		invalid_chunk["offset"] = Value::from(1);
+		assert!(!validate_routed_request(&invalid_chunk));
+		invalid_chunk = chunk.clone();
+		invalid_chunk["unexpected"] = Value::Bool(true);
+		assert!(!validate_routed_request(&invalid_chunk));
+
+		let cancel = json!({
+			"type":"file_cancel",
+			"id":"file-cancel",
+			"sessionId":"session-1",
+			"transferId":"transfer-1"
+		});
+		assert!(is_request_type("file_cancel"));
+		assert!(validate_routed_request(&cancel));
+		let upload = json!({
+			"type":"file_upload",
+			"id":"file-begin",
+			"sessionId":"session-1",
+			"transferId":"transfer-1",
+			"nextOffset":0
+		});
+		assert!(validate_response_payload(&upload));
+		let mut invalid_upload = upload.clone();
+		invalid_upload["nextOffset"] = Value::from(MAX_FILE_BYTES + 1);
+		assert!(!validate_response_payload(&invalid_upload));
+		invalid_upload = upload.clone();
+		invalid_upload["path"] = Value::String("/tmp/file".to_owned());
+		assert!(!validate_response_payload(&invalid_upload));
+
+		let action = |kind: &str, count: usize| {
+			json!({
+				"type":"action",
+				"id":"file-action",
+				"sessionId":"session-1",
+				"action":{
+					"kind":kind,
+					"text":"Review these files",
+					"files":(0..count).map(|index| json!({"transferId":format!("file-{index}")})).collect::<Vec<_>>()
+				}
+			})
+		};
+		for kind in ["send", "steer", "queue"] {
+			assert!(validate_routed_request(&action(kind, MAX_TRANSFER_REFERENCES)));
+			assert!(!validate_routed_request(&action(kind, MAX_TRANSFER_REFERENCES + 1)));
+		}
+		let references = |prefix: &str, count: usize| {
+			(0..count)
+				.map(|index| json!({"transferId":format!("{prefix}-{index}")}))
+				.collect::<Vec<_>>()
+		};
+		let mixed_action = |image_count: usize, file_count: usize| {
+			json!({
+				"type":"action",
+				"id":"mixed-action",
+				"sessionId":"session-1",
+				"action":{
+					"kind":"send",
+					"text":"Review these files",
+					"images":references("image", image_count),
+					"files":references("file", file_count)
+				}
+			})
+		};
+		assert!(validate_routed_request(&mixed_action(16, 16)));
+		assert!(!validate_routed_request(&mixed_action(17, 16)));
+		assert!(!validate_routed_request(&json!({
+			"type":"action",
+			"id":"file-action",
+			"sessionId":"session-1",
+			"action":{"kind":"send","text":"Review","files":[{"transferId":"file-1","path":"/tmp/file"}]}
+		})));
 	}
 
 	#[test]

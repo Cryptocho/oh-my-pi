@@ -5,9 +5,17 @@ import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 
 import 'app_state.dart';
+import 'file_transfers.dart';
 import 'image_transfers.dart';
 import 'models.dart';
 import 'remote_client.dart';
+
+class _ActionTransfers {
+  const _ActionTransfers({this.images = const [], this.files = const []});
+
+  final List<String> images;
+  final List<String> files;
+}
 
 class SessionController extends ChangeNotifier {
   static const _maxConcurrentBlockTextLoads = 4;
@@ -49,7 +57,7 @@ class SessionController extends ChangeNotifier {
   final List<RemoteBlock> _blocks = [];
   List<RemoteBlock> get blocks => List.unmodifiable(_blocks);
   final Map<String, String> actionStates = {};
-  final Map<String, List<String>> _actionTransfers = {};
+  final Map<String, _ActionTransfers> _actionTransfers = {};
   final Map<String, String> _actionTargets = {};
   final Map<String, Completer<JsonMap>> _actionAcks = {};
   final Map<(String, int?, String, String), Future<void>> _blockTextLoads = {};
@@ -1293,6 +1301,7 @@ class SessionController extends ChangeNotifier {
   Future<String> sendAction(
     JsonMap action, {
     List<String> imageTransferIds = const [],
+    List<String> fileTransferIds = const [],
     bool awaitAck = false,
     String acknowledgementLabel = '操作',
   }) async {
@@ -1311,8 +1320,11 @@ class SessionController extends ChangeNotifier {
     _actionTargets[id] = targetSession;
     final ack = awaitAck ? Completer<JsonMap>() : null;
     if (ack != null) _actionAcks[id] = ack;
-    if (imageTransferIds.isNotEmpty) {
-      _actionTransfers[id] = List.unmodifiable(imageTransferIds);
+    if (imageTransferIds.isNotEmpty || fileTransferIds.isNotEmpty) {
+      _actionTransfers[id] = _ActionTransfers(
+        images: List.unmodifiable(imageTransferIds),
+        files: List.unmodifiable(fileTransferIds),
+      );
     }
     actionStates[id] = '正在等待电脑确认…';
     notifyListeners();
@@ -1701,7 +1713,7 @@ class SessionController extends ChangeNotifier {
     if (stale || !loaded || !canControl) {
       throw StateError('会话当前不可浏览项目文件，请同步或申请控制权后再试。');
     }
-    if (!_isSafeProjectPath(path)) {
+    if (!_isSafeProjectPath(path, allowParent: isOwner)) {
       throw const FormatException('项目文件路径无效。');
     }
     if (cursor != null && (cursor.isEmpty || cursor.length > 256)) {
@@ -1749,8 +1761,8 @@ class SessionController extends ChangeNotifier {
       }
       final entry = RemoteProjectFile.fromJson(asJsonMap(item));
       final entryPath = path.isEmpty ? entry.name : '$path/${entry.name}';
-      if (!_isSafeProjectSegment(entry.name) ||
-          !_isSafeProjectPath(entryPath)) {
+      if (!_isSafeProjectSegment(entry.name, allowParent: isOwner) ||
+          !_isSafeProjectPath(entryPath, allowParent: isOwner)) {
         continue;
       }
       entries.add(entry);
@@ -1890,7 +1902,7 @@ class SessionController extends ChangeNotifier {
     }
   }
 
-  bool _isSafeProjectPath(String path) {
+  bool _isSafeProjectPath(String path, {bool allowParent = false}) {
     if (path.isEmpty) return true;
     if (path.length > 4096 ||
         path.startsWith('/') ||
@@ -1898,13 +1910,17 @@ class SessionController extends ChangeNotifier {
         (path.contains('"') && path.contains("'"))) {
       return false;
     }
-    return path.split('/').every(_isSafeProjectSegment);
+    return path
+        .split('/')
+        .every(
+          (segment) => _isSafeProjectSegment(segment, allowParent: allowParent),
+        );
   }
 
-  bool _isSafeProjectSegment(String name) =>
+  bool _isSafeProjectSegment(String name, {bool allowParent = false}) =>
       name.isNotEmpty &&
       name != '.' &&
-      name != '..' &&
+      (allowParent || name != '..') &&
       !name.contains('/') &&
       !(name.contains('"') && name.contains("'")) &&
       !name.contains('\u0000');
@@ -1971,17 +1987,28 @@ class SessionController extends ChangeNotifier {
   }
 
   Future<void> _cancelPendingTransfers() async {
-    final transfers = _actionTransfers.values.expand((ids) => ids).toList();
+    final transfers = _actionTransfers.values.toList();
     _actionTransfers.clear();
-    await _cancelTransfers(transfers);
+    for (final transfer in transfers) {
+      await _cancelTransfers(transfer);
+    }
   }
 
-  Future<void> _cancelTransfers(List<String> transferIds) async {
+  Future<void> _cancelTransfers(_ActionTransfers transfers) async {
     final client = app.client;
     if (client == null || !client.isOpen) return;
     final imageTransfers = ImageTransferClient(client);
-    for (final transferId in transferIds) {
+    final fileTransfers = FileTransferClient(client);
+    for (final transferId in transfers.images) {
       await imageTransfers.cancel(
+        instanceId: instance.instanceId,
+        sessionId: sessionId,
+        transferId: transferId,
+        quiet: true,
+      );
+    }
+    for (final transferId in transfers.files) {
+      await fileTransfers.cancel(
         instanceId: instance.instanceId,
         sessionId: sessionId,
         transferId: transferId,

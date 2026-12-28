@@ -29,7 +29,7 @@ function queuedImageContent(message: AgentMessage): ImageContent[] | undefined {
 
 /** Whether a queued message should render in the queue UI. */
 export function isDisplayableQueuedMessage(message: AgentMessage): boolean {
-	return !(message.role === "custom" && message.display === false);
+	return message.role !== "fileMention" && !(message.role === "custom" && message.display === false);
 }
 
 /** Whether a queued message is an advisor card. */
@@ -121,9 +121,9 @@ export const IMAGE_ATTACHMENT_TYPE = "image-attachment";
  */
 export const SESSION_AGENT_NOTICE_TYPE = "session-agent-notice";
 
-/** Whether a hidden queued message is a companion of an adjacent user prompt. */
+/** Whether a hidden notice or file context is a companion of an adjacent user prompt. */
 export function isHiddenUserCompanion(message: AgentMessage): boolean {
-	return message.role === "custom" && isUserCompanionNotice(message);
+	return message.role === "fileMention" || (message.role === "custom" && isUserCompanionNotice(message));
 }
 
 /** Shared by the pending queue and its on-disk representation. Visibility alone isn't ownership. */

@@ -10714,7 +10714,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: this.isStreaming
 				? this.#takeQueuedSessionAgentNotice(expandedText, options?.streamingBehavior)
 				: this.#tools.takeSessionAgentNotice();
-		const prependNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
+		const prependNotices = [
+			...(options?.prependMessages ?? []),
+			...keywordNotices,
+			...(sessionAgentNotice ? [sessionAgentNotice] : []),
+		];
 
 		// Agent-initiated synthetic prompts (auto-continue, recovery, reminders) are not user turns.
 		if (options?.userInitiated ?? !options?.synthetic) this.#noteUserTurn();
@@ -10899,8 +10903,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				clientOwned: true,
 				images: normalizedImages,
 				prependMessages:
-					preludeMessages.length > 0 || keywordNotices.length > 0 || attachmentSourceNotices.length > 0
-						? [...preludeMessages, ...keywordNotices, ...attachmentSourceNotices]
+					options?.prependMessages?.length ||
+					preludeMessages.length > 0 ||
+					keywordNotices.length > 0 ||
+					attachmentSourceNotices.length > 0
+						? [
+								...(options?.prependMessages ?? []),
+								...preludeMessages,
+								...keywordNotices,
+								...attachmentSourceNotices,
+							]
 						: undefined,
 			});
 		} catch (error) {
@@ -11375,6 +11387,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		fileMentions: string[],
 		signal?: AbortSignal,
 		cwd = this.sessionManager.getCwd(),
+		confineToCwd = false,
+		allowOutsideCwd = false,
 	): Promise<AgentMessage[]> {
 		if (fileMentions.length === 0) return [];
 		const autoResizeImages = !cfgImagesNoAutoResize.get(this.settings);
@@ -11388,6 +11402,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: (this.editStore ??= new EditStore()),
 			keepMediaFile: (absolutePath, kind) => persistSessionMediaFile(absolutePath, kind, this.sessionManager),
 			signal,
+			confineToCwd,
+			allowOutsideCwd,
 		});
 		const normalized: AgentMessage[] = [];
 		for (const fileMentionMessage of fileMentionMessages) {
@@ -11401,7 +11417,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		expandedText: string,
 		options?: Pick<
 			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
+			| "toolChoice"
+			| "images"
+			| "skipCompactionCheck"
+			| "solutionSpace"
+			| "onPromptAdmitted"
+			| "remoteSenderIdentityId"
+			| "remoteSenderIsOwner"
 		> & {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
@@ -11513,9 +11535,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#pendingNextTurnMessages = [];
 
-			// Auto-read @filepath mentions
-			const fileMentions = extractFileMentions(expandedText);
-			messages.push(...(await this.#prepareFileMentionMessages(fileMentions, setupAbort.signal)));
+			// Remote senders without confirmed owner rights may attach only real paths inside the project.
+			const allowRemoteOwnerFiles =
+				options?.remoteSenderIdentityId !== undefined && options.remoteSenderIsOwner === true;
+			const confineRemoteFiles = options?.remoteSenderIdentityId !== undefined && !allowRemoteOwnerFiles;
+			const fileMentions = extractFileMentions(expandedText).filter(
+				filePath => !confineRemoteFiles || filePath.startsWith("./") || filePath.startsWith(".\\"),
+			);
+			messages.push(
+				...(await this.#prepareFileMentionMessages(
+					fileMentions,
+					setupAbort.signal,
+					undefined,
+					confineRemoteFiles,
+					allowRemoteOwnerFiles,
+				)),
+			);
 
 			const preparation = await logger.time("prompt:prepareAgentStart", () =>
 				this.#prepareAgentStart(message, expandedText, options?.images, generation, setupAbort.signal, "direct"),
@@ -11918,6 +11953,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			remoteSender: options?.remoteSender,
 			remoteSenderIdentityId: options?.remoteSenderIdentityId,
 			remoteSenderIsOwner: options?.remoteSenderIsOwner,
+			prependMessages: options?.prependMessages,
 			richText: expanded.richText,
 			audios: options?.audios,
 			rawText: text,
@@ -11988,6 +12024,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				remoteSender: options?.remoteSender,
 				remoteSenderIdentityId: options?.remoteSenderIdentityId,
 				remoteSenderIsOwner: options?.remoteSenderIsOwner,
+				prependMessages: options?.prependMessages,
 				richText: expanded.richText,
 				audios: options?.audios,
 				rawText: text,
@@ -12201,19 +12238,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				images,
 				audios: options?.audios,
 			}));
+		const allowRemoteOwnerFiles =
+			options?.remoteSenderIdentityId !== undefined && options.remoteSenderIsOwner === true;
+		const confineRemoteFiles = options?.remoteSenderIdentityId !== undefined && !allowRemoteOwnerFiles;
 		const projectFileMentions =
 			attribution === "user"
 				? extractFileMentions(input.model).filter(
-						filePath => filePath.startsWith("./") || filePath.startsWith(".\\"),
+						filePath => allowRemoteOwnerFiles || filePath.startsWith("./") || filePath.startsWith(".\\"),
 					)
 				: [];
-		const projectFileMentionMessages = await this.#prepareFileMentionMessages(projectFileMentions, undefined, cwd);
+		const projectFileMentionMessages = await this.#prepareFileMentionMessages(
+			projectFileMentions,
+			undefined,
+			cwd,
+			confineRemoteFiles,
+			allowRemoteOwnerFiles,
+		);
 		const richText = input.richText;
 		const notice =
 			!options?.preparedInput && attribution === "user"
 				? this.#takeQueuedSessionAgentNotice(input.model, mode)
 				: undefined;
-		const existingPrependMessages = options?.prependMessages ?? (notice ? [notice] : []);
+		const existingPrependMessages = [...(options?.prependMessages ?? []), ...(notice ? [notice] : [])];
 		const prependMessages = projectFileMentionMessages.length
 			? [...existingPrependMessages, ...projectFileMentionMessages]
 			: existingPrependMessages;
@@ -13191,6 +13237,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					remoteSender: options?.remoteSender,
 					remoteSenderIdentityId: options?.remoteSenderIdentityId,
 					remoteSenderIsOwner: options?.remoteSenderIsOwner,
+					prependMessages: options?.prependMessages,
 					rawText: text,
 					onPromptQueued: options?.onPromptQueued,
 				}))
@@ -13215,6 +13262,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			remoteSender: options?.remoteSender,
 			remoteSenderIdentityId: options?.remoteSenderIdentityId,
 			remoteSenderIsOwner: options?.remoteSenderIsOwner,
+			prependMessages: options?.prependMessages,
 			expandPromptTemplates: false,
 			images,
 			streamingBehavior: deliveredAsAside ? "aside" : "steer",

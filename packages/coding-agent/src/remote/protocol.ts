@@ -281,7 +281,12 @@ export type RemoteGoalAction =
 	| { kind: "goal"; op: "drop"; confirmed: true };
 
 export type RemoteAction =
-	| { kind: "send" | "steer" | "queue"; text: string; images?: { transferId: string }[] }
+	| {
+			kind: "send" | "steer" | "queue";
+			text: string;
+			images?: { transferId: string }[];
+			files?: { transferId: string }[];
+	  }
 	| { kind: "interrupt" }
 	| { kind: "new_session" }
 	| { kind: "prompt_preset"; preset: string }
@@ -313,8 +318,14 @@ export interface RemoteImage {
 	bytes: Uint8Array;
 }
 
+export interface RemoteFile {
+	mime: string;
+	name: string;
+	bytes: Uint8Array;
+}
+
 export type RemoteSessionAction =
-	| { kind: "send" | "steer" | "queue"; text: string; images?: RemoteImage[] }
+	| { kind: "send" | "steer" | "queue"; text: string; images?: RemoteImage[]; files?: RemoteFile[] }
 	| { kind: "interrupt" }
 	| { kind: "new_session" }
 	| { kind: "prompt_preset"; preset: string }
@@ -359,6 +370,9 @@ export type RemoteRequest =
 	| { type: "image_begin"; id: string; sessionId: string; mime: string; size: number; name?: string }
 	| { type: "image_chunk"; id: string; sessionId: string; transferId: string; offset: number; data: string }
 	| { type: "image_cancel"; id: string; sessionId: string; transferId: string }
+	| { type: "file_begin"; id: string; sessionId: string; mime: string; name: string; size: number }
+	| { type: "file_chunk"; id: string; sessionId: string; transferId: string; offset: number; data: string }
+	| { type: "file_cancel"; id: string; sessionId: string; transferId: string }
 	| { type: "control_request"; id: string; sessionId: string; action: string }
 	| { type: "control_open"; id: string; sessionId: string; open: boolean }
 	| {
@@ -451,6 +465,7 @@ export type RemoteSessionResponse =
 			nextCursor?: string;
 	  }
 	| { type: "image_upload"; id: string; sessionId: string; transferId: string; nextOffset: number }
+	| { type: "file_upload"; id: string; sessionId: string; transferId: string; nextOffset: number }
 	| {
 			type: "delta";
 			sessionId: string;

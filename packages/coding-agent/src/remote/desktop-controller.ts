@@ -45,6 +45,7 @@ interface StagedUpload {
 	actor: RemoteActor;
 	sessionId: string;
 	grantId?: string;
+	kind: "image" | "file";
 	mime: string;
 	name?: string;
 	size: number;
@@ -77,11 +78,11 @@ const MAX_ACTION_ID_CACHE = 512;
 const MAX_RECOVER_ACTION_IDS = 32;
 const MAX_CONTROL_REQUESTS = 64;
 const CONTROL_REQUEST_TTL_MS = 120_000;
-const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
-const MAX_IMAGE_UPLOAD_BYTES = 64 * 1024 * 1024;
-const MAX_IMAGE_UPLOADS = 32;
-const IMAGE_CHUNK_BYTES = 128 * 1024;
-const IMAGE_UPLOAD_IDLE_MS = 5 * 60_000;
+const MAX_TRANSFER_BYTES = 32 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
+const MAX_UPLOADS = 32;
+const UPLOAD_CHUNK_BYTES = 128 * 1024;
+const UPLOAD_IDLE_MS = 5 * 60_000;
 const REMOTE_ASK_INPUT_TYPES = new Set(["text", "search", "tel", "email", "url", "number", "range"]);
 const REMOTE_BLOCK_TEXT_PREFIX_BYTES = 8 * 1024;
 const REMOTE_BLOCK_TEXT_CHUNK_BYTES = 64 * 1024;
@@ -133,16 +134,36 @@ function isImageMime(value: unknown): value is string {
 	return typeof value === "string" && /^image\/[a-z0-9][a-z0-9.+-]{0,63}$/i.test(value);
 }
 
-function decodeImageChunk(value: string): Uint8Array | undefined {
+function isFileMime(value: unknown): value is string {
+	return (
+		typeof value === "string" &&
+		value.length <= 128 &&
+		/^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/i.test(value)
+	);
+}
+
+function isFileName(value: unknown): value is string {
+	return (
+		nonEmptyString(value, 512) &&
+		value !== "." &&
+		value !== ".." &&
+		Buffer.byteLength(value, "utf8") <= 512 &&
+		!value.includes("/") &&
+		!value.includes("\\") &&
+		!/[\u0000-\u001f\u007f-\u009f]/.test(value)
+	);
+}
+
+function decodeUploadChunk(value: string): Uint8Array | undefined {
 	if (
 		value.length === 0 ||
-		value.length > Math.ceil(IMAGE_CHUNK_BYTES / 3) * 4 ||
+		value.length > Math.ceil(UPLOAD_CHUNK_BYTES / 3) * 4 ||
 		!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)
 	) {
 		return undefined;
 	}
 	const bytes = Buffer.from(value, "base64");
-	return bytes.byteLength > 0 && bytes.byteLength <= IMAGE_CHUNK_BYTES && bytes.toString("base64") === value
+	return bytes.byteLength > 0 && bytes.byteLength <= UPLOAD_CHUNK_BYTES && bytes.toString("base64") === value
 		? bytes
 		: undefined;
 }
@@ -158,7 +179,7 @@ function parseAction(value: unknown): RemoteAction | undefined {
 			if (value.images !== undefined) {
 				if (
 					!Array.isArray(value.images) ||
-					value.images.length > MAX_IMAGE_UPLOADS ||
+					value.images.length > MAX_UPLOADS ||
 					!value.images.every(image => isRecord(image) && nonEmptyString(image.transferId, 128))
 				) {
 					return undefined;
@@ -168,7 +189,22 @@ function parseAction(value: unknown): RemoteAction | undefined {
 				}));
 				if (images.length === 0) images = undefined;
 			}
-			return { kind: value.kind, text: value.text, images };
+			let files: { transferId: string }[] | undefined;
+			if (value.files !== undefined) {
+				if (
+					!Array.isArray(value.files) ||
+					value.files.length > MAX_UPLOADS ||
+					!value.files.every(file => isRecord(file) && nonEmptyString(file.transferId, 128))
+				) {
+					return undefined;
+				}
+				files = value.files.map(file => ({
+					transferId: (file as Record<string, unknown>).transferId as string,
+				}));
+				if (files.length === 0) files = undefined;
+			}
+			if ((images?.length ?? 0) + (files?.length ?? 0) > MAX_UPLOADS) return undefined;
+			return { kind: value.kind, text: value.text, images, files };
 		}
 		case "interrupt":
 		case "new_session":
@@ -431,7 +467,7 @@ function parseRequest(value: unknown): RemoteRequest | undefined {
 				isImageMime(value.mime) &&
 				Number.isSafeInteger(value.size) &&
 				(value.size as number) > 0 &&
-				(value.size as number) <= MAX_IMAGE_BYTES &&
+				(value.size as number) <= MAX_TRANSFER_BYTES &&
 				(value.name === undefined || (typeof value.name === "string" && value.name.length <= 512))
 				? {
 						type: "image_begin",
@@ -448,7 +484,7 @@ function parseRequest(value: unknown): RemoteRequest | undefined {
 				Number.isSafeInteger(value.offset) &&
 				(value.offset as number) >= 0 &&
 				typeof value.data === "string" &&
-				decodeImageChunk(value.data) !== undefined
+				decodeUploadChunk(value.data) !== undefined
 				? {
 						type: "image_chunk",
 						id: value.id,
@@ -461,6 +497,42 @@ function parseRequest(value: unknown): RemoteRequest | undefined {
 		case "image_cancel":
 			return nonEmptyString(value.sessionId) && nonEmptyString(value.transferId, 128)
 				? { type: "image_cancel", id: value.id, sessionId: value.sessionId, transferId: value.transferId }
+				: undefined;
+		case "file_begin":
+			return nonEmptyString(value.sessionId) &&
+				isFileMime(value.mime) &&
+				isFileName(value.name) &&
+				Number.isSafeInteger(value.size) &&
+				(value.size as number) >= 0 &&
+				(value.size as number) <= MAX_TRANSFER_BYTES
+				? {
+						type: "file_begin",
+						id: value.id,
+						sessionId: value.sessionId,
+						mime: value.mime,
+						name: value.name,
+						size: value.size as number,
+					}
+				: undefined;
+		case "file_chunk":
+			return nonEmptyString(value.sessionId) &&
+				nonEmptyString(value.transferId, 128) &&
+				Number.isSafeInteger(value.offset) &&
+				(value.offset as number) >= 0 &&
+				typeof value.data === "string" &&
+				decodeUploadChunk(value.data) !== undefined
+				? {
+						type: "file_chunk",
+						id: value.id,
+						sessionId: value.sessionId,
+						transferId: value.transferId,
+						offset: value.offset as number,
+						data: value.data,
+					}
+				: undefined;
+		case "file_cancel":
+			return nonEmptyString(value.sessionId) && nonEmptyString(value.transferId, 128)
+				? { type: "file_cancel", id: value.id, sessionId: value.sessionId, transferId: value.transferId }
 				: undefined;
 		case "control_request":
 			return nonEmptyString(value.sessionId) && nonEmptyString(value.action, 128)
@@ -834,8 +906,12 @@ export class RemoteDesktopController {
 				const imageRequest =
 					isRecord(frame.payload) &&
 					(frame.payload.type === "image_begin" || frame.payload.type === "image_chunk");
+				const fileRequest =
+					isRecord(frame.payload) && (frame.payload.type === "file_begin" || frame.payload.type === "file_chunk");
 				if (actor && id && imageRequest) {
 					this.#respondError(actor, id, "invalid_request", "The image transfer request is invalid.");
+				} else if (actor && id && fileRequest) {
+					this.#respondError(actor, id, "invalid_request", "The file transfer request is invalid.");
 				} else if (actor && id) {
 					this.#deliver(actor.connectionId, { type: "ack", id, accepted: false, code: "invalid_request" });
 				}
@@ -1268,11 +1344,13 @@ export class RemoteDesktopController {
 				this.#respondError(actor, request.id, "read_only", "Project file access is no longer authorized.");
 				return;
 			}
+			const parentEntries = Array.isArray(page?.entries) ? page.entries.filter(entry => entry?.name === "..") : [];
 			if (
 				!page ||
 				page.path !== request.path ||
 				!Array.isArray(page.entries) ||
 				page.entries.length > 100 ||
+				parentEntries.length > 1 ||
 				page.entries.some(
 					entry =>
 						typeof entry.name !== "string" ||
@@ -1280,7 +1358,7 @@ export class RemoteDesktopController {
 						Buffer.byteLength(entry.name, "utf8") > 255 ||
 						/[\u0000-\u001f\u007f-\u009f]/.test(entry.name) ||
 						entry.name === "." ||
-						entry.name === ".." ||
+						(entry.name === ".." && (!authorization.isOwner || entry.directory !== true)) ||
 						entry.name.includes("/") ||
 						entry.name.includes("\\") ||
 						typeof entry.directory !== "boolean",
@@ -1377,7 +1455,7 @@ export class RemoteDesktopController {
 			if (
 				!this.#isCurrentSession(request.sessionId) ||
 				!this.#host.getAttachment ||
-				request.offset % IMAGE_CHUNK_BYTES !== 0
+				request.offset % UPLOAD_CHUNK_BYTES !== 0
 			) {
 				this.#respondError(
 					actor,
@@ -1387,11 +1465,11 @@ export class RemoteDesktopController {
 				);
 				return;
 			}
-			const attachment = await this.#host.getAttachment(request.attachmentId, request.offset, IMAGE_CHUNK_BYTES);
+			const attachment = await this.#host.getAttachment(request.attachmentId, request.offset, UPLOAD_CHUNK_BYTES);
 			if (
 				!attachment ||
 				attachment.size <= 0 ||
-				attachment.size > MAX_IMAGE_BYTES ||
+				attachment.size > MAX_TRANSFER_BYTES ||
 				request.offset >= attachment.size ||
 				!isImageMime(attachment.mime)
 			) {
@@ -1403,7 +1481,7 @@ export class RemoteDesktopController {
 				);
 				return;
 			}
-			const expectedLength = Math.min(IMAGE_CHUNK_BYTES, attachment.size - request.offset);
+			const expectedLength = Math.min(UPLOAD_CHUNK_BYTES, attachment.size - request.offset);
 			if (attachment.bytes.byteLength !== expectedLength) {
 				this.#respondError(actor, request.id, "attachment_unavailable", "Attachment chunk is unavailable.");
 				return;
@@ -1421,7 +1499,7 @@ export class RemoteDesktopController {
 			return;
 		}
 
-		if (request.type === "image_cancel") {
+		if (request.type === "image_cancel" || request.type === "file_cancel") {
 			const upload = this.#uploads.get(request.transferId);
 			if (upload && !this.#uploadBelongsTo(upload, actor)) {
 				this.#respondAck(actor, request.id, { accepted: false, code: "transfer_not_found" });
@@ -1439,6 +1517,16 @@ export class RemoteDesktopController {
 
 		if (request.type === "image_chunk") {
 			this.#appendImageChunk(actor, request);
+			return;
+		}
+
+		if (request.type === "file_begin") {
+			this.#beginFileUpload(actor, request);
+			return;
+		}
+
+		if (request.type === "file_chunk") {
+			this.#appendFileChunk(actor, request);
 			return;
 		}
 
@@ -1506,10 +1594,7 @@ export class RemoteDesktopController {
 			this.#respondError(actor, request.id, "read_only", "Control has not been approved for this device.");
 			return;
 		}
-		if (
-			this.#uploads.size >= MAX_IMAGE_UPLOADS ||
-			this.#reservedUploadBytes + request.size > MAX_IMAGE_UPLOAD_BYTES
-		) {
+		if (this.#uploads.size >= MAX_UPLOADS || this.#reservedUploadBytes + request.size > MAX_UPLOAD_BYTES) {
 			this.#respondError(actor, request.id, "upload_budget_exceeded", "Image upload capacity is full.");
 			return;
 		}
@@ -1518,12 +1603,13 @@ export class RemoteDesktopController {
 			actor,
 			sessionId: request.sessionId,
 			grantId: this.#isOwner(actor) ? undefined : grant.grant.grantId,
+			kind: "image",
 			mime: request.mime,
 			name: request.name,
 			size: request.size,
 			bytes: new Uint8Array(request.size),
 			nextOffset: 0,
-			timer: setTimeout(() => this.#removeUpload(transferId), IMAGE_UPLOAD_IDLE_MS),
+			timer: setTimeout(() => this.#removeUpload(transferId), UPLOAD_IDLE_MS),
 		};
 		this.#uploads.set(transferId, upload);
 		this.#reservedUploadBytes += request.size;
@@ -1536,9 +1622,47 @@ export class RemoteDesktopController {
 		});
 	}
 
+	#beginFileUpload(actor: RemoteActor, request: Extract<RemoteRequest, { type: "file_begin" }>): void {
+		if (!this.#isCurrentSession(request.sessionId)) {
+			this.#respondError(actor, request.id, "session_changed", "The session is no longer active.");
+			return;
+		}
+		const grant = this.#authorizeControl(actor, request.sessionId);
+		if (!grant) {
+			this.#respondError(actor, request.id, "read_only", "Control has not been approved for this device.");
+			return;
+		}
+		if (this.#uploads.size >= MAX_UPLOADS || this.#reservedUploadBytes + request.size > MAX_UPLOAD_BYTES) {
+			this.#respondError(actor, request.id, "upload_budget_exceeded", "File upload capacity is full.");
+			return;
+		}
+		const transferId = randomUUID();
+		const upload: StagedUpload = {
+			actor,
+			sessionId: request.sessionId,
+			grantId: this.#isOwner(actor) ? undefined : grant.grant.grantId,
+			kind: "file",
+			mime: request.mime,
+			name: request.name,
+			size: request.size,
+			bytes: new Uint8Array(request.size),
+			nextOffset: 0,
+			timer: setTimeout(() => this.#removeUpload(transferId), UPLOAD_IDLE_MS),
+		};
+		this.#uploads.set(transferId, upload);
+		this.#reservedUploadBytes += request.size;
+		this.#deliver(actor.connectionId, {
+			type: "file_upload",
+			id: request.id,
+			sessionId: request.sessionId,
+			transferId,
+			nextOffset: 0,
+		});
+	}
+
 	#appendImageChunk(actor: RemoteActor, request: Extract<RemoteRequest, { type: "image_chunk" }>): void {
 		const upload = this.#uploads.get(request.transferId);
-		if (!upload || !this.#uploadBelongsTo(upload, actor)) {
+		if (!upload || upload.kind !== "image" || !this.#uploadBelongsTo(upload, actor)) {
 			this.#respondError(actor, request.id, "transfer_not_found", "The image transfer is unavailable.");
 			return;
 		}
@@ -1547,8 +1671,8 @@ export class RemoteDesktopController {
 			this.#respondError(actor, request.id, "read_only", "The image upload is no longer authorized.");
 			return;
 		}
-		const chunk = decodeImageChunk(request.data);
-		const expectedLength = Math.min(IMAGE_CHUNK_BYTES, upload.size - upload.nextOffset);
+		const chunk = decodeUploadChunk(request.data);
+		const expectedLength = Math.min(UPLOAD_CHUNK_BYTES, upload.size - upload.nextOffset);
 		if (
 			request.offset !== upload.nextOffset ||
 			!chunk ||
@@ -1564,6 +1688,41 @@ export class RemoteDesktopController {
 		this.#touchUpload(request.transferId, upload);
 		this.#deliver(actor.connectionId, {
 			type: "image_upload",
+			id: request.id,
+			sessionId: request.sessionId,
+			transferId: request.transferId,
+			nextOffset: upload.nextOffset,
+		});
+	}
+
+	#appendFileChunk(actor: RemoteActor, request: Extract<RemoteRequest, { type: "file_chunk" }>): void {
+		const upload = this.#uploads.get(request.transferId);
+		if (!upload || upload.kind !== "file" || !this.#uploadBelongsTo(upload, actor)) {
+			this.#respondError(actor, request.id, "transfer_not_found", "The file transfer is unavailable.");
+			return;
+		}
+		if (!this.#uploadIsAuthorized(upload, actor, request.sessionId)) {
+			this.#removeUpload(request.transferId);
+			this.#respondError(actor, request.id, "read_only", "The file upload is no longer authorized.");
+			return;
+		}
+		const chunk = decodeUploadChunk(request.data);
+		const expectedLength = Math.min(UPLOAD_CHUNK_BYTES, upload.size - upload.nextOffset);
+		if (
+			request.offset !== upload.nextOffset ||
+			!chunk ||
+			chunk.byteLength !== expectedLength ||
+			expectedLength <= 0
+		) {
+			this.#removeUpload(request.transferId);
+			this.#respondError(actor, request.id, "invalid_file_chunk", "File chunk offset or size is invalid.");
+			return;
+		}
+		upload.bytes.set(chunk, request.offset);
+		upload.nextOffset += chunk.byteLength;
+		this.#touchUpload(request.transferId, upload);
+		this.#deliver(actor.connectionId, {
+			type: "file_upload",
 			id: request.id,
 			sessionId: request.sessionId,
 			transferId: request.transferId,
@@ -1595,7 +1754,7 @@ export class RemoteDesktopController {
 
 	#touchUpload(transferId: string, upload: StagedUpload): void {
 		clearTimeout(upload.timer);
-		upload.timer = setTimeout(() => this.#removeUpload(transferId), IMAGE_UPLOAD_IDLE_MS);
+		upload.timer = setTimeout(() => this.#removeUpload(transferId), UPLOAD_IDLE_MS);
 	}
 
 	#removeUpload(transferId: string): void {
@@ -1805,7 +1964,7 @@ export class RemoteDesktopController {
 		if (!this.#authorizeControl(actor, targetSessionId)) {
 			return { accepted: false, code: "grant_expired", message: "Control is no longer active." };
 		}
-		const resolved = this.#resolveActionImages(actor, targetSessionId, action);
+		const resolved = this.#resolveActionAttachments(actor, targetSessionId, action);
 		if (!resolved.action) return { accepted: false, code: resolved.code, message: resolved.message };
 		if (!this.#authorizeControl(actor, targetSessionId)) {
 			return { accepted: false, code: "grant_expired", message: "Control is no longer active." };
@@ -1825,7 +1984,7 @@ export class RemoteDesktopController {
 		}
 	}
 
-	#resolveActionImages(
+	#resolveActionAttachments(
 		actor: RemoteActor,
 		sessionId: string,
 		action: RemoteAction,
@@ -1845,25 +2004,30 @@ export class RemoteDesktopController {
 		) {
 			return { action };
 		}
-		if (!action.images?.length) {
-			if (action.kind === "send" || action.kind === "steer" || action.kind === "queue") {
-				return { action: { kind: action.kind, text: action.text } };
-			}
-			return { code: "invalid_action", message: "This action cannot carry images." };
+		if (action.kind !== "send" && action.kind !== "steer" && action.kind !== "queue") {
+			return { code: "invalid_action", message: "This action cannot carry attachments." };
 		}
-		if (action.images.length > MAX_IMAGE_UPLOADS) {
-			return { code: "upload_budget_exceeded", message: "Too many image transfers were attached." };
+		const imageReferences = action.images ?? [];
+		const fileReferences = action.files ?? [];
+		if (imageReferences.length + fileReferences.length === 0) {
+			return { action: { kind: action.kind, text: action.text } };
+		}
+		if (imageReferences.length + fileReferences.length > MAX_UPLOADS) {
+			return { code: "upload_budget_exceeded", message: "Too many file transfers were attached." };
 		}
 		const seen = new Set<string>();
-		const uploads: StagedUpload[] = [];
+		const imageUploads: StagedUpload[] = [];
+		const fileUploads: StagedUpload[] = [];
+		const transferIds: string[] = [];
 		let totalBytes = 0;
-		for (const reference of action.images) {
+		for (const reference of imageReferences) {
 			if (seen.has(reference.transferId)) {
-				return { code: "duplicate_transfer", message: "An image transfer was referenced more than once." };
+				return { code: "duplicate_transfer", message: "An attachment transfer was referenced more than once." };
 			}
 			seen.add(reference.transferId);
+			transferIds.push(reference.transferId);
 			const upload = this.#uploads.get(reference.transferId);
-			if (!upload || !this.#uploadBelongsTo(upload, actor)) {
+			if (!upload || upload.kind !== "image" || !this.#uploadBelongsTo(upload, actor)) {
 				return { code: "transfer_not_found", message: "An image transfer is unavailable." };
 			}
 			if (!this.#uploadIsAuthorized(upload, actor, sessionId)) {
@@ -1874,14 +2038,49 @@ export class RemoteDesktopController {
 				return { code: "image_incomplete", message: "An image upload is not complete." };
 			}
 			totalBytes += upload.size;
-			if (totalBytes > MAX_IMAGE_UPLOAD_BYTES) {
-				return { code: "upload_budget_exceeded", message: "Image attachments exceed the per-action limit." };
+			if (totalBytes > MAX_UPLOAD_BYTES) {
+				return { code: "upload_budget_exceeded", message: "Attachments exceed the per-action limit." };
 			}
-			uploads.push(upload);
+			imageUploads.push(upload);
 		}
-		const images = uploads.map(upload => ({ mime: upload.mime, bytes: upload.bytes }));
-		for (const reference of action.images) this.#removeUpload(reference.transferId);
-		return { action: { ...action, images } };
+		for (const reference of fileReferences) {
+			if (seen.has(reference.transferId)) {
+				return { code: "duplicate_transfer", message: "An attachment transfer was referenced more than once." };
+			}
+			seen.add(reference.transferId);
+			transferIds.push(reference.transferId);
+			const upload = this.#uploads.get(reference.transferId);
+			if (!upload || upload.kind !== "file" || !this.#uploadBelongsTo(upload, actor)) {
+				return { code: "transfer_not_found", message: "A file transfer is unavailable." };
+			}
+			if (!this.#uploadIsAuthorized(upload, actor, sessionId)) {
+				this.#removeUpload(reference.transferId);
+				return { code: "read_only", message: "The file upload is no longer authorized." };
+			}
+			if (upload.nextOffset !== upload.size) {
+				return { code: "file_incomplete", message: "A file upload is not complete." };
+			}
+			totalBytes += upload.size;
+			if (totalBytes > MAX_UPLOAD_BYTES) {
+				return { code: "upload_budget_exceeded", message: "Attachments exceed the per-action limit." };
+			}
+			fileUploads.push(upload);
+		}
+		const images = imageUploads.map(upload => ({ mime: upload.mime, bytes: upload.bytes }));
+		const files = fileUploads.map(upload => ({
+			mime: upload.mime,
+			name: upload.name ?? "attachment",
+			bytes: upload.bytes,
+		}));
+		for (const transferId of transferIds) this.#removeUpload(transferId);
+		return {
+			action: {
+				kind: action.kind,
+				text: action.text,
+				...(images.length > 0 ? { images } : {}),
+				...(files.length > 0 ? { files } : {}),
+			},
+		};
 	}
 
 	#resolveControlRequest(

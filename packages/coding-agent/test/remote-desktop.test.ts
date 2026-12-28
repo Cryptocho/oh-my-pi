@@ -19,7 +19,7 @@ import type {
 } from "../src/remote/protocol";
 import type { RemoteReportReply, RemoteReportRequest } from "../src/remote/report-provider";
 import type { ResetCreditAccountStatus } from "../src/session/auth-storage";
-import type { AgentSession, AgentSessionEvent } from "../src/session/agent-session";
+import { PromptDroppedError, type AgentSession, type AgentSessionEvent } from "../src/session/agent-session";
 import { ColdStore } from "../src/session/cold-store";
 import { FileSessionStorage } from "../src/session/session-storage";
 import type { SessionEntry } from "../src/session/session-entries";
@@ -716,6 +716,18 @@ describe("remote desktop controller", () => {
 		await sendOwnerAction("global-fast-toggle", { kind: "send", text: "/globalfast toggle" });
 		expect(globalFastModeEnabled).toBe(false);
 		await sendOwnerAction("global-fast-off", { kind: "send", text: "/globalfast off" });
+		expect(globalFastModeEnabled).toBe(false);
+		await expect(
+			host.applyAction(
+				{
+					kind: "send",
+					text: "/globalfast on",
+					files: [{ name: "notes.txt", mime: "text/plain", bytes: Uint8Array.of(65) }],
+				},
+				owner,
+				ownerAuthorization,
+			),
+		).rejects.toThrow("Global Fast does not accept attachments.");
 		expect(globalFastModeEnabled).toBe(false);
 		await sendOwnerAction("global-fast-on", { kind: "send", text: "/globalfast on" });
 		expect(globalFastModeEnabled).toBe(true);
@@ -2230,6 +2242,115 @@ describe("remote desktop controller", () => {
 			code: "transfer_not_found",
 		});
 	});
+
+	test("uploads text and binary files and attaches them to normal and steering messages", async () => {
+		const fixture = controllerFixture();
+		request(fixture.controller, guest, { type: "subscribe", id: "files-sub", sessionId: "session-1" });
+		request(fixture.controller, guest, {
+			type: "control_request",
+			id: "files-grant",
+			sessionId: "session-1",
+			action: "send",
+		});
+		fixture.controller.decideControlRequest("files-grant", "allow_session");
+
+		const upload = async (id: string, name: string, mime: string, bytes: Uint8Array): Promise<string> => {
+			request(fixture.controller, guest, {
+				type: "file_begin",
+				id: `${id}-begin`,
+				sessionId: "session-1",
+				mime,
+				name,
+				size: bytes.byteLength,
+			});
+			await flush();
+			const begun = response(fixture.frames, guest.connectionId, "file_upload");
+			expect(begun?.type).toBe("file_upload");
+			const transferId = begun?.type === "file_upload" ? begun.transferId : "";
+			if (bytes.byteLength > 0) {
+				request(fixture.controller, guest, {
+					type: "file_chunk",
+					id: `${id}-chunk`,
+					sessionId: "session-1",
+					transferId,
+					offset: 0,
+					data: Buffer.from(bytes).toString("base64"),
+				});
+				await flush();
+				expect(response(fixture.frames, guest.connectionId, "file_upload")).toMatchObject({
+					type: "file_upload",
+					transferId,
+					nextOffset: bytes.byteLength,
+				});
+			}
+			return transferId;
+		};
+
+		const textBytes = new TextEncoder().encode("实际文件内容");
+		const textTransfer = await upload("text", "中文 notes.txt", "text/plain", textBytes);
+		request(fixture.controller, guest, {
+			type: "action",
+			id: "send-file",
+			sessionId: "session-1",
+			action: { kind: "send", text: "请阅读附件", files: [{ transferId: textTransfer }] },
+		});
+		await flush();
+		const sent = fixture.actions.at(-1)?.action as {
+			kind?: string;
+			files?: { name: string; mime: string; bytes: Uint8Array }[];
+		};
+		expect(sent).toMatchObject({ kind: "send", files: [{ name: "中文 notes.txt", mime: "text/plain" }] });
+		expect(sent.files?.[0]?.bytes).toEqual(textBytes);
+
+		const binaryBytes = Uint8Array.from([0, 255, 1, 128]);
+		request(fixture.controller, guest, {
+			type: "file_begin",
+			id: "invalid-file-name",
+			sessionId: "session-1",
+			mime: "application/octet-stream",
+			name: "../records.bin",
+			size: binaryBytes.byteLength,
+		});
+		await flush();
+		expect(response(fixture.frames, guest.connectionId, "error")).toMatchObject({
+			id: "invalid-file-name",
+			code: "invalid_request",
+		});
+
+		const binaryTransfer = await upload("binary", "records.bin", "application/octet-stream", binaryBytes);
+		request(fixture.controller, guest, {
+			type: "action",
+			id: "steer-file",
+			sessionId: "session-1",
+			action: { kind: "steer", text: "检查这个附件", files: [{ transferId: binaryTransfer }] },
+		});
+		await flush();
+		const steered = fixture.actions.at(-1)?.action as {
+			kind?: string;
+			files?: { name: string; mime: string; bytes: Uint8Array }[];
+		};
+		expect(steered).toMatchObject({
+			kind: "steer",
+			files: [{ name: "records.bin", mime: "application/octet-stream" }],
+		});
+		expect(steered.files?.[0]?.bytes).toEqual(binaryBytes);
+
+		const emptyTransfer = await upload("empty", "empty.txt", "text/plain", new Uint8Array());
+		request(fixture.controller, guest, {
+			type: "action",
+			id: "queue-empty-file",
+			sessionId: "session-1",
+			action: { kind: "queue", text: "", files: [{ transferId: emptyTransfer }] },
+		});
+		await flush();
+		const queued = fixture.actions.at(-1)?.action as {
+			kind?: string;
+			files?: { bytes: Uint8Array }[];
+		};
+		expect(queued.kind).toBe("queue");
+		expect(queued.files?.[0]?.bytes.byteLength).toBe(0);
+		fixture.controller.dispose();
+	});
 });
 
 describe("remote project file browsing", () => {
@@ -2318,7 +2439,51 @@ describe("remote project file browsing", () => {
 		fixture.controller.dispose();
 	});
 
-	test("confines real directory listing to the active cwd and hides project memory from collaborators", async () => {
+	test("accepts parent entries only for the owner", async () => {
+		const fixture = controllerFixture();
+		fixture.host.getProjectFiles = async requestedPath => ({
+			path: requestedPath,
+			entries: [{ name: "..", directory: true }],
+		});
+		request(fixture.controller, owner, { type: "subscribe", id: "owner-parent-sub", sessionId: "session-1" });
+		request(fixture.controller, guest, { type: "subscribe", id: "guest-parent-sub", sessionId: "session-1" });
+		request(fixture.controller, owner, {
+			type: "project_files",
+			id: "owner-parent",
+			sessionId: "session-1",
+			path: "..",
+		});
+		await flush();
+		expect(response(fixture.frames, owner.connectionId, "project_files_result")).toMatchObject({
+			id: "owner-parent",
+			path: "..",
+			entries: [{ name: "..", directory: true }],
+		});
+
+		request(fixture.controller, guest, {
+			type: "control_request",
+			id: "guest-parent-control",
+			sessionId: "session-1",
+			action: "project_files",
+		});
+		await flush();
+		fixture.controller.decideControlRequest("guest-parent-control", "allow_session");
+		await flush();
+		request(fixture.controller, guest, {
+			type: "project_files",
+			id: "guest-parent",
+			sessionId: "session-1",
+			path: "..",
+		});
+		await flush();
+		expect(response(fixture.frames, guest.connectionId, "error")).toMatchObject({
+			id: "guest-parent",
+			code: "project_files_unavailable",
+		});
+		fixture.controller.dispose();
+	});
+
+	test("lets owners browse above cwd while confining collaborators and hiding project memory", async () => {
 		const project = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-files-"));
 		const outside = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-files-outside-"));
 		const agentDir = path.join(project, "private-agent");
@@ -2365,6 +2530,7 @@ describe("remote project file browsing", () => {
 			const ownerPage = await host.getProjectFiles?.("", undefined, ownerAuthorization);
 			expect(ownerPage?.entries.some(entry => entry.name === ".omp")).toBe(true);
 			expect(ownerPage?.entries.some(entry => entry.name === "private-agent")).toBe(true);
+			expect(ownerPage?.entries[0]).toEqual({ name: "..", directory: true });
 			expect(ownerPage?.entries.some(entry => entry.name === "escape")).toBe(false);
 
 			const guestFirst = await host.getProjectFiles?.("", undefined, guestAuthorization);
@@ -2376,6 +2542,7 @@ describe("remote project file browsing", () => {
 					entry =>
 						entry.name === ".omp" ||
 						entry.name === "private-agent" ||
+						entry.name === ".." ||
 						entry.name === "escape" ||
 						/[\u0000-\u001f\u007f-\u009f]/.test(entry.name),
 				),
@@ -2383,10 +2550,16 @@ describe("remote project file browsing", () => {
 			const guestSecond = await host.getProjectFiles?.("", guestFirst?.nextCursor, guestAuthorization);
 			expect(guestSecond?.entries.length).toBeGreaterThan(0);
 			expect(guestSecond?.nextCursor).toBeUndefined();
+			const ownerOutside = await host.getProjectFiles?.(
+				path.relative(project, outside),
+				undefined,
+				ownerAuthorization,
+			);
+			expect(ownerOutside?.entries).toContainEqual({ name: "secret.txt", directory: false });
 			expect(
-				await host.getProjectFiles?.("../omp-remote-files-outside", undefined, ownerAuthorization),
+				await host.getProjectFiles?.(path.relative(project, outside), undefined, guestAuthorization),
 			).toBeUndefined();
-			expect(await host.getProjectFiles?.("escape", undefined, ownerAuthorization)).toBeUndefined();
+			expect(await host.getProjectFiles?.("escape", undefined, guestAuthorization)).toBeUndefined();
 			expect(await host.getProjectFiles?.(".omp", undefined, guestAuthorization)).toBeUndefined();
 			expect(
 				await host.getProjectFiles?.(path.relative(project, memoryRoot), undefined, guestAuthorization),
@@ -2969,6 +3142,241 @@ describe("remote session action adapter", () => {
 			"Remote control is no longer active.",
 		);
 		expect(calls.filter(call => call.kind === "send")).toHaveLength(1);
+	});
+
+	test("stores phone text and binary attachments in session-local artifacts for send and steer", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-attached-files-"));
+		const cwd = path.join(root, "project");
+		const artifactsDir = path.join(root, "session-artifacts");
+		const calls: Array<{ kind: string; value: unknown }> = [];
+		try {
+			await fs.mkdir(cwd, { recursive: true });
+			const session = {
+				sessionManager: {
+					getSessionId: () => "session-file-attach",
+					getCwd: () => cwd,
+					getArtifactsDir: () => artifactsDir,
+				},
+				sendUserMessage: async (content: unknown, options: unknown) => {
+					calls.push({ kind: "send", value: { content, options } });
+				},
+				steer: async (text: string, images: unknown, options: unknown) => {
+					calls.push({ kind: "steer", value: { text, images, options } });
+				},
+			} as unknown as AgentSession;
+			const host = createRemoteDesktopHost(session, {
+				getAsk: () => undefined,
+				answerAsk: () => false,
+				getAgents: () => [],
+				getTodos: () => [],
+			});
+			const authorization: RemoteActionAuthorization = {
+				isOwner: false,
+				isAuthorized: () => true,
+				onRevoke: () => () => {},
+			};
+			await host.applyAction(
+				{
+					kind: "send",
+					text: "请阅读",
+					files: [
+						{ name: "中文 notes.txt", mime: "text/plain", bytes: new TextEncoder().encode("phone text") },
+						{ name: "read me.md", mime: "text/markdown", bytes: new TextEncoder().encode("# second file") },
+					],
+				},
+				guest,
+				authorization,
+			);
+			const binaryBytes = Uint8Array.from([0, 255, 0x41, 0x80]);
+			await host.applyAction(
+				{
+					kind: "steer",
+					text: "检查二进制附件",
+					files: [
+						{
+							name: "payload.bin",
+							mime: "application/octet-stream",
+							bytes: Uint8Array.from(binaryBytes),
+						},
+					],
+				},
+				guest,
+				authorization,
+			);
+			await host.applyAction(
+				{
+					kind: "send",
+					text: "",
+					files: [{ name: "@file.txt", mime: "text/plain", bytes: new Uint8Array() }],
+				},
+				guest,
+				authorization,
+			);
+			const longDocumentName = `${"长".repeat(100)}.docx`;
+			await host.applyAction(
+				{
+					kind: "send",
+					text: "inspect the document",
+					files: [
+						{
+							name: longDocumentName,
+							mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+							bytes: Uint8Array.from([0, 255, 0x41]),
+						},
+					],
+				},
+				guest,
+				authorization,
+			);
+
+			const sentValue = calls[0]?.value as
+				| { content?: string; options?: { prependMessages?: AgentMessage[] } }
+				| undefined;
+			const sentOptions = sentValue?.options;
+			const textAttachments = (sentOptions?.prependMessages ?? [])
+				.filter(
+					(message): message is Extract<AgentMessage, { role: "fileMention" }> => message.role === "fileMention",
+				)
+				.flatMap(message => message.files);
+			expect(textAttachments.map(file => file.path)).toEqual(["中文 notes.txt", "read me.md"]);
+			const textAttachmentContent = textAttachments[0]?.content ?? "";
+			expect(textAttachmentContent).toContain("phone text");
+			const textPath = textAttachmentContent.match(
+				/Original attachment is stored at (.+) and can be read in full\./,
+			)?.[1];
+			expect(textPath).toBeDefined();
+			expect(await fs.readFile(textPath!, "utf8")).toBe("phone text");
+			const sentText = sentValue?.content;
+			expect(sentText).toBe("请阅读\n\n附件：\n- 中文 notes.txt\n- read me.md");
+			expect(sentText).not.toContain(artifactsDir);
+
+			const steeredValue = calls[1]?.value as { options?: { prependMessages?: AgentMessage[] } } | undefined;
+			const steeredOptions = steeredValue?.options;
+			const binaryAttachment = (steeredOptions?.prependMessages ?? []).find(
+				message => message.role === "fileMention",
+			);
+			const binaryInfo = binaryAttachment?.role === "fileMention" ? binaryAttachment.files[0] : undefined;
+			expect(binaryInfo).toMatchObject({ path: "payload.bin", skippedReason: "binary" });
+			const binaryContent = binaryInfo?.content ?? "";
+			const storedPath = binaryContent.match(/Original attachment is stored at (.+) and can be read in full\./)?.[1];
+			expect(storedPath).toBeDefined();
+			expect(path.dirname(storedPath ?? "")).toBe(path.join(artifactsDir, "local", "remote-uploads"));
+			expect([...(await fs.readFile(storedPath!))]).toEqual([...binaryBytes]);
+
+			const emptySendValue = calls[2]?.value as { content?: string } | undefined;
+			expect(emptySendValue?.content).toBe("附件：\u2060@file.txt");
+			const longValue = calls[3]?.value as { options?: { prependMessages?: AgentMessage[] } } | undefined;
+			const longOptions = longValue?.options;
+			const longAttachment = (longOptions?.prependMessages ?? []).find(message => message.role === "fileMention");
+			const longInfo = longAttachment?.role === "fileMention" ? longAttachment.files[0] : undefined;
+			const longContent = longInfo?.content ?? "";
+			const longStoredPath = longContent.match(
+				/Original attachment is stored at (.+) and can be read in full\./,
+			)?.[1];
+			expect(longStoredPath).toBeDefined();
+			expect(path.extname(longStoredPath ?? "")).toBe(".docx");
+			expect(Buffer.byteLength(path.basename(longStoredPath ?? "").slice(37), "utf8")).toBeLessThanOrEqual(180);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	test("removes files staged before a remote grant is revoked", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-rejected-files-"));
+		const cwd = path.join(root, "project");
+		const artifactsDir = path.join(root, "session-artifacts");
+		let sent = false;
+		let authorizationChecks = 0;
+		try {
+			await fs.mkdir(cwd, { recursive: true });
+			const session = {
+				sessionManager: {
+					getSessionId: () => "session-rejected-file",
+					getCwd: () => cwd,
+					getArtifactsDir: () => artifactsDir,
+				},
+				sendUserMessage: async () => {
+					sent = true;
+				},
+			} as unknown as AgentSession;
+			const host = createRemoteDesktopHost(session, {
+				getAsk: () => undefined,
+				answerAsk: () => false,
+				getAgents: () => [],
+				getTodos: () => [],
+			});
+			const revokedAfterPreparation: RemoteActionAuthorization = {
+				isOwner: false,
+				isAuthorized: () => ++authorizationChecks === 1,
+				onRevoke: () => () => {},
+			};
+			await expect(
+				host.applyAction(
+					{
+						kind: "send",
+						text: "read this",
+						files: [
+							{ name: "rejected.txt", mime: "text/plain", bytes: new TextEncoder().encode("not delivered") },
+						],
+					},
+					guest,
+					revokedAfterPreparation,
+				),
+			).rejects.toThrow("Remote control is no longer active.");
+			expect(sent).toBe(false);
+			expect(await fs.readdir(path.join(artifactsDir, "local", "remote-uploads"))).toEqual([]);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	test("cleans files for explicit pre-delivery drops but retains them when delivery is uncertain", async () => {
+		for (const outcome of ["dropped", "unknown"] as const) {
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-drop-files-"));
+			const cwd = path.join(root, "project");
+			const artifactsDir = path.join(root, "session-artifacts");
+			try {
+				await fs.mkdir(cwd, { recursive: true });
+				const session = {
+					sessionManager: {
+						getSessionId: () => `session-${outcome}`,
+						getCwd: () => cwd,
+						getArtifactsDir: () => artifactsDir,
+					},
+					sendUserMessage: async () => {
+						throw outcome === "dropped" ? new PromptDroppedError() : new Error("delivery outcome unknown");
+					},
+				} as unknown as AgentSession;
+				const host = createRemoteDesktopHost(session, {
+					getAsk: () => undefined,
+					answerAsk: () => false,
+					getAgents: () => [],
+					getTodos: () => [],
+				});
+				const authorization: RemoteActionAuthorization = {
+					isOwner: false,
+					isAuthorized: () => true,
+					onRevoke: () => () => {},
+				};
+				await expect(
+					host.applyAction(
+						{
+							kind: "send",
+							text: "read this file",
+							files: [{ name: `${outcome}.txt`, mime: "text/plain", bytes: new TextEncoder().encode(outcome) }],
+						},
+						guest,
+						authorization,
+					),
+				).rejects.toThrow(
+					outcome === "dropped" ? "Prompt dropped before provider dispatch." : "delivery outcome unknown",
+				);
+				const files = await fs.readdir(path.join(artifactsDir, "local", "remote-uploads"));
+				expect(files.length).toBe(outcome === "dropped" ? 0 : 1);
+			} finally {
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		}
 	});
 
 	test("projects exact editable text and sender identity only on the target user block", () => {

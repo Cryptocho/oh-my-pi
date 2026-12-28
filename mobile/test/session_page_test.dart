@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:cross_file/cross_file.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
@@ -84,6 +86,9 @@ class ChatClient extends Fake implements RemoteClient {
   final projectFileCursors = <String, String>{};
   final attachmentRequests = <String>[];
   final imageBegins = <JsonMap>[];
+  final fileBegins = <JsonMap>[];
+  final fileChunks = <JsonMap>[];
+  final fileCancels = <String>[];
   final historyRequests = <JsonMap>[];
   final blockTextResponses = <String, String>{};
   final resumeSessions = <JsonMap>[];
@@ -97,6 +102,8 @@ class ChatClient extends Fake implements RemoteClient {
   bool rejectControlOpen = false;
   bool rejectNextMessage = false;
   bool failNextHistoryRequest = false;
+  int? failFileBeginAt;
+  int? failFileChunkAt;
   int subscribeCount = 0;
   final Set<String> failingAttachments = {};
   final Set<String> invalidAttachments = {};
@@ -374,6 +381,33 @@ class ChatClient extends Fake implements RemoteClient {
         };
       case 'image_cancel':
         return {'type': 'ack'};
+      case 'file_begin':
+        fileBegins.add(fields);
+        if (fileBegins.length == failFileBeginAt) {
+          return {'type': 'error', 'message': '文件暂存已满'};
+        }
+        final transferId = 'transfer-${_nextTransferId++}';
+        return {
+          'type': 'file_upload',
+          'sessionId': sessionId,
+          'transferId': transferId,
+          'nextOffset': 0,
+        };
+      case 'file_chunk':
+        fileChunks.add(fields);
+        if (fileChunks.length == failFileChunkAt) {
+          return {'type': 'error', 'message': '文件分块失败'};
+        }
+        final bytes = base64Decode(fields['data']! as String);
+        return {
+          'type': 'file_upload',
+          'sessionId': sessionId,
+          'transferId': fields['transferId'],
+          'nextOffset': (fields['offset']! as int) + bytes.length,
+        };
+      case 'file_cancel':
+        fileCancels.add(fields['transferId']! as String);
+        return {'type': 'ack'};
       default:
         throw StateError('Unexpected route: $type');
     }
@@ -393,6 +427,64 @@ class ChatClient extends Fake implements RemoteClient {
 
   void removeInstance() {
     _frames.add({'type': 'instance_remove', 'instanceId': instance.instanceId});
+  }
+}
+
+final class MemoryPlatformFile extends PlatformFile {
+  MemoryPlatformFile._(this.name, this.bytes, this._xFile)
+    : uri = Uri(scheme: 'memory', path: '/picked/$name');
+
+  factory MemoryPlatformFile(String name, List<int> bytes) {
+    final data = Uint8List.fromList(bytes);
+    return MemoryPlatformFile._(name, data, XFile.fromData(data, name: name));
+  }
+
+  @override
+  final String name;
+  final Uint8List bytes;
+  final XFile _xFile;
+
+  @override
+  final Uri uri;
+
+  @override
+  XFile get xFile => _xFile;
+
+  @override
+  int? lengthSync() => bytes.length;
+
+  @override
+  Future<int?> length() async => bytes.length;
+
+  @override
+  Future<Uint8List> readAsBytes() async => bytes;
+
+  @override
+  Stream<Uint8List> readAsByteStream() => Stream.value(bytes);
+}
+
+class MemoryFilePicker extends FilePickerPlatform {
+  MemoryFilePicker(this.results);
+
+  final List<List<PlatformFile>> results;
+  final requests = <JsonMap>[];
+
+  @override
+  Future<List<PlatformFile>> pickFiles({
+    String? dialogTitle,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Function(FilePickerStatus)? onFileLoading,
+    int compressionQuality = 0,
+    AndroidOptions androidOptions = const AndroidOptions(),
+    DarwinOptions darwinOptions = const DarwinOptions(),
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) async {
+    requests.add({'dialogTitle': dialogTitle, 'type': type.name});
+    return results.removeAt(0);
   }
 }
 
@@ -476,6 +568,13 @@ Future<void> tapSessionCommand(WidgetTester tester, String action) async {
   await tester.tap(find.byTooltip('更多会话操作'));
   await tester.pumpAndSettle();
   await tester.tap(find.byKey(ValueKey('session-command-$action')));
+  await tester.pumpAndSettle();
+}
+
+Future<void> openAttachmentSelection(WidgetTester tester, String choice) async {
+  await tester.tap(find.byTooltip('添加附件'));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text(choice));
   await tester.pumpAndSettle();
 }
 
@@ -998,6 +1097,46 @@ void main() {
     expect(find.text('回退到会话树节点'), findsOneWidget);
   });
 
+  testWidgets(
+    'one attachment menu remains vertically centered with multiline composer and send',
+    (tester) async {
+      await openChat(tester, [], size: const Size(390, 844));
+      final composer = find.byKey(const ValueKey('session-composer'));
+      await tester.enterText(composer, '第一行\n第二行\n第三行');
+      await tester.pump();
+
+      expect(find.byTooltip('添加附件'), findsOneWidget);
+      expect(find.byTooltip('添加项目文件'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('session-attachment-menu')),
+        findsOneWidget,
+      );
+      final textRect = tester.getRect(composer);
+      final attachmentRect = tester.getRect(find.byTooltip('添加附件'));
+      final sendButton = find.descendant(
+        of: find.byTooltip('发送'),
+        matching: find.byType(FilledButton),
+      );
+      final sendRect = tester.getRect(sendButton);
+      expect(attachmentRect.center.dy, closeTo(textRect.center.dy, 1));
+      expect(sendRect.center.dy, closeTo(textRect.center.dy, 1));
+    },
+  );
+
+  testWidgets('attachment menu directly lists all four sources', (
+    tester,
+  ) async {
+    await openChat(tester, [], disableAnimations: true);
+    await tester.tap(find.byTooltip('添加附件'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('从相册选择'), findsOneWidget);
+    expect(find.text('拍摄照片'), findsOneWidget);
+    expect(find.text('选择电脑文件'), findsOneWidget);
+    expect(find.text('选择手机文件'), findsOneWidget);
+    expect(find.text('添加图片或拍摄'), findsNothing);
+  });
+
   testWidgets('open command sheet updates Imagine state from desktop deltas', (
     tester,
   ) async {
@@ -1271,12 +1410,16 @@ void main() {
       final client = await openChat(tester, [], disableAnimations: true);
       client.projectFileEntries.addAll({
         '': [
+          {'name': '..', 'directory': true},
           {'name': 'README.md', 'directory': false},
           {'name': 'src', 'directory': true},
           {'name': 'notes "draft".md', 'directory': false},
           {'name': "both ' and \" quotes.md", 'directory': false},
           {'name': '../escape', 'directory': false},
           {'name': 'nested/not-a-single-entry', 'directory': false},
+        ],
+        '..': [
+          {'name': 'outside notes.md', 'directory': false},
         ],
         'src': [
           {'name': 'main.dart', 'directory': false},
@@ -1287,9 +1430,18 @@ void main() {
         ],
       });
 
-      await tester.tap(find.byTooltip('添加项目文件'));
-      await tester.pumpAndSettle();
+      await openAttachmentSelection(tester, '选择电脑文件');
       expect(client.projectFileRequests.first['path'], '');
+      await tester.tap(find.byKey(const ValueKey('project-file-..')));
+      await tester.pumpAndSettle();
+      expect(client.projectFileRequests[1]['path'], '..');
+      await tester.tap(
+        find.byKey(const ValueKey('project-file-../outside notes.md')),
+      );
+      await tester.pump();
+      await tester.tap(find.text('项目根目录'));
+      await tester.pumpAndSettle();
+      expect(client.projectFileRequests[2]['path'], '');
       expect(
         find.byKey(const ValueKey('project-file-../escape')),
         findsNothing,
@@ -1331,13 +1483,14 @@ void main() {
       expect(client.actions.last, {
         'kind': 'send',
         'text':
-            '@"./README.md" @\'./notes "draft".md\' @"./src/main.dart" '
+            '@"./../outside notes.md" @"./README.md" '
+            '@\'./notes "draft".md\' @"./src/main.dart" '
             '@"./src/nested/widget test.dart"',
       });
       expect(client.imageBegins, isEmpty);
       expect(
         client.projectFileRequests.map((request) => request['path']).toList(),
-        ['', 'src', 'src/nested'],
+        ['', '..', '', 'src', 'src/nested'],
       );
 
       client.deliver({
@@ -1346,8 +1499,7 @@ void main() {
         'status': {...instance.status.toJson(), 'state': 'working'},
       });
       await tester.pump();
-      await tester.tap(find.byTooltip('添加项目文件'));
-      await tester.pumpAndSettle();
+      await openAttachmentSelection(tester, '选择电脑文件');
       await tester.tap(find.byKey(const ValueKey('project-file-README.md')));
       await tester.pump();
       await tester.tap(find.text('完成 · 1'));
@@ -1367,8 +1519,7 @@ void main() {
         isNull,
       );
 
-      await tester.tap(find.byTooltip('添加项目文件'));
-      await tester.pumpAndSettle();
+      await openAttachmentSelection(tester, '选择电脑文件');
       await tester.tap(find.byKey(const ValueKey('project-file-README.md')));
       await tester.pump();
       await tester.tap(find.text('完成 · 1'));
@@ -1376,6 +1527,268 @@ void main() {
       await tester.tap(find.byTooltip('发送'));
       await tester.pumpAndSettle();
       expect(client.actions.last, {'kind': 'steer', 'text': '@"./README.md"'});
+    },
+  );
+
+  testWidgets('controlled collaborators cannot browse above the project root', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [],
+      identityId: 'collaborator',
+      snapshot: {
+        'rights': {'mode': 'control'},
+      },
+      disableAnimations: true,
+    );
+    client.projectFileEntries[''] = [
+      {'name': '..', 'directory': true},
+      {'name': 'README.md', 'directory': false},
+    ];
+
+    expect(find.byTooltip('添加附件'), findsOneWidget);
+    expect(find.byTooltip('添加项目文件'), findsNothing);
+    await openAttachmentSelection(tester, '选择电脑文件');
+    expect(find.byKey(const ValueKey('project-file-..')), findsNothing);
+    expect(client.projectFileRequests.map((request) => request['path']), ['']);
+
+    await tester.tap(find.byKey(const ValueKey('project-file-README.md')));
+    await tester.pump();
+    await tester.tap(find.text('完成 · 1'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pumpAndSettle();
+    expect(client.actions.last, {'kind': 'send', 'text': '@"./README.md"'});
+  });
+
+  testWidgets('read-only sessions do not offer attachment or send controls', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [],
+      snapshot: {
+        'rights': {'mode': 'read'},
+      },
+      disableAnimations: true,
+    );
+
+    expect(find.byKey(const ValueKey('session-composer')), findsNothing);
+    expect(find.byTooltip('添加附件'), findsNothing);
+    expect(find.byTooltip('发送'), findsNothing);
+    expect(client.actions, isEmpty);
+  });
+
+  testWidgets(
+    'phone files retain bytes, remove by chip, and attach to send and steer',
+    (tester) async {
+      final previousPicker = FilePickerPlatform.instance;
+      final largeBytes = List<int>.filled(128 * 1024 + 1, 0x42);
+      final picker = MemoryFilePicker([
+        [
+          MemoryPlatformFile('notes.txt', utf8.encode('移动端文件内容')),
+          MemoryPlatformFile('payload.unknown', [0, 1, 2, 255]),
+          MemoryPlatformFile('large.bin', largeBytes),
+          MemoryPlatformFile(
+            '/private/device/keep.json',
+            utf8.encode('{"ok":true}'),
+          ),
+        ],
+        [MemoryPlatformFile('empty.txt', const [])],
+      ]);
+      FilePickerPlatform.instance = picker;
+      addTearDown(() => FilePickerPlatform.instance = previousPicker);
+      final client = await openChat(tester, [], disableAnimations: true);
+
+      expect(find.byTooltip('添加附件'), findsOneWidget);
+      expect(find.byTooltip('添加项目文件'), findsNothing);
+      await openAttachmentSelection(tester, '选择手机文件');
+      expect(
+        find.byKey(const ValueKey('composer-phone-file-0-notes.txt')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('composer-phone-file-1-payload.unknown')),
+        findsOneWidget,
+      );
+      await tester.drag(
+        find.byKey(const ValueKey('composer-phone-files-list')),
+        const Offset(-240, 0),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('移除 payload.unknown'));
+      await tester.pump();
+
+      final composer = find.byKey(const ValueKey('session-composer'));
+      await tester.enterText(composer, '请查看这些文件');
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+      expect(client.fileBegins, [
+        {
+          'mime': 'text/plain',
+          'name': 'notes.txt',
+          'size': utf8.encode('移动端文件内容').length,
+        },
+        {
+          'mime': 'application/octet-stream',
+          'name': 'large.bin',
+          'size': largeBytes.length,
+        },
+        {
+          'mime': 'application/json',
+          'name': 'keep.json',
+          'size': utf8.encode('{"ok":true}').length,
+        },
+      ]);
+      expect(
+        client.fileChunks.map(
+          (chunk) => base64Decode(chunk['data']! as String),
+        ),
+        [
+          utf8.encode('移动端文件内容'),
+          largeBytes.sublist(0, 128 * 1024),
+          largeBytes.sublist(128 * 1024),
+          utf8.encode('{"ok":true}'),
+        ],
+      );
+      expect(client.actions.single, {
+        'kind': 'send',
+        'text': '请查看这些文件',
+        'files': [
+          {'transferId': 'transfer-0'},
+          {'transferId': 'transfer-1'},
+          {'transferId': 'transfer-2'},
+        ],
+      });
+      expect(tester.testTextInput.isVisible, isFalse);
+
+      client.deliver({
+        'type': 'delta',
+        'seq': 2,
+        'status': {...instance.status.toJson(), 'state': 'working'},
+      });
+      await tester.pump();
+      await openAttachmentSelection(tester, '选择手机文件');
+      expect(
+        find.byKey(const ValueKey('composer-phone-file-0-empty.txt')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('session-composer')));
+      await tester.pump();
+      expect(tester.testTextInput.isVisible, isTrue);
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+      expect(client.actions.last, {
+        'kind': 'steer',
+        'text': '',
+        'files': [
+          {'transferId': 'transfer-3'},
+        ],
+      });
+      expect(client.fileBegins.last, {
+        'mime': 'text/plain',
+        'name': 'empty.txt',
+        'size': 0,
+      });
+      expect(tester.testTextInput.isVisible, isFalse);
+      expect(
+        client.fileChunks
+            .map((chunk) => base64Decode(chunk['data']! as String).length)
+            .toList(),
+        [
+          utf8.encode('移动端文件内容').length,
+          128 * 1024,
+          1,
+          utf8.encode('{"ok":true}').length,
+        ],
+      );
+      expect(picker.requests, [
+        {'dialogTitle': '选择手机文件', 'type': 'any'},
+        {'dialogTitle': '选择手机文件', 'type': 'any'},
+      ]);
+    },
+  );
+
+  for (final failurePoint in ['file_begin', 'file_chunk']) {
+    testWidgets(
+      'partial $failurePoint failure cancels every staged phone file',
+      (tester) async {
+        final previousPicker = FilePickerPlatform.instance;
+        FilePickerPlatform.instance = MemoryFilePicker([
+          [
+            MemoryPlatformFile('first.txt', utf8.encode('first')),
+            MemoryPlatformFile('second.txt', utf8.encode('second')),
+          ],
+        ]);
+        addTearDown(() => FilePickerPlatform.instance = previousPicker);
+        final client = await openChat(tester, [], disableAnimations: true);
+        if (failurePoint == 'file_begin') {
+          client.failFileBeginAt = 2;
+        } else {
+          client.failFileChunkAt = 2;
+        }
+
+        await openAttachmentSelection(tester, '选择手机文件');
+        final composer = find.byKey(const ValueKey('session-composer'));
+        await tester.enterText(composer, '发送前的正文');
+        await tester.tap(find.byTooltip('发送'));
+        await tester.pumpAndSettle();
+
+        expect(client.actions, isEmpty);
+        expect(client.fileBegins, hasLength(2));
+        expect(client.fileCancels, contains('transfer-0'));
+        if (failurePoint == 'file_chunk') {
+          expect(client.fileCancels, contains('transfer-1'));
+        }
+        expect(tester.widget<TextField>(composer).controller!.text, '发送前的正文');
+        expect(
+          find.byKey(const ValueKey('composer-phone-file-0-first.txt')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('composer-phone-file-1-second.txt')),
+          findsOneWidget,
+        );
+      },
+    );
+  }
+
+  testWidgets(
+    'successful send clears only submitted phone files and preserves newer text',
+    (tester) async {
+      final previousPicker = FilePickerPlatform.instance;
+      FilePickerPlatform.instance = MemoryFilePicker([
+        [MemoryPlatformFile('submitted.txt', utf8.encode('attachment'))],
+      ]);
+      addTearDown(() => FilePickerPlatform.instance = previousPicker);
+      final client = await openChat(tester, [], disableAnimations: true);
+      await openAttachmentSelection(tester, '选择手机文件');
+
+      final composer = find.byKey(const ValueKey('session-composer'));
+      await tester.enterText(composer, '正在发送');
+      client.sending = Completer<void>();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pump();
+      expect(client.actions, hasLength(1));
+
+      await tester.enterText(composer, '下一条草稿');
+      await tester.pump();
+      client.sending!.complete();
+      client.sending = null;
+      await tester.pumpAndSettle();
+
+      expect(tester.widget<TextField>(composer).controller!.text, '下一条草稿');
+      expect(
+        find.byKey(const ValueKey('composer-phone-file-0-submitted.txt')),
+        findsNothing,
+      );
+      expect(client.fileBegins, hasLength(1));
+
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+      expect(client.actions.last, {'kind': 'send', 'text': '下一条草稿'});
+      expect(client.fileBegins, hasLength(1));
     },
   );
 
@@ -1470,16 +1883,14 @@ void main() {
         {'name': 'README.md', 'directory': false},
       ];
       client.online = false;
-      await tester.tap(find.byTooltip('添加项目文件'));
-      await tester.pumpAndSettle();
+      await openAttachmentSelection(tester, '选择电脑文件');
       expect(find.textContaining('连接已断开'), findsOneWidget);
       await tester.tap(find.byTooltip('关闭'));
       await tester.pumpAndSettle();
       expect(find.text('添加项目文件'), findsNothing);
 
       client.online = true;
-      await tester.tap(find.byTooltip('添加项目文件'));
-      await tester.pumpAndSettle();
+      await openAttachmentSelection(tester, '选择电脑文件');
       client.deliver({
         'type': 'rights',
         'rights': {'mode': 'read'},
@@ -1500,8 +1911,7 @@ void main() {
       client.projectFileEntries[''] = [
         {'name': 'README.md', 'directory': false},
       ];
-      await tester.tap(find.byTooltip('添加项目文件'));
-      await tester.pumpAndSettle();
+      await openAttachmentSelection(tester, '选择电脑文件');
       await tester.tap(find.byKey(const ValueKey('project-file-README.md')));
       await tester.pump();
       expect(find.text('完成 · 1'), findsOneWidget);
@@ -1544,8 +1954,7 @@ void main() {
     await tester.tap(find.byTooltip('关闭'));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byTooltip('添加项目文件'));
-    await tester.pumpAndSettle();
+    await openAttachmentSelection(tester, '选择电脑文件');
     expect(find.text('选择项目文件'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
@@ -1557,8 +1966,7 @@ void main() {
       client.projectFileEntries[''] = [
         {'name': 'README.md', 'directory': false},
       ];
-      await tester.tap(find.byTooltip('添加项目文件'));
-      await tester.pumpAndSettle();
+      await openAttachmentSelection(tester, '选择电脑文件');
       await tester.tap(find.byKey(const ValueKey('project-file-README.md')));
       await tester.pump();
       await tester.tap(find.text('完成 · 1'));
@@ -1601,6 +2009,7 @@ void main() {
         find.byKey(const ValueKey('composer-project-file-README.md')),
         findsOneWidget,
       );
+      expect(tester.testTextInput.isVisible, isTrue);
     },
   );
 
@@ -2131,28 +2540,47 @@ void main() {
       await tester.pumpAndSettle();
       expect(client.actions.single['text'], '发送成功后清空');
       expect(tester.widget<TextField>(composerFinder).controller!.text, '');
+      expect(tester.testTextInput.isVisible, isFalse);
 
       client.sending = Completer<void>();
       await tester.enterText(composerFinder, '先发出的内容');
       await tester.pump();
       await tester.tap(find.byTooltip('发送'));
       await tester.pump();
-      final composer = tester.widget<TextField>(composerFinder).controller!;
-      composer.value = const TextEditingValue(
-        text: '延迟期间的新编辑',
-        selection: TextSelection.collapsed(offset: 4),
+      final unrelatedFocus = FocusNode();
+      final unrelatedController = TextEditingController();
+      final unrelatedInput = OverlayEntry(
+        builder: (_) => Positioned(
+          top: 16,
+          right: 16,
+          width: 220,
+          child: Material(
+            child: TextField(
+              key: const ValueKey('unrelated-input'),
+              controller: unrelatedController,
+              focusNode: unrelatedFocus,
+            ),
+          ),
+        ),
+      );
+      Overlay.of(tester.element(composerFinder)).insert(unrelatedInput);
+      await tester.pump();
+      await tester.enterText(
+        find.byKey(const ValueKey('unrelated-input')),
+        '延迟期间的新输入',
       );
       client.sending!.complete();
       await tester.pumpAndSettle();
-      expect(
-        composer.value,
-        const TextEditingValue(
-          text: '延迟期间的新编辑',
-          selection: TextSelection.collapsed(offset: 4),
-        ),
-      );
+      expect(unrelatedController.text, '延迟期间的新输入');
+      expect(unrelatedFocus.hasFocus, isTrue);
+      expect(tester.testTextInput.isVisible, isTrue);
+      unrelatedInput.remove();
+      unrelatedFocus.dispose();
+      unrelatedController.dispose();
+      await tester.pump();
 
       client.sending = Completer<void>();
+      final composer = tester.widget<TextField>(composerFinder).controller!;
       await tester.enterText(composerFinder, '只移动光标后仍应清空');
       await tester.pump();
       await tester.tap(find.byTooltip('发送'));
@@ -2161,6 +2589,7 @@ void main() {
       client.sending!.complete();
       await tester.pumpAndSettle();
       expect(composer.text, '');
+      expect(tester.testTextInput.isVisible, isFalse);
 
       client.sending = Completer<void>();
       await tester.enterText(composerFinder, '失败时保留');
@@ -2171,6 +2600,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(composer.text, '失败时保留');
       expect(find.textContaining('模拟发送失败'), findsOneWidget);
+      expect(tester.testTextInput.isVisible, isTrue);
     },
   );
 
@@ -3072,10 +3502,7 @@ const answer = 42;
 
       final client = await openChat(tester, []);
       Future<void> pickFromGallery() async {
-        await tester.tap(find.byTooltip('添加原图（最多 32 MiB/张，单次 64 MiB）'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('从相册选择'));
-        await tester.pumpAndSettle();
+        await openAttachmentSelection(tester, '从相册选择');
         for (var attempt = 0; attempt < 4; attempt++) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 50)),
@@ -3092,7 +3519,9 @@ const answer = 42;
       expect(find.byTooltip('移除图片 3'), findsOneWidget);
       expect(calls.map((call) => call.arguments['limit']), [32, 31]);
 
-      await tester.enterText(find.byType(TextField), '把这些图片一起发送');
+      await tester.tap(find.byKey(const ValueKey('session-composer')));
+      await tester.pump();
+      expect(tester.testTextInput.isVisible, isTrue);
       await tester.tap(find.byTooltip('发送'));
       await tester.pump();
       for (var attempt = 0; attempt < 20 && client.actions.isEmpty; attempt++) {
@@ -3110,7 +3539,7 @@ const answer = 42;
       expect(client.actions, [
         {
           'kind': 'send',
-          'text': '把这些图片一起发送',
+          'text': '',
           'images': [
             {'transferId': 'transfer-0'},
             {'transferId': 'transfer-1'},
@@ -3119,7 +3548,8 @@ const answer = 42;
         },
       ]);
       client.deliver({'type': 'ack', 'id': client.actionId, 'accepted': true});
-      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(tester.testTextInput.isVisible, isFalse);
     },
   );
 

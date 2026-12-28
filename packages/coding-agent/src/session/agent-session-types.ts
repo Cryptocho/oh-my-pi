@@ -504,6 +504,8 @@ export interface PromptOptions {
 	streamingBehavior?: "steer" | "followUp" | "aside";
 	/** Optional tool choice override for the next LLM call. */
 	toolChoice?: ToolChoice;
+	/** Context messages to store immediately before this submitted message. */
+	prependMessages?: AgentMessage[];
 	/** Send as a developer/system message instead of user. */
 	synthetic?: boolean;
 	/** Whether this prompt is a deliberate user action. */
@@ -580,6 +582,8 @@ export type PromptFollowUp =
 export interface FollowUpOptions {
 	/** Structured prompt brought back to the editor on dequeue. */
 	richText?: readonly RichTextPart[];
+	/** Context messages to store immediately before this submitted message. */
+	prependMessages?: AgentMessage[];
 	/** Audio recording attachments. */
 	audios?: AudioContent[];
 	/** Enqueue as a hidden developer message instead of a user follow-up. */
@@ -602,6 +606,8 @@ export interface FollowUpOptions {
 export interface SteerOptions {
 	/** Structured prompt brought back to the editor on dequeue. */
 	richText?: readonly RichTextPart[];
+	/** Context messages to store immediately before this submitted message. */
+	prependMessages?: AgentMessage[];
 	/** Audio recording attachments. */
 	audios?: AudioContent[];
 	/** Explicit billing/initiator attribution. */
@@ -620,6 +626,8 @@ export interface SteerOptions {
 export interface SendUserMessageOptions {
 	/** Queue behavior; omitted starts a turn when idle and steers while streaming. */
 	deliverAs?: "steer" | "followUp" | "aside";
+	/** Context messages to store immediately before this submitted message. */
+	prependMessages?: AgentMessage[];
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
 	/** Remote username retained for this user message's transcript and UI rendering. */
