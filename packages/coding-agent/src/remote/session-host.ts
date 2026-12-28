@@ -16,6 +16,7 @@ import { USER_INTERRUPT_LABEL } from "../session/messages";
 import { sessionSpend } from "../session/session-spend";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import { DEFAULT_PROMPT_PRESET, hasPromptPreset, isPromptPresetName, listPromptPresets } from "../prompt-presets";
+import { SessionManager } from "../session/session-manager";
 import type {
 	RemoteActor,
 	RemoteAgent,
@@ -62,6 +63,7 @@ export interface RemoteSessionUi {
 	onControlOpenChanged?: RemoteDesktopHost["onControlOpenChanged"];
 	subscribe?(listener: () => void): () => void;
 	createSession?(authorization?: RemoteActionAuthorization): Promise<string | undefined>;
+	resumeSession?(sessionPath: string): Promise<boolean>;
 }
 
 interface RemoteActorState {
@@ -199,10 +201,11 @@ async function listProjectFiles(
 	}
 }
 
-function remoteCommands(session: AgentSession): RemoteCommand[] {
+function remoteCommands(session: AgentSession, canResume: boolean): RemoteCommand[] {
 	return [
 		...(session.agentKind !== "sub" ? [{ name: "/imagine", action: "set_imagine" }] : []),
 		{ name: "/new", action: "new_session" },
+		...(session.agentKind !== "sub" && canResume ? [{ name: "/resume", action: "resume" }] : []),
 		{ name: "stop", action: "interrupt" },
 		{ name: "/model", action: "model" },
 		{ name: "/effort", action: "effort" },
@@ -274,6 +277,28 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 	const transients = new Map<string, { event: RemoteTransientEvent; timer: ReturnType<typeof setTimeout> }>();
 	const listeners = new Set<() => void>();
 	const redact = (text: string): string => session.obfuscator?.obfuscate(text) ?? text;
+	const isSessionBusy = (): boolean => session.isStreaming || session.isRunActive || getAsk() !== undefined;
+	const resumeCandidates = async (expectedSessionId: string) => {
+		if (session.sessionManager.getSessionId() !== expectedSessionId || isSessionBusy()) {
+			return undefined;
+		}
+		const cwd = session.sessionManager.getCwd();
+		const listing = await SessionManager.listForPicker(
+			cwd,
+			session.sessionManager.getSessionDir(),
+			session.sessionManager.getStorage(),
+			"directory",
+		);
+		const sessions = await listing.complete;
+		if (
+			session.sessionManager.getSessionId() !== expectedSessionId ||
+			session.sessionManager.getCwd() !== cwd ||
+			isSessionBusy()
+		) {
+			return undefined;
+		}
+		return sessions.filter(info => info.cwd !== "" && path.resolve(info.cwd) === path.resolve(cwd));
+	};
 	const notify = (): void => {
 		for (const listener of listeners) listener();
 	};
@@ -1019,7 +1044,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 					liveSteered: queued?.liveSteered ?? 0,
 				},
 				imagineModeEnabled: session.imagineModeEnabled,
-				commands: remoteCommands(session),
+				commands: remoteCommands(session, ui.resumeSession !== undefined),
 				promptPreset: session.promptPreset ?? DEFAULT_PROMPT_PRESET,
 				promptPresets,
 				rewindPoints: projection.rewindPoints.map(point => ({
@@ -1111,6 +1136,24 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		},
 		getProjectFiles: (requestedPath, cursor, authorization) =>
 			listProjectFiles(session, requestedPath, cursor, authorization),
+		listResumeSessions: async expectedSessionId => {
+			const candidates = await resumeCandidates(expectedSessionId);
+			if (!candidates) return undefined;
+			const display = (value: string): string => truncateUtf8(redact(oneLine(sanitizeDisplayLine(value))), 512);
+			return candidates.map(info => ({
+				id: info.id,
+				modifiedAt: info.modified.getTime(),
+				title: display(info.title || info.lastPrompt || info.firstMessage || "未命名会话"),
+				preview: display(info.lastPrompt || info.lastReply || info.firstMessage || "无消息摘要"),
+			}));
+		},
+		resumeSession: async (expectedSessionId, targetSessionId) => {
+			const candidates = await resumeCandidates(expectedSessionId);
+			if (!candidates || session.sessionManager.getSessionId() !== expectedSessionId) return false;
+			const selected = candidates.find(info => info.id === targetSessionId);
+			if (!selected || !ui.resumeSession || isSessionBusy()) return false;
+			return ui.resumeSession(selected.path);
+		},
 		subscribe: listener => {
 			listeners.add(listener);
 			const unSession = session.subscribe(event => {

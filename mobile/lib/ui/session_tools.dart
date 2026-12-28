@@ -189,6 +189,173 @@ class _SessionCommandSheetState extends State<SessionCommandSheet> {
   }
 }
 
+class ResumeSessionSheet extends StatefulWidget {
+  const ResumeSessionSheet({required this.sessions, super.key});
+
+  final List<RemoteResumeSession> sessions;
+
+  @override
+  State<ResumeSessionSheet> createState() => _ResumeSessionSheetState();
+}
+
+class _ResumeSessionSheetState extends State<ResumeSessionSheet> {
+  final _search = TextEditingController();
+  String _query = '';
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final insets = MediaQuery.viewInsetsOf(context).bottom;
+    final maxHeight = (MediaQuery.sizeOf(context).height - insets - 24)
+        .clamp(240.0, 720.0)
+        .toDouble();
+    final query = _query.trim().toLowerCase();
+    final visible = widget.sessions
+        .where((session) {
+          if (query.isEmpty) return true;
+          return [
+            session.title ?? '',
+            session.preview ?? '',
+            session.id,
+          ].any((value) => value.toLowerCase().contains(query));
+        })
+        .toList(growable: false);
+
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: EdgeInsets.only(bottom: insets),
+        child: SizedBox(
+          height: maxHeight,
+          child: Column(
+            children: [
+              const SizedBox(height: 10),
+              Container(
+                width: 34,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: Mocha.overlay,
+                  borderRadius: BorderRadius.circular(4),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 17, 16, 12),
+                child: Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        '恢复会话',
+                        style: TextStyle(
+                          color: Mocha.text,
+                          fontSize: 20,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: '关闭',
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: const Icon(Icons.close_rounded),
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: TextField(
+                  key: const ValueKey('resume-session-search'),
+                  controller: _search,
+                  onChanged: (value) => setState(() => _query = value),
+                  textInputAction: TextInputAction.search,
+                  decoration: InputDecoration(
+                    hintText: '搜索会话标题、摘要或 ID',
+                    prefixIcon: const Icon(Icons.search_rounded),
+                    suffixIcon: _query.isEmpty
+                        ? null
+                        : IconButton(
+                            tooltip: '清除搜索',
+                            onPressed: () {
+                              _search.clear();
+                              setState(() => _query = '');
+                            },
+                            icon: const Icon(Icons.close_rounded),
+                          ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Expanded(
+                child: visible.isEmpty
+                    ? Center(
+                        child: Text(
+                          query.isEmpty ? '当前文件夹没有可恢复会话' : '没有匹配的会话',
+                          style: const TextStyle(color: Mocha.muted),
+                        ),
+                      )
+                    : ListView.separated(
+                        keyboardDismissBehavior:
+                            ScrollViewKeyboardDismissBehavior.onDrag,
+                        padding: const EdgeInsets.fromLTRB(8, 2, 8, 16),
+                        itemCount: visible.length,
+                        separatorBuilder: (_, _) => const SizedBox(height: 2),
+                        itemBuilder: (context, index) {
+                          final session = visible[index];
+                          final title = session.title?.isNotEmpty == true
+                              ? session.title!
+                              : '未命名会话';
+                          final preview = session.preview?.isNotEmpty == true
+                              ? session.preview!
+                              : '无消息摘要';
+                          final modified = DateTime.fromMillisecondsSinceEpoch(
+                            session.modifiedAt,
+                          ).toLocal();
+                          final date =
+                              '${modified.year}-${modified.month.toString().padLeft(2, '0')}-${modified.day.toString().padLeft(2, '0')}';
+                          final time =
+                              '${modified.hour.toString().padLeft(2, '0')}:${modified.minute.toString().padLeft(2, '0')}';
+                          return ListTile(
+                            key: ValueKey('resume-session-${session.id}'),
+                            minLeadingWidth: 26,
+                            leading: const Icon(
+                              Icons.history_rounded,
+                              color: Mocha.blue,
+                            ),
+                            title: Text(
+                              title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            subtitle: Text(
+                              '$preview\n${session.id}',
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            trailing: Text(
+                              '$date\n$time',
+                              textAlign: TextAlign.end,
+                              style: const TextStyle(
+                                color: Mocha.muted,
+                                fontSize: 11,
+                              ),
+                            ),
+                            onTap: () => Navigator.of(context).pop(session),
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 Future<List<String>?> showSessionProjectFiles({
   required BuildContext context,
   required SessionController session,

@@ -1135,6 +1135,27 @@ class RemoteCommand {
   );
 }
 
+class RemoteResumeSession {
+  const RemoteResumeSession({
+    required this.id,
+    required this.modifiedAt,
+    this.title,
+    this.preview,
+  });
+
+  final String id;
+  final int modifiedAt;
+  final String? title;
+  final String? preview;
+
+  factory RemoteResumeSession.fromJson(JsonMap json) => RemoteResumeSession(
+    id: _string(json, 'id'),
+    modifiedAt: _int(json, 'modifiedAt'),
+    title: json['title'] is String ? json['title']! as String : null,
+    preview: json['preview'] is String ? json['preview']! as String : null,
+  );
+}
+
 class RemoteProjectFile {
   const RemoteProjectFile({required this.name, required this.directory});
 

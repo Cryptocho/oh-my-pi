@@ -1703,6 +1703,126 @@ class SessionController extends ChangeNotifier {
     );
   }
 
+  Future<List<RemoteResumeSession>> listResumableSessions() async {
+    if (!isOwner) {
+      throw StateError('只有电脑所有者可以查看已保存会话。');
+    }
+    if (stale || !loaded) {
+      throw StateError('会话正在同步，请稍后再查看已保存会话。');
+    }
+    final client = app.client;
+    if (client == null || !client.isOpen) {
+      throw StateError('连接已断开，已保存会话暂不可用。');
+    }
+    final targetSession = sessionId;
+    final sessionsById = <String, RemoteResumeSession>{};
+    String? cursor;
+    final cursors = <String>{};
+    while (true) {
+      final response = await client.requestRoute(
+        instance.instanceId,
+        'resume_sessions',
+        targetSession,
+        fields: {'cursor': ?cursor},
+      );
+      if (_disposed || sessionId != targetSession) {
+        throw StateError('会话已切换，已保存会话列表已丢弃。');
+      }
+      if (response['type'] == 'error') {
+        throw RemoteProtocolException(
+          '${response['code'] ?? 'resume_unavailable'}',
+          '${response['message'] ?? '无法读取已保存会话。'}',
+        );
+      }
+      if (response['type'] != 'resume_sessions' ||
+          response['sessionId'] != targetSession ||
+          response['sessions'] is! List) {
+        throw const RemoteProtocolException(
+          'invalid_resume_sessions_response',
+          '电脑返回的已保存会话列表无效。',
+        );
+      }
+      for (final item in response['sessions']! as List) {
+        if (item is! Map ||
+            item.keys.any(
+              (key) =>
+                  key is! String ||
+                  !const {'id', 'modifiedAt', 'title', 'preview'}.contains(key),
+            )) {
+          throw const RemoteProtocolException(
+            'invalid_resume_sessions_response',
+            '电脑返回的会话信息无效。',
+          );
+        }
+        final session = RemoteResumeSession.fromJson(asJsonMap(item));
+        if (session.id.isEmpty || session.modifiedAt <= 0) {
+          throw const RemoteProtocolException(
+            'invalid_resume_sessions_response',
+            '电脑返回的会话信息无效。',
+          );
+        }
+        sessionsById.putIfAbsent(session.id, () => session);
+      }
+      final rawCursor = response['nextCursor'];
+      if (rawCursor == null) break;
+      if (rawCursor is! String ||
+          !RegExp(r'^\d{1,16}$').hasMatch(rawCursor) ||
+          rawCursor == cursor ||
+          !cursors.add(rawCursor)) {
+        throw const RemoteProtocolException(
+          'invalid_resume_sessions_response',
+          '电脑返回的会话分页游标无效。',
+        );
+      }
+      cursor = rawCursor;
+    }
+    return List.unmodifiable(sessionsById.values);
+  }
+
+  Future<void> resumeSession(String targetSessionId) async {
+    if (!isOwner) {
+      throw StateError('只有电脑所有者可以恢复已保存会话。');
+    }
+    if (stale || !loaded) {
+      throw StateError('会话正在同步，暂时不能恢复。');
+    }
+    if (status?.state != InstanceState.idle) {
+      throw StateError('电脑当前会话正在工作或等待回复，请空闲后再恢复。');
+    }
+    if (targetSessionId.isEmpty || targetSessionId.length > 256) {
+      throw const FormatException('会话标识无效。');
+    }
+    final client = app.client;
+    if (client == null || !client.isOpen) {
+      throw StateError('连接已断开，暂时不能恢复会话。');
+    }
+    final expectedSessionId = sessionId;
+    final response = await client.requestRoute(
+      instance.instanceId,
+      'resume_session',
+      expectedSessionId,
+      fields: {'targetSessionId': targetSessionId},
+    );
+    if (response['type'] == 'error') {
+      throw RemoteProtocolException(
+        '${response['code'] ?? 'resume_failed'}',
+        '${response['message'] ?? '电脑无法恢复此会话。'}',
+      );
+    }
+    if (response['type'] != 'ack') {
+      throw const RemoteProtocolException(
+        'invalid_resume_response',
+        '电脑返回的恢复结果无效。',
+      );
+    }
+    if (response['accepted'] != true) {
+      final code = response['code'];
+      throw StateError(
+        code == 'session_busy' ? '电脑当前会话正在工作或等待回复，请空闲后再恢复。' : '电脑未能恢复此会话。',
+      );
+    }
+  }
+
   bool _isSafeProjectPath(String path) {
     if (path.isEmpty) return true;
     if (path.length > 4096 ||

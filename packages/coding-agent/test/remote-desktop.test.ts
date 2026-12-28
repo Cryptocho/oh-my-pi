@@ -20,6 +20,7 @@ import type {
 import type { RemoteReportReply } from "../src/remote/report-provider";
 import type { ResetCreditAccountStatus } from "../src/session/auth-storage";
 import type { AgentSession, AgentSessionEvent } from "../src/session/agent-session";
+import { FileSessionStorage } from "../src/session/session-storage";
 import { projectRemoteMessages, projectRemoteTodos } from "../src/remote/session-projection";
 import { extractFileMentions } from "../src/utils/file-mentions";
 
@@ -43,6 +44,7 @@ function status(sessionId: string): RemoteInstanceStatus {
 
 function controllerFixture(ledger?: RemoteDesktopActionLedger, instanceId = "instance-1") {
 	let sessionId = "session-1";
+	let state: RemoteInstanceStatus["state"] = "idle";
 	const listeners = new Set<() => void>();
 	const frames: RemoteDesktopFrame[] = [];
 	const actions: Array<{ action: unknown; actor: RemoteActor }> = [];
@@ -51,7 +53,7 @@ function controllerFixture(ledger?: RemoteDesktopActionLedger, instanceId = "ins
 	const controlRequestStates: Array<{ sessionId: string; requests: string[] }> = [];
 	const host: RemoteDesktopHost = {
 		getSessionId: () => sessionId,
-		getStatus: () => status(sessionId),
+		getStatus: () => ({ ...status(sessionId), state }),
 		getSnapshot: () => ({ blocks: [{ blockId: "b1", kind: "user", text: "visible" }], agents: [], todos: [] }),
 		subscribe: listener => {
 			listeners.add(listener);
@@ -93,6 +95,7 @@ function controllerFixture(ledger?: RemoteDesktopActionLedger, instanceId = "ins
 		openStates,
 		controlRequestStates,
 		setSessionId: (id: string) => (sessionId = id),
+		setState: (next: RemoteInstanceStatus["state"]) => (state = next),
 		emit: () => {
 			for (const listener of listeners) listener();
 		},
@@ -122,6 +125,125 @@ function acknowledgeRegistration(controller: RemoteDesktopController, frames: Re
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 
 describe("remote desktop controller", () => {
+	test("keeps resume listing owner-only, pathless, paged, and refuses busy or stale switches", async () => {
+		const fixture = controllerFixture();
+		const candidates = Array.from({ length: 101 }, (_, index) => ({
+			id: `saved-${index}`,
+			modifiedAt: 1_800_000_000_000 - index,
+			title: `Saved session ${index}`,
+			preview: `Prompt ${index}`,
+		}));
+		const resumed: Array<{ sessionId: string; targetSessionId: string }> = [];
+		fixture.host.listResumeSessions = async sessionId => {
+			expect(sessionId).toBe("session-1");
+			return candidates;
+		};
+		fixture.host.resumeSession = async (sessionId, targetSessionId) => {
+			resumed.push({ sessionId, targetSessionId });
+			fixture.setSessionId(targetSessionId);
+			fixture.emit();
+			return true;
+		};
+		request(fixture.controller, owner, { type: "subscribe", id: "resume-owner-sub", sessionId: "session-1" });
+		request(fixture.controller, guest, { type: "subscribe", id: "resume-guest-sub", sessionId: "session-1" });
+		request(fixture.controller, guest, { type: "resume_sessions", id: "resume-private", sessionId: "session-1" });
+		await flush();
+		expect(response(fixture.frames, guest.connectionId, "error")).toMatchObject({
+			id: "resume-private",
+			code: "owner_required",
+		});
+		request(fixture.controller, owner, {
+			type: "resume_sessions",
+			id: "resume-path-rejected",
+			sessionId: "session-1",
+			path: "/private/session.jsonl",
+		});
+		expect(response(fixture.frames, owner.connectionId, "ack")).toMatchObject({
+			id: "resume-path-rejected",
+			accepted: false,
+			code: "invalid_request",
+		});
+
+		request(fixture.controller, owner, { type: "resume_sessions", id: "resume-page-1", sessionId: "session-1" });
+		await flush();
+		const firstPage = response(fixture.frames, owner.connectionId, "resume_sessions");
+		expect(firstPage).toMatchObject({
+			id: "resume-page-1",
+			sessionId: "session-1",
+			sessions: candidates.slice(0, 100),
+			nextCursor: "100",
+		});
+		expect(firstPage?.type === "resume_sessions" ? "path" in firstPage.sessions[0]! : true).toBe(false);
+		request(fixture.controller, owner, {
+			type: "resume_sessions",
+			id: "resume-page-2",
+			sessionId: "session-1",
+			cursor: "100",
+		});
+		await flush();
+		expect(response(fixture.frames, owner.connectionId, "resume_sessions")).toMatchObject({
+			id: "resume-page-2",
+			sessions: [candidates[100]],
+		});
+
+		fixture.setState("working");
+		request(fixture.controller, owner, {
+			type: "resume_session",
+			id: "resume-busy",
+			sessionId: "session-1",
+			targetSessionId: "saved-100",
+		});
+		await flush();
+		expect(response(fixture.frames, owner.connectionId, "ack")).toMatchObject({
+			id: "resume-busy",
+			accepted: false,
+			code: "session_busy",
+		});
+		expect(resumed).toEqual([]);
+
+		fixture.setState("idle");
+		request(fixture.controller, owner, {
+			type: "resume_session",
+			id: "resume-target",
+			sessionId: "session-1",
+			targetSessionId: "saved-100",
+		});
+		await flush();
+		expect(resumed).toEqual([{ sessionId: "session-1", targetSessionId: "saved-100" }]);
+		expect(response(fixture.frames, owner.connectionId, "ack")).toMatchObject({
+			id: "resume-target",
+			accepted: true,
+		});
+		fixture.controller.dispose();
+
+		const staleFixture = controllerFixture();
+		let finishListing!: (sessions: typeof candidates) => void;
+		staleFixture.host.listResumeSessions = () =>
+			new Promise(resolve => {
+				finishListing = resolve;
+			});
+		request(staleFixture.controller, owner, {
+			type: "subscribe",
+			id: "resume-stale-sub",
+			sessionId: "session-1",
+		});
+		request(staleFixture.controller, owner, {
+			type: "resume_sessions",
+			id: "resume-stale-list",
+			sessionId: "session-1",
+		});
+		await flush();
+		staleFixture.setSessionId("session-changed");
+		staleFixture.emit();
+		finishListing(candidates);
+		await flush();
+		expect(response(staleFixture.frames, owner.connectionId, "error")).toMatchObject({
+			id: "resume-stale-list",
+			code: "session_changed",
+		});
+		staleFixture.controller.dispose();
+	});
+
 	test("sends terminal tool and TODO states to a subscribed phone in deltas", async () => {
 		const longPhase = `Review ${"x".repeat(300)}`;
 		let projection: RemoteSessionProjection = {
@@ -207,6 +329,7 @@ describe("remote desktop controller", () => {
 		const commands = [
 			{ name: "/imagine", action: "set_imagine" },
 			{ name: "/new", action: "new_session" },
+			{ name: "/resume", action: "resume" },
 			{ name: "/globalfast", action: "global_fast" },
 		];
 		const host: RemoteDesktopHost = {
@@ -249,6 +372,7 @@ describe("remote desktop controller", () => {
 		expect(ownerSnapshot?.type === "snapshot" ? ownerSnapshot.commands?.map(command => command.action) : []).toEqual([
 			"set_imagine",
 			"new_session",
+			"resume",
 			"global_fast",
 		]);
 		expect(guestSnapshot?.type === "snapshot" ? guestSnapshot.commands?.map(command => command.action) : []).toEqual([
@@ -2212,6 +2336,116 @@ describe("remote project file browsing", () => {
 		} finally {
 			await fs.rm(project, { recursive: true, force: true });
 			await fs.rm(outside, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("remote resume sessions", () => {
+	test("lists only restorable sessions recorded in the current cwd and resolves phone IDs locally", async () => {
+		const project = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-resume-"));
+		const sessionsDir = path.join(project, "session-files");
+		const otherProject = path.join(project, "other-project");
+		const storage = new FileSessionStorage();
+		let currentSessionId = "current-session";
+		let busy = false;
+		let resumedPath: string | undefined;
+		try {
+			await fs.mkdir(sessionsDir, { recursive: true });
+			await fs.mkdir(otherProject, { recursive: true });
+			const writeSession = async (
+				id: string,
+				cwd: string,
+				title: string,
+				prompt: string,
+				modifiedAt: number,
+			): Promise<string> => {
+				const timestamp = new Date(modifiedAt).toISOString();
+				const sessionPath = path.join(sessionsDir, `${timestamp.replace(/[:.]/g, "-")}_${id}.jsonl`);
+				const header = { type: "session", version: 3, id, timestamp, cwd, title };
+				const userMessage = {
+					type: "message",
+					id: `${id}-user`,
+					parentId: null,
+					timestamp,
+					message: {
+						role: "user",
+						content: [{ type: "text", text: prompt }],
+						timestamp: modifiedAt,
+					},
+				};
+				const assistantMessage = {
+					type: "message",
+					id: `${id}-assistant`,
+					parentId: `${id}-user`,
+					timestamp,
+					message: {
+						role: "assistant",
+						content: [{ type: "text", text: "已完成" }],
+						timestamp: modifiedAt,
+					},
+				};
+				await Bun.write(
+					sessionPath,
+					`${JSON.stringify(header)}\n${JSON.stringify(userMessage)}\n${JSON.stringify(assistantMessage)}\n`,
+				);
+				await fs.utimes(sessionPath, new Date(modifiedAt), new Date(modifiedAt));
+				return sessionPath;
+			};
+			const olderPath = await writeSession("resume-older", project, "旧会话", "旧会话摘要", 1_800_000_000_000);
+			const newerPath = await writeSession(
+				"resume-newer",
+				project,
+				"最新会话",
+				"需要恢复的独立任务",
+				1_800_000_100_000,
+			);
+			await writeSession("resume-other-cwd", otherProject, "不可见会话", "外部工作区私密内容", 1_800_000_200_000);
+			const sessionManager = {
+				getSessionId: () => currentSessionId,
+				getCwd: () => project,
+				getSessionDir: () => sessionsDir,
+				getStorage: () => storage,
+				branchNavigationRevision: 0,
+			};
+			const session = {
+				sessionManager,
+				isStreaming: false,
+				isRunActive: false,
+			} as unknown as AgentSession;
+			const host = createRemoteDesktopHost(session, {
+				getAsk: () => undefined,
+				answerAsk: () => false,
+				getAgents: () => [],
+				getTodos: () => [],
+				resumeSession: async selectedPath => {
+					resumedPath = selectedPath;
+					currentSessionId = "resume-newer";
+					return true;
+				},
+			});
+
+			const listed = await host.listResumeSessions?.("current-session");
+			expect(listed?.map(item => item.id)).toEqual(["resume-newer", "resume-older"]);
+			expect(listed?.[0]).toMatchObject({
+				id: "resume-newer",
+				title: "最新会话",
+				preview: "需要恢复的独立任务",
+			});
+			expect(JSON.stringify(listed)).not.toContain(project);
+			expect(await host.resumeSession?.("current-session", "resume-newer")).toBe(true);
+			expect(resumedPath).toBe(newerPath);
+			expect(resumedPath).not.toBe(olderPath);
+
+			busy = true;
+			(session as { isStreaming: boolean }).isStreaming = busy;
+			expect(await host.resumeSession?.("resume-newer", "resume-older")).toBe(false);
+			currentSessionId = "changed-again";
+			busy = false;
+			(session as { isStreaming: boolean }).isStreaming = busy;
+			expect(await host.resumeSession?.("resume-newer", "resume-older")).toBe(false);
+			expect(resumedPath).toBe(newerPath);
+		} finally {
+			await fs.rm(project, { recursive: true, force: true });
 		}
 	});
 });

@@ -254,6 +254,14 @@ export interface RemoteCommand {
 	description?: string;
 }
 
+/** Owner-only resume-picker metadata; deliberately contains no filesystem path. */
+export interface RemoteResumeSession {
+	id: string;
+	modifiedAt: number;
+	title: string;
+	preview: string;
+}
+
 export interface RemoteProjectFileEntry {
 	name: string;
 	directory: boolean;
@@ -344,6 +352,8 @@ export type RemoteRequest =
 	  }
 	| { type: "attachment"; id: string; sessionId: string; attachmentId: string; offset: number }
 	| { type: "project_files"; id: string; sessionId: string; path: string; cursor?: string }
+	| { type: "resume_sessions"; id: string; sessionId: string; cursor?: string }
+	| { type: "resume_session"; id: string; sessionId: string; targetSessionId: string }
 	| { type: "image_begin"; id: string; sessionId: string; mime: string; size: number; name?: string }
 	| { type: "image_chunk"; id: string; sessionId: string; transferId: string; offset: number; data: string }
 	| { type: "image_cancel"; id: string; sessionId: string; transferId: string }
@@ -432,6 +442,13 @@ export type RemoteSessionResponse =
 			data: string;
 	  }
 	| ({ type: "project_files_result"; id: string; sessionId: string } & RemoteProjectFilesResult)
+	| {
+			type: "resume_sessions";
+			id: string;
+			sessionId: string;
+			sessions: RemoteResumeSession[];
+			nextCursor?: string;
+	  }
 	| { type: "image_upload"; id: string; sessionId: string; transferId: string; nextOffset: number }
 	| {
 			type: "delta";
@@ -518,6 +535,8 @@ export interface RemoteDesktopHost {
 		cursor: string | undefined,
 		authorization: RemoteActionAuthorization,
 	): Promise<RemoteProjectFilesResult | undefined>;
+	listResumeSessions?(sessionId: string): Promise<RemoteResumeSession[] | undefined>;
+	resumeSession?(sessionId: string, targetSessionId: string): Promise<boolean>;
 	subscribe(listener: () => void): () => void;
 	applyAction(
 		action: RemoteSessionAction,

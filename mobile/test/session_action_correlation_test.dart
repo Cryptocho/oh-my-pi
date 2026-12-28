@@ -459,6 +459,82 @@ void main() {
     }
   });
 
+  test('desktop resume status changes clear the old phone transcript and retarget new actions', () async {
+    final client = _FakeRemoteClient();
+    final app = _FakeRemoteAppState(client);
+    const instance = RemoteInstance(
+      instanceId: 'instance-a',
+      computerId: 'computer-a',
+      computerLabel: 'Loopback desktop',
+      ownerId: 'owner-a',
+      ownerName: 'Test owner',
+      online: true,
+      status: InstanceStatus(
+        sessionId: 'session-a',
+        project: '/project',
+        title: 'Loopback session',
+        state: InstanceState.idle,
+      ),
+    );
+    app.setInstances([instance]);
+    final controller = SessionController(
+      app: app,
+      instance: instance,
+      sessionId: 'session-a',
+    );
+    try {
+      await controller.start();
+      final oldSnapshot = _snapshot(instance.instanceId, 'session-a');
+      asJsonMap(oldSnapshot['payload'])['blocks'] = [
+        {
+          'blockId': 'old-session-block',
+          'kind': 'assistant',
+          'text': '旧桌面会话内容',
+        },
+      ];
+      client.emit(oldSnapshot);
+      expect(controller.blocks.single.blockId, 'old-session-block');
+
+      app.setInstances([
+        RemoteInstance(
+          instanceId: instance.instanceId,
+          computerId: instance.computerId,
+          computerLabel: instance.computerLabel,
+          ownerId: instance.ownerId,
+          ownerName: instance.ownerName,
+          online: instance.online,
+          status: const InstanceStatus(
+            sessionId: 'session-b',
+            project: '/project',
+            title: 'Restored desktop session',
+            state: InstanceState.idle,
+          ),
+        ),
+      ]);
+      await _flush();
+      expect(controller.sessionId, 'session-b');
+      expect(controller.blocks, isEmpty);
+      expect(client.subscriptions.last['sessionId'], 'session-b');
+
+      final newSnapshot = _snapshot(instance.instanceId, 'session-b');
+      asJsonMap(newSnapshot['payload'])['blocks'] = [
+        {'blockId': 'new-session-block', 'kind': 'assistant', 'text': '恢复会话内容'},
+      ];
+      client.emit(newSnapshot);
+      final actionId = await controller.sendAction({
+        'kind': 'send',
+        'text': '继续这个恢复后的会话',
+      });
+      expect(controller.blocks.single.blockId, 'new-session-block');
+      expect(client.sentActions.last, containsPair('sessionId', 'session-b'));
+      expect(client.sentActions.last['id'], actionId);
+    } finally {
+      controller.dispose();
+      await client.close();
+      app.dispose();
+    }
+  });
+
   test(
     'action status only follows a correlated current-session response',
     () async {
@@ -1251,6 +1327,7 @@ class _FakeRemoteAppState extends RemoteAppState {
       StreamController<RemoteClient?>.broadcast(sync: true);
   RemoteClient? _client;
   bool _instancesLoaded = false;
+  List<RemoteInstance> _instances = const [];
 
   @override
   RemoteClient? get client => _client;
@@ -1260,6 +1337,15 @@ class _FakeRemoteAppState extends RemoteAppState {
 
   @override
   bool get instancesLoaded => _instancesLoaded;
+
+  @override
+  List<RemoteInstance> get instances => List.unmodifiable(_instances);
+
+  void setInstances(List<RemoteInstance> next) {
+    _instances = List.unmodifiable(next);
+    _instancesLoaded = true;
+    notifyListeners();
+  }
 
   void setClient(RemoteClient? next) {
     _client = next;

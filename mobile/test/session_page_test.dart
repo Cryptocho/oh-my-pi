@@ -56,6 +56,7 @@ class ChatApp extends RemoteAppState {
 class ChatClient extends Fake implements RemoteClient {
   final _frames = StreamController<JsonMap>.broadcast(sync: true);
   final actions = <JsonMap>[];
+  final actionSessions = <String>[];
   final requests = <String, String>{};
   final routeRequests = <JsonMap>[];
   final projectFileRequests = <JsonMap>[];
@@ -64,6 +65,8 @@ class ChatClient extends Fake implements RemoteClient {
   final attachmentRequests = <String>[];
   final imageBegins = <JsonMap>[];
   final blockTextResponses = <String, String>{};
+  final resumeSessions = <JsonMap>[];
+  final resumeSessionPages = <String, JsonMap>{};
   final blockTextRequests = <JsonMap>[];
   var _nextTransferId = 0;
   var _sequence = 1;
@@ -103,6 +106,7 @@ class ChatClient extends Fake implements RemoteClient {
     String? id,
   }) async {
     actions.add(action);
+    actionSessions.add(sessionId);
     actionId = id;
     await sending?.future;
     if (action['kind'] == 'rewind' &&
@@ -243,6 +247,32 @@ class ChatClient extends Fake implements RemoteClient {
           'entries': projectFileEntries[path] ?? const [],
           'nextCursor': ?projectFileCursors[path],
         };
+      case 'resume_sessions':
+        return resumeSessionPages[fields['cursor'] as String? ?? ''] ??
+            {
+              'type': 'resume_sessions',
+              'sessionId': sessionId,
+              'sessions': resumeSessions,
+            };
+      case 'resume_session':
+        final targetSessionId = fields['targetSessionId']! as String;
+        deliver({
+          'type': 'snapshot',
+          'sessionId': targetSessionId,
+          'seq': 1,
+          'blocks': [
+            {
+              'blockId': 'resumed-block',
+              'kind': 'assistant',
+              'text': '恢复后的会话内容',
+            },
+          ],
+          'rights': {'mode': 'owner'},
+          'status': {...instance.status.toJson(), 'sessionId': targetSessionId},
+          'agents': const [],
+          'todos': const [],
+        });
+        return {'type': 'ack', 'accepted': true};
       case 'block_text':
         final blockId = fields['blockId']! as String;
         final field = fields['field']! as String;
@@ -543,6 +573,7 @@ void main() {
         'imagineModeEnabled': false,
         'commands': [
           {'name': '/imagine', 'action': 'set_imagine'},
+          {'name': '/resume', 'action': 'resume'},
         ],
       },
     );
@@ -725,6 +756,102 @@ void main() {
       await tester.tap(find.byTooltip('发送'));
       await tester.pumpAndSettle();
       expect(client.actions.last, {'kind': 'steer', 'text': '@"./README.md"'});
+    },
+  );
+
+  testWidgets(
+    'upper-right searchable /resume selects a saved session and clears the old transcript',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [
+          {
+            'blockId': 'old-session-block',
+            'kind': 'assistant',
+            'text': '原会话消息',
+          },
+        ],
+        snapshot: {
+          'commands': [
+            {'name': '/resume', 'action': 'resume'},
+          ],
+        },
+        disableAnimations: true,
+      );
+      client.resumeSessionPages
+        ..[''] = {
+          'type': 'resume_sessions',
+          'sessionId': 'session',
+          'sessions': [
+            {
+              'id': 'older-session',
+              'modifiedAt': DateTime(2026, 12, 27).millisecondsSinceEpoch,
+              'title': '其他会话',
+              'preview': '旧任务',
+            },
+          ],
+          'nextCursor': '1',
+        }
+        ..['1'] = {
+          'type': 'resume_sessions',
+          'sessionId': 'session',
+          'sessions': [
+            {
+              'id': 'saved-session',
+              'modifiedAt': DateTime(2026, 12, 28, 10).millisecondsSinceEpoch,
+              'title': '设计评审',
+              'preview': '查找独立会话恢复流程',
+            },
+          ],
+        };
+
+      await tester.tap(find.byTooltip('更多会话操作'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('session-command-search')),
+        '/resume',
+      );
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('session-command-resume')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('session-command-resume')));
+      await tester.pumpAndSettle();
+      expect(find.text('恢复会话'), findsOneWidget);
+      await tester.enterText(
+        find.byKey(const ValueKey('resume-session-search')),
+        '独立会话恢复',
+      );
+      await tester.pump();
+      await tester.tap(
+        find.byKey(const ValueKey('resume-session-saved-session')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        client.routeRequests
+            .where((request) => request['type'] == 'resume_sessions')
+            .length,
+        2,
+      );
+      expect(client.routeRequests.last['type'], 'resume_session');
+      expect(
+        client.routeRequests
+            .where((request) => request['type'] == 'resume_sessions')
+            .every((request) => !request.containsKey('path')),
+        isTrue,
+      );
+      expect(find.text('原会话消息'), findsNothing);
+      expect(find.text('恢复后的会话内容'), findsOneWidget);
+
+      final composer = find.byKey(const ValueKey('session-composer'));
+      await tester.enterText(composer, '对恢复的会话继续提问');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+      expect(client.actions.last, {'kind': 'send', 'text': '对恢复的会话继续提问'});
+      expect(client.actionSessions.last, 'saved-session');
     },
   );
 

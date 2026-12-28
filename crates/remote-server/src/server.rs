@@ -98,6 +98,8 @@ enum RouteKind {
 	QuotaReset,
 	BlockText,
 	ProjectFiles,
+	ResumeSessions,
+	ResumeSession,
 }
 
 #[derive(Clone)]
@@ -1841,6 +1843,11 @@ impl Relay {
 		{
 			return Err("owner_required");
 		}
+		if matches!(payload_type, "resume_sessions" | "resume_session")
+			&& client.device.identity_id != instance.owner_id
+		{
+			return Err("owner_required");
+		}
 		let report = if payload_type == "report" {
 			let computer_id = payload
 				.get("computerId")
@@ -1940,6 +1947,8 @@ impl Relay {
 					"quota_reset" => RouteKind::QuotaReset,
 					"block_text" => RouteKind::BlockText,
 					"project_files" => RouteKind::ProjectFiles,
+					"resume_sessions" => RouteKind::ResumeSessions,
+					"resume_session" => RouteKind::ResumeSession,
 					_ => RouteKind::Session,
 				},
 				operation:             if payload_type == "report" {
@@ -2063,7 +2072,11 @@ impl Relay {
 				|| (pending.kind == RouteKind::BlockText
 					&& !matches!(payload_type, "block_text" | "error"))
 				|| (pending.kind == RouteKind::ProjectFiles
-					&& !matches!(payload_type, "project_files_result" | "error")))
+					&& !matches!(payload_type, "project_files_result" | "error"))
+				|| (pending.kind == RouteKind::ResumeSessions
+					&& !matches!(payload_type, "resume_sessions" | "error"))
+				|| (pending.kind == RouteKind::ResumeSession
+					&& !matches!(payload_type, "ack" | "error")))
 		{
 			return Err("request_not_found");
 		}
@@ -2078,6 +2091,13 @@ impl Relay {
 			&& pending
 				.as_ref()
 				.is_none_or(|pending| pending.kind != RouteKind::ProjectFiles)
+		{
+			return Err("request_not_found");
+		}
+		if payload_type == "resume_sessions"
+			&& pending
+				.as_ref()
+				.is_none_or(|pending| pending.kind != RouteKind::ResumeSessions)
 		{
 			return Err("request_not_found");
 		}
@@ -4349,6 +4369,8 @@ fn validate_routed_request(payload: &Value) -> bool {
 		},
 		Some("report") => validate_report_request(payload),
 		Some("project_files") => validate_project_files_request(payload),
+		Some("resume_sessions") => validate_resume_sessions_request(payload),
+		Some("resume_session") => validate_resume_session_request(payload),
 		Some("quota_reset") => validate_quota_reset_request(payload),
 		_ => true,
 	}
@@ -4426,6 +4448,92 @@ fn validate_project_files_result(payload: &Value) -> bool {
 		&& payload
 			.get("nextCursor")
 			.is_none_or(|cursor| cursor.as_str().is_some_and(valid_project_file_cursor))
+}
+
+fn validate_resume_sessions_request(payload: &Value) -> bool {
+	let Some(object) = payload.as_object() else {
+		return false;
+	};
+	has_only_fields(object, &["type", "id", "sessionId", "cursor"])
+		&& payload.get("type").and_then(Value::as_str) == Some("resume_sessions")
+		&& payload
+			.get("sessionId")
+			.and_then(Value::as_str)
+			.is_some_and(|session_id| !session_id.is_empty() && valid_text(session_id, 256))
+		&& payload.get("cursor").is_none_or(|cursor| {
+			cursor.as_str().is_some_and(|value| {
+				!value.is_empty()
+					&& value.len() <= 16
+					&& value.bytes().all(|byte| byte.is_ascii_digit())
+					&& value
+						.parse::<u64>()
+						.is_ok_and(|offset| offset <= MAX_SAFE_INTEGER)
+			})
+		})
+}
+
+fn validate_resume_session_request(payload: &Value) -> bool {
+	let Some(object) = payload.as_object() else {
+		return false;
+	};
+	has_only_fields(object, &["type", "id", "sessionId", "targetSessionId"])
+		&& payload.get("type").and_then(Value::as_str) == Some("resume_session")
+		&& payload
+			.get("sessionId")
+			.and_then(Value::as_str)
+			.is_some_and(|session_id| !session_id.is_empty() && valid_text(session_id, 256))
+		&& payload
+			.get("targetSessionId")
+			.and_then(Value::as_str)
+			.is_some_and(|session_id| !session_id.is_empty() && valid_text(session_id, 256))
+}
+
+fn validate_resume_sessions_result(payload: &Value) -> bool {
+	let Some(object) = payload.as_object() else {
+		return false;
+	};
+	let Some(sessions) = payload.get("sessions").and_then(Value::as_array) else {
+		return false;
+	};
+	payload.get("type").and_then(Value::as_str) == Some("resume_sessions")
+		&& has_only_fields(object, &["type", "id", "sessionId", "sessions", "nextCursor"])
+		&& payload
+			.get("sessionId")
+			.and_then(Value::as_str)
+			.is_some_and(|session_id| !session_id.is_empty() && valid_text(session_id, 256))
+		&& sessions.len() <= 100
+		&& sessions.iter().all(|session| {
+			let Some(session) = session.as_object() else {
+				return false;
+			};
+			has_only_fields(session, &["id", "modifiedAt", "title", "preview"])
+				&& session
+					.get("id")
+					.and_then(Value::as_str)
+					.is_some_and(|id| !id.is_empty() && valid_text(id, 256))
+				&& session
+					.get("modifiedAt")
+					.and_then(Value::as_u64)
+					.is_some_and(|modified_at| (1..=MAX_SAFE_INTEGER).contains(&modified_at))
+				&& session
+					.get("title")
+					.and_then(Value::as_str)
+					.is_some_and(|title| valid_text(title, 512))
+				&& session
+					.get("preview")
+					.and_then(Value::as_str)
+					.is_some_and(|preview| valid_text(preview, 512))
+		})
+		&& payload.get("nextCursor").is_none_or(|cursor| {
+			cursor.as_str().is_some_and(|value| {
+				!value.is_empty()
+					&& value.len() <= 16
+					&& value.bytes().all(|byte| byte.is_ascii_digit())
+					&& value
+						.parse::<u64>()
+						.is_ok_and(|offset| offset <= MAX_SAFE_INTEGER)
+			})
+		})
 }
 
 fn validate_quota_reset_request(payload: &Value) -> bool {
@@ -4555,6 +4663,7 @@ fn validate_response_payload(payload: &Value) -> bool {
 				&& payload.get("sessionId").is_none()
 		},
 		Some("project_files_result") => validate_project_files_result(payload),
+		Some("resume_sessions") => validate_resume_sessions_result(payload),
 		Some("snapshot" | "delta") => payload
 			.as_object()
 			.is_some_and(validate_session_capability_fields),
@@ -4680,6 +4789,8 @@ fn is_request_type(kind: &str) -> bool {
 			| "control_revoke"
 			| "action"
 			| "project_files"
+			| "resume_sessions"
+			| "resume_session"
 	)
 }
 
@@ -5361,6 +5472,153 @@ mod tests {
 		let collaborative_request = test_receive_json(&mut desktop_socket).await;
 		assert_eq!(collaborative_request["from"]["identityId"], collaborator.identity_id);
 		assert_eq!(collaborative_request["payload"]["action"]["kind"], "set_imagine");
+
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({"v":1,"type":"instances_get","id":"resume-watch"})
+					.to_string()
+					.into(),
+			))
+			.await
+			.expect("watch desktop status for session switches");
+		assert_eq!(test_receive_json(&mut phone_socket).await["type"], "instances");
+		collaborator_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"resume_sessions",
+						"id":"collaborator-resume-list",
+						"sessionId":"session"
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("attempt collaborator resume listing");
+		let private_history_denied = test_receive_json(&mut collaborator_socket).await;
+		assert_eq!(private_history_denied["type"], "error");
+		assert_eq!(private_history_denied["code"], "owner_required");
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"resume_sessions",
+						"id":"resume-list",
+						"sessionId":"session"
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("request owner resume sessions");
+		let resume_request = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(resume_request["payload"]["type"], "resume_sessions");
+		assert_eq!(resume_request["from"]["identityId"], phone.identity_id);
+		let resume_listing = json!({
+			"type":"resume_sessions",
+			"id":"resume-list",
+			"sessionId":"session",
+			"sessions":[{
+				"id":"saved-session",
+				"modifiedAt":1_800_000_000_000_u64,
+				"title":"已保存会话",
+				"preview":"可识别的消息摘要"
+			}]
+		});
+		test_host_deliver(
+			&mut desktop_socket,
+			owner_connection_id,
+			"resume-list-result",
+			resume_listing,
+		)
+		.await;
+		let delivered_listing = test_receive_json(&mut phone_socket).await;
+		assert_eq!(delivered_listing["payload"]["type"], "resume_sessions");
+		assert_eq!(delivered_listing["payload"]["sessions"][0]["id"], "saved-session");
+		assert!(
+			delivered_listing["payload"]["sessions"][0]
+				.get("path")
+				.is_none()
+		);
+
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"resume_session",
+						"id":"resume-select",
+						"sessionId":"session",
+						"targetSessionId":"saved-session"
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("select resume target by session ID");
+		let resume_selection = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(resume_selection["payload"]["type"], "resume_session");
+		assert_eq!(resume_selection["payload"]["targetSessionId"], "saved-session");
+		test_host_deliver(
+			&mut desktop_socket,
+			owner_connection_id,
+			"resume-select-result",
+			json!({"type":"ack","id":"resume-select","accepted":true}),
+		)
+		.await;
+		assert_eq!(test_receive_json(&mut phone_socket).await["payload"]["accepted"], true);
+
+		desktop_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"status",
+					"status":{
+						"sessionId":"saved-session",
+						"project":"/project",
+						"title":"已恢复会话",
+						"state":"idle"
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("publish the desktop's resumed session");
+		let switched_instance = test_receive_json(&mut phone_socket).await;
+		assert_eq!(switched_instance["type"], "instance");
+		assert_eq!(switched_instance["instance"]["status"]["sessionId"], "saved-session");
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"subscribe",
+						"id":"resume-follow-sub",
+						"sessionId":"saved-session"
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("follow the desktop's resumed session");
+		let follow_request = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(follow_request["payload"]["type"], "subscribe");
+		assert_eq!(follow_request["payload"]["sessionId"], "saved-session");
 
 		server.abort();
 	}
@@ -7920,6 +8178,86 @@ setTimeout(() => fail(6), 5000);
 			}),
 		] {
 			assert!(!validate_response_payload(&invalid), "invalid result accepted: {invalid}");
+		}
+	}
+
+	#[test]
+	fn resume_session_routes_keep_paths_off_the_wire_and_bound_owner_picker_pages() {
+		let list_request = json!({
+			"type":"resume_sessions",
+			"id":"resume-list",
+			"sessionId":"active-session",
+			"cursor":"100"
+		});
+		assert!(validate_routed_request(&list_request));
+		assert!(is_request_type("resume_sessions"));
+		assert!(validate_routed_request(&json!({
+			"type":"resume_session",
+			"id":"resume-select",
+			"sessionId":"active-session",
+			"targetSessionId":"saved-session-id"
+		})));
+		assert!(is_request_type("resume_session"));
+
+		for invalid in [
+			json!({
+				"type":"resume_sessions",
+				"id":"resume-list",
+				"sessionId":"active-session",
+				"path":"/project"
+			}),
+			json!({
+				"type":"resume_sessions",
+				"id":"resume-list",
+				"sessionId":"active-session",
+				"cursor":"../outside"
+			}),
+			json!({
+				"type":"resume_session",
+				"id":"resume-select",
+				"sessionId":"active-session",
+				"targetSessionId":"saved-session-id",
+				"path":"/project/session.jsonl"
+			}),
+		] {
+			assert!(!validate_routed_request(&invalid), "invalid resume request accepted: {invalid}");
+		}
+
+		let result = json!({
+			"type":"resume_sessions",
+			"id":"resume-list",
+			"sessionId":"active-session",
+			"sessions":[{
+				"id":"saved-session-id",
+				"modifiedAt":1_800_000_000_000_u64,
+				"title":"已保存会话",
+				"preview":"用户摘要"
+			}],
+			"nextCursor":"100"
+		});
+		assert!(validate_response_payload(&result));
+		for invalid in [
+			json!({
+				"type":"resume_sessions",
+				"id":"resume-list",
+				"sessionId":"active-session",
+				"sessions":[{
+					"id":"saved-session-id",
+					"modifiedAt":1_800_000_000_000_u64,
+					"title":"已保存会话",
+					"preview":"用户摘要",
+					"path":"/private/session.jsonl"
+				}]
+			}),
+			json!({
+				"type":"resume_sessions",
+				"id":"resume-list",
+				"sessionId":"active-session",
+				"sessions":[],
+				"nextCursor":"../outside"
+			}),
+		] {
+			assert!(!validate_response_payload(&invalid), "invalid resume result accepted: {invalid}");
 		}
 	}
 

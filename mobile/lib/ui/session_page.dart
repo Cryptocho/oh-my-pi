@@ -757,6 +757,20 @@ class _SessionPageState extends State<SessionPage> {
       Icons.stop_circle_outlined,
       searchTerms: const ['停止', 'stop'],
     );
+    if (_session.isOwner) {
+      add(
+        'resume',
+        '恢复会话',
+        Icons.history_rounded,
+        subtitle: _session.status?.state == InstanceState.idle
+            ? null
+            : '电脑当前会话忙碌',
+        searchTerms: const ['resume', '/resume', '历史会话', '恢复'],
+        disabledReason: _session.status?.state == InstanceState.idle
+            ? null
+            : '电脑空闲后才能恢复',
+      );
+    }
     add(
       'new_session',
       '在当前项目新建会话',
@@ -876,6 +890,46 @@ class _SessionPageState extends State<SessionPage> {
         } catch (error) {
           _message('$error');
         }
+      case 'resume':
+        await _openResumeSessions();
+    }
+  }
+
+  Future<void> _openResumeSessions() async {
+    if (!_session.isOwner || _session.status?.state != InstanceState.idle) {
+      _message('只有电脑所有者可以在会话空闲时恢复历史会话。');
+      return;
+    }
+    final targetSession = _session.sessionId;
+    late final List<RemoteResumeSession> sessions;
+    try {
+      sessions = await _session.listResumableSessions();
+    } catch (error) {
+      _message('$error');
+      return;
+    }
+    if (!mounted || _session.sessionId != targetSession) return;
+    if (sessions.isEmpty) {
+      _message('当前文件夹没有可恢复的会话。');
+      return;
+    }
+    final selected = await showModalBottomSheet<RemoteResumeSession>(
+      context: context,
+      useRootNavigator: true,
+      isScrollControlled: true,
+      backgroundColor: Mocha.base,
+      builder: (_) => ResumeSessionSheet(sessions: sessions),
+    );
+    if (!mounted ||
+        selected == null ||
+        _session.sessionId != targetSession ||
+        _sessionId != targetSession) {
+      return;
+    }
+    try {
+      await _session.resumeSession(selected.id);
+    } catch (error) {
+      if (mounted) _message('$error');
     }
   }
 

@@ -87,6 +87,8 @@ const REMOTE_BLOCK_TEXT_PREFIX_BYTES = 8 * 1024;
 const REMOTE_BLOCK_TEXT_CHUNK_BYTES = 64 * 1024;
 const MAX_PROJECT_FILE_PATH_BYTES = 4 * 1024;
 const MAX_PROJECT_FILE_CURSOR_CHARS = 256;
+const MAX_RESUME_SESSION_PAGE_SIZE = 100;
+const MAX_RESUME_SESSION_CURSOR_CHARS = 16;
 
 /** Process-lifetime idempotency state, preserved if the relay is disabled then re-enabled. */
 export class RemoteDesktopActionLedger {
@@ -99,6 +101,10 @@ export class RemoteDesktopActionLedger {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasOnlyFields(value: Record<string, unknown>, fields: readonly string[]): boolean {
+	return Object.keys(value).every(key => fields.includes(key));
 }
 
 function nonEmptyString(value: unknown, maxLength = 512): value is string {
@@ -382,6 +388,32 @@ function parseRequest(value: unknown): RemoteRequest | undefined {
 						sessionId: value.sessionId,
 						path: value.path,
 						...(typeof value.cursor === "string" ? { cursor: value.cursor } : {}),
+					}
+				: undefined;
+		case "resume_sessions":
+			return hasOnlyFields(value, ["type", "id", "sessionId", "cursor"]) &&
+				nonEmptyString(value.sessionId) &&
+				(value.cursor === undefined ||
+					(typeof value.cursor === "string" &&
+						value.cursor.length <= MAX_RESUME_SESSION_CURSOR_CHARS &&
+						/^\d+$/.test(value.cursor) &&
+						Number.isSafeInteger(Number(value.cursor))))
+				? {
+						type: "resume_sessions",
+						id: value.id,
+						sessionId: value.sessionId,
+						...(typeof value.cursor === "string" ? { cursor: value.cursor } : {}),
+					}
+				: undefined;
+		case "resume_session":
+			return hasOnlyFields(value, ["type", "id", "sessionId", "targetSessionId"]) &&
+				nonEmptyString(value.sessionId) &&
+				nonEmptyString(value.targetSessionId)
+				? {
+						type: "resume_session",
+						id: value.id,
+						sessionId: value.sessionId,
+						targetSessionId: value.targetSessionId,
 					}
 				: undefined;
 		case "image_begin":
@@ -1250,6 +1282,77 @@ export class RemoteDesktopController {
 				path: page.path,
 				entries: page.entries,
 				...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
+			});
+			return;
+		}
+
+		if (request.type === "resume_sessions") {
+			if (!this.#isOwner(actor)) {
+				this.#respondError(
+					actor,
+					request.id,
+					"owner_required",
+					"Only the computer owner can browse saved sessions.",
+				);
+				return;
+			}
+			if (!this.#isCurrentSession(request.sessionId)) {
+				this.#respondError(actor, request.id, "session_changed", "The session is no longer active.");
+				return;
+			}
+			if (!this.#host.listResumeSessions) {
+				this.#respondError(actor, request.id, "resume_unavailable", "Saved sessions are unavailable.");
+				return;
+			}
+			const sessions = await this.#host.listResumeSessions(request.sessionId);
+			if (!this.#isCurrentSession(request.sessionId) || !this.#hasSubscription(actor, request.sessionId)) {
+				this.#respondError(
+					actor,
+					request.id,
+					"session_changed",
+					"The session changed while loading saved sessions.",
+				);
+				return;
+			}
+			if (!sessions) {
+				this.#respondError(actor, request.id, "resume_unavailable", "Saved sessions are unavailable.");
+				return;
+			}
+			const offset = request.cursor === undefined ? 0 : Number(request.cursor);
+			const page = sessions.slice(offset, offset + MAX_RESUME_SESSION_PAGE_SIZE);
+			const nextOffset = offset + page.length;
+			this.#deliver(actor.connectionId, {
+				type: "resume_sessions",
+				id: request.id,
+				sessionId: request.sessionId,
+				sessions: page,
+				...(nextOffset < sessions.length ? { nextCursor: String(nextOffset) } : {}),
+			});
+			return;
+		}
+
+		if (request.type === "resume_session") {
+			if (!this.#isOwner(actor)) {
+				this.#respondAck(actor, request.id, { accepted: false, code: "owner_only" });
+				return;
+			}
+			if (!this.#isCurrentSession(request.sessionId)) {
+				this.#respondAck(actor, request.id, { accepted: false, code: "session_changed" });
+				return;
+			}
+			if (this.#host.getStatus().state !== "idle") {
+				this.#respondAck(actor, request.id, { accepted: false, code: "session_busy" });
+				return;
+			}
+			if (!this.#host.resumeSession) {
+				this.#respondAck(actor, request.id, { accepted: false, code: "resume_unavailable" });
+				return;
+			}
+			const accepted = await this.#host.resumeSession(request.sessionId, request.targetSessionId);
+			this.#onHostChanged();
+			this.#respondAck(actor, request.id, {
+				accepted,
+				...(!accepted ? { code: "resume_unavailable" } : {}),
 			});
 			return;
 		}
@@ -2193,7 +2296,8 @@ export class RemoteDesktopController {
 		};
 		if (!this.#isOwner(actor) && projection.commands) {
 			projection.commands = projection.commands.filter(
-				command => command.action !== "global_fast" && command.action !== "set_imagine",
+				command =>
+					command.action !== "global_fast" && command.action !== "set_imagine" && command.action !== "resume",
 			);
 		}
 		return projection;

@@ -5694,6 +5694,8 @@ export class InteractiveMode implements InteractiveModeContext {
 					);
 					return createdSessionId;
 				},
+				resumeSession: sessionPath =>
+					this.#selectorController.handleResumeSession(sessionPath, { followContinuation: true }),
 				getTodos: () => projectRemoteTodos(this.session.getTodoPhases()),
 				onControlRequest: notice => this.#handleRemoteControlRequest(notice),
 				onControlStateChanged: (requests, grants) => {
