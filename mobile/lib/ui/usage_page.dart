@@ -1004,6 +1004,17 @@ class _ProviderCard extends StatelessWidget {
               ],
             if (provider.resetCredits != null)
               _ResetCreditsRow(credits: provider.resetCredits!, nowMs: nowMs),
+            for (final (label, usage) in _providerResetUsageSummaries(
+              provider,
+              resetUsageRange,
+            ))
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  '$label · ${_resetUsageDescription(usage, resetUsageRange)}',
+                  style: const TextStyle(color: Mocha.muted, fontSize: 10),
+                ),
+              ),
             if (canResetQuota &&
                 (provider.resetCredits?.redeemableCount ?? 0) > 0 &&
                 const {
@@ -1019,31 +1030,74 @@ class _ProviderCard extends StatelessWidget {
                   label: const Text('重置额度'),
                 ),
               ),
-            if (provider.accounts.isNotEmpty) ...[
-              const Divider(height: 18),
-              ExpansionTile(
-                tilePadding: EdgeInsets.zero,
-                childrenPadding: const EdgeInsets.only(bottom: 8),
-                title: Text(
-                  '各账户额度 · ${provider.accounts.length}',
-                  style: const TextStyle(color: Mocha.text, fontSize: 13),
-                ),
-                children: [
-                  for (var index = 0; index < provider.accounts.length; index++)
-                    _AccountDetail(
-                      account: provider.accounts[index],
-                      ordinal: index + 1,
-                      nowMs: nowMs,
-                      resetUsageRange: resetUsageRange,
-                    ),
-                ],
-              ),
-            ],
           ],
         ),
       ),
     );
   }
+}
+
+List<(String, RemoteResetUsage)> _providerResetUsageSummaries(
+  RemoteUsageProvider provider,
+  RemoteResetUsageRange range,
+) {
+  String windowKey(RemoteQuotaWindow window) =>
+      window.windowTag ?? window.label;
+
+  final providerWindows = provider.windows
+      .where((window) => window.weeklyQuota)
+      .toList(growable: false);
+  final accountWindows = [
+    for (final account in provider.accounts)
+      ...account.windows.where((window) => window.weeklyQuota),
+  ];
+  final weeklyWindows = <String, List<RemoteQuotaWindow>>{};
+  for (final window in [...providerWindows, ...accountWindows]) {
+    weeklyWindows.putIfAbsent(windowKey(window), () => []).add(window);
+  }
+
+  final summaries = <(String, RemoteResetUsage)>[];
+  for (final windows in weeklyWindows.values) {
+    RemoteResetUsage? usage;
+    for (final window in providerWindows.where(
+      (window) => windowKey(window) == windowKey(windows.first),
+    )) {
+      usage = window.resetUsageByRange[range];
+      if (usage != null) break;
+    }
+    if (usage == null) {
+      final histories = [
+        for (final window in windows)
+          if (accountWindows.contains(window)) ?window.resetUsageByRange[range],
+      ];
+      final days = histories.fold<double>(
+        0,
+        (total, history) => total + history.days,
+      );
+      if (histories.isEmpty || days <= 0) continue;
+      final consumed = histories.fold<double>(
+        0,
+        (total, history) => total + history.consumed,
+      );
+      final perDay = consumed / days;
+      usage = RemoteResetUsage(
+        consumed: consumed,
+        perDay: perDay,
+        utilization: perDay * 7,
+        unusedAtResets: histories.fold<double>(
+          0,
+          (total, history) => total + history.unusedAtResets,
+        ),
+        cycles: histories.fold<int>(
+          0,
+          (total, history) => total + history.cycles,
+        ),
+        days: days,
+      );
+    }
+    summaries.add((windows.first.label, usage));
+  }
+  return summaries;
 }
 
 class _QuotaWindowRow extends StatelessWidget {
@@ -1130,62 +1184,6 @@ class _QuotaWindowRow extends StatelessWidget {
   }
 }
 
-class _AccountDetail extends StatelessWidget {
-  const _AccountDetail({
-    required this.account,
-    required this.ordinal,
-    required this.nowMs,
-    required this.resetUsageRange,
-  });
-
-  final RemoteUsageAccount account;
-  final int ordinal;
-  final int nowMs;
-  final RemoteResetUsageRange resetUsageRange;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 6),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(
-          '账户 $ordinal · ${account.status == 'available' ? '可用' : '不可用'}',
-          style: TextStyle(
-            color: account.status == 'available' ? Mocha.text : Mocha.muted,
-            fontSize: 12,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        const SizedBox(height: 6),
-        if (account.windows.isEmpty)
-          const Text(
-            '没有可用额度信息',
-            style: TextStyle(color: Mocha.muted, fontSize: 11),
-          )
-        else
-          for (final window in account.windows) ...[
-            _AccountQuotaWindow(
-              window: window,
-              nowMs: nowMs,
-              resetUsageRange: resetUsageRange,
-            ),
-            if (window.resetsAt != null &&
-                !window.expired &&
-                window.resetsAt! > nowMs)
-              Padding(
-                padding: const EdgeInsets.only(top: 2, bottom: 4),
-                child: Text(
-                  '重置倒计时 ${_resetDescription(window, nowMs)}',
-                  style: const TextStyle(color: Mocha.muted, fontSize: 10),
-                ),
-              ),
-          ],
-      ],
-    ),
-  );
-}
-
 class _ResetCreditsRow extends StatelessWidget {
   const _ResetCreditsRow({required this.credits, required this.nowMs});
 
@@ -1221,74 +1219,6 @@ class _ResetCreditsRow extends StatelessWidget {
       ],
     ),
   );
-}
-
-class _AccountQuotaWindow extends StatelessWidget {
-  const _AccountQuotaWindow({
-    required this.window,
-    required this.nowMs,
-    required this.resetUsageRange,
-  });
-
-  final RemoteQuotaWindow window;
-  final int nowMs;
-  final RemoteResetUsageRange resetUsageRange;
-
-  @override
-  Widget build(BuildContext context) {
-    final expired =
-        window.expired ||
-        (window.resetsAt != null && window.resetsAt! <= nowMs);
-    final fraction = expired ? null : _usedFraction(window);
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 3),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  window.label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: Mocha.muted, fontSize: 11),
-                ),
-              ),
-              const SizedBox(width: 6),
-              Flexible(
-                child: Text(
-                  expired
-                      ? '${_statusLabel(window.status)} · 已过重置时间'
-                      : fraction == null
-                      ? _amountText(window.amount)
-                      : _windowValue(window, fraction),
-                  maxLines: 2,
-                  textAlign: TextAlign.right,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: expired ? Mocha.yellow : Mocha.text,
-                    fontSize: 11,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          if (window.weeklyQuota)
-            Padding(
-              padding: const EdgeInsets.only(top: 3),
-              child: Text(
-                _resetUsageDescription(
-                  window.resetUsageByRange[resetUsageRange],
-                  resetUsageRange,
-                ),
-                style: const TextStyle(color: Mocha.muted, fontSize: 10),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
 }
 
 class _ReportLoading extends StatelessWidget {

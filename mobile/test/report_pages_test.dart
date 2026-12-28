@@ -1072,7 +1072,7 @@ void main() {
   );
 
   testWidgets(
-    'usage shows quota resets, separate anonymous accounts and activity',
+    'usage shows provider quota resets and estimates without account details',
     (tester) async {
       tester.view.physicalSize = const Size(360, 780);
       tester.view.devicePixelRatio = 1;
@@ -1103,61 +1103,54 @@ void main() {
       expect(find.textContaining('已过重置时间'), findsNWidgets(2));
       expect(find.textContaining('快照额度可能已变化'), findsOneWidget);
       expect(find.textContaining('已累积 2 · 可兑换 1'), findsOneWidget);
+      expect(find.text('各账户额度 · 2'), findsNothing);
+      expect(find.text('账户 1 · 可用'), findsNothing);
+      expect(find.text('账户 2 · 可用'), findsNothing);
+      expect(find.byType(ExpansionTile), findsNothing);
+      expect(find.byType(Divider), findsNothing);
       expect(find.byType(LinearProgressIndicator), findsNWidgets(2));
       expect(find.text('API 等价成本，不代表账单金额'), findsNothing);
       expect(find.text('账户 1'), findsNothing);
+      expect(find.text('短时窗口'), findsOneWidget);
+      expect(find.text('5 小时'), findsNothing);
 
-      final accounts = find.text('各账户额度 · 2');
-      await tester.drag(find.byType(CustomScrollView), const Offset(0, -500));
-      await tester.pumpAndSettle();
-      await tester.tap(accounts);
-      await tester.pumpAndSettle();
-      expect(find.text('账户 1 · 可用'), findsOneWidget);
-      expect(find.text('账户 2 · 可用'), findsOneWidget);
+      expect(
+        find.text(
+          '周额度 · 近 30 天 · 3 期估算：日均消耗 18% 周额度/天 · 利用率 126% · 刷新时累计未用 12%',
+        ),
+        findsOneWidget,
+      );
       expect(find.text('7天'), findsOneWidget);
       expect(find.text('1个月'), findsOneWidget);
       expect(find.text('3个月'), findsOneWidget);
       expect(find.text('1年'), findsOneWidget);
       expect(find.text('全部'), findsOneWidget);
-      expect(
-        find.text('近 30 天 · 3 期估算：日均消耗 18% 周额度/天 · 利用率 126% · 刷新时累计未用 12%'),
-        findsOneWidget,
-      );
-      expect(find.text('5 小时'), findsOneWidget);
-      expect(find.textContaining('日均消耗'), findsOneWidget);
-      expect(find.text('历史样本不足，暂无法估算'), findsOneWidget);
 
       await tester.ensureVisible(find.text('7天'));
       await tester.tap(find.text('7天'));
       await tester.pumpAndSettle();
       expect(
-        find.text('近 7 天 · 4 期估算：日均消耗 25% 周额度/天 · 利用率 175% · 刷新时累计未用 20%'),
+        find.text(
+          '周额度 · 近 7 天 · 4 期估算：日均消耗 25% 周额度/天 · 利用率 175% · 刷新时累计未用 20%',
+        ),
         findsOneWidget,
       );
       expect(
         find.text('近 30 天 · 3 期估算：日均消耗 18% 周额度/天 · 利用率 126% · 刷新时累计未用 12%'),
         findsNothing,
       );
-      expect(find.text('历史样本不足，暂无法估算'), findsOneWidget);
+      expect(find.text('各账户额度 · 2'), findsNothing);
 
       await tester.ensureVisible(find.text('全部'));
       await tester.tap(find.text('全部'));
       await tester.pumpAndSettle();
       expect(
         find.text(
-          '全部 · 120.5 天 · 16 期估算：日均消耗 18% 周额度/天 · 利用率 126% · 刷新时累计未用 142%',
+          '周额度 · 全部 · 120.75 天 · 16 期估算：日均消耗 18% 周额度/天 · 利用率 126% · 刷新时累计未用 142%',
         ),
         findsOneWidget,
       );
-      expect(
-        find.text(
-          '全部 · 0.25 天 · 当前周期估算：日均消耗 20% 周额度/天 · 利用率 140% · 刷新时累计未用 0%',
-        ),
-        findsOneWidget,
-      );
-      expect(find.text('历史样本不足，暂无法估算'), findsNothing);
-
-      expect(find.text('5 小时'), findsOneWidget);
+      expect(find.text('各账户额度 · 2'), findsNothing);
 
       expect(tester.takeException(), isNull);
     },
