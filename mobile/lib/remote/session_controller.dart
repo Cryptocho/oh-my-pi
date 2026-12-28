@@ -605,11 +605,7 @@ class SessionController extends ChangeNotifier {
     actionStates[id] = message;
     final ack = _actionAcks.remove(id);
     if (ack != null && !ack.isCompleted) {
-      ack.complete({
-        'accepted': false,
-        'message': message,
-        if (code != null) 'code': code,
-      });
+      ack.complete({'accepted': false, 'message': message, 'code': ?code});
     }
     if (transfers != null) unawaited(_cancelTransfers(transfers));
     return true;

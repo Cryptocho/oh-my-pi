@@ -29,9 +29,14 @@ class SessionCommandItem {
 }
 
 class SessionCommandSheet extends StatefulWidget {
-  const SessionCommandSheet({required this.items, super.key});
+  const SessionCommandSheet({
+    required this.items,
+    this.goalItems = const [],
+    super.key,
+  });
 
   final List<SessionCommandItem> items;
+  final List<SessionCommandItem> goalItems;
 
   @override
   State<SessionCommandSheet> createState() => _SessionCommandSheetState();
@@ -40,6 +45,7 @@ class SessionCommandSheet extends StatefulWidget {
 class _SessionCommandSheetState extends State<SessionCommandSheet> {
   final _search = TextEditingController();
   String _query = '';
+  bool _showGoalMenu = false;
 
   @override
   void dispose() {
@@ -54,16 +60,19 @@ class _SessionCommandSheetState extends State<SessionCommandSheet> {
         .clamp(240.0, 720.0)
         .toDouble();
     final query = _query.trim().toLowerCase();
-    final visible = widget.items
-        .where((item) {
-          if (query.isEmpty) return true;
-          return [
-            item.title,
-            if (item.subtitle != null) item.subtitle!,
-            ...item.searchTerms,
-          ].any((value) => value.toLowerCase().contains(query));
-        })
-        .toList(growable: false);
+    bool matches(SessionCommandItem item) =>
+        query.isEmpty ||
+        [
+          item.title,
+          if (item.subtitle != null) item.subtitle!,
+          ...item.searchTerms,
+        ].any((value) => value.toLowerCase().contains(query));
+    final visible = _showGoalMenu
+        ? widget.goalItems.where(matches).toList(growable: false)
+        : [
+            ...widget.items.where(matches),
+            if (query.isNotEmpty) ...widget.goalItems.where(matches),
+          ];
 
     return SafeArea(
       top: false,
@@ -86,10 +95,22 @@ class _SessionCommandSheetState extends State<SessionCommandSheet> {
                 padding: const EdgeInsets.fromLTRB(20, 17, 16, 12),
                 child: Row(
                   children: [
-                    const Expanded(
+                    if (_showGoalMenu)
+                      IconButton(
+                        tooltip: '返回会话命令',
+                        onPressed: () {
+                          _search.clear();
+                          setState(() {
+                            _query = '';
+                            _showGoalMenu = false;
+                          });
+                        },
+                        icon: const Icon(Icons.arrow_back_rounded),
+                      ),
+                    Expanded(
                       child: Text(
-                        '会话命令',
-                        style: TextStyle(
+                        _showGoalMenu ? '目标管理' : '会话命令',
+                        style: const TextStyle(
                           color: Mocha.text,
                           fontSize: 20,
                           fontWeight: FontWeight.w700,
@@ -175,7 +196,18 @@ class _SessionCommandSheetState extends State<SessionCommandSheet> {
                                   )
                                 : null,
                             onTap: item.enabled
-                                ? () => Navigator.of(context).pop(item)
+                                ? () {
+                                    if (!_showGoalMenu &&
+                                        item.action == 'goal_menu') {
+                                      _search.clear();
+                                      setState(() {
+                                        _query = '';
+                                        _showGoalMenu = true;
+                                      });
+                                      return;
+                                    }
+                                    Navigator.of(context).pop(item);
+                                  }
                                 : null,
                           );
                         },

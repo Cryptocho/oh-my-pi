@@ -80,6 +80,7 @@ class ChatClient extends Fake implements RemoteClient {
   int branchRevision = 1;
   final List<String> eventOrder = [];
   String? actionId;
+  void Function(JsonMap action, String sessionId)? onAction;
   Completer<void>? sending;
   Completer<void>? imageUploading;
   bool online = true;
@@ -109,7 +110,8 @@ class ChatClient extends Fake implements RemoteClient {
     actionSessions.add(sessionId);
     actionId = id;
     await sending?.future;
-    if (action['kind'] == 'goal') {
+    onAction?.call(action, sessionId);
+    if (const ['goal', 'model', 'effort'].contains(action['kind'])) {
       deliver({'type': 'ack', 'id': id, 'accepted': true, 'message': '已接受'});
     }
     if (action['kind'] == 'rewind' &&
@@ -554,6 +556,7 @@ void main() {
       find.byKey(const ValueKey('session-command-search')),
       '/tree',
     );
+    await tester.pump();
     expect(find.text('回退到会话树节点'), findsOneWidget);
   });
 
@@ -611,6 +614,51 @@ void main() {
     expect(find.text('目标状态 · 预算已用尽'), findsOneWidget);
     expect(find.textContaining('900 / 1000 tokens'), findsOneWidget);
     expect(find.textContaining('2分5秒'), findsOneWidget);
+  });
+
+  testWidgets('Goal is one root command with an in-panel submenu and back', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [],
+      snapshot: {
+        'goal': {'text': '完成任务', 'status': 'active'},
+      },
+      disableAnimations: true,
+    );
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('session-command-goal_menu')),
+      findsOneWidget,
+    );
+    expect(find.text('目标状态'), findsNothing);
+    expect(find.text('暂停目标'), findsNothing);
+    expect(find.text('恢复目标'), findsNothing);
+    expect(find.text('删除目标'), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('session-command-goal_menu')));
+    await tester.pumpAndSettle();
+    expect(find.text('目标管理'), findsOneWidget);
+    expect(find.text('目标状态'), findsOneWidget);
+    expect(find.text('删除目标'), findsOneWidget);
+    await tester.tap(find.byTooltip('返回会话命令'));
+    await tester.pumpAndSettle();
+    expect(find.text('会话命令'), findsOneWidget);
+    expect(find.text('删除目标'), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('session-command-goal_menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('session-command-goal_drop')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('goal-drop-confirm')));
+    await tester.pumpAndSettle();
+    expect(client.actions.single, {
+      'kind': 'goal',
+      'op': 'drop',
+      'confirmed': true,
+    });
   });
 
   testWidgets('goal pause and resume follow the live status from the desktop', (
@@ -1337,6 +1385,65 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('提示词预设 · creative'), findsOneWidget);
   });
+
+  testWidgets(
+    'model selection offers the new model effort as an optional step',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [],
+        snapshot: {
+          'models': ['provider/model-a', 'provider/model-b'],
+          'efforts': ['low'],
+          'status': {
+            ...instance.status.toJson(),
+            'model': 'provider/model-a',
+            'effort': 'low',
+          },
+        },
+        disableAnimations: true,
+      );
+      client.onAction = (action, sessionId) {
+        if (action['kind'] != 'model') return;
+        client.deliver({
+          'type': 'delta',
+          'seq': 2,
+          'status': {
+            ...instance.status.toJson(),
+            'sessionId': sessionId,
+            'model': action['model'],
+            'effort': 'low',
+          },
+          'efforts': ['medium', 'high'],
+        });
+      };
+
+      await tester.tap(find.byTooltip('更多会话操作'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('session-command-search')),
+        '/model',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('session-command-model')));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('model-choice-provider/model-b')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('选择可选工作量'), findsOneWidget);
+      expect(find.byKey(const ValueKey('model-effort-skip')), findsOneWidget);
+      expect(find.byKey(const ValueKey('effort-choice-high')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('effort-choice-high')));
+      await tester.pumpAndSettle();
+
+      expect(client.actions, [
+        {'kind': 'model', 'model': 'provider/model-b'},
+        {'kind': 'effort', 'effort': 'high'},
+      ]);
+    },
+  );
 
   testWidgets(
     'composer text and selection survive leaving and reopening a session',
@@ -3714,6 +3821,11 @@ const answer = 42;
     );
     await tester.tap(find.byTooltip('更多会话操作'));
     await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('session-command-search')),
+      '/tree',
+    );
+    await tester.pump();
     await tester.tap(find.text('回退到会话树节点'));
     await tester.pumpAndSettle();
     expect(find.text('请检查这个 API。'), findsOneWidget);

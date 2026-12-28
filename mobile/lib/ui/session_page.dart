@@ -720,6 +720,14 @@ class _SessionPageState extends State<SessionPage> {
           ? '开放模式仅限当前会话'
           : null,
     );
+    add(
+      'goal_menu',
+      '目标操作',
+      Icons.flag_outlined,
+      subtitle: '/goal',
+      searchTerms: const ['goal', '/goal', '目标'],
+      readOnly: true,
+    );
     if (_session.isOwner) {
       add(
         'global_fast',
@@ -757,6 +765,57 @@ class _SessionPageState extends State<SessionPage> {
       subtitle: 'stop',
       searchTerms: const ['停止', 'stop'],
     );
+    if (_session.isOwner) {
+      add(
+        'resume',
+        '恢复会话',
+        Icons.history_rounded,
+        subtitle: _session.status?.state == InstanceState.idle
+            ? '/resume'
+            : '电脑当前会话忙碌 · /resume',
+        searchTerms: const ['resume', '/resume', '历史会话', '恢复'],
+        disabledReason: _session.status?.state == InstanceState.idle
+            ? null
+            : '电脑空闲后才能恢复',
+      );
+    }
+    return result;
+  }
+
+  List<SessionCommandItem> _goalCommandItems() {
+    final canAct = _session.loaded && !_session.stale && _session.canControl;
+    final unavailable = !_session.loaded
+        ? '等待同步'
+        : _session.stale
+        ? '正在同步'
+        : _session.canControl
+        ? null
+        : '旁观模式';
+    final result = <SessionCommandItem>[];
+    void add(
+      String action,
+      String title,
+      IconData icon, {
+      required String subtitle,
+      required List<String> searchTerms,
+      String? disabledReason,
+      bool readOnly = false,
+    }) {
+      result.add(
+        SessionCommandItem(
+          action: action,
+          title: title,
+          icon: icon,
+          subtitle: subtitle,
+          searchTerms: searchTerms,
+          enabled:
+              (readOnly ? _session.loaded && !_session.stale : canAct) &&
+              disabledReason == null,
+          disabledReason: disabledReason ?? (readOnly ? null : unavailable),
+        ),
+      );
+    }
+
     final goalStatus = _session.goal?.status;
     final activeGoal = goalStatus == 'active' || goalStatus == 'budget-limited';
     final pausedGoal = goalStatus == 'paused';
@@ -800,20 +859,6 @@ class _SessionPageState extends State<SessionPage> {
       searchTerms: const ['/goal drop', 'goal drop', '删除目标', 'drop'],
       disabledReason: activeGoal || pausedGoal ? null : '没有可删除的目标',
     );
-    if (_session.isOwner) {
-      add(
-        'resume',
-        '恢复会话',
-        Icons.history_rounded,
-        subtitle: _session.status?.state == InstanceState.idle
-            ? '/resume'
-            : '电脑当前会话忙碌 · /resume',
-        searchTerms: const ['resume', '/resume', '历史会话', '恢复'],
-        disabledReason: _session.status?.state == InstanceState.idle
-            ? null
-            : '电脑空闲后才能恢复',
-      );
-    }
     return result;
   }
 
@@ -840,7 +885,10 @@ class _SessionPageState extends State<SessionPage> {
             }
             return const SizedBox.shrink();
           }
-          return SessionCommandSheet(items: _commandItems());
+          return SessionCommandSheet(
+            items: _commandItems(),
+            goalItems: _goalCommandItems(),
+          );
         },
       ),
     );
@@ -987,9 +1035,9 @@ class _SessionPageState extends State<SessionPage> {
     final hours = duration.inHours;
     final minutes = duration.inMinutes.remainder(60);
     final remainder = duration.inSeconds.remainder(60);
-    if (hours > 0) return '${hours}小时${minutes}分';
-    if (minutes > 0) return '${minutes}分${remainder}秒';
-    return '${remainder}秒';
+    if (hours > 0) return '$hours小时$minutes分';
+    if (minutes > 0) return '$minutes分$remainder秒';
+    return '$remainder秒';
   }
 
   Future<void> _setGoalObjective() async {
@@ -1060,7 +1108,7 @@ class _SessionPageState extends State<SessionPage> {
         {
           'kind': 'goal',
           'op': op,
-          if (objective != null) 'objective': objective,
+          'objective': ?objective,
           if (op == 'drop') 'confirmed': true,
         },
         awaitAck: true,
@@ -1588,27 +1636,96 @@ class _SessionPageState extends State<SessionPage> {
     bool showEfforts = false,
   }) async {
     final target = _sessionId;
-    final models = _session.models;
-    final efforts = _session.efforts;
     final choice = await showModalBottomSheet<_SessionChoice>(
       context: context,
       backgroundColor: Mocha.surface,
       builder: (_) => _ModelEffortSheet(
-        models: showModels ? models : const [],
-        efforts: showEfforts ? efforts : const [],
+        models: showModels ? _session.models : const [],
+        efforts: showEfforts ? _session.efforts : const [],
         title: showModels ? '临时换模型' : '调整工作量',
       ),
     );
     if (!mounted || choice == null || target != _sessionId) return;
-    try {
-      if (choice.model != null) {
-        await _session.sendAction({'kind': 'model', 'model': choice.model});
-      } else if (choice.effort != null) {
-        await _session.sendAction({'kind': 'effort', 'effort': choice.effort});
+
+    if (choice.model != null) {
+      try {
+        await _session.sendAction(
+          {'kind': 'model', 'model': choice.model},
+          awaitAck: true,
+          acknowledgementLabel: '模型切换',
+        );
+        if (!mounted || target != _sessionId) return;
+        if (!await _waitForModelSnapshot(choice.model!, target)) {
+          _message('模型已切换，但工作量选项尚未同步。');
+          return;
+        }
+        if (!mounted || target != _sessionId) return;
+        if (_session.efforts.isEmpty) {
+          _message('当前模型没有可选工作量等级。');
+          return;
+        }
+        final optionalEffort = await showModalBottomSheet<_SessionChoice>(
+          context: context,
+          backgroundColor: Mocha.surface,
+          builder: (_) => _ModelEffortSheet(
+            models: const [],
+            efforts: _session.efforts,
+            title: '选择可选工作量',
+            allowSkip: true,
+          ),
+        );
+        if (!mounted ||
+            target != _sessionId ||
+            optionalEffort?.effort == null) {
+          return;
+        }
+        await _session.sendAction(
+          {'kind': 'effort', 'effort': optionalEffort!.effort},
+          awaitAck: true,
+          acknowledgementLabel: '工作量设置',
+        );
+      } catch (error) {
+        if (mounted && target == _sessionId) _message('$error');
       }
-    } catch (error) {
-      _message('$error');
+      return;
     }
+
+    if (choice.effort == null) return;
+    try {
+      await _session.sendAction(
+        {'kind': 'effort', 'effort': choice.effort},
+        awaitAck: true,
+        acknowledgementLabel: '工作量设置',
+      );
+    } catch (error) {
+      if (mounted && target == _sessionId) _message('$error');
+    }
+  }
+
+  Future<bool> _waitForModelSnapshot(String model, String targetSession) async {
+    if (_session.sessionId != targetSession) return false;
+    if (!_session.stale && _session.status?.model == model) return true;
+    final ready = Completer<void>();
+    void onChanged() {
+      if (_session.sessionId != targetSession ||
+          (!_session.stale && _session.status?.model == model)) {
+        if (!ready.isCompleted) ready.complete();
+      }
+    }
+
+    _session.addListener(onChanged);
+    try {
+      onChanged();
+      await ready.future.timeout(const Duration(seconds: 5));
+    } on TimeoutException {
+      return false;
+    } finally {
+      _session.removeListener(onChanged);
+    }
+    return mounted &&
+        _session.sessionId == targetSession &&
+        !_session.stale &&
+        _session.status?.model == model;
   }
 
   Future<void> _selectPromptPreset() async {
@@ -3781,10 +3898,12 @@ class _ModelEffortSheet extends StatelessWidget {
     required this.models,
     required this.efforts,
     required this.title,
+    this.allowSkip = false,
   });
   final List<String> models;
   final List<String> efforts;
   final String title;
+  final bool allowSkip;
 
   @override
   Widget build(BuildContext context) => SafeArea(
@@ -3802,6 +3921,7 @@ class _ModelEffortSheet extends StatelessWidget {
           const Divider(),
           ...models.map(
             (model) => ListTile(
+              key: ValueKey('model-choice-$model'),
               leading: const Icon(Icons.auto_awesome_outlined),
               title: Text(model),
               onTap: () => Navigator.pop(context, _SessionChoice(model: model)),
@@ -3811,8 +3931,16 @@ class _ModelEffortSheet extends StatelessWidget {
           const ListTile(enabled: false, title: Text('电脑尚未提供可切换模型')),
         if (efforts.isNotEmpty) ...[
           const Divider(),
+          if (allowSkip)
+            ListTile(
+              key: const ValueKey('model-effort-skip'),
+              leading: const Icon(Icons.skip_next_rounded),
+              title: const Text('跳过，保留当前工作量'),
+              onTap: () => Navigator.pop(context, const _SessionChoice()),
+            ),
           ...efforts.map(
             (effort) => ListTile(
+              key: ValueKey('effort-choice-$effort'),
               leading: const Icon(Icons.tune_rounded),
               title: Text(effort),
               onTap: () =>
