@@ -1977,11 +1977,11 @@ export class RemoteDesktopController {
 		if (!sessionId || sessionId !== this.#sessionId || this.#controlOpen === open) return;
 		this.#controlOpen = open;
 		if (open) {
-			for (const pending of [...this.#requests.values()]) {
+			for (const pending of this.#requests.values()) {
 				if (pending.sessionId === sessionId) this.#resolveControlRequest(pending, "allow_session", "open");
 			}
 		} else {
-			for (const grant of [...this.#grants.values()]) {
+			for (const grant of this.#grants.values()) {
 				if (grant.sessionId === sessionId && grant.openMode) this.#revokeGrant(grant, "revoked");
 			}
 		}
