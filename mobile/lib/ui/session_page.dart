@@ -803,6 +803,22 @@ class _SessionPageState extends State<SessionPage> {
         subtitle: '/globalfast',
         searchTerms: const ['快速模式', '/globalfast'],
       );
+      if (_session.loaded) {
+        final known = !_session.stale && _session.controlOpenKnown;
+        final open = known && _session.controlOpen;
+        add(
+          open ? 'close_control' : 'open_control',
+          open ? '停止开放' : '开放会话',
+          open ? Icons.lock_open_rounded : Icons.lock_outline_rounded,
+          subtitle: open ? '对方可直接接手此会话' : '对方申请控制权时需要你批准',
+          searchTerms: const ['开放会话', '控制权'],
+          disabledReason: !known
+              ? '开放状态正在同步'
+              : _session.controlOpenPending
+              ? '正在等待电脑确认'
+              : null,
+        );
+      }
     }
     add(
       'prompt_preset',
@@ -989,6 +1005,14 @@ class _SessionPageState extends State<SessionPage> {
       return;
     }
     switch (action) {
+      case 'open_control':
+      case 'close_control':
+        try {
+          await _session.setControlOpen(action == 'open_control');
+        } catch (error) {
+          _message(error is RemoteProtocolException ? error.message : '$error');
+        }
+        return;
       case 'set_imagine':
         final shownState = selection.imagineModeEnabled;
         if (shownState == null || _imaginePending) return;
@@ -1951,15 +1975,6 @@ class _SessionPageState extends State<SessionPage> {
                 color: Mocha.yellow,
                 text: '连接中断或事件序号不连续；正在重新同步。控制已停用。',
               ),
-            if (_session.isOwner && _session.loaded)
-              _ControlOpenBar(
-                open: _session.controlOpen,
-                stateKnown: !_session.stale && _session.controlOpenKnown,
-                pending: _session.controlOpenPending,
-                onToggle: _session.stale || !_session.controlOpenKnown
-                    ? null
-                    : _toggleControlOpen,
-              ),
             if (_session.rights?.grant case final grant?)
               if (!_session.stale)
                 _GrantBar(
@@ -2329,14 +2344,6 @@ class _SessionPageState extends State<SessionPage> {
     return const SizedBox.shrink();
   }
 
-  Future<void> _toggleControlOpen() async {
-    try {
-      await _session.setControlOpen(!_session.controlOpen);
-    } catch (error) {
-      _message(error is RemoteProtocolException ? error.message : '$error');
-    }
-  }
-
   Future<void> _revokeGrant() async {
     final grant = _session.rights?.grant;
     if (grant == null) return;
@@ -2391,63 +2398,6 @@ class _GrantBar extends StatelessWidget {
       ],
     ),
   );
-}
-
-class _ControlOpenBar extends StatelessWidget {
-  const _ControlOpenBar({
-    required this.open,
-    required this.stateKnown,
-    required this.pending,
-    required this.onToggle,
-  });
-
-  final bool open;
-  final bool stateKnown;
-  final bool pending;
-  final VoidCallback? onToggle;
-
-  @override
-  Widget build(BuildContext context) {
-    final color = !stateKnown
-        ? Mocha.muted
-        : open
-        ? Mocha.green
-        : Mocha.muted;
-    final status = !stateKnown
-        ? '开放状态正在同步'
-        : open
-        ? '对方可直接接手此会话'
-        : '对方申请控制权时需要你批准';
-    final label = !stateKnown
-        ? '同步中…'
-        : pending
-        ? (open ? '正在关闭…' : '正在开放…')
-        : open
-        ? '停止开放'
-        : '开放会话';
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
-      child: Row(
-        children: [
-          Icon(
-            stateKnown && open
-                ? Icons.lock_open_rounded
-                : Icons.lock_outline_rounded,
-            size: 16,
-            color: color,
-          ),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Text(status, style: TextStyle(color: color, fontSize: 12)),
-          ),
-          TextButton(
-            onPressed: pending || !stateKnown ? null : onToggle,
-            child: Text(label),
-          ),
-        ],
-      ),
-    );
-  }
 }
 
 class _SessionNotice extends StatelessWidget {

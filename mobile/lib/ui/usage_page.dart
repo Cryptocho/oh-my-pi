@@ -1005,6 +1005,7 @@ class _ProviderCard extends StatelessWidget {
             if (provider.resetCredits != null)
               _ResetCreditsRow(credits: provider.resetCredits!, nowMs: nowMs),
             if (canResetQuota &&
+                (provider.resetCredits?.redeemableCount ?? 0) > 0 &&
                 const {
                   'openai-codex',
                   'anthropic',

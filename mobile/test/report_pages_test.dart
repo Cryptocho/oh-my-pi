@@ -1207,6 +1207,45 @@ void main() {
     },
   );
 
+  testWidgets('owners need redeemable credits to see the quota reset button', (
+    tester,
+  ) async {
+    for (final credits in const [
+      null,
+      RemoteResetCredits(bankedCount: 1, redeemableCount: 0),
+      RemoteResetCredits(bankedCount: 2, redeemableCount: 1),
+    ]) {
+      final provider = RemoteUsageProvider(
+        provider: 'openai-codex',
+        name: 'OpenAI Codex',
+        status: 'ok',
+        accountCount: 1,
+        windows: const [RemoteQuotaWindow(label: '周额度', status: 'ok')],
+        accounts: const [],
+        resetCredits: credits,
+      );
+      final client = _ReportClient(usage: _usageReport(providers: [provider]));
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: Scaffold(
+            body: UsagePage(
+              key: ValueKey(credits),
+              app: _ReportApp(client, [_firstComputer]),
+              active: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('周额度'), findsOneWidget);
+      expect(
+        find.text('重置额度'),
+        (credits?.redeemableCount ?? 0) > 0 ? findsOneWidget : findsNothing,
+      );
+    }
+  });
+
   testWidgets('only the owner can manually reset an on-device provider quota', (
     tester,
   ) async {

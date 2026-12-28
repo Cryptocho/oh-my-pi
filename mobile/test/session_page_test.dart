@@ -472,6 +472,13 @@ Future<ChatClient> openChat(
   return app.chatClient;
 }
 
+Future<void> tapSessionCommand(WidgetTester tester, String action) async {
+  await tester.tap(find.byTooltip('更多会话操作'));
+  await tester.pumpAndSettle();
+  await tester.tap(find.byKey(ValueKey('session-command-$action')));
+  await tester.pumpAndSettle();
+}
+
 JsonMap message(int id, String text, {String kind = 'assistant'}) => {
   'blockId': '$id',
   'text': text,
@@ -3762,31 +3769,31 @@ const answer = 42;
       snapshot: {'controlOpen': false},
     );
 
-    expect(find.text('对方申请控制权时需要你批准'), findsOneWidget);
-    await tester.tap(find.text('开放会话'));
-    await tester.pumpAndSettle();
+    expect(find.text('开放会话'), findsNothing);
+    expect(find.text('对方申请控制权时需要你批准'), findsNothing);
+
+    await tapSessionCommand(tester, 'open_control');
     expect(client.routeRequests.single, {
       'type': 'control_open',
       'sessionId': 'session',
       'open': true,
     });
-    expect(find.text('对方可直接接手此会话'), findsOneWidget);
-    expect(find.text('停止开放'), findsOneWidget);
+    expect(find.text('停止开放'), findsNothing);
+    expect(find.text('对方可直接接手此会话'), findsNothing);
 
     client.deliver({'type': 'control_state', 'open': false});
     await tester.pump();
-    expect(find.text('对方申请控制权时需要你批准'), findsOneWidget);
-    await tester.tap(find.text('开放会话'));
-    await tester.pumpAndSettle();
+    await tapSessionCommand(tester, 'open_control');
     expect(client.routeRequests.last['open'], true);
-    await tester.tap(find.text('停止开放'));
-    await tester.pumpAndSettle();
+    await tapSessionCommand(tester, 'close_control');
     expect(client.routeRequests.last, {
       'type': 'control_open',
       'sessionId': 'session',
       'open': false,
     });
-    expect(find.text('对方申请控制权时需要你批准'), findsOneWidget);
+    expect(find.text('开放会话'), findsNothing);
+    expect(find.text('停止开放'), findsNothing);
+    expect(find.text('对方申请控制权时需要你批准'), findsNothing);
   });
 
   testWidgets(
@@ -3808,7 +3815,8 @@ const answer = 42;
         },
       );
 
-      expect(find.text('对方申请控制权时需要你批准'), findsOneWidget);
+      expect(find.text('开放会话'), findsNothing);
+      expect(find.text('对方申请控制权时需要你批准'), findsNothing);
       expect(find.textContaining('小林 正在控制此会话'), findsOneWidget);
       await tester.tap(find.text('收回'));
       await tester.pump();
@@ -3822,12 +3830,19 @@ const answer = 42;
     final client = await openChat(tester, []);
     client.rejectControlOpen = true;
 
-    await tester.tap(find.text('开放会话'));
-    await tester.pumpAndSettle();
+    expect(find.text('开放会话'), findsNothing);
+    await tapSessionCommand(tester, 'open_control');
 
     expect(find.text('当前桌面版本不支持开放会话控制。'), findsOneWidget);
-    expect(find.text('对方申请控制权时需要你批准'), findsOneWidget);
+    expect(find.text('对方申请控制权时需要你批准'), findsNothing);
     expect(find.text('停止开放'), findsNothing);
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    final openCommand = find.byKey(
+      const ValueKey('session-command-open_control'),
+    );
+    expect(tester.widget<ListTile>(openCommand).enabled, isTrue);
+    expect(find.text('对方申请控制权时需要你批准'), findsOneWidget);
   });
 
   testWidgets('open state is untrusted until a resync snapshot confirms it', (
@@ -3835,11 +3850,32 @@ const answer = 42;
   ) async {
     final client = await openChat(tester, [], snapshot: {'controlOpen': true});
 
-    expect(find.text('停止开放'), findsOneWidget);
+    expect(find.text('停止开放'), findsNothing);
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<ListTile>(
+            find.byKey(const ValueKey('session-command-close_control')),
+          )
+          .enabled,
+      isTrue,
+    );
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+
     client.deliver({'type': 'delta', 'seq': 3});
     await tester.pump();
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    final syncingCommand = find.byKey(
+      const ValueKey('session-command-open_control'),
+    );
+    expect(tester.widget<ListTile>(syncingCommand).enabled, isFalse);
     expect(find.text('开放状态正在同步'), findsOneWidget);
-    expect(find.text('同步中…'), findsOneWidget);
+    expect(client.routeRequests, isEmpty);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
 
     client.deliver({
       'type': 'snapshot',
@@ -3850,8 +3886,42 @@ const answer = 42;
       'status': instance.status.toJson(),
     });
     await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    final syncedCommand = find.byKey(
+      const ValueKey('session-command-open_control'),
+    );
+    expect(tester.widget<ListTile>(syncedCommand).enabled, isTrue);
     expect(find.text('对方申请控制权时需要你批准'), findsOneWidget);
     expect(find.text('停止开放'), findsNothing);
+  });
+
+  testWidgets('non-owners do not see open or stop commands in the menu', (
+    tester,
+  ) async {
+    final client = await openChat(
+      tester,
+      [],
+      identityId: 'watcher',
+      snapshot: {
+        'rights': {'mode': 'read'},
+        'controlOpen': true,
+      },
+    );
+
+    expect(find.text('停止开放'), findsNothing);
+    expect(find.text('所有者已开放此会话'), findsOneWidget);
+    await tester.tap(find.byTooltip('更多会话操作'));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('session-command-open_control')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey('session-command-close_control')),
+      findsNothing,
+    );
+    expect(client.routeRequests, isEmpty);
   });
 
   testWidgets(
