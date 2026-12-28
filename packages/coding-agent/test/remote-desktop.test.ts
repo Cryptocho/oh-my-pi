@@ -20,7 +20,9 @@ import type {
 import type { RemoteReportReply, RemoteReportRequest } from "../src/remote/report-provider";
 import type { ResetCreditAccountStatus } from "../src/session/auth-storage";
 import type { AgentSession, AgentSessionEvent } from "../src/session/agent-session";
+import { ColdStore } from "../src/session/cold-store";
 import { FileSessionStorage } from "../src/session/session-storage";
+import type { SessionEntry } from "../src/session/session-entries";
 import { projectRemoteMessages, projectRemoteTodos } from "../src/remote/session-projection";
 import { extractFileMentions } from "../src/utils/file-mentions";
 
@@ -3366,6 +3368,646 @@ describe("remote live session projection", () => {
 		expect(host.getSnapshot().blocks[0]?.blockId).toBe("assistant-entry");
 	});
 
+	test.each(["soft", "remote"] as const)(
+		"serves the full display transcript and pages across a %s compaction without leaking hidden content",
+		async method => {
+			const entries: SessionEntry[] = [];
+			const append = (entry: Record<string, unknown>): void => {
+				const previous = entries.at(-1);
+				entries.push({
+					id: `entry-${entries.length}`,
+					parentId: previous?.id ?? null,
+					timestamp: new Date(entries.length + 1).toISOString(),
+					...entry,
+				} as SessionEntry);
+			};
+			for (let index = 0; index < 101; index++) {
+				append({
+					type: "message",
+					message: { role: "user", content: `before-${index}`, timestamp: index } as AgentMessage,
+				});
+			}
+			append({
+				type: "custom_message",
+				customType: "private:internal",
+				content: "HIDDEN_CUSTOM_TRANSCRIPT_CONTENT",
+				display: false,
+			});
+			append({
+				type: "compaction",
+				summary: `inline-compaction-${method}`,
+				firstKeptEntryId: "entry-100",
+				tokensBefore: 1234,
+				method,
+				...(method === "remote"
+					? {
+							preserveData: {
+								openaiRemoteCompaction: {
+									provider: "openai",
+									replacementHistory: [{ role: "user", content: "PRIVATE_PROVIDER_REPLAY_CONTENT" }],
+								},
+							},
+						}
+					: {}),
+			});
+			for (let index = 0; index < 10; index++) {
+				append({
+					type: "message",
+					message: { role: "user", content: `after-${index}`, timestamp: 200 + index } as AgentMessage,
+				});
+			}
+			const sessionId = "session-compacted";
+			let sessionListener: ((event: AgentSessionEvent) => void) | undefined;
+			const session = {
+				sessionManager: {
+					getSessionId: () => sessionId,
+					getCwd: () => "/tmp/project",
+					getHeader: () => ({ title: "compacted" }),
+					getBranch: () => entries,
+					getEntry: (entryId: string) => entries.find(entry => entry.id === entryId),
+					getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
+				},
+				// The live prompt contains only the retained tail; older branch
+				// messages are projected only when a history page is requested.
+				messages: [{ role: "user", content: "RUNTIME_CONTEXT_ONLY" } as AgentMessage],
+				isStreaming: false,
+				isRunActive: false,
+				obfuscator: undefined,
+				agent: {
+					state: { messages: [] },
+					peekSteeringQueue: () => [],
+					peekFollowUpQueue: () => [],
+					peekUndeliveredQueuedMessages: () => [],
+				},
+				tokenRate: { rate: () => null },
+				getContextUsage: () => undefined,
+				configuredThinkingLevel: () => undefined,
+				getAvailableModels: () => [],
+				getAvailableEffortSelectors: () => [],
+				getGoalModeState: () => undefined,
+				subscribe: (listener: (event: AgentSessionEvent) => void) => {
+					sessionListener = listener;
+					return () => {
+						sessionListener = undefined;
+					};
+				},
+			} as unknown as AgentSession;
+			const host = createRemoteDesktopHost(session, {
+				getAsk: () => undefined,
+				answerAsk: () => false,
+				getAgents: () => [],
+				getTodos: () => [],
+			});
+			const unsubscribe = host.subscribe(() => {});
+
+			const snapshot = host.getSnapshot();
+			expect(snapshot.blocks).toHaveLength(99);
+			expect(snapshot.blocks.some(block => block.text === "after-9")).toBe(true);
+			expect(snapshot.blocks.some(block => block.text === "before-100")).toBe(true);
+			expect(snapshot.blocks.some(block => block.text.includes(`inline-compaction-${method}`))).toBe(true);
+			expect(snapshot.before).toBeDefined();
+			expect(snapshot.before!.length).toBeLessThanOrEqual(512);
+
+			let liveAssistant = {
+				role: "assistant",
+				content: [{ type: "text", text: "LIVE_UPDATE_AFTER_COMPACTION" }],
+				timestamp: Date.now(),
+			} as unknown as AgentMessage;
+			sessionListener?.({ type: "message_update", message: liveAssistant, assistantMessageEvent: {} as never });
+			expect(host.getSnapshot().blocks.some(block => block.text === "LIVE_UPDATE_AFTER_COMPACTION")).toBe(true);
+			const livePage = await host.getHistory?.(undefined, 50);
+			expect(livePage?.before).toBeDefined();
+			expect(livePage?.before!.length).toBeLessThanOrEqual(512);
+			liveAssistant = {
+				...liveAssistant,
+				content: [{ type: "text", text: "LIVE_UPDATE_AFTER_COMPACTION, next delta" }],
+			} as AgentMessage;
+			sessionListener?.({ type: "message_update", message: liveAssistant, assistantMessageEvent: {} as never });
+			const pageDuringLiveUpdate = await host.getHistory?.(livePage?.before, 50);
+			expect(pageDuringLiveUpdate?.stale).not.toBe(true);
+			expect(pageDuringLiveUpdate?.blocks).toHaveLength(50);
+			expect(
+				pageDuringLiveUpdate?.blocks.some(block =>
+					livePage?.blocks.some(currentBlock => currentBlock.blockId === block.blockId),
+				),
+			).toBe(false);
+
+			const olderPages: Array<
+				Pick<RemoteSessionProjection, "blocks" | "before" | "rewindPoints" | "branchRevision">
+			> = [];
+			let cursor = snapshot.before;
+			const seenCursors = new Set<string>();
+			while (cursor) {
+				expect(seenCursors.has(cursor)).toBe(false);
+				seenCursors.add(cursor);
+				const page = await host.getHistory?.(cursor, 50);
+				expect(page).toBeDefined();
+				expect(page?.blocks.length).toBeGreaterThan(0);
+				expect(page?.before).not.toBe(cursor);
+				olderPages.unshift(page!);
+				cursor = page?.before;
+			}
+
+			const allBlocks = [...olderPages.flatMap(page => page.blocks), ...snapshot.blocks];
+			expect(allBlocks).toHaveLength(112);
+			expect(new Set(allBlocks.map(block => block.blockId)).size).toBe(allBlocks.length);
+			expect(allBlocks.filter(block => block.text.includes(`inline-compaction-${method}`))).toHaveLength(1);
+			expect(allBlocks.some(block => block.text === "before-0")).toBe(true);
+			expect(allBlocks.some(block => block.text === "after-0")).toBe(true);
+			const serialized = JSON.stringify(allBlocks);
+			expect(serialized).not.toContain("HIDDEN_CUSTOM_TRANSCRIPT_CONTENT");
+			expect(serialized).not.toContain("PRIVATE_PROVIDER_REPLAY_CONTENT");
+			expect(serialized).not.toContain("RUNTIME_CONTEXT_ONLY");
+			expect(await host.getHistory?.("", 50)).toMatchObject({ stale: true });
+			expect(await host.getHistory?.(`${sessionId}:0:100`, 50)).toMatchObject({ stale: true });
+			expect(await host.getHistory?.(`${sessionId}:0:10000`, 50)).toMatchObject({ stale: true });
+
+			const liveSnapshot = host.getSnapshot();
+			expect(liveSnapshot.blocks.some(block => block.text === "LIVE_UPDATE_AFTER_COMPACTION, next delta")).toBe(
+				true,
+			);
+			sessionListener?.({ type: "message_end", message: liveAssistant });
+			expect(
+				host.getSnapshot().blocks.some(block => block.text === "LIVE_UPDATE_AFTER_COMPACTION, next delta"),
+			).toBe(true);
+			unsubscribe();
+		},
+	);
+
+	test("keeps cold history stowed until a bounded older page is requested", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-remote-cold-"));
+		const cold = ColdStore.open(tempDir);
+		if (!cold) throw new Error("Could not create test cold store");
+		try {
+			const entries: SessionEntry[] = [];
+			const oldMessages: AgentMessage[] = [];
+			const coldReads = Array<number>(169).fill(0);
+			for (let index = 0; index < 170; index++) {
+				const message = {
+					role: "user",
+					content: `cold-${index}-${"x".repeat(2_050)}`,
+					timestamp: index,
+				} as AgentMessage;
+				oldMessages.push(message);
+				if (index < 169) {
+					if (!cold.stow(message, "content")) throw new Error("Could not stow test message");
+					const descriptor = Object.getOwnPropertyDescriptor(message, "content");
+					const loadContent = descriptor?.get;
+					if (!loadContent) throw new Error("Cold test message was not stowed");
+					Object.defineProperty(message, "content", {
+						get: () => {
+							coldReads[index]!++;
+							return loadContent.call(message);
+						},
+						set: descriptor.set ? value => descriptor.set!.call(message, value) : undefined,
+						enumerable: true,
+						configurable: true,
+					});
+				}
+				entries.push({
+					id: `cold-entry-${index}`,
+					parentId: entries.at(-1)?.id ?? null,
+					timestamp: new Date(index + 1).toISOString(),
+					type: "message",
+					message,
+				} as SessionEntry);
+			}
+			expect(Object.getOwnPropertyDescriptor(oldMessages[168]!, "content")?.get).toBeDefined();
+			entries.push({
+				id: "cold-compaction",
+				parentId: entries.at(-1)?.id ?? null,
+				timestamp: new Date(171).toISOString(),
+				type: "compaction",
+				summary: "Cold history boundary",
+				firstKeptEntryId: "cold-entry-169",
+				tokensBefore: 1000,
+				method: "soft",
+			} as SessionEntry);
+			const retained = {
+				role: "user",
+				content: "retained hot context",
+				timestamp: 171,
+			} as AgentMessage;
+			entries.push({
+				id: "cold-entry-170",
+				parentId: "cold-compaction",
+				timestamp: new Date(172).toISOString(),
+				type: "message",
+				message: retained,
+			} as SessionEntry);
+			const session = {
+				sessionManager: {
+					getSessionId: () => "cold-session",
+					getCwd: () => "/tmp/project",
+					getHeader: () => ({ title: "cold history" }),
+					getBranch: () => entries,
+					getEntry: (entryId: string) => entries.find(entry => entry.id === entryId),
+					getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
+				},
+				messages: [
+					{
+						role: "compactionSummary",
+						summary: "Cold history boundary",
+						tokensBefore: 1000,
+						timestamp: 171,
+						method: "soft",
+					} as unknown as AgentMessage,
+					oldMessages[169]!,
+					retained,
+				],
+				isStreaming: false,
+				isRunActive: false,
+				obfuscator: undefined,
+				agent: {
+					state: { messages: [] },
+					peekSteeringQueue: () => [],
+					peekFollowUpQueue: () => [],
+					peekUndeliveredQueuedMessages: () => [],
+				},
+				tokenRate: { rate: () => null },
+				getContextUsage: () => undefined,
+				configuredThinkingLevel: () => undefined,
+				getAvailableModels: () => [],
+				getAvailableEffortSelectors: () => [],
+				getGoalModeState: () => undefined,
+			} as unknown as AgentSession;
+			const host = createRemoteDesktopHost(session, {
+				getAsk: () => undefined,
+				answerAsk: () => false,
+				getAgents: () => [],
+				getTodos: () => [],
+			});
+
+			const snapshot = host.getSnapshot();
+			expect(snapshot.blocks.map(block => block.text).join("\n")).not.toContain("cold-0-");
+			expect(snapshot.blocks.some(block => block.text.startsWith("cold-169-"))).toBe(true);
+			expect(snapshot.before).toBeDefined();
+			expect(Object.getOwnPropertyDescriptor(oldMessages[0]!, "content")?.get).toBeDefined();
+			expect(coldReads.slice(0, 72).every(count => count === 0)).toBe(true);
+			expect(coldReads.slice(72).every(count => count > 0)).toBe(true);
+
+			const page = await host.getHistory?.(snapshot.before, 50);
+			expect(page?.blocks).toHaveLength(50);
+			expect(page?.blocks.some(block => block.text.startsWith("cold-71-"))).toBe(true);
+			expect(page?.before).toBeDefined();
+			expect(coldReads.slice(0, 8).every(count => count === 0)).toBe(true);
+			expect(coldReads.slice(8, 72).every(count => count > 0)).toBe(true);
+			expect(Object.getOwnPropertyDescriptor(oldMessages[0]!, "content")?.get).toBeDefined();
+			expect(Object.getOwnPropertyDescriptor(oldMessages[168]!, "content")?.get).toBeDefined();
+		} finally {
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	test("keeps tool-call results paired when an older page boundary splits their entries", async () => {
+		const entries: SessionEntry[] = [];
+		const append = (message: AgentMessage): void => {
+			entries.push({
+				type: "message",
+				id: `pair-${entries.length}`,
+				parentId: entries.at(-1)?.id ?? null,
+				timestamp: new Date(entries.length + 1).toISOString(),
+				message,
+			} as SessionEntry);
+		};
+		for (let index = 0; index < 40; index++) {
+			append({ role: "user", content: `older-${index}`, timestamp: index } as AgentMessage);
+		}
+		append({
+			role: "assistant",
+			content: [{ type: "toolCall", id: "cross-page-call", name: "read", arguments: { path: "page.ts" } }],
+			timestamp: 40,
+			stopReason: "toolUse",
+		} as unknown as AgentMessage);
+		append({
+			role: "toolResult",
+			toolCallId: "cross-page-call",
+			toolName: "read",
+			content: [{ type: "text", text: "cross-boundary tool result" }],
+			isError: false,
+			timestamp: 41,
+		} as unknown as AgentMessage);
+		for (let index = 0; index < 99; index++) {
+			append({ role: "user", content: `newer-${index}`, timestamp: 42 + index } as AgentMessage);
+		}
+		const session = {
+			sessionManager: {
+				getSessionId: () => "tool-page-session",
+				getCwd: () => "/tmp/project",
+				getHeader: () => ({ title: "tool page boundary" }),
+				getBranch: () => entries,
+				getEntry: (entryId: string) => entries.find(entry => entry.id === entryId),
+				getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
+			},
+			messages: [],
+			isStreaming: false,
+			isRunActive: false,
+			obfuscator: undefined,
+			agent: {
+				state: { messages: [] },
+				peekSteeringQueue: () => [],
+				peekFollowUpQueue: () => [],
+				peekUndeliveredQueuedMessages: () => [],
+			},
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getGoalModeState: () => undefined,
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+		});
+
+		const snapshot = host.getSnapshot();
+		expect(snapshot.blocks).toHaveLength(99);
+		expect(snapshot.blocks.some(block => block.text.includes("cross-boundary tool result"))).toBe(false);
+		const older = await host.getHistory?.(snapshot.before, 50);
+		expect(older?.blocks).toHaveLength(41);
+		expect(older?.blocks.filter(block => block.title === "read")).toHaveLength(1);
+		expect(older?.blocks.find(block => block.title === "read")).toMatchObject({ state: "done" });
+		expect(older?.blocks.find(block => block.title === "read")?.text).toContain("cross-boundary tool result");
+	});
+
+	test("does not inspect older assistant bodies when page tool results are already paired", () => {
+		const entries: SessionEntry[] = [];
+		let olderAssistantContentReads = 0;
+		const append = (message: AgentMessage): void => {
+			entries.push({
+				type: "message",
+				id: `pair-scan-${entries.length}`,
+				parentId: entries.at(-1)?.id ?? null,
+				timestamp: new Date(entries.length + 1).toISOString(),
+				message,
+			} as SessionEntry);
+		};
+		for (let index = 0; index < 19; index++) {
+			append({ role: "user", content: `older-${index}`, timestamp: index } as AgentMessage);
+		}
+		const olderAssistant = { role: "assistant", timestamp: 19 } as AgentMessage;
+		Object.defineProperty(olderAssistant, "content", {
+			get: () => {
+				olderAssistantContentReads++;
+				return [{ type: "toolCall", id: "older-unrelated-call", name: "read", arguments: {} }];
+			},
+			enumerable: true,
+			configurable: true,
+		});
+		append(olderAssistant);
+		for (let index = 0; index < 30; index++) {
+			append({ role: "user", content: `middle-${index}`, timestamp: 20 + index } as AgentMessage);
+		}
+		append({
+			role: "assistant",
+			content: [{ type: "toolCall", id: "paired-current-call", name: "read", arguments: {} }],
+			timestamp: 50,
+			stopReason: "toolUse",
+		} as unknown as AgentMessage);
+		append({
+			role: "toolResult",
+			toolCallId: "paired-current-call",
+			toolName: "read",
+			content: [{ type: "text", text: "paired page result" }],
+			isError: false,
+			timestamp: 51,
+		} as unknown as AgentMessage);
+		for (let index = 0; index < 68; index++) {
+			append({ role: "user", content: `newer-${index}`, timestamp: 52 + index } as AgentMessage);
+		}
+		const session = {
+			sessionManager: {
+				getSessionId: () => "paired-scan-session",
+				getCwd: () => "/tmp/project",
+				getHeader: () => ({ title: "paired scan" }),
+				getBranch: () => entries,
+				getEntry: (entryId: string) => entries.find(entry => entry.id === entryId),
+				getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
+			},
+			messages: [],
+			isStreaming: false,
+			isRunActive: false,
+			obfuscator: undefined,
+			agent: {
+				state: { messages: [] },
+				peekSteeringQueue: () => [],
+				peekFollowUpQueue: () => [],
+				peekUndeliveredQueuedMessages: () => [],
+			},
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getGoalModeState: () => undefined,
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+		});
+
+		expect(host.getSnapshot().blocks.some(block => block.text.includes("paired page result"))).toBe(true);
+		expect(olderAssistantContentReads).toBe(0);
+	});
+
+	test("keeps older long text fetchable after a fresh snapshot replaces page sources", async () => {
+		const longText = `older-long-${"x".repeat(12_000)}`;
+		const entries: SessionEntry[] = Array.from({ length: 220 }, (_, index) => {
+			const message = {
+				role: "user",
+				content: index === 119 ? longText : `message-${index}`,
+				timestamp: index,
+			} as AgentMessage;
+			return {
+				type: "message",
+				id: `text-entry-${index}`,
+				parentId: index > 0 ? `text-entry-${index - 1}` : null,
+				timestamp: new Date(index + 1).toISOString(),
+				message,
+			} as SessionEntry;
+		});
+		let runtimeMessages: AgentMessage[] = [];
+		const session = {
+			sessionManager: {
+				getSessionId: () => "long-history-session",
+				getCwd: () => "/tmp/project",
+				getHeader: () => ({ title: "long history" }),
+				getBranch: () => entries,
+				getEntry: (entryId: string) => entries.find(entry => entry.id === entryId),
+				getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
+			},
+			get messages() {
+				return runtimeMessages;
+			},
+			isStreaming: false,
+			isRunActive: false,
+			obfuscator: undefined,
+			agent: {
+				state: { messages: [] },
+				peekSteeringQueue: () => [],
+				peekFollowUpQueue: () => [],
+				peekUndeliveredQueuedMessages: () => [],
+			},
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getGoalModeState: () => undefined,
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+		});
+
+		const snapshot = host.getSnapshot();
+		const page = await host.getHistory?.(snapshot.before, 50);
+		expect(page?.blocks.some(block => block.blockId === "text-entry-119")).toBe(true);
+		expect(host.getBlockText?.("text-entry-119", "text")).toBe(longText);
+
+		runtimeMessages = [{ role: "user", content: "fresh runtime context", timestamp: 221 } as AgentMessage];
+		host.getSnapshot();
+		expect(host.getBlockText?.("text-entry-119", "text")).toBe(longText);
+	});
+
+	test("does not cross /clear or retain a live assistant overlay across branch navigation and reload", async () => {
+		const entry = (id: string, message: AgentMessage, parentId: string | null): SessionEntry =>
+			({
+				type: "message",
+				id,
+				parentId,
+				timestamp: new Date(1).toISOString(),
+				message,
+			}) as SessionEntry;
+		const oldMessages = Array.from(
+			{ length: 101 },
+			(_, index) => ({ role: "user", content: `before-clear-${index}`, timestamp: index }) as AgentMessage,
+		);
+		const oldBranch: SessionEntry[] = [];
+		for (const [index, message] of oldMessages.entries()) {
+			oldBranch.push(entry(`old-entry-${index}`, message, oldBranch.at(-1)?.id ?? null));
+		}
+		const clearMessage = { role: "user", content: "after clear", timestamp: 2 } as AgentMessage;
+		let branch = oldBranch;
+		let runtimeMessages: AgentMessage[] = oldMessages;
+		let branchRevision = 0;
+		let streaming = false;
+		let sessionListener: ((event: AgentSessionEvent) => void) | undefined;
+		const session = {
+			sessionManager: {
+				getSessionId: () => "branch-session",
+				getCwd: () => "/tmp/project",
+				getHeader: () => ({ title: "branch changes" }),
+				getBranch: () => branch,
+				getEntry: (entryId: string) => branch.find(entry => entry.id === entryId),
+				getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
+				get branchNavigationRevision() {
+					return branchRevision;
+				},
+			},
+			get messages() {
+				return runtimeMessages;
+			},
+			get isStreaming() {
+				return streaming;
+			},
+			isRunActive: false,
+			obfuscator: undefined,
+			agent: {
+				state: { messages: [] },
+				peekSteeringQueue: () => [],
+				peekFollowUpQueue: () => [],
+				peekUndeliveredQueuedMessages: () => [],
+			},
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getGoalModeState: () => undefined,
+			subscribe: (listener: (event: AgentSessionEvent) => void) => {
+				sessionListener = listener;
+				return () => {
+					sessionListener = undefined;
+				};
+			},
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+		});
+		const unsubscribe = host.subscribe(() => {});
+
+		const beforeClear = host.getSnapshot();
+		expect(beforeClear.before).toBeDefined();
+		const beforeClearBlockId = beforeClear.blocks[0]!.blockId;
+		expect(host.getBlockText?.(beforeClearBlockId, "text")).toBeDefined();
+		branch = [
+			...oldBranch,
+			{
+				type: "reset_boundary",
+				id: "reset-entry",
+				parentId: oldBranch.at(-1)!.id,
+				timestamp: new Date(102).toISOString(),
+			} as SessionEntry,
+			entry("clear-message", clearMessage, "reset-entry"),
+		];
+		runtimeMessages = [clearMessage];
+		expect(host.getSnapshot().blocks.map(block => block.text)).toEqual(["after clear"]);
+		expect(host.getSnapshot().before).toBeUndefined();
+		expect(host.getBlockText?.(beforeClearBlockId, "text")).toBeUndefined();
+		expect(await host.getHistory?.(beforeClear.before, 50)).toMatchObject({ stale: true });
+
+		const abandonedAssistant = {
+			role: "assistant",
+			content: [{ type: "text", text: "abandoned old-branch reply" }],
+			timestamp: 3,
+		} as unknown as AgentMessage;
+		streaming = true;
+		sessionListener?.({
+			type: "message_update",
+			message: abandonedAssistant,
+			assistantMessageEvent: {} as never,
+		});
+		expect(host.getSnapshot().blocks.some(block => block.text.includes("abandoned old-branch reply"))).toBe(true);
+
+		const newBranchMessage = { role: "user", content: "new branch", timestamp: 4 } as AgentMessage;
+		branch = [entry("new-branch-entry", newBranchMessage, null)];
+		runtimeMessages = [newBranchMessage];
+		branchRevision++;
+		streaming = true;
+		const newBranchAssistant = {
+			role: "assistant",
+			content: [{ type: "text", text: "first update on new branch" }],
+			timestamp: 4,
+		} as unknown as AgentMessage;
+		sessionListener?.({
+			type: "message_update",
+			message: newBranchAssistant,
+			assistantMessageEvent: {} as never,
+		});
+		const newBranchSnapshot = host.getSnapshot();
+		expect(newBranchSnapshot.blocks.some(block => block.text === "new branch")).toBe(true);
+		expect(newBranchSnapshot.blocks.some(block => block.text.includes("first update on new branch"))).toBe(true);
+		expect(newBranchSnapshot.blocks.some(block => block.text.includes("abandoned old-branch reply"))).toBe(false);
+
+		const reloadedMessage = { role: "user", content: "reloaded body", timestamp: 5 } as AgentMessage;
+		branch = [entry("new-branch-entry", reloadedMessage, null)];
+		runtimeMessages = [reloadedMessage];
+		streaming = false;
+		expect(host.getSnapshot().blocks.map(block => block.text)).toEqual(["reloaded body"]);
+		unsubscribe();
+	});
+
 	test("keeps mixed live block IDs through persistence and reconnect while preserving entry-specific rewinds", async () => {
 		const call = { type: "toolCall", id: "read-live-1", name: "read", arguments: { path: "sample.ts" } };
 		const longText = `${"中".repeat(3_000)}\n\n历史正文结束`;
@@ -3388,6 +4030,7 @@ describe("remote live session projection", () => {
 		let messages: AgentMessage[] = [];
 		let streaming = true;
 		let sessionListener: ((event: AgentSessionEvent) => void) | undefined;
+		const runToolCallIds = new Set([call.id]);
 		const session = {
 			sessionManager: {
 				getSessionId: () => "session-1",
@@ -3403,6 +4046,7 @@ describe("remote live session projection", () => {
 			get isStreaming() {
 				return streaming;
 			},
+			runToolCallIds,
 			agent: {
 				state: { messages: [] },
 				peekSteeringQueue: () => [],
@@ -3441,13 +4085,13 @@ describe("remote live session projection", () => {
 		const assistantEntry = { type: "message", id: "assistant-entry", message: persistedAssistant };
 		messages = [persistedAssistant];
 		state.branch = [assistantEntry];
-		streaming = false;
 		emit({ type: "message_end", message: persistedAssistant });
 		expect(ids()).toEqual(liveIds);
 
 		const resultEntry = { type: "message", id: "result-entry", message: result };
 		messages = [persistedAssistant, result];
 		state.branch = [assistantEntry, resultEntry];
+		streaming = false;
 		emit({ type: "message_end", message: result });
 		expect(ids()).toEqual(liveIds);
 		expect(host.getSnapshot().blocks[1]).toMatchObject({ state: "done" });
@@ -3464,9 +4108,11 @@ describe("remote live session projection", () => {
 		const reconnected = createRemoteDesktopHost(session, ui).getSnapshot();
 		expect(reconnected.blocks.map(block => block.blockId)).toEqual(liveIds);
 		expect(reconnected.rewindPoints?.map(point => point.blockId)).toEqual(rewindPoints.map(point => point.blockId));
-		const page = await host.getHistory?.("session-1:0:3", 1, owner);
+		const page = await host.getHistory?.(undefined, 1, owner);
 		expect(page?.blocks.map(block => block.blockId)).toEqual(["m:0:text:2"]);
 		expect(host.getBlockText?.("m:0:text:2", "text")).toBe(longText);
+		const olderPage = await host.getHistory?.(page?.before, 1, owner);
+		expect(olderPage?.blocks.map(block => block.blockId)).toEqual(["m:0:tool:read-live-1"]);
 		unsubscribe();
 	});
 

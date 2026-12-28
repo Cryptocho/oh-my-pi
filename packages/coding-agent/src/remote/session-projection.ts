@@ -21,6 +21,10 @@ function remoteAttachmentId(sessionId: string, blockId: string, imageIndex: numb
 	return `attachment:${new Bun.CryptoHasher("sha256").update(id).digest("hex").slice(0, 32)}`;
 }
 
+function remoteBlockAnchor(blockId: string): string {
+	return `sha256:${new Bun.CryptoHasher("sha256").update(blockId).digest("hex").slice(0, 32)}`;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -486,14 +490,19 @@ export function projectRemoteMessages(options: {
 	partialToolCallIds?: ReadonlySet<string>;
 	obfuscator?: SecretObfuscator;
 	taskResultMode?: "receipt";
+	/** Only emit blocks whose source message ID is selected; other messages still supply tool pairing. */
+	renderMessageIds?: ReadonlySet<string>;
 	onBlockProjected?: (block: RemoteBlock, source: AgentMessage) => void;
 	targetBlockId?: string;
 	before?: number;
+	beforeBlockId?: string;
 	limit?: number;
 }): {
 	blocks: RemoteBlock[];
 	rewindPoints: RemoteRewindPoint[];
 	before?: string;
+	beforeBlockId?: string;
+	stale?: boolean;
 	attachments: Map<string, { mime: string; data: string }>;
 } {
 	const rows = safeMessages(options.messages, options.obfuscator, options.taskResultMode);
@@ -508,6 +517,7 @@ export function projectRemoteMessages(options: {
 	}
 	const consumedToolResults = assistantToolResultIds(safe);
 	const fullBlocks: RemoteBlock[] = [];
+	const blockSources = new WeakMap<RemoteBlock, AgentMessage>();
 	const fullRewindPoints: RemoteRewindPoint[] = [];
 	const attachments = new Map<string, { mime: string; data: string }>();
 	for (let index = 0; index < safe.length; index++) {
@@ -516,6 +526,7 @@ export function projectRemoteMessages(options: {
 		if (message.role === "toolResult" && consumedToolResults.has(message.toolCallId)) continue;
 		const original = rows[index]?.original;
 		const messageId = original ? options.messageIds?.get(original) : undefined;
+		if (options.renderMessageIds && (!messageId || !options.renderMessageIds.has(messageId))) continue;
 		const blockId = messageId ?? `m:${index}`;
 
 		if (message.role === "assistant") {
@@ -626,7 +637,7 @@ export function projectRemoteMessages(options: {
 					...(blockAttachments.length > 0 ? { attachments: blockAttachments } : {}),
 				};
 				fullBlocks.push(block);
-				if (original) options.onBlockProjected?.(block, original);
+				if (original) blockSources.set(block, original);
 			}
 			continue;
 		}
@@ -716,22 +727,37 @@ export function projectRemoteMessages(options: {
 			...(blockAttachments.length > 0 ? { attachments: blockAttachments } : {}),
 		};
 		fullBlocks.push(block);
-		if (original) options.onBlockProjected?.(block, original);
+		if (original) blockSources.set(block, original);
 	}
 
 	const limit = Math.max(1, Math.min(MAX_REMOTE_BLOCKS, options.limit ?? MAX_REMOTE_BLOCKS));
-	const end = options.before ?? fullBlocks.length;
+	const beforeBlockIndex =
+		options.beforeBlockId === undefined
+			? undefined
+			: options.beforeBlockId.startsWith("sha256:")
+				? fullBlocks.findIndex(block => remoteBlockAnchor(block.blockId) === options.beforeBlockId)
+				: fullBlocks.findIndex(block => block.blockId === options.beforeBlockId);
+	if (beforeBlockIndex === -1) {
+		return { blocks: [], rewindPoints: [], stale: true, attachments: new Map() };
+	}
+	const end = beforeBlockIndex ?? options.before ?? fullBlocks.length;
 	const start = Math.max(0, end - limit);
 	const blocks = options.targetBlockId
 		? fullBlocks.filter(block => block.blockId === options.targetBlockId)
 		: fullBlocks.slice(start, end);
+	for (const block of blocks) {
+		const source = blockSources.get(block);
+		if (source) options.onBlockProjected?.(block, source);
+	}
 	const visibleAttachmentIds = new Set(
 		blocks.flatMap(block => block.attachments?.map(attachment => attachment.attachmentId) ?? []),
 	);
 	return {
 		blocks,
 		rewindPoints: fullRewindPoints.filter(point => blocks.some(block => block.blockId === point.blockId)),
-		...(!options.targetBlockId && start > 0 ? { before: `${options.sessionId}:${start}` } : {}),
+		...(!options.targetBlockId && start > 0
+			? { before: `${options.sessionId}:${start}`, beforeBlockId: remoteBlockAnchor(fullBlocks[start]!.blockId) }
+			: {}),
 		attachments: new Map([...attachments].filter(([attachmentId]) => visibleAttachmentIds.has(attachmentId))),
 	};
 }

@@ -72,10 +72,15 @@ class _SessionPageState extends State<SessionPage> {
   bool? _imaginePendingFrom;
   Timer? _imaginePendingTimer;
   late String _sessionId;
+  String? _shownHistoryError;
+  RemoteSnapshot? _seenSnapshot;
   String? _firstBlock;
   final _openRuns = <String>{};
   bool _userDragging = false;
+  bool _userScrolling = false;
   bool _followLatest = true;
+  bool _latestScrollScheduled = false;
+  double? _pendingSnapshotOffset;
 
   @override
   void initState() {
@@ -137,7 +142,13 @@ class _SessionPageState extends State<SessionPage> {
     if (_followLatest != nearLatest) {
       setState(() => _followLatest = nearLatest);
     }
-    if (!nearLatest && position.extentBefore < 64 && !_session.stale) {
+    if (_session.stale && _userScrolling && !_followLatest) {
+      _pendingSnapshotOffset = position.pixels;
+    }
+    if (!nearLatest &&
+        position.extentBefore < 64 &&
+        !_session.stale &&
+        _session.historyError == null) {
       unawaited(_session.loadOlder());
     }
   }
@@ -147,11 +158,18 @@ class _SessionPageState extends State<SessionPage> {
   bool _onMetrics(ScrollMetricsNotification event) {
     if (event.depth != 0) return false;
     if (_followLatest) {
-      if (!_userDragging) _scrollToLatest();
-    } else if (event.metrics.extentAfter == 0) {
-      setState(() => _followLatest = true);
+      if (!_userDragging) _scheduleScrollToLatest();
     }
     return false;
+  }
+
+  void _scheduleScrollToLatest() {
+    if (_latestScrollScheduled) return;
+    _latestScrollScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _latestScrollScheduled = false;
+      if (mounted && _followLatest && !_userDragging) _scrollToLatest();
+    });
   }
 
   void _toggleToolRun(String id) {
@@ -175,12 +193,39 @@ class _SessionPageState extends State<SessionPage> {
 
   void _onSessionChanged() {
     if (!mounted) return;
+    final targetSessionId = _session.sessionId;
+    final snapshotChanged = !identical(_seenSnapshot, _session.snapshot);
+    if (snapshotChanged) _seenSnapshot = _session.snapshot;
+    if (_session.stale &&
+        !_followLatest &&
+        _pendingSnapshotOffset == null &&
+        _scroll.hasClients) {
+      _pendingSnapshotOffset = _scroll.position.pixels;
+    }
+    final savedSnapshotOffset =
+        snapshotChanged &&
+            targetSessionId == _sessionId &&
+            !_followLatest &&
+            !_userDragging &&
+            !_userScrolling &&
+            _scroll.hasClients
+        ? (_pendingSnapshotOffset ?? _scroll.position.pixels)
+        : null;
+    if (snapshotChanged) _pendingSnapshotOffset = null;
     if (_imaginePending &&
         (_session.stale ||
             !_session.loaded ||
             !_session.canControl ||
             _session.imagineModeEnabled != _imaginePendingFrom)) {
       _clearImaginePending(rebuild: false);
+    }
+    if (_shownHistoryError != _session.historyError) {
+      _shownHistoryError = _session.historyError;
+      if (_shownHistoryError case final error?) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _session.historyError == error) _message(error);
+        });
+      }
     }
     if (_sessionId != _session.sessionId) {
       _clearImaginePending(rebuild: false);
@@ -216,6 +261,25 @@ class _SessionPageState extends State<SessionPage> {
       _operationStates[operation.operationId] = operation.state;
     }
     setState(() {});
+    if (savedSnapshotOffset != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            _sessionId != targetSessionId ||
+            _followLatest ||
+            _userDragging ||
+            _userScrolling ||
+            !_scroll.hasClients) {
+          return;
+        }
+        final position = _scroll.position;
+        final offset = savedSnapshotOffset
+            .clamp(position.minScrollExtent, position.maxScrollExtent)
+            .toDouble();
+        if ((position.pixels - offset).abs() > 0.5) {
+          position.jumpTo(offset);
+        }
+      });
+    }
   }
 
   @override
@@ -631,6 +695,9 @@ class _SessionPageState extends State<SessionPage> {
     if (event.depth != 0) return false;
     if (event is ScrollStartNotification) {
       _userDragging = event.dragDetails != null;
+      if (_userDragging) _userScrolling = true;
+    } else if (event is UserScrollNotification) {
+      _userScrolling = event.direction != ScrollDirection.idle;
     } else if (event is ScrollEndNotification) {
       _userDragging = false;
     }
@@ -1759,7 +1826,9 @@ class _SessionPageState extends State<SessionPage> {
   void _scrollToLatest() {
     if (!_scroll.hasClients) return;
     final position = _scroll.position;
-    if (position.extentAfter > 0) position.jumpTo(position.maxScrollExtent);
+    if ((position.pixels - position.maxScrollExtent).abs() > 0.5) {
+      position.jumpTo(position.maxScrollExtent);
+    }
   }
 
   void _message(String value) {
@@ -2109,26 +2178,45 @@ class _SessionPageState extends State<SessionPage> {
               controller: _scroll,
               keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
               slivers: [
-                if (_session.hasOlder)
+                if (_session.hasOlder || _session.historyError != null)
                   SliverToBoxAdapter(
                     child: Center(
-                      child: _session.loadingOlder
-                          ? const Padding(
-                              padding: EdgeInsets.all(12),
-                              child: SizedBox.square(
-                                dimension: 22,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (_session.loadingOlder)
+                            const SizedBox(
+                              height: 48,
+                              child: Center(
+                                child: SizedBox.square(
+                                  dimension: 22,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
                                 ),
                               ),
                             )
-                          : TextButton.icon(
-                              onPressed: _session.stale
-                                  ? null
-                                  : _session.loadOlder,
-                              icon: const Icon(Icons.history_rounded),
-                              label: const Text('加载更早的消息'),
+                          else if (_session.hasOlder)
+                            SizedBox(
+                              height: 48,
+                              child: TextButton.icon(
+                                onPressed: _session.stale
+                                    ? null
+                                    : _session.loadOlder,
+                                icon: Icon(
+                                  _session.historyError == null
+                                      ? Icons.history_rounded
+                                      : Icons.refresh_rounded,
+                                ),
+                                label: Text(
+                                  _session.historyError == null
+                                      ? '加载更早的消息'
+                                      : '重试加载更早的消息',
+                                ),
+                              ),
                             ),
+                        ],
+                      ),
                     ),
                   ),
                 if (split > 0)

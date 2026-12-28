@@ -496,10 +496,30 @@ export function buildSessionContext(
 	return buildBranchContext(options?.transcript ? path : projectShakeBranch(path), options);
 }
 
+/**
+ * Build a bounded slice of the active branch's full display transcript.
+ * Metadata is resolved against the full path, but message payloads outside
+ * `[start, end)` are never visited; Remote history pages can therefore read
+ * cold entries without rehydrating the whole journal.
+ */
+export function buildTranscriptSessionContextRange(
+	path: readonly SessionEntry[],
+	start: number,
+	end: number,
+	inFlightToolCallIds?: ReadonlySet<string>,
+): SessionContext {
+	return buildBranchContext(
+		path,
+		{ transcript: true, inFlightToolCallIds },
+		{ start, end, includeCompactionArchive: false },
+	);
+}
+
 /** Build messages from an ordered branch: original entries for a transcript, projected entries for model context. */
 export function buildBranchContext(
 	path: readonly SessionEntry[],
 	options?: BuildSessionContextOptions,
+	transcriptRange?: { start: number; end: number; includeCompactionArchive?: boolean },
 ): SessionContext {
 	// Extract settings and find compaction
 	let thinkingLevel: string | undefined = "off";
@@ -715,7 +735,9 @@ export function buildBranchContext(
 		// TUI) at the point it fired, with any snapcompact frames re-attached so
 		// the component can report them. An immediate frame-rescue replacement is
 		// the same compaction point and supersedes its source entry below.
-		for (let index = 0; index < path.length; index++) {
+		const start = Math.max(0, Math.min(path.length, transcriptRange?.start ?? 0));
+		const end = Math.max(start, Math.min(path.length, transcriptRange?.end ?? path.length));
+		for (let index = start; index < end; index++) {
 			const entry = path[index];
 			handleEntryResetTracking(entry);
 			if (entry.type === "compaction") {
@@ -731,7 +753,10 @@ export function buildBranchContext(
 					continue;
 				}
 				const active = entry.id === compaction?.id;
-				const snapcompactArchive = active ? snapcompact.getPreservedArchive(entry.preserveData) : undefined;
+				const snapcompactArchive =
+					active && transcriptRange?.includeCompactionArchive !== false
+						? snapcompact.getPreservedArchive(entry.preserveData)
+						: undefined;
 				pushMessage(
 					createCompactionSummaryMessage(
 						active ? entry.summary : SUPERSEDED_COMPACTION_SUMMARY,

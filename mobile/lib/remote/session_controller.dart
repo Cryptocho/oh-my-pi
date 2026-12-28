@@ -66,10 +66,12 @@ class SessionController extends ChangeNotifier {
   StreamSubscription<RemoteClient?>? _connectionSubscription;
   Timer? _transientExpiryTimer;
   String? _historyRequestId;
+  String? _historyRequestCursor;
   int seq = 0;
   int? branchRevision;
   String? before;
   String? error;
+  String? historyError;
   String? pendingControlRequestId;
   bool hasOlder = false;
   bool loadingOlder = false;
@@ -191,11 +193,13 @@ class SessionController extends ChangeNotifier {
     actionStates.clear();
     _failActionAcks('会话已切换，操作未确认。');
     _historyRequestId = null;
+    _historyRequestCursor = null;
     loadingOlder = false;
     pendingControlRequestId = null;
     seq = 0;
     branchRevision = null;
     before = null;
+    historyError = null;
     hasOlder = false;
     stale = true;
     resyncing = false;
@@ -244,7 +248,8 @@ class SessionController extends ChangeNotifier {
       if (loadingOlder) {
         loadingOlder = false;
         _historyRequestId = null;
-        error = '连接中断，更早的消息未载入；可以重试。';
+        _historyRequestCursor = null;
+        historyError = '连接中断，更早的消息未载入；可以重试。';
       }
       stale = true;
       notifyListeners();
@@ -523,6 +528,7 @@ class SessionController extends ChangeNotifier {
     actionStates.clear();
     _failActionAcks('实例已离线，操作结果未知；没有重试。');
     _historyRequestId = null;
+    _historyRequestCursor = null;
     loadingOlder = false;
     resyncing = false;
     hasOlder = false;
@@ -588,8 +594,9 @@ class SessionController extends ChangeNotifier {
     }
     if (id == _historyRequestId) {
       _historyRequestId = null;
+      _historyRequestCursor = null;
       loadingOlder = false;
-      error = message;
+      historyError = message;
       return true;
     }
 
@@ -614,6 +621,14 @@ class SessionController extends ChangeNotifier {
   void _applySnapshot(RemoteSnapshot next) {
     if (next.sessionId.isEmpty) return;
     final switchedSession = next.sessionId != sessionId;
+    final previousBranchRevision = branchRevision;
+    final previousBlocks = List<RemoteBlock>.of(_blocks);
+    final previousBefore = before;
+    final previousRewindPoints = rewindPoints;
+    final keepHistory =
+        !switchedSession &&
+        previousBranchRevision != null &&
+        previousBranchRevision == next.branchRevision;
     if (switchedSession) {
       _switchSession(next.sessionId, next.status, subscribe: false);
     }
@@ -652,17 +667,51 @@ class SessionController extends ChangeNotifier {
     promptPresets = next.promptPresets;
     optionsRefreshing = false;
     controlRequests = next.controlRequests;
+    final nextIds = next.blocks.map((block) => block.blockId).toSet();
+    final sharedIndex = keepHistory
+        ? previousBlocks.indexWhere((block) => nextIds.contains(block.blockId))
+        : -1;
+    final retainedOlder = sharedIndex < 0
+        ? const <RemoteBlock>[]
+        : previousBlocks
+              .take(sharedIndex)
+              .where((block) => !nextIds.contains(block.blockId))
+              .toList(growable: false);
+    final hasRetainedHistory = keepHistory && retainedOlder.isNotEmpty;
+    final previousById = keepHistory
+        ? {for (final block in previousBlocks) block.blockId: block}
+        : const <String, RemoteBlock>{};
+    final nextBlocks = next.blocks.map((block) {
+      final previous = previousById[block.blockId];
+      return previous == null
+          ? block
+          : _mergeIncomingBlockText(previous, block);
+    });
     _blocks
       ..clear()
-      ..addAll(next.blocks);
+      ..addAll(retainedOlder)
+      ..addAll(nextBlocks);
+    if (hasRetainedHistory) {
+      final retainedIds = retainedOlder.map((block) => block.blockId).toSet();
+      final retainedPoints = previousRewindPoints.where(
+        (point) => retainedIds.contains(point.blockId),
+      );
+      final pointsById = <String, RemoteRewindPoint>{
+        for (final point in retainedPoints) point.pointId: point,
+        for (final point in next.rewindPoints) point.pointId: point,
+      };
+      rewindPoints = pointsById.values.toList(growable: false);
+    }
     for (final block in _blocks) {
       _hydrateBlockText(block);
     }
     _scheduleTransientExpiry();
-    before = next.before;
-    hasOlder = next.before != null;
+    before = hasRetainedHistory ? previousBefore : next.before;
+    hasOlder = before != null;
     _historyRequestId = null;
+    _historyRequestCursor = null;
     loadingOlder = false;
+    historyError = null;
     stale = false;
     resyncing = false;
     if (switchedSession) {
@@ -916,16 +965,18 @@ class SessionController extends ChangeNotifier {
 
   Future<void> loadOlder() async {
     final cursor = before;
-    if (loadingOlder || !hasOlder || cursor == null) return;
+    if (loadingOlder || !hasOlder || cursor == null || stale) return;
     final client = app.client;
     if (client == null || !client.isOpen) {
-      error = '连接已断开，无法载入更早的消息。';
+      historyError = '连接已断开，无法载入更早的消息。';
       notifyListeners();
       return;
     }
     final requestId = const Uuid().v4();
     _historyRequestId = requestId;
+    _historyRequestCursor = cursor;
     loadingOlder = true;
+    historyError = null;
     notifyListeners();
     try {
       await client.sendRequest(
@@ -938,7 +989,9 @@ class SessionController extends ChangeNotifier {
     } catch (_) {
       if (_historyRequestId == requestId) {
         _historyRequestId = null;
+        _historyRequestCursor = null;
         loadingOlder = false;
+        historyError = '无法载入更早的消息，请重试。';
         notifyListeners();
       }
     }
@@ -948,22 +1001,33 @@ class SessionController extends ChangeNotifier {
     if (payload['id'] != _historyRequestId) return;
     if (payload['sessionId'] != sessionId) {
       _historyRequestId = null;
+      _historyRequestCursor = null;
       loadingOlder = false;
+      historyError = '会话已切换；旧历史页已丢弃。';
       return;
     }
     if (branchRevision != null && payload['branchRevision'] != branchRevision) {
       _historyRequestId = null;
+      _historyRequestCursor = null;
       loadingOlder = false;
-      error = '会话分支已切换；旧历史页已丢弃。';
+      historyError = '会话分支已切换；旧历史页已丢弃。';
       return;
     }
+    final requestedCursor = _historyRequestCursor;
     _historyRequestId = null;
+    _historyRequestCursor = null;
     final older = (payload['blocks'] as List? ?? const [])
         .whereType<Map>()
         .map((item) => RemoteBlock.fromJson(asJsonMap(item)))
         .toList();
     final existing = _blocks.map((block) => block.blockId).toSet();
-    final added = older.where((block) => !existing.contains(block.blockId));
+    final addedIds = <String>{};
+    final added = older
+        .where(
+          (block) =>
+              !existing.contains(block.blockId) && addedIds.add(block.blockId),
+        )
+        .toList(growable: false);
     _blocks.insertAll(0, added);
     if (payload['rewindPoints'] is List) {
       final olderPoints = (payload['rewindPoints'] as List)
@@ -981,6 +1045,11 @@ class SessionController extends ChangeNotifier {
     before = payload['before'] as String?;
     hasOlder = before != null;
     loadingOlder = false;
+    historyError = added.isEmpty
+        ? (before == requestedCursor
+              ? '桌面没有返回新的历史消息；可以重试。'
+              : '这一页没有新的消息，可以继续加载。')
+        : null;
     for (final block in added) {
       _hydrateBlockText(block);
     }

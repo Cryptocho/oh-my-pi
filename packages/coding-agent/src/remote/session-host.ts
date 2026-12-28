@@ -10,8 +10,9 @@ import { toResetUsageAccounts, oneLine } from "../slash-commands/helpers/reset-u
 import { formatModelStringWithRouting } from "../config/model-resolver";
 import { findCompactMode } from "../session/compaction/registry";
 import { isUserRequestEntry } from "../session/transcript/transcript-entry";
-import { isTranscriptEntry } from "../session/session-context";
-import type { CustomMessageEntry, SessionTreeNode } from "../session/session-entries";
+import { buildTranscriptSessionContextRange, isTranscriptEntry } from "../session/session-context";
+import { readColdTransiently } from "../session/cold-store";
+import type { CustomMessageEntry, SessionEntry, SessionTreeNode } from "../session/session-entries";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 import { sessionSpend } from "../session/session-spend";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
@@ -102,6 +103,60 @@ const RESET_SELECTION_TTL_MS = 5 * 60_000;
 const MAX_RESET_SELECTIONS = 128;
 const PROJECT_FILE_PAGE_SIZE = 100;
 const MAX_PROJECT_FILE_PATH_BYTES = 4 * 1024;
+const REMOTE_HISTORY_ENTRY_PAGE_SIZE = 64;
+const REMOTE_HISTORY_SNAPSHOT_ENTRY_WINDOW = 100;
+const MAX_CACHED_ATTACHMENT_BYTES = 64 * 1024 * 1024;
+
+interface RemoteHistoryCursor {
+	sessionId: string;
+	branchRevision: number;
+	start: number;
+	end: number;
+	resetStart: number;
+	branchLength: number;
+	blockBefore?: string;
+}
+
+function encodeHistoryCursor(cursor: RemoteHistoryCursor): string {
+	return `omp-history-v1.${Buffer.from(JSON.stringify(cursor)).toString("base64url")}`;
+}
+
+function nonNegativeIndex(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function decodeHistoryCursor(value: string): RemoteHistoryCursor | undefined {
+	if (value.length > 512 || !value.startsWith("omp-history-v1.")) return undefined;
+	try {
+		const decoded: unknown = JSON.parse(Buffer.from(value.slice("omp-history-v1.".length), "base64url").toString());
+		if (typeof decoded !== "object" || decoded === null || Array.isArray(decoded)) return undefined;
+		const record = decoded as Record<string, unknown>;
+		if (
+			typeof record.sessionId !== "string" ||
+			!nonNegativeIndex(record.branchRevision) ||
+			!nonNegativeIndex(record.end) ||
+			!nonNegativeIndex(record.start) ||
+			!nonNegativeIndex(record.resetStart) ||
+			!nonNegativeIndex(record.branchLength) ||
+			record.start > record.end ||
+			record.end > record.branchLength
+		) {
+			return undefined;
+		}
+		if (record.blockBefore !== undefined && typeof record.blockBefore !== "string") return undefined;
+		return {
+			sessionId: record.sessionId,
+			branchRevision: record.branchRevision,
+			start: record.start,
+			end: record.end,
+			resetStart: record.resetStart,
+			branchLength: record.branchLength,
+			...(record.blockBefore !== undefined ? { blockBefore: record.blockBefore } : {}),
+		};
+	} catch {
+		return undefined;
+	}
+}
 
 function isWithinDirectory(root: string, candidate: string): boolean {
 	const relative = path.relative(root, candidate);
@@ -247,6 +302,7 @@ interface RemoteBlockTextSource {
 	message: AgentMessage;
 	messageId: string;
 	branchRevision: number;
+	cold?: boolean;
 	cachedBlock?: RemoteBlock;
 }
 
@@ -255,9 +311,28 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 	let projectedSessionId = session.sessionManager.getSessionId();
 	let projectedBranchRevision = session.sessionManager.branchNavigationRevision ?? 0;
 	const attachments = new Map<string, { mime: string; data: string }>();
+	let cachedAttachmentBytes = 0;
+	const cacheAttachment = (id: string, image: { mime: string; data: string }): void => {
+		const size = base64ByteLength(image.data);
+		if (size === undefined || size > MAX_ATTACHMENT_BYTES) return;
+		const previous = attachments.get(id);
+		if (previous) {
+			cachedAttachmentBytes -= base64ByteLength(previous.data) ?? 0;
+			attachments.delete(id);
+		}
+		attachments.set(id, image);
+		cachedAttachmentBytes += size;
+		while (attachments.size > 200 || cachedAttachmentBytes > MAX_CACHED_ATTACHMENT_BYTES) {
+			const [oldestId, oldest] = attachments.entries().next().value!;
+			cachedAttachmentBytes -= base64ByteLength(oldest.data) ?? 0;
+			attachments.delete(oldestId);
+		}
+	};
 	const blockTextSources = new Map<string, RemoteBlockTextSource>();
 	const stableMessageIds = new WeakMap<AgentMessage, string>();
+	let projectedResetStart = 0;
 	let liveAssistantMessage: AgentMessage | undefined;
+	let liveAssistantPendingPersistence = false;
 	const liveToolResults = new Map<
 		string,
 		{ message: Extract<AgentMessage, { role: "toolResult" }>; partial: boolean }
@@ -268,6 +343,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 	const quotaResetSelections = new Map<string, { actorKey: string; target: ResetCreditTarget; expiresAt: number }>();
 	const pointIdsByEntry = new Map<string, string>();
 	const pointBindings = new Map<string, RemoteRewindPointBinding>();
+	let lastRuntimeMessages = session.messages;
 	const transients = new Map<string, { event: RemoteTransientEvent; timer: ReturnType<typeof setTimeout> }>();
 	const listeners = new Set<() => void>();
 	const redact = (text: string): string => session.obfuscator?.obfuscate(text) ?? text;
@@ -402,33 +478,64 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 	};
 	const clearTransientMessages = (): void => {
 		liveAssistantMessage = undefined;
+		liveAssistantPendingPersistence = false;
 		liveToolResults.clear();
 		runningToolCallIds.clear();
 	};
-	const observeStreamEvent = (event: AgentSessionEvent): void => {
-		const sessionId = session.sessionManager.getSessionId();
+	const syncProjectionBranch = (sessionId: string, branchRevision: number, resetStart: number): void => {
 		if (sessionId !== projectedSessionId) {
 			projectedSessionId = sessionId;
 			attachments.clear();
+			cachedAttachmentBytes = 0;
 			blockTextSources.clear();
-			projectedBranchRevision = session.sessionManager.branchNavigationRevision ?? 0;
+			projectedBranchRevision = branchRevision;
+			projectedResetStart = resetStart;
 			pointIdsByEntry.clear();
 			pointBindings.clear();
 			for (const key of actorStates.keys()) clearActorState(key);
 			clearTransients();
 			clearTransientMessages();
+			return;
+		}
+		if (branchRevision !== projectedBranchRevision || resetStart !== projectedResetStart) {
+			attachments.clear();
+			cachedAttachmentBytes = 0;
+			blockTextSources.clear();
+			clearTransientMessages();
+			projectedBranchRevision = branchRevision;
+			projectedResetStart = resetStart;
+		}
+	};
+	const observeStreamEvent = (event: AgentSessionEvent): void => {
+		const sessionId = session.sessionManager.getSessionId();
+		const branchRevision = session.sessionManager.branchNavigationRevision ?? 0;
+		if (
+			sessionId !== projectedSessionId ||
+			branchRevision !== projectedBranchRevision ||
+			event.type === "message_start"
+		) {
+			const entries = session.sessionManager.getBranch();
+			syncProjectionBranch(sessionId, branchRevision, historyResetStart(entries));
 		}
 		if (event.type === "irc_message") {
 			transientFromIrc(event.message);
 		} else if (event.type === "message_update" && event.message.role === "assistant") {
+			const liveId =
+				liveAssistantMessage && !liveAssistantPendingPersistence
+					? stableMessageIds.get(liveAssistantMessage)
+					: undefined;
+			if (liveId) stableMessageIds.set(event.message, liveId);
 			liveAssistantMessage = event.message;
+			liveAssistantPendingPersistence = false;
 		} else if (event.type === "message_end") {
 			if (event.message.role === "assistant") {
-				if (event.message.content.some(part => part.type === "toolCall")) {
-					const liveId = liveAssistantMessage ? stableMessageIds.get(liveAssistantMessage) : undefined;
-					if (liveId) stableMessageIds.set(event.message, liveId);
-				}
-				liveAssistantMessage = undefined;
+				const liveId = liveAssistantMessage ? stableMessageIds.get(liveAssistantMessage) : undefined;
+				if (liveId) stableMessageIds.set(event.message, liveId);
+				// Persistence is queued after the event is delivered to session
+				// subscribers. Keep the final message available until it appears in
+				// the branch transcript to avoid a one-frame drop at message_end.
+				liveAssistantMessage = event.message;
+				liveAssistantPendingPersistence = true;
 			}
 			if (event.message.role === "toolResult") {
 				liveToolResults.set(event.message.toolCallId, { message: event.message, partial: false });
@@ -664,46 +771,215 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		return { nodes: all.slice(start, end), ...(start > 0 ? { before: all[start]!.pointId } : {}) };
 	};
 
-	const currentProjection = (before?: number, limit?: number) => {
-		const sessionId = session.sessionManager.getSessionId();
-		const branchRevision = session.sessionManager.branchNavigationRevision ?? 0;
-		if (sessionId !== projectedSessionId) {
-			projectedSessionId = sessionId;
-			attachments.clear();
-			blockTextSources.clear();
-			projectedBranchRevision = branchRevision;
-			pointIdsByEntry.clear();
-			pointBindings.clear();
-			for (const key of actorStates.keys()) clearActorState(key);
-			clearTransients();
-			clearTransientMessages();
-		} else if (branchRevision !== projectedBranchRevision) {
-			blockTextSources.clear();
-			projectedBranchRevision = branchRevision;
+	const historyResetStart = (entries: readonly SessionEntry[]): number => {
+		let resetStart = 0;
+		for (let index = 0; index < entries.length; index++) {
+			if (entries[index]?.type === "reset_boundary") resetStart = index + 1;
 		}
-		const entries = session.sessionManager.getBranch();
-		const persistedIds = new Map<AgentMessage, string>();
-		for (const entry of entries) {
-			if (entry.type === "message") persistedIds.set(entry.message, entry.id);
-		}
-		const messages = [...session.messages];
-		const customEntries = entries.filter((entry): entry is CustomMessageEntry => entry.type === "custom_message");
-		for (const message of messages) {
-			if (message.role !== "custom") continue;
-			const matchingIndex = customEntries.findIndex(
-				entry =>
-					entry.customType === message.customType &&
-					Date.parse(entry.timestamp) === message.timestamp &&
-					JSON.stringify(entry.content) === JSON.stringify(message.content),
-			);
-			if (matchingIndex >= 0) {
-				persistedIds.set(message, customEntries[matchingIndex]!.id);
-				customEntries.splice(matchingIndex, 1);
+		return resetStart;
+	};
+
+	const refreshRuntimeMessageGeneration = (entries: readonly SessionEntry[]): AgentMessage[] => {
+		const runtimeMessages = session.messages;
+		if (runtimeMessages !== lastRuntimeMessages) {
+			const liveAssistantPersisted =
+				liveAssistantMessage !== undefined &&
+				entries.some(entry => entry.type === "message" && entry.message === liveAssistantMessage);
+			if (!session.isStreaming && !liveAssistantPersisted) {
+				clearTransientMessages();
+				blockTextSources.clear();
 			}
+			lastRuntimeMessages = runtimeMessages;
 		}
-		const projectedPartialToolCallIds = new Set<string>();
-		if (before === undefined) {
-			if (liveAssistantMessage && !messages.includes(liveAssistantMessage)) messages.push(liveAssistantMessage);
+		return runtimeMessages;
+	};
+
+	const coldHistoryPage = (
+		entries: readonly SessionEntry[],
+		start: number,
+		end: number,
+		branchRevision: number,
+		blockBefore: string | undefined,
+		limit: number,
+		includeLive: boolean,
+	) => {
+		const sessionId = session.sessionManager.getSessionId();
+		return readColdTransiently(() => {
+			const inFlightToolCallIds = new Set<string>();
+			const rangeToolCallIds = new Set<string>();
+			const pairedToolCallIds = new Set<string>();
+			for (let index = start; index < end; index++) {
+				const entry = entries[index]!;
+				if (entry.type !== "message") continue;
+				if (entry.message.role === "assistant") {
+					for (const part of entry.message.content) {
+						if (part.type === "toolCall") rangeToolCallIds.add(part.id);
+					}
+				} else if (entry.message.role === "toolResult") {
+					pairedToolCallIds.add(entry.message.toolCallId);
+				}
+			}
+			const pendingToolCallIds = new Set([...rangeToolCallIds].filter(callId => !pairedToolCallIds.has(callId)));
+			for (let index = end; index < entries.length && pendingToolCallIds.size > 0; index++) {
+				const entry = entries[index]!;
+				if (entry.type === "reset_boundary" || entry.type === "compaction") break;
+				if (entry.type !== "message") continue;
+				if (entry.message.role === "user") break;
+				if (entry.message.role === "toolResult" && pendingToolCallIds.delete(entry.message.toolCallId)) {
+					pairedToolCallIds.add(entry.message.toolCallId);
+				}
+			}
+			for (const callId of rangeToolCallIds) {
+				if (pairedToolCallIds.has(callId)) inFlightToolCallIds.add(callId);
+			}
+			if (includeLive && session.isStreaming) {
+				for (const toolCallId of session.runToolCallIds ?? []) inFlightToolCallIds.add(toolCallId);
+			}
+			if (includeLive) {
+				for (const toolCallId of runningToolCallIds) inFlightToolCallIds.add(toolCallId);
+				if (liveAssistantMessage?.role === "assistant") {
+					for (const part of liveAssistantMessage.content) {
+						if (part.type === "toolCall") inFlightToolCallIds.add(part.id);
+					}
+				}
+			}
+			const mainMessages =
+				entries.length === 0 && includeLive
+					? [...session.messages]
+					: buildTranscriptSessionContextRange(entries, start, end, inFlightToolCallIds).messages;
+			const mainToolCallIds = new Set(
+				mainMessages.flatMap(message =>
+					message.role === "assistant"
+						? message.content.flatMap(part => (part.type === "toolCall" ? [part.id] : []))
+						: [],
+				),
+			);
+			const priorCallIds = new Set(
+				mainMessages.flatMap(message => (message.role === "toolResult" ? [message.toolCallId] : [])),
+			);
+			for (const callId of mainToolCallIds) priorCallIds.delete(callId);
+			const nextCallIds = new Set(
+				mainMessages.flatMap(message =>
+					message.role === "assistant"
+						? message.content.flatMap(part => (part.type === "toolCall" ? [part.id] : []))
+						: [],
+				),
+			);
+			for (const message of mainMessages) {
+				if (message.role === "toolResult") nextCallIds.delete(message.toolCallId);
+			}
+
+			const contextBefore: Array<{ message: AgentMessage; entryId: string; entryIndex: number }> = [];
+			for (let index = start - 1; index >= 0 && priorCallIds.size > 0; index--) {
+				const entry = entries[index]!;
+				if (entry.type === "reset_boundary" || entry.type === "compaction") break;
+				if (entry.type !== "message") continue;
+				if (entry.message.role === "user") break;
+				if (entry.message.role !== "assistant") continue;
+				const paired = entry.message.content.some(part => part.type === "toolCall" && priorCallIds.has(part.id));
+				if (!paired) continue;
+				contextBefore.push({ message: entry.message, entryId: entry.id, entryIndex: index });
+				for (const part of entry.message.content) {
+					if (part.type === "toolCall") priorCallIds.delete(part.id);
+				}
+			}
+			contextBefore.reverse();
+
+			const contextAfter: Array<{ message: AgentMessage; entryId: string; entryIndex: number }> = [];
+			for (let index = end; index < entries.length && nextCallIds.size > 0; index++) {
+				const entry = entries[index]!;
+				if (entry.type === "reset_boundary" || entry.type === "compaction") break;
+				if (entry.type !== "message") continue;
+				if (entry.message.role === "user") break;
+				if (entry.message.role !== "toolResult" || !nextCallIds.delete(entry.message.toolCallId)) continue;
+				contextAfter.push({ message: entry.message, entryId: entry.id, entryIndex: index });
+			}
+
+			const sourceEntryIds = new Map<AgentMessage, string>();
+			const sourceEntryIndices = new Map<AgentMessage, number>();
+			const rewindEntryIds = new Set<string>();
+			for (let index = start; index < end; index++) {
+				const entry = entries[index]!;
+				if (entry.type === "message") {
+					const message =
+						mainMessages.find(candidate => candidate === entry.message) ??
+						mainMessages.find(
+							candidate =>
+								candidate.role === entry.message.role && candidate.timestamp === entry.message.timestamp,
+						);
+					if (message) {
+						sourceEntryIds.set(message, entry.id);
+						sourceEntryIndices.set(message, index);
+					}
+					rewindEntryIds.add(entry.id);
+				}
+				if (entry.type === "compaction") {
+					const message = mainMessages.find(
+						message =>
+							message.role === "compactionSummary" &&
+							Date.parse(entry.timestamp) === message.timestamp &&
+							entry.tokensBefore === message.tokensBefore,
+					);
+					if (message) {
+						sourceEntryIds.set(message, entry.id);
+						sourceEntryIndices.set(message, index);
+					}
+				}
+				if (entry.type === "branch_summary") {
+					const message = mainMessages.find(
+						candidate =>
+							candidate.role === "branchSummary" &&
+							candidate.fromId === entry.fromId &&
+							Date.parse(entry.timestamp) === candidate.timestamp,
+					);
+					if (message) {
+						sourceEntryIds.set(message, entry.id);
+						sourceEntryIndices.set(message, index);
+					}
+				}
+			}
+			for (const context of contextBefore) {
+				sourceEntryIds.set(context.message, context.entryId);
+				sourceEntryIndices.set(context.message, context.entryIndex);
+				rewindEntryIds.add(context.entryId);
+			}
+			for (const context of contextAfter) {
+				sourceEntryIds.set(context.message, context.entryId);
+				sourceEntryIndices.set(context.message, context.entryIndex);
+				rewindEntryIds.add(context.entryId);
+			}
+			const customEntries = entries.slice(start, end);
+			for (const message of mainMessages) {
+				if (message.role !== "custom") continue;
+				const matchingIndex = customEntries.findIndex(
+					entry =>
+						(entry.type === "custom_message" || entry.type === "custom") &&
+						entry.customType === message.customType &&
+						Date.parse(entry.timestamp) === message.timestamp &&
+						(entry.type === "custom" || JSON.stringify(entry.content) === JSON.stringify(message.content)),
+				);
+				if (matchingIndex >= 0) {
+					const source = customEntries[matchingIndex]!;
+					sourceEntryIds.set(message, source.id);
+					sourceEntryIndices.set(message, start + matchingIndex);
+					if (source.type === "custom_message") rewindEntryIds.add(source.id);
+					customEntries.splice(matchingIndex, 1);
+				}
+			}
+
+			const messages = [
+				...contextBefore.map(context => context.message),
+				...mainMessages,
+				...contextAfter.map(context => context.message),
+			];
+			const liveMessages: AgentMessage[] = [];
+			const projectedPartialToolCallIds = new Set<string>();
+			if (liveAssistantMessage && messages.includes(liveAssistantMessage)) {
+				liveAssistantMessage = undefined;
+				liveAssistantPendingPersistence = false;
+			} else if (includeLive && liveAssistantMessage) {
+				liveMessages.push(liveAssistantMessage);
+			}
 			for (const [toolCallId, liveResult] of liveToolResults) {
 				const terminalMessage = messages.find(
 					message => message.role === "toolResult" && message.toolCallId === toolCallId,
@@ -712,71 +988,113 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 					if (liveResult.message !== terminalMessage || liveResult.partial) {
 						liveToolResults.set(toolCallId, { message: terminalMessage, partial: false });
 					}
-				} else {
-					messages.push(liveResult.message);
+				} else if (includeLive) {
+					liveMessages.push(liveResult.message);
 					if (liveResult.partial) projectedPartialToolCallIds.add(toolCallId);
 				}
 			}
-		}
-		const ids = new Map<AgentMessage, string>();
-		messages.forEach((message, index) => {
-			let id = stableMessageIds.get(message);
-			if (!id) {
+			messages.push(...liveMessages);
+			const mainIds = new Map(mainMessages.map((message, index) => [message, index]));
+			const messageIds = new Map<AgentMessage, string>();
+			const messageEntryIds = new Map<AgentMessage, string>();
+			messages.forEach((message, index) => {
+				const entryId = sourceEntryIds.get(message);
+				if (entryId && rewindEntryIds.has(entryId)) messageEntryIds.set(message, entryId);
+				const mainIndex = mainIds.get(message);
+				const matchingRuntimeMessage =
+					message.role === "custom"
+						? session.messages.find(
+								candidate =>
+									candidate.role === "custom" &&
+									candidate.customType === message.customType &&
+									candidate.timestamp === message.timestamp &&
+									JSON.stringify(candidate.content) === JSON.stringify(message.content),
+							)
+						: undefined;
+				const stableId =
+					stableMessageIds.get(message) ??
+					(matchingRuntimeMessage ? stableMessageIds.get(matchingRuntimeMessage) : undefined);
+				const sourceIndex = sourceEntryIndices.get(message);
+				const liveIndex = liveMessages.indexOf(message);
+				const liveBaseIndex = Math.max(entries.length, start + mainMessages.length);
+				const messageIndex =
+					sourceIndex ?? (liveIndex >= 0 ? liveBaseIndex + liveIndex : start + (mainIndex ?? index));
 				const hasToolCall = message.role === "assistant" && message.content.some(part => part.type === "toolCall");
-				id = hasToolCall ? `m:${index}` : (persistedIds.get(message) ?? `m:${index}`);
-				stableMessageIds.set(message, id);
+				const messageId = stableId ?? (hasToolCall ? `m:${messageIndex}` : (entryId ?? `m:${messageIndex}`));
+				stableMessageIds.set(message, messageId);
+				messageIds.set(message, messageId);
+			});
+			const renderMessageIds = new Set(mainMessages.map(message => messageIds.get(message)!));
+			if (includeLive) for (const message of liveMessages) renderMessageIds.add(messageIds.get(message)!);
+			const sources = new Map<string, RemoteBlockTextSource>();
+			const projection = projectRemoteMessages({
+				sessionId,
+				messages,
+				messageIds,
+				messageEntryIds,
+				renderMessageIds,
+				rewindPointForEntry: (entryId, blockId) => getPointHandle(sessionId, entryId, blockId),
+				streaming: includeLive && session.isStreaming,
+				runningToolCallIds: includeLive ? runningToolCallIds : undefined,
+				partialToolCallIds: includeLive ? projectedPartialToolCallIds : undefined,
+				obfuscator: session.obfuscator,
+				taskResultMode: "receipt",
+				beforeBlockId: blockBefore,
+				limit,
+				onBlockProjected: (block, message) => {
+					if (block.kind !== "user" && block.kind !== "assistant") return;
+					const messageId = messageIds.get(message);
+					if (!messageId) return;
+					sources.set(block.blockId, {
+						message,
+						messageId,
+						branchRevision,
+						cold: !liveMessages.includes(message),
+					});
+				},
+			});
+			for (const block of projection.blocks) {
+				const source = sources.get(block.blockId);
+				if (source) blockTextSources.set(block.blockId, source);
 			}
-			ids.set(message, id);
+			while (blockTextSources.size > 100) blockTextSources.delete(blockTextSources.keys().next().value!);
+			return projection;
 		});
-		const visibleBlockIds = new Set<string>();
-		const projection = projectRemoteMessages({
-			sessionId,
-			messages,
-			messageIds: ids,
-			messageEntryIds: persistedIds,
-			rewindPointForEntry: (entryId, blockId) => getPointHandle(sessionId, entryId, blockId),
-			streaming: session.isStreaming,
-			runningToolCallIds,
-			partialToolCallIds: projectedPartialToolCallIds,
-			obfuscator: session.obfuscator,
-			taskResultMode: "receipt",
-			onBlockProjected: (block, message) => {
-				if (block.kind !== "user" && block.kind !== "assistant") return;
-				const messageId = ids.get(message);
-				if (!messageId) return;
-				visibleBlockIds.add(block.blockId);
-				const previous = blockTextSources.get(block.blockId);
-				if (
-					previous?.message === message &&
-					previous.messageId === messageId &&
-					previous.branchRevision === branchRevision
-				) {
-					if (previous.cachedBlock) previous.cachedBlock = block;
-					return;
-				}
-				blockTextSources.set(block.blockId, {
-					message,
-					messageId,
-					branchRevision,
-				});
-			},
-			before,
-			limit,
-		});
-		for (const blockId of blockTextSources.keys()) {
-			if (!visibleBlockIds.has(blockId)) blockTextSources.delete(blockId);
-		}
-		for (const [id, image] of projection.attachments) {
-			const size = base64ByteLength(image.data);
-			if (size !== undefined && size <= MAX_ATTACHMENT_BYTES) attachments.set(id, image);
-		}
-		while (attachments.size > 200) attachments.delete(attachments.keys().next().value!);
-		const beforeIndex = projection.before?.split(":").at(-1);
-		return {
-			...projection,
-			...(beforeIndex !== undefined ? { before: `${sessionId}:${branchRevision}:${beforeIndex}` } : {}),
-			branchRevision,
-		};
+	};
+
+	const recentTranscriptProjection = (limit: number) => {
+		const sessionId = session.sessionManager.getSessionId();
+		const branchRevision = session.sessionManager.branchNavigationRevision ?? 0;
+		const entries = session.sessionManager.getBranch();
+		const resetStart = historyResetStart(entries);
+		syncProjectionBranch(sessionId, branchRevision, resetStart);
+		refreshRuntimeMessageGeneration(entries);
+		const start = Math.max(resetStart, entries.length - REMOTE_HISTORY_SNAPSHOT_ENTRY_WINDOW);
+		const projection = coldHistoryPage(entries, start, entries.length, branchRevision, undefined, limit, true);
+		const blockBefore = projection.beforeBlockId;
+		const before =
+			blockBefore !== undefined
+				? encodeHistoryCursor({
+						sessionId,
+						branchRevision,
+						start,
+						end: entries.length,
+						resetStart,
+						branchLength: entries.length,
+						blockBefore,
+					})
+				: start > resetStart
+					? encodeHistoryCursor({
+							sessionId,
+							branchRevision,
+							start: Math.max(resetStart, start - REMOTE_HISTORY_ENTRY_PAGE_SIZE),
+							end: start,
+							resetStart,
+							branchLength: entries.length,
+						})
+					: undefined;
+		for (const [id, image] of projection.attachments) cacheAttachment(id, image);
+		return { ...projection, before, branchRevision };
 	};
 
 	const getAgents = (): RemoteAgent[] => {
@@ -1019,12 +1337,47 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		};
 	};
 
+	const resolveBlockTextSource = (
+		blockId: string,
+		branchRevision: number,
+		entries: readonly SessionEntry[],
+		resetStart: number,
+	): RemoteBlockTextSource | undefined => {
+		const entry = entries.find(
+			(candidate, index) =>
+				index >= resetStart &&
+				candidate.type === "message" &&
+				(blockId === candidate.id || blockId.startsWith(`${candidate.id}:`)),
+		);
+		if (entry?.type === "message") {
+			return { message: entry.message, messageId: entry.id, branchRevision, cold: true };
+		}
+		const match = /^m:(0|[1-9]\d*)(?::|$)/.exec(blockId);
+		if (match) {
+			const index = Number(match[1]);
+			const candidate = entries[index];
+			if (index >= resetStart && candidate?.type === "message") {
+				return { message: candidate.message, messageId: `m:${index}`, branchRevision, cold: true };
+			}
+		}
+		const liveMessages = [liveAssistantMessage, ...(entries.length === 0 ? session.messages : [])].filter(
+			(message): message is AgentMessage => message !== undefined,
+		);
+		for (const message of liveMessages) {
+			const messageId = stableMessageIds.get(message);
+			if (messageId && (blockId === messageId || blockId.startsWith(`${messageId}:`))) {
+				return { message, messageId, branchRevision };
+			}
+		}
+		return undefined;
+	};
+
 	return {
 		getSessionId: () => session.sessionManager.getSessionId(),
 		getStatus,
 		getBranchRevision: () => session.sessionManager.branchNavigationRevision ?? 0,
 		getSnapshot: () => {
-			const projection = currentProjection();
+			const projection = recentTranscriptProjection(REMOTE_HISTORY_SNAPSHOT_ENTRY_WINDOW);
 			const queued = session.getQueuedMessages?.();
 			return {
 				blocks: projection.blocks.map(block => ({
@@ -1072,42 +1425,117 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		getHistory: async (before, limit) => {
 			const currentSessionId = session.sessionManager.getSessionId();
 			const branchRevision = session.sessionManager.branchNavigationRevision ?? 0;
-			let end: number | undefined;
-			if (before) {
-				const parts = before.split(":");
-				const cursorSession = parts[0];
-				const cursorRevision = parts.length === 3 ? Number(parts[1]) : 0;
-				const cursorEnd = Number(parts.at(-1));
+			const pageLimit = Math.max(1, Math.min(50, limit));
+			const entries = session.sessionManager.getBranch();
+			const resetStart = historyResetStart(entries);
+			syncProjectionBranch(currentSessionId, branchRevision, resetStart);
+			refreshRuntimeMessageGeneration(entries);
+			let cursor: RemoteHistoryCursor | undefined;
+			if (before !== undefined) {
+				cursor = decodeHistoryCursor(before);
+				if (!cursor) {
+					return { blocks: [], branchRevision, stale: true };
+				}
 				if (
-					(parts.length !== 2 && parts.length !== 3) ||
-					cursorSession !== currentSessionId ||
-					cursorRevision !== branchRevision ||
-					!Number.isSafeInteger(cursorEnd) ||
-					cursorEnd < 0
+					cursor.sessionId !== currentSessionId ||
+					cursor.branchRevision !== branchRevision ||
+					cursor.resetStart !== resetStart ||
+					cursor.start < resetStart ||
+					cursor.start > cursor.end ||
+					cursor.end > cursor.branchLength ||
+					cursor.branchLength > entries.length
 				) {
 					return { blocks: [], branchRevision, stale: true };
 				}
-				end = cursorEnd;
 			}
-			const page = currentProjection(end, Math.max(1, Math.min(50, limit)));
-			return { blocks: page.blocks, rewindPoints: page.rewindPoints, before: page.before, branchRevision };
+
+			if (!cursor) {
+				const page = recentTranscriptProjection(pageLimit);
+				return {
+					blocks: page.blocks,
+					rewindPoints: page.rewindPoints,
+					before: page.before,
+					branchRevision: page.branchRevision,
+				};
+			}
+
+			let start = cursor.start;
+			let end = cursor.end;
+			let blockBefore = cursor.blockBefore;
+			while (end > resetStart || blockBefore !== undefined) {
+				const includeLive = end === entries.length;
+				const page = coldHistoryPage(entries, start, end, branchRevision, blockBefore, pageLimit, includeLive);
+				if (page.stale) return { blocks: [], branchRevision, stale: true };
+				if (page.blocks.length > 0) {
+					const next =
+						page.beforeBlockId !== undefined
+							? encodeHistoryCursor({
+									sessionId: currentSessionId,
+									branchRevision,
+									start,
+									end,
+									resetStart,
+									branchLength: cursor.branchLength,
+									blockBefore: page.beforeBlockId,
+								})
+							: start > resetStart
+								? encodeHistoryCursor({
+										sessionId: currentSessionId,
+										branchRevision,
+										start: Math.max(resetStart, start - REMOTE_HISTORY_ENTRY_PAGE_SIZE),
+										end: start,
+										resetStart,
+										branchLength: cursor.branchLength,
+									})
+								: undefined;
+					for (const [id, image] of page.attachments) {
+						cacheAttachment(id, image);
+					}
+					return {
+						blocks: page.blocks,
+						rewindPoints: page.rewindPoints,
+						before: next,
+						branchRevision,
+					};
+				}
+				if (blockBefore !== undefined) {
+					if (start === resetStart) break;
+					end = start;
+					start = Math.max(resetStart, end - REMOTE_HISTORY_ENTRY_PAGE_SIZE);
+					blockBefore = undefined;
+					continue;
+				}
+				if (start === resetStart) break;
+				end = start;
+				start = Math.max(resetStart, end - REMOTE_HISTORY_ENTRY_PAGE_SIZE);
+				blockBefore = undefined;
+			}
+			return { blocks: [], branchRevision };
 		},
 		getBlockText: (blockId, field) => {
+			const sessionId = session.sessionManager.getSessionId();
 			const branchRevision = session.sessionManager.branchNavigationRevision ?? 0;
-			const source = blockTextSources.get(blockId);
+			const entries = session.sessionManager.getBranch();
+			const resetStart = historyResetStart(entries);
+			syncProjectionBranch(sessionId, branchRevision, resetStart);
+			const source =
+				blockTextSources.get(blockId) ?? resolveBlockTextSource(blockId, branchRevision, entries, resetStart);
 			if (!source || source.branchRevision !== branchRevision) return undefined;
 			let block = source.cachedBlock;
 			if (!block) {
-				block = projectRemoteMessages({
-					sessionId: session.sessionManager.getSessionId(),
-					messages: [source.message],
-					messageIds: new Map([[source.message, source.messageId]]),
-					obfuscator: session.obfuscator,
-					targetBlockId: blockId,
-				}).blocks[0];
+				const project = () =>
+					projectRemoteMessages({
+						sessionId: session.sessionManager.getSessionId(),
+						messages: [source.message],
+						messageIds: new Map([[source.message, source.messageId]]),
+						obfuscator: session.obfuscator,
+						targetBlockId: blockId,
+					}).blocks[0];
+				block = source.cold ? readColdTransiently(project) : project();
 				if (!block) return undefined;
-				source.cachedBlock = block;
+				if (!source.cold) source.cachedBlock = block;
 			}
+			if (block.kind !== "user" && block.kind !== "assistant") return undefined;
 			if (field === "editableText" && block.kind !== "user") return undefined;
 			return block[field];
 		},

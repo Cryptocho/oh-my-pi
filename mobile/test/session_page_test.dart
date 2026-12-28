@@ -45,12 +45,32 @@ class ChatApp extends RemoteAppState {
     Set<String> failingAttachments = const {},
     Set<String> invalidAttachments = const {},
   }) {
-    client.failingAttachments.addAll(failingAttachments);
-    client.invalidAttachments.addAll(invalidAttachments);
+    _client = chatClient;
+    chatClient.failingAttachments.addAll(failingAttachments);
+    chatClient.invalidAttachments.addAll(invalidAttachments);
+  }
+
+  final ChatClient chatClient = ChatClient();
+  final _connections = StreamController<RemoteClient?>.broadcast(sync: true);
+  RemoteClient? _client;
+
+  @override
+  RemoteClient? get client => _client;
+
+  @override
+  Stream<RemoteClient?> get connectionEvents => _connections.stream;
+
+  void setClient(RemoteClient? next) {
+    _client = next;
+    notifyListeners();
+    _connections.add(next);
   }
 
   @override
-  final ChatClient client = ChatClient();
+  void dispose() {
+    unawaited(_connections.close());
+    super.dispose();
+  }
 }
 
 class ChatClient extends Fake implements RemoteClient {
@@ -64,6 +84,7 @@ class ChatClient extends Fake implements RemoteClient {
   final projectFileCursors = <String, String>{};
   final attachmentRequests = <String>[];
   final imageBegins = <JsonMap>[];
+  final historyRequests = <JsonMap>[];
   final blockTextResponses = <String, String>{};
   final resumeSessions = <JsonMap>[];
   final resumeSessionPages = <String, JsonMap>{};
@@ -75,6 +96,8 @@ class ChatClient extends Fake implements RemoteClient {
   bool failRewindOperation = false;
   bool rejectControlOpen = false;
   bool rejectNextMessage = false;
+  bool failNextHistoryRequest = false;
+  int subscribeCount = 0;
   final Set<String> failingAttachments = {};
   final Set<String> invalidAttachments = {};
   int branchRevision = 1;
@@ -96,7 +119,11 @@ class ChatClient extends Fake implements RemoteClient {
     int? afterSeq,
     List<String> recoverActionIds = const [],
     String? id,
-  }) async => 'subscribe';
+  }) async {
+    subscribeCount++;
+    return 'subscribe';
+  }
+
   @override
   Future<void> unsubscribe(String instanceId) async {}
   @override
@@ -221,6 +248,13 @@ class ChatClient extends Fake implements RemoteClient {
     JsonMap fields = const {},
   }) async {
     requests[type] = id ?? type;
+    if (type == 'history') {
+      historyRequests.add({'id': id, 'sessionId': sessionId, ...fields});
+      if (failNextHistoryRequest) {
+        failNextHistoryRequest = false;
+        throw StateError('history request failed');
+      }
+    }
     return id ?? type;
   }
 
@@ -379,6 +413,7 @@ Future<ChatClient> openChat(
   Set<String> invalidAttachments = const {},
   Map<String, String> blockTextResponses = const {},
   bool disableAnimations = false,
+  void Function(ChatApp app)? onAppCreated,
 }) async {
   tester.view.devicePixelRatio = devicePixelRatio;
   tester.view.physicalSize = size;
@@ -389,7 +424,8 @@ Future<ChatClient> openChat(
     failingAttachments: failingAttachments,
     invalidAttachments: invalidAttachments,
   );
-  app.client.blockTextResponses.addAll(blockTextResponses);
+  onAppCreated?.call(app);
+  app.chatClient.blockTextResponses.addAll(blockTextResponses);
   app.identityId = identityId;
   app.displayName = displayName;
   addTearDown(app.dispose);
@@ -422,7 +458,7 @@ Future<ChatClient> openChat(
         : RepaintBoundary(key: captureKey, child: appWidget),
   );
   await tester.pump();
-  app.client.deliver({
+  app.chatClient.deliver({
     'type': 'snapshot',
     'seq': 1,
     'blocks': blocks,
@@ -433,7 +469,7 @@ Future<ChatClient> openChat(
   });
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 300));
-  return app.client;
+  return app.chatClient;
 }
 
 JsonMap message(int id, String text, {String kind = 'assistant'}) => {
@@ -455,6 +491,401 @@ void main() {
       ..addFont(rootBundle.load('assets/fonts/OmpTitle.ttf'));
     await fontLoader.load();
   });
+
+  testWidgets(
+    'loading older history is tappable, reports failures, retries and preserves the visible row',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [message(1, '当前可见消息')],
+        snapshot: {'before': 'older-cursor', 'branchRevision': 1},
+      );
+      client.failNextHistoryRequest = true;
+      final scrollable = find.byType(CustomScrollView);
+      await tester.drag(scrollable, const Offset(0, 180));
+      await tester.pumpAndSettle();
+      final currentMessage = find.text('当前可见消息');
+      expect(currentMessage, findsOneWidget);
+      expect(find.text('无法载入更早的消息，请重试。'), findsOneWidget);
+      expect(find.text('重试加载更早的消息'), findsOneWidget);
+      expect(client.historyRequests, hasLength(1));
+      expect(client.historyRequests.single['before'], 'older-cursor');
+      final topBefore = tester.getTopLeft(currentMessage).dy;
+
+      await tester.tap(
+        find.ancestor(
+          of: find.text('重试加载更早的消息'),
+          matching: find.byType(TextButton),
+        ),
+      );
+      await tester.pump();
+      expect(client.historyRequests, hasLength(2));
+      final retryId = client.historyRequests.last['id']! as String;
+      client.deliver({
+        'type': 'history',
+        'id': retryId,
+        'sessionId': 'session',
+        'branchRevision': 1,
+        'blocks': [message(0, '更早的一条消息')],
+        'before': null,
+      });
+      await tester.pump();
+
+      expect(find.text('更早的一条消息'), findsOneWidget);
+      expect(find.text('重试加载更早的消息'), findsNothing);
+      expect(
+        (tester.getTopLeft(currentMessage).dy - topBefore).abs(),
+        lessThan(2),
+      );
+    },
+  );
+
+  testWidgets(
+    'late history responses cannot cross branch or session switches',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [message(1, '原分支消息')],
+        snapshot: {'before': 'old-cursor', 'branchRevision': 1},
+      );
+      final scrollable = find.byType(CustomScrollView);
+      await tester.drag(scrollable, const Offset(0, 180));
+      await tester.pump();
+      expect(client.historyRequests, hasLength(1));
+      final oldRequestId = client.historyRequests.single['id']! as String;
+
+      client.deliver({
+        'type': 'snapshot',
+        'seq': 2,
+        'branchRevision': 2,
+        'before': 'new-cursor',
+        'blocks': [message(2, '切换后的分支消息')],
+        'rights': {'mode': 'owner'},
+        'status': instance.status.toJson(),
+      });
+      await tester.pump();
+      client.deliver({
+        'type': 'history',
+        'id': oldRequestId,
+        'sessionId': 'session',
+        'branchRevision': 1,
+        'blocks': [message(0, '不应进入新分支的旧消息')],
+        'before': null,
+      });
+      await tester.pump();
+      expect(find.text('切换后的分支消息'), findsOneWidget);
+      expect(find.text('不应进入新分支的旧消息'), findsNothing);
+
+      await tester.drag(scrollable, const Offset(0, 180));
+      await tester.pumpAndSettle();
+      if (client.historyRequests.length == 1) {
+        final button = find.ancestor(
+          of: find.text('加载更早的消息'),
+          matching: find.byType(TextButton),
+        );
+        await tester.ensureVisible(button);
+        await tester.pump();
+        if (client.historyRequests.length == 1) {
+          await tester.tap(button);
+          await tester.pump();
+        }
+      }
+      expect(client.historyRequests, hasLength(2));
+      expect(client.historyRequests.last['before'], 'new-cursor');
+      final branchRequestId = client.historyRequests.last['id']! as String;
+      client.deliver({
+        'type': 'snapshot',
+        'sessionId': 'next-session',
+        'seq': 1,
+        'branchRevision': 1,
+        'before': 'next-cursor',
+        'blocks': [message(3, '切换会话后的消息')],
+        'rights': {'mode': 'owner'},
+        'status': {...instance.status.toJson(), 'sessionId': 'next-session'},
+      });
+      await tester.pump();
+      client.deliver({
+        'type': 'history',
+        'id': branchRequestId,
+        'sessionId': 'session',
+        'branchRevision': 2,
+        'blocks': [message(0, '不应进入新会话的历史')],
+        'before': null,
+      });
+      await tester.pump();
+      expect(find.text('切换会话后的消息'), findsOneWidget);
+      expect(find.text('不应进入新会话的历史'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'empty history page surfaces feedback without retrying in a loop',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [message(1, '当前消息')],
+        snapshot: {'before': 'same-cursor', 'branchRevision': 1},
+      );
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, 180));
+      await tester.pump();
+      final requestId = client.historyRequests.single['id']! as String;
+      client.deliver({
+        'type': 'history',
+        'id': requestId,
+        'sessionId': 'session',
+        'branchRevision': 1,
+        'blocks': const [],
+        'before': 'same-cursor',
+      });
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.text('桌面没有返回新的历史消息；可以重试。'), findsOneWidget);
+      expect(find.text('重试加载更早的消息'), findsOneWidget);
+      expect(client.historyRequests, hasLength(1));
+    },
+  );
+
+  testWidgets(
+    'reconnect continues before retained history and keeps its rewind points',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [message(1, '已有消息')],
+        snapshot: {'before': 'snapshot-cursor', 'branchRevision': 1},
+      );
+      final scrollable = find.byType(CustomScrollView);
+      await tester.drag(scrollable, const Offset(0, 180));
+      await tester.pump();
+      final initialRequestId = client.historyRequests.single['id']! as String;
+      client.deliver({
+        'type': 'history',
+        'id': initialRequestId,
+        'sessionId': 'session',
+        'branchRevision': 1,
+        'blocks': [message(0, '保留的历史消息')],
+        'rewindPoints': [
+          {
+            'blockId': '0',
+            'pointId': 'history-point',
+            'preview': '历史回退目标',
+            'targetKind': 'assistant',
+            'navigable': true,
+          },
+        ],
+        'before': 'history-cursor',
+      });
+      await tester.pump();
+
+      client.deliver({
+        'type': 'snapshot',
+        'seq': 2,
+        'branchRevision': 1,
+        'before': 'new-snapshot-cursor',
+        'blocks': [message(1, '已有消息'), message(2, '快照中的新消息')],
+        'rights': {'mode': 'owner'},
+        'status': instance.status.toJson(),
+        'rewindPoints': const [],
+      });
+      await tester.pump();
+
+      await tester.drag(scrollable, const Offset(0, 700));
+      await tester.pump();
+      expect(client.historyRequests, hasLength(2));
+      expect(client.historyRequests.last['before'], 'history-cursor');
+      client.deliver({
+        'type': 'history',
+        'id': client.historyRequests.last['id'],
+        'sessionId': 'session',
+        'branchRevision': 1,
+        'blocks': [message(-1, '更早一页')],
+        'before': null,
+      });
+      await tester.pump();
+
+      final archive = find.text('保留的历史消息');
+      await Scrollable.ensureVisible(tester.element(archive), alignment: 0.5);
+      await tester.longPress(archive);
+      await tester.pumpAndSettle();
+      expect(find.text('回退到这里'), findsOneWidget);
+      await tester.tap(find.text('回退到这里'));
+      await tester.pumpAndSettle();
+      expect(find.text('历史回退目标'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'non-overlapping snapshot discards exhausted history and uses its fresh cursor',
+    (tester) async {
+      final client = await openChat(
+        tester,
+        [message(1, '旧会话尾部')],
+        snapshot: {'before': 'initial-cursor', 'branchRevision': 1},
+      );
+      final scrollable = find.byType(CustomScrollView);
+      await tester.drag(scrollable, const Offset(0, 180));
+      await tester.pump();
+      final requestId = client.historyRequests.single['id']! as String;
+      client.deliver({
+        'type': 'history',
+        'id': requestId,
+        'sessionId': 'session',
+        'branchRevision': 1,
+        'blocks': [message(0, '已读完的历史页')],
+        'rewindPoints': [
+          {
+            'blockId': '0',
+            'pointId': 'exhausted-point',
+            'preview': '已结束分支中的回退点',
+            'targetKind': 'assistant',
+            'navigable': true,
+          },
+        ],
+        'before': null,
+      });
+      await tester.pump();
+
+      client.deliver({
+        'type': 'snapshot',
+        'seq': 2,
+        'branchRevision': 1,
+        'before': 'fresh-cursor',
+        'blocks': [message(9, '清理后的新历史窗口')],
+        'rights': {'mode': 'owner'},
+        'status': instance.status.toJson(),
+        'rewindPoints': const [],
+      });
+      await tester.pump();
+      expect(find.text('已读完的历史页'), findsNothing);
+      expect(find.text('清理后的新历史窗口'), findsOneWidget);
+
+      await tester.drag(scrollable, const Offset(0, 180));
+      await tester.pumpAndSettle();
+      if (client.historyRequests.length == 1) {
+        final button = find.ancestor(
+          of: find.text('加载更早的消息'),
+          matching: find.byType(TextButton),
+        );
+        await tester.ensureVisible(button);
+        await tester.pump();
+        if (client.historyRequests.length == 1) {
+          await tester.tap(button);
+          await tester.pump();
+        }
+      }
+      expect(client.historyRequests, hasLength(2));
+      expect(client.historyRequests.last['before'], 'fresh-cursor');
+    },
+  );
+
+  testWidgets(
+    'same-session reconnect preserves a multi-screen reading position; page recreation starts at latest',
+    (tester) async {
+      final blocks = List<JsonMap>.generate(
+        24,
+        (index) => message(index, 'row-$index ${'这一行用于占据消息空间。' * 8}'),
+      );
+      ChatApp? app;
+      final client = await openChat(
+        tester,
+        blocks,
+        snapshot: {'before': 'older-cursor', 'branchRevision': 1},
+        onAppCreated: (created) => app = created,
+      );
+      final scrollable = find.byType(CustomScrollView);
+      final scroll = tester.widget<CustomScrollView>(scrollable).controller!;
+      final latestOffset = scroll.position.pixels;
+      await tester.drag(scrollable, const Offset(0, 240));
+      await tester.pump();
+      expect(scroll.position.pixels, lessThan(latestOffset));
+
+      final viewport = tester.getRect(scrollable);
+      String? visibleRow;
+      double visibleTop = 0;
+      for (var index = 0; index < blocks.length; index++) {
+        final finder = find.textContaining('row-$index ');
+        if (finder.evaluate().isEmpty) continue;
+        final rect = tester.getRect(finder.first);
+        if (rect.overlaps(viewport)) {
+          visibleRow = 'row-$index ';
+          visibleTop = rect.top - viewport.top;
+          break;
+        }
+      }
+      expect(visibleRow, isNotNull);
+      final readingOffset = scroll.position.pixels;
+
+      expect(app!._connections.hasListener, isTrue);
+      final subscribesBeforeReconnect = client.subscribeCount;
+      app!.setClient(null);
+      await tester.pumpAndSettle();
+      app!.setClient(client);
+      await tester.runAsync(() async {
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+      });
+      await tester.pump();
+      expect(client.subscribeCount, greaterThan(subscribesBeforeReconnect));
+      client.deliver({
+        'type': 'snapshot',
+        'seq': 1,
+        'branchRevision': 1,
+        'before': 'older-cursor',
+        'blocks': blocks,
+        'rights': {'mode': 'owner'},
+        'status': instance.status.toJson(),
+        'agents': const [],
+        'todos': const [],
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump();
+
+      expect((scroll.position.pixels - readingOffset).abs(), lessThan(2));
+      final preservedFinder = find.textContaining(visibleRow!);
+      expect(preservedFinder, findsWidgets);
+      final currentViewport = tester.getRect(scrollable);
+      expect(
+        (tester.getRect(preservedFinder.first).top -
+                currentViewport.top -
+                visibleTop)
+            .abs(),
+        lessThan(2),
+      );
+
+      Navigator.of(tester.element(find.byType(SessionPage)))
+          .pushReplacementNamed('/session');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump();
+      expect(find.byType(SessionPage), findsOneWidget);
+      expect(find.textContaining('row-23 '), findsNothing);
+      client.deliver({
+        'type': 'snapshot',
+        'seq': 1,
+        'branchRevision': 1,
+        'before': 'older-cursor',
+        'blocks': blocks,
+        'rights': {'mode': 'owner'},
+        'status': instance.status.toJson(),
+        'agents': const [],
+        'todos': const [],
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump();
+      final latest = find.textContaining('row-23 ');
+      expect(latest, findsWidgets);
+      expect(
+        tester.getRect(latest.first).overlaps(tester.getRect(scrollable)),
+        isTrue,
+      );
+      final recreatedScroll = tester
+          .widget<CustomScrollView>(find.byType(CustomScrollView))
+          .controller!;
+      expect(recreatedScroll.position.extentAfter, lessThan(48));
+    },
+  );
 
   testWidgets('command sheet searches Imagine and waits for real host state', (
     tester,
