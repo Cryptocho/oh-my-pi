@@ -429,9 +429,13 @@ export class RemoteUsage
 		return this.#remote.call("usage.reports", {
 			provider: options?.provider,
 			background: options?.background,
+			includeResetUsage: options?.includeResetUsage,
 			signal: options?.signal,
 			baseUrls: baseUrlTable(this.#availability, options?.baseUrlResolver, options?.provider),
 		});
+	}
+	withResetUsageByRange(reports: readonly UsageReport[]): Promise<UsageReport[]> {
+		return this.#remote.call("usage.withResetUsageByRange", reports);
 	}
 	ingestHeaders(
 		provider: Provider,

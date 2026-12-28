@@ -11,6 +11,7 @@ import {
 	getProviderDetails,
 	type Model,
 	type ProviderDetails,
+	type ResetUsageRange,
 	resolveUsedFraction,
 	type UsageLimit,
 	type UsageReport,
@@ -992,7 +993,7 @@ export class CommandController {
 		});
 	}
 
-	async handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
+	async handleUsageCommand(reports?: UsageReport[] | null, resetUsageRange: ResetUsageRange = "30d"): Promise<void> {
 		let usageReports = reports ?? null;
 		if (!usageReports) {
 			const provider = this.ctx.session as {
@@ -1000,7 +1001,7 @@ export class CommandController {
 			};
 			if (!provider.fetchUsageReports) {
 				const sessionAiu = this.ctx.session.getSessionStats().aiu;
-				if (sessionAiu) this.ctx.showUsageDashboard([], sessionAiu);
+				if (sessionAiu) this.ctx.showUsageDashboard([], sessionAiu, resetUsageRange);
 				else this.ctx.showWarning("Usage reporting is not configured for this session.");
 				return;
 			}
@@ -1015,7 +1016,7 @@ export class CommandController {
 			}
 		}
 
-		this.ctx.showUsageDashboard(usageReports ?? [], this.ctx.session.getSessionStats().aiu);
+		this.ctx.showUsageDashboard(usageReports ?? [], this.ctx.session.getSessionStats().aiu, resetUsageRange);
 	}
 
 	handleHotkeysCommand(): void {

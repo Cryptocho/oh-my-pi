@@ -12,6 +12,7 @@ import type { OAuthCredentials } from "../registry/oauth/types";
 import { providerPauseReason } from "../registry/oauth";
 import type { Provider } from "../types";
 import { resolveUsedFraction } from "../usage";
+import { computeResetUsageByRange, isWeeklyUsageWindow, resetUsageHistoryKey } from "../usage-history";
 import type {
 	ClientUsageReport,
 	ClientUsageSummary,
@@ -152,6 +153,54 @@ function tagReportCredentialId(report: UsageReport | null, request: UsageRequest
 	if (!report || request.credentialId === undefined) return report;
 	if (report.metadata?.credentialId === request.credentialId) return report;
 	return { ...report, metadata: { ...report.metadata, credentialId: request.credentialId } };
+}
+
+function historyAccountKeyForReport(
+	report: UsageReport,
+	history: readonly UsageHistoryEntry[],
+	credentialKeys: ReadonlyMap<string, string>,
+): string | undefined {
+	const credentialId = report.metadata?.credentialId;
+	if (typeof credentialId === "number") {
+		const accountKey = credentialKeys.get(JSON.stringify([report.provider, credentialId]));
+		if (accountKey) return accountKey;
+	}
+
+	const scopeAccountIds = [
+		...new Set(report.limits.map(limit => limit.scope.accountId).filter((value): value is string => Boolean(value))),
+	];
+	const accountId =
+		(typeof report.metadata?.accountId === "string" && report.metadata.accountId) ||
+		(scopeAccountIds.length === 1 ? scopeAccountIds[0] : undefined);
+	const email =
+		typeof report.metadata?.email === "string" && report.metadata.email.trim()
+			? report.metadata.email.trim().toLowerCase()
+			: undefined;
+	const providerRows = history.filter(row => row.provider === report.provider);
+	if (!accountId && !email) {
+		const keys = new Set(providerRows.map(row => row.accountKey));
+		return keys.size === 1 ? keys.values().next().value : undefined;
+	}
+
+	const matches = new Set(
+		providerRows
+			.filter(
+				row => (!accountId || row.accountId === accountId) && (!email || row.email?.trim().toLowerCase() === email),
+			)
+			.map(row => row.accountKey),
+	);
+	return matches.size === 1 ? matches.values().next().value : undefined;
+}
+
+function mergeUsageHistoryEntries(
+	local: readonly UsageHistoryEntry[],
+	remote: readonly UsageHistoryEntry[],
+): UsageHistoryEntry[] {
+	const entries = new Map<string, UsageHistoryEntry>();
+	for (const entry of [...local, ...remote]) {
+		entries.set(JSON.stringify([entry.provider, entry.accountKey, entry.limitId, entry.recordedAt]), entry);
+	}
+	return [...entries.values()].sort((a, b) => a.recordedAt - b.recordedAt);
 }
 
 /** Usage reports: per-credential cached fetches, aggregate reports, header ingestion, history. */
@@ -1183,7 +1232,78 @@ export class UsageService implements UsageApi {
 	async reports(options?: UsageReportsOptions): Promise<UsageReport[] | null> {
 		const reports = await this.#fetchReports(options);
 		const derived = this.#blockReports(reports, options?.provider);
-		return derived.length === 0 ? reports : [...(reports ?? []), ...derived];
+		const combined = derived.length === 0 ? reports : [...(reports ?? []), ...derived];
+		return options?.includeResetUsage ? (combined ? await this.withResetUsageByRange(combined) : combined) : combined;
+	}
+
+	async withResetUsageByRange(reports: readonly UsageReport[]): Promise<UsageReport[]> {
+		if (reports.length === 0) return [];
+		let history = this.history();
+		try {
+			const brokerHistory = await this.#deps.store.fetchUsageHistory?.();
+			if (brokerHistory) history = mergeUsageHistoryEntries(history, brokerHistory);
+		} catch (error) {
+			this.logger?.debug("broker usage history read failed", { error: String(error) });
+		}
+		if (history.length === 0) return [...reports];
+		const credentialKeys = new Map<string, string>();
+		for (const provider of new Set(reports.map(report => report.provider))) {
+			for (const entry of this.#deps.pool.entries(provider)) {
+				credentialKeys.set(
+					JSON.stringify([provider, entry.id]),
+					usageCacheIdentity(buildUsageCredential(entry.credential)),
+				);
+			}
+		}
+		const accountKeys = reports.map(report => historyAccountKeyForReport(report, history, credentialKeys));
+		const weeklyWindows = new Map<string, { windowId?: string; windowDurationMs?: number }>();
+		for (const [index, report] of reports.entries()) {
+			const accountKey = accountKeys[index];
+			if (!accountKey) continue;
+			for (const limit of report.limits) {
+				const windowId = limit.window?.id ?? limit.scope.windowId;
+				const durationMs = limit.window?.durationMs;
+				if (!isWeeklyUsageWindow(windowId, durationMs, limit.window?.label)) continue;
+				const windowLabel = limit.window?.label ?? limit.window?.id ?? limit.scope.windowId;
+				weeklyWindows.set(resetUsageHistoryKey(report.provider, accountKey, limit.id, windowLabel), {
+					...(windowId ? { windowId } : {}),
+					...(durationMs !== undefined ? { windowDurationMs: durationMs } : {}),
+				});
+			}
+		}
+		const weeklyHistory = history.map(entry => {
+			const weeklyWindow = weeklyWindows.get(
+				resetUsageHistoryKey(entry.provider, entry.accountKey, entry.limitId, entry.windowLabel),
+			);
+			return weeklyWindow ? { ...entry, ...weeklyWindow } : entry;
+		});
+		const estimates = computeResetUsageByRange(weeklyHistory, Date.now());
+		return reports.map((report, index) => {
+			const accountKey = accountKeys[index];
+			const limits = report.limits.map(limit => {
+				const weeklyQuota = isWeeklyUsageWindow(
+					limit.window?.id ?? limit.scope.windowId,
+					limit.window?.durationMs,
+					limit.window?.label,
+				);
+				const resetUsageByRange =
+					weeklyQuota && accountKey
+						? estimates.get(
+								resetUsageHistoryKey(
+									report.provider,
+									accountKey,
+									limit.id,
+									limit.window?.label ?? limit.window?.id ?? limit.scope.windowId,
+								),
+							)
+						: undefined;
+				const trackedLimit = { ...limit };
+				delete trackedLimit.resetUsageByRange;
+				if (weeklyQuota && resetUsageByRange) trackedLimit.resetUsageByRange = resetUsageByRange;
+				return trackedLimit;
+			});
+			return { ...report, limits };
+		});
 	}
 
 	/**

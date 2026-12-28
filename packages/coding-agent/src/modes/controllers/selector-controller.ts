@@ -1,5 +1,5 @@
 import { type AgentMessage, type AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { Model, UsageReport } from "@oh-my-pi/pi-ai";
+import type { Model, ResetUsageRange, UsageReport } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -582,7 +582,7 @@ export class SelectorController {
 	 * idiom): compact subscriptions grid + daily activity heatmap, with the
 	 * classic full report one keypress away. Takes no transcript space.
 	 */
-	showUsageDashboard(reports: UsageReport[], sessionAiu?: AiuTotals): void {
+	showUsageDashboard(reports: UsageReport[], sessionAiu?: AiuTotals, resetUsageRange: ResetUsageRange = "30d"): void {
 		// Checked here, not before the fetch: a repeat `/usage` whose fetch lands
 		// while the first dashboard is open focuses it instead of stacking a copy.
 		const kind = "usage-dashboard";
@@ -614,6 +614,7 @@ export class SelectorController {
 		const dashboard = new UsageDashboardModel({
 			...data,
 			sessionAiu,
+			resetUsageRange,
 			renderDetail: (width, { reports: current, unavailableAccounts }) =>
 				renderUsageReports(
 					current,

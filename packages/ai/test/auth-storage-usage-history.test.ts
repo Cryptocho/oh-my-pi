@@ -102,9 +102,24 @@ describe("SqliteAuthCredentialStore usage history", () => {
 describe("AuthStorage usage history recording", () => {
 	let store: SqliteAuthCredentialStore;
 	let storage: AuthStorage;
+	let brokerHistory: UsageHistoryEntry[];
+	let brokerHistoryReads: number;
 
 	beforeEach(async () => {
 		store = new SqliteAuthCredentialStore(new Database(":memory:"));
+		brokerHistory = [];
+		brokerHistoryReads = 0;
+		const remoteHistoryStore = store as SqliteAuthCredentialStore & {
+			fetchUsageHistory?: (query?: { provider?: string; sinceMs?: number }) => Promise<UsageHistoryEntry[]>;
+		};
+		remoteHistoryStore.fetchUsageHistory = async query => {
+			brokerHistoryReads++;
+			return brokerHistory.filter(
+				row =>
+					(query?.provider === undefined || row.provider === query.provider) &&
+					(query?.sinceMs === undefined || row.recordedAt >= query.sinceMs),
+			);
+		};
 		await store.upsertAuthCredential("anthropic", {
 			type: "oauth",
 			access: "oat-1",
@@ -172,6 +187,88 @@ describe("AuthStorage usage history recording", () => {
 		const sevenDay = rows.find(row => row.limitId === "anthropic:7d");
 		expect(sevenDay?.usedFraction).toBeCloseTo(0.84);
 		expect(sevenDay?.status).toBe("warning");
+	});
+
+	it("reads broker history once, adds opt-in weekly estimates, and excludes 5h", async () => {
+		const now = Date.now();
+		const report: UsageReport = {
+			provider: "anthropic",
+			fetchedAt: now,
+			limits: [
+				{
+					id: "anthropic:secondary",
+					label: "7 Day",
+					scope: { provider: "anthropic", windowId: "7d" },
+					window: { id: "7d", label: "7 Day", durationMs: 7 * 24 * HOUR, resetsAt: now + 7 * 24 * HOUR },
+					amount: { usedFraction: 0.38, unit: "percent" },
+					status: "ok",
+				},
+				{
+					id: "anthropic:5h",
+					label: "5 Hour",
+					scope: { provider: "anthropic", windowId: "5h" },
+					window: { id: "5h", label: "5 Hour", durationMs: 5 * HOUR, resetsAt: now + 5 * HOUR },
+					amount: { usedFraction: 0.5, unit: "percent" },
+					status: "ok",
+				},
+			],
+		};
+		const fetchUsage = vi.spyOn(claudeUsage.claudeUsageProvider, "fetchUsage").mockImplementation(async () => report);
+
+		await storage.usage.reports();
+		const accountKey = storage.usage.history()[0]?.accountKey;
+		expect(accountKey).toBeDefined();
+		brokerHistory = [
+			entry({
+				recordedAt: now - 30 * 24 * HOUR,
+				accountKey: accountKey!,
+				limitId: "anthropic:primary",
+				label: "7 Day",
+				windowLabel: "7 Day",
+				usedFraction: 0,
+				resetsAt: now + 5 * 24 * HOUR,
+			}),
+			entry({
+				recordedAt: now - 3 * 24 * HOUR,
+				accountKey: accountKey!,
+				limitId: "anthropic:primary",
+				label: "7 Day",
+				windowLabel: "7 Day",
+				usedFraction: 0.88,
+				resetsAt: now - HOUR,
+			}),
+			entry({
+				recordedAt: now - 2 * 24 * HOUR,
+				accountKey: accountKey!,
+				limitId: "anthropic:primary",
+				label: "7 Day",
+				windowLabel: "7 Day",
+				usedFraction: 0.38,
+				resetsAt: now + 24 * HOUR,
+			}),
+			entry({
+				recordedAt: now - 2 * 24 * HOUR + 1,
+				accountKey: accountKey!,
+				limitId: "anthropic:primary",
+				label: "5 Hour",
+				windowLabel: "5 Hour",
+				usedFraction: 0.98,
+				resetsAt: now + 5 * HOUR,
+			}),
+		];
+		const reports = await storage.usage.reports({ includeResetUsage: true });
+		expect(fetchUsage).toHaveBeenCalledTimes(1);
+		expect(brokerHistoryReads).toBe(1);
+		const limits = reports?.[0]?.limits;
+		expect(limits?.find(limit => limit.id === "anthropic:secondary")?.resetUsageByRange?.["30d"]).toMatchObject({
+			consumed: expect.closeTo(1.26, 10),
+			perDay: expect.closeTo(1.26 / 30, 10),
+			utilization: expect.closeTo(1.26 / (30 / 7), 10),
+			unusedAtResets: expect.closeTo(0.12, 10),
+			cycles: 1,
+			days: 30,
+		});
+		expect(limits?.find(limit => limit.id === "anthropic:5h")?.resetUsageByRange).toBeUndefined();
 	});
 });
 

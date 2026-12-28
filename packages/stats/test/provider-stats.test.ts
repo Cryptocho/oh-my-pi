@@ -8,6 +8,8 @@ import {
 	getProviderWindowStats,
 } from "@oh-my-pi/omp-stats/aggregator";
 import { currentDb, initDb, insertMessageStats } from "@oh-my-pi/omp-stats/db";
+import { startServer } from "@oh-my-pi/omp-stats/server";
+import type { ProviderWindowStats } from "@oh-my-pi/omp-stats/shared-types";
 import type { MessageStats } from "@oh-my-pi/omp-stats/types";
 import {
 	computeUsageWindowStats,
@@ -614,6 +616,97 @@ describe("getProviderWeeklyValueStats", () => {
 });
 
 describe("getProviderDashboardStats", () => {
+	it("serves weekly estimates across the supported HTTP ranges, excluding 5h", async () => {
+		const now = Date.now();
+		const day = 24 * 60 * MINUTE;
+		const weekly = (daysAgo: number, usedFraction: number, resetAt: number) =>
+			snapshot(0, usedFraction, {
+				recordedAt: now - daysAgo * day,
+				limitId: "openai-codex:primary",
+				label: "Codex 7 Day",
+				windowLabel: "7 Day",
+				resetsAt: resetAt,
+			});
+		createAgentDb([
+			weekly(400, 0.4, now - 399 * day),
+			weekly(399, 0.3, now - 366 * day),
+			weekly(366, 0.5, now - 364 * day),
+			weekly(364, 0.2, now - 91 * day),
+			weekly(91, 0.2, now - 89 * day),
+			weekly(89, 0.4, now - 31 * day),
+			weekly(31, 0.2, now - 29 * day),
+			weekly(29, 0.4, now - 7 * day),
+			weekly(7, 0, now - 6 * day),
+			weekly(5, 0.3, now - 4 * day),
+			weekly(1, 0.5, now + 6 * day),
+			weekly(0.5, 0.5, now + 6 * day),
+			snapshot(8, 0.88, {
+				recordedAt: now - 8 * day,
+				accountKey: "acct-baseline-only",
+				limitId: "openai-codex:secondary",
+				label: "Codex 7 Day",
+				windowLabel: "7 Day",
+				resetsAt: now - 2 * day,
+			}),
+			snapshot(5, 0.5, {
+				recordedAt: now - 5 * day,
+				limitId: "openai-codex:primary",
+				label: "Codex 5 Hour",
+				windowLabel: "5 Hour",
+				resetsAt: now - 5 * day + 5 * 60 * MINUTE,
+			}),
+			snapshot(7, 0.9, {
+				recordedAt: now - day,
+				limitId: "openai-codex:primary",
+				label: "Codex 5 Hour",
+				windowLabel: "5 Hour",
+				resetsAt: now + 5 * MINUTE,
+			}),
+		]);
+
+		const server = await startServer(0, "127.0.0.1");
+		try {
+			for (const { range, days, consumed, cycles } of [
+				{ range: "7d", days: 7, consumed: 0.8, cycles: 2 },
+				{ range: "30d", days: 30, consumed: 1.2, cycles: 4 },
+				{ range: "90d", days: 90, consumed: 1.8, cycles: 6 },
+				{ range: "365d", days: 365, consumed: 2.2, cycles: 8 },
+				{ range: "all", days: 399.5, consumed: 3, cycles: 10 },
+				{ range: "123d", days: 1, consumed: 0, cycles: 0 }, // Unrecognized ranges fall back to 24h.
+			] as const) {
+				const response = await fetch(
+					`http://${server.hostname}:${server.port}/api/stats/provider-windows?range=${range}&provider=prov-a`,
+				);
+				expect(response.status).toBe(200);
+				const selected = (await response.json()) as ProviderWindowStats;
+				const weeklySeries = selected.usageSeries.find(series => series.weeklyQuota === true);
+				expect(weeklySeries?.resetUsage).toMatchObject({
+					consumed: expect.closeTo(consumed, 10),
+					perDay: expect.closeTo(consumed / days, 10),
+					utilization: expect.closeTo(consumed / (days / 7), 10),
+					days,
+					cycles,
+				});
+				if (range === "7d") {
+					const baselineOnly = selected.usageSeries.find(series => series.accountKey === "acct-baseline-only");
+					expect(baselineOnly?.resetUsage).toMatchObject({
+						consumed: 0,
+						unusedAtResets: expect.closeTo(0.12, 10),
+						cycles: 1,
+						days: 7,
+					});
+					expect(baselineOnly?.points).toEqual([]);
+					const fiveHour = selected.usageSeries.find(series => series.windowLabel.includes("5 Hour"));
+					expect(fiveHour).toBeDefined();
+					expect(fiveHour?.weeklyQuota).toBeUndefined();
+					expect(fiveHour?.resetUsage).toBeUndefined();
+				}
+			}
+		} finally {
+			server.stop();
+		}
+	});
+
 	it("aggregates per-provider totals, hourly burn, and window insights end to end", async () => {
 		await initDb();
 		insertMessageStats([

@@ -1,10 +1,11 @@
 /**
  * Provider subscription-window analytics for the stats dashboard.
  *
- * The auth layer appends one row to `usage_history` in agent.db every time a
- * provider usage report is fetched (see AuthStorage's usage recording). This
- * module reads those snapshots read-only and derives:
+ * The auth layer records provider usage snapshots in `usage_history`,
+ * coalescing ordinary same-hour polls but keeping both sides of resets.
+ * This module reads those snapshots and derives:
  *   - utilization series (used fraction over time per account and limit window),
+ *   - weekly consumption, utilization, and unused quota at observed resets,
  *   - per-window subscription insights: window-equivalents consumed, an
  *     estimate of how many tokens one full window buys, peak concurrent
  *     utilization across accounts, and the account count that peak implies.
@@ -14,6 +15,12 @@
  */
 import { Database } from "bun:sqlite";
 import { AuthBrokerClient, resolveAuthBrokerConfig } from "@oh-my-pi/pi-ai/auth-broker";
+import {
+	computeResetUsageEstimates,
+	isWeeklyUsageWindow,
+	resetUsageHistoryKey,
+	usageLimitWindowSeriesId,
+} from "@oh-my-pi/pi-ai/usage-history";
 import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
 import { getAgentDbPath, logger } from "@oh-my-pi/pi-utils";
 import type { ProviderWindowInsight, UsageWindowPoint, UsageWindowSeries } from "./shared-types";
@@ -250,9 +257,6 @@ function windowDisplayLabel(row: UsageSnapshotRow): string {
 	return `${label} · ${windowLabel}`;
 }
 
-/** Trailing limit-id segment naming the report slot a window arrived in, not the quota itself. */
-const POSITIONAL_SLOT = /:(?:primary|secondary)$/;
-
 /**
  * Cross-account identity of one limit window: usually the limit id. Positional
  * ids (Codex's `openai-codex:primary`) name a slot, not a window — a Team plan
@@ -264,8 +268,7 @@ const POSITIONAL_SLOT = /:(?:primary|secondary)$/;
  * raw id rather than having its window guessed from the slot.
  */
 function windowKeyOf(row: UsageSnapshotRow): string {
-	if (!row.windowLabel || !POSITIONAL_SLOT.test(row.limitId)) return row.limitId;
-	return `${row.limitId.replace(POSITIONAL_SLOT, "")}:${row.windowLabel}`;
+	return usageLimitWindowSeriesId(row.limitId, row.windowLabel);
 }
 
 /**
@@ -288,7 +291,19 @@ function windowKeyOf(row: UsageSnapshotRow): string {
 export function computeUsageWindowStats(
 	rows: UsageSnapshotRow[],
 	tokensByProvider: ReadonlyMap<string, number>,
+	resetHistoryRows?: UsageSnapshotRow[],
+	resetSinceMs = 0,
+	nowMs = Date.now(),
+	periodDays?: number,
 ): UsageWindowStats {
+	const resetUsage = resetHistoryRows
+		? computeResetUsageEstimates(
+				resetHistoryRows.map(row => ({ ...row, limitId: windowKeyOf(row) })),
+				resetSinceMs,
+				nowMs,
+				periodDays,
+			)
+		: undefined;
 	const groups = new Map<string, WindowGroup>();
 	for (const row of rows) {
 		const windowKey = windowKeyOf(row);
@@ -328,6 +343,10 @@ export function computeUsageWindowStats(
 				usedFraction: row.usedFraction,
 				exhausted: isExhausted(row.usedFraction, row.status),
 			}));
+			const resetEstimate = resetUsage?.get(
+				resetUsageHistoryKey(group.provider, account.accountKey, group.windowKey),
+			);
+			const weeklyQuota = account.rows.some(row => isWeeklyUsageWindow(undefined, undefined, row.windowLabel));
 			usageSeries.push({
 				provider: group.provider,
 				accountKey: account.accountKey,
@@ -335,6 +354,8 @@ export function computeUsageWindowStats(
 				windowKey: group.windowKey,
 				windowLabel: group.windowLabel,
 				points: downsamplePoints(points),
+				...(weeklyQuota ? { weeklyQuota: true } : {}),
+				...(weeklyQuota && resetEstimate ? { resetUsage: resetEstimate } : {}),
 			});
 
 			let prevFraction: number | null = null;
@@ -370,6 +391,38 @@ export function computeUsageWindowStats(
 			idealAccounts: Math.max(1, Math.ceil(peak / TARGET_PEAK_UTILIZATION)),
 			exhaustedEvents,
 		});
+	}
+
+	if (resetUsage && resetHistoryRows) {
+		const existingSeries = new Set(
+			usageSeries.map(series =>
+				resetUsageHistoryKey(series.provider, series.accountKey, series.windowKey, series.windowLabel),
+			),
+		);
+		const baselineOnly = new Map<string, UsageSnapshotRow>();
+		for (const row of resetHistoryRows) {
+			if (!isWeeklyUsageWindow(undefined, undefined, row.windowLabel)) continue;
+			const windowKey = windowKeyOf(row);
+			const key = resetUsageHistoryKey(row.provider, row.accountKey, windowKey, row.windowLabel);
+			if (!resetUsage.has(key) || existingSeries.has(key)) continue;
+			const previous = baselineOnly.get(key);
+			if (!previous || row.recordedAt > previous.recordedAt) baselineOnly.set(key, row);
+		}
+		for (const [key, row] of baselineOnly) {
+			const estimate = resetUsage.get(key);
+			if (!estimate) continue;
+			const windowKey = windowKeyOf(row);
+			usageSeries.push({
+				provider: row.provider,
+				accountKey: row.accountKey,
+				accountLabel: row.email ?? row.accountId ?? row.accountKey,
+				windowKey,
+				windowLabel: windowDisplayLabel(row),
+				points: [],
+				weeklyQuota: true,
+				resetUsage: estimate,
+			});
+		}
 	}
 
 	usageSeries.sort(

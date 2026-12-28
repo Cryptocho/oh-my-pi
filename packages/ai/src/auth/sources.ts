@@ -483,6 +483,7 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 	readonly invalidateUsageCache?: CredentialUpstream["invalidateUsageCache"];
 	readonly prepareForRequest?: CredentialUpstream["prepareForRequest"];
 	readonly fetchUsageReports?: CredentialUpstream["fetchUsageReports"];
+	readonly fetchUsageHistory?: CredentialUpstream["fetchUsageHistory"];
 	readonly getUsageReport?: CredentialUpstream["getUsageReport"];
 	readonly knownUsageReport?: CredentialUpstream["knownUsageReport"];
 	readonly localUsageProviders?: CredentialUpstream["localUsageProviders"];
@@ -515,6 +516,7 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 			this.invalidateUsageCache = (...args) => base.invalidateUsageCache(...args);
 		}
 		if (has(base, "fetchUsageReports")) this.fetchUsageReports = (...args) => base.fetchUsageReports(...args);
+		if (has(base, "fetchUsageHistory")) this.fetchUsageHistory = (...args) => base.fetchUsageHistory(...args);
 		if (has(base, "localUsageProviders")) this.localUsageProviders = () => base.localUsageProviders();
 
 		// Leases serve base rows only: lent rows never exchange a token.

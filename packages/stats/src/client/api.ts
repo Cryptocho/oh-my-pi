@@ -13,6 +13,7 @@ import type {
 	ProviderDashboardStats,
 	ProviderWindowStats,
 	ProviderWeeklyValueStats,
+	ProviderWindowRange,
 	RequestDetails,
 	SessionSummary,
 	SessionTrace,
@@ -234,7 +235,7 @@ export async function getProviderRoster(signal?: AbortSignal): Promise<{ provide
 
 /** Subscription-window insights (all providers) plus utilization series for `provider` only. */
 export async function getProviderWindowStats(
-	range: TimeRange,
+	range: ProviderWindowRange,
 	provider: string | null,
 	signal?: AbortSignal,
 ): Promise<ProviderWindowStats> {

@@ -37,7 +37,13 @@ import type {
 import { refreshProviderOAuthToken } from "../registry/oauth";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
-import type { ClientUsageIdentity, ObservedUsageEntry, UsageReport } from "../usage";
+import type {
+	ClientUsageIdentity,
+	ObservedUsageEntry,
+	UsageHistoryEntry,
+	UsageHistoryQuery,
+	UsageReport,
+} from "../usage";
 import { AuthBrokerUnservedProviderError, type RemoteAuthCredentialStore } from "./remote-store";
 
 /** Providers whose logins never reach the broker: their refresh token is bound to a key that stays on this machine. */
@@ -357,6 +363,22 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		if (provider !== undefined && this.#localProviders.has(provider)) return [];
 		const reports = await this.#broker.fetchUsageReports(signal, provider);
 		return reports && reports.filter(report => !this.#localProviders.has(report.provider));
+	}
+
+	async fetchUsageHistory(query?: UsageHistoryQuery, signal?: AbortSignal): Promise<UsageHistoryEntry[]> {
+		if (query?.provider !== undefined) {
+			return this.#localProviders.has(query.provider)
+				? this.#local.listUsageHistory(query)
+				: this.#broker.fetchUsageHistory(query, signal);
+		}
+		const localProviders = this.#localProviders;
+		const [broker, local] = await Promise.all([
+			this.#broker.fetchUsageHistory(query, signal),
+			Promise.resolve(this.#local.listUsageHistory(query).filter(entry => localProviders.has(entry.provider))),
+		]);
+		return [...broker.filter(entry => !localProviders.has(entry.provider)), ...local].sort(
+			(a, b) => a.recordedAt - b.recordedAt,
+		);
 	}
 
 	async getUsageReport(

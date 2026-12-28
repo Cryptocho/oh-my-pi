@@ -6,17 +6,27 @@
  * both read {@link UsageDashboardModel}.
  */
 import * as os from "node:os";
-import { resolveUsedFraction, type UsageLimit, type UsageReport } from "@oh-my-pi/pi-ai";
+import {
+	RESET_USAGE_RANGES,
+	resolveUsedFraction,
+	type ResetUsageEstimate,
+	type ResetUsageRange,
+	type UsageLimit,
+	type UsageReport,
+} from "@oh-my-pi/pi-ai";
 import { signal, untrack } from "@oh-my-pi/pi-tui";
-import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { UnavailableUsageAccount } from "../../../modes/view-model/overlays/usage-dashboard";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { sanitizeDisplayLine } from "../../../extensibility/inventory/display-text";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../../slash-commands/helpers/usage-amounts";
 import {
 	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
 	formatLimitTitle,
+	formatResetUsageEstimate,
+	isWeeklyUsageLimit,
 	summarizeUsageResetCredits,
 	type UsageResetSummary,
 } from "../../../session/usage-display";
@@ -45,6 +55,10 @@ export interface QuotaRow {
 	readonly windowTag?: string;
 	/** Mean used fraction (0..1, above 1 = overage); undefined when no account reports one. */
 	readonly fraction: number | undefined;
+	/** Account-day-weighted weekly consumption and total reset loss by history range. */
+	readonly resetUsageByRange?: UsageLimit["resetUsageByRange"];
+	/** Only weekly quotas get the new historical analytics. */
+	readonly weekly: boolean;
 	readonly status: LimitStatus;
 	/** Countdown of the fullest account's reset, when in the future. */
 	readonly resetMs?: number;
@@ -141,12 +155,66 @@ export function bucketKey(label: string, limit: UsageLimit): string {
 	return limit.scope.sharedGroup ?? `${label}|${limit.window?.id ?? limit.scope.windowId ?? "default"}|${limit.id}`;
 }
 
+function limitWindowKey(limit: UsageLimit): string {
+	return limit.window?.id ?? limit.scope.windowId ?? "default";
+}
+
+function resetUsageByRangeFor(limits: readonly UsageLimit[], windowKey: string): UsageLimit["resetUsageByRange"] {
+	const result: NonNullable<UsageLimit["resetUsageByRange"]> = {};
+	for (const range of RESET_USAGE_RANGES) {
+		const histories = limits
+			.filter(limit => isWeeklyUsageLimit(limit) && limitWindowKey(limit) === windowKey)
+			.map(limit => limit.resetUsageByRange?.[range])
+			.filter((history): history is ResetUsageEstimate => history !== undefined);
+		const consumed = histories.reduce((total, history) => total + history.consumed, 0);
+		const days = histories.reduce((total, history) => total + history.days, 0);
+		const cycles = histories.reduce((total, history) => total + history.cycles, 0);
+		if (histories.length > 0 && days > 0) {
+			const perDay = consumed / days;
+			result[range] = {
+				consumed,
+				perDay,
+				utilization: perDay * 7,
+				unusedAtResets: histories.reduce((total, history) => total + history.unusedAtResets, 0),
+				cycles,
+				days,
+			};
+		}
+	}
+	return Object.keys(result).length > 0 ? result : undefined;
+}
+
 function accountIdentity(report: UsageReport, index: number): string {
 	const metadata = report.metadata;
 	const pick = (value: unknown) => (typeof value === "string" && value ? value : undefined);
 	return (
 		pick(metadata?.email) ?? pick(metadata?.accountId) ?? report.limits[0]?.scope.accountId ?? `account ${index + 1}`
 	);
+}
+
+function resetHistoryDetailLines(reports: readonly UsageReport[], width: number, range: ResetUsageRange): string[] {
+	const rows = bindExhaustedUsageWindows(collapseSharedUsageReports([...reports])).flatMap((report, index) =>
+		report.limits.flatMap(limit => {
+			if (!isWeeklyUsageLimit(limit)) return [];
+			const window = limit.window?.label ?? limit.window?.id ?? limit.scope.windowId;
+			const identity = [
+				providerDisplayName(report.provider),
+				accountIdentity(report, index),
+				formatLimitTitle(limit),
+				...(window ? [window] : []),
+			]
+				.map(sanitizeDisplayLine)
+				.join(" · ");
+			return [`${identity}: ${formatResetUsageEstimate(range, limit.resetUsageByRange?.[range])}`];
+		}),
+	);
+	if (rows.length === 0) return [];
+	const contentWidth = Math.max(1, width - 2);
+	return [
+		"",
+		"Reset history by account/window",
+		...rows.flatMap(row => wrap(row, contentWidth).map(line => `  ${line}`)),
+	];
 }
 
 function resetCreditsOf(reports: readonly UsageReport[], nowMs: number): ResetCredits | undefined {
@@ -215,11 +283,15 @@ export function buildProviderCards(
 			for (const limit of limits) {
 				if ((resolveUsedFraction(limit) ?? -1) > (resolveUsedFraction(fullest) ?? -1)) fullest = limit;
 			}
+			const weekly = isWeeklyUsageLimit(fullest);
+			const resetUsageByRange = weekly ? resetUsageByRangeFor(limits, limitWindowKey(fullest)) : undefined;
 			const resetsAt = fullest.window?.resetsAt;
 			return {
 				label,
 				tag: fullest.window ? windowTag(fullest.window) : undefined,
 				fraction,
+				resetUsageByRange,
+				weekly,
 				status: aggregateStatus(limits),
 				allowance: provider === "google-ai-ultra" ? fullest : undefined,
 				resetMs: resetsAt !== undefined && resetsAt > nowMs ? resetsAt - nowMs : undefined,
@@ -460,6 +532,8 @@ export interface UsageDashboardData {
 export interface UsageDashboardOptions extends UsageDashboardData {
 	/** The full `/usage` report of `reports` for Details, per content width. */
 	readonly renderDetail: (width: number, data: UsageDashboardData) => string;
+	/** Initially selected range for historical weekly quota estimates. */
+	readonly resetUsageRange?: ResetUsageRange;
 	/**
 	 * Stream daily activity: push stored rows at once, again after a sync.
 	 * Rejecting before any push shows the history as unavailable; after one,
@@ -482,6 +556,7 @@ export class UsageDashboardModel {
 	cards!: ProviderCard[];
 	nowMs!: number;
 	view: UsageView = "overview";
+	resetUsageRange: ResetUsageRange;
 	/** Terminal scroll of the body (clamped by the painter per width). */
 	scroll = 0;
 	/** Body rows of the last paint (paging). */
@@ -500,6 +575,7 @@ export class UsageDashboardModel {
 	readonly loaded: Promise<void>;
 
 	constructor(readonly options: UsageDashboardOptions) {
+		this.resetUsageRange = options.resetUsageRange ?? "30d";
 		this.data = {
 			reports: options.reports,
 			unavailableAccounts: options.unavailableAccounts,
@@ -555,7 +631,10 @@ export class UsageDashboardModel {
 		if (this.#detail?.width !== width) {
 			this.#detail = {
 				width,
-				lines: this.options.renderDetail(width, this.data).split("\n"),
+				lines: [
+					...this.options.renderDetail(width, this.data).split("\n"),
+					...resetHistoryDetailLines(this.data.reports, width, this.resetUsageRange),
+				],
 			};
 		}
 		return this.#detail.lines;
@@ -564,6 +643,13 @@ export class UsageDashboardModel {
 	setView(view: UsageView): void {
 		this.view = view;
 		this.scroll = 0;
+		this.touch();
+	}
+
+	setResetUsageRange(range: ResetUsageRange): void {
+		if (this.resetUsageRange === range) return;
+		this.resetUsageRange = range;
+		this.#detail = null;
 		this.touch();
 	}
 
@@ -607,6 +693,7 @@ export class UsageDashboardModel {
 	key(id: string): boolean {
 		const key = listKeyId(id);
 		const rows = this.viewportRows;
+		const rangeIndex = RESET_USAGE_RANGES.findIndex((range, index) => key === String(index + 1));
 		const scroll: Record<string, number> = {
 			up: -1,
 			down: 1,
@@ -614,7 +701,8 @@ export class UsageDashboardModel {
 			pageDown: rows,
 			home: -Infinity,
 		};
-		if (Object.hasOwn(scroll, key)) this.scrollBy(scroll[key]!);
+		if (rangeIndex >= 0) this.setResetUsageRange(RESET_USAGE_RANGES[rangeIndex]!);
+		else if (Object.hasOwn(scroll, key)) this.scrollBy(scroll[key]!);
 		else if (key === "end") this.scrollBy(Number.MAX_SAFE_INTEGER);
 		else if (key === "escape" || key === "q") this.back();
 		else if (key === "r") void this.refresh();

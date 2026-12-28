@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * `/usage`: a toolbar (Overview/Details tabs, report freshness, Refresh),
- * then the Overview — headline figures, one row per provider with quotas,
+ * `/usage`: a toolbar (Overview/Details and reset-history range, freshness,
+ * Refresh), then the Overview — headline figures, one row per provider with quotas,
  * footnotes naming the rest, a year of daily activity — or Details, the
  * per-provider limit tables; Close at the foot.
  *
@@ -9,7 +9,13 @@
  * (`styles/panels/usage-dashboard.ts`): provider cards in columns, a
  * width-fitted calendar, the classic report under Details.
  */
-import { resolveUsedFraction, type UsageModelShare, type UsageReport } from "@oh-my-pi/pi-ai";
+import {
+	RESET_USAGE_RANGES,
+	resolveUsedFraction,
+	type ResetUsageRange,
+	type UsageModelShare,
+	type UsageReport,
+} from "@oh-my-pi/pi-ai";
 import { type JSXNode, untrack } from "@oh-my-pi/pi-tui";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTableColumn, TspText, TspTone } from "@oh-my-pi/pi-wire";
@@ -21,7 +27,9 @@ import {
 	formatAllowance,
 	formatLimitTitle,
 	formatModelShare,
+	formatResetUsageEstimate,
 	isCriticalAllowance,
+	isWeeklyUsageLimit,
 	shownWindowLabel,
 	summarizeUsageResetCredits,
 	usageUnavailable,
@@ -156,22 +164,34 @@ function Head(props: { readonly model: UsageDashboardModel }): JSXNode {
 		];
 	}
 	return (
-		<row key="head" role="omp.usage.head" gap="md" align="center">
-			<tabs
-				key="tabs"
-				items={[
-					{ id: "overview", label: "Overview" },
-					{ id: "detail", label: "Details" },
-				]}
-				active={model.view}
-				variant={segmentedVariant}
-			/>
-			<spacer grow={1} />
-			<row key="checked" gap="xs" align="baseline" shrink={1}>
-				{checked}
+		<col key="head" role="omp.usage.head" gap="xs">
+			<row key="toolbar" gap="md" align="center">
+				<tabs
+					key="tabs"
+					items={[
+						{ id: "overview", label: "Overview" },
+						{ id: "detail", label: "Details" },
+					]}
+					active={model.view}
+					variant={segmentedVariant}
+				/>
+				<spacer grow={1} />
+				<row key="checked" gap="xs" align="baseline" shrink={1}>
+					{checked}
+				</row>
+				{model.options.refresh && <ActionButton id="refresh" label="Refresh" title="Refresh  r" keys={["r"]} />}
 			</row>
-			{model.options.refresh && <ActionButton id="refresh" label="Refresh" title="Refresh  r" keys={["r"]} />}
-		</row>
+			<row key="reset-range" role="omp.usage.range" gap="sm" align="center">
+				<text spans={dim("Reset history")} />
+				<tabs
+					key="range-tabs"
+					items={RESET_USAGE_RANGES.map(range => ({ id: range, label: range }))}
+					active={model.resetUsageRange}
+					variant={segmentedVariant}
+				/>
+				<text spans={dim("(1–5)")} />
+			</row>
+		</col>
 	);
 }
 
@@ -315,36 +335,51 @@ function QuotaWindow(props: { readonly model: UsageDashboardModel; readonly row:
 	if (row.windowTag) label.push({ s: "dim", t: ` ${sanitizeDisplayLine(row.windowTag)}` });
 	const reset = row.resetMs === undefined ? undefined : resetLabel(props.model.nowMs, row.resetMs);
 	return (
-		<row key={`w${props.index}`} role="omp.usage.window" gap="md" align="center">
-			<text role="omp.usage.label" spans={label} truncate="end" title={sanitizeDisplayLine(row.label)} />
-			{row.fraction === undefined ? (
+		<col key={`w${props.index}`} role="omp.usage.window" gap="xs">
+			<row key="quota" gap="md" align="center">
+				<text role="omp.usage.label" spans={label} truncate="end" title={sanitizeDisplayLine(row.label)} />
+				{row.fraction === undefined ? (
+					<text
+						role="omp.usage.amount"
+						spans={[
+							{
+								s: pressureTone(row.status) ?? "muted",
+								t: amountText(row.amount, row.status, true),
+							},
+						]}
+						truncate="end"
+					/>
+				) : (
+					[
+						<meter
+							value={Math.min(Math.max(row.fraction, 0), 1)}
+							style="bar"
+							size="md"
+							tone={critical ? "error" : meterTone(row.status)}
+						/>,
+						row.allowance ? (
+							<text spans={allowanceSpans(row.allowance)} />
+						) : (
+							<text role="omp.usage.pct" spans={leftSpans(row.fraction, row.status)} />
+						),
+						reset && <text role="omp.usage.reset" spans={dim(reset.text)} title={reset.title} />,
+					]
+				)}
+			</row>
+			{row.weekly && (
 				<text
-					role="omp.usage.amount"
-					spans={[
-						{
-							s: pressureTone(row.status) ?? "muted",
-							t: amountText(row.amount, row.status, true),
-						},
-					]}
-					truncate="end"
+					role="omp.usage.reset-history"
+					spans={dim(
+						formatResetUsageEstimate(
+							props.model.resetUsageRange,
+							row.resetUsageByRange?.[props.model.resetUsageRange],
+							"account-day",
+						),
+					)}
+					wrap="word"
 				/>
-			) : (
-				[
-					<meter
-						value={Math.min(Math.max(row.fraction, 0), 1)}
-						style="bar"
-						size="md"
-						tone={critical ? "error" : meterTone(row.status)}
-					/>,
-					row.allowance ? (
-						<text spans={allowanceSpans(row.allowance)} />
-					) : (
-						<text role="omp.usage.pct" spans={leftSpans(row.fraction, row.status)} />
-					),
-					reset && <text role="omp.usage.reset" spans={dim(reset.text)} title={reset.title} />,
-				]
 			)}
-		</row>
+		</col>
 	);
 }
 
@@ -642,9 +677,13 @@ function accountLabel(report: UsageReport, projectId: string | undefined, index:
 
 const LIMIT_COLUMNS: TspTableColumn[] = [
 	{ id: "limit", head: "Limit", grow: 1, priority: 4 },
-	{ id: "account", head: "Account", truncate: "middle", priority: 1 },
+	{ id: "account", head: "Account", truncate: "middle", priority: 2 },
 	{ id: "left", head: "Left", align: "end", priority: 3 },
 	{ id: "reset", head: "Resets", align: "end", priority: 2 },
+];
+const LIMIT_COLUMNS_WITH_HISTORY: TspTableColumn[] = [
+	...LIMIT_COLUMNS,
+	{ id: "history", head: "Reset history", priority: 1, truncate: "end" },
 ];
 
 function DetailReport(props: { readonly model: UsageDashboardModel; readonly card: ProviderCard }): JSXNode {
@@ -730,11 +769,19 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 					resetsAt !== undefined && resetsAt > nowMs
 						? dim(`${limit.window?.resetLabel ?? "resets"} in ${formatDuration(resetsAt - nowMs)}`)
 						: "",
+				history: dim(
+					isWeeklyUsageLimit(limit)
+						? formatResetUsageEstimate(model.resetUsageRange, limit.resetUsageByRange?.[model.resetUsageRange])
+						: "",
+				),
 			});
 			for (const note of limit.notes ?? []) limitNotes.add(sanitizeDisplayLine(note));
 		}
 	}
 	const rows: { id: string; cells: Record<string, TspText> }[] = [];
+	const limitColumns = reports.some(report => report.limits.some(isWeeklyUsageLimit))
+		? LIMIT_COLUMNS_WITH_HISTORY
+		: LIMIT_COLUMNS;
 	for (const bucket of buckets.values()) {
 		for (const [index, cells] of bucket.rows.entries()) {
 			const limit: TspSpan[] =
@@ -770,7 +817,7 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 					))
 				: buckets.size > 0
 					? [
-							<table key="limits" cols={LIMIT_COLUMNS} rows={rows} role="omp.usage.limits" />,
+							<table key="limits" cols={limitColumns} rows={rows} role="omp.usage.limits" />,
 							[...limitNotes].map(note => <text spans={[{ s: "muted", t: note }]} wrap="word" />),
 						]
 					: unavailable.length === 0 && <text spans={[{ s: "muted", t: "No quotas reported" }]} truncate="end" />}
@@ -802,12 +849,16 @@ export function UsageDashboard(props: { readonly model: UsageDashboardModel }): 
 						else if (act === "close") model.close();
 					}}
 					onSelect={(item, event) => {
-						if (event.key.split("/").pop() === "tabs" && (item === "overview" || item === "detail"))
+						const key = event.key.split("/").pop();
+						if (key === "tabs" && (item === "overview" || item === "detail")) {
 							if (item !== model.view) model.setView(item);
+						} else if (key === "range-tabs" && isResetUsageRange(item)) model.setResetUsageRange(item);
 					}}
 					onActivate={(item, event) => {
-						if (event.key.split("/").pop() === "tabs" && (item === "overview" || item === "detail"))
+						const key = event.key.split("/").pop();
+						if (key === "tabs" && (item === "overview" || item === "detail")) {
 							if (item !== model.view) model.setView(item);
+						} else if (key === "range-tabs" && isResetUsageRange(item)) model.setResetUsageRange(item);
 					}}
 				>
 					<Head model={model} />
@@ -831,4 +882,8 @@ export function UsageDashboard(props: { readonly model: UsageDashboardModel }): 
 			);
 		});
 	};
+}
+
+function isResetUsageRange(value: string): value is ResetUsageRange {
+	return RESET_USAGE_RANGES.includes(value as ResetUsageRange);
 }

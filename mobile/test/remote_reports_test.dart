@@ -2,6 +2,184 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:omp_remote/remote/reports.dart';
 
 void main() {
+  test('usage DTO decodes weekly reset analytics per account window', () {
+    final report = RemoteUsageReport.fromJson({
+      'providers': [
+        {
+          'provider': 'provider-a',
+          'name': 'Provider A',
+          'status': 'ok',
+          'accountCount': 2,
+          'windows': [
+            {
+              'label': '周额度',
+              'status': 'ok',
+              'weeklyQuota': true,
+              'resetUsageByRange': {
+                '30d': {
+                  'consumed': 5.4,
+                  'perDay': 0.18,
+                  'utilization': 1.26,
+                  'unusedAtResets': 0.12,
+                  'cycles': 3,
+                  'days': 30,
+                },
+                'all': {
+                  'consumed': 21.69,
+                  'perDay': 0.18,
+                  'utilization': 1.26,
+                  'unusedAtResets': 1.42,
+                  'cycles': 16,
+                  'days': 120.5,
+                },
+              },
+            },
+          ],
+          'accounts': [
+            {
+              'key': 'account-a',
+              'status': 'available',
+              'windows': [
+                {
+                  'label': '周额度',
+                  'status': 'ok',
+                  'weeklyQuota': true,
+                  'resetUsageByRange': {
+                    '7d': {
+                      'consumed': 1.75,
+                      'perDay': 0.25,
+                      'utilization': 1.75,
+                      'unusedAtResets': 0.2,
+                      'cycles': 4,
+                      'days': 7,
+                    },
+                    '30d': {
+                      'consumed': 5.4,
+                      'perDay': 0.18,
+                      'utilization': 1.26,
+                      'unusedAtResets': 0.12,
+                      'cycles': 3,
+                      'days': 30,
+                    },
+                    'all': {
+                      'consumed': 0.05,
+                      'perDay': 0.2,
+                      'utilization': 1.4,
+                      'unusedAtResets': 0,
+                      'cycles': 0,
+                      'days': 0.25,
+                    },
+                  },
+                },
+                {'label': '5 小时', 'status': 'ok'},
+              ],
+            },
+            {
+              'key': 'account-b',
+              'status': 'available',
+              'windows': [
+                {
+                  'label': '周额度',
+                  'status': 'ok',
+                  'weeklyQuota': true,
+                  'resetUsageByRange': {
+                    '365d': {
+                      'consumed': 73,
+                      'perDay': 0.2,
+                      'utilization': 1.4,
+                      'unusedAtResets': 0.5,
+                      'cycles': 36,
+                      'days': 365,
+                    },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    final provider = report.providers.single;
+    expect(provider.windows.single.weeklyQuota, isTrue);
+    expect(
+      provider
+          .windows
+          .single
+          .resetUsageByRange[RemoteResetUsageRange.month]
+          ?.utilization,
+      1.26,
+    );
+    expect(
+      provider
+          .windows
+          .single
+          .resetUsageByRange[RemoteResetUsageRange.all]
+          ?.days,
+      120.5,
+    );
+    expect(
+      provider
+          .windows
+          .single
+          .resetUsageByRange[RemoteResetUsageRange.all]
+          ?.unusedAtResets,
+      1.42,
+    );
+    expect(provider.accounts[0].windows[0].weeklyQuota, isTrue);
+    expect(provider.accounts[0].windows[1].weeklyQuota, isFalse);
+    expect(
+      provider
+          .accounts[0]
+          .windows[0]
+          .resetUsageByRange[RemoteResetUsageRange.week]
+          ?.perDay,
+      0.25,
+    );
+    expect(
+      provider
+          .accounts[0]
+          .windows[0]
+          .resetUsageByRange[RemoteResetUsageRange.month]
+          ?.unusedAtResets,
+      0.12,
+    );
+    expect(
+      provider
+          .accounts[0]
+          .windows[0]
+          .resetUsageByRange[RemoteResetUsageRange.all]
+          ?.cycles,
+      0,
+    );
+    expect(
+      provider
+          .accounts[0]
+          .windows[0]
+          .resetUsageByRange[RemoteResetUsageRange.all]
+          ?.days,
+      0.25,
+    );
+    expect(provider.accounts[0].windows[1].resetUsageByRange, isEmpty);
+    expect(
+      provider
+          .accounts[1]
+          .windows
+          .single
+          .resetUsageByRange[RemoteResetUsageRange.year]
+          ?.consumed,
+      73,
+    );
+    expect(
+      provider
+          .accounts[1]
+          .windows
+          .single
+          .resetUsageByRange[RemoteResetUsageRange.month],
+      isNull,
+    );
+  });
+
   test(
     'usage DTO keeps anonymous account quotas separate and cost availability',
     () {

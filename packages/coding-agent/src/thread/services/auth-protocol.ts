@@ -117,6 +117,7 @@ export type AuthAvailabilityTable = Record<string, ProviderAuthAvailability>;
 export interface WireUsageReportsOptions {
 	provider?: Provider;
 	background?: boolean;
+	includeResetUsage?: boolean;
 	baseUrls?: BaseUrlTable;
 	signal?: AbortSignal;
 }
@@ -233,6 +234,7 @@ export type AuthStorageProtocol = {
 	"sessions.release": RpcMethod<[provider: string, sessionId: string], boolean>;
 
 	"usage.reports": RpcMethod<[options?: WireUsageReportsOptions], UsageReport[] | null>;
+	"usage.withResetUsageByRange": RpcMethod<[reports: readonly UsageReport[]], UsageReport[]>;
 	"usage.ingestHeaders": RpcMethod<
 		[
 			provider: Provider,

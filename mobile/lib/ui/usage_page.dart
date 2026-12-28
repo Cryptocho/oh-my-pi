@@ -37,6 +37,7 @@ class _UsagePageState extends State<UsagePage> {
   Set<String>? _selectedProviderIds;
   int _requestVersion = 0;
   int _nowMs = DateTime.now().millisecondsSinceEpoch;
+  RemoteResetUsageRange _resetUsageRange = RemoteResetUsageRange.month;
   bool _quotaResetBusy = false;
   Timer? _countdownTimer;
 
@@ -546,8 +547,11 @@ class _UsagePageState extends State<UsagePage> {
                       selectedProviderIds: _selectedProviderIds,
                       selectionEnabled: _providerSelectionLoaded,
                       nowMs: _nowMs,
+                      resetUsageRange: _resetUsageRange,
                       canResetQuota: source?.ownerId == widget.app.identityId,
                       resetBusy: _quotaResetBusy,
+                      onResetUsageRangeChanged: (range) =>
+                          setState(() => _resetUsageRange = range),
                       onResetQuota: (provider) =>
                           unawaited(_resetQuota(provider)),
                       onSelect: () =>
@@ -821,8 +825,10 @@ class _ProviderSection extends StatelessWidget {
     required this.selectedProviderIds,
     required this.selectionEnabled,
     required this.nowMs,
+    required this.resetUsageRange,
     required this.canResetQuota,
     required this.resetBusy,
+    required this.onResetUsageRangeChanged,
     required this.onResetQuota,
     required this.onSelect,
   });
@@ -831,8 +837,10 @@ class _ProviderSection extends StatelessWidget {
   final Set<String>? selectedProviderIds;
   final bool selectionEnabled;
   final int nowMs;
+  final RemoteResetUsageRange resetUsageRange;
   final bool canResetQuota;
   final bool resetBusy;
+  final ValueChanged<RemoteResetUsageRange> onResetUsageRangeChanged;
   final ValueChanged<RemoteUsageProvider> onResetQuota;
   final VoidCallback onSelect;
 
@@ -872,6 +880,33 @@ class _ProviderSection extends StatelessWidget {
             ],
           ),
         ),
+        Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '重置周期估算',
+                style: TextStyle(color: Mocha.muted, fontSize: 11),
+              ),
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 6,
+                runSpacing: 2,
+                children: [
+                  for (final range in RemoteResetUsageRange.values)
+                    ChoiceChip(
+                      label: Text(range.label),
+                      selected: resetUsageRange == range,
+                      onSelected: (selected) {
+                        if (selected) onResetUsageRangeChanged(range);
+                      },
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
         if (visibleProviders.isEmpty)
           const Padding(
             padding: EdgeInsets.fromLTRB(3, 4, 3, 10),
@@ -884,6 +919,7 @@ class _ProviderSection extends StatelessWidget {
           _ProviderCard(
             provider: provider,
             nowMs: nowMs,
+            resetUsageRange: resetUsageRange,
             canResetQuota: canResetQuota,
             resetBusy: resetBusy,
             onResetQuota: () => onResetQuota(provider),
@@ -910,6 +946,7 @@ class _ProviderCard extends StatelessWidget {
   const _ProviderCard({
     required this.provider,
     required this.nowMs,
+    required this.resetUsageRange,
     required this.canResetQuota,
     required this.resetBusy,
     required this.onResetQuota,
@@ -917,6 +954,7 @@ class _ProviderCard extends StatelessWidget {
 
   final RemoteUsageProvider provider;
   final int nowMs;
+  final RemoteResetUsageRange resetUsageRange;
   final bool canResetQuota;
   final bool resetBusy;
   final VoidCallback onResetQuota;
@@ -995,6 +1033,7 @@ class _ProviderCard extends StatelessWidget {
                       account: provider.accounts[index],
                       ordinal: index + 1,
                       nowMs: nowMs,
+                      resetUsageRange: resetUsageRange,
                     ),
                 ],
               ),
@@ -1095,11 +1134,13 @@ class _AccountDetail extends StatelessWidget {
     required this.account,
     required this.ordinal,
     required this.nowMs,
+    required this.resetUsageRange,
   });
 
   final RemoteUsageAccount account;
   final int ordinal;
   final int nowMs;
+  final RemoteResetUsageRange resetUsageRange;
 
   @override
   Widget build(BuildContext context) => Padding(
@@ -1123,7 +1164,11 @@ class _AccountDetail extends StatelessWidget {
           )
         else
           for (final window in account.windows) ...[
-            _AccountQuotaWindow(window: window, nowMs: nowMs),
+            _AccountQuotaWindow(
+              window: window,
+              nowMs: nowMs,
+              resetUsageRange: resetUsageRange,
+            ),
             if (window.resetsAt != null &&
                 !window.expired &&
                 window.resetsAt! > nowMs)
@@ -1178,10 +1223,15 @@ class _ResetCreditsRow extends StatelessWidget {
 }
 
 class _AccountQuotaWindow extends StatelessWidget {
-  const _AccountQuotaWindow({required this.window, required this.nowMs});
+  const _AccountQuotaWindow({
+    required this.window,
+    required this.nowMs,
+    required this.resetUsageRange,
+  });
 
   final RemoteQuotaWindow window;
   final int nowMs;
+  final RemoteResetUsageRange resetUsageRange;
 
   @override
   Widget build(BuildContext context) {
@@ -1191,33 +1241,49 @@ class _AccountQuotaWindow extends StatelessWidget {
     final fraction = expired ? null : _usedFraction(window);
     return Padding(
       padding: const EdgeInsets.only(bottom: 3),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Expanded(
-            child: Text(
-              window.label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: Mocha.muted, fontSize: 11),
-            ),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  window.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Mocha.muted, fontSize: 11),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  expired
+                      ? '${_statusLabel(window.status)} · 已过重置时间'
+                      : fraction == null
+                      ? _amountText(window.amount)
+                      : _windowValue(window, fraction),
+                  maxLines: 2,
+                  textAlign: TextAlign.right,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: expired ? Mocha.yellow : Mocha.text,
+                    fontSize: 11,
+                  ),
+                ),
+              ),
+            ],
           ),
-          const SizedBox(width: 6),
-          Flexible(
-            child: Text(
-              expired
-                  ? '${_statusLabel(window.status)} · 已过重置时间'
-                  : fraction == null
-                  ? _amountText(window.amount)
-                  : _windowValue(window, fraction),
-              maxLines: 2,
-              textAlign: TextAlign.right,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: expired ? Mocha.yellow : Mocha.text,
-                fontSize: 11,
+          if (window.weeklyQuota)
+            Padding(
+              padding: const EdgeInsets.only(top: 3),
+              child: Text(
+                _resetUsageDescription(
+                  window.resetUsageByRange[resetUsageRange],
+                  resetUsageRange,
+                ),
+                style: const TextStyle(color: Mocha.muted, fontSize: 10),
               ),
             ),
-          ),
         ],
       ),
     );
@@ -1361,6 +1427,38 @@ String _windowValue(RemoteQuotaWindow window, double? fraction) {
 
 String _usedPercent(double fraction) =>
     '${(fraction.clamp(0, double.infinity) * 100).round()}%';
+
+String _resetUsageDescription(
+  RemoteResetUsage? resetUsage,
+  RemoteResetUsageRange range,
+) {
+  if (resetUsage == null) return '历史样本不足，暂无法估算';
+  final rangeLabel = switch (range) {
+    RemoteResetUsageRange.week => '近 7 天',
+    RemoteResetUsageRange.month => '近 30 天',
+    RemoteResetUsageRange.quarter => '近 3 个月',
+    RemoteResetUsageRange.year => '近 1 年',
+    RemoteResetUsageRange.all => '全部 · ${_usageDays(resetUsage.days)} 天',
+  };
+  final estimateLabel = resetUsage.cycles == 0
+      ? '当前周期估算'
+      : '${resetUsage.cycles} 期估算';
+  return '$rangeLabel · $estimateLabel：'
+      '日均消耗 ${_usagePercent(resetUsage.perDay)} 周额度/天 · '
+      '利用率 ${_usagePercent(resetUsage.utilization)} · '
+      '刷新时累计未用 ${_usagePercent(resetUsage.unusedAtResets)}';
+}
+
+String _usagePercent(double value) => '${(value * 100).round()}%';
+
+String _usageDays(double value) {
+  final decimals = value == value.roundToDouble()
+      ? 0
+      : value * 10 == (value * 10).roundToDouble()
+      ? 1
+      : 2;
+  return value.toStringAsFixed(decimals);
+}
 
 String _resetDescription(RemoteQuotaWindow window, int nowMs) {
   final timestamp = window.resetsAt;

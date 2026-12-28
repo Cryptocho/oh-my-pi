@@ -233,7 +233,13 @@ describe("RemoteReportProvider", () => {
 					id: "sensitive-window-id",
 					label: "Private account 987654321",
 					scope: { provider: "openai", accountId: "private-account-id" },
-					window: { id: "5h", label: "5 Hour", resetsAt: now + 60 * 60 * 1000, resetLabel: "resets" },
+					window: {
+						id: "5h",
+						label: "5 Hour",
+						durationMs: 5 * 60 * 60 * 1000,
+						resetsAt: now + 60 * 60 * 1000,
+						resetLabel: "resets",
+					},
 					amount: { unit: "percent", used: 0.72, remaining: 0.28, usedFraction: 0.72 },
 					status: "ok",
 				},
@@ -244,6 +250,24 @@ describe("RemoteReportProvider", () => {
 					window: { id: "7d", label: "7 Day", resetsAt: now - 1_000 },
 					amount: { unit: "requests", used: 100, limit: 100, remaining: 0, usedFraction: 1 },
 					status: "exhausted",
+				},
+				{
+					id: "weekly-window",
+					label: "7 Day",
+					scope: { provider: "openai", accountId: "private-account-id", windowId: "7d" },
+					window: { id: "7d", label: "7 Day", durationMs: 7 * 24 * 60 * 60 * 1000, resetsAt: now + 7_000 },
+					amount: { unit: "percent", usedFraction: 0.42 },
+					status: "ok",
+					resetUsageByRange: {
+						"30d": {
+							consumed: 1.26,
+							perDay: 0.042,
+							utilization: 0.294,
+							unusedAtResets: 0.12,
+							cycles: 1,
+							days: 30,
+						},
+					},
 				},
 			],
 		};
@@ -275,15 +299,41 @@ describe("RemoteReportProvider", () => {
 			expired: false,
 			amount: { unit: "percent", used: 0.72, remaining: 0.28 },
 		});
+		expect(reply.data.providers[0]?.accounts[0]?.windows[0]?.weeklyQuota).toBeUndefined();
+		expect(reply.data.providers[0]?.accounts[0]?.windows[0]?.resetUsageByRange).toBeUndefined();
 		expect(reply.data.providers[0]?.accounts[0]?.windows[1]).toMatchObject({
 			fraction: 1,
 			remainingFraction: 0,
 			status: "exhausted",
 			expired: true,
+			weeklyQuota: true,
+		});
+		expect(reply.data.providers[0]?.accounts[0]?.windows[2]).toMatchObject({
+			weeklyQuota: true,
+			resetUsageByRange: {
+				"30d": {
+					consumed: 1.26,
+					perDay: 0.042,
+					utilization: 0.294,
+					unusedAtResets: 0.12,
+					cycles: 1,
+					days: 30,
+				},
+			},
 		});
 		expect(reply.data.providers[0]?.accounts[1]?.status).toBe("unavailable");
 		expect(JSON.stringify(reply)).not.toContain("private-account-id");
 		expect(JSON.stringify(reply)).not.toContain("987654321");
+		const wire = JSON.parse(JSON.stringify(reply)) as typeof reply;
+		if (wire.type !== "report" || wire.report !== "usage") throw new Error("Expected usage report wire payload");
+		expect(wire.data.providers[0]?.accounts[0]?.windows[2]?.resetUsageByRange?.["30d"]).toEqual({
+			consumed: 1.26,
+			perDay: 0.042,
+			utilization: 0.294,
+			unusedAtResets: 0.12,
+			cycles: 1,
+			days: 30,
+		});
 	});
 
 	test("falls back to the persisted quota snapshot when a forced live refresh fails", async () => {
@@ -315,6 +365,95 @@ describe("RemoteReportProvider", () => {
 		expect(reply.data.snapshotSource).toBe("history");
 		expect(reply.data.snapshotAt).toBe(123);
 		expect(reply.data.providers[0]?.windows[0]?.fraction).toBe(0.4);
+		expect(reply.data.providers[0]?.accounts[0]?.windows[0]?.resetUsageByRange).toBeUndefined();
+	});
+
+	test("returns weekly-only consumption and reset waste per historical account window across ranges", async () => {
+		const now = Date.now();
+		const day = 24 * 60 * 60 * 1000;
+		const start = now - 7 * day;
+		const reports = provider({
+			usageSnapshots: async () => [
+				{
+					recordedAt: start,
+					provider: "openai",
+					accountKey: "private-account",
+					limitId: "openai-codex:primary",
+					windowLabel: "7 Day",
+					usedFraction: 0,
+					status: "ok",
+					resetsAt: start + 5 * day,
+				},
+				{
+					recordedAt: start + 2 * day,
+					provider: "openai",
+					accountKey: "private-account",
+					limitId: "openai-codex:primary",
+					windowLabel: "7 Day",
+					usedFraction: 0.88,
+					status: "ok",
+					resetsAt: start + 5 * day,
+				},
+				{
+					recordedAt: start + 3 * day,
+					provider: "openai",
+					accountKey: "private-account",
+					limitId: "openai-codex:primary",
+					windowLabel: "7 Day",
+					usedFraction: 0.38,
+					status: "ok",
+					resetsAt: start + 12 * day,
+				},
+				{
+					recordedAt: now,
+					provider: "openai",
+					accountKey: "private-account",
+					limitId: "openai-codex:primary",
+					windowLabel: "7 Day",
+					usedFraction: 0.38,
+					status: "ok",
+					resetsAt: now + 5 * day,
+				},
+				{
+					recordedAt: now,
+					provider: "openai",
+					accountKey: "private-account",
+					limitId: "openai-codex:primary",
+					windowLabel: "5 Hour",
+					usedFraction: 0.9,
+					status: "ok",
+					resetsAt: now + 5 * 60 * 60 * 1000,
+				},
+			],
+		});
+		const reply = await reports.handle(request({ report: "usage" }), actor);
+		expect(reply.type).toBe("report");
+		if (reply.type !== "report" || reply.report !== "usage") throw new Error("Expected usage report");
+		const payload = JSON.stringify(reply);
+		const decoded = JSON.parse(payload) as typeof reply;
+		const windows = decoded.data.providers[0]?.accounts[0]?.windows ?? [];
+		const weekly = windows.find(window => window.windowTag === "7 Day");
+		expect(weekly).toMatchObject({ weeklyQuota: true });
+		expect(weekly?.resetUsageByRange?.["7d"]).toMatchObject({
+			consumed: expect.closeTo(1.26, 10),
+			perDay: expect.closeTo(1.26 / 7, 10),
+			utilization: expect.closeTo(1.26, 10),
+			unusedAtResets: expect.closeTo(0.12, 10),
+			cycles: 1,
+			days: 7,
+		});
+		expect(weekly?.resetUsageByRange?.["30d"]).toMatchObject({
+			consumed: expect.closeTo(1.26, 10),
+			perDay: expect.closeTo(1.26 / 30, 10),
+			utilization: expect.closeTo(1.26 / (30 / 7), 10),
+			unusedAtResets: expect.closeTo(0.12, 10),
+			cycles: 1,
+			days: 30,
+		});
+		const fiveHour = windows.find(window => window.windowTag === "5 Hour");
+		expect(fiveHour?.weeklyQuota).toBeUndefined();
+		expect(fiveHour?.resetUsageByRange).toBeUndefined();
+		expect(payload).not.toContain("private-account");
 	});
 
 	test("incrementally syncs a fresh synthetic transcript and anchors 30d to now", async () => {

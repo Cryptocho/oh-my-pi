@@ -1,16 +1,45 @@
 import {
 	resolveUsedFraction,
+	isWeeklyUsageWindow,
 	type UsageLimit,
 	type UsageModelShare,
 	type UsageReport,
 	type UsageResetCreditDetail,
 	type UsageResetCredits,
+	type ResetUsageEstimate,
+	type ResetUsageRange,
 } from "@oh-my-pi/pi-ai";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import { formatKwh, formatRemaining } from "../slash-commands/helpers/usage-amounts";
 import { previewLine, TRUNCATE_LENGTHS } from "../utils/render-utils";
 
 const ULTRA = "google-ai-ultra";
+
+/** Format weekly consumption and unused quota at observed resets, or show that history is insufficient. */
+export function formatResetUsageEstimate(
+	range: ResetUsageRange,
+	estimate: ResetUsageEstimate | undefined,
+	scope: "account" | "account-day" = "account",
+): string {
+	if (!estimate) return `${range} est: no history`;
+	const percent = (fraction: number) => Math.round(fraction * 100 + Number.EPSILON * 100);
+	const perDay = percent(estimate.perDay);
+	const utilization = percent(estimate.utilization);
+	const unusedAtResets = percent(estimate.unusedAtResets);
+	const cycles = `${estimate.cycles} cycle${estimate.cycles === 1 ? "" : "s"}`;
+	const daily = scope === "account-day" ? "account-day avg" : "avg daily";
+	const unused =
+		scope === "account-day"
+			? `${unusedAtResets}% total lost at resets`
+			: `${unusedAtResets}% unused at resets (total lost)`;
+	const cycleScope = scope === "account-day" ? " total" : "";
+	return `${range} est: ${daily} ${perDay}% weekly quota/day · ${utilization}% utilization · ${unused} · ${cycles}${cycleScope}`;
+}
+
+/** True only for weekly quota windows; current quota rows for other windows remain unaffected. */
+export function isWeeklyUsageLimit(limit: UsageLimit): boolean {
+	return isWeeklyUsageWindow(limit.window?.id ?? limit.scope.windowId, limit.window?.durationMs);
+}
 
 /** Show both sides of Neuralwatt allowances; Ultra's pool preserves the last 0.1% before exhaustion. */
 export function formatAllowance(limit: UsageLimit): string | undefined {

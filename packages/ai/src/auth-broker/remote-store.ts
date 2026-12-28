@@ -11,6 +11,7 @@ import * as os from "node:os";
 import { getAppName, getInstallId, logger, postmortem } from "@oh-my-pi/pi-utils";
 import { credentialDataMatches } from "../auth/sqlite-credential-store";
 import type { AuthCredentialStore } from "../auth/store";
+import { buildUsageCredential, usageCacheIdentity } from "../auth/usage-cache";
 import {
 	type AuthCredential,
 	type AuthCredentialSnapshotEntry,
@@ -25,7 +26,13 @@ import {
 import * as AIError from "../error";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
-import type { ClientUsageIdentity, ObservedUsageEntry, UsageReport } from "../usage";
+import type {
+	ClientUsageIdentity,
+	ObservedUsageEntry,
+	UsageHistoryEntry,
+	UsageHistoryQuery,
+	UsageReport,
+} from "../usage";
 import { raceSignal } from "../auth/abort";
 import { type AuthBrokerClient, type FetchSnapshotResult, isBrokerNoRouteBody } from "./client";
 import { compareCredentialBlockSnapshots } from "./protocol";
@@ -1473,6 +1480,18 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		if (!reports) return null;
 		const visible = this.#filterUsageReports(this.#applyUsageOverlays(reports));
 		return provider === undefined ? visible : visible.filter(report => report.provider === provider);
+	}
+
+	async fetchUsageHistory(query?: UsageHistoryQuery, signal?: AbortSignal): Promise<UsageHistoryEntry[]> {
+		this.#noteActivity();
+		const entries = (await this.#client.fetchUsageHistory(query, signal)).entries;
+		if (!this.#accountPool) return entries;
+		const visibleAccounts = new Set(
+			this.#snapshot.credentials.map(entry =>
+				JSON.stringify([entry.provider, usageCacheIdentity(buildUsageCredential(entry.credential))]),
+			),
+		);
+		return entries.filter(entry => visibleAccounts.has(JSON.stringify([entry.provider, entry.accountKey])));
 	}
 
 	/**

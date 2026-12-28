@@ -954,6 +954,17 @@ export interface UsageWindowSeries {
 	/** Human label of the limit (distinguishes same-duration windows). */
 	windowLabel: string;
 	points: UsageWindowPoint[];
+	/** Present only when this stable limit identity is an identifiable weekly quota. */
+	weeklyQuota?: true;
+	/** Weekly-quota consumption and forfeiture for the requested range. */
+	resetUsage?: {
+		consumed: number;
+		perDay: number;
+		utilization: number;
+		unusedAtResets: number;
+		cycles: number;
+		days: number;
+	};
 }
 
 /**

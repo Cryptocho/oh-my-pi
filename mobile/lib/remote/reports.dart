@@ -14,6 +14,19 @@ enum RemoteDashboardRange {
   final String value;
 }
 
+enum RemoteResetUsageRange {
+  week('7d', '7天'),
+  month('30d', '1个月'),
+  quarter('90d', '3个月'),
+  year('365d', '1年'),
+  all('all', '全部');
+
+  const RemoteResetUsageRange(this.value, this.label);
+
+  final String value;
+  final String label;
+}
+
 String _text(JsonMap json, String key, [String fallback = '']) =>
     json[key] is String ? json[key]! as String : fallback;
 
@@ -41,6 +54,53 @@ bool? _optionalBool(JsonMap json, String key) =>
 List<JsonMap> _maps(Object? value) =>
     value is List ? value.whereType<Map>().map(asJsonMap).toList() : const [];
 
+RemoteResetUsage? _resetUsage(Object? value) {
+  if (value is! Map) return null;
+  final json = asJsonMap(value);
+  final consumed = _optionalDouble(json, 'consumed');
+  final perDay = _optionalDouble(json, 'perDay');
+  final utilization = _optionalDouble(json, 'utilization');
+  final unusedAtResets = _optionalDouble(json, 'unusedAtResets');
+  final cycles = json['cycles'];
+  final days = _optionalDouble(json, 'days');
+  if (consumed == null ||
+      consumed < 0 ||
+      perDay == null ||
+      perDay < 0 ||
+      utilization == null ||
+      utilization < 0 ||
+      unusedAtResets == null ||
+      unusedAtResets < 0 ||
+      cycles is! num ||
+      !cycles.isFinite ||
+      cycles < 0 ||
+      cycles != cycles.roundToDouble() ||
+      days == null ||
+      days <= 0 ||
+      !days.isFinite) {
+    return null;
+  }
+  return RemoteResetUsage(
+    consumed: consumed,
+    perDay: perDay,
+    utilization: utilization,
+    unusedAtResets: unusedAtResets,
+    cycles: cycles.toInt(),
+    days: days,
+  );
+}
+
+Map<RemoteResetUsageRange, RemoteResetUsage> _resetUsageByRange(Object? value) {
+  if (value is! Map) return const {};
+  final json = asJsonMap(value);
+  final usages = <RemoteResetUsageRange, RemoteResetUsage>{};
+  for (final range in RemoteResetUsageRange.values) {
+    final usage = _resetUsage(json[range.value]);
+    if (usage != null) usages[range] = usage;
+  }
+  return usages;
+}
+
 class RemoteQuotaAmount {
   const RemoteQuotaAmount({
     required this.unit,
@@ -67,23 +127,27 @@ class RemoteQuotaWindow {
     required this.label,
     required this.status,
     this.windowTag,
+    this.weeklyQuota = false,
     this.fraction,
     this.resetsAt,
     this.remainingFraction,
     this.resetLabel,
     this.expired = false,
     this.amount,
+    this.resetUsageByRange = const {},
   });
 
   final String label;
   final String status;
   final String? windowTag;
+  final bool weeklyQuota;
   final double? fraction;
   final int? resetsAt;
   final double? remainingFraction;
   final String? resetLabel;
   final bool expired;
   final RemoteQuotaAmount? amount;
+  final Map<RemoteResetUsageRange, RemoteResetUsage> resetUsageByRange;
 
   factory RemoteQuotaWindow.fromJson(JsonMap json) => RemoteQuotaWindow(
     label: _text(json, 'label'),
@@ -91,6 +155,7 @@ class RemoteQuotaWindow {
     windowTag: json['windowTag'] is String
         ? json['windowTag']! as String
         : null,
+    weeklyQuota: _bool(json, 'weeklyQuota'),
     fraction: _optionalDouble(json, 'fraction'),
     resetsAt: _optionalInt(json, 'resetsAt'),
     remainingFraction: _optionalDouble(json, 'remainingFraction'),
@@ -101,7 +166,26 @@ class RemoteQuotaWindow {
     amount: json['amount'] is Map
         ? RemoteQuotaAmount.fromJson(asJsonMap(json['amount']))
         : null,
+    resetUsageByRange: _resetUsageByRange(json['resetUsageByRange']),
   );
+}
+
+class RemoteResetUsage {
+  const RemoteResetUsage({
+    required this.consumed,
+    required this.perDay,
+    required this.utilization,
+    required this.unusedAtResets,
+    required this.cycles,
+    required this.days,
+  });
+
+  final double consumed;
+  final double perDay;
+  final double utilization;
+  final double unusedAtResets;
+  final int cycles;
+  final double days;
 }
 
 class RemoteUsageAccount {

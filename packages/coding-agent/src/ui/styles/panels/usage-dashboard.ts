@@ -9,13 +9,19 @@
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
+import { RESET_USAGE_RANGES, type ResetUsageRange } from "@oh-my-pi/pi-ai";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { sliceCells, truncate, truncateMiddle, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { colorLuma, hexToRgb, rgbToHex } from "@oh-my-pi/pi-utils/color";
 import { sanitizeDisplayLine } from "../../../extensibility/inventory/display-text";
 import { formatAiuCredits } from "../../../session/aiu-billing";
-import { formatAllowance, isCriticalAllowance, usageUnavailable } from "../../../session/usage-display";
+import {
+	formatAllowance,
+	formatResetUsageEstimate,
+	isCriticalAllowance,
+	usageUnavailable,
+} from "../../../session/usage-display";
 import {
 	activityErrorDetail,
 	activityTotals,
@@ -66,6 +72,7 @@ function cardLines(
 	width: number,
 	labels: readonly (readonly string[])[],
 	geometry: RowGeometry,
+	resetUsageRange: ResetUsageRange,
 ): string[] {
 	const content = Math.max(1, width - 2);
 	const accounts = card.accounts > 1 ? theme.fg("dim", `${card.accounts} accts`) : "";
@@ -126,6 +133,14 @@ function cardLines(
 			const color = isCriticalAllowance(row.allowance) ? "error" : statusColor(row.status);
 			for (const line of wrap(formatAllowance(row.allowance)!, content)) lines.push(`  ${theme.fg(color, line)}`);
 		}
+		if (row.weekly) {
+			for (const line of wrap(
+				formatResetUsageEstimate(resetUsageRange, row.resetUsageByRange?.[resetUsageRange], "account-day"),
+				content,
+			)) {
+				lines.push(`  ${theme.fg("dim", line)}`);
+			}
+		}
 	}
 	const hidden = card.windows.length - CARD_MAX_WINDOWS;
 	if (hidden > 0) lines.push(`  ${theme.fg("dim", `+${hidden} more`)}`);
@@ -185,7 +200,9 @@ function cardsGrid(theme: Theme, model: UsageDashboardModel, inner: number): str
 				Math.max(0, ...labelLines.map(rows => rows[index]?.length ?? 0)),
 			),
 		};
-		const drawn = cards.map((card, index) => cardLines(theme, card, cardWidth, labelLines[index]!, geometry));
+		const drawn = cards.map((card, index) =>
+			cardLines(theme, card, cardWidth, labelLines[index]!, geometry, model.resetUsageRange),
+		);
 		const height = Math.max(...drawn.map(card => card.length));
 		for (let line = 0; line < height; line++) {
 			const segments = drawn.map(card => {
@@ -273,7 +290,7 @@ defineRolePainter("col", "omp.usage.dashboard", (node, cx): Block => {
 	const body = detail
 		? model.detailLines(inner)
 		: [...cardsGrid(theme, model, inner), "", ...calendarLines(theme, model, inner)];
-	const bodyRows = Math.max(5, height - 5);
+	const bodyRows = Math.max(5, height - 6);
 	model.viewportRows = bodyRows;
 	const maxScroll = Math.max(0, body.length - bodyRows);
 	if (model.scroll > maxScroll) model.scroll = maxScroll;
@@ -293,7 +310,16 @@ defineRolePainter("col", "omp.usage.dashboard", (node, cx): Block => {
 		.join(" · ");
 	const shown = body.slice(model.scroll, model.scroll + bodyRows);
 	while (shown.length < bodyRows) shown.push("");
-	const content = [checked && theme.fg("dim", checked), ...shown, DIVIDER, theme.fg("dim", hints)];
+	const range = `Range (1-5): ${RESET_USAGE_RANGES.map(value =>
+		value === model.resetUsageRange ? `[${value}]` : value,
+	).join(" ")}`;
+	const content = [
+		checked && theme.fg("dim", checked),
+		theme.fg("dim", range),
+		...shown,
+		DIVIDER,
+		theme.fg("dim", hints),
+	];
 	const rows = boxRows(
 		theme,
 		detail ? "Usage · Details" : "Usage",

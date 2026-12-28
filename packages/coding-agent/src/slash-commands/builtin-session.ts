@@ -23,6 +23,7 @@ import {
 	resolveScheduleWhen,
 } from "../session/scheduled-prompts";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import { RESET_USAGE_RANGES, type ResetUsageRange } from "@oh-my-pi/pi-ai";
 import type { AgentSession } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../session/agent-session-types";
@@ -60,7 +61,7 @@ const SESSION_USAGE = `Usage: /session ${SESSION_INPUT_HINT}`;
 const SECRETS_USAGE =
 	"Usage: /secrets [list | add [name] | rm <name> | rm #<n>]. Enter values only in the hidden prompt.";
 const JOBS_USAGE = "Usage: /jobs [full|kill <id>|kill all]";
-const USAGE_USAGE = "Usage: /usage [show|reset [provider/credential-id|provider/active]]";
+const USAGE_USAGE = "Usage: /usage [7d|30d|90d|365d|all|show [range]|reset [provider/credential-id|provider/active]]";
 const SCHEDULE_INPUT_HINT = "<2h30m|14:05|reset> <prompt>";
 const SCHEDULE_USAGE = `Usage: /schedule ${SCHEDULE_INPUT_HINT}, /schedule [list] or /schedule cancel <id>|all`;
 /** `/schedule cancel <id>|all`. */
@@ -139,6 +140,10 @@ async function usageResetReply(arg: string, session: AgentSession): Promise<stri
 	if ("error" in resolved) return resolved.error;
 	const outcome = await session.redeemResetCredit(resolved.account.target);
 	return oneLine(describeRedeemOutcome(outcome, resolved.account.label));
+}
+
+function parseUsageRange(value: string): ResetUsageRange | undefined {
+	return RESET_USAGE_RANGES.find(range => range === value);
 }
 
 /**
@@ -555,21 +560,25 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		icon: "gauge",
 		description: "Show provider usage and limits",
 		acpDescription: "Show token usage",
-		acpInputHint: "[show|reset [provider/credential-id|provider/active]]",
+		acpInputHint: "[7d|30d|90d|365d|all|show [7d|30d|90d|365d|all]|reset [provider/credential-id|provider/active]]",
 		subcommands: subcommands({
-			show: inlineChoice("Show provider usage and limits"),
+			show: inlineChoice("Show provider usage and limits", "[7d|30d|90d|365d|all]"),
 			reset: ["Spend a saved provider rate-limit reset", "[provider/credential-id|provider/active]"],
 		}),
 		allowArgs: true,
 		handle: async (command, runtime) => {
 			const { verb, rest } = parseSubcommand(command.args);
-			if (!verb || (verb === "show" && !rest)) await runtime.output(await buildUsageReportText(runtime));
+			const range = verb === "show" ? (rest ? parseUsageRange(rest) : undefined) : parseUsageRange(verb ?? "");
+			const show = !verb || (verb === "show" && (!rest || range !== undefined)) || (!!range && !rest);
+			if (show) await runtime.output(await buildUsageReportText(runtime, range ?? "30d"));
 			else if (verb === "reset") await runtime.output(await usageResetReply(rest, runtime.session));
 			else return usage(USAGE_USAGE, runtime);
 		},
 		handleTui: thenClear(async (ctx, command) => {
 			const { verb, rest } = parseSubcommand(command.args);
-			if (!verb || (verb === "show" && !rest)) await ctx.handleUsageCommand();
+			const range = verb === "show" ? (rest ? parseUsageRange(rest) : undefined) : parseUsageRange(verb ?? "");
+			const show = !verb || (verb === "show" && (!rest || range !== undefined)) || (!!range && !rest);
+			if (show) await ctx.handleUsageCommand(undefined, range ?? "30d");
 			else if (verb === "reset" && rest) ctx.showStatus(await usageResetReply(rest, ctx.session));
 			else if (verb === "reset") await ctx.showResetUsageSelector();
 			else ctx.showStatus(USAGE_USAGE);

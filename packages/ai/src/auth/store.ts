@@ -217,6 +217,8 @@ export interface CredentialUpstream {
 	 * `signal` propagates the agent's cancel down to the broker fetch.
 	 */
 	fetchUsageReports(signal?: AbortSignal, provider?: Provider): Promise<UsageReport[] | null>;
+	/** Optional broker-backed read of persisted quota history; never probes provider endpoints. */
+	fetchUsageHistory?(query?: UsageHistoryQuery, signal?: AbortSignal): Promise<UsageHistoryEntry[]>;
 	/**
 	 * Optional store-supplied per-credential usage report lookup. When present,
 	 * `AuthStorage` consults this before its own per-credential upstream fetch

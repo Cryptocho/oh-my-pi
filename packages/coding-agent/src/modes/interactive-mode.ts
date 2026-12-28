@@ -6,7 +6,15 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type Agent, type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	AudioContent,
+	ImageContent,
+	Model,
+	ResetUsageRange,
+	Usage,
+	UsageReport,
+} from "@oh-my-pi/pi-ai";
 import { execReplace } from "@oh-my-pi/pi-natives";
 import type { AutocompleteProvider, SlashCommand } from "../autocomplete/autocomplete";
 import type { KeyId } from "../config/keybindings/key-id";
@@ -5575,8 +5583,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#commandController.handleJobsCommand(options);
 	}
 
-	handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
-		return this.#commandController.handleUsageCommand(reports);
+	handleUsageCommand(reports?: UsageReport[] | null, resetUsageRange?: ResetUsageRange): Promise<void> {
+		return this.#commandController.handleUsageCommand(reports, resetUsageRange);
 	}
 
 	handleHotkeysCommand(): void {
@@ -5824,8 +5832,8 @@ export class InteractiveMode implements InteractiveModeContext {
 							liveUsage: {
 								load: async ({ refresh }) => {
 									const reports = refresh
-										? await this.session.fetchUsageReports()
-										: this.session.cachedUsageReports;
+										? await this.session.fetchUsageReports(AbortSignal.timeout(30_000), false, true)
+										: await this.session.getCachedUsageReportsWithResetUsage();
 									if (!reports) return undefined;
 									const accounts = selectReportableAccounts(
 										collectStoredAccounts(authStorage),
@@ -6243,8 +6251,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showSettingsSelector();
 	}
 
-	showUsageDashboard(reports: UsageReport[], sessionAiu?: AiuTotals): void {
-		this.#selectorController.showUsageDashboard(reports, sessionAiu);
+	showUsageDashboard(reports: UsageReport[], sessionAiu?: AiuTotals, resetUsageRange?: ResetUsageRange): void {
+		this.#selectorController.showUsageDashboard(reports, sessionAiu, resetUsageRange);
 	}
 
 	showAdvisorConfigure(): void {

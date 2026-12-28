@@ -1404,9 +1404,13 @@ export interface UsageApi {
 		provider?: Provider;
 		/** A periodic status refresh: only cached data for on-demand providers. */
 		background?: boolean;
+		/** Add historical weekly consumption and unused quota at observed resets, without additional provider polling. */
+		includeResetUsage?: boolean;
 		baseUrlResolver?: (provider: Provider) => string | undefined;
 		signal?: AbortSignal;
 	}): Promise<UsageReport[] | null>;
+	/** Attach persisted reset-cycle estimates to an existing report set without provider polling. */
+	withResetUsageByRange?(reports: readonly UsageReport[]): UsageReport[] | Promise<UsageReport[]>;
 	/** Ingest provider usage limits from response headers. */
 	ingestHeaders(
 		provider: Provider,

@@ -1,13 +1,17 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
+import { expect, test } from "bun:test";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import {
+	buildProviderCards,
 	type DailyActivityPoint,
 	UsageDashboardModel,
 	type UsageDashboardOptions,
 } from "../../../../src/ui/overlays/panels/usage-dashboard-model";
 import { UsageDashboard } from "../../../../src/ui/overlays/panels/usage-dashboard";
 import { UsageRow, type UsageRowProps } from "../../../../src/ui/overlays/panels/usage-row";
+import { formatResetUsageEstimate } from "../../../../src/session/usage-display";
 import { USAGE_ITEMS } from "../../../../src/modes/view-model/overlays/usage-row";
 import { type Driver, type Mounted, panelSuite } from "./harness";
 
@@ -23,6 +27,7 @@ const limit = (
 	usedFraction: number | undefined,
 	status: UsageLimit["status"],
 	resetIn?: number,
+	resetUsageByRange?: UsageLimit["resetUsageByRange"],
 ): UsageLimit =>
 	({
 		id: `${provider}:${windowId}:${label}`,
@@ -31,7 +36,17 @@ const limit = (
 		window: { id: windowId, label: windowId, ...(resetIn ? { resetsAt: NOW + resetIn } : {}) },
 		amount: usedFraction === undefined ? { used: 12.34, unit: "usd" } : { usedFraction, unit: "percent" },
 		status,
+		...(resetUsageByRange ? { resetUsageByRange } : {}),
 	}) as UsageLimit;
+
+const resetEstimate = (perDay: number, unusedAtResets: number, cycles: number, days: number) => ({
+	consumed: perDay * days,
+	perDay,
+	utilization: perDay * 7,
+	unusedAtResets,
+	cycles,
+	days,
+});
 
 const report = (provider: string, email: string, limits: UsageLimit[], extra: Partial<UsageReport> = {}) =>
 	({ provider, fetchedAt: NOW - 90_000, limits, metadata: { email }, ...extra }) as UsageReport;
@@ -117,6 +132,136 @@ const ROWS: Record<string, UsageRowProps> = {};
 }
 
 const settle = () => Bun.sleep(1);
+
+test("weekly reset estimates pool by account-days and exclude short windows", () => {
+	const cards = buildProviderCards(
+		[
+			report("anthropic", "a@test", [
+				limit("anthropic", "5h", "Claude", 0.1, "ok", undefined, {
+					"30d": resetEstimate(0.5, 0.12, 2, 30),
+				}),
+				limit("anthropic", "7d", "Claude", 0.2, "ok", undefined, {
+					"30d": resetEstimate(0.18, 0.12, 4, 30),
+				}),
+			]),
+			report("anthropic", "b@test", [
+				limit("anthropic", "5h", "Claude", 0.1, "ok", undefined, {
+					"30d": resetEstimate(0.5, 0.12, 2, 30),
+				}),
+				limit("anthropic", "7d", "Claude", 0.2, "ok", undefined, {
+					"30d": resetEstimate(0.09, 0.06, 2, 30),
+				}),
+			]),
+			report("anthropic", "c@test", [
+				limit("anthropic", "7d", "Claude", 0.2, "ok", undefined, {
+					"7d": resetEstimate(0.05, 0, 0, 7),
+				}),
+			]),
+		],
+		NOW,
+	);
+	const windows = cards[0]!.windows;
+	const fiveHour = windows.find(window => window.windowTag === "5h");
+	const weekly = windows.find(window => window.windowTag === "7d");
+
+	expect(fiveHour?.weekly).toBe(false);
+	expect(fiveHour?.resetUsageByRange).toBeUndefined();
+	expect(weekly?.weekly).toBe(true);
+	expect(weekly?.resetUsageByRange?.["30d"]?.consumed).toBeCloseTo(8.1);
+	expect(weekly?.resetUsageByRange?.["30d"]?.perDay).toBeCloseTo(0.135);
+	expect(weekly?.resetUsageByRange?.["30d"]?.utilization).toBeCloseTo(0.945);
+	expect(weekly?.resetUsageByRange?.["30d"]).toMatchObject({ unusedAtResets: 0.18, cycles: 6, days: 60 });
+	expect(weekly?.resetUsageByRange?.["7d"]).toMatchObject({ cycles: 0, days: 7 });
+	expect(formatResetUsageEstimate("7d", weekly?.resetUsageByRange?.["7d"], "account-day")).toContain(
+		"5% weekly quota/day",
+	);
+	expect(formatResetUsageEstimate("30d", weekly?.resetUsageByRange?.["30d"], "account-day")).toBe(
+		"30d est: account-day avg 14% weekly quota/day · 95% utilization · 18% total lost at resets · 6 cycles total",
+	);
+	expect(formatResetUsageEstimate("90d", weekly?.resetUsageByRange?.["90d"])).toBe("90d est: no history");
+});
+
+test("terminal overview keeps reset estimates readable at normal and compact widths", async () => {
+	const model = new UsageDashboardModel({
+		reports: [
+			report("anthropic", "a@test", [
+				limit("anthropic", "5h", "Claude short window", 0.2, "ok", 3_600_000, {
+					"30d": resetEstimate(0.8, 0, 8, 30),
+					"7d": resetEstimate(0.8, 0, 2, 7),
+					"90d": resetEstimate(0.8, 0, 24, 90),
+					"365d": resetEstimate(0.8, 0, 104, 365),
+					all: resetEstimate(0.8, 0, 104, 365),
+				}),
+				limit("anthropic", "7d", "Claude weekly window", 0.1, "ok", undefined, {
+					"7d": resetEstimate(0.18, 0.12, 1, 7),
+					"30d": resetEstimate(0.18, 0.12, 4, 30),
+					"90d": resetEstimate(0.15, 0.2, 12, 90),
+					"365d": resetEstimate(0.2, 0.4, 52, 365),
+					all: resetEstimate(0.1, 0.2, 60, 365),
+				}),
+			]),
+			report("openai", "o@test", [limit("openai", "7d", "Weekly", 0.2, "ok")]),
+		],
+		renderDetail: () => "existing usage detail",
+		loadActivity: async push => push([]),
+		onClose: () => {},
+		terminalRows: () => 24,
+		now: () => NOW,
+	});
+
+	await model.loaded;
+	const anthropic = model.cards.find(card => card.provider === "anthropic")!;
+	expect(anthropic.windows.find(window => window.label === "Claude short window")?.weekly).toBe(false);
+	expect(anthropic.windows.find(window => window.label === "Claude short window")?.resetUsageByRange).toBeUndefined();
+	const detail = model.detailLines(44).join("\n");
+	expect(detail).toContain("Reset history by account/window");
+	expect(detail).toContain("a@test");
+	expect(detail.replace(/\s+/g, " ")).toContain("30d est: no history");
+	for (const line of detail.split("\n")) expect(Bun.stringWidth(line)).toBeLessThanOrEqual(44);
+	for (const columns of [80, 44]) {
+		const terminal = createTestTerminal(() => ({ layer: <UsageDashboard model={model} /> }), {
+			columns,
+			rows: 24,
+		});
+		terminal.focus(terminal.surface.layer()[0]!);
+		const rows = terminal.screen();
+		const output = rows.join("\n");
+		expect(output).toContain("Range (1-5): 7d [30d] 90d 365d all");
+		expect(output).toContain("30d est: account-day avg 18%");
+		expect(output).toContain("quota/day");
+		expect(output).toContain("126%");
+		expect(output).toContain("utilization");
+		expect(output).toContain("12%");
+		expect(output).toContain("total lost at");
+		expect(output).toContain("resets");
+		expect(output).toContain("4 cycles");
+		expect(output).toContain("4 cycles total");
+		expect(output).toContain("no history");
+		for (const row of rows) expect(Bun.stringWidth(row)).toBeLessThanOrEqual(columns);
+		if (columns === 44) {
+			for (const [key, range, utilization, loss, cycles] of [
+				["1", "7d", 126, 12, 1],
+				["2", "30d", 126, 12, 4],
+				["3", "90d", 105, 20, 12],
+				["4", "365d", 140, 40, 52],
+				["5", "all", 70, 20, 60],
+			] as const) {
+				terminal.focus(terminal.surface.layer()[0]!);
+				terminal.press(key);
+				expect(model.resetUsageRange).toBe(range);
+				const selected = terminal.screen().join("\n");
+				expect(selected).toContain(`${range} est:`);
+				expect(selected).toContain(`${utilization}%`);
+				expect(selected).toContain("utilization");
+				expect(selected).toContain(`${loss}%`);
+				expect(selected).toContain("total lost");
+				expect(selected).toContain(`${cycles} cycle${cycles === 1 ? "" : "s"}`);
+				expect(selected).toContain(`${cycles} cycle${cycles === 1 ? "" : "s"} total`);
+			}
+		}
+		terminal.dispose();
+	}
+});
 
 function mountRow(props: UsageRowProps): Mounted {
 	return {

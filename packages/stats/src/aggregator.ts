@@ -543,11 +543,13 @@ const TIME_RANGES: Record<TimeRange, { spanMs: number | null; bucketMs: number }
 const FOLDER_LIMIT = 2000;
 
 /** Resolve a `?range=` value (default 24h) to its cutoff and series bucket size. */
-export function getTimeRangeConfig(range?: string | null): RangeWindow {
+export function getTimeRangeConfig(range?: string | null, nowMs = Date.now()): RangeWindow {
 	const normalized = range?.trim().toLowerCase() ?? DEFAULT_TIME_RANGE;
-	const config = TIME_RANGES[normalized as TimeRange] ?? TIME_RANGES[DEFAULT_TIME_RANGE];
+	const config = Object.hasOwn(TIME_RANGES, normalized)
+		? TIME_RANGES[normalized as TimeRange]
+		: TIME_RANGES[DEFAULT_TIME_RANGE];
 	return {
-		cutoff: config.spanMs === null ? null : Date.now() - config.spanMs,
+		cutoff: config.spanMs === null ? null : nowMs - config.spanMs,
 		bucketMs: config.bucketMs,
 	};
 }
@@ -688,24 +690,27 @@ export async function getRecordedProviderIds(): Promise<string[]> {
 }
 
 const USAGE_CACHE_TTL_MS = 60_000;
-let usageCache: { key: string; at: number; data: Promise<UsageDataSnapshot> } | null = null;
+const usageCache: Partial<Record<"fleet" | "history", { key: string; at: number; data: Promise<UsageDataSnapshot> }>> =
+	{};
 
 /**
  * Usage snapshots since `sinceMs`, memoized for a minute per hour-aligned
- * cutoff and source database: the broker fetch takes seconds and the
- * dashboard asks on every range switch and live refresh.
+ * cutoff and source database. Keep the active range and the history-only
+ * baseline request separately so they do not evict each other.
  */
 function cachedUsageData(sinceMs: number, includeFleetTokens = true): Promise<UsageDataSnapshot> {
 	const sinceHour = Math.floor(sinceMs / HOUR_MS) * HOUR_MS;
-	const key = `${getAgentDbPath()}:${sinceHour}:${includeFleetTokens ? "fleet" : "local"}`;
+	const key = `${getAgentDbPath()}:${sinceHour}`;
+	const kind = includeFleetTokens ? "fleet" : "history";
 	const now = Date.now();
-	if (usageCache?.key === key && now - usageCache.at < USAGE_CACHE_TTL_MS) {
-		return usageCache.data;
+	const cached = usageCache[kind];
+	if (cached?.key === key && now - cached.at < USAGE_CACHE_TTL_MS) {
+		return cached.data;
 	}
 	const data = fetchUsageData(sinceHour, { includeFleetTokens });
-	usageCache = { key, at: now, data };
+	usageCache[kind] = { key, at: now, data };
 	data.catch(() => {
-		if (usageCache?.data === data) usageCache = null;
+		if (usageCache[kind]?.data === data) delete usageCache[kind];
 	});
 	return data;
 }
@@ -730,11 +735,26 @@ export async function getProviderWindowStats(
 	provider?: string | null,
 ): Promise<ProviderWindowStats> {
 	await initDb();
-	const { cutoff } = getTimeRangeConfig(range);
-	const usage = await cachedUsageData(cutoff ?? 0);
+	const nowMs = Date.now();
+	const cutoff =
+		range?.trim().toLowerCase() === "365d" ? nowMs - 365 * DAY_MS : getTimeRangeConfig(range, nowMs).cutoff;
+	const periodDays = cutoff === null ? undefined : (nowMs - cutoff) / DAY_MS;
+	const rangeRequest = cachedUsageData(cutoff ?? 0);
+	const [rangeUsage, resetHistory] = await Promise.all([
+		rangeRequest,
+		cutoff === null ? rangeRequest : cachedUsageData(0, false),
+	]);
+	const rows = cutoff === null ? rangeUsage.rows : rangeUsage.rows.filter(row => row.recordedAt >= cutoff);
 	const tokensByProvider =
-		usage.fleetTokensByProvider ?? new Map(getStatsByProvider(cutoff).map(p => [p.provider, p.totalTokens]));
-	const { usageSeries, windowInsights } = computeUsageWindowStats(usage.rows, tokensByProvider);
+		rangeUsage.fleetTokensByProvider ?? new Map(getStatsByProvider(cutoff).map(p => [p.provider, p.totalTokens]));
+	const { usageSeries, windowInsights } = computeUsageWindowStats(
+		rows,
+		tokensByProvider,
+		resetHistory.rows,
+		cutoff ?? 0,
+		nowMs,
+		periodDays,
+	);
 	return {
 		windowInsights,
 		usageSeries: provider ? usageSeries.filter(series => series.provider === provider) : [],

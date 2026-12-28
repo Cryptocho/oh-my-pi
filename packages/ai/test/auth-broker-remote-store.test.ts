@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { buildUsageCredential, usageCacheIdentity } from "../src/auth/usage-cache";
 import {
 	type AuthBrokerClient,
 	type DiscoverAuthStorageOptions,
@@ -342,6 +343,38 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 		expect(callbacks.map(([snapshot, generation]) => [snapshot.credentials.length, generation])).toEqual([
 			[4, refreshed.generation],
 		]);
+	});
+
+	test("history enrichment does not expose broker rows for accounts outside the account pool", async () => {
+		const visibleCredential = mintOAuthCredential("a");
+		const hiddenCredential = mintOAuthCredential("b");
+		await fx.storage.credentials.upsert("anthropic", visibleCredential);
+		await fx.storage.credentials.upsert("anthropic", hiddenCredential);
+		const client = fx.client();
+		const visibleAccountKey = usageCacheIdentity(buildUsageCredential(visibleCredential));
+		const hiddenAccountKey = usageCacheIdentity(buildUsageCredential(hiddenCredential));
+		vi.spyOn(client, "fetchUsageHistory").mockResolvedValue({
+			generatedAt: Date.now(),
+			entries: [visibleAccountKey, hiddenAccountKey].map(accountKey => ({
+				recordedAt: Date.now(),
+				provider: "anthropic",
+				accountKey,
+				limitId: "anthropic:primary",
+				label: "7 Day",
+				windowLabel: "7 Day",
+				usedFraction: 0.5,
+				resetsAt: Date.now() + 24 * 60 * 60 * 1000,
+			})),
+		});
+		const store = await openRemote({
+			seed: true,
+			client,
+			streamSnapshots: false,
+			accountPool: new Map([["anthropic", new Set([await identityKey("a@example.com")])]]),
+		});
+
+		const history = await store.fetchUsageHistory();
+		expect(history.map(entry => entry.accountKey)).toEqual([visibleAccountKey]);
 	});
 
 	test("a broker-refreshed Kiro login keeps the routing fields its API key needs", async () => {

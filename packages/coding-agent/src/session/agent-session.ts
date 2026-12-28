@@ -18072,12 +18072,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#stats.revision;
 	}
 
-	async fetchUsageReports(signal?: AbortSignal, background = false): Promise<UsageReport[] | null> {
+	async fetchUsageReports(
+		signal?: AbortSignal,
+		background = false,
+		includeResetUsage = false,
+	): Promise<UsageReport[] | null> {
 		const authStorage = this.#modelRegistry.authStorage;
 		if (!authStorage.usage.reports) return null;
 		const reports = await authStorage.usage.reports({
 			baseUrlResolver: provider => this.#modelRegistry.getProviderBaseUrl?.(provider),
 			background,
+			includeResetUsage,
 			signal,
 		});
 		// Fresh usage snapshots drive reset salvage and the global Fast policy;
@@ -18108,6 +18113,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The newest usage snapshot, available without a network call. */
 	get cachedUsageReports(): UsageReport[] | undefined {
 		return this.#usageReports;
+	}
+
+	/** Cached quota snapshot with history estimates, without refreshing providers. */
+	async getCachedUsageReportsWithResetUsage(): Promise<UsageReport[] | undefined> {
+		const reports = this.#usageReports;
+		if (!reports) return undefined;
+		return (await this.#modelRegistry.authStorage.usage.withResetUsageByRange?.(reports)) ?? reports;
 	}
 
 	/** Models whose live `/usage` reports map to a quantitative provider scope. */

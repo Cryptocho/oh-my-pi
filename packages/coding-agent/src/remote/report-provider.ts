@@ -1,5 +1,15 @@
 import { Database } from "bun:sqlite";
-import { resolveUsedFraction, type UsageLimit, type UsageReport } from "@oh-my-pi/pi-ai";
+import {
+	computeResetUsageByRange,
+	isWeeklyUsageWindow,
+	resetUsageHistoryKey,
+	RESET_USAGE_RANGES,
+	resolveUsedFraction,
+	type ResetUsageByRange,
+	type UsageLimit,
+	type UsageReport,
+	usageLimitWindowSeriesId,
+} from "@oh-my-pi/pi-ai";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getAgentDbPath } from "@oh-my-pi/pi-utils";
 import {
@@ -55,6 +65,10 @@ export interface RemoteQuotaWindow {
 	resetLabel?: string;
 	expired: boolean;
 	amount?: RemoteQuotaAmount;
+	/** Present only when this stable/legacy window identity is weekly. */
+	weeklyQuota?: true;
+	/** Per-account/window estimates; missing keys lack enough observations/baseline. */
+	resetUsageByRange?: ResetUsageByRange;
 }
 
 export interface RemoteUsageReport {
@@ -258,7 +272,6 @@ const MAX_DAILY_ACTIVITY = 365;
 const MAX_SERIES = 366;
 const MAX_MODELS = 100;
 const MAX_ATTRIBUTION = 32;
-const MAX_USAGE_SNAPSHOT_ROWS = 2048;
 const ALLOWED_RANGES = new Set<DashboardReportRange>(["1h", "24h", "2d", "3d", "7d", "30d", "90d", "all"]);
 
 /**
@@ -357,13 +370,14 @@ export class RemoteReportProvider implements RemoteReportHandler {
 
 	async #usageReport(refresh: boolean): Promise<RemoteUsageReport> {
 		await this.#refreshStats();
+		const nowMs = Date.now();
 		const [live, activity, statsDay] = await Promise.all([
 			this.#loadLiveUsage(refresh),
 			this.#stats.loadActivity(MAX_DAILY_ACTIVITY).catch(() => []),
 			this.#stats.currentDay?.().catch(() => undefined),
 		]);
 		const snapshots = live ? [] : await this.#usageSnapshots().catch(() => []);
-		const through = statsDay ? safeText(statsDay, 10) : localDate(Date.now());
+		const through = statsDay ? safeText(statsDay, 10) : localDate(nowMs);
 		const from = localDateDaysBefore(through, MAX_DAILY_ACTIVITY - 1);
 		const orderedActivity = activity
 			.filter(point => point.day >= from && point.day <= through)
@@ -374,8 +388,9 @@ export class RemoteReportProvider implements RemoteReportHandler {
 				totalTokens: safeCount(point.totalTokens),
 				cost: safeNumber(point.cost),
 			}));
-		const liveReport = live ? toLiveUsageReport(live, Date.now()) : undefined;
-		const grouped = liveReport ? undefined : groupUsageSnapshots(snapshots, Date.now());
+		const resetUsage = computeResetUsageByRange(snapshots, nowMs);
+		const liveReport = live ? toLiveUsageReport(live, nowMs) : undefined;
+		const grouped = liveReport ? undefined : groupUsageSnapshots(snapshots, nowMs, resetUsage);
 		const activityRequests = orderedActivity.reduce((total, point) => total + point.requests, 0);
 		const activityTokens = orderedActivity.reduce((total, point) => total + point.totalTokens, 0);
 		const activityCost = orderedActivity.reduce((total, point) => total + point.cost, 0);
@@ -395,10 +410,7 @@ export class RemoteReportProvider implements RemoteReportHandler {
 				totalCost: safeNumber(activityCost),
 				daily: orderedActivity,
 			},
-			truncated:
-				(liveReport?.truncated ?? grouped?.truncated ?? false) ||
-				snapshots.length > MAX_USAGE_SNAPSHOT_ROWS ||
-				activity.length > MAX_DAILY_ACTIVITY,
+			truncated: (liveReport?.truncated ?? grouped?.truncated ?? false) || activity.length > MAX_DAILY_ACTIVITY,
 		};
 	}
 
@@ -580,10 +592,9 @@ async function readLocalUsageSnapshots(dbPath: string): Promise<RemoteUsageSnaps
 			.query(
 				`SELECT recorded_at, provider, account_key, limit_id, window_label, used_fraction, status, resets_at
 				 FROM usage_history
-				 ORDER BY recorded_at DESC
-				 LIMIT ?`,
+				 ORDER BY recorded_at DESC`,
 			)
-			.all(MAX_USAGE_SNAPSHOT_ROWS + 1)
+			.all()
 			.map(row => {
 				const value = row as {
 					recorded_at: number;
@@ -711,6 +722,12 @@ function toLiveQuotaWindow(limit: UsageLimit, index: number, nowMs: number): Rem
 	const resetsAt = finiteOrUndefined(limit.window?.resetsAt);
 	const windowTag = safeQuotaTag(limit.window?.label ?? limit.window?.id ?? limit.scope.windowId ?? null);
 	const amount = toRemoteQuotaAmount(limit.amount);
+	const weeklyQuota = isWeeklyUsageWindow(
+		limit.window?.id ?? limit.scope.windowId,
+		limit.window?.durationMs,
+		limit.window?.label,
+	);
+	const resetUsageByRange = weeklyQuota ? safeResetUsageByRange(limit.resetUsageByRange) : undefined;
 	return {
 		label: `Quota ${index + 1}`,
 		...(windowTag ? { windowTag } : {}),
@@ -722,6 +739,8 @@ function toLiveQuotaWindow(limit: UsageLimit, index: number, nowMs: number): Rem
 			: {}),
 		expired: resetsAt !== undefined && resetsAt <= nowMs,
 		...(amount ? { amount } : {}),
+		...(weeklyQuota ? { weeklyQuota: true } : {}),
+		...(resetUsageByRange ? { resetUsageByRange } : {}),
 	};
 }
 
@@ -779,12 +798,15 @@ function toRemoteQuotaAmount(amount: UsageLimit["amount"]): RemoteQuotaAmount | 
 function groupUsageSnapshots(
 	snapshots: readonly RemoteUsageSnapshot[],
 	nowMs: number,
+	resetUsage: ReadonlyMap<string, ResetUsageByRange>,
 ): {
 	providers: RemoteUsageReport["providers"];
 	truncated: boolean;
 } {
 	const latest = new Map<string, RemoteUsageSnapshot>();
-	for (const snapshot of snapshots.slice(0, MAX_USAGE_SNAPSHOT_ROWS)) {
+	const resetUsageByNormalizedKey = new Map<string, ResetUsageByRange>();
+	const recent = [...snapshots].sort((a, b) => safeNumber(b.recordedAt) - safeNumber(a.recordedAt));
+	for (const snapshot of recent) {
 		const normalized: RemoteUsageSnapshot = {
 			recordedAt: safeCount(snapshot.recordedAt),
 			provider: safeText(snapshot.provider, 64),
@@ -795,7 +817,16 @@ function groupUsageSnapshots(
 			status: snapshot.status,
 			resetsAt: finiteOrUndefined(snapshot.resetsAt) ?? null,
 		};
-		const key = `${normalized.provider}\u0000${normalized.accountKey}\u0000${normalized.limitId}`;
+		const key = resetUsageHistoryKey(
+			normalized.provider,
+			normalized.accountKey,
+			normalized.limitId,
+			normalized.windowLabel,
+		);
+		const resetUsageByRange = resetUsage.get(
+			resetUsageHistoryKey(snapshot.provider, snapshot.accountKey, snapshot.limitId, snapshot.windowLabel),
+		);
+		if (resetUsageByRange) resetUsageByNormalizedKey.set(key, resetUsageByRange);
 		if (!latest.has(key)) latest.set(key, normalized);
 	}
 	const grouped = new Map<string, Map<string, RemoteUsageSnapshot[]>>();
@@ -810,7 +841,7 @@ function groupUsageSnapshots(
 	}
 	const sortedProviders = [...grouped.entries()].sort(([left], [right]) => left.localeCompare(right));
 	let accountsSeen = 0;
-	let truncated = snapshots.length > MAX_USAGE_SNAPSHOT_ROWS || sortedProviders.length > MAX_PROVIDERS;
+	let truncated = sortedProviders.length > MAX_PROVIDERS;
 	const providers: RemoteUsageReport["providers"] = [];
 	for (const [provider, accountMap] of sortedProviders.slice(0, MAX_PROVIDERS)) {
 		const sortedAccounts = [...accountMap.entries()].sort(([left], [right]) => left.localeCompare(right));
@@ -824,14 +855,27 @@ function groupUsageSnapshots(
 			const windows = rows
 				.sort((left, right) => safeNumber(right.usedFraction) - safeNumber(left.usedFraction))
 				.slice(0, MAX_WINDOWS)
-				.map(snapshot => toQuotaWindow(snapshot, nowMs));
+				.map(snapshot =>
+					toQuotaWindow(
+						snapshot,
+						nowMs,
+						resetUsageByNormalizedKey.get(
+							resetUsageHistoryKey(
+								snapshot.provider,
+								snapshot.accountKey,
+								snapshot.limitId,
+								snapshot.windowLabel,
+							),
+						),
+					),
+				);
 			if (rows.length > MAX_WINDOWS) truncated = true;
 			accounts.push({ key: `account-${accountsSeen}`, status: "available", windows });
 		}
 		const merged = new Map<string, RemoteUsageSnapshot[]>();
 		for (const [, rows] of sortedAccounts.slice(0, accounts.length)) {
 			for (const row of rows.slice(0, MAX_WINDOWS)) {
-				const signature = `${row.limitId}\u0000${safeQuotaTag(row.windowLabel) ?? ""}`;
+				const signature = `${usageLimitWindowSeriesId(row.limitId, row.windowLabel)}\u0000${safeQuotaTag(row.windowLabel) ?? ""}`;
 				let matches = merged.get(signature);
 				if (!matches) merged.set(signature, (matches = []));
 				matches.push(row);
@@ -857,9 +901,15 @@ function groupUsageSnapshots(
 	return { providers, truncated };
 }
 
-function toQuotaWindow(snapshot: RemoteUsageSnapshot, nowMs: number): RemoteQuotaWindow {
+function toQuotaWindow(
+	snapshot: RemoteUsageSnapshot,
+	nowMs: number,
+	resetUsageByRange?: ResetUsageByRange,
+): RemoteQuotaWindow {
 	const fraction = finiteOrUndefined(snapshot.usedFraction);
 	const resetsAt = finiteOrUndefined(snapshot.resetsAt);
+	const weeklyQuota = isWeeklyUsageWindow(undefined, undefined, snapshot.windowLabel);
+	const safeResetUsage = weeklyQuota ? safeResetUsageByRange(resetUsageByRange) : undefined;
 	return {
 		label: safeQuotaTag(snapshot.windowLabel) ?? "Usage quota",
 		...(safeQuotaTag(snapshot.windowLabel) ? { windowTag: safeQuotaTag(snapshot.windowLabel) } : {}),
@@ -867,7 +917,41 @@ function toQuotaWindow(snapshot: RemoteUsageSnapshot, nowMs: number): RemoteQuot
 		status: normalizeQuotaStatus(snapshot.status, snapshot.usedFraction),
 		...(resetsAt !== undefined ? { resetsAt: safeCount(resetsAt) } : {}),
 		expired: resetsAt !== undefined && resetsAt <= nowMs,
+		...(weeklyQuota ? { weeklyQuota: true } : {}),
+		...(safeResetUsage ? { resetUsageByRange: safeResetUsage } : {}),
 	};
+}
+
+function safeResetUsageByRange(value: ResetUsageByRange | undefined): ResetUsageByRange | undefined {
+	if (!value) return undefined;
+	const result: ResetUsageByRange = {};
+	for (const range of RESET_USAGE_RANGES) {
+		const estimate = value[range];
+		if (
+			estimate &&
+			Number.isFinite(estimate.consumed) &&
+			Number.isFinite(estimate.perDay) &&
+			Number.isFinite(estimate.utilization) &&
+			Number.isFinite(estimate.unusedAtResets) &&
+			Number.isInteger(estimate.cycles) &&
+			estimate.cycles >= 0 &&
+			Number.isFinite(estimate.days) &&
+			estimate.days > 0
+		) {
+			result[range] = {
+				consumed: Math.max(0, estimate.consumed),
+				perDay: Math.max(0, estimate.perDay),
+				utilization: Math.max(0, estimate.utilization),
+				unusedAtResets: Math.max(0, estimate.unusedAtResets),
+				cycles: safeCount(estimate.cycles),
+				days: estimate.days,
+			};
+		}
+	}
+	if (Object.keys(result).length === 0) {
+		return undefined;
+	}
+	return result;
 }
 
 function aggregateQuotaRows(rows: readonly RemoteUsageSnapshot[], nowMs: number): RemoteQuotaWindow {

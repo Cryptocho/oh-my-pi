@@ -408,6 +408,66 @@ describe("ACP builtin slash commands", () => {
 		}
 	});
 
+	it("/usage <range> renders the selected reset-history window", async () => {
+		const { output, runtime } = createRuntime();
+		runtime.session.fetchUsageReports = async () => [
+			{
+				provider: "test-provider",
+				fetchedAt: Date.now(),
+				limits: [
+					{
+						id: "5h",
+						label: "5h",
+						scope: { provider: "test-provider", windowId: "5h" },
+						amount: { unit: "percent", usedFraction: 0.2 },
+						window: { id: "5h", label: "5 Hour", durationMs: 5 * 60 * 60 * 1000 },
+						resetUsageByRange: {
+							"7d": {
+								consumed: 1.26,
+								perDay: 0.18,
+								utilization: 1.26,
+								unusedAtResets: 0.12,
+								cycles: 4,
+								days: 7,
+							},
+						},
+					},
+					{
+						id: "7d",
+						label: "Weekly",
+						scope: { provider: "test-provider", windowId: "7d" },
+						amount: { unit: "percent", usedFraction: 0.2 },
+						window: { id: "7d", label: "Weekly" },
+						resetUsageByRange: {
+							"7d": {
+								consumed: 1.26,
+								perDay: 0.18,
+								utilization: 1.26,
+								unusedAtResets: 0.12,
+								cycles: 1,
+								days: 7,
+							},
+							"30d": {
+								consumed: 5.4,
+								perDay: 0.18,
+								utilization: 1.26,
+								unusedAtResets: 0.12,
+								cycles: 4,
+								days: 30,
+							},
+						},
+					},
+				],
+			},
+		];
+		await run("/usage 7d", runtime);
+		expect(output[0]).toContain(
+			"7d est: avg daily 18% weekly quota/day · 126% utilization · 12% unused at resets (total lost) · 1 cycle",
+		);
+		expect(output[0].match(/7d est:/g)).toHaveLength(1);
+		expect(output[0]).not.toContain("30d est:");
+	});
+
 	it.each([
 		{
 			selector: "openai-codex/active",

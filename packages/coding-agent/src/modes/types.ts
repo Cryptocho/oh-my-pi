@@ -1,6 +1,14 @@
 import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	AudioContent,
+	ImageContent,
+	Model,
+	ResetUsageRange,
+	Usage,
+	UsageReport,
+} from "@oh-my-pi/pi-ai";
 import type { Accessor, JSXNode, KeyEvent, Signal, UiNode } from "@oh-my-pi/pi-tui";
 
 import type { RichTextPart, TspText } from "@oh-my-pi/pi-wire";
@@ -968,7 +976,7 @@ export interface InteractiveModeContext {
 	handleSessionCommand(): Promise<void>;
 	handleAdvisorStatusCommand(): Promise<void>;
 	handleJobsCommand(options?: { full?: boolean }): Promise<void>;
-	handleUsageCommand(reports?: UsageReport[] | null): Promise<void>;
+	handleUsageCommand(reports?: UsageReport[] | null, resetUsageRange?: ResetUsageRange): Promise<void>;
 	handleHotkeysCommand(): void;
 	handleToolsCommand(): void;
 	handleContextCommand(): Promise<void>;
@@ -1025,7 +1033,7 @@ export interface InteractiveModeContext {
 	showSettingsSelector(): void;
 	showResourcesDashboard(): void;
 	/** Open the fullscreen `/usage` dashboard overlay for the given reports. */
-	showUsageDashboard(reports: UsageReport[], sessionAiu?: AiuTotals): void;
+	showUsageDashboard(reports: UsageReport[], sessionAiu?: AiuTotals, resetUsageRange?: ResetUsageRange): void;
 	showAdvisorConfigure(): void;
 	showHistorySearch(): void;
 	showAgentsDashboard(): void;

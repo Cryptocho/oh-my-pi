@@ -46,6 +46,7 @@ import type {
 	UsageHistoryEntry,
 	UsageHistoryQuery,
 } from "../usage";
+import { usageResetBetween } from "../usage-history";
 
 /**
  * `rekey` stored the new master key but could not commit the re-sealed rows, nor
@@ -84,10 +85,8 @@ interface OpenedSealedRow {
 export const USAGE_REPORT_TTL_MS = 5 * 60_000;
 
 /**
- * Downsample usage history to at most one row per hour per account window: a
- * snapshot landing in the same hour bucket as the series' latest row
- * overwrites it in place. That bound makes further retention pruning
- * unnecessary — 1 row/hour is ~9k rows per account window per year.
+ * Downsample usage history to one row per hour per account window, except
+ * when snapshots straddle a reset. Keep both sides for cycle estimates.
  */
 const USAGE_HISTORY_BUCKET_MS = 60 * 60_000;
 
@@ -683,7 +682,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				"INSERT INTO usage_history (recorded_at, provider, account_key, email, account_id, limit_id, label, window_label, used_fraction, status, resets_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			);
 			this.#lastUsageHistoryStmt = prepare(
-				"SELECT id, recorded_at FROM usage_history WHERE provider = ? AND account_key = ? AND limit_id = ? ORDER BY recorded_at DESC LIMIT 1",
+				"SELECT id, recorded_at AS recordedAt, used_fraction AS usedFraction, resets_at AS resetsAt FROM usage_history WHERE provider = ? AND account_key = ? AND limit_id = ? ORDER BY recorded_at DESC LIMIT 1",
 			);
 			this.#updateUsageHistoryStmt = prepare(
 				"UPDATE usage_history SET recorded_at = ?, email = ?, account_id = ?, label = ?, window_label = ?, used_fraction = ?, status = ?, resets_at = ? WHERE id = ?",
@@ -2348,9 +2347,13 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			for (const entry of entries) {
 				const bucket = Math.floor(entry.recordedAt / USAGE_HISTORY_BUCKET_MS);
 				const last = this.#lastUsageHistoryStmt.get(entry.provider, entry.accountKey, entry.limitId) as
-					| { id: number; recorded_at: number }
+					| { id: number; recordedAt: number; usedFraction: number | null; resetsAt: number | null }
 					| undefined;
-				if (last && Math.floor(last.recorded_at / USAGE_HISTORY_BUCKET_MS) === bucket) {
+				if (
+					last &&
+					Math.floor(last.recordedAt / USAGE_HISTORY_BUCKET_MS) === bucket &&
+					usageResetBetween(last, entry, last.usedFraction) === undefined
+				) {
 					this.#updateUsageHistoryStmt.run(
 						entry.recordedAt,
 						entry.email ?? null,

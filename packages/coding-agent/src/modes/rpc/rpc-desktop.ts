@@ -396,7 +396,7 @@ export function rpcControlRequestsUpdate(
 
 /** Reuse the report-provider's local Stats and usage-history collectors and its report wire shapes. */
 export function createRpcDesktopReportProvider(
-	session: Pick<AgentSession, "cachedUsageReports" | "fetchUsageReports">,
+	session: Pick<AgentSession, "getCachedUsageReportsWithResetUsage" | "fetchUsageReports">,
 ): RemoteReportProvider {
 	return new RemoteReportProvider({
 		computerId: LOCAL_REPORT_COMPUTER_ID,
@@ -404,8 +404,9 @@ export function createRpcDesktopReportProvider(
 		liveUsage: {
 			async load({ refresh }) {
 				const reports = refresh
-					? ((await session.fetchUsageReports(AbortSignal.timeout(2_000), true)) ?? session.cachedUsageReports)
-					: session.cachedUsageReports;
+					? ((await session.fetchUsageReports(AbortSignal.timeout(2_000), true, true)) ??
+						(await session.getCachedUsageReportsWithResetUsage()))
+					: await session.getCachedUsageReportsWithResetUsage();
 				return reports ? { reports, unavailableAccounts: [] } : undefined;
 			},
 		},

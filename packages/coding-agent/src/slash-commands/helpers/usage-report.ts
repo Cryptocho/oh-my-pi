@@ -1,4 +1,4 @@
-import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
+import type { ResetUsageRange, UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { OAuthAccountIdentity } from "../../session/auth-storage";
 import { type AiuTotals, formatAiuCredits } from "../../session/aiu-billing";
@@ -7,6 +7,8 @@ import {
 	formatAllowance,
 	formatLimitTitle,
 	formatModelShares,
+	formatResetUsageEstimate,
+	isWeeklyUsageLimit,
 	shownWindowLabel,
 	summarizeUsageResetCredits,
 	usageUnavailable,
@@ -31,7 +33,9 @@ export async function requestUsageReports(session: {
 	fetchUsageReports(): Promise<UsageReport[] | null>;
 }): Promise<UsageReport[] | null> {
 	if (usageRefreshIntervalMs(session.settings) === null) await session.modelRegistry.authStorage.usage.invalidate();
-	return session.fetchUsageReports();
+	const reports = await session.fetchUsageReports();
+	if (!reports) return null;
+	return session.modelRegistry?.authStorage?.usage?.withResetUsageByRange?.(reports) ?? reports;
 }
 
 function formatWindowSuffix(label: string, windowLabel: string | undefined): string {
@@ -120,6 +124,7 @@ function renderUsageReports(
 	nowMs: number,
 	resolveActiveAccount?: (provider: string) => OAuthAccountIdentity | undefined,
 	usageModelSelectors: readonly string[] = [],
+	range: ResetUsageRange = "30d",
 ): string {
 	const displayReports = collapseSharedUsageReports(reports);
 	const latestFetchedAt = Math.max(...displayReports.map(report => report.fetchedAt ?? 0));
@@ -156,6 +161,9 @@ function renderUsageReports(
 					`  ${formatUsageReportAccount(report, providerReports, limit, reportIndex)}: ${allowance ?? formatUsageAmount(limit)}${inUse ? "  ← in use by this session" : ""}`,
 					`  ${renderAsciiBar(limit.amount.usedFraction, { showPercent: !allowance })}`,
 				);
+				if (isWeeklyUsageLimit(limit)) {
+					lines.push(`  ${formatResetUsageEstimate(range, limit.resetUsageByRange?.[range])}`);
+				}
 				if (limit.window?.resetsAt && limit.window.resetsAt > nowMs) {
 					lines.push(
 						`  ${limit.window.resetLabel ?? "resets"} in ${formatCoarseDuration(limit.window.resetsAt - nowMs)}`,
@@ -174,7 +182,10 @@ function renderUsageReports(
  * session exposes `fetchUsageReports`; otherwise falls back to the local
  * session-manager tallies.
  */
-export async function buildUsageReportText(runtime: SlashCommandRuntime): Promise<string> {
+export async function buildUsageReportText(
+	runtime: SlashCommandRuntime,
+	range: ResetUsageRange = "30d",
+): Promise<string> {
 	const sessionAiuLines = formatSessionAiuLines(runtime.session.getSessionStats().aiu);
 	const provider = runtime.session as SlashCommandRuntime["session"] & {
 		fetchUsageReports?: () => Promise<UsageReport[] | null>;
@@ -201,6 +212,7 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 				Date.now(),
 				providerId => (providerId === currentProvider ? activeAccount : undefined),
 				usageModelSelectors,
+				range,
 			);
 			const text = unavailable ? `${report}\n\n${unavailable}` : report;
 			return sessionAiuLines.length > 0 ? `${text}\n\nSession spend\n${sessionAiuLines.join("\n")}` : text;

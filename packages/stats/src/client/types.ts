@@ -67,6 +67,9 @@ export interface RequestDetails extends MessageStats {
 
 export type TimeRange = "1h" | "24h" | "2d" | "3d" | "7d" | "30d" | "90d" | "all";
 
+/** Stats Providers subscription-cycle estimate ranges; separate from dashboard-wide ranges. */
+export type ProviderWindowRange = "7d" | "30d" | "90d" | "365d" | "all";
+
 export interface OverviewStats {
 	overall: AggregatedStats;
 	byAgentType: AgentTypeStats[];

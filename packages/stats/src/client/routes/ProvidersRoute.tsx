@@ -6,13 +6,20 @@ import {
 	getCodexFullRateStats,
 	getProviderDashboardStats,
 	getProviderRoster,
+	getProviderWindowStats,
 	getProviderWeeklyValueStats,
 	type ProviderRosterEntry,
 } from "../api";
 import { formatCompact, formatCost, formatEstimatedCost, formatPercent, formatRelativeTime } from "../data/formatters";
 import { useQuery, type QueryResult } from "../data/query";
-import type { CodexFullRateStats, ProviderDashboardStats, ProviderWeeklyValueStats } from "../types";
-import { Card, EmptyState, PageHeader, QueryView, Skeleton, Stat, StatGrid } from "../ui";
+import type {
+	CodexFullRateStats,
+	ProviderDashboardStats,
+	ProviderWeeklyValueStats,
+	ProviderWindowRange,
+	UsageWindowSeries,
+} from "../types";
+import { Card, EmptyState, PageHeader, QueryView, Segmented, Skeleton, Stat, StatGrid } from "../ui";
 
 export interface ProvidersRouteProps {
 	active: boolean;
@@ -20,9 +27,25 @@ export interface ProvidersRouteProps {
 
 const PROVIDER_SELECTION_KEY = "omp.stats.providers.selected.v1";
 const DEFAULT_PROVIDERS = ["openai-codex"];
+const PROVIDER_WINDOW_RANGE_OPTIONS = [
+	{ value: "7d", label: "7d", title: "Last 7 days" },
+	{ value: "30d", label: "30d", title: "Last 30 days" },
+	{ value: "90d", label: "90d", title: "Last 90 days" },
+	{ value: "365d", label: "365d", title: "Last year" },
+	{ value: "all", label: "All", title: "All recorded history" },
+] as const satisfies readonly { value: ProviderWindowRange; label: string; title: string }[];
+
+const PROVIDER_WINDOW_RANGE_LABELS: Record<ProviderWindowRange, string> = {
+	"7d": "last 7 days",
+	"30d": "last 30 days",
+	"90d": "last 90 days",
+	"365d": "last year",
+	all: "all recorded history",
+};
 
 export function ProvidersRoute({ active }: ProvidersRouteProps) {
 	const [selectedProviders, setSelectedProviders] = useState(readSelectedProviders);
+	const [windowRange, setWindowRange] = useState<ProviderWindowRange>("30d");
 	const [pickerOpen, setPickerOpen] = useState(false);
 	const pickerRef = useRef<HTMLDivElement>(null);
 	const roster = useQuery(["provider-roster"], ({ signal }) => getProviderRoster(signal), { enabled: active });
@@ -65,10 +88,29 @@ export function ProvidersRoute({ active }: ProvidersRouteProps) {
 	const providerDetails = useQuery(["providers", "24h"], ({ signal }) => getProviderDashboardStats("24h", signal), {
 		enabled: active && otherProviders.length > 0,
 	});
+	const providerWindows = useQuery(
+		["provider-windows", windowRange, visibleSelection.map(option => option.provider)],
+		async ({ signal }) => {
+			const results = await Promise.all(
+				visibleSelection.map(option => getProviderWindowStats(windowRange, option.provider, signal)),
+			);
+			return results.flatMap(result => result.usageSeries);
+		},
+		{ enabled: active && visibleSelection.length > 0 },
+	);
 
 	return (
 		<div className="page">
 			<PageHeader
+				actions={
+					<Segmented
+						options={PROVIDER_WINDOW_RANGE_OPTIONS}
+						value={windowRange}
+						onChange={setWindowRange}
+						size="sm"
+						aria-label="Reset-cycle history range"
+					/>
+				}
 				title={
 					<div className="row" style={{ gap: 8 }}>
 						<span>Providers</span>
@@ -146,7 +188,14 @@ export function ProvidersRoute({ active }: ProvidersRouteProps) {
 			{visibleSelection.length === 0 && (
 				<EmptyState title="No providers selected" hint="Choose one or more providers above." />
 			)}
-			{hasCodex && <CodexWeeklyCard weekly={weekly} fullRate={fullRate} />}
+			{hasCodex && (
+				<CodexWeeklyCard
+					weekly={weekly}
+					fullRate={fullRate}
+					providerWindows={providerWindows}
+					range={windowRange}
+				/>
+			)}
 			{otherProviders.length > 0 && (
 				<QueryView query={providerDetails} skeleton={<Skeleton height={190} style={{ borderRadius: 8 }} />}>
 					{stats =>
@@ -155,7 +204,9 @@ export function ProvidersRoute({ active }: ProvidersRouteProps) {
 								key={provider.provider}
 								provider={provider}
 								stats={stats}
-								stale={providerDetails.stale}
+								providerWindows={providerWindows}
+								range={windowRange}
+								stale={providerDetails.stale || providerWindows.stale}
 								index={index + (hasCodex ? 2 : 1)}
 							/>
 						))
@@ -169,20 +220,25 @@ export function ProvidersRoute({ active }: ProvidersRouteProps) {
 function CodexWeeklyCard({
 	weekly,
 	fullRate,
+	providerWindows,
+	range,
 }: {
 	weekly: QueryResult<ProviderWeeklyValueStats>;
 	fullRate: QueryResult<CodexFullRateStats>;
+	providerWindows: QueryResult<UsageWindowSeries[]>;
+	range: ProviderWindowRange;
 }) {
 	return (
 		<Card
 			index={1}
 			title="OpenAI Codex · weekly"
 			description="Local openai-codex API-equivalent usage versus its weekly subscription quota."
-			stale={weekly.stale || fullRate.stale}
+			stale={weekly.stale || fullRate.stale || providerWindows.stale}
 		>
 			<QueryView query={weekly} skeleton={<Skeleton height={84} style={{ borderRadius: 8 }} />}>
 				{summary => <WeeklySummary summary={summary} />}
 			</QueryView>
+			<WeeklyQuotaEstimates provider="openai-codex" query={providerWindows} range={range} />
 			<div style={{ marginTop: 18, paddingTop: 16, borderTop: "1px solid var(--line-1)" }}>
 				<div
 					style={{
@@ -220,11 +276,15 @@ function CodexWeeklyCard({
 function ProviderUsageCard({
 	provider,
 	stats,
+	providerWindows,
+	range,
 	stale,
 	index,
 }: {
 	provider: ProviderRosterEntry;
 	stats: ProviderDashboardStats;
+	providerWindows: QueryResult<UsageWindowSeries[]>;
+	range: ProviderWindowRange;
 	stale: boolean;
 	index: number;
 }) {
@@ -250,6 +310,7 @@ function ProviderUsageCard({
 						}
 					/>
 				</StatGrid>
+				<WeeklyQuotaEstimates provider={provider.provider} query={providerWindows} range={range} />
 				{points.length === 0 ? (
 					<EmptyState title="No provider usage in the last 24 hours" />
 				) : (
@@ -273,6 +334,79 @@ function ProviderUsageCard({
 				)}
 			</div>
 		</Card>
+	);
+}
+
+function WeeklyQuotaEstimates({
+	provider,
+	query,
+	range,
+}: {
+	provider: string;
+	query: QueryResult<UsageWindowSeries[]>;
+	range: ProviderWindowRange;
+}) {
+	const rangeLabel = PROVIDER_WINDOW_RANGE_LABELS[range];
+	const rangePhrase = range === "all" ? rangeLabel : `the ${rangeLabel}`;
+	const visibleQuery = query.stale ? { ...query, data: null } : query;
+	return (
+		<div
+			style={{
+				paddingTop: 12,
+				borderTop: "1px solid var(--line-1)",
+			}}
+		>
+			<div className="dim" style={{ fontSize: 12, marginBottom: 8 }}>
+				Weekly quota reset-cycle estimates · {rangeLabel}
+			</div>
+			<QueryView query={visibleQuery} skeleton={<Skeleton height={42} style={{ borderRadius: 8 }} />}>
+				{series => {
+					const windows = series.filter(item => item.provider === provider && item.weeklyQuota === true);
+					if (windows.length === 0) {
+						return (
+							<div className="dim" style={{ fontSize: 12 }}>
+								No weekly quota history found for {rangePhrase}.
+							</div>
+						);
+					}
+					return (
+						<div className="stack" style={{ gap: 8 }}>
+							{windows.map(item => {
+								const estimate = item.resetUsage;
+								return (
+									<div
+										key={`${item.accountKey}:${item.windowKey}`}
+										style={{
+											display: "grid",
+											gridTemplateColumns: "minmax(0, 1fr) auto",
+											gap: "2px 12px",
+											alignItems: "baseline",
+										}}
+									>
+										<strong style={{ fontSize: 12, fontWeight: 550 }}>{item.windowLabel}</strong>
+										<span className="dim" style={{ fontSize: 11, textAlign: "right" }}>
+											{item.accountLabel}
+										</span>
+										<span className="dim" style={{ fontSize: 12, gridColumn: "1 / -1" }}>
+											{estimate === undefined ? (
+												`Not enough weekly quota history to estimate usage for ${rangePhrase}.`
+											) : (
+												<>
+													Average daily {formatPercent(estimate.perDay)} of weekly quota/day · Utilization{" "}
+													{formatPercent(estimate.utilization)} · Unused at resets{" "}
+													{formatPercent(estimate.unusedAtResets)} (total lost) · {estimate.cycles}{" "}
+													completed {estimate.cycles === 1 ? "cycle" : "cycles"}
+												</>
+											)}
+										</span>
+									</div>
+								);
+							})}
+						</div>
+					);
+				}}
+			</QueryView>
+		</div>
 	);
 }
 

@@ -273,9 +273,12 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 			storage.usage.reports({
 				provider: options?.provider,
 				background: options?.background,
+				includeResetUsage: options?.includeResetUsage,
 				signal: options?.signal,
 				baseUrlResolver: tableResolver(options?.baseUrls),
 			}),
+		"usage.withResetUsageByRange": (storage, reports) =>
+			storage.usage.withResetUsageByRange?.(reports) ?? [...reports],
 		"usage.ingestHeaders": (storage, provider, headers, options) =>
 			storage.usage.ingestHeaders(provider, headers, options),
 		"usage.invalidate": (storage, provider, signal) => storage.usage.invalidate(provider, signal),

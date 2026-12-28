@@ -6,6 +6,8 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import type { FetchImpl, Provider, ServiceTier } from "./types";
+import type { ResetUsageByRange } from "./usage-history";
+
 export type UsageUnit = "percent" | "tokens" | "requests" | "credits" | "usd" | "kwh" | "minutes" | "bytes" | "unknown";
 
 export type UsageStatus = "ok" | "warning" | "exhausted" | "unknown";
@@ -83,6 +85,8 @@ export interface UsageLimit {
 	status?: UsageStatus;
 	/** Informational breakdown of this limit's consumption, excluded from quota decisions. */
 	modelUsages?: UsageModelShare[];
+	/** Weekly-quota consumption, utilization, and forfeited quota by history range. */
+	resetUsageByRange?: ResetUsageByRange;
 	notes?: string[];
 }
 
