@@ -285,6 +285,8 @@ function initializeStatsDatabase(database: Database): void {
 		CREATE INDEX IF NOT EXISTS idx_messages_folder ON messages(folder);
 		-- UNIQUE(session_file, entry_id) already indexes session_file lookups.
 		DROP INDEX IF EXISTS idx_messages_session;
+		-- The implicit rowid suffix lets session cursors scan only appended rows.
+		CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_file);
 		CREATE INDEX IF NOT EXISTS idx_messages_timestamp_model_provider ON messages(timestamp, model, provider);
 		CREATE INDEX IF NOT EXISTS idx_messages_timestamp_folder ON messages(timestamp, folder);
 		CREATE INDEX IF NOT EXISTS idx_messages_stop_reason_timestamp ON messages(stop_reason, timestamp);
@@ -354,6 +356,7 @@ function initializeStatsDatabase(database: Database): void {
 		DROP INDEX IF EXISTS idx_tool_calls_timestamp;
 		DROP INDEX IF EXISTS idx_tool_calls_entry_timestamp;
 		CREATE INDEX IF NOT EXISTS idx_tool_calls_timestamp_entry ON tool_calls(timestamp, entry_id);
+		CREATE INDEX IF NOT EXISTS idx_tool_calls_session_id ON tool_calls(session_file);
 		CREATE INDEX IF NOT EXISTS idx_tool_calls_tool_timestamp ON tool_calls(tool_name, timestamp);
 
 		CREATE TABLE IF NOT EXISTS meta (

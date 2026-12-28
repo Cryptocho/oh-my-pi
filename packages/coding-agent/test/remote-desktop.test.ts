@@ -3722,7 +3722,6 @@ describe("remote live session projection", () => {
 			getAgents: () => [],
 			getTodos: () => [],
 		});
-
 		const snapshot = host.getSnapshot();
 		expect(snapshot.blocks).toHaveLength(99);
 		expect(snapshot.blocks.some(block => block.text.includes("cross-boundary tool result"))).toBe(false);
@@ -4391,6 +4390,311 @@ describe("remote live session projection", () => {
 		expect(completed[1]?.summary).toBe("等待结果：1 项完成");
 		expect(createRemoteDesktopHost(session, ui).getSnapshot().blocks).toEqual(completed);
 		unsubscribe();
+	});
+
+	test("reuses unchanged snapshot/history blocks through streaming updates", async () => {
+		const bodyReads = Array<number>(131).fill(0);
+		let lastAssistantBody = "stable assistant body 130";
+		const entries: SessionEntry[] = Array.from({ length: bodyReads.length }, (_, index) => {
+			const message = {
+				role: index === bodyReads.length - 1 ? "assistant" : "user",
+				timestamp: index,
+			} as AgentMessage;
+			Object.defineProperty(message, "content", {
+				get: () => {
+					bodyReads[index]!++;
+					return index === bodyReads.length - 1
+						? [{ type: "text", text: lastAssistantBody }]
+						: `stable body ${index}`;
+				},
+				enumerable: true,
+				configurable: true,
+			});
+			return {
+				type: "message",
+				id: `stable-entry-${index}`,
+				parentId: index > 0 ? `stable-entry-${index - 1}` : null,
+				timestamp: new Date(index + 1).toISOString(),
+				message,
+			} as SessionEntry;
+		});
+		let activeEntries: readonly SessionEntry[] = entries;
+		let runtimeMessages: AgentMessage[] = [];
+		let streaming = false;
+		let sessionListener: ((event: AgentSessionEvent) => void) | undefined;
+		const session = {
+			sessionManager: {
+				getSessionId: () => "stable-projection-session",
+				getCwd: () => "/tmp/project",
+				getHeader: () => ({ title: "stable projection" }),
+				getBranch: () => activeEntries.slice(),
+				getBranchView: () => activeEntries,
+				getResetStartIndex: () => 0,
+				getLatestCompactionIndex: () => -1,
+				getEntry: (entryId: string) => activeEntries.find(entry => entry.id === entryId),
+				getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
+				get branchNavigationRevision() {
+					return 0;
+				},
+			},
+			get messages() {
+				return runtimeMessages;
+			},
+			get isStreaming() {
+				return streaming;
+			},
+			isRunActive: false,
+			obfuscator: undefined,
+			agent: {
+				state: { messages: [] },
+				peekSteeringQueue: () => [],
+				peekFollowUpQueue: () => [],
+				peekUndeliveredQueuedMessages: () => [],
+			},
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getGoalModeState: () => undefined,
+			subscribe: (listener: (event: AgentSessionEvent) => void) => {
+				sessionListener = listener;
+				return () => {
+					sessionListener = undefined;
+				};
+			},
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+		});
+		const unsubscribe = host.subscribe(() => {});
+
+		const snapshot = host.getSnapshot();
+		expect(snapshot.blocks).toHaveLength(100);
+		expect(snapshot.before).toBeDefined();
+		expect(bodyReads.slice(0, 31)).toEqual(Array(31).fill(0));
+
+		const older = await host.getHistory?.(snapshot.before, 50);
+		expect(older?.blocks).toHaveLength(31);
+		expect(bodyReads.slice(0, 31).every(count => count > 0)).toBe(true);
+		const olderReads = bodyReads.slice(0, 31);
+		const repeatedOlder = await host.getHistory?.(snapshot.before, 50);
+		expect(repeatedOlder?.blocks).toEqual(older?.blocks);
+		expect(bodyReads.slice(0, 31)).toEqual(olderReads);
+		const readsBeforeStreaming = [...bodyReads];
+
+		streaming = true;
+		const liveAssistant = {
+			role: "assistant",
+			content: [{ type: "text", text: "new live response" }],
+			timestamp: 132,
+		} as unknown as AgentMessage;
+		runtimeMessages = [liveAssistant];
+		sessionListener?.({ type: "message_update", message: liveAssistant, assistantMessageEvent: {} as never });
+		const liveSnapshot = host.getSnapshot();
+		expect(liveSnapshot.blocks.at(-1)?.text).toContain("new live response");
+		expect(bodyReads).toEqual(readsBeforeStreaming);
+
+		lastAssistantBody = "reloaded assistant body 130";
+		activeEntries = [entries.at(-1)!];
+		streaming = false;
+		const reloadedSnapshot = host.getSnapshot();
+		expect(reloadedSnapshot.blocks.map(block => block.text)).toEqual(["reloaded assistant body 130"]);
+		unsubscribe();
+	});
+
+	test("keeps live tool state and attachments when the same active branch view is rememoized", async () => {
+		const userMessage = {
+			role: "user",
+			content: [
+				{ type: "text", text: "attached" },
+				{ type: "image", mimeType: "image/png", data: "AQIDBA==" },
+			],
+			timestamp: 1,
+		} as unknown as AgentMessage;
+		const userEntry = {
+			type: "message",
+			id: "active-user-entry",
+			parentId: null,
+			timestamp: new Date(1).toISOString(),
+			message: userMessage,
+		} as SessionEntry;
+		let branch: readonly SessionEntry[] = [userEntry];
+		let listener: ((event: AgentSessionEvent) => void) | undefined;
+		const toolCallId = "off-branch-bash";
+		const liveAssistant = {
+			role: "assistant",
+			content: [
+				{
+					type: "toolCall",
+					id: toolCallId,
+					name: "bash",
+					arguments: { command: "still running" },
+				},
+			],
+			timestamp: 2,
+			stopReason: "toolUse",
+		} as unknown as AgentMessage;
+		const session = {
+			sessionManager: {
+				getSessionId: () => "off-branch-session",
+				getCwd: () => "/tmp/project",
+				getHeader: () => ({ title: "off-branch" }),
+				getBranch: () => [...branch],
+				getBranchView: () => branch,
+				getResetStartIndex: () => 0,
+				getLatestCompactionIndex: () => -1,
+				getEntry: (entryId: string) => branch.find(entry => entry.id === entryId),
+				getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
+			},
+			messages: [],
+			isStreaming: true,
+			isRunActive: true,
+			runToolCallIds: new Set([toolCallId]),
+			obfuscator: undefined,
+			agent: {
+				state: { messages: [] },
+				peekSteeringQueue: () => [],
+				peekFollowUpQueue: () => [],
+				peekUndeliveredQueuedMessages: () => [],
+			},
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getGoalModeState: () => undefined,
+			subscribe: (callback: (event: AgentSessionEvent) => void) => {
+				listener = callback;
+				return () => {
+					listener = undefined;
+				};
+			},
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+		});
+		const unsubscribe = host.subscribe(() => {});
+		listener?.({ type: "message_update", message: liveAssistant, assistantMessageEvent: {} as never });
+		listener?.({ type: "tool_execution_start", toolCallId, toolName: "bash", args: {} });
+
+		const first = host.getSnapshot();
+		const attachmentId = first.blocks[0]?.attachments?.[0]?.attachmentId;
+		expect(first.blocks.find(block => block.title === "bash")?.state).toBe("running");
+		expect(attachmentId).toBeDefined();
+		expect((await host.getAttachment?.(attachmentId!, 0, 4))?.bytes).toEqual(new Uint8Array([1, 2, 3, 4]));
+
+		branch = [...branch];
+		const afterOffBranchAppend = host.getSnapshot();
+		expect(afterOffBranchAppend.blocks.find(block => block.title === "bash")?.state).toBe("running");
+		expect(afterOffBranchAppend.blocks[0]?.attachments?.[0]?.attachmentId).toBe(attachmentId);
+		expect((await host.getAttachment?.(attachmentId!, 0, 4))?.bytes).toEqual(new Uint8Array([1, 2, 3, 4]));
+		unsubscribe();
+	});
+
+	test("preserves a real SnapCompact rescue successor across a history page boundary", async () => {
+		const entries: SessionEntry[] = [];
+		const append = (entry: Record<string, unknown>): void => {
+			const previous = entries.at(-1);
+			entries.push({
+				id: `compact-entry-${entries.length}`,
+				parentId: previous?.id ?? null,
+				timestamp: new Date(entries.length + 1).toISOString(),
+				...entry,
+			} as SessionEntry);
+		};
+		for (let index = 0; index < 139; index++) {
+			append({
+				type: "message",
+				message: { role: "user", content: `before-${index}`, timestamp: index } as AgentMessage,
+			});
+		}
+		const firstKeptEntryId = entries[138]!.id;
+		append({
+			type: "compaction",
+			summary: "source SnapCompact summary",
+			firstKeptEntryId,
+			tokensBefore: 1000,
+			method: "snapcompact",
+		});
+		append({
+			type: "compaction",
+			summary: "rescue replacement summary",
+			firstKeptEntryId,
+			tokensBefore: 1000,
+			method: "snapcompact",
+		});
+		for (let index = 141; index < 200; index++) {
+			append({
+				type: "message",
+				message: { role: "user", content: `middle-${index}`, timestamp: index } as AgentMessage,
+			});
+		}
+		append({
+			type: "compaction",
+			summary: "later compaction",
+			firstKeptEntryId,
+			tokensBefore: 2000,
+			method: "soft",
+		});
+		for (let index = 201; index < 240; index++) {
+			append({
+				type: "message",
+				message: { role: "user", content: `after-${index}`, timestamp: index } as AgentMessage,
+			});
+		}
+		const session = {
+			sessionManager: {
+				getSessionId: () => "snapcompact-boundary-session",
+				getCwd: () => "/tmp/project",
+				getHeader: () => ({ title: "snapcompact boundary" }),
+				getBranch: () => entries.slice(),
+				getBranchView: () => entries,
+				getResetStartIndex: () => 0,
+				getLatestCompactionIndex: () => entries.findLastIndex(entry => entry.type === "compaction"),
+				getEntry: (entryId: string) => entries.find(entry => entry.id === entryId),
+				getUsageStatistics: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }),
+			},
+			messages: [],
+			isStreaming: false,
+			isRunActive: false,
+			obfuscator: undefined,
+			agent: {
+				state: { messages: [] },
+				peekSteeringQueue: () => [],
+				peekFollowUpQueue: () => [],
+				peekUndeliveredQueuedMessages: () => [],
+			},
+			tokenRate: { rate: () => null },
+			getContextUsage: () => undefined,
+			configuredThinkingLevel: () => undefined,
+			getAvailableModels: () => [],
+			getAvailableEffortSelectors: () => [],
+			getGoalModeState: () => undefined,
+		} as unknown as AgentSession;
+		const host = createRemoteDesktopHost(session, {
+			getAsk: () => undefined,
+			answerAsk: () => false,
+			getAgents: () => [],
+			getTodos: () => [],
+		});
+
+		const snapshot = host.getSnapshot();
+		expect(snapshot.before).toBeDefined();
+		expect(snapshot.blocks.filter(block => block.blockId === "compact-entry-140")).toHaveLength(1);
+		expect(snapshot.blocks.find(block => block.blockId === "compact-entry-140")?.text).toContain(
+			"Superseded compaction summary",
+		);
+		expect(snapshot.blocks.find(block => block.blockId === "compact-entry-200")?.text).toContain("later compaction");
+		const page = await host.getHistory?.(snapshot.before, 50);
+		expect(page?.blocks).toHaveLength(50);
+		expect(page?.blocks.some(block => block.blockId === "compact-entry-139")).toBe(false);
 	});
 });
 

@@ -35,6 +35,7 @@ import type {
 	RemoteTodo,
 	RemoteProjectFilesResult,
 	RemoteGoalAction,
+	RemoteRewindPoint,
 } from "./protocol";
 import { projectRemoteMessages } from "./session-projection";
 
@@ -106,6 +107,15 @@ const MAX_PROJECT_FILE_PATH_BYTES = 4 * 1024;
 const REMOTE_HISTORY_ENTRY_PAGE_SIZE = 64;
 const REMOTE_HISTORY_SNAPSHOT_ENTRY_WINDOW = 100;
 const MAX_CACHED_ATTACHMENT_BYTES = 64 * 1024 * 1024;
+const MAX_CACHED_PROJECTION_BLOCKS = 200;
+const MAX_CACHED_PROJECTION_BLOCK_BYTES = 64 * 1024;
+const MAX_CACHED_PROJECTION_BYTES = 1024 * 1024;
+
+interface CachedRemoteMessageProjection {
+	block: RemoteBlock;
+	rewindPoints: readonly RemoteRewindPoint[];
+	bytes: number;
+}
 
 interface RemoteHistoryCursor {
 	sessionId: string;
@@ -304,6 +314,7 @@ interface RemoteBlockTextSource {
 	branchRevision: number;
 	cold?: boolean;
 	cachedBlock?: RemoteBlock;
+	cacheable?: boolean;
 }
 
 /** Adapt a real AgentSession to the controller's narrow, testable host contract. */
@@ -329,8 +340,11 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		}
 	};
 	const blockTextSources = new Map<string, RemoteBlockTextSource>();
+	const cachedMessageProjections = new Map<AgentMessage, CachedRemoteMessageProjection>();
+	let cachedProjectedBytes = 0;
 	const stableMessageIds = new WeakMap<AgentMessage, string>();
 	let projectedResetStart = 0;
+	let projectedBranchView: readonly SessionEntry[] | undefined;
 	let liveAssistantMessage: AgentMessage | undefined;
 	let liveAssistantPendingPersistence = false;
 	const liveToolResults = new Map<
@@ -347,6 +361,47 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 	const transients = new Map<string, { event: RemoteTransientEvent; timer: ReturnType<typeof setTimeout> }>();
 	const listeners = new Set<() => void>();
 	const redact = (text: string): string => session.obfuscator?.obfuscate(text) ?? text;
+	const clearCachedMessageProjections = (): void => {
+		cachedMessageProjections.clear();
+		cachedProjectedBytes = 0;
+	};
+	const cacheProjectedMessage = (
+		message: AgentMessage,
+		block: RemoteBlock,
+		rewindPoints: readonly RemoteRewindPoint[],
+	): void => {
+		if (block.attachments?.length) return;
+		const bytes =
+			Buffer.byteLength(block.text, "utf8") +
+			Buffer.byteLength(block.editableText ?? "", "utf8") +
+			rewindPoints.reduce((total, point) => total + Buffer.byteLength(point.preview, "utf8"), 0);
+		if (bytes > MAX_CACHED_PROJECTION_BLOCK_BYTES) return;
+		const previous = cachedMessageProjections.get(message);
+		if (previous) cachedProjectedBytes -= previous.bytes;
+		cachedMessageProjections.delete(message);
+		cachedMessageProjections.set(message, { block, rewindPoints, bytes });
+		cachedProjectedBytes += bytes;
+		while (
+			cachedMessageProjections.size > MAX_CACHED_PROJECTION_BLOCKS ||
+			cachedProjectedBytes > MAX_CACHED_PROJECTION_BYTES
+		) {
+			const [oldestMessage, oldest] = cachedMessageProjections.entries().next().value!;
+			cachedProjectedBytes -= oldest.bytes;
+			cachedMessageProjections.delete(oldestMessage);
+		}
+	};
+	const branchView = (): readonly SessionEntry[] =>
+		typeof session.sessionManager.getBranchView === "function"
+			? session.sessionManager.getBranchView()
+			: session.sessionManager.getBranch();
+	const resetStartFor = (entries: readonly SessionEntry[]): number =>
+		typeof session.sessionManager.getResetStartIndex === "function"
+			? session.sessionManager.getResetStartIndex()
+			: historyResetStart(entries);
+	const latestCompactionIndexFor = (entries: readonly SessionEntry[]): number =>
+		typeof session.sessionManager.getLatestCompactionIndex === "function"
+			? session.sessionManager.getLatestCompactionIndex()
+			: entries.findLastIndex(entry => entry.type === "compaction");
 	const isSessionBusy = (): boolean => session.isStreaming || session.isRunActive || getAsk() !== undefined;
 	const resumeCandidates = async (expectedSessionId: string) => {
 		if (session.sessionManager.getSessionId() !== expectedSessionId || isSessionBusy()) {
@@ -482,14 +537,21 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		liveToolResults.clear();
 		runningToolCallIds.clear();
 	};
-	const syncProjectionBranch = (sessionId: string, branchRevision: number, resetStart: number): void => {
+	const syncProjectionBranch = (
+		sessionId: string,
+		branchRevision: number,
+		resetStart: number,
+		branch: readonly SessionEntry[],
+	): void => {
 		if (sessionId !== projectedSessionId) {
 			projectedSessionId = sessionId;
 			attachments.clear();
 			cachedAttachmentBytes = 0;
 			blockTextSources.clear();
+			clearCachedMessageProjections();
 			projectedBranchRevision = branchRevision;
 			projectedResetStart = resetStart;
+			projectedBranchView = branch;
 			pointIdsByEntry.clear();
 			pointBindings.clear();
 			for (const key of actorStates.keys()) clearActorState(key);
@@ -497,14 +559,24 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			clearTransientMessages();
 			return;
 		}
-		if (branchRevision !== projectedBranchRevision || resetStart !== projectedResetStart) {
+		const branchViewReplaced =
+			typeof session.sessionManager.getBranchView === "function" &&
+			projectedBranchView !== undefined &&
+			projectedBranchView !== branch;
+		const branchChanged =
+			branchViewReplaced &&
+			(projectedBranchView!.length !== branch.length ||
+				projectedBranchView!.some((entry, index) => entry !== branch[index]));
+		if (branchRevision !== projectedBranchRevision || resetStart !== projectedResetStart || branchChanged) {
 			attachments.clear();
 			cachedAttachmentBytes = 0;
 			blockTextSources.clear();
+			clearCachedMessageProjections();
 			clearTransientMessages();
 			projectedBranchRevision = branchRevision;
 			projectedResetStart = resetStart;
 		}
+		projectedBranchView = branch;
 	};
 	const observeStreamEvent = (event: AgentSessionEvent): void => {
 		const sessionId = session.sessionManager.getSessionId();
@@ -514,8 +586,8 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			branchRevision !== projectedBranchRevision ||
 			event.type === "message_start"
 		) {
-			const entries = session.sessionManager.getBranch();
-			syncProjectionBranch(sessionId, branchRevision, historyResetStart(entries));
+			const entries = branchView();
+			syncProjectionBranch(sessionId, branchRevision, resetStartFor(entries), entries);
 		}
 		if (event.type === "irc_message") {
 			transientFromIrc(event.message);
@@ -782,12 +854,15 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 	const refreshRuntimeMessageGeneration = (entries: readonly SessionEntry[]): AgentMessage[] => {
 		const runtimeMessages = session.messages;
 		if (runtimeMessages !== lastRuntimeMessages) {
-			const liveAssistantPersisted =
-				liveAssistantMessage !== undefined &&
-				entries.some(entry => entry.type === "message" && entry.message === liveAssistantMessage);
-			if (!session.isStreaming && !liveAssistantPersisted) {
-				clearTransientMessages();
-				blockTextSources.clear();
+			if (!session.isStreaming) {
+				const liveAssistantPersisted =
+					liveAssistantMessage !== undefined &&
+					entries.some(entry => entry.type === "message" && entry.message === liveAssistantMessage);
+				if (!liveAssistantPersisted) {
+					clearTransientMessages();
+					blockTextSources.clear();
+					clearCachedMessageProjections();
+				}
 			}
 			lastRuntimeMessages = runtimeMessages;
 		}
@@ -811,7 +886,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			for (let index = start; index < end; index++) {
 				const entry = entries[index]!;
 				if (entry.type !== "message") continue;
-				if (entry.message.role === "assistant") {
+				if (entry.message.role === "assistant" && !cachedMessageProjections.has(entry.message)) {
 					for (const part of entry.message.content) {
 						if (part.type === "toolCall") rangeToolCallIds.add(part.id);
 					}
@@ -843,28 +918,46 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 					}
 				}
 			}
+			const contextEntries = entries.slice(start, end);
+			const latestCompactionIndex = latestCompactionIndexFor(entries);
+			const latestCompactionId = latestCompactionIndex >= 0 ? entries[latestCompactionIndex]!.id : null;
+			const lastPageEntry = end > start ? entries[end - 1] : undefined;
+			const immediateSuccessor = entries[end];
+			if (lastPageEntry?.type === "compaction" && immediateSuccessor) {
+				contextEntries.push(immediateSuccessor);
+			}
+			const contextMessageSources = new Map<AgentMessage, AgentMessage>();
+			const builderEntries = contextEntries.map(entry => {
+				if (entry.type !== "message" || entry.message.role !== "assistant") return entry;
+				if (!cachedMessageProjections.has(entry.message)) return entry;
+				const cachedMessage: AgentMessage = {
+					role: "assistant",
+					content: [],
+					timestamp: entry.message.timestamp,
+				} as unknown as AgentMessage;
+				contextMessageSources.set(cachedMessage, entry.message);
+				return { ...entry, message: cachedMessage };
+			});
 			const mainMessages =
 				entries.length === 0 && includeLive
 					? [...session.messages]
-					: buildTranscriptSessionContextRange(entries, start, end, inFlightToolCallIds).messages;
-			const mainToolCallIds = new Set(
-				mainMessages.flatMap(message =>
-					message.role === "assistant"
-						? message.content.flatMap(part => (part.type === "toolCall" ? [part.id] : []))
-						: [],
-				),
-			);
+					: buildTranscriptSessionContextRange(
+							builderEntries,
+							0,
+							end - start,
+							inFlightToolCallIds,
+							latestCompactionId,
+						).messages.map(message => contextMessageSources.get(message) ?? message);
+			const messageToolCallIds = (message: AgentMessage): string[] => {
+				if (message.role !== "assistant" || cachedMessageProjections.has(message)) return [];
+				return message.content.flatMap(part => (part.type === "toolCall" ? [part.id] : []));
+			};
+			const mainToolCallIds = new Set(mainMessages.flatMap(messageToolCallIds));
 			const priorCallIds = new Set(
 				mainMessages.flatMap(message => (message.role === "toolResult" ? [message.toolCallId] : [])),
 			);
 			for (const callId of mainToolCallIds) priorCallIds.delete(callId);
-			const nextCallIds = new Set(
-				mainMessages.flatMap(message =>
-					message.role === "assistant"
-						? message.content.flatMap(part => (part.type === "toolCall" ? [part.id] : []))
-						: [],
-				),
-			);
+			const nextCallIds = new Set(mainMessages.flatMap(messageToolCallIds));
 			for (const message of mainMessages) {
 				if (message.role === "toolResult") nextCallIds.delete(message.toolCallId);
 			}
@@ -876,6 +969,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 				if (entry.type !== "message") continue;
 				if (entry.message.role === "user") break;
 				if (entry.message.role !== "assistant") continue;
+				if (cachedMessageProjections.has(entry.message)) continue;
 				const paired = entry.message.content.some(part => part.type === "toolCall" && priorCallIds.has(part.id));
 				if (!paired) continue;
 				contextBefore.push({ message: entry.message, entryId: entry.id, entryIndex: index });
@@ -1019,7 +1113,10 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 				const liveBaseIndex = Math.max(entries.length, start + mainMessages.length);
 				const messageIndex =
 					sourceIndex ?? (liveIndex >= 0 ? liveBaseIndex + liveIndex : start + (mainIndex ?? index));
-				const hasToolCall = message.role === "assistant" && message.content.some(part => part.type === "toolCall");
+				const hasToolCall =
+					message.role === "assistant" &&
+					!cachedMessageProjections.has(message) &&
+					message.content.some(part => part.type === "toolCall");
 				const messageId = stableId ?? (hasToolCall ? `m:${messageIndex}` : (entryId ?? `m:${messageIndex}`));
 				stableMessageIds.set(message, messageId);
 				messageIds.set(message, messageId);
@@ -1032,6 +1129,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 				messages,
 				messageIds,
 				messageEntryIds,
+				cachedMessages: session.obfuscator?.obfuscates() ? undefined : cachedMessageProjections,
 				renderMessageIds,
 				rewindPointForEntry: (entryId, blockId) => getPointHandle(sessionId, entryId, blockId),
 				streaming: includeLive && session.isStreaming,
@@ -1041,7 +1139,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 				taskResultMode: "receipt",
 				beforeBlockId: blockBefore,
 				limit,
-				onBlockProjected: (block, message) => {
+				onBlockProjected: (block, message, cacheable) => {
 					if (block.kind !== "user" && block.kind !== "assistant") return;
 					const messageId = messageIds.get(message);
 					if (!messageId) return;
@@ -1050,12 +1148,22 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 						messageId,
 						branchRevision,
 						cold: !liveMessages.includes(message),
+						cacheable,
 					});
 				},
 			});
 			for (const block of projection.blocks) {
 				const source = sources.get(block.blockId);
-				if (source) blockTextSources.set(block.blockId, source);
+				if (source) {
+					blockTextSources.set(block.blockId, source);
+					if (source.cacheable && source.cold && !session.obfuscator?.obfuscates()) {
+						cacheProjectedMessage(
+							source.message,
+							block,
+							projection.rewindPoints.filter(point => point.blockId === block.blockId),
+						);
+					}
+				}
 			}
 			while (blockTextSources.size > 100) blockTextSources.delete(blockTextSources.keys().next().value!);
 			return projection;
@@ -1065,9 +1173,9 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 	const recentTranscriptProjection = (limit: number) => {
 		const sessionId = session.sessionManager.getSessionId();
 		const branchRevision = session.sessionManager.branchNavigationRevision ?? 0;
-		const entries = session.sessionManager.getBranch();
-		const resetStart = historyResetStart(entries);
-		syncProjectionBranch(sessionId, branchRevision, resetStart);
+		const entries = branchView();
+		const resetStart = resetStartFor(entries);
+		syncProjectionBranch(sessionId, branchRevision, resetStart, entries);
 		refreshRuntimeMessageGeneration(entries);
 		const start = Math.max(resetStart, entries.length - REMOTE_HISTORY_SNAPSHOT_ENTRY_WINDOW);
 		const projection = coldHistoryPage(entries, start, entries.length, branchRevision, undefined, limit, true);
@@ -1265,7 +1373,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		}
 		const entry = session.sessionManager.getEntry(binding.entryId);
 		if (!entry || !isTranscriptEntry(entry)) throw new Error("The selected rewind point is no longer navigable.");
-		if (action.blockId && !session.sessionManager.getBranch().some(item => item.id === binding.entryId)) {
+		if (action.blockId && !branchView().some(item => item.id === binding.entryId)) {
 			throw new Error("The selected message is no longer on the current branch.");
 		}
 		const summaryEnabled = ui.isBranchSummaryEnabled?.() ?? false;
@@ -1376,6 +1484,7 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		getSessionId: () => session.sessionManager.getSessionId(),
 		getStatus,
 		getBranchRevision: () => session.sessionManager.branchNavigationRevision ?? 0,
+		getAskId: () => ui.getAsk()?.askId,
 		getSnapshot: () => {
 			const projection = recentTranscriptProjection(REMOTE_HISTORY_SNAPSHOT_ENTRY_WINDOW);
 			const queued = session.getQueuedMessages?.();
@@ -1426,9 +1535,9 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			const currentSessionId = session.sessionManager.getSessionId();
 			const branchRevision = session.sessionManager.branchNavigationRevision ?? 0;
 			const pageLimit = Math.max(1, Math.min(50, limit));
-			const entries = session.sessionManager.getBranch();
-			const resetStart = historyResetStart(entries);
-			syncProjectionBranch(currentSessionId, branchRevision, resetStart);
+			const entries = branchView();
+			const resetStart = resetStartFor(entries);
+			syncProjectionBranch(currentSessionId, branchRevision, resetStart, entries);
 			refreshRuntimeMessageGeneration(entries);
 			let cursor: RemoteHistoryCursor | undefined;
 			if (before !== undefined) {
@@ -1515,9 +1624,9 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		getBlockText: (blockId, field) => {
 			const sessionId = session.sessionManager.getSessionId();
 			const branchRevision = session.sessionManager.branchNavigationRevision ?? 0;
-			const entries = session.sessionManager.getBranch();
-			const resetStart = historyResetStart(entries);
-			syncProjectionBranch(sessionId, branchRevision, resetStart);
+			const entries = branchView();
+			const resetStart = resetStartFor(entries);
+			syncProjectionBranch(sessionId, branchRevision, resetStart, entries);
 			const source =
 				blockTextSources.get(blockId) ?? resolveBlockTextSource(blockId, branchRevision, entries, resetStart);
 			if (!source || source.branchRevision !== branchRevision) return undefined;

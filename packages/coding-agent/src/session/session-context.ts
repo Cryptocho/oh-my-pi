@@ -507,11 +507,12 @@ export function buildTranscriptSessionContextRange(
 	start: number,
 	end: number,
 	inFlightToolCallIds?: ReadonlySet<string>,
+	latestCompactionId?: string | null,
 ): SessionContext {
 	return buildBranchContext(
 		path,
 		{ transcript: true, inFlightToolCallIds },
-		{ start, end, includeCompactionArchive: false },
+		{ start, end, includeCompactionArchive: false, latestCompactionId },
 	);
 }
 
@@ -519,7 +520,12 @@ export function buildTranscriptSessionContextRange(
 export function buildBranchContext(
 	path: readonly SessionEntry[],
 	options?: BuildSessionContextOptions,
-	transcriptRange?: { start: number; end: number; includeCompactionArchive?: boolean },
+	transcriptRange?: {
+		start: number;
+		end: number;
+		includeCompactionArchive?: boolean;
+		latestCompactionId?: string | null;
+	},
 ): SessionContext {
 	// Extract settings and find compaction
 	let thinkingLevel: string | undefined = "off";
@@ -752,7 +758,10 @@ export function buildBranchContext(
 				) {
 					continue;
 				}
-				const active = entry.id === compaction?.id;
+				const active =
+					transcriptRange?.latestCompactionId !== undefined
+						? entry.id === transcriptRange.latestCompactionId
+						: entry.id === compaction?.id;
 				const snapcompactArchive =
 					active && transcriptRange?.includeCompactionArchive !== false
 						? snapcompact.getPreservedArchive(entry.preserveData)

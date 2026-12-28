@@ -603,6 +603,29 @@ function isAssistantEntry(entry: SessionEntry): boolean {
 	return entry.type === "message" && entry.message.role === "assistant";
 }
 
+function isModelUsageWindowBoundary(entry: SessionEntry): boolean {
+	return (
+		entry.type === "message" ||
+		entry.type === "custom_message" ||
+		entry.type === "branch_summary" ||
+		entry.type === "compaction" ||
+		entry.type === "reset_boundary"
+	);
+}
+
+function usageWindowStart(branch: readonly SessionEntry[], latestCompactionIndex: number, resetStart: number): number {
+	const latestResetIndex = resetStart - 1;
+	if (latestResetIndex > latestCompactionIndex) return resetStart;
+	if (latestCompactionIndex < 0) return resetStart;
+
+	const compaction = branch[latestCompactionIndex];
+	if (compaction?.type !== "compaction") return latestCompactionIndex + 1;
+	let start = branch.findIndex(entry => entry.id === compaction.firstKeptEntryId);
+	if (start < 0) start = latestCompactionIndex + 1;
+	while (start > 0 && !isModelUsageWindowBoundary(branch[start - 1]!)) start--;
+	return start;
+}
+
 function isDraftOnlyMetadataEntry(entry: SessionEntry): boolean {
 	// Startup-recorded selector state that does not survive as user intent
 	// once the draft is cleared. `mode_change` covers the `plan.defaultOnStartup`
@@ -696,6 +719,9 @@ export class SessionEntryIndex {
 				leaf: string | null | undefined;
 				generation: number;
 				branch: SessionEntry[];
+				resetStart: number;
+				latestCompactionIndex: number;
+				usageWindowStart: number;
 				model?: { revision: number; scanned: number; projected?: SessionEntry[] };
 		  }
 		| undefined;
@@ -754,6 +780,13 @@ export class SessionEntryIndex {
 			cache.branch.push(entry);
 			cache.leaf = entry.id;
 			cache.generation = this.#generation;
+			if (entry.type === "reset_boundary") {
+				cache.resetStart = cache.branch.length;
+				cache.usageWindowStart = cache.resetStart;
+			} else if (entry.type === "compaction") {
+				cache.latestCompactionIndex = cache.branch.length - 1;
+				cache.usageWindowStart = usageWindowStart(cache.branch, cache.latestCompactionIndex, cache.resetStart);
+			}
 		} else if (isNew && nextLeaf === previousLeaf && cache?.generation === this.#generation - 1) {
 			// An off-branch annotation leaves both the model and display paths unchanged.
 			cache.generation = this.#generation;
@@ -966,8 +999,40 @@ export class SessionEntryIndex {
 		const cache = this.#branchCache;
 		if (cache !== undefined && cache.generation === this.#generation) return cache.branch;
 		const branch = this.#walk(this.#leaf);
-		this.#branchCache = { leaf: this.#leaf, generation: this.#generation, branch };
+		let resetStart = 0;
+		let latestCompactionIndex = -1;
+		for (let index = 0; index < branch.length; index++) {
+			const entry = branch[index]!;
+			if (entry.type === "reset_boundary") resetStart = index + 1;
+			if (entry.type === "compaction") latestCompactionIndex = index;
+		}
+		this.#branchCache = {
+			leaf: this.#leaf,
+			generation: this.#generation,
+			branch,
+			resetStart,
+			latestCompactionIndex,
+			usageWindowStart: usageWindowStart(branch, latestCompactionIndex, resetStart),
+		};
 		return branch;
+	}
+
+	/** Index after the latest `/clear` boundary on the active branch, or 0. */
+	resetStartIndex(): number {
+		this.branchView();
+		return this.#branchCache!.resetStart;
+	}
+
+	/** Active model-usage window start after the latest reset or compaction. */
+	usageWindowStartIndex(): number {
+		this.branchView();
+		return this.#branchCache!.usageWindowStart;
+	}
+
+	/** Latest active-branch compaction index, or -1. */
+	latestCompactionIndex(): number {
+		this.branchView();
+		return this.#branchCache!.latestCompactionIndex;
 	}
 
 	/** Active branch with its model-only edits applied; ordinary appends extend the cached projection. */
@@ -5231,6 +5296,22 @@ export class SessionManager {
 	getBranchView(): readonly SessionEntry[] {
 		return this.#index.branchView();
 	}
+
+	/** Index after the latest `/clear` boundary on the active branch, or 0. */
+	getResetStartIndex(): number {
+		return this.#index.resetStartIndex();
+	}
+
+	/** Active model-usage window start after the latest reset or compaction. */
+	getUsageWindowStartIndex(): number {
+		return this.#index.usageWindowStartIndex();
+	}
+
+	/** Latest compaction index on the active branch, or -1. */
+	getLatestCompactionIndex(): number {
+		return this.#index.latestCompactionIndex();
+	}
+
 	/** Snapshot of the branch as the model reads it; history inspectors use {@link getBranch} instead. */
 	getModelBranch(): SessionEntry[] {
 		return this.getModelBranchView().slice();

@@ -480,6 +480,7 @@ export function projectRemoteMessages(options: {
 	messages: readonly AgentMessage[];
 	messageIds?: ReadonlyMap<AgentMessage, string>;
 	messageEntryIds?: ReadonlyMap<AgentMessage, string>;
+	cachedMessages?: ReadonlyMap<AgentMessage, { block: RemoteBlock; rewindPoints: readonly RemoteRewindPoint[] }>;
 	rewindPointForEntry?: (
 		entryId: string | undefined,
 		blockId: string,
@@ -492,7 +493,7 @@ export function projectRemoteMessages(options: {
 	taskResultMode?: "receipt";
 	/** Only emit blocks whose source message ID is selected; other messages still supply tool pairing. */
 	renderMessageIds?: ReadonlySet<string>;
-	onBlockProjected?: (block: RemoteBlock, source: AgentMessage) => void;
+	onBlockProjected?: (block: RemoteBlock, source: AgentMessage, cacheable: boolean) => void;
 	targetBlockId?: string;
 	before?: number;
 	beforeBlockId?: string;
@@ -515,9 +516,11 @@ export function projectRemoteMessages(options: {
 		if (message.role === "toolResult" && rows[index])
 			originalToolResults.set(message.toolCallId, rows[index]!.original);
 	}
-	const consumedToolResults = assistantToolResultIds(safe);
+	const uncachedSafe = safe.filter((_, index) => !options.cachedMessages?.has(rows[index]!.original));
+	const consumedToolResults = assistantToolResultIds(uncachedSafe);
 	const fullBlocks: RemoteBlock[] = [];
 	const blockSources = new WeakMap<RemoteBlock, AgentMessage>();
+	const cacheableBlocks = new WeakSet<RemoteBlock>();
 	const fullRewindPoints: RemoteRewindPoint[] = [];
 	const attachments = new Map<string, { mime: string; data: string }>();
 	for (let index = 0; index < safe.length; index++) {
@@ -528,6 +531,14 @@ export function projectRemoteMessages(options: {
 		const messageId = original ? options.messageIds?.get(original) : undefined;
 		if (options.renderMessageIds && (!messageId || !options.renderMessageIds.has(messageId))) continue;
 		const blockId = messageId ?? `m:${index}`;
+		const cached = original ? options.cachedMessages?.get(original) : undefined;
+		if (cached?.block.blockId === blockId) {
+			fullBlocks.push(cached.block);
+			fullRewindPoints.push(...cached.rewindPoints);
+			blockSources.set(cached.block, original!);
+			cacheableBlocks.add(cached.block);
+			continue;
+		}
 
 		if (message.role === "assistant") {
 			const segments = assistantSegments(message);
@@ -637,7 +648,18 @@ export function projectRemoteMessages(options: {
 					...(blockAttachments.length > 0 ? { attachments: blockAttachments } : {}),
 				};
 				fullBlocks.push(block);
-				if (original) blockSources.set(block, original);
+				if (original) {
+					blockSources.set(block, original);
+					if (
+						segments.length === 1 &&
+						segment.kind === "text" &&
+						sourceImages.length === 0 &&
+						state === undefined &&
+						blockAttachments.length === 0
+					) {
+						cacheableBlocks.add(block);
+					}
+				}
 			}
 			continue;
 		}
@@ -727,7 +749,10 @@ export function projectRemoteMessages(options: {
 			...(blockAttachments.length > 0 ? { attachments: blockAttachments } : {}),
 		};
 		fullBlocks.push(block);
-		if (original) blockSources.set(block, original);
+		if (original) {
+			blockSources.set(block, original);
+			if (message.role === "user" && blockAttachments.length === 0) cacheableBlocks.add(block);
+		}
 	}
 
 	const limit = Math.max(1, Math.min(MAX_REMOTE_BLOCKS, options.limit ?? MAX_REMOTE_BLOCKS));
@@ -747,7 +772,7 @@ export function projectRemoteMessages(options: {
 		: fullBlocks.slice(start, end);
 	for (const block of blocks) {
 		const source = blockSources.get(block);
-		if (source) options.onBlockProjected?.(block, source);
+		if (source) options.onBlockProjected?.(block, source, cacheableBlocks.has(block));
 	}
 	const visibleAttachmentIds = new Set(
 		blocks.flatMap(block => block.attachments?.map(attachment => attachment.attachmentId) ?? []),

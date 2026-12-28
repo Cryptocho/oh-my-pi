@@ -20,7 +20,6 @@ import {
 	type NonMessageTokenSource,
 } from "./context-usage";
 import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types";
-import { getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
@@ -58,35 +57,10 @@ function correctedPromptTokens(assistant: AssistantMessage): number {
 	return Math.max(0, providerPromptTokens - (assistant.contextSnapshot?.historyRewriteTokensRemoved ?? 0));
 }
 
-function isUsageWindowBoundary(entry: SessionEntry): boolean {
-	return (
-		entry.type === "message" ||
-		entry.type === "custom_message" ||
-		entry.type === "branch_summary" ||
-		entry.type === "compaction" ||
-		entry.type === "reset_boundary"
-	);
-}
-
 /** Model calls belonging to the same active transcript window as `agent.state.messages`. */
-function forEachActiveModelUsage(branch: readonly SessionEntry[], visit: (usage: Usage) => void): void {
-	const latestCompaction = getLatestCompactionEntry(branch);
-	const compactionIndex = latestCompaction ? branch.lastIndexOf(latestCompaction) : -1;
-	let resetIndex = -1;
-	for (let index = branch.length - 1; index > compactionIndex; index--) {
-		if (branch[index].type === "reset_boundary") {
-			resetIndex = index;
-			break;
-		}
-	}
-	let startIndex = 0;
-	if (resetIndex > compactionIndex) {
-		startIndex = resetIndex + 1;
-	} else if (latestCompaction) {
-		const firstKeptIndex = branch.findIndex(entry => entry.id === latestCompaction.firstKeptEntryId);
-		startIndex = firstKeptIndex >= 0 ? firstKeptIndex : compactionIndex + 1;
-		while (startIndex > 0 && !isUsageWindowBoundary(branch[startIndex - 1])) startIndex--;
-	}
+function forEachActiveModelUsage(manager: SessionManager, visit: (usage: Usage) => void): void {
+	const branch = manager.getBranchView();
+	const startIndex = manager.getUsageWindowStartIndex();
 	for (let index = startIndex; index < branch.length; index++) {
 		const entry = branch[index];
 		if (entry.type === "model_usage") visit(entry.usage);
@@ -186,7 +160,7 @@ export class SessionStatsTracker {
 				if (usage) addUsage(usage);
 			}
 		}
-		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), addUsage);
+		forEachActiveModelUsage(this.#host.sessionManager, addUsage);
 		return tokens;
 	}
 
@@ -259,7 +233,7 @@ export class SessionStatsTracker {
 				}
 			}
 		}
-		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), addUsage);
+		forEachActiveModelUsage(this.#host.sessionManager, addUsage);
 		return {
 			sessionFile: this.#host.sessionManager.getSessionFile(),
 			sessionId: this.#host.sessionManager.getSessionId(),
@@ -300,9 +274,10 @@ export class SessionStatsTracker {
 		current: Required<NonMessageSnapshot>,
 		pendingMessages?: AgentMessage[],
 	): { usedTokens: number; anchored: boolean } {
-		const branchEntries = this.#host.sessionManager.getBranchView();
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
-		const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
+		const manager = this.#host.sessionManager;
+		const branchEntries = manager.getBranchView();
+		const compactionIndex = manager.getLatestCompactionIndex();
+		const anchorStartIndex = Math.max(compactionIndex + 1, manager.getResetStartIndex());
 		let usedTokens = 0;
 		let anchored = false;
 		const pendingTokens =
@@ -310,7 +285,7 @@ export class SessionStatsTracker {
 		const pending = this.#pendingContextSnapshot;
 
 		let anchorEntry: SessionMessageEntry | undefined;
-		for (let index = branchEntries.length - 1; index > compactionIndex; index--) {
+		for (let index = branchEntries.length - 1; index >= anchorStartIndex; index--) {
 			const entry = branchEntries[index];
 			if (entry.type !== "message" || !isTranscriptUsageAnchor(entry.message)) continue;
 			anchorEntry = entry;

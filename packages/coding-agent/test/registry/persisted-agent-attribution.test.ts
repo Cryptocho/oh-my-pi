@@ -1,10 +1,12 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { visitEntriesFromFileStream } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const SONNET = { provider: "anthropic", model: "claude-sonnet-5" };
@@ -51,6 +53,37 @@ async function historyFor(dir: string, id: string, records: string[]) {
 	await registerPersistedSubagents(registry, path.join(dir, "main.jsonl"));
 	return { registry, history: registry.get(id)?.history };
 }
+
+function countReadBytes(file: string): { read: () => number; reset: () => void } {
+	let bytes = 0;
+	const instrumentOpen = (module: { open: typeof fs.open }) => {
+		const realOpen = module.open;
+		vi.spyOn(module, "open").mockImplementation((async (
+			target: Parameters<typeof fs.open>[0],
+			flags?: Parameters<typeof fs.open>[1],
+		) => {
+			const handle = await realOpen(target, flags);
+			if (target !== file) return handle;
+			const read = handle.read.bind(handle);
+			handle.read = (async (...args: Parameters<typeof read>) => {
+				const result = await read(...args);
+				bytes += result.bytesRead;
+				return result;
+			}) as typeof handle.read;
+			return handle;
+		}) as typeof fs.open);
+	};
+	instrumentOpen(fs);
+	instrumentOpen(nodeFs.promises);
+	return {
+		read: () => bytes,
+		reset: () => {
+			bytes = 0;
+		},
+	};
+}
+
+afterEach(() => vi.restoreAllMocks());
 
 describe("persisted agent model attribution", () => {
 	it("reports the model that produced output, not a fallback that never served", async () => {
@@ -244,5 +277,170 @@ describe("persisted agent model attribution", () => {
 		await registerPersistedSubagents(registry, rootFile);
 		expect(changed).toEqual(["Worker"]);
 		expect(ref.history?.directCost).toBeCloseTo(0.75);
+	});
+
+	it("updates appended child metrics by reading only appended bytes while retaining tools and model attribution", async () => {
+		using tempDir = TempDir.createSync("omp-history-append-bytes-");
+		const oldRecords: string[] = [];
+		let parentId = "si";
+		for (let index = 0; index < 600; index++) {
+			const id = `a${index}`;
+			oldRecords.push(
+				assistant(id, parentId, SONNET, "toolUse", [{ type: "toolCall", id: `t${index}`, name: "read" }], 0.01),
+			);
+			parentId = id;
+		}
+		const rootFile = path.join(tempDir.path(), "main.jsonl");
+		const transcriptFile = path.join(tempDir.path(), "main", "Worker.jsonl");
+		await Bun.write(rootFile, "");
+		await Bun.write(transcriptFile, `${[...HEAD, ...oldRecords].join("\n")}\n`);
+		const previousSize = (await fs.stat(transcriptFile)).size;
+		const registry = new AgentRegistry();
+		await registerPersistedSubagents(registry, rootFile);
+		const appended = assistant(
+			"a600",
+			parentId,
+			SONNET,
+			"toolUse",
+			[
+				{ type: "toolCall", id: "t600-a", name: "read" },
+				{ type: "toolCall", id: "t600-b", name: "grep" },
+			],
+			0.25,
+		);
+		await fs.appendFile(transcriptFile, `${appended}\n`);
+
+		const readBytes = countReadBytes(transcriptFile);
+		await visitEntriesFromFileStream(transcriptFile, () => {});
+		const fullRescanBytes = readBytes.read();
+		readBytes.reset();
+		await registerPersistedSubagents(registry, rootFile);
+		const appendScanBytes = readBytes.read();
+		expect(fullRescanBytes).toBeGreaterThan(previousSize);
+		expect(appendScanBytes).toBeLessThan(previousSize / 10);
+		expect(appendScanBytes).toBeLessThan(fullRescanBytes / 10);
+		expect(registry.get("Worker")?.history).toMatchObject({
+			directCost: expect.closeTo(6.25),
+			resolvedModel: "anthropic/claude-sonnet-5",
+			metrics: { requests: 601, tools: 602, tokens: 18_030, cost: expect.closeTo(6.25) },
+		});
+	});
+
+	it("revisits an incomplete trailing record when a later append completes it", async () => {
+		using tempDir = TempDir.createSync("omp-history-partial-append-");
+		const rootFile = path.join(tempDir.path(), "main.jsonl");
+		const transcriptFile = path.join(tempDir.path(), "main", "Worker.jsonl");
+		await Bun.write(rootFile, "");
+		const first = assistant("a1", "si", SONNET, "stop", text("first"), 0.5);
+		const partial = assistant("a2", "a1", SONNET, "stop", text("second"), 0.25);
+		await Bun.write(transcriptFile, `${[...HEAD, first].join("\n")}\n${partial.slice(0, -9)}`);
+		const registry = new AgentRegistry();
+		await registerPersistedSubagents(registry, rootFile);
+		expect(registry.get("Worker")?.history?.metrics?.requests).toBe(1);
+
+		await fs.appendFile(transcriptFile, `${partial.slice(-9)}\n`);
+		await registerPersistedSubagents(registry, rootFile);
+
+		expect(registry.get("Worker")?.history?.directCost).toBeCloseTo(0.75);
+		expect(registry.get("Worker")?.history?.metrics?.requests).toBe(2);
+	});
+
+	it("rechecks a complete no-newline tail when an append does not separate the JSONL record", async () => {
+		using tempDir = TempDir.createSync("omp-history-unseparated-append-");
+		const rootFile = path.join(tempDir.path(), "main.jsonl");
+		const transcriptFile = path.join(tempDir.path(), "main", "Worker.jsonl");
+		await Bun.write(rootFile, "");
+		const first = assistant("a1", "si", SONNET, "stop", text("first"), 0.5);
+		await Bun.write(transcriptFile, `${HEAD.join("\n")}\n${first}`);
+		const registry = new AgentRegistry();
+		await registerPersistedSubagents(registry, rootFile);
+		expect(registry.get("Worker")?.history?.metrics?.requests).toBe(1);
+
+		await fs.appendFile(transcriptFile, `${assistant("a2", "a1", SONNET, "stop", text("second"), 0.25)}\n`);
+		await registerPersistedSubagents(registry, rootFile);
+
+		// The central JSONL visitor parses the first value, then rejects the
+		// concatenated second value on that same unterminated physical line.
+		expect(registry.get("Worker")?.history).toMatchObject({
+			directCost: expect.closeTo(0.5),
+			metrics: { requests: 1, cost: expect.closeTo(0.5) },
+		});
+	});
+
+	it("keeps central-loader BOM, pretty JSON, and malformed-tail semantics across appends", async () => {
+		using tempDir = TempDir.createSync("omp-history-loader-parity-");
+		const rootFile = path.join(tempDir.path(), "main.jsonl");
+		const transcriptFile = path.join(tempDir.path(), "main", "Worker.jsonl");
+		await Bun.write(rootFile, "");
+		const prettyAssistant = JSON.stringify(
+			{
+				type: "message",
+				id: "a1",
+				parentId: "si",
+				timestamp: T,
+				message: {
+					role: "assistant",
+					content: [{ type: "toolCall", id: "pretty-tool", name: "read" }],
+					provider: SONNET.provider,
+					model: SONNET.model,
+					stopReason: "toolUse",
+					usage: { input: 10, output: 20, totalTokens: 30, cost: { total: 0.4 } },
+				},
+			},
+			null,
+			2,
+		);
+		await Bun.write(transcriptFile, `\uFEFF${HEAD.join("\n")}\n${prettyAssistant}{ malformed tail`);
+		const registry = new AgentRegistry();
+		await registerPersistedSubagents(registry, rootFile);
+		expect(registry.get("Worker")?.history?.metrics).toMatchObject({
+			requests: 1,
+			tools: 1,
+			cost: expect.closeTo(0.4),
+		});
+
+		await fs.appendFile(
+			transcriptFile,
+			`\n${assistant(
+				"a2",
+				"a1",
+				SONNET,
+				"toolUse",
+				[
+					{ type: "toolCall", id: "t2-a", name: "read" },
+					{ type: "toolCall", id: "t2-b", name: "grep" },
+				],
+				0.25,
+			)}\n`,
+		);
+		await registerPersistedSubagents(registry, rootFile);
+
+		expect(registry.get("Worker")?.history).toMatchObject({
+			directCost: expect.closeTo(0.65),
+			resolvedModel: "anthropic/claude-sonnet-5",
+			metrics: { requests: 2, tools: 3, tokens: 60, cost: expect.closeTo(0.65) },
+		});
+	});
+
+	it("rebuilds metrics when a transcript is rewritten in place rather than appended", async () => {
+		using tempDir = TempDir.createSync("omp-history-rewrite-");
+		const initial = await historyFor(tempDir.path(), "Worker", [
+			assistant("a1", "si", SONNET, "stop", text("old"), 0.1),
+		]);
+		const transcriptFile = path.join(tempDir.path(), "main", "Worker.jsonl");
+		const replacement = [
+			...HEAD,
+			assistant("b1", "si", SOL, "toolUse", [{ type: "toolCall", id: "tb1", name: "grep" }], 0.3),
+			assistant("b2", "b1", SOL, "stop", text("new"), 0.4),
+		].join("\n");
+		await Bun.write(transcriptFile, `${replacement}\n`);
+
+		await registerPersistedSubagents(initial.registry, path.join(tempDir.path(), "main.jsonl"));
+
+		expect(initial.registry.get("Worker")?.history).toMatchObject({
+			directCost: expect.closeTo(0.7),
+			resolvedModel: "openai-codex/gpt-5.6-sol",
+			metrics: { requests: 2, tools: 1, cost: expect.closeTo(0.7) },
+		});
 	});
 });

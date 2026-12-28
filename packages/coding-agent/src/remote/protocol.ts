@@ -511,6 +511,7 @@ export interface RemoteDesktopHost {
 	getSessionId(): string | undefined;
 	getStatus(): RemoteInstanceStatus;
 	getBranchRevision?(): number | undefined;
+	getAskId?(): string | undefined;
 	getSnapshot(): RemoteSessionProjection;
 	getPrivateSnapshot?(actor: RemoteActor): Partial<Pick<RemoteSessionProjection, "operations">>;
 	getHistory?(

@@ -11,6 +11,8 @@
  * this process, a sync worker, or another omp process sharing the database —
  * records the touched hour in `rollup_dirty`. {@link refreshRollups} recomputes
  * dirty hours newest-first in short immediate transactions.
+ * Session summaries apply append-only changes after per-session row-id cursors;
+ * updates and deletes invalidate those cursors and request a full rebuild.
  *
  * Reads never wait for a refresh and are exact: each query unions
  *   - clean rollup hours inside the range,
@@ -60,7 +62,7 @@ const DAY_MS = 24 * HOUR_MS;
 const ROLLUP_VERSION = "4";
 const ROLLUP_VERSION_KEY = "rollup_version";
 /** Bump when the dirty-marking triggers change; they are then recreated in place. */
-const TRIGGER_VERSION = "4";
+const TRIGGER_VERSION = "6";
 const TRIGGER_VERSION_KEY = "rollup_triggers_version";
 /**
  * `tool_agent_rollup` (tool-result characters per hour and agent type) is built
@@ -168,17 +170,41 @@ function hourOf(column: string): string {
  * Trigger statements marking a row's hour and transcript dirty (`row` is
  * `NEW` or `OLD`), without any conflict clause.
  */
-function markDirty(row: "NEW" | "OLD", table: "messages" | "tool_calls"): string {
+function markDirty(row: "NEW" | "OLD", table: "messages" | "tool_calls", session = true): string {
 	const toolAgent =
 		table === "tool_calls"
 			? `INSERT INTO tool_agent_dirty (bucket)
 		SELECT h FROM (SELECT ${hourOf(`${row}.timestamp`)} AS h) WHERE h NOT IN (SELECT bucket FROM tool_agent_dirty);`
 			: "";
+	const sessionDirty = session
+		? `INSERT INTO session_dirty (session_file)
+		SELECT ${row}.session_file WHERE ${row}.session_file NOT IN (SELECT session_file FROM session_dirty);`
+		: "";
 	return `INSERT INTO rollup_dirty (bucket)
 		SELECT h FROM (SELECT ${hourOf(`${row}.timestamp`)} AS h) WHERE h NOT IN (SELECT bucket FROM rollup_dirty);
-	INSERT INTO session_dirty (session_file)
-		SELECT ${row}.session_file WHERE ${row}.session_file NOT IN (SELECT session_file FROM session_dirty);
+	${sessionDirty}
 	${toolAgent}`;
+}
+
+/** Raw updates/deletes make the stored append cursor unusable until a full rebuild. */
+function invalidateSessionCursor(row: "NEW" | "OLD"): string {
+	return `UPDATE session_rollup SET last_message_id = NULL, last_tool_id = NULL
+		WHERE session_file = ${row}.session_file;`;
+}
+
+/** A tool-call move changes both session counts; result/timestamp updates do not. */
+function markMovedToolSessions(): string {
+	return `INSERT INTO session_dirty (session_file)
+		SELECT OLD.session_file
+		WHERE OLD.session_file <> NEW.session_file
+			AND OLD.session_file NOT IN (SELECT session_file FROM session_dirty);
+	INSERT INTO session_dirty (session_file)
+		SELECT NEW.session_file
+		WHERE OLD.session_file <> NEW.session_file
+			AND NEW.session_file NOT IN (SELECT session_file FROM session_dirty);
+	UPDATE session_rollup SET last_message_id = NULL, last_tool_id = NULL
+		WHERE OLD.session_file <> NEW.session_file
+			AND session_file IN (OLD.session_file, NEW.session_file);`;
 }
 
 /** Additive per-bucket tool-result facts per agent type (columns of `tool_calls`). */
@@ -187,7 +213,7 @@ function toolAgentFacts(bucketExpr: string): string {
 }
 
 /** Per-transcript facts over `messages` (qualified by `p`); tool calls counted by subquery. */
-function sessionFacts(p: string): string {
+function sessionFacts(p: string, toolCalls?: string): string {
 	return `
 		${p}session_file AS session_file,
 		COUNT(*) AS requests,
@@ -197,7 +223,7 @@ function sessionFacts(p: string): string {
 		TOTAL(${p}cost_total) AS cost_total,
 		SUM(${unpricedRequestSql(p)}) AS unpriced,
 		GROUP_CONCAT(DISTINCT ${p}model) AS models,
-		(SELECT COUNT(*) FROM tool_calls tc WHERE tc.session_file = ${p}session_file) AS tool_calls`;
+		${toolCalls ?? `(SELECT COUNT(*) FROM tool_calls tc WHERE tc.session_file = ${p}session_file)`} AS tool_calls`;
 }
 
 const SESSION_ROLLUP_COLUMNS =
@@ -220,9 +246,10 @@ export function ensureRollupSchema(database: Database): void {
 		(database.query("SELECT value FROM meta WHERE key = ?").get(key) as { value: string } | undefined)?.value;
 	const fresh = readMeta(ROLLUP_VERSION_KEY) !== ROLLUP_VERSION;
 	const toolAgentFresh = fresh || readMeta(TOOL_AGENT_VERSION_KEY) !== TOOL_AGENT_VERSION;
+	const triggersFresh = readMeta(TRIGGER_VERSION_KEY) !== TRIGGER_VERSION;
 	// Steady state touches no schema: DDL on every open would contend with
 	// other omp processes writing the same database.
-	if (!fresh && !toolAgentFresh && readMeta(TRIGGER_VERSION_KEY) === TRIGGER_VERSION) return;
+	if (!fresh && !toolAgentFresh && !triggersFresh) return;
 	database
 		.transaction(() => {
 			if (fresh) {
@@ -298,7 +325,9 @@ export function ensureRollupSchema(database: Database): void {
 				cost_total REAL NOT NULL,
 				unpriced INTEGER NOT NULL,
 				models TEXT,
-				tool_calls INTEGER NOT NULL
+				tool_calls INTEGER NOT NULL,
+				last_message_id INTEGER,
+				last_tool_id INTEGER
 			) WITHOUT ROWID;
 			CREATE TABLE IF NOT EXISTS session_dirty (session_file TEXT PRIMARY KEY) WITHOUT ROWID;
 			CREATE TABLE IF NOT EXISTS tool_agent_rollup (
@@ -309,21 +338,47 @@ export function ensureRollupSchema(database: Database): void {
 			CREATE INDEX IF NOT EXISTS idx_tool_agent_rollup_bucket ON tool_agent_rollup(bucket);
 			CREATE TABLE IF NOT EXISTS tool_agent_dirty (bucket INTEGER PRIMARY KEY) WITHOUT ROWID;
 		`);
+			const sessionColumns = database.query("PRAGMA table_info(session_rollup)").all() as { name: string }[];
+			if (!sessionColumns.some(column => column.name === "last_message_id")) {
+				database.run("ALTER TABLE session_rollup ADD COLUMN last_message_id INTEGER");
+			}
+			if (!sessionColumns.some(column => column.name === "last_tool_id")) {
+				database.run("ALTER TABLE session_rollup ADD COLUMN last_tool_id INTEGER");
+			}
+			if (triggersFresh) {
+				// Older refreshers may have marked a session dirty without clearing
+				// the new cursor; make that pending work a full rebuild.
+				database.run(`
+					UPDATE session_rollup SET last_message_id = NULL, last_tool_id = NULL
+					WHERE session_file IN (SELECT session_file FROM session_dirty)
+				`);
+			}
 			// A tool share reads its assistant message, so message changes dirty the
 			// hour for both rollups (tool calls share their message's timestamp).
 			// Triggers must not use `OR IGNORE`: a trigger statement inherits the
 			// outer statement's conflict policy, and the UPSERTs in
 			// `insertMessageStats` would turn a duplicate dirty mark into a failed ingest.
-			for (const table of ["messages", "tool_calls"] as const) {
-				const triggers = {
-					insert: `AFTER INSERT ON ${table} BEGIN ${markDirty("NEW", table)} END`,
-					delete: `AFTER DELETE ON ${table} BEGIN ${markDirty("OLD", table)} END`,
-					update: `AFTER UPDATE ON ${table} BEGIN ${markDirty("OLD", table)} ${markDirty("NEW", table)} END`,
-				};
-				for (const [event, body] of Object.entries(triggers)) {
-					database.run(`DROP TRIGGER IF EXISTS rollup_dirty_${table}_${event}`);
-					database.run(`CREATE TRIGGER rollup_dirty_${table}_${event} ${body}`);
-				}
+			const triggers = {
+				rollup_dirty_messages_insert: `AFTER INSERT ON messages BEGIN ${markDirty("NEW", "messages")} END`,
+				rollup_dirty_messages_delete: `AFTER DELETE ON messages BEGIN
+					${markDirty("OLD", "messages")} ${invalidateSessionCursor("OLD")}
+				END`,
+				rollup_dirty_messages_update: `AFTER UPDATE ON messages BEGIN
+					${markDirty("OLD", "messages")} ${invalidateSessionCursor("OLD")}
+					${markDirty("NEW", "messages")} ${invalidateSessionCursor("NEW")}
+				END`,
+				rollup_dirty_tool_calls_insert: `AFTER INSERT ON tool_calls BEGIN ${markDirty("NEW", "tool_calls")} END`,
+				rollup_dirty_tool_calls_delete: `AFTER DELETE ON tool_calls BEGIN
+					${markDirty("OLD", "tool_calls")} ${invalidateSessionCursor("OLD")}
+				END`,
+				rollup_dirty_tool_calls_update: `AFTER UPDATE ON tool_calls BEGIN
+					${markDirty("OLD", "tool_calls", false)} ${markDirty("NEW", "tool_calls", false)}
+					${markMovedToolSessions()}
+				END`,
+			};
+			for (const [name, body] of Object.entries(triggers)) {
+				database.run(`DROP TRIGGER IF EXISTS ${name}`);
+				database.run(`CREATE TRIGGER ${name} ${body}`);
 			}
 			database
 				.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
@@ -440,21 +495,96 @@ export function refreshRollupBatch(limit: number): number {
 			cleanAgent.run(bucket);
 		}
 
-		// Transcripts are cheap (indexed by session_file); roll many per hour-batch.
+		// Appends roll up only new rows. Updates and deletes clear the cursor in
+		// session_rollup so a full rebuild is unambiguous even across processes.
 		const sessions = database
 			.query("SELECT session_file FROM session_dirty LIMIT ?")
 			.all(limit * SESSIONS_PER_HOUR) as { session_file: string }[];
 		const clearSession = database.query("DELETE FROM session_rollup WHERE session_file = ?");
 		const fillSession = database.query(`
-			INSERT INTO session_rollup (${SESSION_ROLLUP_COLUMNS})
-			SELECT ${sessionFacts("m.")}
-			FROM messages m WHERE m.session_file = ?1
+			INSERT INTO session_rollup (${SESSION_ROLLUP_COLUMNS}, last_message_id, last_tool_id)
+			SELECT ${sessionFacts("m.", "tool_facts.calls")}, MAX(m.id), tool_facts.last_tool_id
+			FROM messages m INDEXED BY idx_messages_session_id
+			CROSS JOIN (
+				SELECT COUNT(*) AS calls, COALESCE(MAX(id), 0) AS last_tool_id
+				FROM tool_calls WHERE session_file = ?1
+			) tool_facts
+			WHERE m.session_file = ?1
 			GROUP BY m.session_file
+		`);
+		const getSession = database.query(`
+			SELECT models, last_message_id, last_tool_id
+			FROM session_rollup WHERE session_file = ?
+		`);
+		const messageDelta = database.query(`
+			SELECT COUNT(*) AS requests, MIN(timestamp) AS started_at,
+				MAX(timestamp + COALESCE(duration, 0)) AS ended_at,
+				SUM(total_tokens) AS total_tokens, TOTAL(cost_total) AS cost_total,
+				SUM(${unpricedRequestSql()}) AS unpriced, COALESCE(MAX(id), ?2) AS last_message_id
+			FROM messages WHERE session_file = ?1 AND id > ?2
+		`);
+		const toolDelta = database.query(`
+			SELECT COUNT(*) AS calls, COALESCE(MAX(id), ?2) AS last_tool_id
+			FROM tool_calls WHERE session_file = ?1 AND id > ?2
+		`);
+		const newSessionModels = database.query(`
+			SELECT DISTINCT model FROM messages
+			WHERE session_file = ?1 AND id > ?2 ORDER BY model
+		`);
+		const addSessionDelta = database.query(`
+			UPDATE session_rollup SET
+				requests = requests + ?1,
+				started_at = CASE WHEN ?1 > 0 THEN MIN(started_at, ?2) ELSE started_at END,
+				ended_at = CASE WHEN ?1 > 0 THEN MAX(ended_at, ?3) ELSE ended_at END,
+				total_tokens = total_tokens + COALESCE(?4, 0),
+				unpriced = unpriced + COALESCE(?5, 0),
+				tool_calls = tool_calls + ?6,
+				cost_total = cost_total + COALESCE(?7, 0),
+				models = ?8,
+				last_message_id = ?9,
+				last_tool_id = ?10
+			WHERE session_file = ?11
 		`);
 		const cleanSession = database.query("DELETE FROM session_dirty WHERE session_file = ?");
 		for (const { session_file } of sessions) {
-			clearSession.run(session_file);
-			fillSession.run(session_file);
+			const current = getSession.get(session_file) as
+				| { models: string | null; last_message_id: number | null; last_tool_id: number | null }
+				| undefined;
+			if (!current || current.last_message_id === null || current.last_tool_id === null) {
+				clearSession.run(session_file);
+				fillSession.run(session_file);
+			} else {
+				const delta = messageDelta.get(session_file, current.last_message_id) as {
+					requests: number;
+					started_at: number | null;
+					ended_at: number | null;
+					total_tokens: number | null;
+					cost_total: number;
+					unpriced: number | null;
+					last_message_id: number;
+				};
+				const tools = toolDelta.get(session_file, current.last_tool_id) as {
+					calls: number;
+					last_tool_id: number;
+				};
+				const models = new Set((current.models ?? "").split(",").filter(Boolean));
+				for (const row of newSessionModels.all(session_file, current.last_message_id) as { model: string }[]) {
+					models.add(row.model);
+				}
+				addSessionDelta.run(
+					delta.requests,
+					delta.started_at,
+					delta.ended_at,
+					delta.total_tokens,
+					delta.unpriced,
+					tools.calls,
+					delta.cost_total,
+					[...models].sort().join(",") || null,
+					delta.last_message_id,
+					tools.last_tool_id,
+					session_file,
+				);
+			}
 			cleanSession.run(session_file);
 		}
 		return buckets.length + agentBuckets.length + sessions.length;
@@ -1096,7 +1226,8 @@ export function getSessionRollups(): SessionRollupRow[] {
 	];
 	if (exact) {
 		parts.push(
-			`SELECT ${sessionFacts("m.")} FROM session_dirty d JOIN messages m ON m.session_file = d.session_file
+			`SELECT ${sessionFacts("m.")} FROM session_dirty d
+			 JOIN messages m INDEXED BY idx_messages_session_id ON m.session_file = d.session_file
 			 GROUP BY m.session_file`,
 		);
 	}

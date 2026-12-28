@@ -139,6 +139,42 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 });
 
 describe("visitEntriesFromFileStream", () => {
+	it("resumes after a complete no-newline record and before an incomplete trailing fragment", async () => {
+		const first = `${HEADER_LINE}\n${msg("m1", "s1", "complete without newline")}`;
+		const file = writeTemp(first);
+		const firstEntries: FileEntry[] = [];
+		let cursor = 0;
+		let complete = false;
+		await sessionLoader.visitEntriesFromFileStream(file, entry => void firstEntries.push(entry), {
+			onResumeOffset: (offset, scanComplete) => ((cursor = offset), (complete = scanComplete)),
+		});
+		expect(ids(firstEntries)).toEqual(["s1", "m1"]);
+		expect(cursor).toBe(Buffer.byteLength(first));
+		expect(complete).toBe(true);
+
+		const partial = msg("m2", "m1", "completed after append");
+		const fragment = partial.slice(0, -8);
+		fs.appendFileSync(file, `\n${fragment}`);
+		const afterPartial: FileEntry[] = [];
+		await sessionLoader.visitEntriesFromFileStream(file, entry => void afterPartial.push(entry), {
+			startOffset: cursor,
+			onResumeOffset: (offset, scanComplete) => ((cursor = offset), (complete = scanComplete)),
+		});
+		expect(afterPartial).toEqual([]);
+		expect(cursor).toBe(Buffer.byteLength(first));
+		expect(complete).toBe(true);
+
+		fs.appendFileSync(file, `${partial.slice(-8)}\n`);
+		const afterCompletion: FileEntry[] = [];
+		await sessionLoader.visitEntriesFromFileStream(file, entry => void afterCompletion.push(entry), {
+			startOffset: cursor,
+			onResumeOffset: (offset, scanComplete) => ((cursor = offset), (complete = scanComplete)),
+		});
+		expect(ids(afterCompletion)).toEqual(["m2"]);
+		expect(cursor).toBe(fs.statSync(file).size);
+		expect(complete).toBe(true);
+	});
+
 	it("visits each entry once, skipping a chunk-spanning malformed line and folding the title slot into the header", async () => {
 		const content = [
 			slot("Visitor"),

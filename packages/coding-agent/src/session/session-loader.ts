@@ -112,7 +112,9 @@ export interface VisitEntriesFromFileStreamOptions {
 	shouldContinue?: () => boolean;
 	/** Stop after this many valid or malformed JSONL records have been consumed. */
 	maxRecords?: number;
-	/** Read at most this many bytes from the file's current prefix. */
+	/** Begin reading at this byte offset. The default is the file prefix. */
+	startOffset?: number;
+	/** Read at most this many bytes starting at `startOffset`. */
 	maxBytes?: number;
 	/** Yield to the macrotask queue after this many bytes have been consumed. */
 	yieldEveryBytes?: number;
@@ -127,6 +129,12 @@ export interface VisitEntriesFromFileStreamOptions {
 	 * callers derive the exact snapshot size without re-stating the file.
 	 */
 	onBytesConsumed?: (bytes: number) => void;
+	/**
+	 * Report the byte offset that can safely begin a later append scan. An
+	 * incomplete final record is left before the cursor so appended bytes can
+	 * complete it; `complete` is false when the file snapshot wasn't fully read.
+	 */
+	onResumeOffset?: (offset: number, complete: boolean) => void;
 }
 
 /** Controls how a missing session file is handled. */
@@ -233,6 +241,9 @@ export async function visitEntriesFromFileStream(
 	// memory guard holds — the file is never fully loaded.
 	const sink = new ConcatSink();
 	const decoder = new TextDecoder();
+	let sourceSize = 0;
+	let resumeOffset = 0;
+	let sourceReadComplete = false;
 
 	const yieldToMacrotask = (nextParse = 0): Promise<void> | undefined => {
 		const bytesReady = yieldEveryBytes === 0 || bytesSinceYield < yieldEveryBytes;
@@ -253,14 +264,15 @@ export async function visitEntriesFromFileStream(
 		return false;
 	};
 
-	const drain = async (endOfInput = false): Promise<void> => {
+	const drain = async (endOfInput = false): Promise<boolean> => {
 		const view = sink.flush();
-		if (!view) return;
+		if (!view) return true;
+		let inputComplete = true;
 		// Only newline-terminated bytes may reach the parser: a trailing fragment
 		// in the same call turns an end-of-input `done` into a syntax error at the
 		// preceding newline, which would then be miscounted as a malformed record.
 		const lastNewline = view.lastIndexOf(0x0a);
-		if (lastNewline === -1) return;
+		if (lastNewline === -1) return true;
 		let buffer: Uint8Array = view.subarray(0, lastNewline + 1);
 		let consumed = 0;
 		const advance = (count: number): void => {
@@ -315,6 +327,7 @@ export async function visitEntriesFromFileStream(
 			}
 			if (stopped) break;
 			if (error) {
+				if (endOfInput) inputComplete = false;
 				// Malformed record: skip past the next newline and continue.
 				const nextNewline = buffer.indexOf(0x0a, read);
 				if (nextNewline === -1) break; // rest of the bad line not yet received
@@ -346,6 +359,7 @@ export async function visitEntriesFromFileStream(
 					if (hasPayload(buffer, 0, buffer.length)) options.onMalformedRecord?.();
 					recordsSeen++;
 					advance(buffer.length);
+					inputComplete = false;
 				}
 				break;
 			}
@@ -358,6 +372,8 @@ export async function visitEntriesFromFileStream(
 			if (partial) window = Math.min(JSONL_PARSE_WINDOW, Math.max(window, input.length) * 2);
 		}
 		sink.consume(consumed);
+		if (!endOfInput) resumeOffset += consumed;
+		return inputComplete;
 	};
 
 	let handle: fs.FileHandle | undefined;
@@ -368,12 +384,23 @@ export async function visitEntriesFromFileStream(
 		// when opened: records appended while the visitor runs are left for the next
 		// load, as are bytes past the byte budget.
 		handle = await fs.open(filePath, "r");
-		let unread = Math.min(maxBytes, (await handle.stat()).size);
+		sourceSize = (await handle.stat()).size;
+		const startOffset = Math.min(sourceSize, Math.max(0, options.startOffset ?? 0));
+		resumeOffset = startOffset;
+		let unread = Math.min(maxBytes, sourceSize - startOffset);
+		let filePosition = startOffset;
+		if (startOffset > 0) {
+			// A resumed scan starts after the header/title slot, so its first
+			// record must not inherit first-entry/title-slot treatment.
+			sawFirstLine = true;
+			sawFirstEntry = true;
+		}
 		const readBuffer = Buffer.allocUnsafe(Math.min(STREAM_READ_BYTES, unread));
 		let readSize = STREAM_FIRST_READ_BYTES;
 		while (unread > 0 && !stopped) {
-			const { bytesRead } = await handle.read(readBuffer, 0, Math.min(readSize, unread), null);
+			const { bytesRead } = await handle.read(readBuffer, 0, Math.min(readSize, unread), filePosition);
 			if (bytesRead === 0) break;
+			filePosition += bytesRead;
 			readSize = Math.min(readSize * 2, STREAM_READ_BYTES);
 			const chunk = readBuffer.subarray(0, bytesRead);
 			unread -= bytesRead;
@@ -410,6 +437,7 @@ export async function visitEntriesFromFileStream(
 						if (slot) {
 							titleSlot = titleUpdateFromSlot(slot);
 							sink.consume(newline + 1);
+							resumeOffset += newline + 1;
 						}
 					}
 				}
@@ -419,12 +447,16 @@ export async function visitEntriesFromFileStream(
 			await drain();
 			await yieldToMacrotask();
 		}
+		sourceReadComplete = !stopped && unread === 0 && filePosition === sourceSize;
 		// A trailing record without a final newline: terminate it so the parser
 		// can complete it (readline yielded it; parseChunk needs the delimiter).
 		if (!stopped && !sink.isEmpty) {
 			sink.append(LF);
-			await drain(true);
+			if ((await drain(true)) && sourceReadComplete && sink.isEmpty) resumeOffset = sourceSize;
+		} else if (sourceReadComplete && sink.isEmpty) {
+			resumeOffset = sourceSize;
 		}
+		options.onResumeOffset?.(resumeOffset, sourceReadComplete && !stopped);
 	} catch (err) {
 		if (visitorThrew) throw err;
 		if (options.throwIfMissing && (isEnoent(err) || isEnotdir(err))) {

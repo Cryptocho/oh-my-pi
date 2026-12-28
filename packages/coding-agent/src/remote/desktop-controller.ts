@@ -771,7 +771,7 @@ export class RemoteDesktopController {
 		if (!sessionId) return;
 		this.#sessionId = sessionId;
 		this.#lastStatus = this.#host.getStatus();
-		this.#lastAskId = this.#host.getSnapshot().ask?.askId;
+		this.#lastAskId = this.#host.getAskId ? this.#host.getAskId() : this.#host.getSnapshot().ask?.askId;
 		const registrationId = randomUUID();
 		this.#registrationId = registrationId;
 		this.#sendFrame({
@@ -1078,7 +1078,8 @@ export class RemoteDesktopController {
 			if (currentSessionId !== this.#sessionId) this.#onHostChanged();
 			currentSessionId = this.#host.getSessionId();
 			if (!currentSessionId) return;
-			const projection = this.#projectionFor(actor);
+			const sharedProjection = boundedProjection(this.#host.getSnapshot());
+			const projection = this.#projectionFor(actor, sharedProjection);
 			const status = this.#host.getStatus();
 			const subscription: Subscription = { actor, sessionId: currentSessionId, projection, status, seq: 0 };
 			this.#subscriptions.set(actor.connectionId, subscription);
@@ -1161,10 +1162,11 @@ export class RemoteDesktopController {
 				return;
 			}
 			const page = await this.#host.getHistory(request.before, request.limit ?? 50, actor);
-			if (
-				page.stale ||
-				(page.branchRevision !== undefined && page.branchRevision !== this.#host.getSnapshot().branchRevision)
-			) {
+			const currentBranchRevision =
+				page.branchRevision === undefined
+					? undefined
+					: (this.#host.getBranchRevision?.() ?? this.#host.getSnapshot().branchRevision);
+			if (page.stale || (page.branchRevision !== undefined && page.branchRevision !== currentBranchRevision)) {
 				this.#respondError(actor, request.id, "history_stale", "The session branch changed. Reload history.");
 				return;
 			}
@@ -2046,8 +2048,23 @@ export class RemoteDesktopController {
 			this.#controlOpen = false;
 			if (wasOpen && previousSessionId) this.#publishControlState(previousSessionId, false);
 			this.#sessionId = nextSessionId;
-			this.#lastStatus = nextSessionId ? this.#host.getStatus() : undefined;
-			this.#lastAskId = nextSessionId ? this.#host.getSnapshot().ask?.askId : undefined;
+			const nextStatus = nextSessionId ? this.#host.getStatus() : undefined;
+			this.#lastStatus = nextStatus;
+			const hasProjectionSubscribers =
+				!!nextSessionId &&
+				[...this.#subscriptions.values()].some(subscription =>
+					preserveForRemoteNew
+						? subscription.sessionId === previousSessionId
+						: subscription.sessionId === nextSessionId,
+				);
+			const sharedProjection = hasProjectionSubscribers ? boundedProjection(this.#host.getSnapshot()) : undefined;
+			this.#lastAskId = sharedProjection
+				? sharedProjection.ask?.askId
+				: nextSessionId
+					? this.#host.getAskId
+						? this.#host.getAskId()
+						: this.#host.getSnapshot().ask?.askId
+					: undefined;
 			this.#cancelOwnerActions(nextSessionId);
 			for (const grant of this.#grants.values()) {
 				if (!grant.openMode && preserveForRemoteNew && grant.grant.grantId === pendingNewSession?.grantId) {
@@ -2067,39 +2084,37 @@ export class RemoteDesktopController {
 				this.#broadcastControlDecision(pending.sessionId, requestId, "expired");
 			}
 			this.#requests.clear();
-			if (preserveForRemoteNew && nextSessionId) {
-				const status = this.#host.getStatus();
+			if (preserveForRemoteNew && nextSessionId && sharedProjection && nextStatus) {
 				for (const [connectionId, subscription] of this.#subscriptions) {
 					if (subscription.sessionId !== previousSessionId) continue;
 					subscription.sessionId = nextSessionId;
 					subscription.seq = 0;
-					const projection = this.#projectionFor(subscription.actor);
+					const projection = this.#projectionFor(subscription.actor, sharedProjection);
 					subscription.projection = projection;
-					subscription.status = status;
+					subscription.status = nextStatus;
 					this.#deliver(connectionId, {
 						type: "snapshot",
 						sessionId: nextSessionId,
 						seq: subscription.seq,
 						...projection,
-						status,
+						status: nextStatus,
 						rights: this.#rightsFor(subscription.actor, nextSessionId),
 						controlOpen: this.#controlOpen,
 					});
 				}
 			} else {
 				for (const [connectionId, subscription] of this.#subscriptions) {
-					if (nextSessionId && subscription.sessionId === nextSessionId) {
-						const projection = this.#projectionFor(subscription.actor);
-						const status = this.#host.getStatus();
+					if (nextSessionId && sharedProjection && nextStatus && subscription.sessionId === nextSessionId) {
+						const projection = this.#projectionFor(subscription.actor, sharedProjection);
 						subscription.seq++;
 						subscription.projection = projection;
-						subscription.status = status;
+						subscription.status = nextStatus;
 						this.#deliver(connectionId, {
 							type: "snapshot",
 							sessionId: nextSessionId,
 							seq: subscription.seq,
 							...projection,
-							status,
+							status: nextStatus,
 							rights: this.#rightsFor(subscription.actor, nextSessionId),
 							controlOpen: this.#controlOpen,
 							controlRequests: this.#isOwner(subscription.actor)
@@ -2137,8 +2152,15 @@ export class RemoteDesktopController {
 		this.#sendFrame({ v: 1, type: "status", status: nextStatus });
 		const currentSessionId = this.#host.getSessionId();
 		if (!currentSessionId) return;
-		const sharedProjection = boundedProjection(this.#host.getSnapshot());
-		if (sharedProjection.ask && sharedProjection.ask.askId !== this.#lastAskId) {
+		const subscriptions = [...this.#subscriptions].filter(
+			([, subscription]) => subscription.sessionId === currentSessionId,
+		);
+		const sharedProjection =
+			subscriptions.length === 0 && (this.#host.getAskId !== undefined || nextStatus.state === "idle")
+				? undefined
+				: boundedProjection(this.#host.getSnapshot());
+		const nextAskId = sharedProjection ? sharedProjection.ask?.askId : this.#host.getAskId?.();
+		if (nextAskId && nextAskId !== this.#lastAskId) {
 			this.#sendFrame({
 				v: 1,
 				type: "notify",
@@ -2161,10 +2183,10 @@ export class RemoteDesktopController {
 			});
 		}
 		this.#lastStatus = nextStatus;
-		this.#lastAskId = sharedProjection.ask?.askId;
-		for (const [connectionId, subscription] of this.#subscriptions) {
-			if (subscription.sessionId !== currentSessionId) continue;
-			const nextProjection = this.#projectionFor(subscription.actor);
+		this.#lastAskId = nextAskId;
+		if (!sharedProjection) return;
+		for (const [connectionId, subscription] of subscriptions) {
+			const nextProjection = this.#projectionFor(subscription.actor, sharedProjection);
 			if (subscription.projection.branchRevision !== nextProjection.branchRevision) {
 				subscription.seq++;
 				subscription.projection = nextProjection;
@@ -2198,26 +2220,29 @@ export class RemoteDesktopController {
 		this.#cancelGrantActions(grant);
 		grant.sessionId = sessionId;
 		if (actor) grant.actor = actor;
-		for (const [connectionId, subscription] of this.#subscriptions) {
-			if (
-				subscription.actor.deviceId !== grant.actor.deviceId ||
-				subscription.actor.identityId !== grant.actor.identityId
-			) {
-				continue;
+		const subscriptions = [...this.#subscriptions].filter(
+			([, subscription]) =>
+				subscription.actor.deviceId === grant.actor.deviceId &&
+				subscription.actor.identityId === grant.actor.identityId,
+		);
+		if (subscriptions.length > 0) {
+			const sharedProjection = boundedProjection(this.#host.getSnapshot());
+			const status = this.#host.getStatus();
+			for (const [connectionId, subscription] of subscriptions) {
+				subscription.sessionId = sessionId;
+				subscription.seq = 0;
+				subscription.projection = this.#projectionFor(subscription.actor, sharedProjection);
+				subscription.status = status;
+				this.#deliver(connectionId, {
+					type: "snapshot",
+					sessionId,
+					seq: subscription.seq,
+					...subscription.projection,
+					status,
+					rights: this.#rightsFor(subscription.actor, sessionId),
+					controlOpen: this.#controlOpen,
+				});
 			}
-			subscription.sessionId = sessionId;
-			subscription.seq = 0;
-			subscription.projection = this.#projectionFor(subscription.actor);
-			subscription.status = this.#host.getStatus();
-			this.#deliver(connectionId, {
-				type: "snapshot",
-				sessionId,
-				seq: subscription.seq,
-				...subscription.projection,
-				status: subscription.status,
-				rights: this.#rightsFor(subscription.actor, sessionId),
-				controlOpen: this.#controlOpen,
-			});
 		}
 		this.#updateSubscriptionRights();
 		this.#notifyControlStateChanged();
@@ -2306,9 +2331,9 @@ export class RemoteDesktopController {
 		return actor.identityId === this.#identityId;
 	}
 
-	#projectionFor(actor: RemoteActor): RemoteSessionProjection {
+	#projectionFor(actor: RemoteActor, sharedProjection: RemoteSessionProjection): RemoteSessionProjection {
 		const projection = {
-			...boundedProjection(this.#host.getSnapshot()),
+			...sharedProjection,
 			...boundedPrivateProjection(this.#host.getPrivateSnapshot?.(actor)),
 		};
 		return projection;

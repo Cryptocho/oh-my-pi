@@ -60,6 +60,22 @@ interface PersistedTranscript {
 /** Size and mtime of a transcript when a ref's history was last read from it; an unchanged transcript is not read again. */
 const historyStamps = new WeakMap<AgentRef, string>();
 
+interface PersistedHistoryFileCache {
+	sessionFile: string;
+	stamp: string;
+	size: number;
+	dev: number;
+	ino: number;
+	/** Byte position just after the last complete JSONL record. */
+	offset: number;
+	/** Small tail guard used to distinguish an append from an in-place rewrite. */
+	tailAnchor: Buffer;
+	accumulator: PersistedHistoryAccumulator;
+}
+
+const historyFileScans = new WeakMap<AgentRef, PersistedHistoryFileCache>();
+const historyFileScanTails = new WeakMap<AgentRef, Promise<void>>();
+
 async function transcriptStamp(sessionFile: string, storage?: SessionStorage): Promise<string | undefined> {
 	try {
 		const stat = storage ? storage.statSync(sessionFile) : await fs.promises.stat(sessionFile);
@@ -176,6 +192,27 @@ interface AssistantMetrics {
 	served: boolean;
 }
 
+interface PersistedHistoryAccumulator {
+	parents: Map<string, string | undefined>;
+	assistantById: Map<string, AssistantMetrics>;
+	modelChangeById: Map<string, { model: string; role?: string; resolvedModelIsFallback: boolean }>;
+	leafId?: string;
+	selfSelectedLeafId?: string;
+	leafTimestamp?: number;
+	directCost: number;
+	directAiu: AiuTotals;
+}
+
+function createHistoryAccumulator(): PersistedHistoryAccumulator {
+	return {
+		parents: new Map(),
+		assistantById: new Map(),
+		modelChangeById: new Map(),
+		directCost: 0,
+		directAiu: { nano: 0, unknownCalls: 0 },
+	};
+}
+
 function assistantMetrics(message: Record<string, unknown>): AssistantMetrics {
 	const usage = recordOf(message.usage) ?? {};
 	const cost = recordOf(usage.cost);
@@ -192,6 +229,128 @@ function assistantMetrics(message: Record<string, unknown>): AssistantMetrics {
 			stopReason: message.stopReason,
 			content,
 		} as Pick<AssistantMessage, "stopReason" | "content">),
+	};
+}
+
+function accumulatePersistedRecord(accumulator: PersistedHistoryAccumulator, entry: unknown): void {
+	const record = recordOf(entry);
+	if (!record) return;
+	const id = typeof record.id === "string" ? record.id : undefined;
+	if (!id) return;
+	const parentId = typeof record.parentId === "string" ? record.parentId : undefined;
+	accumulator.parents.set(id, parentId);
+	// Same replay rule as `sessionEntryLeafId`: an entry written off the active
+	// branch (late usage, a routed bash result) restores the leaf it captured
+	// instead of becoming the leaf itself.
+	if (typeof record.activeLeafId === "string") {
+		accumulator.leafId = record.activeLeafId;
+	} else if (record.activeLeafId === null) {
+		accumulator.leafId = undefined;
+	} else {
+		accumulator.leafId = id;
+		accumulator.selfSelectedLeafId = id;
+	}
+	const parsedTimestamp = timestampOf(record.timestamp);
+	if (parsedTimestamp !== undefined) accumulator.leafTimestamp = parsedTimestamp;
+	if (record.type === "model_usage") {
+		const usage = recordOf(record.usage);
+		const cost = recordOf(usage?.cost);
+		accumulator.directCost += finiteNumber(cost?.total);
+		addCallAiu(accumulator.directAiu, callAiu(record));
+		return;
+	}
+	if (record.type === "model_change" && typeof record.model === "string") {
+		accumulator.modelChangeById.set(id, {
+			model: record.model,
+			role: typeof record.role === "string" ? record.role : undefined,
+			resolvedModelIsFallback: record.resolvedModelIsFallback === true,
+		});
+		return;
+	}
+	if (record.type !== "message") return;
+	const message = recordOf(record.message);
+	if (message?.role === "assistant") {
+		const assistant = assistantMetrics(message);
+		accumulator.assistantById.set(id, assistant);
+		accumulator.directCost += assistant.cost;
+		addCallAiu(accumulator.directAiu, callAiu(message));
+	}
+}
+
+function summarizePersistedHistory(
+	accumulator: PersistedHistoryAccumulator,
+	transcript: PersistedTranscript,
+): AgentHistorySummary {
+	let leafId = accumulator.leafId;
+	if (leafId !== undefined && !accumulator.parents.has(leafId)) leafId = accumulator.selfSelectedLeafId;
+	const metrics: AgentMetricsSummary = {
+		tokens: 0,
+		requests: 0,
+		tools: 0,
+		cost: 0,
+		durationMs: Math.max(
+			0,
+			(accumulator.leafTimestamp ?? transcript.lastActivity ?? transcript.createdAt ?? 0) -
+				(transcript.createdAt ?? accumulator.leafTimestamp ?? 0),
+		),
+		durationKind: "span",
+	};
+	// Attribution walks leaf → root and stops at the newest turn that actually
+	// produced output: that model did this run's work. A `model_change` newer
+	// than it was never served (a fallback the session died on), so crediting it
+	// to the run would report work the previous model did.
+	let resolvedModel: string | undefined;
+	let resolvedModelIsFallback: boolean | undefined;
+	let modelRole: string | undefined;
+	let contextTokens: number | undefined;
+	let servedModel: string | undefined;
+	let latestModelChange: { model: string; resolvedModelIsFallback: boolean } | undefined;
+	const visited = new Set<string>();
+	for (let id = leafId; id && !visited.has(id); id = accumulator.parents.get(id)) {
+		visited.add(id);
+		const modelChange = accumulator.modelChangeById.get(id);
+		if (modelChange) {
+			latestModelChange ??= modelChange;
+			modelRole ??= modelRoleOf(modelChange.role);
+			// The transition that installed the serving model: it carries the
+			// fallback flag the raw message lacks. Every writer records the selector
+			// through `formatModelStringWithRouting`, which appends an `@upstream`
+			// gateway route the message's bare `provider/model` never has.
+			if (
+				servedModel !== undefined &&
+				resolvedModel === undefined &&
+				(modelChange.model === servedModel || modelChange.model.startsWith(`${servedModel}@`))
+			) {
+				resolvedModel = modelChange.model;
+				resolvedModelIsFallback = modelChange.resolvedModelIsFallback;
+			}
+		}
+		const assistant = accumulator.assistantById.get(id);
+		if (!assistant) continue;
+		if (servedModel === undefined && assistant.served && assistant.resolvedModel) {
+			servedModel = assistant.resolvedModel;
+		}
+		metrics.requests++;
+		metrics.tokens += assistant.tokens;
+		metrics.tools += assistant.tools;
+		metrics.cost += assistant.cost;
+		contextTokens ??= assistant.contextTokens;
+	}
+	// No transition described the serving model (pre-`model_change` transcript,
+	// or the spawn record was pruned) — the message's own model still beats a
+	// transition that never ran. Nothing served at all leaves only the last
+	// transition to report.
+	if (resolvedModel === undefined) {
+		resolvedModel = servedModel ?? latestModelChange?.model;
+		resolvedModelIsFallback = servedModel !== undefined ? false : latestModelChange?.resolvedModelIsFallback;
+	}
+	if (contextTokens !== undefined) metrics.contextTokens = contextTokens;
+	return {
+		directCost: accumulator.directCost,
+		directAiu: { ...accumulator.directAiu },
+		...(metrics.requests > 0 ? { metrics } : {}),
+		...(resolvedModel ? { resolvedModel, resolvedModelIsFallback } : {}),
+		...(modelRole ? { modelRole } : {}),
 	};
 }
 
@@ -215,63 +374,11 @@ async function readPersistedAgentHistory(
 	shouldContinue: () => boolean,
 	storage?: SessionStorage,
 ): Promise<AgentHistorySummary> {
-	const parents = new Map<string, string | undefined>();
-	const assistantById = new Map<string, AssistantMetrics>();
-	const modelChangeById = new Map<string, { model: string; role?: string; resolvedModelIsFallback: boolean }>();
-	// Raw-record copy of `sessionEntryLeafId`/`resolveSessionLeafId` (session-entries.ts); keep them in sync.
-	let leafId: string | undefined;
-	let selfSelectedLeafId: string | undefined;
-	let leafTimestamp: number | undefined;
-	let directCost = 0;
-	const directAiu: AiuTotals = { nano: 0, unknownCalls: 0 };
-	// Direct cost and credits mirror lifetime SessionManager usage; legacy metrics below stay leaf-scoped.
+	const accumulator = createHistoryAccumulator();
 	try {
 		await visitPersistedRecords(
 			transcript.sessionFile,
-			entry => {
-				const record = recordOf(entry);
-				if (!record) return;
-				const id = typeof record.id === "string" ? record.id : undefined;
-				if (!id) return;
-				const parentId = typeof record.parentId === "string" ? record.parentId : undefined;
-				parents.set(id, parentId);
-				// Same replay rule as `sessionEntryLeafId`: an entry written off the active
-				// branch (late usage, a routed bash result) restores the leaf it captured
-				// instead of becoming the leaf itself.
-				if (typeof record.activeLeafId === "string") {
-					leafId = record.activeLeafId;
-				} else if (record.activeLeafId === null) {
-					leafId = undefined;
-				} else {
-					leafId = id;
-					selfSelectedLeafId = id;
-				}
-				const parsedTimestamp = timestampOf(record.timestamp);
-				if (parsedTimestamp !== undefined) leafTimestamp = parsedTimestamp;
-				if (record.type === "model_usage") {
-					const usage = recordOf(record.usage);
-					const cost = recordOf(usage?.cost);
-					directCost += finiteNumber(cost?.total);
-					addCallAiu(directAiu, callAiu(record));
-					return;
-				}
-				if (record.type === "model_change" && typeof record.model === "string") {
-					modelChangeById.set(id, {
-						model: record.model,
-						role: typeof record.role === "string" ? record.role : undefined,
-						resolvedModelIsFallback: record.resolvedModelIsFallback === true,
-					});
-					return;
-				}
-				if (record.type !== "message") return;
-				const message = recordOf(record.message);
-				if (message?.role === "assistant") {
-					const assistant = assistantMetrics(message);
-					assistantById.set(id, assistant);
-					directCost += assistant.cost;
-					addCallAiu(directAiu, callAiu(message));
-				}
-			},
+			entry => accumulatePersistedRecord(accumulator, entry),
 			// Advisor transcripts are the one file that can grow pathologically large
 			// (issue #9553); cap their scan so one bad transcript can't stall the Hub
 			// on the render thread. Healthy advisor files sit far below this bound,
@@ -293,77 +400,137 @@ async function readPersistedAgentHistory(
 		if (isFilesystemError(error)) throw error;
 		return {};
 	}
+	return summarizePersistedHistory(accumulator, transcript);
+}
 
-	if (leafId !== undefined && !parents.has(leafId)) leafId = selfSelectedLeafId;
-	const metrics: AgentMetricsSummary = {
-		tokens: 0,
-		requests: 0,
-		tools: 0,
-		cost: 0,
-		durationMs: Math.max(
-			0,
-			(leafTimestamp ?? transcript.lastActivity ?? transcript.createdAt ?? 0) -
-				(transcript.createdAt ?? leafTimestamp ?? 0),
-		),
-		durationKind: "span",
-	};
-	// Attribution walks leaf → root and stops at the newest turn that actually
-	// produced output: that model did this run's work. A `model_change` newer
-	// than it was never served (a fallback the session died on), so crediting the
-	// run to it would report work the previous model did.
-	let resolvedModel: string | undefined;
-	let resolvedModelIsFallback: boolean | undefined;
-	let modelRole: string | undefined;
-	let contextTokens: number | undefined;
-	let servedModel: string | undefined;
-	let latestModelChange: { model: string; resolvedModelIsFallback: boolean } | undefined;
-	const visited = new Set<string>();
-	for (let id = leafId; id && !visited.has(id); id = parents.get(id)) {
-		visited.add(id);
-		const modelChange = modelChangeById.get(id);
-		if (modelChange) {
-			latestModelChange ??= modelChange;
-			modelRole ??= modelRoleOf(modelChange.role);
-			// The transition that installed the serving model: it carries the
-			// fallback flag the raw message lacks. Every writer records the selector
-			// through `formatModelStringWithRouting`, which appends an `@upstream`
-			// gateway route the message's bare `provider/model` never has.
-			if (
-				servedModel !== undefined &&
-				resolvedModel === undefined &&
-				(modelChange.model === servedModel || modelChange.model.startsWith(`${servedModel}@`))
-			) {
-				resolvedModel = modelChange.model;
-				resolvedModelIsFallback = modelChange.resolvedModelIsFallback;
+interface PersistedHistoryFileScan {
+	history?: AgentHistorySummary;
+	cache?: PersistedHistoryFileCache;
+	unchanged?: boolean;
+	cancelled?: boolean;
+}
+
+const HISTORY_TAIL_GUARD_BYTES = 128;
+
+/**
+ * Scan a file transcript through the session loader's JSONL parser. Its byte
+ * cursor leaves an incomplete final record for the next append, while a
+ * complete record without a trailing newline is already included in history.
+ */
+async function scanPersistedHistoryFile(
+	transcript: PersistedTranscript,
+	shouldContinue: () => boolean,
+	previous?: PersistedHistoryFileCache,
+): Promise<PersistedHistoryFileScan> {
+	let handle: fs.promises.FileHandle;
+	try {
+		handle = await fs.promises.open(transcript.sessionFile, "r");
+	} catch (error) {
+		if (isFilesystemError(error)) throw error;
+		return { history: {} };
+	}
+	try {
+		const stat = await handle.stat();
+		const stamp = `${stat.size}:${stat.mtimeMs}`;
+		if (
+			previous?.sessionFile === transcript.sessionFile &&
+			previous.stamp === stamp &&
+			previous.dev === stat.dev &&
+			previous.ino === stat.ino
+		) {
+			return { unchanged: true };
+		}
+
+		let append =
+			!!previous &&
+			previous.sessionFile === transcript.sessionFile &&
+			stat.dev === previous.dev &&
+			stat.ino === previous.ino &&
+			stat.size > previous.size &&
+			previous.offset === previous.size;
+		if (append && previous) {
+			const anchor = previous.tailAnchor;
+			if (anchor.length > 0) {
+				const currentAnchor = Buffer.allocUnsafe(anchor.length);
+				const { bytesRead } = await handle.read(currentAnchor, 0, anchor.length, previous.size - anchor.length);
+				if (bytesRead !== anchor.length || !currentAnchor.equals(anchor)) append = false;
+			}
+			// A complete JSON value at EOF is accepted by the central loader, but
+			// a later append without a leading newline can change how that physical
+			// line parses. Re-read it in full unless the append first terminates it.
+			if (append && previous.offset === previous.size && previous.size > 0 && anchor.at(-1) !== 0x0a) {
+				const firstByte = Buffer.allocUnsafe(1);
+				const { bytesRead } = await handle.read(firstByte, 0, 1, previous.size);
+				if (bytesRead !== 1 || firstByte[0] !== 0x0a) append = false;
 			}
 		}
-		const assistant = assistantById.get(id);
-		if (!assistant) continue;
-		if (servedModel === undefined && assistant.served && assistant.resolvedModel) {
-			servedModel = assistant.resolvedModel;
+
+		const startOffset = append && previous ? previous.offset : 0;
+		const accumulator = append && previous ? previous.accumulator : createHistoryAccumulator();
+		let offset = startOffset;
+		let complete = false;
+		try {
+			await visitEntriesFromFileStream(
+				transcript.sessionFile,
+				entry => accumulatePersistedRecord(accumulator, entry),
+				{
+					shouldContinue,
+					startOffset,
+					maxBytes: stat.size - startOffset,
+					onResumeOffset: (resumeOffset, scanComplete) => {
+						offset = resumeOffset;
+						complete = scanComplete;
+					},
+				},
+			);
+			const current = await fs.promises.stat(transcript.sessionFile);
+			if (
+				!complete ||
+				current.size !== stat.size ||
+				current.mtimeMs !== stat.mtimeMs ||
+				current.dev !== stat.dev ||
+				current.ino !== stat.ino
+			) {
+				return { cancelled: true };
+			}
+		} catch (error) {
+			if (isFilesystemError(error)) throw error;
+			return { cancelled: true };
 		}
-		metrics.requests++;
-		metrics.tokens += assistant.tokens;
-		metrics.tools += assistant.tools;
-		metrics.cost += assistant.cost;
-		contextTokens ??= assistant.contextTokens;
+
+		const anchorLength = Math.min(HISTORY_TAIL_GUARD_BYTES, stat.size);
+		const tail = Buffer.allocUnsafe(anchorLength);
+		if (anchorLength > 0) {
+			const { bytesRead } = await handle.read(tail, 0, anchorLength, stat.size - anchorLength);
+			if (bytesRead !== anchorLength) return { cancelled: true };
+		}
+		const cache: PersistedHistoryFileCache = {
+			sessionFile: transcript.sessionFile,
+			stamp,
+			size: stat.size,
+			dev: stat.dev,
+			ino: stat.ino,
+			offset,
+			tailAnchor: tail,
+			accumulator,
+		};
+		return { history: summarizePersistedHistory(accumulator, transcript), cache };
+	} finally {
+		await handle.close();
 	}
-	// No transition described the serving model (pre-`model_change` transcript, or
-	// the spawn record was pruned) — the message's own model still beats a
-	// transition that never ran. Nothing served at all leaves only the last
-	// transition to report.
-	if (resolvedModel === undefined) {
-		resolvedModel = servedModel ?? latestModelChange?.model;
-		resolvedModelIsFallback = servedModel !== undefined ? false : latestModelChange?.resolvedModelIsFallback;
+}
+
+async function withExclusiveHistoryFileScan<T>(ref: AgentRef, operation: () => Promise<T>): Promise<T> {
+	const previous = historyFileScanTails.get(ref);
+	const release = Promise.withResolvers<void>();
+	historyFileScanTails.set(ref, release.promise);
+	if (previous) await previous;
+	try {
+		return await operation();
+	} finally {
+		if (historyFileScanTails.get(ref) === release.promise) historyFileScanTails.delete(ref);
+		release.resolve();
 	}
-	if (contextTokens !== undefined) metrics.contextTokens = contextTokens;
-	return {
-		directCost,
-		directAiu,
-		...(metrics.requests > 0 ? { metrics } : {}),
-		...(resolvedModel ? { resolvedModel, resolvedModelIsFallback } : {}),
-		...(modelRole ? { modelRole } : {}),
-	};
 }
 
 /**
@@ -529,14 +696,56 @@ export async function scanPersistedSubagents(
 			if (!transcript) return;
 			const ref = registry.get(transcript.id);
 			if (!ref || ref.sessionFile !== transcript.sessionFile || agentTranscriptStorage(ref) !== storage) continue;
+			if (!storage && !isAdvisorTranscriptName(path.basename(transcript.sessionFile))) {
+				await withExclusiveHistoryFileScan(ref, async () => {
+					if (
+						!shouldContinue() ||
+						registry.get(transcript.id) !== ref ||
+						ref.sessionFile !== transcript.sessionFile ||
+						agentTranscriptStorage(ref) !== storage
+					) {
+						return;
+					}
+					try {
+						const fileScan = await scanPersistedHistoryFile(
+							transcript,
+							shouldContinue,
+							historyFileScans.get(ref),
+						);
+						if (fileScan.unchanged) return;
+						if (
+							fileScan.cancelled ||
+							!shouldContinue() ||
+							registry.get(transcript.id) !== ref ||
+							ref.sessionFile !== transcript.sessionFile ||
+							agentTranscriptStorage(ref) !== storage
+						) {
+							historyFileScans.delete(ref);
+							return;
+						}
+						if (registry.setHistory(transcript.id, fileScan.history ?? {}, transcript.sessionFile)) {
+							if (fileScan.cache) historyFileScans.set(ref, fileScan.cache);
+							else historyFileScans.delete(ref);
+						} else {
+							historyFileScans.delete(ref);
+						}
+					} catch (error) {
+						// Incremental accumulation mutates cached state under this
+						// per-ref lock; a failed read forces the next full scan.
+						historyFileScans.delete(ref);
+						throw error;
+					}
+				});
+				continue;
+			}
 			const stamp = await transcriptStamp(transcript.sessionFile, storage);
 			if (stamp !== undefined && historyStamps.get(ref) === stamp) continue;
+			historyFileScans.delete(ref);
 			const history = await readPersistedAgentHistory(transcript, shouldContinue, storage);
 			if (!shouldContinue()) return;
 			if (registry.get(transcript.id) !== ref) continue;
-			if (registry.setHistory(transcript.id, history, transcript.sessionFile) && stamp !== undefined) {
+			if (registry.setHistory(transcript.id, history, transcript.sessionFile) && stamp !== undefined)
 				historyStamps.set(ref, stamp);
-			}
 		}
 	});
 	await Promise.all(workers);
