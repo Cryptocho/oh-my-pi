@@ -189,6 +189,19 @@ impl AsyncOut {
 		self.shared.pending.lock().len()
 	}
 
+	/// Writes large buffers in bounded batches, draining each batch before
+	/// appending the next so a single result cannot duplicate its full size in
+	/// the pending output buffer.
+	pub async fn write_all_bounded(&self, mut bytes: &[u8]) -> io::Result<()> {
+		while !bytes.is_empty() {
+			let count = bytes.len().min(READ_CHUNK);
+			self.shared.append(&bytes[..count])?;
+			self.drain(true).await?;
+			bytes = &bytes[count..];
+		}
+		Ok(())
+	}
+
 	/// Delivers the pending bytes: all of them when `full` or when the
 	/// destination is not a regular file, else only once 64 KiB are pending.
 	/// Returns at once when nothing is due.

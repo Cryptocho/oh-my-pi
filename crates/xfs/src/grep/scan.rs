@@ -74,6 +74,17 @@ pub struct Scanner {
 	starts: Vec<usize>,
 }
 
+/// Retain at most 32 KiB of line offsets between files on 64-bit targets.
+const RETAINED_CONTEXT_STARTS: usize = 4096;
+
+impl Scanner {
+	pub(crate) fn release_high_water(&mut self) {
+		if self.starts.capacity() > RETAINED_CONTEXT_STARTS {
+			self.starts = Vec::new();
+		}
+	}
+}
+
 /// Index of the `\n` ending the line that starts at or contains `s`, or
 /// `buf.len()`.
 fn line_end(buf: &[u8], s: usize) -> usize {
@@ -508,4 +519,19 @@ pub fn scan_reader<M: Matcher>(
 	};
 	searcher.search_reader(matcher, reader, &mut sink)?;
 	Ok(sink.res)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{RETAINED_CONTEXT_STARTS, Scanner};
+
+	#[test]
+	fn releases_large_context_scratch() {
+		let mut scanner = Scanner { starts: Vec::with_capacity(RETAINED_CONTEXT_STARTS + 1) };
+		assert!(scanner.starts.capacity() > RETAINED_CONTEXT_STARTS);
+
+		scanner.release_high_water();
+
+		assert_eq!(scanner.starts.capacity(), 0);
+	}
 }

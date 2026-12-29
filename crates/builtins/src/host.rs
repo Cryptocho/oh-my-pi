@@ -226,6 +226,13 @@ struct AsyncStreams {
 	stderr: AsyncOut,
 }
 
+fn file_id_may_alias(left: Option<omp_vfs::FileId>, right: Option<omp_vfs::FileId>) -> bool {
+	match (left, right) {
+		(Some(left), Some(right)) => left == right,
+		_ => true,
+	}
+}
+
 fn output_handle(file: &OpenFile) -> Option<OpenFile> {
 	match file {
 		OpenFile::File(_) | OpenFile::Vfs(_) => file.try_clone().ok(),
@@ -896,6 +903,26 @@ impl Host {
 	/// Always `false` unless the utility set [`Utility::CHECKS_STDOUT_PATH`].
 	pub fn opened_is_stdout(&self, opened: &Metadata) -> bool {
 		self.stdout_file().is_some_and(|stdout| stdout.matches(opened))
+	}
+
+	/// Whether an opened input may be stdout's file. Missing identities are
+	/// conservatively treated as a possible alias.
+	pub fn opened_may_be_stdout(&self, opened: &Metadata) -> bool {
+		self.stdout_file().is_some_and(|stdout| {
+			file_id_may_alias(stdout.0.file_id(), opened.file_id())
+		})
+	}
+
+	/// Whether stdin and stdout are known to be different files. Unknown
+	/// identities are not enough to enable a streaming read/write fast path.
+	pub fn stdin_is_distinct_from_stdout(&self) -> bool {
+		let Some(stdout) = self.stdout_file() else {
+			return true;
+		};
+		let Some(stdin) = handle_metadata(self.stdin.file()) else {
+			return false;
+		};
+		matches!((stdout.0.file_id(), stdin.file_id()), (Some(stdout), Some(stdin)) if stdout != stdin)
 	}
 
 	/// Whether standard input is the regular file currently backing stdout.
@@ -1717,6 +1744,15 @@ impl StreamWriter {
 	/// Forces block buffering regardless of destination.
 	pub fn block(file: OpenFile) -> Self {
 		Self::Block(BufWriter::with_capacity(Self::BLOCK_CAPACITY, file))
+	}
+
+	/// Writes through an async utility's output adapter in bounded, drained
+	/// batches; synchronous writers retain their existing buffering policy.
+	pub async fn write_all_async(&mut self, bytes: &[u8]) -> io::Result<()> {
+		match self {
+			Self::Async(out) => out.write_all_bounded(bytes).await,
+			_ => self.write_all(bytes),
+		}
 	}
 
 	/// Duplicates the underlying descriptor as a raw [`OpenFile`], for
@@ -4268,6 +4304,58 @@ mod testing {
 
 			out.drain(false).await.unwrap();
 			assert_eq!(buf.lock().as_slice(), b"out 1\nerr 1\nout 2\n");
+		}
+
+	#[test]
+	fn unknown_file_identity_uses_the_conservative_alias_path() {
+		let dir = tempfile::tempdir().unwrap();
+		let output_path = dir.path().join("output");
+		std::fs::write(&output_path, b"").unwrap();
+		let (mut host, _) = Host::for_test("column", "", dir.path().to_path_buf());
+		host.set_test_stdout(OpenFile::from(
+			std::fs::OpenOptions::new().append(true).open(&output_path).unwrap(),
+		));
+		let unknown = omp_vfs::Metadata::new(
+			omp_vfs::FileType::from_kind(omp_vfs::FileKind::File),
+			0,
+			omp_vfs::Permissions::from_mode(0o666),
+		);
+
+		assert!(host.opened_may_be_stdout(&unknown));
+		assert!(!host.stdin_is_distinct_from_stdout());
+	}
+
+		/// A large completed file result drains in bounded batches, then
+		/// subsequent output follows it without reordering.
+		#[tokio::test]
+		async fn bounded_output_writes_drain_each_batch_in_order() {
+			let (host, capture) = Host::for_test_async("chatty", "", "/");
+			let async_out = host.async_out.as_ref().unwrap().stdout.clone();
+			let mut out = StreamWriter::Async(async_out.clone());
+			let payload: Vec<u8> = (0..200_000_u32).map(|n| u8::try_from(n % 251).unwrap()).collect();
+
+			out.write_all_async(&payload).await.unwrap();
+			assert_eq!(async_out.pending_len(), 0);
+			out.write_all(b"tail").unwrap();
+			host.flush_output().await.unwrap();
+
+			let mut expected = payload;
+			expected.extend_from_slice(b"tail");
+			assert_eq!(capture.stdout(), expected);
+		}
+
+		/// A closed reader still fails at the batch that reaches the descriptor.
+		#[cfg(unix)]
+		#[tokio::test]
+		async fn bounded_output_propagates_broken_pipe() {
+			let (mut host, _) = Host::for_test_async("chatty", "", "/");
+			let (reader, writer) = std::io::pipe().unwrap();
+			drop(reader);
+			host.set_test_stdout(OpenFile::from(writer));
+			let mut out = host.stdout_writer();
+
+			let error = out.write_all_async(b"large output").await.unwrap_err();
+			assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
 		}
 
 		/// Contract: a reader that is gone by the final drain ends the utility

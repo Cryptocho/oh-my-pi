@@ -113,16 +113,27 @@ struct WorkspaceConfig {
 	report_directory_errors: bool,
 }
 
+#[derive(Clone, Copy)]
+struct WorkspaceEntry {
+	file_type: FileType,
+	mtime:     Option<f64>,
+	size:      Option<f64>,
+}
+
 #[derive(Default)]
 struct WorkspaceResults {
-	entries:         BTreeMap<String, GlobMatch>,
+	entries:         BTreeMap<String, WorkspaceEntry>,
 	agents_md_files: BTreeSet<String>,
 	truncated:       bool,
 }
 
 impl WorkspaceResults {
 	fn insert_entry(&mut self, entry: GlobMatch) {
-		self.entries.entry(entry.path.clone()).or_insert(entry);
+		let GlobMatch { path, file_type, mtime, size } = entry;
+		self
+			.entries
+			.entry(path)
+			.or_insert(WorkspaceEntry { file_type, mtime, size });
 		if self.entries.len() > MAX_ENTRIES {
 			self.entries.pop_last();
 			self.truncated = true;
@@ -286,7 +297,16 @@ async fn run_list_workspace(
 	}
 
 	Ok(ListWorkspaceResult {
-		entries: results.entries.into_values().collect(),
+		entries: results
+			.entries
+			.into_iter()
+			.map(|(path, entry)| GlobMatch {
+				path,
+				file_type: entry.file_type,
+				mtime: entry.mtime,
+				size: entry.size,
+			})
+			.collect(),
 		agents_md_files: results.agents_md_files.into_iter().collect(),
 		truncated: results.truncated,
 		unreadable_directories,
@@ -372,6 +392,28 @@ mod tests {
 		results.insert_entry(file("zzzzzz".to_owned()));
 		assert_eq!(results.entries.len(), MAX_ENTRIES);
 		assert_eq!(results.entries.last_key_value().unwrap().0, "099999");
+	}
+
+	#[test]
+	fn workspace_entry_dedup_keeps_first_metadata() {
+		let mut results = WorkspaceResults::default();
+		results.insert_entry(GlobMatch {
+			path:      "same.txt".to_owned(),
+			file_type: FileType::File,
+			mtime:     Some(1.0),
+			size:      Some(2.0),
+		});
+		results.insert_entry(GlobMatch {
+			path:      "same.txt".to_owned(),
+			file_type: FileType::Dir,
+			mtime:     Some(3.0),
+			size:      Some(4.0),
+		});
+
+		let entry = results.entries.get("same.txt").unwrap();
+		assert_eq!(entry.file_type, FileType::File);
+		assert_eq!(entry.mtime, Some(1.0));
+		assert_eq!(entry.size, Some(2.0));
 	}
 
 	#[test]

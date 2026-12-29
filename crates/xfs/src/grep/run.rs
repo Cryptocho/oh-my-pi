@@ -34,6 +34,10 @@ use crate::{
 
 /// Largest batch sent to the sink.
 const SINK_BATCH: usize = 1024;
+/// Per-worker read scratch kept between files. Larger buffers are released at
+/// the file or directory boundary so one large file does not pin memory for
+/// the rest of a broad search.
+const RETAINED_SCRATCH_BYTES: usize = 1024 * 1024;
 
 /// Error text when the sink's receiver is gone.
 const SINK_CLOSED: &str = "grep sink closed";
@@ -105,6 +109,15 @@ impl<M: Matcher> Search<'_, M> {
 struct Scratch {
 	scanner: Scanner,
 	buf:     Vec<u8>,
+}
+
+impl Scratch {
+	fn release_high_water(&mut self) {
+		self.scanner.release_high_water();
+		if self.buf.capacity() > RETAINED_SCRATCH_BYTES {
+			self.buf = Vec::new();
+		}
+	}
 }
 
 /// Appends `matches` to `out` with `path` attached (cloned for all but the
@@ -798,6 +811,7 @@ impl walk::Sink for SearchSink {
 			items
 		)
 		.await);
+		scratch.release_high_water();
 		if found.is_empty() {
 			Vec::new()
 		} else {
@@ -962,6 +976,7 @@ fn search_in_order(
 						&search, &shared, scratch, session, &rel, prefix
 					)
 					.await);
+					scratch.release_high_water();
 					outcomes.push((rel, outcome));
 				}
 				(state, outcomes)
@@ -1080,4 +1095,22 @@ async fn budgeted(
 		}
 	}
 	Ok(aggregate(budget.hits, &shared.opts, budget.searched, budget.oversized, budget.binary))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{RETAINED_SCRATCH_BYTES, Scratch};
+
+	#[test]
+	fn release_high_water_drops_large_read_buffer() {
+		let mut scratch = Scratch {
+			scanner: Default::default(),
+			buf:     Vec::with_capacity(RETAINED_SCRATCH_BYTES + 1),
+		};
+		assert!(scratch.buf.capacity() > RETAINED_SCRATCH_BYTES);
+
+		scratch.release_high_water();
+
+		assert_eq!(scratch.buf.capacity(), 0);
+	}
 }

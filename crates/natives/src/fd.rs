@@ -3,10 +3,12 @@
 //! Searches for files and directories whose paths match a query string via
 //! subsequence scoring. Uses `omp-xfs` for directory traversal and caching.
 
-use std::{cmp::Ordering, collections::BinaryHeap, path::Path};
+use std::{cmp::Ordering, collections::BinaryHeap, path::Path, sync::Arc};
 
+use futures::StreamExt;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
+use parking_lot::Mutex;
 
 use crate::task;
 
@@ -349,24 +351,25 @@ struct FuzzyFindConfig {
 	cache:       Option<bool>,
 }
 
-fn score_entries(
-	entries: &omp_xfs::walk::Collection,
-	query: &FuzzyQuery,
-	max_results: usize,
-	ct: &task::CancelToken,
-) -> Result<TopMatches> {
-	let mut scored = TopMatches::new(max_results);
-	let mut scratch = ScoreScratch::default();
-	for entry in entries.iter() {
-		ct.heartbeat()?;
+struct FuzzyScorer {
+	query:   FuzzyQuery,
+	scored:  TopMatches,
+	scratch: ScoreScratch,
+}
+
+impl FuzzyScorer {
+	fn new(query: FuzzyQuery, max_results: usize) -> Self {
+		Self { query, scored: TopMatches::new(max_results), scratch: ScoreScratch::default() }
+	}
+
+	fn visit(&mut self, entry: omp_xfs::walk::Entry<'_>) {
 		let is_directory = entry.file_type == omp_xfs::FileType::Dir;
 		let path = entry.path_lossy();
-		let score = score_fuzzy_path(&path, is_directory, query, &mut scratch);
+		let score = score_fuzzy_path(&path, is_directory, &self.query, &mut self.scratch);
 		if score > 0 {
-			scored.push(&path, is_directory, score);
+			self.scored.push(&path, is_directory, score);
 		}
 	}
-	Ok(scored)
 }
 
 async fn fuzzy_find_async(
@@ -396,19 +399,45 @@ async fn fuzzy_find_async(
 		cache: config.cache.unwrap_or(false),
 		..Default::default()
 	};
-	let entries =
-		omp_xfs::walk::collect(&omp_xfs::Fs::new(fs, &root), &root, &opts, false, |_, entry| {
+	// Visitors run concurrently, so share only the bounded top-K and one
+	// reusable scorer; the walk never materializes the full path set.
+	let scored = Arc::new(Mutex::new(FuzzyScorer::new(query, max_results)));
+	let visit_scored = Arc::clone(&scored);
+	let visit_cancel = ct.clone();
+	let mut walk = omp_xfs::walk::walk(
+		&omp_xfs::Fs::new(fs, &root),
+		&root,
+		&opts,
+		move |_, entry, _: &mut Vec<()>| {
+			if visit_cancel.heartbeat().is_err() {
+				return omp_xfs::walk::Action::Stop;
+			}
 			if is_os_junk(entry.name()) {
-				return omp_xfs::walk::Action::SkipDir;
+				return if entry.file_type == omp_xfs::FileType::Dir {
+					omp_xfs::walk::Action::SkipDir
+				} else {
+					omp_xfs::walk::Action::Skip
+				};
 			}
 			match entry.file_type {
-				omp_xfs::FileType::File | omp_xfs::FileType::Dir => omp_xfs::walk::Action::Continue,
+				omp_xfs::FileType::File | omp_xfs::FileType::Dir => {
+					visit_scored.lock().visit(*entry);
+					omp_xfs::walk::Action::Continue
+				},
 				omp_xfs::FileType::Symlink => omp_xfs::walk::Action::Skip,
 			}
-		})
-		.await
-		.map_err(task::walk_failure)?;
-	let scored = score_entries(&entries, &query, max_results, &ct)?;
+		},
+	)
+	.await
+	.map_err(task::walk_failure)?;
+	// Visit callbacks emit no batches; drain the stream to join the walker
+	// tasks.
+	while walk.next().await.is_some() {}
+	ct.heartbeat()?;
+	let scored = {
+		let mut scorer = scored.lock();
+		std::mem::replace(&mut scorer.scored, TopMatches::new(0))
+	};
 
 	let total_matches = scored.total_matches();
 	let matches = scored.into_sorted_matches();

@@ -22,7 +22,7 @@ use std::{
 	collections::HashMap,
 	ffi::OsString,
 	fmt::Write as _,
-	io::{Read, Write},
+	io::{BufRead, Read, Write},
 	iter,
 };
 
@@ -134,8 +134,16 @@ impl Utility for Column {
 	/// Every util-linux option is implemented; BSD `column` has no others.
 	const DEFERS_TO_PATH: bool = false;
 	const NAME: &'static str = "column";
+	const CHECKS_STDOUT_PATH: bool = true;
 
 	fn run(self, host: &mut Host) -> i32 {
+		if self.streams_unlimited_fill() && self.files.is_empty() && host.stdin_is_distinct_from_stdout() {
+			if let Err(message) = self.render_unlimited_fill(host) {
+				host.error(message, 1);
+				return 1;
+			}
+			return host.exit_code();
+		}
 		let mut out = Vec::new();
 		if let Err(message) = self.render(host, &mut out) {
 			host.error(message, 1);
@@ -278,6 +286,39 @@ impl Column {
 		printer.print(&table.order(), page);
 		Ok(())
 	}
+	fn streams_unlimited_fill(&self) -> bool {
+		self.output_width.as_deref() == Some("unlimited")
+			&& !self.table
+			&& !self.json
+			&& self.tree.is_none()
+			&& self.table_order.is_none()
+			&& self.table_name.is_none()
+			&& self.table_wrap.is_none()
+			&& self.table_hide.is_none()
+			&& self.table_truncate.is_none()
+			&& self.table_noextreme.is_none()
+			&& self.table_right.is_none()
+			&& self.table_columns.is_none()
+			&& self.table_column.is_empty()
+			&& self.table_columns_limit.is_none()
+			&& self.use_spaces.is_none()
+	}
+
+
+	fn render_unlimited_fill(&self, host: &mut Host) -> Result<(), String> {
+		let mut stdout = std::io::BufWriter::with_capacity(64 * 1024, host.stdout_writer());
+		if self.files.is_empty() {
+			write_unlimited_lines(&mut host.stdin, &mut stdout, self.keep_empty_lines)?;
+		} else {
+			for name in &self.files {
+				match host.fs().open(host.resolve(name)) {
+					Ok(mut file) => write_unlimited_lines(&mut file, &mut stdout, self.keep_empty_lines)?,
+					Err(error) => host.error(format!("{}: {}", name.display(), strip_errno(&error)), 1),
+				}
+			}
+		}
+		stdout.flush().map_err(|error| strip_errno(&error))
+	}
 }
 
 /// A count option's value (`-c`, `-l`, `-S`), or `<what>: '<value>'`.
@@ -305,6 +346,41 @@ fn terminal_extent(host: &Host, pick: fn((u16, u16)) -> u16, var: &str) -> Optio
 				.filter(|&extent| extent > 0)
 				.map(|extent| extent as usize)
 		})
+}
+
+/// Streams entries when fill mode has no output-width constraint, so no
+/// column sizing or reordering is needed.
+fn write_unlimited_lines(
+	reader: &mut impl Read,
+	writer: &mut impl Write,
+	keep_empty_lines: bool,
+) -> Result<(), String> {
+	let mut reader = std::io::BufReader::new(reader);
+	let mut line = Vec::new();
+	loop {
+		line.clear();
+		if reader.read_until(b'\n', &mut line).map_err(|error| format!("read failed: {}", strip_errno(&error)))? == 0 {
+			break;
+		}
+		if line.last() == Some(&b'\n') {
+			line.pop();
+		}
+		let visible = line.iter().position(|&byte| byte == 0).map_or(&line[..], |nul| &line[..nul]);
+		let blank = visible.iter().all(|byte| b" \t\n\x0b\x0c\r".contains(byte));
+		if blank {
+			if keep_empty_lines {
+				writer.write_all(b"\n").map_err(|error| strip_errno(&error))?;
+			}
+			continue;
+		}
+		if let Ok(text) = std::str::from_utf8(visible) {
+			writer.write_all(text.as_bytes()).map_err(|error| strip_errno(&error))?;
+		} else {
+			writer.write_all(decode(visible).as_bytes()).map_err(|error| strip_errno(&error))?;
+		}
+		writer.write_all(b"\n").map_err(|error| strip_errno(&error))?;
+	}
+	Ok(())
 }
 
 /// Every input line — of the operands, else of stdin — as util-linux reads
@@ -1657,7 +1733,8 @@ mod tests {
 	use std::fs;
 
 	use super::Column;
-	use crate::host::run_util;
+	use crate::host::{Host, run_caught, run_util};
+	use crate::openfile::OpenFile;
 
 	fn column(args: &[&str], stdin: &str) -> (i32, String, String) {
 		let dir = tempfile::tempdir().unwrap();
@@ -1690,6 +1767,76 @@ mod tests {
 	fn explicit_separators_keep_empty_cells() {
 		assert_eq!(ok(&["-t", "-s", ",", "-o", "|"], ",a,,b,\nc\n"), " |a||b|\nc| || |\n");
 		assert_eq!(ok(&["-t", "-l", "2"], "a b  c  d \ne f\n"), "a  b  c  d \ne  f\n");
+	}
+
+	#[test]
+	fn unlimited_fill_reads_same_file_before_appending_output() {
+		let dir = tempfile::tempdir().unwrap();
+		let input = dir.path().join("input");
+		fs::write(&input, b"alpha\n \n").unwrap();
+		let (mut host, _) = Host::for_test("column", "", dir.path().to_path_buf());
+		host.set_test_stdout(OpenFile::from(std::fs::OpenOptions::new().append(true).open(&input).unwrap()));
+		let parsed = <Column as clap::Parser>::try_parse_from(["column", "--columns", "unlimited", "input"])
+			.unwrap();
+		assert_eq!(run_caught::<Column>(parsed, &mut host), 0);
+		assert_eq!(fs::read(&input).unwrap(), b"alpha\n \nalpha\n");
+
+		let input = dir.path().join("stdin-input");
+		fs::write(&input, b"beta\n \n").unwrap();
+		let (mut host, _) = Host::for_test("column", "", dir.path().to_path_buf());
+		host.set_test_stdin(OpenFile::from(std::fs::File::open(&input).unwrap()));
+		host.set_test_stdout(OpenFile::from(std::fs::OpenOptions::new().append(true).open(&input).unwrap()));
+		let parsed = <Column as clap::Parser>::try_parse_from(["column", "--columns", "unlimited"])
+			.unwrap();
+		assert_eq!(run_caught::<Column>(parsed, &mut host), 0);
+		assert_eq!(fs::read(&input).unwrap(), b"beta\n \nbeta\n");
+	}
+
+	#[test]
+	fn unlimited_width_fill_preserves_entry_and_blank_line_rules() {
+		assert_eq!(ok(&["--columns", "unlimited"], "alpha\n \n"), "alpha\n");
+		assert_eq!(ok(&["--columns", "unlimited", "-L"], "alpha\n \n"), "alpha\n\n");
+	}
+
+	#[test]
+	fn unlimited_fill_escapes_invalid_bytes() {
+		use std::io::Cursor;
+		let mut source = Cursor::new(b"bad\xff\n");
+		let mut output = Vec::new();
+		super::write_unlimited_lines(&mut source, &mut output, false).unwrap();
+		assert_eq!(output, b"bad\\xff\n");
+	}
+
+	#[test]
+	fn unlimited_fill_streams_many_lines_without_a_wide_output_batch() {
+		use std::io::{self, Cursor, Write};
+
+		#[derive(Default)]
+		struct Batches {
+			bytes:   Vec<u8>,
+			largest: usize,
+		}
+
+		impl Write for Batches {
+			fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+				self.largest = self.largest.max(bytes.len());
+				self.bytes.extend_from_slice(bytes);
+				Ok(bytes.len())
+			}
+
+			fn flush(&mut self) -> io::Result<()> {
+				Ok(())
+			}
+		}
+
+		let input = b"value\n".repeat(50_000);
+		let mut source = Cursor::new(input);
+		let mut output = Batches::default();
+		super::write_unlimited_lines(&mut source, &mut output, false).unwrap();
+
+		assert_eq!(output.bytes.len(), 50_000 * 6);
+		assert_eq!(&output.bytes[..12], b"value\nvalue\n");
+		assert!(output.largest <= 5, "a write held {} bytes", output.largest);
 	}
 
 	#[test]

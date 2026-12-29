@@ -316,6 +316,14 @@ pub struct Page {
 	pub truncated:    bool,
 }
 
+/// Decode a body and release its potentially much larger byte buffer before
+/// parsing or rendering the resulting text.
+fn decode_body(body: Vec<u8>, content_type: Option<&str>, html: bool) -> String {
+	let text = decode::decode(&body, content_type, html);
+	drop(body);
+	text
+}
+
 /// A fetched page response kept for the verdict once the ladder is exhausted.
 struct Snapshot {
 	status:       u16,
@@ -680,13 +688,15 @@ impl Reader {
 			return self.failed(status, url, None, Some("invalid final URL".to_owned()));
 		};
 		let content_type_opt = (!content_type.is_empty()).then_some(content_type.as_str());
-		let prefix = &response.body[..response.body.len().min(SNIFF_BYTES)];
+		let body = response.body;
+		let prefix = &body[..body.len().min(SNIFF_BYTES)];
 		let kind = sniff::classify(content_type_opt, &page_url, prefix);
 		let is_html = kind == Kind::Html;
 		let text = if kind == Kind::Blob {
+			drop(body);
 			String::new()
 		} else {
-			decode::decode(&response.body, content_type_opt, is_html)
+			decode_body(body, content_type_opt, is_html)
 		};
 		let mut blocked = wall::http(status, &response.headers, &text);
 		let rendered = (ok && is_html && !self.options.raw && blocked.is_none()).then(|| {
@@ -981,12 +991,15 @@ impl Reader {
 		let content_type = header(&response.headers, "content-type").unwrap_or_default();
 		let content_type_opt = (!content_type.is_empty()).then_some(content_type);
 		let mime = strategy::mime(content_type);
+		let body = response.body;
 		if let Probe::LinkedDoc(_) = probe {
 			let Ok(doc_url) = Url::parse(&url) else {
+				drop(body);
 				return self.next_probe(html, queue);
 			};
-			let prefix = &response.body[..response.body.len().min(SNIFF_BYTES)];
+			let prefix = &body[..body.len().min(SNIFF_BYTES)];
 			if sniff::classify(content_type_opt, &doc_url, prefix) == Kind::Blob {
+				drop(body);
 				let mut notes = self.notes.clone();
 				notes.push(format!(
 					"{} rendered no readable content; read the document it links instead: {doc_url}",
@@ -994,9 +1007,10 @@ impl Reader {
 				));
 				return blob(&doc_url, &mime, &response.headers, notes);
 			}
+			drop(body);
 			return self.next_probe(html, queue);
 		}
-		let text = decode::decode(&response.body, content_type_opt, false);
+		let text = decode_body(body, content_type_opt, false);
 		// A Markdown or llms.txt URL answered with HTML got the site's app shell
 		// or error page.
 		if wall::http(response.status, &response.headers, &text).is_some()
@@ -1166,7 +1180,7 @@ impl Reader {
 		};
 		let content_type =
 			header(&response.headers, "content-type").unwrap_or("text/html; charset=utf-8");
-		let text = decode::decode(&response.body, Some(content_type), true);
+		let text = decode_body(response.body, Some(content_type), true);
 		if let Some(name) = wall::http(response.status, &response.headers, &text) {
 			return self.after_browse(
 				fallback,

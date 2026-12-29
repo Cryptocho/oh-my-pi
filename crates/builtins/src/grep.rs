@@ -1373,7 +1373,7 @@ impl FileSearch {
 	/// `grouped` says an earlier input selected a line or started a group of
 	/// lines: a file that started a group of lines unaware of it gets the group
 	/// separator first. It is set once this file did either.
-	fn publish(
+	async fn publish(
 		self,
 		host: &mut Host,
 		out: &mut StreamWriter,
@@ -1386,7 +1386,7 @@ impl FileSearch {
 		}
 		*grouped |= self.opened_group || matches!(self.matched, Ok(true));
 		if !self.out.is_empty() {
-			out.write_all(&self.out)?;
+		out.write_all_async(&self.out).await?;
 		}
 		if !self.err.is_empty() {
 			let _ = host.stderr.write_all(&self.err);
@@ -1845,7 +1845,7 @@ async fn search_dir<M: Matcher + Clone + Send + Sync + 'static>(
 		let mut worker = shared.worker();
 		for index in 0..count {
 			let found = shared.search_listed(&mut worker, index, Some((host, out)), *grouped).await;
-			any |= found.publish(host, out, had_error, grouped, opts)?;
+			any |= found.publish(host, out, had_error, grouped, opts).await?;
 			host.sync_output().await?;
 			if opts.quiet && any {
 				break;
@@ -1867,7 +1867,7 @@ async fn search_dir<M: Matcher + Clone + Send + Sync + 'static>(
 		}
 	});
 	while let Some(found) = results.next().await {
-		match found.publish(host, out, had_error, grouped, opts) {
+		match found.publish(host, out, had_error, grouped, opts).await {
 			Ok(matched) => any |= matched,
 			Err(error) => {
 				failed = Some(error);
@@ -2234,7 +2234,13 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 						.await
 						{
 							Ok(matched) => any_match |= matched,
-							Err(_) => return crate::host::SIGPIPE_EXIT_CODE,
+							Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+								return crate::host::SIGPIPE_EXIT_CODE;
+							},
+							Err(error) => {
+								let _ = writeln!(host.stderr, "grep: write error: {}", strip_errno(&error));
+								return exit_status(opts.quiet, any_match, true);
+							},
 						}
 					}
 				},
@@ -2278,9 +2284,15 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 						Err(join) => std::panic::resume_unwind(join.into_panic()),
 					}
 				};
-				match found.publish(host, &mut out, &mut had_error, &mut grouped, opts) {
+				match found.publish(host, &mut out, &mut had_error, &mut grouped, opts).await {
 					Ok(matched) => any_match |= matched,
-					Err(_) => return crate::host::SIGPIPE_EXIT_CODE,
+					Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+						return crate::host::SIGPIPE_EXIT_CODE;
+					},
+					Err(error) => {
+						let _ = writeln!(host.stderr, "grep: write error: {}", strip_errno(&error));
+						return exit_status(opts.quiet, any_match, true);
+					},
 				}
 				if host.flush_output().await.is_err() {
 					return crate::host::SIGPIPE_EXIT_CODE;
@@ -2543,6 +2555,40 @@ mod tests {
 	}
 
 	impl openfiles::Stream for SnapshottingStdin {}
+
+	#[cfg(unix)]
+	#[tokio::test(flavor = "current_thread")]
+	async fn disk_full_is_a_write_error_not_sigpipe() {
+		struct FullSink;
+
+		impl Read for FullSink {
+			fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+				Ok(0)
+			}
+		}
+
+		impl Write for FullSink {
+			fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+				Err(io::Error::from_raw_os_error(libc::ENOSPC))
+			}
+
+			fn flush(&mut self) -> io::Result<()> {
+				Ok(())
+			}
+		}
+
+		impl openfiles::Stream for FullSink {}
+
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("input"), "match\n").unwrap();
+		let (mut host, capture) = Host::for_test_async("grep", "", dir.path().to_path_buf());
+		host.set_test_stdout(openfiles::OpenFile::stream(Box::new(FullSink)));
+		let parsed = <Grep as clap::Parser>::try_parse_from(["grep", "-s", "match", "input"]).unwrap();
+		let code = run_caught_async::<Grep>(parsed, &mut host).await;
+
+		assert_eq!(code, 2);
+						assert!(capture.err().contains("grep: write error:"));
+	}
 
 	async fn run(args: &[&str], stdin: &str) -> (i32, String, String) {
 		let (code, capture) = run_async_util::<Grep>(args, stdin, "/").await;

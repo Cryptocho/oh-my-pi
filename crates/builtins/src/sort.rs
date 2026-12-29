@@ -65,9 +65,75 @@ mod buffer_hint {
 // file that was distributed with this source code.
 
 //! Heuristics for determining buffer size for external sorting.
-use std::{ffi::OsString, path::Path};
+use std::{ffi::OsString, path::Path, sync::{LazyLock, Mutex}};
 
 use omp_vfs::BlockingFs;
+
+// Automatic chunk-sort allocations share the current headroom in this process;
+// explicit -S remains the caller's resource choice.
+#[derive(Default)]
+struct AutoBufferBudget {
+	reserved: usize,
+	ceiling:  usize,
+	active:   usize,
+}
+
+impl AutoBufferBudget {
+	fn reserve(&mut self, requested: usize, available: usize) -> usize {
+		if self.active == 0 {
+			self.ceiling = available.max(super::MIN_AUTOMATIC_BUF_SIZE);
+		} else {
+			self.ceiling = self.ceiling.min(available.saturating_add(self.reserved));
+		}
+		let remaining = self.ceiling.saturating_sub(self.reserved);
+		let size = requested.min(remaining.max(super::MIN_AUTOMATIC_BUF_SIZE));
+		self.reserved = self.reserved.saturating_add(size);
+		self.active += 1;
+		size
+	}
+
+	fn release(&mut self, size: usize) {
+		self.reserved = self.reserved.saturating_sub(size);
+		self.active -= 1;
+		if self.active == 0 {
+			self.reserved = 0;
+			self.ceiling = 0;
+		}
+	}
+}
+
+static AUTO_BUFFER_BUDGET: LazyLock<Mutex<AutoBufferBudget>> =
+	LazyLock::new(|| Mutex::new(AutoBufferBudget::default()));
+
+/// A reservation held for the lifetime of one automatically sized sort.
+pub(super) const fn needs_reservation(merge: bool, check: bool, explicit: bool) -> bool {
+	!merge && !check && !explicit
+}
+
+pub(super) struct AutoBufferLease {
+	size: usize,
+}
+
+impl AutoBufferLease {
+	pub(super) fn acquire(requested: usize) -> Self {
+		let available = available_memory_hint().unwrap_or(super::MAX_AUTOMATIC_BUF_SIZE);
+		let mut budget = AUTO_BUFFER_BUDGET.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		let size = budget.reserve(requested, available);
+		Self { size }
+	}
+
+	pub(super) const fn size(&self) -> usize {
+		self.size
+	}
+}
+
+impl Drop for AutoBufferLease {
+	fn drop(&mut self) {
+		let mut budget = AUTO_BUFFER_BUDGET.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		budget.release(self.size);
+	}
+}
+
 
 // Heuristics to size the external sort buffer without overcommit memory.
 pub(crate) fn automatic_buffer_size(fs: &BlockingFs, files: &[OsString]) -> usize {
@@ -376,6 +442,29 @@ mod tests {
 		assert_eq!(with_floor(2 * MIB, Some(2 * MIB)), 2 * MIB);
 		// A size above the floor is kept.
 		assert_eq!(with_floor(64 * MIB, Some(64 * MIB)), 64 * MIB);
+	}
+
+	#[test]
+	fn only_automatic_chunk_sorts_reserve_the_buffer_budget() {
+		assert!(needs_reservation(false, false, false));
+		assert!(!needs_reservation(true, false, false));
+		assert!(!needs_reservation(false, true, false));
+		assert!(!needs_reservation(false, false, true));
+	}
+
+	#[test]
+	fn automatic_sort_buffers_share_a_concurrent_budget() {
+		const MIB: usize = 1024 * 1024;
+		let mut budget = AutoBufferBudget::default();
+		assert_eq!(budget.reserve(96 * MIB, 128 * MIB), 96 * MIB);
+		assert_eq!(budget.reserve(96 * MIB, 128 * MIB), 32 * MIB);
+		assert_eq!(budget.reserved, 128 * MIB);
+		assert_eq!(budget.reserve(16 * MIB, 128 * MIB), super::super::MIN_AUTOMATIC_BUF_SIZE);
+		budget.release(96 * MIB);
+		budget.release(32 * MIB);
+		budget.release(super::super::MIN_AUTOMATIC_BUF_SIZE);
+		assert_eq!(budget.active, 0);
+		assert_eq!(budget.reserve(64 * MIB, 128 * MIB), 64 * MIB);
 	}
 
 	// Failure mode: the available-memory hint read procfs's byte counts as
@@ -5827,13 +5916,14 @@ fn uu_sort(host: &mut Host, matches: &ArgMatches, legacy_warnings: &[LegacyKeyWa
 		.get_one::<String>(options::PARALLEL)
 		.map(|threads| parse_parallel(threads))
 		.transpose()?;
-	if let Some(size_str) = matches.get_one::<String>(options::BUF_SIZE) {
-		settings.buffer_size = GlobalSettings::parse_byte_count(size_str).map_err(|e| {
-			SortError::message(format_error_message(&e, size_str, options::BUF_SIZE))
-		})?;
-	} else {
-		settings.buffer_size = automatic_buffer_size(&fs, &files);
+	let explicit_buffer_size = matches.get_one::<String>(options::BUF_SIZE).map(|size_str| {
+		GlobalSettings::parse_byte_count(size_str)
+			.map_err(|e| SortError::message(format_error_message(&e, size_str, options::BUF_SIZE)))
+	}).transpose()?;
+	if let Some(size) = explicit_buffer_size {
+		settings.buffer_size = size;
 	}
+
 
 	let tmp_base = matches
 		.get_one::<String>(options::TMP_DIR)
@@ -5905,6 +5995,8 @@ fn uu_sort(host: &mut Host, matches: &ArgMatches, legacy_warnings: &[LegacyKeyWa
 		let opts = if settings.check_silent { "Co" } else { "co" };
 		return Err(incompatible_options_error(opts));
 	}
+
+
 
 	settings.ignore_leading_blanks = matches.get_flag(options::IGNORE_LEADING_BLANKS);
 
@@ -5997,10 +6089,26 @@ fn uu_sort(host: &mut Host, matches: &ArgMatches, legacy_warnings: &[LegacyKeyWa
 		open(&fs, file)?;
 	}
 
+
+
 	let output_path = matches
 		.get_one::<OsString>(options::OUTPUT)
 		.map(|path| host.resolve(path).into_os_string());
 	let output = Output::new(&fs, output_path.as_ref(), Some(host.stdout_clone()))?;
+
+	let _automatic_buffer_reservation = if buffer_hint::needs_reservation(
+		settings.merge,
+		settings.check,
+		explicit_buffer_size.is_some(),
+	) {
+		let requested = automatic_buffer_size(&fs, &files);
+		let reservation = buffer_hint::AutoBufferLease::acquire(requested);
+		settings.buffer_size = reservation.size();
+		Some(reservation)
+	} else {
+		None
+	};
+
 
 	// Only a sort runs `sort_by`; `-c` and `-m` never need the pool's workers.
 	if let Some(requested) = parallel
