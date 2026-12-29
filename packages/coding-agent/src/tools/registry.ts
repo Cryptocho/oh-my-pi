@@ -351,6 +351,8 @@ export interface ToolSession {
 	getSessionSpawns: () => string | null;
 	/** Session-scoped agent definitions (user-tagged model pseudonyms) merged after discovered agents. */
 	getSessionAgents?: () => readonly AgentDefinition[];
+	/** Settings whose active model preset's task-agent allowlist nested subagents inherit. */
+	inheritedTaskAgentSettings?: Settings;
 	/** Explicit grants passed into the child registry, never into its task prompt. */
 	getNamedSecrets?: () => readonly NamedSecretEntry[];
 	/** Parent's placeholder key location, when separate from the installation default. */

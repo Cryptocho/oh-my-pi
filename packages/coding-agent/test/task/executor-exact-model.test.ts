@@ -4,7 +4,9 @@ import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ThinkingConfig } from "@oh-my-pi/pi-catalog/types";
+import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { cfgModelPresets } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as sdk from "../../src/sdk";
@@ -226,6 +228,143 @@ describe("per-call exact selection after background discovery", () => {
 		expect(created?.modelRole).toBeUndefined();
 		expect(created?.modelRoleSync).toBe(false);
 		expect(explicit.calls).toHaveLength(1);
+	});
+
+	it("dispatches preset @task at max through a settings tick, then syncs a later task-role edit", async () => {
+		const nextTask = reasoningModel("preset-task-next", [Effort.Low, Effort.High, Effort.Max]);
+		const defaultModel = createMockModel({ id: "global-default" });
+		const globalSlow = createMockModel({ id: "global-slow" });
+		const globalSlowTick = createMockModel({ id: "global-slow-after-tick" });
+		const globalTask = createMockModel({ id: "global-task" });
+		const settings = Settings.isolated({
+			"task.batch": false,
+			"task.isolation.enabled": false,
+			"task.structured": false,
+		});
+		settings.setModelRole("default", `mock/${defaultModel.id}`);
+		settings.setModelRole("slow", `mock/${globalSlow.id}`);
+		settings.setModelRole("task", `mock/${globalTask.id}`);
+		let taskRoleAfterTick: string | undefined;
+		let revisionAfterTick = 0;
+		const firstTask = Object.assign(
+			createMockModel({
+				id: "preset-task-first",
+				reasoning: true,
+				responses: [
+					() => {
+						settings.setModelRole("slow", `mock/${globalSlowTick.id}`);
+						taskRoleAfterTick = settings.getModelRole("task");
+						revisionAfterTick = settings.revision;
+						return {
+							content: [
+								{
+									type: "toolCall",
+									id: "task-role-sync-read-one",
+									name: "read",
+									arguments: { path: "not-present.txt" },
+								},
+							],
+						};
+					},
+					() => {
+						settings.setModelRole("task", `mock/${nextTask.id}:high`);
+						return {
+							content: [
+								{
+									type: "toolCall",
+									id: "task-role-sync-read-two",
+									name: "read",
+									arguments: { path: "still-not-present.txt" },
+								},
+							],
+						};
+					},
+				],
+			}),
+			{
+				thinking: {
+					mode: "effort",
+					efforts: [Effort.Low, Effort.High, Effort.Max],
+				} satisfies ThinkingConfig,
+			},
+		);
+		cfgModelPresets.setEntry(settings, "filtered", {
+			modelRoles: {
+				default: `mock/${defaultModel.id}`,
+				task: `mock/${firstTask.id}:max`,
+			},
+			defaultThinkingLevel: Effort.Max,
+			agents: ["task"],
+		});
+		settings.setSessionModelPreset({ preset: "filtered" });
+		expect(settings.getModelRole("task")).toBe(`mock/${firstTask.id}:max`);
+		expect(settings.getModelRole("slow")).toBe(`mock/${globalSlow.id}`);
+
+		const run = ++runs;
+		const agentId = `PresetTaskRoleSync${run}`;
+		const sourceId = `preset-task-role-sync-${run}`;
+		const dir = await TempDir.create("omp-preset-task-role-sync-");
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorage.keys.setRuntime("mock", "test-key");
+		registerMockApi(sourceId);
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const catalog = [firstTask, nextTask, defaultModel, globalSlow, globalSlowTick, globalTask];
+		const find = modelRegistry.find.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "find").mockImplementation(
+			(provider, id) =>
+				(provider === "mock" ? catalog.find(model => model.id === id) : undefined) ?? find(provider, id),
+		);
+		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => catalog);
+		vi.spyOn(modelRegistry, "getAll").mockImplementation(() => catalog);
+		mockDiscovery([{ ...testAgent("task"), model: ["@task"], tools: ["read"] }]);
+		const session = taskSession(undefined, {
+			cwd: dir.path(),
+			settings,
+			authStorage,
+			modelRegistry,
+			getActiveModel: () => defaultModel,
+			getActiveModelString: () => `mock/${defaultModel.id}`,
+			getModelString: () => `mock/${defaultModel.id}`,
+			enableMCP: false,
+			enableIrc: false,
+		});
+		let created: sdk.CreateAgentSessionOptions | undefined;
+		const createAgentSession = sdk.createAgentSessionForTask;
+		vi.spyOn(sdk, "createAgentSessionForTask").mockImplementation(async (options, tools) => {
+			created = options;
+			return createAgentSession(options, tools);
+		});
+		cleanups.push(async () => {
+			await AgentRegistry.global().get(agentId)?.session?.dispose();
+			AgentRegistry.global().unregister(agentId);
+			unregisterCustomApis(sourceId);
+			authStorage.close();
+			await dir.remove();
+		});
+
+		const tool = await TaskTool.create(session);
+		const revisionBeforeTick = settings.revision;
+		const result = await tool.execute("preset-task-role-sync", {
+			agent: "task",
+			name: agentId,
+			task: "Read the requested file and report.",
+			solutionSpace: "one focused task",
+		});
+
+		expect(result.isError).toBeFalsy();
+		expect(created?.model).toBe(firstTask);
+		expect(created?.modelRole).toBe("task");
+		expect(created?.modelRoleSync).toBe(true);
+		expect(created?.thinkingLevel).toBe(Effort.Max);
+		expect(created?.inheritedTaskAgentSettings).toBe(settings);
+		expect(taskRoleAfterTick).toBe(`mock/${firstTask.id}:max`);
+		expect(revisionAfterTick).toBeGreaterThan(revisionBeforeTick);
+		expect(firstTask.calls.map(call => call.options?.reasoning)).toEqual([Effort.Max, Effort.Max]);
+		expect(nextTask.calls.map(call => call.options?.reasoning)).toEqual([Effort.High]);
+		expect(globalTask.calls).toHaveLength(0);
+		expect(globalSlow.calls).toHaveLength(0);
+		expect(globalSlowTick.calls).toHaveLength(0);
+		expect(defaultModel.calls).toHaveLength(0);
 	});
 
 	it.each([

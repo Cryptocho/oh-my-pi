@@ -26,6 +26,7 @@ import type { Usage } from "@oh-my-pi/pi-ai";
 import { $env, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../tools/registry";
 import { normalizeModelPatternList, resolveEffectiveAgentModelSelection } from "../config/model-resolver";
+import { sessionModelPresetAgents } from "../config/model-presets";
 import type { Settings } from "../config/settings";
 import taskDescriptionTemplate from "../prompts/tools/task.md" with { type: "text" };
 import taskAsyncContractTemplate from "../prompts/tools/task-async-contract.md" with { type: "text" };
@@ -158,9 +159,34 @@ interface TaskDescriptionOptions {
 	ircEnabled: boolean;
 	asyncGuidance: string;
 	parentSpawns: string;
+	blockedAgent?: string;
+	defaultAgent: string;
 	strictSchemaDefault: boolean;
+	presetAgents?: readonly string[];
 	/** Resolves `task.agentModelOverrides` and role aliases so each agent names the model it runs on. */
 	settings: Settings;
+}
+
+function filterAgentRoster(
+	agents: AgentDefinition[],
+	disabledAgents: readonly string[],
+	parentSpawns: string | boolean | null | undefined,
+	presetAgents?: readonly string[],
+	blockedAgent?: string,
+): AgentDefinition[] {
+	const spawnPolicy = resolveSpawnPolicy(parentSpawns);
+	if (!spawnPolicy.enabled) return [];
+	let filtered = disabledAgents.length > 0 ? agents.filter(agent => !disabledAgents.includes(agent.name)) : agents;
+	if (spawnPolicy.allowedAgents !== null) {
+		const allowed = new Set(spawnPolicy.allowedAgents);
+		filtered = filtered.filter(agent => allowed.has(agent.name));
+	}
+	if (presetAgents !== undefined) {
+		const allowed = new Set(presetAgents);
+		filtered = filtered.filter(agent => allowed.has(agent.name));
+	}
+	if (presetAgents !== undefined && blockedAgent) filtered = filtered.filter(agent => agent.name !== blockedAgent);
+	return filtered;
 }
 
 /** Render the tool description from a cached agent list and current settings. */
@@ -168,14 +194,13 @@ function renderDescription(options: TaskDescriptionOptions): string {
 	const spawnPolicy = resolveSpawnPolicy(options.parentSpawns);
 	const spawningDisabled = !spawnPolicy.enabled;
 	const agents = [...options.agents, ...options.sessionAgents];
-	let filteredAgents =
-		options.disabledAgents.length > 0 ? agents.filter(agent => !options.disabledAgents.includes(agent.name)) : agents;
-	if (spawningDisabled) {
-		filteredAgents = [];
-	} else if (spawnPolicy.allowedAgents !== null) {
-		const allowed = new Set(spawnPolicy.allowedAgents);
-		filteredAgents = filteredAgents.filter(agent => allowed.has(agent.name));
-	}
+	const filteredAgents = filterAgentRoster(
+		agents,
+		options.disabledAgents,
+		options.parentSpawns,
+		options.presetAgents,
+		options.blockedAgent,
+	);
 	const overrides = cfgTaskAgentModelOverrides.get(options.settings);
 	const renderedAgents = filteredAgents.map(agent => {
 		const configured = configuredAgentModels(
@@ -201,12 +226,23 @@ function renderDescription(options: TaskDescriptionOptions): string {
 			structured: !options.structured && agent.structured === true,
 		};
 	});
-	const scoutAvailable = isScoutSpawnable(options.disabledAgents, options.parentSpawns);
+	const selectableNames =
+		options.presetAgents === undefined ? undefined : [...new Set(filteredAgents.map(agent => agent.name))];
+	const scoutAvailable =
+		isScoutSpawnable(options.disabledAgents, options.parentSpawns) &&
+		(options.presetAgents === undefined ||
+			(options.presetAgents.includes("scout") &&
+				options.blockedAgent !== "scout" &&
+				filteredAgents.some(agent => agent.name === "scout") &&
+				selectableNames !== undefined &&
+				selectableNames.length > 1));
 	return prompt.render(taskDescriptionTemplate, {
 		agents: renderedAgents,
 		scoutAvailable,
 		spawningDisabled,
-		defaultAgent: spawnPolicy.defaultAgent,
+		defaultAgent: options.defaultAgent,
+		singleAgent: selectableNames?.length === 1 ? selectableNames[0] : undefined,
+		noSelectableAgents: selectableNames?.length === 0,
 		isolationEnabled: options.isolationEnabled,
 		applyIsolatedChanges: options.applyIsolatedChanges,
 		batchEnabled: options.batchEnabled,
@@ -218,7 +254,10 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		steps: options.steps,
 		hasBlockingAgents: renderedAgents.some(agent => agent.blocking),
 		hasStructuredAgents: renderedAgents.some(agent => agent.structured),
-		hasModelMentions: options.sessionAgents.length > 0,
+		hasModelMentions:
+			options.presetAgents === undefined
+				? options.sessionAgents.length > 0
+				: filteredAgents.some(agent => options.sessionAgents.includes(agent)),
 		ircEnabled: options.ircEnabled,
 		asyncGuidance: options.asyncGuidance,
 		strictSchemaDefault: options.strictSchemaDefault,
@@ -898,6 +937,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	};
 
 	get parameters(): TaskToolSchemaInstance {
+		const selectableAgents = this.#selectableAgentNames();
 		return getTaskSchema({
 			isolationEnabled: cfgTaskIsolationEnabled.get(this.session.settings),
 			batchEnabled: this.#isBatchEnabled(),
@@ -906,7 +946,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			structured: this.#isStructured(),
 			steps: cfgTaskSteps.get(this.session.settings),
 			perCallModel: perCallModelEnabled(this.session.settings, "task"),
-			defaultAgent: this.#defaultAgent(),
+			defaultAgent: this.#defaultAgent(selectableAgents),
+			...(selectableAgents !== undefined ? { selectableAgents } : {}),
 		});
 	}
 
@@ -933,6 +974,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						this.session.modelRegistry,
 					)
 				: undefined);
+		const presetAgents = this.#presetAgentNames();
+		const selectableAgents = this.#selectableAgentNames();
 		return renderDescription({
 			agents,
 			sessionAgents,
@@ -949,7 +992,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			ircEnabled: isSessionIrcEnabled(this.session),
 			asyncGuidance: this.delegationGuidance,
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
+			blockedAgent: this.#blockedAgent,
+			defaultAgent: this.#defaultAgent(selectableAgents),
 			strictSchemaDefault: this.session.outputSchemaMode === "strict",
+			presetAgents,
 			settings: this.session.settings,
 		});
 	}
@@ -1006,8 +1052,34 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return { effort: params.effort };
 	}
 
-	#defaultAgent(): string {
-		return resolveSpawnPolicy(this.session.getSessionSpawns()).defaultAgent;
+	#selectableAgentNames(): string[] | undefined {
+		const presetAgents = this.#presetAgentNames();
+		if (presetAgents === undefined) return undefined;
+		const agents = [
+			...(discoverySnapshots.get(discoveryCacheKey(this.session.cwd)) ?? this.#discoveredAgents),
+			...(this.session.advertisedSessionAgents?.() ?? this.session.getSessionAgents?.() ?? []),
+		];
+		return [
+			...new Set(
+				filterAgentRoster(
+					agents,
+					cfgTaskDisabledAgents.get(this.session.settings),
+					this.session.getSessionSpawns(),
+					presetAgents,
+					this.#blockedAgent,
+				).map(agent => agent.name),
+			),
+		];
+	}
+
+	#presetAgentNames(): readonly string[] | undefined {
+		return sessionModelPresetAgents(this.session.inheritedTaskAgentSettings ?? this.session.settings);
+	}
+
+	#defaultAgent(selectableAgents = this.#selectableAgentNames()): string {
+		const defaultAgent = resolveSpawnPolicy(this.session.getSessionSpawns()).defaultAgent;
+		if (selectableAgents === undefined || selectableAgents.length === 0) return defaultAgent;
+		return selectableAgents.includes(defaultAgent) ? defaultAgent : selectableAgents[0]!;
 	}
 
 	/** Session-retained id allocator; async ids are claimed before job registration. */
@@ -1175,7 +1247,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// Schema defaults fill `agent` for model calls, but internal callers
 		// and stale transcripts can bypass arktype. `spawnParamsFor` resolves each
 		// item's agent type against the session's actual default agent.
-		const defaultAgent = this.#defaultAgent();
+		const presetAgents = this.#selectableAgentNames();
+		const defaultAgent = this.#defaultAgent(presetAgents);
 		const batchEnabled = this.#isBatchEnabled();
 		const plan = planSpawns(
 			rawParams,
@@ -1190,6 +1263,21 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const { params } = plan;
 		const spawnItems = plan.items;
 		const normalizedSpawnParams = spawnItems.map(item => spawnParamsFor(params, item, defaultAgent));
+		if (presetAgents !== undefined) {
+			const selectable = new Set(presetAgents);
+			const invalidAgent = normalizedSpawnParams.find(spawn => !selectable.has(spawn.agent ?? defaultAgent));
+			if (invalidAgent) {
+				const requested = invalidAgent.agent ?? defaultAgent;
+				const presetName = this.session.settings.sessionModelPreset?.preset;
+				const detail =
+					presetAgents.length > 0
+						? `Available agents: ${presetAgents.join(", ")}.`
+						: "No agents from this preset are selectable in the current session.";
+				return createTaskModeError(
+					`Agent "${requested}" is unavailable${presetName ? ` in model preset "${presetName}"` : ""}. ${detail}`,
+				);
+			}
+		}
 		const evalToolNames = spawnItems.flatMap(item => item.tools ?? []);
 		if (evalToolNames.length > 0) {
 			try {

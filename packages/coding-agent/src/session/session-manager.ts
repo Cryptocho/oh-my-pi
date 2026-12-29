@@ -4952,6 +4952,12 @@ export class SessionManager {
 		if (cfgDefaultThinkingLevel.accepts(entry.defaultThinkingLevel)) {
 			preset.defaultThinkingLevel = entry.defaultThinkingLevel;
 		}
+		if (
+			Array.isArray(entry.agents) &&
+			entry.agents.every(agent => typeof agent === "string" && agent.trim() !== "")
+		) {
+			preset.agents = entry.agents.map(agent => agent.trim());
+		}
 		return preset;
 	}
 

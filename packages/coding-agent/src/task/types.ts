@@ -140,7 +140,13 @@ export type TaskToolSchemaInstance = DynamicTaskSchema | BaseType;
 const TASK_AGENT_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
 const taskSchemaCache = new Map<string, BaseType>();
 
-function taskAgentSchemaRule(defaultAgent: string): string {
+function taskAgentSchemaRule(defaultAgent: string, selectableAgents?: readonly string[]): string | undefined {
+	if (selectableAgents !== undefined) {
+		if (selectableAgents.length <= 1) return undefined;
+		const choices = selectableAgents.map(agent => JSON.stringify(agent));
+		const defaultValue = selectableAgents.includes(defaultAgent) ? ` = ${JSON.stringify(defaultAgent)}` : "";
+		return `${choices.join(" | ")}${defaultValue}`;
+	}
 	const trimmed = defaultAgent.trim();
 	if (TASK_AGENT_NAME_PATTERN.test(trimmed)) {
 		return `string = '${trimmed}'`;
@@ -157,8 +163,10 @@ function createTaskSchema(options: {
 	structured: boolean;
 	steps: boolean;
 	perCallModel: boolean;
+	selectableAgents?: readonly string[];
 }): BaseType {
-	const agent = taskAgentSchemaRule(options.defaultAgent);
+	const agentRule = taskAgentSchemaRule(options.defaultAgent, options.selectableAgents);
+	const agent = agentRule === undefined ? {} : { agent: agentRule };
 	const taskFields = options.steps ? { steps: "string[]" } : { task: "string" };
 	const effortField = options.effortEnabled ? { "effort?": effortRule } : {};
 	const schemaFields = options.structured
@@ -174,7 +182,7 @@ function createTaskSchema(options: {
 		if (options.isolationEnabled) {
 			const item = type.raw({
 				"name?": "string",
-				agent,
+				...agent,
 				...taskFields,
 				solutionSpace: "string",
 				...effortField,
@@ -196,7 +204,7 @@ function createTaskSchema(options: {
 		}
 		const item = type.raw({
 			"name?": "string",
-			agent,
+			...agent,
 			...taskFields,
 			solutionSpace: "string",
 			...effortField,
@@ -218,7 +226,7 @@ function createTaskSchema(options: {
 	if (options.isolationEnabled) {
 		return type.raw({
 			"name?": "string",
-			agent,
+			...agent,
 			...taskFields,
 			solutionSpace: "string",
 			...effortField,
@@ -231,7 +239,7 @@ function createTaskSchema(options: {
 	}
 	return type.raw({
 		"name?": "string",
-		agent,
+		...agent,
 		...taskFields,
 		solutionSpace: "string",
 		...effortField,
@@ -254,6 +262,8 @@ export function getTaskSchema(options: {
 	/** Advertise `steps` instead of `task` (`task.steps`); default off. */
 	steps?: boolean;
 	defaultAgent?: string;
+	/** Active preset's available task agents; one name hides the `agent` selector. */
+	selectableAgents?: readonly string[];
 	/** Advertise the per-call `model` field (`task.perCallModel` allows task calls); default off. */
 	perCallModel?: boolean;
 }): TaskToolSchemaInstance {
@@ -263,11 +273,19 @@ export function getTaskSchema(options: {
 	const structured = options.structured ?? true;
 	const steps = options.steps ?? false;
 	const perCallModel = options.perCallModel ?? false;
-	if (defaultAgent === "task" && !effortEnabled && evalToolsEnabled && structured && !steps && !perCallModel) {
+	if (
+		defaultAgent === "task" &&
+		options.selectableAgents === undefined &&
+		!effortEnabled &&
+		evalToolsEnabled &&
+		structured &&
+		!steps &&
+		!perCallModel
+	) {
 		if (options.batchEnabled) return options.isolationEnabled ? taskSchemaBatch : taskSchemaBatchNoIsolation;
 		return options.isolationEnabled ? taskSchema : taskSchemaNoIsolation;
 	}
-	const key = `${options.isolationEnabled ? "iso" : "flat"}:${options.batchEnabled ? "batch" : "single"}:${effortEnabled ? "effort" : "default"}:${evalToolsEnabled ? "tools" : "notools"}:${structured ? "structured" : "prose"}:${steps ? "steps" : "task"}:${perCallModel ? "model" : "nomodel"}:${defaultAgent}`;
+	const key = `${options.isolationEnabled ? "iso" : "flat"}:${options.batchEnabled ? "batch" : "single"}:${effortEnabled ? "effort" : "default"}:${evalToolsEnabled ? "tools" : "notools"}:${structured ? "structured" : "prose"}:${steps ? "steps" : "task"}:${perCallModel ? "model" : "nomodel"}:${defaultAgent}:${options.selectableAgents === undefined ? "all" : JSON.stringify(options.selectableAgents)}`;
 	const cached = taskSchemaCache.get(key);
 	if (cached) return cached;
 	const schema = createTaskSchema({

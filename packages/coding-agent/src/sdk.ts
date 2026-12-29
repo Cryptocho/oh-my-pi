@@ -632,6 +632,8 @@ export interface CreateAgentSessionOptions {
 	spawns?: string;
 	/** User-authorized model agents inherited from the parent session for nested delegation. */
 	inheritedSessionAgents?: readonly AgentDefinition[];
+	/** Settings whose active model preset's task-agent allowlist this child inherits. */
+	inheritedTaskAgentSettings?: Settings;
 	/** User-authorized secrets inherited by a child, never loaded from unrelated sessions. */
 	inheritedNamedSecrets?: readonly NamedSecretEntry[];
 	/** Child key scope for reconstructing the same keyed tokens as the parent. */
@@ -2871,6 +2873,7 @@ async function createAgentSessionScoped(
 			agentLifecycle: options.agentRegistry ? undefined : () => AgentLifecycleManager.global(),
 			getSessionSpawns: () => options.spawns ?? "*",
 			getSessionAgents: () => session?.getSessionAgents() ?? [],
+			inheritedTaskAgentSettings: options.inheritedTaskAgentSettings,
 			getNamedSecrets: () => (secrets.enabled ? (secrets.obfuscator?.getNamedSecrets() ?? []) : []),
 			secretKeyDir,
 			advertisedSessionAgents: () => session?.getAdvertisedSessionAgents() ?? [],

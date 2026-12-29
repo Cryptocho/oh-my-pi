@@ -26,6 +26,8 @@ export type ModelTagsSettings = Record<string, ModelTagDef>;
  */
 export interface ModelPreset {
 	modelRoles: Record<string, string | null>;
+	/** Optional task-agent allowlist for sessions on this preset. */
+	agents?: string[];
 	/** `defaultThinkingLevel` at save time; absent in hand-written presets that leave it alone. */
 	defaultThinkingLevel?: SettingValueOf<typeof cfgDefaultThinkingLevel>;
 }
@@ -38,12 +40,14 @@ export interface ModelPreset {
 export interface SessionModelPreset {
 	preset: string;
 	roles?: Record<string, string | null>;
+	/** Session-local agent allowlist edit; absent follows the saved preset. */
+	agents?: string[];
 	defaultThinkingLevel?: SettingValueOf<typeof cfgDefaultThinkingLevel>;
 }
 
 /** Whether the session holds edits of its own over its preset (see {@link SessionModelPreset}). */
 export function hasSessionModelPresetEdits(preset: SessionModelPreset): boolean {
-	return preset.roles !== undefined || preset.defaultThinkingLevel !== undefined;
+	return preset.roles !== undefined || preset.agents !== undefined || preset.defaultThinkingLevel !== undefined;
 }
 
 const EMPTY_STRING_ARRAY: string[] = [];

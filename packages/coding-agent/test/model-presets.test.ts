@@ -18,6 +18,7 @@ import {
 	modelPresetShadowOwner,
 	saveModelPreset,
 	saveSessionModelPreset,
+	sessionModelPresetAgents,
 	startupSessionModelPreset,
 } from "@oh-my-pi/pi-coding-agent/config/model-presets";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -45,7 +46,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMessage, stubTool, useSessionHarness } from "./helpers/agent-session-9";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 import { useSettingsSandbox, writeYaml } from "./helpers/tcodingagen35-settings";
@@ -182,6 +183,55 @@ describe("model presets", () => {
 		expect(cfgModelPreset.get(settings)).toBe("p");
 		expect(settings.getGlobalModelRole("default")).toBe(SONNET);
 		expect(settings.getGlobalModelRole("smol")).toBe(SONNET_46);
+	});
+
+	it("retains a preset's agent allowlist through session edits, save, and transcript restore", async () => {
+		const settings = isolated({ default: SONNET });
+		const { session } = await applyPreset(settings, {
+			modelRoles: { default: OPUS },
+			agents: ["task", "reviewer"],
+		});
+		expect(sessionModelPresetAgents(settings)).toEqual(["task", "reviewer"]);
+
+		session.setModelPreset({ preset: "p", agents: ["task"] });
+		expect(editSessionModelRole(settings, session, "plan", SONNET_46)).toBe(true);
+		expect(session.sessionManager.getModelPreset()).toEqual({
+			preset: "p",
+			agents: ["task"],
+			roles: { plan: SONNET_46 },
+		});
+		expect(saveSessionModelPreset(settings, session, "saved").shadowed).toBe(false);
+		expect(getModelPreset(settings, "saved")).toMatchObject({
+			kind: "found",
+			preset: { agents: ["task"], modelRoles: { default: OPUS, plan: SONNET_46 } },
+		});
+	});
+
+	it("rejects malformed agent allowlists instead of widening them", () => {
+		const settings = isolated();
+		cfgModelPresets.setEntry(settings, "broken", {
+			modelRoles: { default: SONNET },
+			agents: ["task", 4] as unknown as string[],
+		});
+
+		expect(getModelPreset(settings, "broken")).toMatchObject({
+			kind: "invalid",
+			reason: "`agents` is not a list of agent names",
+		});
+	});
+
+	it("refreshes task tool metadata when a preset switch changes only its agent allowlist", async () => {
+		const settings = isolated({ default: SONNET });
+		cfgModelPresets.setEntry(settings, "restricted", {
+			modelRoles: { default: SONNET },
+			agents: ["task"],
+		});
+		const session = createSession(settings);
+		const reconcile = vi.spyOn(session, "reconcileBuiltinTools");
+
+		expect((await applyModelPreset(settings, session, "restricted")).kind).toBe("switched");
+		expect((await applyModelPreset(settings, session, undefined)).kind).toBe("switched");
+		expect(reconcile).toHaveBeenCalledTimes(2);
 	});
 
 	it("a session follows edits to its preset under its own role edits; saving writes them back, a cleared role as null", async () => {
@@ -593,6 +643,7 @@ describe("model presets", () => {
 					linked: {
 						modelRoles: { default: OPUS, slow: SONNET_46 },
 						defaultThinkingLevel: Effort.Low,
+						agents: ["task"],
 					},
 					other: { modelRoles: { default: SONNET, slow: OPUS } },
 				},
@@ -611,8 +662,26 @@ describe("model presets", () => {
 		});
 		sessions.push(session);
 		cfgModelPreset.set(settings, "other");
+		const refreshTools = vi.spyOn(session, "reconcileBuiltinTools");
+		const taskHasAgentSelector = () => {
+			const taskTool = session.getToolByName("task");
+			if (!taskTool) throw new Error("Expected the live session task tool");
+			const schema = (taskTool.parameters as { toJsonSchema(): unknown }).toJsonSchema();
+			const properties = isRecord(schema) ? schema.properties : undefined;
+			if (!isRecord(properties)) return false;
+			if (Object.hasOwn(properties, "agent")) return true;
+			const tasks = properties.tasks;
+			return (
+				isRecord(tasks) &&
+				isRecord(tasks.items) &&
+				isRecord(tasks.items.properties) &&
+				Object.hasOwn(tasks.items.properties, "agent")
+			);
+		};
 
 		await session.setPromptPreset("review");
+		expect(refreshTools).toHaveBeenCalled();
+		expect(taskHasAgentSelector()).toBe(false);
 		expect(session.promptPreset).toBe("review");
 		expect(cfgModelPreset.get(settings)).toBe("other");
 		expect(session.model?.id).toBe("gpt-5.6");
@@ -624,6 +693,7 @@ describe("model presets", () => {
 		expect(session.model?.id).toBe("gpt-5.6");
 		expect(session.sessionManager.getModelPreset()).toEqual({ preset: "linked" });
 		expect((await applyModelPreset(settings, session, "other")).kind).toBe("switched");
+		expect(taskHasAgentSelector()).toBe(true);
 		expect(session.promptPreset).toBe("plain");
 	});
 

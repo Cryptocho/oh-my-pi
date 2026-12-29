@@ -623,13 +623,13 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "modelpreset",
 		icon: "model",
-		description: "Save and switch model presets (role models + thinking level)",
+		description: "Save and switch model presets (role models, thinking level, and task agents)",
 		acpDescription: "Manage model presets",
 		acpInputHint: "[list|save|switch|clear|delete] [name]",
 		inlineHint: "[save|switch|clear|delete|list] [name]",
 		subcommands: subcommands({
 			list: "List saved presets",
-			save: ["Save the current role models and thinking level", "<name>"],
+			save: ["Save the current role models, thinking level, and task agents", "<name>"],
 			switch: ["Apply a saved preset", "<name>"],
 			clear: "Leave the current preset for the configured role models",
 			delete: ["Delete a saved preset", "<name>"],

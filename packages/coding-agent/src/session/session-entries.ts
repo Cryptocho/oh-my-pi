@@ -342,9 +342,9 @@ export interface ServiceTierChangeEntry extends SessionEntryBase {
 }
 
 /**
- * The session's model preset from here on, with its own edits not yet saved back; `preset: null`
- * when the session left its preset (`/modelpreset clear`). Read through `SessionManager.getModelPreset`,
- * which drops malformed fields.
+ * The session's model preset from here on, with its own role, agent, and thinking edits not yet
+ * saved back; `preset: null` when the session left its preset (`/modelpreset clear`). Read through
+ * `SessionManager.getModelPreset`, which drops malformed fields.
  */
 export interface ModelPresetEntry extends SessionEntryBase, Partial<Omit<SessionModelPreset, "preset">> {
 	type: "model_preset";

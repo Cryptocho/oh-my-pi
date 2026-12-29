@@ -2532,7 +2532,8 @@ export class Settings {
 	 * global config, below the `--config` overlay and runtime overrides (`--smol`): the preset's
 	 * roles, as `modelPresets.<name>` defines them now (a later edit reaches the session), then the
 	 * session's own role edits; a `null` role is unset. Roles neither sets come from `modelRoles`.
-	 * The preset's `defaultThinkingLevel`, when it has one, replaces the configured one. Bind the
+	 * The preset's `defaultThinkingLevel`, when it has one, replaces the configured one. Its task
+	 * agent allowlist is read from the saved preset unless the session carries an edit. Bind the
 	 * root instance: on an overlay the preset sits over the parent's merged view, runtime overrides
 	 * included.
 	 */
@@ -2625,7 +2626,10 @@ export class Settings {
 		const current = this.#sessionModelPreset;
 		if (!current) return;
 		const saved = this.#sessionPresetValues(this.#ownLayers(), { preset: current.preset }, false);
-		const next: SessionModelPreset = { preset: current.preset };
+		const next: SessionModelPreset = {
+			preset: current.preset,
+			...(current.agents !== undefined ? { agents: current.agents } : {}),
+		};
 		const roles: Record<string, string | null> = { ...current.roles };
 		for (const [role, value] of Object.entries(edit.roles ?? {})) {
 			if (saved && Object.hasOwn(saved.modelRoles, role) && saved.modelRoles[role] === value) delete roles[role];

@@ -788,6 +788,7 @@ function buildExecutorOptions(
 		authStorage: session.authStorage,
 		modelRegistry: session.modelRegistry,
 		settings: session.settings,
+		inheritedTaskAgentSettings: session.inheritedTaskAgentSettings ?? session.settings,
 		asyncJobManager: session.asyncJobManager,
 		backgroundLifecycle: session.backgroundLifecycle,
 		timedPromotion: session.timedPromotion,

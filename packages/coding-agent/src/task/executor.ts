@@ -639,6 +639,8 @@ export interface ExecutorOptions {
 	mcpServers?: readonly string[];
 	/** User-authorized model agents available to this child and its descendants. */
 	inheritedSessionAgents?: CreateAgentSessionOptions["inheritedSessionAgents"];
+	/** Settings supplying the model preset agent allowlist inherited by this child and descendants. */
+	inheritedTaskAgentSettings?: CreateAgentSessionOptions["inheritedTaskAgentSettings"];
 	/** Secret tokens the spawning session has authorized for this child. */
 	inheritedNamedSecrets?: CreateAgentSessionOptions["inheritedNamedSecrets"];
 	/** Match the parent registry's keyed placeholder scope. */
@@ -5986,6 +5988,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					strictJobScope: pendingJobs?.mode !== "handoff",
 					timedPromotion: options.timedPromotion,
 					inheritedSessionAgents: options.inheritedSessionAgents,
+					inheritedTaskAgentSettings: options.inheritedTaskAgentSettings,
 					inheritedNamedSecrets: options.inheritedNamedSecrets,
 					inheritedSecretKeyDir: options.inheritedSecretKeyDir,
 					model,

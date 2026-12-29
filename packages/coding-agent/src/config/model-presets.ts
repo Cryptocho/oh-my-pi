@@ -1,6 +1,6 @@
 /**
- * Model presets: named sets of role assignments (`modelRoles`) and a
- * `defaultThinkingLevel`, saved and switched to by name.
+ * Model presets: named role assignments (`modelRoles`), a
+ * `defaultThinkingLevel`, and an optional task-agent allowlist, saved and switched to by name.
  *
  * Presets persist to the global config (`modelPresets.<name>`); a project config
  * may also define presets, which are listed and applied but never copied into
@@ -58,13 +58,22 @@ function parseModelPreset(raw: unknown): ModelPreset | string {
 		}
 		modelRoles[role] = value;
 	}
+	let agents: string[] | undefined;
+	if (raw.agents !== undefined) {
+		if (!Array.isArray(raw.agents)) return "`agents` is not a list of agent names";
+		const names = raw.agents.filter((agent): agent is string => typeof agent === "string");
+		if (names.length !== raw.agents.length || names.some(agent => agent.trim() === "")) {
+			return "`agents` is not a list of agent names";
+		}
+		agents = names.map(agent => agent.trim());
+	}
 	const level = raw.defaultThinkingLevel;
-	if (level === undefined) return { modelRoles };
+	if (level === undefined) return agents === undefined ? { modelRoles } : { modelRoles, agents };
 	const thinking = typeof level === "string" ? parseConfiguredThinkingLevel(level) : undefined;
 	if (thinking === undefined || !isDefaultThinkingLevel(thinking)) {
 		return "`defaultThinkingLevel` is not a thinking level";
 	}
-	return { modelRoles, defaultThinkingLevel: thinking };
+	return { modelRoles, ...(agents !== undefined ? { agents } : {}), defaultThinkingLevel: thinking };
 }
 
 function isDefaultThinkingLevel(
@@ -111,6 +120,17 @@ export function sessionModelPresetInEffect(settings: Settings): SessionModelPres
 	return hasSessionModelPresetEdits(current) || settings.getOwnedModelPreset(current.preset) ? current : undefined;
 }
 
+/** The active preset's task-agent allowlist, including any session-local edit. */
+export function sessionModelPresetAgents(settings: Settings): readonly string[] | undefined {
+	const current = settings.sessionModelPreset;
+	if (!current) return undefined;
+	if (current.agents !== undefined) return current.agents;
+	const lookup = getModelPreset(settings, current.preset);
+	if (lookup.kind === "found") return lookup.preset.agents;
+	// An invalid active preset must not accidentally restore the unrestricted roster.
+	return lookup.kind === "invalid" ? [] : undefined;
+}
+
 /**
  * The effective `defaultThinkingLevel` when the saved preset the session is on sets one: the
  * preset's, unless a `--config` overlay or runtime override above it sets another.
@@ -138,9 +158,17 @@ export function sameSessionModelPreset(
 
 	const aRoles = a.roles;
 	const bRoles = b.roles;
-	if (aRoles === undefined || bRoles === undefined) return aRoles === bRoles;
-	const roles = Object.keys(aRoles);
-	return roles.length === Object.keys(bRoles).length && roles.every(role => aRoles[role] === bRoles[role]);
+	if ((aRoles === undefined) !== (bRoles === undefined)) return false;
+	if (aRoles && bRoles) {
+		const roles = Object.keys(aRoles);
+		if (roles.length !== Object.keys(bRoles).length || !roles.every(role => aRoles[role] === bRoles[role]))
+			return false;
+	}
+	const aAgents = a.agents;
+	const bAgents = b.agents;
+	return aAgents === undefined || bAgents === undefined
+		? aAgents === bAgents
+		: aAgents.length === bAgents.length && aAgents.every((agent, index) => agent === bAgents[index]);
 }
 
 /**
@@ -178,8 +206,8 @@ export function findActiveModelPreset(settings: Settings): string | undefined {
 
 /**
  * Save `name` in the global config, overwriting a preset of the same name. A session on a preset
- * saves that preset's roles under its own role edits (an unset role as `null`) and the preset's
- * `defaultThinkingLevel`; a session on none saves its effective roles and `defaultThinkingLevel`.
+ * saves that preset's roles under its own role edits (an unset role as `null`), its task-agent
+ * allowlist, and its `defaultThinkingLevel`; a session on none saves its effective roles and level.
  * Only this entry is written, so presets defined by a project config are never copied globally.
  *
  * @throws Error when `name` is not a valid preset name.
@@ -224,8 +252,13 @@ function sessionModelPresetToSave(settings: Settings): ModelPreset {
 	const lookup = getModelPreset(settings, current.preset);
 	const base = lookup.kind === "found" ? lookup.preset : undefined;
 	const modelRoles = { ...base?.modelRoles, ...current.roles };
+	const agents = current.agents ?? base?.agents;
 	const defaultThinkingLevel = current.defaultThinkingLevel ?? base?.defaultThinkingLevel;
-	return defaultThinkingLevel === undefined ? { modelRoles } : { modelRoles, defaultThinkingLevel };
+	return {
+		modelRoles,
+		...(agents !== undefined ? { agents } : {}),
+		...(defaultThinkingLevel !== undefined ? { defaultThinkingLevel } : {}),
+	};
 }
 
 export type ModelPresetDeleteResult = "deleted" | "missing" | "project";
@@ -333,6 +366,7 @@ export type ModelPresetSession = Pick<
 	| "scopedModels"
 	| "scopedModelsFromSettings"
 	| "refreshScopedModels"
+	| "reconcileBuiltinTools"
 	| "modelRegistry"
 >;
 
@@ -464,12 +498,25 @@ async function applyModelPresetLocked(
 	try {
 		await session.setModel(preflight.model, "default", { persist: false });
 	} catch (error) {
+		try {
+			await session.reconcileBuiltinTools();
+		} catch (refreshError) {
+			return {
+				kind: "failed",
+				reason: `${errorMessage(error)} (tool refresh failed: ${errorMessage(refreshError)})`,
+			};
+		}
 		return { kind: "failed", reason: errorMessage(error) };
 	}
 	// setModel re-applies the model's default or keeps the current level; the preset decides instead.
 	// `:inherit` means "no explicit level": leave what setModel applied rather than clearing the session level.
 	if (preflight.thinkingLevel !== undefined && preflight.thinkingLevel !== ThinkingLevel.Inherit) {
 		session.setThinkingLevel(preflight.thinkingLevel);
+	}
+	try {
+		await session.reconcileBuiltinTools();
+	} catch (error) {
+		return { kind: "failed", reason: `tool refresh failed: ${errorMessage(error)}` };
 	}
 	return preflight;
 }
@@ -496,6 +543,7 @@ async function applyModelPresetWithRollback(
 			session.setThinkingLevel(preflight.thinkingLevel);
 		}
 		session.setModelPreset(target);
+		await session.reconcileBuiltinTools();
 		return preflight;
 	} catch (error) {
 		const rollbackErrors: string[] = [];
@@ -532,6 +580,7 @@ async function applyModelPresetWithRollback(
 				previousRecordedPreset !== undefined ? previousRecordedPreset : (previousSessionPreset ?? null);
 			await attemptRollback(() => session.sessionManager.appendModelPreset(restoreRecord));
 		}
+		await attemptRollback(() => session.reconcileBuiltinTools());
 
 		const reason = errorMessage(error);
 		return {
@@ -585,7 +634,7 @@ export function formatModelPresetSwitch(name: string | undefined, result: ModelP
 		case "unavailable":
 			return `Preset "${name}" not applied: ${result.reason}`;
 		case "failed":
-			return `Session is on preset "${name}", but the model was not switched: ${result.reason}`;
+			return `Session is on preset "${name}", but the live switch did not finish: ${result.reason}`;
 		case "switched": {
 			const thinking = result.thinkingLevel ? ` · ${result.thinkingLevel}` : "";
 			return `Switched to preset "${name}" (${result.model.provider}/${result.model.id}${thinking})`;

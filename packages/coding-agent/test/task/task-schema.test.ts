@@ -3,12 +3,15 @@ import { type } from "@oh-my-pi/omptype";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { TaskTool, taskSchema } from "@oh-my-pi/pi-coding-agent/task";
+import { cfgModelPresets } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadBundledAgents } from "@oh-my-pi/pi-coding-agent/task/agents";
 import { cfgTaskPerCallModel, cfgTaskPerCallModelAllow } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { getTaskSchema } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { mockDiscovery, taskSession } from "../helpers/Ucodingagen10";
+import { mockDiscovery, taskSession, testAgent } from "../helpers/Ucodingagen10";
 
 let taskSchemaSessionIndex = 0;
 
@@ -134,6 +137,114 @@ describe("task schema wake field", () => {
 			wake: "all",
 			tasks: [{ wake: "each" }],
 		});
+	});
+});
+
+describe("model preset task-agent allowlists", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	function setPreset(session: ToolSession, agents: string[]) {
+		cfgModelPresets.setEntry(session.settings, "scoped", { modelRoles: {}, agents });
+		session.settings.setSessionModelPreset({ preset: "scoped" });
+	}
+
+	it("omits the selector for one available agent, keeps batch parallelism, and restores the full roster on clear", async () => {
+		mockDiscovery([testAgent("task"), testAgent("reviewer"), testAgent("scout")]);
+		const session = taskSession({ "task.batch": true, "task.isolation.enabled": false });
+		setPreset(session, ["task"]);
+		const tool = await TaskTool.create(session);
+
+		const restricted = tool.parameters.toJsonSchema();
+		if (!isRecord(restricted.properties) || !isRecord(restricted.properties.tasks)) {
+			throw new Error("Expected the task batch schema");
+		}
+		const itemSchema = restricted.properties.tasks;
+		if (!isRecord(itemSchema.items) || !isRecord(itemSchema.items.properties)) {
+			throw new Error("Expected a task item schema");
+		}
+		expect(itemSchema.items.properties).not.toHaveProperty("agent");
+		expect(tool.description).toContain("Only selectable agent is `task`; omit `agent`.");
+		expect(tool.description).toContain("- `task`:");
+		expect(tool.description).not.toContain("- `reviewer`:");
+		expect(tool.description).not.toContain("- `scout`:");
+
+		const parsed = (tool.parameters as (input: unknown) => unknown)({
+			context: "Shared goal.",
+			tasks: [
+				{ task: "First independent task.", solutionSpace: "one change" },
+				{ task: "Second independent task.", solutionSpace: "another change" },
+			],
+		});
+		expect(parsed).toMatchObject({
+			tasks: [{ task: "First independent task." }, { task: "Second independent task." }],
+		});
+
+		session.settings.setSessionModelPreset(undefined);
+		const restored = tool.parameters.toJsonSchema();
+		if (!isRecord(restored.properties) || !isRecord(restored.properties.tasks)) {
+			throw new Error("Expected the restored batch schema");
+		}
+		const restoredItems = restored.properties.tasks;
+		if (!isRecord(restoredItems.items) || !isRecord(restoredItems.items.properties)) {
+			throw new Error("Expected restored task item properties");
+		}
+		expect(restoredItems.items.properties).toHaveProperty("agent");
+		expect(tool.description).toContain("- `reviewer`:");
+	});
+
+	it("restricts multiple selectors and refuses a dispatch to an unavailable explicit agent", async () => {
+		mockDiscovery([testAgent("task"), testAgent("reviewer"), testAgent("scout")]);
+		const session = taskSession({ "task.batch": false, "task.isolation.enabled": false });
+		setPreset(session, ["task", "reviewer"]);
+		const tool = await TaskTool.create(session);
+		const schema = tool.parameters.toJsonSchema();
+		if (!isRecord(schema.properties)) throw new Error("Expected task schema properties");
+		expect(schema.properties).toHaveProperty("agent");
+		expect(tool.description).toContain("- `task`:");
+		expect(tool.description).toContain("- `reviewer`:");
+		expect(tool.description).not.toContain("- `scout`:");
+		const validate = tool.parameters as (input: unknown) => unknown;
+		const taskInput = { task: "Map the auth module.", solutionSpace: "read-only investigation" };
+		expect(validate({ ...taskInput, agent: "reviewer" }) instanceof type.errors).toBe(false);
+		expect(validate({ ...taskInput, agent: "scout" }) instanceof type.errors).toBe(true);
+
+		const result = await tool.execute("restricted-agent", {
+			agent: "scout",
+			task: "Map the auth module.",
+			solutionSpace: "read-only investigation",
+		});
+		expect(result.isError).toBe(true);
+		expect(result.content[0]?.type === "text" ? result.content[0].text : "").toContain(
+			'Agent "scout" is unavailable in model preset "scoped"',
+		);
+	});
+
+	it("intersects an inherited preset roster with a child's explicit spawn policy", async () => {
+		mockDiscovery([testAgent("task"), testAgent("reviewer"), testAgent("scout")]);
+		const parentSettings = Settings.isolated();
+		cfgModelPresets.setEntry(parentSettings, "scoped", {
+			modelRoles: {},
+			agents: ["task", "reviewer"],
+		});
+		parentSettings.setSessionModelPreset({ preset: "scoped" });
+		const session = taskSession(
+			{ "task.batch": false, "task.isolation.enabled": false },
+			{
+				taskDepth: 1,
+				getSessionSpawns: () => "reviewer",
+				inheritedTaskAgentSettings: parentSettings,
+			},
+		);
+		const tool = await TaskTool.create(session);
+		const schema = tool.parameters.toJsonSchema();
+
+		if (!isRecord(schema.properties)) throw new Error("Expected nested task schema properties");
+		expect(schema.properties).not.toHaveProperty("agent");
+		expect(tool.description).toContain("Only selectable agent is `reviewer`; omit `agent`.");
+		const availableAgents = tool.description.split("# Available Agents\n")[1] ?? "";
+		expect(availableAgents).toContain("- `reviewer`:");
+		expect(availableAgents).not.toContain("- `task`:");
+		expect(availableAgents).not.toContain("- `scout`:");
 	});
 });
 

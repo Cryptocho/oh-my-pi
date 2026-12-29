@@ -15,12 +15,20 @@ BLOCKING agents return inline.
 {{asyncGuidance}}
 
 # Inputs
+{% if singleAgent %}
+- Only selectable agent is `{{singleAgent}}`; omit `agent`.
+{% elif noSelectableAgents %}
+- No task agent from this preset is selectable in the current session.
+{% else %}
 - `agent`: most specific{% if batchEnabled %}, inside each `tasks[]` item, NEVER at the top level{% endif %}.
   - Omit only for the default (`{{defaultAgent}}`); NEVER name it.
+{% endif %}
 {% if scoutAvailable %}
   - Read-only research MUST use `scout` only when files unknown.
 {% endif %}
+{% if not singleAgent and not noSelectableAgents %}
   - Prefer one agent to investigate + edit.
+{% endif %}
 {% if batchEnabled %}
 - `context`: shared (`# Goal`, `# Contract` interfaces); NEVER repeat per task.
 {% if asyncEnabled %}
