@@ -44,6 +44,7 @@ export * from "./stream";
 export * from "./tab-spacing";
 export * from "./temp";
 export * from "./terminal-output-guard";
+export * from "./token-throughput";
 export * from "./tls-fetch";
 export * from "./type-guards";
 export * from "./version";

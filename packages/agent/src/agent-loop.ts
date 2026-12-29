@@ -67,6 +67,7 @@ import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { isExcludedFromContext } from "./message-context";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
+import { createTokenThroughputRecorder } from "./token-throughput";
 import missingIntentReminder from "./prompts/missing-intent-reminder.md" with { type: "text" };
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
 import { SpeculativeOperationCoordinator } from "./speculative-execution";
@@ -2583,8 +2584,9 @@ async function streamAssistantResponse(
 			providerCall.liveSteering = openLiveSteering(config, signal, providerCall);
 			onProviderStart?.();
 			config.onModelCallDispatch?.(llmContext);
+			const { tokenThroughputTokenizer, ...providerConfig } = config;
 			let response = await streamFunction(model, llmContext, {
-				...config,
+				...providerConfig,
 				apiKey,
 				metadata: resolvedMetadata,
 				toolChoice: effectiveToolChoice,
@@ -2613,7 +2615,6 @@ async function streamAssistantResponse(
 					model,
 				);
 			}
-
 			let partialMessage: AssistantMessage | null = null;
 			let addedPartial = false;
 			// Previous `message_update` snapshot for the incremental rebuild below;
@@ -2646,6 +2647,12 @@ async function streamAssistantResponse(
 			let providerStreamSettled = false;
 			let speculationSettled = false;
 			const responseIterator = response[Symbol.asyncIterator]();
+			const throughput = createTokenThroughputRecorder(
+				model,
+				context.messages,
+				context.systemPrompt,
+				tokenThroughputTokenizer,
+			);
 			const finishAbortedStream = async (): Promise<AssistantMessage> => {
 				try {
 					const cleanup = responseIterator.return?.();
@@ -2665,6 +2672,7 @@ async function streamAssistantResponse(
 					requestSignal,
 				);
 				await finishChat(aborted);
+				throughput.finish(aborted);
 				return aborted;
 			};
 
@@ -2702,6 +2710,9 @@ async function streamAssistantResponse(
 					}
 
 					const event = next.value;
+					if (event.type === "text_delta" || event.type === "thinking_delta" || event.type === "toolcall_delta") {
+						throughput?.addOutput(event.delta);
+					}
 					if (event.type === "done" || event.type === "error") {
 						const result = await response.result();
 						const streamedContent = turnSnapshot?.content;
@@ -2789,6 +2800,7 @@ async function streamAssistantResponse(
 						}
 						stream.push({ type: "message_end", message: snapshotAssistantMessage(finalMessage) });
 						await finishChat(finalMessage);
+						throughput.finish(finalMessage);
 						speculationSettled = true;
 						providerStreamSettled = true;
 						return finalMessage;
@@ -2985,6 +2997,7 @@ async function streamAssistantResponse(
 				if (!providerStreamSettled) {
 					await speculationCoordinator?.close("provider stream failed");
 					speculationSettled = true;
+					throughput.finish();
 				}
 			}
 
@@ -3054,10 +3067,12 @@ async function streamAssistantResponse(
 				await appendCursorToolResults();
 				stream.push({ type: "message_end", message: snapshotAssistantMessage(trailing) });
 				await finishChat(trailing);
+				throughput.finish(trailing);
 				speculationSettled = true;
 				providerStreamSettled = true;
 				return trailing;
 			} catch (error) {
+				throughput.finish();
 				if (!speculationSettled) {
 					await speculationCoordinator?.close("provider stream finalization failed");
 				}

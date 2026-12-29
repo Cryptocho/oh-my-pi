@@ -340,7 +340,7 @@ function parseRequest(value: unknown): RemoteRequest | undefined {
 			if (
 				!nonEmptyString(value.computerId, 128) ||
 				!nonEmptyString(value.instanceId, 128) ||
-				(value.report !== "usage" && value.report !== "dashboard") ||
+				(value.report !== "usage" && value.report !== "dashboard" && value.report !== "throughput") ||
 				(value.range !== undefined && (typeof value.range !== "string" || value.range.length > 32)) ||
 				(value.refresh !== undefined && typeof value.refresh !== "boolean")
 			) {

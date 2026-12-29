@@ -952,6 +952,7 @@ class RemoteDashboardReport {
     required this.attribution,
     required this.costSeries,
     required this.truncated,
+    this.supportsThroughput = false,
     this.spotlight,
     this.modelSeries,
     this.modelPerformanceSeries,
@@ -969,6 +970,7 @@ class RemoteDashboardReport {
   final List<RemoteDashboardCostPoint> costSeries;
   final List<RemoteDashboardSpotlight>? spotlight;
   final bool truncated;
+  final bool supportsThroughput;
 
   factory RemoteDashboardReport.fromJson(JsonMap json) {
     final series = _maps(json['series'])
@@ -1002,6 +1004,47 @@ class RemoteDashboardReport {
                 .toList(growable: false)
           : null,
       truncated: _bool(json, 'truncated'),
+      supportsThroughput: _bool(json, 'supportsThroughput'),
+    );
+  }
+}
+
+class RemoteTokenThroughput {
+  const RemoteTokenThroughput({
+    required this.sampledAt,
+    required this.windowSeconds,
+    required this.inputTokensPerSecond,
+    required this.outputTokensPerSecond,
+  });
+
+  final int sampledAt;
+  final int windowSeconds;
+  final double inputTokensPerSecond;
+  final double outputTokensPerSecond;
+
+  factory RemoteTokenThroughput.fromJson(JsonMap json) {
+    final sampledAt = _optionalInt(json, 'sampledAt');
+    final windowSeconds = _optionalInt(json, 'windowSeconds');
+    final inputTokensPerSecond = _optionalDouble(json, 'inputTokensPerSecond');
+    final outputTokensPerSecond = _optionalDouble(
+      json,
+      'outputTokensPerSecond',
+    );
+    if (sampledAt == null ||
+        sampledAt < 0 ||
+        windowSeconds == null ||
+        windowSeconds <= 0 ||
+        inputTokensPerSecond == null ||
+        inputTokensPerSecond < 0 ||
+        outputTokensPerSecond == null ||
+        outputTokensPerSecond < 0) {
+      throw const FormatException('实时吞吐报表格式无效。');
+    }
+    return RemoteTokenThroughput(
+      sampledAt: sampledAt,
+      windowSeconds: windowSeconds,
+      inputTokensPerSecond: inputTokensPerSecond,
+      outputTokensPerSecond: outputTokensPerSecond,
     );
   }
 }

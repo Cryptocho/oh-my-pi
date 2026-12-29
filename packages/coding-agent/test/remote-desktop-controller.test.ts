@@ -9,6 +9,7 @@ import type {
 	RemoteSessionProjection,
 	RemoteSessionResponse,
 } from "../src/remote/protocol";
+import type { RemoteReportHandler } from "../src/remote/report-provider";
 
 const owner: RemoteActor = {
 	connectionId: "owner-connection",
@@ -24,7 +25,7 @@ const guest: RemoteActor = {
 	name: "Guest",
 };
 
-function controllerFixture(withAskId = true) {
+function controllerFixture(withAskId = true, reports?: RemoteReportHandler) {
 	let state: RemoteInstanceStatus["state"] = "idle";
 	let ask: RemoteSessionProjection["ask"];
 	let operationState: RemoteOperation["state"] = "running";
@@ -73,6 +74,7 @@ function controllerFixture(withAskId = true) {
 		identityId: owner.identityId,
 		deviceId: "desktop-device",
 		instanceId: "instance-1",
+		...(reports ? { reports } : {}),
 		send: frame => frames.push(frame),
 	});
 	controller.start();
@@ -131,6 +133,48 @@ function response(
 afterEach(() => vi.useRealTimers());
 
 describe("remote desktop controller projection fanout", () => {
+	test("routes dedicated throughput reports to the report handler", async () => {
+		const requests: string[] = [];
+		const reports: RemoteReportHandler = {
+			async handle(request) {
+				requests.push(request.report);
+				return {
+					type: "report",
+					id: request.id,
+					instanceId: "instance-1",
+					report: "throughput",
+					data: {
+						sampledAt: 1_800_000_000_000,
+						windowSeconds: 10,
+						inputTokensPerSecond: 12,
+						outputTokensPerSecond: 5,
+					},
+				};
+			},
+		};
+		const fixture = controllerFixture(true, reports);
+		fixture.controller.receive({
+			v: 1,
+			type: "request",
+			from: owner,
+			payload: {
+				type: "report",
+				id: "throughput-1",
+				computerId: "computer-1",
+				instanceId: "instance-1",
+				report: "throughput",
+			},
+		});
+		await Promise.resolve();
+
+		expect(requests).toEqual(["throughput"]);
+		expect(response(fixture.frames, owner.connectionId, "report")).toMatchObject({
+			report: "throughput",
+			data: { windowSeconds: 10, inputTokensPerSecond: 12, outputTokensPerSecond: 5 },
+		});
+		fixture.controller.dispose();
+	});
+
 	test("shares one host snapshot across viewers without sharing private operations or rights", () => {
 		vi.useFakeTimers();
 		const fixture = controllerFixture();

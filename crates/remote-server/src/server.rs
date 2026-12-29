@@ -4800,7 +4800,7 @@ fn validate_response_payload(payload: &Value) -> bool {
 				&& payload
 					.get("report")
 					.and_then(Value::as_str)
-					.is_some_and(|report| matches!(report, "usage" | "dashboard"))
+					.is_some_and(|report| matches!(report, "usage" | "dashboard" | "throughput"))
 				&& payload.get("data").is_some_and(Value::is_object)
 				&& payload.get("sessionId").is_none()
 		},
@@ -4849,6 +4849,7 @@ fn report_range_is_valid(payload: &Value) -> Option<bool> {
 				matches!(range, "1h" | "24h" | "2d" | "3d" | "7d" | "30d" | "90d" | "all")
 			})
 		})),
+		"throughput" => Some(payload.get("range").is_none()),
 		_ => None,
 	}
 }
@@ -4857,6 +4858,7 @@ fn report_refresh_is_valid(payload: &Value) -> Option<bool> {
 	match payload.get("report").and_then(Value::as_str)? {
 		"usage" => Some(payload.get("refresh").is_none_or(Value::is_boolean)),
 		"dashboard" => Some(payload.get("refresh").is_none()),
+		"throughput" => Some(payload.get("refresh").is_none()),
 		_ => None,
 	}
 }
@@ -5441,6 +5443,7 @@ mod tests {
 				"data":{
 					"range":"7d",
 					"spotlight":[{"agent":"all"},{"agent":"main"},{"agent":"subagent"}],
+					"supportsThroughput":true,
 					"truncated":false
 				}
 			}),
@@ -5454,6 +5457,82 @@ mod tests {
 				.map(Vec::len),
 			Some(3)
 		);
+		assert_eq!(delivered_report["payload"]["data"]["supportsThroughput"], true);
+
+		let unsupported_report_id = Uuid::new_v4().to_string();
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"report",
+						"id":unsupported_report_id,
+						"computerId":computer_id,
+						"instanceId":"instance",
+						"report":"unknown"
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send unsupported report request");
+		let unsupported_report_error = test_receive_json(&mut phone_socket).await;
+		assert_eq!(unsupported_report_error["type"], "error");
+		assert_eq!(unsupported_report_error["id"], unsupported_report_id);
+		assert_eq!(unsupported_report_error["code"], "invalid_payload");
+
+		let throughput_id = Uuid::new_v4().to_string();
+		phone_socket
+			.send(ClientMessage::Text(
+				json!({
+					"v":1,
+					"type":"send",
+					"instanceId":"instance",
+					"payload":{
+						"type":"report",
+						"id":throughput_id,
+						"computerId":computer_id,
+						"instanceId":"instance",
+						"report":"throughput"
+					}
+				})
+				.to_string()
+				.into(),
+			))
+			.await
+			.expect("send throughput report request");
+		let throughput_request = test_receive_json(&mut desktop_socket).await;
+		assert_eq!(throughput_request["type"], "request");
+		assert_eq!(throughput_request["payload"]["report"], "throughput");
+		assert!(throughput_request["payload"].get("range").is_none());
+		assert!(throughput_request["payload"].get("refresh").is_none());
+		let throughput_requester = throughput_request["from"]["connectionId"]
+			.as_str()
+			.expect("throughput request connection ID");
+		test_host_deliver(
+			&mut desktop_socket,
+			throughput_requester,
+			&throughput_id,
+			json!({
+				"type":"report",
+				"id":throughput_id,
+				"instanceId":"instance",
+				"report":"throughput",
+				"data":{
+					"sampledAt":1_800_000_000_000_i64,
+					"windowSeconds":10,
+					"inputTokensPerSecond":12.5,
+					"outputTokensPerSecond":4.25
+				}
+			}),
+		)
+		.await;
+		let delivered_throughput = test_receive_json(&mut phone_socket).await;
+		assert_eq!(delivered_throughput["payload"]["report"], "throughput");
+		assert_eq!(delivered_throughput["payload"]["data"]["windowSeconds"], 10);
 
 		for (socket, id) in [
 			(&mut phone_socket, "owner-subscribe"),
@@ -9111,6 +9190,11 @@ setTimeout(() => fail(6), 5000);
 		assert!(validate_routed_request(&request("dashboard", None)));
 		assert!(!validate_routed_request(&request("usage", Some("24h"))));
 		assert!(!validate_routed_request(&request("dashboard", Some("10m"))));
+		assert!(validate_routed_request(&request("throughput", None)));
+		assert!(!validate_routed_request(&request("throughput", Some("10s"))));
+		let mut invalid_throughput_refresh = request("throughput", None);
+		invalid_throughput_refresh["refresh"] = Value::Bool(true);
+		assert!(!validate_routed_request(&invalid_throughput_refresh));
 		assert!(!validate_routed_request(&json!({
 			"type":"report",
 			"id":"not-a-uuid",

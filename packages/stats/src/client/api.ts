@@ -23,6 +23,7 @@ import type {
 	TimeRange,
 	ToolDashboardStats,
 } from "./types";
+import type { TokenThroughput } from "@oh-my-pi/pi-utils/token-throughput";
 
 const API_BASE = "/api";
 
@@ -100,6 +101,10 @@ export async function getModelDashboardStats(
 	return fetchJson<ModelDashboardStats>(`${API_BASE}/stats/model-dashboard?range=${encodeURIComponent(range)}`, {
 		signal,
 	});
+}
+
+export async function getTokenThroughput(signal?: AbortSignal): Promise<TokenThroughput> {
+	return fetchJson<TokenThroughput>(`${API_BASE}/stats/throughput`, { cache: "no-store", signal });
 }
 
 export async function getCostDashboardStats(

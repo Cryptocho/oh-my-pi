@@ -12,6 +12,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getAgentDbPath } from "@oh-my-pi/pi-utils";
+import { readTokenThroughput, type TokenThroughput } from "@oh-my-pi/pi-utils/token-throughput";
 import {
 	getModelDashboardStats,
 	getOverviewStats,
@@ -38,7 +39,7 @@ import { buildProviderCards } from "../ui/overlays/panels/usage-dashboard-model"
 import type { RemoteActor } from "./protocol";
 
 export type DashboardReportRange = "1h" | "24h" | "2d" | "3d" | "7d" | "30d" | "90d" | "all";
-export type RemoteReportKind = "usage" | "dashboard";
+export type RemoteReportKind = "usage" | "dashboard" | "throughput";
 
 export interface RemoteReportRequest {
 	type: "report";
@@ -122,6 +123,8 @@ export interface RemoteDashboardBreakdown {
 }
 
 export interface RemoteDashboardReport {
+	/** Present on hosts that can serve the dedicated live throughput report. */
+	supportsThroughput?: true;
 	range: DashboardReportRange;
 	period: { from: number | null; fromDay?: string | null; through: number; currentDay: string };
 	summary: RemoteDashboardBreakdown & {
@@ -265,6 +268,13 @@ export type RemoteReportReply =
 			instanceId: string;
 			report: "dashboard";
 			data: RemoteDashboardReport;
+	  }
+	| {
+			type: "report";
+			id: string;
+			instanceId: string;
+			report: "throughput";
+			data: TokenThroughput;
 	  }
 	| { type: "error"; id?: string; code: string; message: string };
 
@@ -418,6 +428,24 @@ export class RemoteReportProvider implements RemoteReportHandler {
 		}
 		if (request.instanceId !== this.#instanceId) {
 			return reportError(request.id, "instance_offline", "The selected OMP instance is unavailable.");
+		}
+		if (request.report === "throughput") {
+			if (request.range !== undefined || request.refresh !== undefined) {
+				return reportError(
+					request.id,
+					request.range !== undefined ? "invalid_range" : "invalid_payload",
+					"Throughput does not accept range or refresh.",
+				);
+			}
+			const data = await readTokenThroughput().catch(() => undefined);
+			if (!data) return reportError(request.id, "report_unavailable", "Token throughput is unavailable.");
+			return this.#boundedReply({
+				type: "report",
+				id: request.id,
+				instanceId: this.#instanceId,
+				report: "throughput",
+				data,
+			});
 		}
 		if (request.report !== "usage" && request.report !== "dashboard") {
 			return reportError(request.id, "invalid_payload", "Unknown report type.");
@@ -657,6 +685,7 @@ export class RemoteReportProvider implements RemoteReportHandler {
 			source.overview.byAgentType.length + source.overview.bySideChannel.length > MAX_ATTRIBUTION ||
 			spotlight.some(item => item.truncated);
 		return {
+			supportsThroughput: true,
 			range,
 			period: {
 				from: period.cutoff,
@@ -693,8 +722,11 @@ export class RemoteReportProvider implements RemoteReportHandler {
 
 	#boundedReply(reply: Extract<RemoteReportReply, { type: "report" }>): RemoteReportReply {
 		if (byteLength(reply) <= MAX_RESPONSE_BYTES) return reply;
+		if (reply.report === "throughput") {
+			return reportError(reply.id, "report_too_large", "The report exceeds the response limit.");
+		}
 		reply.data.truncated = true;
-		if ("activity" in reply.data) {
+		if (reply.report === "usage") {
 			reply.data.providers = reply.data.providers.slice(0, 8);
 			for (const provider of reply.data.providers) {
 				provider.accounts = provider.accounts.slice(0, 8);

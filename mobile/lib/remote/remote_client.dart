@@ -344,6 +344,18 @@ class RemoteClient {
     return RemoteDashboardReport.fromJson(asJsonMap(response['data']));
   }
 
+  Future<RemoteTokenThroughput> fetchTokenThroughput(
+    String computerId,
+    String instanceId,
+  ) async {
+    final response = await _requestReport(
+      computerId: computerId,
+      instanceId: instanceId,
+      report: 'throughput',
+    );
+    return RemoteTokenThroughput.fromJson(asJsonMap(response['data']));
+  }
+
   Future<List<RemoteQuotaResetOption>> listQuotaResetOptions(
     String computerId,
     String instanceId,

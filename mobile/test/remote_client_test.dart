@@ -162,6 +162,7 @@ void main() {
                   );
                 } else {
                   final dashboard = payload['report'] == 'dashboard';
+                  final throughput = payload['report'] == 'throughput';
                   socket.add(
                     jsonEncode({
                       'v': 1,
@@ -212,6 +213,14 @@ void main() {
                                 'providers': [],
                                 'attribution': [],
                                 'costSeries': [],
+                                'supportsThroughput': true,
+                              }
+                            : throughput
+                            ? {
+                                'sampledAt': 1798560000000,
+                                'windowSeconds': 10,
+                                'inputTokensPerSecond': 12450.5,
+                                'outputTokensPerSecond': 87.25,
                               }
                             : {
                                 'snapshotAt': 1234,
@@ -585,6 +594,23 @@ void main() {
       expect(dashboard.summary.apiEquivalentCost, 0.03);
       expect(dashboard.period.currentDay, '2026-12-24');
       expect(dashboardRequest.containsKey('agent'), isFalse);
+      expect(dashboard.supportsThroughput, isTrue);
+      final throughputFrame = incoming.stream.firstWhere(
+        (frame) =>
+            frame['type'] == 'send' &&
+            asJsonMap(frame['payload'])['report'] == 'throughput',
+      );
+      final throughput = await client.fetchTokenThroughput(
+        'computer-a',
+        'instance-a',
+      );
+      final throughputRequest = asJsonMap((await throughputFrame)['payload']);
+      expect(throughputRequest['report'], 'throughput');
+      expect(throughputRequest.containsKey('range'), isFalse);
+      expect(throughputRequest.containsKey('refresh'), isFalse);
+      expect(throughput.inputTokensPerSecond, 12450.5);
+      expect(throughput.outputTokensPerSecond, 87.25);
+      expect(throughput.windowSeconds, 10);
       await expectLater(
         client.fetchDashboard(
           'computer-a',

@@ -189,6 +189,7 @@ describe("RemoteReportProvider", () => {
 		const dashboard = await reports.handle(request(), actor);
 		expect(dashboard.type).toBe("report");
 		if (dashboard.type !== "report" || dashboard.report !== "dashboard") throw new Error("Expected dashboard report");
+		expect(dashboard.data.supportsThroughput).toBe(true);
 		expect(dashboard.data.summary.requests).toBe(2);
 		expect(dashboard.data.summary.unpricedRequests).toBe(1);
 		expect(dashboard.data.summary.costAvailable).toBe(true);
@@ -221,6 +222,48 @@ describe("RemoteReportProvider", () => {
 		expect(JSON.stringify(usage)).not.toContain(email);
 		expect(JSON.stringify(usage)).not.toContain("second.private@example.test");
 		expect(JSON.stringify(usage)).not.toContain("credential-specific-window");
+	});
+
+	test("serves live throughput through its dedicated lightweight report without touching aggregate stats", async () => {
+		const statsCalls: string[] = [];
+		const reports = provider({
+			stats: {
+				async loadDashboard() {
+					statsCalls.push("dashboard");
+					throw new Error("throughput must not load dashboard stats");
+				},
+				async loadActivity() {
+					statsCalls.push("activity");
+					return [];
+				},
+				async refresh() {
+					statsCalls.push("refresh");
+				},
+				async currentDay() {
+					statsCalls.push("currentDay");
+					return "2026-12-29";
+				},
+			} as unknown as RemoteReportStatsSource,
+		});
+
+		const reply = await reports.handle(request({ id: "throughput-1", report: "throughput" }), actor);
+		expect(reply.type).toBe("report");
+		if (reply.type !== "report" || reply.report !== "throughput") throw new Error("Expected throughput report");
+		expect(reply.data.windowSeconds).toBe(10);
+		expect(Number.isFinite(reply.data.sampledAt)).toBe(true);
+		expect(Number.isFinite(reply.data.inputTokensPerSecond)).toBe(true);
+		expect(Number.isFinite(reply.data.outputTokensPerSecond)).toBe(true);
+		expect(statsCalls).toEqual([]);
+
+		expect(await reports.handle(request({ report: "throughput", range: "24h" }), actor)).toMatchObject({
+			type: "error",
+			code: "invalid_range",
+		});
+		expect(await reports.handle(request({ report: "throughput", refresh: true }), actor)).toMatchObject({
+			type: "error",
+			code: "invalid_payload",
+		});
+		expect(statsCalls).toEqual([]);
 	});
 
 	test("returns provider-qualified model series and independent rolling token averages", async () => {

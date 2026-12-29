@@ -35,6 +35,7 @@ import type { AgentRunCoverage, AgentRunSummary } from "./run-collector";
 import type { SentToolDefinitions } from "./sent-tool-definitions";
 import type { WireTools } from "./wire-tools";
 import type { AgentTelemetryConfig } from "./telemetry";
+import type { Tokenizer } from "./tokenizer";
 
 /** Stream function - can return sync or Promise for async config lookup */
 export type StreamFn = (
@@ -299,6 +300,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	/** Resolve the host bridge only when dispatching to the Cursor transport. */
 	loadCursorExecHandlers?: () => Promise<CursorExecHandlers>;
 	model: Model;
+	/** @internal Reuse the agent's cached context counts for live throughput estimates. */
+	tokenThroughputTokenizer?: Tokenizer;
 
 	/** Reports whether this loop has reached a safe process-pause boundary. */
 	onPauseChange?: (paused: boolean) => void;

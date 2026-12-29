@@ -2409,6 +2409,7 @@ export class Agent {
 		const config: AgentLoopConfig = {
 			...this.conversationStreamOptions(),
 			model,
+			tokenThroughputTokenizer: this.tokenizer,
 			reasoning,
 			serviceTier: this.#serviceTier,
 			interruptMode: this.#interruptMode,

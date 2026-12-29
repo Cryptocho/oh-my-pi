@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getDaemonDir, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import { readTokenThroughput } from "@oh-my-pi/pi-utils/token-throughput";
 import { $, type Server } from "bun";
 import {
 	getCostDashboardStats,
@@ -258,6 +259,11 @@ export async function handleApi(req: Request): Promise<Response> {
 	if (path === "/api/stats/model-dashboard") {
 		const stats = await getModelDashboardStats(range);
 		return Response.json(stats);
+	}
+
+	if (path === "/api/stats/throughput") {
+		const throughput = await readTokenThroughput();
+		return Response.json(throughput, { headers: { "Cache-Control": "no-store" } });
 	}
 
 	if (path === "/api/stats/costs") {

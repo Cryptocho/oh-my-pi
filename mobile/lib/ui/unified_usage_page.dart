@@ -4,11 +4,12 @@ import 'package:material_ui/material_ui.dart';
 
 import '../remote/app_state.dart';
 import '../remote/models.dart';
-import '../remote/reports.dart';
+import '../remote/remote_client.dart';
 import 'models_dashboard.dart';
 import 'report_components.dart';
 import 'report_source_selector.dart';
 import 'statistics_page.dart';
+import 'token_throughput_panel.dart';
 import 'theme.dart';
 import 'usage_page.dart';
 
@@ -51,17 +52,78 @@ class _UnifiedUsagePageState extends State<UnifiedUsagePage> {
   bool _usageLoading = false;
   int _usageRequestVersion = 0;
   RemoteSpotlightAgentScope _spotlightAgent = RemoteSpotlightAgentScope.all;
+  RemoteClient? _observedClient;
+  RemoteClient? _throughputCapabilityClient;
+  String? _throughputCapabilityComputerId;
+  String? _throughputCapabilityInstanceId;
+  bool _throughputSupported = false;
+  final Set<(RemoteClient, String, String)> _throughputBlockedHosts = {};
 
   @override
   void initState() {
     super.initState();
+    widget.app.addListener(_onAppChanged);
+    _observedClient = widget.app.client;
     if (widget.active) _scheduleSourceReconciliation();
   }
 
   @override
   void didUpdateWidget(covariant UnifiedUsagePage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.app, widget.app)) {
+      oldWidget.app.removeListener(_onAppChanged);
+      widget.app.addListener(_onAppChanged);
+      _observedClient = widget.app.client;
+      _throughputBlockedHosts.clear();
+      _clearThroughputCapability();
+      _clearDashboard();
+      _clearUsage();
+    }
     if (widget.active) _scheduleSourceReconciliation();
+  }
+
+  void _onAppChanged() {
+    if (!mounted) return;
+    final client = widget.app.client;
+    if (!identical(client, _observedClient)) {
+      _observedClient = client;
+      _throughputBlockedHosts.clear();
+      setState(() {
+        _clearDashboard();
+        _clearThroughputCapability();
+      });
+    }
+    if (widget.active) _scheduleSourceReconciliation();
+  }
+
+  void _setThroughputCapability(
+    RemoteInstance source,
+    RemoteClient client,
+    bool supported,
+  ) {
+    if (identical(_throughputCapabilityClient, client) &&
+        _throughputCapabilityComputerId == source.computerId &&
+        _throughputCapabilityInstanceId == source.instanceId &&
+        _throughputSupported == supported) {
+      return;
+    }
+    _throughputCapabilityClient = client;
+    _throughputCapabilityComputerId = source.computerId;
+    _throughputCapabilityInstanceId = source.instanceId;
+    _throughputSupported = supported;
+  }
+
+  void _clearThroughputCapability() {
+    _throughputCapabilityClient = null;
+    _throughputCapabilityComputerId = null;
+    _throughputCapabilityInstanceId = null;
+    _throughputSupported = false;
+  }
+
+  @override
+  void dispose() {
+    widget.app.removeListener(_onAppChanged);
+    super.dispose();
   }
 
   List<RemoteInstance> get _sources => reportSourceComputers(
@@ -97,6 +159,7 @@ class _UnifiedUsagePageState extends State<UnifiedUsagePage> {
           setState(() {
             _sourceComputerId = null;
             _sourceInstanceId = null;
+            _clearThroughputCapability();
           });
         }
         return;
@@ -109,6 +172,7 @@ class _UnifiedUsagePageState extends State<UnifiedUsagePage> {
         });
         _clearDashboard();
         _clearUsage();
+        _clearThroughputCapability();
       }
       if (_tab != 1) _ensureDashboard(source);
       if (_tab != 0) _ensureUsage(source);
@@ -212,6 +276,7 @@ class _UnifiedUsagePageState extends State<UnifiedUsagePage> {
       _sourceInstanceId = source.instanceId;
       _clearDashboard();
       _clearUsage();
+      _clearThroughputCapability();
     });
     if (widget.active && _tab != 1) unawaited(_loadDashboard(source));
     if (widget.active && _tab != 0) unawaited(_loadUsage(source));
@@ -289,6 +354,7 @@ class _UnifiedUsagePageState extends State<UnifiedUsagePage> {
         _dashboardRange = range;
         _dashboardLoading = false;
         _dashboardError = null;
+        _setThroughputCapability(source, client, report.supportsThroughput);
       });
     } catch (error) {
       if (!mounted || version != _dashboardRequestVersion) return;
@@ -374,6 +440,7 @@ class _UnifiedUsagePageState extends State<UnifiedUsagePage> {
         _sourceInstanceId = null;
         _clearDashboard();
         _clearUsage();
+        _clearThroughputCapability();
       });
       return;
     }
@@ -384,6 +451,7 @@ class _UnifiedUsagePageState extends State<UnifiedUsagePage> {
         _sourceInstanceId = source.instanceId;
         _clearDashboard();
         _clearUsage();
+        _clearThroughputCapability();
       });
     }
     switch (_tab) {
@@ -518,6 +586,55 @@ class _UnifiedUsagePageState extends State<UnifiedUsagePage> {
     );
   }
 
+  Widget _throughputContent() {
+    final source = _source;
+    final client = widget.app.client;
+    if (source == null ||
+        client == null ||
+        !identical(client, _throughputCapabilityClient) ||
+        _throughputCapabilityComputerId != source.computerId ||
+        _throughputCapabilityInstanceId != source.instanceId ||
+        !_throughputSupported) {
+      return const SizedBox.shrink();
+    }
+    return TokenThroughputPanel(
+      key: ValueKey((client, source.computerId, source.instanceId)),
+      client: client,
+      source: source,
+      active: widget.active && _tab == 0,
+      blocked: _throughputBlockedHosts.contains((
+        client,
+        source.computerId,
+        source.instanceId,
+      )),
+      onUnsupported: () {
+        _throughputBlockedHosts.add((
+          client,
+          source.computerId,
+          source.instanceId,
+        ));
+      },
+    );
+  }
+
+  Widget _modelsContent(RemoteDashboardReport? dashboardReport) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _throughputContent(),
+        if (_throughputSupported &&
+            _throughputCapabilityComputerId == _source?.computerId &&
+            _throughputCapabilityInstanceId == _source?.instanceId)
+          const SizedBox(height: 12),
+        _dashboardContent(
+          dashboardReport == null
+              ? const SizedBox.shrink()
+              : ModelsDashboard(report: dashboardReport),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final source = _source;
@@ -603,11 +720,7 @@ class _UnifiedUsagePageState extends State<UnifiedUsagePage> {
                         offstage: _tab != 0,
                         child: TickerMode(
                           enabled: _tab == 0,
-                          child: _dashboardContent(
-                            dashboardReport == null
-                                ? const SizedBox.shrink()
-                                : ModelsDashboard(report: dashboardReport),
-                          ),
+                          child: _modelsContent(dashboardReport),
                         ),
                       ),
                       Offstage(

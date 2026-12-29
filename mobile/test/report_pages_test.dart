@@ -608,6 +608,8 @@ class _ReportClient extends Fake implements RemoteClient {
   _ReportClient({
     RemoteUsageReport? usage,
     RemoteDashboardReport? dashboard,
+    this.supportsThroughput = false,
+    this.throughputSequence = const [],
     this.quotaResetOptions = const [],
     this.quotaResetResult = const RemoteQuotaResetResult(
       ok: true,
@@ -618,15 +620,29 @@ class _ReportClient extends Fake implements RemoteClient {
 
   final RemoteUsageReport usage;
   final RemoteDashboardReport dashboard;
+  final bool supportsThroughput;
+  final List<RemoteTokenThroughput> throughputSequence;
+  final RemoteTokenThroughput throughput = const RemoteTokenThroughput(
+    sampledAt: 1798560000000,
+    windowSeconds: 10,
+    inputTokensPerSecond: 12450,
+    outputTokensPerSecond: 87,
+  );
   final List<RemoteQuotaResetOption> quotaResetOptions;
   final RemoteQuotaResetResult quotaResetResult;
   final usageRequests = <(String, String)>[];
   final usageRefreshes = <bool>[];
   final dashboardRequests = <(String, String, RemoteDashboardRange)>[];
+  final throughputRequests = <(String, String)>[];
   final quotaResetOptionRequests = <(String, String)>[];
   final quotaResetRequests = <(String, String, String)>[];
   Object? usageError;
   Object? dashboardError;
+  Object? throughputError;
+  Completer<RemoteTokenThroughput>? pendingThroughput;
+  int throughputInFlight = 0;
+  int maxThroughputInFlight = 0;
+  int _throughputSequenceIndex = 0;
   Completer<RemoteUsageReport>? pendingUsage;
   final pendingDashboards =
       <RemoteDashboardRange, Completer<RemoteDashboardReport>>{};
@@ -669,7 +685,30 @@ class _ReportClient extends Fake implements RemoteClient {
       costSeries: dashboard.costSeries,
       truncated: dashboard.truncated,
       spotlight: dashboard.spotlight,
+      supportsThroughput: supportsThroughput,
     );
+  }
+
+  @override
+  Future<RemoteTokenThroughput> fetchTokenThroughput(
+    String computerId,
+    String instanceId,
+  ) async {
+    throughputRequests.add((computerId, instanceId));
+    throughputInFlight++;
+    if (throughputInFlight > maxThroughputInFlight) {
+      maxThroughputInFlight = throughputInFlight;
+    }
+    try {
+      if (throughputError case final error?) throw error;
+      final pending = pendingThroughput;
+      if (pending != null) return await pending.future;
+      if (throughputSequence.isEmpty) return throughput;
+      final index = _throughputSequenceIndex++;
+      return throughputSequence[index.clamp(0, throughputSequence.length - 1)];
+    } finally {
+      throughputInFlight--;
+    }
   }
 
   @override
@@ -854,6 +893,7 @@ void main() {
     expect(find.byType(ModelsDashboard), findsOneWidget);
     expect(find.text('模型'), findsWidgets);
     expect(app.reportClient.dashboardRequests, hasLength(1));
+    expect(app.reportClient.throughputRequests, isEmpty);
     expect(
       app.reportClient.dashboardRequests.single.$3,
       RemoteDashboardRange.day,
@@ -901,6 +941,263 @@ void main() {
     await _selectUsageTab(tester, '额度');
     expect(app.reportClient.usageRequests.last, ('computer-b', 'omp-b'));
     expect(app.reportClient.usageRequests, hasLength(2));
+  });
+
+  testWidgets('throughput gauges poll only while the models page is observed', (
+    tester,
+  ) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _ReportClient(supportsThroughput: true);
+    final app = _ReportApp(client, [_firstComputer]);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(body: UnifiedUsagePage(app: app, active: true)),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+
+    expect(client.dashboardRequests, hasLength(1));
+    expect(client.throughputRequests, [('computer-a', 'omp-a')]);
+    expect(find.text('实时吞吐'), findsOneWidget);
+    expect(find.text('输入'), findsOneWidget);
+    expect(find.text('输出'), findsOneWidget);
+    expect(find.textContaining('12.5K tok/s'), findsOneWidget);
+    expect(find.textContaining('87.0 tok/s'), findsOneWidget);
+    expect(find.text('10 秒滚动窗口'), findsOneWidget);
+    expect(find.textContaining('估算'), findsNothing);
+    expect(tester.takeException(), isNull);
+
+    tester.view.physicalSize = const Size(320, 720);
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    tester.view.physicalSize = const Size(360, 780);
+
+    await _selectUsageTab(tester, '额度');
+    final afterTabSwitch = client.throughputRequests.length;
+    await tester.pump(const Duration(seconds: 3));
+    expect(client.throughputRequests, hasLength(afterTabSwitch));
+
+    await _selectUsageTab(tester, '模型');
+    expect(client.throughputRequests, hasLength(afterTabSwitch + 1));
+    final navigator = Navigator.of(
+      tester.element(find.byType(UnifiedUsagePage)),
+    );
+    unawaited(
+      navigator.push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Center(child: Text('覆盖页'))),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final whileCovered = client.throughputRequests.length;
+    await tester.pump(const Duration(seconds: 3));
+    expect(client.throughputRequests, hasLength(whileCovered));
+    navigator.pop();
+    await tester.pumpAndSettle();
+    expect(client.throughputRequests, hasLength(whileCovered + 1));
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    final whilePaused = client.throughputRequests.length;
+    await tester.pump(const Duration(seconds: 3));
+    expect(client.throughputRequests, hasLength(whilePaused));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(client.throughputRequests, hasLength(whilePaused + 1));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('throughput gauges retain peak scale above the current needle', (
+    tester,
+  ) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final client = _ReportClient(
+      supportsThroughput: true,
+      throughputSequence: const [
+        RemoteTokenThroughput(
+          sampledAt: 1798560000000,
+          windowSeconds: 10,
+          inputTokensPerSecond: 60000,
+          outputTokensPerSecond: 900,
+        ),
+        RemoteTokenThroughput(
+          sampledAt: 1798560001000,
+          windowSeconds: 10,
+          inputTokensPerSecond: 20000,
+          outputTokensPerSecond: 300,
+        ),
+      ],
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(
+          body: UnifiedUsagePage(
+            app: _ReportApp(client, [_firstComputer]),
+            active: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(find.textContaining('60.0K tok/s'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+    expect(client.throughputRequests, hasLength(2));
+    expect(find.textContaining('20.0K tok/s'), findsOneWidget);
+    expect(find.textContaining('300 tok/s'), findsOneWidget);
+    expect(find.text('近期峰值'), findsOneWidget);
+    expect(find.text('100K'), findsOneWidget);
+    expect(find.text('2K'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('legacy relay invalid_payload stops unsupported polling', (
+    tester,
+  ) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _ReportClient(supportsThroughput: true)
+      ..throughputError = const RemoteProtocolException(
+        'invalid_payload',
+        '旧 Relay 不认识吞吐报表。',
+      );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(
+          body: UnifiedUsagePage(
+            app: _ReportApp(client, [_firstComputer]),
+            active: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(client.throughputRequests, hasLength(1));
+    expect(find.text('实时读数暂不可用'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 8));
+    expect(client.throughputRequests, hasLength(1));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('top-level navigation suspends the live models gauges', (
+    tester,
+  ) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _ReportClient(supportsThroughput: true);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: HomeShell(app: _ReportApp(client, [_firstComputer])),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(client.throughputRequests, isEmpty);
+
+    await tester.tap(find.text('用量').last);
+    await tester.pumpAndSettle();
+    expect(client.throughputRequests, hasLength(1));
+    await tester.tap(find.text('设置').last);
+    await tester.pumpAndSettle();
+    final afterLeavingUsage = client.throughputRequests.length;
+    await tester.pump(const Duration(seconds: 3));
+    expect(client.throughputRequests, hasLength(afterLeavingUsage));
+
+    await tester.tap(find.text('用量').last);
+    await tester.pumpAndSettle();
+    expect(client.throughputRequests, hasLength(afterLeavingUsage + 1));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('throughput waits for an initially resumed app lifecycle', (
+    tester,
+  ) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    final client = _ReportClient(supportsThroughput: true);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(
+          body: UnifiedUsagePage(
+            app: _ReportApp(client, [_firstComputer]),
+            active: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(client.throughputRequests, isEmpty);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.pump();
+    expect(client.throughputRequests, hasLength(1));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('throughput polling never overlaps a pending response', (
+    tester,
+  ) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _ReportClient(supportsThroughput: true)
+      ..pendingThroughput = Completer<RemoteTokenThroughput>();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(
+          body: UnifiedUsagePage(
+            app: _ReportApp(client, [_firstComputer]),
+            active: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(client.throughputRequests, hasLength(1));
+    await tester.pump(const Duration(seconds: 4));
+    expect(client.throughputRequests, hasLength(1));
+    expect(client.maxThroughputInFlight, 1);
+
+    await _selectUsageTab(tester, '额度');
+    await _selectUsageTab(tester, '模型');
+    expect(client.throughputRequests, hasLength(1));
+    client.pendingThroughput!.complete(client.throughput);
+    await tester.pump();
+    await tester.pump();
+    expect(client.throughputRequests, hasLength(2));
+    expect(client.maxThroughputInFlight, 1);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('range changes ignore a late response from the prior range', (

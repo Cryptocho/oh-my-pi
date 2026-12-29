@@ -18,6 +18,7 @@ import {
 import { useQuery } from "../data/query";
 import { bucketAxis, rangeMeta } from "../data/range";
 import { densify, pivotSeries } from "../data/series";
+import { TokenThroughputSummary } from "./TokenThroughputSummary";
 import {
 	buildModelPerformanceLookup,
 	buildRollingModelTokenAverages,
@@ -113,6 +114,7 @@ export function ModelsRoute({ active, range }: ModelsRouteProps) {
 				title="Models"
 				description={`Which models did the work in ${meta.windowLabel}, and how fast they answered.`}
 			/>
+			<TokenThroughputSummary active={active} />
 
 			<QueryView
 				query={query}
