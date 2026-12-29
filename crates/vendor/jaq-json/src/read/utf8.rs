@@ -80,21 +80,37 @@ pub fn missing_bytes(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-/// Encode a codepoint that may be a surrogate, as jq's `jvp_utf8_encode`.
-pub(crate) fn encode(codepoint: u32, out: &mut Vec<u8>) {
+/// Encode a codepoint that may be a surrogate, as jq's `jvp_utf8_encode`,
+/// returning the number of bytes written.
+pub(crate) fn encode(codepoint: u32, out: &mut [u8]) -> usize {
     match codepoint {
-        0..=0x7f => out.push(codepoint as u8),
-        0x80..=0x7ff => out.extend([0xc0 | (codepoint >> 6) as u8, 0x80 | (codepoint & 0x3f) as u8]),
-        0x800..=0xffff => out.extend([
-            0xe0 | (codepoint >> 12) as u8,
-            0x80 | ((codepoint >> 6) & 0x3f) as u8,
-            0x80 | (codepoint & 0x3f) as u8,
-        ]),
-        _ => out.extend([
-            0xf0 | ((codepoint >> 18) & 0x07) as u8,
-            0x80 | ((codepoint >> 12) & 0x3f) as u8,
-            0x80 | ((codepoint >> 6) & 0x3f) as u8,
-            0x80 | (codepoint & 0x3f) as u8,
-        ]),
+        0..=0x7f => {
+            out[0] = codepoint as u8;
+            1
+        }
+        0x80..=0x7ff => {
+            out[..2].copy_from_slice(&[
+                0xc0 | (codepoint >> 6) as u8,
+                0x80 | (codepoint & 0x3f) as u8,
+            ]);
+            2
+        }
+        0x800..=0xffff => {
+            out[..3].copy_from_slice(&[
+                0xe0 | (codepoint >> 12) as u8,
+                0x80 | ((codepoint >> 6) & 0x3f) as u8,
+                0x80 | (codepoint & 0x3f) as u8,
+            ]);
+            3
+        }
+        _ => {
+            out[..4].copy_from_slice(&[
+                0xf0 | ((codepoint >> 18) & 0x07) as u8,
+                0x80 | ((codepoint >> 12) & 0x3f) as u8,
+                0x80 | ((codepoint >> 6) & 0x3f) as u8,
+                0x80 | (codepoint & 0x3f) as u8,
+            ]);
+            4
+        }
     }
 }

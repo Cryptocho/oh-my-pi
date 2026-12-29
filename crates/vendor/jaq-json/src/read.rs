@@ -16,6 +16,12 @@ pub use literal::number;
 /// accepts, as jq's `MAX_PARSING_DEPTH`; deeper input fails with
 /// `Exceeds depth limit for parsing`.
 pub const MAX_DEPTH: usize = 10_000;
+/// Keep common short object keys shared across the parser's input stream.
+const KEY_CACHE_ENTRIES: usize = 32;
+/// Cap retained backing bytes per cached key.
+const KEY_CACHE_KEY_BYTES: usize = 128;
+/// Keep the parser's reusable token allocation for common short strings.
+const STRING_TOKEN_REUSE_LIMIT: usize = 256;
 
 /// A parse error, displayed as jq's message.
 #[derive(Clone, Debug)]
@@ -129,6 +135,8 @@ pub struct Parser {
     output: Option<Output>,
     next: Option<Val>,
     token: Vec<u8>,
+    /// Shared backing bytes for repeated short object keys in this stream.
+    key_cache: Vec<Val>,
     line: usize,
     column: usize,
     st: State,
@@ -156,6 +164,7 @@ impl Parser {
             output: None,
             next: None,
             token: Vec::new(),
+            key_cache: Vec::new(),
             line: 1,
             column: 0,
             st: if flags.seq { State::WaitingForRs } else { State::Normal },
@@ -636,10 +645,51 @@ impl Parser {
     }
 
     fn found_string(&mut self) -> Result<(), Msg> {
-        let s = unescape(&self.token)?;
-        self.value(Val::utf8_str(utf8::lossy(s)))?;
-        self.token.clear();
+        unescape(&mut self.token)?;
+        let object_key = self.next.is_none() && matches!(self.stack.last(), Some(Frame::Obj(_)));
+        if object_key && self.token.len() <= KEY_CACHE_KEY_BYTES {
+            if let Some(key) = self.cached_key(&self.token) {
+                self.token.clear();
+                self.value(key)?;
+                return Ok(());
+            }
+        }
+        let cache_key = object_key
+            && self.token.len() <= KEY_CACHE_KEY_BYTES
+            && self.key_cache.len() < KEY_CACHE_ENTRIES;
+        let overallocated = self.token.capacity() > self.token.len().saturating_mul(2);
+        if cache_key || self.token.len() <= STRING_TOKEN_REUSE_LIMIT || overallocated {
+            // Copy only the decoded bytes: the parser token may still have a
+            // much larger capacity from an earlier number or string.
+            let value = Val::utf8_str(utf8::lossy(self.token.as_slice().to_vec()));
+            self.token.clear();
+            if cache_key {
+                self.remember_key(&value);
+            }
+            self.value(value)?;
+            return Ok(());
+        }
+        let s = core::mem::take(&mut self.token);
+        let value = Val::utf8_str(utf8::lossy(s));
+        if object_key {
+            self.remember_key(&value);
+        }
+        self.value(value)?;
         Ok(())
+    }
+
+    fn cached_key(&self, bytes: &[u8]) -> Option<Val> {
+        self.key_cache
+            .iter()
+            .find(|key| matches!(key, Val::TStr(cached) if &**cached == bytes))
+            .cloned()
+    }
+
+    fn remember_key(&mut self, key: &Val) {
+        let Val::TStr(bytes) = key else { return };
+        if bytes.len() <= KEY_CACHE_KEY_BYTES && self.key_cache.len() < KEY_CACHE_ENTRIES {
+            self.key_cache.push(key.clone());
+        }
     }
 
     fn check_literal(&mut self) -> Result<(), Msg> {
@@ -673,51 +723,75 @@ fn unhex4(hex: &[u8]) -> Option<u32> {
     hex.iter().try_fold(0, |acc, &c| Some((acc << 4) | char::from(c).to_digit(16)?))
 }
 
-/// The bytes of a string token, with its escapes resolved (`found_string`).
-fn unescape(token: &[u8]) -> Result<Vec<u8>, Msg> {
-    let mut out = Vec::with_capacity(token.len());
-    let mut i = 0;
-    while let Some(&c) = token.get(i) {
-        i += 1;
+/// Resolve escapes in a string token in place (`found_string`).
+///
+/// Every escape is no longer than its source spelling, so the write cursor
+/// never overtakes the read cursor. This removes a separate decoded-byte
+/// buffer; large strings can transfer this token allocation directly.
+fn unescape(token: &mut Vec<u8>) -> Result<(), Msg> {
+    let mut read = 0;
+    let mut write = 0;
+    while let Some(&c) = token.get(read) {
+        read += 1;
         if c != b'\\' {
             if c < 0x20 {
                 return Err("Invalid string: control characters from U+0000 through U+001F must be escaped");
             }
-            out.push(c);
+            token[write] = c;
+            write += 1;
             continue;
         }
-        let Some(&c) = token.get(i) else {
+        let Some(&c) = token.get(read) else {
             return Err("Expected escape character at end of string");
         };
-        i += 1;
+        read += 1;
         match c {
-            b'\\' | b'"' | b'/' => out.push(c),
-            b'b' => out.push(0x08),
-            b'f' => out.push(0x0c),
-            b't' => out.push(b'\t'),
-            b'n' => out.push(b'\n'),
-            b'r' => out.push(b'\r'),
+            b'\\' | b'"' | b'/' => {
+                token[write] = c;
+                write += 1;
+            },
+            b'b' => {
+                token[write] = 0x08;
+                write += 1;
+            },
+            b'f' => {
+                token[write] = 0x0c;
+                write += 1;
+            },
+            b't' => {
+                token[write] = b'\t';
+                write += 1;
+            },
+            b'n' => {
+                token[write] = b'\n';
+                write += 1;
+            },
+            b'r' => {
+                token[write] = b'\r';
+                write += 1;
+            },
             b'u' => {
-                let hex = token.get(i..i + 4).ok_or("Invalid \\uXXXX escape")?;
+                let hex = token.get(read..read + 4).ok_or("Invalid \\uXXXX escape")?;
                 let mut codepoint = unhex4(hex).ok_or("Invalid characters in \\uXXXX escape")?;
-                i += 4;
+                read += 4;
                 if (0xd800..=0xdbff).contains(&codepoint) {
                     const PAIR: Msg = "Invalid \\uXXXX\\uXXXX surrogate pair escape";
-                    let low = match token.get(i..i + 6) {
+                    let low = match token.get(read..read + 6) {
                         Some([b'\\', b'u', hex @ ..]) => unhex4(hex).filter(|c| (0xdc00..=0xdfff).contains(c)),
                         _ => None,
                     };
                     let low = low.ok_or(PAIR)?;
-                    i += 6;
+                    read += 6;
                     codepoint = 0x10000 + (((codepoint - 0xd800) << 10) | (low - 0xdc00));
                 }
                 // a lone low surrogate is encoded as is and replaced later
-                utf8::encode(codepoint, &mut out);
+                write += utf8::encode(codepoint, &mut token[write..]);
             }
             _ => return Err("Invalid escape"),
         }
     }
-    Ok(out)
+    token.truncate(write);
+    Ok(())
 }
 
 /// Parse a text that must hold exactly one value, as jq's `jv_parse_sized`

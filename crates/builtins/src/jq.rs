@@ -948,7 +948,7 @@ def tonumber: tonumber_;
 		program: &Program,
 		vars: &[Val],
 		session: &Session,
-		iter: impl Iterator<Item = io::Result<Val>>,
+		iter: impl Iterator<Item = Result<Val, read::InputError>>,
 		stop: impl Fn() -> bool,
 		mut process: impl FnMut(&mut dyn Iterator<Item = Result<Val, Error>>) -> core::ops::ControlFlow<()>,
 		mut parse_error: impl FnMut(&str) -> core::ops::ControlFlow<()>,
@@ -957,12 +957,13 @@ def tonumber: tonumber_;
 		// so it ends the run, also when it reached the filter through `input`
 		let read_error = core::cell::Cell::new(None);
 		let iter = RcIter::new(iter.map(|r| {
-			r.map_err(|e| {
-				let message = e.to_string();
-				if e.kind() != io::ErrorKind::InvalidData {
-					read_error.set(Some(e));
-				}
-				message
+			r.map_err(|error| match error {
+				read::InputError::Read(error) => {
+					let message = error.to_string();
+					read_error.set(Some(error));
+					message
+				},
+				read::InputError::Parse(error) => error.to_string(),
 			})
 		}));
 		let filter = &program.filter;
@@ -1116,12 +1117,99 @@ mod read {
 		io::Error::new(io::ErrorKind::InvalidData, e)
 	}
 
+	pub(super) enum InputError {
+		Read(io::Error),
+		Parse(jaq_json::read::Error),
+	}
+
 	/// The values of a JSON file as one array (`--slurpfile`, data modules),
 	/// read like jq's `jv_load_file`; a parse error's text is jq's message.
 	pub fn json_array(fs: &BlockingFs, path: &Path) -> io::Result<Val> {
-		let bytes = load_file(fs, path)?;
-		let vals = jaq_json::read::parse_file(&bytes).map_err(invalid_data)?;
-		Ok(Val::Arr(vals.into()))
+		let read = io::BufReader::new(fs.open(path)?);
+		Ok(Val::Arr(parse_values(read)?.into()))
+	}
+
+	pub(super) fn parse_values(mut read: impl BufRead) -> io::Result<Vec<Val>> {
+		let mut parser = Parser::new(Flags::default());
+		let mut vals = Vec::new();
+		let mut chunk = Vec::new();
+		let mut parse_error = None;
+		while let Some(partial) = read_chunk(&mut read, &mut chunk)? {
+			if let Err(error) = parse_chunk(&mut parser, &chunk, partial, &mut vals) {
+				parse_error = Some(error);
+				break;
+			}
+		}
+		if let Some(error) = parse_error {
+			// `load_file` used to finish reading before parsing. Drain the
+			// source here so a later read failure still takes precedence.
+			drain(&mut read)?;
+			return Err(error);
+		}
+		Ok(vals)
+	}
+
+	fn parse_chunk(parser: &mut Parser, chunk: &[u8], partial: bool, vals: &mut Vec<Val>) -> io::Result<()> {
+		parser.set_buf(chunk, partial);
+		while let Some(value) = parser.next(chunk) {
+			vals.push(value.map_err(invalid_data)?);
+		}
+		Ok(())
+	}
+
+	const FILE_PARSE_CHUNK: usize = 4096;
+
+	fn fill_buf(read: &mut dyn BufRead) -> io::Result<&[u8]> {
+		loop {
+			match read.fill_buf() {
+				Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
+				result => return result,
+			}
+		}
+	}
+
+	fn read_chunk(read: &mut dyn BufRead, chunk: &mut Vec<u8>) -> io::Result<Option<bool>> {
+		chunk.clear();
+		while chunk.len() < FILE_PARSE_CHUNK {
+			let available = fill_buf(read)?;
+			if available.is_empty() {
+				break;
+			}
+			let count = available.len().min(FILE_PARSE_CHUNK - chunk.len());
+			chunk.extend_from_slice(&available[..count]);
+			read.consume(count);
+		}
+		if chunk.is_empty() {
+			return Ok(None);
+		}
+		let mut partial = chunk.len() == FILE_PARSE_CHUNK;
+		if partial && let Some(missing) = jaq_json::read::utf8::missing_bytes(chunk).filter(|&n| n > 0) {
+			let mut extra = 0;
+			while extra < missing {
+				let available = fill_buf(read)?;
+				if available.is_empty() {
+					partial = false;
+					break;
+				}
+				let count = available.len().min(missing - extra);
+				chunk.extend_from_slice(&available[..count]);
+				read.consume(count);
+				extra += count;
+			}
+		}
+		Ok(Some(partial))
+	}
+
+	fn drain(read: &mut dyn Read) -> io::Result<()> {
+		let mut buf = [0; 8192];
+		loop {
+			match read.read(&mut buf) {
+				Ok(0) => return Ok(()),
+				Ok(_) => {},
+				Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
+				Err(error) => return Err(error),
+			}
+		}
 	}
 
 	/// A file's text (`--rawfile`), invalid UTF-8 replaced like jq's `jv_load_file`.
@@ -1129,10 +1217,32 @@ mod read {
 		Ok(Val::utf8_str(utf8::lossy(load_file(fs, path)?)))
 	}
 
-	pub type Vals<'a> = Box<dyn Iterator<Item = io::Result<Val>> + 'a>;
+	pub type Vals<'a> = Box<dyn Iterator<Item = Result<Val, InputError>> + 'a>;
 
-	/// The contents of a file operand, as [`load_file`] returns them.
-	pub type Loaded = Vec<u8>;
+	/// A buffered input source. File operands stay open and are read only as
+	/// the parser asks for more input.
+	pub type Source<'a> = Box<dyn BufRead + 'a>;
+
+	/// A clonable view of stdin used by every explicit `-` operand.
+	#[derive(Clone)]
+	pub(super) struct SharedReader<'a>(Rc<RefCell<&'a mut dyn Read>>);
+
+	impl<'a> SharedReader<'a> {
+		pub(super) fn new(read: &'a mut dyn Read) -> Self {
+			Self(Rc::new(RefCell::new(read)))
+		}
+	}
+
+	impl Read for SharedReader<'_> {
+		fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+			self.0.borrow_mut().read(buf)
+		}
+	}
+
+	/// Buffers a source without materializing its complete contents.
+	pub fn source<'a>(read: impl Read + 'a) -> Source<'a> {
+		Box::new(io::BufReader::new(read))
+	}
 
 	/// Where the current input came from, for `input_filename` and
 	/// `input_line_number`. Updated by the input stream as it reads.
@@ -1161,18 +1271,15 @@ mod read {
 
 	/// Input values read from the file operands, which jq treats as one stream:
 	/// `input` reads across files, a value may even continue from one file into
-	/// the next, and `-s` slurps all of them into one value. `files` yields each
-	/// operand when the stream reaches it, and its contents are dropped once read.
+	/// the next, and `-s` slurps all of them into one value. Sources are opened
+	/// as the stream reaches each operand and read only in bounded chunks.
 	pub fn files<'a>(
 		cli: &Cli,
-		files: impl Iterator<Item = (Val, Loaded)> + 'a,
+		files: impl Iterator<Item = (Val, Source<'a>)> + 'a,
 		pos: &'a Position,
 	) -> Vals<'a> {
-		let files = files.map(|(name, bytes)| (name, Box::new(io::Cursor::new(bytes)) as Source<'a>));
 		Box::new(Inputs::new(cli, Box::new(files), pos))
 	}
-
-	type Source<'a> = Box<dyn BufRead + 'a>;
 
 	/// Most bytes one `fgets` call of jq reads (its buffer of 4096 bytes keeps
 	/// room for a UTF-8 sequence and the NUL).
@@ -1183,18 +1290,8 @@ mod read {
 	/// whole UTF-8 sequence. Returns whether the chunk ends a line and whether
 	/// reading hit the end of input.
 	fn gets(read: &mut dyn BufRead, buf: &mut Vec<u8>) -> io::Result<(bool, bool)> {
-		fn fill(read: &mut dyn BufRead) -> io::Result<&[u8]> {
-			loop {
-				match read.fill_buf() {
-					Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
-					// reborrow to return the buffer out of the loop
-					Ok(_) => return read.fill_buf(),
-					Err(e) => return Err(e),
-				}
-			}
-		}
 		loop {
-			let available = fill(read)?;
+			let available = fill_buf(read)?;
 			if available.is_empty() {
 				return Ok((false, true));
 			}
@@ -1213,7 +1310,7 @@ mod read {
 		}
 		let mut missing = utf8::missing_bytes(buf).unwrap_or(0);
 		while missing > 0 {
-			let available = fill(read)?;
+			let available = fill_buf(read)?;
 			if available.is_empty() {
 				return Ok((false, true));
 			}
@@ -1296,12 +1393,11 @@ mod read {
 	}
 
 	impl Iterator for Inputs<'_> {
-		type Item = io::Result<Val>;
+		type Item = Result<Val, InputError>;
 
 		/// The next input value or parse error (`jq_util_input_next_input`).
-		/// A parse error is `InvalidData` displaying jq's message; reading goes
-		/// on after it like jq's: with `--seq` after the bad text, else from the
-		/// next chunk.
+		/// Parse and source errors remain distinct even though jaq carries both
+		/// through its input stream as text.
 		fn next(&mut self) -> Option<Self::Item> {
 			let mut is_last = false;
 			let mut line: Option<Vec<u8>> = None;
@@ -1310,7 +1406,7 @@ mod read {
 					if parser.remaining() == 0 {
 						is_last = match self.reader.read_more() {
 							Ok(is_last) => is_last,
-							Err(e) => return Some(Err(e)),
+							Err(e) => return Some(Err(InputError::Read(e))),
 						};
 						parser.set_buf(&self.reader.buf, !is_last);
 					}
@@ -1319,13 +1415,13 @@ mod read {
 							Some(Slurped::Values(vals)) => vals.push(v),
 							_ => return Some(Ok(v)),
 						},
-						Some(Err(e)) => return Some(Err(invalid_data(e))),
+						Some(Err(e)) => return Some(Err(InputError::Parse(e))),
 						None => {},
 					}
 				} else {
 					is_last = match self.reader.read_more() {
 						Ok(is_last) => is_last,
-						Err(e) => return Some(Err(e)),
+						Err(e) => return Some(Err(InputError::Read(e))),
 					};
 					let buf = &self.reader.buf;
 					match &mut self.slurped {
@@ -1372,6 +1468,52 @@ mod output {
 	impl From<io::Error> for WriteError {
 		fn from(e: io::Error) -> Self {
 			Self::Io(e)
+		}
+	}
+
+	/// The largest output chunk held before it is sent to the destination.
+	pub(super) const OUTPUT_BUFFER_SIZE: usize = 8192;
+
+	/// Bounded staging, reused for small writes. Large values never need a
+	/// complete rendered copy.
+	struct BoundedWriter<'a> {
+		target: &'a mut dyn Write,
+		buf:    &'a mut Vec<u8>,
+	}
+
+	impl<'a> BoundedWriter<'a> {
+		fn new(target: &'a mut dyn Write, buf: &'a mut Vec<u8>) -> Self {
+			Self { target, buf }
+		}
+
+		fn drain(&mut self) -> io::Result<()> {
+			if !self.buf.is_empty() {
+				self.target.write_all(self.buf)?;
+				self.buf.clear();
+			}
+			Ok(())
+		}
+	}
+
+	impl Write for BoundedWriter<'_> {
+		fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+			if bytes.is_empty() {
+				return Ok(0);
+			}
+			if self.buf.len() == OUTPUT_BUFFER_SIZE {
+				self.drain()?;
+			}
+			let n = bytes.len().min(OUTPUT_BUFFER_SIZE - self.buf.len());
+			self.buf.extend_from_slice(&bytes[..n]);
+			if self.buf.len() == OUTPUT_BUFFER_SIZE {
+				self.drain()?;
+			}
+			Ok(n)
+		}
+
+		fn flush(&mut self) -> io::Result<()> {
+			self.drain()?;
+			self.target.flush()
 		}
 	}
 
@@ -1470,7 +1612,96 @@ mod output {
 
 		/// Writes `v`, failing on an object key that JSON cannot express.
 		pub fn write<W: Write + ?Sized>(&self, w: &mut W, v: &Val) -> Result<(), WriteError> {
+			self.validate(v)?;
 			self.dump(w, v, 0)
+		}
+
+		/// Finds invalid object keys before writing any bytes. This preserves
+		/// jq's all-or-error output for a value while allowing the renderer to
+		/// stream through a bounded writer.
+		fn validate(&self, v: &Val) -> Result<(), WriteError> {
+			let Some(key) = self.first_invalid_key(v, false) else { return Ok(()) };
+			let key = if self.sort_keys {
+				self.first_invalid_key(v, true).expect("sorted traversal finds the invalid key")
+			} else {
+				key
+			};
+			Err(WriteError::Key(key.clone()))
+		}
+
+		/// Finds a non-string key without allocating for insertion order. The
+		/// sorted pass is needed only after the fast scan finds an invalid key,
+		/// to preserve the error jq would report while printing sorted keys.
+		fn first_invalid_key<'a>(&self, v: &'a Val, sorted_keys: bool) -> Option<&'a Val> {
+			enum Entries<'a> {
+				Insertion { object: &'a Map, next: usize },
+				Sorted(std::vec::IntoIter<(&'a Val, &'a Val)>),
+			}
+			enum Frame<'a> {
+				Items { items: std::slice::Iter<'a, Val>, level: usize },
+				Entries { entries: Entries<'a>, level: usize },
+			}
+			enum Child<'a> {
+				Value(&'a Val, usize),
+				Entry(&'a Val, &'a Val, usize),
+			}
+
+			fn bytes(k: &Val) -> &[u8] {
+				match k {
+					Val::TStr(k) | Val::BStr(k) => k,
+					_ => &[],
+				}
+			}
+
+			let mut stack = Vec::new();
+			let mut pending = Some((v, 0));
+			loop {
+				if let Some((v, level)) = pending.take() {
+					if level > jaq_json::write::MAX_DEPTH {
+						continue;
+					}
+					match v {
+						Val::Arr(a) if !a.is_empty() => {
+							stack.push(Frame::Items { items: a.iter(), level });
+						},
+						Val::Obj(o) if !o.is_empty() => {
+							let entries = if sorted_keys && o.len() > 1 {
+								let mut sorted: Vec<_> = o.iter().collect();
+								sorted.sort_by(|(a, _), (b, _)| bytes(a).cmp(bytes(b)));
+								Entries::Sorted(sorted.into_iter())
+							} else {
+								Entries::Insertion { object: o, next: 0 }
+							};
+							stack.push(Frame::Entries { entries, level });
+						},
+						_ => {},
+					}
+					continue;
+				}
+
+				let Some(frame) = stack.last_mut() else { return None };
+				let child = match frame {
+					Frame::Items { items, level } => items.next().map(|value| Child::Value(value, *level + 1)),
+					Frame::Entries { entries: Entries::Insertion { object, next }, level } => {
+						let entry = object.get_index(*next);
+						*next += usize::from(entry.is_some());
+						entry.map(|(key, value)| Child::Entry(key, value, *level + 1))
+					},
+					Frame::Entries { entries: Entries::Sorted(entries), level } => {
+						entries.next().map(|(key, value)| Child::Entry(key, value, *level + 1))
+					},
+				};
+				let Some(child) = child else { stack.pop(); continue };
+				match child {
+					Child::Value(value, level) => pending = Some((value, level)),
+					Child::Entry(key, value, level) => {
+						if !matches!(key, Val::TStr(_) | Val::BStr(_)) {
+							return Some(key);
+						}
+						pending = Some((value, level));
+					},
+				}
+			}
 		}
 
 		fn newline<W: Write + ?Sized>(&self, w: &mut W, level: usize) -> io::Result<()> {
@@ -1683,27 +1914,28 @@ mod output {
 			}
 		}
 
-		/// Prints one output with a single write, rendered into `buf` first;
-		/// returns jq's status for it: 0, or -1 for `null` and `false`.
-		pub fn print(&self, buf: &mut Vec<u8>, w: &mut dyn Write, v: &Val) -> Result<i32, PrintError> {
-			buf.clear();
+		/// Prints one output through bounded staging; returns jq's status for
+		/// it: 0, or -1 for `null` and `false`.
+		pub fn print(&self, staging: &mut Vec<u8>, w: &mut dyn Write, v: &Val) -> Result<i32, PrintError> {
+			staging.clear();
+			let mut buf = BoundedWriter::new(w, staging);
 			let status = match v {
 				Val::TStr(s) | Val::BStr(s) if self.raw => {
 					if self.ascii {
-						write_str(buf, s, true).map_err(PrintError::Io)?;
+						write_str(&mut buf, s, true).map_err(PrintError::Io)?;
 					} else if self.nul && s.contains(&0) {
 						let msg = "Cannot dump a string containing NUL with --raw-output0 option";
 						return Err(PrintError::Raised(jaq_core::Error::str(msg)));
 					} else {
-						buf.extend_from_slice(s);
+						buf.write_all(s).map_err(PrintError::Io)?;
 					}
 					0
 				},
 				_ => {
 					if self.seq {
-						buf.push(0x1e);
+						buf.write_all(&[0x1e]).map_err(PrintError::Io)?;
 					}
-					self.printer.write(buf, v).map_err(|e| match e {
+					self.printer.write(&mut buf, v).map_err(|e| match e {
 						WriteError::Io(e) => PrintError::Io(e),
 						WriteError::Key(key) => PrintError::Raised(jaq_json::msg::object_key(&key)),
 					})?;
@@ -1711,12 +1943,12 @@ mod output {
 				},
 			};
 			if !self.no_lf {
-				buf.push(b'\n');
+				buf.write_all(b"\n").map_err(PrintError::Io)?;
 			}
 			if self.nul {
-				buf.push(0);
+				buf.write_all(&[0]).map_err(PrintError::Io)?;
 			}
-			w.write_all(buf).map_err(PrintError::Io)?;
+			buf.drain().map_err(PrintError::Io)?;
 			if self.unbuffered {
 				w.flush().map_err(PrintError::Io)?;
 			}
@@ -2059,16 +2291,20 @@ fn real_main(
 		// Like jq, open each operand when the input stream reaches it; one that
 		// cannot be read is reported, and the run stops before the next input.
 		let operands: Vec<_> = cli.files.iter().map(|name| (name, host.resolve(name))).collect();
-		let stdin = &mut host.stdin;
+		let stdin = read::SharedReader::new(&mut host.stdin);
 		let files = operands.into_iter().filter_map(|(name, path)| {
-			let (name, loaded) = if name.as_os_str() == "-" {
-				let mut bytes = Vec::new();
-				(String::from("<stdin>"), io::Read::read_to_end(stdin, &mut bytes).map(|_| bytes))
+			let (name, source) = if name.as_os_str() == "-" {
+				(String::from("<stdin>"), Ok(read::source(stdin.clone())))
 			} else {
-				(name.display().to_string(), read::load_file(&fs, &path))
+				let source = if fs.is_dir(&path) {
+					Err(io::Error::from(io::ErrorKind::IsADirectory))
+				} else {
+					fs.open(&path).map(read::source)
+				};
+				(name.display().to_string(), source)
 			};
-			match loaded {
-				Ok(bytes) => Some((Val::from(name), bytes)),
+			match source {
+				Ok(source) => Some((Val::from(name), source)),
 				Err(e) => {
 					let msg = if e.kind() == io::ErrorKind::IsADirectory {
 						format!("jq: error: {}\n", strerror(&e))
@@ -2537,10 +2773,9 @@ fn last_error(report: &str) -> Option<String> {
 mod tests {
 	use std::{
 		collections::HashMap,
-		io,
-		io::Write,
+		io::{self, BufRead, Read, Write},
 		path::PathBuf,
-		sync::{atomic::Ordering, mpsc},
+		sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc},
 		thread,
 		time::{Duration, Instant},
 	};
@@ -2624,6 +2859,45 @@ mod tests {
 		let (code, out, _) = run_jq(&["-c", ".a"], "{\"a\":[1,2]}");
 		assert_eq!(code, 0);
 		assert_eq!(out, "[1,2]\n");
+	}
+
+	#[test]
+	fn parser_preserves_escaped_string_and_surrogate_semantics() {
+		let input = r#"["plain","quote\"slash\\","line\n\u0000","\u00e9","\ud83d\ude00","\udc00"]"#;
+		let (code, out, err) = run_jq(&["-c", "."], input);
+		assert_eq!(
+			(code, out.as_str(), err.as_str()),
+			(0, concat!(r#"["plain","quote\"slash\\","line\n\u0000","é","😀","�"]"#, "\n"), "")
+		);
+
+		let (code, out, err) = run_jq(&["-c", "."], r#""\uD800""#);
+		assert_eq!(code, 5);
+		assert!(out.is_empty());
+		assert!(err.contains("Invalid \\uXXXX\\uXXXX surrogate pair escape"), "{err}");
+	}
+
+	#[test]
+	fn repeated_object_keys_keep_values_and_order() {
+		let input = r#"[{"id":1,"name":"a"},{"id":2,"name":"b"},{"id":3,"name":"c"}]"#;
+		let (code, out, err) = run_jq(&["-c", "."], input);
+		assert_eq!(
+			(code, out.as_str(), err.as_str()),
+			(0, concat!(r#"[{"id":1,"name":"a"},{"id":2,"name":"b"},{"id":3,"name":"c"}]"#, "\n"), "")
+		);
+	}
+
+	#[test]
+	fn large_number_tokens_do_not_overallocate_later_strings() {
+		let exponent = format!("1e{}", "0".repeat(8192));
+		let long_string = format!("\"{}\"", "x".repeat(257));
+		let input = format!(
+			"{exponent}\n{long_string}\n[{{\"id\":1}},{{\"id\":2}}]\n{exponent}\n{long_string}"
+		);
+		let (code, out, err) = run_jq(&["-sc", "map(type)"], &input);
+		assert_eq!(
+			(code, out.as_str(), err.as_str()),
+			(0, "[\"number\",\"string\",\"array\",\"number\",\"string\"]\n", "")
+		);
 	}
 
 	#[test]
@@ -2953,6 +3227,287 @@ mod tests {
 	}
 
 	#[test]
+	fn slurpfile_streams_across_utf8_chunk_boundaries() {
+		let dir = tempfile::TempDir::new().expect("tempdir");
+		let json = format!("\"{}é\" 17", "x".repeat(4094));
+		std::fs::write(dir.path().join("values.json"), json).expect("write values");
+		let (code, out, err) = run_jq_in(
+			dir.path().to_path_buf(),
+			HashMap::new(),
+			&["-nc", "--slurpfile", "values", "values.json", "[($values[0] | length), $values[1]]"],
+			"",
+		);
+		assert_eq!((code, out.as_str(), err.as_str()), (0, "[4095,17]\n", ""));
+	}
+
+	#[test]
+	fn slurpfile_keeps_jqs_full_chunk_eof_behavior() {
+		let dir = tempfile::TempDir::new().expect("tempdir");
+		for (name, content) in [
+			("number.json", format!("{}7", " ".repeat(4095))),
+			("array.json", format!("[{}", " ".repeat(4095))),
+		] {
+			std::fs::write(dir.path().join(name), content).expect("write values");
+			let (code, out, err) = run_jq_in(
+				dir.path().to_path_buf(),
+				HashMap::new(),
+				&["-nc", "--slurpfile", "values", name, "$values"],
+				"",
+			);
+			assert_eq!((code, out.as_str(), err.as_str()), (0, "[]\n", ""), "{name}");
+		}
+	}
+
+	#[test]
+	fn slurpfile_completes_utf8_before_advancing_the_next_chunk() {
+		let dir = tempfile::TempDir::new().expect("tempdir");
+		let mut content = vec![b'"'];
+		content.extend(std::iter::repeat_n(b'x', 4094));
+		content.extend_from_slice("é\"".as_bytes());
+		content.extend(std::iter::repeat_n(b' ', 4093));
+		content.push(b'7');
+		assert_eq!(content.len(), 8192);
+		std::fs::write(dir.path().join("values.json"), content).expect("write values");
+		let (code, out, err) = run_jq_in(
+			dir.path().to_path_buf(),
+			HashMap::new(),
+			&[
+				"-nc",
+				"--slurpfile",
+				"values",
+				"values.json",
+				"[($values[0] | length), $values[1]]",
+			],
+			"",
+		);
+		assert_eq!((code, out.as_str(), err.as_str()), (0, "[4095,7]\n", ""));
+	}
+
+	#[test]
+	fn slurpfile_finishes_a_full_chunk_with_truncated_utf8() {
+		let dir = tempfile::TempDir::new().expect("tempdir");
+		let mut content = vec![b'"'];
+		content.extend(std::iter::repeat_n(b'x', 4094));
+		content.push(0xc3);
+		assert_eq!(content.len(), 4096);
+		std::fs::write(dir.path().join("values.json"), content).expect("write values");
+		let (code, _, err) = run_jq_in(
+			dir.path().to_path_buf(),
+			HashMap::new(),
+			&["-nc", "--slurpfile", "values", "values.json", "$values"],
+			"",
+		);
+		assert_eq!(code, 2);
+		assert!(err.contains("Unfinished string at EOF"), "{err}");
+	}
+
+	struct InterruptedOnce {
+		inner:       io::Cursor<&'static [u8]>,
+		interrupted: bool,
+	}
+
+	impl Read for InterruptedOnce {
+		fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+			let available = self.fill_buf()?;
+			let n = available.len().min(buf.len());
+			buf[..n].copy_from_slice(&available[..n]);
+			self.consume(n);
+			Ok(n)
+		}
+	}
+
+	impl BufRead for InterruptedOnce {
+		fn fill_buf(&mut self) -> io::Result<&[u8]> {
+			if !self.interrupted {
+				self.interrupted = true;
+				return Err(io::ErrorKind::Interrupted.into());
+			}
+			self.inner.fill_buf()
+		}
+
+		fn consume(&mut self, amount: usize) {
+			self.inner.consume(amount);
+		}
+	}
+
+	#[test]
+	fn slurpfile_reader_retries_interrupted_reads() {
+		let values = super::read::parse_values(InterruptedOnce {
+			inner: io::Cursor::new(&b"7\n"[..]),
+			interrupted: false,
+		})
+		.expect("a transient interrupted read is retried");
+		assert_eq!(values.len(), 1);
+		assert_eq!(values[0].to_string(), "7");
+	}
+
+	#[test]
+	fn stream_mode_keeps_file_operand_values_as_events() {
+		let dir = tempfile::TempDir::new().expect("tempdir");
+		std::fs::write(dir.path().join("a.json"), "1\n").expect("write a");
+		std::fs::write(dir.path().join("b.json"), "2\n").expect("write b");
+		let (code, out, err) = run_jq_in(
+			dir.path().to_path_buf(),
+			HashMap::new(),
+			&["--stream", "-c", ".", "a.json", "b.json"],
+			"",
+		);
+		assert_eq!((code, out.as_str(), err.as_str()), (0, "[[],1]\n[[],2]\n", ""));
+	}
+
+	struct ReadPastValueProbe {
+		bytes:     Vec<u8>,
+		position:  usize,
+		bytes_read: Arc<AtomicUsize>,
+		at_eof:    Arc<AtomicBool>,
+	}
+
+	impl Read for ReadPastValueProbe {
+		fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+			let n = {
+				let bytes = self.fill_buf()?;
+				let n = bytes.len().min(out.len());
+				out[..n].copy_from_slice(&bytes[..n]);
+				n
+			};
+			self.consume(n);
+			self.bytes_read.fetch_add(n, Ordering::Relaxed);
+			Ok(n)
+		}
+	}
+
+	impl BufRead for ReadPastValueProbe {
+		fn fill_buf(&mut self) -> io::Result<&[u8]> {
+			if self.position == self.bytes.len() {
+				self.at_eof.store(true, Ordering::Relaxed);
+				return Err(io::Error::other("source was read past its first value"));
+			}
+			Ok(&self.bytes[self.position..])
+		}
+
+		fn consume(&mut self, amount: usize) {
+			self.position = (self.position + amount).min(self.bytes.len());
+		}
+	}
+
+	#[test]
+	fn input_reader_stops_before_reading_past_requested_value() {
+		let cli::Action::Run(cli) = Jq::try_parse_from(["jq", "."]).expect("parses").action else {
+			panic!("not a run");
+		};
+		let at_eof = Arc::new(AtomicBool::new(false));
+		let bytes_read = Arc::new(AtomicUsize::new(0));
+		let mut bytes = b"1\n2\n".to_vec();
+		bytes.resize(64 * 1024, b' ');
+		let total_bytes = bytes.len();
+		let source = super::read::source(ReadPastValueProbe {
+			bytes,
+			position: 0,
+			bytes_read: Arc::clone(&bytes_read),
+			at_eof: Arc::clone(&at_eof),
+		});
+		let position = super::read::Position::default();
+		let mut inputs = super::read::files(
+			&cli,
+			std::iter::once((super::Val::from(String::from("probe.json")), source)),
+			&position,
+		);
+		let Some(Ok(super::Val::Num(value))) = inputs.next() else {
+			panic!("first value was not parsed");
+		};
+		assert_eq!(value.to_string(), "1");
+		assert!(bytes_read.load(Ordering::Relaxed) < total_bytes, "only a bounded prefix should be read");
+		assert!(!at_eof.load(Ordering::Relaxed), "the source must stay unread after an early stop");
+	}
+
+	struct InvalidDataStdin;
+
+	impl Read for InvalidDataStdin {
+		fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+			Err(io::Error::new(io::ErrorKind::InvalidData, "injected stdin read error"))
+		}
+	}
+
+	impl Write for InvalidDataStdin {
+		fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+			Ok(buf.len())
+		}
+
+		fn flush(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+	}
+
+	impl crate::openfile::Stream for InvalidDataStdin {}
+
+	#[test]
+	fn invalid_data_from_stdin_is_not_a_sequence_parse_error() {
+		let (mut host, capture) =
+			Host::for_test_with_stdin("jq", Box::new(InvalidDataStdin), ".");
+		let jq = Jq::try_parse_from(["jq", "--seq", "-c", "."]).expect("parses");
+		let code = jq.run(&mut host);
+		assert_eq!(code, 2);
+		assert!(capture.out().is_empty());
+		let err = capture.err();
+		assert!(err.contains("injected stdin read error"), "{err}");
+		assert!(!err.contains("ignoring parse error"), "{err}");
+	}
+
+	struct EofOnceStdin {
+		empty_once: bool,
+		position:   usize,
+	}
+
+	impl Read for EofOnceStdin {
+		fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+			if buf.is_empty() {
+				return Ok(0);
+			}
+			if !self.empty_once {
+				self.empty_once = true;
+				return Ok(0);
+			}
+			let value = b"1\n";
+			if self.position < value.len() {
+				let n = (value.len() - self.position).min(buf.len());
+				buf[..n].copy_from_slice(&value[self.position..self.position + n]);
+				self.position += n;
+				return Ok(n);
+			}
+			Ok(0)
+		}
+	}
+
+	#[test]
+	fn repeated_dash_operands_preserve_order_after_temporary_eof() {
+		let cli::Action::Run(cli) =
+			Jq::try_parse_from(["jq", ".", "-", "middle.json", "-"]).expect("parses").action
+		else {
+			panic!("not a run");
+		};
+		let mut stdin = EofOnceStdin { empty_once: false, position: 0 };
+		let shared = super::read::SharedReader::new(&mut stdin);
+		let files = [
+			(super::Val::from(String::from("<stdin>")), super::read::source(shared.clone())),
+			(
+				super::Val::from(String::from("middle.json")),
+				super::read::source(io::Cursor::new(&b"2\n"[..])),
+			),
+			(super::Val::from(String::from("<stdin>")), super::read::source(shared.clone())),
+		];
+		let position = super::read::Position::default();
+		let mut inputs = super::read::files(&cli, files.into_iter(), &position);
+		let Some(Ok(super::Val::Num(first))) = inputs.next() else {
+			panic!("middle file should follow the first temporary stdin EOF");
+		};
+		let Some(Ok(super::Val::Num(second))) = inputs.next() else {
+			panic!("the second `-` should read stdin again");
+		};
+		assert_eq!(first.to_string(), "2");
+		assert_eq!(second.to_string(), "1");
+	}
+
+	#[test]
 	fn unreadable_operand_is_reported_and_ends_the_run() {
 		let dir = tempfile::TempDir::new().expect("tempdir");
 		std::fs::write(dir.path().join("in.json"), "1 2").expect("write input");
@@ -3115,6 +3670,66 @@ mod tests {
 		assert_eq!(run_jq_into(&mut out, &["."], "{\"a\":[1,\"x\"]} 2"), (0, String::new()));
 		let pretty: &[u8] = b"{\n  \"a\": [\n    1,\n    \"x\"\n  ]\n}\n";
 		assert_eq!(out.calls, [pretty, b"2\n"]);
+	}
+
+	#[test]
+	fn printer_bounds_large_writes_without_partially_emitting_invalid_values() {
+		let size = super::output::OUTPUT_BUFFER_SIZE * 3;
+		let input = format!("\"{}\"", "x".repeat(size));
+		let mut out = Writes::default();
+		assert_eq!(run_jq_into(&mut out, &["-r", "."], &input), (0, String::new()));
+		assert!(out.calls.len() > 1, "large outputs should be sent in multiple bounded writes");
+		assert!(
+			out.calls.iter().all(|chunk| chunk.len() <= super::output::OUTPUT_BUFFER_SIZE),
+			"output chunks must stay within the staging bound"
+		);
+		let written: Vec<_> = out.calls.iter().flatten().copied().collect();
+		assert_eq!(written, format!("{}\n", "x".repeat(size)).as_bytes());
+
+		let cli::Action::Run(cli) = Jq::try_parse_from(["jq", "-nc", "."]).expect("parses").action else {
+			panic!("not a run");
+		};
+		let printer = super::output::Printer::new(cli.indent, cli.sort_keys, cli.ascii_output, None);
+		let output = super::output::Output::new(&cli, printer);
+		let invalid_object = super::Val::obj(
+			[(super::Val::Arr(Vec::new().into()), super::Val::from(1isize))].into_iter().collect(),
+		);
+		let mut items: Vec<_> = (0..5000).map(|n| super::Val::from(n as isize)).collect();
+		items.push(invalid_object);
+		let value = super::Val::Arr(items.into());
+		let mut staging = Vec::new();
+		let mut out = Writes::default();
+		let error = match output.print(&mut staging, &mut out, &value) {
+			Err(super::output::PrintError::Raised(error)) => error.to_string(),
+			_ => panic!("a non-string object key must raise a jq runtime error"),
+		};
+		assert!(out.calls.is_empty(), "validation must prevent partial output for one invalid value");
+		assert!(error.contains("Cannot use array ([]) as object key"), "{error}");
+
+		let cli::Action::Run(cli) = Jq::try_parse_from(["jq", "-nSc", "."]).expect("parses").action else {
+			panic!("not a run");
+		};
+		let printer = super::output::Printer::new(cli.indent, cli.sort_keys, cli.ascii_output, None);
+		let output = super::output::Output::new(&cli, printer);
+		let nested = super::Val::obj(
+			[(super::Val::Arr(Vec::new().into()), super::Val::from(1isize))].into_iter().collect(),
+		);
+		let value = super::Val::obj(
+			[
+				(super::Val::from(String::from("z")), nested),
+				(super::Val::from(7isize), super::Val::from(2isize)),
+			]
+			.into_iter()
+			.collect(),
+		);
+		let mut staging = Vec::new();
+		let mut out = Writes::default();
+		let error = match output.print(&mut staging, &mut out, &value) {
+			Err(super::output::PrintError::Raised(error)) => error.to_string(),
+			_ => panic!("the first invalid sorted key must raise a jq runtime error"),
+		};
+		assert!(out.calls.is_empty());
+		assert!(error.contains("Cannot use number (7) as object key"), "{error}");
 	}
 
 	#[test]
