@@ -6,7 +6,7 @@ use std::{
 		Arc, Mutex,
 		atomic::{AtomicBool, AtomicUsize, Ordering},
 	},
-	time::Duration,
+	time::{Duration, Instant},
 };
 
 use axum::{
@@ -48,6 +48,7 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_CONNECTIONS: usize = 64;
 const MAX_INSTANCES: usize = 256;
 const MAX_PENDING_ROUTES: usize = 4096;
+const PENDING_ROUTE_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_LAUNCHERS: usize = MAX_CONNECTIONS;
 const MAX_PENDING_LAUNCHES: usize = 256;
 const MAX_LAUNCH_HISTORY: usize = 2048;
@@ -109,6 +110,7 @@ struct PendingRoute {
 	desktop_connection_id: String,
 	kind:                  RouteKind,
 	operation:             Option<String>,
+	started_at:            Instant,
 }
 
 #[derive(Clone)]
@@ -273,11 +275,13 @@ impl Relay {
 					break;
 				};
 				relay.expire_launch_requests(now_ms());
+				relay.expire_pending_routes(Instant::now());
 			}
 		});
 		Ok(relay)
 	}
 
+	#[cfg(test)]
 	fn register_connection(&self, connection_id: &str, client: Client) -> bool {
 		let Ok(mut state) = self.state.lock() else {
 			return false;
@@ -287,6 +291,30 @@ impl Relay {
 		}
 		state.connections.insert(connection_id.to_owned(), client);
 		true
+	}
+
+	fn register_authenticated_connection(
+		&self,
+		connection_id: &str,
+		client: Client,
+	) -> Result<bool, StoreError> {
+		let mut state = self.state.lock().map_err(|_| StoreError::Lock)?;
+		self.store.ensure_device_active(&client.device.device_id)?;
+		if state.connections.len() >= MAX_CONNECTIONS {
+			return Ok(false);
+		}
+		state.connections.insert(connection_id.to_owned(), client);
+		Ok(true)
+	}
+
+	fn expire_pending_routes(&self, now: Instant) {
+		let Ok(mut state) = self.state.lock() else {
+			return;
+		};
+		state.pending_routes.retain(|_, route| {
+			now.checked_duration_since(route.started_at)
+				.is_none_or(|elapsed| elapsed < PENDING_ROUTE_TTL)
+		});
 	}
 
 	fn get_client(&self, connection_id: &str) -> Option<Client> {
@@ -1905,6 +1933,11 @@ impl Relay {
 			{
 				registered.subscription = None;
 			}
+			state.pending_routes.retain(|(requester, _), route| {
+				requester != connection_id
+					|| route.instance_id != instance_id
+					|| matches!(route.kind, RouteKind::Report | RouteKind::QuotaReset)
+			});
 			return Ok((instance.connection_id, actor_value(&client, connection_id)));
 		}
 		if matches!(payload_type, "report" | "quota_reset") {
@@ -1967,6 +2000,7 @@ impl Relay {
 				} else {
 					None
 				},
+				started_at:            Instant::now(),
 			});
 		}
 		Ok((instance.connection_id, actor_value(&client, connection_id)))
@@ -2722,7 +2756,6 @@ async fn authenticate_frame(
 			};
 			match relay.store.authenticate(credential) {
 				Ok(authenticated) => {
-					relay.auth_limiter.finish_auth(remote_ip, false);
 					let connection_id = Uuid::new_v4().to_string();
 					let client = Client {
 						device:              authenticated.clone(),
@@ -2734,16 +2767,34 @@ async fn authenticate_frame(
 						watching_instances:  false,
 						watching_launchers:  false,
 					};
-					if !relay.register_connection(&connection_id, client) {
-						send_error_direct(
-							socket,
-							id.as_ref(),
-							"server_busy",
-							"The relay connection limit has been reached",
-						)
-						.await;
-						return Err(());
+					match relay.register_authenticated_connection(&connection_id, client) {
+						Ok(true) => {},
+						Ok(false) => {
+							relay.auth_limiter.finish_auth(remote_ip, false);
+							send_error_direct(
+								socket,
+								id.as_ref(),
+								"server_busy",
+								"The relay connection limit has been reached",
+							)
+							.await;
+							return Err(());
+						},
+						Err(error) => {
+							relay
+								.auth_limiter
+								.finish_auth(remote_ip, matches!(&error, StoreError::Credential));
+							send_error_direct(
+								socket,
+								id.as_ref(),
+								store_error_code(&error),
+								store_error_message(&error),
+							)
+							.await;
+							return Err(());
+						},
 					}
+					relay.auth_limiter.finish_auth(remote_ip, false);
 					let mut response = json!({
 						"v":1,
 						"type":"authenticated",
@@ -2758,7 +2809,10 @@ async fn authenticate_frame(
 					if let Some(computer) = &authenticated.computer {
 						response["computer"] = serde_json::to_value(computer).unwrap_or(Value::Null);
 					}
-					send_direct(socket, response).await.map_err(|_| ())?;
+					if send_direct(socket, response).await.is_err() {
+						relay.remove_connection(&connection_id);
+						return Err(());
+					}
 					return Ok(Some((connection_id, authenticated)));
 				},
 				Err(error) => {
@@ -9813,6 +9867,164 @@ setTimeout(() => fail(6), 5000);
 			watching_launchers: false,
 		}));
 		receiver
+	}
+
+	#[tokio::test]
+	async fn authenticated_registration_rejects_a_device_revoked_after_authentication() {
+		let root = tempfile::tempdir().expect("temporary store");
+		let store = Arc::new(Store::open(&root.path().join("remote.sqlite3")).expect("open store"));
+		let (code, _) = store
+			.issue_activation_code(1, 60_000)
+			.expect("issue activation code");
+		let (credential, _) = store
+			.activate(&code, "Alice", DeviceKind::Phone, "Phone")
+			.expect("activate phone");
+		let authenticated = store.authenticate(&credential).expect("authenticate phone");
+		store
+			.revoke_device(&authenticated, &authenticated.device_id)
+			.expect("revoke authenticated phone");
+		let relay = Relay::new(store, None).expect("create relay");
+		let (sender, _receiver) = mpsc::channel(1);
+		let cancellation = CancellationToken::new();
+		let client = Client {
+			device: authenticated,
+			outbound: Outbound {
+				sender,
+				queued_bytes: Arc::new(AtomicUsize::new(0)),
+				cancellation: cancellation.clone(),
+				closing: Arc::new(AtomicBool::new(false)),
+			},
+			cancellation,
+			registered_instance: None,
+			registered_launcher: false,
+			subscription: None,
+			watching_instances: false,
+			watching_launchers: false,
+		};
+
+		assert!(matches!(
+			relay.register_authenticated_connection("revoked-phone", client),
+			Err(StoreError::Credential)
+		));
+		assert!(relay.get_client("revoked-phone").is_none());
+	}
+
+	#[tokio::test]
+	async fn unsubscribe_and_expiry_release_pending_route_ids() {
+		let root = tempfile::tempdir().expect("temporary store");
+		let store = Arc::new(Store::open(&root.path().join("remote.sqlite3")).expect("open store"));
+		let (code, _) = store
+			.issue_activation_code(1, 60_000)
+			.expect("issue activation code");
+		let (desktop_credential, desktop) = store
+			.activate(&code, "Alice", DeviceKind::Desktop, "Computer")
+			.expect("activate computer");
+		let (phone_credential, phone) = store
+			.activate(&code, "Alice", DeviceKind::Phone, "Phone")
+			.expect("activate phone");
+		let (pairing_code, ..) = store
+			.begin_pairing(&desktop, "Computer")
+			.expect("begin pairing");
+		store
+			.confirm_pairing(&phone, &pairing_code)
+			.expect("pair phone");
+		let desktop = store
+			.authenticate(&desktop_credential)
+			.expect("authenticate computer");
+		let phone = store
+			.authenticate(&phone_credential)
+			.expect("authenticate phone");
+		let relay = Relay::new(store, None).expect("create relay");
+		let _desktop_receiver = register_test_connection(&relay, "desktop", desktop);
+		let _phone_receiver = register_test_connection(&relay, "phone", phone);
+		relay
+			.register_instance(
+				"desktop",
+				"instance",
+				json!({"sessionId":"session","project":"project","title":"Title","state":"idle"}),
+			)
+			.expect("register instance");
+		relay
+			.state
+			.lock()
+			.expect("lock relay state")
+			.connections
+			.get_mut("phone")
+			.expect("phone connection")
+			.subscription = Some(Subscription {
+			instance_id: "instance".to_owned(),
+			session_id:  "session".to_owned(),
+		});
+
+		let request = json!({
+			"type":"action",
+			"id":"reusable-request",
+			"sessionId":"session",
+			"action":{"kind":"send","text":"Hello"}
+		});
+		assert_eq!(
+			relay
+				.route_request("phone", "instance", request.clone())
+				.expect("route request")
+				.0,
+			"desktop"
+		);
+		relay
+			.route_request("phone", "instance", json!({"type":"unsubscribe"}))
+			.expect("unsubscribe");
+		assert!(
+			!relay
+				.state
+				.lock()
+				.expect("lock relay state")
+				.pending_routes
+				.contains_key(&("phone".to_owned(), "s:reusable-request".to_owned()))
+		);
+
+		relay
+			.state
+			.lock()
+			.expect("lock relay state")
+			.connections
+			.get_mut("phone")
+			.expect("phone connection")
+			.subscription = Some(Subscription {
+			instance_id: "instance".to_owned(),
+			session_id:  "session".to_owned(),
+		});
+		assert_eq!(
+			relay
+				.route_request("phone", "instance", request.clone())
+				.expect("cancelled request ID can be reused")
+				.0,
+			"desktop"
+		);
+		{
+			let mut state = relay.state.lock().expect("lock relay state");
+			state
+				.pending_routes
+				.get_mut(&("phone".to_owned(), "s:reusable-request".to_owned()))
+				.expect("pending route")
+				.started_at = Instant::now()
+				.checked_sub(PENDING_ROUTE_TTL + Duration::from_secs(1))
+				.expect("past instant");
+		}
+		relay.expire_pending_routes(Instant::now());
+		assert!(
+			!relay
+				.state
+				.lock()
+				.expect("lock relay state")
+				.pending_routes
+				.contains_key(&("phone".to_owned(), "s:reusable-request".to_owned()))
+		);
+		assert_eq!(
+			relay
+				.route_request("phone", "instance", request)
+				.expect("expired request ID can be reused")
+				.0,
+			"desktop"
+		);
 	}
 
 	fn queued_json(receiver: &mut mpsc::Receiver<QueuedMessage>) -> Value {

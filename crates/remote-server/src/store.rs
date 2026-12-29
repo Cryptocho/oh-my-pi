@@ -303,6 +303,22 @@ impl Store {
 		})
 	}
 
+	pub fn ensure_device_active(&self, device_id: &str) -> Result<(), StoreError> {
+		let connection = self.lock()?;
+		let active = connection.query_row(
+			"SELECT EXISTS(
+				SELECT 1 FROM devices WHERE device_id = ?1 AND revoked_at IS NULL
+			)",
+			[device_id],
+			|row| row.get::<_, bool>(0),
+		)?;
+		if active {
+			Ok(())
+		} else {
+			Err(StoreError::Credential)
+		}
+	}
+
 	pub fn rename_identity(&self, device: &Device, name: &str) -> Result<String, StoreError> {
 		if device.kind != DeviceKind::Phone {
 			return Err(StoreError::Forbidden);
