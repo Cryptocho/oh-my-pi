@@ -5020,6 +5020,7 @@ export class SessionManager {
 			preserveData?: Record<string, unknown>;
 			method?: CompactionMethod;
 			idle?: CompactionEntry["idle"];
+			autoCompactionReason?: CompactionEntry["autoCompactionReason"];
 			providerReplayThroughEntryId?: string;
 			tokensAfter?: number;
 		} = {},
@@ -5034,6 +5035,7 @@ export class SessionManager {
 			tokensAfter: options.tokensAfter,
 			method: options.method,
 			idle: options.idle,
+			autoCompactionReason: options.autoCompactionReason,
 			providerReplayThroughEntryId: options.providerReplayThroughEntryId,
 			details: options.details,
 			fromExtension: options.fromExtension,

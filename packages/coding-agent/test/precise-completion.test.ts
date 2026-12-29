@@ -20,7 +20,6 @@ import {
 	type PreciseStopVerdict,
 } from "@oh-my-pi/pi-coding-agent/session/precise-stop-classifier";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import * as unexpectedStopClassifier from "@oh-my-pi/pi-coding-agent/session/unexpected-stop-classifier";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -115,7 +114,6 @@ function mockEphemeralPrediction(session: AgentSession, replies: readonly string
 function createHarness(
 	responses: MockResponse[],
 	options?: {
-		unexpectedStopDetection?: "none" | "mechanical" | "smart";
 		todoReminders?: boolean;
 		featuresPrecise?: boolean;
 		predictionRole?: boolean;
@@ -137,7 +135,7 @@ function createHarness(
 		"todo.enabled": options?.todoReminders === true,
 		"todo.eager": "default",
 		"todo.reminders": options?.todoReminders === true,
-		"features.unexpectedStopDetection": options?.unexpectedStopDetection ?? "smart",
+		"features.unexpectedStopDetection": "mechanical",
 		...(options?.featuresPrecise !== undefined ? { "features.precise": options.featuresPrecise } : {}),
 		modelRoles: {
 			default: modelSelector,
@@ -331,7 +329,6 @@ describe("precise-stop-classifier pure contracts", () => {
 
 describe("AgentSession precise completion stop handling", () => {
 	it("does not use a network fallback when the embedding only supplies a main stream", async () => {
-		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
 		const { session, mock } = createHarness([{ content: ["The request is complete."], stopReason: "stop" }], {
 			withoutSideTransport: true,
 		});
@@ -347,7 +344,6 @@ describe("AgentSession precise completion stop handling", () => {
 	it.each(["active", "complete"] as const)(
 		"checks an %s Goal against the operator's original request, not its edited objective",
 		async status => {
-			vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
 			const { session } = createHarness([{ content: ["The migration is complete."], stopReason: "stop" }]);
 			setGoalState(session, status);
 			mockEphemeralPrediction(session, ["finish the migration"]);
@@ -365,7 +361,6 @@ describe("AgentSession precise completion stop handling", () => {
 		["budget-limited", "budget-limited", false],
 		["active but exhausted", "active", true],
 	] as const)("skips a %s Goal without requiring a Goal message marker", async (_label, status, exhausted) => {
-		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
 		const { session } = createHarness([{ content: ["The request is complete."], stopReason: "stop" }]);
 		setGoalState(session, status, exhausted);
 		const predSpy = mockEphemeralPrediction(session, ["continue"]);
@@ -377,7 +372,6 @@ describe("AgentSession precise completion stop handling", () => {
 	});
 
 	it("does not continue after the operator interrupts the turn", async () => {
-		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
 		const { session, mock } = createHarness([]);
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
@@ -400,7 +394,6 @@ describe("AgentSession precise completion stop handling", () => {
 	});
 
 	it("uses the configured prediction role and leaves the full session history intact", async () => {
-		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
 		const { session, mock } = createHarness([{ content: ["The request is complete."], stopReason: "stop" }], {
 			predictionRole: true,
 		});
@@ -415,7 +408,6 @@ describe("AgentSession precise completion stop handling", () => {
 	});
 
 	it("suppresses agent_end until max corrections (3) are exhausted, then marks done without a 4th check", async () => {
-		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
 		const { session, mock, events } = createHarness([
 			{ content: ["Diagnosed bug #1, didn't edit yet."], stopReason: "stop" },
 			{ content: ["Fixed #1, left sibling #2 untouched."], stopReason: "stop" },
@@ -453,7 +445,6 @@ describe("AgentSession precise completion stop handling", () => {
 	});
 
 	it("marks the session done immediately once a correction turn is judged clean", async () => {
-		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
 		const { session, mock, events } = createHarness([
 			{ content: ["Root cause is X. Want me to fix it?"], stopReason: "stop" },
 			{ content: ["Fixed X and tests pass."], stopReason: "stop" },
@@ -474,7 +465,6 @@ describe("AgentSession precise completion stop handling", () => {
 	});
 
 	it("stops early instead of looping when the predictor repeats the identical follow-up", async () => {
-		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
 		const { session, mock, events } = createHarness([
 			{ content: ["Found bug X, haven't changed code."], stopReason: "stop" },
 			{ content: ["Still blocked on X, haven't changed code."], stopReason: "stop" },
@@ -491,31 +481,7 @@ describe("AgentSession precise completion stop handling", () => {
 		expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
 	});
 
-	it("lets unexpected-stop run first without burning a precise prediction/judge call", async () => {
-		const unexpectedSpy = vi
-			.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop")
-			.mockResolvedValueOnce(true)
-			.mockResolvedValueOnce(false);
-		const { session, mock, events } = createHarness([
-			{ content: ["Let me run the tests next."], stopReason: "stop" },
-			{ content: ["Ran tests, all green."], stopReason: "stop" },
-		]);
-		const predSpy = mockEphemeralPrediction(session, ["commit it"]);
-		const preciseSpy = vi.spyOn(preciseStopClassifier, "classifyPreciseStop").mockResolvedValue(makeVerdict(false));
-
-		await session.prompt("run the tests");
-		await session.waitForIdle();
-
-		// Turn 1 handled by unexpected-stop (precise skipped); Turn 2 judged clean by precise
-		expect(unexpectedSpy).toHaveBeenCalledTimes(1);
-		expect(predSpy).toHaveBeenCalledTimes(1);
-		expect(preciseSpy).toHaveBeenCalledTimes(1);
-		expect(mock.calls).toHaveLength(2);
-		expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
-	});
-
 	it("skips when disabled or in subagents, and resets the correction cap on a new prompt", async () => {
-		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(false);
 		// Disabled -> never runs
 		const off = createHarness([{ content: ["Diagnosed only."], stopReason: "stop" }], { featuresPrecise: false });
 		const offPred = mockEphemeralPrediction(off.session, ["fix it"]);

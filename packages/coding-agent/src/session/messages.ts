@@ -82,6 +82,7 @@ import type { RichText } from "@oh-my-pi/pi-wire";
 import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import { richTextToLlmText } from "../atoms/format";
 import type { SecretObfuscator } from "../secrets/obfuscator";
+import type { SessionEntry } from "./session-entries";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import remoteSpeakerLabelTemplate from "../prompts/system/remote-speaker-label.md" with { type: "text" };
 import liveEndedTemplate from "../live/prompts/live-ended.md" with { type: "text" };
@@ -228,8 +229,122 @@ export function buildReplanTitleContext(messages: AgentMessage[]): string {
 export function operatorTitleText(message: AgentMessage): string | undefined {
 	if (message.role === "custom") return titleTextFromSkillPrompt(message);
 	if (message.role !== "user") return undefined;
-	if (message.attribution !== "user") return undefined;
+	if (message.synthetic === true || message.attribution !== "user") return undefined;
 	return textFromContent(message.content) || undefined;
+}
+
+/** Session custom-entry type that anchors an operator task across resume and compaction. */
+export const ACTIVE_OPERATOR_REQUEST_START_ENTRY_TYPE = "active-operator-request-start";
+
+export interface ActiveOperatorRequests {
+	/** First session-entry index in this task, bounded by the active branch's reset. */
+	startIndex: number;
+	/** Exact operator requests and later corrections, oldest first. */
+	requests: string[];
+}
+
+/** Restore the active task boundary after resume, falling back to the latest operator request for old sessions. */
+export function activeOperatorRequestStartedAt(
+	entries: readonly SessionEntry[],
+	resetStartIndex: number,
+): number | undefined {
+	for (let index = entries.length - 1; index >= resetStartIndex; index--) {
+		const entry = entries[index]!;
+		if (entry.type === "custom" && entry.customType === ACTIVE_OPERATOR_REQUEST_START_ENTRY_TYPE) {
+			const startedAt = isRecord(entry.data) ? entry.data.startedAt : undefined;
+			if (typeof startedAt === "number" && Number.isFinite(startedAt)) return startedAt;
+		}
+	}
+	for (let index = entries.length - 1; index >= resetStartIndex; index--) {
+		const entry = entries[index]!;
+		const text = operatorRequestText(entry);
+		if (text !== undefined) {
+			const timestamp = Date.parse(entry.timestamp);
+			if (Number.isFinite(timestamp)) return timestamp;
+		}
+	}
+	return undefined;
+}
+
+/** Extract only operator-owned requests in one active task; never crosses `/clear` or unrelated completed tasks. */
+export function extractActiveOperatorRequests(
+	entries: readonly SessionEntry[],
+	resetStartIndex: number,
+	requestStartedAt?: number,
+): ActiveOperatorRequests | undefined {
+	const resetStart = Math.max(0, Math.min(resetStartIndex, entries.length));
+	let markerIndex = -1;
+	let markerStartedAt: number | undefined;
+	let markerIncludesPreviousRequest = true;
+	for (let index = entries.length - 1; index >= resetStart; index--) {
+		const entry = entries[index]!;
+		if (entry.type !== "custom" || entry.customType !== ACTIVE_OPERATOR_REQUEST_START_ENTRY_TYPE) continue;
+		const startedAt = isRecord(entry.data) ? entry.data.startedAt : undefined;
+		if (typeof startedAt !== "number" || !Number.isFinite(startedAt)) continue;
+		if (requestStartedAt !== undefined && requestStartedAt !== startedAt) continue;
+		markerIndex = index;
+		markerStartedAt = startedAt;
+		markerIncludesPreviousRequest = !isRecord(entry.data) || entry.data.includePreviousRequest !== false;
+		break;
+	}
+
+	let startIndex = -1;
+	if (markerIndex >= 0) {
+		startIndex = markerIndex;
+		if (markerIncludesPreviousRequest) {
+			for (let index = markerIndex - 1; index >= resetStart; index--) {
+				const entry = entries[index]!;
+				const timestamp = Date.parse(entry.timestamp);
+				if (Number.isFinite(timestamp) && timestamp < markerStartedAt!) break;
+				if (operatorRequestText(entry) !== undefined) {
+					startIndex = index;
+					break;
+				}
+			}
+		}
+	} else if (requestStartedAt !== undefined) {
+		for (let index = resetStart; index < entries.length; index++) {
+			const entry = entries[index]!;
+			const timestamp = Date.parse(entry.timestamp);
+			if (Number.isFinite(timestamp) && timestamp >= requestStartedAt && operatorRequestText(entry) !== undefined) {
+				startIndex = index;
+				break;
+			}
+		}
+	} else {
+		for (let index = entries.length - 1; index >= resetStart; index--) {
+			if (operatorRequestText(entries[index]!) !== undefined) {
+				startIndex = index;
+				break;
+			}
+		}
+	}
+	if (startIndex < 0) return undefined;
+
+	const requests: string[] = [];
+	for (let index = startIndex; index < entries.length; index++) {
+		const entry = entries[index]!;
+		const request = operatorRequestText(entry);
+		if (request !== undefined) requests.push(request);
+	}
+	return requests.length > 0 ? { startIndex, requests } : undefined;
+}
+
+function operatorRequestText(entry: SessionEntry): string | undefined {
+	if (entry.type === "message") return operatorTitleText(entry.message);
+	if (entry.type !== "custom_message") return undefined;
+	const timestamp = Date.parse(entry.timestamp);
+	const message: CustomMessage = {
+		role: "custom",
+		customType: entry.customType,
+		content: entry.content,
+		display: entry.display,
+		details: entry.details,
+		attribution: entry.attribution,
+		timestamp: Number.isFinite(timestamp) ? timestamp : 0,
+		...(entry.excludeFromContext === true ? { excludeFromContext: true } : {}),
+	};
+	return operatorTitleText(message);
 }
 
 /** One turn of the recent conversation the title-drift judge compares with the session title. */
@@ -485,6 +600,12 @@ export const RESTORED_SUBAGENTS_MESSAGE_TYPE = "restored-subagents";
 
 /** Custom message type for the transient checkpoint-active reminder. */
 export const CHECKPOINT_ACTIVE_REMINDER_TYPE = "checkpoint-active-reminder";
+
+/** Custom message type for a hidden Main checkpoint before an automatic context compaction. */
+export const COMPACTION_SELF_CHECK_MESSAGE_TYPE = "compaction-self-check";
+
+/** Session-entry type cancelling a queued or unanswered compaction checkpoint after abort. */
+export const COMPACTION_SELF_CHECK_CANCELLED_MESSAGE_TYPE = "compaction-self-check-cancelled";
 
 /** Custom message type carrying a completed rewind's report into model context. */
 export const REWIND_REPORT_MESSAGE_TYPE = "rewind-report";

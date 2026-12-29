@@ -27,11 +27,21 @@ describe("AgentSession mid-turn compaction dead-end", () => {
 	 * A `session_before_compact` hook answers, so viable compactions make no LLM call; an async `message_end` hook
 	 * keeps each turn off the branch until its persistence settles.
 	 */
-	async function createSession(options: MockModelOptions & { thresholdTokens?: number }) {
+	async function createSession(
+		options: MockModelOptions & {
+			thresholdTokens?: number;
+			selfCheckInterval?: number;
+			onCompact?: () => void;
+		},
+	) {
+		const { thresholdTokens, selfCheckInterval = 5, onCompact, ...modelOptions } = options;
 		harness.authStorage.keys.setRuntime("mock", "test-key");
-		const mock = createMockModel(options);
+		const mock = createMockModel(modelOptions);
 		const sessionManager = SessionManager.inMemory(harness.cwd);
-		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => compactionResult(preparation));
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+			onCompact?.();
+			return compactionResult(preparation);
+		});
 		const builtinRunner = await inlineExtensionRunner(harness, sessionManager, pi => {
 			pi.on("message_end", async () => {
 				await Promise.resolve();
@@ -47,13 +57,21 @@ describe("AgentSession mid-turn compaction dead-end", () => {
 			settings: {
 				"compaction.enabled": true,
 				"compaction.methodOrder": ["soft"],
-				"compaction.thresholdTokens": options.thresholdTokens ?? 100_000,
+				"compaction.thresholdTokens": thresholdTokens ?? 100_000,
+				"compaction.longTaskSelfCheckInterval": selfCheckInterval,
 				"compaction.midTurnEnabled": true,
 				"compaction.autoContinue": false,
 				"todo.enabled": false,
 			},
 		});
-		const state = { session, mock, notices: [] as string[], compactionStarts: 0, compactionResults: 0 };
+		const state = {
+			session,
+			sessionManager,
+			mock,
+			notices: [] as string[],
+			compactionStarts: 0,
+			compactionResults: 0,
+		};
 		session.subscribe(event => {
 			if (event.type === "notice") state.notices.push(event.message);
 			else if (event.type === "auto_compaction_start") state.compactionStarts++;
@@ -95,6 +113,63 @@ describe("AgentSession mid-turn compaction dead-end", () => {
 		expect(continued.options?.maxTokens ?? state.session.model?.maxTokens).toBe(55_000);
 		expect(state.compactionResults).toBe(2);
 		expect(state.notices.filter(message => message.includes(DEAD_END_WARNING))).toEqual([]);
+	});
+
+	it("steers the checkpoint into the next provider call before the next threshold compaction", async () => {
+		const order: string[] = [];
+		let checkpointVisible = false;
+		let currentRequestDuplicated = false;
+		let unrelatedPreviousTaskIncluded = false;
+		const state = await createSession({
+			contextWindow: 117_120,
+			maxTokens: 55_000,
+			thresholdTokens: 45_000,
+			selfCheckInterval: 1,
+			onCompact: () => order.push("compact"),
+			responses: [
+				{ content: ["Prior unrelated task complete."], usage: { input: 1_000 } },
+				() => {
+					order.push("tool-call");
+					return { ...toolCallResponse("noop", {}, "checkpoint-tool"), usage: { input: 40_000 } };
+				},
+				context => {
+					order.push("checkpoint-turn");
+					const checkpoint = context.messages.find(message =>
+						JSON.stringify(message.content).includes("Before the upcoming context compaction"),
+					);
+					const checkpointText = JSON.stringify(checkpoint?.content);
+					const serializedContext = JSON.stringify(context.messages);
+					checkpointVisible =
+						serializedContext.includes("Before the upcoming context compaction") &&
+						serializedContext.includes("Run the long task and keep going");
+					currentRequestDuplicated = checkpointText.includes("Run the long task and keep going");
+					unrelatedPreviousTaskIncluded = checkpointText.includes("Prior unrelated task");
+					return { ...toolCallResponse("noop", {}, "checkpoint-follow-up"), usage: { input: 110_000 } };
+				},
+				{ content: ["Checkpoint reviewed; continue."], usage: { input: 1_000 } },
+			],
+		});
+
+		await state.session.prompt("Prior unrelated task");
+		await state.session.prompt("Run the long task and keep going");
+
+		expect(checkpointVisible).toBe(true);
+		expect(currentRequestDuplicated).toBe(false);
+		expect(unrelatedPreviousTaskIncluded).toBe(false);
+		expect(order.indexOf("checkpoint-turn")).toBeGreaterThanOrEqual(0);
+		expect(order.indexOf("checkpoint-turn")).toBeLessThan(order.indexOf("compact"));
+		expect(state.compactionStarts).toBe(1);
+		expect(
+			state.sessionManager
+				.getBranch()
+				.some(
+					entry =>
+						entry.type === "custom_message" &&
+						entry.customType === "compaction-self-check" &&
+						entry.display === false &&
+						entry.attribution === "agent",
+				),
+		).toBe(true);
 	});
 
 	it("attempts and warns once per oversized tool-loop turn when no cut point ever appears", async () => {

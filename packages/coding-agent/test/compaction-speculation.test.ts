@@ -3,13 +3,13 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, type 
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-coding-agent/session/compaction";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { COMPACTION_SELF_CHECK_MESSAGE_TYPE, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as snapcompactModule from "@oh-my-pi/snapcompact";
@@ -29,6 +29,31 @@ const LENGTH_FAILURE = () =>
 	new compactionModule.NativeCompactionError(
 		new Error("Anthropic compaction response carried no compaction block (stop reason: length)"),
 	);
+
+/** Minimal provider-shaped model for this suite; tests own behavior, not catalog availability. */
+function buildModel(provider: string, id: string, contextWindow = CONTEXT_WINDOW): Model {
+	const base = createMockModel({ provider, id, contextWindow, maxTokens: 64_000, reasoning: true });
+	const api =
+		provider === "anthropic"
+			? "anthropic-messages"
+			: provider === "openai"
+				? "openai-responses"
+				: provider === "fireworks"
+					? "openai-completions"
+					: "mock";
+	return {
+		...base,
+		api,
+		input: provider === "fireworks" ? ["text"] : ["text", "image"],
+		compat: (provider === "anthropic" ? { supportsServerCompaction: true } : {}) as Model["compat"],
+		remoteCompaction:
+			provider === "anthropic"
+				? { api: "anthropic-messages", enabled: true }
+				: provider === "openai"
+					? { api: "openai-responses", enabled: true }
+					: undefined,
+	} as unknown as Model;
+}
 
 function userMessage(text: string): UserMessage {
 	return { role: "user", content: [{ type: "text", text }], timestamp: Date.now() };
@@ -52,6 +77,32 @@ function assistantMessage(text: string, model: Model): AssistantMessage {
 		},
 		timestamp: Date.now(),
 	};
+}
+
+function selfCheckMessage(prompt: string, ordinal: number): AgentMessage {
+	return {
+		role: "custom",
+		customType: COMPACTION_SELF_CHECK_MESSAGE_TYPE,
+		content: prompt,
+		display: false,
+		details: { compactionOrdinal: ordinal },
+		timestamp: Date.now(),
+		attribution: "agent",
+	};
+}
+
+function persistSelfCheck(agent: Agent, sessionManager: SessionManager, prompt: string, ordinal: number): AgentMessage {
+	const message = selfCheckMessage(prompt, ordinal);
+	agent.appendMessage(message);
+	sessionManager.appendCustomMessageEntry(
+		COMPACTION_SELF_CHECK_MESSAGE_TYPE,
+		prompt,
+		false,
+		{ compactionOrdinal: ordinal },
+		"agent",
+		message.timestamp,
+	);
+	return message;
 }
 
 describe("async speculative compaction", () => {
@@ -78,6 +129,8 @@ describe("async speculative compaction", () => {
 		methodOrder?: CompactionMethod[];
 		experimental?: boolean;
 		recoveryTools?: boolean;
+		selfCheckInterval?: number;
+		thresholdPercent?: number;
 	} & Partial<
 		Pick<
 			SessionMaintenanceHost,
@@ -85,6 +138,11 @@ describe("async speculative compaction", () => {
 			| "convertToLlmForSideRequest"
 			| "persistTurnMessagesForMidRunCompaction"
 			| "generateHandoffDocument"
+			| "queueCompactionSelfCheck"
+			| "promptGeneration"
+			| "shake"
+			| "isSpotlightCompactionAvailable"
+			| "findLastAssistantMessage"
 		>
 	>;
 
@@ -93,6 +151,8 @@ describe("async speculative compaction", () => {
 		methodOrder = ["soft"],
 		experimental = false,
 		recoveryTools = true,
+		selfCheckInterval = 5,
+		thresholdPercent = 50,
 		...overrides
 	}: HostOptions = {}): SessionMaintenance {
 		agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
@@ -100,10 +160,11 @@ describe("async speculative compaction", () => {
 			"compaction.enabled": true,
 			"compaction.asyncEnabled": asyncEnabled,
 			"compaction.methodOrder": methodOrder,
-			"compaction.thresholdPercent": 50,
+			"compaction.thresholdPercent": thresholdPercent,
 			"compaction.keepRecentTokens": 1,
 			"compaction.autoContinue": false,
 			"compaction.experimentalContextManagement": experimental,
+			"compaction.longTaskSelfCheckInterval": selfCheckInterval,
 		});
 		const fields: Record<string, unknown> = {
 			agent,
@@ -185,9 +246,7 @@ describe("async speculative compaction", () => {
 	}
 
 	function useModel(provider: string, id: string, methodOrder: CompactionMethod[] = ["remote"]): void {
-		const bundled = getBundledModel(provider, id);
-		if (!bundled) throw new Error(`Expected built-in ${provider}/${id}`);
-		model = { ...bundled, contextWindow: CONTEXT_WINDOW };
+		model = buildModel(provider, id);
 		authStorage.keys.setRuntime(provider, "test-key");
 		maintenance = createMaintenance({ methodOrder });
 	}
@@ -218,13 +277,12 @@ describe("async speculative compaction", () => {
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
-		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!bundled) throw new Error("Expected built-in model");
-		defaultModel = { ...bundled, contextWindow: CONTEXT_WINDOW };
+		defaultModel = buildModel("anthropic", "claude-sonnet-4-5");
 	});
 
 	beforeEach(() => {
 		model = defaultModel;
+		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => [model]);
 		sessionManager = SessionManager.inMemory();
 		events = [];
 		appendSummarizableConversation();
@@ -279,6 +337,364 @@ describe("async speculative compaction", () => {
 		expect(maintenance.speculationState).toBe("running");
 		await waitForState("armed");
 		expect(compactSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("waits for the fifth committed threshold compaction by default", async () => {
+		const ordinals: number[] = [];
+		maintenance = createMaintenance({
+			queueCompactionSelfCheck: (_prompt, ordinal) => {
+				ordinals.push(ordinal);
+				return true;
+			},
+		});
+		stubCompact();
+
+		for (let ordinal = 1; ordinal < 5; ordinal++) {
+			await runThreshold();
+			expect(lastCompaction()?.autoCompactionReason).toBe("threshold");
+			expect(ordinals).toHaveLength(0);
+			appendSummarizableConversation();
+		}
+
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+		expect(ordinals).toEqual([5]);
+		expect(maintenance.speculationState).toBe("idle");
+	});
+
+	it("preserves replacement-token text in a missing active request", () => {
+		const request = "Preserve $& and $' and $` literally.";
+		sessionManager.appendMessage({ ...userMessage(request), attribution: "user" });
+		const prompts: string[] = [];
+		maintenance = createMaintenance({
+			selfCheckInterval: 1,
+			queueCompactionSelfCheck: prompt => {
+				prompts.push(prompt);
+				return true;
+			},
+		});
+
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+		expect(prompts).toHaveLength(1);
+		expect(prompts[0]).toContain(request);
+	});
+
+	it.each(["shake", "spotlight"] as const)("counts a successful threshold %s once", async action => {
+		const checks: number[] = [];
+		let shakes = 0;
+		maintenance = createMaintenance({
+			methodOrder: [action],
+			selfCheckInterval: 2,
+			isSpotlightCompactionAvailable: () => true,
+			shake: async () => {
+				shakes++;
+				return {
+					mode: "elide",
+					toolResultsDropped: 0,
+					blocksDropped: 1,
+					tokensFreed: 20_000,
+					...(action === "spotlight" ? { usedSpotlight: true } : {}),
+				};
+			},
+			queueCompactionSelfCheck: (_prompt, ordinal) => {
+				checks.push(ordinal);
+				return true;
+			},
+		});
+
+		await runThreshold();
+		expect(shakes).toBe(1);
+		expect(checks).toHaveLength(0);
+		await runThreshold();
+		expect(checks).toEqual([2]);
+		expect(shakes).toBe(1);
+	});
+
+	it("counts one fallback summary, not the failed Shake attempt plus the summary", async () => {
+		const checks: number[] = [];
+		let shakes = 0;
+		maintenance = createMaintenance({
+			methodOrder: ["shake", "soft"],
+			selfCheckInterval: 2,
+			shake: async () => {
+				shakes++;
+				return { mode: "elide", toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
+			},
+			queueCompactionSelfCheck: (_prompt, ordinal) => {
+				checks.push(ordinal);
+				return true;
+			},
+		});
+		stubCompact();
+
+		await runThreshold();
+		expect(shakes).toBe(1);
+		expect(lastCompaction()?.autoCompactionReason).toBe("threshold");
+		await runThreshold();
+		expect(checks).toEqual([2]);
+		expect(shakes).toBe(1);
+	});
+
+	it.each([
+		{ percent: 50, threshold: 50_000, earlyStart: 41_808 },
+		{ percent: 70, threshold: 70_000, earlyStart: 61_250 },
+	])(
+		"queues the Main checkpoint at the dynamic $percent% pre-threshold start, before speculation",
+		async ({ percent, threshold, earlyStart }) => {
+			const prompts: string[] = [];
+			const ordinals: number[] = [];
+			maintenance = createMaintenance({
+				selfCheckInterval: 1,
+				thresholdPercent: percent,
+				queueCompactionSelfCheck: (prompt, ordinal) => {
+					prompts.push(prompt);
+					ordinals.push(ordinal);
+					return true;
+				},
+			});
+			const compactSpy = stubCompact();
+
+			maintenance.maybeStartSpeculativeCompaction(earlyStart - 1, CONTEXT_WINDOW);
+			expect(prompts).toHaveLength(0);
+			expect(maintenance.speculationState).toBe("idle");
+
+			maintenance.maybeStartSpeculativeCompaction(earlyStart, CONTEXT_WINDOW);
+			expect(prompts).toHaveLength(1);
+			expect(ordinals).toEqual([1]);
+			expect(maintenance.speculationState).toBe("idle");
+			expect(compactSpy).not.toHaveBeenCalled();
+
+			// The hard threshold cannot outrun a checkpoint queued at the earlier
+			// boundary while the Main has not yet received/responded to it.
+			await runThreshold(threshold);
+			expect(compactSpy).not.toHaveBeenCalled();
+			expect(compactions()).toHaveLength(0);
+
+			persistSelfCheck(agent, sessionManager, prompts[0], ordinals[0]);
+			const reply = assistantMessage("Rechecked the request; continuing the remaining work.", model);
+			agent.appendMessage(reply);
+			sessionManager.appendMessage(reply);
+
+			// Once Main has responded, normal eager speculation resumes for the
+			// same cycle and the eventual compaction does not ask twice.
+			maintenance.maybeStartSpeculativeCompaction(earlyStart, CONTEXT_WINDOW);
+			await waitForState("armed");
+			await runThreshold(threshold);
+			expect(prompts).toHaveLength(1);
+			expect(lastCompaction()?.autoCompactionReason).toBe("threshold");
+		},
+	);
+
+	it("uses the real threshold before SnapCompact when async speculation is disabled", async () => {
+		const prompts: string[] = [];
+		const ordinals: number[] = [];
+		maintenance = createMaintenance({
+			asyncEnabled: false,
+			methodOrder: ["snapcompact"],
+			selfCheckInterval: 1,
+			queueCompactionSelfCheck: (prompt, ordinal) => {
+				prompts.push(prompt);
+				ordinals.push(ordinal);
+				return true;
+			},
+		});
+		const snapcompactSpy = stubSnapcompact();
+
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+		expect(prompts).toHaveLength(0);
+		expect(maintenance.speculationState).toBe("idle");
+		await runThreshold(THRESHOLD);
+		expect(ordinals).toEqual([1]);
+		expect(snapcompactSpy).not.toHaveBeenCalled();
+
+		persistSelfCheck(agent, sessionManager, prompts[0], ordinals[0]);
+		const reply = assistantMessage("Checkpoint completed before local compaction.", model);
+		agent.appendMessage(reply);
+		sessionManager.appendMessage(reply);
+		await runThreshold(THRESHOLD);
+		expect(prompts).toHaveLength(1);
+		expect(snapcompactSpy).toHaveBeenCalledTimes(1);
+		expect(lastCompaction()?.method).toBe("snapcompact");
+	});
+
+	it("does not trigger a threshold checkpoint for a cache bridge below the normal early band", async () => {
+		model = buildModel("anthropic", "claude-sonnet-4-5", 200_000);
+		const prompts: number[] = [];
+		let handoffs = 0;
+		const generateHandoffDocument = async () => {
+			handoffs++;
+			return "## Goal\nKeep working on the current task.\n";
+		};
+		const lastAssistantAt = (input: number) => {
+			const message = assistantMessage("waiting on tool", model);
+			message.usage = { ...message.usage, input, totalTokens: input + message.usage.output };
+			return message;
+		};
+		maintenance = createMaintenance({
+			methodOrder: ["handoff"],
+			selfCheckInterval: 1,
+			thresholdPercent: 95,
+			generateHandoffDocument,
+			findLastAssistantMessage: () => lastAssistantAt(30_000),
+			queueCompactionSelfCheck: (_prompt, ordinal) => {
+				prompts.push(ordinal);
+				return true;
+			},
+		});
+		expect(await maintenance.startBridgeCompaction()).toBe("armed");
+		expect(prompts).toHaveLength(0);
+		maintenance.cancelSpeculation();
+
+		maintenance = createMaintenance({
+			methodOrder: ["handoff"],
+			selfCheckInterval: 1,
+			thresholdPercent: 95,
+			generateHandoffDocument,
+			findLastAssistantMessage: () => lastAssistantAt(166_250),
+			queueCompactionSelfCheck: (_prompt, ordinal) => {
+				prompts.push(ordinal);
+				return true;
+			},
+		});
+		expect(await maintenance.startBridgeCompaction()).toBe("failed-unaccepted");
+		expect(prompts).toEqual([1]);
+		expect(handoffs).toBe(1);
+	});
+
+	it("retries an undelivered checkpoint after resume and recognizes a delivered one", async () => {
+		maintenance = createMaintenance({
+			selfCheckInterval: 2,
+		});
+		stubCompact();
+		await runThreshold();
+		expect(lastCompaction()?.autoCompactionReason).toBe("threshold");
+
+		// The next due ordinal survives compaction and session-manager recreation.
+		const undeliveredPrompts: string[] = [];
+		const undeliveredOrdinals: number[] = [];
+		maintenance = createMaintenance({
+			selfCheckInterval: 2,
+			queueCompactionSelfCheck: (prompt, ordinal) => {
+				undeliveredPrompts.push(prompt);
+				undeliveredOrdinals.push(ordinal);
+				return true;
+			},
+		});
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+		expect(undeliveredPrompts).toHaveLength(1);
+		expect(undeliveredOrdinals).toEqual([2]);
+
+		// A queued-but-never-delivered request has no durable marker, so resume retries it.
+		const retryPrompts: string[] = [];
+		const retryOrdinals: number[] = [];
+		maintenance = createMaintenance({
+			selfCheckInterval: 2,
+			queueCompactionSelfCheck: (prompt, ordinal) => {
+				retryPrompts.push(prompt);
+				retryOrdinals.push(ordinal);
+				return true;
+			},
+		});
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+		expect(retryPrompts).toHaveLength(1);
+
+		persistSelfCheck(agent, sessionManager, retryPrompts[0], retryOrdinals[0]);
+		const reply = assistantMessage("Checkpoint completed; continuing the task.", model);
+		sessionManager.appendMessage(reply);
+		agent.appendMessage(reply);
+
+		// The delivered hidden custom message is the persisted marker; the
+		// resumed maintenance instance must not queue a duplicate for ordinal 2.
+		const resumedPrompts: string[] = [];
+		maintenance = createMaintenance({
+			selfCheckInterval: 2,
+			queueCompactionSelfCheck: prompt => {
+				resumedPrompts.push(prompt);
+				return true;
+			},
+		});
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+		expect(resumedPrompts).toHaveLength(0);
+		await waitForState("armed");
+		maintenance.cancelSpeculation();
+	});
+
+	it("retries a canceled queued checkpoint after its prompt generation changes", async () => {
+		let generation = 0;
+		const prompts: number[] = [];
+		maintenance = createMaintenance({
+			selfCheckInterval: 1,
+			promptGeneration: () => generation,
+			queueCompactionSelfCheck: (_prompt, ordinal) => {
+				prompts.push(ordinal);
+				return true;
+			},
+		});
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+		expect(prompts).toEqual([1]);
+
+		generation++;
+		await runThreshold();
+		expect(prompts).toEqual([1, 1]);
+		expect(compactions()).toHaveLength(0);
+	});
+
+	it("retries a persisted checkpoint after the provider returns an error", async () => {
+		const prompts: number[] = [];
+		maintenance = createMaintenance({
+			selfCheckInterval: 1,
+			queueCompactionSelfCheck: (_prompt, ordinal) => {
+				prompts.push(ordinal);
+				return true;
+			},
+		});
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+		expect(prompts).toEqual([1]);
+
+		persistSelfCheck(agent, sessionManager, "Review the active task.", 1);
+		const failure = { ...assistantMessage("Provider request failed.", model), stopReason: "error" as const };
+		agent.appendMessage(failure);
+		sessionManager.appendMessage(failure);
+
+		// Resume through the journal to exercise cleanup of an unanswered failed call.
+		maintenance = createMaintenance({
+			selfCheckInterval: 1,
+			queueCompactionSelfCheck: (_prompt, ordinal) => {
+				prompts.push(ordinal);
+				return true;
+			},
+		});
+		await runThreshold();
+		expect(prompts).toEqual([1, 1]);
+		expect(compactions()).toHaveLength(0);
+	});
+
+	it("starts a fresh interval after a persisted reset boundary", async () => {
+		const prompts: number[] = [];
+		maintenance = createMaintenance({
+			selfCheckInterval: 2,
+			queueCompactionSelfCheck: (_prompt, ordinal) => {
+				prompts.push(ordinal);
+				return true;
+			},
+		});
+		stubCompact();
+		await runThreshold();
+		expect(lastCompaction()?.autoCompactionReason).toBe("threshold");
+		expect(prompts).toHaveLength(0);
+
+		sessionManager.appendResetBoundary();
+		appendSummarizableConversation();
+		maintenance = createMaintenance({
+			selfCheckInterval: 2,
+			queueCompactionSelfCheck: (_prompt, ordinal) => {
+				prompts.push(ordinal);
+				return true;
+			},
+		});
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+		expect(prompts).toHaveLength(0);
+		await waitForState("armed");
+		maintenance.cancelSpeculation();
 	});
 
 	it("applies an Anthropic snapshot after append-only growth without dropping its tail or new turns", async () => {
@@ -415,7 +831,7 @@ describe("async speculative compaction", () => {
 	});
 
 	it("routes speculative compaction through the session secret boundary", async () => {
-		model = { ...getBundledModel("openai", "gpt-5")!, contextWindow: CONTEXT_WINDOW };
+		model = buildModel("openai", "gpt-5");
 		authStorage.keys.setRuntime("openai", "test-key");
 		maintenance = createMaintenance({
 			methodOrder: ["remote"],
@@ -466,7 +882,7 @@ describe("async speculative compaction", () => {
 	});
 
 	it("keeps a shrinking native compaction even when its opaque ciphertext is large", async () => {
-		model = { ...getBundledModel("openai", "gpt-5")!, contextWindow: CONTEXT_WINDOW };
+		model = buildModel("openai", "gpt-5");
 		authStorage.keys.setRuntime("openai", "test-key");
 		maintenance = createMaintenance({ asyncEnabled: false, methodOrder: ["remote"] });
 		const nativeCompactionItem = { type: "compaction", encrypted_content: "opaque-native-state ".repeat(50_000) };
@@ -933,7 +1349,7 @@ describe("resolveSpeculationMethod", () => {
 	it("speculates past snapcompact when the model's wire strips image input", () => {
 		const settings = cfgCompaction.get(Settings.isolated({ "compaction.methodOrder": ["snapcompact", "soft"] }));
 		// Same declared input; only the second drops images on the wire.
-		expect(resolveSpeculationMethod(getBundledModel("anthropic", "claude-sonnet-4-5"), settings)).toBeUndefined();
-		expect(resolveSpeculationMethod(getBundledModel("fireworks", "deepseek-v4-flash"), settings)).toBe("soft");
+		expect(resolveSpeculationMethod(buildModel("anthropic", "claude-sonnet-4-5"), settings)).toBeUndefined();
+		expect(resolveSpeculationMethod(buildModel("fireworks", "deepseek-v4-flash"), settings)).toBe("soft");
 	});
 });

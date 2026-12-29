@@ -135,6 +135,10 @@ import {
 	isCustomMessageContent,
 	isUserAuthoredMessage,
 	replaceLiveMessages,
+	COMPACTION_SELF_CHECK_MESSAGE_TYPE,
+	COMPACTION_SELF_CHECK_CANCELLED_MESSAGE_TYPE,
+	extractActiveOperatorRequests,
+	operatorTitleText,
 	type CustomMessage,
 } from "./messages";
 import { type CompletionJournal, journalCompletion } from "./model-usage-journal";
@@ -162,12 +166,14 @@ import type { SessionProviderBoundary } from "./session-provider-boundary";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
 import experimentalContextNotesReminderPrompt from "../prompts/system/experimental-context-notes-reminder.md" with { type: "text" };
 import experimentalContextRolloverPrompt from "../prompts/system/experimental-context-rollover.md" with { type: "text" };
+import longTaskCompactionSelfCheckPrompt from "../prompts/system/long-task-compaction-self-check.md" with { type: "text" };
 import lengthStopRetryTemplate from "../prompts/system/length-stop-retry.md" with { type: "text" };
 
 import {
 	type CompactionSettings,
 	cfgCompactionAutoContinue,
 	cfgCompactionEnabled,
+	cfgCompactionLongTaskSelfCheckInterval,
 	cfgCompactionMethodOrder,
 	cfgCompactionV2RetainedMessageBudget,
 	cfgContextPromotionEnabled,
@@ -436,6 +442,9 @@ interface ArmedSpeculation {
 	contextTokensAtStart: number;
 }
 
+/** Durable marker for a successful threshold Shake/Spotlight, which rewrites context without a compaction entry. */
+const AUTO_THRESHOLD_SHAKE_MARKER_TYPE = "auto-threshold-shake";
+
 type CompactionProjectionArgs = {
 	summary: string;
 	shortSummary?: string;
@@ -568,6 +577,10 @@ export interface SessionMaintenanceHost {
 	hasExperimentalContextRolloverTools(): boolean;
 	takeExperimentalContextRolloverRequest(context: AgentTurnEndContext | undefined): boolean;
 	queueExperimentalContextNotesReminder(prompt: string): void;
+	/** Queue a model-visible checkpoint on the active Main turn; false leaves compaction unmodified. */
+	queueCompactionSelfCheck?(prompt: string, ordinal: number): boolean;
+	/** Start time for the current operator task, retained across compaction and resume. */
+	activeOperatorRequestStartedAt?(): number | undefined;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	/** Private UI channel: progress does not become a transcript/session event. */
@@ -797,6 +810,15 @@ export class SessionMaintenance {
 	/** Interrupted-turn resume withheld from a compaction `finally` because a claim was open; consumed by `release(false)`, {@link noteTurnStarted}, or the next manual pass. */
 	#deferredResumeGeneration: number | undefined;
 	#autoCompactionAbortController: AbortController | undefined;
+	#thresholdSelfCheckSessionId: string | undefined;
+	#thresholdSelfCheckBranchRevision = -1;
+	#thresholdSelfCheckResetStart = -1;
+	#thresholdSelfCheckLatestCompactionIndex = -2;
+	#thresholdCompactionCount = 0;
+	#thresholdSelfCheckState: "none" | "pending" | "checked" = "none";
+	#pendingThresholdSelfCheckOrdinal: number | undefined;
+	#pendingThresholdSelfCheckGeneration = -1;
+	#thresholdSelfCheckCancelledOrdinal: number | undefined;
 	/**
 	 * Live tool-loop contexts parked after mid-turn maintenance hit a no-progress
 	 * dead end. Membership suppresses the repeated rescue + warning while no cut
@@ -920,6 +942,206 @@ export class SessionMaintenance {
 
 	get #goalModeState(): GoalModeState | undefined {
 		return this.#host.goalModeState();
+	}
+
+	/** Load checkpoint state once per active branch/reset window. */
+	#loadThresholdSelfCheckState(): void {
+		const manager = this.#host.sessionManager;
+		const sessionId = manager.getSessionId();
+		const branchRevision = manager.branchNavigationRevision;
+		const resetStart = manager.getResetStartIndex();
+		const latestCompactionIndex = manager.getLatestCompactionIndex();
+		if (
+			this.#thresholdSelfCheckSessionId === sessionId &&
+			this.#thresholdSelfCheckBranchRevision === branchRevision &&
+			this.#thresholdSelfCheckResetStart === resetStart &&
+			this.#thresholdSelfCheckLatestCompactionIndex === latestCompactionIndex
+		)
+			return;
+		this.#thresholdSelfCheckSessionId = sessionId;
+		this.#thresholdSelfCheckBranchRevision = branchRevision;
+		this.#thresholdSelfCheckResetStart = resetStart;
+		this.#thresholdSelfCheckLatestCompactionIndex = latestCompactionIndex;
+		this.#thresholdCompactionCount = 0;
+		this.#thresholdSelfCheckState = "none";
+		this.#pendingThresholdSelfCheckOrdinal = undefined;
+		this.#thresholdSelfCheckCancelledOrdinal = undefined;
+
+		const entries = manager.getBranchView();
+		for (let index = Math.max(0, resetStart); index < entries.length; index++) {
+			const entry = entries[index]!;
+			if (entry.type === "compaction" && entry.autoCompactionReason === "threshold") {
+				this.#thresholdCompactionCount++;
+				this.#thresholdSelfCheckState = "none";
+				this.#pendingThresholdSelfCheckOrdinal = undefined;
+				this.#thresholdSelfCheckCancelledOrdinal = undefined;
+			} else if (
+				entry.type === "custom" &&
+				entry.customType === AUTO_THRESHOLD_SHAKE_MARKER_TYPE &&
+				isRecord(entry.data) &&
+				entry.data.reason === "threshold"
+			) {
+				this.#thresholdCompactionCount++;
+				this.#thresholdSelfCheckState = "none";
+				this.#pendingThresholdSelfCheckOrdinal = undefined;
+				this.#thresholdSelfCheckCancelledOrdinal = undefined;
+			} else if (entry.type === "custom" && entry.customType === COMPACTION_SELF_CHECK_CANCELLED_MESSAGE_TYPE) {
+				const ordinal = isRecord(entry.data) ? entry.data.compactionOrdinal : undefined;
+				if (ordinal === this.#thresholdCompactionCount + 1) {
+					this.#thresholdSelfCheckState = "none";
+					this.#pendingThresholdSelfCheckOrdinal = undefined;
+					this.#thresholdSelfCheckCancelledOrdinal = ordinal;
+				}
+			} else if (
+				entry.type === "custom_message" &&
+				this.#selfCheckOrdinal(entry) === this.#thresholdCompactionCount + 1
+			) {
+				const ordinal = this.#thresholdCompactionCount + 1;
+				this.#thresholdSelfCheckState = "pending";
+				this.#pendingThresholdSelfCheckOrdinal = ordinal;
+				this.#pendingThresholdSelfCheckGeneration = this.#host.promptGeneration();
+				this.#thresholdSelfCheckCancelledOrdinal = undefined;
+			} else if (
+				this.#thresholdSelfCheckState === "pending" &&
+				entry.type === "message" &&
+				entry.message.role === "assistant"
+			) {
+				if (this.#isSelfCheckResponse(entry.message)) {
+					this.#thresholdSelfCheckState = "checked";
+					this.#pendingThresholdSelfCheckOrdinal = undefined;
+					this.#thresholdSelfCheckCancelledOrdinal = undefined;
+				} else {
+					this.#thresholdSelfCheckState = "none";
+					this.#pendingThresholdSelfCheckOrdinal = undefined;
+					this.#thresholdSelfCheckCancelledOrdinal = this.#thresholdCompactionCount + 1;
+				}
+			}
+		}
+	}
+
+	#selfCheckOrdinal(message: AgentMessage | Extract<SessionEntry, { type: "custom_message" }>): number | undefined {
+		if ("role" in message) {
+			if (message.role !== "custom" || message.customType !== COMPACTION_SELF_CHECK_MESSAGE_TYPE) return undefined;
+		} else {
+			if (message.type !== "custom_message" || message.customType !== COMPACTION_SELF_CHECK_MESSAGE_TYPE)
+				return undefined;
+		}
+		const ordinal = isRecord(message.details) ? message.details.compactionOrdinal : undefined;
+		return typeof ordinal === "number" && Number.isSafeInteger(ordinal) && ordinal > 0 ? ordinal : undefined;
+	}
+
+	#isSelfCheckResponse(message: AgentMessage): boolean {
+		return message.role === "assistant" && (message.stopReason === "stop" || message.stopReason === "toolUse");
+	}
+
+	/** `pending` blocks compaction until Main has responded to its delivered custom checkpoint. */
+	#thresholdSelfCheckStatus(): "not-due" | "due" | "pending" | "checked" {
+		if (!this.#host.queueCompactionSelfCheck) return "not-due";
+		this.#loadThresholdSelfCheckState();
+		const ordinal = this.#thresholdCompactionCount + 1;
+		if (this.#thresholdSelfCheckState === "pending" && this.#pendingThresholdSelfCheckOrdinal === ordinal) {
+			const messages = this.#host.messages();
+			const checkpointIndex = messages.findLastIndex(message => this.#selfCheckOrdinal(message) === ordinal);
+			if (checkpointIndex >= 0) {
+				const response = messages.slice(checkpointIndex + 1).findLast(message => message.role === "assistant");
+				if (response) {
+					if (this.#isSelfCheckResponse(response)) {
+						this.#thresholdSelfCheckState = "checked";
+						this.#pendingThresholdSelfCheckOrdinal = undefined;
+						return "checked";
+					}
+					this.#thresholdSelfCheckState = "none";
+					this.#pendingThresholdSelfCheckOrdinal = undefined;
+					this.#thresholdSelfCheckCancelledOrdinal = ordinal;
+				}
+			}
+			if (this.#thresholdSelfCheckState === "pending") {
+				const generation = this.#host.promptGeneration();
+				if (generation !== this.#pendingThresholdSelfCheckGeneration) {
+					// Reload the active branch once on cancellation/turn change. A
+					// delivered marker with no response remains pending; a cancel entry
+					// clears it so the same ordinal can be retried.
+					this.#thresholdSelfCheckSessionId = undefined;
+					this.#loadThresholdSelfCheckState();
+					const reloadedState = this.#thresholdSelfCheckState as "none" | "pending" | "checked";
+					if (reloadedState === "checked") return "checked";
+					if (reloadedState === "pending" && this.#pendingThresholdSelfCheckOrdinal === ordinal) {
+						this.#pendingThresholdSelfCheckGeneration = generation;
+						return "pending";
+					}
+					if (this.#thresholdSelfCheckCancelledOrdinal === ordinal || checkpointIndex < 0) {
+						this.#thresholdSelfCheckState = "none";
+						this.#pendingThresholdSelfCheckOrdinal = undefined;
+					} else {
+						// The marker is still in active Agent memory but not journaled yet.
+						this.#thresholdSelfCheckState = "pending";
+						this.#pendingThresholdSelfCheckOrdinal = ordinal;
+						this.#pendingThresholdSelfCheckGeneration = generation;
+						return "pending";
+					}
+				} else {
+					return "pending";
+				}
+			}
+		}
+		if (this.#thresholdSelfCheckState === "checked") return "checked";
+		const interval = cfgCompactionLongTaskSelfCheckInterval.get(this.#host.settings);
+		if (!Number.isSafeInteger(interval) || interval < 1) return "not-due";
+		return ordinal % interval === 0 ? "due" : "not-due";
+	}
+
+	/** Reattach only this active task's operator requests and corrections. */
+	#longTaskSelfCheckPrompt(): string {
+		const manager = this.#host.sessionManager;
+		const active = extractActiveOperatorRequests(
+			manager.getBranchView(),
+			manager.getResetStartIndex(),
+			this.#host.activeOperatorRequestStartedAt?.(),
+		);
+		const inContextRequestCounts = new Map<string, number>();
+		for (const message of this.#host.messages()) {
+			const request = operatorTitleText(message);
+			if (request !== undefined) {
+				inContextRequestCounts.set(request, (inContextRequestCounts.get(request) ?? 0) + 1);
+			}
+		}
+		const missingRequests = active?.requests.filter(request => {
+			const count = inContextRequestCounts.get(request) ?? 0;
+			if (count === 0) return true;
+			inContextRequestCounts.set(request, count - 1);
+			return false;
+		});
+		return longTaskCompactionSelfCheckPrompt.replace(
+			"{{activeOperatorRequests}}",
+			() => missingRequests?.join("\n\n") ?? "",
+		);
+	}
+
+	/** Queue a due checkpoint; pending only in memory until delivery is journaled as a typed custom message. */
+	#queueThresholdSelfCheck(contextTokens?: number, contextWindow?: number): boolean {
+		const status = this.#thresholdSelfCheckStatus();
+		if (status === "pending") return true;
+		if (status !== "due") return false;
+		const ordinal = this.#thresholdCompactionCount + 1;
+		const prompt = this.#longTaskSelfCheckPrompt();
+		const window = contextWindow ?? this.#model?.contextWindow ?? 0;
+		const currentTokens = contextTokens ?? this.#estimateStoredContextTokens();
+		if (window > 0 && currentTokens + this.#tokenizer.countTokens(prompt) + 1_024 >= window) return false;
+		if (!this.#host.queueCompactionSelfCheck?.(prompt, ordinal)) return false;
+		this.cancelSpeculation();
+		this.#thresholdSelfCheckState = "pending";
+		this.#pendingThresholdSelfCheckOrdinal = ordinal;
+		this.#pendingThresholdSelfCheckGeneration = this.#host.promptGeneration();
+		return true;
+	}
+
+	/** Normal speculative threshold band; cache-bridge triggers below it are not long-task checkpoints. */
+	#thresholdSelfCheckBandReached(contextTokens: number | undefined, contextWindow?: number): boolean {
+		if (contextTokens === undefined) return false;
+		const window = contextWindow ?? this.#model?.contextWindow ?? 0;
+		if (window <= 0) return false;
+		const threshold = resolveThresholdTokens(window, this.#compactionSettings);
+		return contextTokens >= threshold - resolveSpeculationLeadTokens(threshold);
 	}
 
 	constructor(host: SessionMaintenanceHost) {
@@ -2338,6 +2560,13 @@ export class SessionMaintenance {
 		const branch = this.#host.sessionManager.getModelBranch();
 		const preparation = prepareCompaction(branch, settings, model, this.#tokenizer);
 		if (!preparation) return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+		if (
+			reason === "threshold" &&
+			options.explicitNewContextRequest !== true &&
+			this.#queueThresholdSelfCheck(options.triggerContextTokens ?? undefined, model.contextWindow ?? undefined)
+		) {
+			return COMPACTION_CHECK_NONE;
+		}
 		const sourceLeafId = branch.at(-1)?.id;
 		const sourceSessionId = this.#host.sessionId();
 		const sourceModel = `${model.provider}/${model.id}`;
@@ -2433,6 +2662,7 @@ export class SessionMaintenance {
 			await this.#commitCompactionEntry({
 				...result,
 				fromExtension: false,
+				autoCompactionReason: options.explicitNewContextRequest === true ? undefined : reason,
 				method: undefined,
 				codexCompaction: undefined,
 				advisorResetReason: "experimental-context-rollover",
@@ -2707,6 +2937,11 @@ export class SessionMaintenance {
 		if (contextTokens >= thresholdTokens) return; // real maintenance owns it now
 		const lead = resolveSpeculationLeadTokens(thresholdTokens);
 		if (thresholdTokens - contextTokens > lead) return;
+		// The checkpoint is attached to this existing dynamic early-start
+		// boundary, before the normal speculative summarizer can begin.
+		const selfCheck = this.#thresholdSelfCheckStatus();
+		if (selfCheck === "pending") return;
+		if (selfCheck === "due" && this.#queueThresholdSelfCheck(contextTokens, contextWindow)) return;
 		const current = this.#speculation;
 		if (current) {
 			// One run at a time; a bridge result waits for the boundary that commits it.
@@ -2823,16 +3058,26 @@ export class SessionMaintenance {
 	startBridgeCompaction(): Promise<CacheBridgeOutcome> {
 		const method = this.#bridgeMethod();
 		if (!method) return Promise.resolve("failed-unaccepted");
+		const lastAssistant = this.#host.findLastAssistantMessage();
+		const contextTokens = compactionContextTokens(
+			lastAssistant ? calculateContextTokens(lastAssistant.usage) : 0,
+			this.#estimateStoredContextTokens(),
+		);
+		const contextWindow = this.#model?.contextWindow ?? 0;
+		const selfCheck = this.#thresholdSelfCheckStatus();
+		if (
+			selfCheck === "pending" ||
+			(selfCheck === "due" &&
+				this.#thresholdSelfCheckBandReached(contextTokens, contextWindow) &&
+				this.#queueThresholdSelfCheck(contextTokens, contextWindow))
+		) {
+			return Promise.resolve("failed-unaccepted");
+		}
 		let run = this.#speculation;
 		if (run && run.method !== "soft") {
 			run.bridge = true;
 		} else {
 			this.cancelSpeculation();
-			const lastAssistant = this.#host.findLastAssistantMessage();
-			const contextTokens = compactionContextTokens(
-				lastAssistant ? calculateContextTokens(lastAssistant.usage) : 0,
-				this.#estimateStoredContextTokens(),
-			);
 			run = this.#startSpeculationRun(contextTokens, method, true);
 		}
 		const bridged = run;
@@ -2882,6 +3127,12 @@ export class SessionMaintenance {
 		});
 		if (!method) return false;
 		const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
+		const selfCheck = this.#thresholdSelfCheckStatus();
+		if (contextTokens >= thresholdTokens && (selfCheck === "due" || selfCheck === "pending")) {
+			// A large jump may skip the normal early-start band. Let the actual
+			// pass queue the checkpoint (or wait for its already queued prompt).
+			return false;
+		}
 		const graceCapTokens = Math.min(
 			thresholdTokens + resolveSpeculationLeadTokens(thresholdTokens),
 			contextWindow - SPECULATION_LEAD_MIN_TOKENS,
@@ -3141,11 +3392,13 @@ export class SessionMaintenance {
 		fromExtension: boolean;
 		preserveData: Record<string, unknown> | undefined;
 		method: CompactionMethod | undefined;
+		autoCompactionReason?: "overflow" | "threshold" | "idle" | "incomplete";
 		idle?: CompactionEntry["idle"];
 		codexCompaction: CodexCompactionContext | undefined;
 		providerReplayThroughEntryId?: string;
 		advisorResetReason: string;
 	}): Promise<CompactionEntry | undefined> {
+		if (args.autoCompactionReason === "threshold") this.#loadThresholdSelfCheckState();
 		// Built before the append so `tokensAfter` counts the snapshot appended after the entry: a later
 		// correction of the entry would rewrite the whole session file.
 		const evalStateContext = this.#host.evalStateContextMessage();
@@ -3160,6 +3413,7 @@ export class SessionMaintenance {
 				fromExtension: args.fromExtension,
 				preserveData: args.preserveData,
 				method: args.method,
+				autoCompactionReason: args.autoCompactionReason,
 				idle: args.idle,
 				providerReplayThroughEntryId: args.providerReplayThroughEntryId,
 				tokensAfter:
@@ -3168,6 +3422,12 @@ export class SessionMaintenance {
 						: this.#projectCompactedContextTokens(projectionArgs),
 			},
 		);
+		if (args.autoCompactionReason === "threshold") {
+			this.#thresholdCompactionCount++;
+			this.#thresholdSelfCheckState = "none";
+			this.#pendingThresholdSelfCheckOrdinal = undefined;
+			this.#thresholdSelfCheckCancelledOrdinal = undefined;
+		}
 		if (evalStateContext) this.#host.sessionManager.appendMessage(evalStateContext);
 		// A committed compaction starts a new cycle; remote compaction gets a fresh try.
 		this.#failedRemoteSpeculation = undefined;
@@ -6548,6 +6808,27 @@ export class SessionMaintenance {
 				? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION
 				: COMPACTION_CHECK_NONE;
 		}
+		// The selected method is runnable, so this is an actual threshold pass
+		// rather than a promotion, unavailable-method, or fixed-context no-op.
+		// Queue a Main turn before even local SnapCompact or a speculative/remote
+		// summarizer can consume the task context.
+		const selfCheck = this.#thresholdSelfCheckStatus();
+		const bridgeInNormalBand =
+			!options.bridgeSpeculation ||
+			this.#thresholdSelfCheckBandReached(
+				options.triggerContextTokens ?? undefined,
+				this.#model?.contextWindow ?? undefined,
+			);
+		if (
+			reason === "threshold" &&
+			(selfCheck === "pending" || (selfCheck === "due" && bridgeInNormalBand)) &&
+			this.#queueThresholdSelfCheck(
+				options.triggerContextTokens ?? undefined,
+				this.#model?.contextWindow ?? undefined,
+			)
+		) {
+			return COMPACTION_CHECK_NONE;
+		}
 
 		// A speculative pass may have already produced this compaction's summary
 		// in the background. Claiming consumes the slot either way: an in-flight
@@ -6667,6 +6948,12 @@ export class SessionMaintenance {
 							: undefined),
 					action,
 					reason,
+					includeInLongTaskSelfCheckCycle:
+						!options.bridgeSpeculation ||
+						this.#thresholdSelfCheckBandReached(
+							options.triggerContextTokens ?? undefined,
+							this.#model?.contextWindow ?? undefined,
+						),
 					willRetry,
 					generation,
 					shouldAutoContinue,
@@ -7518,6 +7805,7 @@ export class SessionMaintenance {
 		providerReplayThroughEntryId?: string;
 		action: "context-full" | "handoff" | "snapcompact" | "remote" | "smolscan";
 		reason: "overflow" | "threshold" | "idle" | "incomplete";
+		includeInLongTaskSelfCheckCycle?: boolean;
 		willRetry: boolean;
 		generation: number;
 		shouldAutoContinue: boolean;
@@ -7559,6 +7847,7 @@ export class SessionMaintenance {
 			preserveData: args.preserveData,
 			codexCompaction: args.codexCompaction,
 			method: args.method,
+			autoCompactionReason: args.includeInLongTaskSelfCheckCycle === false ? undefined : reason,
 			idle:
 				reason === "idle"
 					? { trigger: args.idleTrigger ?? "idle-timer", fallbackFrom: args.fallbackFromMethod }
@@ -7987,6 +8276,17 @@ export class SessionMaintenance {
 					detachPostCommit,
 				);
 				return "fallback";
+			}
+			if (reason === "threshold" && reclaimed) {
+				this.#loadThresholdSelfCheckState();
+				this.#host.sessionManager.appendCustomEntry(AUTO_THRESHOLD_SHAKE_MARKER_TYPE, {
+					reason: "threshold",
+					action,
+				});
+				this.#thresholdCompactionCount++;
+				this.#thresholdSelfCheckState = "none";
+				this.#pendingThresholdSelfCheckOrdinal = undefined;
+				this.#thresholdSelfCheckCancelledOrdinal = undefined;
 			}
 			await emitAuto(
 				{

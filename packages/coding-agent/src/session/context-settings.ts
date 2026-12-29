@@ -322,6 +322,25 @@ export const cfgCompactionAsyncEnabled = register({
 	},
 });
 
+export const cfgCompactionLongTaskSelfCheckInterval = register({
+	id: "compaction.longTaskSelfCheckInterval",
+	type: "number",
+	default: 5,
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Long-Task Self-Check Interval",
+		description:
+			"Before every Nth threshold-driven automatic compaction, have the active Main re-check the original request, later corrections, and remaining work. Must be a positive integer.",
+	},
+	validate: raw => {
+		if (raw === undefined) return;
+		if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 1) {
+			throw new Error("compaction.longTaskSelfCheckInterval must be a positive integer");
+		}
+	},
+});
+
 // No default: an unset reserve tells the compaction layer the user never
 // chose one, so small-window recovery may swap in the proportional reserve
 // (see resolveBudgetReserveTokens). A materialized 16384 here would make

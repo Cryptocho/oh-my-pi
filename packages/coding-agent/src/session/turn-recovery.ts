@@ -47,6 +47,8 @@ import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with 
 import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-function-call-retry.md" with { type: "text" };
 import preciseCompletionContinueTemplate from "../prompts/system/precise-completion-continue.md" with { type: "text" };
 import streamStallContinueTemplate from "../prompts/system/stream-stall-continue.md" with { type: "text" };
+import unexpectedStopSelfCheckTemplate from "../prompts/system/unexpected-stop-self-check.md" with { type: "text" };
+import unexpectedStopSelfCheckContinueTemplate from "../prompts/system/unexpected-stop-self-check-continue.md" with { type: "text" };
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
 import {
 	AUTO_THINKING,
@@ -72,7 +74,7 @@ import {
 	renderComposerPredictionPrompt,
 	resolveComposerPredictionModel,
 } from "./composer-prediction";
-import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "./model-usage-journal";
+import { COMPLETION_TEXT_MAX_CHARS, completionRecord, journalCompletion } from "./model-usage-journal";
 import {
 	classifyPreciseStop,
 	extractPreciseTurnFacts,
@@ -84,6 +86,7 @@ import {
 	isEmptyAssistantStop,
 	isEmptyErrorTurn,
 	isUserAuthoredMessage,
+	extractActiveOperatorRequests,
 	operatorTitleText,
 } from "./messages";
 import {
@@ -119,7 +122,7 @@ import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { journalJudgmentUsage } from "../judgment";
-import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-stop-classifier";
+import { isUnexpectedStopCandidate } from "./unexpected-stop-candidate";
 
 import {
 	cfgFeaturesPrecise,
@@ -133,11 +136,10 @@ import {
 } from "./settings";
 
 const UNEXPECTED_STOP_MAX_RETRIES = 3;
-// Gateway-routed judges can take ~12s (observed: bifrost judge YES at 12.2s
-// while the client aborted at 4s, dropping the verdict and skipping the nudge).
-// Matches the 15s judgment-adjacent budgets (auth-gateway strict probe,
-// auto-graph pick) so a slow-but-healthy verdict still lands.
-const UNEXPECTED_STOP_TIMEOUT_MS = 15_000;
+// Side completion checks can take several seconds on provider gateways. Keep
+// one shared cap for the executing-model self-check and precise-completion pass.
+const STOP_CHECK_TIMEOUT_MS = 15_000;
+const STOP_SELF_CHECK_MAX_COMPACTED_TOOL_CALLS = 12;
 const EMPTY_STOP_MAX_RETRIES = 3;
 const MALFORMED_FUNCTION_CALL_MAX_RETRIES = 3;
 const STREAM_STALL_CONTINUE_MAX_RETRIES = 3;
@@ -177,6 +179,22 @@ const GENERIC_ABORT_MESSAGES: Record<string, true> = {
 
 function hasNonWhitespace(value: string): boolean {
 	return NON_WHITESPACE_RE.test(value);
+}
+
+function parseStopSelfCheck(
+	reply: string,
+):
+	| { status: "complete" }
+	| { status: "incomplete"; remainingWork: string }
+	| { status: "blocked"; reason: string }
+	| undefined {
+	const trimmed = reply.trim();
+	if (/^COMPLETE\s*$/i.test(trimmed)) return { status: "complete" };
+	const incomplete = trimmed.match(/^INCOMPLETE(?:\s*:\s*|\s*\r?\n)([\s\S]+)$/i);
+	if (incomplete) return { status: "incomplete", remainingWork: incomplete[1]!.trim() };
+	const blocked = trimmed.match(/^(?:BLOCKED|PAUSED)(?:\s*:\s*|\s*\r?\n)([\s\S]+)$/i);
+	if (blocked) return { status: "blocked", reason: blocked[1]!.trim() };
+	return undefined;
 }
 
 /**
@@ -426,6 +444,9 @@ export interface TurnRecoveryHost {
 	hasQueuedMessages?(): boolean;
 	runEphemeralTurn?(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
 	ephemeralMaxTokensPreservesRequest?(): boolean;
+	stopSelfCheckRequestStartTime?(): number | undefined;
+	canRunStopSelfCheck?(): boolean;
+	recordStopSelfCheckCost?(cost: number): void;
 	emitNotice?(level: "info" | "warning" | "error", message: string, source?: string): void;
 }
 
@@ -439,7 +460,7 @@ export interface TurnRecoveryOptions {
 	 * Test seam so the slow-verdict boundary runs in milliseconds instead of
 	 * seconds; production never sets it.
 	 */
-	unexpectedStopJudgeTimeoutMs?: number;
+	stopCheckTimeoutMs?: number;
 }
 
 type PendingRetryError = {
@@ -452,6 +473,15 @@ type PendingRetryError = {
 
 /** How a retry saga's pending error entries are annotated when it closes. */
 type RetryErrorCompletion = { status: "recovered"; supersedingMessage: AssistantMessage } | { status: "superseded" };
+
+/** Whether the terminal stop was handled by recovery, a self-check, or neither. */
+export type UnexpectedStopOutcome = "continued" | "self-checked" | "skipped";
+
+interface StopSelfCheckContext {
+	operatorRequests: string[];
+	compactedToolCalls: ({ tool: string; result: "success" | "error" | "unknown" } | { omittedEarlierCalls: true })[];
+	goalState?: { status: string; objective: string; tokensUsed: number; tokenBudget?: number };
+}
 
 /** The `auto_retry_end` a closing retry saga publishes; its `retryErrors` come from the close itself. */
 type RetrySagaEnd = Omit<Extract<AgentSessionEvent, { type: "auto_retry_end" }>, "type" | "retryErrors">;
@@ -481,7 +511,7 @@ type IssuedProviderAssistantMessage = AssistantMessage & { [kUsageLimitRequestPr
 /** Owns terminal-stop recovery, automatic retries, and fallback routing. */
 export class TurnRecovery {
 	readonly #host: TurnRecoveryHost;
-	readonly #unexpectedStopJudgeTimeoutMs: number;
+	readonly #stopCheckTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
 	/**
@@ -606,7 +636,7 @@ export class TurnRecovery {
 
 	constructor(host: TurnRecoveryHost, options: TurnRecoveryOptions = {}) {
 		this.#host = host;
-		this.#unexpectedStopJudgeTimeoutMs = options.unexpectedStopJudgeTimeoutMs ?? UNEXPECTED_STOP_TIMEOUT_MS;
+		this.#stopCheckTimeoutMs = options.stopCheckTimeoutMs ?? STOP_CHECK_TIMEOUT_MS;
 		if (options.initialRetryFallback) {
 			this.#activeRetryFallback = {
 				...options.initialRetryFallback,
@@ -891,8 +921,8 @@ export class TurnRecovery {
 		return this.#handleEmptyAssistantStop(message);
 	}
 
-	/** Classifies suspicious terminal stops and schedules bounded recovery. */
-	handleUnexpectedAssistantStop(message: AssistantMessage): Promise<boolean> {
+	/** Self-checks task work at the terminal stop boundary and schedules bounded recovery. */
+	handleUnexpectedAssistantStop(message: AssistantMessage): Promise<UnexpectedStopOutcome> {
 		return this.#handleUnexpectedAssistantStop(message);
 	}
 
@@ -1493,14 +1523,17 @@ export class TurnRecovery {
 			maxRetries: EMPTY_STOP_MAX_RETRIES,
 		});
 	}
-	async #handleUnexpectedAssistantStop(assistantMessage: AssistantMessage): Promise<boolean> {
+	async #handleUnexpectedAssistantStop(assistantMessage: AssistantMessage): Promise<UnexpectedStopOutcome> {
 		const mode = cfgFeaturesUnexpectedStopDetection.get(this.#host.settings);
 		if (mode === "none") {
-			return false;
+			this.#unexpectedStopRetryCount = 0;
+			return "skipped";
 		}
 		if (!isUnexpectedStopCandidate(assistantMessage)) {
-			this.#unexpectedStopRetryCount = 0;
-			return false;
+			if (!assistantMessage.content.some(content => content.type === "toolCall")) {
+				this.#unexpectedStopRetryCount = 0;
+			}
+			return "skipped";
 		}
 
 		const text = assistantMessage.content
@@ -1508,57 +1541,125 @@ export class TurnRecovery {
 			.map(content => content.text)
 			.join("\n");
 
-		// A thinking-only terminal turn has no visible assistant message, so both
-		// mechanical and smart modes retry it directly, whether or not the provider
-		// exposed its reasoning text. Only a turn with visible text is gated on the
-		// mode and the judge. Tool-call turns never reach this path:
-		// isUnexpectedStopCandidate excludes them, including forced tools.
+		// Thinking-only stops have no visible answer to self-check, so both
+		// mechanical and smart modes retry them directly. A tool call is already
+		// an action, so candidate detection excludes tool-call turns.
 		if (hasNonWhitespace(text)) {
 			if (mode === "mechanical") {
 				this.#unexpectedStopRetryCount = 0;
-				return false;
+				return "skipped";
 			}
-			// This turn answers a stop nudge, which demands the next tool call or
-			// the final answer. Visible text without a tool call is that final
-			// answer; judging it again only chains no-op "nothing more to add" turns.
-			if (this.#unexpectedStopRetryCount > 0) {
+			const context = this.#stopSelfCheckContext();
+			if (!context) {
 				this.#unexpectedStopRetryCount = 0;
-				return false;
+				return "skipped";
 			}
-			const controller = new AbortController();
-			const timeout = setTimeout(() => controller.abort(), this.#unexpectedStopJudgeTimeoutMs);
-			// Esc/session teardown must interrupt the extended judge wait: link the
-			// live session abort so abort() drains agent_end maintenance instead of
-			// blocking on a verdict the user no longer wants.
+			if (this.#unexpectedStopRetryCount >= UNEXPECTED_STOP_MAX_RETRIES) {
+				logger.warn("Assistant stop self-check reached continuation cap", {
+					attempts: this.#unexpectedStopRetryCount,
+					model: assistantMessage.model,
+					provider: assistantMessage.provider,
+				});
+				this.#unexpectedStopRetryCount = 0;
+				return "self-checked";
+			}
+
+			const runEphemeralTurn = this.#host.runEphemeralTurn;
+			const model = this.#host.model();
+			if (!runEphemeralTurn || !model || this.#host.canRunStopSelfCheck?.() === false) {
+				this.#unexpectedStopRetryCount = 0;
+				return "skipped";
+			}
+
+			const generation = this.#host.promptGeneration();
 			const sessionSignal = this.#host.unexpectedStopAbortSignal?.();
+			const isSuperseded = (): boolean => this.#stopSelfCheckSuperseded(generation, sessionSignal);
+			if (isSuperseded()) {
+				this.#unexpectedStopRetryCount = 0;
+				return "skipped";
+			}
+
+			const controller = new AbortController();
+			const timeout = setTimeout(() => controller.abort(), this.#stopCheckTimeoutMs);
 			const onSessionAbort = (): void => controller.abort();
 			sessionSignal?.addEventListener("abort", onSessionAbort, { once: true });
-			const stop = { message: text, request: this.#latestOperatorRequest() };
-			let classification: boolean | undefined;
+			let selfCheck: string | undefined;
+			const reportUsage = journalCompletion(this.#host.sessionManager, {
+				purpose: "unexpected-stop-self-check",
+				usageOnly: true,
+			});
 			try {
-				classification = await classifyUnexpectedStop(stop, {
-					settings: this.#host.settings,
-					registry: this.#host.modelRegistry,
-					sessionId: this.#host.sessionId(),
-					model: this.#host.model() ?? undefined,
-					metadataResolver: (provider: string) => this.#host.agent.metadataForProvider(provider),
-					onUsage: journalJudgmentUsage(this.#host.sessionManager),
-					telemetry: this.#host.agent.telemetry,
+				const reply = await runEphemeralTurn({
+					promptText: prompt.render(unexpectedStopSelfCheckTemplate, {
+						operatorRequests: JSON.stringify(context.operatorRequests, null, 2),
+						compactedWorkEvidence: JSON.stringify(context.compactedToolCalls, null, 2),
+						goalState: JSON.stringify(context.goalState ?? null, null, 2),
+					}),
+					onUsage: usage => {
+						reportUsage?.(usage);
+						this.#host.recordStopSelfCheckCost?.(usage.usage.cost.total);
+					},
 					signal: controller.signal,
 				});
+				selfCheck = reply.replyText;
+			} catch (error) {
+				if (!controller.signal.aborted) {
+					logger.debug("unexpected-stop: executing-model self-check failed", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+				if (isSuperseded()) {
+					this.#unexpectedStopRetryCount = 0;
+					return "skipped";
+				}
+				// One failed self-check should not fall through to the separate precise
+				// completion judge and charge a second terminal check.
+				return "self-checked";
 			} finally {
 				clearTimeout(timeout);
 				sessionSignal?.removeEventListener("abort", onSessionAbort);
 			}
 
-			// The classifier maps aborts to undefined (no-retry); a session abort
-			// during the wait must also skip the retry counter and the nudge.
-			if (classification !== true || sessionSignal?.aborted === true) {
+			if (isSuperseded()) {
 				this.#unexpectedStopRetryCount = 0;
-				return false;
+				return "skipped";
 			}
+
+			const parsed = parseStopSelfCheck(selfCheck ?? "");
+			if (parsed?.status === "complete") {
+				this.#unexpectedStopRetryCount = 0;
+				return "self-checked";
+			}
+			if (parsed?.status === "blocked") {
+				this.#unexpectedStopRetryCount = 0;
+				return "self-checked";
+			}
+			if (parsed?.status !== "incomplete" || !parsed.remainingWork) {
+				logger.debug("unexpected-stop: executing-model self-check returned no actionable verdict");
+				this.#unexpectedStopRetryCount = 0;
+				return "self-checked";
+			}
+
+			this.#unexpectedStopRetryCount++;
+			this.#host.agent.appendMessage({
+				role: "developer",
+				content: [
+					{
+						type: "text",
+						text: this.#unexpectedStopRetryReminder(parsed.remainingWork),
+					},
+				],
+				attribution: "agent",
+				timestamp: Date.now(),
+			});
+			this.#host.scheduleAgentContinue({
+				source: "unexpected-stop-self-check",
+				generation,
+			});
+			return "continued";
 		}
 
+		// Mechanical recovery for a thinking-only stop remains unchanged.
 		this.#unexpectedStopRetryCount++;
 		if (this.#unexpectedStopRetryCount > UNEXPECTED_STOP_MAX_RETRIES) {
 			logger.warn("Assistant returned unexpected stop after retry cap", {
@@ -1567,7 +1668,7 @@ export class TurnRecovery {
 				provider: assistantMessage.provider,
 			});
 			this.#unexpectedStopRetryCount = 0;
-			return false;
+			return "skipped";
 		}
 
 		this.#host.agent.appendMessage({
@@ -1580,23 +1681,110 @@ export class TurnRecovery {
 			source: "unexpected-stop-retry",
 			generation: this.#host.promptGeneration(),
 		});
-		return true;
+		return "continued";
 	}
 
-	/** The operator's latest typed request, which a text-only stop is judged against. */
-	#latestOperatorRequest(): string | undefined {
-		const messages = this.#host.agent.state.messages;
-		for (let i = messages.length - 1; i >= 0; i--) {
-			const request = operatorTitleText(messages[i]!);
-			if (request !== undefined) return request;
+	#stopSelfCheckSuperseded(generation: number, signal?: AbortSignal): boolean {
+		const goal = this.#host.getGoalModeState?.()?.goal;
+		return (
+			signal?.aborted === true ||
+			this.#host.abortInProgress() ||
+			this.#host.isDisposed() ||
+			this.#host.isCompacting() ||
+			this.#host.promptGeneration() !== generation ||
+			this.#host.hasQueuedMessages?.() === true ||
+			goal?.status === "paused" ||
+			goal?.status === "budget-limited" ||
+			(goal?.status === "active" && goal.tokenBudget !== undefined && goal.tokensUsed >= goal.tokenBudget)
+		);
+	}
+
+	/** Exact active-task requests and bounded actual tool calls that compaction removed. */
+	#stopSelfCheckContext(): StopSelfCheckContext | undefined {
+		if (this.#host.agentKind?.() === "sub" || this.#host.hasQueuedMessages?.() === true) return undefined;
+		const branch = this.#host.sessionManager.getBranchView();
+		const resetStart = this.#host.sessionManager.getResetStartIndex();
+		const activeRequest = extractActiveOperatorRequests(
+			branch,
+			resetStart,
+			this.#host.stopSelfCheckRequestStartTime?.(),
+		);
+		if (!activeRequest) return undefined;
+
+		const inContextRequestCounts = new Map<string, number>();
+		for (const message of this.#host.agent.state.messages) {
+			const request = operatorTitleText(message);
+			if (request !== undefined) {
+				inContextRequestCounts.set(request, (inContextRequestCounts.get(request) ?? 0) + 1);
+			}
 		}
-		return undefined;
+		const compactedRequests = activeRequest.requests.filter(request => {
+			const count = inContextRequestCounts.get(request) ?? 0;
+			if (count === 0) return true;
+			inContextRequestCounts.set(request, count - 1);
+			return false;
+		});
+
+		const compactionIndex = this.#host.sessionManager.getLatestCompactionIndex();
+		const compactedToolResults = new Map<string, "success" | "error">();
+		const compactedToolCallsReverse: Array<{ tool: string; result: "success" | "error" | "unknown" }> = [];
+		let omittedCompactedCalls = false;
+		for (let index = Math.min(compactionIndex - 1, branch.length - 1); index >= activeRequest.startIndex; index--) {
+			const entry = branch[index]!;
+			if (entry.type !== "message") continue;
+			if (entry.message.role === "toolResult") {
+				compactedToolResults.set(entry.message.toolCallId, entry.message.isError ? "error" : "success");
+				continue;
+			}
+			if (entry.message.role !== "assistant") continue;
+			for (const content of entry.message.content) {
+				if (content.type !== "toolCall") continue;
+				if (compactedToolCallsReverse.length < STOP_SELF_CHECK_MAX_COMPACTED_TOOL_CALLS) {
+					compactedToolCallsReverse.push({
+						tool: content.name,
+						result: compactedToolResults.get(content.id) ?? "unknown",
+					});
+				} else {
+					omittedCompactedCalls = true;
+				}
+			}
+		}
+
+		const goal = this.#host.getGoalModeState?.()?.goal;
+		const requestStartedAt = this.#host.stopSelfCheckRequestStartTime?.();
+		const goalChanged =
+			goal !== undefined &&
+			(requestStartedAt === undefined || goal.updatedAt >= requestStartedAt) &&
+			goal.status !== "dropped" &&
+			goal.status !== "paused" &&
+			goal.status !== "budget-limited";
+
+		const compactedToolCalls: StopSelfCheckContext["compactedToolCalls"] = compactedToolCallsReverse.reverse();
+		if (omittedCompactedCalls) {
+			compactedToolCalls.unshift({ omittedEarlierCalls: true });
+		}
+		return {
+			operatorRequests: compactedRequests,
+			compactedToolCalls,
+			...(goalChanged && goal
+				? {
+						goalState: {
+							status: goal.status,
+							objective: goal.objective,
+							tokensUsed: goal.tokensUsed,
+							tokenBudget: goal.tokenBudget,
+						},
+					}
+				: {}),
+		};
 	}
 
-	#unexpectedStopRetryReminder(): string {
-		return prompt.render(unexpectedStopRetryTemplate, {
+	#unexpectedStopRetryReminder(remainingWork?: string): string {
+		const template = remainingWork ? unexpectedStopSelfCheckContinueTemplate : unexpectedStopRetryTemplate;
+		return prompt.render(template, {
 			retryCount: this.#unexpectedStopRetryCount,
 			maxRetries: UNEXPECTED_STOP_MAX_RETRIES,
+			...(remainingWork ? { remainingWork } : {}),
 		});
 	}
 
@@ -1650,7 +1838,7 @@ export class TurnRecovery {
 		const leafId = this.#host.sessionManager.getLeafId();
 		const sessionId = this.#host.sessionManager.getSessionId();
 		const predictionController = new AbortController();
-		const predictionTimeout = setTimeout(() => predictionController.abort(), this.#unexpectedStopJudgeTimeoutMs);
+		const predictionTimeout = setTimeout(() => predictionController.abort(), this.#stopCheckTimeoutMs);
 		const onPredictionAbort = (): void => predictionController.abort();
 		sessionSignal?.addEventListener("abort", onPredictionAbort, { once: true });
 
@@ -1734,7 +1922,7 @@ export class TurnRecovery {
 		}
 
 		const judgeController = new AbortController();
-		const judgeTimeout = setTimeout(() => judgeController.abort(), this.#unexpectedStopJudgeTimeoutMs);
+		const judgeTimeout = setTimeout(() => judgeController.abort(), this.#stopCheckTimeoutMs);
 		const onJudgeAbort = (): void => judgeController.abort();
 		sessionSignal?.addEventListener("abort", onJudgeAbort, { once: true });
 

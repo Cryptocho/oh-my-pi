@@ -363,6 +363,8 @@ export interface CompactionEntry<T = unknown> extends CoreCompactionEntry<T>, Se
 	type: "compaction";
 	/** Estimated context tokens after the rewrite (display metadata). */
 	tokensAfter?: number;
+	/** Why this entry was created by the automatic maintenance pipeline; absent for manual compaction. */
+	autoCompactionReason?: "overflow" | "threshold" | "idle" | "incomplete";
 	/** Method that produced this entry; absent on legacy sessions and extension-provided compactions. */
 	method?: CompactionMethod;
 	/** Idle cause belongs to the summary, not a second display message. */

@@ -1149,7 +1149,7 @@ export const cfgFeaturesUnexpectedStopDetection = register({
 		group: "Agent",
 		label: "Unexpected Stops",
 		description:
-			"Automatically recover when the assistant stops without a visible message. Smart also classifies text-only stops with a small model.",
+			"Automatically recover when the assistant stops without a visible message. Smart asks the active model to self-check Main text-only turns before they settle.",
 		options: [
 			{ value: "none", label: "None", description: "Disabled" },
 			{
@@ -1160,7 +1160,7 @@ export const cfgFeaturesUnexpectedStopDetection = register({
 			{
 				value: "smart",
 				label: "Smart",
-				description: "Mechanical + small-model classification of text-only stops",
+				description: "Mechanical + active-model self-check with bounded continuation for missing requested work",
 			},
 		],
 	},

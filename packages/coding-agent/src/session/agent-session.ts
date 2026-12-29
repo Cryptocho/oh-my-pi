@@ -480,8 +480,11 @@ import {
 import {
 	assistantTurnDelivered,
 	type BashExecutionMessage,
+	ACTIVE_OPERATOR_REQUEST_START_ENTRY_TYPE,
+	activeOperatorRequestStartedAt,
 	buildReplanTitleContext,
 	buildTitleDriftTurns,
+	COMPACTION_SELF_CHECK_CANCELLED_MESSAGE_TYPE,
 	projectSkillPromptText,
 	readSkillPromptDetails,
 	CHECKPOINT_ACTIVE_REMINDER_TYPE,
@@ -496,6 +499,7 @@ import {
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	type InterruptedThinkingDetails,
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
+	COMPACTION_SELF_CHECK_MESSAGE_TYPE,
 	TAN_RESULT_MESSAGE_TYPE,
 	RESTORED_SUBAGENTS_MESSAGE_TYPE,
 	isEmptyErrorTurn,
@@ -1789,6 +1793,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		},
 	};
 	#promptSequence = 0;
+	/** Unaccepted direct prompt's request boundary; discarded on rejection or session/branch change. */
+	#pendingStopSelfCheckRequestStartAt:
+		| {
+				timestamp: number;
+				promptGeneration: number;
+				sessionId: string;
+				resetStart: number;
+				branchNavigationRevision: number;
+		  }
+		| undefined;
 	#skippedPostTurnSpeculationCompletion: Promise<void> | undefined;
 	#inFlightSettledCallbacks: Array<() => void | Promise<void>> = [];
 	readonly #secrets: SessionSecrets;
@@ -2616,6 +2630,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				isHiddenUserCompanion(previous) && (isHiddenUserCompanion(next) || isUserQueuedMessage(next)),
 		);
 		this.sessionManager = config.sessionManager;
+		this.#removeCancelledCompactionSelfChecksFromContext();
 		this.settings = config.settings;
 		this.memoryAgentDir = config.memoryAgentDir;
 		this.#promptPreset = config.promptPreset ?? DEFAULT_PROMPT_PRESET;
@@ -2841,13 +2856,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The SDK supplies its configured side stream; the generic fallback is for explicit side requests.
 			runEphemeralTurn: config.sideStreamFn ? args => this.runEphemeralTurn(args) : undefined,
 			ephemeralMaxTokensPreservesRequest: () => this.ephemeralMaxTokensPreservesRequest(),
+			stopSelfCheckRequestStartTime: () => this.#activeOperatorRequestStartedAt(),
+			canRunStopSelfCheck: () => this.#costGate.check() === undefined,
+			recordStopSelfCheckCost: cost => this.#costGate.record(cost),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 		};
 		this.#fallbackChainValidationDeferred = config.deferRetryFallbackValidation === true;
 		this.#recovery = new TurnRecovery(recoveryHost, {
 			initialRetryFallback: config.initialRetryFallback,
 			deferFallbackChainValidation: this.#fallbackChainValidationDeferred,
-			unexpectedStopJudgeTimeoutMs: config.unexpectedStopJudgeTimeoutMs,
+			stopCheckTimeoutMs: config.stopCheckTimeoutMs,
 		});
 		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async signal => {
 			if (
@@ -3506,6 +3524,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			messages: () => this.messages,
 			baseSystemPrompt: () => this.#tools.baseSystemPrompt,
 			goalModeState: () => this.#goalModeState,
+			activeOperatorRequestStartedAt: () => this.#activeOperatorRequestStartedAt(),
 			nonMessageTokenSource: () => this,
 			hasExperimentalContextRolloverTools: () => {
 				const enabled = this.#tools.getEnabledToolNames();
@@ -3531,6 +3550,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (this.#isDisposed) return;
 				this.#experimentalContextNotesReminder = { prompt, generation: this.#promptGeneration };
 			},
+			queueCompactionSelfCheck: (prompt, ordinal) => this.#queueCompactionSelfCheck(prompt, ordinal),
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			onServerCompactionProgress: progress => {
@@ -6444,7 +6464,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 
-			if (await this.#recovery.handleUnexpectedAssistantStop(msg)) {
+			const unexpectedStopOutcome = await this.#recovery.handleUnexpectedAssistantStop(msg);
+			if (unexpectedStopOutcome === "continued") {
 				maintenanceRoute("unexpected-stop-handled");
 				endLoop({ continuing: true });
 				return;
@@ -6617,6 +6638,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (
 				msg.stopReason === "stop" &&
 				emptyOutputRecovery !== "terminal" &&
+				unexpectedStopOutcome !== "self-checked" &&
 				(await this.#recovery.handlePreciseCompletionStop(msg))
 			) {
 				maintenanceRoute("precise-completion-handled");
@@ -6794,6 +6816,198 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			return { status: "failed", error };
 		}
+	}
+
+	#queueCompactionSelfCheck(prompt: string, ordinal: number): boolean {
+		const text = prompt.trim();
+		if (
+			text.length === 0 ||
+			!Number.isSafeInteger(ordinal) ||
+			ordinal < 1 ||
+			this.#agentKind === "sub" ||
+			this.#isDisposed ||
+			this.#abortInProgress ||
+			this.#postPromptTasksAbortController.signal.aborted ||
+			this.#promptInFlightCount === 0 ||
+			!this.isStreaming
+		) {
+			return false;
+		}
+		const marker: AgentMessage = {
+			role: "custom",
+			customType: COMPACTION_SELF_CHECK_MESSAGE_TYPE,
+			content: text,
+			display: false,
+			details: { compactionOrdinal: ordinal, checkpointId: String(Snowflake.next()) },
+			attribution: "agent",
+			timestamp: Date.now(),
+		};
+		this.agent.steer(marker);
+		return this.agent.peekSteeringQueue().includes(marker);
+	}
+
+	#activeOperatorRequestStartedAt(): number | undefined {
+		const pending = this.#pendingStopSelfCheckRequestStartAt;
+		if (pending !== undefined) {
+			if (
+				pending.promptGeneration === this.#promptGeneration &&
+				pending.sessionId === this.sessionId &&
+				pending.resetStart === this.sessionManager.getResetStartIndex() &&
+				pending.branchNavigationRevision === this.sessionManager.branchNavigationRevision
+			) {
+				return pending.timestamp;
+			}
+			this.#pendingStopSelfCheckRequestStartAt = undefined;
+		}
+		return activeOperatorRequestStartedAt(
+			this.sessionManager.getBranchView(),
+			this.sessionManager.getResetStartIndex(),
+		);
+	}
+
+	#stageActiveOperatorRequestStart(timestamp: number): void {
+		this.#pendingStopSelfCheckRequestStartAt = {
+			timestamp,
+			promptGeneration: this.#promptGeneration,
+			sessionId: this.sessionId,
+			resetStart: this.sessionManager.getResetStartIndex(),
+			branchNavigationRevision: this.sessionManager.branchNavigationRevision,
+		};
+	}
+
+	#recordActiveOperatorRequestStart(timestamp: number, includePreviousRequest: boolean): void {
+		this.#stageActiveOperatorRequestStart(timestamp);
+		try {
+			this.sessionManager.appendCustomEntry(ACTIVE_OPERATOR_REQUEST_START_ENTRY_TYPE, {
+				startedAt: timestamp,
+				includePreviousRequest,
+			});
+			this.#pendingStopSelfCheckRequestStartAt = undefined;
+		} catch (error) {
+			logger.warn("Failed to persist active operator request boundary", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	#removeCancelledCompactionSelfChecksFromContext(
+		additionalCancelledMarkers: ReadonlySet<string> = new Set(),
+		additionalCancelledTimestamps: ReadonlySet<string> = new Set(),
+	): void {
+		const cancelledIds = new Set(additionalCancelledMarkers);
+		const cancelledTimes = new Set(additionalCancelledTimestamps);
+		const pending = new Map<number, { checkpointId?: string; timestamp: number }>();
+		const entries = this.sessionManager.getBranchView();
+		for (let index = Math.max(0, this.sessionManager.getResetStartIndex()); index < entries.length; index++) {
+			const entry = entries[index]!;
+			if (entry.type === "custom_message" && entry.customType === COMPACTION_SELF_CHECK_MESSAGE_TYPE) {
+				const ordinal = isRecord(entry.details) ? entry.details.compactionOrdinal : undefined;
+				if (!Number.isSafeInteger(ordinal) || typeof ordinal !== "number" || ordinal < 1) continue;
+				const checkpointId =
+					isRecord(entry.details) && typeof entry.details.checkpointId === "string"
+						? entry.details.checkpointId
+						: undefined;
+				pending.set(ordinal, { checkpointId, timestamp: Number(entry.timestamp) });
+			} else if (entry.type === "custom" && entry.customType === COMPACTION_SELF_CHECK_CANCELLED_MESSAGE_TYPE) {
+				const ordinal = isRecord(entry.data) ? entry.data.compactionOrdinal : undefined;
+				if (!Number.isSafeInteger(ordinal) || typeof ordinal !== "number" || ordinal < 1) continue;
+				const checkpointId =
+					isRecord(entry.data) && typeof entry.data.checkpointId === "string"
+						? entry.data.checkpointId
+						: undefined;
+				const markerTimestamp =
+					isRecord(entry.data) && typeof entry.data.markerTimestamp === "number"
+						? entry.data.markerTimestamp
+						: undefined;
+				const pendingMarker = pending.get(ordinal);
+				if (checkpointId !== undefined) cancelledIds.add(checkpointId);
+				else if (markerTimestamp !== undefined) cancelledTimes.add(`${ordinal}:${markerTimestamp}`);
+				else if (pendingMarker?.checkpointId !== undefined) cancelledIds.add(pendingMarker.checkpointId);
+				else if (pendingMarker !== undefined) cancelledTimes.add(`${ordinal}:${pendingMarker.timestamp}`);
+				pending.delete(ordinal);
+			} else if (
+				entry.type === "message" &&
+				entry.message.role === "assistant" &&
+				entry.message.stopReason !== "aborted" &&
+				entry.message.stopReason !== "error"
+			) {
+				pending.clear();
+			} else if (entry.type === "compaction") {
+				pending.clear();
+			}
+		}
+
+		const retained = this.agent.state.messages.filter(message => {
+			if (message.role !== "custom" || message.customType !== COMPACTION_SELF_CHECK_MESSAGE_TYPE) return true;
+			const ordinal = isRecord(message.details) ? message.details.compactionOrdinal : undefined;
+			const checkpointId =
+				isRecord(message.details) && typeof message.details.checkpointId === "string"
+					? message.details.checkpointId
+					: undefined;
+			if (checkpointId !== undefined && cancelledIds.has(checkpointId)) return false;
+			return (
+				typeof ordinal !== "number" ||
+				!Number.isSafeInteger(ordinal) ||
+				!cancelledTimes.has(`${ordinal}:${message.timestamp}`)
+			);
+		});
+		if (retained.length !== this.agent.state.messages.length) this.agent.replaceMessages(retained);
+	}
+
+	#dropQueuedCompactionSelfChecks(): void {
+		const matchesMarker = (message: AgentMessage) =>
+			message.role === "custom" && message.customType === COMPACTION_SELF_CHECK_MESSAGE_TYPE;
+		const pending = [
+			...this.agent.peekSteeringQueue().filter(matchesMarker),
+			...this.agent.peekFollowUpQueue().filter(matchesMarker),
+			...this.agent.peekUndeliveredQueuedMessages().filter(matchesMarker),
+		];
+		if (pending.length > 0) this.agent.dropQueuedMessages(pending);
+
+		const unresolvedMarkers = new Map<AgentMessage, { ordinal: number; checkpointId?: string }>();
+		let assistantResponseAfterMarker = false;
+		for (let index = this.agent.state.messages.length - 1; index >= 0; index--) {
+			const message = this.agent.state.messages[index]!;
+			if (message.role === "assistant" && message.stopReason !== "aborted" && message.stopReason !== "error") {
+				assistantResponseAfterMarker = true;
+				continue;
+			}
+			if (message.role !== "custom" || message.customType !== COMPACTION_SELF_CHECK_MESSAGE_TYPE) continue;
+			const ordinal = isRecord(message.details) ? message.details.compactionOrdinal : undefined;
+			if (
+				!assistantResponseAfterMarker &&
+				typeof ordinal === "number" &&
+				Number.isSafeInteger(ordinal) &&
+				ordinal > 0
+			) {
+				const checkpointId =
+					isRecord(message.details) && typeof message.details.checkpointId === "string"
+						? message.details.checkpointId
+						: undefined;
+				unresolvedMarkers.set(message, { ordinal, checkpointId });
+			}
+		}
+		if (unresolvedMarkers.size === 0) return;
+
+		const cancelledIds = new Set<string>();
+		const cancelledTimestamps = new Set<string>();
+		for (const [message, { ordinal, checkpointId }] of unresolvedMarkers) {
+			try {
+				this.sessionManager.appendCustomEntry(COMPACTION_SELF_CHECK_CANCELLED_MESSAGE_TYPE, {
+					compactionOrdinal: ordinal,
+					checkpointId,
+					markerTimestamp: message.timestamp,
+				});
+				if (checkpointId !== undefined) cancelledIds.add(checkpointId);
+				else cancelledTimestamps.add(`${ordinal}:${message.timestamp}`);
+			} catch (error) {
+				logger.warn("Failed to record cancelled compaction self-check", {
+					ordinal,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+		this.#removeCancelledCompactionSelfChecksFromContext(cancelledIds, cancelledTimestamps);
 	}
 
 	#scheduleAgentContinue(options: ScheduledAgentContinueOptions): void {
@@ -11283,6 +11497,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			commit: () => {
 				const additional = preparation.commit();
 				if (additional === undefined) return undefined;
+				if (this.#isUserTask(message) && operatorTitleText(message) !== undefined) {
+					this.#recordActiveOperatorRequestStart(message.timestamp, false);
+				}
 				const hint = this.#autoParallel.apply(plan);
 				return hint ? [...additional, hint] : additional;
 			},
@@ -11311,6 +11528,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		signal: AbortSignal | undefined,
 		origin: "direct" | "queued",
 	): Promise<QueuedMessagePreparation & { toolCommandDelivery: ToolCommandPromptDelivery }> {
+		this.#removeCancelledCompactionSelfChecksFromContext();
 		const sessionGeneration = this.#sessionGeneration;
 		const alreadyDisposing = this.#isDisposed && origin === "direct";
 		const isCurrent = () =>
@@ -11458,6 +11676,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			clientOwned?: boolean;
 		},
 	): Promise<boolean | CostCapRefusal> {
+		const operatorRequestStartAt = operatorTitleText(message) !== undefined ? message.timestamp : undefined;
+		if (operatorRequestStartAt !== undefined) {
+			this.#stageActiveOperatorRequestStart(operatorRequestStartAt);
+		}
 		// Returns true when dispatched, the prompt's own cost refusal when capped,
 		// or false for another pre-dispatch drop. The caller can hand back the unsent prompt.
 		const inFlightEpoch = this.#beginInFlight();
@@ -11469,6 +11691,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptSequence++;
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
+		let promptAccepted = false;
 		try {
 			options?.onPromptAdmitted?.();
 			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
@@ -11722,6 +11945,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#clientRunClaimed = true;
 						this.#wakeDispatchLiveWaiters();
 					}
+					promptAccepted = true;
+					if (userTask && operatorRequestStartAt !== undefined) {
+						this.#recordActiveOperatorRequestStart(operatorRequestStartAt, true);
+					}
 					options?.onPromptAccepted?.();
 					options?.followUpBatch?.release();
 				});
@@ -11741,6 +11968,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// after this frame returns; its wake re-checks parked steers
 			// against zero.
 			this.#endInFlight(inFlightEpoch);
+			if (
+				!promptAccepted &&
+				this.#pendingStopSelfCheckRequestStartAt?.promptGeneration === generation &&
+				this.#pendingStopSelfCheckRequestStartAt.timestamp === operatorRequestStartAt
+			) {
+				this.#pendingStopSelfCheckRequestStartAt = undefined;
+			}
 			if (this.#promptSetupAbortController === setupAbort) this.#promptSetupAbortController = undefined;
 		}
 	}
@@ -14502,6 +14736,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// leave any queued steer/follow-up visible for the user rather than
 		// auto-starting a fresh turn during cleanup.
 		this.#abortInProgress = true;
+		this.#dropQueuedCompactionSelfChecks();
 		const forceQueuedDelivery = userInterrupt && options?.deliverQueuedMessages === true;
 		if (forceQueuedDelivery) this.#forcedQueuedMessageDeliveryCount++;
 		const unwind = Promise.withResolvers<void>();
@@ -14536,6 +14771,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.abort(options?.reason, { detachTools: options?.detachTools });
 			await Promise.all([postPromptDrain, computerControlRevocation]);
 			await this.agent.waitForIdle();
+			// AgentCore may restore a dequeued-but-undelivered steer while unwinding the
+			// loop; inspect the settled transcript and queues once more before idle drain.
+			this.#dropQueuedCompactionSelfChecks();
 			this.#persistToolResultsEndedWhileDisconnected();
 			// agent_end maintenance can enqueue a retry after the first cancellation.
 			// Keep the abort barrier up until those handlers settle, then cancel
