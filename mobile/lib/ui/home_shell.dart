@@ -7,9 +7,8 @@ import '../remote/models.dart';
 import 'instances_page.dart';
 import 'session_page.dart';
 import 'settings_page.dart';
-import 'statistics_page.dart';
 import 'theme.dart';
-import 'usage_page.dart';
+import 'unified_usage_page.dart';
 
 class HomeShell extends StatefulWidget {
   const HomeShell({required this.app, super.key});
@@ -157,8 +156,7 @@ class _HomeShellState extends State<HomeShell> {
   Widget build(BuildContext context) {
     final pages = [
       InstancesPage(app: widget.app),
-      UsagePage(app: widget.app, active: _selectedIndex == 1),
-      StatisticsPage(app: widget.app, active: _selectedIndex == 2),
+      UnifiedUsagePage(app: widget.app, active: _selectedIndex == 1),
       SettingsPage(app: widget.app),
     ];
     return Scaffold(
@@ -206,11 +204,6 @@ class _HomeShellState extends State<HomeShell> {
             icon: Icon(Icons.data_usage_outlined),
             selectedIcon: Icon(Icons.data_usage_rounded),
             label: '用量',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.bar_chart_outlined),
-            selectedIcon: Icon(Icons.bar_chart_rounded),
-            label: '统计',
           ),
           NavigationDestination(
             icon: Icon(Icons.settings_outlined),

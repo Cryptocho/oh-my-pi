@@ -9,33 +9,39 @@ import '../remote/models.dart';
 import '../remote/remote_client.dart';
 import 'report_activity_heatmap.dart';
 import 'report_components.dart';
-import 'report_source_selector.dart';
 import 'theme.dart';
 
-class UsagePage extends StatefulWidget {
-  const UsagePage({required this.app, required this.active, super.key});
+class QuotaTab extends StatefulWidget {
+  const QuotaTab({
+    required this.app,
+    required this.active,
+    required this.source,
+    required this.report,
+    required this.loading,
+    required this.error,
+    required this.onRefreshUsage,
+    super.key,
+  });
 
   final RemoteAppState app;
   final bool active;
+  final RemoteInstance? source;
+  final RemoteUsageReport? report;
+  final bool loading;
+  final String? error;
+  final Future<void> Function() onRefreshUsage;
 
   @override
-  State<UsagePage> createState() => _UsagePageState();
+  State<QuotaTab> createState() => _QuotaTabState();
 }
 
-class _UsagePageState extends State<UsagePage> {
+class _QuotaTabState extends State<QuotaTab> {
   static const _providerSelectionKey = 'omp.remote.usage.providers.selected.v1';
 
   final FlutterSecureStorage _storage = const FlutterSecureStorage();
   Future<void> _providerSelectionWrites = Future<void>.value();
-  String? _sourceComputerId;
-  String? _sourceInstanceId;
-  String? _reportSourceInstanceId;
-  RemoteUsageReport? _report;
-  String? _error;
-  bool _loading = false;
   bool _providerSelectionLoaded = false;
   Set<String>? _selectedProviderIds;
-  int _requestVersion = 0;
   int _nowMs = DateTime.now().millisecondsSinceEpoch;
   RemoteResetUsageRange _resetUsageRange = RemoteResetUsageRange.month;
   bool _quotaResetBusy = false;
@@ -46,7 +52,6 @@ class _UsagePageState extends State<UsagePage> {
     super.initState();
     _syncCountdownTimer();
     unawaited(_loadProviderSelection());
-    if (widget.active) _scheduleSourceReconciliation();
   }
 
   void _syncCountdownTimer() {
@@ -102,7 +107,7 @@ class _UsagePageState extends State<UsagePage> {
   }
 
   void _initializeProviderSelectionIfNeeded() {
-    final report = _report;
+    final report = widget.report;
     if (!_providerSelectionLoaded ||
         _selectedProviderIds != null ||
         report == null ||
@@ -117,7 +122,7 @@ class _UsagePageState extends State<UsagePage> {
     final selected = available.contains('openai-codex')
         ? {'openai-codex'}
         : available;
-    setState(() => _selectedProviderIds = selected);
+    _selectedProviderIds = selected;
     _persistProviderSelection(selected);
   }
 
@@ -216,140 +221,16 @@ class _UsagePageState extends State<UsagePage> {
   }
 
   @override
-  void didUpdateWidget(covariant UsagePage oldWidget) {
+  void didUpdateWidget(covariant QuotaTab oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.active != widget.active) _syncCountdownTimer();
-    if (widget.active) _scheduleSourceReconciliation();
-  }
-
-  void _scheduleSourceReconciliation() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !widget.active) return;
-      final source = _selectedSource ?? _onlineReportSources.firstOrNull;
-      if (source == null) {
-        if (_sourceComputerId != null || _report != null || _loading) {
-          _requestVersion++;
-          setState(() {
-            _sourceComputerId = null;
-            _sourceInstanceId = null;
-            _reportSourceInstanceId = null;
-            _report = null;
-            _error = null;
-            _loading = false;
-          });
-        }
-        return;
-      }
-      if (_sourceComputerId != source.computerId ||
-          _sourceInstanceId != source.instanceId) {
-        setState(() {
-          _sourceComputerId = source.computerId;
-          _sourceInstanceId = source.instanceId;
-          _reportSourceInstanceId = null;
-          _report = null;
-          _error = null;
-        });
-        unawaited(_load(source));
-      }
-    });
-  }
-
-  List<RemoteInstance> get _onlineReportSources => reportSourceComputers(
-    widget.app.instances,
-    widget.app.identityId,
-    preferredComputerId: _sourceComputerId,
-    preferredInstanceId: _sourceInstanceId,
-  );
-
-  RemoteInstance? get _selectedSource => _onlineReportSources
-      .where((item) => item.computerId == _sourceComputerId)
-      .firstOrNull;
-
-  void _selectSource(RemoteInstance source) {
-    if (!source.online) return;
-    setState(() {
-      _sourceComputerId = source.computerId;
-      _sourceInstanceId = source.instanceId;
-      _reportSourceInstanceId = null;
-      _report = null;
-      _error = null;
-    });
-    if (widget.active) unawaited(_load(source));
-  }
-
-  Future<void> _load(RemoteInstance source, {bool refresh = false}) async {
-    if (!source.online) return;
-    final version = ++_requestVersion;
-    final client = widget.app.client;
-    if (client?.isOpen != true) {
-      setState(() {
-        _report = null;
-        _error = '手机当前未连接到 Relay，请恢复连接后重试。';
-        _loading = false;
-      });
-      return;
-    }
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
-    try {
-      final report = await client!.fetchUsage(
-        source.computerId,
-        source.instanceId,
-        refresh: refresh,
-      );
-      if (!mounted || version != _requestVersion) return;
-      if (!identical(widget.app.client, client)) {
-        setState(() => _loading = false);
-        return;
-      }
-      setState(() {
-        _report = report;
-        _reportSourceInstanceId = source.instanceId;
-        _loading = false;
-        _error = null;
-      });
+    if (oldWidget.report != widget.report) {
       _initializeProviderSelectionIfNeeded();
-    } catch (error) {
-      if (!mounted || version != _requestVersion) return;
-      setState(() {
-        _loading = false;
-        _error = _errorMessage(error);
-      });
     }
-  }
-
-  Future<void> _refresh() async {
-    await widget.app.refreshInstances();
-    final source = _selectedSource ?? _onlineReportSources.firstOrNull;
-    if (source == null) {
-      _requestVersion++;
-      setState(() {
-        _sourceComputerId = null;
-        _sourceInstanceId = null;
-        _reportSourceInstanceId = null;
-        _report = null;
-        _error = null;
-        _loading = false;
-      });
-      return;
-    }
-    if (source.computerId != _sourceComputerId ||
-        source.instanceId != _sourceInstanceId) {
-      setState(() {
-        _sourceComputerId = source.computerId;
-        _sourceInstanceId = source.instanceId;
-        _reportSourceInstanceId = null;
-        _report = null;
-        _error = null;
-      });
-    }
-    await _load(source, refresh: true);
   }
 
   Future<void> _resetQuota(RemoteUsageProvider provider) async {
-    final source = _selectedSource;
+    final source = widget.source;
     final client = widget.app.client;
     final ownerIdentityId = widget.app.identityId;
     if (source == null ||
@@ -424,7 +305,7 @@ class _UsagePageState extends State<UsagePage> {
         ),
       );
       if (result.ok && _isCurrentQuotaSource(source, ownerIdentityId)) {
-        await _load(source, refresh: true);
+        await widget.onRefreshUsage();
       }
     } catch (error) {
       if (!mounted) return;
@@ -438,7 +319,7 @@ class _UsagePageState extends State<UsagePage> {
 
   bool _isCurrentQuotaSource(RemoteInstance source, String identityId) {
     if (!mounted || widget.app.identityId != identityId) return false;
-    final current = _selectedSource;
+    final current = widget.source;
     return current != null &&
         current.computerId == source.computerId &&
         current.instanceId == source.instanceId &&
@@ -454,19 +335,66 @@ class _UsagePageState extends State<UsagePage> {
 
   @override
   Widget build(BuildContext context) {
-    final source = _selectedSource;
-    final report = source?.instanceId == _reportSourceInstanceId
-        ? _report
-        : null;
-    final activity = report?.activity;
+    final source = widget.source;
+    final report = widget.report;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (source != null && widget.error != null)
+          ReportErrorCard(
+            message: widget.error!,
+            onRetry: () => unawaited(widget.onRefreshUsage()),
+          )
+        else if (source != null && widget.loading && report == null)
+          const _ReportLoading()
+        else if (source != null && report == null)
+          const _ReportIdle()
+        else if (report != null) ...[
+          _SnapshotHeader(
+            at: report.snapshotAt,
+            source: report.snapshotSource,
+            checkedAt: report.checkedAt,
+            truncated: report.truncated,
+          ),
+          const SizedBox(height: 12),
+          _ProviderSection(
+            providers: report.providers,
+            selectedProviderIds: _selectedProviderIds,
+            selectionEnabled: _providerSelectionLoaded,
+            nowMs: _nowMs,
+            resetUsageRange: _resetUsageRange,
+            canResetQuota: source?.ownerId == widget.app.identityId,
+            resetBusy: _quotaResetBusy,
+            onResetUsageRangeChanged: (range) =>
+                setState(() => _resetUsageRange = range),
+            onResetQuota: (provider) => unawaited(_resetQuota(provider)),
+            onSelect: () => unawaited(_showProviderSelection(report.providers)),
+          ),
+          if (widget.loading) ...[
+            const SizedBox(height: 12),
+            const LinearProgressIndicator(minHeight: 2),
+          ],
+        ],
+      ],
+    );
+  }
+}
+
+class UsageActivityPanel extends StatelessWidget {
+  const UsageActivityPanel({required this.report, super.key});
+
+  final RemoteUsageReport report;
+
+  @override
+  Widget build(BuildContext context) {
+    final activity = report.activity;
     final dailyValues = {
-      for (final day in activity?.daily ?? const <RemoteUsageDay>[])
-        day.day: activity?.costAvailable == true
-            ? day.cost
-            : day.requests.toDouble(),
+      for (final day in activity.daily)
+        day.day: activity.costAvailable ? day.cost : day.requests.toDouble(),
     };
-    final activeDays = activity?.daily.where((day) => day.requests > 0).length;
-    final busiestDay = activity == null || activity.daily.isEmpty
+    final activeDays = activity.daily.where((day) => day.requests > 0).length;
+    final busiestDay = activity.daily.isEmpty
         ? null
         : activity.daily.reduce(
             (a, b) =>
@@ -475,99 +403,16 @@ class _UsagePageState extends State<UsagePage> {
                 ? a
                 : b,
           );
-    final recent30Requests = activity == null
-        ? 0
-        : _requestsInRecent30Days(activity.daily, through: activity.through);
-
-    return RefreshIndicator(
-      onRefresh: _refresh,
-      child: CustomScrollView(
-        physics: const AlwaysScrollableScrollPhysics(),
-        slivers: [
-          SliverAppBar(
-            pinned: true,
-            title: const Text('用量'),
-            actions: [
-              IconButton(
-                tooltip: '刷新用量',
-                onPressed: source?.online == true && !_loading
-                    ? () => unawaited(_refresh())
-                    : null,
-                icon: const Icon(Icons.refresh_rounded),
-              ),
-            ],
-          ),
-          SliverPadding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-            sliver: SliverToBoxAdapter(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  ReportSourceSelector(
-                    instances: widget.app.instances,
-                    identityId: widget.app.identityId,
-                    selectedComputerId: _sourceComputerId,
-                    preferredInstanceId: _sourceInstanceId,
-                    onSelected: _selectSource,
-                  ),
-                  const SizedBox(height: 12),
-                  if (_sourceComputerId != null && source == null)
-                    const _SourceUnavailable()
-                  else if (_error != null)
-                    ReportErrorCard(
-                      message: _error!,
-                      onRetry: () {
-                        if (source != null) {
-                          unawaited(_load(source, refresh: true));
-                        }
-                      },
-                    )
-                  else if (_loading && report == null)
-                    const _ReportLoading()
-                  else if (report == null && _onlineReportSources.isNotEmpty)
-                    const _ReportIdle()
-                  else if (report != null) ...[
-                    _SnapshotHeader(
-                      at: report.snapshotAt,
-                      source: report.snapshotSource,
-                      checkedAt: report.checkedAt,
-                      truncated: report.truncated,
-                    ),
-                    const SizedBox(height: 12),
-                    _ActivitySection(
-                      activity: activity!,
-                      dailyValues: dailyValues,
-                      activeDays: activeDays ?? 0,
-                      busiestDay: busiestDay,
-                      recent30Requests: recent30Requests,
-                    ),
-                    const SizedBox(height: 12),
-                    _ProviderSection(
-                      providers: report.providers,
-                      selectedProviderIds: _selectedProviderIds,
-                      selectionEnabled: _providerSelectionLoaded,
-                      nowMs: _nowMs,
-                      resetUsageRange: _resetUsageRange,
-                      canResetQuota: source?.ownerId == widget.app.identityId,
-                      resetBusy: _quotaResetBusy,
-                      onResetUsageRangeChanged: (range) =>
-                          setState(() => _resetUsageRange = range),
-                      onResetQuota: (provider) =>
-                          unawaited(_resetQuota(provider)),
-                      onSelect: () =>
-                          unawaited(_showProviderSelection(report.providers)),
-                    ),
-                    if (_loading) ...[
-                      const SizedBox(height: 12),
-                      const LinearProgressIndicator(minHeight: 2),
-                    ],
-                  ],
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
+    final recent30Requests = _requestsInRecent30Days(
+      activity.daily,
+      through: activity.through,
+    );
+    return _ActivitySection(
+      activity: activity,
+      dailyValues: dailyValues,
+      activeDays: activeDays,
+      busiestDay: busiestDay,
+      recent30Requests: recent30Requests,
     );
   }
 }
@@ -1252,7 +1097,7 @@ class _ReportIdle extends StatelessWidget {
           SizedBox(width: 10),
           Expanded(
             child: Text(
-              '选择一台在线的自有电脑，按需读取用量报表。',
+              '选择一台在线电脑，按需读取用量报表。',
               style: TextStyle(color: Mocha.muted),
             ),
           ),
@@ -1260,34 +1105,6 @@ class _ReportIdle extends StatelessWidget {
       ),
     ),
   );
-}
-
-class _SourceUnavailable extends StatelessWidget {
-  const _SourceUnavailable();
-
-  @override
-  Widget build(BuildContext context) => const Card(
-    child: Padding(
-      padding: EdgeInsets.all(16),
-      child: Row(
-        children: [
-          Icon(Icons.info_outline_rounded, color: Mocha.yellow),
-          SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              '原报表来源当前不可用。请从上方明确选择另一台在线电脑。',
-              style: TextStyle(color: Mocha.muted, height: 1.4),
-            ),
-          ),
-        ],
-      ),
-    ),
-  );
-}
-
-String _errorMessage(Object error) {
-  final text = error.toString();
-  return text.startsWith('Exception: ') ? text.substring(11) : text;
 }
 
 String _snapshotSourceLabel(String? source) => switch (source) {

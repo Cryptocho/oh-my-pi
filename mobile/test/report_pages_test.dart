@@ -8,12 +8,12 @@ import 'package:omp_remote/remote/app_state.dart';
 import 'package:omp_remote/remote/models.dart';
 import 'package:omp_remote/remote/remote_client.dart';
 import 'package:omp_remote/ui/home_shell.dart';
+import 'package:omp_remote/ui/models_dashboard.dart';
 import 'package:omp_remote/ui/report_components.dart';
 import 'package:omp_remote/ui/report_source_selector.dart';
 import 'package:omp_remote/ui/report_trend_chart.dart';
-import 'package:omp_remote/ui/statistics_page.dart';
 import 'package:omp_remote/ui/theme.dart';
-import 'package:omp_remote/ui/usage_page.dart';
+import 'package:omp_remote/ui/unified_usage_page.dart';
 
 const _firstComputer = RemoteInstance(
   instanceId: 'omp-a',
@@ -49,6 +49,21 @@ const _firstComputerSecondInstance = RemoteInstance(
   instanceId: 'omp-a2',
   computerId: 'computer-a',
   computerLabel: '工作站 A',
+  ownerId: 'owner-a',
+  ownerName: '我',
+  online: true,
+  status: InstanceStatus(
+    sessionId: 'unused',
+    project: '',
+    title: '',
+    state: InstanceState.idle,
+  ),
+);
+
+const _secondComputerSecondInstance = RemoteInstance(
+  instanceId: 'omp-b2',
+  computerId: 'computer-b',
+  computerLabel: '工作站 B',
   ownerId: 'owner-a',
   ownerName: '我',
   online: true,
@@ -613,6 +628,8 @@ class _ReportClient extends Fake implements RemoteClient {
   Object? usageError;
   Object? dashboardError;
   Completer<RemoteUsageReport>? pendingUsage;
+  final pendingDashboards =
+      <RemoteDashboardRange, Completer<RemoteDashboardReport>>{};
   Completer<List<RemoteQuotaResetOption>>? pendingQuotaResetOptions;
   Completer<RemoteQuotaResetResult>? pendingQuotaResetResult;
 
@@ -639,6 +656,8 @@ class _ReportClient extends Fake implements RemoteClient {
   }) async {
     dashboardRequests.add((computerId, instanceId, range));
     if (dashboardError case final error?) throw error;
+    final pending = pendingDashboards[range];
+    if (pending != null) return pending.future;
     return RemoteDashboardReport(
       range: range.value,
       period: _periodFor(range),
@@ -699,6 +718,39 @@ class _ReportApp extends RemoteAppState {
   @override
   Future<void> refreshInstances() async {
     refreshCount++;
+  }
+}
+
+Future<void> _ensureBodyControlVisible(
+  WidgetTester tester,
+  Finder control,
+) async {
+  await tester.ensureVisible(control);
+  final scroll = find.byType(CustomScrollView).first;
+  final viewportHeight =
+      tester.view.physicalSize.height / tester.view.devicePixelRatio;
+  for (var attempt = 0; attempt < 16; attempt++) {
+    final rect = tester.getRect(control);
+    if (rect.top >= 64 && rect.bottom <= viewportHeight - 16) break;
+    final offset = rect.top < 64 ? 600.0 : -600.0;
+    await tester.drag(scroll, Offset(0, offset));
+    await tester.pumpAndSettle();
+  }
+}
+
+Future<void> _selectUsageTab(
+  WidgetTester tester,
+  String label, {
+  bool waitForSettled = true,
+}) async {
+  final tab = find.text(label).first;
+  await _ensureBodyControlVisible(tester, tab);
+  await tester.tap(tab);
+  if (waitForSettled) {
+    await tester.pumpAndSettle();
+  } else {
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
   }
 }
 
@@ -772,7 +824,7 @@ void main() {
     expect(sources.first.instanceId, 'omp-a2');
   });
 
-  testWidgets('top-level navigation omits notification history', (
+  testWidgets('top-level navigation merges statistics into usage tabs', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(360, 780);
@@ -780,7 +832,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    final app = _ReportApp(_ReportClient(), [_firstComputer]);
+    final app = _ReportApp(_ReportClient(), [_firstComputer, _secondComputer]);
     await tester.pumpWidget(
       MaterialApp(
         theme: buildRemoteTheme(),
@@ -792,22 +844,103 @@ void main() {
     expect(find.byType(NavigationBar), findsOneWidget);
     expect(find.text('实例'), findsWidgets);
     expect(find.text('用量'), findsOneWidget);
-    expect(find.text('统计'), findsOneWidget);
+    expect(find.text('统计'), findsNothing);
     expect(find.text('通知'), findsNothing);
     expect(find.text('设置'), findsOneWidget);
-    expect(find.byType(NavigationDestination), findsNWidgets(4));
+    expect(find.byType(NavigationDestination), findsNWidgets(3));
 
     await tester.tap(find.text('用量'));
     await tester.pumpAndSettle();
-    expect(find.text('过去一年活动'), findsOneWidget);
-    expect(find.text('1.23M tokens'), findsOneWidget);
+    expect(find.byType(ModelsDashboard), findsOneWidget);
+    expect(find.text('模型'), findsWidgets);
+    expect(app.reportClient.dashboardRequests, hasLength(1));
+    expect(
+      app.reportClient.dashboardRequests.single.$3,
+      RemoteDashboardRange.day,
+    );
+    expect(app.reportClient.usageRequests, isEmpty);
+
+    await tester.ensureVisible(find.text('30d'));
+    await tester.tap(find.text('30d'));
+    await tester.pumpAndSettle();
+    expect(app.reportClient.dashboardRequests, hasLength(2));
+    expect(
+      app.reportClient.dashboardRequests.last.$3,
+      RemoteDashboardRange.month,
+    );
+
+    await _selectUsageTab(tester, '额度');
+    expect(find.text('过去一年活动'), findsNothing);
+    expect(find.text('1.23M tokens'), findsNothing);
+    expect(find.text('30d'), findsNothing);
     expect(app.reportClient.usageRequests, hasLength(1));
 
-    await tester.tap(find.text('统计'));
-    await tester.pumpAndSettle();
+    await _selectUsageTab(tester, '总览');
     expect(find.text('请求活动'), findsOneWidget);
     expect(find.textContaining('25.7K tokens'), findsOneWidget);
-    expect(app.reportClient.dashboardRequests, hasLength(1));
+    expect(find.text('过去一年活动'), findsOneWidget);
+    expect(find.text('1.23M tokens'), findsOneWidget);
+    expect(app.reportClient.dashboardRequests, hasLength(2));
+    expect(app.reportClient.usageRequests, hasLength(1));
+
+    final sourceDropdown = find.byType(DropdownButtonFormField<String>);
+    await _ensureBodyControlVisible(tester, sourceDropdown);
+    await tester.tap(sourceDropdown);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('工作站 B').last);
+    await tester.pumpAndSettle();
+    expect(app.reportClient.dashboardRequests, hasLength(3));
+    expect(app.reportClient.dashboardRequests.last.$1, 'computer-b');
+    expect(
+      app.reportClient.dashboardRequests.last.$3,
+      RemoteDashboardRange.month,
+    );
+    expect(app.reportClient.usageRequests, hasLength(2));
+    expect(app.reportClient.usageRequests.last, ('computer-b', 'omp-b'));
+
+    await _selectUsageTab(tester, '额度');
+    expect(app.reportClient.usageRequests.last, ('computer-b', 'omp-b'));
+    expect(app.reportClient.usageRequests, hasLength(2));
+  });
+
+  testWidgets('range changes ignore a late response from the prior range', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _ReportClient();
+    final oldDay = Completer<RemoteDashboardReport>();
+    client.pendingDashboards[RemoteDashboardRange.day] = oldDay;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(
+          body: UnifiedUsagePage(
+            app: _ReportApp(client, [_firstComputer]),
+            active: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(client.dashboardRequests, [
+      ('computer-a', 'omp-a', RemoteDashboardRange.day),
+    ]);
+
+    final month = find.text('30d');
+    await tester.ensureVisible(month);
+    await tester.tap(month);
+    await tester.pumpAndSettle();
+    expect(client.dashboardRequests.last.$3, RemoteDashboardRange.month);
+
+    oldDay.complete(_dashboardReport);
+    await tester.pumpAndSettle();
+    await _selectUsageTab(tester, '总览');
+    expect(find.textContaining('30 天 · 截至'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets(
@@ -830,17 +963,22 @@ void main() {
           MaterialApp(
             theme: buildRemoteTheme(),
             home: Scaffold(
-              body: UsagePage(key: ValueKey(key), app: app, active: true),
+              body: UnifiedUsagePage(
+                key: ValueKey(key),
+                app: app,
+                active: true,
+              ),
             ),
           ),
         );
         await tester.pumpAndSettle();
+        await _selectUsageTab(tester, '额度');
       }
 
       await showUsage('providers-first-use');
       expect(find.text('OpenAI Codex'), findsOneWidget);
       expect(find.text('Anthropic'), findsNothing);
-      expect(find.text('过去一年活动'), findsOneWidget);
+      expect(find.text('过去一年活动'), findsNothing);
 
       await tester.tap(find.byTooltip('选择显示的提供商'));
       await tester.pumpAndSettle();
@@ -851,7 +989,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('未选择提供商配额。使用右侧筛选按钮重新选择。'), findsOneWidget);
       expect(find.text('OpenAI Codex'), findsNothing);
-      expect(find.text('过去一年活动'), findsOneWidget);
+      expect(find.text('过去一年活动'), findsNothing);
       expect(tester.takeException(), isNull);
 
       await showUsage('providers-restored-none');
@@ -891,10 +1029,11 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         theme: buildRemoteTheme(),
-        home: Scaffold(body: UsagePage(app: app, active: true)),
+        home: Scaffold(body: UnifiedUsagePage(app: app, active: true)),
       ),
     );
     await tester.pumpAndSettle();
+    await _selectUsageTab(tester, '额度');
 
     expect(find.text('Anthropic'), findsOneWidget);
     expect(find.text('Google Gemini'), findsOneWidget);
@@ -923,11 +1062,16 @@ void main() {
           MaterialApp(
             theme: buildRemoteTheme(),
             home: Scaffold(
-              body: UsagePage(key: ValueKey(key), app: app, active: true),
+              body: UnifiedUsagePage(
+                key: ValueKey(key),
+                app: app,
+                active: true,
+              ),
             ),
           ),
         );
         await tester.pumpAndSettle();
+        await _selectUsageTab(tester, '额度');
       }
 
       await showUsage('provider-selection-edit', appWithProviders);
@@ -991,30 +1135,19 @@ void main() {
         ),
         [_firstComputer],
       );
-      var pageGeneration = 0;
-      void Function() recreateUsagePage = () {};
+      void Function() recreateUsagePage = app.notifyListeners;
 
       await tester.pumpWidget(
         AnimatedBuilder(
           animation: app,
           builder: (context, _) => MaterialApp(
             theme: buildRemoteTheme(),
-            home: StatefulBuilder(
-              builder: (context, setPageState) {
-                recreateUsagePage = () => setPageState(() => pageGeneration++);
-                return Scaffold(
-                  body: UsagePage(
-                    key: ValueKey(pageGeneration),
-                    app: app,
-                    active: true,
-                  ),
-                );
-              },
-            ),
+            home: Scaffold(body: UnifiedUsagePage(app: app, active: true)),
           ),
         ),
       );
       await tester.pumpAndSettle();
+      await _selectUsageTab(tester, '额度');
 
       final openCodeRow = find.widgetWithText(CheckboxListTile, 'OpenCode Go');
       final miniMaxRow = find.widgetWithText(
@@ -1079,12 +1212,13 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
 
-      final app = _ReportApp(_ReportClient(), [_firstComputer]);
+      final client = _ReportClient();
+      final app = _ReportApp(client, [_firstComputer]);
       await tester.pumpWidget(
         MaterialApp(
           theme: buildRemoteTheme(),
           home: Scaffold(
-            body: UsagePage(
+            body: UnifiedUsagePage(
               key: const ValueKey('quota-details'),
               app: app,
               active: true,
@@ -1093,6 +1227,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await _selectUsageTab(tester, '额度');
 
       expect(find.text('OpenAI Codex'), findsOneWidget);
       expect(find.textContaining('重置倒计时 '), findsNWidgets(2));
@@ -1113,6 +1248,7 @@ void main() {
       expect(find.text('账户 1'), findsNothing);
       expect(find.text('短时窗口'), findsOneWidget);
       expect(find.text('5 小时'), findsNothing);
+      expect(find.text('过去一年活动'), findsNothing);
 
       expect(
         find.text(
@@ -1152,6 +1288,11 @@ void main() {
       );
       expect(find.text('各账户额度 · 2'), findsNothing);
 
+      await _selectUsageTab(tester, '总览');
+      expect(find.text('过去一年活动'), findsOneWidget);
+      expect(find.text('过去一年请求'), findsOneWidget);
+      expect(find.text('1.23M tokens'), findsOneWidget);
+      expect(client.usageRequests, hasLength(1));
       expect(tester.takeException(), isNull);
     },
   );
@@ -1181,7 +1322,7 @@ void main() {
         MaterialApp(
           theme: buildRemoteTheme(),
           home: Scaffold(
-            body: UsagePage(
+            body: UnifiedUsagePage(
               app: _ReportApp(
                 _ReportClient(usage: _usageReport(providers: [provider])),
                 [_firstComputer],
@@ -1192,6 +1333,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await _selectUsageTab(tester, '额度');
       expect(find.textContaining('重置倒计时 '), findsOneWidget);
       await tester.pump(const Duration(seconds: 3));
       expect(find.textContaining('已过重置时间'), findsNWidgets(2));
@@ -1222,7 +1364,7 @@ void main() {
         MaterialApp(
           theme: buildRemoteTheme(),
           home: Scaffold(
-            body: UsagePage(
+            body: UnifiedUsagePage(
               key: ValueKey(credits),
               app: _ReportApp(client, [_firstComputer]),
               active: true,
@@ -1231,6 +1373,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await _selectUsageTab(tester, '额度');
       expect(find.text('周额度'), findsOneWidget);
       expect(
         find.text('重置额度'),
@@ -1261,10 +1404,11 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         theme: buildRemoteTheme(),
-        home: Scaffold(body: UsagePage(app: app, active: true)),
+        home: Scaffold(body: UnifiedUsagePage(app: app, active: true)),
       ),
     );
     await tester.pumpAndSettle();
+    await _selectUsageTab(tester, '额度');
 
     final resetButton = find.text('重置额度');
     await tester.ensureVisible(resetButton);
@@ -1294,7 +1438,7 @@ void main() {
       MaterialApp(
         theme: buildRemoteTheme(),
         home: Scaffold(
-          body: UsagePage(
+          body: UnifiedUsagePage(
             app: _ReportApp(otherClient, [_otherOwner]),
             active: true,
           ),
@@ -1302,6 +1446,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await _selectUsageTab(tester, '额度');
     expect(find.text('OpenAI Codex'), findsOneWidget);
     expect(find.text('重置额度'), findsNothing);
     expect(otherClient.quotaResetOptionRequests, isEmpty);
@@ -1336,7 +1481,7 @@ void main() {
         MaterialApp(
           theme: buildRemoteTheme(),
           home: Scaffold(
-            body: UsagePage(
+            body: UnifiedUsagePage(
               app: _ReportApp(client, [_firstComputer]),
               active: true,
             ),
@@ -1344,6 +1489,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await _selectUsageTab(tester, '额度');
       final resetButton = find.text('重置额度');
       await tester.ensureVisible(resetButton);
       await tester.pumpAndSettle();
@@ -1387,7 +1533,7 @@ void main() {
       MaterialApp(
         theme: buildRemoteTheme(),
         home: Scaffold(
-          body: UsagePage(
+          body: UnifiedUsagePage(
             app: _ReportApp(client, [_firstComputer, _secondComputer]),
             active: true,
           ),
@@ -1395,6 +1541,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await _selectUsageTab(tester, '额度');
 
     final resetButton = find.text('重置额度');
     await tester.ensureVisible(resetButton);
@@ -1404,8 +1551,7 @@ void main() {
     expect(client.quotaResetOptionRequests, [('computer-a', 'omp-a')]);
 
     final sourceDropdown = find.byType(DropdownButtonFormField<String>);
-    await tester.ensureVisible(sourceDropdown);
-    await tester.pumpAndSettle();
+    await _ensureBodyControlVisible(tester, sourceDropdown);
     await tester.tap(sourceDropdown);
     await tester.pumpAndSettle();
     await tester.tap(find.text('工作站 B'));
@@ -1446,7 +1592,7 @@ void main() {
         MaterialApp(
           theme: buildRemoteTheme(),
           home: Scaffold(
-            body: UsagePage(
+            body: UnifiedUsagePage(
               app: _ReportApp(client, [_firstComputer, _secondComputer]),
               active: true,
             ),
@@ -1454,6 +1600,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await _selectUsageTab(tester, '额度');
 
       final resetButton = find.text('重置额度');
       await tester.ensureVisible(resetButton);
@@ -1469,8 +1616,7 @@ void main() {
       ]);
 
       final sourceDropdown = find.byType(DropdownButtonFormField<String>);
-      await tester.ensureVisible(sourceDropdown);
-      await tester.pumpAndSettle();
+      await _ensureBodyControlVisible(tester, sourceDropdown);
       await tester.tap(sourceDropdown);
       await tester.pumpAndSettle();
       await tester.tap(find.text('工作站 B'));
@@ -1519,7 +1665,7 @@ void main() {
       MaterialApp(
         theme: buildRemoteTheme(),
         home: Scaffold(
-          body: UsagePage(
+          body: UnifiedUsagePage(
             app: _ReportApp(client, [_firstComputer]),
             active: true,
           ),
@@ -1527,6 +1673,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await _selectUsageTab(tester, '额度');
     final resetButton = find.text('重置额度');
     await tester.ensureVisible(resetButton);
     await tester.pumpAndSettle();
@@ -1561,13 +1708,16 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           theme: buildRemoteTheme(),
-          home: Scaffold(body: UsagePage(app: app, active: true)),
+          home: Scaffold(body: UnifiedUsagePage(app: app, active: true)),
         ),
       );
       await tester.pumpAndSettle();
+      await _selectUsageTab(tester, '额度');
       expect(client.usageRequests.single, ('computer-a', 'omp-a'));
 
-      await tester.tap(find.byType(DropdownButtonFormField<String>));
+      final sourceDropdown = find.byType(DropdownButtonFormField<String>);
+      await _ensureBodyControlVisible(tester, sourceDropdown);
+      await tester.tap(sourceDropdown);
       await tester.pumpAndSettle();
       expect(find.text('他人的电脑 · 其他用户'), findsOneWidget);
       expect(find.textContaining('computer-other'), findsNothing);
@@ -1575,7 +1725,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(client.usageRequests.last, ('computer-other', 'omp-other'));
 
-      await tester.tap(find.byType(DropdownButtonFormField<String>));
+      await _ensureBodyControlVisible(tester, sourceDropdown);
+      await tester.tap(sourceDropdown);
       await tester.pumpAndSettle();
       await tester.tap(find.text('工作站 B'));
       await tester.pumpAndSettle();
@@ -1603,13 +1754,16 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           theme: buildRemoteTheme(),
-          home: Scaffold(body: UsagePage(app: app, active: true)),
+          home: Scaffold(body: UnifiedUsagePage(app: app, active: true)),
         ),
       );
       await tester.pumpAndSettle();
+      await _selectUsageTab(tester, '额度');
       expect(client.usageRequests, [('computer-a', 'omp-a')]);
 
-      await tester.tap(find.byType(DropdownButtonFormField<String>));
+      final sourceDropdown = find.byType(DropdownButtonFormField<String>);
+      await _ensureBodyControlVisible(tester, sourceDropdown);
+      await tester.tap(sourceDropdown);
       await tester.pumpAndSettle();
       expect(find.text('工作站 A'), findsWidgets);
       expect(find.text('工作站 A · 2'), findsOneWidget);
@@ -1619,7 +1773,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(client.usageRequests.last, ('computer-c', 'omp-c'));
 
-      await tester.tap(find.byType(DropdownButtonFormField<String>));
+      await _ensureBodyControlVisible(tester, sourceDropdown);
+      await tester.tap(sourceDropdown);
       await tester.pumpAndSettle();
       await tester.tap(find.text('工作站 A'));
       await tester.pumpAndSettle();
@@ -1633,7 +1788,7 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           theme: buildRemoteTheme(),
-          home: Scaffold(body: UsagePage(app: app, active: true)),
+          home: Scaffold(body: UnifiedUsagePage(app: app, active: true)),
         ),
       );
       await tester.pumpAndSettle();
@@ -1643,6 +1798,27 @@ void main() {
         ('computer-a', 'omp-a'),
         ('computer-a', 'omp-a2'),
       ]);
+
+      await _ensureBodyControlVisible(tester, sourceDropdown);
+      await tester.tap(sourceDropdown);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('工作站 B'));
+      await tester.pumpAndSettle();
+      expect(client.usageRequests.last, ('computer-b', 'omp-b'));
+
+      app.replaceInstances([
+        _firstComputerSecondInstance,
+        _secondComputerSecondInstance,
+        _sameNamedComputer,
+      ]);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: Scaffold(body: UnifiedUsagePage(app: app, active: true)),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(client.usageRequests.last, ('computer-b', 'omp-b2'));
     },
   );
 
@@ -1674,7 +1850,7 @@ void main() {
         MaterialApp(
           theme: buildRemoteTheme(),
           home: Scaffold(
-            body: UsagePage(
+            body: UnifiedUsagePage(
               key: const ValueKey('offline-usage'),
               app: offlineApp,
               active: true,
@@ -1683,6 +1859,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await _selectUsageTab(tester, '额度');
       expect(find.text('没有在线电脑'), findsOneWidget);
       expect(offlineClient.usageRequests, isEmpty);
 
@@ -1707,7 +1884,7 @@ void main() {
         MaterialApp(
           theme: buildRemoteTheme(),
           home: Scaffold(
-            body: UsagePage(
+            body: UnifiedUsagePage(
               key: const ValueKey('unpriced-usage'),
               app: noPriceApp,
               active: true,
@@ -1716,9 +1893,13 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await _selectUsageTab(tester, '额度');
+      expect(find.text('暂无已定价成本，按请求数显示活动'), findsNothing);
+      expect(find.text('过去一年 tokens'), findsNothing);
+      expect(find.text('\$0.00'), findsNothing);
+      await _selectUsageTab(tester, '总览');
       expect(find.text('暂无已定价成本，按请求数显示活动'), findsOneWidget);
       expect(find.text('过去一年 tokens'), findsOneWidget);
-      expect(find.text('\$0.00'), findsNothing);
 
       final pending = Completer<RemoteUsageReport>();
       final loadingClient = _ReportClient()..pendingUsage = pending;
@@ -1727,7 +1908,7 @@ void main() {
         MaterialApp(
           theme: buildRemoteTheme(),
           home: Scaffold(
-            body: UsagePage(
+            body: UnifiedUsagePage(
               key: const ValueKey('loading-usage'),
               app: loadingApp,
               active: true,
@@ -1737,6 +1918,7 @@ void main() {
       );
       await tester.pump();
       await tester.pump();
+      await _selectUsageTab(tester, '额度', waitForSettled: false);
       expect(find.byType(CircularProgressIndicator), findsOneWidget);
       pending.complete(
         _usageReport(
@@ -1751,9 +1933,11 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('所选电脑尚无本地活动记录。'), findsOneWidget);
+      expect(find.text('所选电脑尚无本地活动记录。'), findsNothing);
       expect(find.text('此电脑没有可显示的配额快照。'), findsOneWidget);
       expect(find.text('本机尚无已保存额度快照'), findsOneWidget);
+      await _selectUsageTab(tester, '总览');
+      expect(find.text('所选电脑尚无本地活动记录。'), findsOneWidget);
 
       final errorClient = _ReportClient(
         usage: _usageReport(
@@ -1765,7 +1949,7 @@ void main() {
         MaterialApp(
           theme: buildRemoteTheme(),
           home: Scaffold(
-            body: UsagePage(
+            body: UnifiedUsagePage(
               key: const ValueKey('error-usage'),
               app: errorApp,
               active: true,
@@ -1774,12 +1958,19 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await _selectUsageTab(tester, '额度');
       expect(find.text('报表暂时不可用'), findsOneWidget);
+      await _selectUsageTab(tester, '总览');
+      expect(find.text('请求活动'), findsOneWidget);
+      expect(find.text('报表暂时不可用'), findsOneWidget);
+      await _selectUsageTab(tester, '额度');
       errorClient.usageError = null;
       await tester.tap(find.text('重试'));
       await tester.pumpAndSettle();
-      expect(find.text('过去一年活动'), findsOneWidget);
+      expect(find.text('过去一年活动'), findsNothing);
       expect(find.textContaining('最近检查'), findsOneWidget);
+      await _selectUsageTab(tester, '总览');
+      expect(find.text('过去一年活动'), findsOneWidget);
 
       await tester.tap(find.byTooltip('刷新用量'));
       await tester.pumpAndSettle();
@@ -1821,11 +2012,12 @@ void main() {
       MaterialApp(
         theme: buildRemoteTheme(),
         home: Scaffold(
-          body: SafeArea(child: UsagePage(app: app, active: true)),
+          body: SafeArea(child: UnifiedUsagePage(app: app, active: true)),
         ),
       ),
     );
     await tester.pumpAndSettle();
+    await _selectUsageTab(tester, '总览');
 
     expect(find.textContaining('最近 30 天 0 次请求'), findsOneWidget);
   });
@@ -1857,12 +2049,15 @@ void main() {
                 builder: (context) => MediaQuery(
                   data: MediaQuery.of(context)
                       .copyWith(textScaler: TextScaler.linear(textScale)),
-                  child: Scaffold(body: StatisticsPage(app: app, active: true)),
+                  child: Scaffold(
+                    body: UnifiedUsagePage(app: app, active: true),
+                  ),
                 ),
               ),
             ),
           );
           await tester.pumpAndSettle();
+          await _selectUsageTab(tester, '总览');
 
           expect(find.text('4 次失败请求'), findsOneWidget);
           expect(find.text('平均请求 2.4 秒'), findsOneWidget);
@@ -1939,10 +2134,11 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           theme: buildRemoteTheme(),
-          home: Scaffold(body: StatisticsPage(app: app, active: true)),
+          home: Scaffold(body: UnifiedUsagePage(app: app, active: true)),
         ),
       );
       await tester.pumpAndSettle();
+      await _selectUsageTab(tester, '总览');
 
       expect(find.text('API 等价成本'), findsWidgets);
       expect(find.textContaining('不是账单'), findsNothing);
@@ -1955,7 +2151,7 @@ void main() {
       expect(find.textContaining('未定价'), findsWidgets);
       expect(client.dashboardRequests.single.$3, RemoteDashboardRange.day);
 
-      final month = find.text('30 天');
+      final month = find.text('30d');
       await tester.ensureVisible(month);
       await tester.tap(month);
       await tester.pumpAndSettle();
@@ -1995,10 +2191,11 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           theme: buildRemoteTheme(),
-          home: Scaffold(body: StatisticsPage(app: app, active: true)),
+          home: Scaffold(body: UnifiedUsagePage(app: app, active: true)),
         ),
       );
       await tester.pumpAndSettle();
+      await _selectUsageTab(tester, '总览');
 
       expect(find.text('节省的 Token'), findsOneWidget);
       expect(find.text('+5K'), findsOneWidget);
@@ -2028,6 +2225,10 @@ void main() {
       expect(client.dashboardRequests, hasLength(1));
       expect(find.text('+2K'), findsOneWidget);
       expect(find.textContaining('12 次评分查询'), findsOneWidget);
+      await _selectUsageTab(tester, '额度');
+      await _selectUsageTab(tester, '总览');
+      expect(find.text('+2K'), findsOneWidget);
+      expect(client.dashboardRequests, hasLength(1));
       expect(tester.takeException(), isNull);
     },
   );
@@ -2045,10 +2246,11 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         theme: buildRemoteTheme(),
-        home: Scaffold(body: StatisticsPage(app: app, active: true)),
+        home: Scaffold(body: UnifiedUsagePage(app: app, active: true)),
       ),
     );
     await tester.pumpAndSettle();
+    await _selectUsageTab(tester, '总览');
 
     expect(find.text('此时间范围暂无 Spotlight 活动。'), findsOneWidget);
     expect(find.text('节省的 Token'), findsNothing);
@@ -2072,7 +2274,7 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           theme: buildRemoteTheme(),
-          home: Scaffold(body: StatisticsPage(app: app, active: true)),
+          home: Scaffold(body: UnifiedUsagePage(app: app, active: true)),
         ),
       );
       await tester.pumpAndSettle();
@@ -2085,7 +2287,7 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           theme: buildRemoteTheme(),
-          home: Scaffold(body: StatisticsPage(app: app, active: true)),
+          home: Scaffold(body: UnifiedUsagePage(app: app, active: true)),
         ),
       );
       await tester.pumpAndSettle();
@@ -2110,7 +2312,7 @@ void main() {
         MaterialApp(
           theme: buildRemoteTheme(),
           home: Scaffold(
-            body: StatisticsPage(
+            body: UnifiedUsagePage(
               app: _ReportApp(client, [_firstComputer, _otherOwner]),
               active: true,
             ),
@@ -2120,7 +2322,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(client.dashboardRequests.single.$1, 'computer-a');
 
-      await tester.tap(find.byType(DropdownButtonFormField<String>));
+      final sourceDropdown = find.byType(DropdownButtonFormField<String>);
+      await _ensureBodyControlVisible(tester, sourceDropdown);
+      await tester.tap(sourceDropdown);
       await tester.pumpAndSettle();
       await tester.tap(find.text('他人的电脑 · 其他用户'));
       await tester.pumpAndSettle();
@@ -2156,7 +2360,7 @@ void main() {
       MaterialApp(
         theme: buildRemoteTheme(),
         home: Scaffold(
-          body: StatisticsPage(
+          body: UnifiedUsagePage(
             app: _ReportApp(offlineClient, [offline]),
             active: true,
           ),
@@ -2169,19 +2373,99 @@ void main() {
 
     final errorClient = _ReportClient()
       ..dashboardError = StateError('instance_offline');
+    final errorApp = _ReportApp(errorClient, [_firstComputer]);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildRemoteTheme(),
+        home: Scaffold(body: UnifiedUsagePage(app: errorApp, active: true)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('报表暂时不可用'), findsOneWidget);
+    expect(errorClient.dashboardRequests, hasLength(1));
+
+    errorApp.notifyListeners();
+    await tester.pumpAndSettle();
+    expect(errorClient.dashboardRequests, hasLength(1));
+
+    errorClient.dashboardError = null;
+    await tester.tap(find.text('重试'));
+    await tester.pumpAndSettle();
+    expect(errorClient.dashboardRequests, hasLength(2));
+  });
+
+  testWidgets(
+    'overview keeps annual activity when the dashboard report fails',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final client = _ReportClient()
+        ..dashboardError = StateError('dashboard_unavailable');
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: Scaffold(
+            body: UnifiedUsagePage(
+              app: _ReportApp(client, [_firstComputer]),
+              active: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(client.dashboardRequests, hasLength(1));
+      expect(client.usageRequests, isEmpty);
+
+      await _selectUsageTab(tester, '总览');
+
+      expect(client.dashboardRequests, hasLength(1));
+      expect(client.usageRequests, [('computer-a', 'omp-a')]);
+      expect(find.text('报表暂时不可用'), findsOneWidget);
+      expect(find.text('过去一年活动'), findsOneWidget);
+      expect(find.text('1.23M tokens'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('overview keeps annual activity when dashboard refresh fails', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final client = _ReportClient();
     await tester.pumpWidget(
       MaterialApp(
         theme: buildRemoteTheme(),
         home: Scaffold(
-          body: StatisticsPage(
-            app: _ReportApp(errorClient, [_firstComputer]),
+          body: UnifiedUsagePage(
+            app: _ReportApp(client, [_firstComputer]),
             active: true,
           ),
         ),
       ),
     );
     await tester.pumpAndSettle();
+    await _selectUsageTab(tester, '总览');
+    expect(find.text('请求活动'), findsOneWidget);
+    expect(find.text('过去一年活动'), findsOneWidget);
+    expect(client.usageRequests, [('computer-a', 'omp-a')]);
+
+    client.dashboardError = StateError('dashboard_unavailable');
+    await tester.tap(find.byTooltip('刷新用量'));
+    await tester.pumpAndSettle();
+
+    expect(client.dashboardRequests, hasLength(2));
+    expect(client.usageRequests, hasLength(2));
     expect(find.text('报表暂时不可用'), findsOneWidget);
+    expect(find.text('过去一年活动'), findsOneWidget);
+    expect(find.text('1.23M tokens'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('statistics does not treat unpriced requests as zero-cost', (
@@ -2197,7 +2481,7 @@ void main() {
       MaterialApp(
         theme: buildRemoteTheme(),
         home: Scaffold(
-          body: StatisticsPage(
+          body: UnifiedUsagePage(
             app: _ReportApp(client, [_firstComputer]),
             active: true,
           ),
@@ -2205,6 +2489,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await _selectUsageTab(tester, '总览');
 
     expect(find.text('无定价'), findsOneWidget);
     expect(find.text('此范围内暂无已定价成本。'), findsOneWidget);
@@ -2246,7 +2531,7 @@ void main() {
           MaterialApp(
             theme: buildRemoteTheme(),
             home: Scaffold(
-              body: SafeArea(child: UsagePage(app: app, active: true)),
+              body: SafeArea(child: UnifiedUsagePage(app: app, active: true)),
             ),
           ),
         );
@@ -2254,15 +2539,13 @@ void main() {
         expect(find.text('报表来源电脑'), findsOneWidget);
         expect(tester.takeException(), isNull);
 
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: buildRemoteTheme(),
-            home: Scaffold(
-              body: SafeArea(child: StatisticsPage(app: app, active: true)),
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await _selectUsageTab(tester, '额度');
+        expect(find.text('过去一年活动'), findsNothing);
+        expect(tester.takeException(), isNull);
+
+        await _selectUsageTab(tester, '总览');
+        expect(find.text('过去一年活动'), findsOneWidget);
+        expect(find.text('请求活动'), findsOneWidget);
         expect(find.text('报表来源电脑'), findsOneWidget);
         expect(tester.takeException(), isNull);
       }

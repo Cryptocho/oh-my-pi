@@ -1,266 +1,35 @@
-import 'dart:async';
-
 import 'package:material_ui/material_ui.dart';
 
-import '../remote/app_state.dart';
-import '../remote/models.dart';
-import '../remote/remote_client.dart';
+import '../remote/reports.dart';
 import 'report_components.dart';
-import 'report_source_selector.dart';
 import 'report_trend_chart.dart';
 import 'theme.dart';
 
-class StatisticsPage extends StatefulWidget {
-  const StatisticsPage({required this.app, required this.active, super.key});
+class StatisticsPage extends StatelessWidget {
+  const StatisticsPage({
+    required this.report,
+    required this.selectedAgent,
+    required this.onAgentChanged,
+    super.key,
+  });
 
-  final RemoteAppState app;
-  final bool active;
-
-  @override
-  State<StatisticsPage> createState() => _StatisticsPageState();
-}
-
-class _StatisticsPageState extends State<StatisticsPage> {
-  String? _sourceComputerId;
-  String? _sourceInstanceId;
-  String? _reportSourceInstanceId;
-  RemoteDashboardRange _range = RemoteDashboardRange.day;
-  RemoteSpotlightAgentScope _spotlightAgent = RemoteSpotlightAgentScope.all;
-  RemoteDashboardReport? _report;
-  String? _error;
-  bool _loading = false;
-  int _requestVersion = 0;
-
-  @override
-  void initState() {
-    super.initState();
-    if (widget.active) _scheduleSourceReconciliation();
-  }
-
-  @override
-  void didUpdateWidget(covariant StatisticsPage oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.active) _scheduleSourceReconciliation();
-  }
-
-  void _scheduleSourceReconciliation() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !widget.active) return;
-      final source = _selectedSource ?? _onlineReportSources.firstOrNull;
-      if (source == null) {
-        if (_sourceComputerId != null || _report != null || _loading) {
-          _requestVersion++;
-          setState(() {
-            _sourceComputerId = null;
-            _sourceInstanceId = null;
-            _reportSourceInstanceId = null;
-            _report = null;
-            _error = null;
-            _loading = false;
-          });
-        }
-        return;
-      }
-      if (_sourceComputerId != source.computerId ||
-          _sourceInstanceId != source.instanceId) {
-        setState(() {
-          _sourceComputerId = source.computerId;
-          _sourceInstanceId = source.instanceId;
-          _reportSourceInstanceId = null;
-          _report = null;
-          _error = null;
-        });
-        unawaited(_load(source));
-      }
-    });
-  }
-
-  List<RemoteInstance> get _onlineReportSources => reportSourceComputers(
-    widget.app.instances,
-    widget.app.identityId,
-    preferredComputerId: _sourceComputerId,
-    preferredInstanceId: _sourceInstanceId,
-  );
-
-  RemoteInstance? get _selectedSource => _onlineReportSources
-      .where((item) => item.computerId == _sourceComputerId)
-      .firstOrNull;
-
-  void _selectSource(RemoteInstance source) {
-    if (!source.online) return;
-    setState(() {
-      _sourceComputerId = source.computerId;
-      _sourceInstanceId = source.instanceId;
-      _reportSourceInstanceId = null;
-      _report = null;
-      _error = null;
-    });
-    if (widget.active) unawaited(_load(source));
-  }
-
-  void _selectRange(RemoteDashboardRange range) {
-    if (_range == range) return;
-    setState(() {
-      _range = range;
-      _report = null;
-      _error = null;
-    });
-    final source = _selectedSource;
-    if (widget.active && source?.online == true) unawaited(_load(source!));
-  }
-
-  void _selectSpotlightAgent(RemoteSpotlightAgentScope agent) {
-    if (_spotlightAgent == agent) return;
-    setState(() => _spotlightAgent = agent);
-  }
-
-  Future<void> _load(RemoteInstance source) async {
-    if (!source.online) return;
-    final version = ++_requestVersion;
-    final range = _range;
-    final client = widget.app.client;
-    if (client?.isOpen != true) {
-      setState(() {
-        _report = null;
-        _error = '手机当前未连接到 Relay，请恢复连接后重试。';
-        _loading = false;
-      });
-      return;
-    }
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
-    try {
-      final report = await client!.fetchDashboard(
-        source.computerId,
-        source.instanceId,
-        range: range,
-      );
-      if (!mounted || version != _requestVersion) return;
-      if (!identical(widget.app.client, client)) {
-        setState(() => _loading = false);
-        return;
-      }
-      setState(() {
-        _report = report;
-        _reportSourceInstanceId = source.instanceId;
-        _loading = false;
-        _error = null;
-      });
-    } catch (error) {
-      if (!mounted || version != _requestVersion) return;
-      setState(() {
-        _loading = false;
-        _error = _errorMessage(error);
-      });
-    }
-  }
-
-  Future<void> _refresh() async {
-    await widget.app.refreshInstances();
-    final source = _selectedSource ?? _onlineReportSources.firstOrNull;
-    if (source == null) {
-      _requestVersion++;
-      setState(() {
-        _sourceComputerId = null;
-        _sourceInstanceId = null;
-        _reportSourceInstanceId = null;
-        _report = null;
-        _error = null;
-        _loading = false;
-      });
-      return;
-    }
-    if (source.computerId != _sourceComputerId ||
-        source.instanceId != _sourceInstanceId) {
-      setState(() {
-        _sourceComputerId = source.computerId;
-        _sourceInstanceId = source.instanceId;
-        _reportSourceInstanceId = null;
-        _report = null;
-        _error = null;
-      });
-    }
-    await _load(source);
-  }
+  final RemoteDashboardReport report;
+  final RemoteSpotlightAgentScope selectedAgent;
+  final ValueChanged<RemoteSpotlightAgentScope> onAgentChanged;
 
   @override
   Widget build(BuildContext context) {
-    final source = _selectedSource;
-    final report = source?.instanceId == _reportSourceInstanceId
-        ? _report
-        : null;
-    return RefreshIndicator(
-      onRefresh: _refresh,
-      child: CustomScrollView(
-        physics: const AlwaysScrollableScrollPhysics(),
-        slivers: [
-          SliverAppBar(
-            pinned: true,
-            title: const Text('统计'),
-            actions: [
-              IconButton(
-                tooltip: '刷新统计',
-                onPressed: source?.online == true && !_loading
-                    ? () => unawaited(_refresh())
-                    : null,
-                icon: const Icon(Icons.refresh_rounded),
-              ),
-            ],
-          ),
-          SliverPadding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-            sliver: SliverToBoxAdapter(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  ReportSourceSelector(
-                    instances: widget.app.instances,
-                    identityId: widget.app.identityId,
-                    selectedComputerId: _sourceComputerId,
-                    preferredInstanceId: _sourceInstanceId,
-                    onSelected: _selectSource,
-                  ),
-                  const SizedBox(height: 12),
-                  _RangePicker(value: _range, onChanged: _selectRange),
-                  const SizedBox(height: 12),
-                  if (_sourceComputerId != null && source == null)
-                    const _SourceUnavailable()
-                  else if (_error != null)
-                    ReportErrorCard(
-                      message: _error!,
-                      onRetry: () {
-                        if (source != null) unawaited(_load(source));
-                      },
-                    )
-                  else if (_loading && report == null)
-                    const _ReportLoading()
-                  else if (report == null && _onlineReportSources.isNotEmpty)
-                    const _ReportIdle()
-                  else if (report != null) ...[
-                    if (_loading) ...[
-                      const LinearProgressIndicator(minHeight: 2),
-                      const SizedBox(height: 10),
-                    ],
-                    if (report.truncated) ...[
-                      const _TruncatedNotice(),
-                      const SizedBox(height: 10),
-                    ],
-                    _DashboardOverview(report: report),
-                    const SizedBox(height: 12),
-                    _SpotlightSection(
-                      spotlight: report.spotlight,
-                      selectedAgent: _spotlightAgent,
-                      onAgentChanged: _selectSpotlightAgent,
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _DashboardOverview(report: report),
+        const SizedBox(height: 12),
+        _SpotlightSection(
+          spotlight: report.spotlight,
+          selectedAgent: selectedAgent,
+          onAgentChanged: onAgentChanged,
+        ),
+      ],
     );
   }
 }
@@ -536,34 +305,6 @@ String? _estimateInterval(
 ) {
   if (estimate.lo == null || estimate.hi == null) return null;
   return '90% 区间 ${format(estimate.lo!)} ～ ${format(estimate.hi!)}';
-}
-
-class _RangePicker extends StatelessWidget {
-  const _RangePicker({required this.value, required this.onChanged});
-
-  final RemoteDashboardRange value;
-  final ValueChanged<RemoteDashboardRange> onChanged;
-
-  static const _ranges = RemoteDashboardRange.values;
-
-  @override
-  Widget build(BuildContext context) => SingleChildScrollView(
-    scrollDirection: Axis.horizontal,
-    child: Row(
-      children: [
-        for (final range in _ranges) ...[
-          ChoiceChip(
-            label: Text(_rangeLabel(range)),
-            selected: value == range,
-            onSelected: (_) => onChanged(range),
-            visualDensity: VisualDensity.compact,
-            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          ),
-          if (range != _ranges.last) const SizedBox(width: 7),
-        ],
-      ],
-    ),
-  );
 }
 
 class _DashboardOverview extends StatelessWidget {
@@ -1229,114 +970,13 @@ String _entryMetric(
   return cost > 0 ? reportCost(cost) : '${reportCount(requests)} 次';
 }
 
-class _ReportLoading extends StatelessWidget {
-  const _ReportLoading();
-
-  @override
-  Widget build(BuildContext context) => const Card(
-    child: Padding(
-      padding: EdgeInsets.all(22),
-      child: Column(
-        children: [
-          CircularProgressIndicator(),
-          SizedBox(height: 12),
-          Text('正在读取统计报表…', style: TextStyle(color: Mocha.muted)),
-        ],
-      ),
-    ),
-  );
-}
-
-class _ReportIdle extends StatelessWidget {
-  const _ReportIdle();
-
-  @override
-  Widget build(BuildContext context) => const Card(
-    child: Padding(
-      padding: EdgeInsets.all(18),
-      child: Row(
-        children: [
-          Icon(Icons.touch_app_outlined, color: Mocha.muted),
-          SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              '选择一台在线的自有电脑，再查看其统计数据。',
-              style: TextStyle(color: Mocha.muted),
-            ),
-          ),
-        ],
-      ),
-    ),
-  );
-}
-
-class _SourceUnavailable extends StatelessWidget {
-  const _SourceUnavailable();
-
-  @override
-  Widget build(BuildContext context) => const Card(
-    child: Padding(
-      padding: EdgeInsets.all(16),
-      child: Row(
-        children: [
-          Icon(Icons.info_outline_rounded, color: Mocha.yellow),
-          SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              '原报表来源当前不可用。请从上方明确选择另一台在线电脑。',
-              style: TextStyle(color: Mocha.muted, height: 1.4),
-            ),
-          ),
-        ],
-      ),
-    ),
-  );
-}
-
-class _TruncatedNotice extends StatelessWidget {
-  const _TruncatedNotice();
-
-  @override
-  Widget build(BuildContext context) => const Card(
-    child: Padding(
-      padding: EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-      child: Row(
-        children: [
-          Icon(Icons.info_outline_rounded, color: Mocha.yellow, size: 18),
-          SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              '为限制报表大小，部分聚合条目已省略。',
-              style: TextStyle(color: Mocha.muted, fontSize: 12),
-            ),
-          ),
-        ],
-      ),
-    ),
-  );
-}
-
-String _errorMessage(Object error) {
-  final text = error.toString();
-  return text.startsWith('Exception: ') ? text.substring(11) : text;
-}
-
 RemoteDashboardRange _rangeFrom(String value) =>
     RemoteDashboardRange.values
         .where((range) => range.value == value)
         .firstOrNull ??
     RemoteDashboardRange.day;
 
-String _rangeLabel(RemoteDashboardRange range) => switch (range) {
-  RemoteDashboardRange.hour => '1 小时',
-  RemoteDashboardRange.day => '24 小时',
-  RemoteDashboardRange.twoDays => '2 天',
-  RemoteDashboardRange.threeDays => '3 天',
-  RemoteDashboardRange.week => '7 天',
-  RemoteDashboardRange.month => '30 天',
-  RemoteDashboardRange.quarter => '90 天',
-  RemoteDashboardRange.all => '全部时间',
-};
+String _rangeLabel(RemoteDashboardRange range) => reportRangeLabel(range);
 
 String _attributionLabel(String kind) => switch (kind) {
   'main' => 'Main',

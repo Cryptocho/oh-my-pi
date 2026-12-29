@@ -1,6 +1,64 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../remote/reports.dart';
 import 'theme.dart';
+
+String reportRangeLabel(RemoteDashboardRange range) => switch (range) {
+  RemoteDashboardRange.hour => '1 小时',
+  RemoteDashboardRange.day => '24 小时',
+  RemoteDashboardRange.twoDays => '2 天',
+  RemoteDashboardRange.threeDays => '3 天',
+  RemoteDashboardRange.week => '7 天',
+  RemoteDashboardRange.month => '30 天',
+  RemoteDashboardRange.quarter => '90 天',
+  RemoteDashboardRange.all => '全部时间',
+};
+
+String reportRangeShortLabel(RemoteDashboardRange range) => switch (range) {
+  RemoteDashboardRange.hour => '1h',
+  RemoteDashboardRange.day => '24h',
+  RemoteDashboardRange.twoDays => '2d',
+  RemoteDashboardRange.threeDays => '3d',
+  RemoteDashboardRange.week => '7d',
+  RemoteDashboardRange.month => '30d',
+  RemoteDashboardRange.quarter => '90d',
+  RemoteDashboardRange.all => '全部',
+};
+
+class ReportRangePicker extends StatelessWidget {
+  const ReportRangePicker({
+    required this.value,
+    required this.onChanged,
+    super.key,
+  });
+
+  final RemoteDashboardRange value;
+  final ValueChanged<RemoteDashboardRange> onChanged;
+
+  @override
+  Widget build(BuildContext context) => SingleChildScrollView(
+    scrollDirection: Axis.horizontal,
+    child: Row(
+      children: [
+        for (final range in RemoteDashboardRange.values) ...[
+          ChoiceChip(
+            label: Text(reportRangeShortLabel(range)),
+            selected: value == range,
+            onSelected: (_) => onChanged(range),
+            selectedColor: Mocha.mauve.withValues(alpha: .2),
+            labelStyle: TextStyle(
+              color: value == range ? Mocha.mauve : Mocha.muted,
+            ),
+            visualDensity: VisualDensity.compact,
+            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
+          if (range != RemoteDashboardRange.values.last)
+            const SizedBox(width: 7),
+        ],
+      ],
+    ),
+  );
+}
 
 class ReportMetricCard extends StatelessWidget {
   const ReportMetricCard({

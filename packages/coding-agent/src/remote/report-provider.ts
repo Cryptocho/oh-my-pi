@@ -24,7 +24,9 @@ import type {
 	AggregatedStats,
 	AgentTypeStats,
 	DailyActivityPoint,
+	ModelPerformancePoint,
 	ModelStats,
+	ModelTimeSeriesPoint,
 	ProviderAggregate,
 	SpotlightAgentScope,
 	SpotlightDashboardStats,
@@ -121,7 +123,7 @@ export interface RemoteDashboardBreakdown {
 
 export interface RemoteDashboardReport {
 	range: DashboardReportRange;
-	period: { from: number | null; through: number; currentDay: string };
+	period: { from: number | null; fromDay?: string | null; through: number; currentDay: string };
 	summary: RemoteDashboardBreakdown & {
 		cacheRate: number;
 		cacheSavings: number;
@@ -134,6 +136,8 @@ export interface RemoteDashboardReport {
 	};
 	series: Array<{
 		timestamp: number;
+		/** Host-local calendar date for daily buckets; absent for shorter intervals. */
+		day?: string;
 		requests: number;
 		errors: number;
 		tokens: number;
@@ -144,15 +148,10 @@ export interface RemoteDashboardReport {
 		cost: number;
 		activeTimeMs: number;
 	}>;
-	models: Array<{
-		model: string;
-		provider: string;
-		totals: RemoteDashboardBreakdown & {
-			avgDurationMs: number | null;
-			avgTtftMs: number | null;
-			avgTokensPerSecond: number | null;
-		};
-	}>;
+	models: RemoteDashboardModel[];
+	/** Missing on older hosts. Values are aligned by index with `series` timestamps. */
+	modelSeries?: RemoteDashboardModelSeries[];
+	modelPerformanceSeries?: RemoteDashboardModelPerformanceSeries[];
 	providers: Array<{ provider: string; totals: RemoteDashboardBreakdown }>;
 	attribution: Array<{
 		kind: "main" | "subagent" | "advisor" | "side-channel";
@@ -175,6 +174,47 @@ export interface RemoteDashboardReport {
 	/** Missing when the peer predates Spotlight reporting or its stats source is unavailable. */
 	spotlight?: RemoteDashboardSpotlightReport[];
 	truncated: boolean;
+}
+
+export interface RemoteDashboardModelTotals extends RemoteDashboardBreakdown {
+	cacheRate: number;
+	cacheSavings: number;
+	totalPremiumRequests: number;
+	totalAiuNano: number | null;
+	firstTimestamp: number;
+	lastTimestamp: number;
+	avgDurationMs: number | null;
+	avgTtftMs: number | null;
+	avgTokensPerSecond: number | null;
+}
+
+export interface RemoteDashboardModel {
+	model: string;
+	provider: string;
+	totals: RemoteDashboardModelTotals;
+	/** Per-day averages over the independent trailing 168h window, including idle days. */
+	rollingTokensPerDay?: RemoteDashboardModelTokensPerDay;
+}
+
+export interface RemoteDashboardModelTokensPerDay {
+	inputTokens: number;
+	outputTokens: number;
+	cacheReadTokens: number;
+	cacheWriteTokens: number;
+	totalTokens: number;
+}
+
+export interface RemoteDashboardModelSeries {
+	model: string;
+	provider: string;
+	requests: Array<number | null>;
+}
+
+export interface RemoteDashboardModelPerformanceSeries {
+	model: string;
+	provider: string;
+	avgTtftMs: Array<number | null>;
+	avgTokensPerSecond: Array<number | null>;
 }
 
 export interface RemoteDashboardSpotlightReport {
@@ -279,6 +319,10 @@ export interface RemoteDashboardSource {
 		timeSeries: TimeSeriesPoint[];
 	};
 	models: ModelStats[];
+	modelSeries?: ModelTimeSeriesPoint[];
+	modelPerformanceSeries?: ModelPerformancePoint[];
+	/** Independent trailing-7d model totals, regardless of the requested report range. */
+	rollingModels?: ModelStats[];
 	providers: ProviderAggregate[];
 	costTotals: { input: number; output: number; cacheRead: number; cacheWrite: number };
 	activeTimeMs: number;
@@ -507,8 +551,45 @@ export class RemoteReportProvider implements RemoteReportHandler {
 		const costs = source.costTotals;
 		const costAvailable = summary.requests > summary.unpricedRequests;
 		const byTime = new Map(source.costBuckets.map(bucket => [bucket.timestamp, bucket]));
-		const series = source.overview.timeSeries.slice(-MAX_SERIES).map(point => ({
+		const selectedModels = source.models.slice(0, MAX_MODELS);
+		const modelKeys = new Set(selectedModels.map(model => modelProviderKey(model.model, model.provider)));
+		const overviewSeries = source.overview.timeSeries.slice(-MAX_SERIES);
+		const timestamps = overviewSeries.map(point => point.timestamp);
+		const timestampKeys = new Set(timestamps);
+		const modelSeriesDropped = (source.modelSeries ?? []).some(
+			point => !modelKeys.has(modelProviderKey(point.model, point.provider)) || !timestampKeys.has(point.timestamp),
+		);
+		const modelPerformanceSeriesDropped = (source.modelPerformanceSeries ?? []).some(
+			point => !modelKeys.has(modelProviderKey(point.model, point.provider)) || !timestampKeys.has(point.timestamp),
+		);
+		const requestSeries = buildModelSeriesValues(source.modelSeries ?? [], selectedModels, timestamps, point =>
+			safeCount(point.requests),
+		);
+		const ttftSeries = buildModelSeriesValues(
+			source.modelPerformanceSeries ?? [],
+			selectedModels,
+			timestamps,
+			point => safeNullable(point.avgTtft),
+		);
+		const tokensPerSecondSeries = buildModelSeriesValues(
+			source.modelPerformanceSeries ?? [],
+			selectedModels,
+			timestamps,
+			point => safeNullable(point.avgTokensPerSecond),
+		);
+		const modelSeries = requestSeries.map(({ model, provider, values }) => ({ model, provider, requests: values }));
+		const modelPerformanceSeries = selectedModels.map((model, index) => ({
+			model: safeText(model.model, 96),
+			provider: safeText(model.provider, 64),
+			avgTtftMs: ttftSeries[index]?.values ?? [],
+			avgTokensPerSecond: tokensPerSecondSeries[index]?.values ?? [],
+		}));
+		const rollingModels = source.rollingModels
+			? new Map(source.rollingModels.map(model => [modelProviderKey(model.model, model.provider), model]))
+			: undefined;
+		const series = overviewSeries.map(point => ({
 			timestamp: safeCount(point.timestamp),
+			...(period.bucketMs === DAILY_MS ? { day: localDate(point.timestamp) } : {}),
 			requests: safeCount(point.requests),
 			errors: safeCount(point.errors),
 			tokens: safeCount(point.tokens),
@@ -519,15 +600,28 @@ export class RemoteReportProvider implements RemoteReportHandler {
 			cost: safeNumber(point.cost),
 			activeTimeMs: safeCount(byTime.get(point.timestamp)?.activeTimeMs ?? 0),
 		}));
-		const models = source.models.slice(0, MAX_MODELS).map(model => ({
+		const models = selectedModels.map(model => ({
 			model: safeText(model.model, 96),
 			provider: safeText(model.provider, 64),
 			totals: {
 				...mapAggregated(model),
+				cacheRate: safeNumber(model.cacheRate),
+				cacheSavings: safeNumber(model.cacheSavings),
+				totalPremiumRequests: safeNumber(model.totalPremiumRequests),
+				totalAiuNano: model.totalAiuNano === null ? null : safeCount(model.totalAiuNano),
+				firstTimestamp: safeCount(model.firstTimestamp),
+				lastTimestamp: safeCount(model.lastTimestamp),
 				avgDurationMs: safeNullable(model.avgDuration),
 				avgTtftMs: safeNullable(model.avgTtft),
 				avgTokensPerSecond: safeNullable(model.avgTokensPerSecond),
 			},
+			...(rollingModels
+				? {
+						rollingTokensPerDay: mapModelTokensPerDay(
+							rollingModels.get(modelProviderKey(model.model, model.provider)),
+						),
+					}
+				: {}),
 		}));
 		const providers = source.providers.slice(0, MAX_PROVIDERS).map(provider => ({
 			provider: safeText(provider.provider, 64),
@@ -557,12 +651,19 @@ export class RemoteReportProvider implements RemoteReportHandler {
 		const allLengths =
 			source.overview.timeSeries.length > MAX_SERIES ||
 			source.models.length > MAX_MODELS ||
+			modelSeriesDropped ||
+			modelPerformanceSeriesDropped ||
 			source.providers.length > MAX_PROVIDERS ||
 			source.overview.byAgentType.length + source.overview.bySideChannel.length > MAX_ATTRIBUTION ||
 			spotlight.some(item => item.truncated);
 		return {
 			range,
-			period: { from: period.cutoff, through: Date.now(), currentDay: currentDay ?? localDate(Date.now()) },
+			period: {
+				from: period.cutoff,
+				fromDay: period.bucketMs === DAILY_MS && period.cutoff !== null ? localDate(period.cutoff) : null,
+				through: Date.now(),
+				currentDay: currentDay ?? localDate(Date.now()),
+			},
 			summary: {
 				...summary,
 				cacheRate: safeNumber(overall.cacheRate),
@@ -581,6 +682,7 @@ export class RemoteReportProvider implements RemoteReportHandler {
 			},
 			series,
 			models,
+			...(source.modelSeries && source.modelPerformanceSeries ? { modelSeries, modelPerformanceSeries } : {}),
 			providers,
 			attribution,
 			costSeries,
@@ -603,6 +705,8 @@ export class RemoteReportProvider implements RemoteReportHandler {
 			reply.data.series = reply.data.series.slice(-180);
 			reply.data.costSeries = reply.data.costSeries.slice(-180);
 			reply.data.models = reply.data.models.slice(0, 50);
+			reply.data.modelSeries = undefined;
+			reply.data.modelPerformanceSeries = undefined;
 			reply.data.providers = reply.data.providers.slice(0, 24);
 			reply.data.attribution = reply.data.attribution.slice(0, 16);
 		}
@@ -617,15 +721,21 @@ const localStatsSource: RemoteReportStatsSource = {
 		await loadDailyActivity(() => {});
 	},
 	async loadDashboard(range) {
-		const [overview, modelDashboard, providerDashboard] = await Promise.all([
+		const modelDashboardRequest = getModelDashboardStats(range);
+		const rollingModelsRequest = range === "7d" ? modelDashboardRequest : getModelDashboardStats("7d");
+		const [overview, modelDashboard, providerDashboard, rollingModels] = await Promise.all([
 			getOverviewStats(range),
-			getModelDashboardStats(range),
+			modelDashboardRequest,
 			getProviderDashboardStats(range),
+			rollingModelsRequest,
 		]);
 		const details = await readLocalCostBuckets(range);
 		return {
 			overview,
 			models: modelDashboard.byModel,
+			modelSeries: modelDashboard.modelSeries,
+			modelPerformanceSeries: modelDashboard.modelPerformanceSeries,
+			rollingModels: rollingModels.byModel,
 			providers: providerDashboard.providers,
 			costTotals: details.totals,
 			activeTimeMs: details.activeTimeMs,
@@ -1108,6 +1218,49 @@ function mapAggregated(stats: AggregatedStats): RemoteDashboardBreakdown {
 		cacheWriteTokens: safeCount(stats.totalCacheWriteTokens),
 		apiEquivalentCost: safeNumber(stats.totalCost),
 		unpricedRequests: safeCount(stats.unpricedRequests),
+	};
+}
+
+function modelProviderKey(model: string, provider: string): string {
+	return JSON.stringify([model, provider]);
+}
+
+function buildModelSeriesValues<T extends { model: string; provider: string; timestamp: number }, V>(
+	points: readonly T[],
+	models: readonly Pick<ModelStats, "model" | "provider">[],
+	timestamps: readonly number[],
+	value: (point: T) => V,
+): Array<{ model: string; provider: string; values: Array<V | null> }> {
+	const timestampIndex = new Map(timestamps.map((timestamp, index) => [timestamp, index]));
+	const values = new Map(
+		models.map(model => [
+			modelProviderKey(model.model, model.provider),
+			new Array<V | null>(timestamps.length).fill(null),
+		]),
+	);
+	for (const point of points) {
+		const index = timestampIndex.get(point.timestamp);
+		const row = values.get(modelProviderKey(point.model, point.provider));
+		if (index !== undefined && row) row[index] = value(point);
+	}
+	return models.map(model => ({
+		model: model.model,
+		provider: model.provider,
+		values: values.get(modelProviderKey(model.model, model.provider)) ?? [],
+	}));
+}
+
+function mapModelTokensPerDay(model: ModelStats | undefined): RemoteDashboardModelTokensPerDay {
+	const inputTokens = safeNumber(model?.totalInputTokens) / 7;
+	const outputTokens = safeNumber(model?.totalOutputTokens) / 7;
+	const cacheReadTokens = safeNumber(model?.totalCacheReadTokens) / 7;
+	const cacheWriteTokens = safeNumber(model?.totalCacheWriteTokens) / 7;
+	return {
+		inputTokens,
+		outputTokens,
+		cacheReadTokens,
+		cacheWriteTokens,
+		totalTokens: inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens,
 	};
 }
 

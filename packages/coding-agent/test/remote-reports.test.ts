@@ -223,6 +223,196 @@ describe("RemoteReportProvider", () => {
 		expect(JSON.stringify(usage)).not.toContain("credential-specific-window");
 	});
 
+	test("returns provider-qualified model series and independent rolling token averages", async () => {
+		const now = Date.now() - 1_000;
+		const usage = (input: number, output: number, cacheRead: number, cacheWrite: number) => ({
+			input,
+			output,
+			cacheRead,
+			cacheWrite,
+			totalTokens: input + output + cacheRead + cacheWrite,
+			cost: { input: 0.001, output: 0.002, cacheRead: 0.0002, cacheWrite: 0.0001, total: 0.0033 },
+		});
+		await writeSyntheticSession([
+			syntheticModelUsage("shared-a-now", now, {
+				model: "shared-model",
+				provider: "provider-a",
+				usage: usage(70, 20, 10, 5),
+				duration: 1_000,
+				ttft: 100,
+			}),
+			syntheticModelUsage("shared-a-two-days", now - 2 * 24 * 60 * 60 * 1000, {
+				model: "shared-model",
+				provider: "provider-a",
+				usage: usage(30, 10, 5, 5),
+				duration: 2_000,
+				ttft: 200,
+			}),
+			syntheticModelUsage("shared-a-eight-days", now - 8 * 24 * 60 * 60 * 1000, {
+				model: "shared-model",
+				provider: "provider-a",
+				usage: usage(700, 600, 500, 400),
+			}),
+			syntheticModelUsage("shared-b-now", now, {
+				model: "shared-model",
+				provider: "provider-b",
+				usage: usage(9, 3, 2, 1),
+				duration: 1_500,
+				ttft: 150,
+			}),
+		]);
+
+		const reply = await provider().handle(request({ range: "24h" }), actor);
+		expect(reply.type).toBe("report");
+		if (reply.type !== "report" || reply.report !== "dashboard") throw new Error("Expected dashboard report");
+		expect(reply.data.range).toBe("24h");
+		expect(reply.data.period.fromDay).toBeNull();
+		expect(reply.data.series.every(point => point.day === undefined)).toBe(true);
+		expect(
+			reply.data.modelSeries?.map(point => [
+				point.model,
+				point.provider,
+				point.requests.reduce<number>((a, b) => a + (b ?? 0), 0),
+			]),
+		).toEqual([
+			["shared-model", "provider-a", 1],
+			["shared-model", "provider-b", 1],
+		]);
+		expect(reply.data.modelPerformanceSeries?.map(point => [point.model, point.provider])).toEqual([
+			["shared-model", "provider-a"],
+			["shared-model", "provider-b"],
+		]);
+
+		const providerA = reply.data.models.find(model => model.provider === "provider-a");
+		const providerB = reply.data.models.find(model => model.provider === "provider-b");
+		expect(providerA?.totals.inputTokens).toBe(70);
+		expect(providerA?.totals.totalPremiumRequests).toBe(0);
+		expect(providerA?.rollingTokensPerDay?.inputTokens).toBeCloseTo(100 / 7);
+		expect(providerA?.rollingTokensPerDay?.outputTokens).toBeCloseTo(30 / 7);
+		expect(providerA?.rollingTokensPerDay?.cacheReadTokens).toBeCloseTo(15 / 7);
+		expect(providerA?.rollingTokensPerDay?.cacheWriteTokens).toBeCloseTo(10 / 7);
+		expect(providerA?.rollingTokensPerDay?.totalTokens).toBeCloseTo(155 / 7);
+		expect(providerB?.rollingTokensPerDay?.inputTokens).toBeCloseTo(9 / 7);
+	});
+
+	test("keeps full 90-day multi-model history in compact series below the report cap", async () => {
+		const now = Date.now() - 1_000;
+		const requests: Record<string, unknown>[] = [];
+		for (let day = 0; day < 90; day++) {
+			for (let index = 0; index < 8; index++) {
+				requests.push(
+					syntheticModelUsage(`model-${index}-day-${day}`, now - day * 24 * 60 * 60 * 1000, {
+						model: `model-${index}`,
+						provider: `provider-${index % 3}`,
+					}),
+				);
+			}
+		}
+		await writeSyntheticSession(requests);
+
+		const reply = await provider().handle(request({ range: "90d" }), actor);
+		expect(reply.type).toBe("report");
+		if (reply.type !== "report" || reply.report !== "dashboard") throw new Error("Expected dashboard report");
+		expect(reply.data.series.length).toBeGreaterThanOrEqual(89);
+		expect(reply.data.period.fromDay).toBe(localDay(reply.data.period.from!));
+		expect(reply.data.modelSeries).toHaveLength(8);
+		expect(reply.data.modelPerformanceSeries).toHaveLength(8);
+		expect(reply.data.modelSeries?.every(row => row.requests.length === reply.data.series.length)).toBe(true);
+		expect(reply.data.modelPerformanceSeries?.every(row => row.avgTtftMs.length === reply.data.series.length)).toBe(
+			true,
+		);
+		expect(reply.data.series.every(point => point.day !== undefined)).toBe(true);
+		const modelSeries = reply.data.modelSeries!;
+		for (let index = 0; index < reply.data.series.length; index++) {
+			const modelRequests = modelSeries.reduce((total, row) => total + (row.requests[index] ?? 0), 0);
+			expect(modelRequests).toBe(reply.data.series[index]?.requests);
+		}
+		expect(reply.data.truncated).toBe(false);
+		expect(Buffer.byteLength(JSON.stringify(reply), "utf8")).toBeLessThanOrEqual(256 * 1024);
+	});
+
+	test("omits model series rather than returning partial buckets when the report cap is exceeded", async () => {
+		const now = Date.now();
+		const timestamps = Array.from({ length: 366 }, (_, index) => now - (365 - index) * 24 * 60 * 60 * 1000);
+		const source: RemoteReportStatsSource = {
+			async loadDashboard() {
+				const totals = {
+					totalRequests: 1,
+					successfulRequests: 1,
+					failedRequests: 0,
+					errorRate: 0,
+					totalInputTokens: 100,
+					totalOutputTokens: 50,
+					totalCacheReadTokens: 25,
+					totalCacheWriteTokens: 5,
+					cacheRate: 0,
+					cacheSavings: 0,
+					totalCost: 0.0033,
+					unpricedRequests: 0,
+					totalPremiumRequests: 0,
+					totalAiuNano: null,
+					avgDuration: 1_000,
+					avgTtft: 100,
+					avgTokensPerSecond: 50,
+					firstTimestamp: timestamps[0]!,
+					lastTimestamp: now,
+				};
+				const models = Array.from({ length: 100 }, (_, index) => ({
+					...totals,
+					model: `model-${index}`,
+					provider: `provider-${index % 4}`,
+				}));
+				const modelSeries = models.flatMap(model =>
+					timestamps.map(timestamp => ({ timestamp, model: model.model, provider: model.provider, requests: 1 })),
+				);
+				const modelPerformanceSeries = models.flatMap(model =>
+					timestamps.map(timestamp => ({
+						timestamp,
+						model: model.model,
+						provider: model.provider,
+						requests: 1,
+						avgTtft: 123456789.123,
+						avgTokensPerSecond: 987654321.456,
+					})),
+				);
+				return {
+					overview: {
+						overall: totals,
+						byAgentType: [],
+						bySideChannel: [],
+						timeSeries: timestamps.map(timestamp => ({
+							timestamp,
+							requests: 100,
+							errors: 0,
+							tokens: 18000,
+							cost: 0.33,
+						})),
+					},
+					models,
+					modelSeries,
+					modelPerformanceSeries,
+					providers: [],
+					costTotals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					activeTimeMs: 0,
+					costBuckets: [],
+					truncated: false,
+				};
+			},
+			async loadActivity() {
+				return [];
+			},
+		};
+
+		const reply = await provider({ stats: source }).handle(request({ range: "all" }), actor);
+		expect(reply.type).toBe("report");
+		if (reply.type !== "report" || reply.report !== "dashboard") throw new Error("Expected dashboard report");
+		expect(reply.data.modelSeries).toBeUndefined();
+		expect(reply.data.modelPerformanceSeries).toBeUndefined();
+		expect(reply.data.period.fromDay).toBeNull();
+		expect(reply.data.truncated).toBe(true);
+		expect(Buffer.byteLength(JSON.stringify(reply), "utf8")).toBeLessThanOrEqual(256 * 1024);
+	});
+
 	test("refreshes quota reports through the injected session source and preserves real amounts", async () => {
 		const now = Date.now();
 		const liveReport: UsageReport = {

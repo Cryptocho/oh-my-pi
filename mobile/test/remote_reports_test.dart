@@ -269,7 +269,12 @@ void main() {
     () {
       final report = RemoteDashboardReport.fromJson({
         'range': '7d',
-        'period': {'from': 123, 'through': 456, 'currentDay': '2026-12-24'},
+        'period': {
+          'from': 123,
+          'fromDay': '2026-12-17',
+          'through': 456,
+          'currentDay': '2026-12-24',
+        },
         'summary': {
           'requests': 4,
           'successfulRequests': 3,
@@ -298,6 +303,7 @@ void main() {
         'series': [
           {
             'timestamp': 1234,
+            'day': '2026-12-24',
             'requests': 4,
             'errors': 1,
             'tokens': 30,
@@ -324,10 +330,38 @@ void main() {
               'cacheWriteTokens': 1,
               'apiEquivalentCost': 0.03,
               'unpricedRequests': 1,
+              'cacheRate': 0.1,
+              'cacheSavings': 0.02,
+              'totalPremiumRequests': 1.25,
+              'totalAiuNano': 900000000,
+              'firstTimestamp': 1200,
+              'lastTimestamp': 1400,
               'avgDurationMs': 300,
               'avgTtftMs': 50,
               'avgTokensPerSecond': 10,
             },
+            'rollingTokensPerDay': {
+              'inputTokens': 10,
+              'outputTokens': 5,
+              'cacheReadTokens': 2,
+              'cacheWriteTokens': 1,
+              'totalTokens': 18,
+            },
+          },
+        ],
+        'modelSeries': [
+          {
+            'model': 'model-a',
+            'provider': 'provider-a',
+            'requests': [4],
+          },
+        ],
+        'modelPerformanceSeries': [
+          {
+            'model': 'model-a',
+            'provider': 'provider-a',
+            'avgTtftMs': [50],
+            'avgTokensPerSecond': [10],
           },
         ],
         'providers': [
@@ -410,6 +444,7 @@ void main() {
 
       expect(report.range, '7d');
       expect(report.period.from, 123);
+      expect(report.period.fromDay, '2026-12-17');
       expect(report.period.through, 456);
       expect(report.period.currentDay, '2026-12-24');
       expect(report.summary.apiEquivalentCost, 0.03);
@@ -418,8 +453,17 @@ void main() {
       expect(report.summary.costAvailable, isTrue);
       expect(report.summary.costBreakdown.output, 0.015);
       expect(report.series.single.tokens, 30);
+      expect(report.series.single.day, '2026-12-24');
       expect(report.series.single.cacheReadTokens, 2);
       expect(report.models.single.totals.avgTokensPerSecond, 10);
+      expect(report.models.single.totals.cacheSavings, 0.02);
+      expect(report.models.single.totals.totalPremiumRequests, 1.25);
+      expect(report.models.single.totals.totalAiuNano, 900000000);
+      expect(report.models.single.totals.firstTimestamp, 1200);
+      expect(report.models.single.rollingTokensPerDay?.totalTokens, 18);
+      expect(report.modelSeries?.single.provider, 'provider-a');
+      expect(report.modelPerformanceSeries?.single.avgTtftMs, 50);
+      expect(report.modelPerformanceSeries?.single.requests, 4);
       expect(report.attribution.single.decision, isTrue);
       expect(report.costSeries.single.costAvailable, isTrue);
       expect(
@@ -438,6 +482,53 @@ void main() {
     },
   );
 
+  test('compact model series preserve missing buckets and null performance samples', () {
+    final report = RemoteDashboardReport.fromJson({
+      'series': [
+        {'timestamp': 10},
+        {'timestamp': 20},
+        {'timestamp': 30},
+      ],
+      'modelSeries': [
+        {
+          'model': 'model-a',
+          'provider': 'provider-a',
+          'requests': [2, null, 3],
+        },
+      ],
+      'modelPerformanceSeries': [
+        {
+          'model': 'model-a',
+          'provider': 'provider-a',
+          'avgTtftMs': [50, null, null],
+          'avgTokensPerSecond': [10, 12, null],
+        },
+      ],
+    });
+
+    expect(
+      report.modelSeries?.map((point) => [point.timestamp, point.requests]),
+      [
+        [10, 2],
+        [30, 3],
+      ],
+    );
+    expect(
+      report.modelPerformanceSeries?.map(
+        (point) => [
+          point.timestamp,
+          point.requests,
+          point.avgTtftMs,
+          point.avgTokensPerSecond,
+        ],
+      ),
+      [
+        [10, 2, 50, 10],
+        [30, 3, null, null],
+      ],
+    );
+  });
+
   test(
     'report timestamps and dashboard day remain optional on old payloads',
     () {
@@ -455,7 +546,24 @@ void main() {
       expect(usage.snapshotAt, 42);
       expect(usage.checkedAt, isNull);
       expect(period.currentDay, isNull);
+      expect(period.fromDay, isNull);
       expect(dashboard.spotlight, isNull);
+      expect(dashboard.modelSeries, isNull);
+      expect(dashboard.modelPerformanceSeries, isNull);
+      final legacyModel = RemoteDashboardReport.fromJson({
+        'models': [
+          {
+            'model': 'legacy-model',
+            'provider': 'legacy-provider',
+            'totals': {},
+          },
+        ],
+      }).models.single;
+      expect(legacyModel.totals.cacheRate, isNull);
+      expect(legacyModel.totals.cacheSavings, isNull);
+      expect(legacyModel.totals.totalPremiumRequests, isNull);
+      expect(legacyModel.totals.firstTimestamp, isNull);
+      expect(legacyModel.rollingTokensPerDay, isNull);
     },
   );
 }

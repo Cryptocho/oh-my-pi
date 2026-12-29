@@ -533,11 +533,23 @@ class RemoteDashboardModelTotals extends RemoteDashboardBreakdown {
     required super.cacheWriteTokens,
     required super.apiEquivalentCost,
     required super.unpricedRequests,
+    this.cacheRate,
+    this.cacheSavings,
+    this.totalPremiumRequests,
+    this.totalAiuNano,
+    this.firstTimestamp,
+    this.lastTimestamp,
     required this.avgDurationMs,
     required this.avgTtftMs,
     required this.avgTokensPerSecond,
   });
 
+  final double? cacheRate;
+  final double? cacheSavings;
+  final double? totalPremiumRequests;
+  final int? totalAiuNano;
+  final int? firstTimestamp;
+  final int? lastTimestamp;
   final double? avgDurationMs;
   final double? avgTtftMs;
   final double? avgTokensPerSecond;
@@ -555,6 +567,12 @@ class RemoteDashboardModelTotals extends RemoteDashboardBreakdown {
       cacheWriteTokens: base.cacheWriteTokens,
       apiEquivalentCost: base.apiEquivalentCost,
       unpricedRequests: base.unpricedRequests,
+      cacheRate: _optionalDouble(json, 'cacheRate'),
+      cacheSavings: _optionalDouble(json, 'cacheSavings'),
+      totalPremiumRequests: _optionalDouble(json, 'totalPremiumRequests'),
+      totalAiuNano: _optionalInt(json, 'totalAiuNano'),
+      firstTimestamp: _optionalInt(json, 'firstTimestamp'),
+      lastTimestamp: _optionalInt(json, 'lastTimestamp'),
       avgDurationMs: _optionalDouble(json, 'avgDurationMs'),
       avgTtftMs: _optionalDouble(json, 'avgTtftMs'),
       avgTokensPerSecond: _optionalDouble(json, 'avgTokensPerSecond'),
@@ -574,9 +592,11 @@ class RemoteDashboardSeriesPoint {
     required this.cacheWriteTokens,
     required this.cost,
     required this.activeTimeMs,
+    this.day,
   });
 
   final int timestamp;
+  final String? day;
   final int requests;
   final int errors;
   final int tokens;
@@ -590,6 +610,7 @@ class RemoteDashboardSeriesPoint {
   factory RemoteDashboardSeriesPoint.fromJson(JsonMap json) =>
       RemoteDashboardSeriesPoint(
         timestamp: _int(json, 'timestamp'),
+        day: json['day'] is String ? json['day']! as String : null,
         requests: _int(json, 'requests'),
         errors: _int(json, 'errors'),
         tokens: _int(json, 'tokens'),
@@ -607,17 +628,99 @@ class RemoteDashboardModel {
     required this.model,
     required this.provider,
     required this.totals,
+    this.rollingTokensPerDay,
   });
 
   final String model;
   final String provider;
   final RemoteDashboardModelTotals totals;
+  final RemoteDashboardModelTokensPerDay? rollingTokensPerDay;
 
   factory RemoteDashboardModel.fromJson(JsonMap json) => RemoteDashboardModel(
     model: _text(json, 'model'),
     provider: _text(json, 'provider'),
     totals: RemoteDashboardModelTotals.fromJson(asJsonMap(json['totals'])),
+    rollingTokensPerDay: json['rollingTokensPerDay'] is Map
+        ? RemoteDashboardModelTokensPerDay.fromJson(
+            asJsonMap(json['rollingTokensPerDay']),
+          )
+        : null,
   );
+}
+
+class RemoteDashboardModelTokensPerDay {
+  const RemoteDashboardModelTokensPerDay({
+    required this.inputTokens,
+    required this.outputTokens,
+    required this.cacheReadTokens,
+    required this.cacheWriteTokens,
+    required this.totalTokens,
+  });
+
+  final double inputTokens;
+  final double outputTokens;
+  final double cacheReadTokens;
+  final double cacheWriteTokens;
+  final double totalTokens;
+
+  factory RemoteDashboardModelTokensPerDay.fromJson(JsonMap json) =>
+      RemoteDashboardModelTokensPerDay(
+        inputTokens: _double(json, 'inputTokens'),
+        outputTokens: _double(json, 'outputTokens'),
+        cacheReadTokens: _double(json, 'cacheReadTokens'),
+        cacheWriteTokens: _double(json, 'cacheWriteTokens'),
+        totalTokens: _double(json, 'totalTokens'),
+      );
+}
+
+class RemoteDashboardModelSeriesPoint {
+  const RemoteDashboardModelSeriesPoint({
+    required this.timestamp,
+    required this.model,
+    required this.provider,
+    required this.requests,
+  });
+
+  final int timestamp;
+  final String model;
+  final String provider;
+  final int requests;
+
+  factory RemoteDashboardModelSeriesPoint.fromJson(JsonMap json) =>
+      RemoteDashboardModelSeriesPoint(
+        timestamp: _int(json, 'timestamp'),
+        model: _text(json, 'model'),
+        provider: _text(json, 'provider'),
+        requests: _int(json, 'requests'),
+      );
+}
+
+class RemoteDashboardModelPerformancePoint {
+  const RemoteDashboardModelPerformancePoint({
+    required this.timestamp,
+    required this.model,
+    required this.provider,
+    required this.requests,
+    required this.avgTtftMs,
+    required this.avgTokensPerSecond,
+  });
+
+  final int timestamp;
+  final String model;
+  final String provider;
+  final int requests;
+  final double? avgTtftMs;
+  final double? avgTokensPerSecond;
+
+  factory RemoteDashboardModelPerformancePoint.fromJson(JsonMap json) =>
+      RemoteDashboardModelPerformancePoint(
+        timestamp: _int(json, 'timestamp'),
+        model: _text(json, 'model'),
+        provider: _text(json, 'provider'),
+        requests: _int(json, 'requests'),
+        avgTtftMs: _optionalDouble(json, 'avgTtftMs'),
+        avgTokensPerSecond: _optionalDouble(json, 'avgTokensPerSecond'),
+      );
 }
 
 class RemoteDashboardProvider {
@@ -850,6 +953,8 @@ class RemoteDashboardReport {
     required this.costSeries,
     required this.truncated,
     this.spotlight,
+    this.modelSeries,
+    this.modelPerformanceSeries,
   });
 
   final String range;
@@ -857,51 +962,161 @@ class RemoteDashboardReport {
   final RemoteDashboardSummary summary;
   final List<RemoteDashboardSeriesPoint> series;
   final List<RemoteDashboardModel> models;
+  final List<RemoteDashboardModelSeriesPoint>? modelSeries;
+  final List<RemoteDashboardModelPerformancePoint>? modelPerformanceSeries;
   final List<RemoteDashboardProvider> providers;
   final List<RemoteDashboardAttribution> attribution;
   final List<RemoteDashboardCostPoint> costSeries;
   final List<RemoteDashboardSpotlight>? spotlight;
   final bool truncated;
 
-  factory RemoteDashboardReport.fromJson(JsonMap json) => RemoteDashboardReport(
-    range: _text(json, 'range', '24h'),
-    period: RemoteDashboardPeriod.fromJson(asJsonMap(json['period'])),
-    summary: RemoteDashboardSummary.fromJson(asJsonMap(json['summary'])),
-    series: _maps(json['series'])
+  factory RemoteDashboardReport.fromJson(JsonMap json) {
+    final series = _maps(json['series'])
         .map(RemoteDashboardSeriesPoint.fromJson)
-        .toList(),
-    models: _maps(json['models']).map(RemoteDashboardModel.fromJson).toList(),
-    providers: _maps(json['providers'])
-        .map(RemoteDashboardProvider.fromJson)
-        .toList(),
-    attribution: _maps(json['attribution'])
-        .map(RemoteDashboardAttribution.fromJson)
-        .toList(),
-    costSeries: _maps(json['costSeries'])
-        .map(RemoteDashboardCostPoint.fromJson)
-        .toList(),
-    spotlight: json['spotlight'] is List
-        ? _maps(json['spotlight'])
-              .map(RemoteDashboardSpotlight.fromJson)
-              .toList(growable: false)
-        : null,
-    truncated: _bool(json, 'truncated'),
-  );
+        .toList(growable: false);
+    final modelSeries = _dashboardModelSeries(json['modelSeries'], series);
+    return RemoteDashboardReport(
+      range: _text(json, 'range', '24h'),
+      period: RemoteDashboardPeriod.fromJson(asJsonMap(json['period'])),
+      summary: RemoteDashboardSummary.fromJson(asJsonMap(json['summary'])),
+      series: series,
+      models: _maps(json['models']).map(RemoteDashboardModel.fromJson).toList(),
+      modelSeries: modelSeries,
+      modelPerformanceSeries: _dashboardModelPerformanceSeries(
+        json['modelPerformanceSeries'],
+        series,
+        modelSeries,
+      ),
+      providers: _maps(json['providers'])
+          .map(RemoteDashboardProvider.fromJson)
+          .toList(),
+      attribution: _maps(json['attribution'])
+          .map(RemoteDashboardAttribution.fromJson)
+          .toList(),
+      costSeries: _maps(json['costSeries'])
+          .map(RemoteDashboardCostPoint.fromJson)
+          .toList(),
+      spotlight: json['spotlight'] is List
+          ? _maps(json['spotlight'])
+                .map(RemoteDashboardSpotlight.fromJson)
+                .toList(growable: false)
+          : null,
+      truncated: _bool(json, 'truncated'),
+    );
+  }
 }
+
+List<RemoteDashboardModelSeriesPoint>? _dashboardModelSeries(
+  Object? value,
+  List<RemoteDashboardSeriesPoint> timeline,
+) {
+  if (value is! List) return null;
+  final rows = _maps(value);
+  if (rows.any((row) => row.containsKey('timestamp'))) {
+    return rows
+        .map(RemoteDashboardModelSeriesPoint.fromJson)
+        .toList(growable: false);
+  }
+  final points = <RemoteDashboardModelSeriesPoint>[];
+  for (final row in rows) {
+    final requests = row['requests'];
+    if (requests is! List) continue;
+    final count = requests.length < timeline.length
+        ? requests.length
+        : timeline.length;
+    for (var index = 0; index < count; index++) {
+      final requestsAtBucket = requests[index];
+      if (requestsAtBucket is! num || !requestsAtBucket.isFinite) continue;
+      points.add(
+        RemoteDashboardModelSeriesPoint(
+          timestamp: timeline[index].timestamp,
+          model: _text(row, 'model'),
+          provider: _text(row, 'provider'),
+          requests: requestsAtBucket.toInt(),
+        ),
+      );
+    }
+  }
+  return points;
+}
+
+List<RemoteDashboardModelPerformancePoint>? _dashboardModelPerformanceSeries(
+  Object? value,
+  List<RemoteDashboardSeriesPoint> timeline,
+  List<RemoteDashboardModelSeriesPoint>? modelSeries,
+) {
+  if (value is! List) return null;
+  final rows = _maps(value);
+  if (rows.any((row) => row.containsKey('timestamp'))) {
+    return rows
+        .map(RemoteDashboardModelPerformancePoint.fromJson)
+        .toList(growable: false);
+  }
+  final requestsByBucket = <String, int>{};
+  for (final point
+      in modelSeries ?? const <RemoteDashboardModelSeriesPoint>[]) {
+    requestsByBucket[_modelBucketKey(
+          point.model,
+          point.provider,
+          point.timestamp,
+        )] =
+        point.requests;
+  }
+  final points = <RemoteDashboardModelPerformancePoint>[];
+  for (final row in rows) {
+    final ttftValues = row['avgTtftMs'];
+    final tokenRates = row['avgTokensPerSecond'];
+    if (ttftValues is! List || tokenRates is! List) continue;
+    final model = _text(row, 'model');
+    final provider = _text(row, 'provider');
+    final length = [
+      ttftValues.length,
+      tokenRates.length,
+      timeline.length,
+    ].reduce((left, right) => left < right ? left : right);
+    for (var index = 0; index < length; index++) {
+      final timestamp = timeline[index].timestamp;
+      final requests =
+          requestsByBucket[_modelBucketKey(model, provider, timestamp)];
+      if (requests == null) continue;
+      final ttft = ttftValues[index];
+      final tokensPerSecond = tokenRates[index];
+      points.add(
+        RemoteDashboardModelPerformancePoint(
+          timestamp: timestamp,
+          model: model,
+          provider: provider,
+          requests: requests,
+          avgTtftMs: ttft is num && ttft.isFinite ? ttft.toDouble() : null,
+          avgTokensPerSecond: tokensPerSecond is num && tokensPerSecond.isFinite
+              ? tokensPerSecond.toDouble()
+              : null,
+        ),
+      );
+    }
+  }
+  return points;
+}
+
+String _modelBucketKey(String model, String provider, int timestamp) =>
+    '$model\u0000$provider\u0000$timestamp';
 
 class RemoteDashboardPeriod {
   const RemoteDashboardPeriod({
     required this.from,
     required this.through,
     this.currentDay,
+    this.fromDay,
   });
 
   final int? from;
+  final String? fromDay;
   final int through;
   final String? currentDay;
 
   factory RemoteDashboardPeriod.fromJson(JsonMap json) => RemoteDashboardPeriod(
     from: _optionalInt(json, 'from'),
+    fromDay: json['fromDay'] is String ? json['fromDay']! as String : null,
     through: _int(json, 'through'),
     currentDay: json['currentDay'] is String
         ? json['currentDay']! as String
