@@ -18,7 +18,7 @@ import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import { truncateToWidth } from "../../utils/text-width";
 import { blendHex } from "../styles/status/status-line";
 import type { SessionSpend } from "../../session/session-entries";
-import { sessionSpend, spendSinceFork } from "../../session/session-spend";
+import { sessionSpend, sessionTokenSpend, sessionUsageTokens, spendSinceFork } from "../../session/session-spend";
 import type { ComposerDraftMode } from "../composer/composer";
 import type { StatusFacts } from "./facts";
 import {
@@ -801,8 +801,10 @@ export function segmentView(
 		case "token_out":
 			return statSeg(input, usage.output, "output", "statusLineOutput");
 		case "token_total": {
-			const total = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
-			return statSeg(input, total, "tokens", "statusLineSpend", formatTokenTotal);
+			const totalTokens = sessionUsageTokens(usage);
+			const spend = sessionTokenSpend(totalTokens, usage.subagentTokens ?? 0, facts.subagentTreeTokens ?? 0);
+			const text = `${formatTokenTotal(spend.own)}${spend.subagents ? ` (+${formatTokenTotal(spend.subagents)})` : ""}`;
+			return statSeg(input, spend.total, "tokens", "statusLineSpend", () => text);
 		}
 		case "token_rate": {
 			const rate = facts.tokensPerSecond;

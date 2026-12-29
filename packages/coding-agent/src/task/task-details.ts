@@ -238,6 +238,8 @@ export interface AgentProgress extends WireAgentProgress {
 	resolvedModelRoute?: string;
 	/** True when a live advisor was attached to this run's session, not merely enabled in settings. */
 	advisor?: boolean;
+	/** Cumulative provider-reported usage tokens, including cache reads and writes. */
+	totalTokens?: number;
 	/** The agent's latest self-estimate of task completion (0–100), from the periodic `task.completionProbe` side request. */
 	completionPercent?: number;
 	/**

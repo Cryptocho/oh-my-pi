@@ -30,6 +30,10 @@ export interface RemoteInstanceStatus {
 	outputTokens?: number;
 	cacheRead?: number;
 	cacheWrite?: number;
+	/** Inclusive session token total, including the descendant tree. */
+	sessionTokens?: number;
+	/** Child portion of `sessionTokens`, including cache reads and writes. */
+	subagentTokens?: number;
 	/** Session-wide equivalent API cost in USD, including subagents. */
 	sessionCost?: number;
 	cost?: number;

@@ -178,6 +178,7 @@ export function emptyMirrorState(): SessionMirrorState {
 			cacheRead: 0,
 			cacheWrite: 0,
 			totalTokens: 0,
+			subagentTokens: 0,
 			orchestrationInput: 0,
 			orchestrationOutput: 0,
 			orchestrationCacheRead: 0,

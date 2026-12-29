@@ -59,6 +59,8 @@ export interface StatusUsage {
 	readonly output: number;
 	readonly cacheRead: number;
 	readonly cacheWrite: number;
+	/** Portion of usage tokens carried by completed task results. */
+	readonly subagentTokens?: number;
 	/** Own assistant prompt-cache counters since the latest compaction or reset boundary (used by `cache_hit`). */
 	readonly agentCache?: StatusCacheUsage;
 	readonly orchestrationInput?: number;
@@ -137,6 +139,8 @@ export interface StatusFacts {
 	readonly usingSubscription: boolean;
 	/** Spend of the whole subagent tree (Agent Hub). */
 	readonly subagentTreeCost?: number;
+	/** Direct cache-inclusive token usage of the full subagent tree. */
+	readonly subagentTreeTokens?: number;
 	/** Spend the session held when it was forked: the cost segment counts from zero above it. */
 	readonly forkBaseline?: SessionSpend;
 	readonly advisorCost?: { readonly cost: number; readonly usingSubscription: boolean };

@@ -119,7 +119,7 @@ import {
 } from "./session-entries";
 import { isPromptPresetName } from "../prompt-presets";
 import { readSessionHeaderIdSync } from "./session-header-id";
-import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
+import { type SubagentTreeSpend, sessionSpend, sessionUsageTokens } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
 	findMostRecentNonEmptySession,
@@ -467,6 +467,7 @@ function emptyUsageStatistics(): UsageStatistics {
 		cacheRead: 0,
 		cacheWrite: 0,
 		totalTokens: 0,
+		subagentTokens: 0,
 		orchestrationInput: 0,
 		orchestrationOutput: 0,
 		orchestrationCacheRead: 0,
@@ -816,6 +817,7 @@ export class SessionEntryIndex {
 		// status line can split the session's own cost from its subagents'.
 		if (usage && entry.type === "message" && entry.message.role === "toolResult") {
 			this.#usage.subagentCost += usage.cost.total;
+			this.#usage.subagentTokens = (this.#usage.subagentTokens ?? 0) + sessionUsageTokens(usage);
 		}
 		// Credits count only where calls are recorded; a reset fork's copies had theirs cleared.
 		const call: AiuCall | undefined =

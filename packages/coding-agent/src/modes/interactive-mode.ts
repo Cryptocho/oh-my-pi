@@ -3606,6 +3606,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#subagentTreeCost = 0;
+	#subagentTreeTokens = 0;
 	#subagentTreeAiu: AiuTotals | undefined;
 
 	/** Refresh the running-subagents badge and (locally) the subagent-tree spend; true when anything changed. */
@@ -3630,14 +3631,22 @@ export class InteractiveMode implements InteractiveModeContext {
 		void this.session.hydratePersistedSubagents();
 		const tree = this.session.getSubagentTreeSpend();
 		const treeCost = tree?.cost ?? 0;
+		const treeTokens = tree?.tokens ?? 0;
 		const treeAiu = tree ? sessionAiu(tree.aiu) : undefined;
 		const costChanged = this.#subagentTreeCost !== treeCost;
+		const tokensChanged = this.#subagentTreeTokens !== treeTokens;
 		const aiuChanged =
 			this.#subagentTreeAiu?.nano !== treeAiu?.nano || this.#subagentTreeAiu?.unknownCalls !== treeAiu?.unknownCalls;
 		this.#subagentTreeCost = treeCost;
+		this.#subagentTreeTokens = treeTokens;
 		this.#subagentTreeAiu = treeAiu;
-		if (costChanged || aiuChanged) this.statusLine.setModes({ subagentTreeCost: treeCost, subagentTreeAiu: treeAiu });
-		const changed = agentsChanged || costChanged || aiuChanged || inspectableChanged;
+		if (costChanged || tokensChanged || aiuChanged)
+			this.statusLine.setModes({
+				subagentTreeCost: treeCost,
+				subagentTreeTokens: treeTokens,
+				subagentTreeAiu: treeAiu,
+			});
+		const changed = agentsChanged || costChanged || tokensChanged || aiuChanged || inspectableChanged;
 		if (changed) this.#syncHudPills();
 		return changed;
 	}
@@ -5832,6 +5841,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				getGitStatus: () => this.statusLine.cachedGitStatus(),
 				getModelDialRate: () => this.statusLine.cachedModelDialRate(),
 				getSubagentTreeCost: () => this.statusLine.cachedSubagentTreeCost(),
+				getSubagentTreeTokens: () => this.statusLine.cachedSubagentTreeTokens(),
 				getTimeSpentMs: () => this.statusLine.activeMsFor(this.session),
 				compact: (focus, mode, signal) =>
 					this.handleCompactCommand(focus, mode as CompactMode | undefined, undefined, { signal }),

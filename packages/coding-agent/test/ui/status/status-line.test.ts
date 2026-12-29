@@ -13,6 +13,7 @@ import { getSegmentGalleryEntries } from "../../../src/cli/gallery-fixtures/segm
 import type { StatusLineSegmentId } from "../../../src/config/status-line-schema";
 import type { StatusFacts, StatusPlacement } from "../../../src/ui/status/facts";
 import { createStatusLine, StatusLine, statusSegs } from "../../../src/ui/status/status-line";
+import { effectiveStatusSettings, segmentView } from "../../../src/ui/status/segments";
 import "../../../src/ui/styles/status";
 import { ensureTheme } from "../../../src/ui/theme/service";
 import type { StatusLineSettings } from "../../../src/modes/view-model/status-line/types";
@@ -62,6 +63,39 @@ describe("status segment gallery", () => {
 	test("shows extension statuses only in the isolated segment", async () => {
 		const { symbols } = loadThemeSync("dark", { symbolPreset: "nerd" });
 		expect(await rows("status", 0, "nerd")).toEqual([`Indexer ready${symbols.symbol("sep.dot")}Tests passing`]);
+	});
+
+	test("splits the cache-inclusive total into own and child tokens without adding children twice", () => {
+		setCurrentTheme(loadThemeSync("dark", { symbolPreset: "unicode" }));
+		const settings = effectiveStatusSettings({
+			preset: "custom",
+			leftSegments: ["token_total"],
+			rightSegments: [],
+		});
+		const format = (facts: StatusFacts) =>
+			segmentView("token_total", facts, settings)
+				?.spans.map(span => span.t)
+				.join("");
+		const childFacts: StatusFacts = {
+			...corpusStatusFacts(),
+			usage: {
+				...corpusStatusFacts().usage,
+				input: 20_000_000,
+				output: 1_000_000,
+				cacheRead: 14_000_000,
+				cacheWrite: 12_280_000,
+				subagentTokens: 12_470_000,
+			},
+			subagentTreeTokens: 12_470_000,
+		};
+		expect(format(childFacts)).toBe("34.81M (+12.47M)");
+		expect(
+			format({
+				...childFacts,
+				usage: { ...childFacts.usage, input: 12, output: 0, cacheRead: 0, cacheWrite: 0, subagentTokens: 0 },
+				subagentTreeTokens: 0,
+			}),
+		).toBe("12");
 	});
 });
 

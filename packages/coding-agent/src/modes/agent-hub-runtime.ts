@@ -110,9 +110,9 @@ export function createAgentHubRuntime(
 }
 
 /**
- * Agent Hub spend (dollars and AI credits) for the main session's subagent tree
- * (descendants included). Excludes the main session's own advisors, which the
- * status line bills separately. With `rootSessionId`, a ref whose record names
+ * Agent Hub spend (dollars, cache-inclusive tokens, and AI credits) for the main
+ * session's subagent tree (descendants included). Excludes the main session's
+ * own advisors, which the status line bills separately. With `rootSessionId`, a ref whose record names
  * its main session (`history.rootSessionId`, written at spawn and restore)
  * counts when that is `rootSessionId`, with or without a transcript (a run with
  * no session keeps its subagents' transcripts outside any session tree). Any

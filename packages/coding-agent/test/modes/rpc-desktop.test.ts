@@ -18,7 +18,16 @@ import {
 } from "../../src/modes/rpc/rpc-desktop";
 
 const facts = {
-	usage: { input: 11, output: 13, cacheRead: 17, cacheWrite: 19, premiumRequests: 0, cost: 0 },
+	usage: {
+		input: 11,
+		output: 13,
+		cacheRead: 17,
+		cacheWrite: 19,
+		subagentTokens: 23,
+		premiumRequests: 0,
+		cost: 0,
+	},
+	subagentTreeTokens: 29,
 	context: { tokens: 23, window: 100, percent: 23 },
 	cwd: "/work/project",
 	now: 1,
@@ -48,7 +57,10 @@ test("desktop status returns effective configured segments and raw token counter
 	expect(result.settings.rightSegments).toEqual(["cache_read"]);
 	expect(result.settings.separator).toBe("none");
 	expect(result.settings.transparent).toBe(true);
-	expect(result.facts.usage).toMatchObject({ input: 11, output: 13, cacheRead: 17, cacheWrite: 19 });
+	expect(result.facts).toMatchObject({
+		usage: { input: 11, output: 13, cacheRead: 17, cacheWrite: 19, subagentTokens: 23 },
+		subagentTreeTokens: 29,
+	});
 });
 
 test("desktop status explicitly reports an empty configured line as unavailable", () => {

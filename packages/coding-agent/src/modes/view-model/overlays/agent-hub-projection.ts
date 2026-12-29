@@ -1,11 +1,14 @@
 import type { AgentMetricsSummary, AgentRecordLike } from "../../../registry/agent-hub-types";
 import type { ObservableSession } from "../../../task/session-observer-registry";
 import { type AiuTotals, addCallAiu, callAiu } from "../../../session/aiu-billing";
+import { sessionUsageTokens } from "../../../session/session-spend";
 
 export type AgentMetrics = AgentMetricsSummary;
 
 export interface AgentCostSnapshot {
 	cost: number | undefined;
+	/** Direct model usage tokens, excluding nested task results and including cache reads/writes. */
+	directTokens?: number;
 	/** Own-session AI credits beside `cost`; absent when the source carries none. */
 	aiu?: AiuTotals;
 }
@@ -129,8 +132,26 @@ function readSessionDirectSpend(session: NonNullable<AgentRecordLike["session"]>
 			Number.isFinite(usage.subagentCost) &&
 			usage.cost >= usage.subagentCost
 		) {
+			const directTokens =
+				typeof usage.input === "number" &&
+				typeof usage.output === "number" &&
+				typeof usage.cacheRead === "number" &&
+				typeof usage.cacheWrite === "number" &&
+				typeof usage.subagentTokens === "number" &&
+				Number.isFinite(usage.subagentTokens)
+					? Math.max(
+							0,
+							sessionUsageTokens({
+								input: usage.input,
+								output: usage.output,
+								cacheRead: usage.cacheRead,
+								cacheWrite: usage.cacheWrite,
+							}) - usage.subagentTokens,
+						)
+					: undefined;
 			return {
 				cost: usage.cost - usage.subagentCost,
+				...(directTokens !== undefined ? { directTokens } : {}),
 				...(usage.aiuNano === undefined
 					? {}
 					: { aiu: { nano: usage.aiuNano, unknownCalls: usage.aiuUnknownCalls ?? 0 } }),
@@ -254,19 +275,20 @@ export function hubRowMetrics<TRecord extends AgentRecordLike>(
 	return projectRowMetrics(ref, observed, liveEntry?.metrics, retainedEntry?.metrics, session !== undefined);
 }
 
-/** A subagent tree's spend: dollars and server-reported AI credits. */
+/** A subagent tree's direct usage: dollars, cache-inclusive tokens, and server-reported AI credits. */
 export interface AgentTreeSpend {
 	cost: number;
+	tokens: number;
 	aiu: AiuTotals;
 }
 
-/** Cost-only projection for frequent status updates; full roster metrics keep their own cache. */
+/** Direct spend projection for frequent status updates; full roster metrics keep their own cache. */
 export function aggregateCost<TRecord extends AgentRecordLike>(args: {
 	rows: readonly TRecord[];
 	observedById: ReadonlyMap<string, ObservableSession>;
 	sessionCosts: WeakMap<object, AgentCostSnapshot>;
 }): AgentTreeSpend {
-	const total: AgentTreeSpend = { cost: 0, aiu: { nano: 0, unknownCalls: 0 } };
+	const total: AgentTreeSpend = { cost: 0, tokens: 0, aiu: { nano: 0, unknownCalls: 0 } };
 	const countedSessions = new Set<NonNullable<AgentRecordLike["session"]>>();
 	for (const ref of args.rows) {
 		const observed = args.observedById.get(ref.id);
@@ -285,14 +307,34 @@ export function aggregateCost<TRecord extends AgentRecordLike>(args: {
 			}
 			if (cached?.cost !== undefined) args.sessionCosts.set(ref, cached);
 		}
+		const observedTokens = observed?.progress?.totalTokens;
+		if (
+			cached?.directTokens === undefined &&
+			typeof observedTokens === "number" &&
+			Number.isFinite(observedTokens) &&
+			observedTokens >= 0
+		) {
+			cached = {
+				cost: cached?.cost,
+				aiu: cached?.aiu,
+				directTokens: observedTokens,
+			};
+			if (session) args.sessionCosts.set(session, cached);
+		}
 		const live = cached?.cost !== undefined ? cached : undefined;
 		const retained = args.sessionCosts.get(ref);
 		const cost = projectRowMetrics(ref, observed, live, retained, session !== undefined)?.cost;
+		const directTokens = cached?.directTokens ?? ref.history?.directTokens ?? retained?.directTokens;
 		// Same precedence as cost: the live session, then the park-time snapshot, then the retained read.
 		const aiu = live?.aiu ?? ref.history?.directAiu ?? retained?.aiu;
-		if ((cost === undefined && aiu === undefined) || (session && countedSessions.has(session))) continue;
+		if (
+			(cost === undefined && directTokens === undefined && aiu === undefined) ||
+			(session && countedSessions.has(session))
+		)
+			continue;
 		if (session) countedSessions.add(session);
 		total.cost += finiteMetric(cost);
+		total.tokens += finiteMetric(directTokens);
 		if (aiu) {
 			total.aiu.nano += finiteMetric(aiu.nano);
 			total.aiu.unknownCalls += finiteMetric(aiu.unknownCalls);

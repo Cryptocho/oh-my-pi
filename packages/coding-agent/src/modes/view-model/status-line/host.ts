@@ -120,6 +120,7 @@ export interface StatusLineSession {
 			cacheRead: number;
 			cacheWrite: number;
 			totalTokens: number;
+			subagentTokens?: number;
 			orchestrationInput: number;
 			orchestrationOutput: number;
 			orchestrationCacheRead: number;

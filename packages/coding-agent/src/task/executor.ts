@@ -1673,6 +1673,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		toolCount: 0,
 		requests: 0,
 		tokens: 0,
+		totalTokens: 0,
 		cost: 0,
 		durationMs: 0,
 		modelOverride: args.modelOverride,
@@ -2654,6 +2655,11 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						accumulatedUsage.cacheRead += getNumberField(messageUsage, "cacheRead") ?? 0;
 						accumulatedUsage.cacheWrite += getNumberField(messageUsage, "cacheWrite") ?? 0;
 						accumulatedUsage.totalTokens += getNumberField(messageUsage, "totalTokens") ?? 0;
+						progress.totalTokens =
+							accumulatedUsage.input +
+								accumulatedUsage.output +
+								accumulatedUsage.cacheRead +
+								accumulatedUsage.cacheWrite || accumulatedUsage.totalTokens;
 						accumulatedUsage.reasoningTokens =
 							(accumulatedUsage.reasoningTokens ?? 0) + (getNumberField(messageUsage, "reasoningTokens") ?? 0);
 						if (costRecord) {

@@ -2972,12 +2972,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "get_desktop_status": {
 				if (setToolUIContext) {
+					await session.hydratePersistedSubagents();
+					const subagentTree = session.getSubagentTreeSpend();
 					desktopStatusLine ??= new SessionStatusLine(session);
 					if (session.isStreaming) desktopStatusLine.markActivityStart();
 					const goal = session.getGoalModeState()?.goal;
 					desktopStatusLine.reloadSettings();
 					desktopStatusLine.setModes({
 						goal: goal ? { enabled: true, paused: goal.status === "paused" } : undefined,
+						subagentTreeTokens: subagentTree.tokens,
 					});
 					desktopStatusLine.setRunningSubagents(
 						(subagentRegistry?.getSubagents() ?? [])

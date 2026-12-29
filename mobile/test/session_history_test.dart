@@ -8,6 +8,51 @@ import 'package:omp_remote/remote/session_controller.dart';
 
 void main() {
   test(
+    'session snapshots and deltas replace the token split together',
+    () async {
+      final harness = _Harness();
+      try {
+        await harness.controller.start();
+        harness.client.emit(
+          _snapshot(
+            harness.instance.instanceId,
+            branchRevision: 7,
+            seq: 1,
+            blocks: const [],
+            status: {
+              'sessionId': 'session-history',
+              'sessionTokens': 47800000,
+              'subagentTokens': 12500000,
+            },
+          ),
+        );
+        expect(harness.controller.status?.sessionTokens, 47800000);
+        expect(harness.controller.status?.subagentTokens, 12500000);
+
+        harness.client.emit({
+          'v': 1,
+          'type': 'delivery',
+          'instanceId': harness.instance.instanceId,
+          'payload': {
+            'type': 'delta',
+            'sessionId': 'session-history',
+            'seq': 2,
+            'status': {
+              'sessionId': 'session-history',
+              'sessionTokens': 50000000,
+              'subagentTokens': 13000000,
+            },
+          },
+        });
+        expect(harness.controller.status?.sessionTokens, 50000000);
+        expect(harness.controller.status?.subagentTokens, 13000000);
+      } finally {
+        harness.dispose();
+      }
+    },
+  );
+
+  test(
     'rolling snapshot eviction keeps messages and exposes the new older cursor',
     () async {
       final harness = _Harness();
@@ -151,6 +196,7 @@ JsonMap _snapshot(
   required List<JsonMap> blocks,
   List<JsonMap> rewindPoints = const [],
   String? before,
+  JsonMap? status,
 }) => {
   'v': 1,
   'type': 'delivery',
@@ -160,12 +206,14 @@ JsonMap _snapshot(
     'sessionId': 'session-history',
     'seq': seq,
     'branchRevision': branchRevision,
-    'status': {
-      'sessionId': 'session-history',
-      'project': '/project',
-      'title': 'History fixture',
-      'state': 'idle',
-    },
+    'status':
+        status ??
+        {
+          'sessionId': 'session-history',
+          'project': '/project',
+          'title': 'History fixture',
+          'state': 'idle',
+        },
     'rights': {'mode': 'owner'},
     'blocks': blocks,
     'rewindPoints': rewindPoints,

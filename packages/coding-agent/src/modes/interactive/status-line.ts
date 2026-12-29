@@ -121,6 +121,8 @@ export interface StatusModes {
 	subagentTreeCost?: number;
 	/** AI credits of the subagent tree, from the same roll-up as {@link subagentTreeCost}. */
 	subagentTreeAiu?: AiuTotals;
+	/** Cache-inclusive direct tokens of the subagent tree, from the same roll-up as {@link subagentTreeCost}. */
+	subagentTreeTokens?: number;
 }
 
 interface VcsSnapshot {
@@ -484,6 +486,11 @@ export class SessionStatusLine implements StatusLineModel {
 		return this.#modes.peek().subagentTreeCost ?? 0;
 	}
 
+	/** Cached cache-inclusive subagent-tree tokens, without traversing the roster on Remote status reads. */
+	cachedSubagentTreeTokens(): number {
+		return this.#modes.peek().subagentTreeTokens ?? 0;
+	}
+
 	/** Fresh ModelDial rate for the active subscription, using the same cache and age limit as the CLI. */
 	cachedModelDialRate(): number | undefined {
 		const model = this.#session.state.model ?? this.#session.model;
@@ -835,6 +842,7 @@ export class SessionStatusLine implements StatusLineModel {
 				output: stats.output,
 				cacheRead: stats.cacheRead,
 				cacheWrite: stats.cacheWrite,
+				subagentTokens: stats.subagentTokens,
 				agentCache: sessionManager.getAssistantCacheStatistics(),
 				orchestrationInput: stats.orchestrationInput,
 				orchestrationOutput: stats.orchestrationOutput,
@@ -846,6 +854,9 @@ export class SessionStatusLine implements StatusLineModel {
 			usingSubscription: model ? session.modelRegistry.isUsingSubscription(model) : false,
 			...(this.#focusedAgentId === undefined && modes.subagentTreeCost
 				? { subagentTreeCost: modes.subagentTreeCost }
+				: {}),
+			...(this.#focusedAgentId === undefined && modes.subagentTreeTokens
+				? { subagentTreeTokens: modes.subagentTreeTokens }
 				: {}),
 			...(this.#focusedAgentId === undefined && forkBaseline ? { forkBaseline } : {}),
 			...(advisorCost

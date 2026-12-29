@@ -647,6 +647,8 @@ export interface UsageStatistics {
 	cacheRead: number;
 	cacheWrite: number;
 	totalTokens: number;
+	/** Input + output + cache tokens carried by completed `task` results (direct children's usage). */
+	subagentTokens?: number;
 	orchestrationInput: number;
 	orchestrationOutput: number;
 	orchestrationCacheRead: number;

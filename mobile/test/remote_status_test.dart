@@ -85,6 +85,33 @@ void main() {
     expect(find.bySemanticsLabel('Token 总量：$total'), findsOneWidget);
   });
 
+  testWidgets('inclusive session tokens show the compact child split', (
+    tester,
+  ) async {
+    final status = InstanceStatus.fromJson({
+      'inputTokens': 600,
+      'sessionTokens': 47280000,
+      'subagentTokens': 12470000,
+    });
+    expect(status.sessionTokens, 47280000);
+    expect(status.subagentTokens, 12470000);
+    expect(status.toJson()['sessionTokens'], 47280000);
+    expect(status.toJson()['subagentTokens'], 12470000);
+    final copiedStatus = InstanceStatus.fromJson(status.toJson());
+    expect(copiedStatus.sessionTokens, 47280000);
+    expect(copiedStatus.subagentTokens, 12470000);
+    await showBand(tester, status.toJson());
+    expect(find.text('34.81M (+12.47M)'), findsOneWidget);
+    expect(
+      find.bySemanticsLabel('Token 总量：47280000（主会话：34810000，子 Agent：12470000）'),
+      findsOneWidget,
+    );
+
+    await showBand(tester, {'sessionTokens': 0, 'subagentTokens': 0});
+    expect(find.text('0'), findsOneWidget);
+    expect(find.bySemanticsLabel('Token 总量：0'), findsOneWidget);
+  });
+
   testWidgets(
     'compact numbers retain exact values and session time takes precedence',
     (tester) async {
@@ -210,6 +237,8 @@ void main() {
           'outputTokens': 10800,
           'cacheRead': 1246000,
           'cacheWrite': 1234,
+          'sessionTokens': 1410434,
+          'subagentTokens': 120000,
           'gitBranch': 'feature/a-very-long-branch-name',
           'gitStatus': {'staged': 3, 'unstaged': 2, 'untracked': 1},
           'sessionCost': 12.34,
@@ -233,7 +262,7 @@ void main() {
           '26%',
           '81.3 tok/s',
           '1h 2m',
-          '1.29M',
+          '1.29M (+120K)',
           'feature/a-very-long-branch-name',
           '*2',
           '+3',

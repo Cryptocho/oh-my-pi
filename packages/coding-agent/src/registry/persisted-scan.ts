@@ -200,6 +200,7 @@ interface PersistedHistoryAccumulator {
 	selfSelectedLeafId?: string;
 	leafTimestamp?: number;
 	directCost: number;
+	directTokens: number;
 	directAiu: AiuTotals;
 }
 
@@ -209,8 +210,19 @@ function createHistoryAccumulator(): PersistedHistoryAccumulator {
 		assistantById: new Map(),
 		modelChangeById: new Map(),
 		directCost: 0,
+		directTokens: 0,
 		directAiu: { nano: 0, unknownCalls: 0 },
 	};
+}
+
+function usageTotalTokens(usage: Record<string, unknown> | undefined): number {
+	if (!usage) return 0;
+	const buckets =
+		finiteNumber(usage.input) +
+		finiteNumber(usage.output) +
+		finiteNumber(usage.cacheRead) +
+		finiteNumber(usage.cacheWrite);
+	return buckets > 0 ? buckets : finiteNumber(usage.totalTokens);
 }
 
 function assistantMetrics(message: Record<string, unknown>): AssistantMetrics {
@@ -256,6 +268,7 @@ function accumulatePersistedRecord(accumulator: PersistedHistoryAccumulator, ent
 		const usage = recordOf(record.usage);
 		const cost = recordOf(usage?.cost);
 		accumulator.directCost += finiteNumber(cost?.total);
+		accumulator.directTokens += usageTotalTokens(usage);
 		addCallAiu(accumulator.directAiu, callAiu(record));
 		return;
 	}
@@ -273,6 +286,7 @@ function accumulatePersistedRecord(accumulator: PersistedHistoryAccumulator, ent
 		const assistant = assistantMetrics(message);
 		accumulator.assistantById.set(id, assistant);
 		accumulator.directCost += assistant.cost;
+		accumulator.directTokens += usageTotalTokens(recordOf(message.usage));
 		addCallAiu(accumulator.directAiu, callAiu(message));
 	}
 }
@@ -347,6 +361,7 @@ function summarizePersistedHistory(
 	if (contextTokens !== undefined) metrics.contextTokens = contextTokens;
 	return {
 		directCost: accumulator.directCost,
+		directTokens: accumulator.directTokens,
 		directAiu: { ...accumulator.directAiu },
 		...(metrics.requests > 0 ? { metrics } : {}),
 		...(resolvedModel ? { resolvedModel, resolvedModelIsFallback } : {}),

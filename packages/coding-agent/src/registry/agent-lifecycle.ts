@@ -26,6 +26,7 @@ import * as fs from "node:fs/promises";
 import { isEnoent, logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../session/agent-session-types";
+import { sessionUsageTokens } from "../session/session-spend";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import {
 	type AgentRef,
@@ -476,15 +477,24 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				if (live !== ref || !live.session || live.session !== session) return;
 				if (this.#adopted.get(id)?.ref !== ref) return;
 
-				// Preserve cost before detaching the only live source. The session usage
-				// index includes off-transcript model calls; remove completed task-result
-				// billing so child rows remain the sole owners of nested spend.
+				// Preserve direct usage before detaching the only live source. The session
+				// usage index includes off-transcript model calls; subtract completed task
+				// results so child rows remain the sole owners of nested usage.
 				try {
 					const usage = session.sessionManager.getUsageStatistics();
 					const directCost = usage.cost - usage.subagentCost;
+					const directTokens = sessionUsageTokens(usage) - (usage.subagentTokens ?? 0);
 					const directAiu = { nano: usage.aiuNano, unknownCalls: usage.aiuUnknownCalls };
 					if (Number.isFinite(directCost) && directCost >= 0) {
-						this.#registry.setHistory(id, { directCost, directAiu }, ref.sessionFile ?? undefined);
+						this.#registry.setHistory(
+							id,
+							{
+								directCost,
+								...(Number.isFinite(directTokens) && directTokens >= 0 ? { directTokens } : {}),
+								directAiu,
+							},
+							ref.sessionFile ?? undefined,
+						);
 					}
 				} catch (error) {
 					logger.debug("AgentLifecycleManager.park: cost snapshot failed", { id, error: String(error) });

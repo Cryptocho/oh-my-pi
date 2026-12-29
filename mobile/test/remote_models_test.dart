@@ -10,7 +10,11 @@ void main() {
       'seq': 4,
       'blocks': const [],
       'rights': {'mode': 'control'},
-      'status': {'sessionId': 'session-1'},
+      'status': {
+        'sessionId': 'session-1',
+        'sessionTokens': 47800000,
+        'subagentTokens': 12500000,
+      },
       'imagineModeEnabled': true,
       'goal': {
         'text': '实现远程目标命令',
@@ -26,6 +30,8 @@ void main() {
     expect(snapshot.goal?.tokensUsed, 1200);
     expect(snapshot.goal?.tokenBudget, 3000);
     expect(snapshot.goal?.timeUsedSeconds, 91);
+    expect(snapshot.status.sessionTokens, 47800000);
+    expect(snapshot.status.subagentTokens, 12500000);
 
     final oldHost = RemoteSnapshot.fromJson({
       'sessionId': 'session-1',
@@ -36,6 +42,8 @@ void main() {
     });
     expect(oldHost.imagineModeEnabled, isNull);
     expect(oldHost.goal, isNull);
+    expect(oldHost.status.sessionTokens, isNull);
+    expect(oldHost.status.subagentTokens, isNull);
   });
 
   test(

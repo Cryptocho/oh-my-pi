@@ -174,6 +174,43 @@ describe("persisted agent model attribution", () => {
 		expect(history?.metrics?.contextTokens).toBe(165);
 	});
 
+	it("restores cache-inclusive direct agent tokens without taking nested task-result usage", async () => {
+		using tempDir = TempDir.createSync("omp-attribution-direct-tokens-");
+		const ownUsage = {
+			input: 10,
+			output: 20,
+			cacheRead: 40,
+			cacheWrite: 5,
+			totalTokens: 75,
+		};
+		const taskUsage = {
+			input: 100,
+			output: 200,
+			cacheRead: 300,
+			cacheWrite: 50,
+			totalTokens: 650,
+		};
+		const taskResult = JSON.stringify({
+			type: "message",
+			id: "task-result",
+			parentId: "a1",
+			timestamp: T,
+			message: {
+				role: "toolResult",
+				toolName: "task",
+				toolCallId: "task-1",
+				content: [],
+				details: { usage: taskUsage },
+			},
+		});
+		const { history } = await historyFor(tempDir.path(), "Restored", [
+			assistant("a1", "si", SONNET, "stop", text("done"), 0.5, ownUsage),
+			taskResult,
+		]);
+
+		expect(history?.directTokens).toBe(75);
+	});
+
 	it("labels the row with the newest role a transition assigned, skipping fallback and temporary picks", async () => {
 		using tempDir = TempDir.createSync("omp-attribution-role-");
 		const { history } = await historyFor(tempDir.path(), "Rerolled", [

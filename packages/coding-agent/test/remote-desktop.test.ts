@@ -2940,6 +2940,7 @@ describe("remote session action adapter", () => {
 	test("sends cached Git and ModelDial status and session-wide API cost", async () => {
 		let gitStatus: { staged: number; unstaged: number; untracked: number } | null | undefined;
 		let modelDialRate: number | undefined;
+		let treeTokens = 8;
 		let treeReads = 0;
 		const uiListeners = new Set<() => void>();
 		const sessionListeners = new Set<(event: AgentSessionEvent) => void>();
@@ -2954,6 +2955,8 @@ describe("remote session action adapter", () => {
 					output: 2,
 					cacheRead: 3,
 					cacheWrite: 4,
+					totalTokens: 10,
+					subagentTokens: 4,
 					cost: 10,
 					subagentCost: 4,
 				}),
@@ -2961,7 +2964,7 @@ describe("remote session action adapter", () => {
 			messages: [],
 			getSubagentTreeSpend: () => {
 				treeReads++;
-				return { cost: 6 };
+				return { cost: 6, tokens: 8, aiu: { nano: 0, unknownCalls: 0 } };
 			},
 			getAvailableModels: () => [],
 			getAvailableEffortSelectors: () => [],
@@ -2985,6 +2988,7 @@ describe("remote session action adapter", () => {
 			getGitStatus: () => gitStatus,
 			getModelDialRate: () => modelDialRate,
 			getSubagentTreeCost: () => 6,
+			getSubagentTreeTokens: () => treeTokens,
 			subscribe: listener => {
 				uiListeners.add(listener);
 				return () => uiListeners.delete(listener);
@@ -3014,17 +3018,22 @@ describe("remote session action adapter", () => {
 			sessionCost: 12,
 			cacheRead: 3,
 			cacheWrite: 4,
+			sessionTokens: 14,
+			subagentTokens: 8,
 		});
 		expect(treeReads).toBe(0);
 
 		gitStatus = null;
 		modelDialRate = undefined;
+		treeTokens = 13;
 		for (const listener of uiListeners) listener();
 		await new Promise(resolve => setTimeout(resolve, 60));
 		const latestStatus = frames.findLast(frame => frame.type === "status");
 		expect(latestStatus?.type === "status" ? latestStatus.status : undefined).toMatchObject({
 			gitStatus: null,
 			sessionCost: 12,
+			sessionTokens: 19,
+			subagentTokens: 13,
 		});
 		expect(latestStatus?.type === "status" ? latestStatus.status.modelDialRate : undefined).toBeUndefined();
 		controller.dispose();

@@ -1,10 +1,34 @@
 import type { AiuTotals } from "./aiu-billing";
-import type { SessionSpend } from "./session-entries";
+import type { SessionSpend, UsageStatistics } from "./session-entries";
 
 /** Spend of a session's subagent tree. */
 export interface SubagentTreeSpend {
 	cost: number;
 	aiu?: AiuTotals;
+}
+
+/** A session's cache-inclusive token usage split without double-counting completed task results. */
+export interface SessionTokenSpend {
+	own: number;
+	subagents: number;
+	total: number;
+}
+
+/** Aggregate the same four token buckets the CLI status line displays, including both cache directions. */
+export function sessionUsageTokens(
+	usage: Pick<UsageStatistics, "input" | "output" | "cacheRead" | "cacheWrite">,
+): number {
+	return usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+}
+
+export function sessionTokenSpend(
+	totalTokens: number,
+	taskResultTokens: number,
+	treeTokens: number,
+): SessionTokenSpend {
+	const own = Math.max(0, totalTokens - taskResultTokens);
+	const subagents = Math.max(taskResultTokens, treeTokens);
+	return { own, subagents, total: own + subagents };
 }
 
 /**

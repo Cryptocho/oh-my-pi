@@ -18191,7 +18191,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Spend (dollars and AI credits) of this session's subagent tree, descendants included and its own
+	 * Direct spend and cache-inclusive tokens of this session's subagent tree, descendants included and its own
 	 * advisors excluded: the one sum the status line, `/session`, ACP and RPC report. Reads the registry
 	 * only; a host that needs subagents persisted by an earlier process awaits
 	 * {@link hydratePersistedSubagents} first. A main session finds its subagents by the session id their

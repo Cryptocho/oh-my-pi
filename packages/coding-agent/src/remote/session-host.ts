@@ -15,7 +15,7 @@ import { buildTranscriptSessionContextRange, isTranscriptEntry } from "../sessio
 import { readColdTransiently } from "../session/cold-store";
 import type { CustomMessageEntry, SessionEntry, SessionTreeNode } from "../session/session-entries";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
-import { sessionSpend } from "../session/session-spend";
+import { sessionSpend, sessionTokenSpend, sessionUsageTokens } from "../session/session-spend";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import { DEFAULT_PROMPT_PRESET, hasPromptPreset, isPromptPresetName, listPromptPresets } from "../prompt-presets";
 import { SessionManager } from "../session/session-manager";
@@ -62,6 +62,7 @@ export interface RemoteSessionUi {
 	getGitStatus?(): { staged: number; unstaged: number; untracked: number } | null | undefined;
 	getModelDialRate?(): number | undefined;
 	getSubagentTreeCost?(): number;
+	getSubagentTreeTokens?(): number;
 	getTimeSpentMs?(): number | undefined;
 	onControlRequest?: RemoteDesktopHost["onControlRequest"];
 	onControlStateChanged?: RemoteDesktopHost["onControlStateChanged"];
@@ -1281,8 +1282,14 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		const gitBranch = ui.getGitBranch?.();
 		const gitStatus = ui.getGitStatus?.();
 		const modelDialRate = ui.getModelDialRate?.();
-		const treeCost = ui.getSubagentTreeCost?.() ?? session.getSubagentTreeSpend?.().cost ?? 0;
+		const cachedTreeCost = ui.getSubagentTreeCost?.();
+		const cachedTreeTokens = ui.getSubagentTreeTokens?.();
+		const tree =
+			cachedTreeCost === undefined || cachedTreeTokens === undefined ? session.getSubagentTreeSpend?.() : undefined;
+		const treeCost = cachedTreeCost ?? tree?.cost ?? 0;
+		const treeTokens = cachedTreeTokens ?? tree?.tokens ?? 0;
 		const spend = sessionSpend(usage.cost, usage.subagentCost ?? 0, treeCost);
+		const tokenSpend = sessionTokenSpend(sessionUsageTokens(usage), usage.subagentTokens ?? 0, treeTokens);
 		const timeSpentMs = ui.getTimeSpentMs?.();
 		const status = {
 			sessionId,
@@ -1299,6 +1306,8 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 			outputTokens: usage.output,
 			cacheRead: usage.cacheRead,
 			cacheWrite: usage.cacheWrite,
+			sessionTokens: tokenSpend.total,
+			subagentTokens: tokenSpend.subagents,
 			cost: usage.cost,
 			sessionCost: spend.own + spend.subagents,
 			...(gitStatus !== undefined ? { gitStatus } : {}),

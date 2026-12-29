@@ -115,7 +115,7 @@ function rooted(id: string, rootSessionId: string, overrides: Partial<AgentRef> 
 }
 
 /** Observers that saw one progress frame of each `[id, cost]` run, as this session's TUI observer does. */
-function observing(runs: readonly (readonly [string, number])[]): SessionObserverRegistry {
+function observing(runs: readonly (readonly [string, number, number?])[]): SessionObserverRegistry {
 	const observers = new SessionObserverRegistry();
 	const listeners: ((data: unknown) => void)[] = [];
 	observers.subscribeToEventBus(
@@ -127,13 +127,21 @@ function observing(runs: readonly (readonly [string, number])[]): SessionObserve
 		},
 		{ on: () => () => {} },
 	);
-	for (const [id, cost] of runs) {
+	for (const [id, cost, totalTokens] of runs) {
 		const frame = {
 			index: 0,
 			agent: "task",
 			agentSource: "bundled",
 			task: "t",
-			progress: { id, tokens: 1, requests: 1, toolCount: 0, cost, durationMs: 0 },
+			progress: {
+				id,
+				tokens: 1,
+				...(totalTokens === undefined ? {} : { totalTokens }),
+				requests: 1,
+				toolCount: 0,
+				cost,
+				durationMs: 0,
+			},
 		};
 		for (const listener of listeners) listener(frame);
 	}
@@ -220,6 +228,50 @@ describe("sumSubagentTreeCost", () => {
 			ROOT_SESSION_ID,
 		);
 		expect(cost().cost).toBeCloseTo(0.625, 10);
+	});
+
+	it("counts cache-inclusive live, nested, and aliased sessions once", () => {
+		const parentSession = {
+			getSessionStats: () => ({}),
+			sessionManager: {
+				getUsageStatistics: () => ({
+					input: 10,
+					output: 20,
+					cacheRead: 30,
+					cacheWrite: 40,
+					totalTokens: 100,
+					subagentTokens: 40,
+					cost: 1,
+					subagentCost: 0.25,
+				}),
+			},
+		} as unknown as AgentSession;
+		const parent = rooted("Parent", ROOT_SESSION_ID, {
+			session: parentSession,
+			sessionFile: null,
+			status: "running",
+		});
+		const alias = rooted("ParentAlias", ROOT_SESSION_ID, {
+			session: parentSession,
+			sessionFile: null,
+			status: "running",
+		});
+		const nested = rooted("Parent.Nested", ROOT_SESSION_ID, { sessionFile: null });
+		nested.history = { ...nested.history, directTokens: 42 };
+
+		const tree = costFor([parent, alias, nested], undefined, ROOT_SESSION_ID)();
+		// Parent own = 100 token buckets − 40 embedded child tokens; nested child adds 42 once.
+		expect(tree.tokens).toBe(102);
+	});
+
+	it("uses exact cache-inclusive progress for a live fileless agent", () => {
+		const tree = costFor(
+			[rooted("InMemory", ROOT_SESSION_ID, { sessionFile: null })],
+			observing([["InMemory", 0, 1_234]]),
+			ROOT_SESSION_ID,
+		)();
+		expect(tree.cost).toBe(0);
+		expect(tree.tokens).toBe(1_234);
 	});
 
 	it("counts a main-kind helper session that names this root, and its subagents, outside the transcript tree", () => {
@@ -340,16 +392,20 @@ describe("sumSubagentTreeCost", () => {
 			});
 			const cost = costFor([worker]);
 			expect(cost().cost).toBeCloseTo(0.6);
+			expect(cost().tokens).toBe(15);
 			manager.appendMessage(assistant(model, 0.4, 2));
 			await lifecycle.park(worker.id);
 			expect(worker.session).toBeNull();
 			expect(worker.history?.metrics).toBeUndefined();
 			expect(worker.history?.directCost).toBe(1);
+			expect(worker.history?.directTokens).toBe(30);
 			expect(cost().cost).toBeCloseTo(1);
+			expect(cost().tokens).toBe(30);
 
 			await lifecycle.ensureLive(worker.id);
 			expect(worker.status).toBe("idle");
 			expect(cost().cost).toBeCloseTo(1.3);
+			expect(cost().tokens).toBe(15);
 		} finally {
 			await lifecycle.dispose();
 			await resumed?.dispose();
@@ -363,10 +419,12 @@ describe("sumSubagentTreeCost", () => {
 		const lifecycle = new AgentLifecycleManager(registry);
 		try {
 			const models = new ModelRegistry(auth);
-			const model = models
-				.getAll()
-				.find(candidate => candidate.provider === "github-copilot" && candidate.api === "anthropic-messages");
-			if (!model) throw new Error("Expected a bundled Copilot Messages model");
+			const anthropicModel = models.getAll().find(candidate => candidate.api === "anthropic-messages");
+			if (!anthropicModel) throw new Error("Expected a bundled Anthropic Messages model");
+			const model = {
+				...anthropicModel,
+				provider: "github-copilot",
+			} as Model;
 			const billed = (nano?: number): AssistantMessage => ({
 				...assistant(model, 0.1, 1),
 				usage: { ...usage(0.1), ...(nano === undefined ? { aiuMissing: true } : { aiu: { nano } }) },

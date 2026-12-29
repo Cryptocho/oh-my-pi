@@ -56,6 +56,8 @@ export interface AgentHistorySummary {
 	metrics?: AgentMetricsSummary;
 	/** Cumulative own-session assistant and model_usage cost, excluding nested task results. */
 	directCost?: number;
+	/** Cumulative own-session token usage, excluding nested task results and including cache reads/writes. */
+	directTokens?: number;
 	/** Cumulative own-session AI credits (assistant and model_usage calls), excluding nested task results. */
 	directAiu?: AiuTotals;
 	readOnly?: boolean;
@@ -399,7 +401,9 @@ export class AgentRegistry implements AgentRegistryApi {
 		) as AgentHistorySummary;
 		const previousDirectCost = ref.history?.directCost;
 		const incomingDirectCost = definedHistory.directCost;
-		// Both writes are cumulative snapshots of this exact transcript. A delayed
+		const previousDirectTokens = ref.history?.directTokens;
+		const incomingDirectTokens = definedHistory.directTokens;
+		// These are cumulative snapshots of this exact transcript. A delayed
 		// scan must not replace a newer park-time snapshot; unscoped updates retain
 		// their normal last-write semantics.
 		if (
@@ -412,6 +416,17 @@ export class AgentRegistry implements AgentRegistryApi {
 			incomingDirectCost >= 0
 		) {
 			definedHistory.directCost = Math.max(previousDirectCost, incomingDirectCost);
+		}
+		if (
+			expectedSessionFile !== undefined &&
+			typeof previousDirectTokens === "number" &&
+			Number.isFinite(previousDirectTokens) &&
+			previousDirectTokens >= 0 &&
+			typeof incomingDirectTokens === "number" &&
+			Number.isFinite(incomingDirectTokens) &&
+			incomingDirectTokens >= 0
+		) {
+			definedHistory.directTokens = Math.max(previousDirectTokens, incomingDirectTokens);
 		}
 		const previousAiu = ref.history?.directAiu;
 		const incomingAiu = definedHistory.directAiu;
@@ -542,12 +557,14 @@ export class AgentRegistry implements AgentRegistryApi {
 		ref.session = session;
 		if (isLocalAgentSession(session)) setTranscriptStorage(ref, localTranscriptStorage(session));
 		if (sessionFile !== undefined) {
-			// A replacement transcript starts a new cumulative-cost identity.
+			// A replacement transcript starts a new cumulative-usage identity.
 			if (
 				ref.sessionFile !== sessionFile &&
-				(ref.history?.directCost !== undefined || ref.history?.directAiu !== undefined)
+				(ref.history?.directCost !== undefined ||
+					ref.history?.directTokens !== undefined ||
+					ref.history?.directAiu !== undefined)
 			) {
-				ref.history = { ...ref.history, directCost: undefined, directAiu: undefined };
+				ref.history = { ...ref.history, directCost: undefined, directTokens: undefined, directAiu: undefined };
 			}
 			ref.sessionFile = sessionFile;
 		}

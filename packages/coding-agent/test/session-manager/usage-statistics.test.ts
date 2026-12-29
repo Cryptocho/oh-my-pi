@@ -47,6 +47,7 @@ describe("SessionManager usage statistics", () => {
 		expect(resolveSessionLeafId(session.getEntries())).toBe(ownUsage);
 		const stats = session.getUsageStatistics();
 		expect(stats).toMatchObject({ input: 11, output: 2, cacheRead: 3, totalTokens: 16, cost: 0.00153 });
+		expect(stats.subagentTokens).toBe(0);
 
 		// Late usage attaches to `owner` while `successor` stays active.
 		const successor = session.appendMessage(userMsg("successor"));
@@ -124,13 +125,23 @@ describe("SessionManager usage statistics", () => {
 			toolCallId: "task_1",
 			toolName: "task",
 			content: [{ type: "text", text: "task output" }],
-			details: { usage: usage({ input: 2, output: 3, premiumRequests: taskPremium, total: 0.12 }) },
+			details: {
+				usage: usage({
+					input: 2,
+					output: 3,
+					cacheRead: 7,
+					cacheWrite: 11,
+					totalTokens: 23,
+					premiumRequests: taskPremium,
+					total: 0.12,
+				}),
+			},
 			isError: false,
 			timestamp: 3,
 		});
 
 		const stats = session.getUsageStatistics();
-		expect(stats).toMatchObject({ input: 12, output: 8 });
+		expect(stats).toMatchObject({ input: 12, output: 8, cacheRead: 7, cacheWrite: 11, subagentTokens: 23 });
 		expect(stats.premiumRequests).toBeCloseTo(premium, 8);
 		expect(stats.cost).toBeCloseTo(0.5);
 		expect(stats.subagentCost).toBeCloseTo(0.12);

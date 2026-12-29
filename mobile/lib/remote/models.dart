@@ -72,6 +72,8 @@ class InstanceStatus {
     this.outputTokens,
     this.cacheRead,
     this.cacheWrite,
+    this.sessionTokens,
+    this.subagentTokens,
     this.timeSpentMs,
     this.cost,
     this.sessionCost,
@@ -95,6 +97,8 @@ class InstanceStatus {
   final int? outputTokens;
   final int? cacheRead;
   final int? cacheWrite;
+  final int? sessionTokens;
+  final int? subagentTokens;
   final int? timeSpentMs;
   final double? cost;
   final double? sessionCost;
@@ -131,6 +135,12 @@ class InstanceStatus {
     cacheWrite: json['cacheWrite'] is num
         ? (json['cacheWrite']! as num).toInt()
         : null,
+    sessionTokens: json['sessionTokens'] is num
+        ? (json['sessionTokens']! as num).toInt()
+        : null,
+    subagentTokens: json['subagentTokens'] is num
+        ? (json['subagentTokens']! as num).toInt()
+        : null,
     timeSpentMs: json['timeSpentMs'] is num
         ? (json['timeSpentMs']! as num).toInt()
         : null,
@@ -157,6 +167,8 @@ class InstanceStatus {
     if (outputTokens != null) 'outputTokens': outputTokens,
     if (cacheRead != null) 'cacheRead': cacheRead,
     if (cacheWrite != null) 'cacheWrite': cacheWrite,
+    if (sessionTokens != null) 'sessionTokens': sessionTokens,
+    if (subagentTokens != null) 'subagentTokens': subagentTokens,
     if (timeSpentMs != null) 'timeSpentMs': timeSpentMs,
     if (cost != null) 'cost': cost,
     if (sessionCost != null) 'sessionCost': sessionCost,

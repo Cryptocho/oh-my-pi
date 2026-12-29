@@ -104,10 +104,21 @@ class RemoteStatusBand extends StatelessWidget {
       status.cacheRead,
       status.cacheWrite,
     ];
-    final totalTokens = tokenCounts.nonNulls.fold<int>(
-      0,
-      (total, count) => total + count,
-    );
+    final tokenTotal =
+        status.sessionTokens ??
+        tokenCounts.nonNulls.fold<int>(0, (total, count) => total + count);
+    final subagentTokens = status.sessionTokens == null
+        ? null
+        : status.subagentTokens;
+    final ownTokens = tokenTotal - (subagentTokens ?? 0);
+    final childTokens = subagentTokens ?? 0;
+    final hasChildTokens = childTokens > 0;
+    final tokenChildValue = hasChildTokens
+        ? ' (+${reportTokens(childTokens)})'
+        : '';
+    final tokenChildLabel = hasChildTokens
+        ? '（主会话：$ownTokens，子 Agent：$childTokens）'
+        : '';
     final modelDialHealth = switch (status.modelDialRate) {
       final rate? when rate.isFinite && rate >= 0 && rate <= 1 =>
         (1 - rate) * 100,
@@ -147,12 +158,13 @@ class RemoteStatusBand extends StatelessWidget {
         ),
     ];
     final secondary = [
-      if (tokenCounts.any((count) => count != null))
+      if (status.sessionTokens != null ||
+          tokenCounts.any((count) => count != null))
         _Metric(
           null,
           Mocha.mauve,
-          reportTokens(totalTokens),
-          'Token 总量：$totalTokens',
+          '${reportTokens(ownTokens)}$tokenChildValue',
+          'Token 总量：$tokenTotal$tokenChildLabel',
           colorValue: true,
           textGlyph: '\ue26b',
         ),
