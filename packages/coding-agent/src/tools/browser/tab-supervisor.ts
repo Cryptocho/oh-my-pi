@@ -10,6 +10,7 @@ import {
 	withTimeout,
 	workerHostEntry,
 } from "@oh-my-pi/pi-utils";
+import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveImageMaxEdge, resolveImageTokenization } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import type { CDPSession, Target, Viewport } from "puppeteer-core";
@@ -344,10 +345,31 @@ const READY_BUDGET_FLOOR_MS = 500;
 // Share of an open's remaining budget kept back from its navigation so the
 // goto's own timeout report reaches the caller before the open's deadline.
 const OPEN_NAVIGATION_REPORT_MS = 500;
-// Names of tabs the supervisor force-killed (timeout past grace, failed recycle),
-// mapped to the kill reason. Lets the next `run` on that name explain WHY the tab
-// vanished instead of a bare "not alive". Cleared when the name is opened again.
-const killedTabs = new Map<string, string>();
+// Recent force-killed tab names and reasons for actionable stale-handle errors.
+// Bounded below; reopening a name clears its old reason.
+const MAX_KILLED_TAB_REASON_ENTRIES = 256;
+const MAX_KILLED_TAB_ENTRY_SIZE = 1_536;
+const MAX_KILLED_TAB_REASON_LENGTH = 1_024;
+const KILLED_TAB_REASON_TOO_LONG = "The tab was force-killed; its diagnostic was too long to retain.";
+const killedTabs = new LRUCache<string, string>({
+	max: MAX_KILLED_TAB_REASON_ENTRIES,
+	maxEntrySize: MAX_KILLED_TAB_ENTRY_SIZE,
+	sizeCalculation: (reason, name) => Math.max(1, reason.length + name.length),
+});
+
+/** Retain bounded, actionable reasons for recent dead tabs without unbounded session-lifetime growth. */
+function rememberKilledTab(name: string, reason: string): void {
+	const retainedReason =
+		reason.length > MAX_KILLED_TAB_REASON_LENGTH || name.length + reason.length > MAX_KILLED_TAB_ENTRY_SIZE
+			? KILLED_TAB_REASON_TOO_LONG
+			: reason;
+	killedTabs.set(name, retainedReason);
+}
+
+/** Recent stale-handle errors keep their reason in the bounded LRU cache. */
+function getKilledTabReason(name: string): string | undefined {
+	return killedTabs.get(name);
+}
 const DEFAULT_TAB_CLOSE_TIMEOUT_MS = 5_000;
 // What every worker replacement resets, for results that report one.
 const WORKER_RESETS =
@@ -975,6 +997,7 @@ async function acquireTabImpl(
 	attachTabWorker(tab, worker);
 	noteHiddenFrames(tab, info.hiddenFrames);
 	tabs.set(name, tab);
+	killedTabs.delete(name);
 	sweepClosedTabUploads();
 	// Durably record ownership so another live omp process can reap this page if
 	// this process dies abnormally before its own teardown closes the tab.
@@ -1146,6 +1169,7 @@ async function acquireCmuxTab(
 			frozen: false,
 		};
 		tabs.set(name, tab);
+		killedTabs.delete(name);
 		return { tab, created: true };
 	} catch (error) {
 		if (ownsSurface && surfaceId) {
@@ -1249,6 +1273,7 @@ async function acquireTernTab(
 		holdBrowser(browser);
 		const tab: TernTabSession = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "tern" };
 		tabs.set(name, tab);
+		killedTabs.delete(name);
 		return { tab, created: true };
 	} catch (error) {
 		await ternTab.close({ timeoutMs: DEFAULT_TAB_CLOSE_TIMEOUT_MS }).catch(() => undefined);
@@ -1328,6 +1353,7 @@ async function acquireWebKitTab(
 		holdBrowser(browser);
 		const tab: WebKitTabSession = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "webkit" };
 		tabs.set(name, tab);
+		killedTabs.delete(name);
 		return { tab, created: true };
 	} catch (error) {
 		await ternTab.close({ timeoutMs: DEFAULT_TAB_CLOSE_TIMEOUT_MS }).catch(() => undefined);
@@ -1489,7 +1515,7 @@ async function runInTabWithSnapshot(
 	}
 	const tab = tabs.get(name);
 	if (!tab || tab.state === "dead") {
-		const killed = killedTabs.get(name);
+		const killed = getKilledTabReason(name);
 		throw new ToolError(
 			killed ? `Tab ${JSON.stringify(name)} was killed: ${killed}. Reopen it.` : notAliveMessage(name),
 		);
@@ -3129,7 +3155,7 @@ async function forceKillTab(name: string, reason: string): Promise<void> {
 		await ongoing.promise.catch(() => undefined);
 		return;
 	}
-	killedTabs.set(name, reason);
+	rememberKilledTab(name, reason);
 	tab.state = "dead";
 	const error = postmortem.markExpectedCleanupError(new ToolError(reason));
 	for (const pending of tab.pending.values()) pending.reject(error);

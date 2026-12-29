@@ -23,6 +23,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import type { postmortem } from "@oh-my-pi/pi-utils";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
+import type { AdvisorContextFile } from "../advisor/context-prompt";
 import type { AsyncJob, AsyncJobDeliveryState, AsyncJobManager, AsyncJobManagerApi } from "../async";
 import type { AgentDefinition } from "../task/types";
 import type { AgentRegistryApi } from "../registry/agent-registry";
@@ -439,6 +440,8 @@ export interface AgentSessionConfig {
 	advisorSharedMaxNotesPerUpdate?: number;
 	/** Project context rendered for advisor sessions. */
 	advisorContextPrompt?: string;
+	/** Raw project context snapshot; rendered only when an advisor runtime starts. */
+	advisorContextFiles?: ReadonlyArray<AdvisorContextFile>;
 	/** Memory backend developer instructions rendered for advisor sessions. */
 	advisorMemoryPrompt?: string;
 	/** Advisors discovered from WATCHDOG.yml. */

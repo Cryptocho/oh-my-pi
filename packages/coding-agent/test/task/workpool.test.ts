@@ -255,6 +255,48 @@ describe("WorkPool dispatch", () => {
 		expect(workpool.batches[1]?.output).toContain("review unavailable");
 	});
 
+	it("releases completed input text while preserving delivery and full peek output", async () => {
+		const session = makeSession([], 1);
+		const input = "x".repeat(100_000);
+		const output = "batch result ".repeat(10_000);
+		let assignment = "";
+		vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => {
+			assignment = request.assignment;
+			const id = request.identity?.id ?? "missing";
+			markIdle(id);
+			return execution(id, output);
+		});
+		const workpool = pool(session, "compact");
+		workpool.push([input]);
+		await finishPool(session, workpool);
+
+		expect(assignment).toContain(input);
+		expect(workpool.items[0]?.text).toBe("x".repeat(79) + "…");
+		expect(workpool.peek().batches[0]?.output).toBe(output);
+		expect(session.asyncJobManager?.getJob("compact")?.resultText).toContain(output.trim());
+		expect(session.asyncJobManager?.getJob("compact")?.resultText).toContain("x".repeat(79) + "…");
+	});
+
+	it("compacts failed items without changing their terminal result", async () => {
+		const session = makeSession([], 1);
+		const input = "z".repeat(100_000);
+		let assignment = "";
+		vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => {
+			assignment = request.assignment;
+			throw new Error("worker failed");
+		});
+		const workpool = pool(session, "failed-input");
+		workpool.push([input]);
+		await finishPool(session, workpool);
+
+		expect(assignment).toContain(input);
+		expect(workpool.items[0]?.status).toBe("failed");
+		expect(workpool.items[0]?.text).toBe("z".repeat(79) + "…");
+		expect(workpool.peek().batches[0]?.status).toBe("failed");
+		expect(workpool.peek().batches[0]?.output).toBe("worker failed");
+		expect(session.asyncJobManager?.getJob("failed-input")?.resultText).toContain("worker failed");
+	});
+
 	it("tombstones the worker session when clearing the yield contract fails", async () => {
 		const session = makeSession([], 1);
 		let workerId = "";
@@ -440,6 +482,7 @@ describe("WorkPool dispatch", () => {
 		await until(() => workpool.items[0]?.status === "running" && workpool.items[1]?.status === "queued");
 		expect(workpool.close()).toEqual({ dropped: ["closing#2"] });
 		expect(workpool.items[1]?.status).toBe("cancelled");
+		expect(workpool.items[1]?.text).toBe("queued");
 		first.resolve();
 		await finishPool(session, workpool);
 		expect(workpool.peek().pending).toBe(0);

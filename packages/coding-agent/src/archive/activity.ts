@@ -337,7 +337,6 @@ async function transcriptsInScope(scope: ActivityScope): Promise<Transcripts> {
 	const since = scope.window?.since;
 	const until = scope.window?.until;
 	const transcripts: Transcripts = { files: [], origins: [] };
-	const mains: { path: string; index: number }[] = [];
 	const listed = await listStatedSessionFiles({ sessionDir: scope.cwd ? sessionDirForCwd(scope.cwd) : undefined });
 	for (const { file, stat } of listed) {
 		// Newest mtime first: every later file went quiet before the window opened.
@@ -347,28 +346,37 @@ async function transcriptsInScope(scope: ActivityScope): Promise<Transcripts> {
 		const index = transcripts.files.length;
 		transcripts.files.push({ path: file, newest: stat.mtimeMs });
 		transcripts.origins.push({ session: name?.id, agent: null, main: index });
-		mains.push({ path: file, index });
 	}
 	if (!scope.subagents) return transcripts;
-	const { results } = await mapWithConcurrencyLimitAllSettled(mains, SUBAGENT_LISTING_CONCURRENCY, async main => {
-		const found: { file: TranscriptFile; agent: string }[] = [];
-		for (const sub of await listSubSessionFiles(main.path)) {
-			const stat = await fs.promises.stat(sub.file).catch(() => undefined);
-			if (stat && (since === undefined || stat.mtimeMs >= since)) {
-				found.push({ file: { path: sub.file, newest: stat.mtimeMs }, agent: sub.key });
+	// Keep the native scanner's file/origin arrays in exactly the same order, but don't retain every main's
+	// subagent listing result while copying it into those arrays. A global archive query can cover thousands of
+	// sessions; bound this temporary duplicate metadata to one listing-concurrency window.
+	const mainCount = transcripts.files.length;
+	for (let start = 0; start < mainCount; start += SUBAGENT_LISTING_CONCURRENCY) {
+		const batch = Array.from({ length: Math.min(SUBAGENT_LISTING_CONCURRENCY, mainCount - start) }, (_, offset) => ({
+			path: transcripts.files[start + offset].path,
+			index: start + offset,
+		}));
+		const { results } = await mapWithConcurrencyLimitAllSettled(batch, SUBAGENT_LISTING_CONCURRENCY, async main => {
+			const found: { file: TranscriptFile; agent: string }[] = [];
+			for (const sub of await listSubSessionFiles(main.path)) {
+				const stat = await fs.promises.stat(sub.file).catch(() => undefined);
+				if (stat && (since === undefined || stat.mtimeMs >= since)) {
+					found.push({ file: { path: sub.file, newest: stat.mtimeMs }, agent: sub.key });
+				}
 			}
-		}
-		return found;
-	});
-	for (const [index, result] of results.entries()) {
-		if (result?.status !== "fulfilled") {
-			if (result) logger.debug("Subagent transcripts not listed", { error: String(result.reason) });
-			continue;
-		}
-		const main = mains[index].index;
-		for (const { file, agent } of result.value) {
-			transcripts.files.push(file);
-			transcripts.origins.push({ session: transcripts.origins[main].session, agent, main });
+			return found;
+		});
+		for (const [index, result] of results.entries()) {
+			if (result?.status !== "fulfilled") {
+				if (result) logger.debug("Subagent transcripts not listed", { error: String(result.reason) });
+				continue;
+			}
+			const main = batch[index].index;
+			for (const { file, agent } of result.value) {
+				transcripts.files.push(file);
+				transcripts.origins.push({ session: transcripts.origins[main].session, agent, main });
+			}
 		}
 	}
 	return transcripts;

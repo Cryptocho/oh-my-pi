@@ -53,12 +53,7 @@ import { DEFAULT_FRAME_DATA_BYTES_BUDGET, frameDataBytesBudget } from "@oh-my-pi
 import personaPortraitReferencePrompt from "./prompts/system/persona-portrait-reference.md" with { type: "text" };
 import { discoverAdvisorConfigs } from "./advisor/config";
 import { cfgAdvisorEnabled } from "./advisor/settings";
-import {
-	discoverWatchdogFiles,
-	formatActiveRepoWatchdogPrompt,
-	formatAdvisorContextPrompt,
-	formatAdvisorMemoryPrompt,
-} from "./advisor/watchdog";
+import { discoverWatchdogFiles, formatActiveRepoWatchdogPrompt, formatAdvisorMemoryPrompt } from "./advisor/watchdog";
 import { AsyncJobManager, type AsyncJobManagerApi } from "./async";
 import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/controller";
 import { createAutoresearchExtension } from "./autoresearch";
@@ -4488,7 +4483,7 @@ async function createAgentSessionScoped(
 				if (refreshedContextFiles !== undefined) {
 					contextFiles = contextFileFilter(refreshedContextFiles);
 					toolSession.contextFiles = contextFiles;
-					session.setAdvisorContextPrompt(formatAdvisorContextPrompt(contextFiles));
+					session.setAdvisorContextFiles(contextFiles);
 				}
 				const ttsrSettings = cfgTtsr.get(settings);
 				const buckets = bucketRules(ruleItems, ttsrManager, {
@@ -5684,7 +5679,6 @@ async function createAgentSessionScoped(
 		// Hand the advisor the same project context files (AGENTS.md, etc.) the
 		// primary agent gets in its system prompt, so the read-only reviewer judges
 		// against the user's standing project rules instead of advising blind.
-		const advisorContextPrompt = formatAdvisorContextPrompt(contextFiles);
 		// The owning session reloads its manager for the session's current cwd: a
 		// `/move` re-points project config and the advertised root, then every server
 		// reconnects (roots carry no `listChanged`). Serialized; the first reload also
@@ -5750,7 +5744,7 @@ async function createAgentSessionScoped(
 						session.setAdvisorWatchdogPrompt(blocks.length > 0 ? blocks.join("\n\n") : undefined);
 					},
 					advisorWatchdogPrompt,
-					advisorContextPrompt,
+					advisorContextFiles: contextFiles,
 					advisorMemoryPrompt,
 					advisorSharedInstructions: discoveredAdvisors.sharedInstructions,
 					advisorSharedMaxNotesPerUpdate: discoveredAdvisors.sharedMaxNotesPerUpdate,
@@ -5796,7 +5790,7 @@ async function createAgentSessionScoped(
 								pinnedContextFiles = contextFileFilter(taken.contextFiles);
 								contextFiles = pinnedContextFiles;
 								toolSession.contextFiles = contextFiles;
-								session.setAdvisorContextPrompt(formatAdvisorContextPrompt(contextFiles));
+								session.setAdvisorContextFiles(contextFiles);
 							}
 							return taken?.skills;
 						},

@@ -2,7 +2,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ToolExample } from "@oh-my-pi/pi-ai";
 import { type AstFindMatch, type AstFindOptions, type AstFindResult, astGrep } from "@oh-my-pi/pi-natives";
-import { prompt, untilAborted } from "@oh-my-pi/pi-utils";
+import { countNewlines, forEachTextLine, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { getEditStore } from "../edit/store";
 import { sessionResolveContext } from "../internal-urls/context";
@@ -279,11 +279,11 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 				const fileMatches = matchesByFile.get(relativePath) ?? [];
 				const hashContext = hashContexts.get(relativePath);
 				const lineNumberWidth = fileMatches.reduce(
-					(width, match) => Math.max(width, String(match.startLine + match.text.split("\n").length - 1).length),
+					(width, match) => Math.max(width, String(match.startLine + countNewlines(match.text)).length),
 					0,
 				);
 				for (const match of fileMatches) {
-					match.text.split("\n").forEach((line, index) => {
+					forEachTextLine(match.text, (line, index) => {
 						const lineNumber = match.startLine + index;
 						const isMatch = index === 0;
 						model.push(formatMatchLine(lineNumber, line, isMatch, { useHashLines: hashContext !== undefined }));

@@ -13,7 +13,7 @@ import {
 	grep,
 	notebookToEditableText,
 } from "@oh-my-pi/pi-natives";
-import { prompt, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
+import { countNewlines, forEachTextLine, prompt, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import {
 	type ArchiveReader,
@@ -1216,12 +1216,10 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					const displayOut: string[] = [];
 					let cutLines: Set<number> | undefined;
 					const fileMatches = matchesByFile.get(relativePath) ?? [];
-					// A cross-line match arrives as one block; give each line it spans its own numbered row.
-					const matchRows = fileMatches.map(match => match.line.split(/\r?\n/));
 					const hashContext = hashContexts.get(relativePath);
 					const useHashLines = hashContext !== undefined;
-					const lineNumberWidth = fileMatches.reduce((width, match, index) => {
-						let nextWidth = Math.max(width, String(match.lineNumber + matchRows[index].length - 1).length);
+					const lineNumberWidth = fileMatches.reduce((width, match) => {
+						let nextWidth = Math.max(width, String(match.lineNumber + countNewlines(match.line)).length);
 						for (const ctx of match.contextBefore ?? []) {
 							nextWidth = Math.max(nextWidth, String(ctx.lineNumber).length);
 						}
@@ -1232,7 +1230,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					}, 0);
 					let lastEmittedLine: number | undefined;
 					const gutterPad = " ".repeat(lineNumberWidth + 1);
-					for (const [index, match] of fileMatches.entries()) {
+					for (const match of fileMatches) {
 						const pushLine = (lineNumber: number, line: string, isMatch: boolean) => {
 							line = sanitizeText(line);
 							if (lastEmittedLine !== undefined && lineNumber > lastEmittedLine + 1) {
@@ -1251,21 +1249,21 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								pushLine(ctx.lineNumber, ctx.line, false);
 							}
 						}
-						const rows = matchRows[index];
 						// A cut line shows a window around its first match; name where that match sits.
-						if (match.column !== undefined) rows[0] = `${rows[0]} [col ${match.column}]`;
 						if (match.truncated) {
 							linesTruncated = true;
 							// The cut window is contiguous, so only the block's first and last rows may be partial.
-							(cutLines ??= new Set()).add(match.lineNumber).add(match.lineNumber + rows.length - 1);
+							(cutLines ??= new Set()).add(match.lineNumber).add(match.lineNumber + countNewlines(match.line));
 						}
 						const ranges = rangesByMatch.get(match);
-						for (let row = 0; row < rows.length; row++) {
+						forEachTextLine(match.line, (sourceLine, row) => {
 							const lineNumber = match.lineNumber + row;
 							// Like context lines, rows outside the selected ranges are neither shown nor recorded as seen.
-							if (ranges && !isLineInRanges(lineNumber, ranges)) continue;
-							pushLine(lineNumber, rows[row], row === 0);
-						}
+							if (ranges && !isLineInRanges(lineNumber, ranges)) return;
+							const line =
+								row === 0 && match.column !== undefined ? `${sourceLine} [col ${match.column}]` : sourceLine;
+							pushLine(lineNumber, line, row === 0);
+						});
 						if (match.contextAfter) {
 							for (const ctx of match.contextAfter) {
 								pushLine(ctx.lineNumber, ctx.line, false);

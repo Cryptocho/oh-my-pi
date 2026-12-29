@@ -43,6 +43,7 @@ import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
+import { formatAdvisorContextPrompt, type AdvisorContextFile } from "../advisor/context-prompt";
 import type { ExtensionAgentIdentity } from "../extensibility/extensions/types";
 import {
 	ADVISOR_SYNC_BACKLOG_MODES,
@@ -492,6 +493,10 @@ export interface AdvisorToolSlate {
  * hashline snapshots, conflict history), so every advisor gets a fresh slate
  * on a fresh session rather than instances shared across the roster.
  */
+function snapshotAdvisorContextFiles(files: ReadonlyArray<AdvisorContextFile>): ReadonlyArray<AdvisorContextFile> {
+	return files.map(file => ({ path: file.path, content: file.content }));
+}
+
 export interface AdvisorToolFactory {
 	/** Every tool name a slate can hold. */
 	names(): readonly string[];
@@ -527,6 +532,8 @@ export interface SessionAdvisorsOptions {
 	sharedInstructions?: string;
 	sharedMaxNotesPerUpdate?: number;
 	contextPrompt?: string;
+	/** Immutable project context snapshot; rendered only for a live advisor runtime. */
+	contextFiles?: ReadonlyArray<AdvisorContextFile>;
 	/** Active memory backend's developer instructions, wrapped for advisors. */
 	memoryPrompt?: string;
 	configs?: AdvisorConfig[];
@@ -645,6 +652,8 @@ export class SessionAdvisors {
 	#advisorSharedInstructions: string | undefined;
 	#advisorSharedMaxNotesPerUpdate: number | undefined;
 	#advisorContextPrompt: string | undefined;
+	#advisorContextFiles: ReadonlyArray<AdvisorContextFile> | undefined;
+	#advisorContextPromptResolved = true;
 	#advisorMemoryPrompt: string | undefined;
 	#advisorStreamFn: StreamFn | undefined;
 	#createTransformProviderContext:
@@ -721,6 +730,9 @@ export class SessionAdvisors {
 		this.#advisorSharedInstructions = options.sharedInstructions;
 		this.#advisorSharedMaxNotesPerUpdate = options.sharedMaxNotesPerUpdate;
 		this.#advisorContextPrompt = options.contextPrompt;
+		this.#advisorContextFiles =
+			options.contextFiles === undefined ? undefined : snapshotAdvisorContextFiles(options.contextFiles);
+		this.#advisorContextPromptResolved = options.contextFiles === undefined;
 		this.#advisorMemoryPrompt = options.memoryPrompt;
 		this.#advisorConfigs = options.configs;
 		this.#advisorConfigWarnings = options.configWarnings ?? [];
@@ -1467,7 +1479,8 @@ export class SessionAdvisors {
 			);
 
 			const systemPrompt = [prompt.render(advisorSystemPrompt, { max_notes_per_update: budgetPerUpdate })];
-			if (this.#advisorContextPrompt) systemPrompt.push(this.#advisorContextPrompt);
+			const advisorContextPrompt = this.#getAdvisorContextPrompt();
+			if (advisorContextPrompt) systemPrompt.push(advisorContextPrompt);
 			if (this.#advisorMemoryPrompt) systemPrompt.push(this.#advisorMemoryPrompt);
 			if (this.#advisorWatchdogPrompt) systemPrompt.push(this.#advisorWatchdogPrompt);
 			if (this.#advisorSharedInstructions) systemPrompt.push(this.#advisorSharedInstructions);
@@ -3204,6 +3217,10 @@ export class SessionAdvisors {
 			return this.#buildAdvisorRuntime(true);
 		}
 		this.#stopAdvisorRuntime();
+		if (this.#advisorContextFiles !== undefined) {
+			this.#advisorContextPrompt = undefined;
+			this.#advisorContextPromptResolved = false;
+		}
 		return false;
 	}
 
@@ -3271,10 +3288,35 @@ export class SessionAdvisors {
 	 * a no-op when the rendered prompt is unchanged.
 	 */
 	setContextPrompt(contextPrompt: string | undefined): void {
-		if (contextPrompt === this.#advisorContextPrompt) return;
+		const unchanged = this.#advisorContextPromptResolved && contextPrompt === this.#advisorContextPrompt;
+		this.#advisorContextFiles = undefined;
+		this.#advisorContextPromptResolved = true;
 		this.#advisorContextPrompt = contextPrompt;
-		if (!this.#advisorEnabled || this.#advisors.length === 0) return;
+		if (unchanged || !this.#advisorEnabled || this.#advisors.length === 0) return;
 		this.#rebuildAdvisorRuntime();
+	}
+
+	/**
+	 * Replace the raw project context snapshot. The rendered advisor-only copy
+	 * is built only for live advisors and dropped while disabled.
+	 */
+	setContextFiles(contextFiles: ReadonlyArray<AdvisorContextFile>): void {
+		const previousPrompt = this.#advisorContextPromptResolved ? this.#advisorContextPrompt : undefined;
+		this.#advisorContextFiles = snapshotAdvisorContextFiles(contextFiles);
+		this.#advisorContextPrompt = undefined;
+		this.#advisorContextPromptResolved = false;
+		if (!this.#advisorEnabled || this.#advisors.length === 0) return;
+		const nextPrompt = this.#getAdvisorContextPrompt();
+		if (nextPrompt === previousPrompt) this.#advisorContextPrompt = previousPrompt;
+		else this.#rebuildAdvisorRuntime();
+	}
+
+	#getAdvisorContextPrompt(): string | undefined {
+		if (this.#advisorContextFiles !== undefined && !this.#advisorContextPromptResolved) {
+			this.#advisorContextPrompt = formatAdvisorContextPrompt(this.#advisorContextFiles);
+			this.#advisorContextPromptResolved = true;
+		}
+		return this.#advisorContextPrompt;
 	}
 
 	/**

@@ -13,6 +13,7 @@ import type {
 import { completeSimple, type ImageContent, type TextContent, type UserContentBlock } from "@oh-my-pi/pi-ai";
 import {
 	BINARY_SNIFF_BYTES,
+	countNewlines,
 	type ImageMetadata,
 	IMAGE_METADATA_HEADER_BYTES,
 	hasFsCode,
@@ -257,16 +258,12 @@ const LF_BYTE = 0x0a;
 interface BufferedFileText {
 	/** File bytes, verbatim. */
 	readonly bytes: Buffer;
-	/** Verbatim UTF-8 decode: a leading BOM and CRLF line endings both survive. */
-	readonly rawText: string;
-	/** {@link rawText} split on LF, CR retained, so segments stay byte-faithful. */
-	readonly rawSegments: readonly string[];
+	/** Addressable line count, computed once when the buffer is first decoded. */
+	readonly totalFileLines: number;
 	/** BOM-stripped, CRLF-preserving text: what `Bun.file(path).text()` returns. */
 	readonly strippedText: string;
 	/** {@link strippedText} normalized to LF — the exact text the snapshot store hashes. */
 	readonly normalizedText: string;
-	/** Addressable lines of {@link normalizedText}; bracket context indexes these. */
-	readonly addressableLines: readonly string[];
 	/** Whether the final byte is LF. */
 	readonly endsWithNewline: boolean;
 }
@@ -289,38 +286,28 @@ async function readWholeFile(absolutePath: string): Promise<Buffer | undefined> 
 }
 
 /**
- * Derive every view of `bytes` the read path needs, decoding exactly once.
+ * Derive the whole-file text views needed by snapshots and summaries.
  *
  * `Bun.file(path).text()` strips a leading BOM while `Buffer.toString` keeps it,
  * and the snapshot store plus the patcher's live-file read both go through the
  * stripping decoder. {@link BufferedFileText.strippedText} therefore reproduces
- * that decode for hashing while {@link BufferedFileText.rawText} stays verbatim
- * for the emitted lines and their byte accounting.
+ * that decode for hashing while selected lines are decoded verbatim from bytes.
+ * Do not split either view here: most reads emit only a small line window, and
+ * retaining one string per source line would duplicate the entire file's
+ * addressable text before the selected rows are known.
  */
 function deriveBufferedFileText(bytes: Buffer): BufferedFileText {
 	const rawText = bytes.toString("utf-8");
 	const strippedText = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
 	// `normalizeToLF` allocates a copy; skip it outright for the common LF file.
 	const normalizedText = strippedText.includes("\r") ? normalizeToLF(strippedText) : strippedText;
-	const rawSegments = rawText.split("\n");
-	let addressableLines: readonly string[];
-	if (normalizedText === rawText) {
-		// Nothing was rewritten, so display and bracket context share one array;
-		// the terminal newline sentinel is dropped exactly as
-		// `splitAddressableFileLines` does.
-		const last = rawSegments.length - 1;
-		addressableLines = last > 0 && rawSegments[last] === "" ? rawSegments.slice(0, last) : rawSegments;
-	} else {
-		addressableLines = splitAddressableFileLines(normalizedText);
-	}
+	const endsWithNewline = bytes.length > 0 && bytes[bytes.length - 1] === LF_BYTE;
 	return {
 		bytes,
-		rawText,
-		rawSegments,
+		totalFileLines: countNewlines(rawText) + (endsWithNewline ? 0 : 1),
 		strippedText,
 		normalizedText,
-		addressableLines,
-		endsWithNewline: bytes.length > 0 && bytes[bytes.length - 1] === LF_BYTE,
+		endsWithNewline,
 	};
 }
 
@@ -484,9 +471,7 @@ function collectLineWindowFromBuffer(
 	selectedLineLimit: number,
 	displayColumns: number,
 ): ReadLineWindow {
-	const { bytes, rawSegments, endsWithNewline } = file;
-	// A trailing LF closes the last addressable line.
-	const totalFileLines = endsWithNewline && rawSegments.length > 1 ? rawSegments.length - 1 : rawSegments.length;
+	const { bytes, endsWithNewline, totalFileLines } = file;
 	const window: ReadLineWindow = {
 		lines: [],
 		totalFileLines,
@@ -532,7 +517,9 @@ function collectLineWindowFromBuffer(
 			if (window.lines.length >= maxLinesToCollect) {
 				doneCollecting = true;
 			} else {
-				const lineText = rawSegments[index] ?? "";
+				// LF is ASCII and cannot occur inside a UTF-8 code point, so decoding
+				// just this slice preserves Buffer's whole-file decode for the row.
+				const lineText = bytes.toString("utf-8", lineStart, lineEnd);
 				const lineCost = lineBudgetBytes(lineText, lineByteLength, displayColumns);
 				// A first line is collected when its cut display or its source fits; if only its source
 				// fits (stray bytes widen on decode), the page ends after it.
@@ -856,7 +843,7 @@ interface ResolvedFileTail {
 
 /**
  * Pin a `:-N` tail selector against a file's line count. Buffered files count
- * their already-split lines; larger files take one native newline-counting
+ * their cached line count; larger files take one native newline-counting
  * pass that also keeps the byte offsets of the last lines, so the window read
  * can seek straight to them instead of rescanning the whole file. The count
  * matches {@link streamLinesFromFile}'s `totalFileLines` exactly.
@@ -869,8 +856,7 @@ async function resolveFileTailSelector(
 ): Promise<ResolvedFileTail> {
 	if (parsed.kind !== "tail") return { sel: parsed };
 	if (buffered) {
-		const totalLines = collectLineWindowFromBuffer(buffered, 0, 0, 0, 0, 0).totalFileLines;
-		return { sel: resolveTailSelector(parsed, totalLines) };
+		return { sel: resolveTailSelector(parsed, buffered.totalFileLines) };
 	}
 
 	// The window starts at most `count` lines plus leading context before EOF.
@@ -2216,7 +2202,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		let skippedRanges = 0;
 		const visibleSpans: Array<{ startLine: number; endLine: number }> = [];
 		const displayLineByNumber = new Map<number, string>();
-		const fullLines = rawSelector ? undefined : buffered?.addressableLines;
+		const fullLines = !rawSelector && buffered ? splitAddressableFileLines(buffered.normalizedText) : undefined;
 		const cuts: ColumnCutLog = { cut: undefined, lines: undefined };
 		const maxColumns = spillTarget ? 0 : contextMaxColumns;
 		const rangeBound = (range: LineRange, start = range.startLine) =>
@@ -3456,8 +3442,17 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						displayLineByNumber.set(startLineDisplay + i, displayLines[i] ?? "");
 					}
 					// Plain rows could not tell an off-window block boundary from the selection.
+					const fullFileVisible =
+						reachedEof &&
+						startLineDisplay === 1 &&
+						displayLines.length === totalFileLines &&
+						(buffered?.bytes.length === 0 || (buffered?.normalizedText.length ?? 0) > 0);
 					const bracketContextFullLines =
-						!rawSelector && displayMode.lineNumbers ? buffered?.addressableLines : undefined;
+						!rawSelector && displayMode.lineNumbers && buffered
+							? fullFileVisible
+								? displayLines
+								: splitAddressableFileLines(buffered.normalizedText)
+							: undefined;
 					const displayedEndLine = startLineDisplay + Math.max(0, displayLines.length - 1);
 
 					let selectedContent = displayLines.join("\n");

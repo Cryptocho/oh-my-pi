@@ -162,6 +162,27 @@ describe("read tool raw range exactness", () => {
 		expect(result.details?.notes).toBeUndefined();
 	});
 
+	it("preserves BOM, CRLF, and UTF-8 bytes when decoding only selected buffered rows", async () => {
+		await Bun.write(filePath, Buffer.from("\uFEFFα\r\nβ\r\n"));
+
+		expect(getTextOutput(await wrappedRead("raw:1-2"))).toBe("\uFEFFα\r\nβ\r\n");
+		expect(getTextOutput(await wrappedRead("raw:2"))).toBe("β\r\n");
+	});
+
+	it("keeps a BOM-only raw byte but does not turn it into a numbered source line", async () => {
+		await Bun.write(filePath, Buffer.from("\uFEFF"));
+
+		expect(getTextOutput(await wrappedRead("raw:1"))).toBe("\uFEFF");
+
+		const numbered = new ReadTool({
+			...makeSession(testDir),
+			settings: Settings.isolated({ readLineNumbers: true, "read.summarize.enabled": false }),
+		});
+		const result = await numbered.execute("numbered-bom", { path: filePath });
+		expect(getTextOutput(result)).toBe("");
+		expect(result.details?.displayContent?.lineNumbers).toEqual([]);
+	});
+
 	it.each(["disk", "bridge", "archive", "json"])(
 		"keeps a recovered %s source path in details rather than a raw prefix",
 		async source => {

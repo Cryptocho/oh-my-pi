@@ -852,7 +852,7 @@ describe("advisor", () => {
 
 	describe("AdvisorRuntime", () => {
 		it("hands an advisor that cannot see images their descriptions instead of `[image]`", async () => {
-			const vision = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+			const vision = getBundledModel("openai", "gpt-4o-mini")!;
 			const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "advisor-image-"));
 			const descriptions = new ImageDescriptions(() => ({
 				modelRegistry: {

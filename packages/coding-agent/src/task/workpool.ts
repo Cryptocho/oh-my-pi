@@ -453,8 +453,12 @@ export class WorkPool {
 				failedItems.add(yielded.type[0]);
 			}
 		}
-		for (const item of batch.items)
+		// The complete input has been consumed by the turn. Keep only the label
+		// used by pool summaries; batch prompts already captured the original text.
+		for (const item of batch.items) {
 			item.status = batch.status === "completed" && failedItems.has(item.id) ? "failed" : batch.status;
+			item.text = oneLineLabel(item.text);
+		}
 		agent.turns++;
 		agent.jobId = undefined;
 		const ref = AgentRegistry.global().get(agent.id);

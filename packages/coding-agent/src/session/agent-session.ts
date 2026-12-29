@@ -3492,6 +3492,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sharedInstructions: config.advisorSharedInstructions,
 			sharedMaxNotesPerUpdate: config.advisorSharedMaxNotesPerUpdate,
 			contextPrompt: config.advisorContextPrompt,
+			contextFiles: config.advisorContextFiles,
 			memoryPrompt: config.advisorMemoryPrompt,
 			configs: config.advisorConfigs,
 			configWarnings: config.advisorConfigWarnings,
@@ -19774,6 +19775,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	setAdvisorContextPrompt(contextPrompt: string | undefined): void {
 		this.#advisors.setContextPrompt(contextPrompt);
+	}
+
+	/** Refresh the raw project context snapshot advisor sessions run against. */
+	setAdvisorContextFiles(contextFiles: ReadonlyArray<{ path: string; content: string }>): void {
+		this.#advisors.setContextFiles(contextFiles);
 	}
 
 	/**

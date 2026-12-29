@@ -91,6 +91,34 @@ export function countNewlines(text: string): number {
 	return count;
 }
 
+/**
+ * Visit the same rows as `text.split("\n")` without retaining a row array.
+ * When `stripCarriageReturn` is true, remove only a CR directly before LF
+ * (matching `split(/\r?\n/)`); standalone CR characters remain part of a row.
+ */
+export function forEachTextLine(
+	text: string,
+	visit: (line: string, index: number) => void,
+	stripCarriageReturn = false,
+): void {
+	let start = 0;
+	let index = 0;
+	for (;;) {
+		const newline = text.indexOf("\n", start);
+		if (newline === -1) {
+			visit(text.slice(start), index);
+			return;
+		}
+		const end = stripCarriageReturn && newline > start && text.charCodeAt(newline - 1) === 13 ? newline - 1 : newline;
+		visit(text.slice(start, end), index++);
+		start = newline + 1;
+		if (start === text.length) {
+			visit("", index);
+			return;
+		}
+	}
+}
+
 /** Every whitespace run (line breaks and tabs included) collapsed to one space, trimmed. */
 export function flattenLine(text: string): string {
 	return text.replace(/\s+/g, " ").trim();

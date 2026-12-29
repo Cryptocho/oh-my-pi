@@ -1,5 +1,13 @@
 import { describe, expect, it } from "bun:test";
-import { flattenLine, formatAge, formatBytes, formatDuration, formatNumber, truncate } from "@oh-my-pi/pi-utils/format";
+import {
+	flattenLine,
+	forEachTextLine,
+	formatAge,
+	formatBytes,
+	formatDuration,
+	formatNumber,
+	truncate,
+} from "@oh-my-pi/pi-utils/format";
 
 describe("formatDuration", () => {
 	// Codex's wham/usage endpoint returns the prior window's reset_at until the
@@ -77,6 +85,19 @@ describe("formatBytes", () => {
 describe("flattenLine", () => {
 	it("collapses every whitespace run to one space and trims", () => {
 		expect(flattenLine("  a \t b\n\n c  ")).toBe("a b c");
+	});
+});
+
+describe("forEachTextLine", () => {
+	it("matches split row semantics without losing CR unless asked to strip CRLF", () => {
+		const rows: Array<[string, number]> = [];
+		forEachTextLine("a\r\n\r\nb\rc\n", (line, index) => rows.push([line, index]), true);
+		expect(rows).toEqual([
+			["a", 0],
+			["", 1],
+			["b\rc", 2],
+			["", 3],
+		]);
 	});
 });
 

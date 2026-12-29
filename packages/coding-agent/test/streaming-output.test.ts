@@ -9,6 +9,7 @@ import {
 	formatHeadTruncationNotice,
 	formatMiddleElisionMarker,
 	formatTailTruncationNotice,
+	findColumnCapped,
 	OutputSink,
 	type OutputSinkOptions,
 	type OutputSummary,
@@ -69,6 +70,22 @@ describe("byte truncation", () => {
 		["head with zero budget", truncateHeadBytes, "abc", 0, { text: "", bytes: 0 }],
 	] as const)("%s", (_label, truncate, input, max, expected) => {
 		expect(truncate(input, max)).toEqual(expected);
+	});
+});
+
+describe("column-capped output lookup", () => {
+	test("finds a multiline source through a capped row without splitting it into an array", () => {
+		const source = "first row\nsecond row is wide\nlast row\n";
+		const output = "prefix\nfirst row\nnot the source\nfirst row\nsecond row is…\nlast row\nsuffix";
+
+		expect(findColumnCapped(output, source)).toEqual({
+			start: output.lastIndexOf("first row"),
+			end: output.indexOf("suffix"),
+		});
+	});
+
+	test("retains split semantics for empty rows and a trailing newline", () => {
+		expect(findColumnCapped("a\n\nb\n", "a\n\nb\n")).toEqual({ start: 0, end: 5 });
 	});
 });
 

@@ -420,6 +420,27 @@ describe("archive activity", () => {
 		expect(await call<ArchiveCall[]>({ action: "calls", subagents: true, until: at(0) })).toEqual([]);
 	});
 
+	it("keeps scanner ordering while listing subagents in bounded groups", async () => {
+		const bulk: Array<{ id: string; at: number }> = [];
+		for (let index = 0; index < 40; index++) {
+			const session = `bulk-${index}`;
+			const base = Date.parse(at(0)) + index * 60_000;
+			const mainAt = new Date(base + 60_000).toISOString();
+			const subAt = new Date(base).toISOString();
+			writeTranscript(sessionFile(app, session), session, app, [
+				assistant(mainAt, [toolCall(`${session}-main`, "bash", { command: "main" })]),
+			]);
+			writeTranscript(subagentFile(sessionFile(app, session), "Worker"), session, app, [
+				assistant(subAt, [toolCall(`${session}-sub`, "bash", { command: "sub" })]),
+			]);
+			bulk.push({ id: `${session}-main`, at: Date.parse(mainAt) }, { id: `${session}-sub`, at: Date.parse(subAt) });
+		}
+
+		const calls = await call<ArchiveCall[]>({ action: "calls", project: "*", subagents: true, limit: 100 });
+		const expected = bulk.sort((a, b) => b.at - a.at).map(row => row.id);
+		expect(calls.map(row => row.callId).filter(id => id.startsWith("bulk-"))).toEqual(expected);
+	});
+
 	it("greps thinking, replies, arguments, and results; word search still skips thinking", async () => {
 		const found = (hits: ArchiveGrepHit[]) => hits.map(hit => [hit.source, hit.tool, hit.match]);
 		expect(found(await call({ action: "grep", pattern: "builtin \\w+" }))).toEqual([

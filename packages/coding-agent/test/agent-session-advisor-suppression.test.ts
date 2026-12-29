@@ -34,6 +34,7 @@ interface SessionOptions {
 	/** Hands the advisor's tools their loop call context. */
 	advisorToolContext?: boolean;
 	settings?: Record<string, unknown>;
+	advisorContextFiles?: ReadonlyArray<{ path: string; content: string }>;
 }
 
 const yieldParameters = type({ data: "unknown" });
@@ -136,6 +137,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			settings,
 			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
 			advisorStreamFn: advisorMock?.stream,
+			advisorContextFiles: opts.advisorContextFiles,
 			advisorTools: opts.advisorTools ? fixedAdvisorTools(...opts.advisorTools) : undefined,
 			advisorGetToolContext: opts.advisorToolContext ? toolCall => ({ toolCall }) as AgentToolContext : undefined,
 		});
@@ -202,6 +204,38 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			settings,
 		});
 	}
+
+	it("lazily renders isolated advisor context snapshots and refreshes them across toggles", async () => {
+		const initialContext = [{ path: "/repo/AGENTS.md", content: "Initial project context." }];
+		const { session } = await createSession({
+			advisor: { responses: [SILENT] },
+			advisorContextFiles: initialContext,
+		});
+		initialContext[0]!.content = "Mutated caller context.";
+		expect(session.getAdvisorAgent()).toBeUndefined();
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		let promptText = session.getAdvisorAgent()?.state.systemPrompt.join("\n") ?? "";
+		expect(promptText).toContain("Initial project context.");
+		expect(promptText).not.toContain("Mutated caller context.");
+
+		const refreshedContext = [{ path: "/repo/AGENTS.md", content: "Refreshed project context." }];
+		session.setAdvisorContextFiles(refreshedContext);
+		refreshedContext[0]!.content = "Mutated refreshed context.";
+		promptText = session.getAdvisorAgent()?.state.systemPrompt.join("\n") ?? "";
+		expect(promptText).toContain("Refreshed project context.");
+		expect(promptText).not.toContain("Initial project context.");
+		expect(promptText).not.toContain("Mutated refreshed context.");
+
+		session.setAdvisorEnabled(false);
+		const latestContext = [{ path: "/repo/AGENTS.md", content: "Latest project context." }];
+		session.setAdvisorContextFiles(latestContext);
+		latestContext[0]!.content = "Mutated latest context.";
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		promptText = session.getAdvisorAgent()?.state.systemPrompt.join("\n") ?? "";
+		expect(promptText).toContain("Latest project context.");
+		expect(promptText).not.toContain("Mutated latest context.");
+		expect(promptText).not.toContain("Refreshed project context.");
+	});
 
 	it("preserves a final-yield blocker without starting a hidden post-yield turn", async () => {
 		const { session, mock, advisorMock } = await createSession({
