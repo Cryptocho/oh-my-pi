@@ -1808,6 +1808,8 @@ async function openCodexWebSocketTransport(
 }> {
 	const onSseEvent = codexRawEventObserver(options, model);
 	let canAppendBeforeRequest = websocketState.canAppend === true;
+	const previousBaselineRequest = websocketState.lastRequest;
+	const previousBaselineResponseItems = websocketState.lastResponseItems;
 	let chainedBody = buildCodexChainedRequestBody(requestContext.transformedBody, websocketState);
 	const websocketHeaders = createCodexHeaders(
 		requestContext.requestHeaders,
@@ -1854,9 +1856,22 @@ async function openCodexWebSocketTransport(
 		// Input the server already holds for a chained request (everything before
 		// the delta); a hook that drops `previous_response_id` must resend it.
 		const fullInput = requestContext.transformedBody.input ?? [];
-		let chainCarriedInput: InputItem[] = chainedBody.previous_response_id
-			? fullInput.slice(0, fullInput.length - (chainedBody.input?.length ?? 0))
-			: [];
+		const chainCarriedPrefixLength = chainedBody.previous_response_id
+			? fullInput.length - (chainedBody.input?.length ?? 0)
+			: 0;
+		let reusablePrefixLength =
+			chainedBody.previous_response_id &&
+			websocketState.lastRequest === previousBaselineRequest &&
+			websocketState.lastResponseItems === previousBaselineResponseItems
+				? chainCarriedPrefixLength
+				: 0;
+		let chainCarriedInput: InputItem[] | undefined;
+		const getChainCarriedInput = (): InputItem[] => {
+			if (!chainCarriedInput) {
+				chainCarriedInput = chainCarriedPrefixLength > 0 ? fullInput.slice(0, chainCarriedPrefixLength) : [];
+			}
+			return chainCarriedInput;
+		};
 		const timeouts: CodexWebSocketRequestTimeouts = {
 			idleTimeoutMs: requestSetup.websocketIdleTimeoutMs,
 			firstEventTimeoutMs: requestSetup.websocketFirstEventTimeoutMs,
@@ -1884,14 +1899,20 @@ async function openCodexWebSocketTransport(
 						onOwned,
 						releaseReservation,
 					),
-					requestBodyForState: cloneJsonTree(requestContext.transformedBody),
+					requestBodyForState: cloneCodexRequestBodyForState(
+						requestContext.transformedBody,
+						websocketState,
+						reusablePrefixLength,
+						previousBaselineRequest,
+						previousBaselineResponseItems,
+					),
 					transport: "websocket",
 				};
 			}
 			if (plan.kind === "create") {
 				// The server prepends the accepted steering itself; it is carried too.
 				const delta = chainedBody.input ?? [];
-				chainCarriedInput = [...chainCarriedInput, ...delta.filter(item => !plan.input.includes(item))];
+				chainCarriedInput = [...getChainCarriedInput(), ...delta.filter(item => !plan.input.includes(item))];
 				chainedBody = { ...chainedBody, input: plan.input };
 			} else {
 				// The server continues from input this request cannot line up with; a
@@ -1901,6 +1922,7 @@ async function openCodexWebSocketTransport(
 				websocketState.connection = undefined;
 				resetCodexWebSocketAppendState(websocketState);
 				canAppendBeforeRequest = false;
+				reusablePrefixLength = 0;
 				chainedBody = requestContext.transformedBody;
 				websocketConnection = await getOrCreateCodexWebSocketConnection(
 					websocketState,
@@ -1936,13 +1958,24 @@ async function openCodexWebSocketTransport(
 		// The hook dropped the chain: the server no longer holds the chained
 		// prefix, so the frame must carry it. An untouched delta becomes the full
 		// transcript; a rewritten one keeps the hook's edits after that prefix.
+		let requestStatePrefixLength = reusablePrefixLength;
 		if (chainedBody.previous_response_id && !websocketRequest.previous_response_id) {
 			websocketRequest.input = Bun.deepEquals(websocketRequest.input, chainedBody.input)
 				? requestContext.transformedBody.input
-				: [...chainCarriedInput, ...(websocketRequest.input ?? [])];
+				: [...getChainCarriedInput(), ...(websocketRequest.input ?? [])];
+			// The complete input now goes to the server. A callback may have
+			// changed caller-owned history while it ran, so don't retain the old
+			// baseline's prefix as the new snapshot.
+			requestStatePrefixLength = 0;
 		}
 		recordCodexTurnRequestDiagnostics(websocketState, websocketRequest, "websocket", canAppendBeforeRequest);
-		const requestBodyForState = cloneJsonTree(requestContext.transformedBody);
+		const requestBodyForState = cloneCodexRequestBodyForState(
+			requestContext.transformedBody,
+			websocketState,
+			requestStatePrefixLength,
+			previousBaselineRequest,
+			previousBaselineResponseItems,
+		);
 		// `onPayload` may rewrite the outgoing frame (e.g. drop `stream_options` or
 		// change `service_tier`); recorded state must reflect what was actually
 		// sent — the sequential-cutoff summary decoder and the served-tier
@@ -1950,7 +1983,7 @@ async function openCodexWebSocketTransport(
 		if (websocketRequest.stream_options === undefined) {
 			delete requestBodyForState.stream_options;
 		} else {
-			requestBodyForState.stream_options = websocketRequest.stream_options;
+			requestBodyForState.stream_options = cloneJsonTree(websocketRequest.stream_options);
 		}
 		if (websocketRequest.service_tier === undefined) {
 			delete requestBodyForState.service_tier;
@@ -3925,6 +3958,50 @@ function buildCodexChainedRequestBody(
 		state.modelsEtag = undefined;
 	}
 	return requestBody;
+}
+
+/**
+ * Keep a private full-context baseline without cloning a prefix the socket
+ * already accepted. `reusablePrefixLength` is only nonzero after the strict
+ * delta check above succeeds; the retained prefix and response items belong
+ * exclusively to provider state. New or unmatched items and every other body
+ * field still receive an independent snapshot.
+ */
+function cloneCodexRequestBodyForState(
+	requestBody: RequestBody,
+	state: CodexWebSocketSessionState,
+	reusablePrefixLength: number,
+	previousBaselineRequest: RequestBody | undefined,
+	previousBaselineResponseItems: InputItem[] | undefined,
+): RequestBody {
+	const { input, ...bodyWithoutInput } = requestBody;
+	const snapshot = cloneJsonTree(bodyWithoutInput) as RequestBody;
+	if (!Array.isArray(input)) {
+		if (Object.hasOwn(requestBody, "input")) snapshot.input = input;
+		return snapshot;
+	}
+
+	const previousInput = previousBaselineRequest?.input;
+	const sharedPrefixLength = (previousInput?.length ?? 0) + (previousBaselineResponseItems?.length ?? 0);
+	if (
+		!Array.isArray(previousInput) ||
+		state.lastRequest !== previousBaselineRequest ||
+		state.lastResponseItems !== previousBaselineResponseItems ||
+		reusablePrefixLength !== sharedPrefixLength ||
+		reusablePrefixLength > input.length
+	) {
+		snapshot.input = cloneJsonTree(input);
+		return snapshot;
+	}
+
+	const privateInput: InputItem[] = [];
+	privateInput.length = input.length;
+	let index = 0;
+	for (const item of previousInput) privateInput[index++] = item;
+	for (const item of previousBaselineResponseItems ?? []) privateInput[index++] = item;
+	for (; index < input.length; index++) privateInput[index] = cloneJsonTree(input[index]!);
+	snapshot.input = privateInput;
+	return snapshot;
 }
 
 function headersToRecord(headers: Headers): Record<string, string> {

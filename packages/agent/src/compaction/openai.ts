@@ -999,7 +999,6 @@ export function buildOpenAiNativeHistory(
 
 		if (message.role === "toolResult") {
 			const normalized = normalizeResponsesToolCallId(message.toolCallId);
-			const { output, outputText } = encodeResponsesToolResultOutput(message, model, supportsImageDetailOriginal);
 			if (demotedComputerCallIds.has(normalized.callId)) {
 				const resultItem =
 					message.providerMetadata?.type === "computer"
@@ -1011,7 +1010,11 @@ export function buildOpenAiNativeHistory(
 									message.providerMetadata.acknowledgedSafetyChecks,
 								),
 							}
-						: { type: "computer_call_output", call_id: normalized.callId, error: outputText };
+						: {
+								type: "computer_call_output",
+								call_id: normalized.callId,
+								error: encodeResponsesToolResultOutput(message, model, supportsImageDetailOriginal).outputText,
+							};
 				input.push(computerHistoryNote(resultItem));
 				demotedComputerCallIds.delete(normalized.callId);
 				msgIndex++;
@@ -1030,7 +1033,8 @@ export function buildOpenAiNativeHistory(
 					output:
 						message.providerMetadata?.type === "video_metadata"
 							? structuredCloneJSON(message.providerMetadata.output)
-							: outputText || "Video metadata unavailable.",
+							: encodeResponsesToolResultOutput(message, model, supportsImageDetailOriginal).outputText ||
+								"Video metadata unavailable.",
 				});
 				msgIndex++;
 				continue;
@@ -1045,7 +1049,8 @@ export function buildOpenAiNativeHistory(
 					output:
 						message.providerMetadata?.type === "video_read"
 							? structuredCloneJSON(message.providerMetadata.output)
-							: outputText || "Video read unavailable.",
+							: encodeResponsesToolResultOutput(message, model, supportsImageDetailOriginal).outputText ||
+								"Video read unavailable.",
 				});
 				msgIndex++;
 				continue;
@@ -1067,7 +1072,14 @@ export function buildOpenAiNativeHistory(
 				);
 				if (callIndex >= 0) {
 					const [call] = input.splice(callIndex, 1);
-					if (call) input.splice(callIndex, 0, computerFailureNote(call, outputText));
+					if (call) {
+						const outputText = encodeResponsesToolResultOutput(
+							message,
+							model,
+							supportsImageDetailOriginal,
+						).outputText;
+						input.splice(callIndex, 0, computerFailureNote(call, outputText));
+					}
 				}
 				knownCallIds.delete(normalized.callId);
 				computerCallIds.delete(normalized.callId);
@@ -1075,6 +1087,7 @@ export function buildOpenAiNativeHistory(
 				continue;
 			}
 
+			const { output } = encodeResponsesToolResultOutput(message, model, supportsImageDetailOriginal);
 			input.push({
 				type: customCallIds.has(normalized.callId) ? "custom_tool_call_output" : "function_call_output",
 				call_id: normalized.callId,

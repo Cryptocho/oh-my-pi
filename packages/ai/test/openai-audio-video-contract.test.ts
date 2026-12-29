@@ -8,7 +8,11 @@ import {
 import { convertMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { ResponseInput, ResponseStreamEvent } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
-import { buildResponsesInput, processResponsesStream } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import {
+	buildResponsesInput,
+	encodeResponsesToolResultOutput,
+	processResponsesStream,
+} from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { flattenFallbackMediaBlocks, NON_AUDIO_PLACEHOLDER } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type {
 	AssistantMessage,
@@ -306,6 +310,26 @@ describe("OpenAI Responses native audio inputs", () => {
 		});
 		// Presence of the hoisted input_video_reference automatically includes the native video_read tool.
 		expect(params.tools).toContainEqual({ type: "video_read", execution: "client" });
+	});
+
+	test("keeps a lazy text fallback aligned with the already-encoded multimodal output", () => {
+		const text = { type: "text" as const, text: "before mutation" };
+		const result: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "call_1",
+			toolName: "read",
+			content: [text, TINY_PNG],
+			isError: false,
+			timestamp: 1,
+		};
+
+		const encoded = encodeResponsesToolResultOutput(result, astraResponses, true);
+		expect(encoded.output).toMatchObject([
+			{ type: "input_text", text: "before mutation" },
+			{ type: "input_image", image_url: `data:image/png;base64,${TINY_PNG.data}` },
+		]);
+		text.text = "after mutation";
+		expect(encoded.outputText).toBe("before mutation");
 	});
 });
 

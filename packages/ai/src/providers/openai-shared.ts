@@ -3244,6 +3244,7 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
  */
 export interface ResponsesToolResultOutputEncoding {
 	output: string | Array<ResponseInputText | ResponseInputImage>;
+	/** Combined text fallback, evaluated only when a caller needs a text-only repair/note. */
 	outputText: string;
 }
 
@@ -3318,44 +3319,55 @@ export function encodeResponsesToolResultOutput<TApi extends Api>(
 		}
 	}
 
-	const textResult = effectiveBlocks
-		.filter((block): block is TextContent => block.type === "text")
-		.map(block => block.text)
-		.join("\n");
-	const hasImages = effectiveBlocks.some((block): block is ImageContent => block.type === "image");
+	const textParts: string[] = [];
+	let hasImages = false;
+	for (const block of effectiveBlocks) {
+		if (block.type === "image") hasImages = true;
+		else textParts.push(block.text);
+	}
 	const omittedImages = hasImages && !supportsImages;
-	const rawOutput = (
-		omittedImages
-			? joinTextWithImagePlaceholder(textResult, true)
-			: textResult.length > 0
-				? textResult
-				: hasImages
-					? "(see attached image)"
-					: ""
-	).toWellFormed();
-	// Harmony-server models reject reserved control-token spellings even as tool
-	// data; escape the transport copy so a grep/read result cannot poison the
-	// session (#6913). Covers every downstream branch that consumes `output`.
-	const outputText = escapeControlTokens ? escapeHarmonyControlTokens(rawOutput) : rawOutput;
-	const output: string | Array<ResponseInputText | ResponseInputImage> =
-		hasImages && supportsImages
-			? effectiveBlocks.map((block): ResponseInputText | ResponseInputImage => {
-					if (block.type === "image") {
-						return convertResponsesInputImage(block, supportsImageDetailOriginal) as
-							| ResponseInputText
-							| ResponseInputImage;
-					}
-					const rawText = block.text.toWellFormed();
-					const text = escapeControlTokens ? escapeHarmonyControlTokens(rawText) : rawText;
-					return {
-						type: "input_text",
-						text: wrapJson ? wrapToolResultAsJson(text, toolResult.isError) : text,
-					};
-				})
-			: wrapJson
-				? wrapToolResultAsJson(outputText, toolResult.isError)
-				: outputText;
-	return { output, outputText };
+	const buildOutputText = (): string => {
+		const textResult = textParts.length === 0 ? "" : textParts.length === 1 ? textParts[0]! : textParts.join("\n");
+		const rawOutput = (
+			omittedImages
+				? joinTextWithImagePlaceholder(textResult, true)
+				: textResult.length > 0
+					? textResult
+					: hasImages
+						? "(see attached image)"
+						: ""
+		).toWellFormed();
+		// Harmony-server models reject reserved control-token spellings even as tool
+		// data; escape the transport copy so a grep/read result cannot poison the
+		// session (#6913).
+		return escapeControlTokens ? escapeHarmonyControlTokens(rawOutput) : rawOutput;
+	};
+
+	if (hasImages && supportsImages) {
+		let textPartIndex = 0;
+		const output = effectiveBlocks.map((block): ResponseInputText | ResponseInputImage => {
+			if (block.type === "image") {
+				return convertResponsesInputImage(block, supportsImageDetailOriginal) as
+					| ResponseInputText
+					| ResponseInputImage;
+			}
+			const rawText = textParts[textPartIndex++]!.toWellFormed();
+			const text = escapeControlTokens ? escapeHarmonyControlTokens(rawText) : rawText;
+			return {
+				type: "input_text",
+				text: wrapJson ? wrapToolResultAsJson(text, toolResult.isError) : text,
+			};
+		});
+		let outputText: string | undefined;
+		return {
+			output,
+			get outputText() {
+				return (outputText ??= buildOutputText());
+			},
+		};
+	}
+	const text = buildOutputText();
+	return { output: wrapJson ? wrapToolResultAsJson(text, toolResult.isError) : text, outputText: text };
 }
 
 /** Appends one Responses tool result. */
@@ -3441,12 +3453,13 @@ export function appendResponsesToolResultMessages<TApi extends Api>(
 		}
 		return;
 	}
-	const { output, outputText } = encodeResponsesToolResultOutput(
+	const outputEncoding = encodeResponsesToolResultOutput(
 		toolResult,
 		model,
 		supportsImageDetailOriginal,
 		hoistedUserMedia,
 	);
+	const { output } = outputEncoding;
 	if (toolResult.providerMetadata?.type === "computer" && model.supportsComputerUse !== true) {
 		messages.push({
 			type: "message",
@@ -3458,6 +3471,7 @@ export function appendResponsesToolResultMessages<TApi extends Api>(
 	if (computerCallIds?.has(normalized.callId)) {
 		if (toolResult.providerMetadata?.type !== "computer") {
 			const limit = 16_000;
+			const outputText = outputEncoding.outputText;
 			const noteText = outputText.length > limit ? `${outputText.slice(0, limit)}\n...[truncated]` : outputText;
 			messages.push({
 				type: "message",
@@ -3487,6 +3501,7 @@ export function appendResponsesToolResultMessages<TApi extends Api>(
 		// silently dropping the result loses information the model needs. Fold it
 		// into an assistant note instead (same shape as repairOrphanResponsesToolOutputs).
 		const limit = 16_000;
+		const outputText = outputEncoding.outputText;
 		const noteText = outputText.length > limit ? `${outputText.slice(0, limit)}\n...[truncated]` : outputText;
 		messages.push({
 			type: "message",

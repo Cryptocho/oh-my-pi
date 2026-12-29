@@ -124,6 +124,43 @@ describe("openai-codex request transformer", () => {
 		const orphaned = input.find(item => item.type === "message" && item.role === "assistant");
 		expect(orphaned?.content).toMatch(/Previous tool result/);
 	});
+
+	it("sanitizes tool call ids without mutating the source transcript", async () => {
+		const call: InputItem = {
+			type: "function_call",
+			call_id: "call_pair|fc_call",
+			name: "read",
+			arguments: "{}",
+		};
+		const output: InputItem = { type: "function_call_output", call_id: "call_pair|fc_output", output: "done" };
+		const transformed = await transformRequestBody({ model: GPT51_CODEX.id, input: [call, output] }, GPT51_CODEX, {});
+
+		expect(call.call_id).toBe("call_pair|fc_call");
+		expect(output.call_id).toBe("call_pair|fc_output");
+		expect(transformed.input).toMatchObject([
+			{ type: "function_call", call_id: "call_pair" },
+			{ type: "function_call_output", call_id: "call_pair", output: "done" },
+		]);
+	});
+
+	it("strips Lite image detail without mutating the source item", async () => {
+		const sourceItem: InputItem = {
+			type: "message",
+			role: "user",
+			content: [{ type: "input_image", image_url: "data:image/png;base64,pixels", detail: "high" }],
+		};
+		const sourceInput = [sourceItem];
+		const transformed = await transformRequestBody({ model: GPT51_CODEX.id, input: sourceInput }, GPT51_CODEX, {
+			responsesLite: true,
+		});
+
+		expect(sourceInput[0]).toBe(sourceItem);
+		expect(sourceItem.content).toMatchObject([{ type: "input_image", detail: "high" }]);
+		const transformedImage = transformed.input?.find(item => item.type === "message" && item.role === "user")
+			?.content as Array<Record<string, unknown>>;
+		expect(transformedImage?.[0]).toMatchObject({ type: "input_image", image_url: "data:image/png;base64,pixels" });
+		expect(transformedImage?.[0]?.detail).toBeUndefined();
+	});
 });
 
 describe("openai-codex orphan tool-call repair", () => {

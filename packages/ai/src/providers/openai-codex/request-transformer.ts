@@ -194,19 +194,32 @@ function getReasoningConfig(
 function filterInput(input: InputItem[] | undefined): InputItem[] | undefined {
 	if (!Array.isArray(input)) return input;
 
-	return input
-		.filter(item => item.type !== "item_reference")
-		.map(item =>
-			stripOpenAIResponsesInternalMetadataForReplay(
-				item,
-				item.type !== "computer_call" &&
-					item.type !== "video_metadata_call" &&
-					item.type !== "video_read_call" &&
-					item.id != null
-					? "drop-id"
-					: "preserve",
-			),
+	let filtered: InputItem[] | undefined;
+	for (let index = 0; index < input.length; index++) {
+		const item = input[index]!;
+		if (item.type === "item_reference") {
+			filtered ??= input.slice(0, index);
+			continue;
+		}
+		const replayItem = stripOpenAIResponsesInternalMetadataForReplay(
+			item,
+			item.type !== "computer_call" &&
+				item.type !== "video_metadata_call" &&
+				item.type !== "video_read_call" &&
+				item.id != null
+				? "drop-id"
+				: "preserve",
 		);
+		const rawCallId = replayItem.call_id;
+		let sanitizedItem = replayItem;
+		if (typeof rawCallId === "string") {
+			const callId = sanitizeCodexCallId(rawCallId);
+			if (callId !== rawCallId) sanitizedItem = { ...replayItem, call_id: callId };
+		}
+		if (sanitizedItem !== item && !filtered) filtered = input.slice(0, index);
+		filtered?.push(sanitizedItem);
+	}
+	return filtered ?? input;
 }
 
 const CODEX_ORPHAN_OUTPUT_LIMIT = 16_000;
@@ -283,28 +296,37 @@ export function sanitizeInputCallIds(input: InputItem[]): void {
 }
 
 function repairToolCallPairs(input: InputItem[]): InputItem[] {
-	const callKinds = new Map<string, ResponsesToolCallKind>();
-	const outputKinds = new Map<string, ResponsesToolCallKind>();
+	const pairKinds = new Map<string, { call?: ResponsesToolCallKind; output?: ResponsesToolCallKind }>();
 	for (const item of input) {
 		const callId = typeof item.call_id === "string" ? item.call_id : undefined;
 		if (callId === undefined) continue;
 		const callKind = responsesToolCallKind(item.type);
 		const outputKind = responsesToolOutputKind(item.type);
-		if (callKind) callKinds.set(callId, callKind);
-		if (outputKind) outputKinds.set(callId, outputKind);
+		if (!callKind && !outputKind) continue;
+		let pair = pairKinds.get(callId);
+		if (!pair) {
+			pair = {};
+			pairKinds.set(callId, pair);
+		}
+		if (callKind) pair.call = callKind;
+		if (outputKind) pair.output = outputKind;
 	}
 
-	const repaired: InputItem[] = [];
-	for (const item of input) {
+	let repaired: InputItem[] | undefined;
+	for (let index = 0; index < input.length; index++) {
+		const item = input[index]!;
 		const callId = typeof item.call_id === "string" ? item.call_id : undefined;
 		const callKind = responsesToolCallKind(item.type);
 		const outputKind = responsesToolOutputKind(item.type);
+		const pair = callId === undefined ? undefined : pairKinds.get(callId);
 
-		if (outputKind && callId !== undefined && callKinds.get(callId) !== outputKind) {
+		if (outputKind && callId !== undefined && pair?.call !== outputKind) {
+			repaired ??= input.slice(0, index);
 			repaired.push(orphanFunctionOutputToMessage(item, callId));
 			continue;
 		}
-		if (callKind && callId !== undefined && outputKinds.get(callId) !== callKind) {
+		if (callKind && callId !== undefined && pair?.output !== callKind) {
+			repaired ??= input.slice(0, index);
 			if (callKind === "computer") {
 				repaired.push({
 					type: "message",
@@ -339,9 +361,9 @@ function repairToolCallPairs(input: InputItem[]): InputItem[] {
 			});
 			continue;
 		}
-		repaired.push(item);
+		repaired?.push(item);
 	}
-	return repaired;
+	return repaired ?? input;
 }
 
 /**
@@ -349,20 +371,47 @@ function repairToolCallPairs(input: InputItem[]): InputItem[] {
  * `detail` from every input image (message content and tool outputs) before
  * sending, letting the server choose.
  */
-function stripImageDetails(input: unknown[]): void {
-	for (const item of input) {
-		if (!item || typeof item !== "object") continue;
-		const content = "content" in item ? item.content : undefined;
-		const output = "output" in item ? item.output : undefined;
-		for (const collection of [content, output]) {
+const CODEX_IMAGE_COLLECTION_KEYS = ["content", "output"] as const;
+
+function stripImageDetails(input: unknown[]): unknown[] {
+	let stripped: unknown[] | undefined;
+	for (let itemIndex = 0; itemIndex < input.length; itemIndex++) {
+		const item = input[itemIndex];
+		if (!item || typeof item !== "object") {
+			stripped?.push(item);
+			continue;
+		}
+		let sanitizedItem: Record<string, unknown> | undefined;
+		for (const key of CODEX_IMAGE_COLLECTION_KEYS) {
+			const itemRecord = item as Record<string, unknown>;
+			const collection = itemRecord[key];
 			if (!Array.isArray(collection)) continue;
-			for (const part of collection) {
-				if (!part || typeof part !== "object") continue;
-				if (!("type" in part) || part.type !== "input_image") continue;
-				if ("detail" in part) part.detail = undefined;
+			let sanitizedCollection: unknown[] | undefined;
+			for (let partIndex = 0; partIndex < collection.length; partIndex++) {
+				const part = collection[partIndex];
+				if (
+					part &&
+					typeof part === "object" &&
+					"type" in part &&
+					part.type === "input_image" &&
+					"detail" in part &&
+					part.detail !== undefined
+				) {
+					sanitizedCollection ??= collection.slice(0, partIndex);
+					sanitizedCollection.push({ ...part, detail: undefined });
+					continue;
+				}
+				sanitizedCollection?.push(part);
+			}
+			if (sanitizedCollection) {
+				sanitizedItem ??= { ...itemRecord };
+				sanitizedItem[key] = sanitizedCollection;
 			}
 		}
+		if (sanitizedItem && !stripped) stripped = input.slice(0, itemIndex);
+		stripped?.push(sanitizedItem ?? item);
 	}
+	return stripped ?? input;
 }
 
 /**
@@ -444,8 +493,7 @@ export function moveCodexInstructionsToInput(body: CodexLiteShapedBody): void {
  */
 export function applyCodexResponsesLiteShape(body: CodexLiteShapedBody): void {
 	moveCodexInstructionsToInput(body);
-	const input = Array.isArray(body.input) ? body.input : [];
-	stripImageDetails(input);
+	const input = stripImageDetails(Array.isArray(body.input) ? body.input : []);
 	sanitizeInputCallIds(input as InputItem[]);
 	body.parallel_tool_calls = false;
 	const declaredTools = Array.isArray(body.tools) ? body.tools : [];
@@ -487,10 +535,7 @@ export async function transformRequestBody(
 
 	if (body.input && Array.isArray(body.input)) {
 		body.input = filterInput(body.input);
-		if (body.input) {
-			sanitizeInputCallIds(body.input);
-			body.input = repairToolCallPairs(body.input);
-		}
+		if (body.input) body.input = repairToolCallPairs(body.input);
 	}
 
 	if (prompt?.developerMessages && prompt.developerMessages.length > 0) {

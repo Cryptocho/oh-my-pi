@@ -2435,6 +2435,153 @@ describe("openai-codex streaming", () => {
 		expect(thirdInput).not.toContain("First question");
 	});
 
+	it("keeps a retained onPayload body from mutating the websocket append baseline", async () => {
+		const ws = installScriptedWebSocket();
+		let retainedPayload: Record<string, unknown> | undefined;
+		using options = wsSession("ws-hook-mutation-session", {
+			onPayload: payload => {
+				retainedPayload ??= requireRecord(payload, "payload");
+			},
+		});
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		const context = createCodexTestContext("First question");
+		const first = await runCodex(model, context, options);
+
+		const input = retainedPayload?.input;
+		if (!Array.isArray(input)) throw new Error("expected captured request input");
+		const userMessage = requireRecord(input.at(-1), "user message");
+		const content = userMessage.content;
+		if (!Array.isArray(content)) throw new Error("expected captured user content");
+		requireRecord(content[0], "user text").text = "mutated after the request";
+
+		await runCodex(model, nextTurn(context, first, "Second question"), options);
+		expect(ws.requests[1]?.previous_response_id).toBe("resp_1");
+		expect(ws.requests[1]?.input).toHaveLength(1);
+		expect(JSON.stringify(ws.requests[1]?.input)).toContain("Second question");
+	});
+
+	it("breaks the websocket chain after caller-owned native history changes in place", async () => {
+		const ws = installScriptedWebSocket();
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		const historyItem: Json = {
+			type: "message",
+			role: "user",
+			content: [{ type: "input_text", text: "Original native history" }],
+		};
+		const context: Context = {
+			messages: [
+				{
+					role: "user",
+					content: "fallback content",
+					timestamp: Date.now(),
+					providerPayload: {
+						type: "openaiResponsesHistory",
+						provider: model.provider,
+						items: [historyItem],
+					},
+				},
+			],
+		};
+		using options = wsSession("ws-caller-history-mutation");
+		const first = await runCodex(model, context, options);
+
+		const historyContent = historyItem.content;
+		if (!Array.isArray(historyContent)) throw new Error("expected native history content");
+		requireRecord(historyContent[0], "native history text").text = "Mutated native history";
+
+		await runCodex(model, nextTurn(context, first, "Second question"), options);
+		expect(ws.requests[1]?.previous_response_id).toBeUndefined();
+		expect(JSON.stringify(ws.requests[1]?.input)).toContain("Mutated native history");
+		expect(JSON.stringify(ws.requests[1]?.input)).toContain("Second question");
+	});
+
+	it("snapshots a hook-cancelled full replay instead of reusing its old private prefix", async () => {
+		const ws = installScriptedWebSocket();
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		const historyItem: Json = {
+			type: "message",
+			role: "user",
+			content: [{ type: "input_text", text: "Original native history" }],
+		};
+		const context: Context = {
+			messages: [
+				{
+					role: "user",
+					content: "fallback content",
+					timestamp: Date.now(),
+					providerPayload: {
+						type: "openaiResponsesHistory",
+						provider: model.provider,
+						items: [historyItem],
+					},
+				},
+			],
+		};
+		let payloadCount = 0;
+		using options = wsSession("ws-hook-full-replay-snapshot", {
+			onPayload: payload => {
+				payloadCount += 1;
+				if (payloadCount !== 2) return;
+				const historyContent = historyItem.content;
+				if (!Array.isArray(historyContent)) throw new Error("expected native history content");
+				requireRecord(historyContent[0], "native history text").text = "Changed during hook";
+				return { ...requireRecord(payload, "payload"), previous_response_id: undefined };
+			},
+		});
+
+		const first = await runCodex(model, context, options);
+		const secondContext = nextTurn(context, first, "Second question");
+		const second = await runCodex(model, secondContext, options);
+		expect(ws.requests[1]?.previous_response_id).toBeUndefined();
+		expect(JSON.stringify(ws.requests[1]?.input)).toContain("Changed during hook");
+
+		const historyContent = historyItem.content;
+		if (!Array.isArray(historyContent)) throw new Error("expected native history content");
+		requireRecord(historyContent[0], "native history text").text = "Original native history";
+		const thirdContext = nextTurn(secondContext, second, "Third question");
+		await runCodex(model, thirdContext, options);
+		expect(ws.requests[2]?.previous_response_id).toBeUndefined();
+		expect(JSON.stringify(ws.requests[2]?.input)).toContain("Original native history");
+	});
+
+	it("keeps the full replay prefix when a reconnect advances the private baseline during setup", async () => {
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		let payloadCount = 0;
+		using options = wsSession("ws-baseline-advance-during-reconnect", {
+			onPayload: payload => {
+				payloadCount += 1;
+				if (payloadCount !== 2) return;
+				return {
+					...requireRecord(payload, "payload"),
+					previous_response_id: undefined,
+					input: [{ role: "user", content: [{ type: "input_text", text: "replacement delta" }] }],
+				};
+			},
+		});
+		const ws = installScriptedWebSocket(undefined, {
+			onConnect: (_socket, index) => {
+				if (index !== 1) return;
+				const providerState = getCodexProviderSessionState(options.providerSessionState);
+				const state = [...(providerState?.webSocketSessions.values() ?? [])][0];
+				if (!state?.lastRequest) throw new Error("expected an existing append baseline");
+				state.lastRequest = { ...state.lastRequest };
+				state.lastResponseItems = [...(state.lastResponseItems ?? [])];
+			},
+		});
+		const firstContext = createCodexTestContext("First question");
+		const first = await runCodex(model, firstContext, options);
+		await runCodex(model, nextTurn(firstContext, first, "Second question"), {
+			...options,
+			serviceTier: "priority",
+		});
+
+		expect(ws.requests[1]?.previous_response_id).toBeUndefined();
+		const replayedInput = JSON.stringify(ws.requests[1]?.input);
+		expect(replayedInput).toContain("First question");
+		expect(replayedInput).toContain("Answer 1");
+		expect(replayedInput).toContain("replacement delta");
+	});
+
 	it("preserves turn-state when append matching falls back to full context", async () => {
 		const ws = installScriptedWebSocket((socket, request, index) => {
 			if (index > 0) return replyWithAnswer(socket, request, index);
