@@ -6,11 +6,21 @@ import { getAgentDbPath, logger } from "@oh-my-pi/pi-utils";
 import {
 	COMPACT_MEMORY_DOCUMENT_CHARS,
 	memoryDocumentPath,
+	normalizeMemoryName,
 	readMemoryDocument,
 	sanitizeMemoryChange,
 } from "./documents";
 
 export type MemoryScope = "global" | "project";
+
+export interface MemoryQueueOptions {
+	/** Named global document; absent selects the legacy global.md. */
+	memoryName?: string;
+	/** Whether this runner also owns the calling project's document. */
+	includeProject?: boolean;
+	/** Whether an existing oversized document is automatically compacted at startup. */
+	compactOnStart?: boolean;
+}
 
 export interface MemoryChange {
 	memory: string;
@@ -22,7 +32,10 @@ export type MemoryEditor = (
 	current: string,
 	changes: readonly MemoryChange[],
 	signal: AbortSignal,
+	memoryName?: string,
 ) => Promise<string>;
+
+type QueueDocumentScope = MemoryScope | `global:${string}`;
 
 const MAX_ATTEMPTS = 3;
 const LEASE_MS = 2 * 60 * 1000;
@@ -65,7 +78,7 @@ interface QueueChangeRow {
 
 interface MemoryClaim {
 	documentPath: string;
-	scope: MemoryScope;
+	scope: QueueDocumentScope;
 	cwd: string;
 	ownerToken: string;
 	attempt: number;
@@ -77,6 +90,9 @@ interface QueueRunner {
 	agentDir: string;
 	cwd: string;
 	edit: MemoryEditor;
+	memoryName?: string;
+	includeProject: boolean;
+	compactOnStart: boolean;
 	stopped: boolean;
 	claims: Map<AbortController, MemoryClaim>;
 	wakeTimer?: NodeJS.Timeout;
@@ -112,11 +128,27 @@ function withImmediateTransaction<T>(db: Database, fn: () => T): T {
 	}
 }
 
-function documentPaths(agentDir: string, cwd: string): Map<string, MemoryScope> {
-	return new Map([
-		[memoryDocumentPath(agentDir, cwd, "global"), "global"],
-		[memoryDocumentPath(agentDir, cwd, "project"), "project"],
+function documentPaths(
+	agentDir: string,
+	cwd: string,
+	memoryName?: string,
+	includeProject = true,
+): Map<string, QueueDocumentScope> {
+	const globalScope: QueueDocumentScope =
+		memoryName === undefined ? "global" : `global:${normalizeMemoryName(memoryName)}`;
+	const documents = new Map<string, QueueDocumentScope>([
+		[memoryDocumentPath(agentDir, cwd, "global", memoryName), globalScope],
 	]);
+	if (includeProject) documents.set(memoryDocumentPath(agentDir, cwd, "project"), "project");
+	return documents;
+}
+
+function memoryNameForQueueScope(scope: QueueDocumentScope): string | undefined {
+	return scope === "global" || scope === "project" ? undefined : normalizeMemoryName(scope.slice("global:".length));
+}
+
+function editorScope(scope: QueueDocumentScope): MemoryScope {
+	return scope === "project" ? "project" : "global";
 }
 
 function kickRunner(runner: QueueRunner): void {
@@ -141,7 +173,8 @@ function kickRunner(runner: QueueRunner): void {
 
 function schedulePendingWake(runner: QueueRunner): void {
 	if (runner.stopped || runner.wakeTimer) return;
-	const docPaths = [...documentPaths(runner.agentDir, runner.cwd).keys()];
+	const paths = [...documentPaths(runner.agentDir, runner.cwd, runner.memoryName, runner.includeProject).keys()];
+	const documentPathsForRunner = [paths[0]!, paths[1] ?? paths[0]!];
 	const db = openQueueDb(runner.agentDir);
 	try {
 		const rows = db
@@ -153,7 +186,9 @@ WHERE d.document_path IN (?, ?)
 	AND d.owner_token IS NOT NULL AND d.lease_until > ?
 	AND EXISTS (SELECT 1 FROM memory_queue_changes c WHERE c.document_path = d.document_path)
 `)
-			.all(docPaths[0], docPaths[1], MAX_ATTEMPTS, Date.now()) as { document_path: string }[];
+			.all(documentPathsForRunner[0], documentPathsForRunner[1], MAX_ATTEMPTS, Date.now()) as {
+			document_path: string;
+		}[];
 		const locallyClaimed = new Set([...runner.claims.values()].map(claim => claim.documentPath));
 		if (!rows.some(row => !locallyClaimed.has(row.document_path))) return;
 		runner.wakeTimer = setTimeout(() => {
@@ -172,10 +207,18 @@ function kickActiveRunners(agentDir: string): void {
 }
 
 /** Persist a change before waking any active processor. */
-export function enqueueMemoryChange(agentDir: string, cwd: string, scope: MemoryScope, change: MemoryChange): void {
+export function enqueueMemoryChange(
+	agentDir: string,
+	cwd: string,
+	scope: MemoryScope,
+	change: MemoryChange,
+	memoryName?: string,
+): void {
 	const safeChange = sanitizeMemoryChange(change);
 	if (!safeChange.memory && !safeChange.context) return;
-	const documentPath = memoryDocumentPath(agentDir, cwd, scope);
+	const documentScope =
+		scope === "global" && memoryName !== undefined ? `global:${normalizeMemoryName(memoryName)}` : scope;
+	const documentPath = memoryDocumentPath(agentDir, cwd, scope, memoryName);
 	const db = openQueueDb(agentDir);
 	try {
 		withImmediateTransaction(db, () => {
@@ -187,7 +230,7 @@ ON CONFLICT(document_path) DO UPDATE SET
 	cwd = excluded.cwd,
 	attempts = 0,
 	blocked = 0
-`).run(documentPath, scope, cwd);
+`).run(documentPath, documentScope, cwd);
 			db.prepare(`
 INSERT INTO memory_queue_changes (document_path, memory, context, created_at)
 VALUES (?, ?, ?, ?)
@@ -200,11 +243,19 @@ VALUES (?, ?, ?, ?)
 }
 
 /** Start processing queued memory changes; the returned function stops this runner. */
-export function startMemoryQueue(agentDir: string, cwd: string, edit: MemoryEditor): () => void {
+export function startMemoryQueue(
+	agentDir: string,
+	cwd: string,
+	edit: MemoryEditor,
+	options: MemoryQueueOptions = {},
+): () => void {
 	const runner: QueueRunner = {
 		agentDir,
 		cwd,
 		edit,
+		memoryName: options.memoryName,
+		includeProject: options.includeProject ?? true,
+		compactOnStart: options.compactOnStart ?? true,
 		stopped: false,
 		claims: new Map(),
 	};
@@ -241,18 +292,35 @@ async function initializeRunner(runner: QueueRunner): Promise<void> {
 	recoverExpiredClaims(runner.agentDir);
 	if (runner.stopped) return;
 
-	for (const [documentPath, scope] of documentPaths(runner.agentDir, runner.cwd)) {
-		const current = await readMemoryDocument(runner.agentDir, runner.cwd, scope);
-		if (current.length >= COMPACT_MEMORY_DOCUMENT_CHARS) {
-			if (enqueueCompactionIfNeeded(runner.agentDir, runner.cwd, scope, documentPath)) {
-				kickActiveRunners(runner.agentDir);
+	if (runner.compactOnStart) {
+		for (const [documentPath, scope] of documentPaths(
+			runner.agentDir,
+			runner.cwd,
+			runner.memoryName,
+			runner.includeProject,
+		)) {
+			const current = await readMemoryDocument(
+				runner.agentDir,
+				runner.cwd,
+				editorScope(scope),
+				memoryNameForQueueScope(scope),
+			);
+			if (current.length >= COMPACT_MEMORY_DOCUMENT_CHARS) {
+				if (enqueueCompactionIfNeeded(runner.agentDir, runner.cwd, scope, documentPath)) {
+					kickActiveRunners(runner.agentDir);
+				}
 			}
 		}
 	}
 	kickRunner(runner);
 }
 
-function enqueueCompactionIfNeeded(agentDir: string, cwd: string, scope: MemoryScope, documentPath: string): boolean {
+function enqueueCompactionIfNeeded(
+	agentDir: string,
+	cwd: string,
+	scope: QueueDocumentScope,
+	documentPath: string,
+): boolean {
 	const db = openQueueDb(agentDir);
 	try {
 		return withImmediateTransaction(db, () => {
@@ -302,8 +370,8 @@ WHERE owner_token IS NOT NULL AND lease_until <= ? AND attempts >= ?
 }
 
 function claimNext(runner: QueueRunner): MemoryClaim | undefined {
-	const docs = documentPaths(runner.agentDir, runner.cwd);
-	const paths = [...docs.keys()];
+	const paths = [...documentPaths(runner.agentDir, runner.cwd, runner.memoryName, runner.includeProject).keys()];
+	const documentPathsForRunner = [paths[0]!, paths[1] ?? paths[0]!];
 	const db = openQueueDb(runner.agentDir);
 	try {
 		return withImmediateTransaction(db, () => {
@@ -320,9 +388,9 @@ WHERE d.document_path IN (?, ?)
 ORDER BY (SELECT MIN(c.id) FROM memory_queue_changes c WHERE c.document_path = d.document_path)
 LIMIT 1`,
 				)
-				.get(paths[0], paths[1], MAX_ATTEMPTS, now) as {
+				.get(documentPathsForRunner[0], documentPathsForRunner[1], MAX_ATTEMPTS, now) as {
 				document_path: string;
-				scope: MemoryScope;
+				scope: QueueDocumentScope;
 				cwd: string;
 			} | null;
 			if (!candidate) return undefined;
@@ -393,8 +461,10 @@ async function processClaim(runner: QueueRunner, claim: MemoryClaim): Promise<vo
 	}, HEARTBEAT_MS);
 
 	try {
-		const current = await readMemoryDocument(runner.agentDir, claim.cwd, claim.scope);
-		const output = await runner.edit(claim.scope, current, claim.changes, controller.signal);
+		const memoryName = memoryNameForQueueScope(claim.scope);
+		const scope = editorScope(claim.scope);
+		const current = await readMemoryDocument(runner.agentDir, claim.cwd, scope, memoryName);
+		const output = await runner.edit(scope, current, claim.changes, controller.signal, memoryName);
 		if (controller.signal.aborted || runner.stopped) {
 			if (!runner.stopped) releaseClaim(runner.agentDir, claim);
 			return;
@@ -527,8 +597,8 @@ WHERE document_path = ? AND owner_token = ?
 }
 
 /** Clear queued changes and fence in-flight writers with an empty reset document. */
-export function clearMemoryQueue(agentDir: string, cwd: string, scope: MemoryScope): void {
-	const documentPath = memoryDocumentPath(agentDir, cwd, scope);
+export function clearMemoryQueue(agentDir: string, cwd: string, scope: MemoryScope, memoryName?: string): void {
+	const documentPath = memoryDocumentPath(agentDir, cwd, scope, memoryName);
 	for (const runner of runnersByDb.get(getAgentDbPath(agentDir)) ?? []) {
 		for (const [controller, claim] of runner.claims) {
 			if (claim.documentPath === documentPath) controller.abort();

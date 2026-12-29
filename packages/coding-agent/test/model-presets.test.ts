@@ -46,13 +46,13 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { assistantMessage, sonnet, stubTool, useSessionHarness } from "./helpers/agent-session-9";
+import { assistantMessage, stubTool, useSessionHarness } from "./helpers/agent-session-9";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 import { useSettingsSandbox, writeYaml } from "./helpers/tcodingagen35-settings";
 
-const SONNET = "anthropic/claude-sonnet-4-5";
-const SONNET_46 = "anthropic/claude-sonnet-4-6";
-const OPUS = "anthropic/claude-opus-4-5";
+const SONNET = "openai/gpt-5.4";
+const SONNET_46 = "openai/gpt-5.5";
+const OPUS = "openai/gpt-5.6";
 const GONE = "nosuch/gone-model";
 const teamPreset = (model: string) => `modelPresets:\n  team:\n    modelRoles:\n      default: ${model}\n`;
 
@@ -66,8 +66,10 @@ function cfgWrite(url: string, content: string, settings: Settings): Promise<Int
 const textOf = (result: InternalWriteResult) => (result.content[0]?.type === "text" ? result.content[0].text : "");
 
 function bundled(selector: string) {
-	const [, id] = selector.split("/");
-	const model = getBundledModel("anthropic", id!);
+	const slash = selector.indexOf("/");
+	const provider = selector.slice(0, slash);
+	const id = selector.slice(slash + 1);
+	const model = getBundledModel(provider, id);
 	if (!model) throw new Error(`missing bundled model ${selector}`);
 	return model;
 }
@@ -82,6 +84,7 @@ describe("model presets", () => {
 	beforeAll(async () => {
 		fixtureDir = TempDir.createSync("pi-model-presets-fixture-");
 		authStorage = await AuthStorage.create(path.join(fixtureDir.path(), "auth.db"));
+		authStorage.keys.setRuntime("openai", "test-key");
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("openrouter", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, path.join(fixtureDir.path(), "models.yml"));
@@ -105,6 +108,7 @@ describe("model presets", () => {
 		thinkingLevel: Effort = Effort.High,
 		scope?: Pick<AgentSessionConfig, "scopedModels" | "scopedModelsFromSettings">,
 		sessionManager = SessionManager.inMemory(),
+		promptPresetOptions?: Pick<AgentSessionConfig, "promptPreset" | "promptPresetMemory" | "applyPromptPreset">,
 	) {
 		const agent = new Agent({
 			initialState: { model: bundled(initialModel), systemPrompt: ["Test"], tools: [], messages: [], thinkingLevel },
@@ -115,6 +119,7 @@ describe("model presets", () => {
 			settings,
 			modelRegistry,
 			...scope,
+			...promptPresetOptions,
 		});
 		sessions.push(session);
 		return session;
@@ -169,7 +174,7 @@ describe("model presets", () => {
 		expect(result.kind).toBe("switched");
 		// `smol` is a role the preset leaves out: config still decides it.
 		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS, plan: SONNET_46, smol: SONNET_46 });
-		expect(session.model?.id).toBe("claude-opus-4-5");
+		expect(session.model?.id).toBe("gpt-5.6");
 		// setModel alone keeps the previous `high`; the preset's `low` must win.
 		expect(session.thinkingLevel).toBe(Effort.Low);
 		expect(cfgDefaultThinkingLevel.get(settings)).toBe(Effort.Low);
@@ -352,12 +357,12 @@ describe("model presets", () => {
 		const harness = useSessionHarness();
 
 		it("records the live preset where the replayed branch continues", async () => {
-			const model = sonnet();
+			const model = bundled(SONNET);
 			const settings = isolated();
 			cfgModelPresets.setEntry(settings, "a", { modelRoles: { default: OPUS } });
 			cfgModelPresets.setEntry(settings, "b", { modelRoles: { default: SONNET_46 } });
 			const sessionManager = SessionManager.inMemory(harness.dir.path());
-			const { session } = harness.create({ sessionManager, settings, tools: [stubTool("probe")] });
+			const { session } = harness.create({ model, sessionManager, settings, tools: [stubTool("probe")] });
 			session.setModelPreset({ preset: "a" });
 			// A fully failed tool batch whose follow-up model call failed: `/retry` replays the batch.
 			sessionManager.appendMessage({ role: "user", content: "run", timestamp: Date.now() });
@@ -398,7 +403,10 @@ describe("model presets", () => {
 			settings.mirrorState(),
 		);
 		expect(mirror.getModelRole("default")).toBe(OPUS);
-		expect((await settings.cloneForCwd(process.cwd())).getModelRole("default")).toBe(OPUS);
+		expect(mirror.hasExplicitAgentDir).toBe(false);
+		const cloned = await settings.cloneForCwd(process.cwd());
+		expect(cloned.getModelRole("default")).toBe(OPUS);
+		expect(cloned.hasExplicitAgentDir).toBe(false);
 	});
 
 	it("resuming a session restores its own preset; one recorded before presets keeps the live one", async () => {
@@ -485,6 +493,388 @@ describe("model presets", () => {
 		expect(await start()).toMatchObject({ role: SONNET_46, thinking: Effort.High });
 	});
 
+	it("waits for dynamic provider discovery before rejecting a linked preset default", async () => {
+		const dir = TempDir.createSync("pi-prompt-model-discovery-");
+		tempDirs.push(dir);
+		const cwd = dir.join("project");
+		const agentDir = dir.join("agent");
+		fs.mkdirSync(cwd, { recursive: true });
+		fs.mkdirSync(path.join(agentDir, "prompts", "review"), { recursive: true });
+		fs.writeFileSync(path.join(agentDir, "prompts", "review", "preset.yml"), "modelPreset: discovered\n");
+		const dynamicModel: Model = {
+			...bundled(SONNET),
+			provider: "dynamic-fixture",
+			id: "dynamic-model",
+			name: "Dynamic Model",
+		};
+		let discovered = false;
+		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => (discovered ? [dynamicModel] : []));
+		vi.spyOn(modelRegistry, "getDiscoverableProviders").mockReturnValue(["dynamic-fixture"]);
+		const hasConfiguredAuth = modelRegistry.hasConfiguredAuth.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "hasConfiguredAuth").mockImplementation(
+			model => model.provider === "dynamic-fixture" || hasConfiguredAuth(model),
+		);
+		const refresh = vi.spyOn(modelRegistry, "refresh").mockImplementation(async strategy => {
+			if (strategy === "online-if-uncached") discovered = true;
+		});
+		const settings = await Settings.loadIsolated({
+			cwd,
+			agentDir,
+			inMemory: true,
+			overrides: {
+				modelPresets: { discovered: { modelRoles: { default: "dynamic-fixture/dynamic-model" } } },
+			},
+		});
+		const { session } = await createAgentSession({
+			...bareSessionOptions(),
+			cwd,
+			agentDir,
+			sessionManager: SessionManager.inMemory(cwd),
+			authStorage,
+			modelRegistry,
+			settings,
+			promptPreset: "review",
+		});
+		sessions.push(session);
+
+		expect(refresh).toHaveBeenCalledWith("online-if-uncached");
+		expect(session.model).toMatchObject({ provider: "dynamic-fixture", id: "dynamic-model" });
+	});
+
+	it("rejects a startup link without credentials instead of selecting another authenticated provider", async () => {
+		const dir = TempDir.createSync("pi-prompt-model-no-auth-");
+		tempDirs.push(dir);
+		const cwd = dir.join("project");
+		const agentDir = dir.join("agent");
+		fs.mkdirSync(cwd, { recursive: true });
+		fs.mkdirSync(path.join(agentDir, "prompts", "review"), { recursive: true });
+		fs.writeFileSync(path.join(agentDir, "prompts", "review", "preset.yml"), "modelPreset: unauthed\n");
+		const settings = await Settings.loadIsolated({
+			cwd,
+			agentDir,
+			inMemory: true,
+			overrides: {
+				modelPresets: {
+					unauthed: { modelRoles: { default: "openai-codex/gpt-6.3-astra" } },
+				},
+			},
+		});
+		vi.spyOn(modelRegistry, "getDiscoverableProviders").mockReturnValue([]);
+
+		await expect(
+			createAgentSession({
+				...bareSessionOptions(),
+				cwd,
+				agentDir,
+				sessionManager: SessionManager.inMemory(cwd),
+				authStorage,
+				modelRegistry,
+				settings,
+				promptPreset: "review",
+			}),
+		).rejects.toThrow('Prompt preset "review" links model preset "unauthed"');
+	});
+
+	it("prompt presets apply linked model roles and effort, while unlinked and independent model switches leave persona alone", async () => {
+		const dir = TempDir.createSync("pi-prompt-model-link-");
+		tempDirs.push(dir);
+		const cwd = dir.join("project");
+		const agentDir = dir.join("agent");
+		fs.mkdirSync(cwd, { recursive: true });
+		fs.mkdirSync(path.join(agentDir, "prompts", "review"), { recursive: true });
+		fs.mkdirSync(path.join(agentDir, "prompts", "plain"), { recursive: true });
+		const settings = await Settings.loadIsolated({
+			cwd,
+			agentDir,
+			inMemory: true,
+			overrides: {
+				modelRoles: { default: SONNET, slow: SONNET },
+				modelPresets: {
+					linked: {
+						modelRoles: { default: OPUS, slow: SONNET_46 },
+						defaultThinkingLevel: Effort.Low,
+					},
+					other: { modelRoles: { default: SONNET, slow: OPUS } },
+				},
+			},
+		});
+		fs.writeFileSync(path.join(agentDir, "prompts", "review", "preset.yml"), "modelPreset: linked\n");
+		const { session } = await createAgentSession({
+			...bareSessionOptions(),
+			cwd,
+			agentDir,
+			sessionManager: SessionManager.inMemory(cwd),
+			authStorage,
+			modelRegistry,
+			settings,
+			model: bundled(SONNET),
+		});
+		sessions.push(session);
+		cfgModelPreset.set(settings, "other");
+
+		await session.setPromptPreset("review");
+		expect(session.promptPreset).toBe("review");
+		expect(cfgModelPreset.get(settings)).toBe("other");
+		expect(session.model?.id).toBe("gpt-5.6");
+		expect(settings.getModelRole("slow")).toBe(SONNET_46);
+		expect(session.thinkingLevel).toBe(Effort.Low);
+		expect(session.sessionManager.getModelPreset()).toEqual({ preset: "linked" });
+
+		await session.setPromptPreset("plain");
+		expect(session.model?.id).toBe("gpt-5.6");
+		expect(session.sessionManager.getModelPreset()).toEqual({ preset: "linked" });
+		expect((await applyModelPreset(settings, session, "other")).kind).toBe("switched");
+		expect(session.promptPreset).toBe("plain");
+	});
+
+	it("rolls back a linked preset when its live model switch fails after changing the model", async () => {
+		const dir = TempDir.createSync("pi-prompt-model-rollback-");
+		tempDirs.push(dir);
+		const cwd = dir.join("project");
+		const agentDir = dir.join("agent");
+		fs.mkdirSync(cwd, { recursive: true });
+		fs.mkdirSync(path.join(agentDir, "prompts", "chat"), { recursive: true });
+		fs.mkdirSync(path.join(agentDir, "prompts", "review"), { recursive: true });
+		fs.writeFileSync(path.join(agentDir, "prompts", "chat", "preset.yml"), "memory: prior-scope\n");
+		fs.writeFileSync(
+			path.join(agentDir, "prompts", "review", "preset.yml"),
+			"modelPreset: linked\nmemory: review-scope\n",
+		);
+		const settings = await Settings.loadIsolated({
+			cwd,
+			agentDir,
+			inMemory: true,
+			overrides: {
+				modelPreset: "base",
+				modelPresets: {
+					base: { modelRoles: { default: SONNET }, defaultThinkingLevel: Effort.High },
+					linked: { modelRoles: { default: OPUS }, defaultThinkingLevel: Effort.Low },
+				},
+			},
+		});
+		cfgModelRoles.override(settings, { default: SONNET_46 });
+		const sessionManager = SessionManager.inMemory(cwd);
+		const { session } = await createAgentSession({
+			...bareSessionOptions(),
+			cwd,
+			agentDir,
+			sessionManager,
+			authStorage,
+			modelRegistry,
+			settings,
+			model: bundled(SONNET),
+			promptPreset: "chat",
+		});
+		sessions.push(session);
+		const previousModel = session.model;
+		session.setThinkingLevel(Effort.High);
+		const originalSetModel = session.setModel.bind(session);
+		vi.spyOn(session, "setModel").mockImplementation(async (model, role, options) => {
+			const result = await originalSetModel(model, role, options);
+			if (model.id === bundled(OPUS).id) throw new Error("failed after model commit");
+			return result;
+		});
+		const promptEntriesBefore = sessionManager.getBranch().filter(entry => entry.type === "prompt_preset").length;
+
+		await expect(session.setPromptPreset("review")).rejects.toThrow("failed after model commit");
+
+		expect(session.promptPreset).toBe("chat");
+		expect(session.promptPresetMemory).toBe("prior-scope");
+		expect(session.model).toBe(previousModel);
+		expect(session.thinkingLevel).toBe(Effort.High);
+		expect(settings.sessionModelPreset).toEqual({ preset: "base" });
+		expect(settings.getModelRole("default")).toBe(SONNET_46);
+		expect(cfgModelPreset.get(settings)).toBe("base");
+		expect(sessionManager.getModelPreset()).toEqual({ preset: "base" });
+		expect(sessionManager.getPromptPreset()).toBe("chat");
+		expect(sessionManager.getBranch().filter(entry => entry.type === "prompt_preset")).toHaveLength(
+			promptEntriesBefore,
+		);
+	});
+
+	it("an explicit linked prompt preset replaces the resumed model and effort", async () => {
+		const dir = TempDir.createSync("pi-prompt-model-resume-");
+		tempDirs.push(dir);
+		const cwd = dir.join("project");
+		const agentDir = dir.join("agent");
+		fs.mkdirSync(cwd, { recursive: true });
+		fs.mkdirSync(path.join(agentDir, "prompts", "review"), { recursive: true });
+		const settings = await Settings.loadIsolated({
+			cwd,
+			agentDir,
+			inMemory: true,
+			overrides: {
+				modelPresets: {
+					linked: {
+						modelRoles: { default: OPUS },
+						defaultThinkingLevel: Effort.Low,
+					},
+					other: { modelRoles: { default: SONNET }, defaultThinkingLevel: Effort.High },
+				},
+			},
+		});
+		fs.writeFileSync(path.join(agentDir, "prompts", "review", "preset.yml"), "modelPreset: linked\n");
+		const sessionManager = SessionManager.inMemory(cwd);
+		sessionManager.appendModelChange(formatModelStringWithRouting(bundled(SONNET)));
+		sessionManager.appendThinkingLevelChange(Effort.High);
+		sessionManager.appendMessage({ role: "user", content: "resume me", timestamp: Date.now() });
+
+		const { session } = await createAgentSession({
+			...bareSessionOptions(),
+			cwd,
+			agentDir,
+			sessionManager,
+			authStorage,
+			modelRegistry,
+			settings,
+			promptPreset: "review",
+		});
+		sessions.push(session);
+
+		expect(session.settings.sessionModelPreset).toEqual({ preset: "linked" });
+		expect(session.settings.getModelRole("default")).toBe(OPUS);
+		expect(session.model?.id).toBe("gpt-5.6");
+		expect(session.thinkingLevel).toBe(Effort.Low);
+
+		const overrideSettings = await Settings.loadIsolated({
+			cwd,
+			agentDir,
+			inMemory: true,
+			overrides: {
+				modelPresets: {
+					other: { modelRoles: { default: SONNET }, defaultThinkingLevel: Effort.High },
+				},
+			},
+		});
+		const overrideManager = SessionManager.inMemory(cwd);
+		overrideManager.appendPromptPreset("review", "review-scope");
+		overrideManager.appendModelPreset({ preset: "linked" });
+		overrideManager.appendModelChange(formatModelStringWithRouting(bundled(SONNET)));
+		overrideManager.appendThinkingLevelChange(Effort.Low);
+		overrideManager.appendMessage({
+			role: "user",
+			content: "resume with a temporary model preset",
+			timestamp: Date.now(),
+		});
+		const overridden = await createAgentSession({
+			...bareSessionOptions(),
+			cwd,
+			agentDir,
+			sessionManager: overrideManager,
+			authStorage,
+			modelRegistry,
+			settings: overrideSettings,
+			modelPreset: "other",
+		});
+		sessions.push(overridden.session);
+		expect(overridden.session.promptPreset).toBe("review");
+		expect(overridden.session.promptPresetMemory).toBe("review-scope");
+		expect(overridden.session.model?.id).toBe("gpt-5.4");
+		expect(overridden.session.thinkingLevel).toBe(Effort.High);
+	});
+
+	it("serializes concurrent prompt preset switches through persistence and events", async () => {
+		const dir = TempDir.createSync("pi-prompt-model-serial-");
+		tempDirs.push(dir);
+		const cwd = dir.join("project");
+		const agentDir = dir.join("agent");
+		fs.mkdirSync(cwd, { recursive: true });
+		fs.mkdirSync(path.join(agentDir, "prompts", "review"), { recursive: true });
+		fs.mkdirSync(path.join(agentDir, "prompts", "plain"), { recursive: true });
+		fs.writeFileSync(path.join(agentDir, "prompts", "review", "preset.yml"), "memory: review-scope\n");
+		fs.writeFileSync(path.join(agentDir, "prompts", "plain", "preset.yml"), "memory: plain-scope\n");
+		const settings = await Settings.loadIsolated({ cwd, agentDir, inMemory: true });
+		const sessionManager = SessionManager.inMemory(cwd);
+		const lifecycle: string[] = [];
+		const session = createSession(settings, SONNET, Effort.High, undefined, sessionManager, {
+			applyPromptPreset: async preset => {
+				lifecycle.push(`start:${preset}`);
+				if (preset === "review") await Bun.sleep(20);
+				lifecycle.push(`finish:${preset}`);
+			},
+		});
+		const events: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "prompt_preset_changed") events.push(event.preset);
+		});
+
+		await Promise.all([session.setPromptPreset("review"), session.setPromptPreset("plain")]);
+
+		expect(lifecycle).toEqual(["start:review", "finish:review", "start:plain", "finish:plain"]);
+		expect(events).toEqual(["review", "plain"]);
+		expect(session.promptPreset).toBe("plain");
+		expect(session.promptPresetMemory).toBe("plain-scope");
+		expect(sessionManager.getPromptPreset()).toBe("plain");
+		expect(sessionManager.getPromptPresetMemory()).toBe("plain-scope");
+		expect(
+			sessionManager
+				.getBranch()
+				.filter(entry => entry.type === "prompt_preset")
+				.map(entry => entry.preset),
+		).toEqual(["review", "plain"]);
+	});
+
+	it("refuses an unavailable linked model before changing persona, memory scope, or transcript", async () => {
+		const dir = TempDir.createSync("pi-prompt-model-unavailable-");
+		tempDirs.push(dir);
+		const cwd = dir.join("project");
+		const agentDir = dir.join("agent");
+		fs.mkdirSync(cwd, { recursive: true });
+		fs.mkdirSync(path.join(agentDir, "prompts", "chat"), { recursive: true });
+		fs.mkdirSync(path.join(agentDir, "prompts", "review"), { recursive: true });
+		const settings = await Settings.loadIsolated({
+			cwd,
+			agentDir,
+			inMemory: true,
+			overrides: {
+				modelPresets: {
+					unavailable: { modelRoles: { default: "minimax-code/nonexistent-model" } },
+				},
+			},
+		});
+		fs.writeFileSync(path.join(agentDir, "prompts", "chat", "preset.yml"), "memory: prior-scope\n");
+		fs.writeFileSync(
+			path.join(agentDir, "prompts", "review", "preset.yml"),
+			"modelPreset: unavailable\nmemory: review-scope\n",
+		);
+		const sessionManager = SessionManager.inMemory(cwd);
+		const { session } = await createAgentSession({
+			...bareSessionOptions(),
+			cwd,
+			agentDir,
+			sessionManager,
+			authStorage,
+			modelRegistry,
+			settings,
+			model: bundled(SONNET),
+			promptPreset: "chat",
+		});
+		sessions.push(session);
+		const modelBefore = session.model;
+		const promptEntriesBefore = sessionManager.getBranch().filter(entry => entry.type === "prompt_preset").length;
+
+		await expect(session.setPromptPreset("review")).rejects.toThrow("not applied");
+		expect(session.promptPreset).toBe("chat");
+		expect(session.promptPresetMemory).toBe("prior-scope");
+		expect(session.model).toBe(modelBefore);
+		expect(sessionManager.getPromptPreset()).toBe("chat");
+		expect(sessionManager.getBranch().filter(entry => entry.type === "prompt_preset")).toHaveLength(
+			promptEntriesBefore,
+		);
+		await expect(
+			createAgentSession({
+				...bareSessionOptions(),
+				cwd,
+				agentDir,
+				sessionManager: SessionManager.inMemory(cwd),
+				authStorage,
+				modelRegistry,
+				settings,
+				promptPreset: "review",
+			}),
+		).rejects.toThrow("default model is unavailable");
+	});
+
 	it("an explicit selector level on the preset's default beats its defaultThinkingLevel; :inherit leaves the level alone", async () => {
 		const explicit = await applyPreset(Settings.isolated(), {
 			modelRoles: { default: `${OPUS}:medium` },
@@ -499,7 +889,7 @@ describe("model presets", () => {
 		const { result } = await applyPreset(settings, { modelRoles: { default: `${OPUS}:inherit` } }, session);
 		expect(result.kind).toBe("switched");
 		expect(thinkingSpy).not.toHaveBeenCalled();
-		expect(session.model?.id).toBe("claude-opus-4-5");
+		expect(session.model?.id).toBe("gpt-5.6");
 	});
 
 	it("replaces --model style runtime role overrides like a model hub edit", async () => {
@@ -524,12 +914,12 @@ describe("model presets", () => {
 		expect((await applyModelPreset(settings, session, "broken")).kind).toBe("invalid");
 		expect((await applyModelPreset(settings, session, "gone")).kind).toBe("unavailable");
 		expect(settings.getModelRole("default")).toBe(SONNET);
-		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(session.model?.id).toBe("gpt-5.4");
 	});
 
 	it.each([
-		{ fromSettings: true, kind: "switched", scoped: "claude-opus-4-5" },
-		{ fromSettings: false, kind: "unavailable", scoped: "claude-sonnet-4-5" },
+		{ fromSettings: true, kind: "switched", scoped: "gpt-5.6" },
+		{ fromSettings: false, kind: "unavailable", scoped: "gpt-5.4" },
 	])(
 		"settings-derived scope ($fromSettings) refreshes after a preset reroutes its allowlist alias, an explicit one stays authoritative",
 		async ({ fromSettings, kind, scoped }) => {
@@ -590,8 +980,8 @@ describe("model presets", () => {
 	});
 
 	it.each([
-		{ current: GONE, preset: SONNET_46, kind: "switched", slow: SONNET_46, model: "claude-sonnet-4-6" },
-		{ current: SONNET_46, preset: GONE, kind: "unavailable", slow: SONNET_46, model: "claude-sonnet-4-5" },
+		{ current: GONE, preset: SONNET_46, kind: "switched", slow: SONNET_46, model: "gpt-5.5" },
+		{ current: SONNET_46, preset: GONE, kind: "unavailable", slow: SONNET_46, model: "gpt-5.4" },
 	])(
 		"resolves an alias default against the preset's own roles (current slow $current, preset slow $preset)",
 		async ({ current, preset, kind, slow, model }) => {
@@ -614,7 +1004,7 @@ describe("model presets", () => {
 
 		expect(result.kind).toBe("unavailable");
 		expect(settings.getModelRole("default")).toBe(SONNET);
-		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(session.model?.id).toBe("gpt-5.4");
 	});
 
 	it("saves only the named entry globally, never deletes project presets, and reports a shadowing project name", async () => {
@@ -666,7 +1056,7 @@ describe("model presets", () => {
 		expect(result.kind).toBe("switched");
 		// The global `p`'s `smol` must not leak in; `slow`, which neither sets, still comes from config.
 		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS, slow: SONNET_46 });
-		expect(session.model?.id).toBe("claude-opus-4-5");
+		expect(session.model?.id).toBe("gpt-5.6");
 	});
 
 	it("applies the preset's thinking level live over a project config's level", async () => {
@@ -678,9 +1068,7 @@ describe("model presets", () => {
 
 		expect(session.thinkingLevel).toBe(Effort.Low);
 		expect(cfgDefaultThinkingLevel.get(settings)).toBe(Effort.Low);
-		expect(formatModelPresetSwitch("cheap", result)).toBe(
-			'Switched to preset "cheap" (anthropic/claude-opus-4-5 · low)',
-		);
+		expect(formatModelPresetSwitch("cheap", result)).toBe('Switched to preset "cheap" (openai/gpt-5.6 · low)');
 	});
 
 	it("does not list a preset a --config overlay tombstones, but keeps one a project null falls through", async () => {
@@ -709,7 +1097,7 @@ describe("model presets", () => {
 		// Promise-chaining mutex, no timers: drained microtasks prove both waiters are parked.
 		for (let i = 0; i < 5; i++) await Promise.resolve();
 		expect(settings.getModelRole("default")).toBe(SONNET);
-		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(session.model?.id).toBe("gpt-5.4");
 		expect(laterAcquired).toBe(false);
 
 		release();
@@ -727,14 +1115,14 @@ describe("model presets", () => {
 		async ({ carried, targetDefault, expected }) => {
 			const session = createSession(
 				Settings.isolated({ defaultThinkingLevel: Effort.Medium }),
-				"anthropic/claude-opus-4-7",
+				"openai/gpt-5.6",
 				Effort.Low,
 			);
 			session.setThinkingLevel(carried);
 			const target: Model = {
 				...bundled(OPUS),
 				thinking: {
-					mode: "anthropic-adaptive",
+					mode: "effort",
 					efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
 					defaultLevel: targetDefault,
 				},
@@ -902,13 +1290,13 @@ describe("model presets", () => {
 	it("clearing leaves the preset for config roles, for this session, its resume and new sessions", async () => {
 		const settings = isolated({ default: SONNET });
 		const { session } = await applyPreset(settings, { modelRoles: { default: OPUS } });
-		expect(session.model?.id).toBe("claude-opus-4-5");
+		expect(session.model?.id).toBe("gpt-5.6");
 
 		const result = await applyModelPreset(settings, session, undefined);
 
 		expect(result.kind).toBe("switched");
 		expect(formatModelPresetSwitch(undefined, result)).toStartWith("Left model preset");
-		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(session.model?.id).toBe("gpt-5.4");
 		expect(settings.sessionModelPreset).toBeUndefined();
 		expect(cfgModelPreset.get(settings)).toBeUndefined();
 		expect(session.sessionManager.getModelPreset()).toBeNull();

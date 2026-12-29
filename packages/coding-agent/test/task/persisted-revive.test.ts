@@ -348,6 +348,21 @@ describe("persisted subagent revival", () => {
 		expect(extensionRunner.emit).toHaveBeenCalledWith({ type: "session_start" });
 	});
 
+	it("restores the latest child preset memory scope on cold revival", async () => {
+		const cwd = makeTempDir();
+		const sessionFile = await createPersistedSession(cwd, { promptPresetMemory: "whale" });
+		const manager = await SessionManager.open(sessionFile, path.join(cwd, "sessions"));
+		manager.appendPromptPreset("review", "review");
+		await manager.close();
+
+		const captured = stubCreate();
+		const ref = createRef(sessionFile);
+		const reviver = await reviverFor(cwd, ref);
+		await reviver(ref);
+
+		expect(captured.options?.promptPresetMemory).toBe("review");
+	});
+
 	it("anchors wake-turn artifacts to the revived ref's own dir and keeps a completed report (#11563)", async () => {
 		// Call through to the real monitor so the assertion is tied to the component writing <id>.md.
 		const realAttach = executorModule.attachIrcWakeTurnMonitor;

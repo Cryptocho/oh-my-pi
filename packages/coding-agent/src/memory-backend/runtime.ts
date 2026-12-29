@@ -40,10 +40,14 @@ export function createMemoryRuntimeContext(context: MemoryBackendOperationContex
 		},
 		async save(input: string | MemoryBackendSaveInput) {
 			if (!settings) return unavailableSave("off", "No active agent session.");
+			const operationContext: MemoryBackendOperationContext = {
+				...context,
+				promptPresetMemory: context.session?.promptPresetMemory ?? null,
+			};
 			const backend = await resolveMemoryBackend(settings);
 			const normalized = typeof input === "string" ? { content: input } : input;
 			return backend.save
-				? await backend.save(context, normalized)
+				? await backend.save(operationContext, normalized)
 				: unavailableSave(backend.id, `Memory save is not available for the ${backend.id} backend.`);
 		},
 	};

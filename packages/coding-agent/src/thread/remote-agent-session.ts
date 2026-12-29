@@ -156,6 +156,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		ircWakesPending: false,
 		hasPendingWake: false,
 		imagineModeEnabled: false,
+		promptPresetMemory: undefined,
 		ircQueuedFrom: [],
 		isPaused: false,
 		streamMessage: null,
@@ -471,6 +472,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get imagineModeEnabled(): boolean {
 		return this.#state.imagineModeEnabled;
+	}
+
+	get promptPresetMemory(): string | undefined {
+		return this.#state.promptPresetMemory;
 	}
 
 	setImagineMode(_enabled: boolean): Promise<void> {

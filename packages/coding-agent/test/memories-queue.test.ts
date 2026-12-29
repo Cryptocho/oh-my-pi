@@ -72,6 +72,55 @@ describe("local memory change queue", () => {
 		}
 	});
 
+	it("keeps queued named-global edits on their own documents across preset scopes", async () => {
+		const { dir, agentDir, cwd } = tempProject();
+		let stopWhale: (() => void) | undefined;
+		let stopReview: (() => void) | undefined;
+		try {
+			const whaleEditorNames: string[] = [];
+			const reviewEditorNames: string[] = [];
+			stopWhale = startMemoryQueue(
+				agentDir,
+				cwd,
+				async (_scope, _current, changes, _signal, memoryName) => {
+					whaleEditorNames.push(memoryName ?? "default");
+					return `whale:${changes.map(change => change.memory).join(",")}`;
+				},
+				{ memoryName: "whale" },
+			);
+			stopReview = startMemoryQueue(
+				agentDir,
+				cwd,
+				async (_scope, _current, changes, _signal, memoryName) => {
+					reviewEditorNames.push(memoryName ?? "default");
+					return `review:${changes.map(change => change.memory).join(",")}`;
+				},
+				{ memoryName: "review" },
+			);
+			enqueueMemoryChange(agentDir, cwd, "global", { memory: "first profile" }, "whale");
+			enqueueMemoryChange(agentDir, cwd, "global", { memory: "second profile" }, "review");
+
+			const whalePath = memoryDocumentPath(agentDir, cwd, "global", "whale");
+			const reviewPath = memoryDocumentPath(agentDir, cwd, "global", "review");
+			await waitFor(
+				() => Bun.file(whalePath).size > 0 && Bun.file(reviewPath).size > 0,
+				"both named global changes should be edited",
+			);
+			expect(await readDocument(whalePath)).toBe("whale:first profile");
+			expect(await readDocument(reviewPath)).toBe("review:second profile");
+			expect(whaleEditorNames).toEqual(["whale"]);
+			expect(reviewEditorNames).toEqual(["review"]);
+			expect(await readDocument(memoryDocumentPath(agentDir, cwd, "global"))).toBeUndefined();
+			clearMemoryQueue(agentDir, cwd, "global", "whale");
+			expect(await readDocument(whalePath)).toBe("");
+			expect(await readDocument(reviewPath)).toBe("review:second profile");
+		} finally {
+			stopWhale?.();
+			stopReview?.();
+			dir.removeSync();
+		}
+	});
+
 	it("keeps changes enqueued while an edit is in flight", async () => {
 		const { dir, agentDir, cwd } = tempProject();
 		let stop: (() => void) | undefined;

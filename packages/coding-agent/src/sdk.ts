@@ -71,7 +71,13 @@ import {
 	SUB_AGENT_RULE_NAME,
 } from "./capability/rule";
 import { bucketRules } from "./capability/rule-buckets";
-import { DEFAULT_PROMPT_PRESET, resolvePromptPresetPortrait } from "./prompt-presets";
+import {
+	DEFAULT_PROMPT_PRESET,
+	hasPromptPreset,
+	resolvePromptPresetConfig,
+	resolvePromptPresetPortrait,
+	type PromptPresetConfig,
+} from "./prompt-presets";
 import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/account-pools";
 import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mode";
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
@@ -445,6 +451,8 @@ import {
 	type SessionModelPreset,
 } from "./config/model-settings";
 import {
+	formatModelPresetSwitch,
+	getModelPreset,
 	sameSessionModelPreset,
 	sessionModelPresetThinkingLevel,
 	startupSessionModelPreset,
@@ -679,6 +687,12 @@ export interface CreateAgentSessionOptions {
 	 * helper sessions ({@link bindProcessState} off), which keep the host settings' preset.
 	 */
 	modelPreset?: string;
+	/** Initial prompt preset; otherwise restored from the active session or `default`. */
+	promptPreset?: string;
+	/** @internal Startup-resolved metadata, so model and memory links use one file snapshot. */
+	promptPresetConfig?: PromptPresetConfig;
+	/** Inherited session-local memory scope, used by child sessions instead of preset metadata. */
+	promptPresetMemory?: string;
 	/**
 	 * Allow an explicit {@link model} to be rebound to its same-selector registry
 	 * entry after initial background discovery. The CLI enables this for models
@@ -1932,6 +1946,51 @@ async function createAgentSessionScoped(
 	// then hands them back to the previous holder. Subagents and helper sessions never take them,
 	// so a parent's live edits keep reaching discovery and effects.
 	const bindsProcessState = options.bindProcessState !== false && !options.parentTaskPrefix && !options.taskDepth;
+	const recordedPromptPresetEntry = options.sessionManager?.getPromptPresetEntry();
+	const recordedPromptPreset = recordedPromptPresetEntry?.preset;
+	const recordedModelPresetForStartup = options.sessionManager?.getModelPreset();
+	let promptPreset = options.promptPreset ?? recordedPromptPreset ?? DEFAULT_PROMPT_PRESET;
+	if (!(await hasPromptPreset(agentDir, promptPreset))) {
+		if (options.promptPreset !== undefined) throw new Error(`Prompt preset not found: ${promptPreset}`);
+		promptPreset = DEFAULT_PROMPT_PRESET;
+	}
+	// Programmatic in-memory Settings are isolated from the host's ambient default preset metadata
+	// unless the caller explicitly selects a preset, supplies its metadata, or names an agentDir.
+	const hasSuppliedSettings = options.settings !== undefined || options.settingsManager !== undefined;
+	const promptPresetConfig =
+		options.promptPresetConfig ??
+		(options.agentDir === undefined &&
+		options.promptPreset === undefined &&
+		hasSuppliedSettings &&
+		settings.getStorage() === null &&
+		!settings.hasExplicitAgentDir
+			? {}
+			: await resolvePromptPresetConfig(agentDir, promptPreset));
+	const recordedPromptPresetMemory =
+		recordedPromptPresetEntry?.memory === null ||
+		(typeof recordedPromptPresetEntry?.memory === "string" && recordedPromptPresetEntry.memory.trim() !== "")
+			? recordedPromptPresetEntry.memory
+			: undefined;
+	const reuseRecordedPromptMemory =
+		recordedPromptPreset !== undefined &&
+		promptPreset === recordedPromptPreset &&
+		(options.promptPreset === undefined || options.promptPreset === recordedPromptPreset);
+	const promptPresetMemory = Object.hasOwn(options, "promptPresetMemory")
+		? options.promptPresetMemory
+		: reuseRecordedPromptMemory && recordedPromptPresetMemory !== undefined
+			? (recordedPromptPresetMemory ?? undefined)
+			: promptPresetConfig.memory;
+	const usePromptPresetModelLink =
+		bindsProcessState &&
+		promptPresetConfig.modelPreset !== undefined &&
+		(options.promptPreset !== undefined || recordedModelPresetForStartup === undefined);
+	const startupModelPreset = bindsProcessState
+		? (options.modelPreset ?? (usePromptPresetModelLink ? promptPresetConfig.modelPreset : undefined))
+		: undefined;
+	if (bindsProcessState && startupModelPreset !== undefined) {
+		const lookup = getModelPreset(settings, startupModelPreset);
+		if (lookup.kind !== "found") throw new Error(formatModelPresetSwitch(startupModelPreset, lookup));
+	}
 	const restoreProviderToggles = bindsProcessState
 		? logger.time("initializeWithSettings", initializeWithSettings, settings)
 		: undefined;
@@ -2135,7 +2194,7 @@ async function createAgentSessionScoped(
 	const activeRepoContextPromise = logger.time("resolveActiveRepoContext", resolveRepoContext, cwd);
 	activeRepoContextPromise.catch(() => {});
 	const watchdogFilesPromise = logger.time("discoverWatchdogFiles", () =>
-		discoverWatchdogFiles(cwd, agentDir, DEFAULT_PROMPT_PRESET),
+		discoverWatchdogFiles(cwd, agentDir, promptPreset),
 	);
 	watchdogFilesPromise.catch(() => {});
 	const advisorConfigsPromise = logger.time("discoverAdvisorConfigs", () => discoverAdvisorConfigs(cwd, agentDir));
@@ -2176,7 +2235,7 @@ async function createAgentSessionScoped(
 					loadCapability<Rule>(ruleCapability.id, {
 						cwd,
 						agentDir,
-						promptPreset: DEFAULT_PROMPT_PRESET,
+						promptPreset,
 						disabledExtensions: [...disabledExtensionIds],
 					}),
 				);
@@ -2302,16 +2361,16 @@ async function createAgentSessionScoped(
 	const recordedModelPreset = sessionManager.getModelPreset();
 	let sessionModelPreset: SessionModelPreset | undefined;
 	if (bindsProcessState) {
-		sessionModelPreset = startupSessionModelPreset(settings, recordedModelPreset, options.modelPreset);
+		sessionModelPreset = startupSessionModelPreset(settings, recordedModelPreset, startupModelPreset);
 		settings.setSessionModelPreset(sessionModelPreset);
 	}
-	const hasThinkingEntry = existingSession.hasSavedThinkingEntry;
+	const hasThinkingEntry = existingSession.hasSavedThinkingEntry && startupModelPreset === undefined;
 	const hasServiceTierEntry = existingBranch.some(entry => entry.type === "service_tier_change");
 
 	// Saved model selectors use exact provider lookup, unlike configured model
 	// patterns, which can also be raw aggregator IDs or resolve through aliases.
 	const sessionModelStrings =
-		!hasExplicitModel && hasExistingSession
+		!hasExplicitModel && hasExistingSession && startupModelPreset === undefined
 			? getRestorableSessionModels(existingSession.models, sessionManager.getLastModelChangeRole())
 			: [];
 	const modelMatchPreferences = getModelMatchPreferences(settings);
@@ -3714,7 +3773,6 @@ async function createAgentSessionScoped(
 			};
 
 			await tryResolveDefaultRole();
-
 			if (!model) {
 				let fallbackCandidates = await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences);
 				let pick = pickDefaultAvailableModel(fallbackCandidates.filter(hasModelAuth), provider =>
@@ -3740,6 +3798,21 @@ async function createAgentSessionScoped(
 						fallbackCandidates = await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences);
 						pick = pickDefaultAvailableModel(fallbackCandidates.filter(hasModelAuth), provider =>
 							modelRegistry.hasConcreteAuth(provider),
+						);
+					}
+				}
+
+				if (
+					!model &&
+					!hasExplicitModel &&
+					usePromptPresetModelLink &&
+					startupModelPreset !== undefined &&
+					startupModelPreset === promptPresetConfig.modelPreset
+				) {
+					const linkedPreset = getModelPreset(settings, startupModelPreset);
+					if (linkedPreset.kind === "found" && typeof linkedPreset.preset.modelRoles.default === "string") {
+						throw new Error(
+							`Prompt preset "${promptPreset}" links model preset "${startupModelPreset}", but its default model is unavailable or has no configured credentials`,
 						);
 					}
 				}
@@ -4431,6 +4504,7 @@ async function createAgentSessionScoped(
 				}
 			}
 			const memoryBackend = restrictToolNames ? undefined : await resolveMemoryBackend(settings);
+			const activePromptPresetMemory = session ? session.promptPresetMemory : promptPresetMemory;
 			const memoryInstructions = memoryBackend
 				? await memoryBackend.buildDeveloperInstructions(
 						agentDir,
@@ -4439,6 +4513,7 @@ async function createAgentSessionScoped(
 						session,
 						taskDepth,
 						sessionManager,
+						activePromptPresetMemory,
 					)
 				: undefined;
 			// Advisors receive the same local memory block as shared background
@@ -4591,7 +4666,7 @@ async function createAgentSessionScoped(
 			const defaultPrompt = await buildSystemPromptInternal({
 				cwd: promptCwd,
 				agentDir,
-				promptPreset: session?.promptPreset ?? DEFAULT_PROMPT_PRESET,
+				promptPreset: session?.promptPreset ?? promptPreset,
 				additionalWorkspaceRoots: sessionManager.getAdditionalDirectories(),
 				noContextFiles: options.noContextFiles,
 				excludeAgentsMd,
@@ -4968,7 +5043,7 @@ async function createAgentSessionScoped(
 		) => {
 			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
 				let requestContext = context;
-				const activePreset = session?.promptPreset ?? DEFAULT_PROMPT_PRESET;
+				const activePreset = session?.promptPreset ?? promptPreset;
 				if (!isSubagentSession && sendsImageInputOnWire(transformModel) && activePreset !== DEFAULT_PROMPT_PRESET) {
 					const portrait = await resolvePromptPresetPortrait(agentDir, activePreset);
 					if (portrait) {
@@ -5658,7 +5733,9 @@ async function createAgentSessionScoped(
 				{
 					cacheWarmer,
 					costGate: options.costGate,
-					promptPreset: DEFAULT_PROMPT_PRESET,
+					promptPreset,
+					promptPresetAgentDir: agentDir,
+					promptPresetMemory,
 					applyPromptPreset: async preset => {
 						const files = await discoverWatchdogFiles(sessionManager.getCwd(), agentDir, preset);
 						const blocks = [...files];

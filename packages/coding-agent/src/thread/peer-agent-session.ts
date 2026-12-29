@@ -133,6 +133,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return this.#field("imagineModeEnabled");
 	}
 
+	get promptPresetMemory(): string | undefined {
+		return this.#field("promptPresetMemory");
+	}
+
 	setImagineMode(_enabled: boolean): Promise<void> {
 		return Promise.reject(new Error("Imagine mode can only be changed on its owning main session."));
 	}

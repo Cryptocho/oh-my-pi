@@ -17,6 +17,7 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { AUTO_THINKING, automaticThinkingLevel, parseConfiguredThinkingLevel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
@@ -298,8 +299,33 @@ export type ModelPresetSwitchResult =
 	/** The session is on the preset (or on none), but the live model could not be switched. */
 	| { kind: "failed"; reason: string };
 
+/**
+ * @internal
+ * Check whether a named preset can take effect for this session without changing
+ * its roles, model, effort, or persisted state.
+ */
+export function preflightModelPreset(
+	settings: Settings,
+	session: Pick<
+		ModelPresetSession,
+		"getAvailableModels" | "scopedModels" | "scopedModelsFromSettings" | "modelRegistry"
+	>,
+	name: string,
+): ModelPresetSwitchResult {
+	const lookup = getModelPreset(settings, name);
+	if (lookup.kind !== "found") return lookup;
+	const preview = settings.previewSessionModelPreset({ preset: name });
+	const candidates = roleModelCandidates(session, preview);
+	const live = resolvePresetDefault(session, candidates, settings, preview);
+	if (typeof live === "string") return { kind: "unavailable", reason: live };
+	return { kind: "switched", model: live.model, thinkingLevel: live.thinkingLevel };
+}
+
 export type ModelPresetSession = Pick<
 	AgentSession,
+	| "model"
+	| "configuredThinkingLevel"
+	| "sessionManager"
 	| "setModelPreset"
 	| "setModel"
 	| "setThinkingLevel"
@@ -326,7 +352,10 @@ export function roleModelCandidates(
 }
 
 /** First authed model for a preset with no `default`, mirroring startup's automatic pick. */
-function pickAutomaticDefault(session: ModelPresetSession, candidates: Model[]): Model | undefined {
+function pickAutomaticDefault(
+	session: Pick<ModelPresetSession, "modelRegistry">,
+	candidates: Model[],
+): Model | undefined {
 	return pickDefaultAvailableModel(
 		candidates.filter(candidate => session.modelRegistry.hasConfiguredAuth(candidate)),
 		provider => session.modelRegistry.hasConcreteAuth(provider),
@@ -339,7 +368,7 @@ function pickAutomaticDefault(session: ModelPresetSession, candidates: Model[]):
  * preset's own when it sets one.
  */
 function resolvePresetDefault(
-	session: ModelPresetSession,
+	session: Pick<ModelPresetSession, "modelRegistry">,
 	candidates: Model[],
 	settings: Settings,
 	preview: Settings,
@@ -369,7 +398,10 @@ function resolvePresetDefault(
 /**
  * Switch the session to preset `name`: record it as the session's preset (dropping
  * `--model`/`--smol` role overrides and the session's own edits), make it the preset
- * new sessions start on, then switch the live model and thinking level to its default.
+ * new sessions start on unless `updateDefault: false`, then switch the live model
+ * and thinking level to its default.
+ * Prompt preset links use `updateDefault: false` so their binding stays session-local.
+ * @param options Internal controls for a session-only application.
  * With `name` undefined (`/modelpreset clear`), the session leaves its preset for config
  * `modelRoles` alone and new sessions start on none.
  *
@@ -381,10 +413,28 @@ export async function applyModelPreset(
 	settings: Settings,
 	session: ModelPresetSession,
 	name: string | undefined,
+	options: { updateDefault?: boolean } = {},
 ): Promise<ModelPresetSwitchResult> {
 	const release = await acquireModelRoleMutation();
 	try {
-		return await applyModelPresetLocked(settings, session, name);
+		return await applyModelPresetLocked(settings, session, name, options);
+	} finally {
+		release();
+	}
+}
+
+/** @internal Apply a prompt preset's model link without leaving a partial session switch on failure. */
+export async function applyPromptPresetModelLink(
+	settings: Settings,
+	session: ModelPresetSession,
+	name: string,
+): Promise<ModelPresetSwitchResult> {
+	const release = await acquireModelRoleMutation();
+	try {
+		return await applyModelPresetLocked(settings, session, name, {
+			updateDefault: false,
+			rollbackOnFailure: true,
+		});
 	} finally {
 		release();
 	}
@@ -394,33 +444,108 @@ async function applyModelPresetLocked(
 	settings: Settings,
 	session: ModelPresetSession,
 	name: string | undefined,
+	options: { updateDefault?: boolean; rollbackOnFailure?: boolean },
 ): Promise<ModelPresetSwitchResult> {
-	if (name !== undefined) {
-		const lookup = getModelPreset(settings, name);
-		if (lookup.kind !== "found") return lookup;
-	}
-	// Role aliases and the default resolve against the roles the switch leaves, not the current ones.
+	const preflight =
+		name === undefined ? preflightModelPresetClear(settings, session) : preflightModelPreset(settings, session, name);
+	if (preflight.kind !== "switched") return preflight;
 	const target = name === undefined ? undefined : { preset: name };
-	const preview = settings.previewSessionModelPreset(target);
-	const candidates = roleModelCandidates(session, preview);
-	const live = resolvePresetDefault(session, candidates, settings, preview);
-	if (typeof live === "string") return { kind: "unavailable", reason: live };
+	if (options.rollbackOnFailure === true) {
+		return applyModelPresetWithRollback(settings, session, target, preflight);
+	}
 
 	cfgModelRoles.clearOverride(settings);
 	session.setModelPreset(target);
-	if (name === undefined) cfgModelPreset.unset(settings);
-	else cfgModelPreset.set(settings, name);
+	if (options.updateDefault !== false) {
+		if (name === undefined) cfgModelPreset.unset(settings);
+		else cfgModelPreset.set(settings, name);
+	}
 	if (session.scopedModelsFromSettings) await session.refreshScopedModels();
 	try {
-		await session.setModel(live.model, "default", { persist: false });
+		await session.setModel(preflight.model, "default", { persist: false });
 	} catch (error) {
 		return { kind: "failed", reason: errorMessage(error) };
 	}
 	// setModel re-applies the model's default or keeps the current level; the preset decides instead.
 	// `:inherit` means "no explicit level": leave what setModel applied rather than clearing the session level.
-	if (live.thinkingLevel !== undefined && live.thinkingLevel !== ThinkingLevel.Inherit) {
-		session.setThinkingLevel(live.thinkingLevel);
+	if (preflight.thinkingLevel !== undefined && preflight.thinkingLevel !== ThinkingLevel.Inherit) {
+		session.setThinkingLevel(preflight.thinkingLevel);
 	}
+	return preflight;
+}
+
+async function applyModelPresetWithRollback(
+	settings: Settings,
+	session: ModelPresetSession,
+	target: SessionModelPreset | undefined,
+	preflight: Extract<ModelPresetSwitchResult, { kind: "switched" }>,
+): Promise<ModelPresetSwitchResult> {
+	const previousModel = session.model;
+	const previousModelRole = session.sessionManager.getLastModelChangeRole() ?? "default";
+	const previousThinkingLevel = session.configuredThinkingLevel();
+	const previousSessionPreset = settings.sessionModelPreset;
+	const previousRecordedPreset = session.sessionManager.getModelPreset();
+	const previousRoleOverrides = settings.ownOverrideValue(cfgModelRoles);
+
+	try {
+		cfgModelRoles.clearOverride(settings);
+		settings.setSessionModelPreset(target);
+		if (session.scopedModelsFromSettings) await session.refreshScopedModels();
+		await session.setModel(preflight.model, "default", { persist: false });
+		if (preflight.thinkingLevel !== undefined && preflight.thinkingLevel !== ThinkingLevel.Inherit) {
+			session.setThinkingLevel(preflight.thinkingLevel);
+		}
+		session.setModelPreset(target);
+		return preflight;
+	} catch (error) {
+		const rollbackErrors: string[] = [];
+		const attemptRollback = async (action: () => void | Promise<void>): Promise<void> => {
+			try {
+				await action();
+			} catch (rollbackError) {
+				rollbackErrors.push(errorMessage(rollbackError));
+			}
+		};
+
+		await attemptRollback(() => settings.setSessionModelPreset(previousSessionPreset));
+		await attemptRollback(() => {
+			cfgModelRoles.clearOverride(settings);
+			if (isRecord(previousRoleOverrides)) {
+				cfgModelRoles.override(settings, previousRoleOverrides as Record<string, string>);
+			}
+		});
+		if (session.scopedModelsFromSettings) {
+			await attemptRollback(() => session.refreshScopedModels());
+		}
+		if (previousModel && !routedModelsAreEqual(session.model, previousModel)) {
+			await attemptRollback(async () => {
+				await session.setModel(previousModel, previousModelRole, { persist: false });
+			});
+		}
+		if (session.configuredThinkingLevel() !== previousThinkingLevel) {
+			await attemptRollback(() => session.setThinkingLevel(previousThinkingLevel));
+		}
+
+		const recordedPreset = session.sessionManager.getModelPreset();
+		if (!sameSessionModelPreset(recordedPreset, previousRecordedPreset)) {
+			const restoreRecord =
+				previousRecordedPreset !== undefined ? previousRecordedPreset : (previousSessionPreset ?? null);
+			await attemptRollback(() => session.sessionManager.appendModelPreset(restoreRecord));
+		}
+
+		const reason = errorMessage(error);
+		return {
+			kind: "failed",
+			reason: rollbackErrors.length > 0 ? `${reason} (rollback incomplete: ${rollbackErrors.join("; ")})` : reason,
+		};
+	}
+}
+
+function preflightModelPresetClear(settings: Settings, session: ModelPresetSession): ModelPresetSwitchResult {
+	const preview = settings.previewSessionModelPreset(undefined);
+	const candidates = roleModelCandidates(session, preview);
+	const live = resolvePresetDefault(session, candidates, settings, preview);
+	if (typeof live === "string") return { kind: "unavailable", reason: live };
 	return { kind: "switched", model: live.model, thinkingLevel: live.thinkingLevel };
 }
 

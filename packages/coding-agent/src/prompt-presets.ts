@@ -1,11 +1,19 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as YAML from "yaml";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { normalizeMemoryName } from "./memories/documents";
 import { PNG_SIGNATURE } from "./utils/png-encode";
 
 export const DEFAULT_PROMPT_PRESET = "default";
 export const PROMPT_PRESET_FILES = ["SYSTEM_TEMPLATE.md", "RULES.md", "WATCHDOG.md"] as const;
 export type PromptPresetFile = (typeof PROMPT_PRESET_FILES)[number];
+
+/** Optional per-preset runtime links. Unlike prompt files, this file never inherits from `default`. */
+export interface PromptPresetConfig {
+	modelPreset?: string;
+	memory?: string;
+}
 
 /**
  * Preset names are single directory names. Unicode names are supported, but
@@ -82,6 +90,50 @@ export async function resolvePromptPresetFile(
 	if (!defaultDirectory || !(await isDirectory(defaultDirectory))) return undefined;
 	const fallback = path.join(defaultDirectory, file);
 	return (await isRegularFile(fallback)) ? fallback : undefined;
+}
+
+/**
+ * Read the selected preset's optional `preset.yml`. Its values are session-local;
+ * a missing file means no links and is not merged with the default preset.
+ */
+export async function resolvePromptPresetConfig(agentDir: string, preset: string): Promise<PromptPresetConfig> {
+	const directory = presetPath(agentDir, preset);
+	if (!directory) throw new Error(`Invalid prompt preset name: ${preset}`);
+	if (preset !== DEFAULT_PROMPT_PRESET && !(await isDirectory(directory))) {
+		throw new Error(`Prompt preset not found: ${preset}`);
+	}
+	const file = path.join(directory, "preset.yml");
+	if (!(await isRegularFile(file))) return {};
+
+	let raw: unknown;
+	try {
+		raw = YAML.parse(await fs.readFile(file, "utf8"));
+	} catch (error) {
+		throw new Error(`Could not parse ${file}: ${error instanceof Error ? error.message : String(error)}`);
+	}
+	if (raw === undefined) return {};
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+		throw new Error(`${file} must contain a mapping`);
+	}
+
+	const config: PromptPresetConfig = {};
+	for (const field of ["modelPreset", "memory"] as const) {
+		const value = (raw as Record<string, unknown>)[field];
+		if (value === undefined) continue;
+		if (typeof value !== "string" || value.trim() === "") {
+			throw new Error(`${file}: ${field} must be a non-empty string`);
+		}
+		if (field === "memory") {
+			try {
+				config.memory = normalizeMemoryName(value);
+			} catch (error) {
+				throw new Error(`${file}: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		} else {
+			config.modelPreset = value.trim();
+		}
+	}
+	return config;
 }
 
 /** Read a preset's optional portrait without inheriting it from `default`. */

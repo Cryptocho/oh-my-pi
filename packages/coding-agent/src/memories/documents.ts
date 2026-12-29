@@ -18,6 +18,18 @@ export interface StoredProjectMemory {
 	preview: string;
 }
 
+/**
+ * Normalize and validate a preset memory name before using it as a document
+ * identity. The accepted identifier is safe to place in a filename.
+ */
+export function normalizeMemoryName(value: string): string {
+	const name = value.trim().toLowerCase();
+	if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name)) {
+		throw new TypeError("Memory name must be a safe identifier (letters, numbers, hyphens, or underscores)");
+	}
+	return name;
+}
+
 /** Legacy artifact root; canonical document filenames add a cwd hash to avoid encoded-path collisions. */
 export function getMemoryRoot(agentDir: string, cwd: string): string {
 	const scopeCwd = process.platform === "win32" ? cwd.toLowerCase() : cwd;
@@ -25,9 +37,12 @@ export function getMemoryRoot(agentDir: string, cwd: string): string {
 	return path.resolve(getMemoriesDir(agentDir), encodedCwd);
 }
 
-/** Absolute canonical file path used for queue identity and prompt reads. */
-export function memoryDocumentPath(agentDir: string, cwd: string, scope: MemoryScope): string {
-	if (scope === "global") return path.resolve(getMemoriesDir(agentDir), "global.md");
+/** Absolute canonical file path; named global scopes use `global-<memoryName>.md`. */
+export function memoryDocumentPath(agentDir: string, cwd: string, scope: MemoryScope, memoryName?: string): string {
+	if (scope === "global") {
+		const filename = memoryName === undefined ? "global.md" : `global-${normalizeMemoryName(memoryName)}.md`;
+		return path.resolve(getMemoriesDir(agentDir), filename);
+	}
 	const absoluteCwd = path.resolve(cwd);
 	const normalizedCwd = process.platform === "win32" ? absoluteCwd.toLowerCase() : absoluteCwd;
 	return path.join(getMemoryRoot(agentDir, cwd), `project-memory-${hashPath(normalizedCwd)}.md`);
@@ -173,8 +188,13 @@ function safeIndexText(value: string, maxChars: number): string {
  * when the new project document does not exist. An empty new file is a valid
  * reset marker and therefore suppresses legacy fallback.
  */
-export async function readMemoryDocument(agentDir: string, cwd: string, scope: MemoryScope): Promise<string> {
-	const documentPath = memoryDocumentPath(agentDir, cwd, scope);
+export async function readMemoryDocument(
+	agentDir: string,
+	cwd: string,
+	scope: MemoryScope,
+	memoryName?: string,
+): Promise<string> {
+	const documentPath = memoryDocumentPath(agentDir, cwd, scope, memoryName);
 	try {
 		return redactMemorySecrets(await Bun.file(documentPath).text());
 	} catch (error) {

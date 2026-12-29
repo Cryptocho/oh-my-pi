@@ -37,7 +37,12 @@ function tool(name: string): AgentTool {
 	};
 }
 
-async function createSession(tempDir: TempDir, settings: Settings, createMemoryTools: () => Promise<AgentTool[]>) {
+async function createSession(
+	tempDir: TempDir,
+	settings: Settings,
+	createMemoryTools: () => Promise<AgentTool[]>,
+	memoryTaskDepth = 0,
+) {
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime(model.provider, "test-key");
 	const read = tool("read");
@@ -50,7 +55,7 @@ async function createSession(tempDir: TempDir, settings: Settings, createMemoryT
 		settings,
 		modelRegistry: new ModelRegistry(authStorage),
 		memoryAgentDir: tempDir.path(),
-		memoryTaskDepth: 0,
+		memoryTaskDepth,
 		createMemoryTools,
 		toolRegistry: new Map([[read.name, read]]),
 		builtInToolNames: [read.name],
@@ -131,5 +136,21 @@ describe("AgentSession local memory backend lifecycle", () => {
 		releaseFirst.resolve();
 		await Promise.all([first, second]);
 		expect({ calls, maxRunning }).toEqual({ calls: 2, maxRunning: 1 });
+	});
+
+	it("starts the backend for child sessions so a mismatched global queue can be serviced", async () => {
+		const settings = Settings.isolated({ "compaction.enabled": false, "memory.backend": "off" });
+		const created = await createSession(tempDir, settings, async () => [], 1);
+		session = created.session;
+		authStorage = created.authStorage;
+		const start = vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		try {
+			cfgMemoryBackend.override(settings, "local");
+			await created.session.applyMemoryBackend();
+
+			expect(start).toHaveBeenCalledWith(expect.objectContaining({ session: created.session, taskDepth: 1 }));
+		} finally {
+			start.mockRestore();
+		}
 	});
 });

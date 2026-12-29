@@ -3,18 +3,42 @@ import {
 	clearMemoryData,
 	clearMemoryToolDeveloperInstructionsCache,
 	enqueueMemoryChange,
+	normalizeMemoryName,
 	sanitizeMemoryChange,
 	startMemoryStartupTask,
 } from "../memories";
+import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import type { MemoryBackend } from "./types";
 
-const queueStops = new WeakMap<AgentSession, () => void>();
+interface SessionMemoryQueues {
+	stops: Map<string, () => void>;
+	unsubscribe: () => void;
+}
+
+const queueStops = new WeakMap<AgentSession, SessionMemoryQueues>();
+const queueScopesBySession = new WeakMap<AgentSession, Set<string | undefined>>();
+
+function memoryScopeKey(memoryName: string | undefined): string {
+	return memoryName === undefined ? "global" : `global:${normalizeMemoryName(memoryName)}`;
+}
+
+function parentHasMemoryScope(session: AgentSession, memoryName: string | undefined): boolean {
+	const agentId = session.getAgentId();
+	const parentId = agentId ? AgentRegistry.global().get(agentId)?.parentId : undefined;
+	const parent = parentId ? AgentRegistry.global().get(parentId)?.session : undefined;
+	return (
+		parent !== undefined &&
+		parent !== null &&
+		memoryScopeKey(parent.promptPresetMemory) === memoryScopeKey(memoryName)
+	);
+}
 
 function stopQueue(session: AgentSession): void {
-	const stop = queueStops.get(session);
-	if (!stop) return;
-	stop();
+	const queues = queueStops.get(session);
+	if (!queues) return;
+	queues.unsubscribe();
+	for (const stop of queues.stops.values()) stop();
 	queueStops.delete(session);
 }
 
@@ -23,28 +47,60 @@ export const localBackend: MemoryBackend = {
 	id: "local",
 	start(options) {
 		stopQueue(options.session);
-		queueStops.set(options.session, startMemoryStartupTask(options));
+		if (options.session.isDisposed) return;
+		const stops = new Map<string, () => void>();
+		let scopes = queueScopesBySession.get(options.session);
+		if (!scopes) {
+			scopes = new Set();
+			queueScopesBySession.set(options.session, scopes);
+		}
+		const startScope = (memoryName: string | undefined): void => {
+			const key = memoryScopeKey(memoryName);
+			if (stops.has(key)) return;
+			if (options.taskDepth > 0 && parentHasMemoryScope(options.session, memoryName)) return;
+			stops.set(key, startMemoryStartupTask({ ...options, memoryName }));
+		};
+		scopes.add(options.session.promptPresetMemory);
+		for (const memoryName of scopes) startScope(memoryName);
+		const unsubscribe = options.session.subscribe(event => {
+			if (event.type === "prompt_preset_changed") {
+				const memoryName = options.session.promptPresetMemory;
+				scopes.add(memoryName);
+				startScope(memoryName);
+			}
+		});
+		queueStops.set(options.session, { stops, unsubscribe });
 	},
 	stop(session) {
 		stopQueue(session);
 	},
-	async buildDeveloperInstructions(agentDir, cwd, settings, session, _taskDepth, sessionManager) {
+	async buildDeveloperInstructions(agentDir, cwd, settings, session, _taskDepth, sessionManager, memoryName) {
 		return buildMemoryToolDeveloperInstructions(
 			agentDir,
 			cwd,
 			settings,
-			session ?? (sessionManager ? { sessionManager } : undefined),
+			session ??
+				(sessionManager
+					? { sessionManager, ...(memoryName !== undefined ? { promptPresetMemory: memoryName } : {}) }
+					: undefined),
+			memoryName,
 		);
 	},
 	async clear(agentDir, cwd, session, scope = "project") {
-		clearMemoryData(agentDir, cwd, scope);
+		clearMemoryData(agentDir, cwd, scope, scope === "global" ? session?.promptPresetMemory : undefined);
 		clearMemoryToolDeveloperInstructionsCache(session);
 	},
 	async save(context, input) {
 		const change = sanitizeMemoryChange({ memory: input.content, context: input.context });
 		if (!change.memory) return { backend: "local", stored: 0, message: "Empty memory change; nothing was queued." };
 		const scope = input.scope ?? "project";
-		enqueueMemoryChange(context.agentDir, context.cwd, scope, change);
+		const memoryName =
+			scope !== "global"
+				? undefined
+				: context.promptPresetMemory !== undefined
+					? (context.promptPresetMemory ?? undefined)
+					: context.session?.promptPresetMemory;
+		enqueueMemoryChange(context.agentDir, context.cwd, scope, change, memoryName);
 		return {
 			backend: "local",
 			stored: 0,

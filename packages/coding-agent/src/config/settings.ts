@@ -359,6 +359,7 @@ export interface SettingsMirrorState {
 	readonly generation: number;
 	readonly cwd: string;
 	readonly agentDir: string;
+	readonly hasExplicitAgentDir: boolean;
 	readonly configFiles: readonly string[];
 	readonly global: RawSettings;
 	readonly project: RawSettings;
@@ -843,6 +844,8 @@ async function assertSymlinkWalkDirectory(acc: string, filePath: string): Promis
 
 export class Settings {
 	#configPath: string | null;
+	/** Whether the creator explicitly scoped this instance to an agent config directory. */
+	#agentDirExplicit: boolean;
 	/** A writable root's loaded global layer, or a read-only root's original disk snapshot. */
 	#loadedGlobalSettings?: true | RawSettings;
 	#cwd: string;
@@ -958,6 +961,7 @@ export class Settings {
 	private constructor(options: SettingsOptions = {}, { projection = false }: { projection?: boolean } = {}) {
 		this.#cwd = path.normalize(options.cwd ?? getProjectDir());
 		this.#agentDir = path.normalize(options.agentDir ?? getAgentDir());
+		this.#agentDirExplicit = options.agentDir !== undefined;
 		this.#configPath = options.inMemory ? null : path.join(this.#agentDir, MAIN_CONFIG_FILENAMES[0]);
 		this.#configFiles = configOverlayPaths(this.#cwd, options.configFiles);
 		this.#persist = !options.inMemory && options.readOnly !== true;
@@ -1092,6 +1096,7 @@ export class Settings {
 	 */
 	overlay(overrides: Readonly<Record<string, unknown>> = {}, options: { derived?: boolean } = {}): Settings {
 		const child = new Settings({ inMemory: true, cwd: this.#cwd, agentDir: this.#agentDir, overrides });
+		child.#agentDirExplicit = this.#agentDirExplicit;
 		child.#storage = this.#storage;
 		child.#parent = this;
 		child.#derived = options.derived ?? false;
@@ -1226,6 +1231,7 @@ export class Settings {
 			generation: this.#layerGeneration,
 			cwd: this.#cwd,
 			agentDir: this.#agentDir,
+			hasExplicitAgentDir: this.#agentDirExplicit,
 			configFiles: [...this.#configFiles],
 			global: structuredClone(this.#global),
 			project: structuredClone(this.#project),
@@ -1252,6 +1258,7 @@ export class Settings {
 		this.#mirrorGeneration = state.generation;
 		this.#cwd = state.cwd;
 		this.#agentDir = state.agentDir;
+		this.#agentDirExplicit = state.hasExplicitAgentDir;
 		this.#configFiles = [...state.configFiles];
 		this.#global = structuredClone(state.global);
 		this.#project = structuredClone(state.project);
@@ -1798,6 +1805,7 @@ export class Settings {
 				agentDir: this.#agentDir,
 				inMemory: !this.#persist,
 			});
+			cloned.#agentDirExplicit = this.#agentDirExplicit;
 			cloned.#storage = this.#storage;
 			cloned.#configPath = this.#configPath;
 			cloned.#loadedGlobalSettings = this.#loadedGlobalSettings;
@@ -2095,6 +2103,11 @@ export class Settings {
 
 	getAgentDir(): string {
 		return this.#agentDir;
+	}
+
+	/** @internal Isolated settings without an explicit agentDir must not absorb host preset metadata. */
+	get hasExplicitAgentDir(): boolean {
+		return this.#agentDirExplicit;
 	}
 
 	/** Resolved absolute paths of the config overlays supplied to this instance. */

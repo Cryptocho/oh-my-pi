@@ -48,6 +48,12 @@ import { cfgNoJudge, cfgOffline } from "./config/auxiliary-model-policy";
 import { cfgSpotlightExperimentEnabled } from "./spotlight/settings";
 import { type HydrateStartupModelCaches, ModelRegistry } from "./config/model-registry";
 import {
+	DEFAULT_PROMPT_PRESET,
+	hasPromptPreset,
+	isPromptPresetName,
+	resolvePromptPresetConfig,
+} from "./prompt-presets";
+import {
 	getModelPreset,
 	sameSessionModelPreset,
 	startupSessionModelPreset,
@@ -1525,6 +1531,7 @@ export async function buildSessionOptions(
 		autoApprove: parsed.autoApprove ?? false,
 		scopedModelsFromSettings: parsed.models === undefined,
 		modelPreset: parsed.preset,
+		promptPreset: parsed.promptPreset,
 	};
 	const restoringSession = Boolean(parsed.continue || parsed.resume || isForeignSessionImport(parsed));
 	if (parsed.serviceTier !== undefined) {
@@ -2079,7 +2086,40 @@ export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDepen
 			);
 		}
 		const buildStartupSessionOptions = async (manager: SessionManager | undefined) => {
-			const preset = startupSessionModelPreset(settingsInstance, manager?.getModelPreset(), parsedArgs.preset);
+			const recordedPromptPreset = manager?.getPromptPreset();
+			let activePromptPreset = parsedArgs.promptPreset ?? recordedPromptPreset ?? DEFAULT_PROMPT_PRESET;
+			if (parsedArgs.promptPreset !== undefined) {
+				if (!isPromptPresetName(parsedArgs.promptPreset)) {
+					exitWithError("Invalid prompt preset name");
+				}
+				if (!(await hasPromptPreset(settingsInstance.getAgentDir(), parsedArgs.promptPreset))) {
+					exitWithError(`Prompt preset not found: ${parsedArgs.promptPreset}`);
+				}
+			} else if (!(await hasPromptPreset(settingsInstance.getAgentDir(), activePromptPreset))) {
+				activePromptPreset = DEFAULT_PROMPT_PRESET;
+			}
+			const isolatedWithoutAgentDir =
+				settingsInstance.getStorage() === null && !settingsInstance.hasExplicitAgentDir;
+			const shouldReadPresetConfig = !isolatedWithoutAgentDir || parsedArgs.promptPreset !== undefined;
+			let activePromptPresetConfig: Awaited<ReturnType<typeof resolvePromptPresetConfig>> = {};
+			if (shouldReadPresetConfig) {
+				try {
+					activePromptPresetConfig = await resolvePromptPresetConfig(
+						settingsInstance.getAgentDir(),
+						activePromptPreset,
+					);
+				} catch (error) {
+					exitWithError(`Invalid prompt preset "${activePromptPreset}": ${errorMessage(error)}`);
+				}
+			}
+			const recordedModelPreset = manager?.getModelPreset();
+			const linkedModelPreset =
+				activePromptPresetConfig.modelPreset !== undefined &&
+				(parsedArgs.promptPreset !== undefined || recordedModelPreset === undefined)
+					? activePromptPresetConfig.modelPreset
+					: undefined;
+			const requestedModelPreset = parsedArgs.preset ?? linkedModelPreset;
+			const preset = startupSessionModelPreset(settingsInstance, recordedModelPreset, requestedModelPreset);
 			if (!sameSessionModelPreset(preset, settingsInstance.sessionModelPreset)) {
 				settingsInstance.setSessionModelPreset(preset);
 				scopedModels = await resolveStartupScopedModels();
@@ -2096,6 +2136,8 @@ export async function runRootCommand(parsedArgs: Args, deps: RunRootCommandDepen
 				hydrateLaunchModelCaches,
 				outputSchema,
 			);
+			options.modelPreset = requestedModelPreset;
+			options.promptPresetConfig = activePromptPresetConfig;
 			return Object.assign(options, {
 				authStorage,
 				modelRegistry,

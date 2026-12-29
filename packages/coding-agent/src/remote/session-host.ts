@@ -435,16 +435,13 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 		for (const listener of listeners) listener();
 	};
 	let promptPresets = [DEFAULT_PROMPT_PRESET];
-	const agentDir = session.settings?.getAgentDir();
-	if (agentDir) {
-		void listPromptPresets(agentDir)
-			.then(next => {
-				if (Bun.deepEquals(promptPresets, next)) return;
-				promptPresets = next;
-				notify();
-			})
-			.catch(() => undefined);
-	}
+	void listPromptPresets(session.promptPresetAgentDir)
+		.then(next => {
+			if (Bun.deepEquals(promptPresets, next)) return;
+			promptPresets = next;
+			notify();
+		})
+		.catch(() => undefined);
 	const actorKey = (actor: Pick<RemoteActor, "identityId" | "deviceId">): string =>
 		`${actor.identityId}\u0000${actor.deviceId}`;
 	const clearActorState = (key: string): void => {
@@ -1997,8 +1994,7 @@ async function applyRemoteAction(
 		return;
 	}
 	if (action.kind === "prompt_preset") {
-		const agentDir = session.settings.getAgentDir();
-		if (!isPromptPresetName(action.preset) || !(await hasPromptPreset(agentDir, action.preset))) {
+		if (!isPromptPresetName(action.preset) || !(await hasPromptPreset(session.promptPresetAgentDir, action.preset))) {
 			throw new Error("That prompt preset is not available in this session.");
 		}
 		if (authorization && !authorization.isAuthorized()) {

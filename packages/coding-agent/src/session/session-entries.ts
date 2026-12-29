@@ -351,6 +351,14 @@ export interface ModelPresetEntry extends SessionEntryBase, Partial<Omit<Session
 	preset: string | null;
 }
 
+/** The prompt preset selected for this conversation from here on. */
+export interface PromptPresetEntry extends SessionEntryBase {
+	type: "prompt_preset";
+	preset: string;
+	/** Resolved memory scope for this selection; null explicitly keeps global memory. */
+	memory?: string | null;
+}
+
 export interface CompactionEntry<T = unknown> extends CoreCompactionEntry<T>, SessionEntryBase {
 	type: "compaction";
 	/** Estimated context tokens after the rewrite (display metadata). */
@@ -413,6 +421,7 @@ declare module "@oh-my-pi/pi-agent-core/compaction/entries" {
 		modelUsage: ModelUsageEntry;
 		samplingChange: SamplingChangeEntry;
 		modelPreset: ModelPresetEntry;
+		promptPreset: PromptPresetEntry;
 	}
 }
 
@@ -471,6 +480,8 @@ export interface PersistedSessionInit {
 	modelRoleDefaultEffort?: ConfiguredThinkingLevel;
 	/** Whether the child's live service-tier map is inherited from its parent. */
 	serviceTierInherited?: boolean;
+	/** Named global-memory scope selected at spawn; `null` records the default global document. */
+	promptPresetMemory?: string | null;
 	/** Initially resolved provider/model selector for historical display. */
 	resolvedModel?: string;
 	/** The model came from a per-call `model`; cold revival re-checks it against the current operator grants. */
@@ -576,6 +587,7 @@ export type SessionEntry =
 	| ModelChangeEntry
 	| ServiceTierChangeEntry
 	| ModelPresetEntry
+	| PromptPresetEntry
 	| SamplingChangeEntry
 	| CompactionEntry
 	| BranchSummaryEntry

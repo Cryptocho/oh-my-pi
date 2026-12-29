@@ -247,6 +247,7 @@ export interface SessionMirrorState {
 	ircWakesPending: boolean;
 	hasPendingWake: boolean;
 	imagineModeEnabled: boolean;
+	promptPresetMemory: string | undefined;
 	/** Senders with a message still queued for a turn of its own (backs `hasQueuedIrcFrom`). */
 	ircQueuedFrom: string[];
 	isPaused: boolean;
@@ -558,6 +559,7 @@ export const SESSION_STATE_READERS: {
 	ircWakesPending: session => session.ircWakesPending,
 	hasPendingWake: session => session.hasPendingWake,
 	imagineModeEnabled: session => session.imagineModeEnabled,
+	promptPresetMemory: session => session.promptPresetMemory,
 	isPaused: session => session.agent.isPaused,
 	streamMessage: session => toWireData(session.agent.state.streamMessage),
 	pendingToolCalls: session => [...session.agent.state.pendingToolCalls],

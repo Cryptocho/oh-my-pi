@@ -5,8 +5,8 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 setDefaultTimeout(30_000);
 
 const sourceDir = path.resolve(import.meta.dir, "../src");
-const SONNET = "anthropic/claude-sonnet-4-5";
-const OPUS = "anthropic/claude-opus-4-5";
+const SONNET = "openai/gpt-5.4";
+const OPUS = "openai/gpt-5.6";
 
 /**
  * Runs real CLI startup in a child process confined to a fixture HOME and reports the model it hands
@@ -19,18 +19,26 @@ async function startupModel(args: string[]): Promise<string | undefined> {
 		import { runRootCommand } from ${JSON.stringify(path.join(sourceDir, "main.ts"))};
 		import { Settings } from ${JSON.stringify(path.join(sourceDir, "config/settings.ts"))};
 		import { AuthStorage } from ${JSON.stringify(path.join(sourceDir, "session/auth-storage.ts"))};
+		import * as fs from "node:fs";
+		import * as path from "node:path";
+		const reviewPreset = path.join(process.env.PI_CODING_AGENT_DIR, "prompts", "review");
+		fs.mkdirSync(reviewPreset, { recursive: true });
+		fs.writeFileSync(path.join(reviewPreset, "preset.yml"), "modelPreset: deep\\n");
 		const args = ["--no-title", "--no-skills", "--no-rules", "--no-session",
 			...${JSON.stringify(args)}, "-p", "hello"];
 		const settings = Settings.isolated({
 			enabledModels: [${JSON.stringify(SONNET)}, ${JSON.stringify(OPUS)}],
-			modelPresets: { deep: { modelRoles: { default: ${JSON.stringify(OPUS)} } } },
+			modelPresets: {
+				deep: { modelRoles: { default: ${JSON.stringify(OPUS)} } },
+				shallow: { modelRoles: { default: ${JSON.stringify(SONNET)} } }
+			},
 			retry: { enabled: false, modelFallback: false }, compaction: { enabled: false },
 			telemetry: { otlpExportEnabled: false }
 		});
 		// Config, not a runtime override (which \`isolated\` writes): a launch override would outrank the preset.
 		settings.setModelRole("default", ${JSON.stringify(SONNET)});
 		const authStorage = await AuthStorage.create(":memory:");
-		authStorage.keys.setRuntime("anthropic", "fixture-only");
+		authStorage.keys.setRuntime("openai", "fixture-only");
 		const stop = new Error("fixture captured the startup options");
 		let observation = {};
 		try {
@@ -79,7 +87,10 @@ async function startupModel(args: string[]): Promise<string | undefined> {
 		if (exitCode !== 0) throw new Error(`Startup fixture exited ${exitCode}: ${stderr}\n${stdout}`);
 		const line = stdout.split("\n").find(row => row.startsWith("OBSERVATION_PRESET:"));
 		if (!line) throw new Error(`Startup fixture produced no observation: ${stderr}\n${stdout}`);
-		const observation = JSON.parse(line.slice("OBSERVATION_PRESET:".length)) as { model?: string; error?: string };
+		const observation = JSON.parse(line.slice("OBSERVATION_PRESET:".length)) as {
+			model?: string;
+			error?: string;
+		};
 		if (observation.error) throw new Error(`Startup failed: ${observation.error}`);
 		return observation.model;
 	} finally {
@@ -93,5 +104,10 @@ describe("startup on a model preset", () => {
 	test("--preset decides the startup default model inside an enabledModels scope", async () => {
 		expect(await startupModel([])).toBe(SONNET);
 		expect(await startupModel(["--preset", "deep"])).toBe(OPUS);
+	});
+
+	test("--promptpreset applies its linked model preset unless --preset explicitly overrides it", async () => {
+		expect(await startupModel(["--promptpreset", "review"])).toBe(OPUS);
+		expect(await startupModel(["--promptpreset", "review", "--preset", "shallow"])).toBe(SONNET);
 	});
 });

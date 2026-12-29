@@ -488,6 +488,8 @@ export interface ExecutorOptions {
 	asyncJobManager?: AsyncJobManagerApi;
 	/** Parent session whose stored credential affinities seed the child session. */
 	credentialSourceSessionId?: string;
+	/** Global-memory scope inherited by this child, captured for writes and revival. */
+	promptPresetMemory?: CreateAgentSessionOptions["promptPresetMemory"];
 	worktree?: string;
 	agent: AgentDefinition;
 	task: string;
@@ -4921,8 +4923,11 @@ function buildSubagentSessionOptions(
 	launch?: SubagentLaunchInputs,
 ): CreateAgentSessionOptions {
 	const inputs = spec.prompt;
+	const recordedMemory = sessionManager.getPromptPresetMemory();
 	return {
 		...spec.options,
+		promptPresetMemory:
+			recordedMemory !== undefined ? (recordedMemory ?? undefined) : spec.options.promptPresetMemory,
 		settings,
 		sessionManager,
 		expectedAgentRef,
@@ -5975,6 +5980,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					modelRegistry,
 					getApiKey: options.getApiKey,
 					credentialSourceSessionId: options.credentialSourceSessionId,
+					promptPresetMemory: options.promptPresetMemory,
 					oauthAccountPools: options.oauthAccountPools,
 					backgroundLifecycle: options.backgroundLifecycle,
 					strictJobScope: pendingJobs?.mode !== "handoff",
@@ -6264,6 +6270,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				modelRoleEffortSync,
 				modelRoleDefaultEffort: thinkingLevel ?? agent.thinkingLevel,
 				serviceTierInherited,
+				promptPresetMemory: session.promptPresetMemory ?? null,
 				resolvedModel: progress.resolvedModel,
 				...(perCallModelGrants
 					? {

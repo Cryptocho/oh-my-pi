@@ -300,6 +300,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const resolveParentSession = () =>
 		ref.parentId === spec.rootAgentId ? spec.root : registry.get(ref.parentId ?? "")?.session;
 	const parentSession = resolveParentSession();
+	const recordedPromptPresetMemory = reopened.getPromptPresetMemory();
+	const promptPresetMemory =
+		recordedPromptPresetMemory !== undefined
+			? (recordedPromptPresetMemory ?? undefined)
+			: (init.promptPresetMemory ?? undefined);
 	const parentServiceTier = parentSession?.serviceTierByFamily ?? spec.root.serviceTierByFamily ?? {};
 	const modelRoleAllowedProvider = cfgOffline.get(spec.settings)
 		? (parentSession?.model?.provider ?? spec.root.model?.provider)
@@ -476,6 +481,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				subagentEventBus: spec.subagentEventBus,
 				modelRegistry: spec.modelRegistry,
 				modelRole: modelRoleSync ? init.modelRole : undefined,
+				promptPresetMemory,
 				modelRoleSync,
 				modelRoleEffortSync,
 				modelRoleDefaultEffort: init.modelRoleDefaultEffort,

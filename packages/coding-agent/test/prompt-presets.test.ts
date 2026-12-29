@@ -19,6 +19,7 @@ import { discoverSystemPromptOverride } from "../src/system-prompt";
 import {
 	hasPromptPreset,
 	listPromptPresets,
+	resolvePromptPresetConfig,
 	resolvePromptPresetFile,
 	resolvePromptPresetPortrait,
 } from "../src/prompt-presets";
@@ -29,6 +30,7 @@ import type { AuthStorage } from "../src/session/auth-storage";
 import { AgentStorage } from "../src/session/agent-storage";
 import { SessionManager } from "../src/session/session-manager";
 import { encodeRawPng } from "../src/utils/png-encode";
+import { memoryDocumentPath } from "../src/memories/documents";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
@@ -144,6 +146,21 @@ describe("prompt presets", () => {
 		expect((await discoverWatchdogFiles(cwd, agentDir)).join("\n")).not.toContain("root watchdog");
 	});
 
+	it("reads optional preset.yml links only from the selected preset and validates their scalar values", async () => {
+		const { agentDir } = await sandbox();
+		await put(path.join(agentDir, "prompts", "default"), "preset.yml", "memory: global\n");
+		await put(path.join(agentDir, "prompts", "review"), "preset.yml", "modelPreset: deep\nmemory: review\n");
+
+		expect(await resolvePromptPresetConfig(agentDir, "review")).toEqual({ modelPreset: "deep", memory: "review" });
+		expect(await resolvePromptPresetConfig(agentDir, "default")).toEqual({ memory: "global" });
+		await fs.mkdir(path.join(agentDir, "prompts", "plain"), { recursive: true });
+		expect(await resolvePromptPresetConfig(agentDir, "plain")).toEqual({});
+		await put(path.join(agentDir, "prompts", "broken"), "preset.yml", "memory: ''\n");
+		await expect(resolvePromptPresetConfig(agentDir, "broken")).rejects.toThrow("memory must be a non-empty string");
+		await put(path.join(agentDir, "prompts", "unsafe"), "preset.yml", "memory: ../private\n");
+		await expect(resolvePromptPresetConfig(agentDir, "unsafe")).rejects.toThrow("safe identifier");
+	});
+
 	it("keeps project system, rule, and watchdog overrides and does not discover presets as slash commands", async () => {
 		const { cwd, agentDir } = await sandbox();
 		const defaultDir = path.join(agentDir, "prompts", "default");
@@ -194,6 +211,7 @@ describe("prompt presets", () => {
 			settings: { getAgentDir: () => agentDir },
 			session: {
 				promptPreset: "default",
+				promptPresetAgentDir: agentDir,
 				setPromptPreset: async (name: string) => {
 					selected.push(name);
 				},
@@ -314,6 +332,7 @@ describe("prompt presets", () => {
 		expect(session.agent.state.messages.some(message => message.role === "user" && message.synthetic)).toBe(false);
 
 		await session.setPromptPreset("alternate");
+		expect(session.agent.state.systemPrompt.join("\n")).toContain("Alternate prompt");
 		await session.prompt("No portrait here.");
 		await session.waitForIdle();
 		const alternateImages = imageBlocks(requests[1]!);
@@ -359,9 +378,10 @@ describe("prompt presets", () => {
 		await put(alternateDir, "RULES.md", "alternate rule marker");
 		await put(alternateDir, "WATCHDOG.md", "alternate watchdog marker");
 		const settings = await Settings.loadIsolated({ cwd, agentDir, inMemory: true });
+		const sessionManager = SessionManager.inMemory(cwd);
 		const result = await createAgentSession({
 			...bareSessionOptions(),
-			sessionManager: SessionManager.inMemory(),
+			sessionManager,
 			cwd,
 			agentDir,
 			settings,
@@ -374,6 +394,7 @@ describe("prompt presets", () => {
 		const events: Array<{ type: string; preset?: string }> = [];
 		const unsubscribe = session.subscribe(event => events.push(event));
 		expect(session.promptPreset).toBe("default");
+		expect(sessionManager.getPromptPreset()).toBeUndefined();
 		expect(originalPrompt).toContain("default system prompt marker");
 		expect(originalPrompt).toContain("default rule marker");
 
@@ -392,5 +413,99 @@ describe("prompt presets", () => {
 		expect(session.agent.state.systemPrompt.join("\n")).toContain("default system prompt marker");
 		expect(refreshWatchdog).toHaveBeenLastCalledWith(expect.stringContaining("default watchdog marker"));
 		unsubscribe();
+	});
+
+	it("uses the newly selected memory scope in the next hot same-model request", async () => {
+		const { cwd, agentDir } = await sandbox();
+		const defaultDir = path.join(agentDir, "prompts", "default");
+		const alternateDir = path.join(agentDir, "prompts", "alternate");
+		await put(defaultDir, "SYSTEM_TEMPLATE.md", "Default persona marker");
+		await put(defaultDir, "preset.yml", "memory: base-global\n");
+		await put(alternateDir, "SYSTEM_TEMPLATE.md", "Alternate persona marker");
+		await put(alternateDir, "preset.yml", "memory: shared-review\n");
+		for (const [name, marker] of [
+			["base-global", "BASE MEMORY MARKER"],
+			["shared-review", "REVIEW MEMORY MARKER"],
+		]) {
+			const file = memoryDocumentPath(agentDir, cwd, "global", name);
+			await put(path.dirname(file), path.basename(file), marker);
+		}
+
+		const authStorage = createInMemoryAuthStorage();
+		authStorages.push(authStorage);
+		const model = getBundledModel("openai", "gpt-5.4");
+		if (!model) throw new Error("Expected bundled GPT-5.4 model");
+		authStorage.keys.setRuntime(model.provider, "offline-test-key");
+		const requests: Context[] = [];
+		const result = await createAgentSession({
+			...bareSessionOptions(),
+			sessionManager: SessionManager.inMemory(cwd),
+			cwd,
+			agentDir,
+			authStorage,
+			settings: Settings.isolated({ "compaction.enabled": false, "memory.backend": "local" }),
+			toolNames: ["read"],
+			model,
+		});
+		const { session } = result;
+		sessions.push(session);
+		session.agent.streamFn = offlineStreamFn(requests);
+
+		await session.prompt("Use the default memory.");
+		await session.waitForIdle();
+		await session.setPromptPreset("alternate");
+		expect(session.model?.provider).toBe(model.provider);
+		expect(session.model?.id).toBe(model.id);
+		await session.prompt("Use the review memory.");
+		await session.waitForIdle();
+
+		const firstSystemPrompt = requests[0]?.systemPrompt?.join("\n") ?? "";
+		const secondSystemPrompt = requests[1]?.systemPrompt?.join("\n") ?? "";
+		expect(firstSystemPrompt).toContain("BASE MEMORY MARKER");
+		expect(firstSystemPrompt).not.toContain("REVIEW MEMORY MARKER");
+		expect(secondSystemPrompt).toContain("REVIEW MEMORY MARKER");
+		expect(secondSystemPrompt).not.toContain("BASE MEMORY MARKER");
+	});
+
+	it("persists the selected persona and resolved memory scope for a resumed session", async () => {
+		const { cwd, agentDir } = await sandbox();
+		await put(path.join(agentDir, "prompts", "default"), "preset.yml", "memory: base-global\n");
+		await put(path.join(agentDir, "prompts", "alternate"), "SYSTEM_TEMPLATE.md", "resumed alternate persona");
+		await put(path.join(agentDir, "prompts", "alternate"), "preset.yml", "memory: shared-review\n");
+		const settings = await Settings.loadIsolated({ cwd, agentDir, inMemory: true });
+		const sessionManager = SessionManager.inMemory(cwd);
+		const create = () =>
+			createAgentSession({
+				...bareSessionOptions(),
+				sessionManager,
+				cwd,
+				agentDir,
+				settings,
+				toolNames: ["read"],
+			});
+		const first = await create();
+		sessions.push(first.session);
+		await first.session.setPromptPreset("alternate");
+		expect(sessionManager.getPromptPreset()).toBe("alternate");
+		expect(sessionManager.getPromptPresetMemory()).toBe("shared-review");
+
+		const resumed = await create();
+		sessions.push(resumed.session);
+		expect(resumed.session.promptPreset).toBe("alternate");
+		expect(resumed.session.promptPresetMemory).toBe("shared-review");
+		expect(resumed.session.agent.state.systemPrompt.join("\n")).toContain("resumed alternate persona");
+
+		const explicitlyDefault = await createAgentSession({
+			...bareSessionOptions(),
+			sessionManager,
+			cwd,
+			agentDir,
+			settings,
+			toolNames: ["read"],
+			promptPreset: "default",
+		});
+		sessions.push(explicitlyDefault.session);
+		expect(explicitlyDefault.session.promptPreset).toBe("default");
+		expect(explicitlyDefault.session.promptPresetMemory).toBe("base-global");
 	});
 });

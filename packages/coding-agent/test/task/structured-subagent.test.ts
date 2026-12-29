@@ -32,6 +32,7 @@ import {
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { liveAfterGc } from "../helpers/gc";
 
@@ -60,6 +61,7 @@ interface SessionOptions {
 	outputSchema?: unknown;
 	outputSchemaMode?: "strict";
 	sessionAgents?: readonly AgentDefinition[];
+	promptPresetMemory?: string;
 }
 
 function session(options: SessionOptions = {}): ToolSession {
@@ -79,6 +81,10 @@ function session(options: SessionOptions = {}): ToolSession {
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getSessionAgents: () => options.sessionAgents ?? [],
+		getAgentSession: () =>
+			options.promptPresetMemory === undefined
+				? undefined
+				: ({ promptPresetMemory: options.promptPresetMemory } as AgentSessionHandle),
 	} as unknown as ToolSession;
 }
 
@@ -288,6 +294,7 @@ describe("structured subagent policy", () => {
 	});
 
 	it("rejects recursion before discovery while allowing isolation and eval tools", async () => {
+		mockDiscovery();
 		const previous = Bun.env.PI_BLOCKED_AGENT;
 		Bun.env.PI_BLOCKED_AGENT = "worker";
 		try {
@@ -345,6 +352,14 @@ describe("structured subagent policy", () => {
 });
 
 describe("structured subagent dispatch", () => {
+	it("forwards the parent's session-local global-memory scope to spawned children", async () => {
+		mockDiscovery();
+		const dispatched = captureDispatch();
+		await settle({ session: session({ promptPresetMemory: "whale" }) });
+
+		expect(dispatched[0]?.promptPresetMemory).toBe("whale");
+	});
+
 	it("forwards parent-authorized model agents and drops the effort hint of a level-tagged one", async () => {
 		mockDiscovery();
 		const inheritedAgent: AgentDefinition = { ...AGENT, name: "m1", model: ["b/y:high"], thinkingLevel: Effort.High };
@@ -877,6 +892,7 @@ describe("session upstream routing inheritance", () => {
 		authStorage.keys.setRuntime("openrouter", "test-key");
 		const { session: parentSession } = await sdkModule.createAgentSession({
 			cwd: dir.path(),
+			agentDir: dir.join("agent"),
 			authStorage,
 			settings: Settings.isolated({ "task.isolation.enabled": false }),
 			sessionManager: SessionManager.inMemory(dir.path()),
@@ -922,6 +938,7 @@ describe("session upstream routing inheritance", () => {
 		});
 		const { session: parentSession } = await sdkModule.createAgentSession({
 			cwd: dir.path(),
+			agentDir: dir.join("agent"),
 			authStorage,
 			settings,
 			sessionManager: SessionManager.inMemory(dir.path()),

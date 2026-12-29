@@ -13,7 +13,12 @@ import editorChunkSystemPrompt from "../prompts/memories/editor_chunk_system.md"
 import editorInputTemplate from "../prompts/memories/editor_input.md" with { type: "text" };
 import editorSystemPrompt from "../prompts/memories/editor_system.md" with { type: "text" };
 import { concreteThinkingLevel, shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
-import { COMPACT_MEMORY_DOCUMENT_CHARS, MAX_MEMORY_DOCUMENT_CHARS, MAX_MEMORY_OUTPUT_CHARS } from "./documents";
+import {
+	COMPACT_MEMORY_DOCUMENT_CHARS,
+	MAX_MEMORY_DOCUMENT_CHARS,
+	MAX_MEMORY_OUTPUT_CHARS,
+	normalizeMemoryName,
+} from "./documents";
 import type { MemoryChange, MemoryEditor } from "./queue";
 
 export { COMPACT_MEMORY_DOCUMENT_CHARS, MAX_MEMORY_DOCUMENT_CHARS, MAX_MEMORY_OUTPUT_CHARS } from "./documents";
@@ -42,7 +47,7 @@ export interface MemoryEditorOptions {
  * inherit a Main session's messages, tools, or other memory documents.
  */
 export function createMemoryEditor({ settings, modelRegistry, sessionId }: MemoryEditorOptions): MemoryEditor {
-	return async (scope, current, changes, signal) => {
+	return async (scope, current, changes, signal, memoryName) => {
 		signal.throwIfAborted();
 		if (scope !== "global" && scope !== "project") {
 			throw new TypeError("Memory editor received an invalid scope");
@@ -77,7 +82,8 @@ export function createMemoryEditor({ settings, modelRegistry, sessionId }: Memor
 		const requestedReasoning = disableReasoning ? undefined : (toReasoningEffort(thinkingLevel) ?? Effort.Low);
 		const contextWindow = model.contextWindow ?? 64_000;
 		const modelMaxTokens = model.maxTokens !== null && model.maxTokens > 0 ? model.maxTokens : MAX_OUTPUT_TOKENS;
-		const requestSessionId = `${sessionId}:memory:${scope}`;
+		const memoryIdentity = memoryName === undefined ? "" : `:${normalizeMemoryName(memoryName)}`;
+		const requestSessionId = `${sessionId}:memory:${scope}${memoryIdentity}`;
 		const tokenizer = new Tokenizer(model);
 		const maxChunkTokens = Math.min(MAX_CHUNK_OUTPUT_TOKENS, modelMaxTokens, Math.floor(contextWindow / 4));
 		if (maxChunkTokens < 512) {

@@ -77,6 +77,17 @@ describe("settings registry", () => {
 		expect(resolved(cfgEvalPy, Settings.isolated())).toEqual([false, "env"]);
 	});
 
+	it("preserves whether isolated settings explicitly opted into an agent directory", async () => {
+		const implicit = Settings.isolated();
+		expect(implicit.hasExplicitAgentDir).toBe(false);
+		expect(implicit.overlay().hasExplicitAgentDir).toBe(false);
+
+		const scoped = await Settings.loadIsolated({ cwd: box.cwd, agentDir: box.agentDir, inMemory: true });
+		expect(scoped.hasExplicitAgentDir).toBe(true);
+		expect(scoped.overlay().hasExplicitAgentDir).toBe(true);
+		expect((await scoped.cloneForCwd(box.cwd)).hasExplicitAgentDir).toBe(true);
+	});
+
 	it("rejects writes whose value does not fit the setting's type", () => {
 		const settings = Settings.isolated({ temperature: 0.2 });
 		const temperature = lookup("temperature");

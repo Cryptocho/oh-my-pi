@@ -153,7 +153,7 @@ export class SessionMemory {
 		if (this.#host.isDisposed()) return;
 		try {
 			await this.#stopActiveBackend();
-			if (this.#memoryAgentDir && this.#memoryTaskDepth === 0 && !this.#host.isDisposed()) {
+			if (this.#memoryAgentDir && !this.#host.isDisposed()) {
 				const backend = await resolveMemoryBackend(this.#host.settings);
 				this.#activeBackend = backend;
 				await backend.start({

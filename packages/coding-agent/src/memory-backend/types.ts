@@ -62,6 +62,8 @@ export interface MemoryBackendOperationContext {
 	agentDir: string;
 	cwd: string;
 	session?: AgentSession;
+	/** Captured by a runtime operation before any asynchronous backend lookup; null is the default global document. */
+	promptPresetMemory?: string | null;
 }
 
 export interface MemoryRuntimeContext {
@@ -110,6 +112,7 @@ export interface MemoryBackend {
 		session?: AgentSession,
 		taskDepth?: number,
 		sessionManager?: SessionManager,
+		memoryName?: string,
 	): Promise<string | undefined>;
 
 	/** Clear local project memory by default, or the global documents when requested. */

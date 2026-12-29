@@ -446,6 +446,10 @@ export interface AgentSessionConfig {
 	advisorConfigs?: AdvisorConfig[];
 	/** Initial user prompt preset for this in-memory session. */
 	promptPreset?: string;
+	/** Agent directory that owns this session's prompt presets. */
+	promptPresetAgentDir?: string;
+	/** Prompt preset's shared memory name; undefined keeps the existing global memory. */
+	promptPresetMemory?: string;
 	/** Refreshes the preset-managed advisor WATCHDOG.md block on selection changes. */
 	applyPromptPreset?: (preset: string) => Promise<void>;
 	/** Config problems collected during WATCHDOG.yml discovery. */

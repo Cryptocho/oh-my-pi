@@ -168,7 +168,7 @@ import {
 } from "../async";
 import { planParallel } from "../auto-parallel/planner";
 import { reset as resetCapabilities } from "../capability";
-import { DEFAULT_PROMPT_PRESET } from "../prompt-presets";
+import { DEFAULT_PROMPT_PRESET, resolvePromptPresetConfig } from "../prompt-presets";
 import type { SessionAccountPoolScope } from "../config/account-pools";
 import type { ModelRegistry } from "../config/model-registry";
 import {
@@ -739,7 +739,12 @@ import { cfgInterruptMode } from "../modes/settings";
 import { cfgFollowUpMode } from "../modes/settings";
 import { cfgSteeringMode } from "../modes/settings";
 import { cfgDisabledProviders, cfgModelRoles, type SessionModelPreset } from "../config/model-settings";
-import { sameSessionModelPreset } from "../config/model-presets";
+import {
+	applyPromptPresetModelLink,
+	formatModelPresetSwitch,
+	preflightModelPreset,
+	sameSessionModelPreset,
+} from "../config/model-presets";
 import { cfgEvalJs, cfgEvalPy, cfgEvalToolsEnabled, cfgEvalWorkpoolFreshAgents } from "../eval/settings";
 import type { SkillsSettings } from "../extensibility/settings";
 import {
@@ -1397,6 +1402,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#goalRuntime: GoalRuntime;
 	readonly #advisors: SessionAdvisors;
 	#promptPreset = DEFAULT_PROMPT_PRESET;
+	#promptPresetAgentDir: string;
+	#promptPresetMemory: string | undefined;
+	#promptPresetChangeTail: Promise<void> = Promise.resolve();
 	#applyPromptPreset: ((preset: string) => Promise<void>) | undefined;
 	/** Resolves once the resume-time advisor spend backfill settles. */
 	#advisorCostRestore: Promise<void> = Promise.resolve();
@@ -2611,6 +2619,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.settings = config.settings;
 		this.memoryAgentDir = config.memoryAgentDir;
 		this.#promptPreset = config.promptPreset ?? DEFAULT_PROMPT_PRESET;
+		this.#promptPresetAgentDir = config.promptPresetAgentDir ?? this.settings.getAgentDir();
+		this.#promptPresetMemory = config.promptPresetMemory;
 		this.#applyPromptPreset = config.applyPromptPreset;
 		this.#restoreSamplingOverrides();
 		this.#ownsCostGate = config.costGate === undefined;
@@ -2821,6 +2831,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const result = this.#bash.withBranchTransition(operation);
 				// The cut branch may hold the live preset's entry: record it where the session now continues.
 				this.#recordModelPreset();
+				this.#recordPromptPreset();
 				return result;
 			},
 			getGoalModeState: () => this.#goalModeState,
@@ -3269,6 +3280,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#modelRoleAllowedProvider = config.modelRoleAllowedProvider;
 		this.#inheritServiceTiers = config.inheritServiceTiers === true;
 		this.#agentKind = config.agentKind ?? "main";
+		this.#recordPromptPreset();
 		if (this.#modelRoleSyncRole) {
 			this.#lastRoleSettingsRevision = this.settings.revision;
 			this.#lastSyncedRoleSignature = this.#roleChainSignature(
@@ -14578,6 +14590,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.sessionManager.appendModelPreset(preset ?? null);
 	}
 
+	#recordPromptPreset(): void {
+		const recorded = this.sessionManager.getPromptPresetEntry();
+		if (
+			recorded === undefined &&
+			this.#promptPreset === DEFAULT_PROMPT_PRESET &&
+			this.#promptPresetMemory === undefined
+		) {
+			return;
+		}
+		if (recorded?.preset === this.#promptPreset && recorded.memory === (this.#promptPresetMemory ?? null)) {
+			return;
+		}
+		this.sessionManager.appendPromptPreset(this.#promptPreset, this.#promptPresetMemory);
+	}
+
 	/**
 	 * Start a new session, optionally with initial messages and parent tracking.
 	 * Clears all messages and starts a new session.
@@ -16940,6 +16967,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		using _transition = this.#beginSessionTransition();
 		const previousSessionFile = this.sessionManager.getSessionFile();
 		const previousPromptPreset = this.#promptPreset;
+		const previousPromptPresetMemory = this.#promptPresetMemory;
 		const switchingToDifferentSession = previousSessionFile
 			? path.resolve(previousSessionFile) !== path.resolve(sessionPath)
 			: true;
@@ -17223,10 +17251,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Refresh the workspace-roots block to match the resumed session's directory set.
 			// Wrapped so a rebuild failure (e.g. a gate that intentionally fails in tests)
 			// doesn't roll back an otherwise-successful session switch.
-			if (switchingToDifferentSession) await this.#resetPromptPresetForNewSession();
+			if (switchingToDifferentSession) {
+				const presetEntry = this.sessionManager.getPromptPresetEntry();
+				const savedMemory =
+					presetEntry?.memory === null ||
+					(typeof presetEntry?.memory === "string" && presetEntry.memory.trim() !== "")
+						? presetEntry.memory
+						: undefined;
+				await this.#restorePromptPreset(presetEntry?.preset ?? DEFAULT_PROMPT_PRESET, savedMemory);
+			}
 			this.#restartHeads();
 			try {
-				await this.proposeHeadRefresh();
+				await this.forceHeadFold();
 			} catch (refreshErr) {
 				logger.warn("Failed to refresh system prompt after session switch", {
 					targetSessionFile: sessionPath,
@@ -17275,8 +17311,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.sessionManager.restoreSessionClaim(previousSessionClaim, previousSessionState.sessionFile);
 			}
 			this.sessionManager.restoreState(previousSessionState);
-			if (this.#promptPreset !== previousPromptPreset) {
+			if (this.#promptPreset !== previousPromptPreset || this.#promptPresetMemory !== previousPromptPresetMemory) {
 				this.#promptPreset = previousPromptPreset;
+				this.#promptPresetMemory = previousPromptPresetMemory;
 				try {
 					await this.#applyPromptPreset?.(previousPromptPreset);
 				} catch (restoreError) {
@@ -19309,24 +19346,80 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#advisors.reloadConfigs();
 	}
 
-	/** The preset currently active for this session; it is not persisted to session files. */
+	/** The prompt preset currently active for this session, restored from its transcript on resume. */
 	get promptPreset(): string {
 		return this.#promptPreset;
 	}
 
-	/** Switches this session's preset, refreshes watchdog instructions, and proposes a prompt rebuild. */
+	/** The selected preset's shared memory name; undefined uses the existing global memory. */
+	get promptPresetMemory(): string | undefined {
+		return this.#promptPresetMemory;
+	}
+
+	/** Agent directory containing this session's selectable prompt presets. */
+	get promptPresetAgentDir(): string {
+		return this.#promptPresetAgentDir;
+	}
+
+	/** Switches this session's preset, applies any linked model preset locally, and forces a prompt rebuild. */
 	async setPromptPreset(preset: string): Promise<void> {
-		if (preset === this.#promptPreset) return;
+		await this.#withPromptPresetChange(() => this.#selectPromptPreset(preset, { applyLinkedModelPreset: true }));
+	}
+
+	async #withPromptPresetChange<T>(operation: () => Promise<T>): Promise<T> {
+		const previous = this.#promptPresetChangeTail;
+		const gate = Promise.withResolvers<void>();
+		this.#promptPresetChangeTail = previous.then(() => gate.promise);
+		await previous;
+		try {
+			return await operation();
+		} finally {
+			gate.resolve();
+		}
+	}
+
+	async #selectPromptPreset(
+		preset: string,
+		options: {
+			applyLinkedModelPreset: boolean;
+			force?: boolean;
+			refresh?: boolean;
+			memory?: string | null;
+		},
+	): Promise<void> {
+		if (!options.force && preset === this.#promptPreset) return;
+		const presetConfig = await resolvePromptPresetConfig(this.#promptPresetAgentDir, preset);
+		const linkedModelPreset =
+			options.applyLinkedModelPreset && this.#agentKind === "main" ? presetConfig.modelPreset : undefined;
+		if (linkedModelPreset) {
+			const preflight = preflightModelPreset(this.settings, this, linkedModelPreset);
+			if (preflight.kind !== "switched") {
+				throw new Error(formatModelPresetSwitch(linkedModelPreset, preflight));
+			}
+		}
+
 		const previous = this.#promptPreset;
+		const previousMemory = this.#promptPresetMemory;
+		const nextMemory = Object.hasOwn(options, "memory") ? (options.memory ?? undefined) : presetConfig.memory;
 		this.#promptPreset = preset;
+		this.#promptPresetMemory = nextMemory;
 		try {
 			await this.#applyPromptPreset?.(preset);
-			await this.proposeHeadRefresh();
+			if (options.refresh !== false) await this.forceHeadFold();
+			if (linkedModelPreset) {
+				const result = await applyPromptPresetModelLink(this.settings, this, linkedModelPreset);
+				if (result.kind !== "switched") {
+					throw new Error(formatModelPresetSwitch(linkedModelPreset, result));
+				}
+			}
+			this.#recordPromptPreset();
 			this.#emit({ type: "prompt_preset_changed", preset });
 		} catch (error) {
 			this.#promptPreset = previous;
+			this.#promptPresetMemory = previousMemory;
 			try {
 				await this.#applyPromptPreset?.(previous);
+				if (options.refresh !== false) await this.forceHeadFold();
 			} catch (restoreError) {
 				logger.warn("Failed to restore prompt preset after a failed switch", { error: String(restoreError) });
 			}
@@ -19340,12 +19433,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #resetPromptPresetForNewSession(): Promise<void> {
-		this.#promptPreset = DEFAULT_PROMPT_PRESET;
 		try {
-			await this.#applyPromptPreset?.(this.#promptPreset);
+			await this.#withPromptPresetChange(() =>
+				this.#selectPromptPreset(DEFAULT_PROMPT_PRESET, { applyLinkedModelPreset: true, force: true }),
+			);
 		} catch (error) {
 			logger.warn("Failed to refresh the default prompt preset for a new session", { error: String(error) });
 		}
+	}
+
+	async #restorePromptPreset(preset: string, memory?: string | null): Promise<void> {
+		await this.#withPromptPresetChange(() =>
+			this.#selectPromptPreset(preset, {
+				applyLinkedModelPreset: false,
+				force: true,
+				refresh: false,
+				...(memory !== undefined ? { memory } : {}),
+			}),
+		);
 	}
 
 	/**

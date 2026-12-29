@@ -5,6 +5,8 @@ import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
 import { startMemoryQueue, type MemoryChange, type MemoryScope } from "@oh-my-pi/pi-coding-agent/memories/queue";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { memoryDocumentPath } from "@oh-my-pi/pi-coding-agent/memories/documents";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 
 let temp: TempDir;
@@ -87,6 +89,39 @@ describe("local LearnTool", () => {
 			expect(project?.memory).toContain("[REDACTED]");
 			expect(project?.context).toBe("context directive");
 			expect(global?.memory).toBe("This cross-project preference is durable.");
+		} finally {
+			stop();
+		}
+	});
+
+	it("keeps an in-flight Learn tool's named global target after the session switches presets", async () => {
+		let activeMemory: string | undefined = "whale";
+		const parent = {
+			get promptPresetMemory() {
+				return activeMemory;
+			},
+		} as AgentSessionHandle;
+		const current: ToolSession = { ...session(), getAgentSession: () => parent };
+		const tool = new LearnTool(current);
+
+		const stop = startMemoryQueue(
+			agentDir,
+			cwd,
+			async (_scope, _current, changes, _signal, memoryName) => {
+				return `${memoryName ?? "default"}:${changes.map(change => change.memory).join(",")}`;
+			},
+			{ memoryName: "whale" },
+		);
+		try {
+			const saving = tool.execute("named", { memory: "saved under its original preset", scope: "global" });
+			activeMemory = "review";
+			await saving;
+			const whalePath = memoryDocumentPath(agentDir, cwd, "global", "whale");
+			const deadline = Date.now() + 3_000;
+			while (!(await Bun.file(whalePath).exists()) && Date.now() < deadline) await Bun.sleep(10);
+			expect(await Bun.file(whalePath).exists()).toBe(true);
+			expect(await Bun.file(whalePath).text()).toBe("whale:saved under its original preset");
+			expect(await Bun.file(memoryDocumentPath(agentDir, cwd, "global", "review")).exists()).toBe(false);
 		} finally {
 			stop();
 		}

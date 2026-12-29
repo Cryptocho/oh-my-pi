@@ -124,7 +124,14 @@ export class LearnTool implements AgentTool<typeof learnSchema> {
 		const scope: MemoryScope = params.scope;
 		const change = sanitizeMemoryChange({ memory: params.memory, context: params.context });
 		if (!change.memory) throw new Error("Lesson was empty after sanitization; nothing queued.");
-		enqueueMemoryChange(this.session.settings.getAgentDir(), this.session.cwd, scope, change);
+		const memoryName = this.session.getAgentSession?.()?.promptPresetMemory;
+		enqueueMemoryChange(
+			this.session.settings.getAgentDir(),
+			this.session.cwd,
+			scope,
+			change,
+			scope === "global" ? memoryName : undefined,
+		);
 		return `Lesson queued for ${scope} memory`;
 	}
 }

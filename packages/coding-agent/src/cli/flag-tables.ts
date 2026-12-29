@@ -47,6 +47,8 @@ const STRING_FIELDS = {
 	"--slow": "slow",
 	/** Start on a saved model preset's roles and default thinking level (ephemeral). */
 	"--preset": "preset",
+	/** Start with a named user prompt preset. */
+	"--promptpreset": "promptPreset",
 	"--api-key": "apiKey",
 	"--system-prompt": "systemPrompt",
 	"--system-prompt-template": "systemPromptTemplate",

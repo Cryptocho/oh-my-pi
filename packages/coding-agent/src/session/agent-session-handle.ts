@@ -152,6 +152,8 @@ export interface AgentSessionHandle {
 	readonly hasPendingWake: boolean;
 	/** Whether this conversation's durable Imagine-mode marker is active on its current branch. */
 	readonly imagineModeEnabled: boolean;
+	/** Named global-memory document selected by this session's active prompt preset. */
+	readonly promptPresetMemory?: string;
 	/** Agent directory backing this session's local memory, when configured. */
 	readonly memoryAgentDir?: string;
 	/** Set the durable, conversation-local Imagine mode on the current branch. */

@@ -18,7 +18,7 @@ function reset(): void {
 beforeEach(reset);
 afterEach(reset);
 
-function registerLocal(cwd: string, id: string): void {
+function registerLocal(cwd: string, id: string, promptPresetMemory?: string): void {
 	AgentRegistry.global().register({
 		id,
 		displayName: id,
@@ -26,6 +26,7 @@ function registerLocal(cwd: string, id: string): void {
 		sessionFile: null,
 		session: {
 			sessionManager: { getCwd: () => cwd, getSessionId: () => id },
+			promptPresetMemory,
 			settings: Settings.isolated({ "memory.backend": "local" }),
 		} as unknown as AgentSession,
 	});
@@ -44,12 +45,13 @@ async function withAgentDir(fn: (root: string, agentDir: string) => Promise<void
 	}
 }
 
-function memorySessionContext(cwd: string, memoryAgentDir?: string): ResolveContext {
+function memorySessionContext(cwd: string, memoryAgentDir?: string, promptPresetMemory?: string): ResolveContext {
 	const session = {
 		cwd,
 		settings: Settings.isolated({ "memory.backend": "local" }),
 		getSessionFile: () => null,
-		getAgentSession: () => ({ imagineModeEnabled: true, memoryAgentDir }) as unknown as AgentSessionHandle,
+		getAgentSession: () =>
+			({ imagineModeEnabled: true, memoryAgentDir, promptPresetMemory }) as unknown as AgentSessionHandle,
 	} as unknown as ToolSession;
 	return sessionResolveContext(session);
 }
@@ -75,6 +77,27 @@ describe("MemoryProtocolHandler", () => {
 			expect((await router.resolve(`memory://root/${path.basename(projectPath)}`, { cwd })).content).toBe(
 				"Project note.",
 			);
+		});
+	});
+
+	it("resolves memory://global against the caller's selected named global document", async () => {
+		await withAgentDir(async (root, agentDir) => {
+			const cwd = path.join(root, "project");
+			const whalePath = memoryDocumentPath(agentDir, cwd, "global", "whale");
+			const defaultPath = memoryDocumentPath(agentDir, cwd, "global");
+			await Bun.write(whalePath, "Whale-only memory.");
+			await Bun.write(defaultPath, "Default global memory.");
+			const context = memorySessionContext(cwd, agentDir, "whale");
+			const router = InternalUrlRouter.instance();
+			expect(router.locateSync("memory://global", context)).toBe(whalePath);
+			expect((await router.resolve("memory://global", context)).content).toBe("Whale-only memory.");
+			expect((await router.resolve(`memory://global/${path.basename(whalePath)}`, context)).content).toBe(
+				"Whale-only memory.",
+			);
+			await expect(router.resolve(`memory://global/${path.basename(defaultPath)}`, context)).rejects.toThrow(
+				"only exposes",
+			);
+			expect((await router.resolve("memory://global")).content).toBe("Default global memory.");
 		});
 	});
 

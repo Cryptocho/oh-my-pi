@@ -24,6 +24,9 @@ export const launchHelp = {
 		preset: Flags.string({
 			description: "Start on a saved model preset (its role models and default thinking level)",
 		}),
+		promptpreset: Flags.string({
+			description: "Start with a user prompt preset; preset.yml may link modelPreset and memory",
+		}),
 		goal: Flags.string({
 			description:
 				"Start fresh in goal mode (interactive only; bypasses autoResume; no positional prompt or explicit resume)",
@@ -178,6 +181,7 @@ export const launchHelp = {
 		`# Create a shell shortcut for a work profile\n  ${APP_NAME} --profile work --alias omp-work`,
 		`# Use different model (fuzzy matching)\n  ${APP_NAME} --model opus "Help me refactor this code"`,
 		`# Start on a saved model preset\n  ${APP_NAME} --preset deep "Help me refactor this code"`,
+		`# Start with a prompt preset\n  ${APP_NAME} --promptpreset review "Review the current changes"`,
 		`# Limit model cycling to specific models\n  ${APP_NAME} --models claude-sonnet,claude-haiku,gpt-4o`,
 		`# Export a session file to HTML\n  ${APP_NAME} --export ~/.omp/agent/sessions/--path--/session.jsonl`,
 	],

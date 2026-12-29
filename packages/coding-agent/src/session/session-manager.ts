@@ -93,6 +93,7 @@ import {
 	lastSelfSelectedLeafId,
 	type NewSessionOptions,
 	isAutomaticForkTrigger,
+	type PromptPresetEntry,
 	type SessionForkTrigger,
 	parseSessionOrigin,
 	type ResetBoundaryEntry,
@@ -116,6 +117,7 @@ import {
 	type TtsrInjectionEntry,
 	type UsageStatistics,
 } from "./session-entries";
+import { isPromptPresetName } from "../prompt-presets";
 import { readSessionHeaderIdSync } from "./session-header-id";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
@@ -639,6 +641,7 @@ function isDraftOnlyMetadataEntry(entry: SessionEntry): boolean {
 		case "thinking_level_change":
 		case "service_tier_change":
 		case "model_preset":
+		case "prompt_preset":
 		case "mode_change":
 		case "credential_pin":
 			return true;
@@ -4894,6 +4897,38 @@ export class SessionManager {
 		this.#recordEntry({ type: "model_preset", ...this.#freshEntryFields(), ...(preset ?? { preset: null }) });
 	}
 
+	/** Append the selected prompt preset as a child of the current leaf, then advance the leaf. */
+	appendPromptPreset(preset: string, memory?: string): void {
+		this.#recordEntry({
+			type: "prompt_preset",
+			...this.#freshEntryFields(),
+			preset,
+			memory: memory ?? null,
+		});
+	}
+
+	/** The prompt preset recorded by the active branch, or undefined for legacy sessions. */
+	getPromptPresetEntry(): PromptPresetEntry | undefined {
+		const entry = this.getBranch().findLast(candidate => candidate.type === "prompt_preset");
+		return entry?.type === "prompt_preset" && isPromptPresetName(entry.preset) ? entry : undefined;
+	}
+
+	getPromptPreset(): string | undefined {
+		return this.getPromptPresetEntry()?.preset;
+	}
+
+	/**
+	 * The active prompt preset's saved memory scope. `null` means explicit global
+	 * memory; `undefined` means the session predates saved scopes.
+	 */
+	getPromptPresetMemory(): string | null | undefined {
+		const entry = this.getPromptPresetEntry();
+		if (entry?.type !== "prompt_preset" || !Object.hasOwn(entry, "memory")) return undefined;
+		return entry.memory === null || (typeof entry.memory === "string" && entry.memory.trim() !== "")
+			? entry.memory
+			: undefined;
+	}
+
 	/**
 	 * The model preset the active branch last recorded: `null` when it left its preset, undefined
 	 * when it never recorded one. A session file can hold anything: malformed entries are skipped,
@@ -5466,7 +5501,10 @@ export class SessionManager {
 		const children = this.#index.childrenOf(entryId);
 		const canReparentChildren = children.every(
 			child =>
-				child.type === "service_tier_change" || child.type === "model_preset" || child.type === "sampling_change",
+				child.type === "service_tier_change" ||
+				child.type === "model_preset" ||
+				child.type === "prompt_preset" ||
+				child.type === "sampling_change",
 		);
 		let leafId = entry.parentId;
 		if (canReparentChildren) {

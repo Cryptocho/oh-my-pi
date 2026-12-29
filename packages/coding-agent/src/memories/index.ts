@@ -4,7 +4,7 @@ import { cfgMemoriesSummaryInjectionTokenLimit } from "./settings";
 import type { Settings } from "../config/settings";
 import { createMemoryEditor } from "./editor";
 import { clearMemoryQueue, startMemoryQueue } from "./queue";
-import { getMemoryRoot, readMemoryDocument } from "./documents";
+import { getMemoryRoot, memoryDocumentPath, normalizeMemoryName, readMemoryDocument } from "./documents";
 import type { MemoryScope } from "./queue";
 import readPathTemplate from "../prompts/memories/read-path.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
@@ -18,10 +18,12 @@ export {
 } from "./documents";
 export type { StoredProjectMemory } from "./documents";
 export { sanitizeMemoryChange } from "./documents";
+export { normalizeMemoryName } from "./documents";
 export { enqueueMemoryChange, clearMemoryQueue, startMemoryQueue } from "./queue";
 export type { MemoryChange, MemoryScope } from "./queue";
 
 interface MemoryInstructionSession {
+	promptPresetMemory?: string;
 	sessionManager: Pick<
 		AgentSession["sessionManager"],
 		"getSessionFile" | "getBranch" | "appendCustomEntry" | "getSessionId"
@@ -42,31 +44,53 @@ interface CachedMemoryInstructions {
 interface MemoryCacheKey {
 	sessionFile: string | undefined;
 	projectRoot: string;
+	globalDocumentPath: string;
 	sessionId: string;
 }
 
 interface PersistedMemoryDocumentSnapshot extends MemoryDocumentSnapshot {
 	root: string;
+	globalDocumentPath?: string;
 }
 
 const MEMORY_SNAPSHOT_ENTRY_TYPE = "local-memory-document-snapshot";
 const memoryInstructionsBySession = new WeakMap<MemoryInstructionSession, CachedMemoryInstructions>();
 
-function getMemoryCacheKey(session: MemoryInstructionSession, projectRoot: string): MemoryCacheKey {
+function getMemoryCacheKey(
+	session: MemoryInstructionSession,
+	projectRoot: string,
+	globalDocumentPath: string,
+): MemoryCacheKey {
 	return {
 		sessionFile: session.sessionManager.getSessionFile() ?? undefined,
 		projectRoot,
+		globalDocumentPath,
 		sessionId: session.sessionManager.getSessionId(),
 	};
 }
 
+function selectedMemoryName(
+	session: MemoryInstructionSession | undefined,
+	fallback: string | undefined,
+): string | undefined {
+	if (session && "promptPresetMemory" in session) return session.promptPresetMemory;
+	return fallback;
+}
+
 function sameMemoryCacheKey(a: MemoryCacheKey, b: MemoryCacheKey): boolean {
-	return a.sessionFile === b.sessionFile && a.projectRoot === b.projectRoot && a.sessionId === b.sessionId;
+	return (
+		a.sessionFile === b.sessionFile &&
+		a.projectRoot === b.projectRoot &&
+		a.globalDocumentPath === b.globalDocumentPath &&
+		a.sessionId === b.sessionId
+	);
 }
 
 function readPersistedMemoryDocumentSnapshot(
 	session: MemoryInstructionSession,
 	projectRoot: string,
+	globalDocumentPath: string,
+	defaultGlobalDocument: boolean,
 ): MemoryDocumentSnapshot | undefined {
 	const branch = session.sessionManager.getBranch();
 	for (let i = branch.length - 1; i >= 0; i--) {
@@ -74,6 +98,11 @@ function readPersistedMemoryDocumentSnapshot(
 		if (entry.type !== "custom" || entry.customType !== MEMORY_SNAPSHOT_ENTRY_TYPE) continue;
 		const value: unknown = entry.data;
 		if (!isPersistedMemoryDocumentSnapshot(value) || value.root !== projectRoot) return undefined;
+		if (value.globalDocumentPath !== undefined) {
+			if (value.globalDocumentPath !== globalDocumentPath) return undefined;
+		} else if (!defaultGlobalDocument) {
+			return undefined;
+		}
 		return { global: value.global, project: value.project };
 	}
 	return undefined;
@@ -81,9 +110,17 @@ function readPersistedMemoryDocumentSnapshot(
 
 function isPersistedMemoryDocumentSnapshot(value: unknown): value is PersistedMemoryDocumentSnapshot {
 	if (typeof value !== "object" || value === null) return false;
-	const snapshot = value as { root?: unknown; global?: unknown; project?: unknown };
+	const snapshot = value as {
+		root?: unknown;
+		global?: unknown;
+		project?: unknown;
+		globalDocumentPath?: unknown;
+	};
 	return (
-		typeof snapshot.root === "string" && typeof snapshot.global === "string" && typeof snapshot.project === "string"
+		typeof snapshot.root === "string" &&
+		typeof snapshot.global === "string" &&
+		typeof snapshot.project === "string" &&
+		(snapshot.globalDocumentPath === undefined || typeof snapshot.globalDocumentPath === "string")
 	);
 }
 
@@ -91,9 +128,10 @@ async function readMemoryDocumentSnapshot(
 	agentDir: string,
 	cwd: string,
 	settings: Settings,
+	memoryName?: string,
 ): Promise<MemoryDocumentSnapshot> {
 	const [global, project] = await Promise.all([
-		readMemoryDocument(agentDir, cwd, "global"),
+		readMemoryDocument(agentDir, cwd, "global", memoryName),
 		readMemoryDocument(agentDir, cwd, "project"),
 	]);
 	return fitMemoryDocuments(global, project, cfgMemoriesSummaryInjectionTokenLimit.get(settings));
@@ -163,20 +201,41 @@ export async function buildMemoryToolDeveloperInstructions(
 	cwd: string,
 	settings: Settings,
 	session?: MemoryInstructionSession,
+	memoryName?: string,
 ): Promise<string | undefined> {
+	const resolvedMemoryName = selectedMemoryName(session, memoryName);
+	if (resolvedMemoryName !== undefined) normalizeMemoryName(resolvedMemoryName);
 	const projectRoot = getMemoryRoot(agentDir, cwd);
+	const globalDocumentPath = memoryDocumentPath(agentDir, cwd, "global", resolvedMemoryName);
+	const defaultGlobalDocument = resolvedMemoryName === undefined;
 	if (!session) {
-		return renderMemoryDocumentSnapshot(await readMemoryDocumentSnapshot(agentDir, cwd, settings));
+		return renderMemoryDocumentSnapshot(
+			await readMemoryDocumentSnapshot(agentDir, cwd, settings, resolvedMemoryName),
+		);
 	}
 
-	const key = getMemoryCacheKey(session, projectRoot);
+	const key = getMemoryCacheKey(session, projectRoot, globalDocumentPath);
 	const cached = memoryInstructionsBySession.get(session);
 	if (cached && sameMemoryCacheKey(cached.key, key)) return cached.value;
 
-	const persisted = readPersistedMemoryDocumentSnapshot(session, projectRoot);
-	const snapshot = persisted ?? (await readMemoryDocumentSnapshot(agentDir, cwd, settings));
-	if (!persisted && sameMemoryCacheKey(key, getMemoryCacheKey(session, projectRoot))) {
-		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root: projectRoot, ...snapshot });
+	const persisted = readPersistedMemoryDocumentSnapshot(
+		session,
+		projectRoot,
+		globalDocumentPath,
+		defaultGlobalDocument,
+	);
+	const snapshot = persisted ?? (await readMemoryDocumentSnapshot(agentDir, cwd, settings, resolvedMemoryName));
+	const currentMemoryName = selectedMemoryName(session, memoryName);
+	const currentGlobalPath = memoryDocumentPath(agentDir, cwd, "global", currentMemoryName);
+	if (!sameMemoryCacheKey(key, getMemoryCacheKey(session, projectRoot, currentGlobalPath))) {
+		return buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, session, memoryName);
+	}
+	if (!persisted) {
+		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, {
+			root: projectRoot,
+			globalDocumentPath,
+			...snapshot,
+		});
 	}
 	return cacheMemoryInstructions(session, key, snapshot);
 }
@@ -188,18 +247,29 @@ export function startMemoryStartupTask(options: {
 	modelRegistry: ModelRegistry;
 	agentDir: string;
 	taskDepth: number;
+	memoryName?: string;
 }): () => void {
-	if (options.taskDepth > 0 || options.session.isDisposed) return () => {};
+	if (options.session.isDisposed) return () => {};
 	const cwd = options.session.sessionManager.getCwd();
 	const edit = createMemoryEditor({
 		settings: options.settings,
 		modelRegistry: options.modelRegistry,
 		sessionId: options.session.sessionId,
 	});
-	return startMemoryQueue(options.agentDir, cwd, edit);
+	const memoryName = Object.hasOwn(options, "memoryName") ? options.memoryName : options.session.promptPresetMemory;
+	return startMemoryQueue(options.agentDir, cwd, edit, {
+		memoryName,
+		includeProject: options.taskDepth === 0,
+		compactOnStart: options.taskDepth === 0,
+	});
 }
 
 /** Clear one scoped editable document; legacy files remain preserved on disk. */
-export function clearMemoryData(agentDir: string, cwd: string, scope: MemoryScope = "project"): void {
-	clearMemoryQueue(agentDir, cwd, scope);
+export function clearMemoryData(
+	agentDir: string,
+	cwd: string,
+	scope: MemoryScope = "project",
+	memoryName?: string,
+): void {
+	clearMemoryQueue(agentDir, cwd, scope, memoryName);
 }

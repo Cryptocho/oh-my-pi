@@ -32,7 +32,6 @@ import type {
 const PROJECT_NAMESPACE = "root";
 const GLOBAL_NAMESPACE = "global";
 const PROJECTS_NAMESPACE = "projects";
-const GLOBAL_DOCUMENT = "global.md";
 
 interface ProjectMemoryRoot {
 	cwd: string;
@@ -82,9 +81,10 @@ interface MemoryCaller {
 
 function resolveMemoryCaller(context?: ResolveContext): MemoryCaller {
 	if (!context) return { session: undefined, backend: undefined };
-	const session = findCallerSession(context);
+	const session = context.session?.getAgentSession?.() ?? findCallerSession(context);
 	if (session && isLocalAgentSession(session)) {
-		return { session, backend: cfgMemoryBackend.get(session.settings) };
+		const settings = session.settings ?? context.settings;
+		return { session, backend: settings ? cfgMemoryBackend.get(settings) : undefined };
 	}
 	if (session) return { session, backend: context.settings ? cfgMemoryBackend.get(context.settings) : undefined };
 	if (context.sessionFile !== undefined || context.sessionId !== undefined) {
@@ -106,10 +106,25 @@ function resolveMemoryUrlToPath(url: InternalUrl, root: string, defaultFile: str
 		throw new Error(`Invalid URL encoding in memory path: ${url.href}`);
 	}
 	validateRelativePath(relativePath, "memory");
-	if (global && relativePath !== GLOBAL_DOCUMENT) {
-		throw new Error(`Global memory only exposes ${GLOBAL_DOCUMENT}: ${url.href}`);
+	if (global && relativePath !== defaultFile) {
+		throw new Error(`Global memory only exposes ${defaultFile}: ${url.href}`);
 	}
 	return path.resolve(root, relativePath);
+}
+
+function globalMemoryDocument(
+	agentDir: string,
+	context: ResolveContext | undefined,
+	session: AgentSessionHandle | undefined,
+): string {
+	return path.basename(
+		memoryDocumentPath(
+			agentDir,
+			context?.cwd ?? session?.sessionManager.getCwd() ?? "",
+			"global",
+			session?.promptPresetMemory,
+		),
+	);
 }
 
 async function locateInRoot(
@@ -207,7 +222,12 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 		const global = namespace === GLOBAL_NAMESPACE;
 		const agentDir = context?.memoryAgentDir ?? getAgentDir();
 		const roots = global
-			? [{ root: getMemoriesDir(agentDir), defaultFile: GLOBAL_DOCUMENT }]
+			? [
+					{
+						root: getMemoriesDir(agentDir),
+						defaultFile: globalMemoryDocument(agentDir, context, caller.session),
+					},
+				]
 			: projectMemoryRootsForContext(context, caller.session, agentDir).map(project => ({
 					root: project.root,
 					defaultFile: path.basename(memoryDocumentPath(agentDir, project.cwd, "project")),
@@ -226,16 +246,22 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 		return wouldBe.target;
 	}
 
-	locateSync(url: InternalUrl): string | undefined {
+	locateSync(url: InternalUrl, context?: ResolveContext): string | undefined {
 		try {
 			const namespace = url.rawHost || url.hostname;
+			const caller = resolveMemoryCaller(context);
+			const agentDir = context?.memoryAgentDir ?? getAgentDir();
 			if (namespace === GLOBAL_NAMESPACE) {
-				return resolveMemoryUrlToPath(url, getMemoriesDir(getAgentDir()), GLOBAL_DOCUMENT, true);
+				return resolveMemoryUrlToPath(
+					url,
+					getMemoriesDir(agentDir),
+					globalMemoryDocument(agentDir, context, caller.session),
+					true,
+				);
 			}
 			if (namespace === PROJECTS_NAMESPACE) return undefined;
 			if (namespace !== PROJECT_NAMESPACE) return undefined;
-			const agentDir = getAgentDir();
-			for (const project of projectMemoryRootsFromRegistry()) {
+			for (const project of projectMemoryRootsForContext(context, caller.session, agentDir)) {
 				const defaultFile = path.basename(memoryDocumentPath(agentDir, project.cwd, "project"));
 				const target = resolveMemoryUrlToPath(url, project.root, defaultFile);
 				return target;
@@ -293,7 +319,12 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 		const global = namespace === GLOBAL_NAMESPACE;
 		const agentDir = context?.memoryAgentDir ?? getAgentDir();
 		const roots = global
-			? [{ root: getMemoriesDir(agentDir), defaultFile: GLOBAL_DOCUMENT }]
+			? [
+					{
+						root: getMemoriesDir(agentDir),
+						defaultFile: globalMemoryDocument(agentDir, context, caller.session),
+					},
+				]
 			: projectMemoryRootsForContext(context, caller.session, agentDir).map(project => ({
 					root: project.root,
 					defaultFile: path.basename(memoryDocumentPath(agentDir, project.cwd, "project")),

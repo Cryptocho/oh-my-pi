@@ -758,6 +758,7 @@ describe("remote desktop controller", () => {
 					getBranch: () => [],
 				},
 				settings: { getAgentDir: () => agentDir },
+				promptPresetAgentDir: agentDir,
 				messages: [],
 				isStreaming: false,
 				getQueuedMessages: () => queuedMessages,
