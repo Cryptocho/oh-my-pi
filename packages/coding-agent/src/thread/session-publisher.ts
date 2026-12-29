@@ -198,8 +198,10 @@ export class SessionPublisher {
 	readonly #bridge: SessionBridgeClient;
 	readonly #key: string;
 	#state: PublishedSessionState;
-	/** Messages main holds, by identity, in order. */
-	#published: AgentMessage[];
+	/** Compact append frontier; the worker's list remains the source of truth. */
+	#publishedLength: number;
+	#publishedFirst: AgentMessage | undefined;
+	#publishedLast: AgentMessage | undefined;
 	/**
 	 * The live message array last published. The loop appends in place, while
 	 * history rewrites (compaction, pruning, branch switch) install a new array
@@ -210,8 +212,10 @@ export class SessionPublisher {
 	/** Last published view state; undefined until the current watch sent its snapshot. */
 	#view: DiffedViewState | undefined;
 	#viewSources: ViewSources | undefined;
-	/** Entries main holds (kept across watches), by identity, in order, and the body revision they were read at. */
-	#entries: SessionEntry[] = [];
+	/** Compact entry-list frontier and body revision main was last brought to. */
+	#entriesLength = 0;
+	#entriesFirst: SessionEntry | undefined;
+	#entriesLast: SessionEntry | undefined;
 	#entriesRevision = 0;
 	#scheduled = false;
 	#closed = false;
@@ -221,6 +225,7 @@ export class SessionPublisher {
 	/** Streaming assistant message main last received in an event (this watch); updates patch it. */
 	#streamBase: AgentMessage | undefined;
 	readonly #toolBases = new Map<string, ToolExecutionUpdateEvent>();
+	readonly #rawSseWatchStops = new Set<() => void>();
 	#streamEvents: SessionEventFrame[] | undefined;
 	#streamImmediate: NodeJS.Immediate | undefined;
 	readonly #gate: QueuedMessageGate;
@@ -243,7 +248,9 @@ export class SessionPublisher {
 		this.#key = session.instanceKey;
 		this.#state = captureSessionState(session);
 		this.#publishedSource = session.messages;
-		this.#published = [...this.#publishedSource];
+		this.#publishedLength = this.#publishedSource.length;
+		this.#publishedFirst = this.#publishedSource[0];
+		this.#publishedLast = this.#publishedSource.at(-1);
 		const jobs = session.asyncJobManager;
 		const registry = session.agentRegistry;
 		bridge.remote.notify("opened", {
@@ -251,7 +258,7 @@ export class SessionPublisher {
 			agentId: session.getAgentId(),
 			host: this,
 			state: this.#state,
-			messages: toWireData(this.#published),
+			messages: toWireData([...this.#publishedSource]),
 			modelRegistry: isRpcProxy(session.modelRegistry) ? session.modelRegistry : null,
 			asyncJobManager: jobs && isRpcProxy(jobs) ? jobs : null,
 			agentRegistry: registry && isRpcProxy(registry) ? registry : null,
@@ -328,23 +335,33 @@ export class SessionPublisher {
 	 * of provider frames costs one message.
 	 */
 	watchRawSse(sink: (delta: RawSseDebugDelta) => void): () => void {
+		if (this.#closed) return () => {};
 		const buffer = this.session.rawSseDebugBuffer;
 		let sent = 0;
 		let scheduled = false;
+		let live = true;
 		const flush = (): void => {
 			scheduled = false;
+			if (!live) return;
 			const delta = buffer.since(sent);
 			const last = delta.records.at(-1);
 			if (last) sent = last.sequence;
 			sink(delta);
 		};
 		const unsubscribe = buffer.subscribe(() => {
-			if (scheduled) return;
+			if (!live || scheduled) return;
 			scheduled = true;
 			queueMicrotask(flush);
 		});
+		const stop = (): void => {
+			if (!live) return;
+			live = false;
+			unsubscribe();
+			this.#rawSseWatchStops.delete(stop);
+		};
+		this.#rawSseWatchStops.add(stop);
 		flush();
-		return () => unsubscribe();
+		return stop;
 	}
 
 	/** The session's captured raw SSE stream as text (report bundles). */
@@ -404,6 +421,7 @@ export class SessionPublisher {
 		if (this.#closed) return;
 		this.flush();
 		this.#closed = true;
+		for (const stop of this.#rawSseWatchStops) stop();
 		if (this.session.agent.queuedMessageGate === this.#gate) this.session.agent.queuedMessageGate = undefined;
 		this.#unsubscribe();
 		this.#unsubscribeCompactionProgress();
@@ -573,24 +591,27 @@ export class SessionPublisher {
 
 	#publishMessages(): void {
 		const current = this.session.messages;
-		const published = this.#published;
-		const last = published.length - 1;
 		const extends_ =
 			current === this.#publishedSource &&
-			current.length >= published.length &&
-			(published.length === 0 || (current[0] === published[0] && current[last] === published[last]));
-		if (extends_ && current.length === published.length) return;
+			current.length >= this.#publishedLength &&
+			(this.#publishedLength === 0 ||
+				(current[0] === this.#publishedFirst && current[this.#publishedLength - 1] === this.#publishedLast));
+		if (extends_ && current.length === this.#publishedLength) return;
 		this.#publishedSource = current;
 		if (extends_) {
-			const added = current.slice(published.length);
-			for (const message of added) published.push(message);
+			const added = current.slice(this.#publishedLength);
+			this.#publishedLength = current.length;
+			this.#publishedFirst = current[0];
+			this.#publishedLast = current.at(-1);
 			notifyWire(this.#bridge.remote, "messages", this.#key, { kind: "append", messages: toWireData(added) });
 			return;
 		}
-		this.#published = [...current];
+		this.#publishedLength = current.length;
+		this.#publishedFirst = current[0];
+		this.#publishedLast = current.at(-1);
 		notifyWire(this.#bridge.remote, "messages", this.#key, {
 			kind: "replace",
-			messages: toWireData(this.#published),
+			messages: toWireData([...current]),
 		});
 	}
 
@@ -609,21 +630,24 @@ export class SessionPublisher {
 		const manager = this.session.sessionManager;
 		const current = manager.getEntriesView();
 		const revision = manager.bodyRevision;
-		const published = this.#entries;
-		const last = published.length - 1;
 		const extends_ =
 			revision === this.#entriesRevision &&
-			current.length >= published.length &&
-			(published.length === 0 || (current[0] === published[0] && current[last] === published[last]));
-		if (extends_ && current.length === published.length) return undefined;
+			current.length >= this.#entriesLength &&
+			(this.#entriesLength === 0 ||
+				(current[0] === this.#entriesFirst && current[this.#entriesLength - 1] === this.#entriesLast));
+		if (extends_ && current.length === this.#entriesLength) return undefined;
 		this.#entriesRevision = revision;
 		if (extends_) {
-			const added = current.slice(published.length);
-			for (const entry of added) published.push(entry);
+			const added = current.slice(this.#entriesLength);
+			this.#entriesLength = current.length;
+			this.#entriesFirst = current[0];
+			this.#entriesLast = current.at(-1);
 			return { kind: "append", entries: toWireData(added) };
 		}
-		this.#entries = [...current];
-		return { kind: "replace", entries: toWireData(this.#entries) };
+		this.#entriesLength = current.length;
+		this.#entriesFirst = current[0];
+		this.#entriesLast = current.at(-1);
+		return { kind: "replace", entries: toWireData([...current]) };
 	}
 
 	#publishView(): void {

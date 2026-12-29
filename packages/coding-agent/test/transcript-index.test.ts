@@ -114,3 +114,38 @@ it("indexes user and assistant text as session files grow, shrink, and vanish", 
 	expect(sessionsMatching("fresh")).toEqual([]);
 	expect(sessionsMatching("widget")).toEqual(["s2"]);
 });
+
+it("indexes large multi-chunk transcripts without losing messages or cursor counts", async () => {
+	const file = path.join(bucket, "2024-01-03T00-00-00-000Z_large.jsonl");
+	const padding = "p".repeat(16 * 1024);
+	const fd = fs.openSync(file, "w");
+	try {
+		fs.writeSync(fd, header("large"));
+		for (let i = 0; i < 1_100; i++) {
+			fs.writeSync(
+				fd,
+				line({
+					type: "message",
+					id: `large-${i}`,
+					parentId: null,
+					timestamp: "2024-01-03T00:00:01.000Z",
+					message: {
+						role: "user",
+						content: [
+							{ type: "image", text: padding },
+							{ type: "text", text: "chunkword" },
+						],
+					},
+				}),
+			);
+		}
+	} finally {
+		fs.closeSync(fd);
+	}
+
+	expect(fs.statSync(file).size).toBeGreaterThan(16 * 1024 * 1024);
+	const result = await syncTranscriptIndex();
+	expect(result).toMatchObject({ outcome: "synced", files: 1, messages: 1_100 });
+	expect(sessionsMatching("chunkword")).toEqual(["large"]);
+	expect(indexedMessageCounts([{ path: file, size: fs.statSync(file).size }]).get(file)).toBe(1_100);
+});

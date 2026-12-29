@@ -31,7 +31,7 @@ import { migrateToCurrentVersion } from "./session-migrations";
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
 import { customSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
 import { enotdir } from "./session-storage-errors";
-import { readSessionHeaderPrefix } from "./session-header-id";
+import { readSessionHeaderPrefix, sessionHeaderFromPrefix } from "./session-header-id";
 import {
 	parseTitleSlotFromContent,
 	parseTitleSlotLine,
@@ -141,6 +141,8 @@ export interface VisitEntriesFromFileStreamOptions {
 export interface LoadSessionOptions {
 	/** Propagate ENOENT instead of treating the path as a new empty session. */
 	throwIfMissing?: boolean;
+	/** Called on the streaming path before each parsed entry is retained. */
+	onEntry?: (entry: FileEntry) => void;
 }
 
 /** Parsed session entries plus corruption metadata needed by writable loaders. */
@@ -213,6 +215,24 @@ export async function readSessionHeaderId(filePath: string): Promise<string | un
 	} catch (err) {
 		if (isEnoent(err) || isEnotdir(err) || isEisdir(err)) return undefined;
 		throw err;
+	}
+}
+
+/** Read just the session header, without building the entry journal. */
+export async function loadSessionHeader(
+	filePath: string,
+	storage: SessionStorage = new FileSessionStorage(),
+	options: Pick<LoadSessionOptions, "throwIfMissing"> = {},
+): Promise<SessionHeader | undefined> {
+	try {
+		if (customSessionStorage(storage) === undefined) {
+			return (await readSessionHeaderPrefix(filePath))?.header;
+		}
+		const [prefix] = await storage.readTextSlices(filePath, 1024 * 1024, 0);
+		return sessionHeaderFromPrefix(Buffer.from(prefix))?.header;
+	} catch (error) {
+		if (options.throwIfMissing || (!isEnoent(error) && !isEnotdir(error) && !isEisdir(error))) throw error;
+		return undefined;
 	}
 }
 
@@ -475,7 +495,7 @@ export async function visitEntriesFromFileStream(
 /** Exported for testing — the ≥8MiB streaming path (works on any file size). */
 export async function loadEntriesFromFileStream(
 	filePath: string,
-	options?: Pick<VisitEntriesFromFileStreamOptions, "throwIfMissing">,
+	options?: Pick<LoadSessionOptions, "throwIfMissing" | "onEntry">,
 ): Promise<SessionLoadResult> {
 	const entries: FileEntry[] = [];
 	let malformedRecords = 0;
@@ -483,6 +503,7 @@ export async function loadEntriesFromFileStream(
 	const titleSlot = await visitEntriesFromFileStream(
 		filePath,
 		entry => {
+			options?.onEntry?.(entry);
 			entries.push(entry);
 		},
 		{
@@ -515,11 +536,11 @@ async function loadWithKnownSize(
 	filePath: string,
 	storage: SessionStorage,
 	size: number,
-	options?: { throwIfMissing?: boolean },
+	options?: LoadSessionOptions,
 ): Promise<SessionLoadResult> {
 	let loaded: SessionLoadResult;
 	if (shouldStreamEntries(storage, size)) {
-		loaded = await loadEntriesFromFileStream(filePath, { throwIfMissing: options?.throwIfMissing });
+		loaded = await loadEntriesFromFileStream(filePath, options);
 	} else {
 		const reader = sessionContentReader(await storage.readText(filePath));
 		loaded = reader.result(await parseJsonlLenientAsync<FileEntry>(reader.body, reader));
@@ -758,9 +779,12 @@ function blobSiteKey(site: BlobRefSite): string {
 	return `${site.asDataUrl ? "url" : "base64"}:${site.ref}`;
 }
 
-async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore): Promise<void> {
+async function resolveBlobRefs(
+	values: readonly unknown[],
+	blobStore: BlobStore,
+	resolved: Map<string, Promise<string>> = new Map(),
+): Promise<void> {
 	const semaphore = new Semaphore(BLOB_READ_CONCURRENCY);
-	const resolved = new Map<string, Promise<string>>();
 	await Promise.all(
 		blobRefSites(values).map(async site => {
 			const key = blobSiteKey(site);
@@ -791,8 +815,12 @@ function entriesForBlobResolution(entries: FileEntry[]): FileEntry[] {
 }
 
 /** Restore the image data that persistence externalized to the blob store, in place. */
-export async function resolveBlobRefsInEntries(entries: FileEntry[], blobStore: BlobStore): Promise<void> {
-	await resolveBlobRefs(entriesForBlobResolution(entries), blobStore);
+export async function resolveBlobRefsInEntries(
+	entries: FileEntry[],
+	blobStore: BlobStore,
+	resolved?: Map<string, Promise<string>>,
+): Promise<void> {
+	await resolveBlobRefs(entriesForBlobResolution(entries), blobStore, resolved);
 }
 
 /** Synchronous {@link resolveBlobRefsInEntries}. */

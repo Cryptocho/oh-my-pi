@@ -142,12 +142,12 @@ interface MessageRow {
 	text: string;
 }
 
-/** Lines of one read step: the session header when the step holds it, and the indexable messages. */
+/** Message totals of one read step. */
 interface Chunk {
-	header?: { id: string; cwd: string };
-	rows: MessageRow[];
 	/** Message records of every role, tool results included. */
 	records: number;
+	/** User and assistant messages inserted into the full-text index. */
+	indexed: number;
 }
 
 /** Open connections by store path: the daemon's indexer serves the store of every profile. */
@@ -228,8 +228,11 @@ export async function syncTranscriptIndex(options: TranscriptSyncOptions = {}): 
 	}
 	try {
 		const known = new Map<string, IndexedFile>();
-		for (const row of db.query<IndexedFile, []>("SELECT id, path, indexed FROM files").all()) {
-			known.set(row.path, row);
+		{
+			using statement = db.prepare<IndexedFile, []>("SELECT id, path, indexed FROM files");
+			for (const row of statement.iterate()) {
+				known.set(row.path, row);
+			}
 		}
 		const files = await listSessionFiles(options.sessionsRoot ?? getSessionsDir());
 		result.outcome = "synced";
@@ -251,7 +254,7 @@ export async function syncTranscriptIndex(options: TranscriptSyncOptions = {}): 
 			result.messages += added;
 		}
 		// An empty listing is an unreadable sessions root, not a deleted history.
-		if (files.length > 0) writer.drop([...known.values()]);
+		if (files.length > 0 && known.size > 0) writer.drop(known.values());
 		db.run(
 			"INSERT INTO meta (key, value) VALUES ('synced_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 			[Date.now()],
@@ -306,34 +309,40 @@ RETURNING id`);
 				continue;
 			}
 			span = SYNC_CHUNK_BYTES;
-			const chunk = readChunk(bytes.subarray(0, end));
+			const lines = bytes.subarray(0, end);
 			const next = offset + end;
 			if (id === undefined) {
-				const header = chunk.header;
+				const header = readHeader(lines);
 				if (!header) return 0;
-				id = this.#db.transaction(() => {
-					const row = this.#upsertFile.get(file, header.id, header.cwd, next, chunk.records) as { id: number };
+				const indexedChunk = this.#db.transaction(() => {
+					const row = this.#upsertFile.get(file, header.id, header.cwd, next, 0) as { id: number };
 					// A rewritten file replaces everything indexed from its old content.
 					this.#clearFile.run(row.id);
-					this.#insertRows(row.id, chunk.rows);
-					return row.id;
+					const chunk = readChunk(lines, message =>
+						this.#insertMessage.run(row.id, message.role, message.at, message.text),
+					);
+					this.#advanceFile.run(next, chunk.records, row.id);
+					return { id: row.id, indexed: chunk.indexed };
 				})();
+				id = indexedChunk.id;
+				added += indexedChunk.indexed;
 			} else {
 				const fileId = id;
-				this.#db.transaction(() => {
-					this.#insertRows(fileId, chunk.rows);
+				added += this.#db.transaction(() => {
+					const chunk = readChunk(lines, message =>
+						this.#insertMessage.run(fileId, message.role, message.at, message.text),
+					);
 					this.#advanceFile.run(next, chunk.records, fileId);
+					return chunk.indexed;
 				})();
 			}
-			added += chunk.rows.length;
 			offset = next;
 		}
 		return added;
 	}
 
 	/** Removes files gone from disk with their messages. */
-	drop(files: readonly IndexedFile[]): void {
-		if (files.length === 0) return;
+	drop(files: Iterable<IndexedFile>): void {
 		this.#db.transaction(() => {
 			for (const file of files) {
 				this.#clearFile.run(file.id);
@@ -341,32 +350,40 @@ RETURNING id`);
 			}
 		})();
 	}
-
-	#insertRows(fileId: number, rows: readonly MessageRow[]): void {
-		for (const row of rows) this.#insertMessage.run(fileId, row.role, row.at, row.text);
-	}
 }
 
-/**
- * The session header and the user and assistant messages among complete
- * `lines`. Tool results, the bulk of a transcript, are skipped from a type and
- * role probe of the line's head without decoding or parsing the whole line.
- */
-function readChunk(lines: Uint8Array): Chunk {
-	const chunk: Chunk = { rows: [], records: 0 };
+/** Finds the first valid session header in a chunk without parsing message bodies. */
+function readHeader(lines: Uint8Array): { id: string; cwd: string } | undefined {
 	for (let start = 0; start < lines.length;) {
 		const end = lines.indexOf(NEWLINE, start);
 		const line = lines.subarray(start, end);
 		start = end + 1;
 		const kind = LINE_TYPE.exec(decoder.decode(line.subarray(0, TYPE_PROBE_BYTES)))?.[1];
-		if (kind === "message") {
-			chunk.records++;
-			const row = messageRow(line);
-			if (row) chunk.rows.push(row);
-		} else if (kind === "session" && !chunk.header) {
+		if (kind === "session") {
 			const header = SessionHeader(parseLine(line));
-			if (!(header instanceof type.errors)) chunk.header = { id: header.id, cwd: header.cwd };
+			if (!(header instanceof type.errors)) return { id: header.id, cwd: header.cwd };
 		}
+	}
+	return undefined;
+}
+
+/**
+ * Visits user and assistant messages among complete `lines`. Tool results, the bulk of a transcript, are skipped
+ * from a type and role probe. Each indexed row is inserted immediately rather than retained beside the chunk bytes.
+ */
+function readChunk(lines: Uint8Array, insert: (row: MessageRow) => void): Chunk {
+	const chunk: Chunk = { records: 0, indexed: 0 };
+	for (let start = 0; start < lines.length;) {
+		const end = lines.indexOf(NEWLINE, start);
+		const line = lines.subarray(start, end);
+		start = end + 1;
+		const kind = LINE_TYPE.exec(decoder.decode(line.subarray(0, TYPE_PROBE_BYTES)))?.[1];
+		if (kind !== "message") continue;
+		chunk.records++;
+		const row = messageRow(line);
+		if (!row) continue;
+		insert(row);
+		chunk.indexed++;
 	}
 	return chunk;
 }

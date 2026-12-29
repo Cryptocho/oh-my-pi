@@ -20,7 +20,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 
-/** Fields shorter than this, as JSON, stay in memory: their accessor would cost about as much. */
+/** Fields shorter than this, as JSON, stay in memory unless they may grow during blob hydration. */
 const MIN_STOW_CHARS = 2048;
 
 /** Where a stowed field's JSON sits in its store's spill file. */
@@ -89,11 +89,14 @@ export function readColdTransiently<T>(read: () => T): T {
 /** Append-only spill file of one session's stowed fields; see the module docs. */
 export class ColdStore {
 	readonly #fd: number;
+	readonly #file: string | undefined;
 	#size = 0;
 	#failed = false;
+	#closed = false;
 
-	private constructor(fd: number) {
+	private constructor(fd: number, file: string | undefined) {
 		this.#fd = fd;
+		this.#file = file;
 	}
 
 	/**
@@ -119,9 +122,28 @@ export class ColdStore {
 				// Removed when the store is collected instead.
 			}
 		}
-		const store = new ColdStore(fd);
-		spillFiles.register(store, { fd, file: unlinked ? undefined : file });
+		const store = new ColdStore(fd, unlinked ? undefined : file);
+		spillFiles.register(store, { fd, file: store.#file }, store);
 		return store;
+	}
+
+	/** Close a spill that was created for a load which never transferred ownership to a manager. */
+	close(): void {
+		if (this.#closed) return;
+		this.#closed = true;
+		spillFiles.unregister(this);
+		try {
+			fs.closeSync(this.#fd);
+		} catch {
+			// Already closed.
+		}
+		if (this.#file) {
+			try {
+				fs.unlinkSync(this.#file);
+			} catch {
+				// Already removed.
+			}
+		}
 	}
 
 	/**
@@ -130,7 +152,7 @@ export class ColdStore {
 	 * Returns whether it moved the field, so the caller can drop caches derived from the old value.
 	 */
 	stow(holder: object, key: string): boolean {
-		if (this.#failed || (holder as ColdHolder)[kCold]?.settled.includes(key)) return false;
+		if (this.#closed || this.#failed || (holder as ColdHolder)[kCold]?.settled.includes(key)) return false;
 		const descriptor = Object.getOwnPropertyDescriptor(holder, key);
 		if (!descriptor || !("value" in descriptor) || !descriptor.configurable) return false;
 		const value: unknown = descriptor.value;
@@ -142,7 +164,8 @@ export class ColdStore {
 			json = undefined;
 		}
 		const record = recordOf(holder);
-		if (json === undefined || json.length < MIN_STOW_CHARS) {
+		const mayGrowDuringHydration = json?.includes("blob:sha256:") ?? false;
+		if (json === undefined || (json.length < MIN_STOW_CHARS && !mayGrowDuringHydration)) {
 			record.settled.push(key);
 			return false;
 		}
@@ -173,6 +196,7 @@ export class ColdStore {
 	}
 
 	#append(json: string): { offset: number; bytes: number } | undefined {
+		if (this.#closed) return undefined;
 		const data = Buffer.from(json, "utf8");
 		const offset = this.#size;
 		try {
@@ -190,6 +214,7 @@ export class ColdStore {
 	}
 
 	#read(slot: Slot): unknown {
+		if (this.#closed) throw new Error(`Session cold store is closed; cannot read field "${slot.key}"`);
 		const data = Buffer.allocUnsafe(slot.bytes);
 		let read = 0;
 		while (read < slot.bytes) {

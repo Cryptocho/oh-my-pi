@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 
 // Parity contract for the ≥8MiB streaming loader: it must produce the SAME entries + titleSlot as
@@ -130,6 +131,33 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		expect(ids(loaded.entries)).toEqual(["s1", "large", "tail"]);
 		expect(loaded.entries[1]).toEqual(largeMessage);
 		expect(loaded.malformedRecords).toBe(1);
+	});
+
+	it("calls the entry hook on the threshold-selected streaming load", async () => {
+		const content = [HEADER_LINE, msg("large", "s1", "x".repeat(9 * 1024 * 1024)), ""].join("\n");
+		const visited: string[] = [];
+		const loaded = await sessionLoader.loadSessionFile(writeTemp(content), new FileSessionStorage(), {
+			onEntry: entry => {
+				visited.push(entry.id);
+				if (entry.type === "message" && entry.message.role === "user") entry.message.content = "spilled";
+			},
+		});
+		expect(visited).toEqual(["s1", "large"]);
+		const loadedMessage = loaded.entries[1];
+		if (loadedMessage?.type !== "message" || loadedMessage.message.role !== "user") {
+			throw new Error("Expected the streaming callback's message");
+		}
+		expect(loadedMessage.message.content).toBe("spilled");
+	});
+
+	it("does not call the streaming entry hook for an already-parsed small file", async () => {
+		let visits = 0;
+		await sessionLoader.loadSessionFile(
+			writeTemp(`${HEADER_LINE}\n${msg("small", "s1", "small payload")}\n`),
+			new FileSessionStorage(),
+			{ onEntry: () => visits++ },
+		);
+		expect(visits).toBe(0);
 	});
 
 	it("returns empty for a missing file (ENOENT)", async () => {

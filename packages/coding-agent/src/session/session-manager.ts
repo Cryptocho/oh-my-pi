@@ -3,7 +3,6 @@ import type { Settings } from "../config/settings";
 import { cfgDefaultThinkingLevel } from "./settings";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { setImmediate } from "node:timers/promises";
 import type {
 	ImageContent,
 	Message,
@@ -31,7 +30,6 @@ import {
 	spillIdOfFileName,
 	stringifyJson,
 	toError,
-	withLoopPhase,
 } from "@oh-my-pi/pi-utils";
 import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
@@ -40,7 +38,6 @@ import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
-import { drainWork, WORK_SLICE_MS } from "../utils/sliced-work";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
@@ -138,6 +135,7 @@ import {
 	type SessionInfo,
 } from "./session-listing";
 import {
+	loadSessionHeader,
 	loadSessionFile,
 	normalizeAssistantUsage,
 	parseSessionContent,
@@ -1263,21 +1261,21 @@ function verbatimEntryBytes(
 }
 
 /**
- * One full-file serialization: title slot, header, and entry lines in file
- * order plus their total UTF-8 byte length. Kept as lines so the file backend
- * streams them instead of materializing one string the size of the session.
- * A fork's copied entry lines arrive as one byte run ({@link VerbatimEntryLines}).
+ * One full-file snapshot: title slot, header, and re-iterable entry lines in
+ * file order plus their total UTF-8 byte length. Built-in file writers consume
+ * lazily; other backends freeze lines before async publish. A fork's copied
+ * entry lines arrive as one byte run ({@link VerbatimEntryLines}).
  */
 interface SessionFileBody {
-	lines: SessionLine[];
+	lines: Iterable<SessionLine>;
 	bytes: number;
 	stamp: SessionBodyStamp;
 }
 
 const bodyDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
-/** Whether `text` is exactly the concatenation of `lines`, compared without building it. */
-function textMatchesLines(text: string, lines: readonly SessionLine[]): boolean {
+/** Whether `text` is exactly the concatenation of the captured body lines. */
+function textMatchesLines(text: string, lines: Iterable<SessionLine>): boolean {
 	let offset = 0;
 	for (const line of lines) {
 		const part = typeof line === "string" ? line : bodyDecoder.decode(line);
@@ -2094,11 +2092,10 @@ export class SessionManager {
 
 	/**
 	 * Publish the current in-memory journal as `sessionFile`'s authoritative
-	 * body, tolerating a write whose own acknowledgment failed but that
-	 * landed anyway: a readback matching the intended body still counts as
-	 * durable. Callers own serialization (the disk queue) and any
-	 * `#released`/epoch guard; this only writes and repairs
-	 * `#expectedDiskSize` bookkeeping via {@link #recordFullRewrite}.
+	 * body. Backends that can throw after commit receive a frozen line snapshot
+	 * so an exact readback can distinguish a landed body from a failed publish.
+	 * Callers own serialization (the disk queue) and any `#released`/epoch guard;
+	 * this only writes and repairs `#expectedDiskSize` via {@link #recordFullRewrite}.
 	 */
 	async #publishAuthoritativeBody(
 		sessionFile: string,
@@ -2110,15 +2107,41 @@ export class SessionManager {
 			sessionFile === this.#sessionFile && this.#sessionOwnedElsewhere()
 				? this.#moveOffSessionFile("open-elsewhere")
 				: sessionFile;
-		const body = this.#serializeBody();
-		const options = { expectedSize: this.#expectedDiskSize, commitGuard };
+		const streamable = this.#canStreamAtomicBody();
+		const body = this.#serializeAtomicBody();
+		const bodyIsCurrent = (): boolean =>
+			body.stamp.entryCount === this.#entries.length && this.#matchesBodyPrefix(body.stamp);
+		let stageDiscarded = false;
+		const options = {
+			expectedSize: this.#expectedDiskSize,
+			commitGuard: () => {
+				if (commitGuard && !commitGuard()) {
+					stageDiscarded = true;
+					this.#atomicRewriteDirty = true;
+					return false;
+				}
+				if (!bodyIsCurrent()) {
+					stageDiscarded = true;
+					this.#atomicRewriteDirty = true;
+					return false;
+				}
+				return true;
+			},
+		};
 		try {
 			await (this.#storage.writeLinesAtomic
 				? this.#storage.writeLinesAtomic(target, body.lines, options)
 				: this.#storage.writeTextAtomic(target, joinSessionLines(body.lines), options));
+			if (stageDiscarded) return;
+			if (!bodyIsCurrent()) {
+				this.#atomicRewriteDirty = true;
+				this.#recordFullRewrite(body.bytes);
+				return;
+			}
 		} catch (error) {
 			const retryPath = await this.#recoverFromWriteConflict(error, recoveries);
 			if (retryPath) return this.#publishAuthoritativeBody(retryPath, operationError, commitGuard, recoveries + 1);
+			if (streamable) throw error;
 			const recoveryErrors = [toError(error)];
 			try {
 				await this.#storage.drain();
@@ -2136,6 +2159,9 @@ export class SessionManager {
 				recoveryErrors.push(new Error("Authoritative session repair did not match durable storage."));
 				throw this.#latchIndeterminate(operationError, recoveryErrors);
 			}
+			this.#recordFullRewrite(body.bytes);
+			if (!bodyIsCurrent()) this.#atomicRewriteDirty = true;
+			return;
 		}
 		this.#recordFullRewrite(body.bytes);
 	}
@@ -2211,54 +2237,91 @@ export class SessionManager {
 	}
 
 	#serializeBody(): SessionFileBody {
-		return drainWork(this.#serializeBodyWork());
-	}
-
-	/** Serialize a journal without keeping any cold fields hot across slices. */
-	*#serializeBodyWork({ sliced = false } = {}): Generator<void, SessionFileBody> {
 		const titleLine = this.#titleSlotLine();
 		const headerLine = this.#lineFor(this.#header);
 		const entries = this.#entries;
+		const entryCount = entries.length;
 		const revision = this.#bodyRevision;
-		const lines: SessionLine[] = [titleLine, headerLine];
-		let bytes = Buffer.byteLength(titleLine, "utf8") + Buffer.byteLength(headerLine, "utf8");
 		// A fork's history is its source's: copy those lines, serializing only entries recorded since.
-		const verbatim = this.#verbatimEntryLines;
-		let next = 0;
-		if (
-			verbatim &&
-			verbatim.entries === entries &&
-			verbatim.revision === revision &&
-			entries.length >= verbatim.entryCount &&
-			(verbatim.entryCount === 0 || entries[verbatim.entryCount - 1] === verbatim.lastEntry)
-		) {
-			if (verbatim.bytes > 0) lines.push(verbatim.data);
-			bytes += verbatim.bytes;
-			next = verbatim.entryCount;
-		}
-
-		while (next < entries.length) {
-			const deadline = sliced ? performance.now() + WORK_SLICE_MS : Infinity;
-			withLoopPhase("session.rewrite", () =>
-				readColdTransiently(() => {
-					do {
-						const line = this.#lineFor(entries[next++]);
-						bytes += Buffer.byteLength(line, "utf8");
-						lines.push(line);
-					} while (next < entries.length && (!sliced || performance.now() < deadline));
-				}),
-			);
-			if (next < entries.length) yield;
-		}
-
+		const candidate = this.#verbatimEntryLines;
+		const verbatim =
+			candidate &&
+			candidate.entries === entries &&
+			candidate.revision === revision &&
+			entryCount >= candidate.entryCount &&
+			(candidate.entryCount === 0 || entries[candidate.entryCount - 1] === candidate.lastEntry)
+				? candidate
+				: undefined;
+		const firstEntry = verbatim ? verbatim.entryCount : 0;
 		const stamp: SessionBodyStamp = {
 			entries,
-			entryCount: next,
-			lastEntry: entries[next - 1],
+			entryCount,
+			lastEntry: entries[entryCount - 1],
 			revision,
 			prefix: titleLine + headerLine,
 		};
-		return { lines, bytes, stamp };
+		let bytes = 0;
+		const manager = this;
+		const lines: Iterable<SessionLine> = {
+			*[Symbol.iterator]() {
+				let total = Buffer.byteLength(titleLine, "utf8") + Buffer.byteLength(headerLine, "utf8");
+				yield titleLine;
+				yield headerLine;
+				if (verbatim?.bytes) {
+					total += verbatim.bytes;
+					yield verbatim.data;
+				}
+				for (let index = firstEntry; index < entryCount; index++) {
+					const line = readColdTransiently(() => manager.#lineFor(entries[index]));
+					total += Buffer.byteLength(line, "utf8");
+					yield line;
+				}
+				bytes = total;
+			},
+		};
+		return {
+			lines,
+			get bytes() {
+				return bytes;
+			},
+			stamp,
+		};
+	}
+
+	#canStreamAtomicBody(): boolean {
+		return (
+			this.#storage instanceof FileSessionStorage &&
+			Object.getPrototypeOf(this.#storage) === FileSessionStorage.prototype &&
+			this.#storage.writeLinesAtomic === FileSessionStorage.prototype.writeLinesAtomic &&
+			this.#storage.writeTextAtomic === FileSessionStorage.prototype.writeTextAtomic &&
+			this.#storage.renameSync === FileSessionStorage.prototype.renameSync
+		);
+	}
+
+	#canStreamSyncBody(): boolean {
+		return (
+			this.#storage instanceof FileSessionStorage &&
+			Object.getPrototypeOf(this.#storage) === FileSessionStorage.prototype &&
+			this.#storage.writeLinesSync === FileSessionStorage.prototype.writeLinesSync &&
+			this.#storage.writeTextSync === FileSessionStorage.prototype.writeTextSync &&
+			this.#storage.renameSync === FileSessionStorage.prototype.renameSync
+		);
+	}
+
+	/** Freeze non-streaming backends' body before their async publish can interleave mutations. */
+	#snapshotBody(body: SessionFileBody): SessionFileBody {
+		const lines = [...body.lines];
+		return { lines, bytes: body.bytes, stamp: body.stamp };
+	}
+
+	#serializeAtomicBody(): SessionFileBody {
+		const body = this.#serializeBody();
+		return this.#canStreamAtomicBody() ? body : this.#snapshotBody(body);
+	}
+
+	#serializeSyncBody(): SessionFileBody {
+		const body = this.#serializeBody();
+		return this.#canStreamSyncBody() ? body : this.#snapshotBody(body);
 	}
 
 	#historyContainsAssistantMessage(): boolean {
@@ -2302,7 +2365,7 @@ export class SessionManager {
 
 		try {
 			if (this.#sessionOwnedElsewhere()) targetPath = this.#moveOffSessionFile("open-elsewhere");
-			let body = this.#serializeBody();
+			let body = this.#serializeSyncBody();
 			this.#diskEpoch++;
 			this.#diskTail = Promise.resolve();
 			this.#closeWriterEventually();
@@ -2316,7 +2379,7 @@ export class SessionManager {
 					const retryPath = this.#recoverFromWriteConflictSync(err, recoveries);
 					if (!retryPath) throw err;
 					targetPath = retryPath;
-					body = this.#serializeBody();
+					body = this.#serializeSyncBody();
 				}
 			}
 			this.#clearDiskError();
@@ -2418,15 +2481,15 @@ export class SessionManager {
 	 * publishes, entries recorded while the body published follow it as one
 	 * append when they are all the body lacks, instead of another full
 	 * rewrite. Returns `false` when the disk epoch moved so callers skip
-	 * current-marking updates; a body that landed before that change still
-	 * advances the durable byte record after readback.
+	 * current-marking updates; snapshot-backed stores can still repair the
+	 * durable byte record by reading back the exact emitted lines.
 	 */
 	async #runFencedAtomicRewrite(epoch: number): Promise<boolean> {
 		if (this.#released) return false;
 		// The first body holds every entry recorded before it, those that waited
 		// on an earlier rewrite included.
 		this.#unsavedWaitingEntry = undefined;
-		const sliced = this.#storage instanceof FileSessionStorage;
+		const sliced = this.#canStreamAtomicBody();
 		let recoveries = 0;
 		try {
 			do {
@@ -2435,16 +2498,10 @@ export class SessionManager {
 				let body: SessionFileBody | undefined;
 				if (sliced) {
 					// Before closing the writer, ordinary appends can still land on the old
-					// file. Fencing this scan would turn those appends into synchronous rewrites.
+					// file. The body is serialized lazily by the storage writer; its stamp
+					// lets the publish guard discard it if an append races staging.
 					if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
-					const work = this.#serializeBodyWork({ sliced });
-					let step = work.next();
-					while (!step.done) {
-						await setImmediate();
-						if (this.#diskEpoch !== epoch) return false;
-						step = work.next();
-					}
-					body = step.value;
+					body = this.#serializeBody();
 				}
 
 				if (!sliced) {
@@ -2464,7 +2521,7 @@ export class SessionManager {
 				// An entry that waited until here is in this body; one that waits from
 				// here on is not, and replaces the one read here.
 				const waitingInBody: SessionEntry | undefined = this.#unsavedWaitingEntry;
-				body ??= this.#serializeBody();
+				body ??= this.#serializeAtomicBody();
 				let commitGuardCalls = 0;
 				let stageDiscarded = false;
 				const bodyIsCurrent = (): boolean =>
@@ -2511,12 +2568,14 @@ export class SessionManager {
 						this.#atomicRewriteDirty = true;
 						continue;
 					}
-					try {
-						if (textMatchesLines(await this.#storage.readText(sessionFile), body.lines)) {
-							this.#recordFullRewrite(body.bytes);
+					if (!sliced) {
+						try {
+							if (textMatchesLines(await this.#storage.readText(sessionFile), body.lines)) {
+								this.#recordFullRewrite(body.bytes);
+							}
+						} catch {
+							// Preserve the publish error when durable state cannot be read back.
 						}
-					} catch {
-						// Preserve the publish error when durable state cannot be read back.
 					}
 					throw error;
 				}
@@ -2526,12 +2585,14 @@ export class SessionManager {
 					continue;
 				}
 				if (this.#diskEpoch !== epoch) {
-					try {
-						if (textMatchesLines(await this.#storage.readText(sessionFile), body.lines)) {
-							this.#recordFullRewrite(body.bytes);
+					if (!sliced) {
+						try {
+							if (textMatchesLines(await this.#storage.readText(sessionFile), body.lines)) {
+								this.#recordFullRewrite(body.bytes);
+							}
+						} catch {
+							// A superseding rewrite owns the durability record when its body cannot be read back.
 						}
-					} catch {
-						// A superseding rewrite owns the durability record when its body cannot be read back.
 					}
 					return false;
 				}
@@ -2895,17 +2956,24 @@ export class SessionManager {
 		return this.#sessionFile;
 	}
 
-	#applyEntries(header: SessionHeader, entries: SessionEntry[]): void {
+	#applyEntries(
+		header: SessionHeader,
+		entries: SessionEntry[],
+		cold?: ColdStore | null,
+		index?: SessionEntryIndex,
+	): void {
+		const repairedUsage = normalizeLoadedUsage(entries);
+		if (repairedUsage > 0) logger.warn("Loaded assistant messages with incomplete usage", { count: repairedUsage });
+		const nextIndex = index ?? new SessionEntryIndex();
+		if (!index) nextIndex.rebuild(entries);
 		this.#header = header;
 		this.#entries = entries;
-		this.#cold = undefined;
+		this.#cold = cold;
 		this.#sessionId = header.id;
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
 		this.#titleUpdatedAt = header.timestamp;
-		const repairedUsage = normalizeLoadedUsage(entries);
-		if (repairedUsage > 0) logger.warn("Loaded assistant messages with incomplete usage", { count: repairedUsage });
-		this.#index.rebuild(entries);
+		this.#index = nextIndex;
 	}
 
 	#freshEntryFields(): { id: string; parentId: string | null; timestamp: string; runtime: RuntimeIdentity } {
@@ -3333,90 +3401,149 @@ export class SessionManager {
 		this.#clearDiskError();
 		this.#draftOnlySessionCleanupArmed = false;
 		const resolvedSessionFile = path.resolve(sessionFile);
-		const loaded = loadedSession ?? (await loadSessionFile(resolvedSessionFile, this.#storage));
-		const sourceSize =
-			loaded.sourceSize !== undefined
-				? loaded.sourceSize
-				: this.#storage.existsSync(resolvedSessionFile)
-					? this.#storage.statSync(resolvedSessionFile).size
-					: null;
-		if (loaded.invalidHeader) {
-			throw new Error(
-				`Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed. The file was not modified.`,
-			);
-		}
-
-		// A switch gives up the previous file only once the target has loaded with a valid header.
-		// Opening claims nothing: the first write does, so inspecting a session never counts as owning it.
-		SessionManager.#releaseClaimRef(this.#sessionClaim);
-		this.#sessionClaim = undefined;
-
-		this.#sessionFile = resolvedSessionFile;
-		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
-
-		const { entries: fileEntries, titleSlot } = loaded;
-		if (fileEntries.length === 0) {
-			if (options?.throwIfMissing) {
+		let loadedCold: ColdStore | null | undefined;
+		let coldTransferred = false;
+		try {
+			let loadedSanitized = false;
+			let streamedEntryCallbacks = false;
+			const loaded =
+				loadedSession ??
+				(await loadSessionFile(resolvedSessionFile, this.#storage, {
+					throwIfMissing: options?.throwIfMissing,
+					onEntry: entry => {
+						streamedEntryCallbacks = true;
+						loadedSanitized = SessionManager.#sanitizeLoadedEntry(entry) || loadedSanitized;
+						loadedCold = SessionManager.#stowEntry(entry, resolvedSessionFile, this.#storage, loadedCold);
+					},
+				}));
+			const sourceSize =
+				loaded.sourceSize !== undefined
+					? loaded.sourceSize
+					: this.#storage.existsSync(resolvedSessionFile)
+						? this.#storage.statSync(resolvedSessionFile).size
+						: null;
+			if (loaded.invalidHeader) {
 				throw new Error(
-					`Cannot resume session "${resolvedSessionFile}": the session file holds no entries. The file was not modified.`,
+					`Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed. The file was not modified.`,
 				);
 			}
-			// Explicit but empty/missing path (e.g. --session flag): start fresh but
-			// keep the requested path and materialize the header immediately.
-			this.#resetToNewSession(options?.newSession, resolvedSessionFile);
-			this.#expectedDiskSize = sourceSize;
-			this.#forceFileCreation = true;
-			await this.#rewriteAtomically();
-			this.#fileIsCurrent = true;
-			return;
-		}
 
-		const migrated = migrateToCurrentVersion(fileEntries);
-		await resolveBlobRefsInEntries(fileEntries, this.#blobs);
-		// loadEntriesFromFile guarantees entries[0] is a valid session header.
-		const header = fileEntries[0] as SessionHeader;
+			// A switch gives up the previous file only once the target has loaded with a valid header.
+			// Opening claims nothing: the first write does, so inspecting a session never counts as owning it.
+			SessionManager.#releaseClaimRef(this.#sessionClaim);
+			this.#sessionClaim = undefined;
 
-		// Adopt the loaded session's working directory only when it is verifiably
-		// accessible. Sessions live in a dir keyed by their cwd, so resuming a
-		// session from another project must re-point cwd/sessionDir at that
-		// project — but a deleted OR permission-blocked directory (macOS TCC
-		// denial) must not be adopted: callers without a cwd-change callback
-		// (extension UI, RPC) would otherwise track a directory the process
-		// cannot enter. Keep the current cwd so the session stays where the
-		// user already is.
-		const headerCwd = header.cwd ? path.resolve(header.cwd) : undefined;
-		// A symlink spelling of the runtime cwd (`/tmp/x` vs `/private/tmp/x`) is the same
-		// directory: keep the runtime spelling so later cwd checks still match it (#23311).
-		const movesCwd =
-			headerCwd !== undefined && normalizePathForComparison(headerCwd) !== normalizePathForComparison(this.#cwd);
-		if (headerCwd && movesCwd && (await directoryIsEnterable(headerCwd))) {
-			this.#cwd = headerCwd;
-			this.#sessionDir = path.dirname(resolvedSessionFile);
-			this.#fallbackRuntimeOnly = false;
+			this.#sessionFile = resolvedSessionFile;
 			this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
-		} else if (movesCwd) {
-			// Header cwd not enterable: keep runtime cwd but mark fallback
-			// so workspace changes stay runtime-only until the transcript
-			// is relocated.
-			this.#fallbackRuntimeOnly = true;
-		} else {
-			this.#fallbackRuntimeOnly = false;
+
+			const { entries: fileEntries, titleSlot } = loaded;
+			if (fileEntries.length === 0) {
+				if (options?.throwIfMissing) {
+					throw new Error(
+						`Cannot resume session "${resolvedSessionFile}": the session file holds no entries. The file was not modified.`,
+					);
+				}
+				// Explicit but empty/missing path (e.g. --session flag): start fresh but
+				// keep the requested path and materialize the header immediately.
+				this.#resetToNewSession(options?.newSession, resolvedSessionFile);
+				this.#expectedDiskSize = sourceSize;
+				this.#forceFileCreation = true;
+				await this.#rewriteAtomically();
+				this.#fileIsCurrent = true;
+				return;
+			}
+
+			// Small/custom-storage and preloaded sessions are already parsed. Sanitize
+			// them before any cold fields are installed, but don't spill active payloads.
+			if (!streamedEntryCallbacks) {
+				for (const entry of fileEntries) {
+					loadedSanitized = SessionManager.#sanitizeLoadedEntry(entry) || loadedSanitized;
+				}
+			}
+
+			const migrated = migrateToCurrentVersion(fileEntries);
+			// loadEntriesFromFile guarantees entries[0] is a valid session header.
+			const header = fileEntries.shift() as SessionHeader;
+			const entries = fileEntries as SessionEntry[];
+			const repairedUsage = normalizeLoadedUsage(entries);
+			if (repairedUsage > 0)
+				logger.warn("Loaded assistant messages with incomplete usage", { count: repairedUsage });
+
+			// Keep the active manager state untouched until migration and hydration
+			// both finish. Adopt this index afterward instead of rebuilding it again.
+			const index = new SessionEntryIndex();
+			index.rebuild(entries);
+			const coldContext = this.#coldContextEntryIds(index);
+			if (!streamedEntryCallbacks) {
+				for (const entry of entries) {
+					if (!coldContext.has(entry.id)) {
+						loadedCold = SessionManager.#stowEntry(entry, resolvedSessionFile, this.#storage, loadedCold);
+					}
+				}
+			}
+
+			await resolveBlobRefsInEntries([header], this.#blobs);
+			const hotBlobResolutions = new Map<string, Promise<string>>();
+			for (const entry of entries) {
+				const needsColdReload = !coldContext.has(entry.id) && SessionManager.#hasColdPayload(entry);
+				await resolveBlobRefsInEntries([entry], this.#blobs, needsColdReload ? undefined : hotBlobResolutions);
+				if (!coldContext.has(entry.id)) {
+					loadedCold = SessionManager.#stowEntry(entry, resolvedSessionFile, this.#storage, loadedCold);
+				}
+			}
+			if (loadedCold && !entries.some(SessionManager.#hasColdPayload)) {
+				loadedCold.close();
+				loadedCold = undefined;
+			}
+
+			// Adopt the loaded session's working directory only when it is verifiably
+			// accessible. Sessions live in a dir keyed by their cwd, so resuming a
+			// session from another project must re-point cwd/sessionDir at that
+			// project — but a deleted OR permission-blocked directory (macOS TCC
+			// denial) must not be adopted: callers without a cwd-change callback
+			// (extension UI, RPC) would otherwise track a directory the process
+			// cannot enter. Keep the current cwd so the session stays where the
+			// user already is.
+			const headerCwd = header.cwd ? path.resolve(header.cwd) : undefined;
+			// A symlink spelling of the runtime cwd (`/tmp/x` vs `/private/tmp/x`) is the same
+			// directory: keep the runtime spelling so later cwd checks still match it (#23311).
+			const movesCwd =
+				headerCwd !== undefined && normalizePathForComparison(headerCwd) !== normalizePathForComparison(this.#cwd);
+			if (headerCwd && movesCwd && (await directoryIsEnterable(headerCwd))) {
+				this.#cwd = headerCwd;
+				this.#sessionDir = path.dirname(resolvedSessionFile);
+				this.#fallbackRuntimeOnly = false;
+				this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
+			} else if (movesCwd) {
+				// Header cwd not enterable: keep runtime cwd but mark fallback
+				// so workspace changes stay runtime-only until the transcript
+				// is relocated.
+				this.#fallbackRuntimeOnly = true;
+			} else {
+				this.#fallbackRuntimeOnly = false;
+			}
+
+			// Reuse the loaded array as the manager journal rather than keeping the
+			// parser result alive beside a second, sliced copy during resume.
+			this.#applyEntries(header, entries, loadedCold, index);
+			coldTransferred = true;
+			this.#expectedDiskSize = sourceSize;
+			this.#additionalDirectories = header.additionalDirectories ?? [];
+			this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
+			this.#hasTitleSlot = titleSlot !== undefined;
+			this.#fileIsCurrent = true;
+			this.#rewriteRequired = migrated || loaded.malformedRecords > 0;
+			this.#loadedMalformedRecords = loaded.malformedRecords;
+			this.#forceFileCreation = true;
+			this.#artifactManager = null;
+			this.#artifactManagerLocalRoot = null;
+
+			if (loadedSanitized) this.#rewriteRequired = true;
+
+			this.#stowColdEntries();
+		} finally {
+			if (!coldTransferred) loadedCold?.close();
 		}
-
-		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[]);
-		this.#expectedDiskSize = sourceSize;
-		this.#additionalDirectories = header.additionalDirectories ?? [];
-		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
-		this.#hasTitleSlot = titleSlot !== undefined;
-		this.#fileIsCurrent = true;
-		this.#rewriteRequired = migrated || loaded.malformedRecords > 0;
-		this.#loadedMalformedRecords = loaded.malformedRecords;
-		this.#forceFileCreation = true;
-		this.#artifactManager = null;
-		this.#artifactManagerLocalRoot = null;
-
-		if (this.sanitizeLoadedOpenAIResponsesReplayMetadata()) this.#rewriteRequired = true;
-		this.#stowColdEntries();
 	}
 
 	/**
@@ -5101,7 +5228,15 @@ export class SessionManager {
 		const sessionFile = this.#sessionFile;
 		if (this.#released || !this.#persist || !sessionFile || !(this.#storage instanceof FileSessionStorage)) return;
 		if (this.#cold === null) return;
-		const branch = this.#index.branchView();
+		const context = this.#coldContextEntryIds();
+		for (const entry of this.#entries) {
+			if (!context.has(entry.id)) this.#stowColdEntry(entry);
+		}
+	}
+
+	/** IDs whose payloads are still needed to build the active model context. */
+	#coldContextEntryIds(index: SessionEntryIndex = this.#index): Set<string> {
+		const branch = index.branchView();
 		const compactionAt = branch.findLastIndex(entry => entry.type === "compaction");
 		let contextStart = 0;
 		if (compactionAt >= 0) {
@@ -5112,30 +5247,68 @@ export class SessionManager {
 		}
 		const context = new Set<string>();
 		for (let index = contextStart; index < branch.length; index++) context.add(branch[index].id);
-		for (const entry of this.#entries) {
-			if (entry.type !== "message" || context.has(entry.id)) continue;
-			this.#cold ??= ColdStore.open(path.dirname(sessionFile)) ?? null;
-			if (!this.#cold) return;
-			const message = entry.message;
-			let stowed = false;
-			switch (message.role) {
-				case "assistant":
-					stowed = this.#cold.stow(message, "content");
-					stowed = this.#cold.stow(message, "providerPayload") || stowed;
-					break;
-				case "toolResult":
-					stowed = this.#cold.stow(message, "content");
-					// Task results stay: the usage index reads their details on every rebuild.
-					if (message.toolName !== "task") stowed = this.#cold.stow(message, "details") || stowed;
-					break;
-				case "user":
-					stowed = this.#cold.stow(message, "content");
-					break;
-			}
-			// The journal keeps the message alive as a cache key, and its cached model conversion still
-			// references the payload just moved to disk.
-			if (stowed) invalidateMessageCache(message);
+		return context;
+	}
+
+	/** Spill one compacted-away message now, before the next entry's blobs hydrate. */
+	#stowColdEntry(entry: SessionEntry): void {
+		const sessionFile = this.#sessionFile;
+		if (this.#released || !this.#persist || !sessionFile || !(this.#storage instanceof FileSessionStorage)) return;
+		this.#cold = SessionManager.#stowEntry(entry, sessionFile, this.#storage, this.#cold);
+	}
+
+	static #stowEntry(
+		entry: FileEntry,
+		sessionFile: string,
+		storage: SessionStorage,
+		cold: ColdStore | null | undefined,
+	): ColdStore | null | undefined {
+		if (!(storage instanceof FileSessionStorage) || cold === null || entry.type !== "message") return cold;
+		cold ??= ColdStore.open(path.dirname(sessionFile)) ?? null;
+		if (!cold) return null;
+		const message = entry.message;
+		let stowed = false;
+		switch (message.role) {
+			case "assistant":
+				stowed = cold.stow(message, "content");
+				stowed = cold.stow(message, "providerPayload") || stowed;
+				break;
+			case "toolResult":
+				stowed = cold.stow(message, "content");
+				// Task details remain hot because the usage index reads them on rebuild.
+				if (message.toolName !== "task") stowed = cold.stow(message, "details") || stowed;
+				break;
+			case "user":
+				stowed = cold.stow(message, "content");
+				break;
 		}
+		// Cached model conversions can retain a payload after the journal entry is stowed.
+		if (stowed) invalidateMessageCache(message);
+		return cold;
+	}
+
+	static #hasColdPayload(entry: SessionEntry): boolean {
+		if (entry.type !== "message") return false;
+		const message = entry.message;
+		const isCold = (key: string) => typeof Object.getOwnPropertyDescriptor(message, key)?.get === "function";
+		switch (message.role) {
+			case "assistant":
+				return isCold("content") || isCold("providerPayload");
+			case "toolResult":
+				return isCold("content") || (message.toolName !== "task" && isCold("details"));
+			case "user":
+				return isCold("content");
+			default:
+				return false;
+		}
+	}
+
+	static #sanitizeLoadedEntry(entry: FileEntry): boolean {
+		if (entry.type !== "message" || entry.message.role !== "assistant") return false;
+		const sanitized = sanitizeRehydratedOpenAIResponsesAssistantMessage(entry.message);
+		if (sanitized === entry.message) return false;
+		entry.message = sanitized;
+		return true;
 	}
 
 	/**
@@ -5395,12 +5568,7 @@ export class SessionManager {
 	sanitizeLoadedOpenAIResponsesReplayMetadata(): boolean {
 		let changed = false;
 		for (const entry of this.#entries) {
-			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-			const sanitized = sanitizeRehydratedOpenAIResponsesAssistantMessage(entry.message);
-			if (sanitized === entry.message) continue;
-
-			entry.message = sanitized;
-			changed = true;
+			changed = SessionManager.#sanitizeLoadedEntry(entry) || changed;
 		}
 		if (changed) this.#bodyRevision++;
 		return changed;
@@ -5953,8 +6121,7 @@ export class SessionManager {
 			throwIfMissing?: boolean;
 		},
 	): Promise<SessionManager> {
-		const probed = await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
-		const header = probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
+		const header = await loadSessionHeader(filePath, storage, { throwIfMissing: options?.throwIfMissing });
 		// Resume into the session's recorded cwd only when it is verifiably
 		// accessible. A deleted or permission-blocked (macOS TCC denial) project
 		// dir would make the constructor's #cwd — and the `setProjectDir` chdir
@@ -5971,15 +6138,10 @@ export class SessionManager {
 				: path.dirname(path.resolve(filePath)));
 		const manager = new SessionManager(cwd, dir, true, storage, sessionDir === undefined ? [] : undefined);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
-		// Freshness gate for fail-closed callers (revive): the cwd probe above
-		// yields, so re-read after it and adopt only the fresh snapshot. A
-		// transcript deleted, truncated, or replaced mid-probe then fails
-		// closed here (ENOENT / holds-no-entries, without minting) instead of
-		// reviving stale history. Other callers keep the single probe read.
-		const loaded = options?.throwIfMissing
-			? await loadSessionFile(filePath, storage, { throwIfMissing: true })
-			: probed;
-		await manager.#setSessionFile(filePath, loaded, {
+		// Probe only the header above. The full cold-store load happens here,
+		// after the cwd check, so strict revival still adopts only a fresh
+		// snapshot if the transcript changed while that check yielded.
+		await manager.#setSessionFile(filePath, undefined, {
 			throwIfMissing: options?.throwIfMissing,
 			newSession: { parentSession: options?.parentSession, forkTrigger: options?.forkTrigger },
 		});

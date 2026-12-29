@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { ColdStore, readColdTransiently } from "@oh-my-pi/pi-coding-agent/session/cold-store";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
 	resolveBlobRefsInEntries,
@@ -117,6 +119,46 @@ describe("session image blob hydration", () => {
 		expect(maximum).toBe(8);
 		expect(read).toHaveBeenCalledTimes(values.length);
 		expect(decoded(images)).toEqual(values.flatMap(value => [value, value]));
+	});
+
+	it("shares resolved blobs across separately hydrated hot entries", async () => {
+		using tempDir = TempDir.createSync("session-blob-dedup-hot-");
+		const store = new BlobStore(tempDir.path());
+		const bytes = Buffer.from("shared hot image");
+		const { ref } = store.putSync(bytes);
+		const first = entry([image(ref)]);
+		const second = entry([image(ref)]);
+		const cache = new Map<string, Promise<string>>();
+		const read = vi.spyOn(store, "get");
+
+		await resolveBlobRefsInEntries([first], store, cache);
+		await resolveBlobRefsInEntries([second], store, cache);
+
+		expect(read).toHaveBeenCalledTimes(1);
+		expect(first.message.role === "toolResult" && decoded(first.message.content as ImageContent[])).toEqual([bytes]);
+		expect(second.message.role === "toolResult" && decoded(second.message.content as ImageContent[])).toEqual([
+			bytes,
+		]);
+	});
+
+	it("keeps small blob-reference fields cold as hydration expands them", async () => {
+		using tempDir = TempDir.createSync("session-blob-dedup-cold-");
+		const blobs = new BlobStore(path.join(tempDir.path(), "blobs"));
+		const cold = ColdStore.open(tempDir.path());
+		if (!cold) throw new Error("Could not create cold-store fixture");
+		const bytes = Buffer.alloc(2_048, 7);
+		const { ref } = blobs.putSync(bytes);
+		const hydrated = entry([image(ref)]);
+		if (hydrated.message.role !== "toolResult") throw new Error("Missing tool-result message");
+		const message = hydrated.message;
+
+		expect(cold.stow(message, "content")).toBe(true);
+		await resolveBlobRefsInEntries([hydrated], blobs);
+		expect(cold.stow(message, "content")).toBe(true);
+		expect(Object.getOwnPropertyDescriptor(message, "content")?.get).toBeTypeOf("function");
+		expect(readColdTransiently(() => JSON.stringify(message.content))).toBe(
+			JSON.stringify([image(bytes.toString("base64"))]),
+		);
 	});
 
 	it.each(MODES)("leaves missing and malformed references intact and retries the next %s load", async mode => {

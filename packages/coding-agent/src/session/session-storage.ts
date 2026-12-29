@@ -201,7 +201,7 @@ export interface SessionStorage {
 	 * materializing it as one string. Optional; callers on backends without
 	 * it join the lines and call {@link writeTextSync}.
 	 */
-	writeLinesSync?(path: string, lines: readonly SessionLine[], options?: SessionStorageWriteOptions): void;
+	writeLinesSync?(path: string, lines: Iterable<SessionLine>, options?: SessionStorageWriteOptions): void;
 	/**
 	 * Update the current session title through the storage backend.
 	 *
@@ -233,7 +233,7 @@ export interface SessionStorage {
 	writeText(path: string, content: string): Promise<void>;
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void>;
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
-	writeLinesAtomic?(path: string, lines: readonly SessionLine[], options?: WriteTextAtomicOptions): Promise<void>;
+	writeLinesAtomic?(path: string, lines: Iterable<SessionLine>, options?: WriteTextAtomicOptions): Promise<void>;
 	rename(path: string, nextPath: string): Promise<void>;
 	unlink(path: string): Promise<void>;
 	/**
@@ -600,7 +600,13 @@ function withPublishLease<T>(profile: string, target: string, operation: () => T
 	try {
 		return operation();
 	} finally {
-		lease.release();
+		try {
+			lease.release();
+		} catch (error) {
+			// Preserve the operation's result or failure. If rename succeeded,
+			// lease cleanup cannot roll back the landed body.
+			logger.warn("Failed to release session publish lease", { target, error: toError(error).message });
+		}
 	}
 }
 
@@ -613,7 +619,7 @@ export type SessionLine = string | Uint8Array;
 const lineDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /** The concatenation of `lines` as one string, for backends that take whole text. */
-export function joinSessionLines(lines: readonly SessionLine[]): string {
+export function joinSessionLines(lines: Iterable<SessionLine>): string {
 	let text = "";
 	for (const line of lines) text += typeof line === "string" ? line : lineDecoder.decode(line);
 	return text;
@@ -634,7 +640,7 @@ function writesAlone(line: SessionLine): boolean {
  * Write `lines` to a new file at `target` in bounded chunks, never holding their full concatenation.
  * Runs as the `session.rewrite` loop phase.
  */
-function writeLinesToFileSync(target: string, lines: readonly SessionLine[]): void {
+function writeLinesToFileSync(target: string, lines: Iterable<SessionLine>): void {
 	withLoopPhase("session.rewrite", () => {
 		const fd = fs.openSync(target, "w");
 		try {
@@ -666,34 +672,59 @@ function writeLinesToFileSync(target: string, lines: readonly SessionLine[]): vo
  * The sink can flush synchronously, so bound each `session.rewrite` slice
  * even if no write reports backpressure.
  */
-async function writeLinesToFile(target: string, lines: readonly SessionLine[]): Promise<void> {
+async function writeLinesToFile(target: string, lines: Iterable<SessionLine>): Promise<void> {
 	const sink = Bun.file(target).writer({ highWaterMark: LINE_STREAM_CHUNK });
 	try {
-		let next = 0;
+		const iterator = lines[Symbol.iterator]();
+		let next = iterator.next();
 		let deadline = performance.now() + WORK_SLICE_MS;
-		while (next < lines.length) {
+		while (!next.done) {
 			let written: number | Promise<number> = 0;
+			let advanceAfterWrite = false;
+			let advanceAfterYield = false;
 			pushLoopPhase("session.rewrite");
 			try {
 				do {
-					const line = lines[next++];
+					const line = next.value;
 					if (typeof line !== "string" || line.length >= LINE_STREAM_CHUNK) {
 						written = sink.write(line);
+						advanceAfterWrite = true;
+						advanceAfterYield = performance.now() >= deadline;
 					} else {
 						let chunk = line;
-						while (next < lines.length && chunk.length < LINE_STREAM_CHUNK && !writesAlone(lines[next])) {
-							chunk += lines[next++];
+						if (performance.now() >= deadline) {
+							written = sink.write(chunk);
+							advanceAfterWrite = true;
+							advanceAfterYield = true;
+						} else {
+							next = iterator.next();
+							while (
+								!next.done &&
+								chunk.length < LINE_STREAM_CHUNK &&
+								!writesAlone(next.value) &&
+								performance.now() < deadline
+							) {
+								chunk += next.value;
+								next = iterator.next();
+							}
+							written = sink.write(chunk);
 						}
-						written = sink.write(chunk);
 					}
-				} while (next < lines.length && typeof written === "number" && performance.now() < deadline);
+				} while (!advanceAfterYield && !next.done && typeof written === "number" && performance.now() < deadline);
 			} finally {
 				popLoopPhase();
 			}
 			// Backpressured writes can reject after end() has otherwise completed.
 			// Do not publish a partial transcript before every write is confirmed.
 			if (typeof written !== "number") await written;
-			if (next < lines.length && performance.now() >= deadline) {
+			if (advanceAfterWrite) {
+				if (advanceAfterYield) await setImmediate();
+				next = iterator.next();
+				if (advanceAfterYield) deadline = performance.now() + WORK_SLICE_MS;
+			} else if (advanceAfterYield) {
+				await setImmediate();
+				deadline = performance.now() + WORK_SLICE_MS;
+			} else if (!next.done && performance.now() >= deadline) {
 				await setImmediate();
 				deadline = performance.now() + WORK_SLICE_MS;
 			}
@@ -751,7 +782,7 @@ export class FileSessionStorage implements SessionStorage {
 	 * spy that intercepts {@link writeTextSync} still sees every full rewrite:
 	 * the lines are then joined and routed through it.
 	 */
-	writeLinesSync(fpath: string, lines: readonly SessionLine[], options?: SessionStorageWriteOptions): void {
+	writeLinesSync(fpath: string, lines: Iterable<SessionLine>, options?: SessionStorageWriteOptions): void {
 		if (this.writeTextSync !== FileSessionStorage.prototype.writeTextSync) {
 			this.writeTextSync(fpath, joinSessionLines(lines), options);
 			return;
@@ -889,7 +920,7 @@ export class FileSessionStorage implements SessionStorage {
 	 */
 	async writeLinesAtomic(
 		fpath: string,
-		lines: readonly SessionLine[],
+		lines: Iterable<SessionLine>,
 		options?: WriteTextAtomicOptions,
 	): Promise<void> {
 		if (this.writeTextAtomic !== FileSessionStorage.prototype.writeTextAtomic) {
