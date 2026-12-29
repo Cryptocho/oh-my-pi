@@ -684,10 +684,7 @@ describe("InteractiveMode goal mode integration", () => {
 		);
 		expect(onPromptAccepted).toHaveBeenCalledTimes(1);
 
-		await mode.handleRemoteGoalAction(
-			{ kind: "goal", op: "set", objective: "Approved replacement" },
-			context,
-		);
+		await mode.handleRemoteGoalAction({ kind: "goal", op: "set", objective: "Approved replacement" }, context);
 		expect(session.getGoalModeState()).toMatchObject({
 			enabled: true,
 			goal: { objective: "Approved replacement", status: "active" },
