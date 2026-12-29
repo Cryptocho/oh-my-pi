@@ -254,6 +254,55 @@ describe("RpcInputDispatcher", () => {
 		]);
 	});
 
+	test("rejects a session-targeted command when it reaches the queue after a session switch", async () => {
+		const release = Promise.withResolvers<void>();
+		let sessionId = "session-a";
+		let applied = false;
+		const { outputs, started, dispatcher, deps } = makeDeps({
+			abort_retry: () => release.promise,
+			set_fast_mode: () => {
+				applied = true;
+			},
+		});
+		deps.getSessionId = () => sessionId;
+
+		dispatcher.dispatch({ id: "blocker", type: "abort_retry" });
+		dispatcher.dispatch({
+			id: "stale",
+			type: "set_fast_mode",
+			enabled: true,
+			expectedSessionId: "session-a",
+		});
+		await flushMicrotasks();
+		expect(started).toEqual(["blocker"]);
+
+		sessionId = "session-b";
+		release.resolve();
+		await dispatcher.drain();
+
+		expect(applied).toBe(false);
+		expect(outputs).toEqual([
+			ok("blocker", "abort_retry"),
+			failed("stale", "set_fast_mode", "Session changed; request was not applied."),
+		]);
+	});
+
+	test("rejects a stale prompt before invoking input hooks", async () => {
+		const { deps, outputs, started } = makeDeps({
+			prompt: () => ({ agentInvoked: true }),
+		});
+		deps.getSessionId = () => "session-b";
+
+		expect(
+			dispatchRpcInputFrame(
+				{ id: "stale-prompt", type: "prompt", message: "A draft", expectedSessionId: "session-a" },
+				deps,
+			),
+		).toBeUndefined();
+		expect(started).toEqual([]);
+		expect(outputs).toEqual([failed("stale-prompt", "prompt", "Session changed; request was not applied.")]);
+	});
+
 	test("drain after EOF rejects active and future native UI requests", async () => {
 		const disconnect = "RPC client disconnected before native UI response completed";
 		const pending = new RpcPendingExtensionRequests();

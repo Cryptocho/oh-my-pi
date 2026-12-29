@@ -250,7 +250,18 @@ export class RpcGoalController {
 				throw new Error("请先恢复或删除暂停的目标，再设置新目标。");
 			}
 			if (current?.enabled) {
-				const state = await this.#session.goalRuntime.replaceGoal({ objective });
+				let state: GoalModeState;
+				try {
+					state = await this.#session.goalRuntime.replaceGoal(
+						{ objective },
+						{ isAuthorized: context.isAuthorized },
+					);
+				} catch (error) {
+					if (!context.isAuthorized()) {
+						throw new Error("远程控制已失效，目标提示未提交。");
+					}
+					throw error;
+				}
 				if (!context.isAuthorized()) throw new Error("远程控制已失效，目标提示未提交。");
 				this.#session.setGoalModeState(state);
 				this.#resetContinuation();

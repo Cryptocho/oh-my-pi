@@ -51,23 +51,31 @@ import type { RemoteAsk } from "../../remote/protocol";
  */
 export type RpcMessageUpdates = "full" | "delta";
 
+/** Session-bound commands can carry an expected session id to reject stale dispatches. */
 export type RpcCommand =
 	// Protocol
 	| { id?: string; type: "negotiate_protocol"; protocolVersion: number }
 
 	// Prompting
-	| { id?: string; type: "prompt"; message: string; images?: ImageContent[]; streamingBehavior?: "steer" | "followUp" }
-	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
-	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
+	| {
+			id?: string;
+			type: "prompt";
+			message: string;
+			images?: ImageContent[];
+			streamingBehavior?: "steer" | "followUp";
+			expectedSessionId?: string;
+	  }
+	| { id?: string; type: "steer"; message: string; images?: ImageContent[]; expectedSessionId?: string }
+	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[]; expectedSessionId?: string }
 	| { id?: string; type: "remove_queued_message"; message: string; queue: "steering" | "followUp" }
 	| { id?: string; type: "promote_queued_message"; message: string }
-	| { id?: string; type: "abort" }
-	| { id?: string; type: "abort_and_prompt"; message: string; images?: ImageContent[] }
+	| { id?: string; type: "abort"; expectedSessionId?: string }
+	| { id?: string; type: "abort_and_prompt"; message: string; images?: ImageContent[]; expectedSessionId?: string }
 	| { id?: string; type: "abort_and_restore_queue" }
 	| { id?: string; type: "abort_and_deliver_queue" }
 	| { id?: string; type: "resume" }
 	| { id?: string; type: "new_session"; parentSession?: string; sessionId?: string }
-	| { id?: string; type: "clear_context" }
+	| { id?: string; type: "clear_context"; expectedSessionId?: string }
 	| {
 			id?: string;
 			type: "open_session";
@@ -104,14 +112,15 @@ export type RpcCommand =
 			requestId: string;
 			decision: RpcControlDecision;
 	  }
-	| { id?: string; type: "set_fast_mode"; enabled: boolean }
-	| { id?: string; type: "set_slow_mode"; enabled: boolean }
+	| { id?: string; type: "set_fast_mode"; enabled: boolean; expectedSessionId?: string }
+	| { id?: string; type: "set_slow_mode"; enabled: boolean; expectedSessionId?: string }
 	| {
 			id?: string;
 			type: "goal";
 			op: RpcGoalOp;
 			objective?: string;
 			token_budget?: number;
+			expectedSessionId?: string;
 	  }
 	| { id?: string; type: "set_ask_dialog"; enabled: boolean }
 	| { id?: string; type: "get_available_commands" }
@@ -142,13 +151,14 @@ export type RpcCommand =
 			modelId: string;
 			thinkingLevel?: ConfiguredThinkingLevel;
 			role?: string;
+			expectedSessionId?: string;
 	  }
 	| { id?: string; type: "cycle_model" }
 	| { id?: string; type: "get_available_models" }
 	| { id?: string; type: "get_model_picker"; query?: string; limit?: number }
 
 	// Thinking
-	| { id?: string; type: "set_thinking_level"; level: ConfiguredThinkingLevel }
+	| { id?: string; type: "set_thinking_level"; level: ConfiguredThinkingLevel; expectedSessionId?: string }
 	| { id?: string; type: "cycle_thinking_level" }
 	| { id?: string; type: "get_available_thinking_levels" }
 
@@ -1007,7 +1017,7 @@ export type RpcExtensionUIRequest =
 			widgetLines: string[] | undefined;
 			widgetPlacement?: "aboveEditor" | "belowEditor";
 	  }
-	| { type: "extension_ui_request"; id: string; method: "set_editor_text"; text: string }
+	| { type: "extension_ui_request"; id: string; method: "set_editor_text"; text: string; sessionId?: string }
 	| {
 			type: "extension_ui_request";
 			id: string;

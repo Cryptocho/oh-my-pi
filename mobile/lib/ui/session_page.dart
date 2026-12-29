@@ -35,15 +35,20 @@ import 'theme.dart';
 import 'tool_activity.dart';
 
 class _OpenSessionRoute {
-  _OpenSessionRoute(this.route, {this.resumeSubscription});
+  _OpenSessionRoute(this.route, this.order, {this.resumeSubscription});
 
   final Route<dynamic> route;
+  int order;
   Future<void> Function()? resumeSubscription;
 }
 
 class SessionPage extends StatefulWidget {
   static final Expando<Map<String, List<_OpenSessionRoute>>> _openRoutes =
       Expando('open session routes');
+  static final Expando<Route<dynamic>> _activeRoutes = Expando(
+    'active session routes',
+  );
+  static int _nextOpenRouteOrder = 0;
 
   const SessionPage({
     required this.app,
@@ -79,12 +84,19 @@ class SessionPage extends StatefulWidget {
       (entry) => identical(entry.route, route),
     );
     if (existing.isNotEmpty) {
-      existing.first.resumeSubscription = resumeSubscription;
+      final openRoute = existing.first..resumeSubscription = resumeSubscription;
+      openRoute.order = ++_nextOpenRouteOrder;
+      if (route.isCurrent) _activeRoutes[app] = route;
       return;
     }
     instanceRoutes.add(
-      _OpenSessionRoute(route, resumeSubscription: resumeSubscription),
+      _OpenSessionRoute(
+        route,
+        ++_nextOpenRouteOrder,
+        resumeSubscription: resumeSubscription,
+      ),
     );
+    if (route.isCurrent) _activeRoutes[app] = route;
   }
 
   static void unregisterOpenRoute(
@@ -96,20 +108,39 @@ class SessionPage extends StatefulWidget {
     final instanceRoutes = routes?[instanceId];
     if (routes == null || instanceRoutes == null) return;
     instanceRoutes.removeWhere((entry) => identical(entry.route, route));
+    if (identical(_activeRoutes[app], route)) _activeRoutes[app] = null;
     if (instanceRoutes.isEmpty) {
       routes.remove(instanceId);
     }
   }
 
-  static Future<void> resumeOpenRoute(
-    RemoteAppState app,
-    String instanceId,
-  ) async {
-    final routes = _openRoutes[app]?[instanceId];
-    if (routes == null || routes.isEmpty) return;
-    final resumeSubscription = routes.last.resumeSubscription;
+  static Future<void> resumeTopSessionRoute(RemoteAppState app) async {
+    final top = _topSessionRoute(app);
+    if (top == null) return;
+    if (identical(_activeRoutes[app], top.route)) return;
+    _activeRoutes[app] = top.route;
+    final resumeSubscription = top.resumeSubscription;
     if (resumeSubscription != null) await resumeSubscription();
   }
+
+  static _OpenSessionRoute? _topSessionRoute(RemoteAppState app) {
+    final routes = _openRoutes[app];
+    if (routes == null) return null;
+    _OpenSessionRoute? top;
+    for (final instanceRoutes in routes.values) {
+      for (final openRoute in instanceRoutes) {
+        if (!openRoute.route.isActive ||
+            (top != null && openRoute.order <= top.order)) {
+          continue;
+        }
+        top = openRoute;
+      }
+    }
+    return top;
+  }
+
+  static bool _isSubscriptionOwner(RemoteAppState app, Route<dynamic>? route) =>
+      route != null && identical(_topSessionRoute(app)?.route, route);
 
   @override
   State<SessionPage> createState() => _SessionPageState();
@@ -148,6 +179,7 @@ class _SessionPageState extends State<SessionPage> {
   bool _imaginePending = false;
   bool? _imaginePendingFrom;
   Timer? _imaginePendingTimer;
+  bool _sessionStarted = false;
   late String _sessionId;
   String? _shownHistoryError;
   RemoteSnapshot? _seenSnapshot;
@@ -175,9 +207,10 @@ class _SessionPageState extends State<SessionPage> {
       app: widget.app,
       instance: widget.instance,
       sessionId: widget.initialSessionId,
+      canSubscribe: () =>
+          SessionPage._isSubscriptionOwner(widget.app, _registeredRoute),
     )..addListener(_onSessionChanged);
     _scroll.addListener(_onScroll);
-    unawaited(_session.start());
   }
 
   Map<(String, String, String), _ComposerDraft> _draftsForApp() =>
@@ -246,14 +279,26 @@ class _SessionPageState extends State<SessionPage> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     final route = ModalRoute.of(context);
-    if (route != null && !identical(route, _registeredRoute)) {
-      _registeredRoute = route;
-      SessionPage.registerOpenRoute(
-        widget.app,
-        widget.instance.instanceId,
-        route,
-        resumeSubscription: _session.resumeSubscription,
-      );
+    if (route != null) {
+      if (!identical(route, _registeredRoute)) {
+        _registeredRoute = route;
+        SessionPage.registerOpenRoute(
+          widget.app,
+          widget.instance.instanceId,
+          route,
+          resumeSubscription: _session.resumeSubscription,
+        );
+        final app = widget.app;
+        unawaited(
+          route.completed.then<void>(
+            (_) => SessionPage.resumeTopSessionRoute(app),
+          ),
+        );
+      }
+      if (!_sessionStarted) {
+        _sessionStarted = true;
+        unawaited(_session.start());
+      }
     }
     final open = MediaQuery.viewInsetsOf(context).bottom > 0;
     if (open && !_keyboardOpen) {
@@ -433,15 +478,6 @@ class _SessionPageState extends State<SessionPage> {
     _scroll
       ..removeListener(_onScroll)
       ..dispose();
-    if (SessionPage.openRouteForInstance(
-          widget.app,
-          widget.instance.instanceId,
-        ) !=
-        null) {
-      unawaited(
-        SessionPage.resumeOpenRoute(widget.app, widget.instance.instanceId),
-      );
-    }
     super.dispose();
   }
 

@@ -84,11 +84,30 @@ export interface SessionDescriptor {
 	connected: boolean;
 }
 
+/** Stable draft identity for one actual session, independent of its transport connection. */
+export function sessionDraftKey(descriptor: SessionDescriptor): string {
+	if (descriptor.kind === "local")
+		return JSON.stringify(["local", descriptor.projectId ?? descriptor.id, descriptor.sessionId]);
+	return JSON.stringify([
+		"remote",
+		descriptor.computerId ?? descriptor.id,
+		descriptor.instanceId ?? "",
+		descriptor.sessionId,
+	]);
+}
+
+/** Keep the composer mounted across ordinary updates, but replace its transient UI on rebind. */
+export function sessionComposerKey(descriptor: SessionDescriptor): string {
+	return JSON.stringify([descriptor.id, sessionDraftKey(descriptor)]);
+}
+
 export type PendingAsk = RpcExtensionUIRequest | RemoteAsk;
 
 export interface LocalSessionSnapshot {
 	kind: "local";
 	state: RpcSessionState;
+	/** The transport has reported another active session and its replacement snapshot is still loading. */
+	sessionSwitching?: boolean;
 	commands: RpcAvailableSlashCommand[];
 	asks: readonly PendingAsk[];
 	subagents: RpcSubagentSnapshot[];

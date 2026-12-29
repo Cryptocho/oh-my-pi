@@ -278,6 +278,59 @@ describe("goal runtime", () => {
 		expect(next.goal.id).not.toBe("goal-1");
 	});
 
+	it("restores a revoked remote replacement after delayed commit without overwriting a queued update", async () => {
+		const initial = goalState({ objective: "Existing", tokenBudget: 100, tokensUsed: 4, timeUsedSeconds: 2 });
+		let state: GoalModeState | undefined = structuredClone(initial);
+		let currentUsage = usage();
+		let authorized = true;
+		const persisted: Array<{ mode: string; state?: GoalModeState }> = [];
+		const commitEntered = Promise.withResolvers<void>();
+		const releaseCommit = Promise.withResolvers<void>();
+		const runtime = new GoalRuntime({
+			getState: () => structuredClone(state),
+			setState: next => {
+				state = structuredClone(next);
+			},
+			getCurrentUsage: () => ({ ...currentUsage }),
+			emit: async event => {
+				if (event.type === "goal_updated" && event.goal?.objective === "Unauthorized replacement") {
+					commitEntered.resolve();
+					await releaseCommit.promise;
+				}
+			},
+			persist: (mode, next) => {
+				persisted.push({ mode, state: structuredClone(next) });
+			},
+			sendHiddenMessage: async () => {},
+		});
+
+		const replacement = runtime.replaceGoal(
+			{ objective: "Unauthorized replacement" },
+			{ isAuthorized: () => authorized },
+		);
+		await commitEntered.promise;
+		expect(persisted.at(-1)?.state?.goal.objective).toBe("Unauthorized replacement");
+
+		currentUsage = usage({ input: 10 });
+		runtime.onTurnStart("local-turn", currentUsage);
+		currentUsage = usage({ input: 35 });
+		const laterUpdate = runtime.updateGoal({ objective: "Authorized later update" });
+		authorized = false;
+		releaseCommit.resolve();
+		await expect(replacement).rejects.toThrow("Remote control is no longer active.");
+		await laterUpdate;
+
+		expect(persisted[1]).toMatchObject({
+			mode: "goal",
+			state: { enabled: true, goal: { id: "goal-1", objective: "Existing", tokensUsed: 4, timeUsedSeconds: 2 } },
+		});
+		expect(persisted.at(-2)?.state?.goal.tokensUsed).toBe(29);
+		expect(state).toMatchObject({
+			enabled: true,
+			goal: { id: "goal-1", objective: "Authorized later update", tokensUsed: 29 },
+		});
+	});
+
 	it("updates a paused goal in place without changing its paused status or accounting", async () => {
 		const h = createHarness(
 			goalState(

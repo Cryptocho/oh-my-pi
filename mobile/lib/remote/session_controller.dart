@@ -30,10 +30,12 @@ class SessionController extends ChangeNotifier {
     required this.app,
     required this.instance,
     required this.sessionId,
+    this.canSubscribe,
   });
 
   final RemoteAppState app;
   final RemoteInstance instance;
+  final bool Function()? canSubscribe;
   String sessionId;
   RemoteSnapshot? snapshot;
   final ValueNotifier<bool> fastModeActive = ValueNotifier(false);
@@ -99,6 +101,7 @@ class SessionController extends ChangeNotifier {
   bool _instanceWasOnline = false;
 
   bool get loaded => snapshot != null;
+  bool get _subscriptionAllowed => canSubscribe?.call() ?? true;
   bool get canControl => rights?.canControl ?? false;
   bool get isOwner => rights?.mode == RightsMode.owner;
   bool isActionConfirmed(String id) => _confirmedActionIds.contains(id);
@@ -233,7 +236,7 @@ class SessionController extends ChangeNotifier {
     stale = true;
     resyncing = false;
     notifyListeners();
-    if (subscribe) {
+    if (subscribe && _subscriptionAllowed) {
       final currentClient = app.client;
       if (currentClient != null && currentClient.isOpen) {
         unawaited(currentClient.subscribe(instance.instanceId, nextSessionId));
@@ -310,6 +313,7 @@ class SessionController extends ChangeNotifier {
         },
       );
     }
+    if (!_subscriptionAllowed) return;
     try {
       final pendingRecoveryIds = _actionTargets.keys
           .where(
@@ -807,7 +811,7 @@ class SessionController extends ChangeNotifier {
     historyError = null;
     stale = false;
     resyncing = false;
-    if (switchedSession) {
+    if (switchedSession && _subscriptionAllowed) {
       final currentClient = app.client;
       if (currentClient != null && currentClient.isOpen) {
         unawaited(
@@ -1082,7 +1086,9 @@ class SessionController extends ChangeNotifier {
     controlOpenKnown = false;
     notifyListeners();
     try {
-      await app.client?.subscribe(instance.instanceId, sessionId);
+      if (_subscriptionAllowed) {
+        await app.client?.subscribe(instance.instanceId, sessionId);
+      }
     } catch (_) {
       resyncing = false;
       notifyListeners();
@@ -2055,7 +2061,7 @@ class SessionController extends ChangeNotifier {
       !name.contains('\u0000');
 
   Future<void> refreshOptions() async {
-    if (optionsRefreshing || _disposed) return;
+    if (optionsRefreshing || _disposed || !_subscriptionAllowed) return;
     final client = app.client;
     if (client == null || !client.isOpen) return;
     optionsRefreshing = true;

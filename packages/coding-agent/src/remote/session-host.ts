@@ -1728,9 +1728,9 @@ export function createRemoteDesktopHost(session: AgentSession, ui: RemoteSession
 				const reference = attachmentSources.get(attachmentId);
 				if (!reference || reference.source.branchRevision !== projectionBranchRevision) return undefined;
 				const attachmentMessage = reference.source.attachmentMessage ?? reference.source.message;
-				const attachmentMessageId = reference.source.attachmentMessage
-					? reference.blockId
-					: reference.source.messageId;
+				// Standalone tool-result projections use the containing block ID; direct images keep the original message ID.
+				const attachmentMessageId =
+					attachmentMessage.role === "toolResult" ? reference.blockId : reference.source.messageId;
 				const project = () =>
 					projectRemoteMessages({
 						sessionId: session.sessionManager.getSessionId(),

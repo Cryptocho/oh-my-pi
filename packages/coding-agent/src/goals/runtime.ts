@@ -1,4 +1,4 @@
-import { escapeXmlText, prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { escapeXmlText, prompt, Snowflake, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import goalBudgetLimitPrompt from "../prompts/goals/goal-budget-limit.md" with { type: "text" };
 import goalContinuationPrompt from "../prompts/goals/goal-continuation.md" with { type: "text" };
 import goalModeActivePrompt from "../prompts/goals/goal-mode-active.md" with { type: "text" };
@@ -44,6 +44,10 @@ function cloneGoal(goal: Goal): Goal {
 
 function cloneState(state: GoalModeState): GoalModeState {
 	return { ...state, goal: cloneGoal(state.goal) };
+}
+
+function sameGoalState(left: GoalModeState | undefined, right: GoalModeState): boolean {
+	return left !== undefined && stableStringifyJson(left) === stableStringifyJson(right);
 }
 
 function budgetValue(goal: Goal): string {
@@ -442,7 +446,10 @@ export class GoalRuntime {
 		});
 	}
 
-	async replaceGoal(input: { objective: string; tokenBudget?: number }): Promise<GoalModeState> {
+	async replaceGoal(
+		input: { objective: string; tokenBudget?: number },
+		options?: { isAuthorized?: () => boolean },
+	): Promise<GoalModeState> {
 		const objective = input.objective.trim();
 		if (!objective) throw new Error("objective is required when op=replace");
 		validateTokenBudget(input.tokenBudget);
@@ -452,10 +459,53 @@ export class GoalRuntime {
 				throw new Error("cannot replace goal because no goal is active");
 			}
 			await this.#flushUsageLocked("suppressed");
+			if (options?.isAuthorized && !options.isAuthorized()) {
+				throw new Error("Remote control is no longer active.");
+			}
+			const previousState = this.#getStateClone();
+			if (!previousState?.enabled || !isAccountingStatus(previousState.goal)) {
+				throw new Error("cannot replace goal because no goal is active");
+			}
+			const previousRuntime = this.snapshot;
 			const state = this.#createGoalState(objective, input.tokenBudget);
 			this.#budgetReportedFor = undefined;
 			this.#markActiveAccounting(state.goal);
-			await this.#commitState(state, { persist: "goal" });
+			if (!options?.isAuthorized) {
+				await this.#commitState(state, { persist: "goal" });
+				return state;
+			}
+
+			await this.#commitState(state, { persist: "goal", emit: false });
+			if (options.isAuthorized()) {
+				await this.#host.emit({ type: "goal_updated", goal: cloneGoal(state.goal), state });
+			}
+			if (!options.isAuthorized()) {
+				if (sameGoalState(this.#host.getState(), state)) {
+					const currentTurnSnapshot = this.#turnSnapshot;
+					if (currentTurnSnapshot && currentTurnSnapshot.turnId !== previousRuntime.turnSnapshot?.turnId) {
+						this.#turnSnapshot = {
+							...currentTurnSnapshot,
+							activeGoalId: previousState.goal.id,
+							baselineUsage: { ...currentTurnSnapshot.baselineUsage },
+						};
+						this.#wallClock = { ...this.#wallClock, activeGoalId: previousState.goal.id };
+					} else {
+						this.#turnSnapshot = previousRuntime.turnSnapshot;
+						this.#wallClock = previousRuntime.wallClock;
+					}
+					this.#budgetReportedFor = previousRuntime.budgetReportedFor;
+					await this.#commitState(previousState, {
+						persist: previousState.enabled ? "goal" : "goal_paused",
+						emit: false,
+					});
+					await this.#host.emit({
+						type: "goal_updated",
+						goal: cloneGoal(previousState.goal),
+						state: previousState,
+					});
+				}
+				throw new Error("Remote control is no longer active.");
+			}
 			return state;
 		});
 	}

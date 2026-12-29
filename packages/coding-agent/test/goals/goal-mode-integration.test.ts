@@ -240,7 +240,7 @@ describe("InteractiveMode goal mode integration", () => {
 
 		await expect(
 			mode.handleRemoteGoalAction({ kind: "goal", op: "set", objective: "Inspect the importer" }, context),
-		).rejects.toThrow("目标设置失败");
+		).rejects.toThrow("远程控制已失效，目标提示未提交。");
 
 		expect(prompt).not.toHaveBeenCalled();
 		expect(admitted).toBe(0);
@@ -684,6 +684,16 @@ describe("InteractiveMode goal mode integration", () => {
 		);
 		expect(onPromptAccepted).toHaveBeenCalledTimes(1);
 
+		await mode.handleRemoteGoalAction(
+			{ kind: "goal", op: "set", objective: "Approved replacement" },
+			context,
+		);
+		expect(session.getGoalModeState()).toMatchObject({
+			enabled: true,
+			goal: { objective: "Approved replacement", status: "active" },
+		});
+		expect(onPromptAccepted).toHaveBeenCalledTimes(2);
+
 		await mode.handleRemoteGoalAction({ kind: "goal", op: "pause" }, context);
 		expect(session.getGoalModeState()).toMatchObject({
 			enabled: false,
@@ -704,30 +714,39 @@ describe("InteractiveMode goal mode integration", () => {
 		expect(session.getGoalModeState()).toBeUndefined();
 	});
 
-	it("does not send hidden replacement Goal context after control is revoked", async () => {
+	it("restores the persisted goal when control is revoked during replacement commit", async () => {
 		await initMode();
-		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		const accepted = vi.fn();
+		const prompt = vi.spyOn(session, "prompt").mockImplementation(async (_text, options) => {
+			options?.onPromptAccepted?.();
+			return true;
+		});
 		let authorized = true;
 		const context: RemoteGoalActionContext = {
 			isAuthorized: () => authorized,
 			remoteSenderIdentityId: "phone-identity",
 			onPromptQueued: () => undefined,
+			onPromptAccepted: accepted,
 		};
 		await mode.handleRemoteGoalAction({ kind: "goal", op: "set", objective: "Current objective" }, context);
+		const previous = structuredClone(session.getGoalModeState());
 		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
 		const sendContext = vi.spyOn(session, "sendGoalModeContext");
-		const replaceGoal = session.goalRuntime.replaceGoal.bind(session.goalRuntime);
-		vi.spyOn(session.goalRuntime, "replaceGoal").mockImplementation(async input => {
-			const state = await replaceGoal(input);
-			authorized = false;
-			return state;
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "goal_updated" && event.goal?.objective === "Unauthorized replacement") {
+				authorized = false;
+			}
 		});
 
 		await expect(
 			mode.handleRemoteGoalAction({ kind: "goal", op: "set", objective: "Unauthorized replacement" }, context),
-		).rejects.toThrow("目标设置失败");
+		).rejects.toThrow("远程控制已失效，目标提示未提交。");
+		unsubscribe();
+		expect(session.getGoalModeState()).toEqual(previous);
+		expect(session.sessionManager.buildSessionContext().modeData?.goal).toEqual(previous?.goal);
 		expect(sendContext).not.toHaveBeenCalled();
 		expect(prompt).toHaveBeenCalledTimes(1);
+		expect(accepted).toHaveBeenCalledTimes(1);
 	});
 
 	it("drops the goal via the bare /goal menu, keeping late-registered tools", async () => {

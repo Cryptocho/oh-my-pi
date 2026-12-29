@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { RpcGoalController, type RpcGoalSession } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
 import {
@@ -226,24 +227,33 @@ describe("RPC goal command", () => {
 		expect(enabledTools).not.toContain("goal");
 	});
 
-	test("does not enqueue replacement Goal context after authorization is revoked", async () => {
+	test("restores a revoked replacement and only prompts for an authorized RPC replacement", async () => {
 		let authorized = true;
 		let state: GoalModeState | undefined = goalState("current objective");
+		const persisted: Array<{ mode: string; state?: GoalModeState }> = [];
 		let setStateCalls = 0;
 		let contextSteers = 0;
 		let prompts = 0;
+		let accepted = 0;
+		const runtime = new GoalRuntime({
+			getState: () => structuredClone(state),
+			setState: next => {
+				state = structuredClone(next);
+			},
+			getCurrentUsage: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }),
+			emit: async event => {
+				if (event.type === "goal_updated" && event.goal?.objective === "replacement objective") {
+					authorized = false;
+				}
+			},
+			persist: (mode, next) => {
+				persisted.push({ mode, state: structuredClone(next) });
+			},
+			sendHiddenMessage: async () => {},
+		});
 		const session = {
 			settings: Settings.isolated({ "goal.continuationModes": [] }),
-			goalRuntime: {
-				replaceGoal: async ({ objective }: { objective: string }) => {
-					state = goalState(objective);
-					authorized = false;
-					return state;
-				},
-				dropGoal: async () => {
-					state = undefined;
-				},
-			},
+			goalRuntime: runtime,
 			getGoalModeState: () => state,
 			setGoalModeState: (next: GoalModeState | undefined) => {
 				setStateCalls++;
@@ -256,8 +266,9 @@ describe("RPC goal command", () => {
 				contextSteers++;
 			},
 			isStreaming: true,
-			prompt: async () => {
+			prompt: async (_text: string, options: { onPromptAccepted?: () => void }) => {
 				prompts++;
+				options.onPromptAccepted?.();
 				return true;
 			},
 		} as unknown as RpcGoalSession;
@@ -266,17 +277,28 @@ describe("RPC goal command", () => {
 			isAuthorized: () => authorized,
 			remoteSenderIdentityId: "phone-identity",
 			onPromptQueued: () => {},
-			onPromptAccepted: () => {
-				throw new Error("an unauthorized prompt must not be accepted");
-			},
+			onPromptAccepted: () => accepted++,
 		};
 
 		await expect(
 			controller.handleRemoteAction({ kind: "goal", op: "set", objective: "replacement objective" }, context),
 		).rejects.toThrow("远程控制已失效");
+		expect(state).toMatchObject({ enabled: true, goal: { objective: "current objective", status: "active" } });
+		expect(persisted.at(-1)).toMatchObject({
+			mode: "goal",
+			state: { enabled: true, goal: { objective: "current objective", status: "active" } },
+		});
 		expect(setStateCalls).toBe(0);
 		expect(contextSteers).toBe(0);
 		expect(prompts).toBe(0);
+
+		authorized = true;
+		await controller.handleRemoteAction({ kind: "goal", op: "set", objective: "approved replacement" }, context);
+		expect(state).toMatchObject({ enabled: true, goal: { objective: "approved replacement", status: "active" } });
+		expect(setStateCalls).toBe(1);
+		expect(contextSteers).toBe(1);
+		expect(prompts).toBe(1);
+		expect(accepted).toBe(1);
 	});
 
 	test.each([

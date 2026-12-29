@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:omp_remote/remote/app_state.dart';
 import 'package:omp_remote/remote/models.dart';
 import 'package:omp_remote/remote/remote_client.dart';
@@ -54,6 +55,7 @@ class _App extends RemoteAppState {
 
   final _Client testClient;
   final List<RemoteInstance> _instances;
+  final _connections = StreamController<RemoteClient?>.broadcast();
   final checkedLaunchRequests = <String>[];
   RemoteLaunchRequest? launchCheckResult;
   (String, bool)? launchDecision;
@@ -65,7 +67,20 @@ class _App extends RemoteAppState {
   List<RemoteInstance> get instances => List.unmodifiable(_instances);
 
   @override
+  Stream<RemoteClient?> get connectionEvents => _connections.stream;
+
+  @override
   Future<void> refreshInstances() async {}
+
+  void updateInstance(RemoteInstance instance) {
+    final index = _instances.indexWhere(
+      (current) => current.instanceId == instance.instanceId,
+    );
+    if (index >= 0) _instances[index] = instance;
+    notifyListeners();
+  }
+
+  void emitConnection(RemoteClient? client) => _connections.add(client);
 
   @override
   Future<RemoteLaunchRequest?> checkLaunchRequest(
@@ -78,6 +93,12 @@ class _App extends RemoteAppState {
   @override
   void decideLaunch(String requestId, {required bool allow}) {
     launchDecision = (requestId, allow);
+  }
+
+  @override
+  void dispose() {
+    unawaited(_connections.close());
+    super.dispose();
   }
 
   void completeReconnect() {
@@ -195,6 +216,214 @@ void main() {
       Navigator.of(tester.element(find.byType(SessionPage))).pop();
       await tester.pumpAndSettle();
       expect(client.unsubscriptions, ['omp-a']);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      app.dispose();
+      await client._frames.close();
+    },
+  );
+
+  testWidgets(
+    'covered session pages cannot reclaim the relay on status or connection changes',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      PackageInfo.setMockInitialValues(
+        appName: 'OMP Remote',
+        packageName: 'dev.ohmypi.omp_remote',
+        version: '0.2.8',
+        buildNumber: '11',
+        buildSignature: '',
+      );
+
+      RemoteInstance instance(String id, {String? sessionId}) => RemoteInstance(
+        instanceId: id,
+        computerId: 'computer-$id',
+        computerLabel: '工作站 $id',
+        ownerId: 'owner-$id',
+        ownerName: '我',
+        online: true,
+        status: InstanceStatus(
+          sessionId: sessionId ?? 'session-$id',
+          project: '/project',
+          title: '活动会话',
+          state: InstanceState.idle,
+        ),
+      );
+
+      RemoteNotification notification(String id) => RemoteNotification(
+        kind: 'complete',
+        instanceId: id,
+        sessionId: 'session-$id',
+        at: 100,
+      );
+
+      final client = _Client();
+      final app = _App(client, [instance('a'), instance('b'), instance('c')]);
+      Future<void> open(RemoteNotification event) async {
+        app.openNotification(event);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pump();
+      }
+
+      Future<void> emitConnection(RemoteClient? nextClient) async {
+        app.emitConnection(nextClient);
+        await tester.pump();
+        await tester.runAsync(() async {
+          await Future<void>.delayed(Duration.zero);
+          await Future<void>.delayed(Duration.zero);
+        });
+        await tester.pump();
+      }
+
+      Future<void> enterDraft(String draft) async {
+        await tester.enterText(
+          find.byKey(const ValueKey('session-composer')),
+          draft,
+        );
+        FocusScope.of(
+          tester.element(find.byKey(const ValueKey('session-composer'))),
+        ).unfocus();
+        await tester.pump();
+      }
+
+      Future<void> popSessionPage() async {
+        Navigator.of(
+          tester.element(find.byType(SessionPage, skipOffstage: false).last),
+        ).pop();
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pump();
+      }
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildRemoteTheme(),
+          home: HomeShell(app: app),
+        ),
+      );
+      await open(notification('a'));
+      client.deliver('a', {
+        'type': 'snapshot',
+        'sessionId': 'session-a',
+        'seq': 1,
+        'branchRevision': 1,
+        'blocks': const [],
+        'rights': {'mode': 'owner'},
+        'status': instance('a').status.toJson(),
+      });
+      await tester.pump();
+      await enterDraft('A 的旧会话草稿');
+      await open(notification('c'));
+      await open(notification('b'));
+
+      expect(client.subscriptions, [
+        ('a', 'session-a'),
+        ('c', 'session-c'),
+        ('b', 'session-b'),
+      ]);
+      app
+        ..updateInstance(instance('a', sessionId: 'session-a2'))
+        ..updateInstance(instance('c', sessionId: 'session-c2'));
+      await tester.pump();
+      expect(client.subscriptions, [
+        ('a', 'session-a'),
+        ('c', 'session-c'),
+        ('b', 'session-b'),
+      ]);
+
+      client.open = false;
+      await emitConnection(null);
+      client.open = true;
+      await emitConnection(client);
+      expect(client.subscriptions.last, ('b', 'session-b'));
+      await emitConnection(client);
+      expect(client.subscriptions.last, ('b', 'session-b'));
+      expect(client.subscriptions, [
+        ('a', 'session-a'),
+        ('c', 'session-c'),
+        ('b', 'session-b'),
+        ('b', 'session-b'),
+        ('b', 'session-b'),
+      ]);
+
+      await popSessionPage();
+      expect(client.subscriptions.last, ('c', 'session-c2'));
+      await popSessionPage();
+      expect(client.subscriptions.last, ('a', 'session-a2'));
+
+      app.updateInstance(instance('a', sessionId: 'session-a'));
+      await tester.pump();
+      expect(client.subscriptions.last, ('a', 'session-a'));
+      client.deliver('a', {
+        'type': 'snapshot',
+        'sessionId': 'session-a',
+        'seq': 1,
+        'branchRevision': 1,
+        'blocks': const [],
+        'rights': {'mode': 'owner'},
+        'status': instance('a').status.toJson(),
+      });
+      await tester.pump();
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+            .controller!
+            .text,
+        'A 的旧会话草稿',
+      );
+
+      final sessionContext = tester.element(find.byType(SessionPage));
+      unawaited(
+        showModalBottomSheet<void>(
+          context: sessionContext,
+          builder: (_) => const SizedBox(height: 100),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+      expect(ModalRoute.of(sessionContext)?.isCurrent, isFalse);
+      await open(notification('b'));
+      await popSessionPage();
+      expect(ModalRoute.of(sessionContext)?.isCurrent, isFalse);
+      expect(client.subscriptions.last, ('a', 'session-a'));
+      final previousSubscriptions = client.subscriptions.length;
+      client.open = false;
+      await emitConnection(null);
+      client.open = true;
+      await emitConnection(client);
+      expect(client.subscriptions.length, previousSubscriptions + 1);
+      expect(client.subscriptions.last, ('a', 'session-a'));
+      client.deliver('a', {
+        'type': 'snapshot',
+        'sessionId': 'session-a',
+        'seq': 2,
+        'branchRevision': 1,
+        'blocks': const [],
+        'rights': {'mode': 'owner'},
+        'status': instance('a', sessionId: 'session-a').status.toJson(),
+      });
+      await tester.pump();
+      Navigator.of(sessionContext).pop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+
+      await open(notification('b'));
+      await open(notification('a'));
+      expect(client.subscriptions.last, ('a', 'session-a'));
+      expect(client.unsubscriptions.last, 'b');
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('session-composer')))
+            .controller!
+            .text,
+        'A 的旧会话草稿',
+      );
 
       await tester.pumpWidget(const SizedBox.shrink());
       app.dispose();

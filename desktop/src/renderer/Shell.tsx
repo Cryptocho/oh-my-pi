@@ -45,6 +45,7 @@ import {
 	selectSourceTab as selectSourceTabState,
 	type SessionSourceTabs,
 } from "./source-tabs";
+import { sessionComposerKey, sessionDraftKey } from "./session";
 import type {
 	AppRoute,
 	RendererAPI,
@@ -119,6 +120,12 @@ function useSession<T>(connection: SessionConnection | undefined, select: (snaps
 		[connection],
 	);
 	return useSyncExternalStore(subscribe, () => select(connection?.getSnapshot() ?? null));
+}
+
+function isCurrentComposerScope(connection: SessionConnection | undefined, key: string | undefined): boolean {
+	if (!connection || !key || sessionComposerKey(connection.descriptor) !== key) return false;
+	const snapshot = connection.getSnapshot();
+	return snapshot?.kind !== "local" || snapshot.sessionSwitching !== true;
 }
 
 // Extensions can request a decision before the RPC handshake returns the first snapshot.
@@ -429,7 +436,7 @@ function Sidebar({
 										if (
 											running(snapshot) ||
 											(snapshot?.asks.length ?? connection?.getPendingAsks?.().length) ||
-											api.drafts.hasContent(descriptor.id)
+											api.drafts.hasContent(sessionDraftKey(descriptor))
 										)
 											setClosing(descriptor);
 										else onCloseSession(descriptor.id);
@@ -586,15 +593,18 @@ export function Shell(props: ShellProps) {
 	const [notice, setNotice] = useState("");
 	const [commandOutput, setCommandOutput] = useState("");
 	const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
-	const [pickerRequest, setPickerRequest] = useState<{ sessionId: SessionId; picker: "model" | "effort" }>();
+	const [pickerRequest, setPickerRequest] = useState<{ composerKey: string; picker: "model" | "effort" }>();
 	const [, refresh] = useState(0);
 	const chat = route.kind === "chat" || route.kind === "files";
 	const connection = activeSessionId ? api.sessions.get(activeSessionId) : undefined;
 	const descriptor = connection?.descriptor;
+	const composerKey = descriptor ? sessionComposerKey(descriptor) : undefined;
 	const projectId = descriptor?.kind === "local" ? descriptor.projectId : undefined;
 	const browseProject = descriptor?.kind === "local" ? descriptor.project : undefined;
 	const snapshot = useSession(connection, value => value);
-	const phase = workPhase(snapshot, !!descriptor?.connected);
+	const sessionSwitching = snapshot?.kind === "local" && snapshot.sessionSwitching === true;
+	const connected = !!descriptor?.connected && !sessionSwitching;
+	const phase = workPhase(snapshot, connected);
 	const noMessages = useSyncExternalStore(
 		useCallback(
 			(notify: () => void) =>
@@ -609,7 +619,6 @@ export function Shell(props: ShellProps) {
 	const pendingAskCount = snapshot?.asks.length ?? connection?.getPendingAsks?.().length ?? 0;
 	// A control request is a separate, non-blocking banner. Only a real question replaces the editor.
 	const hasPendingDecision = pendingAskCount > 0 && phase !== "offline";
-	const connected = !!descriptor?.connected;
 	const view = useMemo(() => (snapshot ? activityFor(snapshot, connected) : null), [snapshot, connected]);
 	const hasActivity = chat && !!view && !!(view.total || view.agents.length || view.goal);
 	const sourceKey = activeSessionId ?? "workspace";
@@ -630,7 +639,7 @@ export function Shell(props: ShellProps) {
 	const fresh =
 		chat &&
 		snapshot?.kind === "local" &&
-		descriptor?.connected &&
+		connected &&
 		noMessages &&
 		!snapshot.state.messageCount &&
 		!pendingAskCount &&
@@ -655,7 +664,7 @@ export function Shell(props: ShellProps) {
 	const previous = fresh && projectId ? recentSessions.find(item => item.projectId === projectId) : undefined;
 	const commandAvailability: DesktopCommandAvailability = {
 		...(snapshot ? { sessionKind: snapshot.kind } : {}),
-		connected: descriptor?.connected ?? false,
+		connected,
 		readOnly: snapshot?.kind === "remote" && snapshot.rights.mode === "read",
 		running: running(snapshot),
 		fastModeEnabled: snapshot?.kind === "local" ? snapshot.state.fastModeEnabled : undefined,
@@ -691,6 +700,7 @@ export function Shell(props: ShellProps) {
 		commands: commandCatalog,
 		running: running(snapshot),
 		onRun: async (name, args, confirmed) => {
+			if (composerKey && !isCurrentComposerScope(connection, composerKey)) return;
 			setCommandOutput("");
 			await runDesktopCommand(name, args, {
 				catalog: commandCatalog,
@@ -706,12 +716,15 @@ export function Shell(props: ShellProps) {
 				onOpenDirectory: props.onOpenDirectory,
 				onOpenSession: props.onOpenSession,
 				onOpenPicker: picker => {
-					if (!activeSessionId) throw new Error("当前没有可操作的活动会话。");
+					if (!activeSessionId || !connection || !composerKey || !isCurrentComposerScope(connection, composerKey))
+						return;
 					updateSourceTabs(activeSessionId, current => selectSourceTabState(current, null));
-					setPickerRequest({ sessionId: activeSessionId, picker });
+					setPickerRequest({ composerKey, picker });
 					props.onRouteChange({ kind: "chat" });
 				},
-				report: setCommandOutput,
+				report: message => {
+					if (!composerKey || isCurrentComposerScope(connection, composerKey)) setCommandOutput(message);
+				},
 				writeClipboard: async text => {
 					try {
 						await navigator.clipboard.writeText(text);
@@ -727,13 +740,18 @@ export function Shell(props: ShellProps) {
 	const focusDraft = useCallback(
 		(append: boolean) => {
 			requestAnimationFrame(() => {
-				if (api.sessions.activeId() !== activeSessionId || !editor.current) return;
+				if (
+					api.sessions.activeId() !== activeSessionId ||
+					!editor.current ||
+					!isCurrentComposerScope(connection, composerKey)
+				)
+					return;
 				const input = editor.current;
 				input.focus();
 				if (append) input.setSelectionRange(input.value.length, input.value.length);
 			});
 		},
-		[api, activeSessionId],
+		[api, activeSessionId, composerKey, connection],
 	);
 	const updateSourceTabs = useCallback((key: string, update: (current: SessionSourceTabs) => SessionSourceTabs) => {
 		const previous = sourceTabsRef.current[key] ?? EMPTY_SOURCE_TABS;
@@ -823,7 +841,12 @@ export function Shell(props: ShellProps) {
 	);
 	const quoteMessage = useCallback(
 		(text: string) => {
-			if (!connection || api.sessions.activeId() !== connection.descriptor.id) return;
+			if (
+				!isCurrentComposerScope(connection, composerKey) ||
+				!connection ||
+				api.sessions.activeId() !== connection.descriptor.id
+			)
+				return;
 			const current = connection.getSnapshot();
 			if (
 				!current ||
@@ -833,13 +856,13 @@ export function Shell(props: ShellProps) {
 				setNotice("此会话当前只读，无法引用消息。");
 				return;
 			}
-			const id = connection.descriptor.id;
+			const id = sessionDraftKey(connection.descriptor);
 			const draft = api.drafts.get(id);
 			const gap = !draft || draft.endsWith("\n\n") ? "" : draft.endsWith("\n") ? "\n" : "\n\n";
 			api.drafts.setText(id, `${draft}${gap}${text.replace(/^/gm, "> ")}\n\n`);
 			focusDraft(true);
 		},
-		[api, connection, focusDraft],
+		[api, composerKey, connection, focusDraft],
 	);
 
 	const referenceFile = useCallback<ReferenceFile>(
@@ -847,13 +870,14 @@ export function Shell(props: ShellProps) {
 			if (
 				!connection ||
 				!activeSessionId ||
+				!isCurrentComposerScope(connection, composerKey) ||
 				api.sessions.activeId() !== activeSessionId ||
 				api.sessions.get(activeSessionId) !== connection ||
 				target.projectId !== projectId
 			)
 				throw new Error("会话或项目已切换，请回到原会话引用。");
 			if (hasPendingDecision) throw new Error("请先完成当前审批或问题，再引用文件。");
-			api.drafts.addReference(activeSessionId, target, { selectedText });
+			api.drafts.addReference(sessionDraftKey(connection.descriptor), target, { selectedText });
 			updateSourceTabs(sourceKey, current => ({ ...current, activeId: null }));
 			setActivityOpen(false);
 			if (!chat) onRouteChange({ kind: "chat" });
@@ -864,6 +888,7 @@ export function Shell(props: ShellProps) {
 			api.drafts,
 			api.sessions,
 			chat,
+			composerKey,
 			connection,
 			focusDraft,
 			hasPendingDecision,
@@ -907,7 +932,7 @@ export function Shell(props: ShellProps) {
 		setCommandPaletteOpen(false);
 		setPickerRequest(undefined);
 		setCommandOutput("");
-	}, [activeSessionId]);
+	}, [activeSessionId, composerKey]);
 	useEffect(() => {
 		if (!hasActivity) setActivityOpen(false);
 	}, [hasActivity]);
@@ -997,13 +1022,14 @@ export function Shell(props: ShellProps) {
 
 	const closeSession = useCallback(
 		(id: SessionId) => {
-			api.drafts.clear(id);
+			const connection = api.sessions.get(id);
+			if (connection) api.drafts.clear(sessionDraftKey(connection.descriptor));
 			updateSourceTabs(id, () => EMPTY_SOURCE_TABS);
 			const prefix = `${id}\0`;
 			for (const key of viewStates.current.keys()) if (key.startsWith(prefix)) viewStates.current.delete(key);
 			props.onCloseSession(id);
 		},
-		[api.drafts, props.onCloseSession, updateSourceTabs],
+		[api.drafts, api.sessions, props.onCloseSession, updateSourceTabs],
 	);
 
 	const resizeSidebar = (event: PointerEvent<HTMLDivElement>) => {
@@ -1034,9 +1060,10 @@ export function Shell(props: ShellProps) {
 			}
 			if (
 				!activeSessionId ||
+				!isCurrentComposerScope(connection, composerKey) ||
 				api.sessions.activeId() !== activeSessionId ||
 				descriptor?.kind !== "local" ||
-				!descriptor.connected ||
+				!connected ||
 				snapshot?.kind !== "local"
 			) {
 				setNotice("文件位置只能拖入已连接的本机会话。");
@@ -1047,16 +1074,29 @@ export function Shell(props: ShellProps) {
 				return;
 			}
 			const input = editor.current;
-			const draft = api.drafts.get(activeSessionId);
+			const draftId = sessionDraftKey(descriptor);
+			const draft = api.drafts.get(draftId);
 			const start = input?.selectionStart ?? draft.length;
 			const end = input?.selectionEnd ?? start;
 			const inserted = insertFileReferenceAt(draft, start, end, location);
-			api.drafts.setText(activeSessionId, inserted.text);
+			api.drafts.setText(draftId, inserted.text);
 			setActivityOpen(false);
 			selectSourceTab(null);
 			revealInsertion(input, inserted.text, inserted.caret, location);
 		},
-		[activeSessionId, api.drafts, api.sessions, descriptor, hasPendingDecision, projectId, selectSourceTab, snapshot],
+		[
+			activeSessionId,
+			api.drafts,
+			api.sessions,
+			composerKey,
+			connected,
+			connection,
+			descriptor,
+			hasPendingDecision,
+			projectId,
+			selectSourceTab,
+			snapshot,
+		],
 	);
 
 	function panel() {
@@ -1195,10 +1235,10 @@ export function Shell(props: ShellProps) {
 					</button>
 					{chat && snapshot && connection && (
 						<Access
-							key={activeSessionId}
+							key={composerKey}
 							snapshot={snapshot}
 							commands={connection.commands}
-							disabled={!descriptor?.connected}
+							disabled={!connected}
 							report={setNotice}
 						/>
 					)}
@@ -1227,9 +1267,10 @@ export function Shell(props: ShellProps) {
 				<CommandResult text={commandOutput} onClose={() => setCommandOutput("")} />
 				{chat && snapshot && connection && (
 					<Requests
+						key={composerKey}
 						snapshot={snapshot}
 						commands={connection.commands}
-						disabled={!descriptor?.connected}
+						disabled={!connected}
 						report={setNotice}
 					/>
 				)}
@@ -1405,7 +1446,7 @@ export function Shell(props: ShellProps) {
 				{chat && connection && snapshot && (
 					<div className="desk-composer-slot" hidden={!!activeFile}>
 						<Composer
-							key={activeSessionId}
+							key={composerKey}
 							connection={connection}
 							snapshot={snapshot}
 							start={!!fresh}
@@ -1424,9 +1465,9 @@ export function Shell(props: ShellProps) {
 							commandDeck={commandDeck}
 							onOpenCommands={openCommands}
 							onEscape={activityOpen ? dismissActivityOnEscape : undefined}
-							openPicker={pickerRequest?.sessionId === activeSessionId ? pickerRequest.picker : undefined}
+							openPicker={pickerRequest?.composerKey === composerKey ? pickerRequest?.picker : undefined}
 							onPickerOpened={() =>
-								setPickerRequest(current => (current?.sessionId === activeSessionId ? undefined : current))
+								setPickerRequest(current => (current?.composerKey === composerKey ? undefined : current))
 							}
 							activity={
 								hasActivity && view
@@ -1438,7 +1479,7 @@ export function Shell(props: ShellProps) {
 				)}
 			</main>
 			{commandPaletteOpen && !hasPendingDecision && (
-				<CommandPalette key={activeSessionId ?? "none"} {...commandDeck} />
+				<CommandPalette key={composerKey ?? activeSessionId ?? "none"} {...commandDeck} />
 			)}
 		</div>
 	);

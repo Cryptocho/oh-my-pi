@@ -9,6 +9,7 @@ import {
 	sourceLanguageForPath,
 	type DraftMessageContext,
 } from "./draft-store";
+import { sessionComposerKey, sessionDraftKey } from "./session";
 
 const target = (relativePath: string, overrides: { line?: number; endLine?: number } = {}) => ({
 	projectId: "project-a",
@@ -17,6 +18,49 @@ const target = (relativePath: string, overrides: { line?: number; endLine?: numb
 });
 
 describe("DraftStore file and image references", () => {
+	it("keeps each resumed session's text and attachments separate while reusing its composer identity", () => {
+		const descriptor = {
+			id: "local:project-a:new",
+			kind: "local" as const,
+			title: "Project",
+			sessionId: "session-a",
+			projectId: "project-a",
+			connected: true,
+		};
+		const drafts = new DraftStore();
+		const sessionA = sessionDraftKey(descriptor);
+		const composerA = sessionComposerKey(descriptor);
+		drafts.setText(sessionA, "A draft");
+		drafts.addReference(sessionA, target("src/a.ts"));
+		drafts.addImage(sessionA, { name: "a.png", mimeType: "image/png", bytes: new Uint8Array([1]) });
+		drafts.addTextFile(sessionA, { name: "a.txt", content: "A attachment", sizeBytes: 12 });
+		const savedA = drafts.getSnapshot(sessionA);
+
+		drafts.setText(sessionDraftKey({ ...descriptor, sessionId: "session-b" }), "B editor text");
+		expect(drafts.getSnapshot(sessionA)).toEqual(savedA);
+		descriptor.sessionId = "session-b";
+		const sessionB = sessionDraftKey(descriptor);
+		const composerB = sessionComposerKey(descriptor);
+		expect(sessionB).not.toBe(sessionA);
+		expect(composerB).not.toBe(composerA);
+		expect(descriptor.id).toBe("local:project-a:new");
+		expect(drafts.getSnapshot(sessionB)).toEqual({
+			text: "B editor text",
+			references: [],
+			images: [],
+			textFiles: [],
+		});
+		drafts.setText(sessionB, "B draft");
+
+		descriptor.sessionId = "session-a";
+		expect(sessionDraftKey(descriptor)).toBe(sessionA);
+		expect(sessionComposerKey(descriptor)).toBe(composerA);
+		expect(drafts.getSnapshot(sessionA)).toEqual(savedA);
+		expect(drafts.get(sessionB)).toBe("B draft");
+
+		expect(sessionComposerKey({ ...descriptor, title: "Renamed session" })).toBe(composerA);
+	});
+
 	it("serializes Unicode and spaced whole-file paths using the CLI's quoted @path grammar", async () => {
 		const drafts = new DraftStore();
 		drafts.setText("local-1", "Please inspect these files.");
@@ -52,17 +96,15 @@ describe("DraftStore file and image references", () => {
 			"src/My Folder/配置 文件.ts:42",
 		]);
 		expect(fileReferenceToken("src/My Folder/配置 文件.ts")).toBe('@"src/My Folder/配置 文件.ts"');
-		expect(fileReferenceToken('src/both\'and".ts')).toBeNull();
+		expect(fileReferenceToken("src/both'and\".ts")).toBeNull();
 	});
 
 	it("sends a selected excerpt without implicitly auto-reading its source file", async () => {
 		const drafts = new DraftStore();
 		drafts.setText("local-1", "Review this branch.");
-		drafts.addReference(
-			"local-1",
-			target("src/widget.tsx", { line: 12, endLine: 14 }),
-			{ selectedText: "export const Widget = () => <main>chosen</main>;" },
-		);
+		drafts.addReference("local-1", target("src/widget.tsx", { line: 12, endLine: 14 }), {
+			selectedText: "export const Widget = () => <main>chosen</main>;",
+		});
 
 		const message = await formatDraftMessage(drafts.getSnapshot("local-1"), {
 			projectId: "project-a",
@@ -238,9 +280,7 @@ describe("DraftStore file and image references", () => {
 		drafts.clearSent("local-1", sent);
 		expect(drafts.hasContent("local-1")).toBe(true);
 		expect(drafts.getSnapshot("local-1").images).toHaveLength(0);
-		expect(draftImagesToContent(sent.images)).toEqual([
-			{ type: "image", mimeType: "image/png", data: "AQID" },
-		]);
+		expect(draftImagesToContent(sent.images)).toEqual([{ type: "image", mimeType: "image/png", data: "AQID" }]);
 		drafts.clearSent("local-1", drafts.getSnapshot("local-1"));
 		expect(drafts.hasContent("local-1")).toBe(false);
 		expect(changes).toEqual([

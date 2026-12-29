@@ -30,6 +30,10 @@ export interface RpcCommandSpec {
 }
 
 const IMAGES = doc("ImageContent[]", "Images attached to the message.");
+const EXPECTED_SESSION_ID = doc(
+	"string",
+	"Reject the command if the active session no longer matches the session id the client acted on.",
+);
 
 export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
@@ -41,12 +45,25 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "prompt",
 		doc: "Submit a prompt; acknowledged once admitted, completed by its `prompt_result`.",
-		params: { message: "string", "images?": IMAGES, "streamingBehavior?": "StreamingBehavior" },
+		params: {
+			message: "string",
+			"images?": IMAGES,
+			"streamingBehavior?": "StreamingBehavior",
+			"expectedSessionId?": EXPECTED_SESSION_ID,
+		},
 		result: "PromptAck",
 		completion: "prompt_result",
 	},
-	{ name: "steer", doc: "Queue a steering message.", params: { message: "string", "images?": IMAGES } },
-	{ name: "follow_up", doc: "Queue a follow-up message.", params: { message: "string", "images?": IMAGES } },
+	{
+		name: "steer",
+		doc: "Queue a steering message.",
+		params: { message: "string", "images?": IMAGES, "expectedSessionId?": EXPECTED_SESSION_ID },
+	},
+	{
+		name: "follow_up",
+		doc: "Queue a follow-up message.",
+		params: { message: "string", "images?": IMAGES, "expectedSessionId?": EXPECTED_SESSION_ID },
+	},
 	{
 		name: "remove_queued_message",
 		doc: "Remove one pending queued message by its queue-chip text.",
@@ -59,11 +76,11 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		params: { message: "string" },
 		result: "PromoteQueuedMessageResult",
 	},
-	{ name: "abort", doc: "Abort the current run." },
+	{ name: "abort", doc: "Abort the current run.", params: { "expectedSessionId?": EXPECTED_SESSION_ID } },
 	{
 		name: "abort_and_prompt",
 		doc: "Abort the current run and submit a prompt; completed by its `prompt_result`.",
-		params: { message: "string", "images?": IMAGES },
+		params: { message: "string", "images?": IMAGES, "expectedSessionId?": EXPECTED_SESSION_ID },
 		completion: "prompt_result",
 	},
 	{
@@ -89,6 +106,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "clear_context",
 		doc: "Clear the conversation in place, as the TUI's `/clear` does: the session id, title, model, settings and transcript file survive. Fails with `session_busy` while a response streams or a foreground bash/eval runs.",
+		params: { "expectedSessionId?": EXPECTED_SESSION_ID },
 		result: { droppedCount: "number" },
 	},
 	{
@@ -148,20 +166,25 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "set_fast_mode",
 		doc: "Enable or disable fast mode for the session.",
-		params: { enabled: "boolean" },
+		params: { enabled: "boolean", "expectedSessionId?": EXPECTED_SESSION_ID },
 		result: "FastModeResult",
 	},
 	{
 		name: "set_slow_mode",
 		doc: "Turn `/slow` on or off for the active model; returns whether it is now on.",
-		params: { enabled: "boolean" },
+		params: { enabled: "boolean", "expectedSessionId?": EXPECTED_SESSION_ID },
 		result: { enabled: "boolean" },
 		unwrap: "enabled",
 	},
 	{
 		name: "goal",
 		doc: "Read or change goal mode with the lifecycle of the interactive `/goal` command.",
-		params: { op: "GoalOp", "objective?": "string", "token_budget?": "number.integer" },
+		params: {
+			op: "GoalOp",
+			"objective?": "string",
+			"token_budget?": "number.integer",
+			"expectedSessionId?": EXPECTED_SESSION_ID,
+		},
 		result: "GoalResult",
 	},
 	{
@@ -279,6 +302,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 				"string",
 				"Model role the switch records (a quick-role pick passes its role); default `default`. Nothing is persisted.",
 			),
+			"expectedSessionId?": EXPECTED_SESSION_ID,
 		},
 		result: "ModelInfo",
 	},
@@ -301,7 +325,10 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "set_thinking_level",
 		doc: "Set the thinking level.",
-		params: { level: doc("ConfiguredThinkingLevel", "`auto` lets omp pick the effort per turn.") },
+		params: {
+			level: doc("ConfiguredThinkingLevel", "`auto` lets omp pick the effort per turn."),
+			"expectedSessionId?": EXPECTED_SESSION_ID,
+		},
 	},
 	{
 		name: "cycle_thinking_level",

@@ -1602,6 +1602,7 @@ export interface SetEditorTextUiRequest {
 	id: string;
 	method: "set_editor_text";
 	text: string;
+	sessionId?: string;
 }
 
 export interface OpenUrlUiRequest {
@@ -1701,18 +1702,24 @@ export interface PromptParams {
 	/** Images attached to the message. */
 	images?: ImageContent[];
 	streamingBehavior?: StreamingBehavior;
+	/** Reject the command if the active session no longer matches the session id the client acted on. */
+	expectedSessionId?: string;
 }
 
 export interface SteerParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** Reject the command if the active session no longer matches the session id the client acted on. */
+	expectedSessionId?: string;
 }
 
 export interface FollowUpParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** Reject the command if the active session no longer matches the session id the client acted on. */
+	expectedSessionId?: string;
 }
 
 export interface RemoveQueuedMessageParams {
@@ -1724,10 +1731,17 @@ export interface PromoteQueuedMessageParams {
 	message: string;
 }
 
+export interface AbortParams {
+	/** Reject the command if the active session no longer matches the session id the client acted on. */
+	expectedSessionId?: string;
+}
+
 export interface AbortAndPromptParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** Reject the command if the active session no longer matches the session id the client acted on. */
+	expectedSessionId?: string;
 }
 
 export interface AbortAndDeliverQueueResult {
@@ -1737,6 +1751,11 @@ export interface AbortAndDeliverQueueResult {
 export interface NewSessionParams {
 	parentSession?: string;
 	sessionId?: string;
+}
+
+export interface ClearContextParams {
+	/** Reject the command if the active session no longer matches the session id the client acted on. */
+	expectedSessionId?: string;
 }
 
 export interface ClearContextResult {
@@ -1775,10 +1794,14 @@ export interface DecideControlRequestParams {
 
 export interface SetFastModeParams {
 	enabled: boolean;
+	/** Reject the command if the active session no longer matches the session id the client acted on. */
+	expectedSessionId?: string;
 }
 
 export interface SetSlowModeParams {
 	enabled: boolean;
+	/** Reject the command if the active session no longer matches the session id the client acted on. */
+	expectedSessionId?: string;
 }
 
 export interface SetSlowModeResult {
@@ -1789,6 +1812,8 @@ export interface GoalParams {
 	op: GoalOp;
 	objective?: string;
 	token_budget?: number;
+	/** Reject the command if the active session no longer matches the session id the client acted on. */
+	expectedSessionId?: string;
 }
 
 export interface SetAskDialogParams {
@@ -1899,6 +1924,8 @@ export interface SetModelParams {
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Model role the switch records (a quick-role pick passes its role); default `default`. Nothing is persisted. */
 	role?: string;
+	/** Reject the command if the active session no longer matches the session id the client acted on. */
+	expectedSessionId?: string;
 }
 
 export interface GetAvailableModelsResult {
@@ -1915,6 +1942,8 @@ export interface GetModelPickerParams {
 export interface SetThinkingLevelParams {
 	/** `auto` lets omp pick the effort per turn. */
 	level: ConfiguredThinkingLevel;
+	/** Reject the command if the active session no longer matches the session id the client acted on. */
+	expectedSessionId?: string;
 }
 
 export interface GetAvailableThinkingLevelsResult {
@@ -2083,13 +2112,13 @@ export interface RpcWireCommands {
 	follow_up: { params: FollowUpParams; result: undefined };
 	remove_queued_message: { params: RemoveQueuedMessageParams; result: RemoveQueuedMessageResult };
 	promote_queued_message: { params: PromoteQueuedMessageParams; result: PromoteQueuedMessageResult };
-	abort: { params: undefined; result: undefined };
+	abort: { params: AbortParams; result: undefined };
 	abort_and_prompt: { params: AbortAndPromptParams; result: undefined };
 	abort_and_restore_queue: { params: undefined; result: AbortAndRestoreQueueResult };
 	abort_and_deliver_queue: { params: undefined; result: AbortAndDeliverQueueResult };
 	resume: { params: undefined; result: undefined };
 	new_session: { params: NewSessionParams; result: CancellationResult };
-	clear_context: { params: undefined; result: ClearContextResult };
+	clear_context: { params: ClearContextParams; result: ClearContextResult };
 	open_session: { params: OpenSessionParams; result: OpenSessionResult };
 	get_state: { params: undefined; result: SessionState };
 	get_global_fast_mode: { params: undefined; result: GlobalFastModeResult };

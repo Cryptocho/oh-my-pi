@@ -429,6 +429,7 @@ export interface RpcInputFrameDeps {
 	handleCommand: (command: RpcCommand) => Promise<RpcResponse>;
 	output: RpcOutput;
 	errorResponse: (id: string | undefined, command: string, message: string) => RpcResponse;
+	getSessionId?: () => string;
 	trackBackgroundTask?: (task: Promise<void>) => void;
 	pendingExtensionRequests: Map<string, PendingExtensionRequest>;
 }
@@ -505,6 +506,15 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
 	// unknown discriminants as an error response, so we do not shape-check
 	// the union here.
 	const command = parsed as RpcCommand;
+	if (
+		"expectedSessionId" in command &&
+		command.expectedSessionId !== undefined &&
+		deps.getSessionId &&
+		command.expectedSessionId !== deps.getSessionId()
+	) {
+		deps.output(deps.errorResponse(command.id, command.type, "Session changed; request was not applied."));
+		return undefined;
+	}
 
 	// `bash` can run for a long time, and `prompt`'s response is held until
 	// admission (see PromptOptions.onPromptAdmitted), which can likewise span
@@ -2155,6 +2165,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				id: Snowflake.next() as string,
 				method: "set_editor_text",
 				text,
+				sessionId: session.sessionManager.getSessionId(),
 			} as RpcExtensionUIRequest);
 		}
 
@@ -2442,6 +2453,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	): Promise<OrderedInputOutcome> =>
 		inputGate.enqueue(async () => {
 			const sessionId = session.sessionId;
+			if (command.expectedSessionId !== undefined && command.expectedSessionId !== sessionId)
+				throw new Error("Session changed; request was not applied.");
 			const isCurrent = async () =>
 				(await isCurrentInput(command)) && !shutdownState.requested && session.sessionId === sessionId;
 			if (!(await isCurrent())) return "cancelled";
@@ -3712,6 +3725,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		handleCommand,
 		output,
 		errorResponse: error,
+		getSessionId: () => session.sessionId,
 		trackBackgroundTask: task => shutdownCoordinator.track(task),
 		pendingExtensionRequests,
 	};

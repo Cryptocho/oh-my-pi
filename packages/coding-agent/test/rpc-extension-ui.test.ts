@@ -137,6 +137,33 @@ function rpcClient(child: Child, onUiRequest: (frame: Frame) => object | undefin
 }
 
 describe("RPC extension UI over a live process", () => {
+	it("tags editor-text requests with the active session id", async () => {
+		await using temp = await TempDir.create("rpc-editor-session-target-");
+		const child = await spawnRpcRuntime(
+			temp,
+			`{
+  setToolUIContext(ui) {
+    queueMicrotask(() => ui.setEditorText("B session draft"));
+  },
+}`,
+		);
+		const rpc = rpcClient(child, () => undefined);
+		try {
+			await rpc.request({ type: "get_state", id: "editor-state" });
+			const editorRequest = rpc.frames.find(
+				frame => frame.type === "extension_ui_request" && frame.method === "set_editor_text",
+			);
+			expect(editorRequest).toMatchObject({
+				type: "extension_ui_request",
+				method: "set_editor_text",
+				text: "B session draft",
+				sessionId: expect.any(String),
+			});
+		} finally {
+			await rpc.close();
+		}
+	}, 30_000);
+
 	it("notifies the co-resident Remote host after a direct set_todos RPC write", async () => {
 		await using temp = await TempDir.create("rpc-todo-notification-");
 		const child = await spawnRpcRuntime(

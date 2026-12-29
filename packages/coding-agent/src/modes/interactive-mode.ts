@@ -4382,6 +4382,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					await this.#startGoalFromObjective(objective, undefined, promptOptions);
 				}
 			} catch {
+				if (!context.isAuthorized()) throw new Error("远程控制已失效，目标提示未提交。");
 				throw new Error("目标设置失败或目标提示未能提交；请重新同步后重试。");
 			}
 			return;
@@ -4547,7 +4548,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		input?: ModePromptInput,
 		remoteOptions?: RemoteGoalPromptOptions,
 	): Promise<boolean> {
-		const state = await this.session.goalRuntime.replaceGoal({ objective });
+		const state = await this.session.goalRuntime.replaceGoal(
+			{ objective },
+			remoteOptions ? { isAuthorized: remoteOptions.isAuthorized } : undefined,
+		);
 		if (remoteOptions && !remoteOptions.isAuthorized()) {
 			throw new Error("远程控制已失效，目标提示未提交。");
 		}

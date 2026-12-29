@@ -245,7 +245,13 @@ export const frameDefs = {
 		"widgetLines?": "string[]",
 		"widgetPlacement?": "WidgetPlacement",
 	},
-	SetEditorTextUiRequest: { type: UI, id: "string", method: "'set_editor_text'", text: "string" },
+	SetEditorTextUiRequest: {
+		type: UI,
+		id: "string",
+		method: "'set_editor_text'",
+		text: "string",
+		"sessionId?": "string",
+	},
 	OpenUrlUiRequest: {
 		type: UI,
 		id: "string",

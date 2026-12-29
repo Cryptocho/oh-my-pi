@@ -48,6 +48,30 @@ type RpcCommandBody = RpcCommand extends infer Command
 		: never
 	: never;
 
+const SESSION_RELOAD_READS: ReadonlySet<RpcCommandBody["type"]> = new Set([
+	"get_state",
+	"get_desktop_status",
+	"get_subagents",
+	"get_messages",
+	"get_messages_page",
+	"get_control_open",
+	"get_control_requests",
+]);
+
+const SESSION_TARGETED_COMMANDS: ReadonlySet<RpcCommandBody["type"]> = new Set([
+	"prompt",
+	"steer",
+	"follow_up",
+	"abort_and_prompt",
+	"abort",
+	"clear_context",
+	"set_fast_mode",
+	"set_slow_mode",
+	"goal",
+	"set_model",
+	"set_thinking_level",
+]);
+
 type MessageLifecycleFrame = Extract<
 	RpcProjectedSessionEventFrame,
 	{ type: "message_start" | "message_update" | "message_end" }
@@ -484,6 +508,7 @@ export class LocalRpcSession implements SessionConnection {
 					if (this.#coveredByInitialSnapshot(item.frame, item.sequence)) continue;
 					this.#applyFrame(item.frame);
 				}
+				if (!this.#loading) this.#replaceSnapshot({ sessionSwitching: false });
 			}
 		}
 	}
@@ -621,6 +646,7 @@ export class LocalRpcSession implements SessionConnection {
 				return;
 			case "session_info_update":
 				if (frame.sessionId !== this.descriptor.sessionId) {
+					this.#replaceSnapshot({ sessionSwitching: true });
 					void this.#reloadSessionAfterChange();
 					return;
 				}
@@ -1126,6 +1152,12 @@ export class LocalRpcSession implements SessionConnection {
 
 	#request(command: RpcCommandBody, requestId?: string): Promise<RpcResponse> {
 		if (!this.#connectionId || this.#closed) return Promise.reject(new Error("Session is not connected"));
+		if (
+			this.#snapshot?.kind === "local" &&
+			this.#snapshot.sessionSwitching &&
+			!SESSION_RELOAD_READS.has(command.type)
+		)
+			return Promise.reject(new Error("Session is switching; request was not sent."));
 		const id = requestId ?? this.#nextRequestId();
 		const { promise, resolve, reject } = Promise.withResolvers<RpcResponse>();
 		const timer = setTimeout(() => {
@@ -1133,7 +1165,13 @@ export class LocalRpcSession implements SessionConnection {
 			reject(new Error(`RPC ${command.type} request timed out`));
 		}, 30_000);
 		this.#pending.set(id, { resolve, reject, timer });
-		const frame = { ...command, id } as RpcCommand;
+		const expectedSessionId =
+			this.descriptor.connected &&
+			!(this.#snapshot?.kind === "local" && this.#snapshot.sessionSwitching) &&
+			SESSION_TARGETED_COMMANDS.has(command.type)
+				? this.descriptor.sessionId
+				: undefined;
+		const frame = { ...command, ...(expectedSessionId ? { expectedSessionId } : {}), id } as RpcCommand;
 		void this.bridge.local.send(this.#connectionId, frame).catch(error => {
 			const pending = this.#pending.get(id);
 			if (!pending) return;

@@ -152,15 +152,20 @@ describe("LocalRpcSession resume reload", () => {
 			if (
 				event.type === "snapshot" &&
 				event.snapshot.kind === "local" &&
-				event.snapshot.state.sessionId === "session-b"
+				event.snapshot.state.sessionId === "session-b" &&
+				event.snapshot.sessionSwitching === false
 			)
 				reloaded.resolve();
 		});
 		bridge.setSession("session-b");
 		bridge.emit({ type: "session_info_update", sessionId: "session-b", title: "session-b" });
+		expect(connection.descriptor.sessionId).toBe("session-a");
+		expect(connection.getSnapshot()).toMatchObject({ kind: "local", sessionSwitching: true });
+		await expect(connection.commands.prompt("stale A draft")).rejects.toThrow("Session is switching");
 		await reloaded.promise;
 
 		expect(connection.descriptor.sessionId).toBe("session-b");
+		expect(connection.getSnapshot()).toMatchObject({ kind: "local", sessionSwitching: false });
 		expect(
 			transcript
 				.getMessageIds(connection.descriptor.id)

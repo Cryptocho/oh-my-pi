@@ -18,7 +18,7 @@ import { Metrics, WorkStatus } from "./Metrics";
 import { sessionMetrics } from "./session-metrics";
 import { Questions } from "./Questions";
 import { AttachmentTray, FileSuggestions, type ComposerOpenFile } from "./ComposerAttachments";
-import { draftImagesToContent, fileReferenceToken, formatDraftMessage } from "./session";
+import { draftImagesToContent, fileReferenceToken, formatDraftMessage, sessionDraftKey } from "./session";
 import type { DraftSnapshot, DraftStore, SessionCommandAPI, SessionConnection, SessionSnapshot } from "./session";
 import { type AtMentionRange, fileReferencePrefix, findAtMention, moveInputHistory } from "./composer-input";
 import type { CommandDeckProps, DesktopCommand } from "./commands/catalog";
@@ -228,14 +228,17 @@ export function Composer({
 	report,
 }: ComposerProps) {
 	const { descriptor, commands } = connection;
-	const { id, modelFamily } = descriptor;
+	const { modelFamily } = descriptor;
+	const draftId = sessionDraftKey(descriptor);
 	const local = snapshot.kind === "local";
 	const ask = descriptor.connected ? snapshot.asks[0] : undefined;
-	const readOnly = !descriptor.connected || (!local && snapshot.rights.mode === "read");
+	const readOnly =
+		!descriptor.connected ||
+		(local && snapshot.sessionSwitching === true) ||
+		(!local && snapshot.rights.mode === "read");
 	const projectId = local ? descriptor.projectId : undefined;
 	const box = useRef<HTMLDivElement>(null);
-	const [draftState, setDraftState] = useState<DraftSnapshot>(() => drafts.getSnapshot(id));
-	const [draftStateId, setDraftStateId] = useState(id);
+	const [draftState, setDraftState] = useState<DraftSnapshot>(() => drafts.getSnapshot(draftId));
 	const [busy, setBusy] = useState(false);
 	const [attachmentBusy, setAttachmentBusy] = useState(false);
 	const [draggingFiles, setDraggingFiles] = useState(false);
@@ -244,7 +247,7 @@ export function Composer({
 	const firstSend = useFirstSend(box, start, isInspecting || !!ask, hasMessages);
 	const [popup, setPopup] = useState<Popup>();
 	const [review, setReview] = useState<{ command: DesktopCommand; args: string; sent: DraftSnapshot }>();
-	const [mention, setMention] = useState(() => findAtMention(drafts.get(id), drafts.get(id).length));
+	const [mention, setMention] = useState(() => findAtMention(drafts.get(draftId), drafts.get(draftId).length));
 	const [fileResults, setFileResults] = useState<ProjectFileSearchResult[]>([]);
 	const [fileSearchLoading, setFileSearchLoading] = useState(false);
 	const [fileSearchTruncated, setFileSearchTruncated] = useState(false);
@@ -256,24 +259,20 @@ export function Composer({
 	const searchVersion = useRef(0);
 	const sendVersion = useRef(0);
 	const attachmentVersion = useRef(0);
+	const mounted = useRef(false);
 	const lastDraftText = useRef(draftState.text);
-	const currentSessionId = useRef(id);
 	const composing = useRef(false);
-	currentSessionId.current = id;
-	const activeDraftState = draftStateId === id ? draftState : drafts.getSnapshot(id);
-	const mentionCandidate =
-		draftStateId === id ? mention : findAtMention(activeDraftState.text, activeDraftState.text.length);
-	const activeMention = projectId && !readOnly && !ask ? mentionCandidate : null;
+	const activeMention = projectId && !readOnly && !ask ? mention : null;
 	const activeSearchKey =
-		activeMention && projectId ? JSON.stringify([id, projectId, activeMention.start, activeMention.query]) : "";
+		activeMention && projectId ? JSON.stringify([draftId, projectId, activeMention.start, activeMention.query]) : "";
 	const shownFileResults = fileSearchKey === activeSearchKey ? fileResults : [];
 	const shownSearchLoading = fileSearchKey === activeSearchKey && fileSearchLoading;
 	const shownSearchTruncated = fileSearchKey === activeSearchKey && fileSearchTruncated;
 	const shownSearchError = fileSearchKey === activeSearchKey ? fileSearchError : undefined;
-	const draft = activeDraftState.text;
-	const references = activeDraftState.references;
-	const images = activeDraftState.images;
-	const textFiles = activeDraftState.textFiles;
+	const draft = draftState.text;
+	const references = draftState.references;
+	const images = draftState.images;
+	const textFiles = draftState.textFiles;
 	const dragon = modelFamily === "gpt" || modelFamily === "chatgpt";
 	const metrics = sessionMetrics(snapshot);
 	useWorkFeedback(box, descriptor.connected, {
@@ -366,22 +365,23 @@ export function Composer({
 		const list = box.current?.querySelector(".effort-popup");
 		(list?.querySelector<HTMLButtonElement>('[aria-pressed="true"]') ?? list?.querySelector("button"))?.focus();
 	}, [popup]);
-	useEffect(() => {
-		const state = drafts.getSnapshot(id);
-		lastDraftText.current = state.text;
-		setDraftStateId(id);
-		setDraftState(state);
-		setReview(undefined);
-		setMention(findAtMention(state.text, state.text.length));
-		history.current = null;
-		setBusy(false);
-		setAttachmentBusy(false);
-		setDraggingFiles(false);
-		setDraggingProjectReference(false);
-	}, [drafts, id]);
+	useLayoutEffect(() => {
+		mounted.current = true;
+		return () => {
+			mounted.current = false;
+		};
+	}, []);
+	function isCurrentComposer() {
+		const current = connection.getSnapshot();
+		return (
+			mounted.current &&
+			sessionDraftKey(connection.descriptor) === draftId &&
+			!(current?.kind === "local" && current.sessionSwitching)
+		);
+	}
 	useEffect(
 		() =>
-			drafts.subscribe(id, state => {
+			drafts.subscribe(draftId, state => {
 				const changedText = lastDraftText.current !== state.text;
 				lastDraftText.current = state.text;
 				setDraftState(state);
@@ -392,16 +392,26 @@ export function Composer({
 					setMentionRange(findAtMention(state.text, editorRef.current?.selectionStart ?? state.text.length));
 				}
 			}),
-		[drafts, editorRef, id],
+		[drafts, editorRef, draftId],
 	);
 	useEffect(
 		() =>
 			connection.subscribe(event => {
 				if (event.type !== "extension.request" || event.request.method !== "set_editor_text") return;
+				const sessionId = event.request.sessionId;
+				if (sessionId === undefined) {
+					if (!isCurrentComposer()) return;
+					update(event.request.text);
+					editorRef.current?.focus();
+					return;
+				}
+				const targetDraftId = sessionDraftKey({ ...descriptor, sessionId });
+				drafts.setText(targetDraftId, event.request.text);
+				if (targetDraftId !== draftId || !isCurrentComposer()) return;
 				update(event.request.text);
 				editorRef.current?.focus();
 			}),
-		[connection, drafts, id],
+		[connection, drafts, draftId],
 	);
 	useEffect(() => {
 		const version = ++searchVersion.current;
@@ -413,7 +423,7 @@ export function Composer({
 			setFileSearchError(undefined);
 			return;
 		}
-		const searchKey = JSON.stringify([id, projectId, activeMention.start, activeMention.query]);
+		const searchKey = JSON.stringify([draftId, projectId, activeMention.start, activeMention.query]);
 		setFileSearchKey(searchKey);
 		setFileResults([]);
 		setFileSearchLoading(true);
@@ -440,7 +450,7 @@ export function Composer({
 				});
 		}, 100);
 		return () => window.clearTimeout(timer);
-	}, [ask, activeMention?.query, activeMention?.start, id, projectId, projects, readOnly, searchRetry]);
+	}, [ask, activeMention?.query, activeMention?.start, draftId, projectId, projects, readOnly, searchRetry]);
 	useEffect(() => {
 		if (!popup && !activeMention) return;
 		function dismiss(event: PointerEvent) {
@@ -459,9 +469,8 @@ export function Composer({
 	}
 	function update(text: string, caret = text.length) {
 		lastDraftText.current = text;
-		drafts.setText(id, text);
-		setDraftStateId(id);
-		setDraftState(drafts.getSnapshot(id));
+		drafts.setText(draftId, text);
+		setDraftState(drafts.getSnapshot(draftId));
 		setMentionRange(findAtMention(text, caret, activeMention));
 		history.current = null;
 		menu.reset();
@@ -487,82 +496,82 @@ export function Composer({
 		setMentionRange(findAtMention(draft, at) ?? { start: at, end: at, query: "", suffixLength: draft.length - at });
 	}
 	async function action(run: () => Promise<unknown>) {
+		if (!isCurrentComposer()) return;
 		setPopup(undefined);
 		editorRef.current?.focus();
 		try {
 			await run();
 		} catch (error) {
-			report(error instanceof Error ? error.message : String(error));
+			if (isCurrentComposer()) report(error instanceof Error ? error.message : String(error));
 		}
 	}
 	async function importFiles(files: File[]) {
 		if (!files.length || attachmentBusy) return;
-		const sessionId = id;
+		const sessionId = draftId;
 		const version = ++attachmentVersion.current;
 		setAttachmentBusy(true);
 		try {
 			const imported = await projects.importDropped(projectId, files);
+			if (!isCurrentComposer() || attachmentVersion.current !== version) return;
 			addImportedFiles(drafts, sessionId, projectId, imported);
-			if (currentSessionId.current === sessionId) {
-				editorRef.current?.focus();
-			}
+			editorRef.current?.focus();
 		} catch (error) {
-			if (currentSessionId.current === sessionId) {
+			if (isCurrentComposer() && attachmentVersion.current === version) {
 				report(error instanceof Error ? error.message : "读取所选文件失败。");
 				editorRef.current?.focus();
 			}
 		} finally {
-			if (attachmentVersion.current === version && currentSessionId.current === sessionId) setAttachmentBusy(false);
+			if (isCurrentComposer() && attachmentVersion.current === version) setAttachmentBusy(false);
 		}
 	}
 	async function chooseFiles() {
 		if (readOnly || ask || attachmentBusy) return;
-		const sessionId = id;
+		const sessionId = draftId;
 		const version = ++attachmentVersion.current;
 		setAttachmentBusy(true);
 		try {
 			const imported = await projects.chooseFiles(projectId);
+			if (!isCurrentComposer() || attachmentVersion.current !== version) return;
 			if (!imported.length) {
-				if (currentSessionId.current === sessionId) editorRef.current?.focus();
+				editorRef.current?.focus();
 				return;
 			}
 			addImportedFiles(drafts, sessionId, projectId, imported);
-			if (currentSessionId.current === sessionId) {
-				editorRef.current?.focus();
-			}
+			editorRef.current?.focus();
 		} catch (error) {
-			if (currentSessionId.current === sessionId) {
+			if (isCurrentComposer() && attachmentVersion.current === version) {
 				report(error instanceof Error ? error.message : "读取所选文件失败。");
 				editorRef.current?.focus();
 			}
 		} finally {
-			if (attachmentVersion.current === version && currentSessionId.current === sessionId) setAttachmentBusy(false);
+			if (isCurrentComposer() && attachmentVersion.current === version) setAttachmentBusy(false);
 		}
 	}
 	async function importClipboardImage() {
 		if (readOnly || ask || attachmentBusy) return;
-		const sessionId = id;
+		const sessionId = draftId;
 		const version = ++attachmentVersion.current;
 		setAttachmentBusy(true);
 		try {
 			const image = await projects.importClipboardImage(projectId);
+			if (!isCurrentComposer() || attachmentVersion.current !== version) return;
 			if (image?.kind === "image") addImportedFiles(drafts, sessionId, projectId, [image]);
 			else if (image) throw new Error("剪贴板返回了不支持的附件类型。");
-			if (image && currentSessionId.current === sessionId) editorRef.current?.focus();
+			if (image) editorRef.current?.focus();
 		} catch (error) {
-			if (currentSessionId.current === sessionId) {
+			if (isCurrentComposer() && attachmentVersion.current === version) {
 				report(error instanceof Error ? error.message : "读取剪贴板图片失败。");
 				editorRef.current?.focus();
 			}
 		} finally {
-			if (attachmentVersion.current === version && currentSessionId.current === sessionId) setAttachmentBusy(false);
+			if (isCurrentComposer() && attachmentVersion.current === version) setAttachmentBusy(false);
 		}
 	}
 	async function chooseFile(result: ProjectFileSearchResult) {
 		const range = activeMention;
 		if (!range || !projectId) return;
 		setMentionRange(null);
-		const originalText = drafts.get(id);
+		const originalText = drafts.get(draftId);
 		try {
 			if (result.kind === "directory") {
 				const prefix =
@@ -584,8 +593,8 @@ export function Composer({
 			}
 			const target = await projects.resolveTarget(projectId, result.relativePath);
 			if (
-				currentSessionId.current !== id ||
-				drafts.get(id) !== originalText ||
+				!isCurrentComposer() ||
+				drafts.get(draftId) !== originalText ||
 				editorRef.current?.selectionStart !== range.end
 			)
 				return;
@@ -593,9 +602,10 @@ export function Composer({
 				report("此文件名含无法安全引用的引号或换行符，未添加引用。");
 				return;
 			}
-			drafts.addReference(id, target, { replaceRange: { start: range.start, end: range.end } });
+			drafts.addReference(draftId, target, { replaceRange: { start: range.start, end: range.end } });
 			setMentionRange(null);
 			requestAnimationFrame(() => {
+				if (!isCurrentComposer()) return;
 				const editor = editorRef.current;
 				if (editor) {
 					editor.focus();
@@ -603,7 +613,7 @@ export function Composer({
 				}
 			});
 		} catch (error) {
-			report(error instanceof Error ? error.message : "无法引用所选文件。");
+			if (isCurrentComposer()) report(error instanceof Error ? error.message : "无法引用所选文件。");
 		}
 	}
 	function handleDragEnter(event: DragEvent<HTMLDivElement>) {
@@ -696,8 +706,8 @@ export function Composer({
 		void importClipboardImage();
 	}
 	async function send(followUp = false) {
-		if (!canSend || composing.current) return;
-		const sent = drafts.getSnapshot(id);
+		if (!isCurrentComposer() || !canSend || composing.current) return;
+		const sent = drafts.getSnapshot(draftId);
 		if (sent.text !== draft) return;
 		if (slash) {
 			if (!command || sent.references.length || sent.textFiles.length || sent.images.length) return;
@@ -716,6 +726,7 @@ export function Composer({
 		setBusy(true);
 		try {
 			if (command && slash) {
+				if (!isCurrentComposer()) return;
 				await commandDeck.onRun(command.name, slash.args);
 			} else {
 				const mode = running ? (followUp ? "followUp" : "steer") : "prompt";
@@ -730,6 +741,7 @@ export function Composer({
 							}
 						: undefined,
 				);
+				if (!isCurrentComposer()) return;
 				if (running && followUp) await commands.followUp(message, imagesToSend);
 				else if (running) await commands.steer(message, imagesToSend);
 				else {
@@ -737,12 +749,15 @@ export function Composer({
 					await commands.prompt(message, undefined, imagesToSend);
 				}
 			}
-			drafts.clearSent(id, sent);
+			if (!isCurrentComposer()) return;
+			drafts.clearSent(draftId, sent);
 		} catch (error) {
-			firstSend.cancel();
-			report(error instanceof Error ? error.message : String(error));
+			if (isCurrentComposer()) {
+				firstSend.cancel();
+				report(error instanceof Error ? error.message : String(error));
+			}
 		} finally {
-			if (sendVersion.current === version && currentSessionId.current === id) setBusy(false);
+			if (isCurrentComposer() && sendVersion.current === version) setBusy(false);
 		}
 	}
 	function keys(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -883,9 +898,9 @@ export function Composer({
 							images={images}
 							textFiles={textFiles}
 							onOpenFile={onOpenFile}
-							onRemoveReference={referenceId => drafts.removeReference(id, referenceId)}
-							onRemoveImage={imageId => drafts.removeImage(id, imageId)}
-							onRemoveTextFile={fileId => drafts.removeTextFile(id, fileId)}
+							onRemoveReference={referenceId => drafts.removeReference(draftId, referenceId)}
+							onRemoveImage={imageId => drafts.removeImage(draftId, imageId)}
+							onRemoveTextFile={fileId => drafts.removeTextFile(draftId, fileId)}
 						/>
 						<textarea
 							ref={editorRef}
@@ -1074,9 +1089,9 @@ export function Composer({
 								<button
 									type="button"
 									onClick={() => {
-										for (const reference of references) drafts.removeReference(id, reference.id);
-										for (const image of images) drafts.removeImage(id, image.id);
-										for (const file of textFiles) drafts.removeTextFile(id, file.id);
+										for (const reference of references) drafts.removeReference(draftId, reference.id);
+										for (const image of images) drafts.removeImage(draftId, image.id);
+										for (const file of textFiles) drafts.removeTextFile(draftId, file.id);
 									}}
 								>
 									移除附件
@@ -1185,8 +1200,10 @@ export function Composer({
 					initial={review}
 					onClose={() => setReview(undefined)}
 					onRun={async (name, args, confirmed) => {
+						if (!isCurrentComposer()) return;
 						await commandDeck.onRun(name, args, confirmed);
-						drafts.clearSent(id, review.sent);
+						if (!isCurrentComposer()) return;
+						drafts.clearSent(draftId, review.sent);
 					}}
 				/>
 			)}

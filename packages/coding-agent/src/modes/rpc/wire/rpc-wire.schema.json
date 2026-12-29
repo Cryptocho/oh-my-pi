@@ -78,7 +78,7 @@
 			{
 				"name": "abort",
 				"doc": "Abort the current run.",
-				"params": null,
+				"params": "AbortParams",
 				"result": null,
 				"nullable": false,
 				"unwrap": null,
@@ -144,7 +144,7 @@
 			{
 				"name": "clear_context",
 				"doc": "Clear the conversation in place, as the TUI's `/clear` does: the session id, title, model, settings and transcript file survive. Fails with `session_busy` while a response streams or a foreground bash/eval runs.",
-				"params": null,
+				"params": "ClearContextParams",
 				"result": "ClearContextResult",
 				"nullable": false,
 				"unwrap": null,
@@ -6191,6 +6191,9 @@
 				},
 				"text": {
 					"type": "string"
+				},
+				"sessionId": {
+					"type": "string"
 				}
 			},
 			"required": [
@@ -6580,6 +6583,10 @@
 				},
 				"streamingBehavior": {
 					"$ref": "#/$defs/StreamingBehavior"
+				},
+				"expectedSessionId": {
+					"type": "string",
+					"description": "Reject the command if the active session no longer matches the session id the client acted on."
 				}
 			},
 			"required": [
@@ -6598,6 +6605,10 @@
 						"$ref": "#/$defs/ImageContent"
 					},
 					"description": "Images attached to the message."
+				},
+				"expectedSessionId": {
+					"type": "string",
+					"description": "Reject the command if the active session no longer matches the session id the client acted on."
 				}
 			},
 			"required": [
@@ -6616,6 +6627,10 @@
 						"$ref": "#/$defs/ImageContent"
 					},
 					"description": "Images attached to the message."
+				},
+				"expectedSessionId": {
+					"type": "string",
+					"description": "Reject the command if the active session no longer matches the session id the client acted on."
 				}
 			},
 			"required": [
@@ -6648,6 +6663,15 @@
 				"message"
 			]
 		},
+		"AbortParams": {
+			"type": "object",
+			"properties": {
+				"expectedSessionId": {
+					"type": "string",
+					"description": "Reject the command if the active session no longer matches the session id the client acted on."
+				}
+			}
+		},
 		"AbortAndPromptParams": {
 			"type": "object",
 			"properties": {
@@ -6660,6 +6684,10 @@
 						"$ref": "#/$defs/ImageContent"
 					},
 					"description": "Images attached to the message."
+				},
+				"expectedSessionId": {
+					"type": "string",
+					"description": "Reject the command if the active session no longer matches the session id the client acted on."
 				}
 			},
 			"required": [
@@ -6685,6 +6713,15 @@
 				},
 				"sessionId": {
 					"type": "string"
+				}
+			}
+		},
+		"ClearContextParams": {
+			"type": "object",
+			"properties": {
+				"expectedSessionId": {
+					"type": "string",
+					"description": "Reject the command if the active session no longer matches the session id the client acted on."
 				}
 			}
 		},
@@ -6785,6 +6822,10 @@
 			"properties": {
 				"enabled": {
 					"type": "boolean"
+				},
+				"expectedSessionId": {
+					"type": "string",
+					"description": "Reject the command if the active session no longer matches the session id the client acted on."
 				}
 			},
 			"required": [
@@ -6796,6 +6837,10 @@
 			"properties": {
 				"enabled": {
 					"type": "boolean"
+				},
+				"expectedSessionId": {
+					"type": "string",
+					"description": "Reject the command if the active session no longer matches the session id the client acted on."
 				}
 			},
 			"required": [
@@ -6824,6 +6869,10 @@
 				},
 				"token_budget": {
 					"type": "integer"
+				},
+				"expectedSessionId": {
+					"type": "string",
+					"description": "Reject the command if the active session no longer matches the session id the client acted on."
 				}
 			},
 			"required": [
@@ -7144,6 +7193,10 @@
 				"role": {
 					"type": "string",
 					"description": "Model role the switch records (a quick-role pick passes its role); default `default`. Nothing is persisted."
+				},
+				"expectedSessionId": {
+					"type": "string",
+					"description": "Reject the command if the active session no longer matches the session id the client acted on."
 				}
 			},
 			"required": [
@@ -7184,6 +7237,10 @@
 				"level": {
 					"$ref": "#/$defs/ConfiguredThinkingLevel",
 					"description": "`auto` lets omp pick the effort per turn."
+				},
+				"expectedSessionId": {
+					"type": "string",
+					"description": "Reject the command if the active session no longer matches the session id the client acted on."
 				}
 			},
 			"required": [

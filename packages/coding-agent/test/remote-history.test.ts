@@ -96,9 +96,19 @@ describe("remote history projection", () => {
 		expect(await host.getHistory?.(oldCursor, 50)).toMatchObject({ stale: true });
 	});
 
-	test("all attachment IDs returned for an oversized history page remain readable", async () => {
-		const imageCount = 65;
+	test("evicted multipart assistant, user, and tool images remain readable and reset-isolated", async () => {
+		const imageCount = 67;
 		const imageSize = 1024 * 1024;
+		const image = (value: number) => ({
+			type: "image" as const,
+			mimeType: "image/png",
+			data: Buffer.alloc(imageSize, value).toString("base64"),
+		});
+		const assistant = {
+			role: "assistant",
+			content: [{ type: "text", text: "Here are the results." }, image(17), image(18)],
+			timestamp: 0,
+		} as unknown as AgentMessage;
 		const toolCall = {
 			role: "assistant",
 			content: [{ type: "toolCall", id: "image-call", name: "read", arguments: { path: "sample.png" } }],
@@ -109,27 +119,20 @@ describe("remote history projection", () => {
 			role: "toolResult",
 			toolCallId: "image-call",
 			toolName: "read",
-			content: [{ type: "image", mimeType: "image/png", data: Buffer.alloc(imageSize, 200).toString("base64") }],
+			content: [image(200)],
 			isError: false,
 			timestamp: 1,
 		} as unknown as AgentMessage;
 		const userImages = Array.from(
-			{ length: imageCount - 1 },
+			{ length: imageCount - 3 },
 			(_, index) =>
 				({
 					role: "user",
-					content: [
-						{ type: "text", text: "image" },
-						{
-							type: "image",
-							mimeType: "image/png",
-							data: Buffer.alloc(imageSize, index % 251).toString("base64"),
-						},
-					],
+					content: [{ type: "text", text: "image" }, image(index % 251)],
 					timestamp: index + 2,
 				}) as AgentMessage,
 		);
-		const messages = [toolCall, toolResult, ...userImages];
+		const messages = [assistant, toolCall, toolResult, ...userImages];
 		const branch = messages.map((message, index) =>
 			entry(`image-entry-${index}`, message, index > 0 ? `image-entry-${index - 1}` : null),
 		);
@@ -141,7 +144,20 @@ describe("remote history projection", () => {
 		for (const [index, attachment] of attachments.entries()) {
 			const chunk = await host.getAttachment?.(attachment.attachmentId, 0, 1);
 			expect(chunk?.size).toBe(imageSize);
-			expect(chunk?.bytes).toEqual(Uint8Array.of(index === 0 ? 200 : (index - 1) % 251));
+			const expectedByte = index === 0 ? 17 : index === 1 ? 18 : index === 2 ? 200 : (index - 3) % 251;
+			expect(chunk?.bytes).toEqual(Uint8Array.of(expectedByte));
 		}
+
+		const oldAttachmentId = attachments[0]!.attachmentId;
+		branch.push({
+			type: "reset_boundary",
+			id: "eviction-reset",
+			parentId: branch.at(-1)!.id,
+			timestamp: new Date(100).toISOString(),
+		} as SessionEntry);
+		const afterReset = { role: "user", content: "After reset", timestamp: 100 } as AgentMessage;
+		branch.push(entry("after-reset", afterReset, "eviction-reset"));
+		expect(host.getSnapshot().blocks.map(block => block.text)).toEqual(["After reset"]);
+		expect(await host.getAttachment?.(oldAttachmentId, 0, 1)).toBeUndefined();
 	});
 });

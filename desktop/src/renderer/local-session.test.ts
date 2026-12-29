@@ -680,11 +680,28 @@ describe("LocalRpcSession RPC wire projection", () => {
 			)
 			.map(({ id: _id, ...command }) => command);
 		expect(sentInputs).toEqual([
-			{ type: "prompt", message: "First image", images: [image] },
-			{ type: "prompt", message: "Steering image", streamingBehavior: "steer", images: [image] },
-			{ type: "prompt", message: "Queued image", streamingBehavior: "followUp", images: [image] },
-			{ type: "steer", message: "Direct steer image", images: [image] },
-			{ type: "follow_up", message: "Direct follow-up image", images: [image] },
+			{ type: "prompt", message: "First image", images: [image], expectedSessionId: "session-local-1" },
+			{
+				type: "prompt",
+				message: "Steering image",
+				streamingBehavior: "steer",
+				images: [image],
+				expectedSessionId: "session-local-1",
+			},
+			{
+				type: "prompt",
+				message: "Queued image",
+				streamingBehavior: "followUp",
+				images: [image],
+				expectedSessionId: "session-local-1",
+			},
+			{ type: "steer", message: "Direct steer image", images: [image], expectedSessionId: "session-local-1" },
+			{
+				type: "follow_up",
+				message: "Direct follow-up image",
+				images: [image],
+				expectedSessionId: "session-local-1",
+			},
 		]);
 	});
 
@@ -703,13 +720,17 @@ describe("LocalRpcSession RPC wire projection", () => {
 		await expect(fake.connection.commands.runCommand("globalfast", "on")).resolves.toBe("全局快速模式已启用。");
 		await expect(fake.connection.commands.runCommand("globalfast", "toggle")).resolves.toBe("全局快速模式已关闭。");
 		await expect(fake.connection.commands.runCommand("fast", "on")).resolves.toBe("fast 模式已开启");
+		await expect(fake.connection.commands.setFastMode?.(true)).resolves.toBe(true);
 
 		const globalFastCommands = fake.sent.filter(command => command.type === "set_global_fast_mode");
+		const fastCommand = fake.sent.find(command => command.type === "set_fast_mode");
 		expect(globalFastCommands).toHaveLength(4);
 		expect(globalFastCommands[0]).not.toHaveProperty("enabled");
 		expect(globalFastCommands[1]).toMatchObject({ enabled: false });
 		expect(globalFastCommands[2]).toMatchObject({ enabled: true });
 		expect(globalFastCommands[3]).not.toHaveProperty("enabled");
+		expect(globalFastCommands.every(command => !("expectedSessionId" in command))).toBe(true);
+		expect(fastCommand).toMatchObject({ expectedSessionId: "session-local-1" });
 		expect(fake.sent).toContainEqual(expect.objectContaining({ type: "prompt", message: "/fast on" }));
 		expect(output).toEqual(["fast 模式已开启"]);
 		expect(promptResults).toEqual([]);
