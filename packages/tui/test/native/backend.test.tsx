@@ -19,7 +19,7 @@ import {
 import { CONPTY_CHUNK_BYTES } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { parseTspApc } from "@oh-my-pi/pi-tui/native/apc";
 import { NativeBackend, RESYNC_INTERVAL_MS, STALLED_ACK_MS } from "@oh-my-pi/pi-tui/native/backend";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { getBlob, registerBlob, registerManagedBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { BLOB_REPLY_MS, TspConnection } from "@oh-my-pi/pi-tui/native/connection";
 import type { TspEvent, TspOp } from "@oh-my-pi/pi-wire";
@@ -1380,6 +1380,25 @@ describe("native blobs", () => {
 		h.fire({ ev: "gone", ids: [pic.id] });
 		expect(h.tern.sent("b")).toHaveLength(1);
 		expect(h.tern.blobs.get(pic.id)).toEqual(pic.bytes);
+	});
+
+	it("keeps a managed transcript image available for native re-upload, then releases it with the node", async () => {
+		const bytes = crypto.getRandomValues(new Uint8Array(64));
+		const id = registerManagedBlob(bytes, "image/png");
+		const shown = signal(true);
+		const h = await mount(() => ({ main: () => (shown() ? <image blob={id} /> : null) }));
+
+		expect(getBlob(id)?.bytes).toBe(bytes);
+		h.tern.blobs.delete(id);
+		h.fire({ ev: "gone", ids: [id] });
+		expect(h.tern.blobs.get(id)).toEqual(bytes);
+
+		h.backend.stop();
+		h.backend.start(h.connection);
+		h.settle();
+		expect(getBlob(id)?.bytes).toBe(bytes);
+		h.run(() => shown.set(false));
+		expect(getBlob(id)).toBeUndefined();
 	});
 
 	it("uploads later blobs inline ahead of their frame, and blobs of terminals without the feature", async () => {

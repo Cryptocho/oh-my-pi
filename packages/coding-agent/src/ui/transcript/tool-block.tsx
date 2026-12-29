@@ -20,6 +20,7 @@ import {
 	effect,
 	getOwner,
 	isUiNode,
+	nativeRendering,
 	type JSXNode,
 	Owner,
 	onCleanup,
@@ -42,7 +43,6 @@ import {
 	type TspToolProps,
 	toolIntentLabel,
 } from "@oh-my-pi/pi-wire";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
@@ -61,7 +61,7 @@ import { toolPresenter } from "../tools/registry";
 import { attachedShellVisualization } from "../../tools/shell-viz";
 import { holdSettle, settledRevision } from "../shell/transcript";
 import { type ShellFrame, presentShellScript, presentShellTrace } from "../tools/shell-viz";
-import { imageBlob, inlineImageTerm } from "./messages/image";
+import { imageBlob, imageDimensions, ImageNode } from "./messages/image";
 import { RESULT_IMAGE_ROLE } from "./image-links";
 import { providerDisplayData, providerDisplayText } from "./provider-text";
 import { ShellVizState } from "./shell-viz-state";
@@ -797,8 +797,8 @@ function withImagesAsText(result: ToolCallResult): ToolCallResult {
 /** `[Image: [image/png] 1x1]`. */
 export function imagePlaceholder(block: { readonly data?: string; readonly mimeType?: string }): string {
 	const mime = block.mimeType ?? "image";
-	const size = block.data ? imageSize(Buffer.from(block.data, "base64")) : undefined;
-	return `[Image: [${mime}]${size ? ` ${size.w}x${size.h}` : ""}]`;
+	const size = block.data ? imageDimensions({ data: block.data, mimeType: mime }) : undefined;
+	return `[Image: [${mime}]${size ? ` ${size.width}x${size.height}` : ""}]`;
 }
 
 /** Pixel size of decoded PNG/JPEG/GIF/WebP bytes, when the header says. */
@@ -934,11 +934,11 @@ function resultImages(result: ToolCallResult | undefined): ResultImage[] {
 function imagePlaceholderLinks(result: ToolCallResult | undefined): readonly ImagePlaceholderLink[] | undefined {
 	if (!result) return undefined;
 	const source = readMediaPath(result.details);
-	const links = resultImages(result).map(image => ({
-		text: imagePlaceholder(image),
-		blob: imageBlob({ data: image.data, mimeType: image.mimeType ?? "image/png" }),
-		...(source ? { source } : {}),
-	}));
+	const links = resultImages(result).map(image => {
+		const part = { data: image.data, mimeType: image.mimeType ?? "image/png" };
+		const blob = imageBlob(part);
+		return { text: imagePlaceholder(part), blob, ...(source ? { source } : {}) };
+	});
 	return links.length > 0 ? links : undefined;
 }
 
@@ -1023,18 +1023,12 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 /** A result's images as `image` nodes (shown under the body while images are on). */
 function imageNodes(result: ToolCallResult | undefined): JSXNode {
 	return resultImages(result).map((image, index) => {
-		const bytes = Buffer.from(image.data, "base64");
-		const size = imageSize(bytes);
-		return (
-			<image
-				key={`img${index}`}
-				term={inlineImageTerm({ role: RESULT_IMAGE_ROLE })}
-				blob={registerBlob(bytes, image.mimeType ?? "image/png")}
-				alt={image.mimeType}
-				w={size?.w}
-				h={size?.h}
-			/>
-		);
+		return ImageNode({
+			image: { data: image.data, mimeType: image.mimeType ?? "image/png" },
+			nodeKey: `img${index}`,
+			term: { role: RESULT_IMAGE_ROLE },
+			alt: image.mimeType,
+		});
 	});
 }
 
@@ -1077,7 +1071,7 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 		return [view?.body, images];
 	});
 	const bodyNodes = structural(() => flattenNodes(body()));
-	const imageLinks = computed(() => imagePlaceholderLinks(facts.result()));
+	const imageLinks = computed(() => (nativeRendering() ? undefined : imagePlaceholderLinks(facts.result())));
 	const activityLine = computed(() => (facts.presentation() === "concise" ? conciseLine(call) : undefined));
 	const nodeProps = computed(() => {
 		const state = call.state();

@@ -41,6 +41,13 @@ export interface FigureRaster {
 	readonly h: number;
 }
 
+/** A raster's bytes and pixel size before a display owner registers its blob. */
+export interface FigureRasterPixels {
+	readonly bytes: Uint8Array;
+	readonly w: number;
+	readonly h: number;
+}
+
 /**
  * Where the markup construct opening at `lt` ends (just past its `>`), or -1
  * while it is incomplete. Quoted attribute values and a doctype's internal
@@ -249,13 +256,23 @@ function pngSize(png: Uint8Array): { w: number; h: number } {
  * Rejects when the SVG does not draw.
  */
 export async function rasterizeFigure(svg: string, cell: FigureCell, maxRows?: number): Promise<FigureRaster> {
+	const pixels = await rasterizeFigurePixels(svg, cell, maxRows);
+	return { blob: registerBlob(pixels.bytes, "image/png"), w: pixels.w, h: pixels.h };
+}
+
+/** Rasterize without registering bytes, for callers that may discard stale async work. */
+export async function rasterizeFigurePixels(
+	svg: string,
+	cell: FigureCell,
+	maxRows?: number,
+): Promise<FigureRasterPixels> {
 	const maxHeight = maxRows === undefined ? MAX_EDGE_PX : Math.min(MAX_EDGE_PX, maxRows * cell.h);
 	const png = await rasterizeSvg(new TextEncoder().encode(svg), MAX_EDGE_PX, maxHeight, cell.h / PX_PER_ROW, {
 		widthPx: Math.max(1, Math.round(cell.w)),
 		heightPx: Math.max(1, Math.round(cell.h)),
 	});
 	const size = pngSize(png);
-	return { blob: registerBlob(png, "image/png"), ...size };
+	return { bytes: png, ...size };
 }
 
 const pending = new Set<Promise<unknown>>();

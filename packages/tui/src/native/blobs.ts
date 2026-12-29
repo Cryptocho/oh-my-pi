@@ -18,6 +18,11 @@ export interface BlobEntry {
 	readonly mime: string;
 }
 
+interface StoredBlob extends BlobEntry {
+	managed: boolean;
+	references: number;
+}
+
 /** Files holding blob bytes, for terminals that read images from disk. */
 export interface BlobFiles {
 	/**
@@ -27,7 +32,7 @@ export interface BlobFiles {
 	file(id: string, bytes: Uint8Array, mime: string): Promise<string | null>;
 }
 
-const registry = new Map<string, BlobEntry>();
+const registry = new Map<string, StoredBlob>();
 let files: BlobFiles | null = null;
 
 /** The content address of `bytes`: their sha256, hex. */
@@ -38,8 +43,37 @@ export function blobId(bytes: Uint8Array): string {
 /** Register `bytes` and return their content address. Registering the same bytes again is a no-op. */
 export function registerBlob(bytes: Uint8Array, mime: string): string {
 	const id = blobId(bytes);
-	if (!registry.has(id)) registry.set(id, { bytes, mime });
+	const existing = registry.get(id);
+	if (existing) existing.managed = false;
+	else registry.set(id, { bytes, mime, managed: false, references: 0 });
 	return id;
+}
+
+/**
+ * Register bytes for UI-owned content. Its bytes are removed when the last UI node that references
+ * the id is disposed; registering the same id with {@link registerBlob} makes it persistent.
+ */
+export function registerManagedBlob(bytes: Uint8Array, mime: string): string {
+	const id = blobId(bytes);
+	if (!registry.has(id)) registry.set(id, { bytes, mime, managed: true, references: 0 });
+	return id;
+}
+
+/**
+ * Keep a managed blob available while a UI node refers to it. Returns an idempotent release, or
+ * `undefined` when the id is absent or already persistent.
+ */
+export function retainBlob(id: string): (() => void) | undefined {
+	const entry = registry.get(id);
+	if (!entry?.managed) return undefined;
+	entry.references++;
+	let released = false;
+	return () => {
+		if (released) return;
+		released = true;
+		entry.references--;
+		if (entry.managed && entry.references === 0 && registry.get(id) === entry) registry.delete(id);
+	};
 }
 
 /** Install (or with null remove) where blob bytes live as files. */

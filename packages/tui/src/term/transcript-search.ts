@@ -16,11 +16,6 @@ interface Anchor {
 	readonly row: number;
 }
 
-interface SourceRow extends Anchor {
-	readonly start: number;
-	readonly length: number;
-}
-
 interface Mark {
 	readonly from: number;
 	readonly to: number;
@@ -37,9 +32,10 @@ export class TranscriptSearch {
 	readonly #disposeField: () => void;
 	readonly #base = new Map<UiNode, number>();
 	#nodes: readonly UiNode[] | undefined;
-	#blocks: { rows: readonly string[]; plain: readonly string[] }[] = [];
+	#blocks: { rows: readonly string[]; plain: readonly string[]; lead: number; first: number }[] = [];
 	#leads: number[] = [];
-	#source: SourceRow[] = [];
+	#lineStarts = new Float64Array(0);
+	#rowCount = 0;
 	#corpus = "";
 	#query = "";
 	#matches: { first: number; last: number; col: number }[] = [];
@@ -81,6 +77,19 @@ export class TranscriptSearch {
 
 	dispose(): void {
 		this.#disposeField();
+		this.#clearIndex();
+	}
+
+	#clearIndex(): void {
+		this.#nodes = undefined;
+		this.#blocks = [];
+		this.#leads = [];
+		this.#base.clear();
+		this.#lineStarts = new Float64Array(0);
+		this.#rowCount = 0;
+		this.#corpus = "";
+		this.#matches = [];
+		this.#marks.clear();
 	}
 
 	/** Manual scrolling leaves the active match marked without jumping back there on streaming frames. */
@@ -128,9 +137,10 @@ export class TranscriptSearch {
 			const rows = rowsAt(i);
 			const lead = sizeAt(i) - rows.length;
 			if (rows !== this.#blocks[i]?.rows) {
-				this.#blocks[i] = { rows, plain: rows.map(plainTranscriptText) };
+				this.#blocks[i] = { rows, plain: rows.map(plainTranscriptText), lead, first: 0 };
 				changed = true;
 			}
+			this.#blocks[i]!.lead = lead;
 			if (this.#leads[i] !== lead) changed = true;
 			this.#leads[i] = lead;
 		}
@@ -138,23 +148,48 @@ export class TranscriptSearch {
 		this.#blocks.length = this.#leads.length = nodes.length;
 		this.#nodes = nodes;
 		this.#base.clear();
-		this.#source = [];
+		let rowCount = 0;
+		for (const block of this.#blocks) {
+			block.first = rowCount;
+			rowCount += block.lead + block.rows.length;
+		}
+		this.#rowCount = rowCount;
 		const lines: string[] = [];
+		this.#lineStarts = new Float64Array(rowCount);
 		let offset = 0;
+		let line = 0;
 		for (let i = 0; i < nodes.length; i++) {
 			const node = nodes[i]!;
-			const { rows, plain } = this.#blocks[i]!;
-			const lead = this.#leads[i]!;
-			this.#base.set(node, lines.length);
+			const { rows, plain, lead, first } = this.#blocks[i]!;
+			this.#base.set(node, first);
 			for (let row = 0; row < lead + rows.length; row++) {
 				const text = row < lead ? "" : plain[row - lead]!;
 				lines.push(text);
-				this.#source.push({ node, row, start: offset, length: text.length });
+				this.#lineStarts[line] = offset;
 				offset += text.length + 1;
+				line++;
 			}
 		}
 		this.#corpus = lines.join("\n");
 		return true;
+	}
+
+	#anchorAt(row: number): Anchor | undefined {
+		let lo = 0;
+		let hi = this.#blocks.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >>> 1;
+			const block = this.#blocks[mid]!;
+			if (block.first + block.lead + block.rows.length <= row) lo = mid + 1;
+			else hi = mid;
+		}
+		const block = this.#blocks[lo];
+		return block && row >= block.first ? { node: this.#nodes![lo]!, row: row - block.first } : undefined;
+	}
+
+	#lineLength(row: number): number {
+		const start = this.#lineStarts[row]!;
+		return (row + 1 < this.#rowCount ? this.#lineStarts[row + 1]! - 1 : this.#corpus.length) - start;
 	}
 
 	#find(query: string): void {
@@ -173,26 +208,27 @@ export class TranscriptSearch {
 		for (const match of this.#corpus.matchAll(expression)) {
 			const from = match.index;
 			const to = from + match[0].length;
-			while (row + 1 < this.#source.length && this.#source[row + 1]!.start <= from) row++;
+			while (row + 1 < this.#rowCount && this.#lineStarts[row + 1]! <= from) row++;
 			const first = row;
-			for (; row < this.#source.length; row++) {
-				const line = this.#source[row]!;
-				const start = Math.max(from - line.start, 0);
-				const end = Math.min(to - line.start, line.length);
+			for (; row < this.#rowCount; row++) {
+				const lineStart = this.#lineStarts[row]!;
+				const length = this.#lineLength(row);
+				const start = Math.max(from - lineStart, 0);
+				const end = Math.min(to - lineStart, length);
 				if (end > start) {
 					let marks = this.#marks.get(row);
 					if (!marks) this.#marks.set(row, (marks = []));
 					marks.push({ from: start, to: end, match: this.#matches.length });
 				}
-				if (line.start + line.length >= to) break;
+				if (lineStart + length >= to) break;
 			}
-			this.#matches.push({ first, last: row, col: from - this.#source[first]!.start });
+			this.#matches.push({ first, last: row, col: from - this.#lineStarts[first]! });
 		}
 	}
 
 	get selectedAnchor(): Anchor | undefined {
 		const hit = this.#matches[this.#selected];
-		return hit && this.#source[hit.first];
+		return hit ? this.#anchorAt(hit.first) : undefined;
 	}
 
 	#absolute(anchor: Anchor | undefined): number | undefined {
@@ -216,8 +252,9 @@ export class TranscriptSearch {
 		const edited = query !== this.#query;
 		if (edited || changed) {
 			this.#query = query;
-			this.#find(query);
-			const origin = this.#absolute(previous) ?? this.#absolute(top) ?? Math.max(0, this.#source.length - room);
+			if (query) this.#find(query);
+			else this.#clearIndex();
+			const origin = this.#absolute(previous) ?? this.#absolute(top) ?? Math.max(0, this.#rowCount - room);
 			const index = this.#matches.findIndex(hit => hit.first > origin || (hit.first === origin && hit.col >= col));
 			this.#selected = this.#matches.length === 0 ? -1 : Math.max(0, index);
 		}
@@ -231,9 +268,9 @@ export class TranscriptSearch {
 		if (!step && !edited && (!(changed || resized) || this.#browsing)) return top;
 		if (step) this.#selected = (((this.#selected + step) % count) + count) % count;
 		const hit = this.#matches[this.#selected]!;
-		const start = this.#absolute(top) ?? Math.max(0, this.#source.length - room);
+		const start = this.#absolute(top) ?? Math.max(0, this.#rowCount - room);
 		if (hit.first >= start && hit.last < start + room - (top && room > 1 ? 1 : 0)) return top;
-		return this.#source[Math.max(0, hit.first - Math.floor(room / 3))];
+		return this.#anchorAt(Math.max(0, hit.first - Math.floor(room / 3)));
 	}
 
 	highlight(node: UiNode, entryRow: number, raw: string): string {

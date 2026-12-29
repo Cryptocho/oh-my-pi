@@ -677,6 +677,15 @@ describe("renderMany", () => {
 		expect(await frames(text, options)).toBe(3);
 	});
 
+	it("counts many small grid pages without rendering them", async () => {
+		const shape = resolveShape(undefined, "8on16-bw");
+		const frameSize = 64;
+		const capacity = geometry(shape, frameSize).capacity;
+		const text = "x".repeat(capacity * 128 + 1);
+
+		expect(await frames(text, { shape, frameSize })).toBe(129);
+	});
+
 	it.skipIf(!CJK_RENDERABLE)(
 		"counts wide CJK as two cells on a narrow grid and one on a full-width grid",
 		async () => {
@@ -700,6 +709,25 @@ describe("renderMany", () => {
 		const rendered = await renderMany(text, { shape, frameSize: SIZE, maxFrames: 2 });
 		expect(rendered).toHaveLength(2);
 		expect(rendered[0].detail).toBe("original");
+	});
+
+	it("renders every page in order when the frame count exceeds the raster batch size", async () => {
+		const shape = resolveShape(undefined, "8on16-bw");
+		const frameSize = 64;
+		const capacity = geometry(shape, frameSize).capacity;
+		const text =
+			Array.from({ length: 5 }, (_, index) => String.fromCharCode("A".charCodeAt(0) + index).repeat(capacity)).join(
+				"",
+			) + "F".repeat(7);
+
+		const rendered = await renderMany(text, { shape, frameSize });
+
+		expect(rendered).toHaveLength(6);
+		const expected: string[] = [];
+		for (let index = 0; index < 6; index++) {
+			expected.push((await render(text.slice(index * capacity, (index + 1) * capacity), shape, frameSize)).data);
+		}
+		expect(expected).toEqual(rendered.map(frame => frame.data));
 	});
 });
 

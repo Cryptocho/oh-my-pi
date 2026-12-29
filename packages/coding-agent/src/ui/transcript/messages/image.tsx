@@ -8,7 +8,7 @@
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { computed, createRoot, effect, type Reactive, read, signal } from "@oh-my-pi/pi-tui/reactive";
-import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { getBlob, registerManagedBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { TspImageProps } from "@oh-my-pi/pi-wire";
 import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
 
@@ -20,25 +20,64 @@ export interface ImagePart {
 }
 
 const blobIds = new Map<string, string>();
+const IMAGE_BLOB_CACHE_LIMIT = 256;
 
-/** The blob id of a base64 payload (registered once). */
+/** The blob id of a base64 payload (registered while its UI references live). */
 export function imageBlob(image: ImagePart): string {
-	const cacheKey = `${image.mimeType}:${image.data.length}:${Bun.hash(image.data)}`;
+	let source = imageSources.get(image);
+	if (source?.data === image.data && source.mimeType === image.mimeType && source.blob && getBlob(source.blob)) {
+		return source.blob;
+	}
+	const cacheKey = `${image.mimeType}:${new Bun.CryptoHasher("sha256").update(image.data).digest("hex")}`;
 	let id = blobIds.get(cacheKey);
-	if (id === undefined || !getBlob(id)) {
-		id = registerBlob(Buffer.from(image.data, "base64"), image.mimeType);
+	const registered = id === undefined ? undefined : getBlob(id);
+	let bytes: Buffer | undefined;
+	if (!registered) {
+		bytes = Buffer.from(image.data, "base64");
+		id = registerManagedBlob(bytes, image.mimeType);
+	}
+	if (id === undefined) throw new Error("failed to register image blob");
+	const entry = registered ?? getBlob(id)!;
+	const size =
+		source?.data === image.data && source.mimeType === image.mimeType
+			? source.size
+			: bytes
+				? readImageHeaderDimensions(bytes)
+				: readImageHeaderDimensions(entry.bytes);
+	source = {
+		data: image.data,
+		mimeType: image.mimeType,
+		blob: id,
+		size,
+	};
+	imageSources.set(image, source);
+	if (blobIds.get(cacheKey) !== id) {
+		blobIds.delete(cacheKey);
 		blobIds.set(cacheKey, id);
+		if (blobIds.size > IMAGE_BLOB_CACHE_LIMIT) {
+			const oldest = blobIds.keys().next();
+			if (!oldest.done) blobIds.delete(oldest.value);
+		}
 	}
 	return id;
 }
 
 interface ImageSource extends ImagePart {
-	readonly blob: string;
+	readonly blob?: string;
 	readonly size: ImageHeaderDimensions | undefined;
 }
 
-// Streaming answers rebuild nodes around the same attachments. Reuse their metadata, not the nodes.
+// Streaming answers rebuild nodes around the same attachments. Reuse only header metadata and ids.
 const imageSources = new WeakMap<ImagePart, ImageSource>();
+
+/** Header dimensions without retaining a second copy of the image bytes. */
+export function imageDimensions(image: ImagePart): ImageHeaderDimensions | undefined {
+	const source = imageSources.get(image);
+	if (source?.data === image.data && source.mimeType === image.mimeType) return source.size;
+	const size = readImageHeaderDimensions(Buffer.from(image.data, "base64"));
+	imageSources.set(image, { data: image.data, mimeType: image.mimeType, size });
+	return size;
+}
 
 /** Props that let a terminal open `filePath` from the image (a click zooms; the menu opens the file). */
 export function openableImage(filePath: string | undefined): {
@@ -134,26 +173,23 @@ export function ImageNode(props: {
 	readonly nodeKey?: string;
 	readonly alt?: string;
 	readonly title?: string;
+	readonly role?: string;
 	/** The file the image opens (undefined: not openable). */
 	readonly path?: Reactive<string | undefined>;
 	/** Terminal-only look facts. */
 	readonly term?: Readonly<Record<string, unknown>>;
 }): JSXNode {
 	const { image } = props;
-	let source = imageSources.get(image);
-	if (!source || source.data !== image.data || source.mimeType !== image.mimeType || !getBlob(source.blob)) {
-		const blob = imageBlob(image);
-		const size = readImageHeaderDimensions(getBlob(blob)!.bytes);
-		source = { data: image.data, mimeType: image.mimeType, blob, size };
-		imageSources.set(image, source);
-	}
-	const { blob, size } = source;
+	const blob = computed(() => imageBlob(image));
+	const width = computed(() => imageDimensions(image)?.width);
+	const height = computed(() => imageDimensions(image)?.height);
 	return (
 		<image
 			key={props.nodeKey}
 			blob={blob}
-			w={size?.width}
-			h={size?.height}
+			w={width}
+			h={height}
+			role={props.role}
 			alt={props.alt}
 			title={props.title}
 			href={() => openableImage(read(props.path)).href}

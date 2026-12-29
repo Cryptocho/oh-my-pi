@@ -44,6 +44,7 @@ const GIST_MAX_SEALED_BYTES = 5_000_000;
 
 const IV_LENGTH = 12;
 const SHARE_KEY_BYTES = 32;
+const AES_GCM_TAG_BYTES = 16;
 /** The viewer picks the gist file by this suffix. */
 const GIST_FILENAME = "session.ompshare.txt";
 /** Gist ids are hex; the relay never issues pure-hex ids, so the viewer can route on shape. */
@@ -549,34 +550,59 @@ interface SealedSession {
 
 /** Seal `data`, trimming content until the sealed blob fits `maxBytes`. Exported for tests. */
 export async function sealToFit(key: CryptoKey, data: SessionData, maxBytes: number): Promise<SealedSession> {
-	let sealed = await sealSessionData(key, data);
-	if (sealed.byteLength <= maxBytes) return { sealed, truncated: false };
+	let candidate = await sealCandidate(key, data, maxBytes);
+	if (candidate.sealed) return { sealed: candidate.sealed, truncated: false };
 
-	// Work on a deep copy; the caller may re-fit the original at another budget.
-	const working = structuredClone(data);
-	stripImagePayloads(working);
-	sealed = await sealSessionData(key, working);
-	if (sealed.byteLength <= maxBytes) return { sealed, truncated: true };
+	// Trim with copy-on-write so unchanged branches (including large payloads
+	// that are discarded) stay shared with the caller's immutable snapshot.
+	let working = stripImagePayloads(data) as SessionData;
+	if (working !== data) {
+		candidate = await sealCandidate(key, working, maxBytes);
+		if (candidate.sealed) return { sealed: candidate.sealed, truncated: true };
+	}
 
 	for (const cap of TEXT_CAPS) {
-		capLongStrings(working, cap);
-		sealed = await sealSessionData(key, working);
-		if (sealed.byteLength <= maxBytes) return { sealed, truncated: true };
+		const capped = capLongStrings(working, cap);
+		if (capped === working) continue;
+		working = capped as SessionData;
+		candidate = await sealCandidate(key, working, maxBytes);
+		if (candidate.sealed) return { sealed: candidate.sealed, truncated: true };
 	}
 
 	// Last resort: drop oldest entries (orphaned children render as roots).
+	let ownsEntries = false;
 	while (working.entries.length > 4) {
-		working.entries = working.entries.slice(Math.ceil(working.entries.length / 2));
-		sealed = await sealSessionData(key, working);
-		if (sealed.byteLength <= maxBytes) return { sealed, truncated: true };
+		if (!ownsEntries) {
+			working = { ...working, entries: working.entries.slice() };
+			ownsEntries = true;
+		}
+		working.entries.splice(0, Math.ceil(working.entries.length / 2));
+		candidate = await sealCandidate(key, working, maxBytes);
+		if (candidate.sealed) return { sealed: candidate.sealed, truncated: true };
 	}
 
-	throw new Error(`Session too large to share: ${sealed.byteLength} bytes sealed exceeds the ${maxBytes} byte limit`);
+	throw new Error(
+		`Session too large to share: ${candidate.byteLength} bytes sealed exceeds the ${maxBytes} byte limit`,
+	);
 }
 
 /** `[12B IV][AES-256-GCM(gzip(JSON))]` — decrypted and gunzipped by share-loader.js. */
-async function sealSessionData(key: CryptoKey, data: SessionData): Promise<Uint8Array<ArrayBuffer>> {
-	const compressed = Bun.gzipSync(new TextEncoder().encode(JSON.stringify(data)));
+async function sealCandidate(
+	key: CryptoKey,
+	data: SessionData,
+	maxBytes: number,
+): Promise<{ sealed?: Uint8Array<ArrayBuffer>; byteLength: number }> {
+	const compressed = Bun.gzipSync(JSON.stringify(data));
+	const byteLength = IV_LENGTH + AES_GCM_TAG_BYTES + compressed.byteLength;
+	if (byteLength > maxBytes) return { byteLength };
+	const sealed = await sealCompressedSessionData(key, compressed);
+	return { sealed, byteLength };
+}
+
+async function sealCompressedSessionData(
+	key: CryptoKey,
+	compressed: Uint8Array<ArrayBuffer>,
+): Promise<Uint8Array<ArrayBuffer>> {
 	const iv = new Uint8Array(IV_LENGTH);
 	crypto.getRandomValues(iv);
 	const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, compressed));
@@ -586,49 +612,91 @@ async function sealSessionData(key: CryptoKey, data: SessionData): Promise<Uint8
 	return out;
 }
 
-/** Replace inline image payloads (image blocks + data: URLs) with tiny placeholders, in place. */
-function stripImagePayloads(value: unknown): void {
+/** Replace inline image payloads (image blocks + data: URLs) with tiny placeholders, copy-on-write. */
+function stripImagePayloads(value: unknown): unknown {
 	if (Array.isArray(value)) {
+		let copy: unknown[] | undefined;
 		for (let i = 0; i < value.length; i++) {
 			const item: unknown = value[i];
-			if (isRecord(item) && item.type === "image" && typeof item.data === "string" && item.data.length > 1024) {
-				value[i] = { type: "text", text: IMAGE_OMITTED_TEXT };
+			if (
+				isRecord(item) &&
+				Object.prototype.propertyIsEnumerable.call(item, "type") &&
+				Object.prototype.propertyIsEnumerable.call(item, "data") &&
+				item.type === "image" &&
+				typeof item.data === "string" &&
+				item.data.length > 1024
+			) {
+				copy ??= value.slice();
+				copy[i] = { type: "text", text: IMAGE_OMITTED_TEXT };
 				continue;
 			}
-			stripImagePayloads(item);
+			const replacement = stripImagePayloads(item);
+			if (replacement !== item) {
+				copy ??= value.slice();
+				copy[i] = replacement;
+			}
 		}
-		return;
+		return copy ?? value;
 	}
-	if (!isRecord(value)) return;
+	if (!isRecord(value)) return value;
+	let copy: Record<string, unknown> | undefined;
 	for (const k in value) {
+		if (!Object.hasOwn(value, k)) continue;
 		const v = value[k];
 		if (typeof v === "string") {
-			if (v.length > 1024 && v.startsWith("data:")) value[k] = BLANK_IMAGE_DATA_URL;
+			if (v.length > 1024 && v.startsWith("data:")) {
+				copy ??= { ...value };
+				copy[k] = BLANK_IMAGE_DATA_URL;
+			}
 			continue;
 		}
-		stripImagePayloads(v);
+		const replacement = stripImagePayloads(v);
+		if (replacement !== v) {
+			copy ??= { ...value };
+			copy[k] = replacement;
+		}
 	}
+	return copy ?? value;
 }
 
-/** Truncate every string longer than `cap`, in place. */
-function capLongStrings(value: unknown, cap: number): void {
+/** Truncate every string longer than `cap`, copy-on-write. */
+function capLongStrings(value: unknown, cap: number): unknown {
 	if (Array.isArray(value)) {
+		let copy: unknown[] | undefined;
 		for (let i = 0; i < value.length; i++) {
 			const item: unknown = value[i];
-			if (typeof item === "string" && item.length > cap) value[i] = `${item.slice(0, cap)}\n…[truncated for share]`;
-			else capLongStrings(item, cap);
+			if (typeof item === "string" && item.length > cap) {
+				copy ??= value.slice();
+				copy[i] = `${item.slice(0, cap)}\n…[truncated for share]`;
+				continue;
+			}
+			const replacement = capLongStrings(item, cap);
+			if (replacement !== item) {
+				copy ??= value.slice();
+				copy[i] = replacement;
+			}
 		}
-		return;
+		return copy ?? value;
 	}
-	if (!isRecord(value)) return;
+	if (!isRecord(value)) return value;
+	let copy: Record<string, unknown> | undefined;
 	for (const k in value) {
+		if (!Object.hasOwn(value, k)) continue;
 		const v = value[k];
 		if (typeof v === "string") {
-			if (v.length > cap) value[k] = `${v.slice(0, cap)}\n…[truncated for share]`;
+			if (v.length > cap) {
+				copy ??= { ...value };
+				copy[k] = `${v.slice(0, cap)}\n…[truncated for share]`;
+			}
 			continue;
 		}
-		capLongStrings(v, cap);
+		const replacement = capLongStrings(v, cap);
+		if (replacement !== v) {
+			copy ??= { ...value };
+			copy[k] = replacement;
+		}
 	}
+	return copy ?? value;
 }
 
 /** Create a secret gist holding base64 of the sealed blob; null when `gh` is unusable. */

@@ -20,7 +20,9 @@ import {
 	type Signal,
 	signal,
 	untrack,
+	onCleanup,
 } from "@oh-my-pi/pi-tui";
+import { registerManagedBlob, retainBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { holdSettle } from "../../shell/transcript";
@@ -31,7 +33,7 @@ import {
 	type FigureRaster,
 	figurePalette,
 	prepareSvg,
-	rasterizeFigure,
+	rasterizeFigurePixels,
 	rasterLabel,
 	trackFigureWork,
 } from "./svg";
@@ -61,11 +63,20 @@ export class SvgRaster {
 	readonly #awaiting: Signal<boolean> = signal(false);
 	#final = false;
 	#generation = 0;
+	#releaseRaster: () => void = () => {};
+	#disposed = false;
 	/** What the last landed raster was drawn from, and whether its room cut its height. */
 	#drawn: { source: string; cell: FigureCell; theme: Theme; rows: number; cut: boolean } | undefined;
 
 	constructor(options: FigureOptions = {}) {
 		this.#options = options;
+		onCleanup(() => {
+			this.#disposed = true;
+			this.#generation++;
+			const release = this.#releaseRaster;
+			this.#releaseRaster = () => {};
+			release();
+		});
 		holdSettle(this.#awaiting);
 		effect(() => {
 			read(options.cell);
@@ -106,6 +117,7 @@ export class SvgRaster {
 
 	/** Draw `source` (`final`: the source is complete; a failure then is final). */
 	update(source: string, final: boolean): void {
+		if (this.#disposed) return;
 		if (source === this.#source.peek() && final === this.#final) return;
 		this.#source.set(source);
 		this.#final = final;
@@ -129,11 +141,15 @@ export class SvgRaster {
 			(async () => {
 				try {
 					if (maxRows !== undefined && maxRows < 1) throw new Error("no room for the figure");
-					const raster = await rasterizeFigure(prepareSvg(svg, figurePalette(theme)), cell, maxRows);
-					if (generation !== this.#generation) return;
+					const pixels = await rasterizeFigurePixels(prepareSvg(svg, figurePalette(theme)), cell, maxRows);
+					if (generation !== this.#generation || this.#disposed) return;
+					const raster = { blob: registerManagedBlob(pixels.bytes, "image/png"), w: pixels.w, h: pixels.h };
 					const rows = Math.ceil(raster.h / cell.h);
 					this.#drawn = { source, cell, theme, rows, cut: maxRows !== undefined && rows >= maxRows };
+					const releasePrevious = this.#releaseRaster;
+					this.#releaseRaster = retainBlob(raster.blob) ?? (() => {});
 					this.#state.set({ status: "ready", raster });
+					releasePrevious();
 					this.#awaiting.set(false);
 				} catch {
 					// A streaming prefix that does not draw yet keeps the previous raster.
@@ -144,6 +160,9 @@ export class SvgRaster {
 	}
 
 	#fail(): void {
+		const release = this.#releaseRaster;
+		this.#releaseRaster = () => {};
+		release();
 		this.#state.set({ status: "failed" });
 		this.#awaiting.set(false);
 	}

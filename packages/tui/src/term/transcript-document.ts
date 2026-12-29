@@ -12,42 +12,48 @@ export interface TranscriptEntry {
 
 /** One immutable layout of the transcript; {@link transcriptIndex} builds them incrementally. */
 export class TranscriptDocument {
-	readonly #entries: readonly TranscriptEntry[];
+	readonly #entries: readonly (readonly TranscriptEntry[])[];
+	readonly #length: number;
 	#byNode: Map<UiNode, TranscriptEntry> | undefined;
 
 	/** `entries` in transcript order (ascending `top`) spanning `rows` rows; `lines` paints a node's rows. */
 	constructor(
 		readonly lines: (node: UiNode) => readonly string[],
-		entries: readonly TranscriptEntry[],
+		entries: readonly (readonly TranscriptEntry[])[],
+		length: number,
 		readonly rows: number,
 	) {
 		this.#entries = entries;
+		this.#length = length;
 	}
 
 	entry(node: UiNode): TranscriptEntry | undefined {
 		if (!this.#byNode) {
 			this.#byNode = new Map();
-			for (const entry of this.#entries) this.#byNode.set(entry.node, entry);
+			for (const chunk of this.#entries) for (const entry of chunk) this.#byNode.set(entry.node, entry);
 		}
 		return this.#byNode.get(node);
 	}
 
 	at(row: number): TranscriptEntry | undefined {
-		const entries = this.#entries;
 		if (row < 0 || row >= this.rows) return undefined;
 		let lo = 0;
-		let hi = entries.length;
+		let hi = this.#length;
 		while (lo + 1 < hi) {
 			const mid = (lo + hi) >>> 1;
-			if (entries[mid]!.top <= row) lo = mid;
+			if (this.#entryAt(mid)!.top <= row) lo = mid;
 			else hi = mid;
 		}
-		return entries[lo];
+		return this.#entryAt(lo);
 	}
 
 	line(row: number): string {
 		const entry = this.at(row);
 		return entry ? (this.lines(entry.node)[row - entry.top - entry.lead] ?? "") : "";
+	}
+
+	#entryAt(index: number): TranscriptEntry | undefined {
+		return this.#entries[Math.floor(index / CHUNK_SIZE)]?.[index % CHUNK_SIZE];
 	}
 }
 
@@ -88,7 +94,8 @@ export function transcriptIndex(
 ): TranscriptIndex {
 	return createRoot(dispose => {
 		// The live layout; every `read` that changed it hands out a copy, so a painted snapshot never moves.
-		const entries: TranscriptEntry[] = [];
+		const entryChunks: TranscriptEntry[][] = [];
+		let entryCount = 0;
 		let rows = 0;
 
 		const slots = new Map<UiNode, NodeSlot>();
@@ -230,11 +237,28 @@ export function transcriptIndex(
 					for (let c = firstAffectedChunk; c < chunks.length; c++) {
 						chunks[c]!.dirtyAt = Number.POSITIVE_INFINITY;
 					}
-					while (entries.length > 0 && entries[entries.length - 1]!.index >= from) entries.pop();
-					const lastEntry = entries.length > 0 ? entries[entries.length - 1] : undefined;
+					let lo = 0;
+					let hi = entryCount;
+					while (lo < hi) {
+						const mid = (lo + hi) >>> 1;
+						if (entryChunks[Math.floor(mid / CHUNK_SIZE)]![mid % CHUNK_SIZE]!.index < from) lo = mid + 1;
+						else hi = mid;
+					}
+					if (lo < entryCount) {
+						const fullChunks = Math.floor(lo / CHUNK_SIZE);
+						const tailLength = lo % CHUNK_SIZE;
+						entryChunks.length = fullChunks + (tailLength > 0 ? 1 : 0);
+						if (tailLength > 0) entryChunks[fullChunks] = entryChunks[fullChunks]!.slice(0, tailLength);
+						entryCount = lo;
+					}
+					const lastEntry =
+						entryCount > 0
+							? entryChunks[Math.floor((entryCount - 1) / CHUNK_SIZE)]![(entryCount - 1) % CHUNK_SIZE]
+							: undefined;
 					let top = lastEntry ? lastEntry.top + lastEntry.size : 0;
 					let above = lastEntry?.node;
 					let leadResetFrom = Number.POSITIVE_INFINITY;
+					let tail = entryCount > 0 ? entryChunks[Math.floor((entryCount - 1) / CHUNK_SIZE)]! : undefined;
 					for (let i = from; i < nodes.length; i++) {
 						const node = nodes[i]!;
 						const slot = slots.get(node)!;
@@ -254,7 +278,12 @@ export function transcriptIndex(
 						}
 						const lead = untrack(slot.lead);
 						slot.lastLead = lead;
-						entries.push({ node, top, lead, index: i, size: count + lead });
+						if (!tail || tail.length === CHUNK_SIZE) {
+							tail = [];
+							entryChunks.push(tail);
+						}
+						tail.push({ node, top, lead, index: i, size: count + lead });
+						entryCount++;
 						top += lead + count;
 						above = node;
 					}
@@ -269,7 +298,12 @@ export function transcriptIndex(
 						}
 					}
 				}
-				return new TranscriptDocument(lines, entries.slice(), rows);
+				const snapshot = entryChunks.slice();
+				if (entryCount > 0) {
+					const tailIndex = Math.floor((entryCount - 1) / CHUNK_SIZE);
+					snapshot[tailIndex] = entryChunks[tailIndex]!.slice();
+				}
+				return new TranscriptDocument(lines, snapshot, entryCount, rows);
 			},
 			{ equals: false },
 		);

@@ -12,6 +12,7 @@
  * revisit changed paths.
  */
 import { TSP_TEXT_KINDS, type TspCommonProps, type TspKind, type TspProps } from "@oh-my-pi/pi-wire";
+import { retainBlob } from "./native/blobs";
 import { resolveChildren } from "./children";
 import type { MouseEvent } from "./driver/contract";
 import type { KeyEvent, PasteEvent, UiEvent } from "./events";
@@ -108,8 +109,49 @@ type Props = Readonly<Record<string, unknown>>;
 
 const EMPTY_PROPS: Props = Object.freeze({});
 const NO_CHILDREN: readonly UiNode[] = Object.freeze([]);
+const BLOB_PROP_FIELDS = ["chips", "imageLinks", "items", "marks", "promptChips", "raster", "still"] as const;
+const NODE_BLOB_FIELDS = ["hovercard", "marks", "term", "items", "chips", "imageLinks", "imageBlobs"] as const;
 
 let nextNodeId = 1;
+
+/** Blob references allowed in node props and terminal-only look facts. */
+function collectBlobIds(value: unknown, add: (id: string) => void): void {
+	if (typeof value !== "object" || value === null) return;
+	if (Array.isArray(value)) {
+		for (const item of value) {
+			if (typeof item !== "object" || item === null) continue;
+			const entry = item as { blob?: unknown; mark?: { blob?: unknown } | null; hovercard?: unknown };
+			if (typeof entry.blob === "string") add(entry.blob);
+			if (typeof entry.mark?.blob === "string") add(entry.mark.blob);
+			if (entry.hovercard !== undefined) collectBlobIds(entry.hovercard, add);
+		}
+		return;
+	}
+	const record = value as Record<string, unknown>;
+	if (typeof record.blob === "string") add(record.blob);
+	if (Array.isArray(record.imageBlobs)) {
+		for (const id of record.imageBlobs) if (typeof id === "string") add(id);
+	}
+	if (record.mark !== undefined) collectBlobIds(record.mark, add);
+	if (record.hovercard !== undefined) collectBlobIds(record.hovercard, add);
+	if (record.p !== undefined) collectBlobIds(record.p, add);
+	if (record.c !== undefined) collectBlobIds(record.c, add);
+	if (record.spans !== undefined) collectBlobIds(record.spans, add);
+	for (const field of BLOB_PROP_FIELDS) if (record[field] !== undefined) collectBlobIds(record[field], add);
+}
+
+function blobIdsInProps(props: Props): Set<string> | undefined {
+	let out: Set<string> | undefined;
+	const add = (id: string): void => {
+		(out ??= new Set()).add(id);
+	};
+	if (typeof props.blob === "string") add(props.blob);
+	for (const name of NODE_BLOB_FIELDS) {
+		if (props[name] !== undefined) collectBlobIds(props[name], add);
+	}
+	if (props.spans !== undefined) collectBlobIds(props.spans, add);
+	return out;
+}
 
 function shallowEqual(a: Props, b: Props): boolean {
 	if (a === b) return true;
@@ -190,6 +232,7 @@ export class UiNode<K extends UiKind = UiKind> {
 	readonly reveal: Accessor<RevealAt | Reveal | undefined>;
 	readonly scroll: Accessor<ScrollRequest | undefined>;
 	#disposers: (() => void)[] | null = null;
+	#blobReleases: Map<string, () => void> | undefined;
 	#disposed = false;
 
 	/** `source`: the node this one is a view of (see {@link derivedNode}); its props and children are taken as given. */
@@ -210,7 +253,11 @@ export class UiNode<K extends UiKind = UiKind> {
 		this.handlers = handlers;
 		if (source) {
 			this.fieldSelection = source.fieldSelection;
-			this.props = source.props;
+			this.props = computed(() => {
+				const props = source.props();
+				this.#syncBlobLeases(props as Props);
+				return props;
+			});
 			this.children = source.children;
 			this.key = source.key;
 			this.reveal = source.reveal;
@@ -241,7 +288,9 @@ export class UiNode<K extends UiKind = UiKind> {
 					const text = joinText(content);
 					if (text !== undefined) (out ??= {}).text = text;
 				}
-				return (out ?? EMPTY_PROPS) as Readonly<UiProps<K>>;
+				const props = (out ?? EMPTY_PROPS) as Readonly<UiProps<K>>;
+				this.#syncBlobLeases(props as Props);
+				return props;
 			},
 			{ equals: shallowEqual },
 		);
@@ -270,9 +319,35 @@ export class UiNode<K extends UiKind = UiKind> {
 	dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
+		if (this.#blobReleases) {
+			for (const release of this.#blobReleases.values()) release();
+			this.#blobReleases.clear();
+			this.#blobReleases = undefined;
+		}
 		const disposers = this.#disposers;
 		this.#disposers = null;
 		if (disposers) for (const fn of disposers) fn();
+	}
+
+	#syncBlobLeases(props: Props): void {
+		if (this.#disposed) return;
+		const wanted = blobIdsInProps(props);
+		const current = this.#blobReleases;
+		if (current) {
+			for (const [id, release] of current) {
+				if (wanted?.has(id)) continue;
+				release();
+				current.delete(id);
+			}
+		}
+		if (!wanted) return;
+		const releases = (this.#blobReleases ??= new Map());
+		for (const id of wanted) {
+			if (releases.has(id)) continue;
+			const release = retainBlob(id);
+			if (release) releases.set(id, release);
+		}
+		if (releases.size === 0) this.#blobReleases = undefined;
 	}
 }
 

@@ -126,10 +126,12 @@ describe("sealToFit", () => {
 			[messageEntry("e1", null, "keep me"), messageEntry("e2", "e1", randomHex(10_000))],
 			"e2",
 		);
+		const original = JSON.stringify(data);
 
 		const { sealed, truncated } = await sealToFit(key, data, TEST_MAX_SEALED_BYTES);
 
 		expect(truncated).toBe(true);
+		expect(JSON.stringify(data)).toBe(original);
 		expect(sealed.byteLength).toBeLessThanOrEqual(TEST_MAX_SEALED_BYTES);
 		const opened = await open(key, sealed);
 		expect(opened.entries).toHaveLength(2);
@@ -148,13 +150,54 @@ describe("sealToFit", () => {
 			],
 		});
 		const data = sessionData([image], "img");
+		const original = JSON.stringify(data);
 
 		const { sealed, truncated } = await sealToFit(key, data, TEST_MAX_SEALED_BYTES);
 
 		expect(truncated).toBe(true);
+		expect(JSON.stringify(data)).toBe(original);
 		const flat = JSON.stringify(await open(key, sealed));
 		expect(flat).toContain("[image omitted from share]");
 		expect(flat).toContain("see screenshot");
+	});
+
+	test("keeps the oversized-session error and sealed byte count", async () => {
+		const key = await makeKey();
+		const data = sessionData([messageEntry("e1", null, "still too large")], "e1");
+		const sealedBytes = Bun.gzipSync(JSON.stringify(data)).byteLength + IV_LENGTH + 16;
+
+		await expect(sealToFit(key, data, 0)).rejects.toThrow(
+			`Session too large to share: ${sealedBytes} bytes sealed exceeds the 0 byte limit`,
+		);
+	});
+
+	test("ignores inherited fields while trimming extension objects", async () => {
+		const key = await makeKey();
+		const inherited = {
+			secret: "inherited-share-secret-".repeat(2_000),
+			get explode() {
+				throw new Error("inherited getter must not be read");
+			},
+		};
+		const details = Object.assign(Object.create(inherited), { visible: "extension data" });
+		const inheritedImage = Object.assign(Object.create({ type: "image", data: "hidden-image-data".repeat(200) }), {
+			text: "keep-this-marker",
+		});
+		const entries = [
+			messageEntry("large", null, randomHex(10_000)),
+			message("extension", { role: "user", content: [inheritedImage] }, "large"),
+		];
+		Object.defineProperty(entries[1]!, "details", { value: details, enumerable: true });
+		const data = sessionData(entries, "extension");
+
+		const { sealed, truncated } = await sealToFit(key, data, TEST_MAX_SEALED_BYTES);
+		const flat = JSON.stringify(await open(key, sealed));
+
+		expect(truncated).toBe(true);
+		expect(flat).toContain("keep-this-marker");
+		expect(flat).toContain("extension data");
+		expect(flat).not.toContain("inherited-share-secret");
+		expect(flat).not.toContain("hidden-image-data");
 	});
 });
 

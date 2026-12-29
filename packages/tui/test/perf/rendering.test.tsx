@@ -413,6 +413,7 @@ describe("rendering performance regressions", () => {
 
 		const index = transcriptIndex(120, nodes, linesFn, sepFn);
 		const initialDoc = index.read();
+		const initialTail = initialDoc.at(initialDoc.rows - 1);
 		expect(initialDoc.rows).toBe(N * 2 + (N - 1));
 
 		for (let step = 1; step <= 20; step++) {
@@ -421,6 +422,7 @@ describe("rendering performance regressions", () => {
 			const doc = index.read();
 			expect(doc.rows).toBe(N * 2 + (N - 1) + step);
 		}
+		expect(initialDoc.at(initialDoc.rows - 1)).toEqual(initialTail!);
 
 		for (let step = 0; step < 20; step++) {
 			const nextId = nodeLines.length;
@@ -444,7 +446,9 @@ describe("rendering performance regressions", () => {
 				top += lead + count;
 				above = node;
 			});
-			return new TranscriptDocument(linesFn, entries, top);
+			const chunks: TranscriptEntry[][] = [];
+			for (let i = 0; i < entries.length; i += 64) chunks.push(entries.slice(i, i + 64));
+			return new TranscriptDocument(linesFn, chunks, entries.length, top);
 		};
 		const verifyAgainstReference = () => {
 			const actual = index.read();

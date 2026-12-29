@@ -27,7 +27,7 @@ import {
 	signal,
 	untrack,
 } from "@oh-my-pi/pi-tui";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { getBlob, registerManagedBlob, retainBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import { readImageHeaderDimensions } from "../../../utils/image-resize";
 import { holdSettle } from "../../shell/transcript";
@@ -136,7 +136,12 @@ type Loaded =
 	| { readonly status: "idle" }
 	| { readonly status: "pending" }
 	| { readonly status: "image"; readonly raster: FigureRaster }
-	| { readonly status: "svg"; readonly source: string; readonly blob: string }
+	| { readonly status: "svg"; readonly source: string }
+	| { readonly status: "failed"; readonly error: string };
+
+type LoadResult =
+	| { readonly status: "pixels"; readonly bytes: Uint8Array; readonly mime?: string; readonly failure: string }
+	| { readonly status: "svg"; readonly source: string }
 	| { readonly status: "failed"; readonly error: string };
 
 /** The bytes and type `src` names. */
@@ -172,6 +177,28 @@ export function EmbedFigure(
 ): JSXNode {
 	const loaded = signal<Loaded>({ status: "idle" });
 	const svg = new SvgRaster(props);
+	let releaseLoaded: () => void = () => {};
+	let registeredSvgSource: string | undefined;
+	let registeredSvgBlob: string | undefined;
+	const setLoaded = (next: Loaded): void => {
+		const blob = next.status === "image" ? next.raster.blob : undefined;
+		const previous = releaseLoaded;
+		releaseLoaded = blob ? (retainBlob(blob) ?? (() => {})) : () => {};
+		loaded.set(next);
+		previous();
+	};
+	onCleanup(() => {
+		const release = releaseLoaded;
+		releaseLoaded = () => {};
+		release();
+	});
+	const nativeSvgBlob = (source: string): string => {
+		if (registeredSvgSource !== source || !registeredSvgBlob || !getBlob(registeredSvgBlob)) {
+			registeredSvgSource = source;
+			registeredSvgBlob = registerManagedBlob(Buffer.from(source, "utf8"), "image/svg+xml");
+		}
+		return registeredSvgBlob;
+	};
 	const link = computed(() => {
 		const embed = read(props.embed);
 		return embed && embedLink(embed.src, props.host?.cwd() ?? process.cwd());
@@ -182,7 +209,7 @@ export function EmbedFigure(
 		const embed = read(props.embed);
 		const show = read(props.showImages);
 		if (!embed || !show || (embed.kind === "iframe" && nativeRendering())) {
-			loaded.set({ status: "idle" });
+			setLoaded({ status: "idle" });
 			return;
 		}
 		const from = link();
@@ -191,32 +218,37 @@ export function EmbedFigure(
 		onCleanup(() => controller.abort());
 		const timeout = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
 		untrack(() => {
-			loaded.set({ status: "pending" });
-			const load = async (): Promise<Loaded> => {
+			setLoaded({ status: "pending" });
+			const load = async (): Promise<LoadResult> => {
 				if (embed.kind === "iframe") {
 					if (!page || !props.host?.capturePage) throw new Error("no browser or page address");
 					const bytes = await props.host.capturePage(page, timeout);
 					controller.signal.throwIfAborted();
-					return picture(bytes, "image/png") ?? { status: "failed", error: "couldn't capture: no image" };
+					return { status: "pixels", bytes, mime: "image/png", failure: "couldn't capture: no image" };
 				}
 				const { bytes, mime } = await fetchSource(embed.src, from, timeout);
 				controller.signal.throwIfAborted();
 				if (mime?.includes("svg") || /^\s*(?:<\?xml|<svg)/.test(Buffer.from(bytes.subarray(0, 256)).toString())) {
 					const source = Buffer.from(bytes).toString("utf8");
 					if (closePartialSvg(source) === null) return { status: "failed", error: "couldn't draw the SVG" };
-					return { status: "svg", source, blob: registerBlob(bytes, "image/svg+xml") };
+					return { status: "svg", source };
 				}
-				return picture(bytes, mime) ?? { status: "failed", error: "couldn't decode the image" };
+				return { status: "pixels", bytes, mime, failure: "couldn't decode the image" };
 			};
 			void trackFigureWork(
 				load().then(
 					next => {
-						if (!controller.signal.aborted) loaded.set(next);
+						if (controller.signal.aborted) return;
+						const ready: Loaded =
+							next.status === "pixels"
+								? (picture(next.bytes, next.mime) ?? { status: "failed", error: next.failure })
+								: next;
+						setLoaded(ready);
 					},
 					error => {
 						if (controller.signal.aborted) return;
 						const action = embed.kind === "iframe" ? "capture" : "load";
-						loaded.set({ status: "failed", error: `couldn't ${action}: ${errorMessage(error)}` });
+						setLoaded({ status: "failed", error: `couldn't ${action}: ${errorMessage(error)}` });
 					},
 				),
 			);
@@ -244,7 +276,9 @@ export function EmbedFigure(
 		const vector = state.status === "svg" && !native ? svg.state() : undefined;
 		const raster = state.status === "image" ? state.raster : vector?.status === "ready" ? vector.raster : undefined;
 		// A native SVG sizes itself from its own markup.
-		const shown: { blob: string; w?: number; h?: number } | undefined = native ? { blob: state.blob } : raster;
+		const shown: { blob: Reactive<string>; w?: number; h?: number } | undefined = native
+			? { blob: () => nativeSvgBlob(state.source) }
+			: raster;
 		const error =
 			state.status === "failed" ? state.error : vector?.status === "failed" ? "couldn't draw the SVG" : undefined;
 		const max =
@@ -299,5 +333,5 @@ function picture(bytes: Uint8Array, mime: string | undefined): Loaded | undefine
 	const size = readImageHeaderDimensions(bytes);
 	if (!size) return undefined;
 	const type = mime?.startsWith("image/") ? mime.split(";")[0]! : size.mimeType;
-	return { status: "image", raster: { blob: registerBlob(bytes, type), w: size.width, h: size.height } };
+	return { status: "image", raster: { blob: registerManagedBlob(bytes, type), w: size.width, h: size.height } };
 }

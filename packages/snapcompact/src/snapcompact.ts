@@ -1583,27 +1583,33 @@ function sliceCells(text: string, width: number, wideCells: boolean): string {
  *  edge (mirrors native `place_cell`). Pages are contiguous substrings, so each
  *  renders independently starting at cell 0. A single char wider than the whole
  *  budget still rides its page; the native renderer clips it. */
-function paginateCells(text: string, capacity: number, cols: number, wideCells: boolean): string[] {
-	const chars = [...text];
-	const pages: string[] = [];
-	let start = 0;
+function* paginateCellPages(text: string, capacity: number, cols: number, wideCells: boolean): Generator<string> {
+	let page: string[] = [];
 	let cell = 0;
 	let hasCell = false;
-	for (let i = 0; i < chars.length; i++) {
-		const w = charCells(chars[i] ?? "", wideCells);
-		if (w === 0) continue;
+	for (const ch of text) {
+		const w = charCells(ch, wideCells);
+		if (w === 0) {
+			page.push(ch);
+			continue;
+		}
 		let at = cell;
 		if (w === 2 && cols >= 2 && at % cols === cols - 1) at += 1;
 		if (hasCell && at + w > capacity) {
-			pages.push(chars.slice(start, i).join(""));
-			start = i;
+			yield page.join("");
+			page = [ch];
 			at = 0;
+		} else {
+			page.push(ch);
 		}
 		cell = at + w;
 		hasCell = true;
 	}
-	if (hasCell) pages.push(chars.slice(start).join(""));
-	return pages;
+	if (hasCell) yield page.join("");
+}
+
+function paginateCells(text: string, capacity: number, cols: number, wideCells: boolean): string[] {
+	return [...paginateCellPages(text, capacity, cols, wideCells)];
 }
 
 /**
@@ -1612,23 +1618,22 @@ function paginateCells(text: string, capacity: number, cols: number, wideCells: 
  * markers count toward word length here; serialized history places them at
  * word boundaries, so the drift is at most one cell per affected line.
  */
-export function wrap(text: string, width: number, wideCells = false): string[] {
-	const lines: string[] = [];
+function* wrappedLines(text: string, width: number, wideCells: boolean): Generator<string> {
 	let cur = "";
 	let curCells = 0;
-	for (const token of text.split(/\s+/)) {
-		if (token.length === 0) continue;
+	for (const match of text.matchAll(/\S+/g)) {
+		const token = match[0];
 		let word = token;
 		let wordCells = cellLength(word, wideCells);
 		while (wordCells > width) {
 			// Pathological; never hit on prose.
 			if (cur) {
-				lines.push(cur);
+				yield cur;
 				cur = "";
 				curCells = 0;
 			}
 			const head = sliceCells(word, width, wideCells);
-			lines.push(head);
+			yield head;
 			word = word.slice(head.length);
 			wordCells = cellLength(word, wideCells);
 		}
@@ -1639,13 +1644,16 @@ export function wrap(text: string, width: number, wideCells = false): string[] {
 			cur += ` ${word}`;
 			curCells += 1 + wordCells;
 		} else {
-			lines.push(cur);
+			yield cur;
 			cur = word;
 			curCells = wordCells;
 		}
 	}
-	if (cur) lines.push(cur);
-	return lines;
+	if (cur) yield cur;
+}
+
+export function wrap(text: string, width: number, wideCells = false): string[] {
+	return [...wrappedLines(text, width, wideCells)];
 }
 
 /**
@@ -1654,14 +1662,21 @@ export function wrap(text: string, width: number, wideCells = false): string[] {
  * Every input character lands on exactly one page (whitespace becomes the
  * wrap points).
  */
-function docPages(normalized: string, geo: Geometry, wideCells: boolean): string[] {
-	const lines = wrap(normalized, geo.cols, wideCells);
+function* docPageTexts(normalized: string, geo: Geometry, wideCells: boolean): Generator<string> {
 	const perPage = 2 * geo.rows;
-	const pages: string[] = [];
-	for (let offset = 0; offset < lines.length; offset += perPage) {
-		pages.push(lines.slice(offset, offset + perPage).join("\n"));
+	let lines: string[] = [];
+	for (const line of wrappedLines(normalized, geo.cols, wideCells)) {
+		lines.push(line);
+		if (lines.length === perPage) {
+			yield lines.join("\n");
+			lines = [];
+		}
 	}
-	return pages;
+	if (lines.length > 0) yield lines.join("\n");
+}
+
+function docPages(normalized: string, geo: Geometry, wideCells: boolean): string[] {
+	return [...docPageTexts(normalized, geo, wideCells)];
 }
 
 // ============================================================================
@@ -1716,13 +1731,35 @@ function renderedChars(text: string, shape: Shape, geo: Geometry): number {
 	return count;
 }
 
+/** Keep native raster buffers bounded even when callers request every page. */
+const MAX_CONCURRENT_FRAME_RENDERS = 2;
+let activeFrameRenders = 0;
+const frameRenderWaiters: Array<() => void> = [];
+
+async function renderFrameBounded(text: string, shape: Shape, size: number, fontId: number): Promise<RenderedFrame> {
+	if (activeFrameRenders >= MAX_CONCURRENT_FRAME_RENDERS) {
+		const waiter = Promise.withResolvers<void>();
+		frameRenderWaiters.push(waiter.resolve);
+		await waiter.promise;
+	} else {
+		activeFrameRenders++;
+	}
+	try {
+		return await renderWithFont(text, shape, size, fontId);
+	} finally {
+		const next = frameRenderWaiters.shift();
+		if (next) next();
+		else activeFrameRenders--;
+	}
+}
+
 /** Render one snapcompact frame from already-normalized text. Unlike {@link renderMany} and
  *  {@link compact}, nothing falls back to `?` here: the text must be covered by one installed
  *  face as is. Doc shapes (`columns === 2`) expect one page of `\n`-joined pre-wrapped lines. */
 export async function render(text: string, shape: Shape, size: number = shape.frameSize): Promise<RenderedFrame> {
 	const fontId = await fontForText(text);
 	if (fontId == null) throw new Error("No installed font covers the snapcompact text");
-	return renderWithFont(text, shape, size, fontId);
+	return renderFrameBounded(text, shape, size, fontId);
 }
 
 async function renderWithFont(text: string, shape: Shape, size: number, fontId: number): Promise<RenderedFrame> {
@@ -1772,30 +1809,36 @@ export async function renderMany(text: string, options?: RenderManyOptions): Pro
 	if (!normalized) return [];
 	const { fontId } = fit;
 	const cap = options?.maxFrames;
-	// Build the per-frame texts in order first (cheap, synchronous), then fan
-	// the native PNG renders out concurrently — render() is async/off-thread,
-	// so awaiting each before starting the next leaves throughput on the table.
-	const pageTexts: string[] = [];
 	const wideCells = usesWideCells(shape);
-	if (shape.columns === 2) {
-		const finish = pageFinisher(shape);
-		for (const page of docPages(normalized, geo, wideCells)) {
-			if (cap !== undefined && pageTexts.length >= cap) break;
-			pageTexts.push(finish(page));
+	const finish = shape.columns === 2 ? pageFinisher(shape) : undefined;
+	const pages =
+		shape.columns === 2
+			? docPageTexts(normalized, geo, wideCells)
+			: paginateCellPages(normalized, geo.capacity, geo.cols, wideCells);
+	const output: ImageContent[] = [];
+	let pageCount = 0;
+	const underCap = () => cap === undefined || !(pageCount >= cap);
+	while (underCap()) {
+		const batch: string[] = [];
+		while (batch.length < MAX_CONCURRENT_FRAME_RENDERS && underCap()) {
+			const next = pages.next();
+			if (next.done) break;
+			const page = next.value;
+			batch.push(finish ? finish(page) : shape.stopwordDim ? dimStopwords(page) : page);
+			pageCount++;
 		}
-	} else {
-		for (const page of paginateCells(normalized, geo.capacity, geo.cols, wideCells)) {
-			if (cap !== undefined && pageTexts.length >= cap) break;
-			pageTexts.push(shape.stopwordDim ? dimStopwords(page) : page);
+		if (batch.length === 0) break;
+		const rendered = await Promise.all(batch.map(page => renderFrameBounded(page, shape, frameSize, fontId)));
+		for (const frame of rendered) {
+			output.push({
+				type: "image",
+				data: frame.data,
+				mimeType: "image/png",
+				...(shape.imageDetail ? { detail: shape.imageDetail } : {}),
+			});
 		}
 	}
-	const rendered = await Promise.all(pageTexts.map(page => renderWithFont(page, shape, frameSize, fontId)));
-	return rendered.map(frame => ({
-		type: "image",
-		data: frame.data,
-		mimeType: "image/png",
-		...(shape.imageDetail ? { detail: shape.imageDetail } : {}),
-	}));
+	return output;
 }
 
 /** Frames needed to hold `text` at the given shape/size, without rendering.
@@ -1813,8 +1856,13 @@ export async function frames(
 	const normalized = applyFit(normalizedText, fit);
 	if (!normalized) return 0;
 	const wideCells = usesWideCells(shape);
-	if (shape.columns === 2) return Math.ceil(wrap(normalized, geo.cols, wideCells).length / (2 * geo.rows));
-	return paginateCells(normalized, geo.capacity, geo.cols, wideCells).length;
+	let count = 0;
+	if (shape.columns === 2) {
+		for (const _page of docPageTexts(normalized, geo, wideCells)) count++;
+	} else {
+		for (const _page of paginateCellPages(normalized, geo.capacity, geo.cols, wideCells)) count++;
+	}
+	return count;
 }
 
 // ============================================================================
@@ -2709,7 +2757,7 @@ export async function compact<TMessage = Message>(
 				dimOpen = pageText.lastIndexOf(DIM_ON) > pageText.lastIndexOf(DIM_OFF);
 				if (frame.shape.stopwordDim) pageText = dimStopwords(pageText);
 				newFrames.push(
-					renderWithFont(applyFit(pageText, fit), frame.shape, frame.shape.frameSize, fit.fontId).then(
+					renderFrameBounded(applyFit(pageText, fit), frame.shape, frame.shape.frameSize, fit.fontId).then(
 						rendered => ({
 							data: rendered.data,
 							mimeType: "image/png",

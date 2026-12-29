@@ -14,6 +14,7 @@ import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { blobId, getBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { bindEffects } from "../../../src/config/registry";
 import { Settings } from "../../../src/config/settings";
 import { cfgTuiMaxInlineImageColumns, cfgTuiMaxInlineImageRows } from "../../../src/modes/settings";
@@ -22,7 +23,7 @@ import "../../../src/ui/styles/tools/read";
 import "../../../src/ui/styles/transcript/exec-run";
 import { readPresenter } from "../../../src/ui/tools/read";
 import { ExecRun, ExecRunBlock } from "../../../src/ui/transcript/exec-run";
-import { followInlineImageLimits, ImageNode } from "../../../src/ui/transcript/messages/image";
+import { followInlineImageLimits, imageDimensions, ImageNode } from "../../../src/ui/transcript/messages/image";
 import { ToolBlock, ToolCall, type ToolCallResult } from "../../../src/ui/transcript/tool-block";
 import { withLargeMetadata } from "../../helpers/jpeg-metadata";
 
@@ -114,6 +115,42 @@ function expectPicture(rows: readonly string[], columns: number, height: number)
 
 const CAPPED = "File=inline=1;width=40;height=10:";
 
+test("image blob bytes are shared by mounted nodes and released with the last node", () => {
+	const image = { data: RED_PNG, mimeType: "image/png" };
+	const id = blobId(Buffer.from(RED_PNG, "base64"));
+	const first = mount(() => ImageNode({ image }));
+	const second = mount(() => ImageNode({ image: { ...image } }));
+	first.props();
+	second.props();
+
+	expect(getBlob(id)).toBeDefined();
+	first.dispose();
+	expect(getBlob(id)).toBeDefined();
+	second.dispose();
+	expect(getBlob(id)).toBeUndefined();
+});
+
+test("reading image header dimensions does not register pixel bytes", () => {
+	const bytes = Buffer.from(RED_PNG, "base64");
+	const id = blobId(bytes);
+	expect(imageDimensions({ data: RED_PNG, mimeType: "image/png" })).toMatchObject({ width: 1, height: 1 });
+	expect(getBlob(id)).toBeUndefined();
+});
+
+test("native hidden exec images do not register terminal-only pixel blobs", () => {
+	nativeRenderingOn();
+	const id = blobId(Buffer.from(RED_PNG, "base64"));
+	const node = mount(() => {
+		const run = new ExecRun({ kind: "bash", source: "echo image" });
+		run.setComplete(0, false, { images: [{ data: RED_PNG, mimeType: "image/png" }], showImages: false });
+		return ExecRunBlock({ run });
+	});
+	const props = node.props() as { term?: { imageBlobs?: readonly string[]; images?: readonly string[] } };
+	expect(props.term?.imageBlobs).toEqual([]);
+	expect(props.term?.images).toEqual([]);
+	expect(getBlob(id)).toBeUndefined();
+});
+
 test("a mounted transcript picture follows both configured caps without remounting", async () => {
 	const image = await largeImage();
 	const settings = sizingSettings(() => 60);
@@ -172,6 +209,32 @@ test("a read picture draws once beneath the details card and only while images a
 	const hidden = rows().join("\n");
 	expect(hidden).toContain("Picture detail");
 	expect(hidden).not.toContain("File=inline=1;");
+});
+
+test("a read picture registers bytes only when its image props are first consumed", () => {
+	const bytes = Buffer.from(RED_PNG, "base64");
+	const id = blobId(bytes);
+	const node = readBlock("/tmp/read.png", {
+		content: [{ type: "image", data: RED_PNG, mimeType: "image/png" }],
+		details: { mediaPath: "/tmp/read.png" },
+	});
+	const findImage = (root: UiNode): UiNode | undefined => {
+		if (root.kind === "image") return root;
+		for (const child of root.children()) {
+			const found = findImage(child);
+			if (found) return found;
+		}
+		return undefined;
+	};
+
+	expect(getBlob(id)).toBeUndefined();
+	const picture = findImage(node);
+	expect(picture).toBeDefined();
+	expect(getBlob(id)).toBeUndefined();
+	picture!.props();
+	expect(getBlob(id)?.bytes.length).toBe(bytes.length);
+	cleanups.at(-1)!();
+	expect(getBlob(id)).toBeUndefined();
 });
 
 test.each([

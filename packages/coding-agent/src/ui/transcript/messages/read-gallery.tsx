@@ -13,8 +13,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { type JSXNode, nativeSupports, untrack } from "@oh-my-pi/pi-tui";
-import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { type JSXNode, nativeSupports, onCleanup, untrack } from "@oh-my-pi/pi-tui";
+import { getBlob, registerBlob, registerManagedBlob, retainBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { TspPropNode } from "@oh-my-pi/pi-wire";
 import { readMediaPath } from "../../../session/transcript/tool-execution";
@@ -38,8 +38,20 @@ export function ReadGallery(props: {
 	// Each call's file is read once, as it was when its result landed: a later rewrite of the
 	// file stays out of this turn, and regrouping the gallery reads nothing again.
 	const fileLooks = new Map<string, Look | undefined>();
+	const releases = new Map<string, () => void>();
+	onCleanup(() => {
+		for (const release of releases.values()) release();
+		releases.clear();
+	});
 	const fromFile = (id: string, file: string): Look | undefined => {
-		if (!fileLooks.has(id)) fileLooks.set(id, fileLook(file));
+		if (!fileLooks.has(id)) {
+			const look = fileLook(file, true);
+			fileLooks.set(id, look);
+			if (look) {
+				const release = retainBlob(look.blob);
+				if (release) releases.set(id, release);
+			}
+		}
 		return fileLooks.get(id);
 	};
 	return (
@@ -99,7 +111,7 @@ const FILE_IMAGE_LIMIT = 16 * 1024 * 1024;
 const FILE_SVG_LIMIT = 256 * 1024;
 
 /** Image file `file` as a picture; `undefined` for other files, missing or oversized ones. */
-function fileLook(file: string): Look | undefined {
+function fileLook(file: string, managed = false): Look | undefined {
 	const mimeType = IMAGE_TYPES[path.extname(file).toLowerCase()];
 	if (!mimeType) return undefined;
 	try {
@@ -107,7 +119,7 @@ function fileLook(file: string): Look | undefined {
 		if (fs.statSync(file).size > (svg ? FILE_SVG_LIMIT : FILE_IMAGE_LIMIT)) return undefined;
 		const bytes = fs.readFileSync(file);
 		return {
-			blob: registerBlob(bytes, mimeType),
+			blob: managed ? registerManagedBlob(bytes, mimeType) : registerBlob(bytes, mimeType),
 			size: svg ? undefined : readImageHeaderDimensions(bytes),
 			name: path.basename(file),
 		};
